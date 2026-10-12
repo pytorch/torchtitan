@@ -29,6 +29,7 @@ from torchtitan.components.optim import GradientClipper, Optim
 from torchtitan.distributed.accelerator_graph import wrap_with_accelerator_graph
 from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainingEngine
+from torchtitan.models.base.model import BaseModel
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.observability.kernel_spans import KernelSpanRecorder
 from torchtitan.observability.metrics import compute_training_performance_metrics
@@ -131,6 +132,8 @@ def _dict_microbatch(
 
 
 def _training_loop(trainer: TrainingEngine) -> SimpleNamespace:
+    if not hasattr(trainer, "model_cls"):
+        trainer.model_cls = BaseModel
     if not hasattr(trainer, "optim_step"):
         trainer.optim_step = lambda: TrainingEngine.optim_step(trainer)
     if not hasattr(trainer.config, "model"):
@@ -935,6 +938,8 @@ def test_optim_step_waits_for_checkpoint() -> None:
                 maybe_wait_for_staging=lambda: events.append("checkpoint")
             ),
             optim=optim,
+            model_parts=[],
+            parallelism_context=SimpleNamespace(),
         ),
     )
 

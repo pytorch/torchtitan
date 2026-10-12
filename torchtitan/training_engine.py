@@ -518,6 +518,10 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 ):
                     model_part.init_weights(buffer_device=buffer_device)
                 model_part.train()
+            with torch.no_grad():
+                self.model_cls._synchronize_shared_parameters(
+                    self.model_parts, self.parallelism_context
+                )
 
         if isinstance(self.loss_fn, ChunkedLossWrapper) and (
             not self.parallelism_context.pp_enabled or self.pp_has_last_stage

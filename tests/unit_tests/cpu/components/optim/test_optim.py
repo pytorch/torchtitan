@@ -36,6 +36,10 @@ class _TestGradientClipper(GradientClipper):
         super().__init__(config)
         self.calls = []
 
+    def bind_model_parts(self, model_parts) -> None:
+        """Prove binding does not require changing the config-only constructor."""
+        self.model_parts = model_parts
+
     def clip_grad_norm_(
         self,
         parameters: list[torch.nn.Parameter],
@@ -136,6 +140,7 @@ def test_optim_builds_owned_components(enable_accelerator_graph: bool) -> None:
     )
     config.ema.build.assert_called_once_with(model_parts=[model])
     gradient_clipper_config.build.assert_called_once_with()
+    gradient_clipper.bind_model_parts.assert_called_once_with([model])
     assert optim.gradient_clipper is gradient_clipper
     assert optim._is_first_step_call
     if enable_accelerator_graph:
@@ -219,6 +224,7 @@ def test_optim_builds_configured_grad_clip() -> None:
     )
 
     assert isinstance(optim.gradient_clipper, _TestGradientClipper)
+    assert optim.gradient_clipper.model_parts == [model]
     assert optim.gradient_clipper.config.grad_norm == 3.0
 
 
