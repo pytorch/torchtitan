@@ -114,6 +114,10 @@ class FluxValidator(Validator):
         pp_has_last_stage: bool | None = None,
         **kwargs,
     ):
+        if config.num_tokens_per_step != -1:
+            raise ValueError(
+                "FluxValidator does not support validation.num_tokens_per_step"
+            )
         self.config = config
         self._accelerator_graph_enabled = False
         if accelerator_graph_enabled:
@@ -168,6 +172,10 @@ class FluxValidator(Validator):
         self.t5_encoder = t5_encoder
         self.clip_encoder = clip_encoder
         self.dump_folder = dump_folder
+
+    def close(self) -> None:
+        """Flux builds and closes a temporary loader in each validation event."""
+        pass
 
     @torch.no_grad()
     def validate(

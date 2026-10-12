@@ -4,7 +4,9 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import json
 from contextlib import contextmanager, nullcontext
+from itertools import islice
 from types import SimpleNamespace
 from unittest import mock
 
@@ -13,9 +15,13 @@ import torch
 import torch.nn as nn
 
 from torchtitan.components import validator as validator_module
-from torchtitan.components.data import GrainDataLoader
+from torchtitan.components.data import ConcatThenSplitPackingConfig, GrainDataLoader
+from torchtitan.components.data.dataset import SingleDatasetConfig
+from torchtitan.components.data.sources import IndexedJsonlSource
+from torchtitan.components.data.text_datasets import TextProcessor
 from torchtitan.components.data.types import TokenizedTrainingMicrobatch
 from torchtitan.components.loss import IGNORE_INDEX
+from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.components.validator import Validator
 from torchtitan.models.flux import validator as flux_validator_module
 from torchtitan.models.flux.data import FluxTrainingMicrobatch
@@ -26,12 +32,19 @@ class _ClosableLoader:
     def __init__(self, rows):
         self.rows = rows
         self.closed = False
+        self.num_rewinds = 0
 
     def __iter__(self):
         return iter(self.rows)
 
     def close(self):
         self.closed = True
+
+    def state_dict(self):
+        return {}
+
+    def load_state_dict(self, state_dict):
+        self.num_rewinds += 1
 
 
 class _EchoModel(nn.Module):
@@ -85,6 +98,9 @@ def _generic_validator(loader):
     )
     validator.loss_fn = lambda predictions, labels: (predictions.sum(), {})
     validator.parallelism = SimpleNamespace()
+    validator._num_microbatches_per_step = 1
+    validator._validation_dataloader = None
+    validator._initial_dataloader_state = {}
     return validator
 
 
@@ -136,6 +152,8 @@ def test_eval_wrapper_returns_each_real_run(monkeypatch, num_groups):
     torch.testing.assert_close(calls[-1], row.input, rtol=0, atol=0)
     assert model.training
     assert model.counter.item() == 2 * num_groups
+    assert not loader.closed and loader.num_rewinds == 1
+    validator.close()
     assert loader.closed
     assert not torch.equal(torch.random.get_rng_state(), rng_before)
     wrap.assert_called_once()
@@ -208,7 +226,7 @@ def test_validation_logs_loss_metrics(monkeypatch):
 
 
 @pytest.mark.parametrize("raises", [False, True])
-def test_generic_validator_closes_temporary_loader(monkeypatch, raises):
+def test_generic_validator_retains_loader_and_restores_model_mode(monkeypatch, raises):
     def microbatch():
         return TokenizedTrainingMicrobatch(
             input=torch.ones(1, 1),
@@ -232,9 +250,12 @@ def test_generic_validator_closes_temporary_loader(monkeypatch, raises):
     else:
         validator.validate([model], step=1)
 
-    assert loader.closed
+    # Trainer.close() owns teardown; a failed event leaves the loader reusable.
+    assert not loader.closed
     assert [module.training for module in model.modules()] == modes
     validator.metrics_processor.reset.assert_called_once()
+    validator.close()
+    assert loader.closed
 
 
 @pytest.mark.parametrize("accelerator_graph_enabled", [False, True])
@@ -421,8 +442,6 @@ def test_generic_validator_raises_on_zero_validation_batches(monkeypatch):
     with pytest.raises(ValueError, match="zero batches"):
         validator.validate([_EchoModel()], step=1)
 
-    assert loader.closed
-
 
 def test_generic_validator_raises_on_zero_valid_tokens(monkeypatch):
     microbatch = TokenizedTrainingMicrobatch(
@@ -438,8 +457,6 @@ def test_generic_validator_raises_on_zero_valid_tokens(monkeypatch):
     monkeypatch.setattr(validator_module.utils, "device_type", "cpu")
     with pytest.raises(ValueError, match="zero valid tokens"):
         validator.validate([_EchoModel()], step=1)
-
-    assert loader.closed
 
 
 def test_pipeline_validator_does_not_keep_outputs(monkeypatch):
@@ -457,7 +474,7 @@ def test_pipeline_validator_does_not_keep_outputs(monkeypatch):
 
     validator = _generic_validator(_ClosableLoader([microbatch(), microbatch()]))
     validator.parallelism_context.pp_enabled = True
-    validator.parallelism = SimpleNamespace(num_pp_microbatches=2)
+    validator._num_microbatches_per_step = 2
     validator.pp_has_first_stage = True
     validator.pp_has_last_stage = True
 
@@ -474,15 +491,19 @@ def test_pipeline_validator_does_not_keep_outputs(monkeypatch):
 
 
 def _validator_from_init(
-    *, steps: int, dp_world_size: int, accelerator_graph_enabled: bool = False
+    *,
+    steps: int,
+    dp_world_size: int,
+    accelerator_graph_enabled: bool = False,
+    num_tokens_per_step: int = -1,
 ) -> Validator:
     return Validator(
-        Validator.Config(steps=steps),
+        Validator.Config(steps=steps, num_tokens_per_step=num_tokens_per_step),
         parallelism=mock.Mock(),
         dp_world_size=dp_world_size,
         dp_rank=0,
         tokenizer=mock.Mock(),
-        parallelism_context=mock.Mock(),
+        parallelism_context=mock.Mock(pp_enabled=False),
         loss_fn=mock.Mock(),
         validation_context=nullcontext,
         metrics_processor=mock.Mock(),
@@ -514,3 +535,96 @@ def test_validator_rejects_steps_neg1_when_dp_gt_1():
 def test_validator_accepts_finite_pass_or_positive_steps():
     _validator_from_init(steps=-1, dp_world_size=1)
     _validator_from_init(steps=10, dp_world_size=8)
+
+
+def test_validation_step_size_sets_non_pipeline_microbatches(monkeypatch):
+    """Tokens per step become microbatches per step, consumed as one group."""
+    validator = _validator_from_init(
+        steps=1, dp_world_size=2, num_tokens_per_step=2 * 2 * 4
+    )
+    assert validator._num_microbatches_per_step == 2
+    with pytest.raises(ValueError, match="must be divisible"):
+        _validator_from_init(steps=1, dp_world_size=2, num_tokens_per_step=12)
+
+    row = TokenizedTrainingMicrobatch(
+        input=torch.ones(1, 1),
+        labels=torch.ones(1, 1, dtype=torch.long),
+        positions=torch.zeros(1, 1, dtype=torch.long),
+        padding_mask=torch.zeros(1, 1, dtype=torch.bool),
+        loss_token_counts=torch.tensor(1),
+        routing_token_counts=torch.tensor([1]),
+    )
+    loader = _ClosableLoader([row, row, row])
+    validator = _generic_validator(loader)
+    validator._num_microbatches_per_step = 2
+    monkeypatch.setattr(validator_module.utils, "device_type", "cpu")
+    validator.validate([_EchoModel()], step=1)
+    # One step of two microbatches; the third row is not read.
+    validator.metrics_processor.log_validation.assert_called_once_with(
+        loss=1.0, step=1, extra_metrics={}
+    )
+    assert validator.metrics_processor.ntokens_since_last_log == 2
+
+
+@pytest.mark.parametrize("steps", [2, -1])
+def test_validator_rewinds_one_source_across_events(monkeypatch, tmp_path, steps):
+    """Every event reads a fresh loader's rows without rebuilding the source.
+
+    steps=-1 exhausts a finite pass, so the rewind must also restart an
+    exhausted iterator.
+    """
+    path = tmp_path / "rows.jsonl"
+    path.write_text(
+        "".join(json.dumps({"text": f"row {i} " * (i + 2)}) + "\n" for i in range(6))
+    )
+    loader_config = GrainDataLoader.Config(
+        dataset=ConcatThenSplitPackingConfig(
+            dataset=SingleDatasetConfig(
+                source=IndexedJsonlSource.Config(patterns=(str(path),)),
+                processor=TextProcessor.Config(),
+            )
+        ),
+        shuffle=True,
+        repeat=steps != -1,
+    )
+    build_args = dict(
+        dp_world_size=1,
+        dp_rank=0,
+        tokenizer=HuggingFaceTokenizer.Config().build(
+            tokenizer_path="tests/assets/tokenizer"
+        ),
+        max_context_length=4,
+        num_tokens_per_microbatch=4,
+    )
+    expected = loader_config.build(**build_args)
+    expected_inputs = [
+        row.input for row in islice(expected, steps if steps > 0 else None)
+    ]
+    expected.close()
+
+    validator = _generic_validator(None)
+    validator.config.steps = steps
+    validator.dl_config = loader_config
+    validator.tokenizer = build_args["tokenizer"]
+    inputs = []
+    validator.loss_fn = lambda predictions, labels: (
+        inputs.append(predictions) or predictions.new_ones(()),
+        {},
+    )
+    monkeypatch.setattr(validator_module.utils, "device_type", "cpu")
+    with mock.patch.object(
+        IndexedJsonlSource,
+        "__init__",
+        autospec=True,
+        side_effect=IndexedJsonlSource.__init__,
+    ) as build_source:
+        try:
+            for step in range(3):
+                inputs.clear()
+                validator.validate([_EchoModel()], step=step)
+                assert len(inputs) == len(expected_inputs)
+                for actual, reference in zip(inputs, expected_inputs, strict=True):
+                    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+            build_source.assert_called_once()
+        finally:
+            validator.close()

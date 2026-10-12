@@ -5,11 +5,16 @@
 # LICENSE file in the root directory of this source tree.
 
 import dataclasses
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn as nn
+from torch.distributed._mesh_layout import _MeshLayout
+from torch.distributed.pipelining import PipelineStage
+from torch.testing._internal.distributed.fake_pg import FakeStore
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import pipeline_parallel
 from torchtitan.distributed.context_parallel import (
@@ -17,6 +22,7 @@ from torchtitan.distributed.context_parallel import (
     PTRRFlexAttentionCPLoadBalancer,
 )
 from torchtitan.distributed.pipeline_parallel import (
+    _build_get_mesh_callback,
     _build_pipeline_schedule,
     _generate_llm_fqn_per_model_part,
     _get_pipeline_metadata,
@@ -24,8 +30,19 @@ from torchtitan.distributed.pipeline_parallel import (
     _static_stage_metadata,
     _unsupported_static_split,
     build_decoder_stage_io,
+    build_pipeline_eval_schedule,
 )
 from torchtitan_recipes.tests.models.llama3 import build_model_config
+
+
+def test_pipeline_mesh_callback_rejects_a_layout_mismatch():
+    layout = _MeshLayout.from_sizes_strides((2,))
+    mesh = SimpleNamespace(_layout=layout)
+    callback = _build_get_mesh_callback(SimpleNamespace(get_mesh=lambda axes: mesh))
+    assert callback(("dp",), None) is mesh
+    assert callback(("dp",), layout) is mesh
+    with pytest.raises(ValueError, match="Pipeline mesh layout mismatch"):
+        callback(("dp",), _MeshLayout.from_sizes_strides((4,)))
 
 
 def test_pipeline_with_first_last_stage_modules_prepends_present_modules(monkeypatch):
@@ -687,3 +704,90 @@ def test_build_pipeline_schedule_forwards_max_outstanding_sends(monkeypatch):
     )
 
     assert schedule_kwargs["max_outstanding_sends"] == 2
+
+
+@pytest.mark.parametrize("schedule_name", ["1F1B", "Interleaved1F1B"])
+def test_pipeline_eval_schedule_reuses_static_stage_state_on_fake_pg(schedule_name):
+    """Eval stages built for another microbatch count keep training's contracts.
+
+    A fake process group cannot infer stage metadata dynamically, so this
+    eval only completes if the rebuilt stages kept the static metadata. Shared
+    forward contexts must see only microbatch indices training planned.
+    """
+    dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=2)
+    try:
+        num_local_stages = 1 if schedule_name == "1F1B" else 2
+        num_stages = 2 * num_local_stages
+        hidden = torch.empty(2, 8, device="meta")
+        stages = [
+            PipelineStage(
+                nn.Linear(8, 8),
+                stage_index,
+                num_stages,
+                torch.device("cpu"),
+                group=dist.group.WORLD,
+                input_args=(hidden,),
+                output_args=(hidden,),
+                input_grads=(None,) if stage_index == 0 else (hidden,),
+                output_grads=(hidden,),
+            )
+            for stage_index in range(0, num_stages, 2)
+        ]
+        microbatch_indices = []
+
+        @contextmanager
+        def forward_context(info):
+            microbatch_indices.append(info.microbatch_index)
+            yield
+
+        for stage in stages:
+            stage.register_forward_context(forward_context)
+        parallelism = ParallelismConfig(
+            pipeline_parallel_degree=2, pipeline_parallel_schedule=schedule_name
+        )
+        loss_fn = lambda output, target: ((output - target).square().sum(), {})
+        training_schedule = _build_pipeline_schedule(
+            parallelism=parallelism, num_microbatches=4, stages=stages, loss_fn=loss_fn
+        )
+        cleanup = lambda: None
+        training_schedule.register_post_metadata_inference_cleanup(cleanup)
+
+        eval_schedule = build_pipeline_eval_schedule(
+            training_schedule,
+            num_microbatches=2,
+            parallelism=parallelism,
+            parallelism_context=SimpleNamespace(),
+            loss_fn=loss_fn,
+        )
+        eval_stages = (
+            eval_schedule._stages if num_local_stages > 1 else [eval_schedule._stage]
+        )
+        with torch.no_grad():
+            eval_schedule.eval(
+                arg_mbs=[(torch.ones(2, 8),)] * 2,
+                kwarg_mbs=[{}] * 2,
+                return_outputs=False,
+            )
+
+        assert eval_schedule._n_microbatches == 2
+        assert list(eval_schedule._post_metadata_inference_cleanups.values()) == [
+            cleanup
+        ]
+        for stage, eval_stage in zip(stages, eval_stages, strict=True):
+            assert eval_stage is not stage, "eval must own its receive state"
+            assert eval_stage.submod is stage.submod
+            assert eval_stage._user_meta is stage._user_meta
+            assert list(eval_stage._forward_contexts.values()) == [forward_context]
+        assert sorted(set(microbatch_indices)) == [0, 1], microbatch_indices
+        assert stages[0].args_recv_info == {}, "training stages stay uninitialized"
+
+        with pytest.raises(ValueError, match="was planned for 4"):
+            build_pipeline_eval_schedule(
+                training_schedule,
+                num_microbatches=5,
+                parallelism=parallelism,
+                parallelism_context=SimpleNamespace(),
+                loss_fn=loss_fn,
+            )
+    finally:
+        dist.destroy_process_group()

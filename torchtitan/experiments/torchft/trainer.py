@@ -696,6 +696,8 @@ class FaultTolerantTrainer(Configurable):
     def close(self) -> None:
         if self.dataloader:
             self.dataloader.close()
+        if self.config.validator is not None:
+            self.validator.close()
         self.engine.close()
         if self.metrics_processor:
             self.metrics_processor.close()
