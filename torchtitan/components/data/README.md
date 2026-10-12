@@ -561,6 +561,38 @@ GrainDataLoader     -> batches and collates that rank's samples
 
 For random-access training, each rank receives a contiguous slice of the globally shuffled index space, not a contiguous region of the original corpus.
 
+Set `GrainDataLoader.Config(map_dataset_dp_sharding="strided")` when each
+global index identifies one fixed sample. After global ordering, local sample
+`i` on effective-DP rank `r` reads global index `i * dp_world_size + r`:
+
+```text
+global order:  0  1  2  3  4  5  6  7
+DP rank 0:     0     2     4     6
+DP rank 1:        1     3     5     7
+```
+
+Repetition happens before strided ownership, so interleaving the ranks still
+reconstructs the global stream when the corpus length is not divisible by DP.
+This policy applies to indexed `SingleDatasetConfig` and
+`DatasetConcatConfig` graphs. Streaming sources own their sharding and reject
+the strided policy.
+
+`DatasetMixConfig` shards its children independently, so it rejects strided
+ownership.
+
+Each optimizer step then consumes the same global rows at any DP degree only
+when every microbatch takes a fixed number of rows and every step takes a fixed
+number of global rows (set `training.num_tokens_per_train_step`; the default
+scales with DP). Strided ownership therefore rejects what breaks that: packing
+(any non-indexed dataset reaching the loader), a microbatch `balancer`, and row
+filters. A row that yields no sample (`None` from a source or processor) raises
+instead of being skipped, since skipping shifts every later row and a rank whose
+whole stride is empty would never yield.
+
+Checkpoints record the map-sharding policy and reject changing it on resume.
+Global row ordering is independent of DP degree, but checkpoint resume after
+changing DP degree is not implemented and is rejected.
+
 With effective DP greater than one, `repeat=False` is rejected because ranks can exhaust at different steps and hang training collectives. Use `repeat=True` and let the trainer's step count stop training.
 
 `GrainDataLoader.state_dict()` records:
@@ -568,6 +600,6 @@ With effective DP greater than one, `repeat=False` is rejected because ranks can
 - source cursors and shuffle/repeat progress
 - mix-child and packing-buffer state
 - batching and prefetch state
-- effective DP degree
+- effective DP degree and map-sharding policy
 
 Resume requires unchanged code, config, source contents, tokenizer, and effective DP degree.
