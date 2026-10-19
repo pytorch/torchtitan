@@ -1962,10 +1962,22 @@ def _zeropower_via_newtonschulz(
         normalizer(result, norm, eps)
     del norm
 
+    quack_symmetric_gemm = None
+    if _can_use_quack_symmetric_mm(result):
+        from torch._inductor.kernel.symmetric_mm import quack_symmetric_mm
+
+        quack_symmetric_gemm = quack_symmetric_mm
+
     if result.ndim == 2:
         for a, b, c in coefficients_by_step:
-            gram = result @ result.T
-            gram_update = torch.addmm(gram, gram, gram, beta=b, alpha=c)
+            if quack_symmetric_gemm is None:
+                gram = result @ result.T
+                gram_update = torch.addmm(gram, gram, gram, beta=b, alpha=c)
+            else:
+                gram = quack_symmetric_gemm(result)
+                gram_square = quack_symmetric_gemm(gram)
+                gram_update = gram.mul(b).add_(gram_square, alpha=c)
+                del gram_square
             del gram
             result = torch.addmm(result, gram_update, result, beta=a)
             del gram_update
@@ -1977,14 +1989,41 @@ def _zeropower_via_newtonschulz(
         # Batched kernels and independent matrix calls can use different BF16
         # reduction orders.
         for a, b, c in coefficients_by_step:
-            gram = matrices @ matrices.transpose(-2, -1)
-            gram_update = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
+            if quack_symmetric_gemm is None:
+                gram = matrices @ matrices.transpose(-2, -1)
+                gram_update = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
+            else:
+                gram = quack_symmetric_gemm(matrices)
+                gram_square = quack_symmetric_gemm(gram)
+                gram_update = gram.mul(b).add_(gram_square, alpha=c)
+                del gram_square
             del gram
             matrices = torch.baddbmm(matrices, gram_update, matrices, beta=a)
             del gram_update
         result = matrices.reshape(original_shape)
 
     return result.transpose(-2, -1) if transposed else result
+
+
+def _can_use_quack_symmetric_mm(matrices: Tensor) -> bool:
+    """Mirror Inductor's BF16 SM100 symmetric MM performance heuristic."""
+    if (
+        matrices.device.type != "cuda"
+        or torch.version.hip is not None
+        or matrices.dtype != torch.bfloat16
+        or not matrices.is_contiguous()
+        or matrices.shape[-2] < 4096
+        or matrices.shape[-1] < matrices.shape[-2]
+        or any(size % 8 != 0 for size in matrices.shape[-2:])
+        or any(stride != 1 and stride % 8 != 0 for stride in matrices.stride())
+        or matrices.data_ptr() % 16 != 0
+        or torch.cuda.get_device_capability(matrices.device)[0] != 10
+    ):
+        return False
+
+    from torch._inductor.utils import ensure_cute_available
+
+    return ensure_cute_available()
 
 
 def _after_load_state_dict(optimizer: Optimizer) -> None:
