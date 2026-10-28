@@ -116,11 +116,34 @@ def compute_config_fingerprint(
     )
     h.update(f"torch_version:{torch.__version__}\n".encode())
 
-    if torch.cuda.is_available():
-        capability = torch.cuda.get_device_capability()
-        h.update(f"cuda_capability:{capability}\n".encode())
+    for key, value in _accelerator_fingerprint_entries().items():
+        h.update(f"{key}:{value}\n".encode())
 
     return ConfigFingerprint(h.hexdigest()[:16])
+
+
+_ACCELERATOR_ARCH_FIELDS = ("major", "minor", "architecture")
+
+
+def _accelerator_fingerprint_entries() -> dict[str, Any]:
+    """Return the accelerator identity entries for the config fingerprint.
+
+    Records the accelerator type plus whichever architecture fields its device
+    properties expose (``major``/``minor`` on CUDA, ``architecture`` on XPU);
+    empty when no accelerator is available.
+    """
+    accelerator = torch.accelerator.current_accelerator(check_available=True)
+    if accelerator is None:
+        return {}
+
+    props = torch.get_device_module(accelerator).get_device_properties(
+        torch.accelerator.current_device_index()
+    )
+    entries: dict[str, Any] = {"accelerator": accelerator.type}
+    for field in _ACCELERATOR_ARCH_FIELDS:
+        if hasattr(props, field):
+            entries[f"accelerator_{field}"] = getattr(props, field)
+    return entries
 
 
 def _register_coor_ops() -> None:

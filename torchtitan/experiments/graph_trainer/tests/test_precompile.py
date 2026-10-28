@@ -362,6 +362,81 @@ class TestConfigFingerprint(unittest.TestCase):
         self.assertNotEqual(fp_ab, fp_ba)
 
 
+def _patch_accelerator(device_type, props=None):
+    """Patch torch.accelerator to report ``device_type`` with ``props``."""
+    device = torch.device(device_type) if device_type else None
+    device_module = MagicMock()
+    device_module.get_device_properties.return_value = props
+    return (
+        patch.object(torch.accelerator, "current_accelerator", lambda **_: device),
+        patch.object(torch.accelerator, "current_device_index", lambda: 0),
+        patch.object(torch, "get_device_module", lambda _: device_module),
+    )
+
+
+def _xpu_props(architecture=13136561):
+    return SimpleNamespace(
+        name="Intel(R) Data Center GPU Max 1550",
+        architecture=architecture,
+        type="gpu",
+    )
+
+
+def _cuda_props(major=9, minor=0):
+    return SimpleNamespace(name="NVIDIA H100", major=major, minor=minor)
+
+
+class TestAcceleratorFingerprint(unittest.TestCase):
+    def _entries(self, device_type, props=None):
+        from torchtitan.experiments.graph_trainer import precompile
+
+        p1, p2, p3 = _patch_accelerator(device_type, props)
+        with p1, p2, p3:
+            return precompile._accelerator_fingerprint_entries()
+
+    def _fingerprint(self, device_type, props=None):
+        from torchtitan.experiments.graph_trainer import precompile
+
+        p1, p2, p3 = _patch_accelerator(device_type, props)
+        with p1, p2, p3:
+            return precompile.compute_config_fingerprint(
+                _make_stub_model(), _StubCompileConfig(), _StubParallelismContext()
+            )
+
+    def test_xpu_architecture_recorded(self):
+        self.assertEqual(
+            self._entries("xpu", _xpu_props()),
+            {"accelerator": "xpu", "accelerator_architecture": 13136561},
+        )
+
+    def test_cuda_capability_recorded(self):
+        self.assertEqual(
+            self._entries("cuda", _cuda_props()),
+            {"accelerator": "cuda", "accelerator_major": 9, "accelerator_minor": 0},
+        )
+
+    def test_xpu_architecture_changes_fingerprint(self):
+        self.assertNotEqual(
+            self._fingerprint("xpu", _xpu_props(architecture=13136561)),
+            self._fingerprint("xpu", _xpu_props(architecture=13139249)),
+        )
+
+    def test_cuda_capability_changes_fingerprint(self):
+        self.assertNotEqual(
+            self._fingerprint("cuda", _cuda_props(major=9)),
+            self._fingerprint("cuda", _cuda_props(major=10)),
+        )
+
+    def test_xpu_and_cuda_fingerprints_differ(self):
+        self.assertNotEqual(
+            self._fingerprint("xpu", _xpu_props()),
+            self._fingerprint("cuda", _cuda_props()),
+        )
+
+    def test_no_accelerator_available(self):
+        self.assertEqual(self._entries(None), {})
+
+
 class TestPrecompileLossSetup(unittest.TestCase):
     def test_chunked_loss_setup_matches_trainer_boundary(self):
         from torchtitan.experiments.graph_trainer.chunked_loss import (
