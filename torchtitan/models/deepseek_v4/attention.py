@@ -62,6 +62,31 @@ def _assert_spmd_attention_type(tensor, *, tp):
         )
 
 
+def compressed_geometry(
+    metadata: "DeepSeekV4CompressedSparseAttentionMetadata",
+    positions: torch.Tensor,
+    *,
+    ratio: int,
+) -> dict[str, torch.Tensor | int]:
+    """Compressed pool offsets and group indices, computed once."""
+    cu = metadata.cu_seq_q
+    cu_seq_compressed = compressed_cu_seqlens(cu, ratio)
+    slots = torch.arange(
+        positions.size(0) // ratio, dtype=torch.int32, device=positions.device
+    )
+    group_doc = torch.searchsorted(
+        cu_seq_compressed[1:], slots, right=True, out_int32=True
+    )
+    group = slots - cu_seq_compressed[group_doc]
+    start = torch.where(slots < cu_seq_compressed[-1], cu[group_doc] + group * ratio, 0)
+    return {
+        "cu_seq_k": cu_seq_compressed,
+        "max_k": metadata.max_q // ratio,
+        "group_start": start,
+        "group_first": group == 0,
+    }
+
+
 class DSV4InnerAttention(InnerAttention):
     """DeepSeek-V4 sparse attention core on Attention Gym's ``gather_attn``.
 
@@ -107,32 +132,6 @@ class DSV4InnerAttention(InnerAttention):
                 group_start=empty,
                 group_first=torch.empty(0, dtype=torch.bool, device=positions.device),
             )
-
-        def _compressed_geometry(
-            self,
-            metadata: "DeepSeekV4CompressedSparseAttentionMetadata",
-            positions: torch.Tensor,
-        ) -> dict[str, torch.Tensor | int]:
-            """Compressed pool offsets and group indices, computed once."""
-            ratio = self.compress_ratio
-            cu = metadata.cu_seq_q
-            cu_seq_compressed = compressed_cu_seqlens(cu, ratio)
-            slots = torch.arange(
-                positions.size(0) // ratio, dtype=torch.int32, device=positions.device
-            )
-            group_doc = torch.searchsorted(
-                cu_seq_compressed[1:], slots, right=True, out_int32=True
-            )
-            group = slots - cu_seq_compressed[group_doc]
-            start = torch.where(
-                slots < cu_seq_compressed[-1], cu[group_doc] + group * ratio, 0
-            )
-            return {
-                "cu_seq_k": cu_seq_compressed,
-                "max_k": metadata.max_q // ratio,
-                "group_start": start,
-                "group_first": group == 0,
-            }
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -245,7 +244,7 @@ class HeavilyCompressedAttention(DSV4InnerAttention):
 
             return replace(
                 metadata,
-                **self._compressed_geometry(metadata, positions),
+                **compressed_geometry(metadata, positions, ratio=self.compress_ratio),
                 compressed_causal_indices=compressed_causal_indices(metadata.max_q),
             )
 
@@ -277,7 +276,10 @@ class CompressedSparseAttention(DSV4InnerAttention):
             metadata = DSV4InnerAttention.Config.build_attention_metadata(
                 self, positions, **kwargs
             )
-            return replace(metadata, **self._compressed_geometry(metadata, positions))
+            return replace(
+                metadata,
+                **compressed_geometry(metadata, positions, ratio=self.compress_ratio),
+            )
 
     def forward(
         self,

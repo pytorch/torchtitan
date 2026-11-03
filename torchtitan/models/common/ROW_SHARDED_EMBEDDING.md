@@ -11,7 +11,7 @@ the mesh size. Every rank uses the same weight dtype and feature width.
 Input IDs can be int32 or int64 and have any shape.
 
 ```python
-from torchtitan.models.qwen3_8_flash_next.row_sharded_embedding import (
+from torchtitan.models.common.row_sharded_embedding import (
     prepare_row_sharded_embedding,
     row_sharded_embedding,
 )
@@ -73,8 +73,10 @@ Gradients and optimizer moments remain dense local shards.
 
 ## Parameter and Recompute Contracts
 
-The caller allocates local rows, builds the weight's DTensor, and excludes the
-parameter from FSDP gathers. The weight is a DTensor sharded `Shard(0)` on the
+`RowShardedEmbedding` allocates its local rows and builds the weight's DTensor
+when parallelized; the model excludes it from FSDP with
+`exclude_row_sharded_embeddings_from_fsdp`. Flash-Next's PLE tables and V4.1's
+Engram tables use it. The weight is a DTensor sharded `Shard(0)` on the
 row axis; its mesh may carry further axes (Flash-Next uses the dense SPMD mesh).
 Its gradient retains the weight's placements, so existing clipping, optimizers
 and native DCP can consume it.
@@ -99,5 +101,5 @@ both full and unused request slots. Invalid IDs and capacity overflow fail on
 every owner.
 
 ```bash
-pytest tests/unit_tests/cpu/models/qwen3_8_flash_next/test_row_sharded_embedding.py -q
+pytest tests/unit_tests/cpu/models/common/test_row_sharded_embedding.py -q
 ```

@@ -18,6 +18,10 @@ from torch.distributed.checkpoint.protocol import CheckpointableTensor
 from torch.distributed.tensor import DTensor, Shard
 
 from torchtitan.models.common.attention.gdn import GDN
+from torchtitan.models.common.row_sharded_embedding import (
+    checkpoint_fragment,
+    local_block,
+)
 from torchtitan.models.qwen3_5.state_dict_adapter import Qwen35StateDictAdapter
 
 from .attention import QSAAttention, SplitLinear
@@ -135,21 +139,7 @@ class Qwen38FlashNextStateDictAdapter(Qwen35StateDictAdapter):
                     DTensor, weight_ND.to(device="meta")
                 )
                 num_rows, num_features = weight_ND.shape
-                mesh = weight_ND.device_mesh
-                coordinate = mesh.get_coordinate()
-                assert coordinate is not None
-                local_shape = list(weight_ND.shape)
-                offsets = [0, 0]
-                # Apply shards in mesh-axis order.
-                # NGramTable requires rows divisible by the DP degree, so every
-                # shard is even.
-                for mesh_axis, placement in enumerate(weight_ND.placements):
-                    if isinstance(placement, Shard):
-                        dim = placement.dim
-                        assert local_shape[dim] % mesh.size(mesh_axis) == 0
-                        local_shape[dim] //= mesh.size(mesh_axis)
-                        offsets[dim] += coordinate[mesh_axis] * local_shape[dim]
-                row_start, feature_start = offsets
+                _, (row_start, feature_start) = local_block(weight_ND)
                 weight_ND = weight_ND.to_local(
                     grad_placements=weight_ND.placements
                 ).detach()
@@ -164,18 +154,11 @@ class Qwen38FlashNextStateDictAdapter(Qwen35StateDictAdapter):
                     part_start = part * rows_per_part
                     begin = max(row_start, part_start)
                     end = min(row_end, part_start + rows_per_part)
-                    shard_ND = torch.narrow(
-                        weight_ND, 0, begin - row_start, end - begin
+                    result[f"{base}.shard_{part}.weight"] = checkpoint_fragment(
+                        torch.narrow(weight_ND, 0, begin - row_start, end - begin),
+                        global_shape=(rows_per_part, num_features),
+                        global_offsets=(begin - part_start, feature_start),
                     )
-                    # NOTE: DCP's public protocol explicitly supports coordinate
-                    # fields on ordinary tensors; no wrapper is required.
-                    # https://github.com/pytorch/pytorch/blob/1392e1f8e4903657d4391f3bd8fcc9ca8a74b758/torch/distributed/checkpoint/protocol.py
-                    fragment = cast(CheckpointableTensor, shard_ND)
-                    fragment.global_shape = (rows_per_part, num_features)
-                    fragment.global_offsets = ((begin - part_start, feature_start),)
-                    fragment.local_offsets = ((0, 0),)
-                    fragment.local_sizes = (tuple(shard_ND.shape),)
-                    result[f"{base}.shard_{part}.weight"] = shard_ND
                 continue
             for part, shard_ND in enumerate(weight_ND.chunk(parts, 0)):
                 result[f"{base}.shard_{part}.weight"] = shard_ND

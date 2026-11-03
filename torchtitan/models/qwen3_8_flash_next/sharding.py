@@ -82,25 +82,6 @@ def ngram_embedding_sharding() -> ShardingConfig:
     )
 
 
-def ngram_table_sharding() -> ShardingConfig:
-    hashes = SpmdType(
-        {DP: spmd.V, CP: spmd.V, TP: spmd.R}, spmd.PartitionSpec((DP, CP), None)
-    )
-    output = SpmdType(
-        {DP: spmd.V, CP: spmd.V, TP: spmd.V},
-        spmd.PartitionSpec((DP, CP), None, TP),
-    )
-    return ShardingConfig(
-        # DP owns rows; TP gathers only the selected feature vectors.
-        state_shardings={
-            "weight": SpmdType({DP: spmd.S(0), CP: spmd.R, TP: spmd.S(1)})
-        },
-        input_shardings={"input": hashes},
-        # NGramEmbedding gathers the feature shards to TP-Replicate.
-        output_shardings=output,
-    )
-
-
 def ple_sharding() -> ShardingConfig:
     # The block gathers the residual stream to Replicate around PLE.
     replicated = replicated_activation_placement()

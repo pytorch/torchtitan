@@ -4,10 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-import functools
 import shutil
 import tempfile
-from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -22,10 +20,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 
 from torchtitan.components.checkpointer.base import export_state_dict
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.qwen3_8_flash_next import build_model_config
-from torchtitan.models.qwen3_8_flash_next.embedding import NGramTable
-from torchtitan.models.qwen3_8_flash_next.sharding import ngram_table_sharding
 from torchtitan.models.qwen3_8_flash_next.state_dict_adapter import (
     Qwen38FlashNextStateDictAdapter,
 )
@@ -192,50 +187,3 @@ class TestOwnedTable(DTensorTestBase):
             dist.barrier()
             if self.rank == 0:
                 shutil.rmtree(path[0])
-
-    @with_comms
-    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
-    def test_dtensor_layout_matches_row_owners(self):
-        """DTensor storage must agree with SPMD allocation.
-
-        Initialization uses DTensor RNG, which supports only CUDA-like devices.
-        """
-        for num_replicas, num_rows in ((1, 8), (2, 8), (4, 8), (1, 5), (2, 5)):
-            pc = ParallelismContext(
-                dp_replicate=num_replicas,
-                dp_shard=self.world_size // num_replicas,
-                cp=1,
-                tp=1,
-                pp=1,
-                ep=1,
-                world_size=self.world_size,
-                enable_sequence_parallel=False,
-            )
-            config = NGramTable.Config(
-                num_embeddings=num_rows,
-                embedding_dim=3,
-                param_init={
-                    "weight": functools.partial(torch.nn.init.normal_, std=0.02)
-                },
-                sharding_config=ngram_table_sharding(),
-            )
-            with torch.device("meta"):
-                table = config.build()
-            if num_rows == 5:
-                with self.assertRaisesRegex(
-                    ValueError, "PLE requires num_embeddings divisible"
-                ):
-                    table._parallelize(pc)
-                continue
-            table._parallelize(pc)
-            table.to_empty(device="cpu")
-            table.init_states()
-            self.assertIsInstance(table.weight, DTensor)
-            placements = table.weight.placements
-            local = table.weight.to_local(grad_placements=placements)
-            (chunk,) = table.weight.__create_chunk_list__()
-            rows_per_owner = (num_rows + self.world_size - 1) // self.world_size
-            self.assertEqual(
-                chunk.offsets[0], min(self.rank * rows_per_owner, num_rows)
-            )
-            self.assertEqual(tuple(chunk.sizes), tuple(local.shape))

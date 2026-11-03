@@ -1,0 +1,242 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 960" font-family="Segoe UI, Helvetica Neue, Helvetica, Arial, sans-serif" role="img" aria-label="DeepSeek V4.1 Flash architecture: residual streams, the 40-block layer map, one block, and the shared KV pool">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1f2328"/></marker></defs>
+<rect width="1400" height="960" fill="#ffffff"/>
+<text x="40" y="42" font-size="22" fill="#1f2328" text-anchor="start" font-weight="bold">DeepSeek V4.1 Flash</text>
+<text x="310" y="42" font-size="14" fill="#57606a" text-anchor="start" font-weight="normal">text model, 40 blocks, width 5120</text>
+<rect x="40" y="70" width="90" height="56" rx="6" fill="#f6f8fa" stroke="#8c959f"/>
+<text x="85.0" y="102.55" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">tokens</text>
+<line x1="132" y1="98.0" x2="158.0" y2="98.0" stroke="#1f2328" stroke-width="1.6" marker-end="url(#a)"/>
+<rect x="160.0" y="70" width="150" height="56" rx="6" fill="#f6f8fa" stroke="#8c959f"/>
+<text x="235.0" y="94.05" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">embedding</text>
+<text x="235.0" y="111.05" font-size="12" fill="#57606a" text-anchor="middle" font-weight="normal">129,280 x 5120</text>
+<line x1="312.0" y1="98.0" x2="338.0" y2="98.0" stroke="#1f2328" stroke-width="1.6" marker-end="url(#a)"/>
+<rect x="340.0" y="70" width="230" height="56" rx="6" fill="#f6f8fa" stroke="#8c959f"/>
+<text x="455.0" y="94.05" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">4 residual streams</text>
+<text x="455.0" y="111.05" font-size="12" fill="#57606a" text-anchor="middle" font-weight="normal">copies of the embedding (mHC)</text>
+<line x1="572.0" y1="98.0" x2="598.0" y2="98.0" stroke="#1f2328" stroke-width="1.6" marker-end="url(#a)"/>
+<rect x="600.0" y="70" width="150" height="56" rx="6" fill="#fff8c5" stroke="#8c959f"/>
+<text x="675.0" y="94.05" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">40 blocks</text>
+<text x="675.0" y="111.05" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="normal">see layer map</text>
+<line x1="752.0" y1="98.0" x2="778.0" y2="98.0" stroke="#1f2328" stroke-width="1.6" marker-end="url(#a)"/>
+<rect x="780.0" y="70" width="190" height="56" rx="6" fill="#f6f8fa" stroke="#8c959f"/>
+<text x="875.0" y="94.05" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">mix streams</text>
+<text x="875.0" y="111.05" font-size="12" fill="#57606a" text-anchor="middle" font-weight="normal">last pre coefficients</text>
+<line x1="972.0" y1="98.0" x2="998.0" y2="98.0" stroke="#1f2328" stroke-width="1.6" marker-end="url(#a)"/>
+<rect x="1000.0" y="70" width="110" height="56" rx="6" fill="#f6f8fa" stroke="#8c959f"/>
+<text x="1055.0" y="102.55" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">RMSNorm</text>
+<line x1="1112.0" y1="98.0" x2="1138.0" y2="98.0" stroke="#1f2328" stroke-width="1.6" marker-end="url(#a)"/>
+<rect x="1140.0" y="70" width="100" height="56" rx="6" fill="#f6f8fa" stroke="#8c959f"/>
+<text x="1190.0" y="102.55" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">lm_head</text>
+<line x1="1242.0" y1="98.0" x2="1268.0" y2="98.0" stroke="#1f2328" stroke-width="1.6" marker-end="url(#a)"/>
+<rect x="1270.0" y="70" width="90" height="56" rx="6" fill="#f6f8fa" stroke="#8c959f"/>
+<text x="1315.0" y="102.55" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">logits</text>
+<text x="40" y="172" font-size="16" fill="#1f2328" text-anchor="start" font-weight="bold">Layer map</text>
+<path d="M51.25,218 L51.25,210 L113.75,210 L113.75,218" fill="none" stroke="#57606a"/>
+<text x="82.5" y="202" font-size="12" fill="#57606a" text-anchor="middle" font-weight="normal">window only</text>
+<path d="M116.25,218 L116.25,210 L698.75,210 L698.75,218" fill="none" stroke="#57606a"/>
+<text x="407.5" y="202" font-size="12" fill="#57606a" text-anchor="middle" font-weight="normal">KV pool: 2 tokens per entry</text>
+<path d="M701.25,218 L701.25,210 L1348.75,210 L1348.75,218" fill="none" stroke="#57606a"/>
+<text x="1025.0" y="202" font-size="12" fill="#57606a" text-anchor="middle" font-weight="normal">KV pool: 1 entry per token</text>
+<rect x="51.25" y="224" width="30" height="40" rx="4" fill="#eaeef2" stroke="#eaeef2"/>
+<text x="66.25" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">W</text>
+<text x="66.25" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">0</text>
+<rect x="83.75" y="224" width="30" height="40" rx="4" fill="#eaeef2" stroke="#eaeef2"/>
+<text x="98.75" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">W</text>
+<text x="98.75" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">1</text>
+<circle cx="98.75" cy="292" r="9" fill="#bc4c00"/>
+<text x="98.75" y="296" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">E</text>
+<rect x="116.25" y="224" width="30" height="40" rx="4" fill="#0969da" stroke="#0969da"/>
+<text x="131.25" y="249" font-size="13" fill="#ffffff" text-anchor="middle" font-weight="bold">F</text>
+<text x="131.25" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">2</text>
+<rect x="148.75" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="163.75" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="163.75" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">3</text>
+<rect x="181.25" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="196.25" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="196.25" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">4</text>
+<rect x="213.75" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="228.75" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="228.75" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">5</text>
+<rect x="246.25" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="261.25" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="261.25" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">6</text>
+<rect x="278.75" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="293.75" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="293.75" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">7</text>
+<rect x="311.25" y="224" width="30" height="40" rx="4" fill="#0969da" stroke="#0969da"/>
+<text x="326.25" y="249" font-size="13" fill="#ffffff" text-anchor="middle" font-weight="bold">F</text>
+<text x="326.25" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">8</text>
+<rect x="343.75" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="358.75" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="358.75" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">9</text>
+<rect x="376.25" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="391.25" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="391.25" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">10</text>
+<rect x="408.75" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="423.75" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="423.75" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">11</text>
+<rect x="441.25" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="456.25" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="456.25" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">12</text>
+<rect x="473.75" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="488.75" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="488.75" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">13</text>
+<rect x="506.25" y="224" width="30" height="40" rx="4" fill="#0969da" stroke="#0969da"/>
+<text x="521.25" y="249" font-size="13" fill="#ffffff" text-anchor="middle" font-weight="bold">F</text>
+<text x="521.25" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">14</text>
+<circle cx="521.25" cy="292" r="9" fill="#bc4c00"/>
+<text x="521.25" y="296" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">E</text>
+<rect x="538.75" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="553.75" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="553.75" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">15</text>
+<rect x="571.25" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="586.25" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="586.25" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">16</text>
+<rect x="603.75" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="618.75" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="618.75" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">17</text>
+<rect x="636.25" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="651.25" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="651.25" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">18</text>
+<rect x="668.75" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="683.75" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="683.75" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">19</text>
+<rect x="701.25" y="224" width="30" height="40" rx="4" fill="#0969da" stroke="#0969da"/>
+<text x="716.25" y="249" font-size="13" fill="#ffffff" text-anchor="middle" font-weight="bold">F</text>
+<text x="716.25" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">20</text>
+<rect x="733.75" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="748.75" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="748.75" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">21</text>
+<rect x="766.25" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="781.25" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="781.25" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">22</text>
+<rect x="798.75" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="813.75" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="813.75" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">23</text>
+<rect x="831.25" y="224" width="30" height="40" rx="4" fill="#8250df" stroke="#8250df"/>
+<text x="846.25" y="249" font-size="13" fill="#ffffff" text-anchor="middle" font-weight="bold">R</text>
+<text x="846.25" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">24</text>
+<rect x="863.75" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="878.75" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="878.75" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">25</text>
+<rect x="896.25" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="911.25" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="911.25" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">26</text>
+<rect x="928.75" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="943.75" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="943.75" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">27</text>
+<rect x="961.25" y="224" width="30" height="40" rx="4" fill="#8250df" stroke="#8250df"/>
+<text x="976.25" y="249" font-size="13" fill="#ffffff" text-anchor="middle" font-weight="bold">R</text>
+<text x="976.25" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">28</text>
+<rect x="993.75" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="1008.75" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="1008.75" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">29</text>
+<rect x="1026.25" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="1041.25" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="1041.25" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">30</text>
+<rect x="1058.75" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="1073.75" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="1073.75" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">31</text>
+<rect x="1091.25" y="224" width="30" height="40" rx="4" fill="#8250df" stroke="#8250df"/>
+<text x="1106.25" y="249" font-size="13" fill="#ffffff" text-anchor="middle" font-weight="bold">R</text>
+<text x="1106.25" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">32</text>
+<rect x="1123.75" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="1138.75" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="1138.75" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">33</text>
+<rect x="1156.25" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="1171.25" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="1171.25" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">34</text>
+<rect x="1188.75" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="1203.75" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="1203.75" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">35</text>
+<rect x="1221.25" y="224" width="30" height="40" rx="4" fill="#8250df" stroke="#8250df"/>
+<text x="1236.25" y="249" font-size="13" fill="#ffffff" text-anchor="middle" font-weight="bold">R</text>
+<text x="1236.25" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">36</text>
+<rect x="1253.75" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="1268.75" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="1268.75" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">37</text>
+<rect x="1286.25" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="1301.25" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="1301.25" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">38</text>
+<rect x="1318.75" y="224" width="30" height="40" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="1333.75" y="249" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="1333.75" y="280" font-size="10" fill="#57606a" text-anchor="middle" font-weight="normal">39</text>
+<rect x="40" y="311" width="22" height="22" rx="4" fill="#eaeef2" stroke="#eaeef2"/>
+<text x="51" y="327" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="bold">W</text>
+<text x="70" y="327" font-size="13" fill="#1f2328" text-anchor="start" font-weight="normal">sliding window only</text>
+<rect x="225.39999999999998" y="311" width="22" height="22" rx="4" fill="#0969da" stroke="#0969da"/>
+<text x="236.39999999999998" y="327" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="bold">F</text>
+<text x="255.39999999999998" y="327" font-size="13" fill="#1f2328" text-anchor="start" font-weight="normal">Full: builds the KV pool, scans it all</text>
+<rect x="536.1999999999999" y="311" width="22" height="22" rx="4" fill="#8250df" stroke="#8250df"/>
+<text x="547.1999999999999" y="327" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="bold">R</text>
+<text x="566.1999999999999" y="327" font-size="13" fill="#1f2328" text-anchor="start" font-weight="normal">Reindex: rescans only the candidates</text>
+<rect x="833.8" y="311" width="22" height="22" rx="4" fill="#ddf4ff" stroke="#57606a"/>
+<text x="844.8" y="327" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="bold">U</text>
+<text x="863.8" y="327" font-size="13" fill="#1f2328" text-anchor="start" font-weight="normal">Reuse: keeps the last selection</text>
+<circle cx="1109.4" cy="322" r="9" fill="#bc4c00"/>
+<text x="1109.4" y="326" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">E</text>
+<text x="1126.4" y="327" font-size="13" fill="#1f2328" text-anchor="start" font-weight="normal">Engram on blocks 1 and 14</text>
+<rect x="30" y="375" width="640" height="560" rx="10" fill="#ffffff" stroke="#d0d7de"/>
+<text x="50" y="405" font-size="16" fill="#1f2328" text-anchor="start" font-weight="bold">Inside one block</text>
+<text x="50" y="425" font-size="12" fill="#57606a" text-anchor="start" font-weight="normal">4 streams in, 4 streams out; each sublayer reads one mixed stream and writes back to all four</text>
+<rect x="120.0" y="447" width="460" height="46" rx="6" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="350.0" y="466.05" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">residual streams</text>
+<text x="350.0" y="483.05" font-size="12" fill="#57606a" text-anchor="middle" font-weight="normal">[tokens, 4, 5120]</text>
+<line x1="350" y1="494" x2="350" y2="508" stroke="#1f2328" stroke-width="1.6" marker-end="url(#a)"/>
+<rect x="120.0" y="509" width="460" height="50" rx="6" fill="#fff1e5" stroke="#bc4c00"/>
+<text x="350.0" y="530.05" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">Engram (blocks 1, 14)</text>
+<text x="350.0" y="547.05" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="normal">hash 2-4-grams -&gt; look up table -&gt; gated add per stream</text>
+<line x1="350" y1="560" x2="350" y2="574" stroke="#1f2328" stroke-width="1.6" marker-end="url(#a)"/>
+<rect x="120.0" y="575" width="460" height="50" rx="6" fill="#ddf4ff" stroke="#d0d7de"/>
+<text x="350.0" y="596.05" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">mix streams -&gt; RMSNorm -&gt; attention</text>
+<text x="350.0" y="613.05" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="normal">window 128 + top-512 KV pool entries + sink</text>
+<line x1="350" y1="626" x2="350" y2="640" stroke="#1f2328" stroke-width="1.6" marker-end="url(#a)"/>
+<rect x="120.0" y="641" width="460" height="46" rx="6" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="350.0" y="660.05" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">write back: post x output + comb x streams</text>
+<text x="350.0" y="677.05" font-size="12" fill="#57606a" text-anchor="middle" font-weight="normal">comb = 4x4 Sinkhorn-normalized mixing</text>
+<line x1="350" y1="688" x2="350" y2="702" stroke="#1f2328" stroke-width="1.6" marker-end="url(#a)"/>
+<rect x="120.0" y="703" width="460" height="50" rx="6" fill="#dafbe1" stroke="#d0d7de"/>
+<text x="350.0" y="724.05" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">mix streams -&gt; RMSNorm -&gt; MoE</text>
+<text x="350.0" y="741.05" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="normal">384 routed experts (top 6) + 1 shared expert</text>
+<line x1="350" y1="754" x2="350" y2="768" stroke="#1f2328" stroke-width="1.6" marker-end="url(#a)"/>
+<rect x="120.0" y="769" width="460" height="36" rx="6" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="350.0" y="791.55" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">write back</text>
+<line x1="350" y1="806" x2="350" y2="820" stroke="#1f2328" stroke-width="1.6" marker-end="url(#a)"/>
+<rect x="120.0" y="821" width="460" height="46" rx="6" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="350.0" y="840.05" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">residual streams</text>
+<text x="350.0" y="857.05" font-size="12" fill="#57606a" text-anchor="middle" font-weight="normal">to the next block</text>
+<text x="50" y="898" font-size="12" fill="#57606a" text-anchor="start" font-weight="normal">Single-pass mHC: each sublayer mixes its input with the coefficients</text>
+<text x="50" y="916" font-size="12" fill="#57606a" text-anchor="start" font-weight="normal">the previous sublayer predicted, so the streams are read only once.</text>
+<rect x="700" y="375" width="670" height="560" rx="10" fill="#ffffff" stroke="#d0d7de"/>
+<text x="720" y="405" font-size="16" fill="#1f2328" text-anchor="start" font-weight="bold">Shared KV pool across blocks</text>
+<text x="720" y="425" font-size="12" fill="#57606a" text-anchor="start" font-weight="normal">A Full block builds a pool; the blocks after it use that pool until the next Full block</text>
+<rect x="730" y="447" width="300" height="64" rx="6" fill="#0969da" stroke="#0969da"/>
+<text x="880.0" y="466.55" font-size="13" fill="#ffffff" text-anchor="middle" font-weight="bold">Full block (2, 8, 14, 20)</text>
+<text x="880.0" y="483.55" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="normal">Compressor -&gt; KV pool + index keys</text>
+<text x="880.0" y="500.55" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="normal">indexer scans the whole pool</text>
+<rect x="730" y="551" width="300" height="64" rx="6" fill="#8250df" stroke="#8250df"/>
+<text x="880.0" y="570.55" font-size="13" fill="#ffffff" text-anchor="middle" font-weight="bold">Reindex block (24, 28, 32, 36)</text>
+<text x="880.0" y="587.55" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="normal">indexer scores only the candidates</text>
+<text x="880.0" y="604.55" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="normal">-&gt; new top-512</text>
+<rect x="730" y="655" width="300" height="64" rx="6" fill="#ddf4ff" stroke="#57606a"/>
+<text x="880.0" y="674.55" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">Reuse block (all others)</text>
+<text x="880.0" y="691.55" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="normal">no indexer</text>
+<text x="880.0" y="708.55" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="normal">attends to the last top-512</text>
+<line x1="880.0" y1="512" x2="880.0" y2="549" stroke="#1f2328" stroke-width="1.6" marker-end="url(#a)"/>
+<line x1="880.0" y1="616" x2="880.0" y2="653" stroke="#1f2328" stroke-width="1.6" marker-end="url(#a)"/>
+<rect x="1080" y="447" width="270" height="272" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-dasharray="5,4"/>
+<text x="1215.0" y="471" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="bold">carried to every later block</text>
+<text x="1098" y="503" font-size="13" fill="#1f2328" text-anchor="start" font-weight="bold">KV pool</text>
+<text x="1098" y="521" font-size="12" fill="#57606a" text-anchor="start" font-weight="normal">keys and values, 512 wide</text>
+<text x="1098" y="555" font-size="13" fill="#1f2328" text-anchor="start" font-weight="bold">index keys</text>
+<text x="1098" y="573" font-size="12" fill="#57606a" text-anchor="start" font-weight="normal">what the indexer scores</text>
+<text x="1098" y="607" font-size="13" fill="#1f2328" text-anchor="start" font-weight="bold">top-512 selection</text>
+<text x="1098" y="625" font-size="12" fill="#57606a" text-anchor="start" font-weight="normal">pool entries per query</text>
+<text x="1098" y="659" font-size="13" fill="#1f2328" text-anchor="start" font-weight="bold">candidates</text>
+<text x="1098" y="677" font-size="12" fill="#57606a" text-anchor="start" font-weight="normal">from block 20: 2048 x 8</text>
+<line x1="1034" y1="479" x2="1076" y2="479" stroke="#8c959f" stroke-width="1.6" marker-end="url(#a)" stroke-dasharray="4,3"/>
+<line x1="1034" y1="583" x2="1076" y2="583" stroke="#8c959f" stroke-width="1.6" marker-end="url(#a)" stroke-dasharray="4,3"/>
+<line x1="1034" y1="687" x2="1076" y2="687" stroke="#8c959f" stroke-width="1.6" marker-end="url(#a)" stroke-dasharray="4,3"/>
+<text x="720" y="898" font-size="12" fill="#57606a" text-anchor="start" font-weight="normal">Above 16K tokens, Reindex blocks score at most 2048 x 8 = 16,384</text>
+<text x="720" y="916" font-size="12" fill="#57606a" text-anchor="start" font-weight="normal">candidate entries instead of the whole pool.</text>
+</svg>
