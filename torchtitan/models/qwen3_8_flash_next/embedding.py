@@ -7,24 +7,23 @@
 """Hashed n-gram embeddings and per-layer lexical injection."""
 
 from dataclasses import dataclass
-from typing import cast
 
 import spmd_types as spmd
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 import torch_remat as remat
-from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.tensor import DTensor
 
 from torchtitan.distributed.local_compile import local_compile
-from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
+from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.base.module import Module
 from torchtitan.models.common import Conv1d, Linear
+from torchtitan.models.common.row_sharded_embedding import (
+    RowShardedEmbedding,
+    RowShardedEmbeddingMetadata,
+)
 
 from .norm import GroupedOffsetRMSNorm
-from .row_sharded_embedding import row_sharded_embedding, RowShardedEmbeddingMetadata
 
 # T = packed tokens, N = hash heads, E = embedding dimension,
 # S = residual streams, D = model dimension, C = S * D, W = kernel width,
@@ -54,77 +53,6 @@ def document_starts(positions_T: torch.Tensor) -> torch.Tensor:
     return torch.where(positions_T == 0, indices_T, 0).cummax(0).values
 
 
-class NGramTable(nn.Embedding, Module):
-    """Lexical embedding whose rows are owned by data-parallel ranks.
-
-    Under TP each owner's rows are further split into feature columns.
-    """
-
-    @dataclass(kw_only=True, slots=True)
-    class Config(Module.Config):
-        num_embeddings: int
-        embedding_dim: int
-
-    row_mesh: DeviceMesh | None
-
-    def __init__(self, config: Config):
-        super().__init__(config.num_embeddings, config.embedding_dim)
-        self.row_mesh = None
-
-    def _parallelize(self, parallelism_context: ParallelismContext) -> None:
-        global_shape = torch.Size((self.num_embeddings, self.embedding_dim))
-        global_stride = self.weight.stride()
-        self.row_mesh = parallelism_context.get_optional_mesh("dp")
-        tp_mesh = parallelism_context.get_optional_mesh("tp")
-        if self.row_mesh is None and tp_mesh is not None:
-            # TP shards the table's columns, which only the row-sharded lookup
-            # handles. Without a DP mesh (DP=1), use the size-1 dp_shard mesh.
-            self.row_mesh = parallelism_context.get_mesh("dp_shard")
-        if self.row_mesh is not None and self.num_embeddings % self.row_mesh.size():
-            # SPMD meta allocation pads uneven shards; owners store only valid rows.
-            raise ValueError("PLE requires num_embeddings divisible by the DP degree")
-        super()._parallelize(parallelism_context)
-        if self.row_mesh is not None:
-            # The dense SPMD mesh (dp, cp, tp) carries the axes the sharding
-            # config declares, so each placement maps directly.
-            mesh = parallelism_context.spmd_dense_mesh()
-            assert mesh.mesh_dim_names is not None
-            assert self._sharding_config is not None
-            layout = self._sharding_config.state_shardings["weight"]
-            placements = tuple(
-                spmd.spmd_type_to_dtensor_placement(layout.local_type[axis])
-                for axis in mesh.mesh_dim_names
-            )
-            self.weight = torch.nn.Parameter(
-                DTensor.from_local(
-                    self.weight,
-                    mesh,
-                    placements,
-                    shape=global_shape,
-                    stride=global_stride,
-                    run_check=False,
-                ),
-                requires_grad=self.weight.requires_grad,
-            )
-
-    def forward(
-        self,
-        input: torch.Tensor,
-        *,
-        routing: RowShardedEmbeddingMetadata | None = None,
-        dtype: torch.dtype | None = None,
-    ) -> torch.Tensor:
-        if self.row_mesh is None:
-            return F.embedding(input, self.weight).to(dtype=dtype or self.weight.dtype)
-        if routing is None:
-            raise ValueError(
-                "Row-owned PLE requires lookup routing from preprocess_inputs"
-            )
-        # _parallelize shards the weight's rows over row_mesh (and its feature
-        # columns over TP).
-        return row_sharded_embedding(cast(DTensor, self.weight), routing, dtype=dtype)
-
-
 class NGramEmbedding(Module):
     """Map XOR hashes of document-local token history to lexical embeddings."""
 
@@ -138,7 +66,7 @@ class NGramEmbedding(Module):
         heads_per_ngram: int
         vocab_size: int
         head_vocab_sizes: tuple[int, ...]
-        ngram_embedding: NGramTable.Config
+        ngram_embedding: RowShardedEmbedding.Config
         eos_token_id: int
         # Number of HF checkpoint parts of the table; read by the state dict adapter.
         split_ngram_parts: int
@@ -183,29 +111,6 @@ class NGramEmbedding(Module):
             self.ngram_heads_offsets = (
                 self.ngram_heads_vocab_sizes.cumsum(0) - self.ngram_heads_vocab_sizes
             )
-
-    def max_ids_per_owner(self, num_tokens: int, *, num_owners: int) -> int:
-        """Bound the distinct table IDs one requester sends to one row owner.
-
-        Hash head h reads only rows ``[offset_h, offset_h + size_h)``, once per
-        token, so an owner receives at most ``min(num_tokens, overlap)`` distinct
-        IDs from each head, where ``overlap`` is the number of the head's rows
-        it owns. The bound depends only on the table layout, never on the data.
-        """
-        rows_per_owner = self.ngram_embedding.num_embeddings // num_owners
-        offsets = [0]
-        for size in self.config.head_vocab_sizes:
-            offsets.append(offsets[-1] + size)
-        return max(
-            sum(
-                min(num_tokens, max(0, min(end, last) - max(begin, first)))
-                for begin, end in zip(offsets[:-1], offsets[1:])
-            )
-            for first, last in (
-                (owner * rows_per_owner, (owner + 1) * rows_per_owner)
-                for owner in range(num_owners)
-            )
-        )
 
     @local_compile("ple_hash_ids", is_batch_invariant=True, is_bitwise=True)
     def hash_ids(

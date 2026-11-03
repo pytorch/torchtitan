@@ -46,7 +46,7 @@ _NSCoefficientSchedule = _NSCoefficients | tuple[_NSCoefficients, ...]
 # https://arxiv.org/html/2606.19348v1#S2.SS4
 _FAST_NS: _NSCoefficients = (3.4445, -4.7750, 2.0315)
 _STABLE_NS: _NSCoefficients = (2.0, -1.5, 0.5)
-_DEFAULT_NS_COEFFICIENTS = (_FAST_NS,) * 8 + (_STABLE_NS,) * 2
+DEEPSEEK_V4_NS_COEFFICIENTS = (_FAST_NS,) * 8 + (_STABLE_NS,) * 2
 
 
 def _dist_muon_optimizer(
@@ -294,7 +294,7 @@ def deepseek_v4_debugmodel(
     *,
     parallelism: ParallelismConfig | None = None,
     muon_ns_steps: int = 10,
-    muon_ns_coefficients: _NSCoefficientSchedule = _DEFAULT_NS_COEFFICIENTS,
+    muon_ns_coefficients: _NSCoefficientSchedule = DEEPSEEK_V4_NS_COEFFICIENTS,
 ) -> Trainer.Config:
     if parallelism is None:
         parallelism = ParallelismConfig(
@@ -362,7 +362,7 @@ def deepseek_v4_mtp_debugmodel(
     *,
     parallelism: ParallelismConfig | None = None,
     muon_ns_steps: int = 10,
-    muon_ns_coefficients: _NSCoefficientSchedule = _DEFAULT_NS_COEFFICIENTS,
+    muon_ns_coefficients: _NSCoefficientSchedule = DEEPSEEK_V4_NS_COEFFICIENTS,
 ) -> Trainer.Config:
     num_mtp_layers = 1
     if parallelism is None:
@@ -419,7 +419,7 @@ def deepseek_v4_flash(
     seq_len: int | None = None,
     *,
     muon_ns_steps: int = 10,
-    muon_ns_coefficients: _NSCoefficientSchedule = _DEFAULT_NS_COEFFICIENTS,
+    muon_ns_coefficients: _NSCoefficientSchedule = DEEPSEEK_V4_NS_COEFFICIENTS,
 ) -> Trainer.Config:
     parallelism = ParallelismConfig(expert_parallel_degree=1)
     model_config = build_model_config(
@@ -467,7 +467,7 @@ def deepseek_v4_pro(
     seq_len: int | None = None,
     *,
     muon_ns_steps: int = 10,
-    muon_ns_coefficients: _NSCoefficientSchedule = _DEFAULT_NS_COEFFICIENTS,
+    muon_ns_coefficients: _NSCoefficientSchedule = DEEPSEEK_V4_NS_COEFFICIENTS,
 ) -> Trainer.Config:
     parallelism = ParallelismConfig(expert_parallel_degree=1)
     model_config = build_model_config(
