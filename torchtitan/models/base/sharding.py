@@ -26,6 +26,7 @@ from torchtitan.distributed.spmd_types import _per_axis_types, spmd_axes
 __all__ = [
     "ShardingConfig",
     "resolve_placements",
+    "vocab_sharding_axis",
 ]
 
 
@@ -114,3 +115,19 @@ def resolve_placements(
             p = Replicate()
         result.append(p)
     return tuple(result)
+
+
+def vocab_sharding_axis(sharding_config: ShardingConfig | None) -> MeshAxisName | None:
+    """The mesh axis that shards the vocab (weight dim 0) of an embedding or
+    ``lm_head`` sharding config, or ``None``."""
+    if sharding_config is None or "weight" not in sharding_config.state_shardings:
+        return None
+    axis_types = _per_axis_types(sharding_config.state_shardings["weight"])
+    return next(
+        (
+            axis
+            for axis, axis_type in axis_types.items()
+            if isinstance(axis_type, spmd.Shard) and axis_type.dim == 0
+        ),
+        None,
+    )
