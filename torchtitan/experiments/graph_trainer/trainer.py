@@ -19,6 +19,7 @@ from torchtitan.distributed.accelerator_graph import (
     NUM_ACCELERATOR_GRAPH_WARMUP_STEPS,
     wrap_fwd_bwd_with_accelerator_graph,
 )
+from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
 from torchtitan.experiments.graph_trainer.graph_pp.pipeline import (
     make_spmd_graph_runtime,
@@ -34,6 +35,8 @@ from torchtitan.experiments.graph_trainer.paged_stash_memory_policy import (
 )
 from torchtitan.experiments.graph_trainer.passes import resolve_registered_graph_passes
 from torchtitan.models.base import BaseModel
+from torchtitan.models.base.sharding import vocab_sharding_axis
+from torchtitan.models.common.embedding import VocabParallelEmbedding
 from torchtitan.models.common.linear import Linear
 from torchtitan.observability import structured_logger as sl
 from torchtitan.trainer import Trainer
@@ -491,6 +494,19 @@ class GraphTrainer(Trainer):
                         "GraphPP does not support Ulysses context parallelism, "
                         f"used by {ulysses}."
                     )
+            # SimpleFSDP reduces every parameter over DP x CP, which is wrong
+            # for a vocab sharded over CP.
+            vocab_on_cp = [
+                fqn
+                for config_type in (VocabParallelEmbedding.Config, Linear.Config)
+                for fqn, module_config, _, _ in self.model.traverse(config_type)
+                if vocab_sharding_axis(module_config.sharding_config) == MeshAxisName.CP
+            ]
+            if vocab_on_cp:
+                raise ValueError(
+                    "GraphTrainer does not support CP vocab parallelism "
+                    f"(set on {vocab_on_cp})."
+                )
 
     engine_cls = GraphTrainingEngine
     engine: GraphTrainingEngine

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, cast, TYPE_CHECKING
 
 import torch
@@ -61,6 +61,15 @@ class FullyShardConfig(StorageShardingConfig):
         naming contract isn't strong enough to infer safely, and an explicit
         declaration avoids miscategorizing new axes.
         """
+        # TODO: The EP and CP vocab placements below use FSDP2's private
+        # per-parameter mesh APIs. Discuss with the FSDP team whether these get
+        # a public interface or stay private.
+        from torch.distributed.fsdp._fully_shard._fsdp_common import (
+            FSDPMeshInfo,
+            ShardPlacementResult,
+        )
+        from torch.distributed.fsdp._fully_shard._fsdp_init import _get_mesh_info
+
         from torchtitan.config import TORCH_DTYPE_MAP
         from torchtitan.distributed.fsdp import (
             decoder_storage_sharding_units,
@@ -68,6 +77,9 @@ class FullyShardConfig(StorageShardingConfig):
             enable_fsdp_symm_mem,
             mixed_precision_policy,
         )
+        from torchtitan.distributed.parallelism_context import MeshAxisName
+        from torchtitan.models.base.module import Module
+        from torchtitan.models.base.sharding import vocab_sharding_axis
 
         # resolve_sparse_fsdp_mesh gives an expert mesh only under expert
         # parallelism, with ep in it.
@@ -93,12 +105,36 @@ class FullyShardConfig(StorageShardingConfig):
             fsdp_config["dp_mesh_dims"] = dp_mesh_dims
         if cpu_offload:
             fsdp_config["offload_policy"] = CPUOffloadPolicy()
+        # A weight whose vocab is sharded over CP holds a different slice on
+        # each CP rank, and each rank computes the full gradient of its slice.
+        # FSDP shards and reduces it over DP only, while the other parameters
+        # of its unit keep dp_mesh_dims.
+        cp_vocab_weights = [
+            module.weight
+            for module in model.modules()
+            if isinstance(module, Module)
+            and vocab_sharding_axis(module._sharding_config) == MeshAxisName.CP
+        ]
+        vocab_placement_fn = None
+        if (
+            cp_vocab_weights
+            and dp_mesh_dims is not None
+            and MeshAxisName.CP in dp_mesh_dims.shard_names
+        ):
+            dp_only_mesh_info = _get_mesh_info(
+                dp_mesh, replace(dp_mesh_dims, shard=MeshAxisName.DP_SHARD)
+            )
+            assert isinstance(dp_only_mesh_info, FSDPMeshInfo)
+            dp_only = ShardPlacementResult(placement=None, mesh_info=dp_only_mesh_info)
+            # dict.get returns None, the default placement, for other parameters.
+            vocab_placement_fn = dict.fromkeys(cp_vocab_weights, dp_only).get
 
         if embedding is not None:
             fully_shard(
                 embedding.modules,
                 **fsdp_config,
                 reshard_after_forward=embedding.reshard_after_forward,
+                shard_placement_fn=vocab_placement_fn,
             )
             # Embedding backward needs only grad_output and the token indices,
             # not the weight, so skip the backward all-gather. The flag covers
@@ -117,6 +153,7 @@ class FullyShardConfig(StorageShardingConfig):
                 norm_and_lm_head.modules,
                 **fsdp_config,
                 reshard_after_forward=norm_and_lm_head.reshard_after_forward,
+                shard_placement_fn=vocab_placement_fn,
             )
 
         for block in blocks:
@@ -133,14 +170,6 @@ class FullyShardConfig(StorageShardingConfig):
                 # With EP > 1, parameters whose declared layout has the EP axis
                 # use edp_mesh, while other parameters use dp_mesh: a mesh per
                 # parameter.
-                from torch.distributed.fsdp._fully_shard._fsdp_common import (
-                    FSDPMeshInfo,
-                    ShardPlacementResult,
-                )
-                from torch.distributed.fsdp._fully_shard._fsdp_init import (
-                    _get_mesh_info,
-                )
-
                 assert edp_mesh is not None
 
                 # Delegate to FSDP2's mesh-info builder. When mesh_dims is set
