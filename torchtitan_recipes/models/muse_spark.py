@@ -68,8 +68,8 @@ from torchtitan.models.common.attention import (
 from torchtitan.models.common.attention.cp_attention import (
     AllGatherKVFlexInnerAttention,
     AllGatherKVSlidingWindowFlexInnerAttention,
-    AllGatherKVSlidingWindowVarlenInnerAttention,
     AllGatherKVVarlenInnerAttention,
+    SelectiveGatherKVSlidingWindowVarlenInnerAttention,
     UlyssesFlexInnerAttention,
     UlyssesSlidingWindowFlexInnerAttention,
     UlyssesSlidingWindowVarlenInnerAttention,
@@ -101,7 +101,9 @@ _MUSE_SPARK_FUSED_SWIGLU_OVERRIDE = (
     "torchtitan_recipes.overrides.fused_swiglu.fused_swiglu"
 )
 _MUSE_SPARK_DIST_MOE_SAVE_REGIONS = [
-    "attention.inner_attention",
+    # The wildcard also saves regions nested in attention, such as the
+    # selective-gather K/V assembly.
+    "attention.inner_attention*",
     "feed_forward.routed_experts.dist_moe",
 ]
 _MUSE_SPARK_MOE_PROJECTION_REGIONS = [
@@ -124,7 +126,9 @@ def _muse_spark_context_parallel_transform() -> ContextParallelTransform:
     )
 
 
-def _muse_spark_kv_all_gather_context_parallel_transform() -> ContextParallelTransform:
+def _muse_spark_kv_gather_context_parallel_transform() -> ContextParallelTransform:
+    """All-gather K/V, except that sliding-window varlen layers gather only the
+    remote blocks their window reads."""
     return ContextParallelTransform(
         inner_attention_map={
             FlexInnerAttention: AllGatherKVFlexInnerAttention,
@@ -133,7 +137,7 @@ def _muse_spark_kv_all_gather_context_parallel_transform() -> ContextParallelTra
             ),
             VarlenInnerAttention: AllGatherKVVarlenInnerAttention,
             SlidingWindowVarlenInnerAttention: (
-                AllGatherKVSlidingWindowVarlenInnerAttention
+                SelectiveGatherKVSlidingWindowVarlenInnerAttention
             ),
         },
     )
@@ -514,10 +518,10 @@ def _muse_spark_816b_dist_moe_spmd(
     if context_parallel_degree > 1:
         config = apply_transforms(
             config,
-            [_muse_spark_kv_all_gather_context_parallel_transform()],
+            [_muse_spark_kv_gather_context_parallel_transform()],
         )
-    # KV all-gather keeps queries sequence-sharded while making the complete KV
-    # sequence available to attention. This preserves Muse global/sliding
+    # KV gather keeps queries sequence-sharded while making the KV each query
+    # reads available to attention. This preserves Muse global/sliding
     # attention semantics without a query all-to-all. With Flex-Flash, the
     # global and sliding layers use independently tuned block-mask geometry.
     if attn_backend == "flex":
@@ -546,9 +550,11 @@ def _muse_spark_816b_dist_moe_spmd_64(
 ) -> Trainer.Config:
     """Configure 32K Dist-MoE SPMD on 64 GPUs: FSDP over 64 / CP ranks, CP, EP64.
 
-    It uses FA4 varlen attention with K/V all-gather CP, shards the token
+    It uses FA4 varlen attention with K/V all-gather CP for global layers and
+    selective K/V gather for sliding-window layers, shards the token
     embedding and lm_head vocab over CP, and keeps the Adam moments in pinned
-    host memory.
+    host memory. Selective gather needs the ranks of each CP group in one
+    NVLink domain.
     """
     config = _muse_spark_816b_dist_moe_spmd(
         seq_len=32 * 1024,
@@ -636,8 +642,9 @@ def _muse_spark_816b_dist_moe_spmd_64_benchmark(
 
     Forced balanced routing replaces the token-choice routers, so this does not
     train a usable model. It runs DP32, CP2, and EP64 with 2 microbatches per
-    step, activation offload, FSDP symmetric memory, a CUDA graph for the
-    optimizer step, and the global microbatch balancer.
+    step, selective K/V gather in the sliding-window layers, activation
+    offload, FSDP symmetric memory, a CUDA graph for the optimizer step, and
+    the global microbatch balancer.
     Init is random. Data is c4_test, tokenized with the Muse Spark Open
     tokenizer: stage its files at ``./assets/hf/Muse-Spark-Open-816B-A42B``.
 
@@ -645,6 +652,8 @@ def _muse_spark_816b_dist_moe_spmd_64_benchmark(
     - Set ``NCCL_NVLS_ENABLE=1``. FSDP symmetric memory uses NVLS.
     - Set ``PYTORCH_ALLOC_CONF=pinned_max_round_threshold_mb:1``, so pinned
       host buffers above 1 MiB are not rounded up to a power of two.
+    - Put each CP group in one NVLink domain. Selective gather copies K/V
+      blocks between the GPUs of a CP group with copy engines.
     - With FSDP symmetric memory and EP, ``destroy_process_group`` can hang
       after training ends (an NCCL issue). Skip it. Our launcher wrapped
       ``Trainer.close`` to call ``os._exit(0)`` after a successful close.
@@ -653,6 +662,7 @@ def _muse_spark_816b_dist_moe_spmd_64_benchmark(
     - PyTorch nightly from 2026-11-20 or later. It has pytorch/pytorch#205180,
       which activation offload calls, and #204942 (without it step 1 ran out
       of memory at DP8/CP8), #204750, and #204752.
+    - attention-gym with meta-pytorch/attention-gym#651.
     - torch_remat and dist_moe at their latest versions (dist_moe with its
       MXFP8 fix).
     """
