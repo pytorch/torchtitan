@@ -391,8 +391,13 @@ def muse_spark_816b_a42b_dapo_math_gb300_config(
             DistMoeTransform(inplace_wgrad_accum=True),
         ],
     )
+
+    # A weight load briefly holds one more copy of a layer's experts (1.5 GiB at EP 16).
+    # TODO: measured at EP 4 on a 4-layer cut (decode -2.4%, prefill -2.9% per step);
+    # one EP 16 x TP 4 generator run of this recipe, on vs off, would confirm it here.
     config.generator = apply_transforms(
-        config.generator, [DistMoeTransform(inplace_wgrad_accum=True)]
+        config.generator,
+        [DistMoeTransform(inplace_wgrad_accum=True, bf16_block_major_inference=True)],
     )
     return config
 
