@@ -4,13 +4,14 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Monarch proc meshes for the RL roles: GPU meshes for the trainer and generators,
-CPU meshes on the controller host, and the Monarch client's shutdown."""
+"""Monarch proc meshes for the RL roles: trainer/generator GPU meshes, controller CPU meshes,
+rollout worker host selection (`rollout_worker_hosts`), and Monarch client shutdown."""
 
 import logging
 import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from monarch.actor import (
@@ -25,6 +26,9 @@ from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.rl._env import apply_env_defaults
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.tools.utils import get_visible_devices_env_var
+
+if TYPE_CHECKING:
+    from torchtitan.rl.rollout.rollouter import RolloutWorkerRoles
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +117,8 @@ class HostMeshes:
     trainer: HostMesh
     generators: list[HostMesh]
     gpus_per_node: int
+    controller_on_first_trainer_host: bool
+    """True if trainer host 0 also runs the controller; False if the controller is outside the job."""
 
 
 def generator_role_names(num_generators: int) -> list[str]:
@@ -321,6 +327,72 @@ def spawn_proc_mesh(
 def spawn_cpu_procs(num_procs: int) -> ProcMesh:
     """Spawn ``num_procs`` CPU procs on the controller host."""
     return this_host().spawn_procs(per_host={"cpus": num_procs})
+
+
+def rollout_worker_hosts(
+    *, host_meshes: HostMeshes | None, worker_roles: "RolloutWorkerRoles"
+) -> list[HostMesh]:
+    """Return single-host `HostMesh`es picked by `worker_roles` in job order (trainer, generator,
+    then `this_host()` if the controller runs outside the job).
+
+    The controller's host always returns `this_host()`, even when it is trainer host t0:
+
+        controller on t0:       t0: trainer+controller | t1: trainer | g0, g1: generator
+        controller outside job: t0, t1: trainer | g0, g1: generator | this_host(): controller
+
+        trainer=True, generator=None, controller=None,  controller on t0   -> [this_host(), t1]
+        trainer=True, generator=None, controller=False, controller on t0   -> [t1]
+        trainer=True, generator=None, controller=False, controller outside -> [t0, t1]
+        trainer=None, generator=None, controller=True,  controller on t0   -> [this_host()]
+        trainer=None, generator=None, controller=True,  controller outside -> [this_host()]
+        no launcher (`host_meshes` is None), any roles                     -> [this_host()]
+    """
+    if host_meshes is None:
+        return [this_host()]
+
+    # ======== Give each job host its roles ========
+    # Deduplicate shared hosts by `(id(mesh), index)` (`HostMesh` isn't hashable).
+    # `flatten("hosts")` gives 0-D `this_host()` meshes a `"hosts"` axis to slice.
+    single_hosts: dict[tuple[int, int], HostMesh] = {}
+    roles_by_host: dict[tuple[int, int], set[str]] = {}
+    role_meshes = [("trainer", host_meshes.trainer)] + [
+        ("generator", mesh) for mesh in host_meshes.generators
+    ]
+    for role, mesh in role_meshes:
+        for index in range(len(mesh)):
+            key = (id(mesh), index)
+            single_hosts.setdefault(key, mesh.flatten("hosts").slice(hosts=index))
+            roles_by_host.setdefault(key, set()).add(role)
+
+    if host_meshes.controller_on_first_trainer_host:
+        controller_host_key = (id(host_meshes.trainer), 0)
+        roles_by_host[controller_host_key].add("controller")
+
+        # Spawn through `this_host()`, the controller's own machine: a service at 127.0.0.1 on it
+        # stays reachable even if the launcher started the controller on another node.
+        single_hosts[controller_host_key] = this_host()
+
+    # ======== Pick the hosts ========
+    # TODO: move this rule into `RolloutWorkerRoles` (e.g. a `picks_host(roles)` method), so a second
+    #   actor system doesn't copy it. Monarch is the only one today.
+    hosts: list[HostMesh] = []
+    for key, roles in roles_by_host.items():
+        values = {getattr(worker_roles, role) for role in roles}
+        if True in values and False not in values:
+            hosts.append(single_hosts[key])
+
+    # A controller outside the job: its machine has no other role, so no other role can veto it.
+    if not host_meshes.controller_on_first_trainer_host and worker_roles.controller:
+        hosts.append(this_host())
+
+    if not hosts:
+        raise ValueError(
+            f"rollouter.worker_roles ({worker_roles}) picks no host: each host with a role set to "
+            "True also has a role set to False. The job's hosts have these roles: "
+            f"{[sorted(roles) for roles in roles_by_host.values()]}. Please set each role that "
+            "should not veto a host to None."
+        )
+    return hosts
 
 
 def shutdown() -> None:
