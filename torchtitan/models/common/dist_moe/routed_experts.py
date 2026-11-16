@@ -13,9 +13,11 @@ for model dimension.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
+import spmd_types as spmd
 import torch
 import torch.nn.functional as F
 import torch_remat as remat
@@ -23,6 +25,7 @@ import torch_remat as remat
 from torchtitan.models.base.module import Module
 
 from torchtitan.models.common.linear import GroupedLinear
+from torchtitan.quantization._fsdp_tensor import _ShardedFSDPTensor
 
 from . import _dist_moe as dist_moe
 from .runtime import DistMoeRuntime
@@ -144,8 +147,8 @@ class DistMoeRoutedExperts(Module):
     def _weight_operands(
         self,
     ) -> tuple[
-        torch.Tensor | dist_moe.PreparedWeight,
-        torch.Tensor | dist_moe.PreparedWeight,
+        torch.Tensor | dist_moe.PreparedWeight | dist_moe.PreparedBf16Weight,
+        torch.Tensor | dist_moe.PreparedWeight | dist_moe.PreparedBf16Weight,
     ]:
         """Return W13 and W2 operands for the annex invocation."""
         w13_E2FD = self.w13.weight
@@ -230,3 +233,25 @@ class DistMoeRoutedExperts(Module):
         )
         remat.recompute_needs_tensor(out_TD)
         return out_TD[:num_tokens] if num_padded_tokens > 0 else out_TD
+
+
+def wrap_expert_weights(
+    experts: DistMoeRoutedExperts,
+    make_w13: Callable[[torch.Tensor], _ShardedFSDPTensor],
+    make_w2: Callable[[torch.Tensor], _ShardedFSDPTensor],
+) -> None:
+    """Wrap W13 and W2 in FSDP extension tensors, skipping a weight that is already wrapped.
+
+    Call it at build and again after `_parallelize`: spmd_types returns a plain
+    tensor when EP/TP shards a weight, and `fully_shard` must see the wrapper.
+    """
+    for proj, make in ((experts.w13, make_w13), (experts.w2, make_w2)):
+        weight = proj.weight
+        if isinstance(weight, _ShardedFSDPTensor):
+            continue
+
+        wrapped_weight = torch.nn.Parameter(
+            make(weight.data), requires_grad=weight.requires_grad
+        )
+        spmd.assert_type_like(wrapped_weight, weight)
+        proj.weight = wrapped_weight
