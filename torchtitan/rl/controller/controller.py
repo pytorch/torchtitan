@@ -795,13 +795,21 @@ class Controller(Configurable):
         return generate
 
     def _make_release_session_fn(self) -> ReleaseSessionFn:
-        """Build the rollouter's `ReleaseSessionFn`: tell the generator router a rollout ended."""
+        """Build the rollouter's `ReleaseSessionFn`: tell the generator router a routing session
+        makes no more model calls."""
         generator_router = self.generator_router
 
         async def release_session(*, routing_session_id: str) -> None:
-            await generator_router.release_session.call_one(
-                routing_session_id=routing_session_id
-            )
+            try:
+                await generator_router.release_session.call_one(
+                    routing_session_id=routing_session_id
+                )
+            except Exception:
+                # A failed release shouldn't fail the rollout. It may slow multi-turn rollouts.
+                logger.exception(
+                    "releasing routing session %s failed", routing_session_id
+                )
+                sl.log_trace_instant("release_session_failed")
 
         return release_session
 
@@ -1281,7 +1289,8 @@ class Controller(Configurable):
 
     async def _maybe_validate_after_training(self, *, step: int) -> None:
         """Log the validations that ended, then run one more on the final policy if
-        `validate_after_training`, and log it. run() calls it after cancelling the running ones."""
+        `validate_after_training`, and log it. run() calls it after cancelling the running ones.
+        """
         self._log_ended_validations(step=step)
         if self.config.async_loop.validation.validate_after_training:
             metrics = await self.validate(step=step)

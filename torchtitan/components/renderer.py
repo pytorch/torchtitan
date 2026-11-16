@@ -85,7 +85,7 @@ class RenderersConfigAdapter(RendererConfig):
         return {"renderers_config": self.renderers_config.model_dump(mode="json")}
 
     def get_renderers_config(self) -> PrimeRendererConfig:
-        """Return the `renderers` config that Verifiers workers rebuild the renderer from."""
+        """Return the `renderers` config. Verifiers' train client builds the same renderer from it."""
         return self.renderers_config
 
     def build(
