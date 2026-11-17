@@ -60,6 +60,7 @@ class RolloutWorkerActor(Actor):
         tokenizer_config: HuggingFaceTokenizer.Config,
         renderer_config: RendererConfig,
         hf_assets_path: str,
+        paths_on_every_host: list[str],
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
         self._worker = self._worker_config.build()
@@ -67,6 +68,7 @@ class RolloutWorkerActor(Actor):
             tokenizer_config=tokenizer_config,
             renderer_config=renderer_config,
             hf_assets_path=hf_assets_path,
+            paths_on_every_host=paths_on_every_host,
             vision_processor_config=vision_processor_config,
         )
 

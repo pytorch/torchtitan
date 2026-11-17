@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -56,3 +58,19 @@ def test_apply_env_defaults_rejects_legacy_or_conflicting_allocator(canonical) -
         with pytest.raises(ValueError, match="Use PYTORCH_ALLOC_CONF"):
             apply_env_defaults()
         assert dict(os.environ) == explicit
+
+
+def test_the_env_module_imports_neither_torch_nor_numpy() -> None:
+    """Importing `torchtitan.rl._env` must not load torch or numpy, or `OMP_NUM_THREADS=1` runs
+    too late."""
+    loaded = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, torchtitan.rl._env; print(sorted({'torch', 'numpy'} & set(sys.modules)))",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert loaded == "[]"

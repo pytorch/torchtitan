@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import os
+import socket
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Iterable, Iterator
@@ -24,7 +26,32 @@ class RLDataset(Configurable, ABC):
 
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
-        pass
+        @property
+        def paths_on_every_host(self) -> list[str]:
+            """Local paths referenced by this dataset's samples (e.g. an image dir).
+
+            Override when samples point to files on disk. `Rollouter.setup_async` checks the
+            training dataset's paths on every rollout worker host at startup.
+            """
+            return []
+
+
+KEEP_WORKERS_ON_CONTROLLER_HOST_HINT = (
+    "To keep every rollout worker on the controller's host, set "
+    "rollouter.worker_roles.generator=None and rollouter.worker_roles.controller=True."
+)
+
+
+def check_paths_exist_on_this_host(paths: list[str]) -> None:
+    """Raise `RuntimeError` (naming path and host) if any entry in `paths` does not exist."""
+    for path in paths:
+        if not os.path.exists(path):
+            raise RuntimeError(
+                f"{os.path.abspath(path)} is missing on host {socket.gethostname()}. The "
+                "training dataset's samples point there (rollouter.training_dataloader.dataset). "
+                "Please make it available at this path on every host that runs rollout workers, "
+                f"best in a shared folder. {KEEP_WORKERS_ON_CONTROLLER_HOST_HINT}"
+            )
 
 
 class RolloutDataLoader(Stateful, ABC, Configurable):

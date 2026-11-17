@@ -19,6 +19,7 @@ from monarch.rdma import get_rdma_backend
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.observability import structured_logger as sl
+from torchtitan.rl._env import apply_rollout_worker_env_defaults
 from torchtitan.rl.actors.monarch.batcher import BatcherActor
 from torchtitan.rl.actors.monarch.generator import GeneratorActor
 from torchtitan.rl.actors.monarch.provisioning import (
@@ -244,7 +245,10 @@ class MonarchActorSystem(ActorSystem):
             if num_host_workers == 0:  # fewer workers than hosts
                 continue
 
-            procs = host.spawn_procs(per_host={"cpus": num_host_workers})
+            procs = host.spawn_procs(
+                per_host={"cpus": num_host_workers},
+                bootstrap=apply_rollout_worker_env_defaults,
+            )
 
             # Record before spawning actors so `stop_rollout_workers` stops this host even if
             # actor spawn or a later host fails.

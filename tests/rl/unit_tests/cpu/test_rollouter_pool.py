@@ -11,6 +11,8 @@ import functools
 import gc
 import os
 import pathlib
+import re
+import socket
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -23,6 +25,7 @@ from monarch.actor import Actor, endpoint, this_host
 from monarch.job import ProcessJob
 
 from torchtitan.observability import structured_logger as sl
+from torchtitan.rl._env import apply_rollout_worker_env_defaults
 from torchtitan.rl.actors.monarch import (
     provisioning,
     rollout_worker as rollout_worker_module,
@@ -31,9 +34,11 @@ from torchtitan.rl.actors.monarch import (
 from torchtitan.rl.actors.monarch.rollout_worker import RolloutWorkerActor
 from torchtitan.rl.actors.monarch.system import MonarchActorSystem
 from torchtitan.rl.actors.system import RolloutWorkersHandle
+from torchtitan.rl.examples.slake.data import SlakeDataset
 from torchtitan.rl.observability import metrics as m
 
 from torchtitan.rl.rollout import RolloutGroup
+from torchtitan.rl.rollout.data import RLDataset
 from torchtitan.rl.rollout.rollouter import (
     BaseRolloutWorker,
     MessageEnvRolloutWorker,
@@ -99,6 +104,7 @@ def test_rollout_worker_actor_inits_its_logger_and_builds_its_worker_at_setup(
             tokenizer_config=_NO_OP_CONFIG,
             renderer_config=_NO_OP_CONFIG,
             hf_assets_path="",
+            paths_on_every_host=[],
         )
         assert actor._worker is worker
         worker._event_loop_lag.close()
@@ -163,6 +169,7 @@ def test_rollout_worker_reports_its_metrics() -> None:
             tokenizer_config=_NO_OP_CONFIG,
             renderer_config=_NO_OP_CONFIG,
             hf_assets_path="",
+            paths_on_every_host=[],
         )
         # Setup moved the objects built so far out of garbage collection.
         assert gc.get_freeze_count() > freeze_count_before_setup
@@ -284,6 +291,7 @@ def _rollouter_without_datasets() -> Rollouter:
         run_group_drain_timeout_s=30.0,
         worker_close_timeout_s=60.0,
         worker_roles=RolloutWorkerRoles(),
+        training_dataloader=SimpleNamespace(dataset=RLDataset.Config()),
     )
     # 20 training rollouts in flight / 7 per worker -> 3 workers
     rollouter._max_rollouts_in_flight = 20
@@ -345,8 +353,14 @@ def test_setup_spawns_worker_pool_on_controller_host(monkeypatch) -> None:
             lambda: structured_logger_init_fn,
         )
         rollouter = _rollouter_without_datasets()
-        # A launcher's hosts. Its controller runs outside them, so the default `worker_roles`
-        # (the controller's host only) puts every worker on `this_host()`.
+        rollouter._config.training_dataloader = SimpleNamespace(
+            dataset=SimpleNamespace(paths_on_every_host=["/data/slake"])
+        )
+        rollouter._config.worker_roles = RolloutWorkerRoles(
+            generator=None, controller=True
+        )
+        # Controller runs outside the launcher hosts, so `generator=None, controller=True` puts all
+        # workers on `this_host()`.
         launcher_hosts = provisioning.HostMeshes(
             trainer=_FakeHostMesh(num_hosts=1, name="t"),
             generators=[_FakeHostMesh(num_hosts=1, name="g")],
@@ -363,7 +377,10 @@ def test_setup_spawns_worker_pool_on_controller_host(monkeypatch) -> None:
             hf_assets_path="hf_assets_path",
         )
 
-        assert host.spawn_kwargs == {"per_host": {"cpus": 3}}
+        assert host.spawn_kwargs == {
+            "per_host": {"cpus": 3},
+            "bootstrap": apply_rollout_worker_env_defaults,
+        }
         args, kwargs = worker_mesh.spawn_args
         assert args[0] == "rollout_worker"
         assert args[1] is RolloutWorkerActor
@@ -381,6 +398,7 @@ def test_setup_spawns_worker_pool_on_controller_host(monkeypatch) -> None:
                 "tokenizer_config": "tokenizer_config",
                 "renderer_config": "renderer_config",
                 "hf_assets_path": "hf_assets_path",
+                "paths_on_every_host": ["/data/slake"],
                 "vision_processor_config": None,
             }
         ]
@@ -569,12 +587,12 @@ def test_rollout_worker_hosts_raises_when_every_host_is_vetoed(monkeypatch) -> N
 
 
 def test_rollout_worker_hosts_uses_the_default_of_an_unset_role(monkeypatch) -> None:
-    # `controller` defaults to True, so `generator=True` alone adds the generator hosts and keeps
-    # the controller's host.
+    # `generator` defaults to True, so `controller=True` alone adds the controller's host and keeps
+    # the generator hosts.
     monkeypatch.setattr(provisioning, "this_host", lambda: "this_host")
     hosts = provisioning.rollout_worker_hosts(
         host_meshes=_host_meshes("t*2", ["g*2", "g*2"], True),
-        worker_roles=RolloutWorkerRoles(generator=True),
+        worker_roles=RolloutWorkerRoles(controller=True),
     )
     assert hosts == ["this_host", "g0", "g1"]
 
@@ -671,7 +689,10 @@ def test_rollout_workers_spread_over_the_hosts_of_a_job(tmp_path, monkeypatch):
             await asyncio.gather(
                 *(
                     host_workers.setup_async.call(
-                        tokenizer_config=None, renderer_config=None, hf_assets_path=""
+                        tokenizer_config=None,
+                        renderer_config=None,
+                        hf_assets_path="",
+                        paths_on_every_host=[],
                     )
                     for host_workers in workers.by_host
                 )
@@ -928,3 +949,25 @@ def test_close_stops_the_workers_of_a_spawn_that_failed_partway() -> None:
 
     asyncio.run(run())
     assert stop_calls == [True]
+
+
+def test_setup_fails_naming_a_missing_dataset_dir(tmp_path) -> None:
+    """Overriding SLAKE's `data_dir` to a missing path fails `setup_async`, naming dir and host."""
+    data_dir = tmp_path / "slake"
+    dataset = SlakeDataset.Config(data_dir="./assets/datasets/slake")
+    # What an override of the dataset config does.
+    dataset.data_dir = str(data_dir)
+
+    with pytest.raises(
+        RuntimeError,
+        match=re.escape(f"{data_dir} is missing on host {socket.gethostname()}."),
+    ):
+        asyncio.run(
+            BaseRolloutWorker.setup_async(
+                _LoopBlockingWorker(),
+                tokenizer_config=_NO_OP_CONFIG,
+                renderer_config=_NO_OP_CONFIG,
+                hf_assets_path="",
+                paths_on_every_host=dataset.paths_on_every_host,
+            )
+        )

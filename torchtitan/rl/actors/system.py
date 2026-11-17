@@ -142,7 +142,8 @@ class ActorSystem(Configurable, abc.ABC):
         worker_roles: RolloutWorkerRoles,
     ) -> RolloutWorkersHandle:
         """Spawn ``num_workers`` rollout worker processes evenly across ``worker_roles`` hosts.
-        Each worker gets a ``num_threads``-thread pool for ``asyncio.to_thread``."""
+        Each worker gets a ``num_threads``-thread pool for ``asyncio.to_thread`` and runs
+        ``apply_rollout_worker_env_defaults`` before torch or numpy loads."""
 
     @abc.abstractmethod
     async def stop_rollout_workers(self) -> None:

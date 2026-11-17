@@ -45,3 +45,13 @@ def apply_env_defaults() -> None:
         "PYTORCH_CUDA_ALLOC_CONF",
         os.environ["PYTORCH_ALLOC_CONF"],
     )
+
+
+def apply_rollout_worker_env_defaults() -> None:
+    """Cap torch and numpy math to 1 CPU thread in a rollout worker unless `OMP_NUM_THREADS` is set.
+
+    without it:  numpy spawns up to 64 threads at import; torch spawns 1 per CPU on its first parallel op
+    with it:     math stays on 1 core, leaving host CPUs free for the inference engine
+    """
+    # Only takes effect before torch or numpy loads, so this module must import neither.
+    os.environ.setdefault("OMP_NUM_THREADS", "1")

@@ -423,6 +423,7 @@ def test_rollouter_builds_one_env_per_group_member(
             tokenizer_config=HuggingFaceTokenizer.Config(),
             renderer_config=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
             hf_assets_path="tests/assets/tokenizer",
+            paths_on_every_host=[],
         )
     )
     sample = rollouter.get_training_sample()
