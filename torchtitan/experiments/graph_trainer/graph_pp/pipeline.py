@@ -37,6 +37,7 @@ from torchtitan.experiments.graph_trainer.configs import (
     GraphTrainerCompileConfig,
     SPMDGradientAccumulationConfig,
 )
+from torchtitan.experiments.graph_trainer.fsdp_strategy import get_fsdp_strategy
 from torchtitan.experiments.graph_trainer.graph_builder import (
     GraphExecutionPlan,
     GraphTrainerStageGraphProvider,
@@ -883,6 +884,12 @@ def graph_pipeline_llm(
         ),
         loss_fn=loss_fn,
     )
+
+    cleanup = get_fsdp_strategy(parallelism).post_metadata_inference_cleanup(
+        model_parts
+    )
+    if cleanup is not None:
+        graph_runtime.register_post_metadata_inference_cleanup(cleanup)
 
     return (
         graph_runtime,

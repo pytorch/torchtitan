@@ -21,6 +21,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from torch.distributed.checkpoint import CheckpointableTensor
 from torch.distributed.checkpoint.stateful import Stateful
 from torch.distributed.tensor import DTensor
 from torchtitan.components.checkpointer.utils import canonical_fqn
@@ -31,6 +32,7 @@ from torchtitan.models.base.state_dict_adapter import BaseStateDictAdapter
 from torchtitan.observability import structured_logger as sl
 from torchtitan.tools import filesystem
 from torchtitan.tools.garbage_collector import GarbageCollector
+from typing_extensions import get_protocol_members
 
 logger = logging.getLogger(__name__)
 
@@ -174,11 +176,16 @@ def export_state_dict(
     exported = {}
     for key, value in state_dict.items():
         if isinstance(value, torch.Tensor) and value.is_floating_point():
+            source = value
             value = value.to(
                 torch.promote_types(value.dtype, dtype)
                 if key in preserve_dtype_keys
                 else dtype
             )
+            # Dtype conversion drops the attributes describing global chunks.
+            if value is not source and isinstance(source, CheckpointableTensor):
+                for attr in get_protocol_members(CheckpointableTensor):
+                    setattr(value, attr, getattr(source, attr))
         exported[key] = value
     return exported
 

@@ -29,6 +29,17 @@ def llama3_precompile_fsdp_tp() -> GraphTrainer.Config:
     return config
 
 
+def llama3_precompile_fsdp_flex_shard() -> GraphTrainer.Config:
+    from torchtitan.experiments.graph_trainer.flex_shard import (
+        GraphTrainerFlexShardBackend,
+    )
+
+    config = llama3_precompile_fsdp_tp()
+    config.parallelism.tensor_parallel_degree = 1
+    config.parallelism.fsdp_backend = GraphTrainerFlexShardBackend.Config()
+    return config
+
+
 def deepseek_v3_precompile_fsdp_tp_ep() -> GraphTrainer.Config:
     config = graph_trainer_deepseek_v3_debugmodel(
         parallelism=ParallelismConfig(

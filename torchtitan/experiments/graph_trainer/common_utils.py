@@ -7,6 +7,7 @@
 import fnmatch
 import logging
 import time
+from collections import defaultdict
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from typing import Any, TypeAlias
@@ -168,6 +169,8 @@ def ensure_boxed_graph_module(gm: torch.fx.GraphModule) -> torch.fx.GraphModule:
 
 
 _MODULE_FQN = "module_fqn"
+# Node meta: the nodes of one region are saved or recomputed together.
+RECOMPUTE_REGION = "recompute_region"
 # Tuple of unique parameter FQNs naming one gradient value. Consumers must
 # treat it as a set: tied parameters can associate multiple FQNs with one node.
 PARAMETER_GRADIENT_FQNS_META = "parameter_gradient_fqns"
@@ -329,6 +332,17 @@ def accumulate_param_grads_(
 
 def _is_backward_node(node: torch.fx.Node) -> bool:
     return node.meta.get("autograd_backward", False)
+
+
+def collect_forward_recompute_regions(
+    graph: torch.fx.Graph,
+) -> dict[int, list[torch.fx.Node]]:
+    """Group forward nodes by recompute_region, keeping members in graph order."""
+    regions: dict[int, list[torch.fx.Node]] = defaultdict(list)
+    for node in graph.nodes:
+        if RECOMPUTE_REGION in node.meta and not _is_backward_node(node):
+            regions[node.meta[RECOMPUTE_REGION]].append(node)
+    return regions
 
 
 def _get_module_fqn(node: torch.fx.Node) -> str:

@@ -37,8 +37,9 @@ from torchtitan.experiments.graph_trainer.common_utils import (
     ensure_boxed_graph_module,
 )
 from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
-from torchtitan.experiments.graph_trainer.fsdp_passes import (
-    joint_transformer_block_bucketing_reordering_pass,
+from torchtitan.experiments.graph_trainer.fsdp_strategy import (
+    FsdpGraphStrategy,
+    get_fsdp_strategy,
 )
 from torchtitan.experiments.graph_trainer.graph_pp.stage import GraphPipelineStage
 from torchtitan.experiments.graph_trainer.graph_pp.utils import (
@@ -53,7 +54,6 @@ from torchtitan.experiments.graph_trainer.passes import (
     canonicalize_graph_pass,
     compile_time_passes,
     construct_mandatory_graph_passes,
-    deduplicate_fsdp_unshard_chains_pass,
     eliminate_dead_code_pass,
     final_inductor_compile_passes,
 )
@@ -88,11 +88,12 @@ class GraphTrainerConfigView:
 
 def _find_fsdp_bucketing_pass(
     passes: list[Callable],
+    scheduling_fn: Callable,
 ) -> Callable | None:
     for pass_fn in passes:
         if (
             isinstance(pass_fn, functools.partial)
-            and pass_fn.func is joint_transformer_block_bucketing_reordering_pass
+            and pass_fn.func is scheduling_fn
         ):
             return pass_fn
     return None
@@ -101,6 +102,7 @@ def _find_fsdp_bucketing_pass(
 def _configure_fsdp_bucketing_pass(
     fsdp_bucketing_pass: Callable | None,
     *,
+    fsdp_strategy: FsdpGraphStrategy,
     bucket_all_gathers: bool,
     bucket_reduce_scatters: bool,
     bucket_all_reduces: bool,
@@ -111,14 +113,19 @@ def _configure_fsdp_bucketing_pass(
     ):
         return None
     assert isinstance(fsdp_bucketing_pass, functools.partial)
+    options = fsdp_strategy.scheduling_options(
+        all_gathers=bucket_all_gathers,
+        reduce_scatters=bucket_reduce_scatters,
+        all_reduces=bucket_all_reduces,
+    )
+    if options is None:
+        return None
     return functools.partial(
         fsdp_bucketing_pass.func,
         *fsdp_bucketing_pass.args,
         **dict(
             fsdp_bucketing_pass.keywords or {},
-            bucket_all_gathers=bucket_all_gathers,
-            bucket_reduce_scatters=bucket_reduce_scatters,
-            bucket_all_reduces=bucket_all_reduces,
+            **options,
         ),
     )
 
@@ -128,6 +135,7 @@ def _apply_passes_with_extracted_fsdp_bucketing(
     passes: list[Callable],
     fsdp_bucketing_pass: Callable | None,
     *,
+    fsdp_strategy: FsdpGraphStrategy,
     compile_config: GraphTrainerCompileConfig,
     bucket_all_gathers: bool,
     bucket_reduce_scatters: bool,
@@ -141,6 +149,7 @@ def _apply_passes_with_extracted_fsdp_bucketing(
     """
     configured_bucketing_pass: Callable | None = _configure_fsdp_bucketing_pass(
         fsdp_bucketing_pass,
+        fsdp_strategy=fsdp_strategy,
         bucket_all_gathers=bucket_all_gathers,
         bucket_reduce_scatters=bucket_reduce_scatters,
         bucket_all_reduces=bucket_all_reduces,
@@ -292,13 +301,14 @@ def _apply_graph_pp_pre_partition_or_extraction_passes(
     PagedStashManager.get_instance().current_stage_index = stage.stage_index
 
     compile_config: GraphTrainerCompileConfig = config.compile
+    fsdp_strategy = get_fsdp_strategy(config.parallelism)
     traced.gm = apply_graph_passes(
         traced.gm,
         traced.example_inputs,
         [
             eliminate_dead_code_pass,
             canonicalize_graph_pass,
-            deduplicate_fsdp_unshard_chains_pass,
+            fsdp_strategy.deduplicate_unshards_pass,
         ],
         compile_config=compile_config,
         respect_disable_passes=False,
@@ -325,12 +335,15 @@ def _apply_graph_pp_pre_partition_or_extraction_passes(
     fsdp_bucketing_pass: Callable | None = None
     if split_fsdp_param_unshard or split_fsdp_grad_reduction:
         # Step 1: retain the original pass for extracted action graphs.
-        fsdp_bucketing_pass = _find_fsdp_bucketing_pass(passes)
+        fsdp_bucketing_pass = _find_fsdp_bucketing_pass(
+            passes, fsdp_strategy.scheduling_function
+        )
 
     # Step 2: apply the pipeline without bucketing extracted collectives.
     _apply_passes_with_extracted_fsdp_bucketing(
         traced,
         passes,
+        fsdp_strategy=fsdp_strategy,
         compile_config=compile_config,
         fsdp_bucketing_pass=fsdp_bucketing_pass,
         bucket_all_gathers=not split_fsdp_param_unshard,

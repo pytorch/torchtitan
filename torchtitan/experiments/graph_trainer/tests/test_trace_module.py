@@ -1596,16 +1596,35 @@ class TestMetadataPropagation(unittest.TestCase):
         graph = torch.fx.Graph()
         fwd = graph.call_function(torch.ops.aten.add.Tensor, args=(1, 2))
         fwd.meta["seq_nr"] = 7
-        fwd.meta["custom"] = {"test_key": "test_value"}
+        fwd.meta["custom"] = {
+            "test_key": "test_value",
+            "flex_shard_action": "unshard",
+            "flex_shard_phase": "prepare",
+            "autograd_backward_custom": {
+                "flex_shard_action": "reduce_grad",
+                "flex_shard_phase": "finish",
+            },
+        }
+        cast = graph.call_function(torch.ops.aten._to_copy.default, (fwd,))
+        cast.meta.update(seq_nr=7, autograd_backward=True)
         bwd = graph.call_function(torch.ops.aten.mul.Tensor, args=(fwd, 3))
         bwd.meta["seq_nr"] = 7
         bwd.meta["autograd_backward"] = True
+        bwd.meta["custom"] = {
+            "flex_shard_action": "reduce_grad",
+            "flex_shard_phase": "execute",
+        }
         graph.output(bwd)
         gm = torch.fx.GraphModule(torch.nn.Module(), graph)
 
         _copy_fwd_metadata_to_bw_nodes(gm)
 
         self.assertEqual(bwd.meta["custom"].get("test_key"), "test_value")
+        self.assertEqual(bwd.meta["custom"]["flex_shard_action"], "reduce_grad")
+        self.assertEqual(bwd.meta["custom"]["flex_shard_phase"], "execute")
+        self.assertEqual(cast.meta["custom"]["flex_shard_action"], "reduce_grad")
+        self.assertEqual(cast.meta["custom"]["flex_shard_phase"], "finish")
+        self.assertEqual(fwd.meta["custom"]["flex_shard_action"], "unshard")
 
     def test_backward_nodes_have_stack_trace(self):
         """Verify that backward nodes get stack_trace from their forward counterpart."""

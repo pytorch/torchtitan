@@ -3,8 +3,9 @@
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
-"""Helpers for reasoning about schema-declared tensor mutations in FX graphs."""
+"""Helpers for reasoning about tensor storage and schema-declared FX mutations."""
 
+from collections.abc import Iterable
 from typing import Any
 
 import torch.fx as fx
@@ -192,6 +193,14 @@ def base_tensor_for_mutation_target(node: fx.Node) -> fx.Node:
     return node
 
 
+def mutation_target_bases(node: fx.Node) -> list[fx.Node]:
+    """Return alias bases of writable arguments in target order, including duplicates."""
+    return [
+        base_tensor_for_mutation_target(target)
+        for target in mutation_target_nodes(node)
+    ]
+
+
 def mutation_deps(graph: fx.Graph) -> dict[fx.Node, list[fx.Node]]:
     """Map each mutated alias base to its mutation nodes in graph order.
 
@@ -210,7 +219,62 @@ def mutation_deps(graph: fx.Graph) -> dict[fx.Node, list[fx.Node]]:
 
     mutation_deps: dict[fx.Node, list[fx.Node]] = {}
     for node in graph.nodes:
-        for target in mutation_target_nodes(node):
-            base = base_tensor_for_mutation_target(target)
+        for base in mutation_target_bases(node):
             mutation_deps.setdefault(base, []).append(node)
     return mutation_deps
+
+
+def node_closure_with_mutations(
+    values: Iterable[object], *, backward: bool
+) -> set[fx.Node]:
+    """Return roots, value dependencies, and one region's writes before each read.
+
+    The forward callable runs the writers that autograd did not tag, and the backward
+    callable runs the tagged ones. A writer of the other region is skipped: its
+    effect reaches this region as the value it wrote.
+
+    INPUT: values=[result], backward=False
+        source = placeholder("source")
+        buffer = empty(...)
+        alias = view(buffer, ...)
+        write = _foreach_copy_([alias], [source])  # Returns None; no edge to result.
+        result = sin(alias)                      # Requested root reads the buffer.
+        later_write = zero_(buffer)              # After the read; excluded.
+        unrelated = cos(source)                  # No dependency path; excluded.
+
+    OUTPUT: closure members shown in graph order; returned as a set.
+        source = placeholder("source")           # Needed by the included write.
+        buffer = empty(...)
+        alias = view(buffer, ...)
+        write = _foreach_copy_([alias], [source])  # Included through buffer aliasing.
+        result = sin(alias)
+
+    Roots are read at graph end; dependencies are read at their users.
+    """
+    roots = [value for value in values if isinstance(value, fx.Node)]
+    if not roots:
+        return set()
+    graph = roots[0].graph
+    node_positions = {node: index for index, node in enumerate(graph.nodes)}
+    writers_by_base = mutation_deps(graph)
+    graph_end_position = len(node_positions)
+    pending_reads = [(root, graph_end_position) for root in roots]
+    visited_reads = set()
+    closure = set()
+    while pending_reads:
+        node, read_position = pending_reads.pop()
+        if (node, read_position) in visited_reads:
+            continue
+        visited_reads.add((node, read_position))
+        for writer in writers_by_base.get(base_tensor_for_mutation_target(node), ()):
+            if node_positions[writer] < read_position and (
+                bool(writer.meta.get("autograd_backward", False)) == backward
+            ):
+                pending_reads.append((writer, node_positions[writer]))
+        if node not in closure:
+            closure.add(node)
+            pending_reads.extend(
+                (dependency, node_positions[node])
+                for dependency in node.all_input_nodes
+            )
+    return closure

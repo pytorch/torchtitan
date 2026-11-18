@@ -87,6 +87,7 @@ jobs:
 
         # Run the graph passes unit tests
         pytest torchtitan/experiments/graph_trainer/tests/test_passes.py -v
+        pytest torchtitan/experiments/graph_trainer/tests/test_flex_shard.py -v
 
         # Run kernel annotation profiler tests (skips if cuda-compat < 13.1)
         pytest torchtitan/experiments/graph_trainer/tests/test_profiler.py -v

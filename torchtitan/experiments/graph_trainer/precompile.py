@@ -11,6 +11,8 @@ import hashlib
 import logging
 import os
 import pickle
+import re
+import sys
 from dataclasses import dataclass
 from typing import Any, NewType, TYPE_CHECKING
 
@@ -76,6 +78,12 @@ def get_spmd_precompile_meshes(
     return meshes
 
 
+def _placement_signature(placement: object) -> str:
+    """A placement's type and repr, which name its structure, minus any address."""
+    text = f"{type(placement).__qualname__}:{placement!r}"
+    return re.sub(r" at 0x[0-9a-f]+", "", text)
+
+
 def compute_config_fingerprint(
     model: torch.nn.Module,
     compile_config: GraphTrainerCompileConfig,
@@ -83,21 +91,31 @@ def compute_config_fingerprint(
 ) -> ConfigFingerprint:
     """
     Compute a fingerprint that captures everything affecting the compiled output:
-    model parameter/buffer shapes and dtypes, parallelism dimensions, and
-    compile configuration. Returns the first 16 chars of a SHA-256 hex digest.
+    model parameter/buffer shapes and dtypes, FlexShard placements, parallelism
+    dimensions, and compile configuration. Returns the first 16 chars of a
+    SHA-256 hex digest.
     """
     h = hashlib.sha256()
 
+    # FlexShard is optional and is loaded only when it shards the model.
+    flex_shard = sys.modules.get("flex_shard")
     for name, param in model.named_parameters():
         h.update(f"param:{name}:{list(param.shape)}:{param.dtype}\n".encode())
+        placements = flex_shard.get_placements(param) if flex_shard else None
+        if placements is not None:
+            signature = [_placement_signature(p) for p in placements]
+            h.update(f"placement:{name}:{signature}\n".encode())
     for name, buf in model.named_buffers():
         h.update(f"buffer:{name}:{list(buf.shape)}:{buf.dtype}\n".encode())
 
     for f in dataclasses.fields(parallelism_context):
-        if not f.name.startswith("_"):
-            h.update(
-                f"parallel:{f.name}:{getattr(parallelism_context, f.name)}\n".encode()
-            )
+        if f.name.startswith("_"):
+            continue
+        value = getattr(parallelism_context, f.name)
+        if f.name == "sharding_backend":
+            # Its default repr holds an address, which differs between processes.
+            value = type(value).__qualname__
+        h.update(f"parallel:{f.name}:{value}\n".encode())
 
     h.update(f"compile:extra_passes:{list(compile_config.extra_passes)}\n".encode())
     h.update(f"compile:memory_policy:{compile_config.memory_policy}\n".encode())

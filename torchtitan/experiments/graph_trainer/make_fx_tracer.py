@@ -170,8 +170,11 @@ def _copy_fwd_metadata_to_bw_nodes(fx_g: torch.fx.GraphModule) -> None:
     Uses a two-pass approach over all submodule graphs (including HOP subgraphs
     like score_mod/mask_mod). Pass 1 collects forward nodes by seq_nr; pass 2
     copies custom/nn_module_stack/stack_trace from the matching forward node to
-    each backward node. Backward nodes are identified by the autograd engine's
-    ``autograd_backward`` tag on ``node.meta``.
+    each backward node. For a forward node that carries
+    ``custom["autograd_backward_custom"]`` (FlexShard's annotation of its
+    backward), the backward node also gets those entries, and keeps any
+    explicit annotation of its own over both. Backward nodes are identified by
+    the autograd engine's ``autograd_backward`` tag on ``node.meta``.
     """
 
     def _is_backward(node: torch.fx.Node) -> bool:
@@ -209,7 +212,15 @@ def _copy_fwd_metadata_to_bw_nodes(fx_g: torch.fx.GraphModule) -> None:
 
             custom = fwd_node.meta.get("custom")
             if custom:
-                node.meta.setdefault("custom", {}).update(copy.deepcopy(custom))
+                backward_custom = custom.get("autograd_backward_custom")
+                if backward_custom is None:
+                    node.meta.setdefault("custom", {}).update(copy.deepcopy(custom))
+                else:
+                    node.meta["custom"] = {
+                        **copy.deepcopy(custom),
+                        **copy.deepcopy(backward_custom),
+                        **node.meta.get("custom", {}),
+                    }
             nn_module_stack = fwd_node.meta.get("nn_module_stack")
             if nn_module_stack is not None:
                 node.meta["nn_module_stack"] = nn_module_stack.copy()
