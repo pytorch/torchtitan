@@ -2,7 +2,8 @@
 
 Activation offloading lowers peak memory by copying activations from GPU HBM
 to CPU DRAM during forward and back during backward. This doc covers how
-TorchTitan implements it (`activation_offload.py`), how it composes with remat
+TorchTitan implements it (`activation_offload.py`), storing retained
+activations in FP8 on GPU or CPU, how it composes with remat
 ([ACTIVATION_REMAT.md](ACTIVATION_REMAT.md)), FSDP2, pipeline parallelism and
 CUDA graphs, and what it costs.
 
@@ -39,7 +40,8 @@ no region retains (`recompute_needs_tensor`) stay on GPU; the first-forward
 summary lists them as "outside any region", and a large amount there points
 at a missing region.
 
-When the policy offloads anything, `ActivationRematConfig.apply` checkpoints
+When the policy offloads anything or stores anything in FP8
+([FP8 storage](#fp8-storage)), `ActivationRematConfig.apply` checkpoints
 the blocks and installs an `ActivationOffloader` on the model part; its
 forward hooks keep it alive, so nothing holds a handle to it. Offloading
 requires CUDA: `apply` raises on other accelerators. Every block `apply`
@@ -108,6 +110,52 @@ backward (`save_for_backward`) and checks it when backward reads it
 instead of producing wrong gradients. Autograd skips this check when
 saved-tensor hooks pack the tensor, so the offloader records the version at
 `pack` and runs the same check at `unpack`.
+
+## FP8 storage
+
+`float8_regions` stores what matching save regions retain in block-wise FP8:
+`float8_e4m3fn` with one float32 scale per 128 elements, about half the bytes
+of bf16. Kimi K2 stores the inputs of its MoE up-projections and SwiGLU this
+way. It takes glob patterns like `offload_regions`, can differ per block
+through `block_overrides`, and is independent of where the tensor goes:
+
+| Region matches | Stored |
+|---|---|
+| neither | original dtype, on GPU |
+| `offload_regions` only | original dtype, on CPU |
+| `float8_regions` only | FP8, on GPU |
+| both | FP8, on CPU: the copy and the pinned buffer are half the size |
+
+Block inputs are never stored in FP8: the backward replay starts from them.
+
+```python
+DefaultActivationRematConfig(
+    float8_regions=["feed_forward.w13.*", "moe.*.w13.*"],
+)
+```
+
+`pack` quantizes a whole storage once, like offloading copies a whole
+storage, into one uint8 buffer:
+
+```
+storage, n elements (any views)  ->  [ e4m3 data: ceil(n/128)*128 B | float32 scales: ceil(n/128)*4 B ]
+```
+
+The bf16 storage is freed when the block's forward returns. The first
+`unpack` of a storage dequantizes it, and its other views share the result.
+FP8 on GPU needs no extra streams or pinned memory. The quantize and
+dequantize kernels are `torch.compile`d; on CUDA they need SM89 or newer
+(Triton has no `float8_e4m3fn` conversion before that), and `apply` raises
+on older GPUs. Only bf16 and fp16 tensors are stored in FP8; others are
+kept as they are: fp32 tensors such as the attention log-sum-exp (in FP8 it
+made a Llama 3 run diverge), integer routing data, and the MXFP8 inputs
+`MXFP8Linear` already saves. The first-forward summary lists the FP8 bytes
+per region.
+
+FP8 storage changes numerics. As with offloading, the first save of a
+storage decides how all its saves are stored: if a region stored in FP8
+saves a fused QKV output, attention reads the FP8 copy of its q, k and v
+views too.
 
 ## How it works
 
@@ -364,5 +412,6 @@ only with CUDA graphs points here. Not enforced yet (TODO in
   autograd saves, so offload cannot reach them (28.95 GiB per rank at Muse
   Spark 816B). The region's output and routing metadata are ordinary saves
   and are offloaded.
-- **GraphTrainer** rejects a remat policy that offloads: the eager hooks do
-  not run in a traced step, which has its own CPU-offload graph pass.
+- **GraphTrainer** rejects a remat policy that offloads or stores in FP8: the
+  eager hooks do not run in a traced step, which has its own CPU-offload graph
+  pass.
