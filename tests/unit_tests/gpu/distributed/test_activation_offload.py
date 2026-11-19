@@ -33,6 +33,7 @@ from torchtitan.distributed.activation_remat import (
 from torchtitan.models.base.module import Module, ModuleDict
 from torchtitan.models.common.linear import Linear
 from torchtitan.quantization._fsdp_tensor import _ShardedFSDPTensor
+from torchtitan.tools.utils import has_cuda_capability
 
 # Legend: T = tokens, D = model dim, F = hidden dim.
 
@@ -124,6 +125,33 @@ class _FusedSlicesBlock(Module):
         )(x_TD)
         remat.recompute_needs_tensor(out_TD)
         return x_TD + out_TD
+
+
+class _FusedProjectionsBlock(Module):
+    """Two save regions that each project the slices of one fused buffer, like
+    q, k and v of a fused QKV projection. Once the first buffer is stored in
+    FP8, the second can land at its address."""
+
+    def __init__(self):
+        super().__init__()
+        self.weight_DD = torch.nn.Parameter(torch.randn(_DIM, _DIM) / _DIM)
+
+    def _fused_projections(self, x_TD: torch.Tensor) -> torch.Tensor:
+        q_TD, k_TD, v_TD = torch.cat([x_TD * 2, x_TD * 3, x_TD * 4], dim=1).split(
+            _DIM, dim=1
+        )
+        return q_TD @ self.weight_DD + k_TD @ self.weight_DD + v_TD @ self.weight_DD
+
+    def forward(self, x_TD: torch.Tensor) -> torch.Tensor:
+        for name in ("first", "second"):
+            out_TD = remat.region(
+                self._fused_projections,
+                self.remat_region_name(name),
+                recompute=self.remat_should_recompute(name),
+            )(x_TD)
+            remat.recompute_needs_tensor(out_TD)
+            x_TD = x_TD + out_TD
+        return x_TD
 
 
 class _ExpandedSaveBlock(Module):
@@ -354,9 +382,11 @@ def _build(
 
 
 def _without_offload(remat_config: ActivationRematConfig) -> ActivationRematConfig:
-    """The same remat policy with every offload field cleared."""
+    """The same remat policy with every offload and FP8 field cleared."""
     overrides = [
-        dataclasses.replace(o, offload_block_input=None, offload_regions=None)
+        dataclasses.replace(
+            o, offload_block_input=None, offload_regions=None, float8_regions=None
+        )
         for o in remat_config.block_overrides
         if o.save_regions is not None or o.recompute_regions is not None
     ]
@@ -364,6 +394,7 @@ def _without_offload(remat_config: ActivationRematConfig) -> ActivationRematConf
         remat_config,
         offload_block_input=False,
         offload_regions=[],
+        float8_regions=[],
         block_overrides=overrides,
     )
 
@@ -607,6 +638,54 @@ class TestActivationOffload(unittest.TestCase):
         offloaded = _build(remat_config, self.reference)
         saved = stashed_bytes(baseline) - stashed_bytes(offloaded)
         return saved, _offloader(offloaded).forward_stats
+
+    @unittest.skipUnless(has_cuda_capability(8, 9), "FP8 storage needs SM89+")
+    def test_float8_storage_matches_within_tolerance(self):
+        """FP8 storage is within 5% on GPU, and offloading it changes nothing."""
+        self.reference = _Model(_FusedProjectionsBlock).bfloat16()
+        self.inputs = [x_TD.bfloat16() for x_TD in self.inputs]
+        configs = {
+            "gpu": ActivationRematConfig(save_regions=["*"], float8_regions=["*"]),
+            "cpu": dataclasses.replace(_save_all(["*"]), float8_regions=["*"]),
+        }
+        expected = _grads(
+            _build(_without_offload(configs["gpu"]), self.reference), self.inputs
+        )
+        actual = {}
+        for name, remat_config in configs.items():
+            with self.subTest(name):
+                model = _build(remat_config, self.reference)
+                actual[name] = _grads(model, self.inputs)
+                stats = _offloader(model).forward_stats
+                activation_bytes = _NUM_TOKENS * _DIM * 2
+                self.assertEqual(
+                    stats.float8_bytes_by_region,
+                    dict.fromkeys(
+                        ["first", "second"], _NUM_LAYERS * 4 * activation_bytes
+                    ),
+                )
+                self.assertEqual(stats.still_resident_bytes, {})
+                if name == "cpu":
+                    self.assertEqual(
+                        stats.offloaded_bytes_by_region["first"]
+                        + stats.offloaded_bytes_by_region["second"],
+                        stats.float8_packed_bytes,
+                    )
+        for e, a, b in zip(expected, actual["gpu"], actual["cpu"], strict=True):
+            self.assertLess(((a - e).norm() / e.norm()).item(), 0.05)
+            torch.testing.assert_close(b, a, rtol=0, atol=0)
+
+    @unittest.skipUnless(has_cuda_capability(8, 9), "FP8 storage needs SM89+")
+    def test_float8_storage_frees_its_source(self):
+        """Quantizing frees each source storage, leaving only its packed bytes."""
+        self.reference = _Model(_FusedSlicesBlock).bfloat16()
+        self.inputs = [x_TD.bfloat16() for x_TD in self.inputs]
+        saved, stats = self._forward_memory_saved(
+            ActivationRematConfig(save_regions=["*"], float8_regions=["*"])
+        )
+        quantized_bytes = _NUM_LAYERS * 5 * _NUM_TOKENS * _DIM * 2
+        self.assertEqual(saved, quantized_bytes - stats.float8_packed_bytes)
+        self.assertLess(stats.float8_packed_bytes, quantized_bytes * 0.52)
 
     def test_forward_frees_offloaded_block_inputs(self):
         saved, stats = self._forward_memory_saved(_full_remat_offloading_inputs())

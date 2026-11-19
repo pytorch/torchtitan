@@ -65,6 +65,10 @@ class BlockRematOverride:
     """Replaces the base ``offload_regions`` for these blocks; ``None``
     inherits it."""
 
+    float8_regions: list[str] | None = None
+    """Replaces the base ``float8_regions`` for these blocks; ``None``
+    inherits it."""
+
     def __post_init__(self) -> None:
         if not self.blocks:
             raise ValueError("BlockRematOverride.blocks must not be empty.")
@@ -73,6 +77,7 @@ class BlockRematOverride:
             and self.recompute_regions is None
             and self.offload_block_input is None
             and self.offload_regions is None
+            and self.float8_regions is None
         ):
             raise ValueError(f"BlockRematOverride for {self.blocks} sets no field.")
 
@@ -85,6 +90,7 @@ class BlockRematPolicy:
     recompute_regions: list[str]
     offload_block_input: bool
     offload_regions: list[str]
+    float8_regions: list[str]
 
     @property
     def offloads_activations(self) -> bool:
@@ -143,6 +149,17 @@ class ActivationRematConfig:
     on GPU stays there, since offloading it would free nothing.
     """
 
+    float8_regions: list[str] = field(default_factory=list)
+    """
+    Glob patterns of save regions, relative to a transformer block, whose
+    retained tensors are stored in block-wise FP8 (float8_e4m3fn, one float32
+    scale per 128 elements): on GPU, or on CPU if the region also matches
+    ``offload_regions``. Block inputs are never stored in FP8. Changes
+    numerics, and needs an SM89+ GPU on CUDA. Like offloading, this is per
+    storage: the first save of a storage decides how every save of it is
+    stored.
+    """
+
     block_overrides: list[BlockRematOverride] = field(default_factory=list)
     """
     Per-block changes to the fields above, e.g. recomputing an expensive
@@ -195,6 +212,7 @@ class ActivationRematConfig:
             recompute_regions=self.recompute_regions,
             offload_block_input=self.offload_block_input,
             offload_regions=self.offload_regions,
+            float8_regions=self.float8_regions,
         )
         for override in self.block_overrides:
             if block_fqn in override.blocks:
@@ -208,6 +226,9 @@ class ActivationRematConfig:
                     ),
                     offload_regions=_override(
                         override.offload_regions, policy.offload_regions
+                    ),
+                    float8_regions=_override(
+                        override.float8_regions, policy.float8_regions
                     ),
                 )
         return policy
@@ -225,6 +246,13 @@ class ActivationRematConfig:
             )
         )
 
+    @property
+    def quantizes_activations(self) -> bool:
+        """Whether this policy stores any retained tensor in FP8."""
+        return bool(self.float8_regions) or any(
+            override.float8_regions for override in self.block_overrides
+        )
+
     def _check_fixed_regions(
         self, save_regions: list[str], recompute_regions: list[str]
     ) -> None:
@@ -240,8 +268,9 @@ class ActivationRematConfig:
             raise ValueError(
                 f"{type(self).__name__} is a fixed policy. Use "
                 "ActivationRematConfig with explicit save_regions and "
-                "recompute_regions to customize it (offload_block_input and "
-                "offload_regions can be set on any policy, also per block)."
+                "recompute_regions to customize it (offload_block_input, "
+                "offload_regions and float8_regions can be set on any policy, "
+                "also per block)."
             )
 
     def apply(
@@ -251,8 +280,8 @@ class ActivationRematConfig:
         block_container_fqns: Sequence[str] = ("layers",),
     ) -> None:
         """Checkpoint every transformer block of ``model_part`` with
-        ``torch_remat``, and install the CPU offloader on ``model_part`` if the
-        policy offloads anything. Offloading needs no step after
+        ``torch_remat``, and install the offloader on ``model_part`` if the
+        policy offloads or quantizes anything. Offloading needs no step after
         ``fully_shard``: FSDP2 prepends its pre-forward hook, so it runs before
         the offloader's.
 
@@ -292,6 +321,20 @@ class ActivationRematConfig:
                 "Activation offload requires CUDA, but the accelerator is "
                 f"{accelerator}. Keep offload_block_input and offload_regions off."
             )
+        if self.quantizes_activations:
+            if accelerator is None:
+                raise ValueError(
+                    "FP8 activation storage needs an accelerator. Keep "
+                    "float8_regions off."
+                )
+            if accelerator.type == "cuda" and (
+                capability := torch.cuda.get_device_capability()
+            ) < (8, 9):
+                raise ValueError(
+                    "FP8 activation storage needs an SM89+ GPU (Triton has no "
+                    "float8_e4m3fn conversion before SM89), but this GPU is "
+                    f"SM{capability[0]}{capability[1]}. Keep float8_regions off."
+                )
 
         # TODO: Validate unmatched patterns and block_overrides names once
         # validation can account for all pipeline stages instead of only this
@@ -321,7 +364,7 @@ class ActivationRematConfig:
         )
         if overridden:
             logger.info("Block overrides apply to: %s", ", ".join(overridden))
-        if self.offloads_activations:
+        if self.offloads_activations or self.quantizes_activations:
             # At its first forward, the offloader hooks each block marked
             # with _remat_block_fqn above and chains them in run order.
             ActivationOffloader(model_part, remat_config=self)
