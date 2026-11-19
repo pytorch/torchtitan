@@ -23,7 +23,7 @@ import weakref
 from collections.abc import Callable, Iterable
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
@@ -932,8 +932,13 @@ def test_generate_endpoint_queues_the_request_with_its_sampling(
     )
 
     async def run() -> None:
+        async def close_transport() -> None:
+            assert engine.shutdowns
+
         # The generator's endpoints around the engine loop, without building vLLM.
         generator = object.__new__(Generator)
+        transport_close = AsyncMock(side_effect=close_transport)
+        generator._model_state_dict_transport = SimpleNamespace(close=transport_close)
         generator._engine_loop = engine_thread(engine)
         await generator.start_engine_loop()
         waiting = asyncio.create_task(generator.wait_engine_loop())
@@ -956,6 +961,7 @@ def test_generate_endpoint_queues_the_request_with_its_sampling(
         await generator.release_groups([4])
         assert generator._engine_loop._group_min_policy_versions == {}
         await asyncio.wait_for(generator.close(), _TIMEOUT_S)
+        transport_close.assert_awaited_once_with()
         await asyncio.wait_for(waiting, _TIMEOUT_S)
 
     asyncio.run(run())
@@ -1031,10 +1037,11 @@ def test_gpu_fetch_reads_torchstore_on_the_actor_loop_during_the_load(
     async def run() -> None:
         generator = object.__new__(Generator)
         generator.config = SimpleNamespace(model_state_dict_load_mode="gpu_fetch")
+        generator._model_state_dict_transport = None
         generator._torchstore_loop = asyncio.get_running_loop()
         generator._engine_loop = engine_thread(
             _GPUFetchEngine(),
-            fetch_model_state_dict=generator._fetch_model_state_dict_from_storage_volume,
+            fetch_model_state_dict=generator._fetch_model_state_dict_into_gpu,
         )
         await generator.start_engine_loop()
 
