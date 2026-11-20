@@ -4,8 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Monarch proc meshes for the RL roles: trainer/generator GPU meshes, controller CPU meshes,
-rollout worker host selection (`rollout_worker_hosts`), and Monarch client shutdown."""
+"""Monarch proc meshes for RL roles: GPU meshes (trainer, generators), host selection
+(`batcher_host`, `rollout_worker_hosts`), and Monarch client shutdown."""
 
 import logging
 import os
@@ -324,9 +324,25 @@ def spawn_proc_mesh(
     return trainer_mesh, generator_meshes
 
 
-def spawn_cpu_procs(num_procs: int) -> ProcMesh:
-    """Spawn ``num_procs`` CPU procs on the controller host."""
-    return this_host().spawn_procs(per_host={"cpus": num_procs})
+def batcher_host(*, host_meshes: HostMeshes | None) -> HostMesh:
+    """Return the last trainer host for the RDMA batcher, or `this_host()` without a launcher.
+
+    With RDMA, the batcher holds packed batches until every trainer rank reads them. Placing it
+    on the last trainer host keeps those batches off the controller's host when there are 2+
+    trainer hosts:
+
+        no launcher (`host_meshes` is None)                     this_host()
+        trainer hosts [t0, t1, t2], controller on t0            t2
+        trainer hosts [t0], controller on t0                    t0 (same host as controller)
+        trainer hosts [t0], controller outside the job          t0
+    """
+    if host_meshes is None:
+        return this_host()
+
+    # `flatten("hosts")` gives the mesh one "hosts" axis to slice, as in `rollout_worker_hosts`.
+    return host_meshes.trainer.flatten("hosts").slice(
+        hosts=len(host_meshes.trainer) - 1
+    )
 
 
 def rollout_worker_hosts(

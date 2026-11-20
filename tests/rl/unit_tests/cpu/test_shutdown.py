@@ -661,9 +661,8 @@ def test_stop_rollout_workers_stops_every_host_at_once_when_one_fails(caplog):
 
 
 def test_monarch_actor_system_provisions_every_role_before_spawning(monkeypatch):
-    """`provision` spawns the GPU meshes on the launcher's hosts, then the router's and
-    the batcher's procs, then sets up torch elastic on each GPU mesh, before any actor
-    is spawned."""
+    """`provision` spawns the GPU meshes on the launcher's hosts, then the router's proc on
+    this host, then sets up torch elastic on each GPU mesh, before any actor is spawned."""
     events: list[str] = []
 
     def spawn_proc_mesh(trainer_world_size, per_generator_world_size, **kwargs):
@@ -678,10 +677,12 @@ def test_monarch_actor_system_provisions_every_role_before_spawning(monkeypatch)
         events.append(f"torch elastic {mesh}")
 
     monkeypatch.setattr(monarch_system, "spawn_proc_mesh", spawn_proc_mesh)
+
+    def spawn_procs(*, per_host):
+        events.append(f"{per_host['cpus']} cpu proc on this host")
+
     monkeypatch.setattr(
-        monarch_system,
-        "spawn_cpu_procs",
-        lambda num_procs: events.append(f"cpu procs {num_procs}") or "cpu_mesh",
+        monarch_system, "this_host", lambda: SimpleNamespace(spawn_procs=spawn_procs)
     )
     monkeypatch.setattr(
         monarch_system, "setup_torch_elastic_env", setup_torch_elastic_env
@@ -698,8 +699,7 @@ def test_monarch_actor_system_provisions_every_role_before_spawning(monkeypatch)
 
     assert events == [
         "gpu meshes 2+2x2 on host_meshes",
-        "cpu procs 1",
-        "cpu procs 1",
+        "1 cpu proc on this host",
         "torch elastic trainer_mesh",
         "torch elastic generator_mesh_0",
         "torch elastic generator_mesh_1",
