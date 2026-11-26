@@ -136,6 +136,35 @@ def kimi_k3_debugmodel_mm_ulysses_cp2() -> Trainer.Config:
     )
 
 
+def kimi_k3_1_debugmodel_allgather_kv_cp2() -> Trainer.Config:
+    from torchtitan.config.transform import apply_transforms, ContextParallelTransform
+    from torchtitan.models.common.attention.cp_kda import ContextParallelInnerKDA
+    from torchtitan.models.common.attention.kda import InnerKDA
+    from torchtitan.models.kimi_k3.dsa import (
+        AllGatherKVKimiSparseAttention,
+        KimiSparseAttention,
+    )
+
+    from torchtitan_recipes.tests.models.kimi_k3_1 import kimi_k3_1_debugmodel
+
+    config = kimi_k3_1_debugmodel()
+    _set_spmd_typechecking(config, typechecking=True)
+    config.parallelism.data_parallel_shard_degree = 1
+    config.parallelism.context_parallel_degree = 2
+    config.parallelism.context_parallel_load_balancer = None
+    return apply_transforms(
+        config,
+        [
+            ContextParallelTransform(
+                inner_attention_map={
+                    KimiSparseAttention: AllGatherKVKimiSparseAttention,
+                    InnerKDA: ContextParallelInnerKDA,
+                }
+            ),
+        ],
+    )
+
+
 def qwen35_debugmodel_mm_allgather_kv_cp2() -> Trainer.Config:
     from torchtitan.config.transform import apply_transforms, ContextParallelTransform
     from torchtitan.distributed.context_parallel import HeadTailCPLoadBalancer
@@ -250,8 +279,12 @@ def build_h100_tests_list() -> list[IntegrationTestDefinition]:
             use_real_pg=True,
         ),
         IntegrationTestDefinition(
-            configs=[kimi_k3_debugmodel_mm_allgather_kv_cp2],
-            test_descr="Kimi K3 multimodal K/V all-gather context parallelism",
+            configs=[
+                kimi_k3_debugmodel_mm_allgather_kv_cp2,
+                kimi_k3_1_debugmodel_allgather_kv_cp2,
+            ],
+            test_descr="Kimi K3 and K3.1 multimodal K/V all-gather context "
+            "parallelism",
             test_name="kimi_k3_mm_allgather_kv_cp",
             ngpu=2,
         ),

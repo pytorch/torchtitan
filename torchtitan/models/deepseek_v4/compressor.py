@@ -18,7 +18,7 @@ from torch.distributed.tensor import DTensor, Replicate
 
 from torchtitan.distributed.spmd_types import spmd_mesh_group, spmd_mesh_size
 from torchtitan.models.base.module import Module
-from torchtitan.models.common.attn_gym import lightning_indexer
+from torchtitan.models.common.attn_gym import lightning_indexer, paged_lightning_indexer
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
@@ -286,7 +286,8 @@ class InnerIndexer(Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Select top-k compressed positions per folded query token.
 
-        Uses Attention Gym's ``lightning_indexer`` for discrete selection and
+        Uses Attention Gym's ``lightning_indexer`` for discrete selection, or
+        ``paged_lightning_indexer`` when ``query_positions`` is set, and
         recomputes the selected logits when the distillation loss needs them.
         With packed documents, returned indices are local to the query's
         document in the packed compressed-KV pool.
@@ -306,19 +307,38 @@ class InnerIndexer(Module):
             and idx_q.dtype in (torch.float16, torch.bfloat16)
             and has_cuda_capability(9, 0)
         )
-        k = min(self.topk, attention_metadata.max_k // self.ratio)
+        capacity = attention_metadata.max_k // self.ratio
+        k = min(self.topk, capacity)
+        query_positions = attention_metadata.query_positions
         with torch.no_grad():
-            topk_indices = lightning_indexer(
-                idx_q.unsqueeze(0),
-                idx_k.unsqueeze(0),
-                idx_w.unsqueeze(0),
-                k,
-                causal=True,
-                compress_ratio=self.ratio,
-                cu_seqlens=attention_metadata.cu_seq_q,
-                cu_seqlens_k=attention_metadata.cu_seq_compressed,
-                impl="fused" if fused else "reference",
-            ).squeeze(0)
+            if query_positions is None:
+                topk_indices = lightning_indexer(
+                    idx_q.unsqueeze(0),
+                    idx_k.unsqueeze(0),
+                    idx_w.unsqueeze(0),
+                    k,
+                    causal=True,
+                    compress_ratio=self.ratio,
+                    cu_seqlens=attention_metadata.cu_seq_q,
+                    cu_seqlens_k=attention_metadata.cu_seq_compressed,
+                    impl="fused" if fused else "reference",
+                ).squeeze(0)
+            else:
+                block_table = attention_metadata.cu_seq_compressed[:-1, None] + (
+                    torch.arange(capacity, dtype=torch.int32, device=idx_k.device)
+                )
+                topk_indices = paged_lightning_indexer(
+                    idx_q,
+                    idx_k.unsqueeze(1),
+                    idx_w,
+                    block_table,
+                    attention_metadata.cu_seq_q,
+                    torch.diff(attention_metadata.cu_seq_k),
+                    topk=k,
+                    compress_ratio=self.ratio,
+                    query_positions=query_positions,
+                    impl="fused" if fused else "reference",
+                )
 
         if not return_scores:
             return topk_indices, idx_q.new_empty((idx_q.size(0), 0))

@@ -6,14 +6,19 @@
 
 """Kimi K3.1 DeepSeek Sparse Attention components."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import spmd_types as spmd
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch_remat as remat
 
+from torchtitan.config import TORCH_DTYPE_MAP
+from torchtitan.distributed.context_parallel import cp_all_gather_tensors
+from torchtitan.distributed.parallelism_context import MeshAxisName
+from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import (
     Attention,
@@ -21,6 +26,7 @@ from torchtitan.models.common.attention import (
     InnerAttention,
     local_head_split,
 )
+from torchtitan.models.common.attention.cp_attention import CPInnerAttention
 from torchtitan.models.common.attn_gym import AuxRequest, gather_attn
 from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
 from torchtitan.models.common.nn_modules import LayerNorm
@@ -36,6 +42,7 @@ from .attention import KimiMLAAttention
 
 __all__ = [
     "AbsorbedKVProjection",
+    "AllGatherKVKimiSparseAttention",
     "KimiDSAAttention",
     "KimiDSAIndexer",
     "KimiSparseAttention",
@@ -205,7 +212,6 @@ class KimiSparseAttention(InnerAttention):
         padding_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         aux_loss = self.aux_loss if self.training else None
-        cu_seqlens = attention_metadata.cu_seq_q
         topk_indices_TS, topk_scores_TS = self.inner_indexer(
             idx_q_TIE,
             idx_k_TE,
@@ -234,8 +240,8 @@ class KimiSparseAttention(InnerAttention):
                 (kv_c_normed_TL[None, None], k_shared_TR[None, None]),
                 topk_indices_TS.unsqueeze(0),
                 sliding_window_size=0,
-                cu_seqlens=cu_seqlens,
-                cu_seqlens_k=cu_seqlens,
+                cu_seqlens=attention_metadata.cu_seq_q,
+                cu_seqlens_k=attention_metadata.cu_seq_k,
                 scale=scale,
                 impl=self.impl,
                 return_aux=AuxRequest(lse=aux_loss is not None),
@@ -264,6 +270,90 @@ class KimiSparseAttention(InnerAttention):
                 out_THV, spmd.get_local_type(q_THK), spmd.get_partition_spec(q_THK)
             )
         return out_THV
+
+
+class AllGatherKVKimiSparseAttention(
+    CPInnerAttention[
+        DeepSeekV4CompressedSparseAttentionMetadata,
+        DeepSeekV4CompressedSparseAttentionMetadata,
+    ],
+    KimiSparseAttention,
+):
+    """KimiSparseAttention with sharded queries and all-gathered latent and keys."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(CPInnerAttention.Config, KimiSparseAttention.Config):
+        reduce_dtype: Literal["float32", "bfloat16"] = "float32"
+        """Dtype of the backward reduce-scatter."""
+
+        def build_attention_metadata(
+            self,
+            positions: torch.Tensor,
+            *,
+            padding_mask: torch.Tensor | None = None,
+            max_num_documents: int | None = None,
+            max_context_length: int | None = None,
+        ) -> DeepSeekV4CompressedSparseAttentionMetadata:
+            metadata = KimiSparseAttention.Config.build_attention_metadata(
+                self,
+                positions,
+                padding_mask=padding_mask,
+                max_num_documents=max_num_documents,
+                max_context_length=max_context_length,
+            )
+            cu_seq = metadata.cu_seq_q
+            rows_T = torch.arange(
+                positions.shape[0], dtype=torch.int32, device=positions.device
+            )
+            documents_T = torch.searchsorted(cu_seq[1:], rows_T, right=True)
+            return replace(metadata, query_positions=rows_T - cu_seq[documents_T])
+
+    @staticmethod
+    def prepare_cp_metadata(
+        attention_metadata: DeepSeekV4CompressedSparseAttentionMetadata,
+        *,
+        permutation: torch.Tensor | None,
+    ) -> DeepSeekV4CompressedSparseAttentionMetadata:
+        if permutation is not None:
+            raise ValueError(
+                "AllGatherKVKimiSparseAttention requires contiguous token shards "
+                "without a permutation."
+            )
+        cp_group = spmd_mesh_group(MeshAxisName.CP)
+        if cp_group is None:
+            raise RuntimeError(
+                "CP metadata preparation requires an active multi-rank CP mesh axis."
+            )
+        query_positions = attention_metadata.query_positions
+        assert query_positions is not None
+        num_local_tokens = query_positions.shape[0] // cp_group.size()
+        start = dist.get_rank(cp_group) * num_local_tokens
+        end = start + num_local_tokens
+        return replace(
+            attention_metadata,
+            cu_seq_q=attention_metadata.cu_seq_q.clamp(min=start, max=end) - start,
+            query_positions=query_positions[start:end],
+        )
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self.reduce_dtype = TORCH_DTYPE_MAP[config.reduce_dtype]
+
+    def forward(
+        self,
+        q_THK: torch.Tensor,
+        kv_c_normed_TL: torch.Tensor,
+        k_shared_TR: torch.Tensor,
+        *,
+        idx_k_TE: torch.Tensor,
+        **kwargs,
+    ) -> torch.Tensor:
+        kv_c_normed_TL, k_shared_TR, idx_k_TE = cp_all_gather_tensors(
+            (kv_c_normed_TL, k_shared_TR, idx_k_TE), reduce_dtype=self.reduce_dtype
+        )
+        return KimiSparseAttention.forward(
+            self, q_THK, kv_c_normed_TL, k_shared_TR, idx_k_TE=idx_k_TE, **kwargs
+        )
 
 
 class KimiDSAAttention(KimiMLAAttention):
