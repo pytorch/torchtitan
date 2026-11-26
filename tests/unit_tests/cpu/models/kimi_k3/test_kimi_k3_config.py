@@ -6,18 +6,13 @@
 
 from typing import cast
 
-from torchtitan.config import apply_overrides, OverrideConfig
+from torchtitan.models.kimi_k3.attention_residual import TritonAttentionResidual
 from torchtitan.models.kimi_k3.model import KimiK3Model
-from torchtitan_recipes.overrides.kimi_attention_residual import TritonAttentionResidual
 from torchtitan_recipes.tests.models.kimi_k3 import kimi_k3_debugmodel
 
 
-_TRITON_ATTENTION_RESIDUAL = (
-    "torchtitan_recipes.overrides.kimi_attention_residual.triton_attention_residual"
-)
-
-
-def test_kimi_k3_enables_attention_residual_local_compile() -> None:
+def test_kimi_k3_attention_residual_defaults() -> None:
+    """The fused kernel is the default everywhere; the reference stays compiled."""
     config = kimi_k3_debugmodel()
     model_config = cast(KimiK3Model.Config, config.model)
 
@@ -29,18 +24,6 @@ def test_kimi_k3_enables_attention_residual_local_compile() -> None:
         "attention_residual",
         "mla_kv",
     ]
-
-
-def test_triton_attention_residual_override_replaces_all_configs() -> None:
-    config = kimi_k3_debugmodel()
-    model_config = cast(KimiK3Model.Config, config.model)
-
-    replacements = apply_overrides(
-        OverrideConfig(imports=[_TRITON_ATTENTION_RESIDUAL]),
-        config,
-    )
-
-    assert len(replacements) == len(model_config.layers) + 1
     assert isinstance(
         model_config.attention_residual,
         TritonAttentionResidual.Config,

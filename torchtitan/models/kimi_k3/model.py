@@ -13,9 +13,8 @@ import spmd_types as spmd
 import torch
 import torch_remat as remat
 
-from torchtitan.config.function import Function
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed.local_compile import local_compile, LocalCompileConfig
+from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import (
     annotate_input_spmd_types,
@@ -44,6 +43,7 @@ from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
 
 from .attention import KimiMLAAttention
+from .attention_residual import AttentionResidual, TritonAttentionResidual
 from .moe import KimiLatentMoE
 from .state_dict_adapter import KimiK3StateDictAdapter
 from .vision_encoder import KimiK3VisionEncoder
@@ -52,43 +52,6 @@ from .vision_encoder import KimiK3VisionEncoder
 # T = packed tokens, D = model dimension, C = projection channels, H = heads,
 # K = query/key head dimension, V = value head dimension,
 # N = attention-residual entries.
-
-
-class AttentionResidual(Function[torch.Tensor]):
-    """Configurable callable for Kimi K3 attention residual aggregation."""
-
-    @dataclass(kw_only=True, slots=True)
-    class Config(Function.Config):
-        pass
-
-    def __init__(self, config: Config) -> None:
-        pass
-
-    # N grows across attention-residual blocks, so keep one shape-polymorphic graph.
-    @local_compile("attention_residual", batch_invariant=True, dynamic=True)
-    def __call__(
-        self,
-        partial_block_TD: torch.Tensor | None,
-        block_residual_TND: torch.Tensor,
-        projection: Linear,
-        norm: RMSNorm,
-    ) -> torch.Tensor:
-        """Apply Kimi's block-level attention residual in FP32."""
-        assert norm.eps is not None
-
-        values_TND = (
-            block_residual_TND
-            if partial_block_TD is None
-            else torch.cat((block_residual_TND, partial_block_TD.unsqueeze(1)), dim=1)
-        )
-        values_float = values_TND.float()
-        variance = values_float.pow(2).mean(dim=-1, keepdim=True)
-        keys_TND = values_float * torch.rsqrt(variance + norm.eps)
-        score_weight_D = norm.weight.float() * projection.weight.squeeze(0).float()
-        scores_TN = (keys_TND * score_weight_D).sum(dim=-1)
-        probs_TN1 = torch.softmax(scores_TN, dim=-1).unsqueeze(-1)
-        output_TD = (probs_TN1 * values_float).sum(dim=1)
-        return output_TD.to(values_TND.dtype)
 
 
 class KimiK3TransformerBlock(TransformerBlock):
@@ -224,7 +187,7 @@ class KimiK3Model(Decoder):
         output_res_norm: RMSNorm.Config
         output_res_proj: Linear.Config
         attention_residual: AttentionResidual.Config = field(
-            default_factory=AttentionResidual.Config
+            default_factory=TritonAttentionResidual.Config
         )
         local_compile: LocalCompileConfig = field(
             default_factory=lambda: LocalCompileConfig(
