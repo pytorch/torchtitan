@@ -55,23 +55,30 @@ describe the released model.
 | Expert parallelism | Supported |
 | Pipeline parallelism | Supported |
 
-## Full-Scale Recipe
+## Full-Scale Recipes
 
-`torchtitan_recipes.models.kimi_k3` provides a text-only throughput recipe for
-the full 93-layer model at 4K sequence length. It runs the routed experts
-through Dist-MoE in MXFP8, keeps parameters, gradients and optimizer state in
-FP32, and uses DistMuon. Expert routing is forced round-robin, so the recipe
-measures throughput, not learned-router training.
+`torchtitan_recipes.models.kimi_k3` provides text-only throughput recipes for
+the full 93-layer model on GB300. They run the routed experts through Dist-MoE
+in MXFP8, run the attention, shared-expert, dense FFN, latent MoE and LM head
+projections in MXFP8, keep parameters, gradients and optimizer state in FP32,
+use DistMuon, and capture CUDA graphs (except the 1M recipe, which runs
+eagerly). Expert routing is forced round-robin, so the recipes measure
+throughput, not learned-router training. Every recipe trains on 65,536 tokens
+per GPU per update. Recipes with context parallelism (CP) use Ulysses for MLA
+and pass KDA state across CP ranks; FSDP then shards over FSDP x CP ranks.
+Recipes longer than 4K train on C4 joined into one full-length document per
+row.
 
-| Recipe | GPUs | PP / VPP / EP / FSDP | Routing | Tokens / update | Tokens/s/GPU | Model TFLOP/s/GPU |
-| --- | --- | --- | --- | ---: | ---: | ---: |
-| `kimi_k3_dist_moe_mxfp8_gb200_512` | 512 GB200 | 8 / 1 / 64 / 64 | Forced round-robin | 16.8M | 1,010 | 651 |
-| `kimi_k3_dist_moe_mxfp8_gb200_512` | 512 GB200 | 8 / 1 / 64 / 64 | Learned | 16.8M | 971 | 627 |
+| Recipe | GPUs | Layout | Tokens / update | Tokens/s/GPU | Model TFLOP/s/GPU |
+| --- | --- | --- | ---: | ---: | ---: |
+| `kimi_k3_dist_moe_mxfp8_gb300_512_4k` | 512 GB300 | PP4 / VPP2 / FSDP128 / EP64 | 33.55M | 1,850 | 1,164.8 |
+| `kimi_k3_dist_moe_mxfp8_gb300_512_16k` | 512 GB300 | FSDP512 / EP64 | 33.55M | 1,664 | 1,103.9 |
+| `kimi_k3_dist_moe_mxfp8_gb300_512_64k` | 512 GB300 | PP8 / VPP2 / CP8 / FSDP8 / EP64 | 33.55M | 1,394 | 1,076.4 |
+| `kimi_k3_dist_moe_mxfp8_gb300_512_256k` | 512 GB300 | CP16 / FSDP32 / EP64 | 33.55M | 892 | 1,076.0 |
+| `kimi_k3_dist_moe_mxfp8_gb300_512_1m` | 512 GB300 | CP32 / FSDP16 / EP64 | 33.55M | 378 | 1,113.2 |
 
-Throughput is the median of steady-state updates in a 12-update run. The first
-row was measured with this recipe. The learned-routing row keeps Kimi K3's
-default quantile-balanced router and raises the Dist-MoE scratch capacity
-factor from 1.0 to 2.0.
+Throughput is the median of updates 8-12 of a 12-update run, with
+`CUDA_DEVICE_MAX_CONNECTIONS=32` set in the launch environment.
 
 ## Numerical Parity
 
