@@ -316,15 +316,15 @@ class DeepSeekV4Model(MTPDecoder):
         # Only the last PP stage owns hc_head and norm.
         if self.norm is None:
             return h_TMD
-        h_TD = self._pre_lm_head_norm_and_gather(self.hc_head(h_TMD))
 
         if len(self.mtp_layers) == 0:
+            h_TD = self._pre_lm_head_norm_and_gather(self.hc_head(h_TMD))
             if self._skip_lm_head or self.lm_head is None:
                 return h_TD
             return self.lm_head(h_TD)
 
         assert mtp_input_valid_masks is not None
-        outputs = [h_TD] + self.mtp_forward(
+        mtp_outputs = self.mtp_forward(
             h_TMD,
             mtp_input_tokens,
             mtp_input_valid_masks,
@@ -333,6 +333,11 @@ class DeepSeekV4Model(MTPDecoder):
             padding_mask,
             aux_loss_denominators,
         )
+        # MTP consumes the pre-norm hidden state, so the final norm runs after
+        # the MTP pass: FSDP then gathers the norm/lm_head unit at the end
+        # instead of holding it unsharded through the MTP blocks.
+        h_TD = self._pre_lm_head_norm_and_gather(self.hc_head(h_TMD))
+        outputs = [h_TD] + mtp_outputs
         return tuple(
             self.lm_head(item) if self.lm_head is not None else item for item in outputs
         )

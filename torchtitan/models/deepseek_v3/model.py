@@ -164,7 +164,6 @@ class DeepSeekV3Model(MTPDecoder):
             )
 
         prev_depth_hidden = h
-        h = self._pre_lm_head_norm_and_gather(h)
 
         mtp_outputs = []
         for depth, (layer, depth_tokens, mtp_input_valid_mask) in enumerate(
@@ -199,6 +198,10 @@ class DeepSeekV3Model(MTPDecoder):
             )
             mtp_outputs.append(mtp_output)
 
+        # MTP consumes the pre-norm hidden state, so the final norm runs after
+        # the MTP pass: FSDP then gathers the norm/lm_head unit at the end
+        # instead of holding it unsharded through the MTP blocks.
+        h = self._pre_lm_head_norm_and_gather(h)
         outputs = (h, *mtp_outputs)
         if self._skip_lm_head:
             predictions = outputs
