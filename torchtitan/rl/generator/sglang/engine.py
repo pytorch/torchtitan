@@ -923,7 +923,7 @@ class _OutputCollector:
             topk_token_ids, topk_logprobs = None, None
             if partial_request.topk_logprobs:
                 # One list of k values per token. np.asarray raises on ragged rows, and the
-                # batcher checks one row per loss token.
+                # training batch builder checks one row per loss token.
                 topk_token_ids = np.asarray(
                     partial_request.topk_token_ids, dtype=np.int32
                 )

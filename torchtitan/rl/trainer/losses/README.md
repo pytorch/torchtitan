@@ -43,7 +43,7 @@ The controller then asks the generator for its top-k logprobs on every training 
 (validation requests get none) and the loss receives them as `[T, k]` inputs:
 
 ```
-generator (vLLM, SGLang)    batcher                          PolicyGradientLoss
+generator (vLLM, SGLang)    TrainingBatchBuilder             PolicyGradientLoss
   top-k ids, logprobs  -->    one row per loss token   -->     correction = sum_H c_v * log p_v
   [num_generated, k]          scattered to [T, k] on device    token_loss += A * correction
 ```
@@ -99,11 +99,11 @@ gradient    : B up, A down; C and D get none
 
 The kept set travels as the generator's top-k rows, with `k = top_k`: the top-`top_k` logprobs
 of `q_S` are `S` (at most `top_k` tokens) followed by -inf entries. The sampled token's
-logprob is `log q_S(y)`. The batcher hands the rows to the loss as `generator_kept_*`
-instead of `generator_topk_*`:
+logprob is `log q_S(y)`. The training batch builder hands the rows to the loss as
+`generator_kept_*` instead of `generator_topk_*`:
 
 ```
-generator                    batcher                         PolicyGradientLoss
+generator                    TrainingBatchBuilder            PolicyGradientLoss
   top-k rows of q_S     -->    one row per loss token   -->    log p_S over each kept set
   [num_gen, top_k], -inf       [T, top_k]                      score centering over S
 ```

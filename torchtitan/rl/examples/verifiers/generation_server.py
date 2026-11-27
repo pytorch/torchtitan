@@ -238,8 +238,8 @@ class GenerationServer(Configurable):
             return web.json_response(
                 {"error": f"session {session_id!r} has no rollout group"}, status=422
             )
-        # The batcher scores every token at the run's temperature, and replays kept sets only
-        # when the run samples with top-k/top-p.
+        # The training batch builder scores every token at the run's temperature, and replays
+        # kept sets only when the run samples with top-k/top-p.
         run_sampling = self.sampling_by_session[session_id]
         call_params = (sampling.temperature, sampling.top_k, sampling.top_p)
         run_params = (run_sampling.temperature, run_sampling.top_k, run_sampling.top_p)
