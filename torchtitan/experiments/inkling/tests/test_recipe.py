@@ -17,8 +17,18 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 
+from torchtitan.components.data import (
+    GrainDataLoader,
+    SingleDatasetConfig,
+    TextCollator,
+)
+from torchtitan.components.loss import IGNORE_INDEX
 from torchtitan.config import ConfigLoader
-from torchtitan.experiments.inkling import trainer as inkling_trainer
+from torchtitan.experiments.inkling import (
+    build_model_config,
+    trainer as inkling_trainer,
+)
+from torchtitan.experiments.inkling.data import InklingContextPackingConfig
 from torchtitan.trainer import Trainer
 from torchtitan_recipes.models.inkling import inkling_2_mini_lora
 
@@ -50,16 +60,23 @@ def _launch_config(
     *,
     steps: int = 10,
     seq_len: int = 8,
-):
+    **recipe_options,
+) -> inkling_trainer.InklingTrainer.Config:
     def spark():
         return inkling_2_mini_lora(
-            checkpoint=source, text=corpus, seq_len=seq_len, steps=steps
+            checkpoint=source,
+            text=corpus,
+            seq_len=seq_len,
+            steps=steps,
+            **recipe_options,
         )
 
     monkeypatch.setattr(sys.modules[__name__], "spark", spark, raising=False)
-    return ConfigLoader().load(
+    config = ConfigLoader().load(
         ["--module", __name__, "--config", "spark", "--output-dir", str(run)]
     )
+    assert isinstance(config, inkling_trainer.InklingTrainer.Config)
+    return config
 
 
 @pytest.mark.parametrize(
@@ -93,6 +110,41 @@ def test_resume_requires_original_checkpoint_contents(monkeypatch, inputs, chang
     with pytest.raises(ValueError, match="different checkpoint contents"):
         _launch_config(monkeypatch, relocated, corpus, run, steps=20).build()
     _launch_config(monkeypatch, *inputs, steps=20).build()
+
+
+def test_resume_binds_the_data_cursor_to_contexts_per_microbatch(monkeypatch, inputs):
+    monkeypatch.setattr(Trainer, "__init__", lambda self, config: None)
+    source, corpus, run = inputs
+    _launch_config(monkeypatch, *inputs, contexts_per_microbatch=2).build()
+    (run / "checkpoint" / "step-10").mkdir(parents=True)
+    _launch_config(monkeypatch, *inputs, steps=20, contexts_per_microbatch=2).build()
+    with pytest.raises(ValueError, match="different contexts_per_microbatch"):
+        _launch_config(monkeypatch, source, corpus, run, steps=20).build()
+
+    # Manifests from before batching support could only have come from B1 runs.
+    legacy_run = run.with_name("legacy")
+    _launch_config(monkeypatch, source, corpus, legacy_run).build()
+    manifest = legacy_run / "run-manifest.json"
+    saved = json.loads(manifest.read_bytes())
+    saved.pop("contexts_per_microbatch", None)
+    saved.pop("repeat", None)
+    manifest.write_text(json.dumps(saved), encoding="utf-8")
+    _launch_config(monkeypatch, source, corpus, legacy_run, steps=20).build()
+    with pytest.raises(ValueError, match="different contexts_per_microbatch"):
+        _launch_config(
+            monkeypatch, source, corpus, legacy_run, steps=20, contexts_per_microbatch=2
+        ).build()
+
+
+@pytest.mark.parametrize("repeat", [True, False])
+def test_resume_rejects_changed_repeat_policy(monkeypatch, inputs, repeat):
+    monkeypatch.setattr(Trainer, "__init__", lambda self, config: None)
+    config = _launch_config(monkeypatch, *inputs, contexts_per_microbatch=2)
+    config.dataloader.repeat = repeat
+    config.build()
+    config.dataloader.repeat = not repeat
+    with pytest.raises(ValueError, match="different repeat"):
+        config.build()
 
 
 @pytest.mark.parametrize("changed", ["corpus contents", "seq_len"])
@@ -137,21 +189,29 @@ def test_rejects_ambiguous_corpus_path(monkeypatch, inputs, literal, alternate):
     assert not (run / "run-manifest.json").exists()
 
 
-@pytest.mark.parametrize("change", ["shuffle", "packing", "filter"])
+@pytest.mark.parametrize("change", ["shuffle", "packing", "filter", "flat collation"])
 def test_resume_rejects_changed_document_order_or_packing(monkeypatch, inputs, change):
     monkeypatch.setattr(Trainer, "__init__", lambda self, config: None)
     _launch_config(monkeypatch, *inputs).build()
-    config = _launch_config(monkeypatch, *inputs, steps=20)
+    config = _launch_config(monkeypatch, *inputs, steps=20, contexts_per_microbatch=2)
+    dataloader = config.dataloader
+    assert isinstance(dataloader, GrainDataLoader.Config)
+    error = "document"
     if change == "shuffle":
-        config.dataloader.shuffle = True
+        dataloader.shuffle = True
     elif change == "filter":
-        packing = config.dataloader.dataset
-        config.dataloader.dataset = replace(
+        packing = dataloader.dataset
+        assert isinstance(packing, InklingContextPackingConfig)
+        assert isinstance(packing.dataset, SingleDatasetConfig)
+        dataloader.dataset = replace(
             packing, dataset=replace(packing.dataset, pre_filters=(lambda row: False,))
         )
+    elif change == "packing":
+        dataloader.max_num_documents = 2
     else:
-        config.dataloader.max_num_documents = 2
-    with pytest.raises(ValueError, match="document"):
+        dataloader.collator = TextCollator.Config()
+        error = "matching packing and collation"
+    with pytest.raises(ValueError, match=error):
         config.build()
 
 
@@ -186,6 +246,7 @@ def test_resume_rejects_noncanonical_checkpoint_folder(monkeypatch, inputs, fold
     monkeypatch.setattr(Trainer, "__init__", lambda self, config: None)
     _launch_config(monkeypatch, *inputs).build()
     config = _launch_config(monkeypatch, *inputs, steps=20)
+    assert config.checkpointer is not None
     config.checkpointer.folder = folder
     with pytest.raises(ValueError, match="run's checkpoint directory"):
         config.build()
@@ -208,8 +269,9 @@ def test_native_training_exports_only_from_verified_source(
 
     def init(trainer, config):
         model = torch.nn.Module()
-        model.attn = torch.nn.Module()
-        model.attn.lora_b = torch.nn.Linear(1, 1, bias=False)
+        attn = torch.nn.Module()
+        attn.lora_b = torch.nn.Linear(1, 1, bias=False)
+        model.attn = attn
         trainer.config = config
         trainer.engine = SimpleNamespace(num_completed_steps=0, model_parts=[model])
 
@@ -239,6 +301,118 @@ def test_native_training_exports_only_from_verified_source(
         assert export.is_dir()
         with pytest.raises(ValueError, match="Merged checkpoint already exists"):
             _launch_config(monkeypatch, *inputs).build()
+
+
+@pytest.mark.parametrize("contexts_per_microbatch", [0, -1, True, 1.5])
+def test_recipe_requires_positive_integer_contexts(inputs, contexts_per_microbatch):
+    source, corpus, _ = inputs
+    with pytest.raises(ValueError, match="contexts_per_microbatch.*positive integer"):
+        inkling_2_mini_lora(
+            checkpoint=source,
+            text=corpus,
+            contexts_per_microbatch=contexts_per_microbatch,
+        )
+
+
+def test_native_microbatch_preserves_context_rows_and_labels(monkeypatch, inputs):
+    source, corpus, _ = inputs
+    words = "one two three four five six seven eight nine ten eleven twelve".split()
+    # The first line crosses a microbatch boundary; subsequent lines have padding.
+    corpus.write_text(" ".join(words[:10]) + "\neleven\ntwelve\n", encoding="utf-8")
+    eos = len(words) + 1
+    tokenizer = Tokenizer(
+        WordLevel({"<PAD>": 0, **dict(zip(words, range(1, eos))), "<EOS>": eos})
+    )
+    tokenizer.pre_tokenizer = Whitespace()
+    tokenizer.save(str(source / "tokenizer.json"))
+    (source / "tokenizer_config.json").write_text(
+        json.dumps({"eos_token": "<EOS>"}), encoding="utf-8"
+    )
+
+    def build_loader(config: inkling_trainer.InklingTrainer.Config) -> GrainDataLoader:
+        assert isinstance(config.dataloader, GrainDataLoader.Config)
+        config.dataloader.repeat = False
+        return config.dataloader.build(
+            dp_world_size=1,
+            dp_rank=0,
+            tokenizer=config.tokenizer.build(tokenizer_path=config.hf_assets_path),
+            max_context_length=config.model.max_context_length,
+            num_tokens_per_microbatch=config.training.num_tokens_per_microbatch_per_dp_rank,
+        )
+
+    single = _launch_config(monkeypatch, *inputs, seq_len=4)
+    batched = _launch_config(monkeypatch, *inputs, seq_len=4, contexts_per_microbatch=2)
+    # Use pageable memory to exercise the CPU loader without needing an accelerator.
+    monkeypatch.setattr("torchtitan.components.data.collators.HAS_PIN_MEMORY", False)
+    single_loader, batched_loader = build_loader(single), build_loader(batched)
+    resumed_loader = build_loader(batched)
+    try:
+        singles, batches = iter(single_loader), iter(batched_loader)
+        first = next(batches)
+        resumed_loader.load_state_dict(batched_loader.state_dict())
+        second = next(batches)
+        resumed_batch = next(iter(resumed_loader))
+        torch.testing.assert_close(
+            resumed_batch.as_input_dict(), second.as_input_dict()
+        )
+        for batch, expected_labels in (
+            (first, [[2, 3, 4, 5], [6, 7, 8, 9]]),
+            (
+                second,
+                [
+                    [10, eos, IGNORE_INDEX, IGNORE_INDEX],
+                    [eos, IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX],
+                ],
+            ),
+        ):
+            rows = [next(singles).as_input_dict(), next(singles).as_input_dict()]
+            for key, val in batch.as_input_dict().items():
+                torch.testing.assert_close(val, torch.stack([row[key] for row in rows]))
+            expected = torch.tensor(expected_labels)
+            torch.testing.assert_close(batch.labels, expected)
+            torch.testing.assert_close(
+                batch.loss_token_counts, (expected != IGNORE_INDEX).sum()
+            )
+            torch.testing.assert_close(
+                batch.routing_token_counts,
+                (~batch.as_input_dict()["padding_mask"]).sum().unsqueeze(0),
+            )
+
+        tail = next(batches)
+        final_row = next(singles)
+        for key, val in tail.as_input_dict().items():
+            torch.testing.assert_close(val[0], final_row.as_input_dict()[key])
+        assert tail.labels[0, 0] == eos
+        assert (tail.labels[1] == IGNORE_INDEX).all()
+        assert tail.as_input_dict()["padding_mask"][1].all()
+        assert tail.loss_token_counts.item() == tail.routing_token_counts.item() == 1
+        with pytest.raises(StopIteration):
+            next(batches)
+        with pytest.raises(StopIteration):
+            next(singles)
+    finally:
+        for loader in (single_loader, batched_loader, resumed_loader):
+            loader.close()
+
+    model = build_model_config("debugmodel").build()
+    model.init_states()
+    tokens, labels, model_kwargs, loss_kwargs = model.preprocess_inputs(
+        tail.to_input_dict("cpu")
+    )
+    logits = model(tokens, **model_kwargs)
+    assert logits.shape[:2] == (2, 4)
+    loss, _ = batched.loss.build()(
+        logits, labels, global_loss_token_counts=tail.loss_token_counts, **loss_kwargs
+    )
+    expected_loss = (
+        sum(
+            torch.nn.functional.cross_entropy(row_logits, row_labels, reduction="sum")
+            for row_logits, row_labels in zip(logits, labels, strict=True)
+        )
+        / tail.loss_token_counts
+    )
+    torch.testing.assert_close(loss, expected_loss)
+    loss.backward()
 
 
 def test_recipe_tokenizer_preserves_hf_tokens_and_loads_generation_tags(

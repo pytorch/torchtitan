@@ -10,6 +10,7 @@ import logging
 import math
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -18,9 +19,15 @@ from torchtitan.components.data import (
     GrainDataLoader,
     HuggingFaceRandomAccessSource,
     SingleDatasetConfig,
+    TextCollator,
 )
 from torchtitan.components.data.loader import BaseDataLoader
 from torchtitan.components.data.text_datasets import TextProcessor
+from torchtitan.components.loss import CrossEntropyLoss, LossResult
+from torchtitan.experiments.inkling.data import (
+    InklingContextCollator,
+    InklingContextPackingConfig,
+)
 from torchtitan.experiments.inkling.state_dict_adapter import export_merged_checkpoint
 from torchtitan.tools import filesystem
 from torchtitan.trainer import Trainer
@@ -28,7 +35,9 @@ from torchtitan.trainer import Trainer
 logger = logging.getLogger(__name__)
 
 
-def _corpus_path(dataloader: BaseDataLoader.Config) -> Path:
+def _corpus_path(
+    dataloader: BaseDataLoader.Config, *, contexts_per_microbatch: int
+) -> Path:
     if isinstance(dataloader, GrainDataLoader.Config):
         if (
             dataloader.shuffle
@@ -36,7 +45,24 @@ def _corpus_path(dataloader: BaseDataLoader.Config) -> Path:
             or dataloader.max_num_documents != 1
         ):
             raise ValueError("Inkling requires one document per row in corpus order")
+        if contexts_per_microbatch == 1:
+            packing_type, collator_type = (
+                ConcatThenSplitPackingConfig,
+                TextCollator.Config,
+            )
+        else:
+            packing_type, collator_type = (
+                InklingContextPackingConfig,
+                InklingContextCollator.Config,
+            )
         packing = dataloader.dataset
+        if (
+            type(packing) is not packing_type
+            or type(dataloader.collator) is not collator_type
+        ):
+            raise ValueError(
+                "Inkling requires matching packing and collation for its context rows"
+            )
         if isinstance(packing, ConcatThenSplitPackingConfig) and isinstance(
             packing.dataset, SingleDatasetConfig
         ):
@@ -71,11 +97,37 @@ def _sha256(file: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+class InklingCrossEntropyLoss(CrossEntropyLoss):
+    """Apply token-normalized cross entropy across independent context rows."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(CrossEntropyLoss.Config):
+        pass
+
+    def __call__(
+        self,
+        pred: torch.Tensor,
+        labels: torch.Tensor,
+        global_loss_token_counts: torch.Tensor | None = None,
+        **kwargs: Any,
+    ) -> LossResult:
+        return super().__call__(
+            pred.flatten(0, -2), labels.flatten(), global_loss_token_counts, **kwargs
+        )
+
+
 class InklingTrainer(Trainer):
     """Check the run inputs before native resume and export the merged HF model."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(Trainer.Config):
+        @property
+        def contexts_per_microbatch(self) -> int:
+            return (
+                self.training.num_tokens_per_microbatch_per_dp_rank
+                // self.model.max_context_length
+            )
+
         def __post_init__(self) -> None:
             parallelism = self.parallelism
             if (
@@ -97,11 +149,24 @@ class InklingTrainer(Trainer):
                 )
             if self.training.steps < 1:
                 raise ValueError("training.steps must be positive")
+            num_tokens = self.training.num_tokens_per_microbatch_per_dp_rank
+            seq_len = self.model.max_context_length
             if (
-                self.training.num_tokens_per_microbatch_per_dp_rank
-                != self.model.max_context_length
+                type(seq_len) is not int
+                or seq_len < 1
+                or type(num_tokens) is not int
+                or num_tokens < seq_len
+                or num_tokens % seq_len
             ):
-                raise ValueError("Inkling requires one context per microbatch")
+                raise ValueError(
+                    "Inkling requires a positive whole number of contexts per microbatch"
+                )
+            if self.contexts_per_microbatch > 1 and not isinstance(
+                self.loss, InklingCrossEntropyLoss.Config
+            ):
+                raise ValueError(
+                    "Inkling multi-context microbatches require InklingCrossEntropyLoss"
+                )
             source = Path(self.hf_assets_path).resolve()
             if (
                 self.checkpointer is None
@@ -148,13 +213,16 @@ class InklingTrainer(Trainer):
         super().__init__(config)
 
     def _verify_inputs(self, config: Trainer.Config, *, allow_create: bool) -> None:
+        assert isinstance(config, self.Config)
         manifest_path = self._run / "run-manifest.json"
         exists = manifest_path.exists()
         if not exists and not allow_create:
             raise ValueError(
                 f"Cannot resume or export: missing run manifest in {self._run}"
             )
-        corpus = _corpus_path(config.dataloader)
+        corpus = _corpus_path(
+            config.dataloader, contexts_per_microbatch=config.contexts_per_microbatch
+        )
         if not corpus.is_file():
             raise ValueError(f"Corpus must be a local text file: {corpus}")
         source_contents = {
@@ -168,13 +236,20 @@ class InklingTrainer(Trainer):
             "checkpoint": source_contents,
             "corpus": _sha256(corpus),
             "seq_len": config.model.max_context_length,
+            "contexts_per_microbatch": config.contexts_per_microbatch,
+            "repeat": config.dataloader.repeat,
         }
         if exists:
             saved = json.loads(manifest_path.read_bytes())
+            # Old manifests were written only for single-context microbatches.
+            saved.setdefault("contexts_per_microbatch", 1)
+            saved.setdefault("repeat", True)
             for key, label in (
                 ("checkpoint", "checkpoint contents"),
                 ("corpus", "corpus contents"),
                 ("seq_len", "seq_len"),
+                ("contexts_per_microbatch", "contexts_per_microbatch"),
+                ("repeat", "repeat policy"),
             ):
                 if saved.get(key) != contents[key]:
                     raise ValueError(f"Run {self._run} is bound to different {label}")

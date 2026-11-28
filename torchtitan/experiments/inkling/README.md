@@ -70,14 +70,32 @@ Supply a UTF-8 corpus with one document per line. The example uses short
 contexts to exercise training on a single GB10, not to establish convergence
 or long-context capacity. The recipe uses the standard Trainer, Grain data
 loader, next-token cross entropy, optimizer, and distributed checkpointing.
+
+By default, each microbatch contains one context of length `seq_len`. Pass
+`contexts_per_microbatch=4` to `inkling_2_mini_lora` to process four contexts
+in one forward/backward, not four gradient accumulation iterations. Grain
+keeps each document or long-document chunk in a separate `[seq_len]` row,
+so short convolutions, attention, and loop messages cannot cross contexts.
+The loss is normalized over the valid next-token targets across all rows.
+
+For one pass over the corpus, set `config.dataloader.repeat = False` and
+use `steps=ceil(num_context_rows / contexts_per_microbatch)` with the default
+(one microbatch per step). Count context rows, not source lines, if long
+lines span multiple contexts. The final microbatch is padded to the configured
+shape without repeating documents or adding loss targets. For example, 1,382
+context rows at `contexts_per_microbatch=4` take 346 steps; the last microbatch
+contains two corpus rows and two ignored padding rows.
+
 Native checkpoints live in `$run/checkpoint`, separate from the source snapshot.
 They save the adapter and training state, not a second copy of the frozen model. Keep the source checkpoint for resume and allow about
 19 GiB of disk space per merged HF export. The trainer records the original
-snapshot and corpus contents and the sequence length in `run-manifest.json`.
-It verifies them before loading a native checkpoint and again before export.
-To continue training, use the same output directory, snapshot, corpus, and
-sequence length, and increase `steps` in the recipe. A step-qualified export
-leaves the previous result intact.
+snapshot and corpus contents, sequence length, and contexts per microbatch in
+`run-manifest.json`. It verifies them before loading a native checkpoint and
+again before export. To continue training, keep the output directory, snapshot,
+corpus, sequence length, and contexts per microbatch unchanged, and increase
+`steps`. Use a new output directory to change the number of contexts per
+microbatch. Older run manifests imply one context per microbatch. A
+step-qualified export leaves the previous result intact.
 
 ## Use the trained checkpoint in WarpDrive
 
