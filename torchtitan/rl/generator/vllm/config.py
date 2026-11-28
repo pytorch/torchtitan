@@ -109,7 +109,7 @@ class VLLMCudaGraphConfig:
         vLLM's Inductor compile with TorchTitan local compile.
 
         ``FULL`` with drafts (k > 0) needs vLLM's breakable CUDA graphs for the drafter
-        (``uses_breakable_cuda_graphs``; ``VLLMEngine`` turns them on):
+        (``VLLMEngine`` turns them on):
 
             verify-only step (every row verifies k drafts)   FULL verify graph
             step with prefill                                FULL mixed graph
@@ -185,11 +185,6 @@ class VLLMCudaGraphConfig:
                 sp_min_token_num=1 if enable_sequence_parallel else None,
             ),
         )
-
-    def uses_breakable_cuda_graphs(self, num_speculative_tokens: int) -> bool:
-        """``FULL`` with MTP drafts: the drafter's piecewise graphs run on vLLM's breakable
-        CUDA graphs (see ``get_vllm_compilation_config``)."""
-        return self.mode == "FULL" and num_speculative_tokens > 0
 
 
 def _default_capture_sizes(cap: int, max_decode_tokens: int) -> list[int]:

@@ -152,25 +152,25 @@ class TorchTitanGPUModelRunner(GPUModelRunner):
     def capture_model(self) -> int:
         """Check the graph modes drafts rely on, then capture.
 
-        mode            GDN with drafts must not run inside a piecewise graph: its piecewise
-                        capture has no metadata, so it would replay zeros. A requested FULL
-                        must stay FULL (vLLM lowers it when a backend lacks ALWAYS support)
+        mode            with drafts, a requested FULL must stay FULL (vLLM lowers it when a
+                        backend lacks ALWAYS support)
         drafter graphs  under a requested FULL, the drafter must be breakable, or it runs
                         eagerly; TorchTitanEagleProposer.dummy_run captures its graphs
+
+        No mode has piecewise target graphs: TorchTitan compiles with CompilationMode.NONE, so
+        vLLM lowers to FULL_DECODE_ONLY or NONE.
         """
-        drafts = self.uniform_decode_query_len > 1
-        if drafts and self._linear_attention_builders():
-            resolved_mode = self.compilation_config.cudagraph_mode
-            if resolved_mode.has_piecewise_cudagraphs() or (
-                self.requested_cudagraph_mode == CUDAGraphMode.FULL
-                and resolved_mode != CUDAGraphMode.FULL
-            ):
-                raise RuntimeError(
-                    f"GDN with drafts can't run under cudagraph_mode {resolved_mode} (requested "
-                    f"{self.requested_cudagraph_mode}): it must not run inside piecewise graphs, "
-                    "and a requested FULL must stay FULL. vLLM lowers FULL when an attention "
-                    "backend lacks AttentionCGSupport.ALWAYS"
-                )
+        resolved_mode = self.compilation_config.cudagraph_mode
+        if (
+            self.uniform_decode_query_len > 1
+            and self.requested_cudagraph_mode == CUDAGraphMode.FULL
+            and resolved_mode != CUDAGraphMode.FULL
+        ):
+            raise RuntimeError(
+                f"cuda_graph.mode='FULL' with drafts must stay FULL, but vLLM resolved it to "
+                f"{resolved_mode}. vLLM lowers FULL when an attention backend lacks "
+                "AttentionCGSupport.ALWAYS"
+            )
 
         drafter = getattr(self, "drafter", None)
         if (
