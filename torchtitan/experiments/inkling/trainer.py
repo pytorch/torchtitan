@@ -126,7 +126,9 @@ class InklingTrainer(Trainer):
                 raise ValueError(
                     "The native and source checkpoint trees must be disjoint"
                 )
-            if native_checkpoint != run / "checkpoint":
+            if self.checkpointer.folder != "checkpoint" or native_checkpoint != (
+                run / "checkpoint"
+            ):
                 raise ValueError("Inkling requires the run's checkpoint directory")
 
     def __init__(self, config: Config) -> None:

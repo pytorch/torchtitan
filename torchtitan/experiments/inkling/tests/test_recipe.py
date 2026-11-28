@@ -177,11 +177,12 @@ def test_resume_rejects_source_inside_retained_steps(monkeypatch, inputs):
         _launch_config(monkeypatch, relocated, corpus, run).build()
 
 
-def test_resume_rejects_another_runs_checkpoint_folder(monkeypatch, inputs):
+@pytest.mark.parametrize("folder", ["other-run/checkpoint", "missing/../checkpoint"])
+def test_resume_rejects_noncanonical_checkpoint_folder(monkeypatch, inputs, folder):
     monkeypatch.setattr(Trainer, "__init__", lambda self, config: None)
     _launch_config(monkeypatch, *inputs).build()
     config = _launch_config(monkeypatch, *inputs, steps=20)
-    config.checkpointer.folder = "other-run/checkpoint"
+    config.checkpointer.folder = folder
     with pytest.raises(ValueError, match="run's checkpoint directory"):
         config.build()
 
