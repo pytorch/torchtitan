@@ -85,9 +85,10 @@ class TorchTitanLinearAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     threshold (1 + k with drafts, else 1).
     """
 
-    # TODO: with the move to vLLM's V2 model runner (pytorch/torchtitan#5956), drop the subclass if V2
-    # passes draft counts to any builder that asks. V1 passes them only to known builder classes
-    # (GPUModelRunner._build_attention_metadata).
+    # TODO: drop the subclass once vLLM passes the draft and accepted counts to any builder that
+    # asks for them. Both of vLLM's runners pass them only to vLLM's own builder classes: V1 in
+    # GPUModelRunner._build_attention_metadata, V2 in MambaHybridAttnMetadata.get_extra_attn_kwargs
+    # (vLLM main). No vLLM issue filed yet.
 
     supports_update_block_table = True
 
