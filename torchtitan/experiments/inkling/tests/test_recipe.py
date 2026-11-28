@@ -74,8 +74,9 @@ def _launch_config(
 )
 def test_single_device_recipe_rejects_fsdp_options(monkeypatch, inputs, option, value):
     config = _launch_config(monkeypatch, *inputs)
+    setattr(config.parallelism, option, value)
     with pytest.raises(ValueError, match="Inkling does not support FSDP"):
-        replace(config, parallelism=replace(config.parallelism, **{option: value}))
+        config.build()
 
 
 @pytest.mark.parametrize("changed", _SOURCE_FILES)
