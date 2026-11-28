@@ -62,6 +62,19 @@ def _launch_config(
     )
 
 
+@pytest.mark.parametrize(
+    "option", ["fsdp_enable_cpu_offloading", "fsdp_defer_gradient_reduction"]
+)
+def test_single_device_recipe_rejects_fsdp_options(monkeypatch, inputs, option):
+    config = _launch_config(monkeypatch, *inputs)
+    with pytest.raises(ValueError, match="Inkling does not support FSDP"):
+        replace(
+            config,
+            debug=replace(config.debug, distinct_seed_mesh_axes=["pp", "dp_shard"]),
+            parallelism=replace(config.parallelism, **{option: True}),
+        )
+
+
 @pytest.mark.parametrize("changed", _SOURCE_FILES)
 def test_resume_requires_original_checkpoint_contents(monkeypatch, inputs, changed):
     monkeypatch.setattr(Trainer, "__init__", lambda self, config: None)

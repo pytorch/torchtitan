@@ -78,6 +78,13 @@ class InklingTrainer(Trainer):
     class Config(Trainer.Config):
         def __post_init__(self) -> None:
             Trainer.Config.__post_init__(self)
+            if (
+                self.parallelism.fsdp_enable_cpu_offloading
+                or self.parallelism.fsdp_defer_gradient_reduction
+            ):
+                raise ValueError(
+                    "Inkling does not support FSDP offloading or deferred gradient reduction"
+                )
             if self.create_seed_checkpoint:
                 raise ValueError("Inkling does not support seed checkpoints")
             if self.override.imports:
