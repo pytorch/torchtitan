@@ -14,10 +14,11 @@ import torch
 from torch import nn
 from torch.distributed.tensor import DTensor
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.forward_context import BatchDescriptor
+from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
+from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.spec_decode.eagle import EagleProposer
 from vllm.v1.worker import gpu_model_runner as vllm_gpu_model_runner
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
@@ -114,6 +115,28 @@ class TorchTitanGPUModelRunner(GPUModelRunner):
 
     # The last step's accepted-token count per request, kept by _update_states for _prepare_inputs.
     _accepted_counts_by_request: dict[str, int] | None = None
+
+    @staticmethod
+    def kv_connector_no_forward(
+        scheduler_output: SchedulerOutput, vllm_config: VllmConfig
+    ) -> ModelRunnerOutput:
+        transfer = vllm_config.kv_transfer_config
+        if transfer is None or transfer.kv_connector != "MooncakeStoreConnector":
+            return GPUModelRunner.kv_connector_no_forward(scheduler_output, vllm_config)
+
+        # TODO(acisseJZhong): vLLM's kv_connector_no_forward passes
+        # wait_for_save=False (https://github.com/vllm-project/vllm/issues/69805),
+        # so Mooncake never submits finish-time saves
+        # (e.g. hybrid tails pinned after the last forward) scheduled on a step
+        # without a forward. Submit them before get_finished, as on forward
+        # steps: get_finished retires the ledger of finished requests that have
+        # no queued save job.
+        with (
+            set_forward_context(None, vllm_config),
+            GPUModelRunner.maybe_get_kv_connector_output(scheduler_output) as output,
+        ):
+            pass
+        return ModelRunnerOutput.with_kv_conn_output_only(output)
 
     def load_model(self, load_dummy_weights: bool = False) -> None:
         super().load_model(load_dummy_weights)
@@ -239,7 +262,8 @@ class TorchTitanGPUModelRunner(GPUModelRunner):
         if self._accepted_counts_by_request is not None:
             # Put back the accepted-token counts kept in _update_states: preprocess_mamba and GDN's verify rows
             # start from the state at offset count - 1. A row that didn't sample in the last step (new, re-added,
-            # a prefill in progress) has count 1.
+            # a prefill in progress) has count 1. In align mode, execute_model copies these CPU counts to the GPU
+            # after preprocess_mamba and before the builders read them.
             counts = self.input_batch.num_accepted_tokens_cpu
             last_step_rows = self.input_batch.prev_req_id_to_index or {}
             for row, req_id in enumerate(self.input_batch.req_ids):
@@ -393,7 +417,8 @@ class TorchTitanEagleProposer(EagleProposer):
 
     # TODO: drop the two overrides below once vLLM's drafter can ask the target for its
     # embedding and lm_head, as SGLang's `get_embed_and_head` does. vLLM finds them by HF
-    # attribute names, which TorchTitan's model doesn't have. No vLLM issue filed yet.
+    # attribute names, which TorchTitan's model doesn't have. vLLM feature request:
+    # https://github.com/felipemello1/vllm/issues/5
 
     def _maybe_share_embeddings(self, target_language_model: nn.Module) -> None:
         _alias_draft_weight(
