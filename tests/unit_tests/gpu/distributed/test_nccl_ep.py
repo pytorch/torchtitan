@@ -7,6 +7,7 @@
 import gc
 import importlib.util
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -208,3 +209,46 @@ def test_dispatcher_fullgraph_and_changing_route_training(tmp_path, top_k):
         nprocs=4,
         join=True,
     )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA graphs",
+)
+def test_async_exchange_reuses_input_after_wait_under_capture():
+    pytest.importorskip("torch.distributed._token_switch")
+    from torch.distributed._functional_collectives import wait_tensor
+    from torchtitan.distributed import nccl_ep
+
+    side = torch.cuda.Stream()
+    buffer = SimpleNamespace(stream=side)
+    handle = SimpleNamespace(
+        lease=SimpleNamespace(pool=SimpleNamespace(buffer=buffer)),
+        native=lambda: None,
+    )
+    example = torch.ones(512, device="cuda")
+    outputs = (torch.empty_like(example), torch.empty_like(example))
+
+    def exchange(handle, source, first, second):
+        first.copy_(source)
+        second.copy_(source)
+
+    nccl_ep._start_exchange(handle, exchange, (example, *outputs), outputs)
+    for output in outputs:
+        wait_tensor(output)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        source = example.clone()
+        source_ptr = source.data_ptr()
+        nccl_ep._start_exchange(handle, exchange, (source, *outputs), outputs)
+        del source
+        for output in outputs:
+            wait_tensor(output)
+        replacement = torch.empty_like(example)
+        replacement.zero_()
+
+    assert replacement.data_ptr() == source_ptr
+    graph.replay()
+    for output in outputs:
+        torch.testing.assert_close(output, example, rtol=0, atol=0)

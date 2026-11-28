@@ -1242,7 +1242,7 @@ class NCCLEPTokenDispatcher(BaseEPTokenDispatcher):
                 % self.num_experts
             )
             slots = self._nccl_ep.RoutingSlots(
-                buffer.switch,
+                buffer,
                 ids_TK,
                 num_local_experts,
                 group=ep_group,

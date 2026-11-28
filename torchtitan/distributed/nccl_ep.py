@@ -10,20 +10,20 @@ import os
 import threading
 import weakref
 from dataclasses import dataclass
+from functools import cached_property
 
 import torch
 from torch.distributed._functional_collectives import wait_tensor
 
-# TODO: These private TokenSwitch ops come from
-# https://github.com/pytorch/pytorch/pull/204973 (BF16) and
-# https://github.com/pytorch/pytorch/pull/204974 (the quantized dispatch, whose
-# side channel carries source-row identity bytes next to BF16 rows). Switch to
-# public APIs once torch.distributed._token_switch exposes them.
+# TODO: Use public TokenSwitch bindings and allocation helpers when exposed
+# (https://github.com/pytorch/pytorch/pull/204973 and
+# https://github.com/pytorch/pytorch/pull/204974).
 from torch.distributed._token_switch import (
-    _combine_async_op,
-    _combine_backward_async_op,
-    _dispatch_backward_async_op,
-    _dispatch_quantized_async_op,
+    _combine_backward_sync_fake,
+    _combine_sync_fake,
+    _dispatch_backward_sync_fake,
+    _dispatch_quantized_sync_fake,
+    _import_nccl_ep,
     _NCCLEPObject,
     TokenSwitchNCCL,
 )
@@ -60,6 +60,10 @@ class _Buffer:
             hidden_dim * 2 + 16 * (top_k + 1),
             ht_flow=ht_flow,
         )
+
+    @cached_property
+    def stream(self):
+        return torch.cuda.Stream()
 
 
 def acquire_buffer(
@@ -99,8 +103,8 @@ def release_buffer(buffer):
 class RoutingSlots:
     """Retain independent native mappings through backward and graph teardown."""
 
-    def __init__(self, switch, ids, num_local_experts, *, group, alignment=32):
-        self.switch = switch
+    def __init__(self, buffer, ids, num_local_experts, *, group, alignment=32):
+        self.buffer = buffer
         self.group = group
         self.num_local_experts = num_local_experts
         self.alignment = alignment
@@ -111,7 +115,7 @@ class RoutingSlots:
 
     def _create(self, ids, layout, per_expert_token_counts=None):
         # Collective: creating a handle also runs the routing update.
-        routing = self.switch.create_routing(
+        routing = self.buffer.switch.create_routing(
             ids,
             per_expert_token_counts,
             layout=layout,
@@ -190,6 +194,148 @@ def _leased_native(routing, slots, index):
     return native
 
 
+class _SideStreamWork(torch.distributed.Work):
+    """Hold an exchange's buffers and routing until its launch stream rejoins."""
+
+    def __init__(self, done, launch_stream, held):
+        super().__init__()
+        self.done = done
+        self.launch_stream = launch_stream
+        self.held = held
+
+    def wait(self, timeout=None):
+        waiting_stream = torch.cuda.current_stream(self.launch_stream.device)
+        waiting_stream.wait_event(self.done)
+        if self.held and waiting_stream != self.launch_stream:
+            # The launch stream owns the output allocations and local copies.
+            self.launch_stream.wait_event(self.done)
+        self.held = ()
+        return True
+
+
+def _start_exchange(handle, sync_exchange, args, outputs):
+    launch_stream = torch.cuda.current_stream()
+    side = handle.lease.pool.buffer.stream
+    if side == launch_stream:
+        raise RuntimeError(
+            "NCCL EP side stream is the current stream; the exchange would not overlap."
+        )
+    native = handle.native()
+    side.wait_stream(launch_stream)
+    try:
+        with torch.cuda.stream(side):
+            sync_exchange(native, *args)
+        done = torch.cuda.Event()
+        done.record(side)
+        # Keep the tensors and routing lease alive through the launch stream join.
+        work = _SideStreamWork(done, launch_stream, (handle, *args))
+        for output in outputs:
+            if output is not None:
+                # TODO: Expose completion registration for custom ops so this
+                # bridge can use a public API
+                # (https://github.com/pytorch/pytorch/pull/204972).
+                torch._C._distributed_c10d._register_work(output, work)
+    except BaseException:
+        launch_stream.wait_stream(side)
+        raise
+
+
+@torch.library.custom_op(
+    "nccl_ep::dispatch_quantized_async",
+    mutates_args=(),
+    schema=(
+        "(torch.distributed._token_switch._NCCLEPObject handle, Tensor tokens, "
+        "Tensor scales, Tensor topk_weights, SymInt capacity, str layout, "
+        "*, bool initialize_tokens=True) -> (Tensor, Tensor, Tensor?, Tensor)"
+    ),
+)
+def _dispatch_quantized_async_op(
+    handle, tokens, scales, topk_weights, capacity, layout, *, initialize_tokens=True
+):
+    outputs = _dispatch_quantized_sync_fake(
+        handle,
+        tokens,
+        scales,
+        topk_weights,
+        capacity,
+        layout,
+        initialize_tokens=initialize_tokens,
+    )
+    received, weights, ids, received_scales = outputs
+    _start_exchange(
+        handle,
+        _import_nccl_ep()._nccl_ep_dispatch_quantized,
+        (tokens, scales, topk_weights, received, received_scales, weights, ids),
+        outputs,
+    )
+    return outputs
+
+
+@torch.library.custom_op("nccl_ep::combine_async", mutates_args=())
+def _combine_async_op(
+    handle: _NCCLEPObject, expert_tokens: torch.Tensor, num_tokens: int, capacity: int
+) -> torch.Tensor:
+    output = _combine_sync_fake(handle, expert_tokens, num_tokens, capacity)
+    _start_exchange(
+        handle,
+        _import_nccl_ep()._nccl_ep_combine,
+        (expert_tokens.contiguous(), output),
+        (output,),
+    )
+    return output
+
+
+@torch.library.custom_op("nccl_ep::dispatch_backward_async", mutates_args=())
+def _dispatch_backward_async_op(
+    handle: _NCCLEPObject,
+    grad_tokens: torch.Tensor,
+    capacity: int,
+    *,
+    initialize_tokens: bool = True,
+) -> torch.Tensor:
+    output = _dispatch_backward_sync_fake(
+        handle, grad_tokens, capacity, initialize_tokens=initialize_tokens
+    )
+    _start_exchange(
+        handle,
+        _import_nccl_ep()._nccl_ep_dispatch_backward,
+        (grad_tokens.contiguous(), output),
+        (output,),
+    )
+    return output
+
+
+@torch.library.custom_op("nccl_ep::combine_backward_async", mutates_args=())
+def _combine_backward_async_op(
+    handle: _NCCLEPObject,
+    grad_tokens: torch.Tensor,
+    grad_topk_weights: torch.Tensor,
+    num_tokens: int,
+    top_k: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    outputs = _combine_backward_sync_fake(
+        handle, grad_tokens, grad_topk_weights, num_tokens, top_k
+    )
+    _start_exchange(
+        handle,
+        _import_nccl_ep()._nccl_ep_combine_backward,
+        (grad_tokens.contiguous(), grad_topk_weights.contiguous(), *outputs),
+        outputs,
+    )
+    return outputs
+
+
+for _op, _fake in (
+    (_dispatch_quantized_async_op, _dispatch_quantized_sync_fake),
+    (_combine_async_op, _combine_sync_fake),
+    (_dispatch_backward_async_op, _dispatch_backward_sync_fake),
+    (_combine_backward_async_op, _combine_backward_sync_fake),
+):
+    _op.register_fake(_fake)
+    # Exchanges share native state without data edges and cannot be rematerialized.
+    _op.register_effect(torch.library.EffectType.ORDERED)
+
+
 @torch.library.custom_op(
     "nccl_ep::prepare_deferred_routing",
     mutates_args=(),
@@ -204,7 +350,7 @@ def _prepare_routing(ids, pool, num_local_experts):
     index, routing, updated = slots.acquire(ids.contiguous(), "expert_major")
     try:
         if not updated:
-            routing = slots.switch.update_routing(routing, ids.contiguous())
+            routing = slots.buffer.switch.update_routing(routing, ids.contiguous())
         return _leased_native(routing, slots, index)
     except BaseException:
         slots.release(index)
@@ -228,7 +374,7 @@ def _prepare_scanned_routing(ids, pool, num_local_experts):
     )
     try:
         if not updated:
-            routing = slots.switch.update_routing(
+            routing = slots.buffer.switch.update_routing(
                 routing, ids.contiguous(), per_expert_token_counts=counts_e
             )
         return _leased_native(routing, slots, index), counts_e

@@ -89,6 +89,14 @@ This explicit policy changes rematerialization and must be qualified for the
 selected recipe; it does not reproduce the historical default save-policy patch
 merely by selecting the dispatcher.
 
+## Asynchronous exchange
+
+TorchTitan launches the synchronous TokenSwitch bindings on a side stream per
+NCCL EP buffer. Each exchange allocates its outputs on the launch stream and
+keeps the routing lease and buffers alive until `wait_tensor` joins completion
+to the launch and consumer streams. Callers that allocate inputs on another
+stream must order their reuse on that stream after the exchange completes.
+
 This integration requires matching PyTorch TokenSwitch compiler, routing,
 quantized-dispatch side channel and native lifetime support. The unmodified
 PyTorch main interface alone does not supply those APIs. Current-main numerical and GPU

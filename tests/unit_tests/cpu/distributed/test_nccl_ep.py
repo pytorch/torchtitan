@@ -39,9 +39,33 @@ class _Switch:
         return _routing(ids, routing.layout, routing.handle)
 
 
+def test_side_stream_wait_joins_launch_stream_before_releasing_buffers(monkeypatch):
+    waits = []
+    done = object()
+    launch_stream = SimpleNamespace(
+        device=torch.device("cuda"),
+        wait_event=lambda event: waits.append(("launch", event)),
+    )
+    waiting_stream = SimpleNamespace(
+        wait_event=lambda event: waits.append(("wait", event))
+    )
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: waiting_stream)
+    held = (object(),)
+    work = nccl_ep._SideStreamWork(done, launch_stream, held)
+
+    assert work.wait()
+    assert waits == [("wait", done), ("launch", done)]
+    assert work.held == ()
+    assert work.wait()
+    assert waits == [("wait", done), ("launch", done), ("wait", done)]
+
+
 def test_routing_lease_and_generation():
     pool = nccl_ep.RoutingSlots(
-        _Switch(), torch.zeros(4, 1, dtype=torch.int64), 1, group=None
+        SimpleNamespace(switch=_Switch()),
+        torch.zeros(4, 1, dtype=torch.int64),
+        1,
+        group=None,
     )
     opaque = _NCCLEPObject(pool)
     native = nccl_ep._prepare_routing(torch.zeros(4, 1, dtype=torch.int64), opaque, 1)
@@ -73,7 +97,9 @@ def test_each_prepare_runs_one_collective_update():
             return super().update_routing(routing, ids)
 
     ids = torch.zeros(4, 1, dtype=torch.int64)
-    pool = nccl_ep.RoutingSlots(_CountingSwitch(), ids, 1, group=None)
+    pool = nccl_ep.RoutingSlots(
+        SimpleNamespace(switch=_CountingSwitch()), ids, 1, group=None
+    )
     opaque = _NCCLEPObject(pool)
     calls.clear()
     first = nccl_ep._prepare_routing(ids, opaque, 1)
@@ -86,7 +112,7 @@ def test_each_prepare_runs_one_collective_update():
 
 def test_capture_reserves_total_demand_not_only_eager_peak():
     ids = torch.zeros(4, 1, dtype=torch.int64)
-    pool = nccl_ep.RoutingSlots(_Switch(), ids, 1, group=None)
+    pool = nccl_ep.RoutingSlots(SimpleNamespace(switch=_Switch()), ids, 1, group=None)
     plan = NCCLEPRoutingCapturePlan()
     with plan.observe():
         for _ in range(3):
@@ -336,7 +362,7 @@ def test_native_scan_order_is_verified_before_sort_bypass(ordered):
 
 def test_routing_slots_keep_layouts_separate():
     ids = torch.zeros(4, 1, dtype=torch.int64)
-    pool = nccl_ep.RoutingSlots(_Switch(), ids, 1, group=None)
+    pool = nccl_ep.RoutingSlots(SimpleNamespace(switch=_Switch()), ids, 1, group=None)
     index, routing, _ = pool.acquire(ids, "flat")
     assert index == 1
     assert routing.layout == "flat"
@@ -349,7 +375,7 @@ def test_routing_slots_keep_layouts_separate():
 
 def test_raw_capture_rejected_before_routing_slot_acquisition(monkeypatch):
     ids = SimpleNamespace(shape=torch.Size([4, 1]), is_cuda=True)
-    pool = nccl_ep.RoutingSlots(_Switch(), ids, 1, group=None)
+    pool = nccl_ep.RoutingSlots(SimpleNamespace(switch=_Switch()), ids, 1, group=None)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     with pytest.raises(RuntimeError, match="routing capture plan owner"):
         pool.acquire(ids, "expert_major")
