@@ -43,9 +43,10 @@ def spark():
         Path.home() / ".cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini"
         / "snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
     )
-    return inkling_2_mini_lora(
+    config = inkling_2_mini_lora(
         checkpoint=checkpoint, text=Path("train.txt"), seq_len=8, steps=10
     )
+    return config
 ```
 
 ```bash
@@ -53,6 +54,17 @@ run="$HOME/checkpoints/inkling-query-lora"
 .venv/bin/torchrun --standalone --nproc-per-node=1 \
   --module torchtitan.train --module inkling_run --config spark --output-dir "$run"
 ```
+
+To compile expert activation quantization on a single Spark, add this line in
+`spark()` before `return config`:
+
+```python
+config.model.local_compile.regions = ["inkling_quantize_input"]
+```
+
+An empty list leaves quantization eager. This does not change the attention
+backend. Use separate output directories to compare eager and compiled runs;
+otherwise training can resume the previous run.
 
 Supply a UTF-8 corpus with one document per line. The example uses short
 contexts to exercise training on a single GB10, not to establish convergence

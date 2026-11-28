@@ -16,6 +16,7 @@ from typing import Literal
 import torch
 from torch.nn import functional as F
 
+from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.base.module import Module
 
 
@@ -43,6 +44,12 @@ def _decode(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     )
 
 
+@local_compile(
+    "inkling_quantize_input",
+    batch_invariant=False,
+    # NVFP4's four-over-six choice depends on FP32 division rounding near ties.
+    options={"emulate_precision_casts": True, "eager_numerics.division_rounding": True},
+)
 def _quantize_input(
     x_RI: torch.Tensor, nvfp4: bool
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
