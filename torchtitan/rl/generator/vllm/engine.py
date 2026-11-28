@@ -398,8 +398,6 @@ class VLLMEngine(GenerationEngine):
                     "kv_cache_dtype='fp8' is untested with sliding-window attention, but "
                     f"(layer, window) {windowed_layers[:2]} use one; set kv_cache_dtype='auto'"
                 )
-        if config.cuda_graph.uses_breakable_cuda_graphs(config.num_speculative_tokens):
-            _enable_breakable_cuda_graphs()
         if config.num_speculative_tokens > 0 and vision_processor is not None:
             # TODO: vLLM's drafter reads the image token id from the target's config
             # (SpecDecodeBaseProposer.load_model); support vision models once tested.
@@ -427,6 +425,9 @@ class VLLMEngine(GenerationEngine):
             batch_invariant=debug.batch_invariant,
             model_state_dict_load_mode=model_state_dict_load_mode,
             vision_processor=vision_processor,
+            # FULL with drafts: the drafter's piecewise graphs (see get_vllm_compilation_config).
+            breakable_cuda_graphs=config.num_speculative_tokens > 0
+            and config.cuda_graph.mode == "FULL",
         )
         self._vision_processor: VisionProcessor | None = (
             vision_processor.build() if vision_processor is not None else None
@@ -490,9 +491,13 @@ class VLLMEngine(GenerationEngine):
         batch_invariant: bool,
         model_state_dict_load_mode: ModelStateDictLoadMode,
         vision_processor: VisionProcessor.Config | None,
+        breakable_cuda_graphs: bool,
     ) -> None:
-        """Process-wide vLLM setup before the engine build: register the TorchTitan model
-        and config parser with vLLM, and select vLLM's model runner."""
+        """Process-wide vLLM setup before the engine build: turn on breakable CUDA graphs if
+        asked, register the TorchTitan model and config parser with vLLM, and select vLLM's
+        model runner."""
+        if breakable_cuda_graphs:
+            _enable_breakable_cuda_graphs()
         register_to_vllm(
             model,
             parallelism=parallelism,

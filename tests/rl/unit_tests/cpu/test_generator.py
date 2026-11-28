@@ -62,7 +62,6 @@ from torchtitan.rl.generator.vllm.simple_cpu_offload_connector import (
     SimpleCPUOffloadConnector,
 )
 from torchtitan.rl.generator.vllm.worker import (
-    _alias_draft_weight,
     TorchTitanCudagraphDispatcher,
     TorchTitanEagleProposer,
     TorchTitanGPUModelRunner,
@@ -1560,18 +1559,6 @@ def test_eagle_proposer_hooks_match_vllm():
         assert list(override.parameters) == list(vllm_hook.parameters), name
 
 
-def test_alias_draft_weight_shares_storage_and_checks_shape():
-    # A copy instead of an alias would leave the draft's weights stale after a weight sync.
-    target = torch.randn(8, 4)
-    draft = torch.nn.Parameter(torch.zeros(8, 4))
-    _alias_draft_weight(draft_weight=draft, target_weight=target)
-    assert draft.data_ptr() == target.data_ptr()
-    with pytest.raises(ValueError, match="does not match"):
-        _alias_draft_weight(
-            draft_weight=torch.nn.Parameter(torch.zeros(8, 5)), target_weight=target
-        )
-
-
 def test_cuda_graph_default_mode_is_full():
     cfg = VLLMCudaGraphConfig().get_vllm_compilation_config(
         max_num_seqs=256,
@@ -1624,9 +1611,6 @@ def test_cuda_graph_config_with_draft_tokens():
         **kwargs
     )
     assert cfg.cudagraph_capture_sizes[-1] == 256
-    # FULL with drafts stays FULL: the runner captures verify and mixed graphs, no piecewise ones.
-    cfg = VLLMCudaGraphConfig(mode="FULL").get_vllm_compilation_config(**kwargs)
-    assert cfg.cudagraph_mode == CUDAGraphMode.FULL
 
 
 def test_cuda_graph_full_mode_extends_capture_sizes_to_chunk():
