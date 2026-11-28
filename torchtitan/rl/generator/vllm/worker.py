@@ -262,7 +262,8 @@ class TorchTitanGPUModelRunner(GPUModelRunner):
         if self._accepted_counts_by_request is not None:
             # Put back the accepted-token counts kept in _update_states: preprocess_mamba and GDN's verify rows
             # start from the state at offset count - 1. A row that didn't sample in the last step (new, re-added,
-            # a prefill in progress) has count 1.
+            # a prefill in progress) has count 1. In align mode, execute_model copies these CPU counts to the GPU
+            # after preprocess_mamba and before the builders read them.
             counts = self.input_batch.num_accepted_tokens_cpu
             last_step_rows = self.input_batch.prev_req_id_to_index or {}
             for row, req_id in enumerate(self.input_batch.req_ids):
@@ -416,7 +417,8 @@ class TorchTitanEagleProposer(EagleProposer):
 
     # TODO: drop the two overrides below once vLLM's drafter can ask the target for its
     # embedding and lm_head, as SGLang's `get_embed_and_head` does. vLLM finds them by HF
-    # attribute names, which TorchTitan's model doesn't have. No vLLM issue filed yet.
+    # attribute names, which TorchTitan's model doesn't have. vLLM feature request:
+    # https://github.com/felipemello1/vllm/issues/5
 
     def _maybe_share_embeddings(self, target_language_model: nn.Module) -> None:
         _alias_draft_weight(

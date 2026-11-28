@@ -394,7 +394,7 @@ def register_to_vllm(
                 # vLLM parses the MTP draft's config with the target's config_format. The
                 # draft is vLLM's own model (e.g. Qwen3_5MTP), so it needs the checkpoint's.
                 # TODO: drop once vLLM's SpeculativeConfig takes a draft config_format.
-                # No vLLM issue filed yet.
+                # vLLM feature request: https://github.com/felipemello1/vllm/issues/4
                 return get_config_parser("hf").parse(
                     model,
                     trust_remote_code,
