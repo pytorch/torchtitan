@@ -866,6 +866,16 @@ _SLIDING_WINDOW_MODEL_CONFIG = SimpleNamespace(
     layers=[SimpleNamespace(attention=SimpleNamespace(sliding_window_size=128))],
     max_context_length=1024,
 )
+# A model whose first layer is MLA; the check reads only whether it has `qk_nope_head_dim`.
+_MLA_MODEL_CONFIG = SimpleNamespace(
+    first_full_attention=_MODEL_CONFIG.first_full_attention,
+    layers=[
+        SimpleNamespace(
+            attention=SimpleNamespace(sliding_window_size=None, qk_nope_head_dim=128)
+        )
+    ],
+    max_context_length=1024,
+)
 
 
 @pytest.mark.parametrize(
@@ -889,8 +899,14 @@ _SLIDING_WINDOW_MODEL_CONFIG = SimpleNamespace(
             DebugConfig(),
             r"untested with sliding-window attention, but \(layer, window\) \[\(0, 128\)\]",
         ),
+        (
+            _MLA_MODEL_CONFIG,
+            _PARALLELISM,
+            DebugConfig(),
+            r"untested with MLA attention, but layers \[0\]",
+        ),
     ],
-    ids=["batch_invariant", "tensor_parallel", "sliding_window"],
+    ids=["batch_invariant", "tensor_parallel", "sliding_window", "mla"],
 )
 def test_fp8_kv_cache_refusals(tmp_path, model, parallelism, debug, match):
     with pytest.raises(ValueError, match=match):

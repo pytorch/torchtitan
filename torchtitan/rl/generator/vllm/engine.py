@@ -398,6 +398,18 @@ class VLLMEngine(GenerationEngine):
                     "kv_cache_dtype='fp8' is untested with sliding-window attention, but "
                     f"(layer, window) {windowed_layers[:2]} use one; set kv_cache_dtype='auto'"
                 )
+            mla_layers = [
+                layer_id
+                for layer_id, layer in enumerate(model.layers)
+                if hasattr(layer.attention, "qk_nope_head_dim")
+            ]
+            if mla_layers:
+                # TODO: test fp8 with MLA (DeepSeek-V3, Kimi K3), then lift this. Its K and V head dims
+                # differ, and vLLM runs the attention backend TorchTitan passes for it unchecked.
+                raise ValueError(
+                    "kv_cache_dtype='fp8' is untested with MLA attention, but layers "
+                    f"{mla_layers[:2]} use it; set kv_cache_dtype='auto'"
+                )
         if config.num_speculative_tokens > 0 and vision_processor is not None:
             # TODO: vLLM's drafter reads the image token id from the target's config
             # (SpecDecodeBaseProposer.load_model); support vision models once tested.
