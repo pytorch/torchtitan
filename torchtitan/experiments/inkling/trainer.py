@@ -183,17 +183,21 @@ class InklingTrainer(Trainer):
         corpus = _corpus_path(
             config.dataloader, contexts_per_microbatch=config.contexts_per_microbatch
         )
-        if corpus.resolve().is_relative_to(self._run / "checkpoint"):
+        native_checkpoint = self._run / "checkpoint"
+        if corpus.resolve().is_relative_to(native_checkpoint):
             raise ValueError(
                 "Keep the training corpus outside the native checkpoint directory"
             )
         if not corpus.is_file():
             raise ValueError(f"Corpus must be a local text file: {corpus}")
-        source_contents = {
-            str(file.relative_to(self._source)): _sha256(file)
-            for file in self._source.rglob("*")
-            if file.is_file()
-        }
+        source_contents = {}
+        for file in self._source.rglob("*"):
+            if file.is_symlink() and file.resolve().is_relative_to(native_checkpoint):
+                raise ValueError(
+                    f"Keep source snapshot link {file} outside native checkpoint retention"
+                )
+            if file.is_file():
+                source_contents[str(file.relative_to(self._source))] = _sha256(file)
         if not source_contents:
             raise ValueError(f"Empty or missing source checkpoint: {self._source}")
         contents = {

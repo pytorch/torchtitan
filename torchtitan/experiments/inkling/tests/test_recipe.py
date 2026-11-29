@@ -244,6 +244,21 @@ def test_resume_rejects_corpus_inside_retained_steps(monkeypatch, inputs):
         _launch_config(monkeypatch, source, alias, run, steps=20).build()
 
 
+def test_resume_allows_cache_links_but_not_retained_shards(monkeypatch, inputs):
+    monkeypatch.setattr(Trainer, "__init__", lambda self, config: None)
+    source, _, run = inputs
+    shard = source / "model.safetensors"
+    blob = shard.rename(source.parent / "cache-blob")
+    shard.symlink_to(blob)
+    _launch_config(monkeypatch, *inputs).build()
+    retained = run / "checkpoint" / "step-1" / "shard"
+    retained.parent.mkdir(parents=True)
+    blob.rename(retained)
+    blob.symlink_to(retained)
+    with pytest.raises(ValueError, match="source snapshot.*native checkpoint"):
+        _launch_config(monkeypatch, *inputs, steps=20).build()
+
+
 def test_resume_rejects_source_inside_retained_steps(monkeypatch, inputs):
     monkeypatch.setattr(Trainer, "__init__", lambda self, config: None)
     source, corpus, run = inputs
