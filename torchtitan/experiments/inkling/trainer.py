@@ -210,6 +210,10 @@ class InklingTrainer(Trainer):
         corpus = _corpus_path(
             config.dataloader, contexts_per_microbatch=config.contexts_per_microbatch
         )
+        if corpus.resolve().is_relative_to(self._run / "checkpoint"):
+            raise ValueError(
+                "Keep the training corpus outside the native checkpoint directory"
+            )
         if not corpus.is_file():
             raise ValueError(f"Corpus must be a local text file: {corpus}")
         source_contents = {

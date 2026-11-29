@@ -231,6 +231,19 @@ def test_native_checkpoint_must_be_outside_source(monkeypatch, inputs, folder):
         replace(config, checkpointer=replace(config.checkpointer, folder=folder))
 
 
+def test_resume_rejects_corpus_inside_retained_steps(monkeypatch, inputs):
+    monkeypatch.setattr(Trainer, "__init__", lambda self, config: None)
+    source, corpus, run = inputs
+    _launch_config(monkeypatch, *inputs).build()
+    retained = run / "checkpoint" / "step-10" / "train.txt"
+    retained.parent.mkdir(parents=True)
+    shutil.copyfile(corpus, retained)
+    alias = run / "training.txt"
+    alias.symlink_to(retained)
+    with pytest.raises(ValueError, match="corpus outside the native checkpoint"):
+        _launch_config(monkeypatch, source, alias, run, steps=20).build()
+
+
 def test_resume_rejects_source_inside_retained_steps(monkeypatch, inputs):
     monkeypatch.setattr(Trainer, "__init__", lambda self, config: None)
     source, corpus, run = inputs
