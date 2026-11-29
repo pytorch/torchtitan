@@ -19,6 +19,7 @@ import triton.language as tl
 
 # TODO: Use F.scaled_grouped_mm for forward once SM121 supports packed NVFP4/MXFP8
 # with FP32 output for outer scaling. Keep dX on the current BF16-gradient path.
+# Related NVFP4 support: https://github.com/pytorch/pytorch/issues/187095
 @triton.jit
 def _decode_tile(W, S, row, col, mask, I: tl.constexpr, NVFP4: tl.constexpr):
     if NVFP4:
