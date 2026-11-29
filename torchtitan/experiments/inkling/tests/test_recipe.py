@@ -189,7 +189,7 @@ def test_rejects_ambiguous_corpus_path(monkeypatch, inputs, literal, alternate):
     assert not (run / "run-manifest.json").exists()
 
 
-@pytest.mark.parametrize("change", ["shuffle", "packing", "filter", "flat collation"])
+@pytest.mark.parametrize("change", ["shuffle", "packing", "filter", "row count"])
 def test_resume_rejects_changed_document_order_or_packing(monkeypatch, inputs, change):
     monkeypatch.setattr(Trainer, "__init__", lambda self, config: None)
     _launch_config(monkeypatch, *inputs).build()
@@ -380,8 +380,8 @@ def test_native_microbatch_preserves_context_rows_and_labels(monkeypatch, inputs
         ):
             rows = [next(singles).as_input_dict(), next(singles).as_input_dict()]
             for key, val in batch.as_input_dict().items():
-                torch.testing.assert_close(val, torch.stack([row[key] for row in rows]))
-            expected = torch.tensor(expected_labels)
+                torch.testing.assert_close(val, torch.cat([row[key] for row in rows]))
+            expected = torch.tensor(expected_labels).flatten()
             torch.testing.assert_close(batch.labels, expected)
             torch.testing.assert_close(
                 batch.loss_token_counts, (expected != IGNORE_INDEX).sum()
@@ -394,10 +394,10 @@ def test_native_microbatch_preserves_context_rows_and_labels(monkeypatch, inputs
         tail = next(batches)
         final_row = next(singles)
         for key, val in tail.as_input_dict().items():
-            torch.testing.assert_close(val[0], final_row.as_input_dict()[key])
-        assert tail.labels[0, 0] == eos
-        assert (tail.labels[1] == IGNORE_INDEX).all()
-        assert tail.as_input_dict()["padding_mask"][1].all()
+            torch.testing.assert_close(val[:4], final_row.as_input_dict()[key])
+        assert tail.labels[0] == eos
+        assert (tail.labels[4:] == IGNORE_INDEX).all()
+        assert tail.as_input_dict()["padding_mask"][4:].all()
         assert tail.loss_token_counts.item() == tail.routing_token_counts.item() == 1
         with pytest.raises(StopIteration):
             next(batches)
@@ -407,23 +407,17 @@ def test_native_microbatch_preserves_context_rows_and_labels(monkeypatch, inputs
         for loader in (single_loader, batched_loader, resumed_loader):
             loader.close()
 
-    model = build_model_config("debugmodel").build()
+    model = replace(build_model_config("debugmodel"), max_context_length=4).build()
     model.init_states()
     tokens, labels, model_kwargs, loss_kwargs = model.preprocess_inputs(
         tail.to_input_dict("cpu")
     )
     logits = model(tokens, **model_kwargs)
-    assert logits.shape[:2] == (2, 4)
+    assert logits.shape == (8, model.config.shape.vocab_size)
     loss, _ = batched.loss.build()(
         logits, labels, global_loss_token_counts=tail.loss_token_counts, **loss_kwargs
     )
-    expected_loss = (
-        sum(
-            torch.nn.functional.cross_entropy(row_logits, row_labels, reduction="sum")
-            for row_logits, row_labels in zip(logits, labels, strict=True)
-        )
-        / tail.loss_token_counts
-    )
+    expected_loss = torch.nn.functional.cross_entropy(logits[:1], labels[:1])
     torch.testing.assert_close(loss, expected_loss)
     loss.backward()
 

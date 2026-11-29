@@ -74,9 +74,10 @@ loader, next-token cross entropy, optimizer, and distributed checkpointing.
 By default, each microbatch contains one context of length `seq_len`. Pass
 `contexts_per_microbatch=4` to `inkling_2_mini_lora` to process four contexts
 in one forward/backward, not four gradient accumulation iterations. Grain
-keeps each document or long-document chunk in a separate `[seq_len]` row,
-so short convolutions, attention, and loop messages cannot cross contexts.
-The loss is normalized over the valid next-token targets across all rows.
+packs each document or long-document chunk into a fixed-width context. For
+`seq_len=8`, the trainer receives 32 flat tokens; Inkling views them as four
+rows of eight so convolution and attention never cross contexts. Standard
+cross entropy uses the flat logits and normalizes over all valid targets.
 
 For one pass over the corpus, set `config.dataloader.repeat = False` and
 use `steps=ceil(num_context_rows / contexts_per_microbatch)` with the default
@@ -86,8 +87,10 @@ shape without repeating documents or adding loss targets. For example, 1,382
 context rows at `contexts_per_microbatch=4` take 346 steps; the last microbatch
 contains two corpus rows and two ignored padding rows.
 
-Native checkpoints live in `$run/checkpoint`, separate from the source snapshot.
-They save the adapter and training state, not a second copy of the frozen model. Keep the source checkpoint for resume and allow about
+Keep the source snapshot and corpus outside `$run/checkpoint`: checkpoint
+retention can delete entire step directories.
+Native checkpoints save the adapter and training state, not a second copy of
+the frozen model. Keep the source checkpoint for resume and allow about
 19 GiB of disk space per merged HF export. The trainer records the original
 snapshot and corpus contents, sequence length, repeat policy, and contexts per microbatch in
 `run-manifest.json`. It verifies them before loading a native checkpoint and

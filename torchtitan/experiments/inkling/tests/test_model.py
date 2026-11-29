@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import copy
+from dataclasses import replace
 
 import pytest
 import torch
@@ -63,32 +64,34 @@ def test_batch_and_future_tokens_do_not_change_prefix_logits():
 def test_unrelated_context_does_not_change_adapter_gradient():
     torch.manual_seed(42)
     config = LoRATransform(rank=4, alpha=4, target_modules=["attn.wq_du"]).transform(
-        build_model_config("debugmodel")
+        replace(build_model_config("debugmodel"), max_context_length=7)
     )
     model = config.build()
     model.init_states()
     tokens = torch.tensor([[1, 2, 3, 4, 5, 6, 7], [42, 31, 12, 8, 10, 9, 11]])
     param = model.layers[1].attn.wq_du.lora_b.weight
 
-    def first_row_gradient(batch):
-        logits = model(batch)[0, :-1]
-        loss = F.cross_entropy(logits, tokens[0, 1:])
+    def second_row_gradient(batch):
+        logits = model(batch).reshape(2, 7, -1)[1, :-1]
+        loss = F.cross_entropy(logits, tokens[1, 1:])
         return torch.autograd.grad(loss, param)[0]
 
-    expected = first_row_gradient(tokens)
+    expected = second_row_gradient(tokens)
     assert expected.count_nonzero()
-    tokens[1] = 20
-    torch.testing.assert_close(first_row_gradient(tokens), expected, rtol=0, atol=0)
+    tokens[0] = 20
+    torch.testing.assert_close(
+        second_row_gradient(tokens.flatten()), expected, rtol=0, atol=0
+    )
 
 
 def test_padding_cannot_split_a_training_document():
     model = build_model_config("debugmodel").build()
-    tokens = torch.tensor([[1, 0, 3]])
+    tokens = torch.tensor([1, 0, 3])
     batch = {
         "input": tokens,
-        "labels": torch.tensor([[3, -100, 2]]),
-        "positions": torch.tensor([[0, 0, 2]]),
-        "padding_mask": torch.tensor([[False, True, False]]),
+        "labels": torch.tensor([3, -100, 2]),
+        "positions": torch.tensor([0, 0, 2]),
+        "padding_mask": torch.tensor([False, True, False]),
     }
     with pytest.raises(ValueError, match="contiguous document"):
         model.preprocess_inputs(batch)

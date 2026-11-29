@@ -34,10 +34,7 @@ from torchtitan.config.transform import apply_transforms, LoRATransform
 from torchtitan.experiments.inkling import build_model_config
 from torchtitan.experiments.inkling.data import context_layout
 from torchtitan.experiments.inkling.tokenizer import InklingTokenizer
-from torchtitan.experiments.inkling.trainer import (
-    InklingCrossEntropyLoss,
-    InklingTrainer,
-)
+from torchtitan.experiments.inkling.trainer import InklingTrainer
 from torchtitan.observability.metrics import MetricsProcessor
 
 
@@ -64,18 +61,13 @@ def inkling_2_mini_lora(
         processor=TextProcessor.Config(),
     )
     packing, collator = context_layout(contexts_per_microbatch)
-    loss = (
-        CrossEntropyLoss.Config()
-        if contexts_per_microbatch == 1
-        else InklingCrossEntropyLoss.Config()
-    )
     lora = LoRATransform(rank=8, alpha=8.0, target_modules=["attn.wq_du"])
     hf_assets_path = str(checkpoint.resolve())
     config = InklingTrainer.Config(
         model=replace(model, max_context_length=seq_len),
         hf_assets_path=hf_assets_path,
         tokenizer=InklingTokenizer.Config(),
-        loss=loss,
+        loss=CrossEntropyLoss.Config(),
         parallelism=ParallelismConfig(
             data_parallel_shard_degree=1, enable_sequence_parallel=False
         ),

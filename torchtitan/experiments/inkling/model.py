@@ -22,6 +22,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.nn.attention.flex_attention import AuxRequest, BlockMask, flex_attention
 
+from torchtitan.distributed.local_compile import compile
 from torchtitan.experiments.inkling.experts import InklingMoE
 from torchtitan.experiments.inkling.state_dict_adapter import InklingStateDictAdapter
 
@@ -144,7 +145,7 @@ def _clip(x, threshold):
     ).clamp(max=1)
 
 
-_compiled_flex_attention = torch.compile(flex_attention, fullgraph=True)
+_compiled_flex_attention = compile(flex_attention, fullgraph=True)
 
 
 @lru_cache(maxsize=32)
@@ -622,8 +623,18 @@ class InklingModel(BaseModel):
         if parallelism_context.world_size != 1:
             raise ValueError("Inkling supports single-device training only")
 
+    def _context_rows(self, tokens: torch.Tensor) -> torch.Tensor:
+        if tokens.ndim == 2:
+            return tokens
+        num_tokens = tokens.numel()
+        width = min(num_tokens, self.config.max_context_length)
+        if tokens.ndim != 1 or not width or num_tokens % width:
+            raise ValueError("Inkling expects a flat microbatch of whole context rows")
+        return tokens.view(-1, width)
+
     def preprocess_inputs(self, input_dict, **kwargs):
-        tokens_BT, labels_BT = input_dict["input"], input_dict["labels"]
+        tokens = input_dict["input"]
+        tokens_BT = self._context_rows(tokens)
         positions = input_dict.get("positions")
         padding = input_dict.get("padding_mask")
         invalid = None
@@ -644,12 +655,10 @@ class InklingModel(BaseModel):
             raise ValueError(
                 "Inkling requires one contiguous document per training row"
             )
-        return tokens_BT, labels_BT, {}, input_dict.get("loss_kwargs", {})
+        return tokens, input_dict["labels"], {}, input_dict.get("loss_kwargs", {})
 
-    def forward(self, tokens_BT):
-        flat = tokens_BT.ndim == 1
-        if flat:
-            tokens_BT = tokens_BT[None]
+    def forward(self, tokens):
+        tokens_BT = self._context_rows(tokens)
         s = self.config.shape
         h_BTD = _rms(
             F.embedding(tokens_BT, self.embed.get_parameter("weight")),
@@ -696,4 +705,4 @@ class InklingModel(BaseModel):
         with torch.autocast(tokens_BT.device.type, dtype=torch.bfloat16):
             scores_BTV = self.unembed(final_BTD)[..., : s.vocab_size]
         logits_BTV = (scores_BTV.float() / s.logit_softcap).tanh() * s.logit_softcap
-        return logits_BTV[0] if flat else logits_BTV
+        return logits_BTV.flatten(0, 1) if tokens.ndim == 1 else logits_BTV

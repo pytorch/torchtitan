@@ -10,7 +10,6 @@ import logging
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import torch
 
@@ -21,7 +20,6 @@ from torchtitan.components.data import (
     SingleDatasetConfig,
 )
 from torchtitan.components.data.text_datasets import TextProcessor
-from torchtitan.components.loss import CrossEntropyLoss, LossResult
 from torchtitan.experiments.inkling.data import context_layout
 from torchtitan.experiments.inkling.state_dict_adapter import export_merged_checkpoint
 from torchtitan.tools import filesystem
@@ -82,25 +80,6 @@ def _sha256(file: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-class InklingCrossEntropyLoss(CrossEntropyLoss):
-    """Apply token-normalized cross entropy across independent context rows."""
-
-    @dataclass(kw_only=True, slots=True)
-    class Config(CrossEntropyLoss.Config):
-        pass
-
-    def __call__(
-        self,
-        pred: torch.Tensor,
-        labels: torch.Tensor,
-        global_loss_token_counts: torch.Tensor | None = None,
-        **kwargs: Any,
-    ) -> LossResult:
-        return super().__call__(
-            pred.flatten(0, -2), labels.flatten(), global_loss_token_counts, **kwargs
-        )
-
-
 class InklingTrainer(Trainer):
     """Check the run inputs before native resume and export the merged HF model."""
 
@@ -145,12 +124,6 @@ class InklingTrainer(Trainer):
             ):
                 raise ValueError(
                     "Inkling requires a positive whole number of contexts per microbatch"
-                )
-            if self.contexts_per_microbatch > 1 and not isinstance(
-                self.loss, InklingCrossEntropyLoss.Config
-            ):
-                raise ValueError(
-                    "Inkling multi-context microbatches require InklingCrossEntropyLoss"
                 )
             source = Path(self.hf_assets_path).resolve()
             if (
