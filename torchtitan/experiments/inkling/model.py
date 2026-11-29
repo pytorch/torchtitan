@@ -28,6 +28,10 @@ from torchtitan.experiments.inkling.state_dict_adapter import InklingStateDictAd
 
 from torchtitan.models.base.model import BaseModel, FlopsEstimator
 from torchtitan.models.base.module import Module
+from torchtitan.models.common.attention import (
+    get_causal_mask_mod,
+    get_sliding_window_mask_mod,
+)
 from torchtitan.models.common.flops import quadratic_attention_flops
 from torchtitan.models.common.linear import Linear
 
@@ -153,8 +157,7 @@ _compiled_flex_attention = compile(flex_attention, fullgraph=True)
 def _inkling_block_mask(
     tokens: int, window: int | None, device: torch.device
 ) -> BlockMask:
-    # The mask depends only on sequence length and window, not on the training row.
-    # Classify blocks by their nearest and farthest token pairs, not a T x T mask.
+    # Classify blocks by their nearest and farthest token pairs to avoid a T x T mask.
     block_size = 128
     starts_U = torch.arange(0, tokens, block_size, device=device)
     ends_U = (starts_U + block_size - 1).clamp(max=tokens - 1)
@@ -171,19 +174,15 @@ def _inkling_block_mask(
         indices_UW = blocks_UW.int().argsort(dim=-1, descending=True, stable=True)
         return counts_U[None, None], indices_UW.int()[None, None]
 
-    def visible(
-        b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor
-    ) -> torch.Tensor:
-        distance = q_idx - kv_idx
-        if window is None:
-            return distance >= 0
-        return (distance >= 0) & (distance < window)
-
     return BlockMask.from_kv_blocks(
         *ordered(visible_UW & ~full_UW),
         *ordered(full_UW),
         BLOCK_SIZE=block_size,
-        mask_mod=visible,
+        mask_mod=(
+            get_causal_mask_mod()
+            if window is None
+            else get_sliding_window_mask_mod(window)
+        ),
         seq_lengths=(tokens, tokens),
     )
 
@@ -232,7 +231,6 @@ def _inkling_attention(
     *,
     window: int | None,
 ) -> torch.Tensor:
-    """Attend within each contiguous causal row, using BF16 projections."""
     tokens = q_BTHK.size(1)
     if window is not None and window >= tokens:
         window = None
@@ -534,7 +532,6 @@ class InklingModel(BaseModel):
             for module in model.layers:
                 layer = cast(InklingLayer, module)
                 attn = layer.attn
-                # Messages and controllers start on the second core visit.
                 num_controller_visits = (
                     s.num_passes - 1 if layer.index in s.loop_layers else 0
                 )
