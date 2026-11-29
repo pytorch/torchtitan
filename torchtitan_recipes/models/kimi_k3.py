@@ -201,20 +201,47 @@ def dist_muon_optimizer(
             [fqn for fqn, layout in layer_shardings.items() if layout is not per_expert]
         )
 
-    # Layer 0 has a much larger dense MLP, so keep it separate while amortizing
-    # collective launch overhead across pairs of MoE layers.
+    fsdp_size = parallelism.data_parallel_shard_degree
+    expert_counts = [
+        layer.feed_forward.num_experts
+        for layer in model_config.layers
+        if isinstance(layer.feed_forward, MoE.Config)
+    ]
+    # In plain FSDP, routed experts stay local when they are sharded over the
+    # expert dimension. Include uneven local work in the same bucket so the
+    # planner can place redistributed work around it and prefetch the next bucket.
+    combine_buckets = (
+        not extra_full_attention_block_sizes
+        and 1 < fsdp_size <= min(expert_counts, default=0)
+        and parallelism.expert_parallel_degree == 1
+        and parallelism.data_parallel_replicate_degree == 1
+        and parallelism.tensor_parallel_degree == 1
+        and parallelism.context_parallel_degree == 1
+        and parallelism.pipeline_parallel_degree == 1
+        and not parallelism.fsdp_enable_cpu_offloading
+        and any(count % fsdp_size for count in expert_counts)
+    )
+
+    # Give the large, movable dense projections more room for placement by
+    # including them with the first pair. Keep subsequent windows to two layers.
     num_layers = len(model_config.layers)
-    bucket_layer_ids = [[0]] + [
+    first_bucket_size = min(3 if combine_buckets else 1, num_layers)
+    bucket_layer_ids = [list(range(first_bucket_size))] + [
         list(range(first, min(first + 2, num_layers)))
-        for first in range(1, num_layers, 2)
+        for first in range(first_bucket_size, num_layers, 2)
     ]
     bucket_configs = []
     for layer_ids in bucket_layer_ids:
         name = "layers." + "-".join(map(str, layer_ids))
         non_routed = tuple(f for i in layer_ids for f in non_routed_fqns_per_layer[i])
         routed = tuple(f for i in layer_ids for f in routed_fqns_per_layer[i])
-        bucket_configs.append(BucketConfig(name=name, patterns=non_routed))
-        if routed:
+        bucket_configs.append(
+            BucketConfig(
+                name=name,
+                patterns=non_routed + routed if combine_buckets else non_routed,
+            )
+        )
+        if routed and not combine_buckets:
             bucket_configs.append(
                 BucketConfig(name=f"{name}.routed-experts", patterns=routed)
             )
