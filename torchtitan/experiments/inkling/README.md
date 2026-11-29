@@ -22,27 +22,24 @@ speculative drafter are not training components.
 
 ## Train
 
-Run from the TorchTitan checkout with its dependencies installed and the
-published checkpoint downloaded (including `hf_quant_config.json`, tokenizer
-assets, and the weights). To download the tested snapshot:
+Follow the [TorchTitan installation instructions](../../../README.md#installation)
+and activate that environment. From the checkout, download the tested snapshot:
 
 ```bash
-.venv/bin/hf download thinkingmachines/Inkling-2-Mini --revision c9d028302cd0f035fdf8e7e91f089a4ce94d2195
+export INKLING_SNAPSHOT="$(hf download thinkingmachines/Inkling-2-Mini --revision c9d028302cd0f035fdf8e7e91f089a4ce94d2195)"
 ```
 
 Create an importable recipe, for example `inkling_run.py` in the checkout:
 
 ```python
+import os
 from pathlib import Path
 
 from torchtitan_recipes.inkling import inkling_2_mini_lora
 
 
 def spark():
-    checkpoint = (
-        Path.home() / ".cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini"
-        / "snapshots/c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
-    )
+    checkpoint = Path(os.environ["INKLING_SNAPSHOT"])
     config = inkling_2_mini_lora(
         checkpoint=checkpoint, text=Path("train.txt"), seq_len=8, steps=10
     )
@@ -51,7 +48,7 @@ def spark():
 
 ```bash
 run="$HOME/checkpoints/inkling-query-lora"
-.venv/bin/torchrun --standalone --nproc-per-node=1 \
+torchrun --standalone --nproc-per-node=1 \
   --module torchtitan.train --module inkling_run --config spark --output-dir "$run"
 ```
 
@@ -96,7 +93,9 @@ snapshot and corpus contents, sequence length, repeat policy, and contexts per m
 `run-manifest.json`. It verifies them before loading a native checkpoint and
 again before export. To continue training, keep the output directory, snapshot,
 corpus, sequence length, and contexts per microbatch unchanged, and increase
-`steps`. Use a new output directory to change the number of contexts per
+`steps`. With `repeat=False`, resume can consume only the remaining corpus
+rows; increasing `steps` does not restart an exhausted loader. Use a new
+output directory to change the number of contexts per
 microbatch or the repeat policy. A manifest missing either setting cannot be
 safely resumed; use a new output directory. A step-qualified export leaves the
 previous result intact.

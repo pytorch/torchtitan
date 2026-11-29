@@ -191,6 +191,9 @@ class InklingTrainer(Trainer):
             raise ValueError("Inkling requires a Grain dataloader for checked resume")
         corpus = _corpus_path(config.dataloader)
         native_checkpoint = self._run / "checkpoint"
+        for step in native_checkpoint.glob("step-[0-9]*"):
+            if step.is_symlink():
+                raise ValueError(f"Cannot verify linked checkpoint step: {step}")
         if corpus.resolve().is_relative_to(native_checkpoint):
             raise ValueError(
                 "Keep the training corpus outside the native checkpoint directory"

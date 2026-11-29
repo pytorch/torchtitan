@@ -300,6 +300,23 @@ def test_multi_rank_launch_cannot_create_run_manifest(monkeypatch, inputs):
     assert not inputs[2].exists()
 
 
+@pytest.mark.parametrize("load_step", [-1, 10])
+def test_resume_rejects_linked_checkpoint_step(monkeypatch, inputs, load_step):
+    monkeypatch.setattr(Trainer, "__init__", lambda self, config: None)
+    _launch_config(monkeypatch, *inputs).build()
+    run = inputs[2]
+    foreign = run.parent / "other-run" / "checkpoint" / "step-10"
+    foreign.mkdir(parents=True)
+    (foreign / ".metadata").touch()
+    (run / "checkpoint").mkdir()
+    (run / "checkpoint" / "step-10").symlink_to(foreign, target_is_directory=True)
+    config = _launch_config(monkeypatch, *inputs, steps=20)
+    assert config.checkpointer is not None
+    config.checkpointer.load_step = load_step
+    with pytest.raises(ValueError, match="linked checkpoint step"):
+        config.build()
+
+
 def test_refuses_to_adopt_unverified_native_checkpoint(monkeypatch, inputs):
     monkeypatch.setattr(Trainer, "__init__", lambda self, config: None)
     _, _, run = inputs
