@@ -19,15 +19,10 @@ from torchtitan.components.data import (
     GrainDataLoader,
     HuggingFaceRandomAccessSource,
     SingleDatasetConfig,
-    TextCollator,
 )
-from torchtitan.components.data.loader import BaseDataLoader
 from torchtitan.components.data.text_datasets import TextProcessor
 from torchtitan.components.loss import CrossEntropyLoss, LossResult
-from torchtitan.experiments.inkling.data import (
-    InklingContextCollator,
-    InklingContextPackingConfig,
-)
+from torchtitan.experiments.inkling.data import context_layout
 from torchtitan.experiments.inkling.state_dict_adapter import export_merged_checkpoint
 from torchtitan.tools import filesystem
 from torchtitan.trainer import Trainer
@@ -36,59 +31,49 @@ logger = logging.getLogger(__name__)
 
 
 def _corpus_path(
-    dataloader: BaseDataLoader.Config, *, contexts_per_microbatch: int
+    dataloader: GrainDataLoader.Config, *, contexts_per_microbatch: int
 ) -> Path:
-    if isinstance(dataloader, GrainDataLoader.Config):
+    if (
+        dataloader.shuffle
+        or dataloader.balancer is not None
+        or dataloader.max_num_documents != 1
+    ):
+        raise ValueError("Inkling requires one document per row in corpus order")
+    packing_type, collator_type = context_layout(contexts_per_microbatch)
+    packing = dataloader.dataset
+    if (
+        type(packing) is not packing_type
+        or type(dataloader.collator) is not collator_type
+    ):
+        raise ValueError(
+            "Inkling requires matching packing and collation for its context rows"
+        )
+    if isinstance(packing, ConcatThenSplitPackingConfig) and isinstance(
+        packing.dataset, SingleDatasetConfig
+    ):
+        dataset = packing.dataset
         if (
-            dataloader.shuffle
-            or dataloader.balancer is not None
-            or dataloader.max_num_documents != 1
-        ):
-            raise ValueError("Inkling requires one document per row in corpus order")
-        if contexts_per_microbatch == 1:
-            packing_type, collator_type = (
-                ConcatThenSplitPackingConfig,
-                TextCollator.Config,
-            )
-        else:
-            packing_type, collator_type = (
-                InklingContextPackingConfig,
-                InklingContextCollator.Config,
-            )
-        packing = dataloader.dataset
-        if (
-            type(packing) is not packing_type
-            or type(dataloader.collator) is not collator_type
+            dataset.pre_filters
+            or dataset.post_filters
+            or dataset.processor != TextProcessor.Config()
         ):
             raise ValueError(
-                "Inkling requires matching packing and collation for its context rows"
+                "Inkling requires unfiltered documents with the default text processor"
             )
-        if isinstance(packing, ConcatThenSplitPackingConfig) and isinstance(
-            packing.dataset, SingleDatasetConfig
+        source = dataset.source
+        if (
+            isinstance(source, HuggingFaceRandomAccessSource.Config)
+            and source.path == "text"
+            and source.split == "train"
+            and source.load_dataset_kwargs.keys() == {"data_files"}
         ):
-            dataset = packing.dataset
-            if (
-                dataset.pre_filters
-                or dataset.post_filters
-                or dataset.processor != TextProcessor.Config()
-            ):
-                raise ValueError(
-                    "Inkling requires unfiltered documents with the default text processor"
-                )
-            source = dataset.source
-            if (
-                isinstance(source, HuggingFaceRandomAccessSource.Config)
-                and source.path == "text"
-                and source.split == "train"
-                and source.load_dataset_kwargs.keys() == {"data_files"}
-            ):
-                path = source.load_dataset_kwargs["data_files"]
-                if isinstance(path, str):
-                    if "::" in path or any(char in path for char in "*?["):
-                        raise ValueError(
-                            f"Corpus path must not contain glob or chained path syntax: {path}"
-                        )
-                    return Path(path)
+            path = source.load_dataset_kwargs["data_files"]
+            if isinstance(path, str):
+                if "::" in path or any(char in path for char in "*?["):
+                    raise ValueError(
+                        f"Corpus path must not contain glob or chained path syntax: {path}"
+                    )
+                return Path(path)
     raise ValueError("Inkling requires one local text corpus for checked resume")
 
 
@@ -220,6 +205,8 @@ class InklingTrainer(Trainer):
             raise ValueError(
                 f"Cannot resume or export: missing run manifest in {self._run}"
             )
+        if not isinstance(config.dataloader, GrainDataLoader.Config):
+            raise ValueError("Inkling requires a Grain dataloader for checked resume")
         corpus = _corpus_path(
             config.dataloader, contexts_per_microbatch=config.contexts_per_microbatch
         )
@@ -241,9 +228,6 @@ class InklingTrainer(Trainer):
         }
         if exists:
             saved = json.loads(manifest_path.read_bytes())
-            # Old manifests were written only for single-context microbatches.
-            saved.setdefault("contexts_per_microbatch", 1)
-            saved.setdefault("repeat", True)
             for key, label in (
                 ("checkpoint", "checkpoint contents"),
                 ("corpus", "corpus contents"),

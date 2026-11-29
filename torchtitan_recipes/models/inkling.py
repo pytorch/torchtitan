@@ -11,11 +11,9 @@ from pathlib import Path
 
 from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.components.data import (
-    ConcatThenSplitPackingConfig,
     GrainDataLoader,
     HuggingFaceRandomAccessSource,
     SingleDatasetConfig,
-    TextCollator,
 )
 from torchtitan.components.data.text_datasets import TextProcessor
 from torchtitan.components.loss import CrossEntropyLoss
@@ -34,10 +32,7 @@ from torchtitan.config import (
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import apply_transforms, LoRATransform
 from torchtitan.experiments.inkling import build_model_config
-from torchtitan.experiments.inkling.data import (
-    InklingContextCollator,
-    InklingContextPackingConfig,
-)
+from torchtitan.experiments.inkling.data import context_layout
 from torchtitan.experiments.inkling.tokenizer import InklingTokenizer
 from torchtitan.experiments.inkling.trainer import (
     InklingCrossEntropyLoss,
@@ -68,14 +63,12 @@ def inkling_2_mini_lora(
         ),
         processor=TextProcessor.Config(),
     )
-    if contexts_per_microbatch == 1:
-        packing = ConcatThenSplitPackingConfig(dataset=dataset)
-        collator = TextCollator.Config()
-        loss = CrossEntropyLoss.Config()
-    else:
-        packing = InklingContextPackingConfig(dataset=dataset)
-        collator = InklingContextCollator.Config()
-        loss = InklingCrossEntropyLoss.Config()
+    packing, collator = context_layout(contexts_per_microbatch)
+    loss = (
+        CrossEntropyLoss.Config()
+        if contexts_per_microbatch == 1
+        else InklingCrossEntropyLoss.Config()
+    )
     lora = LoRATransform(rank=8, alpha=8.0, target_modules=["attn.wq_du"])
     hf_assets_path = str(checkpoint.resolve())
     config = InklingTrainer.Config(
@@ -94,8 +87,8 @@ def inkling_2_mini_lora(
         ),
         activation_remat=None,
         dataloader=GrainDataLoader.Config(
-            dataset=packing,
-            collator=collator,
+            dataset=packing(dataset=dataset),
+            collator=collator(),
             # Short conv and loop messages share context within one row.
             # Never put a second document after the first one in that context.
             max_num_documents=1,

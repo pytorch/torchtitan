@@ -89,13 +89,14 @@ contains two corpus rows and two ignored padding rows.
 Native checkpoints live in `$run/checkpoint`, separate from the source snapshot.
 They save the adapter and training state, not a second copy of the frozen model. Keep the source checkpoint for resume and allow about
 19 GiB of disk space per merged HF export. The trainer records the original
-snapshot and corpus contents, sequence length, and contexts per microbatch in
+snapshot and corpus contents, sequence length, repeat policy, and contexts per microbatch in
 `run-manifest.json`. It verifies them before loading a native checkpoint and
 again before export. To continue training, keep the output directory, snapshot,
 corpus, sequence length, and contexts per microbatch unchanged, and increase
 `steps`. Use a new output directory to change the number of contexts per
-microbatch. Older run manifests imply one context per microbatch. A
-step-qualified export leaves the previous result intact.
+microbatch or the repeat policy. A manifest missing either setting cannot be
+safely resumed; use a new output directory. A step-qualified export leaves the
+previous result intact.
 
 ## Use the trained checkpoint in WarpDrive
 

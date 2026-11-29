@@ -44,22 +44,25 @@ class InklingContextCollator(TextCollator):
     class Config(TextCollator.Config):
         pass
 
-    def __init__(self, config: Config, *, context: DatasetBuildContext) -> None:
-        super().__init__(config, context=context)
-        self._context_length = context.max_context_length
-        self._num_contexts = context.num_tokens_per_microbatch // self._context_length
-
     def num_rows_per_microbatch(self) -> int:
-        return self._num_contexts
+        return self._num_tokens_per_microbatch // self._max_context_length
 
     def __call__(self, rows: Sequence[TextSequence]) -> TokenizedTrainingMicrobatch:
         # Packing emits full-width rows. For a finite corpus, the base collator's
         # tail padding fills any missing rows without adding loss targets.
-        assert all(len(row.input_ids) == self._context_length for row in rows)
+        assert all(len(row.input_ids) == self._max_context_length for row in rows)
         batch = super().__call__(rows)
-        shape = (self._num_contexts, self._context_length)
+        shape = (self.num_rows_per_microbatch(), self._max_context_length)
         batch.input = batch.input.view(shape)
         batch.labels = batch.labels.view(shape)
         batch.positions = batch.positions.view(shape)
         batch.padding_mask = batch.padding_mask.view(shape)
         return batch
+
+
+def context_layout(
+    contexts_per_microbatch: int,
+) -> tuple[type[ConcatThenSplitPackingConfig], type[TextCollator.Config]]:
+    if contexts_per_microbatch == 1:
+        return ConcatThenSplitPackingConfig, TextCollator.Config
+    return InklingContextPackingConfig, InklingContextCollator.Config

@@ -121,19 +121,19 @@ def test_resume_binds_the_data_cursor_to_contexts_per_microbatch(monkeypatch, in
     with pytest.raises(ValueError, match="different contexts_per_microbatch"):
         _launch_config(monkeypatch, source, corpus, run, steps=20).build()
 
-    # Manifests from before batching support could only have come from B1 runs.
-    legacy_run = run.with_name("legacy")
-    _launch_config(monkeypatch, source, corpus, legacy_run).build()
-    manifest = legacy_run / "run-manifest.json"
+
+@pytest.mark.parametrize("repeat", [True, False])
+def test_resume_requires_recorded_repeat_policy(monkeypatch, inputs, repeat):
+    monkeypatch.setattr(Trainer, "__init__", lambda self, config: None)
+    config = _launch_config(monkeypatch, *inputs)
+    config.dataloader.repeat = repeat
+    config.build()
+    manifest = inputs[2] / "run-manifest.json"
     saved = json.loads(manifest.read_bytes())
-    saved.pop("contexts_per_microbatch", None)
-    saved.pop("repeat", None)
+    del saved["repeat"]
     manifest.write_text(json.dumps(saved), encoding="utf-8")
-    _launch_config(monkeypatch, source, corpus, legacy_run, steps=20).build()
-    with pytest.raises(ValueError, match="different contexts_per_microbatch"):
-        _launch_config(
-            monkeypatch, source, corpus, legacy_run, steps=20, contexts_per_microbatch=2
-        ).build()
+    with pytest.raises(ValueError, match="repeat policy"):
+        config.build()
 
 
 @pytest.mark.parametrize("repeat", [True, False])
