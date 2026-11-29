@@ -83,8 +83,7 @@ def inkling_2_mini_lora(
         dataloader=GrainDataLoader.Config(
             dataset=InklingContextPackingConfig(dataset=dataset),
             collator=InklingContextCollator.Config(),
-            # Short conv and loop messages share context within one row.
-            # Never put a second document after the first one in that context.
+            # Convolution and loop messages assume one document per context.
             max_num_documents=1,
             shuffle=False,
         ),

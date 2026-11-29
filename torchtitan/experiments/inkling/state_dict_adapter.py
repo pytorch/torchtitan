@@ -161,8 +161,7 @@ def _validate_text_storage(
 
     # DCP scans all shards, but merge reads from the index. Require one owner
     # for every text tensor so both paths use the same base weights.
-    required_keys = {key for key in weight_map if key.startswith(_PREFIX)}
-    found_keys = set()
+    missing_keys = {key for key in weight_map if key.startswith(_PREFIX)}
     for shard in source.glob("*.safetensors"):
         with safe_open(shard, framework="pt", device="cpu") as tensors:
             for key in tensors.keys():
@@ -175,7 +174,7 @@ def _validate_text_storage(
                         f"Text key {key} found in {shard.name}, "
                         f"but indexed in {weight_map[key]}"
                     )
-                found_keys.add(key)
+                missing_keys.discard(key)
                 # DCP copy_ can silently cast a packed payload or scale.
                 if (dtype := packed_dtypes.get(key)) is not None:
                     actual_dtype = tensors.get_slice(key).get_dtype()
@@ -184,7 +183,7 @@ def _validate_text_storage(
                             f"Packed expert key {key} in {shard.name} has wrong storage dtype: "
                             f"expected {dtype}, got {actual_dtype}"
                         )
-    if missing_keys := required_keys - found_keys:
+    if missing_keys:
         key = min(missing_keys)
         raise ValueError(f"Missing text key {key} in {weight_map[key]}")
 
@@ -215,7 +214,7 @@ class InklingStateDictAdapter(StateDictAdapter):
         thread_count: int | None = None,
     ) -> dcp.HuggingFaceStorageReader:
         _validate_checkpoint(Path(path), cast("InklingModel.Config", self.model_config))
-        # Inkling consumes the packed tensors directly, not a dequantizing reader.
+        # Even quantized loads must leave the packed tensors encoded.
         return dcp.HuggingFaceStorageReader(path, thread_count=thread_count or 1)
 
 

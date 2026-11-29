@@ -83,13 +83,6 @@ class InklingTrainer(Trainer):
 
     @dataclass(kw_only=True, slots=True)
     class Config(Trainer.Config):
-        @property
-        def contexts_per_microbatch(self) -> int:
-            return (
-                self.training.num_tokens_per_microbatch_per_dp_rank
-                // self.model.max_context_length
-            )
-
         def __post_init__(self) -> None:
             parallelism = self.parallelism
             if (
@@ -173,24 +166,20 @@ class InklingTrainer(Trainer):
         self._destination = self._run / f"merged-step-{config.training.steps}"
         if self._destination.exists():
             raise ValueError(f"Merged checkpoint already exists: {self._destination}")
-        assert config.checkpointer is not None
-        self._verify_inputs(
-            config, allow_create=not (self._run / config.checkpointer.folder).exists()
-        )
+        self._verify_inputs(config, allow_create=True)
         super().__init__(config)
 
     def _verify_inputs(self, config: Trainer.Config, *, allow_create: bool) -> None:
-        assert isinstance(config, self.Config)
+        native_checkpoint = self._run / "checkpoint"
         manifest_path = self._run / "run-manifest.json"
         exists = manifest_path.exists()
-        if not exists and not allow_create:
+        if not exists and (not allow_create or native_checkpoint.exists()):
             raise ValueError(
                 f"Cannot resume or export: missing run manifest in {self._run}"
             )
         if not isinstance(config.dataloader, GrainDataLoader.Config):
             raise ValueError("Inkling requires a Grain dataloader for checked resume")
         corpus = _corpus_path(config.dataloader)
-        native_checkpoint = self._run / "checkpoint"
         for step in native_checkpoint.glob("step-[0-9]*"):
             if step.is_symlink():
                 raise ValueError(f"Cannot verify linked checkpoint step: {step}")
@@ -210,23 +199,25 @@ class InklingTrainer(Trainer):
                 source_contents[str(file.relative_to(self._source))] = _sha256(file)
         if not source_contents:
             raise ValueError(f"Empty or missing source checkpoint: {self._source}")
+        seq_len = config.model.max_context_length
+        num_tokens = config.training.num_tokens_per_microbatch_per_dp_rank
         contents = {
             "checkpoint": source_contents,
             "corpus": _sha256(corpus),
-            "seq_len": config.model.max_context_length,
-            "contexts_per_microbatch": config.contexts_per_microbatch,
+            "seq_len": seq_len,
+            "contexts_per_microbatch": num_tokens // seq_len,
             "repeat": config.dataloader.repeat,
         }
         if exists:
             saved = json.loads(manifest_path.read_bytes())
-            for key, label in (
-                ("checkpoint", "checkpoint contents"),
-                ("corpus", "corpus contents"),
-                ("seq_len", "seq_len"),
-                ("contexts_per_microbatch", "contexts_per_microbatch"),
-                ("repeat", "repeat policy"),
-            ):
-                if saved.get(key) != contents[key]:
+            labels = {
+                "checkpoint": "checkpoint contents",
+                "corpus": "corpus contents",
+                "repeat": "repeat policy",
+            }
+            for key, value in contents.items():
+                if saved.get(key) != value:
+                    label = labels.get(key, key)
                     raise ValueError(f"Run {self._run} is bound to different {label}")
         else:
             self._run.mkdir(parents=True, exist_ok=True)
@@ -252,7 +243,7 @@ class InklingTrainer(Trainer):
                 f"step {self.engine.num_completed_steps}"
             )
         (model,) = self.engine.model_parts
-        # LoRA B starts at zero. Report the learned projections, not just a loss.
+        # LoRA B starts at zero until an adapter update.
         b_norms = {
             name: param.detach().float().norm().item()
             for name, param in model.named_parameters()

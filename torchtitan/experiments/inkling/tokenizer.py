@@ -20,8 +20,7 @@ class InklingTokenizer(HuggingFaceTokenizer):
         pass
 
     def set_chat_template(self, template: str) -> None:
-        # HF generation tags track assistant spans. Plain rendering preserves
-        # their contents and whitespace but does not need to record the spans.
+        # Render generation blocks with their whitespace controls, without tracking spans.
         template = _GENERATION_TAG.sub(
             lambda tag: tag[1] + ("endwith" if tag[2] else "with") + tag[3], template
         )
