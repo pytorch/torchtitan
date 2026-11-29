@@ -97,6 +97,30 @@ def test_padding_cannot_split_a_training_document():
         model.preprocess_inputs(batch)
 
 
+def test_parameter_counts_follow_per_layer_expert_settings():
+    config = build_model_config("debugmodel")
+    baseline_total, baseline_active = config.get_parameter_counts(config.build())
+    first, *middle, last = config.layers
+    config = replace(
+        config,
+        layers=[
+            replace(first, mlp=replace(first.mlp, num_experts=5, intermediate_size=48)),
+            *middle,
+            replace(last, mlp=replace(last.mlp, experts_per_token=3)),
+        ],
+    )
+
+    total, active = config.get_parameter_counts(config.build())
+
+    # Layer 0 grows from four width-32 experts to five width-48 experts and
+    # gains one router row plus bias. Layer 3 activates one more width-32 expert.
+    router_delta = 32 + 1
+    assert (total - baseline_total, active - baseline_active) == (
+        router_delta + 3 * 32 * (5 * 48 - 4 * 32),
+        router_delta + 3 * 32 * (2 * (48 - 32) + 32),
+    )
+
+
 def test_flops_count_nonpadding_and_visible_keys_per_visit():
     config = build_model_config("debugmodel")
     lora = LoRATransform(rank=4, alpha=4, target_modules=["attn.wq_du"])

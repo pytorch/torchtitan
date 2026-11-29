@@ -496,19 +496,21 @@ class InklingModel(BaseModel):
         layers: list[InklingLayer.Config]
         unembed: Linear.Config
 
-        def get_parameter_counts(self, model):
-            s = self.shape
-            # Packed gate/up/down matrices represent 3*D*I scalars per expert.
-            expert_count = 3 * s.hidden_size * s.intermediate_size * s.num_layers
+        def get_parameter_counts(self, model: Module) -> tuple[int, int]:
+            model = cast("InklingModel", model)
             other = sum(
                 t.numel()
                 for name, t in model.state_dict().items()
                 if ".experts." not in name
             )
-            return (
-                other + expert_count * s.num_experts,
-                other + expert_count * s.experts_per_token,
-            )
+            total = active = other
+            for module in model.layers:
+                moe = cast(InklingLayer, module).mlp.config
+                # Count logical gate/up/down weights, not packed storage or scales.
+                weights_per_expert = 3 * moe.hidden_size * moe.intermediate_size
+                total += weights_per_expert * moe.num_experts
+                active += weights_per_expert * moe.experts_per_token
+            return total, active
 
         def build_flops_estimator(
             self, model: Module, *, seq_len: int
