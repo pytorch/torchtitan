@@ -20,25 +20,20 @@ from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.base.module import Module
 
 
-def _e2m1(code: torch.Tensor) -> torch.Tensor:
-    # E2M1 magnitudes as E4M3 bytes: 0, 48, 56, 60, 64, 68, 72, 76.
-    mag = code & 7
-    bits = torch.where(mag < 2, mag * 48, 48 + mag * 4) | ((code & 8) << 4)
-    return bits.view(torch.float8_e4m3fn).bfloat16()
-
-
-def _mx_scale(exponent: torch.Tensor) -> torch.Tensor:
-    return (exponent.int() << 23).view(torch.float32).clamp_min(2.0**-127)
-
-
 def _decode(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     if weight.dtype == torch.uint8:
         codes = torch.stack((weight & 15, weight >> 4), -1).flatten(-2)
-        return (
-            _e2m1(codes).unflatten(-1, (-1, 16)) * scale.bfloat16()[..., None]
-        ).flatten(-2)
+        magnitudes = torch.tensor(
+            [0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.bfloat16, device=weight.device
+        )
+        values = magnitudes[(codes & 7).long()]
+        values = torch.where(codes < 8, values, -values)
+        return (values.unflatten(-1, (-1, 16)) * scale.bfloat16()[..., None]).flatten(
+            -2
+        )
+    scale = scale.view(torch.float8_e8m0fnu).float()
     return (
-        (weight.float().unflatten(-1, (-1, 32)) * _mx_scale(scale)[..., None])
+        (weight.float().unflatten(-1, (-1, 32)) * scale[..., None])
         .flatten(-2)
         .bfloat16()
     )
@@ -58,7 +53,8 @@ def _quantize_input(
         blocks = x_RI.unflatten(-1, (-1, 32))
         raw = blocks.abs().amax(-1, keepdim=True) * (1.0 / 448)
         exponent = ((raw.view(torch.int32) + 0x007FFFFF) >> 23).clamp(0, 254)
-        scale = _mx_scale(torch.where(raw <= 2.0**-127, 0, exponent))
+        scale_bytes = torch.where(raw <= 2.0**-127, 0, exponent).to(torch.uint8)
+        scale = scale_bytes.view(torch.float8_e8m0fnu).float()
         codes = (blocks * scale.reciprocal()).clamp(-448, 448).to(torch.float8_e4m3fn)
         return (codes.float() * scale).flatten(-2).bfloat16(), None
 
@@ -152,8 +148,7 @@ class _FrozenProjection(torch.autograd.Function):
         ctx,
         grad_RO: torch.Tensor,
     ) -> tuple[torch.Tensor, None, None, None, None, None]:
-        # Identity STE: the activation quantizer is absent from dX; the outer
-        # weight scale still belongs to W, applied after the FP32 accumulation.
+        # The identity STE skips activation quantization in dX, not weight scaling.
         weight, scale, edges, weight_amax_R, denominator = ctx.saved_tensors
         multiplier_R = None if weight_amax_R is None else weight_amax_R / denominator
         grad_RI = _grouped_mm(grad_RO, weight, scale, edges, multiplier_R, dx=True)

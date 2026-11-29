@@ -115,8 +115,7 @@ def packed_grouped_mm(
     in_dim = packed_dim * (2 if nvfp4 else 1)
     columns = in_dim if dx else out_dim
     result = x_RI.new_empty((x_RI.size(0), columns))
-    # The third grid axis distributes long token runs without padding short
-    # runs to the capacity of the busiest expert (or reading counts on CPU).
+    # Stripe long expert runs across programs without padding or a host count read.
     grid = (
         triton.cdiv(columns, 64),
         experts,
