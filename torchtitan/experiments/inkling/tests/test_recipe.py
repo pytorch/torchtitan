@@ -30,7 +30,7 @@ from torchtitan.experiments.inkling import (
 )
 from torchtitan.experiments.inkling.data import InklingContextPackingConfig
 from torchtitan.trainer import Trainer
-from torchtitan_recipes.models.inkling import inkling_2_mini_lora
+from torchtitan_recipes.inkling import inkling_2_mini_lora
 
 
 _SOURCE_FILES = (
@@ -278,6 +278,18 @@ def test_resume_rejects_noncanonical_checkpoint_folder(monkeypatch, inputs, fold
     config.checkpointer.folder = folder
     with pytest.raises(ValueError, match="run's checkpoint directory"):
         config.build()
+
+
+def test_resume_cannot_skip_the_data_cursor(monkeypatch, inputs):
+    config = _launch_config(monkeypatch, *inputs)
+    assert config.checkpointer is not None
+    with pytest.raises(ValueError, match="all checkpoint states"):
+        replace(
+            config,
+            checkpointer=replace(
+                config.checkpointer, exclude_from_loading=["dataloader"]
+            ),
+        )
 
 
 def test_refuses_to_adopt_unverified_native_checkpoint(monkeypatch, inputs):

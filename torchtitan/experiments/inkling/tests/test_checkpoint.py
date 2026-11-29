@@ -23,7 +23,7 @@ from torchtitan.experiments.inkling.state_dict_adapter import (
     InklingStateDictAdapter,
 )
 from torchtitan.tools.utils import set_default_dtype
-from torchtitan_recipes.models.inkling import inkling_2_mini_lora
+from torchtitan_recipes.inkling import inkling_2_mini_lora
 
 
 def test_internal_lora_checkpoint_roundtrip(tmp_path: Path):

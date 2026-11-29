@@ -32,7 +32,10 @@ from torchtitan.config import (
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import apply_transforms, LoRATransform
 from torchtitan.experiments.inkling import build_model_config
-from torchtitan.experiments.inkling.data import context_layout
+from torchtitan.experiments.inkling.data import (
+    InklingContextCollator,
+    InklingContextPackingConfig,
+)
 from torchtitan.experiments.inkling.tokenizer import InklingTokenizer
 from torchtitan.experiments.inkling.trainer import InklingTrainer
 from torchtitan.observability.metrics import MetricsProcessor
@@ -60,7 +63,6 @@ def inkling_2_mini_lora(
         ),
         processor=TextProcessor.Config(),
     )
-    packing, collator = context_layout(contexts_per_microbatch)
     lora = LoRATransform(rank=8, alpha=8.0, target_modules=["attn.wq_du"])
     hf_assets_path = str(checkpoint.resolve())
     config = InklingTrainer.Config(
@@ -79,8 +81,8 @@ def inkling_2_mini_lora(
         ),
         activation_remat=None,
         dataloader=GrainDataLoader.Config(
-            dataset=packing(dataset=dataset),
-            collator=collator(),
+            dataset=InklingContextPackingConfig(dataset=dataset),
+            collator=InklingContextCollator.Config(),
             # Short conv and loop messages share context within one row.
             # Never put a second document after the first one in that context.
             max_num_documents=1,

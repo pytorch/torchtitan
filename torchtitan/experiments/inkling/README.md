@@ -35,7 +35,7 @@ Create an importable recipe, for example `inkling_run.py` in the checkout:
 ```python
 from pathlib import Path
 
-from torchtitan_recipes.models.inkling import inkling_2_mini_lora
+from torchtitan_recipes.inkling import inkling_2_mini_lora
 
 
 def spark():

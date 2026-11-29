@@ -14,13 +14,15 @@ from pathlib import Path
 import torch
 
 from torchtitan.components.data import (
-    ConcatThenSplitPackingConfig,
     GrainDataLoader,
     HuggingFaceRandomAccessSource,
     SingleDatasetConfig,
 )
 from torchtitan.components.data.text_datasets import TextProcessor
-from torchtitan.experiments.inkling.data import context_layout
+from torchtitan.experiments.inkling.data import (
+    InklingContextCollator,
+    InklingContextPackingConfig,
+)
 from torchtitan.experiments.inkling.state_dict_adapter import export_merged_checkpoint
 from torchtitan.tools import filesystem
 from torchtitan.trainer import Trainer
@@ -28,27 +30,22 @@ from torchtitan.trainer import Trainer
 logger = logging.getLogger(__name__)
 
 
-def _corpus_path(
-    dataloader: GrainDataLoader.Config, *, contexts_per_microbatch: int
-) -> Path:
+def _corpus_path(dataloader: GrainDataLoader.Config) -> Path:
     if (
         dataloader.shuffle
         or dataloader.balancer is not None
         or dataloader.max_num_documents != 1
     ):
         raise ValueError("Inkling requires one document per row in corpus order")
-    packing_type, collator_type = context_layout(contexts_per_microbatch)
     packing = dataloader.dataset
     if (
-        type(packing) is not packing_type
-        or type(dataloader.collator) is not collator_type
+        type(packing) is not InklingContextPackingConfig
+        or type(dataloader.collator) is not InklingContextCollator.Config
     ):
         raise ValueError(
             "Inkling requires matching packing and collation for its context rows"
         )
-    if isinstance(packing, ConcatThenSplitPackingConfig) and isinstance(
-        packing.dataset, SingleDatasetConfig
-    ):
+    if isinstance(packing.dataset, SingleDatasetConfig):
         dataset = packing.dataset
         if (
             dataset.pre_filters
@@ -135,6 +132,10 @@ class InklingTrainer(Trainer):
                 raise ValueError(
                     "Inkling requires the same HF source for weights and tokenizer"
                 )
+            if self.checkpointer.exclude_from_loading:
+                raise ValueError(
+                    "Inkling resume requires restoring all checkpoint states"
+                )
             if filesystem.is_remote(self.dump_folder) or filesystem.is_remote(
                 self.checkpointer.folder
             ):
@@ -180,9 +181,7 @@ class InklingTrainer(Trainer):
             )
         if not isinstance(config.dataloader, GrainDataLoader.Config):
             raise ValueError("Inkling requires a Grain dataloader for checked resume")
-        corpus = _corpus_path(
-            config.dataloader, contexts_per_microbatch=config.contexts_per_microbatch
-        )
+        corpus = _corpus_path(config.dataloader)
         native_checkpoint = self._run / "checkpoint"
         if corpus.resolve().is_relative_to(native_checkpoint):
             raise ValueError(

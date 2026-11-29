@@ -4,13 +4,13 @@ on:
   pull_request:
     paths:
       - 'torchtitan/experiments/inkling/**'
-      - 'torchtitan_recipes/models/inkling.py'
+      - 'torchtitan_recipes/inkling.py'
       - '.github/workflows/unit_test_cpu_inkling.yaml'
   push:
     branches: [main]
     paths:
       - 'torchtitan/experiments/inkling/**'
-      - 'torchtitan_recipes/models/inkling.py'
+      - 'torchtitan_recipes/inkling.py'
       - '.github/workflows/unit_test_cpu_inkling.yaml'
 
 concurrency:
