@@ -114,6 +114,10 @@ cd ../attention-gym
   --prompt 'What is the capital of France?' --reasoning-effort low --max-new-tokens 64
 ```
 
+The speculative backend requires `mtp.safetensors` in the merged directory.
+If the source snapshot contains only the target model, use `--backend megakernel`
+and omit `--verify-tokens 4`.
+
 Training does not require an attention-gym source checkout. For the WarpDrive
 example use its own environment and a revision with GB10 Inkling support
 (e.g. `5c2e8d594dafaff6d65541f5a02a923df5b532e1`). Internal LoRA can change

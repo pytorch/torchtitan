@@ -292,6 +292,14 @@ def test_resume_cannot_skip_the_data_cursor(monkeypatch, inputs):
         )
 
 
+def test_multi_rank_launch_cannot_create_run_manifest(monkeypatch, inputs):
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setattr(Trainer, "__init__", lambda self, config: None)
+    with pytest.raises(ValueError, match="single-device"):
+        _launch_config(monkeypatch, *inputs).build()
+    assert not inputs[2].exists()
+
+
 def test_refuses_to_adopt_unverified_native_checkpoint(monkeypatch, inputs):
     monkeypatch.setattr(Trainer, "__init__", lambda self, config: None)
     _, _, run = inputs

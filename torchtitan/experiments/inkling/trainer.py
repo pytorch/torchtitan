@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -160,6 +161,13 @@ class InklingTrainer(Trainer):
                 raise ValueError("Inkling requires the run's checkpoint directory")
 
     def __init__(self, config: Config) -> None:
+        world_size = (
+            torch.distributed.get_world_size()
+            if torch.distributed.is_initialized()
+            else int(os.environ.get("WORLD_SIZE", "1"))
+        )
+        if world_size != 1:
+            raise ValueError("Inkling supports single-device training only")
         self._source = Path(config.hf_assets_path).resolve()
         self._run = Path(config.dump_folder).resolve()
         self._destination = self._run / f"merged-step-{config.training.steps}"
