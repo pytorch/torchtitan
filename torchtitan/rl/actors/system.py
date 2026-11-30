@@ -18,11 +18,11 @@ if TYPE_CHECKING:
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.rl.generator.generator import Generator
     from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
-    from torchtitan.rl.model_state_dict_transport import ModelStateDictTransport
     from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
     from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
     from torchtitan.rl.trainer.batcher import Batcher
     from torchtitan.rl.trainer.trainer import Trainer
+    from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,8 +53,8 @@ class ActorSystem(Configurable, abc.ABC):
     runs each in its framework's actors. The controller builds it from
     ``Controller.Config.actor_system`` (or takes one its launcher built) and
     drives it: ``provision`` once, then a ``spawn_*`` call per service,
-    ``stop_generator`` for each generator that leaves routing, and ``stop`` on
-    close. The rollouter spawns and stops its worker pool through it.
+    ``stop_generator`` for each generator that leaves routing before training ends,
+    and ``stop`` on close. The rollouter spawns and stops its worker pool through it.
 
     The name follows Akka/Pekko, where an actor system is the container that
     creates actors, places them and stops them
@@ -135,13 +135,14 @@ class ActorSystem(Configurable, abc.ABC):
 
     @abc.abstractmethod
     async def stop_generator(self, index: int) -> None:
-        """Stop generator ``index``, its position in ``spawn_generator_router``, and free its
-        processes. Every call for one generator waits for its one stop, and ``stop`` does too."""
+        """Stop the generator at position ``index`` in the list ``spawn_generator_router`` spawned and free its
+        processes. A repeat call, and ``stop``, return only once those processes are stopped."""
 
     @staticmethod
     @abc.abstractmethod
     def is_generator_unavailable(error: Exception) -> bool:
-        """Whether ``error`` from a generator call means that generator can no longer serve."""
+        """Whether ``error`` from a generator call means that generator can no longer serve.
+        Static so a ``GenerateFn`` shipped to another process can carry it."""
 
     @abc.abstractmethod
     async def initialize_torchstore(self) -> None:

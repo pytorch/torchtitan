@@ -8,6 +8,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from torchtitan.config import OverrideConfig
 from torchtitan.config.parallelism import ParallelismConfig
@@ -434,7 +435,7 @@ def test_stop_generator_stops_only_its_mesh_and_close_skips_it():
     ]
 
 
-def test_a_second_stop_and_close_wait_for_a_generator_stop_in_flight():
+def test_a_second_stop_and_close_wait_for_a_generator_stop_whose_first_caller_was_cancelled():
     events: list[str] = []
     actor_system = _actor_system(
         "mesh.stop[router]", "mesh.stop[trainer]", "mesh.stop[generator]", events=events
@@ -463,8 +464,12 @@ def test_a_second_stop_and_close_wait_for_a_generator_stop_in_flight():
             asyncio.create_task(record_return("stop", actor_system.stop())),
         ]
         await asyncio.wait_for(stop_started.wait(), timeout=5)
+        # `run()` cancels a caller this way when it tears down mid-stop.
+        stops[0].cancel()
         stop_may_end.set()
-        await asyncio.wait_for(asyncio.gather(*stops), timeout=5)
+        await asyncio.wait_for(
+            asyncio.gather(*stops, return_exceptions=True), timeout=5
+        )
 
     asyncio.run(run())
 
@@ -537,6 +542,7 @@ def test_spawn_proc_mesh_on_this_host_follows_the_visible_devices_mask(
     monkeypatch.setattr(provisioning, "this_host", lambda: host)
     if visible is None:
         monkeypatch.delenv(get_visible_devices_env_var(), raising=False)
+        monkeypatch.setattr(torch.accelerator, "device_count", lambda: 4)
     else:
         monkeypatch.setenv(get_visible_devices_env_var(), visible)
 
@@ -550,9 +556,11 @@ def test_spawn_proc_mesh_on_this_host_follows_the_visible_devices_mask(
 @pytest.mark.parametrize(
     "visible, match",
     [
-        ("4,5", "needs 4 GPUs, but .* lists 2: '4,5'"),
+        ("4,5", r"needs 4 GPUs, but only 2 are visible \(.*='4,5'\)"),
         # An empty mask means the controller sees no GPUs, not "use 0 .. n-1".
-        ("", "needs 4 GPUs, but .* lists 0: ''"),
+        ("", r"needs 4 GPUs, but only 0 are visible \(.*=''\)"),
+        # No mask on a host that has lost a GPU: 3 exist, not 0 .. 3.
+        (None, r"needs 4 GPUs, but only 3 are visible \(.*=None\)"),
     ],
 )
 def test_spawn_proc_mesh_on_this_host_needs_enough_visible_devices(
@@ -560,7 +568,11 @@ def test_spawn_proc_mesh_on_this_host_needs_enough_visible_devices(
 ):
     host = _FakeHostMesh()
     monkeypatch.setattr(provisioning, "this_host", lambda: host)
-    monkeypatch.setenv(get_visible_devices_env_var(), visible)
+    if visible is None:
+        monkeypatch.delenv(get_visible_devices_env_var(), raising=False)
+        monkeypatch.setattr(torch.accelerator, "device_count", lambda: 3)
+    else:
+        monkeypatch.setenv(get_visible_devices_env_var(), visible)
 
     with pytest.raises(ValueError, match=match):
         provisioning.spawn_proc_mesh(

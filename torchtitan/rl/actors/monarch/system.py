@@ -38,14 +38,14 @@ from torchtitan.rl.actors.system import ActorSystem, ServiceHandle, TrainerHandl
 from torchtitan.rl.generator.engine_loop import GeneratorUnavailableError
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
-from torchtitan.rl.model_state_dict_transport import (
-    ModelStateDictTransport,
-    shared_rank_layouts,
-)
 from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 from torchtitan.rl.trainer.batcher import Batcher
 from torchtitan.rl.trainer.trainer import Trainer
+from torchtitan.rl.transport.model_state_dict import (
+    ModelStateDictTransport,
+    shared_rank_layouts,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +80,7 @@ class MonarchActorSystem(ActorSystem):
         self._host_meshes = host_meshes
         self._trainer_mesh: ProcMesh | None = None
         self._generator_meshes: list[ProcMesh | None] = []
-        # The stop of each generator `stop_generator` cleared from `_generator_meshes`.
+        # Each stopped generator's ``mesh.stop()``, in flight or done, for repeat calls and ``stop`` to await.
         self._generator_stops: dict[int, asyncio.Future[None]] = {}
         self._router_mesh: ProcMesh | None = None
         self._batcher_mesh: ProcMesh | None = None
@@ -214,7 +214,7 @@ class MonarchActorSystem(ActorSystem):
             generator_mesh = self._generator_meshes[index]
             self._generator_meshes[index] = None
             self._generator_stops[index] = asyncio.ensure_future(generator_mesh.stop())
-        # A cancelled caller leaves the stop running for the other callers and `stop`.
+        # A cancelled caller leaves ``mesh.stop()`` running for the other callers and ``stop``.
         await asyncio.shield(self._generator_stops[index])
 
     @staticmethod

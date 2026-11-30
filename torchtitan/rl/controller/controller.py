@@ -129,7 +129,6 @@ from torchtitan.rl.controller.work_buffer import (
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.mooncake_master import start_master
 from torchtitan.rl.generator.types import SamplingConfig
-from torchtitan.rl.model_state_dict_transport import ModelStateDictTransport
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import RolloutGroup
 from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
@@ -138,6 +137,7 @@ from torchtitan.rl.rollout.types import Completion, GenerateFn, Prompt, ReleaseS
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 from torchtitan.rl.trainer.batcher import Batcher, TrainerStepBatch
 from torchtitan.rl.trainer.trainer import Trainer
+from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
 from torchtitan.tools.garbage_collector import GarbageCollector
 
 logger = logging.getLogger(__name__)
@@ -404,7 +404,7 @@ class Controller(Configurable):
         one-sided ``torch.distributed._transport`` reads, or None to move it through
         TorchStore. Requires ``generator.model_state_dict_load_mode="cpu_prefetch"``;
         ``gpu_fetch`` needs None. TODO: drop None (and TorchStore) once this covers
-        ``gpu_fetch``. See ``torchtitan/rl/MODEL_STATE_DICT_TRANSPORT.md``."""
+        ``gpu_fetch``. See ``torchtitan/rl/transport/MODEL_STATE_DICT_TRANSPORT.md``."""
 
         # TODO: rename it to metrics_processor
         metrics: m.MetricsProcessor.Config = field(
@@ -471,8 +471,10 @@ class Controller(Configurable):
                 if self.model_state_dict_transport is None:
                     raise ValueError(
                         "generator_router.min_healthy_generators requires "
-                        "model_state_dict_transport, not TorchStore "
-                        "(model_state_dict_transport=None)"
+                        "model_state_dict_transport. A TorchStore read "
+                        "(model_state_dict_transport=None) has no deadline and cannot be "
+                        "safely cancelled, so a stalled read would hang training instead "
+                        "of taking its generator out of routing"
                     )
             group_size = self.async_loop.num_samples_per_prompt
             rollouts_per_worker = self.rollouter.rollouts_per_worker
@@ -732,10 +734,10 @@ class Controller(Configurable):
     def _make_generate_fn(self) -> GenerateFn:
         """Build the rollouter's `GenerateFn`: reserve a generator from the generator router, pinning sticky
         routing on `routing_session_id` (a sample's turns reuse one generator's prefix KV), and call it
-        directly. A failed call whose generator is out of routing reruns on another one under the same
-        request id."""
+        directly. A failed call whose generator is out of routing reruns once on another one under the
+        same request id."""
         # TODO: make this a pluggable config (a GenerateFn factory) so non-router generate backends can be swapped in.
-        # Bind the router handle and the static check to locals so the closure captures them instead of
+        # Bind the router handle and `is_generator_unavailable` to locals so the closure captures them instead of
         # `self`. A GenerateFn may be shipped to another process, where an actor
         # handle serializes cheaply and the whole controller does not.
         generator_router = self.generator_router
@@ -753,6 +755,7 @@ class Controller(Configurable):
             # TODO: a cancelled caller releases while the generator still runs its call,
             #   and a caller that dies never releases. Moot today: nothing cancels a
             #   generate call, and a dead rollout worker fails the run.
+            reran = False
             while True:
                 generator = await generator_router.reserve.call_one(
                     request_id, routing_session_id=routing_session_id
@@ -766,13 +769,21 @@ class Controller(Configurable):
                         sampling_config=sampling_config,
                     )
                 except Exception as error:
-                    # Rerun only if this generator is out of routing now. The next `reserve` skips it,
-                    # so a turn tries each generator at most once.
-                    if not await generator_router.release_reservation.call_one(
-                        request_id,
-                        generator_unavailable=is_generator_unavailable(error),
-                    ):
+                    # A generator stopped by `stop_generator` raises Monarch's supervision error, which
+                    # `is_generator_unavailable` doesn't count, but it left routing before the stop, so its turn reruns.
+                    unavailable_error = (
+                        error if is_generator_unavailable(error) else None
+                    )
+                    left_routing = await generator_router.release_reservation.call_one(
+                        request_id, unavailable_error=unavailable_error
+                    )
+                    # Rerun at most once, so a request that crashes the engine costs at most two generators.
+                    if reran or not left_routing:
                         raise
+                    logger.warning(
+                        f"Rerunning request {request_id} on another generator after {error!r}"
+                    )
+                    reran = True
                     continue
                 except BaseException:
                     generator_router.release_reservation.broadcast(request_id)
@@ -928,13 +939,8 @@ class Controller(Configurable):
         # `generator.checkpointer`.
         with sl.log_trace_span("trainer_push_model_state_dict"):
             await self.trainer.all_ranks.push_model_state_dict.call()
-        with sl.log_trace_span("generator_pull_model_state_dict"):
-            failed = await self.generator_router.pull_model_state_dict.call_one(
-                self.start_step
-            )
-        # Generators whose pull failed may still read the staging buffer, which the first training step's push rewrites.
-        for index in failed:
-            await actor_system.stop_generator(index)
+        # Nothing to admit yet: run() builds the group buffer with every slot free.
+        await self._pull_model_state_dict(self.start_step, admit_next_groups=False)
 
     @sl.log_trace_span("_collect_validation_rollouts")
     async def _collect_validation_rollouts(
@@ -1069,9 +1075,9 @@ class Controller(Configurable):
         _generator_loop waits for the generators' engine loops, which run until close; _trainer_loop is
         the only finite loop -- it runs num_training_steps, then returns, which drives shutdown.
         _generator_loop watches the training loop only: an engine loop that dies during the validation
-        after training shows up as failed validation rollouts. With `generator_router.min_healthy_generators`,
-        a crashed engine loop fails the run only once fewer generators than that are healthy, and
-        _stop_failed_generators also loops forever, stopping each generator that leaves routing.
+        after training shows up as failed validation rollouts, or with `generator_router.min_healthy_generators`
+        set, as turns rerun on another generator. With the minimum set, _stop_failed_generators also loops
+        forever, stopping each generator that leaves routing.
 
         Shutdown (healthy):  _trainer_loop finishes N steps -> run() finally ->
           group_buffer.close()  (wakes _data_input_loop / _rollout_loop / _batcher_loop blocked on the buffer)
@@ -1155,9 +1161,9 @@ class Controller(Configurable):
             name="trainer",
         )
 
-        # Engine loops run until the generators close, so this ends only if one stops mid-run, and with
-        # `min_healthy_generators` a crash ends it only once too few generators remain healthy. Without
-        # this task a crashed generator would only show up as failed rollouts.
+        # Engine loops run until the generators close, so this ends only if one stops mid-run.
+        # Otherwise a crashed generator would only show up as failed rollouts, or with
+        # `min_healthy_generators` set, as turns rerun on another generator.
         generator_task = asyncio.create_task(
             self._generator_loop(), name="generator_wait_engine_loop"
         )
@@ -1225,11 +1231,13 @@ class Controller(Configurable):
         await self._maybe_validate_after_training(step=num_training_steps)
 
     async def _stop_failed_generators(self) -> None:
-        """Stop each generator as it leaves routing, so its ranks stuck behind a crashed peer stop now
-        instead of at the collective timeout."""
-        while True:
-            index = await self.generator_router.next_failure.call_one()
-            await self.actor_system.stop_generator(index)
+        """Stop each generator as it leaves routing, so its in-flight turns rerun at once and its ranks stuck
+        behind a crashed peer stop in seconds instead of at the collective timeout."""
+        async with asyncio.TaskGroup() as stops:
+            while True:
+                index = await self.generator_router.next_failed_generator.call_one()
+                logger.info(f"Stopping generator {index}, which left routing")
+                stops.create_task(self.actor_system.stop_generator(index))
 
     async def _generator_loop(self) -> None:
         """Wait until every healthy generator's engine loop exits. Raise as soon as one crashes, or with
@@ -1431,8 +1439,8 @@ class Controller(Configurable):
             Controller: await push N       (forward/backward N+1 would hold back its reply; see the await)
             Controller: start pull N -> release groups, in the background
                           |-> Generators: load policy N (cpu_prefetch: prefetch it into pinned CPU memory first)
-                          |-> Actor system: stop each generator whose pull failed
                           |-> Group buffer: admit the next rollout groups
+                          |-> Actor system: stop each generator whose pull failed
             Trainer:    forward/backward N+1
 
         See `Generator.load_model_state_dict` for how a generator applies the load between steps.
@@ -1636,34 +1644,41 @@ class Controller(Configurable):
         *,
         training_batch_queue: "asyncio.Queue[TrainerStepBatch | Exception | None]",
     ) -> float:
-        """Load policy ``version`` into every healthy generator, stop each generator whose pull failed,
-        then admit the next rollout groups. Returns the pull's wall time in seconds."""
+        """Pull policy `version` and admit the next rollout groups with `_pull_model_state_dict`, handing a
+        failure to `_trainer_loop`. Returns the pull's wall time in seconds."""
         try:
-            with sl.log_trace_span("generator_pull_model_state_dict"):
-                start = time.perf_counter()
-                failed = await self.generator_router.pull_model_state_dict.call_one(
-                    version
-                )
-                pull_s = time.perf_counter() - start
-            # The generators whose pull failed may still read the staging buffer, and the next push
-            # rewrites it only after `_trainer_loop` awaits this task.
-            for index in failed:
-                await self.actor_system.stop_generator(index)
+            return await self._pull_model_state_dict(version, admit_next_groups=True)
         except Exception as error:
-            # No groups get admitted, so no batch follows: hand the error to `_trainer_loop`, which waits for one.
+            # A failed pull admits no groups, so no batch follows: hand the error to `_trainer_loop`, which waits for one.
             # A full queue means `_trainer_loop` already has its batch and raises when it awaits this task.
             if not training_batch_queue.full():
                 training_batch_queue.put_nowait(error)
             raise
-        # TODO(perf): pull_model_state_dict awaits ALL generators before we release any buffer slots,
-        #   so a generator that finishes its pull early idles until the slowest one. Investigate
-        #   per-generator release (router surfaces each pull's completion -> release that generator's
-        #   share / resume it early); needs the born-fresh invariant to hold per-generator, not globally.
 
-        # Born-fresh: admit the next groups only now that the healthy generators, the only ones that take
-        # new turns, are on `version`, so a new rollout starts at the current version (keeps policy_age
-        # within the derived freshness bound).
-        await self._group_buffer.release_active_groups(
-            self.config.async_loop.num_prompts_per_train_step, reason="trained"
+    async def _pull_model_state_dict(
+        self, version: int, *, admit_next_groups: bool
+    ) -> float:
+        """Load policy `version` into every healthy generator, admit the next rollout groups if
+        `admit_next_groups`, then stop each generator whose pull failed. Returns the pull's wall time in seconds."""
+        with sl.log_trace_span("generator_pull_model_state_dict"):
+            start = time.perf_counter()
+            failed = await self.generator_router.pull_model_state_dict.call_one(version)
+            pull_s = time.perf_counter() - start
+        if admit_next_groups:
+            # TODO(perf): pull_model_state_dict awaits ALL generators before we release any buffer slots,
+            #   so a generator that finishes its pull early idles until the slowest one. Investigate
+            #   per-generator release (router surfaces each pull's completion -> release that generator's
+            #   share / resume it early); needs the born-fresh invariant to hold per-generator, not globally.
+
+            # Born-fresh: admit the next groups only now that the healthy generators, the only ones that take
+            # new turns, are on `version`, so a new rollout starts at the current version (keeps policy_age
+            # within the derived freshness bound).
+            await self._group_buffer.release_active_groups(
+                self.config.async_loop.num_prompts_per_train_step, reason="trained"
+            )
+        # Stop the generators whose pull failed last, so admission doesn't wait for them, but before returning:
+        # they may still read the staging buffer, which the next push rewrites once this returns.
+        await asyncio.gather(
+            *(self.actor_system.stop_generator(index) for index in failed)
         )
         return pull_s
