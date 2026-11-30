@@ -198,17 +198,31 @@ class MTPDecoder(Decoder):
         reshard_after_forward = get_fsdp_reshard_after_forward_policy(
             parallelism.fsdp_reshard_after_forward, parallelism_context.pp_enabled
         )
-        if not self.enable_weight_tying and (
-            reshard_after_forward or explicit_prefetch
-        ):
-            _gather_mtp_embedding_once(
-                self,
-                last_decoder_layer=decoder_layers[-1],
-                reshard_after_forward=reshard_after_forward,
-                # apply_fsdp_to_decoder's explicit forward prefetch of the first
-                # decoder layer.
-                forward_prefetch=[decoder_layers[0]] if explicit_prefetch else [],
-            )
+        if self.enable_weight_tying or not reshard_after_forward:
+            return
+
+        # The MTP pass calls tok_embeddings once per depth. From the end of the
+        # trunk to the end of the last MTP block, keep it unsharded and
+        # prefetching nothing: one all-gather for the MTP pass instead of one
+        # per depth, and no repeated prefetch of the first decoder layer.
+        # Activation remat replays only the wrapped block forward, not module
+        # hooks, so these run once per forward.
+        embedding = cast(FSDPModule, self.tok_embeddings)
+        # apply_fsdp_to_decoder's explicit forward prefetch of the first
+        # decoder layer.
+        forward_prefetch = [decoder_layers[0]] if explicit_prefetch else []
+
+        def keep_unsharded(*_) -> None:
+            embedding.set_reshard_after_forward(False)
+            embedding.set_modules_to_forward_prefetch([])
+
+        def reshard(*_) -> None:
+            embedding.reshard()
+            embedding.set_reshard_after_forward(True)
+            embedding.set_modules_to_forward_prefetch(forward_prefetch)
+
+        cast(Module, decoder_layers[-1]).register_forward_hook(keep_unsharded)
+        self.mtp_layers[-1].register_forward_hook(reshard)
 
     def preprocess_inputs(
         self,
@@ -307,58 +321,6 @@ class MTPDecoder(Decoder):
             input_dict.pop(f"mtp_input_valid_mask_{depth}") for depth in depths
         )
         return input_tokens, loss_labels, input_dict, loss_kwargs
-
-
-def _gather_mtp_embedding_once(
-    model: MTPDecoder,
-    *,
-    last_decoder_layer: FSDPModule,
-    reshard_after_forward: bool,
-    forward_prefetch: list[FSDPModule],
-) -> None:
-    """Keep ``tok_embeddings`` unsharded from the first MTP depth to the last.
-
-    The MTP pass calls ``tok_embeddings`` once per depth. If it reshards after
-    forward, every depth all-gathers the whole table again. Under explicit
-    prefetching (EP or ``fsdp_unshard_in_current_stream``), each call also
-    repeats the embedding's forward prefetch of the first decoder layer,
-    which unshards that layer in the middle of the MTP pass and keeps it
-    whole until its backward.
-
-    From the end of the last decoder layer to the end of the last MTP block,
-    the embedding keeps its unsharded weight and prefetches nothing; then it
-    reshards (if its policy says so) and gets its settings back. One
-    all-gather for the MTP pass instead of one per depth, at the cost of
-    holding the table through the MTP blocks. Under explicit prefetching, the
-    last decoder layer prefetches that all-gather.
-
-    Args:
-        model: The FSDP-wrapped MTP decoder.
-        last_decoder_layer: The decoder layer that runs right before the MTP
-            pass.
-        reshard_after_forward: The ``tok_embeddings`` reshard-after-forward
-            setting, restored after the MTP pass.
-        forward_prefetch: The modules ``tok_embeddings`` prefetches in
-            forward, restored after the MTP pass.
-    """
-    embedding = model.tok_embeddings
-    if not isinstance(embedding, FSDPModule):
-        return
-
-    # Module hooks run once per forward: activation remat replays only the
-    # wrapped block forward, not the hooks.
-    def keep_unsharded(*_) -> None:
-        embedding.set_reshard_after_forward(False)
-        embedding.set_modules_to_forward_prefetch([])
-
-    def reshard(*_) -> None:
-        if reshard_after_forward:
-            embedding.reshard()
-        embedding.set_reshard_after_forward(reshard_after_forward)
-        embedding.set_modules_to_forward_prefetch(forward_prefetch)
-
-    cast(Module, last_decoder_layer).register_forward_hook(keep_unsharded)
-    model.mtp_layers[-1].register_forward_hook(reshard)
 
 
 class MTPCrossEntropyLoss(Loss[tuple[torch.Tensor, ...]]):
