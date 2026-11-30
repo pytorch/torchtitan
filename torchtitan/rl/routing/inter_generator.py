@@ -132,6 +132,8 @@ class InterGeneratorRouter(Configurable):
 
         self._strategy = config.strategy.build()
         self._reservations: dict[str, _GeneratorHandle] = {}
+        # Each generator `_mark_failed` took out of routing, until `next_failure` returns it.
+        self._failures: asyncio.Queue[int] = asyncio.Queue()
 
     def reserve(self, request_id: str, *, routing_session_id: str | None) -> Any:
         """Pick a generator for one generate call, reserve one load unit on it, and
@@ -183,6 +185,7 @@ class InterGeneratorRouter(Configurable):
         if self._config.min_healthy_generators is None or not h.healthy:
             return
         h.healthy = False
+        self._failures.put_nowait(index)
         num_healthy = sum(g.healthy for g in self._generators)
         logger.warning(
             f"Generator {index} left routing, {num_healthy} of {len(self._generators)} "
@@ -240,6 +243,10 @@ class InterGeneratorRouter(Configurable):
                 if generator.healthy
             )
         )
+
+    async def next_failure(self) -> int:
+        """Wait until a generator leaves routing and return its index. Each index is returned once."""
+        return await self._failures.get()
 
     async def pull_model_state_dict(self, policy_version: int) -> list[int]:
         """Pull the given policy version's state dict into every healthy generator.

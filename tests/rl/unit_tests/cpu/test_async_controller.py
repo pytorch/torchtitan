@@ -893,6 +893,9 @@ def _run_with_generator_watcher(
     validate=None,
     validation=None,
     on_close=None,
+    min_healthy_generators=None,
+    next_failure=None,
+    stop_generator=None,
 ) -> Controller:
     """Run Controller.run with stub loops: `watcher` waits on the engine loops, `trainer_loop` trains, the rest block."""
     controller = object.__new__(Controller)
@@ -915,6 +918,7 @@ def _run_with_generator_watcher(
         trainer=SimpleNamespace(
             training=SimpleNamespace(num_tokens_per_microbatch_per_dp_rank=8)
         ),
+        generator_router=SimpleNamespace(min_healthy_generators=min_healthy_generators),
     )
     controller.start_step = 0
     controller._validation_tasks = []
@@ -926,8 +930,10 @@ def _run_with_generator_watcher(
     controller.tokenizer = SimpleNamespace(eos_id=0)
     controller._sampling = SimpleNamespace(temperature=1.0)
     controller.generator_router = SimpleNamespace(
-        wait_engine_loop=SimpleNamespace(call_one=watcher)
+        wait_engine_loop=SimpleNamespace(call_one=watcher),
+        next_failure=SimpleNamespace(call_one=next_failure),
     )
+    controller.actor_system = SimpleNamespace(stop_generator=stop_generator)
     with (
         patch.multiple(
             Controller,
@@ -959,6 +965,33 @@ def test_run_fails_when_the_engine_loops_exit_mid_run() -> None:
         RuntimeError, match="generator_wait_engine_loop exited unexpectedly"
     ):
         _run_with_generator_watcher(exited)
+
+
+def test_run_stops_a_generator_that_leaves_routing() -> None:
+    failures: asyncio.Queue[int] = asyncio.Queue()
+    failures.put_nowait(1)
+    stopped: list[int] = []
+
+    async def stop_generator(index: int) -> None:
+        stopped.append(index)
+
+    async def train_until_a_generator_stops(*args, **kwargs) -> None:
+        async def generator_stopped() -> None:
+            while not stopped:
+                await asyncio.sleep(0)
+
+        await asyncio.wait_for(generator_stopped(), timeout=5)
+
+    # The engine loops keep running: generator 1 leaves routing and stops while the run goes on.
+    _run_with_generator_watcher(
+        _block_forever,
+        trainer_loop=train_until_a_generator_stops,
+        min_healthy_generators=1,
+        next_failure=failures.get,
+        stop_generator=stop_generator,
+    )
+
+    assert stopped == [1]
 
 
 @pytest.mark.parametrize(

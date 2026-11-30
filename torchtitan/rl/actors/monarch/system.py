@@ -80,6 +80,8 @@ class MonarchActorSystem(ActorSystem):
         self._host_meshes = host_meshes
         self._trainer_mesh: ProcMesh | None = None
         self._generator_meshes: list[ProcMesh | None] = []
+        # The stop of each generator `stop_generator` cleared from `_generator_meshes`.
+        self._generator_stops: dict[int, asyncio.Future[None]] = {}
         self._router_mesh: ProcMesh | None = None
         self._batcher_mesh: ProcMesh | None = None
         self._rollout_worker_mesh: ProcMesh | None = None
@@ -208,10 +210,12 @@ class MonarchActorSystem(ActorSystem):
             await worker_mesh.stop()
 
     async def stop_generator(self, index: int) -> None:
-        generator_mesh = self._generator_meshes[index]
-        self._generator_meshes[index] = None
-        if generator_mesh is not None:
-            await generator_mesh.stop()
+        if index not in self._generator_stops:
+            generator_mesh = self._generator_meshes[index]
+            self._generator_meshes[index] = None
+            self._generator_stops[index] = asyncio.ensure_future(generator_mesh.stop())
+        # A cancelled caller leaves the stop running for the other callers and `stop`.
+        await asyncio.shield(self._generator_stops[index])
 
     @staticmethod
     def is_generator_unavailable(error: Exception) -> bool:
@@ -283,14 +287,21 @@ class MonarchActorSystem(ActorSystem):
             )
             if mesh is not None
         ]
+        generator_stops = list(self._generator_stops.items())
         self._router_mesh, self._batcher_mesh = None, None
         self._trainer_mesh, self._generator_meshes = None, []
         self._trainer, self._generators = None, []
+        self._generator_stops = {}
         for i, mesh in enumerate(meshes):
             try:
                 await mesh.stop()
             except Exception:
                 logger.exception("mesh.stop[%d] failed", i)
+        for index, generator_stop in generator_stops:
+            try:
+                await generator_stop
+            except Exception:
+                logger.exception("stop_generator(%d) failed", index)
 
     def shutdown(self) -> None:
         shutdown()

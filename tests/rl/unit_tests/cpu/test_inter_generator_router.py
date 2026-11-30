@@ -300,6 +300,27 @@ def test_a_turn_released_as_unavailable_takes_its_generator_out_of_routing(
     assert _route(router, session_id="s0") == next_generator
 
 
+def test_next_failure_returns_each_generator_that_left_routing_once():
+    async def _run():
+        router = _router(
+            [_Actor(f"gen{i}") for i in range(3)], min_healthy_generators=1
+        )
+        names = [
+            router.reserve(f"r{i}", routing_session_id=None).name for i in range(4)
+        ]
+        assert names == ["gen0", "gen1", "gen2", "gen0"]
+        # Generator 0 fails twice, then generator 1 once.
+        for request_id in ("r0", "r3", "r1"):
+            router.release_reservation(request_id, generator_unavailable=True)
+
+        failures = [
+            await asyncio.wait_for(router.next_failure(), timeout=5) for _ in range(2)
+        ]
+        assert failures == [0, 1]
+
+    asyncio.run(_run())
+
+
 def test_sticky_session_rejects_non_positive_max_sessions():
     with pytest.raises(ValueError, match="max_sessions must be positive"):
         StickySessionRoutingStrategy.Config(max_sessions=0).build()

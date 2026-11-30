@@ -434,6 +434,47 @@ def test_stop_generator_stops_only_its_mesh_and_close_skips_it():
     ]
 
 
+def test_a_second_stop_and_close_wait_for_a_generator_stop_in_flight():
+    events: list[str] = []
+    actor_system = _actor_system(
+        "mesh.stop[router]", "mesh.stop[trainer]", "mesh.stop[generator]", events=events
+    )
+
+    async def run() -> None:
+        stop_started, stop_may_end = asyncio.Event(), asyncio.Event()
+
+        async def slow_stop():
+            events.append("mesh.stop[generator]")
+            stop_started.set()
+            await stop_may_end.wait()
+            events.append("mesh.stop[generator] ended")
+
+        actor_system._generator_meshes[0].stop = slow_stop
+
+        async def record_return(name, stopping):
+            await stopping
+            events.append(f"{name} returned")
+
+        stops = [
+            asyncio.create_task(actor_system.stop_generator(0)),
+            asyncio.create_task(
+                record_return("second stop_generator", actor_system.stop_generator(0))
+            ),
+            asyncio.create_task(record_return("stop", actor_system.stop())),
+        ]
+        await asyncio.wait_for(stop_started.wait(), timeout=5)
+        stop_may_end.set()
+        await asyncio.wait_for(asyncio.gather(*stops), timeout=5)
+
+    asyncio.run(run())
+
+    # The mesh stops once, and the second stop and the close both wait for it.
+    assert events.count("mesh.stop[generator]") == 1
+    ended = events.index("mesh.stop[generator] ended")
+    assert ended < events.index("second stop_generator returned")
+    assert ended < events.index("stop returned")
+
+
 class _FakeHostMesh:
     """Records the visible devices of each proc mesh spawned on it."""
 
