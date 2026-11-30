@@ -45,6 +45,10 @@ class MegatronDataLoader(BaseDataLoader):
     Each sample is ``sequence_length + 1`` tokens drawn across document
     boundaries (Megatron's concat-then-split), shifted into input and labels.
     A sample is one causal attention segment, as in lm-engine.
+
+    ``num_train_tokens`` is the run's global token budget
+    (``training.steps * num_tokens_per_train_step``); it sizes the index when
+    ``config.num_samples`` is None.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -55,9 +59,12 @@ class MegatronDataLoader(BaseDataLoader):
 
         sequence_length: Annotated[int, tyro.conf.Suppress]
 
-        num_samples: Annotated[int, tyro.conf.Suppress]
-        """Global samples to index for ``split_name``; lm-engine derives this
-        from training steps * global batch size."""
+        num_samples: Annotated[int | None, tyro.conf.Suppress] = None
+        """Global samples to index for ``split_name``. ``None`` derives it, as
+        lm-engine does, from the trainer's ``training.steps * global batch``
+        (``num_train_tokens / sequence_length``). The value is part of the
+        index cache key, so changing it (e.g. a different step count) gives a
+        different sample order."""
 
         data_weights: Annotated[list[float] | None, tyro.conf.Suppress] = None
         """Sampling weight per prefix (BlendedDataset); None concatenates the
@@ -100,8 +107,10 @@ class MegatronDataLoader(BaseDataLoader):
                     f"data_weights has {len(self.data_weights)} entries for "
                     f"{len(self.data_paths)} data_paths"
                 )
-            if self.sequence_length <= 0 or self.num_samples <= 0:
-                raise ValueError("sequence_length and num_samples must be positive")
+            if self.sequence_length <= 0:
+                raise ValueError("sequence_length must be positive")
+            if self.num_samples is not None and self.num_samples <= 0:
+                raise ValueError("num_samples must be positive")
             for name, rate in (
                 ("fim_rate", self.fim_rate),
                 ("fim_spm_rate", self.fim_spm_rate),
@@ -118,6 +127,7 @@ class MegatronDataLoader(BaseDataLoader):
         tokenizer: BaseTokenizer,
         max_context_length: int,
         num_tokens_per_batch: int,
+        num_train_tokens: int | None = None,
         **kwargs: Any,
     ) -> None:
         del kwargs
@@ -166,9 +176,20 @@ class MegatronDataLoader(BaseDataLoader):
         if utils._HELPERS is None:
             utils.compile_helpers()
 
+        num_samples = config.num_samples
+        if num_samples is None:
+            if num_train_tokens is None:
+                raise ValueError(
+                    "num_samples is unset and the trainer passed no "
+                    "num_train_tokens to derive it from"
+                )
+            num_samples = (
+                num_train_tokens + config.sequence_length - 1
+            ) // config.sequence_length
+
         split_index = Split[config.split_name].value
         sizes = [0] * len(Split)
-        sizes[split_index] = config.num_samples
+        sizes[split_index] = num_samples
         if config.data_weights is None:
             blend = list(config.data_paths)
         else:

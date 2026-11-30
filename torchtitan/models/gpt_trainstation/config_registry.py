@@ -9,7 +9,11 @@ from typing import cast
 from torch.distributed.tensor import Shard
 
 from torchtitan.components.checkpointer import CheckpointManager
-from torchtitan.components.data import ConcatThenSplitPackingConfig, GrainDataLoader
+from torchtitan.components.data import (
+    ConcatThenSplitPackingConfig,
+    GrainDataLoader,
+    MegatronDataLoader,
+)
 from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
 from torchtitan.components.optimizer import (
     LRSchedulersContainer,
@@ -83,6 +87,28 @@ def gpt_trainstation_debugmodel_varlen(
     )
     assert isinstance(config.dataloader, GrainDataLoader.Config)
     config.dataloader.max_num_documents = 64
+    return config
+
+
+def gpt_trainstation_debugmodel_megatron(
+    seq_len: int | None = DEFAULT_DEBUG_MODEL_SEQ_LEN,
+) -> Trainer.Config:
+    """The debug model on Megatron ``.bin``/``.idx`` data, as lm-engine pretrains.
+
+    Mirrors lm-engine's ``MegatronDataset`` config (``data_path``, ``split``,
+    ``data_cache_path``, ``sequence_length``). The default data is 500 C4
+    documents tokenized with the test tokenizer by
+    ``scripts/data/megatron_preprocess.py``; see
+    ``tests/assets/c4_test_megatron/README.md``.
+    """
+    config = gpt_trainstation_debugmodel(seq_len=seq_len)
+    config.dataloader = MegatronDataLoader.Config(
+        data_paths=["./tests/assets/c4_test_megatron/c4_test_text"],
+        sequence_length=config.training.max_context_length,
+        # num_samples is derived from training.steps * global batch at build.
+        split="98,1,1",
+        data_cache_path="./outputs/megatron-data-cache",
+    )
     return config
 
 

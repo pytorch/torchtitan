@@ -4,10 +4,13 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import dataclasses
+
 import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torchtitan.components.tokenizer import HuggingFaceTokenizer
 
 from torchtitan.models.common.attention import GQAttention
 from torchtitan.models.common.aux_loss import AuxLoss
@@ -15,6 +18,7 @@ from torchtitan.models.gpt_trainstation import gpt_trainstation_configs
 from torchtitan.models.gpt_trainstation.config_registry import (
     dist_muon_optimizer,
     gpt_trainstation_debugmodel,
+    gpt_trainstation_debugmodel_megatron,
     mup_adamw_optimizer,
 )
 
@@ -291,3 +295,40 @@ def test_attention_multiplier_reaches_inner_attention(
     with torch.no_grad():
         model(tokens, torch.arange(_SEQ_LEN), None)
     assert seen == [expected] * len(config.layers)
+
+
+def test_debugmodel_megatron_feeds_model(tmp_path) -> None:
+    """The Megatron config's loader yields batches the debug model trains on."""
+    torch.manual_seed(0)
+    trainer_config = gpt_trainstation_debugmodel_megatron(seq_len=_SEQ_LEN)
+    # Workers would re-import this test module under the spawn start method.
+    loader_config = dataclasses.replace(
+        trainer_config.dataloader, data_cache_path=str(tmp_path), num_workers=0
+    )
+    loader = loader_config.build(
+        dp_world_size=1,
+        dp_rank=0,
+        tokenizer=HuggingFaceTokenizer(tokenizer_path=trainer_config.hf_assets_path),
+        max_context_length=trainer_config.training.max_context_length,
+        num_tokens_per_batch=(
+            trainer_config.training.num_tokens_per_microbatch_per_dp_rank
+        ),
+        num_train_tokens=(
+            trainer_config.training.steps
+            * trainer_config.training.num_tokens_per_microbatch_per_dp_rank
+        ),
+    )
+    batch = next(iter(loader))
+    num_tokens = trainer_config.training.num_tokens_per_microbatch_per_dp_rank
+    assert batch["input"].shape == batch["labels"].shape == (num_tokens,)
+    assert torch.equal(
+        batch["positions"], torch.arange(_SEQ_LEN).repeat(num_tokens // _SEQ_LEN)
+    )
+
+    model_config = trainer_config.model_spec.model
+    model = _build_for_cpu(model_config)
+    AuxLoss.set_step_denominator(torch.tensor(float(num_tokens), dtype=torch.float64))
+    logits = model(batch["input"], batch["positions"], None)
+    loss = F.cross_entropy(logits.float(), batch["labels"])
+    assert torch.isfinite(loss)
+    loss.backward()

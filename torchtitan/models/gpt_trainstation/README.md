@@ -16,6 +16,14 @@ every shared FFN type, repeating a four-layer pattern so every stage of a
 
 Sharding and parallelize both reuse Qwen3's.
 
+`gpt_trainstation_debugmodel_megatron` trains the debug model on Megatron
+`.bin`/`.idx` data through `MegatronDataLoader`, configured like lm-engine's
+`MegatronDataset` (`data_paths`, optional `data_weights`, `split`,
+`data_cache_path`). Its default data is a small tokenized C4 sample in
+`tests/assets/c4_test_megatron`; make your own with
+`scripts/data/megatron_preprocess.py`. The loader compiles C++ helpers on first
+use, which needs `ninja` on `PATH`.
+
 Integration tests live in `tests/integration_tests/models.py` (`gpt_trainstation_*`)
 and cover FSDP, TP+SP, CP (KV all-gather, ptrr load balancing), PP
 (1F1B, Interleaved1F1B), EP, compile, selective AC, varlen attention, SPMD type

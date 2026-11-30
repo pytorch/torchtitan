@@ -296,6 +296,7 @@ def _loader(
     dp_rank=0,
     max_context_length=8,
     num_tokens_per_batch=16,
+    num_train_tokens=None,
     **overrides,
 ) -> MegatronDataLoader:
     prefix = str(tmp_path / "numbered")
@@ -316,7 +317,22 @@ def _loader(
         tokenizer=None,
         max_context_length=max_context_length,
         num_tokens_per_batch=num_tokens_per_batch,
+        num_train_tokens=num_train_tokens,
     )
+
+
+def test_loader_derives_num_samples_from_train_tokens(tmp_path) -> None:
+    # One epoch of the 40 numbered documents holds fewer than 100 samples, so
+    # the index must span more epochs to cover the derived 100.
+    one_epoch = len(_loader(tmp_path)._dataset)
+    assert one_epoch < 100
+    derived = _loader(tmp_path, num_samples=None, num_train_tokens=100 * 8)
+    assert len(derived._dataset) >= 100
+
+
+def test_loader_requires_num_samples_or_train_tokens(tmp_path) -> None:
+    with pytest.raises(ValueError, match="num_train_tokens"):
+        _loader(tmp_path, num_samples=None)
 
 
 def test_loader_yields_flat_trainer_batches(tmp_path) -> None:
