@@ -27,6 +27,7 @@ from torchtitan.models.common import ComplexRoPE, LayerNorm, Linear
 from torchtitan.models.common.attention import InnerAttention, MLAAttention
 from torchtitan.models.common.attention.cp_mla import AllGatherKVMLAFlexAttention
 from torchtitan.models.common.attention.absorbed_mla import absorb_query, project_value, split_kv_projection
+from torchtitan.models.common.attention.dsa_indexer import project_indexer_qk
 from torchtitan.models.common.attn_gym import (
     AuxRequest,
     gather_attn,
@@ -412,21 +413,18 @@ class Glm5DsaIndexer(Module):
         return indices if self.training_stage == "frozen" else (indices, features)
 
     def _project_features(self, hidden_states_TD, q_resid_TR, positions_T):
-        T = hidden_states_TD.shape[0]
         # Build query and key features in the same indexer space. The key has a
         # singleton head dimension because every query head searches one shared
         # global key sequence.
-        q_TNH = self.wq_b(q_resid_TR)
-        remat.recompute_needs_tensor(q_TNH)
-        q_TNH = q_TNH.view(T, self.n_heads, self.head_dim)
+        q_TNH, k_TH = project_indexer_qk(
+            q_resid_TR, hidden_states_TD, self.wq_b, self.wk, self.k_norm,
+            self.n_heads, self.head_dim,
+        )
         q_rot_TNR, q_pass_TNP = torch.split(
             q_TNH,
             [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim],
             dim=-1,
         )
-        k_TH = self.wk(hidden_states_TD)
-        remat.recompute_needs_tensor(k_TH)
-        k_TH = self.k_norm(k_TH)
         remat.recompute_needs_tensor(k_TH)
         k_T1H = k_TH.unsqueeze(1)
         k_rot_T1R, k_pass_T1P = torch.split(

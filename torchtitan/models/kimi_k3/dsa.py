@@ -23,6 +23,7 @@ from torchtitan.models.common.attention import (
 )
 from torchtitan.models.common.attention.absorbed_mla import absorb_query, project_value, split_kv_projection
 from torchtitan.models.common.attn_gym import AuxRequest, gather_attn
+from torchtitan.models.common.attention.dsa_indexer import project_indexer_qk
 from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
 from torchtitan.models.common.nn_modules import LayerNorm
 
@@ -116,14 +117,10 @@ class KimiDSAIndexer(Module):
     def forward(
         self, q_TC: torch.Tensor, x_TD: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        idx_q_TJ = self.wq_b(q_TC)
-        remat.recompute_needs_tensor(idx_q_TJ)
-        idx_q_TIE = idx_q_TJ.view(
-            q_TC.shape[0], self.num_index_heads, self.index_head_dim
+        idx_q_TIE, idx_k_TE = project_indexer_qk(
+            q_TC, x_TD, self.wq_b, self.wk, self.k_norm,
+            self.num_index_heads, self.index_head_dim,
         )
-        idx_k_TE = self.wk(x_TD)
-        remat.recompute_needs_tensor(idx_k_TE)
-        idx_k_TE = self.k_norm(idx_k_TE)
         idx_w_TI = self.weights_proj(x_TD)
         remat.recompute_needs_tensor(idx_w_TI)
         idx_w_TI = idx_w_TI * (
