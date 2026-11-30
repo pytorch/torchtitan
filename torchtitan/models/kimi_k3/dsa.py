@@ -21,6 +21,7 @@ from torchtitan.models.common.attention import (
     InnerAttention,
     local_head_split,
 )
+from torchtitan.models.common.attention.absorbed_mla import absorb_query, project_value, split_kv_projection
 from torchtitan.models.common.attn_gym import AuxRequest, gather_attn
 from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
 from torchtitan.models.common.nn_modules import LayerNorm
@@ -86,13 +87,9 @@ class AbsorbedKVProjection(Module):
         )
 
     def forward(self) -> tuple[torch.Tensor, torch.Tensor]:
-        weight_HPL = self.weight.unflatten(
-            0, (-1, self.qk_nope_head_dim + self.v_head_dim)
+        return split_kv_projection(
+            self.weight, self.qk_nope_head_dim, self.v_head_dim
         )
-        w_uk_HNL, w_uv_HVL = weight_HPL.split(
-            [self.qk_nope_head_dim, self.v_head_dim], dim=1
-        )
-        return w_uk_HNL, w_uv_HVL
 
 
 class KimiDSAIndexer(Module):
@@ -219,11 +216,7 @@ class KimiSparseAttention(InnerAttention):
         q_nope_THN, q_shared_THR = q_THK.split(
             [nope_dim, k_shared_TR.shape[-1]], dim=-1
         )
-        q_latent_THL = torch.einsum(
-            "thn,hnl->thl",  # codespell:ignore thn
-            q_nope_THN,
-            w_uk_HNL,
-        )
+        q_latent_THL = absorb_query(q_nope_THN, w_uk_HNL)
         with spmd.no_typecheck():
             out_1HTL, aux = gather_attn(
                 (
@@ -241,7 +234,7 @@ class KimiSparseAttention(InnerAttention):
                 return_aux=AuxRequest(lse=aux_loss is not None),
             )
             out_THL = out_1HTL.squeeze(0).transpose(0, 1)
-            out_THV = torch.einsum("thl,hvl->thv", out_THL, w_uv_HVL)
+            out_THV = project_value(out_THL, w_uv_HVL)
             if aux_loss is not None:
                 assert (
                     topk_scores_TS is not None

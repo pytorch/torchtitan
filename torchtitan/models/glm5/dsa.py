@@ -26,6 +26,7 @@ from torchtitan.models.base.module import Module
 from torchtitan.models.common import ComplexRoPE, LayerNorm, Linear
 from torchtitan.models.common.attention import InnerAttention, MLAAttention
 from torchtitan.models.common.attention.cp_mla import AllGatherKVMLAFlexAttention
+from torchtitan.models.common.attention.absorbed_mla import absorb_query, project_value, split_kv_projection
 from torchtitan.models.common.attn_gym import (
     AuxRequest,
     gather_attn,
@@ -107,18 +108,15 @@ class Glm5MLAAttention(MLAAttention):
         # The pool concatenation reads the saved CP communication outputs.
         remat.recompute_needs_tensor(latent_KL, rope_KR, q_THK)
         with spmd.local():
-            heads = q_THK.shape[1]
             nope = q_THK.shape[-1] - rope_KR.shape[-1]
-            weight_HPL = self.wkv_b.weight.view(heads, self.packed_kv_head_dim, -1)
-            weight_HPL = weight_HPL.to(q_THK.dtype)
-            key_weight_HNL, value_weight_HVL = weight_HPL.split(
-                [nope, self.packed_kv_head_dim - nope], dim=1
+            key_weight_HNL, value_weight_HVL = split_kv_projection(
+                self.wkv_b.weight.to(q_THK.dtype), nope, self.packed_kv_head_dim - nope
             )
             q_nope_THN, q_rope_THR = q_THK.split([nope, rope_KR.shape[-1]], dim=-1)
         q_latent_THL = remat.region(
-            torch.einsum, self.remat_region_name("q_absorb"),
+            absorb_query, self.remat_region_name("q_absorb"),
             recompute=self.remat_should_recompute("q_absorb"),
-        )("thn,hnl->thl", q_nope_THN, key_weight_HNL)
+        )(q_nope_THN, key_weight_HNL)
         remat.recompute_needs_tensor(q_latent_THL)
         q_abs_THD = torch.cat((q_latent_THL, q_rope_THR), dim=-1)
         pool_KD = torch.cat((latent_KL, rope_KR), dim=-1)
@@ -138,9 +136,9 @@ class Glm5MLAAttention(MLAAttention):
         )(q_abs_THD, pool_KD, **kwargs)
         remat.recompute_needs_tensor(output_THD)
         return remat.region(
-            torch.einsum, self.remat_region_name("v_project"),
+            project_value, self.remat_region_name("v_project"),
             recompute=self.remat_should_recompute("v_project"),
-        )("thl,hvl->thv", output_THD[..., :value_weight_HVL.shape[-1]], value_weight_HVL)
+        )(output_THD[..., :value_weight_HVL.shape[-1]], value_weight_HVL)
 
     def warmup_teacher(self, q_THK, latent_TL, rope_TR, **kwargs):
         """Return dense output and detached inputs for KL-only block training.
