@@ -20,10 +20,7 @@ from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.rl.trainer.batcher import TrainingMicrobatch
 from torchtitan.rl.trainer.trainer import MirroredState, Trainer
-from torchtitan.rl.transport.rdma_microbatch import (
-    RDMAMicrobatch,
-    RDMAMicrobatchPrefetcher,
-)
+from torchtitan.rl.transport.rdma_object import RDMAMicrobatch, RDMAMicrobatchPrefetcher
 from torchtitan.training_engine import ForwardBackwardResult, TrainingEngine
 
 

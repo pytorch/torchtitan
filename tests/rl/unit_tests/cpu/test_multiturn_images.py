@@ -39,6 +39,7 @@ from torchtitan.rl.rollout.rollouter import MessageEnvRolloutWorker
 from torchtitan.rl.rollout.token_env import TokenEnv
 from torchtitan.rl.rollout.types import Completion
 from torchtitan.rl.trainer.training_sample_builder import TrainingSampleBuilder
+from torchtitan.rl.transport.rdma_object import RDMAImageFiles
 
 VISION_PROCESSOR = dataclasses.replace(
     VisionProcessor.Config(**QWEN3_5_VISION_PROCESSOR_KWARGS),
@@ -153,6 +154,7 @@ def test_rollout_keeps_each_image_on_its_placeholders(
     prompts = []
 
     async def generate_fn(prompt, *, request_id, **kwargs):
+        prompt = await prompt.read()
         token_ids = completions[len(prompts)]
         prompts.append(
             (list(prompt.token_ids), prompt.images, prompt.image_placeholders)
@@ -175,6 +177,7 @@ def test_rollout_keeps_each_image_on_its_placeholders(
             message_env=None,
             token_env=None,
             advantage=_Config(None),
+            rdma_min_image_bytes=None,
         )
     )
     env = TokenEnv.Config(max_rollout_tokens=1024).build(
@@ -185,6 +188,7 @@ def test_rollout_keeps_each_image_on_its_placeholders(
             generate_fn=generate_fn,
             release_session_fn=release_session_fn,
             env=env,
+            image_files=RDMAImageFiles(register_rdma_object=None, min_bytes=None),
             sampling=SamplingConfig(),
             group_id=0,
             rollout_id=0,
