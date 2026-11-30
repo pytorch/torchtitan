@@ -18,11 +18,11 @@ if TYPE_CHECKING:
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.rl.generator.generator import Generator
     from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
-    from torchtitan.rl.model_state_dict_transport import ModelStateDictTransport
     from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
     from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
     from torchtitan.rl.trainer.batcher import Batcher
     from torchtitan.rl.trainer.trainer import Trainer
+    from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,13 +135,14 @@ class ActorSystem(Configurable, abc.ABC):
 
     @abc.abstractmethod
     async def stop_generator(self, index: int) -> None:
-        """Stop generator ``index``, its position in ``spawn_generator_router``, and free its
-        processes. A no-op for a generator already stopped."""
+        """Stop the generator at position ``index`` in the list ``spawn_generator_router`` spawned and free its
+        processes."""
 
     @staticmethod
     @abc.abstractmethod
     def is_generator_unavailable(error: Exception) -> bool:
-        """Whether ``error`` from a generator call means that generator can no longer serve."""
+        """Whether ``error`` from a generator call means that generator can no longer serve.
+        Static so a ``GenerateFn`` shipped to another process can carry it."""
 
     @abc.abstractmethod
     async def initialize_torchstore(self) -> None:

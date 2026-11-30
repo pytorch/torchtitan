@@ -38,10 +38,10 @@ class _InterGeneratorRouterActorEndpoints:
 
     @concurrent_endpoint
     async def release_reservation(
-        self, request_id: str, *, generator_unavailable: bool = False
+        self, request_id: str, *, unavailable_error: BaseException | None = None
     ) -> bool:
         return super().release_reservation(
-            request_id, generator_unavailable=generator_unavailable
+            request_id, unavailable_error=unavailable_error
         )
 
     @concurrent_endpoint
