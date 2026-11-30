@@ -200,7 +200,8 @@ class Decoder(BaseModel):
         precision: PrecisionConfig,
         parallelism: ParallelismConfig,
     ) -> None:
-        parallelism.fsdp_backend.build().apply_to_decoder(
+        # The storage config GradientClipper clips with, so the two agree.
+        parallelism_context.storage.apply_to_decoder(
             self,
             parallelism_context=parallelism_context,
             precision=precision,
