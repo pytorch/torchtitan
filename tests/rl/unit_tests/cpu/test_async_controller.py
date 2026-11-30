@@ -13,11 +13,13 @@ import itertools
 import json
 import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, call, Mock, patch
 
 import numpy as np
 import pytest
 import torch
+from monarch.actor import ActorError
+from torchtitan.rl.actors.monarch.system import MonarchActorSystem
 from torchtitan.rl.controller.controller import Controller, ValidationConfig
 from torchtitan.rl.controller.metrics import (
     compute_perf_ratio_metrics,
@@ -28,6 +30,7 @@ from torchtitan.rl.controller.work_buffer import (
     RolloutGroupWork,
     RolloutGroupWorkBuffer,
 )
+from torchtitan.rl.generator.engine_loop import GeneratorUnavailableError
 from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import RolloutGroup
@@ -1096,12 +1099,14 @@ def test_generate_fn_forwards_the_session_and_releases_on_failure() -> None:
     reserve = AsyncMock(
         return_value=SimpleNamespace(generate=SimpleNamespace(call_one=generate_call))
     )
-    release = Mock()
+    # The router answers that the generator is still in routing, so the call is not rerun.
+    release = AsyncMock(return_value=False)
     controller = object.__new__(Controller)
     controller.generator_router = SimpleNamespace(
         reserve=SimpleNamespace(call_one=reserve),
-        release_reservation=SimpleNamespace(broadcast=release),
+        release_reservation=SimpleNamespace(call_one=release),
     )
+    controller.actor_system = MonarchActorSystem(MonarchActorSystem.Config())
     generate = controller._make_generate_fn()
     prompt = Prompt(token_ids=[1, 2])
 
@@ -1119,6 +1124,45 @@ def test_generate_fn_forwards_the_session_and_releases_on_failure() -> None:
         routing_session_id="s0",
         sampling_config=None,
     )
+    release.assert_awaited_once_with("r0", generator_unavailable=False)
+
+
+def test_generate_fn_reruns_a_turn_whose_generator_left_routing() -> None:
+    """A turn whose generator crashed reruns on another generator under the same request id."""
+    completion = SimpleNamespace(request_id="r0")
+    crashed = AsyncMock(side_effect=ActorError(GeneratorUnavailableError("crashed")))
+    healthy = AsyncMock(return_value=completion)
+    reserve = AsyncMock(
+        side_effect=[
+            SimpleNamespace(generate=SimpleNamespace(call_one=generate_call))
+            for generate_call in (crashed, healthy)
+        ]
+    )
+    # The router takes the crashed generator out of routing and says so.
+    release_failed = AsyncMock(return_value=True)
+    release = Mock()
+    controller = object.__new__(Controller)
+    controller.generator_router = SimpleNamespace(
+        reserve=SimpleNamespace(call_one=reserve),
+        release_reservation=SimpleNamespace(call_one=release_failed, broadcast=release),
+    )
+    controller.actor_system = MonarchActorSystem(MonarchActorSystem.Config())
+    generate = controller._make_generate_fn()
+
+    result = asyncio.run(
+        generate(
+            Prompt(token_ids=[1, 2]),
+            request_id="r0",
+            group_id=0,
+            routing_session_id="s0",
+        )
+    )
+
+    assert result is completion
+    assert reserve.await_args_list == [call("r0", routing_session_id="s0")] * 2
+    assert healthy.await_args.kwargs["request_id"] == "r0"
+    # One release per attempt: the failed one awaits the router's answer.
+    release_failed.assert_awaited_once_with("r0", generator_unavailable=True)
     release.assert_called_once_with("r0")
 
 
@@ -1225,6 +1269,7 @@ def test_validate_rolls_out_each_prompt_n_times(
     controller.generator_router = SimpleNamespace(
         release_groups=SimpleNamespace(call_one=AsyncMock())
     )
+    controller.actor_system = MonarchActorSystem(MonarchActorSystem.Config())
     controller.rollout_recorder = SimpleNamespace(record=lambda **kwargs: None)
     run_group_rollouts = AsyncMock(
         side_effect=[

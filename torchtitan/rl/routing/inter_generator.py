@@ -165,10 +165,16 @@ class InterGeneratorRouter(Configurable):
         #   return the generator index and have callers keep the handle list.
         return h.rank0_actor
 
-    def release_reservation(self, request_id: str) -> None:
-        """Free the load unit ``reserve`` placed for ``request_id``. Routing
-        bookkeeping only; unlike ``release_session``, it doesn't call a generator."""
-        self._reservations.pop(request_id).reserved_load -= 1
+    def release_reservation(
+        self, request_id: str, *, generator_unavailable: bool = False
+    ) -> bool:
+        """Free the load unit ``reserve`` placed for ``request_id``, calling no generator, and report its
+        generator to ``_mark_failed`` if ``generator_unavailable``. Returns whether it is out of routing."""
+        h = self._reservations.pop(request_id)
+        h.reserved_load -= 1
+        if generator_unavailable:
+            self._mark_failed(next(i for i, g in enumerate(self._generators) if g is h))
+        return not h.healthy
 
     def _mark_failed(self, index: int, *, error: BaseException | None = None) -> None:
         """Take generator ``index`` out of routing and log it with ``error``, a no-op once it is out.

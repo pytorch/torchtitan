@@ -138,6 +138,11 @@ class ActorSystem(Configurable, abc.ABC):
         """Stop generator ``index``, its position in ``spawn_generator_router``, and free its
         processes. A no-op for a generator already stopped."""
 
+    @staticmethod
+    @abc.abstractmethod
+    def is_generator_unavailable(error: Exception) -> bool:
+        """Whether ``error`` from a generator call means that generator can no longer serve."""
+
     @abc.abstractmethod
     async def initialize_torchstore(self) -> None:
         """Initialize TorchStore, with its storage colocated with the trainer, and the

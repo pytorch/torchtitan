@@ -732,12 +732,14 @@ class Controller(Configurable):
     def _make_generate_fn(self) -> GenerateFn:
         """Build the rollouter's `GenerateFn`: reserve a generator from the generator router, pinning sticky
         routing on `routing_session_id` (a sample's turns reuse one generator's prefix KV), and call it
-        directly."""
+        directly. A failed call whose generator is out of routing reruns on another one under the same
+        request id."""
         # TODO: make this a pluggable config (a GenerateFn factory) so non-router generate backends can be swapped in.
-        # Bind the router handle to a local so the closure captures it instead of
+        # Bind the router handle and the static check to locals so the closure captures them instead of
         # `self`. A GenerateFn may be shipped to another process, where an actor
         # handle serializes cheaply and the whole controller does not.
         generator_router = self.generator_router
+        is_generator_unavailable = self.actor_system.is_generator_unavailable
 
         @sl.log_trace_span("generate")
         async def generate(
@@ -751,19 +753,32 @@ class Controller(Configurable):
             # TODO: a cancelled caller releases while the generator still runs its call,
             #   and a caller that dies never releases. Moot today: nothing cancels a
             #   generate call, and a dead rollout worker fails the run.
-            generator = await generator_router.reserve.call_one(
-                request_id, routing_session_id=routing_session_id
-            )
-            try:
-                return await generator.generate.call_one(
-                    prompt,
-                    request_id=request_id,
-                    group_id=group_id,
-                    routing_session_id=routing_session_id,
-                    sampling_config=sampling_config,
+            while True:
+                generator = await generator_router.reserve.call_one(
+                    request_id, routing_session_id=routing_session_id
                 )
-            finally:
+                try:
+                    completion = await generator.generate.call_one(
+                        prompt,
+                        request_id=request_id,
+                        group_id=group_id,
+                        routing_session_id=routing_session_id,
+                        sampling_config=sampling_config,
+                    )
+                except Exception as error:
+                    # Rerun only if this generator is out of routing now. The next `reserve` skips it,
+                    # so a turn tries each generator at most once.
+                    if not await generator_router.release_reservation.call_one(
+                        request_id,
+                        generator_unavailable=is_generator_unavailable(error),
+                    ):
+                        raise
+                    continue
+                except BaseException:
+                    generator_router.release_reservation.broadcast(request_id)
+                    raise
                 generator_router.release_reservation.broadcast(request_id)
+                return completion
 
         return generate
 

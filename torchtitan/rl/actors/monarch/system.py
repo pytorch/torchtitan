@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import torchstore as ts
-from monarch.actor import ProcMesh
+from monarch.actor import ActorError, ProcMesh
 from monarch.rdma import get_rdma_backend
 
 from torchtitan.config.parallelism import ParallelismConfig
@@ -35,6 +35,7 @@ from torchtitan.rl.actors.monarch.router import InterGeneratorRouterActor
 from torchtitan.rl.actors.monarch.torch_elastic import setup_torch_elastic_env
 from torchtitan.rl.actors.monarch.trainer import TrainerActor
 from torchtitan.rl.actors.system import ActorSystem, ServiceHandle, TrainerHandle
+from torchtitan.rl.generator.engine_loop import GeneratorUnavailableError
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.model_state_dict_transport import (
@@ -211,6 +212,12 @@ class MonarchActorSystem(ActorSystem):
         self._generator_meshes[index] = None
         if generator_mesh is not None:
             await generator_mesh.stop()
+
+    @staticmethod
+    def is_generator_unavailable(error: Exception) -> bool:
+        return isinstance(error, ActorError) and isinstance(
+            error.exception, GeneratorUnavailableError
+        )
 
     async def initialize_torchstore(self) -> None:
         # StorageVolumes are spawned on the trainer mesh so they are colocated
