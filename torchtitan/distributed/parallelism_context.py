@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 import torch.distributed as dist
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 
+from torchtitan.distributed.storage import FullyShardConfig, StorageConfig
 from torchtitan.tools.utils import device_type
 
 if TYPE_CHECKING:
@@ -108,6 +109,10 @@ class ParallelismContext:
     ep: int
     world_size: int
     enable_sequence_parallel: bool
+    # parallelism.storage itself: how parameters are stored sharded.
+    # Decoder._apply_fsdp shards with it and GradientClipper clips with it, so
+    # the two always agree. A context constructed directly gets FSDP2.
+    storage: StorageConfig = field(default_factory=FullyShardConfig)
     _real_pp_group_for_fake_spmd: dist.ProcessGroup | None = None
     # Cache by axis name(s); DeviceMesh equality is by identity, so reuse the
     # same object instead of re-slicing a submesh on every lookup.
@@ -140,6 +145,7 @@ class ParallelismContext:
             ep=parallelism_config.expert_parallel_degree,
             world_size=topology.world_size,
             enable_sequence_parallel=parallelism_config.enable_sequence_parallel,
+            storage=parallelism_config.storage,
             _real_pp_group_for_fake_spmd=topology.real_pp_group_for_fake_spmd,
         )
         if parallelism_config.save_parallelism_folder is not None:

@@ -4,6 +4,10 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from types import SimpleNamespace
+from typing import cast
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch.nn as nn
@@ -14,10 +18,11 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     with_comms,
 )
-from torchtitan.distributed.fsdp import (
-    apply_fsdp_to_decoder,
-    apply_fsdp_to_multimodal_encoder,
-)
+from torchtitan.config import PrecisionConfig
+from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.fsdp import apply_fsdp_to_multimodal_encoder
+from torchtitan.distributed.parallelism_context import ParallelismContext
+from torchtitan.distributed.storage import FullyShardConfig
 from torchtitan.models.base.module import Module
 from torchtitan.models.muse_spark.flavors import muse_spark_navit_encoder_config
 from torchtitan.models.muse_spark.vision_encoder import NaViTEncoder
@@ -45,7 +50,7 @@ class _Block(Module):
 
 
 class _TinyVLM(Module):
-    """The module shape ``apply_fsdp_to_decoder`` reads, plus a vision encoder.
+    """The module shape ``FullyShardConfig.apply_to_decoder`` reads, plus a vision encoder.
 
     Mirrors how the VLMs (qwen3_5, kimi_k2_7, kimi_k3, muse_glimmer) compose the
     two helpers: the encoder is sharded first as one unit, then the decoder walks
@@ -133,14 +138,24 @@ class TestVisionEncoderCPUOffload(DTensorTestBase):
             reduce_dtype=torch.float32,
             cpu_offload=cpu_offload,
         )
-        apply_fsdp_to_decoder(
-            model,
-            mesh,
-            param_dtype=torch.bfloat16,
-            reduce_dtype=torch.float32,
-            pp_enabled=False,
-            cpu_offload=cpu_offload,
-        )
+        with (
+            patch(
+                "torchtitan.distributed.fsdp.resolve_fsdp_mesh",
+                return_value=(mesh, None),
+            ),
+            patch(
+                "torchtitan.distributed.fsdp.resolve_sparse_fsdp_mesh",
+                return_value=(None, None),
+            ),
+        ):
+            FullyShardConfig().apply_to_decoder(
+                model,  # pyrefly: ignore [bad-argument-type]
+                parallelism_context=cast(
+                    ParallelismContext, SimpleNamespace(pp_enabled=False, ep=1)
+                ),
+                precision=PrecisionConfig(),
+                parallelism=ParallelismConfig(fsdp_enable_cpu_offloading=cpu_offload),
+            )
         # trainer.py materializes the whole model on CPU under cpu offload.
         model.to_empty(device="cpu" if cpu_offload else self.device_type)
         with torch.no_grad():

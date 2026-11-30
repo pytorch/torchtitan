@@ -5,6 +5,8 @@
 # LICENSE file in the root directory of this source tree.
 
 import dataclasses
+from types import SimpleNamespace
+from typing import cast
 from unittest import mock
 
 import pytest
@@ -16,12 +18,12 @@ from torch.distributed.tensor import Shard
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import FSDPSymmMemScope, ParallelismConfig
 from torchtitan.distributed.fsdp import (
-    apply_fsdp_to_decoder,
     enable_fsdp_symm_mem,
     linear_param_shard_placements,
     maybe_store_frozen_params_in_param_dtype_,
 )
 from torchtitan.distributed.parallelism_context import ParallelismContext
+from torchtitan.distributed.storage import FullyShardConfig
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.decoder import TransformerBlock
 from torchtitan.models.common.feed_forward import DenseFeedForward
@@ -86,7 +88,7 @@ def test_fsdp_unshards_preserve_dtype_params_in_their_dtype(preserve: bool) -> N
         dist.destroy_process_group()
 
 
-def test_apply_fsdp_to_decoder_shards_an_moe_held_as_mlp() -> None:
+def test_fully_shard_shards_an_moe_held_as_mlp() -> None:
     model = Module()
     model.enable_weight_tying = False
     model.tok_embeddings = None
@@ -102,16 +104,27 @@ def test_apply_fsdp_to_decoder_shards_an_moe_held_as_mlp() -> None:
     dp_mesh = mock.MagicMock(mesh_dim_names=("dp_shard",))
     dp_mesh["dp_shard"].size.return_value = 2
 
-    with mock.patch("torchtitan.distributed.fsdp.fully_shard") as fully_shard:
-        apply_fsdp_to_decoder(
+    with (
+        mock.patch("torchtitan.distributed.storage.fully_shard") as fully_shard,
+        mock.patch(
+            "torchtitan.distributed.fsdp.resolve_fsdp_mesh",
+            return_value=(dp_mesh, None),
+        ),
+        mock.patch(
+            "torchtitan.distributed.fsdp.resolve_sparse_fsdp_mesh",
+            return_value=(None, None),
+        ),
+    ):
+        FullyShardConfig().apply_to_decoder(
             model,
-            dp_mesh,
-            param_dtype=torch.bfloat16,
-            reduce_dtype=torch.float32,
-            pp_enabled=False,
+            parallelism_context=cast(
+                ParallelismContext, SimpleNamespace(pp_enabled=False, ep=1)
+            ),
+            precision=PrecisionConfig(),
+            parallelism=ParallelismConfig(),
         )
 
-    block_call = next(c for c in fully_shard.call_args_list if c.args[0] is block)
+    block_call = next(c for c in fully_shard.call_args_list if c.args[0] == [block])
     shard_placement_fn = block_call.kwargs["shard_placement_fn"]
     assert shard_placement_fn(moe.routed_experts.weight) == Shard(0)
 
