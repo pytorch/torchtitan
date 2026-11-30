@@ -37,8 +37,12 @@ class _InterGeneratorRouterActorEndpoints:
         return super().reserve(request_id, routing_session_id=routing_session_id)
 
     @concurrent_endpoint
-    async def release_reservation(self, request_id: str) -> None:
-        super().release_reservation(request_id)
+    async def release_reservation(
+        self, request_id: str, *, generator_unavailable: bool = False
+    ) -> bool:
+        return super().release_reservation(
+            request_id, generator_unavailable=generator_unavailable
+        )
 
     @concurrent_endpoint
     async def start_engine_loop(self) -> None:
@@ -61,11 +65,11 @@ class _InterGeneratorRouterActorEndpoints:
         await super().release_groups(group_ids)
 
     @concurrent_endpoint
-    async def pull_model_state_dict(self, policy_version: int) -> None:
-        await super().pull_model_state_dict(policy_version)
+    async def pull_model_state_dict(self, policy_version: int) -> list[int]:
+        return await super().pull_model_state_dict(policy_version)
 
     @concurrent_endpoint
-    async def close_generators(self) -> list[Any | BaseException]:
+    async def close_generators(self) -> dict[int, Any | BaseException]:
         return await super().close_generators()
 
 

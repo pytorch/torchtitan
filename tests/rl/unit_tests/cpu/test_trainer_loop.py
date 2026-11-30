@@ -52,9 +52,16 @@ class _Endpoint:
 
 
 def _controller(
-    events: list[str], *, on_push=None, on_pull=None, on_forward_backward=None
+    events: list[str],
+    *,
+    on_push=None,
+    on_pull=None,
+    on_forward_backward=None,
+    failed_generators=(),
+    on_stop_generator=None,
 ) -> Controller:
-    """A controller with only the state `_trainer_loop` reads; each actor call appends to `events`."""
+    """A controller with only the state `_trainer_loop` reads; each actor call appends to `events`.
+    Each pull reports `failed_generators` as failed."""
     version = 0
 
     async def forward_backward(*args):
@@ -79,6 +86,12 @@ def _controller(
         events.append(f"pull {policy_version}")
         if on_pull is not None:
             await on_pull()
+        return list(failed_generators)
+
+    async def stop_generator(index):
+        if on_stop_generator is not None:
+            await on_stop_generator()
+        events.append(f"stop {index}")
 
     async def release_active_groups(count, *, reason):
         events.append(f"release {count} {reason}")
@@ -110,6 +123,7 @@ def _controller(
     controller.generator_router = SimpleNamespace(
         sync_log_step=_Endpoint(), pull_model_state_dict=_Endpoint(pull)
     )
+    controller.actor_system = SimpleNamespace(stop_generator=stop_generator)
     controller.batcher = SimpleNamespace(
         sync_log_step=SimpleNamespace(broadcast=lambda step: None),
         maybe_release_oldest_batch=SimpleNamespace(broadcast=lambda: None),
@@ -219,6 +233,22 @@ def test_next_push_waits_for_the_previous_pull() -> None:
     # Push 2 must not overwrite the TorchStore key while pull 1 reads it.
     second_push = [i for i, event in enumerate(events) if event == "push start"][1]
     assert events.index("release 5 trained") < second_push
+
+
+def test_next_push_waits_for_the_stop_of_a_generator_that_failed_the_pull() -> None:
+    async def slow_stop():
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+    events: list[str] = []
+    _run(
+        _controller(events, failed_generators=(1,), on_stop_generator=slow_stop),
+        num_training_steps=2,
+    )
+
+    # Generator 1 may still read the staging buffer that push 2 rewrites.
+    second_push = [i for i, event in enumerate(events) if event == "push start"][1]
+    assert "stop 1" in events[:second_push]
 
 
 def test_last_push_and_pull_finish_before_the_loop_returns() -> None:

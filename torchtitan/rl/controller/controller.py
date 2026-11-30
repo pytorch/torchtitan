@@ -461,6 +461,19 @@ class Controller(Configurable):
                     f"{training_temperature}: the trainer divides the logits by it. "
                     "For greedy validation, set async_loop.validation.temperature=0."
                 )
+            min_healthy_generators = self.generator_router.min_healthy_generators
+            if min_healthy_generators is not None:
+                if not 1 <= min_healthy_generators <= self.num_generators:
+                    raise ValueError(
+                        "generator_router.min_healthy_generators must be between 1 and "
+                        f"num_generators ({self.num_generators}), got {min_healthy_generators}"
+                    )
+                if self.model_state_dict_transport is None:
+                    raise ValueError(
+                        "generator_router.min_healthy_generators requires "
+                        "model_state_dict_transport, not TorchStore "
+                        "(model_state_dict_transport=None)"
+                    )
             group_size = self.async_loop.num_samples_per_prompt
             rollouts_per_worker = self.rollouter.rollouts_per_worker
             # TODO: place single rollouts on workers, instead of groups
@@ -679,16 +692,11 @@ class Controller(Configurable):
         if self.generator_router is not None:
             try:
                 close_results = await self.generator_router.close_generators.call_one()
-                for idx, result in enumerate(close_results):
+                for idx, result in close_results.items():
                     if isinstance(result, BaseException):
-                        actor_name = (
-                            "generator"
-                            if len(close_results) == 1
-                            else f"generator[{idx}]"
-                        )
                         logger.error(
-                            "%s.close failed",
-                            actor_name,
+                            "generator[%d].close failed",
+                            idx,
                             exc_info=(type(result), result, result.__traceback__),
                         )
             except Exception:
@@ -724,12 +732,14 @@ class Controller(Configurable):
     def _make_generate_fn(self) -> GenerateFn:
         """Build the rollouter's `GenerateFn`: reserve a generator from the generator router, pinning sticky
         routing on `routing_session_id` (a sample's turns reuse one generator's prefix KV), and call it
-        directly."""
+        directly. A failed call whose generator is out of routing reruns on another one under the same
+        request id."""
         # TODO: make this a pluggable config (a GenerateFn factory) so non-router generate backends can be swapped in.
-        # Bind the router handle to a local so the closure captures it instead of
+        # Bind the router handle and the static check to locals so the closure captures them instead of
         # `self`. A GenerateFn may be shipped to another process, where an actor
         # handle serializes cheaply and the whole controller does not.
         generator_router = self.generator_router
+        is_generator_unavailable = self.actor_system.is_generator_unavailable
 
         @sl.log_trace_span("generate")
         async def generate(
@@ -743,19 +753,32 @@ class Controller(Configurable):
             # TODO: a cancelled caller releases while the generator still runs its call,
             #   and a caller that dies never releases. Moot today: nothing cancels a
             #   generate call, and a dead rollout worker fails the run.
-            generator = await generator_router.reserve.call_one(
-                request_id, routing_session_id=routing_session_id
-            )
-            try:
-                return await generator.generate.call_one(
-                    prompt,
-                    request_id=request_id,
-                    group_id=group_id,
-                    routing_session_id=routing_session_id,
-                    sampling_config=sampling_config,
+            while True:
+                generator = await generator_router.reserve.call_one(
+                    request_id, routing_session_id=routing_session_id
                 )
-            finally:
+                try:
+                    completion = await generator.generate.call_one(
+                        prompt,
+                        request_id=request_id,
+                        group_id=group_id,
+                        routing_session_id=routing_session_id,
+                        sampling_config=sampling_config,
+                    )
+                except Exception as error:
+                    # Rerun only if this generator is out of routing now. The next `reserve` skips it,
+                    # so a turn tries each generator at most once.
+                    if not await generator_router.release_reservation.call_one(
+                        request_id,
+                        generator_unavailable=is_generator_unavailable(error),
+                    ):
+                        raise
+                    continue
+                except BaseException:
+                    generator_router.release_reservation.broadcast(request_id)
+                    raise
                 generator_router.release_reservation.broadcast(request_id)
+                return completion
 
         return generate
 
@@ -906,7 +929,12 @@ class Controller(Configurable):
         with sl.log_trace_span("trainer_push_model_state_dict"):
             await self.trainer.all_ranks.push_model_state_dict.call()
         with sl.log_trace_span("generator_pull_model_state_dict"):
-            await self.generator_router.pull_model_state_dict.call_one(self.start_step)
+            failed = await self.generator_router.pull_model_state_dict.call_one(
+                self.start_step
+            )
+        # Generators whose pull failed may still read the staging buffer, which the first training step's push rewrites.
+        for index in failed:
+            await actor_system.stop_generator(index)
 
     @sl.log_trace_span("_collect_validation_rollouts")
     async def _collect_validation_rollouts(
@@ -1041,7 +1069,8 @@ class Controller(Configurable):
         _generator_loop waits for the generators' engine loops, which run until close; _trainer_loop is
         the only finite loop -- it runs num_training_steps, then returns, which drives shutdown.
         _generator_loop watches the training loop only: an engine loop that dies during the validation
-        after training shows up as failed validation rollouts.
+        after training shows up as failed validation rollouts. With `generator_router.min_healthy_generators`,
+        a crashed engine loop fails the run only once fewer generators than that are healthy.
 
         Shutdown (healthy):  _trainer_loop finishes N steps -> run() finally ->
           group_buffer.close()  (wakes _data_input_loop / _rollout_loop / _batcher_loop blocked on the buffer)
@@ -1125,8 +1154,9 @@ class Controller(Configurable):
             name="trainer",
         )
 
-        # Engine loops run until the generators close, so this ends only if one stops mid-run.
-        # Otherwise a crashed generator would only show up as failed rollouts.
+        # Engine loops run until the generators close, so this ends only if one stops mid-run, and with
+        # `min_healthy_generators` a crash ends it only once too few generators remain healthy. Without
+        # this task a crashed generator would only show up as failed rollouts.
         generator_task = asyncio.create_task(
             self._generator_loop(), name="generator_wait_engine_loop"
         )
@@ -1188,7 +1218,8 @@ class Controller(Configurable):
         await self._maybe_validate_after_training(step=num_training_steps)
 
     async def _generator_loop(self) -> None:
-        """Wait until every generator's engine loop exits; raise as soon as one crashes."""
+        """Wait until every healthy generator's engine loop exits. Raise as soon as one crashes, or with
+        `generator_router.min_healthy_generators` set, once a crash leaves fewer generators than that healthy."""
         await self.generator_router.wait_engine_loop.call_one()
 
     def _should_validate(self, step: int) -> bool:
@@ -1386,15 +1417,16 @@ class Controller(Configurable):
             Controller: await push N       (forward/backward N+1 would hold back its reply; see the await)
             Controller: start pull N -> release groups, in the background
                           |-> Generators: load policy N (cpu_prefetch: prefetch it into pinned CPU memory first)
+                          |-> Actor system: stop each generator whose pull failed
                           |-> Group buffer: admit the next rollout groups
             Trainer:    forward/backward N+1
 
         See `Generator.load_model_state_dict` for how a generator applies the load between steps.
 
         Impact on off-policiness: no sample is born stale, because the buffer admits new rollout
-        groups only after the generators load the new policy.
+        groups only after the healthy generators load the new policy.
 
-        A failed pull puts its error into `training_batch_queue`, so this loop raises it at
+        A pull that raises puts its error into `training_batch_queue`, so this loop raises it at
         its next wait for a batch instead of waiting forever. If that batch is already queued, the
         error is raised where this loop awaits the pull instead.
 
@@ -1590,13 +1622,19 @@ class Controller(Configurable):
         *,
         training_batch_queue: "asyncio.Queue[TrainerStepBatch | Exception | None]",
     ) -> float:
-        """Load policy ``version`` into every generator, then admit the next rollout groups; returns
-        the pull's wall time in seconds."""
+        """Load policy ``version`` into every healthy generator, stop each generator whose pull failed,
+        then admit the next rollout groups. Returns the pull's wall time in seconds."""
         try:
             with sl.log_trace_span("generator_pull_model_state_dict"):
                 start = time.perf_counter()
-                await self.generator_router.pull_model_state_dict.call_one(version)
+                failed = await self.generator_router.pull_model_state_dict.call_one(
+                    version
+                )
                 pull_s = time.perf_counter() - start
+            # The generators whose pull failed may still read the staging buffer, and the next push
+            # rewrites it only after `_trainer_loop` awaits this task.
+            for index in failed:
+                await self.actor_system.stop_generator(index)
         except Exception as error:
             # No groups get admitted, so no batch follows: hand the error to `_trainer_loop`, which waits for one.
             # A full queue means `_trainer_loop` already has its batch and raises when it awaits this task.
@@ -1608,8 +1646,9 @@ class Controller(Configurable):
         #   per-generator release (router surfaces each pull's completion -> release that generator's
         #   share / resume it early); needs the born-fresh invariant to hold per-generator, not globally.
 
-        # Born-fresh: admit the next groups only now that the generators are on `version`, so a new
-        # rollout starts at the current version (keeps policy_age within the derived freshness bound).
+        # Born-fresh: admit the next groups only now that the healthy generators, the only ones that take
+        # new turns, are on `version`, so a new rollout starts at the current version (keeps policy_age
+        # within the derived freshness bound).
         await self._group_buffer.release_active_groups(
             self.config.async_loop.num_prompts_per_train_step, reason="trained"
         )
