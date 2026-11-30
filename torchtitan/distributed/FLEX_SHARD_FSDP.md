@@ -1,16 +1,16 @@
 # FlexShard as the FSDP backend
 
-`parallelism.fsdp_backend` selects what shards parameters over the
+`parallelism.storage` selects what shards parameters over the
 data-parallel mesh:
 
-- `FullyShardBackend.Config()`, the default, applies FSDP2's `fully_shard` (see
+- `FullyShardConfig()`, the default, applies FSDP2's `fully_shard` (see
   [FSDP.md](FSDP.md)).
-- `FlexShardBackend.Config()` applies [FlexShard](https://github.com/meta-pytorch/flex_shard)
+- `FlexShardConfig()` applies [FlexShard](https://github.com/meta-pytorch/flex_shard)
   instead. It is experimental.
 
-Each is a `ShardingBackend` (`sharding_backend.py`), which owns what depends on
+Each is a `StorageConfig` (`storage.py`), which owns what depends on
 how the parameters are sharded: validating the config, sharding a decoder,
-clipping grad norms, and the rest. `FlexShardBackend` is in
+clipping grad norms, and the rest. `FlexShardConfig` is in
 `flex_shard_backend.py`. The [`flex_shard/`](flex_shard/README.md) package is a
 different thing: the optimizer-compute layouts DistMuon uses.
 
@@ -21,7 +21,7 @@ Set the backend in your configuration. Here `llama3_flex_shard` is
 
 ```python
 # my_runs.py
-from torchtitan.distributed.flex_shard_backend import FlexShardBackend
+from torchtitan.distributed.flex_shard_backend import FlexShardConfig
 from torchtitan.trainer import Trainer
 from torchtitan_recipes.tests.models.llama3 import llama3_debugmodel
 
@@ -32,7 +32,7 @@ def llama3_fsdp2() -> Trainer.Config:
 
 def llama3_flex_shard() -> Trainer.Config:
     config = llama3_fsdp2()
-    config.parallelism.fsdp_backend = FlexShardBackend.Config()
+    config.parallelism.storage = FlexShardConfig()
     return config
 ```
 
@@ -48,7 +48,7 @@ bash .github/scripts/install_flex_shard.sh
 
 It installs with `--no-deps`, so the environment must already have what
 flex_shard requires: a PyTorch 2.16 nightly and torchao. torchtitan imports
-flex_shard only when `FlexShardBackend.Config()` is selected, and raises an
+flex_shard only when `FlexShardConfig()` is selected, and raises an
 `ImportError` when the config is validated if it isn't installed.
 
 ## How it shards
@@ -84,7 +84,7 @@ optimizer states are plain `torch.Tensor` local shards, not DTensors:
   backends therefore start from different weights. FlexShard briefly holds each
   full parameter on every rank while it initializes it, e.g. a routed-expert
   parameter with all its experts.
-- **Grad-norm clipping.** `FlexShardBackend.clip_grad_norm_` reduces the local
+- **Grad-norm clipping.** `FlexShardConfig.clip_grad_norm_` reduces the local
   shards' norms over each bucket's mesh in the order DTensor uses, so the norm
   matches FSDP2's.
 
@@ -122,7 +122,7 @@ Memory and communication timing differ from FSDP2's in two places:
 
 ## What it supports
 
-| | Supported with `FlexShardBackend.Config()` |
+| | Supported with `FlexShardConfig()` |
 | --- | --- |
 | Models | Decoders that shard through `Decoder._apply_fsdp`, also with tied embedding and output weights (`enable_weight_tying`). The parity tests cover Llama 3 (also with tied weights), Qwen3 MoE, and DeepSeek V3 without MTP layers |
 | Parallelism | FSDP over `dp_shard`; tensor parallelism, with or without sequence parallelism; context parallelism; expert parallelism with `AllToAllTokenDispatcher`; and their combinations |
@@ -132,8 +132,8 @@ Memory and communication timing differ from FSDP2's in two places:
 ## What it rejects
 
 `flex_shard_backend.py` raises a `ValueError` for these when the config is
-validated, before anything is built: `FlexShardBackend.validate_model` checks the
-model, parallelism and debug options, and `FlexShardBackend.validate_trainer` the
+validated, before anything is built: `FlexShardConfig.validate_model` checks the
+model, parallelism and debug options, and `FlexShardConfig.validate_trainer` the
 checkpointer, optimizers and trainer:
 
 | Rejected | Why |
@@ -142,7 +142,7 @@ checkpointer, optimizers and trainer:
 | Pipeline parallelism | PyTorch's pipeline schedules drive FSDP through `FSDPModule`, which FlexShard modules aren't. |
 | `fsdp_symm_mem_scope`, `fsdp_enable_cpu_offloading`, `fsdp_unshard_in_current_stream` | torchtitan's FlexShard path has no equivalent of these yet. |
 | `fsdp_defer_gradient_reduction` | FlexShard has no equivalent of FSDP2's `set_is_last_backward`. |
-| Models that override `_apply_fsdp`: multimodal models, DeepSeek V4, FLUX and the transformers modeling backend | Only `Decoder._apply_fsdp` applies `fsdp_backend`, so these would shard with FSDP2. |
+| Models that override `_apply_fsdp`: multimodal models, DeepSeek V4, FLUX and the transformers modeling backend | Only `Decoder._apply_fsdp` applies `storage`, so these would shard with FSDP2. |
 | MTP layers | Training isn't bitwise identical to FSDP2: FlexShard sums the grads of `lm_head`'s calls (one per objective) in bf16, where FSDP2 sums them in fp32, and the other grads differ from the first step too. The MTP layers' projections and norms also have no `param_init` (next row). |
 | Modules without `param_init` that have a `reset_parameters()` | FlexShard initializes parameters only through `param_init`. `reset_parameters()` would draw each rank's shard as the whole parameter, with the same values on every rank. The check reads the model config, so it also rejects modules with no parameters, such as the `RMSNorm(elementwise_affine=False)` QK norms of muse_glimmer and muse_spark. |
 | `preserve_dtype_params` | A bucket all-gathers in one dtype. |
