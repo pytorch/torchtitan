@@ -5,10 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import unittest
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
-
-import torch
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.deepseek_v4 import build_model_config
@@ -47,30 +44,12 @@ class TestDeepSeekV4MTPConfig(unittest.TestCase):
         assert mtp_config is not None
         self.assertIsNotNone(mtp_config.input_shardings)
 
-    @patch("torchtitan.distributed.fsdp.resolve_sparse_fsdp_mesh")
-    @patch("torchtitan.distributed.fsdp.resolve_fsdp_mesh")
     @patch("torchtitan.models.deepseek_v4.model.apply_fsdp_to_mtp_decoder")
-    def test_uses_mtp_fsdp_path(
-        self,
-        apply_fsdp_to_mtp_decoder,
-        resolve_fsdp_mesh,
-        resolve_sparse_fsdp_mesh,
-    ):
+    def test_uses_mtp_fsdp_path(self, apply_fsdp_to_mtp_decoder):
         model = MagicMock(spec=DeepSeekV4Model)
-        dp_mesh = object()
-        dp_mesh_dims = object()
-        edp_mesh = object()
-        edp_mesh_dims = object()
-        resolve_fsdp_mesh.return_value = (dp_mesh, dp_mesh_dims)
-        resolve_sparse_fsdp_mesh.return_value = (edp_mesh, edp_mesh_dims)
-        parallelism_context = SimpleNamespace(pp_enabled=False, ep=2)
-        precision = SimpleNamespace(param_dtype="bfloat16", reduce_dtype="float32")
-        parallelism = SimpleNamespace(
-            fsdp_enable_cpu_offloading=False,
-            fsdp_reshard_after_forward="default",
-            fsdp_symm_mem_scope=None,
-            fsdp_unshard_in_current_stream=False,
-        )
+        parallelism_context = object()
+        precision = object()
+        parallelism = object()
 
         DeepSeekV4Model._apply_fsdp(
             model,
@@ -81,18 +60,9 @@ class TestDeepSeekV4MTPConfig(unittest.TestCase):
 
         apply_fsdp_to_mtp_decoder.assert_called_once_with(
             model,
-            dp_mesh,
-            param_dtype=torch.bfloat16,
-            reduce_dtype=torch.float32,
-            pp_enabled=False,
-            cpu_offload=False,
-            reshard_after_forward_policy="default",
-            ep_degree=2,
-            edp_mesh=edp_mesh,
-            dp_mesh_dims=dp_mesh_dims,
-            edp_mesh_dims=edp_mesh_dims,
-            symm_mem_scope=None,
-            unshard_in_current_stream=False,
+            parallelism_context=parallelism_context,
+            precision=precision,
+            parallelism=parallelism,
         )
 
 
