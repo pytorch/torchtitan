@@ -18,7 +18,7 @@ from torchtitan.components.validator import Validator
 from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.validation import validate_model_training_config
-from torchtitan.distributed.flex_shard_backend import FlexShardBackend
+from torchtitan.distributed.flex_shard_backend import FlexShardConfig
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe.token_dispatcher import HybridEPTokenDispatcher
@@ -292,14 +292,14 @@ def test_microbatch_tokens_match_activation_sharding() -> None:
     config.__post_init__()
 
 
-# CPU CI doesn't install flex_shard, which FlexShardBackend.validate_model requires
+# CPU CI doesn't install flex_shard, which FlexShardConfig.validate_model requires
 # last.
 @mock.patch("torchtitan.distributed.flex_shard_backend.find_spec", mock.Mock())
 def test_flex_shard_rejects_models_it_cannot_shard_or_initialize() -> None:
     # Overriding _apply_fsdp bypasses the FlexShard path, so it must raise rather
     # than silently shard with FSDP2.
     def validate(config):
-        config.parallelism.fsdp_backend = FlexShardBackend.Config()
+        config.parallelism.storage = FlexShardConfig()
         validate_model_training_config(
             config.model,
             parallelism=config.parallelism,
@@ -358,7 +358,7 @@ def test_flex_shard_rejects_checkpointers_that_drop_shard_layouts(
     # Each rejected checkpointer would save every rank's local shard as the
     # whole tensor, without an error.
     config = llama3_debugmodel()
-    config.parallelism.fsdp_backend = FlexShardBackend.Config()
+    config.parallelism.storage = FlexShardConfig()
     config.checkpointer = checkpointer
     if unsupported is None:
         config.__post_init__()
@@ -374,7 +374,7 @@ def test_flex_shard_pipeline_parallelism(monkeypatch) -> None:
     from torch.distributed.pipelining import _utils as pipelining_utils
 
     config = llama3_debugmodel()
-    config.parallelism.fsdp_backend = FlexShardBackend.Config()
+    config.parallelism.storage = FlexShardConfig()
     config.parallelism.pipeline_parallel_degree = 2
 
     def validate_model() -> None:
