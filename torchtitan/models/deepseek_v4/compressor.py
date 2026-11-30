@@ -6,7 +6,7 @@
 
 from dataclasses import dataclass
 from functools import cache
-from typing import TYPE_CHECKING
+from typing import Literal, TYPE_CHECKING
 
 import spmd_types as spmd
 import torch
@@ -18,7 +18,7 @@ from torch.distributed.tensor import DTensor, Replicate
 
 from torchtitan.distributed.spmd_types import spmd_mesh_group, spmd_mesh_size
 from torchtitan.models.base.module import Module
-from torchtitan.models.common.attn_gym import lightning_indexer, paged_lightning_indexer
+from torchtitan.models.common.attn_gym import lightning_indexer
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
@@ -286,8 +286,7 @@ class InnerIndexer(Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Select top-k compressed positions per folded query token.
 
-        Uses Attention Gym's ``lightning_indexer`` for discrete selection, or
-        ``paged_lightning_indexer`` when ``query_positions`` is set, and
+        Uses Attention Gym's ``lightning_indexer`` for discrete selection and
         recomputes the selected logits when the distillation loss needs them.
         With packed documents, returned indices are local to the query's
         document in the packed compressed-KV pool.
@@ -307,38 +306,16 @@ class InnerIndexer(Module):
             and idx_q.dtype in (torch.float16, torch.bfloat16)
             and has_cuda_capability(9, 0)
         )
-        capacity = attention_metadata.max_k // self.ratio
-        k = min(self.topk, capacity)
-        query_positions = attention_metadata.query_positions
+        k = min(self.topk, attention_metadata.max_k // self.ratio)
         with torch.no_grad():
-            if query_positions is None:
-                topk_indices = lightning_indexer(
-                    idx_q.unsqueeze(0),
-                    idx_k.unsqueeze(0),
-                    idx_w.unsqueeze(0),
-                    k,
-                    causal=True,
-                    compress_ratio=self.ratio,
-                    cu_seqlens=attention_metadata.cu_seq_q,
-                    cu_seqlens_k=attention_metadata.cu_seq_compressed,
-                    impl="fused" if fused else "reference",
-                ).squeeze(0)
-            else:
-                block_table = attention_metadata.cu_seq_compressed[:-1, None] + (
-                    torch.arange(capacity, dtype=torch.int32, device=idx_k.device)
-                )
-                topk_indices = paged_lightning_indexer(
-                    idx_q,
-                    idx_k.unsqueeze(1),
-                    idx_w,
-                    block_table,
-                    attention_metadata.cu_seq_q,
-                    torch.diff(attention_metadata.cu_seq_k),
-                    topk=k,
-                    compress_ratio=self.ratio,
-                    query_positions=query_positions,
-                    impl="fused" if fused else "reference",
-                )
+            topk_indices = self.select(
+                idx_q,
+                idx_k,
+                idx_w,
+                k,
+                attention_metadata=attention_metadata,
+                impl="fused" if fused else "reference",
+            )
 
         if not return_scores:
             return topk_indices, idx_q.new_empty((idx_q.size(0), 0))
@@ -352,6 +329,29 @@ class InnerIndexer(Module):
         topk_scores = (logits_THK.relu() * idx_w.unsqueeze(-1)).sum(dim=1)
         topk_scores = topk_scores.masked_fill(~valid_TK, -torch.inf)
         return topk_indices, topk_scores
+
+    def select(
+        self,
+        idx_q,
+        idx_k,
+        idx_w,
+        topk: int,
+        *,
+        attention_metadata: "DeepSeekV4CompressedSparseAttentionMetadata",
+        impl: Literal["fused", "reference"],
+    ) -> torch.Tensor:
+        """Return int32 ``[T, topk]`` document-local selections."""
+        return lightning_indexer(
+            idx_q.unsqueeze(0),
+            idx_k.unsqueeze(0),
+            idx_w.unsqueeze(0),
+            topk,
+            causal=True,
+            compress_ratio=self.ratio,
+            cu_seqlens=attention_metadata.cu_seq_q,
+            cu_seqlens_k=attention_metadata.cu_seq_compressed,
+            impl=impl,
+        ).squeeze(0)
 
 
 class SparseIndexerLoss(AuxLoss):

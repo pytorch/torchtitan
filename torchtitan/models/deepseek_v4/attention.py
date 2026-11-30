@@ -36,7 +36,7 @@ class DeepSeekV4CompressedSparseAttentionMetadata(VarlenAttentionMetadata):
     group_start: torch.Tensor
     group_first: torch.Tensor
     compressed_causal_indices: torch.Tensor | None = None
-    query_positions: torch.Tensor | None = None
+    seqused_k: torch.Tensor | None = None
 
 
 register_dataclass(DeepSeekV4CompressedSparseAttentionMetadata)

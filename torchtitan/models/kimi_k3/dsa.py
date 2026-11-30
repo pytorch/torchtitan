@@ -27,7 +27,11 @@ from torchtitan.models.common.attention import (
     local_head_split,
 )
 from torchtitan.models.common.attention.cp_attention import CPInnerAttention
-from torchtitan.models.common.attn_gym import AuxRequest, gather_attn
+from torchtitan.models.common.attn_gym import (
+    AuxRequest,
+    gather_attn,
+    paged_lightning_indexer,
+)
 from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
 from torchtitan.models.common.nn_modules import LayerNorm
 
@@ -43,6 +47,7 @@ from .attention import KimiMLAAttention
 __all__ = [
     "AbsorbedKVProjection",
     "AllGatherKVKimiSparseAttention",
+    "ContextParallelInnerIndexer",
     "KimiDSAAttention",
     "KimiDSAIndexer",
     "KimiSparseAttention",
@@ -272,6 +277,42 @@ class KimiSparseAttention(InnerAttention):
         return out_THV
 
 
+class ContextParallelInnerIndexer(InnerIndexer):
+    """InnerIndexer for this rank's queries, which can start inside a document."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(InnerIndexer.Config):
+        pass
+
+    def select(
+        self,
+        idx_q,
+        idx_k,
+        idx_w,
+        topk: int,
+        *,
+        attention_metadata: DeepSeekV4CompressedSparseAttentionMetadata,
+        impl: Literal["fused", "reference"],
+    ) -> torch.Tensor:
+        assert attention_metadata.seqused_k is not None
+        block_table = attention_metadata.cu_seq_compressed[:-1, None] + torch.arange(
+            attention_metadata.max_k // self.ratio,
+            dtype=torch.int32,
+            device=idx_k.device,
+        )
+        return paged_lightning_indexer(
+            idx_q,
+            idx_k.unsqueeze(1),
+            idx_w,
+            block_table,
+            attention_metadata.cu_seq_q,
+            attention_metadata.seqused_k,
+            topk=topk,
+            compress_ratio=self.ratio,
+            impl=impl,
+        )
+
+
 class AllGatherKVKimiSparseAttention(
     CPInnerAttention[
         DeepSeekV4CompressedSparseAttentionMetadata,
@@ -286,27 +327,11 @@ class AllGatherKVKimiSparseAttention(
         reduce_dtype: Literal["float32", "bfloat16"] = "float32"
         """Dtype of the backward reduce-scatter."""
 
-        def build_attention_metadata(
-            self,
-            positions: torch.Tensor,
-            *,
-            padding_mask: torch.Tensor | None = None,
-            max_num_documents: int | None = None,
-            max_context_length: int | None = None,
-        ) -> DeepSeekV4CompressedSparseAttentionMetadata:
-            metadata = KimiSparseAttention.Config.build_attention_metadata(
-                self,
-                positions,
-                padding_mask=padding_mask,
-                max_num_documents=max_num_documents,
-                max_context_length=max_context_length,
+        def __post_init__(self) -> None:
+            KimiSparseAttention.Config.__post_init__(self)
+            self.inner_indexer = ContextParallelInnerIndexer.Config(
+                ratio=self.inner_indexer.ratio, topk=self.inner_indexer.topk
             )
-            cu_seq = metadata.cu_seq_q
-            rows_T = torch.arange(
-                positions.shape[0], dtype=torch.int32, device=positions.device
-            )
-            documents_T = torch.searchsorted(cu_seq[1:], rows_T, right=True)
-            return replace(metadata, query_positions=rows_T - cu_seq[documents_T])
 
     @staticmethod
     def prepare_cp_metadata(
@@ -324,15 +349,14 @@ class AllGatherKVKimiSparseAttention(
             raise RuntimeError(
                 "CP metadata preparation requires an active multi-rank CP mesh axis."
             )
-        query_positions = attention_metadata.query_positions
-        assert query_positions is not None
-        num_local_tokens = query_positions.shape[0] // cp_group.size()
+        cu_seq = attention_metadata.cu_seq_q
+        num_local_tokens = cu_seq[-1] // cp_group.size()
         start = dist.get_rank(cp_group) * num_local_tokens
         end = start + num_local_tokens
         return replace(
             attention_metadata,
-            cu_seq_q=attention_metadata.cu_seq_q.clamp(min=start, max=end) - start,
-            query_positions=query_positions[start:end],
+            cu_seq_q=cu_seq.clamp(min=start, max=end) - start,
+            seqused_k=(cu_seq[1:].clamp(max=end) - cu_seq[:-1]).clamp(min=0),
         )
 
     def __init__(self, config: Config) -> None:
