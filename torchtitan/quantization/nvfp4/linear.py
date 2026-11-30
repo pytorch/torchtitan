@@ -221,22 +221,21 @@ class _NVFP4LinearFunction(torch.autograd.Function):
         if bias_N is not None:
             output.add_(bias_N)
 
-        has_unsharded_tensor = isinstance(weight_NK, _UnshardedFSDPTensor)
-        saved_weight_tensors = (
+        needs_input, needs_weight = ctx.needs_input_grad[:2]
+        ctx.has_unsharded_tensor = isinstance(weight_NK, _UnshardedFSDPTensor)
+        weight_tensors = (
             (weight_NK,)
-            if has_unsharded_tensor
+            if ctx.has_unsharded_tensor
             else (weight_qdata_dgrad, weight_scale_dgrad, weight_amax)
         )
         ctx.save_for_backward(
-            x_col_codes,
-            x_col_scale,
-            x_col_amax,
+            x_col_codes if needs_weight else None,
+            x_col_scale if needs_weight else None,
+            x_col_amax if needs_weight else None,
             sr_seed,
-            *saved_weight_tensors,
+            *(weight_tensors if needs_input else ()),
         )
-        ctx.has_unsharded_tensor = has_unsharded_tensor
         ctx.input_shape = input_shape
-        ctx.has_bias = bias_N is not None
         ctx.sign_vector = sign_vector
         ctx.use_cutedsl = use_cutedsl
         ctx.use_fast_math = use_fast_math
@@ -246,6 +245,9 @@ class _NVFP4LinearFunction(torch.autograd.Function):
     @once_differentiable
     # pyrefly: ignore [bad-override]
     def backward(ctx, grad_output: torch.Tensor):
+        needs_input, needs_weight = ctx.needs_input_grad[:2]
+        grad_output_MN = grad_output.contiguous().reshape(-1, grad_output.shape[-1])
+        grad_input = grad_weight_NK = None
         (
             x_col_codes,
             x_col_scale,
@@ -253,22 +255,10 @@ class _NVFP4LinearFunction(torch.autograd.Function):
             sr_seed,
             *saved_weight_tensors,
         ) = ctx.saved_tensors
-        if ctx.has_unsharded_tensor:
-            (weight_NK,) = saved_weight_tensors
-            if not isinstance(weight_NK, _UnshardedFSDPTensor):
-                raise RuntimeError("FSDP restored an incompatible NVFP4 weight")
-            operands = weight_NK.operands
-            weight_qdata_dgrad = operands.weight_qdata_dgrad
-            weight_scale_dgrad = operands.weight_scale_dgrad
-            weight_amax = operands.weight_amax
-        else:
-            (
-                weight_qdata_dgrad,
-                weight_scale_dgrad,
-                weight_amax,
-            ) = saved_weight_tensors
-
-        grad_output_MN = grad_output.contiguous().reshape(-1, grad_output.shape[-1])
+        # TorchAO's _rht_quantize_row_col draws two Philox offsets from the
+        # default CUDA generator via torch.randint even when only bias needs a
+        # gradient. Keep the quantization call so later ops see the same
+        # default CUDA RNG state.
         sign_vector = list(ctx.sign_vector)
         grad_output_col_amax, grad_output_row_amax = _rht_amax(
             grad_output_MN,
@@ -290,24 +280,41 @@ class _NVFP4LinearFunction(torch.autograd.Function):
             sr_seed=sr_seed,
         )
 
-        grad_input_MK = _nvfp4_scaled_mm(
-            grad_output_row_codes.view(torch.float4_e2m1fn_x2),
-            grad_output_row_scale,
-            per_tensor_amax_to_scale(grad_output_row_amax),
-            weight_qdata_dgrad.t(),
-            weight_scale_dgrad,
-            per_tensor_amax_to_scale(weight_amax),
-        )
-        grad_input = grad_input_MK.reshape(ctx.input_shape)
-        grad_weight_NK = _nvfp4_scaled_mm(
-            grad_output_col_codes.view(torch.float4_e2m1fn_x2),
-            grad_output_col_scale,
-            per_tensor_amax_to_scale(grad_output_col_amax),
-            x_col_codes.view(torch.float4_e2m1fn_x2).t(),
-            x_col_scale,
-            per_tensor_amax_to_scale(x_col_amax),
-        )
-        grad_bias_N = grad_output_MN.sum(dim=0) if ctx.has_bias else None
+        if needs_input:
+            if ctx.has_unsharded_tensor:
+                (weight_NK,) = saved_weight_tensors
+                if not isinstance(weight_NK, _UnshardedFSDPTensor):
+                    raise RuntimeError("FSDP restored an incompatible NVFP4 weight")
+                operands = weight_NK.operands
+                weight_qdata_dgrad = operands.weight_qdata_dgrad
+                weight_scale_dgrad = operands.weight_scale_dgrad
+                weight_amax = operands.weight_amax
+            else:
+                (
+                    weight_qdata_dgrad,
+                    weight_scale_dgrad,
+                    weight_amax,
+                ) = saved_weight_tensors
+
+            grad_input_MK = _nvfp4_scaled_mm(
+                grad_output_row_codes.view(torch.float4_e2m1fn_x2),
+                grad_output_row_scale,
+                per_tensor_amax_to_scale(grad_output_row_amax),
+                weight_qdata_dgrad.t(),
+                weight_scale_dgrad,
+                per_tensor_amax_to_scale(weight_amax),
+            )
+            grad_input = grad_input_MK.reshape(ctx.input_shape)
+        if needs_weight:
+            grad_weight_NK = _nvfp4_scaled_mm(
+                grad_output_col_codes.view(torch.float4_e2m1fn_x2),
+                grad_output_col_scale,
+                per_tensor_amax_to_scale(grad_output_col_amax),
+                x_col_codes.view(torch.float4_e2m1fn_x2).t(),
+                x_col_scale,
+                per_tensor_amax_to_scale(x_col_amax),
+            )
+        grad_bias_N = grad_output_MN.sum(dim=0) if ctx.needs_input_grad[7] else None
         return (
             grad_input,
             grad_weight_NK,
