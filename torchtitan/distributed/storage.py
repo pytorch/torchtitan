@@ -24,8 +24,11 @@ import logging
 import math
 from abc import ABC, abstractmethod
 from collections import defaultdict
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import Any, cast, TYPE_CHECKING
+from functools import partial
+from typing import Any, cast, TYPE_CHECKING, TypeAlias
 
 import torch
 import torch.distributed as dist
@@ -36,7 +39,6 @@ from torch.distributed.tensor import DTensor, Shard
 
 if TYPE_CHECKING:
     from torchtitan.components.checkpointer import CheckpointManager
-    from torchtitan.components.loss import Loss
     from torchtitan.components.optim import Optim
     from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
     from torchtitan.config.parallelism import ParallelismConfig
@@ -46,7 +48,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["FullyShardConfig", "StorageConfig"]
+__all__ = ["FullyShardConfig", "PartialBackwards", "StorageConfig"]
+
+# Called with ``run_backward`` and ``outer_backward_follows``, as
+# ``fsdp_partial_backwards`` (torchtitan/distributed/fsdp_lifecycle.py) is, and
+# yields the same hooks.
+PartialBackwards: TypeAlias = Callable[..., AbstractContextManager[Any]]
 
 
 @dataclass(kw_only=True, slots=True)
@@ -70,7 +77,6 @@ class StorageConfig(ABC):
     def validate_trainer(
         self,
         *,
-        loss: Loss.Config,
         checkpointer: CheckpointManager.Config | None,
         optim: Optim.Config,
         trainer: type | None,
@@ -106,6 +112,18 @@ class StorageConfig(ABC):
         that holds part of them and over the PP mesh of ``parallelism_context``,
         and return that norm. With ``error_if_nonfinite``, raise if the norm is
         ``nan`` or infinite."""
+
+    @abstractmethod
+    def partial_backwards(self, model: nn.Module, module_fqn: str) -> PartialBackwards:
+        """The context that keeps ``model``'s submodule ``module_fqn``
+        unsharded while it runs on its own, in several forwards and backwards,
+        as ``ChunkedLossWrapper`` runs ``lm_head``. Call after sharding."""
+
+    @abstractmethod
+    def reshard_after_eval(self, model_parts: list[nn.Module]) -> None:
+        """Finish the forwards an eval step leaves open, e.g. ``lm_head``'s
+        under ``ChunkedLossWrapper``, and reshard the parameters. Eval has no
+        backward to do it."""
 
     @staticmethod
     def _clip_grads_with_mesh_norms_(
@@ -383,6 +401,16 @@ class FullyShardConfig(StorageConfig):
             foreach=foreach,
             pp_mesh=parallelism_context.get_optional_mesh("pp"),
         )
+
+    def partial_backwards(self, model: nn.Module, module_fqn: str) -> PartialBackwards:
+        from torchtitan.distributed.fsdp_lifecycle import fsdp_partial_backwards
+
+        return partial(fsdp_partial_backwards, model.get_submodule(module_fqn))
+
+    def reshard_after_eval(self, model_parts: list[nn.Module]) -> None:
+        from torchtitan.distributed.fsdp import post_validate_fsdp_for_accelerator_graph
+
+        post_validate_fsdp_for_accelerator_graph(model_parts)
 
     @staticmethod
     def _unit_holds_only_embedding_weights(
