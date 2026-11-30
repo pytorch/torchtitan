@@ -223,10 +223,10 @@ class Glm5CPMLAAttention(Glm5MLAAttention, AllGatherKVMLAFlexAttention):
         )
 
 
-def validate_selector_device(device: torch.device, *, cp_enabled: bool) -> None:
+def validate_selector_device(device: torch.device) -> None:
     if device.type != "cuda":
         return
-    minimum = 8 if cp_enabled else 9
+    minimum = 8
     if torch.version.hip or torch.cuda.get_device_capability(device)[0] < minimum:
         raise ValueError(f"GLM low-precision DSA indexer requires NVIDIA SM{minimum}0+")
 
@@ -267,7 +267,7 @@ class DSAIndexerTopK(Module):
         )
         if low_precision_cuda:
             # Direct callers need not have gone through training setup.
-            validate_selector_device(q_QNH.device, cp_enabled=cp_group is not None)
+            validate_selector_device(q_QNH.device)
 
         # Keep token order within each document while moving padding to the end.
         # Fixed-capacity offsets use repeated endpoints for empty documents.
@@ -279,7 +279,7 @@ class DSAIndexerTopK(Module):
             (token_indices_K == 0) | (document_starts_K != document_starts_K.roll(1))
         )
         document_offsets_K = torch.where(starts_K, token_indices_K, 0).cummax(0).values
-        fused = low_precision_cuda
+        fused = low_precision_cuda and torch.cuda.get_device_capability(q_QNH.device)[0] >= 9
         if cp_group is not None or not fused:
             # Local query rows retain their original order. In the packed key
             # pool, each valid row sees its document prefix through that query.
@@ -294,14 +294,13 @@ class DSAIndexerTopK(Module):
             bounds_Q2 = torch.stack((starts_Q, ends_Q), dim=-1)
             kernel_weights_QN = (
                 weights_QN.to(q_QNH.dtype)
-                if cp_group is not None and q_QNH.is_cuda
-                and q_QNH.dtype in (torch.float16, torch.bfloat16)
+                if low_precision_cuda
                 else weights_QN
             )
             # The non-fused whole-document path uses the same bounded selector
             # as CP, avoiding the stock reference's full query/key score tensor.
             # Preserve the former FP32 reference arithmetic outside CP.
-            reference = cp_group is None
+            reference = cp_group is None and not low_precision_cuda
             indices_QS = select_local_topk(
                 q_QNH.float() if reference else q_QNH,
                 k_KH[token_order_K].float() if reference else k_KH[token_order_K],

@@ -429,9 +429,7 @@ class Glm5Model(DeepSeekV3Model):
         ):
             from torchtitan.tools.utils import get_local_device
 
-            validate_selector_device(
-                get_local_device(), cp_enabled=parallelism_context.cp_enabled
-            )
+            validate_selector_device(get_local_device())
         return super().parallelize(
             parallelism_context=parallelism_context, precision=precision, **kwargs
         )

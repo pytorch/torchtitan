@@ -90,6 +90,10 @@ python -m tests.integration_tests.run_tests \
 | Expert parallelism | Routed experts use TorchTitan's common MoE implementation; shared experts remain replicated across the EP axis. |
 | Pipeline parallelism | Decoder layers are split through the common pipeline lifecycle; shared DSA selections are forwarded when their consumer is on a later stage. |
 
+The [500-step GPU results in PR #5578](https://github.com/pytorch/torchtitan/pull/5578)
+cover 19 topologies, including PP and HSDP. Neither PP nor HSDP is a registered
+GLM CI integration job.
+
 Index-sharing groups must be contiguous: a layer may use its own producer or
 continue the preceding layer's group, but cannot return to an older group.
 Pipeline boundaries carry one live producer's indices. Empty embedding-only or
@@ -101,8 +105,9 @@ arbitrary learned Top-K key set for each query.
 
 The indexer delegates discrete weighted-ReLU Top-K selection to Attention Gym's
 `lightning_indexer`, using the repository's existing `attn-gym==0.0.17`
-dependency. Like DeepSeek V4, it selects the fused implementation for FP16/BF16
-query features on NVIDIA SM90 or newer without CP. Low-precision CUDA inputs
+dependency. It selects the fused implementation for FP16/BF16
+query features on NVIDIA SM90 or newer without CP. SM8x uses the same bounded
+Triton selector with or without CP. Low-precision CUDA inputs
 on unsupported hardware raise rather than silently running an FP32 loop.
 FP32 selection uses a tiled reference without a full query/key score tensor.
 Mixing-weight parameters and projection remain FP32; weights

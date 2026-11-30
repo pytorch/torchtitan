@@ -26,9 +26,9 @@ def test_cp1_low_precision_indexer_rejects_unsupported_device():
     k = q[:, 0].contiguous()
     weights = q[..., 0].contiguous()
     metadata = DsaMetadata.from_positions(torch.arange(16, device=q.device))
-    if torch.version.hip is None and torch.cuda.get_device_capability()[0] >= 9:
+    if torch.version.hip is None and torch.cuda.get_device_capability()[0] >= 8:
         pytest.skip("this regression exercises the real unsupported-device path")
-    with pytest.raises(ValueError, match="requires NVIDIA SM90"):
+    with pytest.raises(ValueError, match="requires NVIDIA SM80"):
         selector(q, k, weights, metadata=metadata)
 
 
@@ -39,8 +39,6 @@ def test_bf16_indexer_training_with_default_remat(stage):
     major = torch.cuda.get_device_capability()[0]
     if major < 8:
         pytest.skip("BF16 training requires SM80 or newer")
-    if stage == "sparse" and major < 9:
-        pytest.skip("stock fused indexer requires SM90 or newer")
     config = build_model_config(
         "glm5_2_debugmodel", parallelism=ParallelismConfig(), seq_len=128,
         indexer_stage=stage,
@@ -76,20 +74,8 @@ def test_bf16_indexer_training_with_default_remat(stage):
                     reason="requires NVIDIA fused gather attention")
 def test_bf16_warmup_dcp_handoff_to_sparse_with_default_remat(tmp_path):
     """Model-only DCP handoff must not restore an indexer-only optimizer."""
-    if torch.cuda.get_device_capability()[0] < 9:
-        pytest.skip("stock fused indexer requires SM90 or newer")
-    _check_bf16_handoff(tmp_path, sparse_supported=True)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None,
-                    reason="requires NVIDIA CUDA")
-def test_sm8x_warmup_checkpoint_loads_before_sparse_selector_rejection(tmp_path):
-    if torch.cuda.get_device_capability()[0] != 8:
-        pytest.skip("exercises the SM8x checkpoint and unsupported-selector boundary")
-    _check_bf16_handoff(tmp_path, sparse_supported=False)
-
-
-def _check_bf16_handoff(tmp_path, *, sparse_supported):
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("requires SM80 or newer")
     def build(stage, seed):
         config = build_model_config(
             "glm5_2_debugmodel", parallelism=ParallelismConfig(),
@@ -170,11 +156,6 @@ def _check_bf16_handoff(tmp_path, *, sparse_supported):
         for name, value in snapshot(sparse).items():
             torch.testing.assert_close(value, saved[name], rtol=0, atol=0)
         assert not optimizer.state
-        if not sparse_supported:
-            with pytest.raises(ValueError, match="GLM low-precision DSA indexer requires NVIDIA SM90"):
-                step(sparse, optimizer, "sparse")
-            assert not optimizer.state
-            return
         for _ in range(2):
             step(sparse, optimizer, "sparse")
         assert optimizer.state
