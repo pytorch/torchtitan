@@ -240,6 +240,7 @@ def rl_grpo_qwen35_9b_swe_rebench() -> Controller.Config:
             ),
             training=TrainingConfig(
                 disable_accelerator_graphs=True,
+                preprocess_microbatch_groups_lazily=True,
                 num_tokens_per_microbatch_per_dp_rank=max_context_length,
             ),
             parallelism=trainer_parallelism,
