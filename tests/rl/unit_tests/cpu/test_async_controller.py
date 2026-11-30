@@ -115,6 +115,30 @@ def test_greedy_training_sampling_raises() -> None:
         dataclasses.replace(config, generator=generator)
 
 
+# The recipe runs one generator and uses `model_state_dict_transport`.
+@pytest.mark.parametrize(
+    "min_healthy_generators, overrides, match",
+    [
+        (0, {}, r"between 1 and num_generators \(1\), got 0"),
+        (2, {}, r"between 1 and num_generators \(1\), got 2"),
+        (
+            1,
+            {"model_state_dict_transport": None},
+            "requires model_state_dict_transport",
+        ),
+    ],
+)
+def test_min_healthy_generators_out_of_range_or_with_torchstore_raises(
+    min_healthy_generators, overrides, match
+) -> None:
+    config = _controller_config_with_groups(num_groups=16, group_size=8)
+    generator_router = dataclasses.replace(
+        config.generator_router, min_healthy_generators=min_healthy_generators
+    )
+    with pytest.raises(ValueError, match=match):
+        dataclasses.replace(config, generator_router=generator_router, **overrides)
+
+
 def test_rollout_loop_keeps_the_metrics_a_worker_sent_with_its_group() -> None:
     """A rollout worker adds its own metrics to each training group (e.g. its event-loop lag).
     The controller adds the rollout metrics next to them."""
@@ -1106,7 +1130,7 @@ def test_generate_fn_forwards_the_session_and_releases_on_failure() -> None:
         reserve=SimpleNamespace(call_one=reserve),
         release_reservation=SimpleNamespace(call_one=release),
     )
-    controller.actor_system = MonarchActorSystem(MonarchActorSystem.Config())
+    controller.actor_system = MonarchActorSystem
     generate = controller._make_generate_fn()
     prompt = Prompt(token_ids=[1, 2])
 
@@ -1124,13 +1148,16 @@ def test_generate_fn_forwards_the_session_and_releases_on_failure() -> None:
         routing_session_id="s0",
         sampling_config=None,
     )
-    release.assert_awaited_once_with("r0", generator_unavailable=False)
+    release.assert_awaited_once_with("r0", unavailable_error=None)
 
 
-def test_generate_fn_reruns_a_turn_whose_generator_left_routing() -> None:
+def test_generate_fn_reruns_a_turn_whose_generator_left_routing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """A turn whose generator crashed reruns on another generator under the same request id."""
     completion = SimpleNamespace(request_id="r0")
-    crashed = AsyncMock(side_effect=ActorError(GeneratorUnavailableError("crashed")))
+    error = ActorError(GeneratorUnavailableError("crashed"))
+    crashed = AsyncMock(side_effect=error)
     healthy = AsyncMock(return_value=completion)
     reserve = AsyncMock(
         side_effect=[
@@ -1146,24 +1173,64 @@ def test_generate_fn_reruns_a_turn_whose_generator_left_routing() -> None:
         reserve=SimpleNamespace(call_one=reserve),
         release_reservation=SimpleNamespace(call_one=release_failed, broadcast=release),
     )
-    controller.actor_system = MonarchActorSystem(MonarchActorSystem.Config())
+    controller.actor_system = MonarchActorSystem
     generate = controller._make_generate_fn()
 
-    result = asyncio.run(
-        generate(
-            Prompt(token_ids=[1, 2]),
-            request_id="r0",
-            group_id=0,
-            routing_session_id="s0",
+    with caplog.at_level(logging.WARNING):
+        result = asyncio.run(
+            generate(
+                Prompt(token_ids=[1, 2]),
+                request_id="r0",
+                group_id=0,
+                routing_session_id="s0",
+            )
         )
-    )
 
     assert result is completion
+    assert f"Rerunning request r0 on another generator after {error!r}" in caplog.text
     assert reserve.await_args_list == [call("r0", routing_session_id="s0")] * 2
     assert healthy.await_args.kwargs["request_id"] == "r0"
     # One release per attempt: the failed one awaits the router's answer.
-    release_failed.assert_awaited_once_with("r0", generator_unavailable=True)
+    release_failed.assert_awaited_once_with("r0", unavailable_error=error)
     release.assert_called_once_with("r0")
+
+
+def test_generate_fn_reruns_a_turn_at_most_once() -> None:
+    """A turn whose rerun also crashes raises instead of trying a third generator."""
+    errors = [ActorError(GeneratorUnavailableError("crashed")) for _ in range(2)]
+    crashed = [AsyncMock(side_effect=error) for error in errors]
+    healthy = AsyncMock(return_value=SimpleNamespace(request_id="r0"))
+    reserve = AsyncMock(
+        side_effect=[
+            SimpleNamespace(generate=SimpleNamespace(call_one=generate_call))
+            for generate_call in (*crashed, healthy)
+        ]
+    )
+    # The router takes each crashed generator out of routing and says so.
+    release = AsyncMock(return_value=True)
+    controller = object.__new__(Controller)
+    controller.generator_router = SimpleNamespace(
+        reserve=SimpleNamespace(call_one=reserve),
+        release_reservation=SimpleNamespace(call_one=release, broadcast=Mock()),
+    )
+    controller.actor_system = MonarchActorSystem
+    generate = controller._make_generate_fn()
+
+    with pytest.raises(ActorError) as excinfo:
+        asyncio.run(
+            generate(
+                Prompt(token_ids=[1, 2]),
+                request_id="r0",
+                group_id=0,
+                routing_session_id="s0",
+            )
+        )
+
+    assert excinfo.value is errors[1]
+    # The second failure is released too, so the router still takes that generator out.
+    assert release.await_args_list == [
+        call("r0", unavailable_error=error) for error in errors
+    ]
 
 
 def test_validation_renames_turn_metrics_and_uses_fresh_group_ids() -> None:
@@ -1269,7 +1336,7 @@ def test_validate_rolls_out_each_prompt_n_times(
     controller.generator_router = SimpleNamespace(
         release_groups=SimpleNamespace(call_one=AsyncMock())
     )
-    controller.actor_system = MonarchActorSystem(MonarchActorSystem.Config())
+    controller.actor_system = MonarchActorSystem
     controller.rollout_recorder = SimpleNamespace(record=lambda **kwargs: None)
     run_group_rollouts = AsyncMock(
         side_effect=[

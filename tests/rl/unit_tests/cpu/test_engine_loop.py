@@ -1259,8 +1259,10 @@ def test_crash_fails_outstanding_and_queued_calls_and_later_calls(
         for call in (failing_load, *queued):
             with pytest.raises(RuntimeError, match="TorchStore is down"):
                 await asyncio.wait_for(call, _TIMEOUT_S)
-        # Generate calls fail as unavailable, so their turns can rerun on another generator.
-        assert isinstance(queued[0].exception(), GeneratorUnavailableError)
+        # Every queued call fails as unavailable, so a generate call's turn can rerun on another generator.
+        assert all(
+            isinstance(call.exception(), GeneratorUnavailableError) for call in queued
+        )
         with pytest.raises(GeneratorUnavailableError, match="TorchStore is down"):
             await asyncio.wait_for(_generate(engine_loop, "r1"), _TIMEOUT_S)
         # `close` only logs the loop's error, so check that failing the queue didn't replace it.
