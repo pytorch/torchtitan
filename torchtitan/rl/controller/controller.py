@@ -129,7 +129,6 @@ from torchtitan.rl.controller.work_buffer import (
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.mooncake_master import start_master
 from torchtitan.rl.generator.types import SamplingConfig
-from torchtitan.rl.model_state_dict_transport import ModelStateDictTransport
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import RolloutGroup
 from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
@@ -138,6 +137,7 @@ from torchtitan.rl.rollout.types import Completion, GenerateFn, Prompt, ReleaseS
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 from torchtitan.rl.trainer.batcher import Batcher, TrainerStepBatch
 from torchtitan.rl.trainer.trainer import Trainer
+from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
 from torchtitan.tools.garbage_collector import GarbageCollector
 
 logger = logging.getLogger(__name__)
@@ -404,7 +404,7 @@ class Controller(Configurable):
         one-sided ``torch.distributed._transport`` reads, or None to move it through
         TorchStore. Requires ``generator.model_state_dict_load_mode="cpu_prefetch"``;
         ``gpu_fetch`` needs None. TODO: drop None (and TorchStore) once this covers
-        ``gpu_fetch``. See ``torchtitan/rl/MODEL_STATE_DICT_TRANSPORT.md``."""
+        ``gpu_fetch``. See ``torchtitan/rl/transport/MODEL_STATE_DICT_TRANSPORT.md``."""
 
         # TODO: rename it to metrics_processor
         metrics: m.MetricsProcessor.Config = field(
@@ -471,8 +471,10 @@ class Controller(Configurable):
                 if self.model_state_dict_transport is None:
                     raise ValueError(
                         "generator_router.min_healthy_generators requires "
-                        "model_state_dict_transport, not TorchStore "
-                        "(model_state_dict_transport=None)"
+                        "model_state_dict_transport. A TorchStore read "
+                        "(model_state_dict_transport=None) has no deadline and cannot be "
+                        "safely cancelled, so a stalled read would hang training instead "
+                        "of taking its generator out of routing"
                     )
             group_size = self.async_loop.num_samples_per_prompt
             rollouts_per_worker = self.rollouter.rollouts_per_worker
@@ -1049,8 +1051,7 @@ class Controller(Configurable):
         _generator_loop waits for the generators' engine loops, which run until close; _trainer_loop is
         the only finite loop -- it runs num_training_steps, then returns, which drives shutdown.
         _generator_loop watches the training loop only: an engine loop that dies during the validation
-        after training shows up as failed validation rollouts. With `generator_router.min_healthy_generators`,
-        a crashed engine loop fails the run only once fewer generators than that are healthy.
+        after training shows up as failed validation rollouts.
 
         Shutdown (healthy):  _trainer_loop finishes N steps -> run() finally ->
           group_buffer.close()  (wakes _data_input_loop / _rollout_loop / _batcher_loop blocked on the buffer)
@@ -1134,9 +1135,8 @@ class Controller(Configurable):
             name="trainer",
         )
 
-        # Engine loops run until the generators close, so this ends only if one stops mid-run, and with
-        # `min_healthy_generators` a crash ends it only once too few generators remain healthy. Without
-        # this task a crashed generator would only show up as failed rollouts.
+        # Engine loops run until the generators close, so this ends only if one stops mid-run.
+        # Otherwise a crashed generator would only show up as failed rollouts.
         generator_task = asyncio.create_task(
             self._generator_loop(), name="generator_wait_engine_loop"
         )
@@ -1601,8 +1601,8 @@ class Controller(Configurable):
         *,
         training_batch_queue: "asyncio.Queue[TrainerStepBatch | Exception | None]",
     ) -> float:
-        """Load policy ``version`` into every healthy generator, then admit the next rollout groups; returns
-        the pull's wall time in seconds."""
+        """Load policy `version` into every healthy generator, then admit the next rollout groups.
+        Returns the pull's wall time in seconds."""
         try:
             with sl.log_trace_span("generator_pull_model_state_dict"):
                 start = time.perf_counter()
