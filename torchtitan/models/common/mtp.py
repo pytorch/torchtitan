@@ -173,9 +173,6 @@ class MTPDecoder(Decoder):
             for key in mtp_layer_keys:
                 del self.layers[key]
 
-        if len(self.layers) == 0:
-            return
-
         from torchtitan.distributed.fsdp import get_fsdp_reshard_after_forward_policy
 
         decoder_layers = cast(list[FSDPModule], list(self.layers.values()))
@@ -183,7 +180,7 @@ class MTPDecoder(Decoder):
         explicit_prefetch = (
             parallelism_context.ep > 1 or parallelism.fsdp_unshard_in_current_stream
         )
-        if explicit_prefetch and self.tok_embeddings is not None:
+        if explicit_prefetch:
             # The chain above has the last decoder layer prefetch the first MTP
             # block, but the MTP pass first runs tok_embeddings.
             decoder_layers[-1].set_modules_to_forward_prefetch(
