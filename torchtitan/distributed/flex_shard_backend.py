@@ -437,7 +437,6 @@ class FlexShardConfig(StorageConfig):
                 entry = f"{feature} with expert parallelism"
                 if entry not in unsupported:
                     unsupported.append(entry)
-
         if debug.spmd_typechecking:
             unsupported.append("debug.spmd_typechecking")
         self._raise_if_unsupported(unsupported)
@@ -447,7 +446,7 @@ class FlexShardConfig(StorageConfig):
             raise ImportError(
                 "parallelism.storage=FlexShardConfig() needs flex_shard "
                 "(github.com/meta-pytorch/flex_shard), which isn't installed. "
-                ".github/workflows/unit_test_gpu.yaml installs the commit torchtitan "
+                ".github/scripts/install_flex_shard.sh installs the commit torchtitan "
                 "is tested with."
             )
 
