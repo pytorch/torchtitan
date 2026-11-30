@@ -541,6 +541,7 @@ def combine_tokens(
     combined = remat.region(
         torch.ops.hybridep.combine,
         remat_region_name,
+        # Save combine to avoid retaining or rebuilding W2's output for replay.
         recompute=False,
     )(hidden_states, state.handle_id, state.num_tokens, pad_multiple)
     return combined
