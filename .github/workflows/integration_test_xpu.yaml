@@ -1,40 +1,14 @@
 name: Integration Tests (XPU)
-# XPU runs its own workflow rather than being folded into
-# integration_test.yaml, because `uses:` is not templatable and each
-# gpu-arch's job needs its own trigger/concurrency group. The test body is
-# shared as a script instead.
-#
-# Trigger differs from ROCm's (push + ciflow/rocm/* tag): a path-scoped
-# pull_request lets pre-merge validation on a branch inside pytorch/torchtitan
-# (not a fork - self-hosted runners restrict fork PRs) re-run on every push
-# to the PR with no manual tag step. set-matrix.yaml already skips draft PRs,
-# so open the validation PR as ready-for-review to get a matrix.
 
-# push/pull_request below assume the AWS OIDC role (arn:...:role/arc) trusts
-# this repo - only true once this lives in pytorch/torchtitan, not in this
-# sandbox fork. Commented out here so nothing fires (and fails at the
-# "Configure AWS credentials" step) by accident; uncomment when opening the
-# validation PR/branch against pytorch/torchtitan.
 on:
   #workflow_dispatch:
   push:
     branches: [ huxue/xpu-ci ]
+    #tags:
+    #  - ciflow/xpu/*    
     paths-ignore:
       - 'torchtitan/experiments/**'
-  # # Scoped by paths (rather than requiring a ciflow tag like CUDA/ROCm) so
-  # # pre-merge validation on a branch inside pytorch/torchtitan (not a fork -
-  # # see the self-hosted runner restriction below) re-runs automatically on
-  # # every push to the PR, no manual tag needed.
-  # pull_request:
-  #   paths:
-  #     - '.ci/docker/xpu/**'
-  #     - 'tests/integration_tests/**'
-  #     - '.github/workflows/integration_test_xpu.yaml'
-  #     - '.github/workflows/set-matrix.yaml'
-  #     - '.github/workflows/docker-builds.yml'
-  #     - '.github/scripts/integration_test_real_pg.sh'
-  #     - 'run_train.sh'
-
+ 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_number || github.ref }}
   cancel-in-progress: true
@@ -45,6 +19,8 @@ permissions:
 
 jobs:
   set-matrix:
+    # Skip scheduled runs on forks, where they would only fail and email the fork owner
+    if: github.repository_owner == 'pytorch' || github.event_name != 'schedule'  
     uses: ./.github/workflows/set-matrix.yaml
     with:
       gpu-arch: xpu
@@ -190,30 +166,30 @@ jobs:
   # teardown-xpu@main steps for GPU_FLAG and runner setup, same as ROCm gets
   # from setup-rocm@main. No XPU goldens exist yet, so numerics are exported
   # (EXPORT_RESULTS=true) and uploaded instead of compared.
-  # integration-real-pg:
-  #   name: XPU 8 GPU Integration (Real PG - ${{ matrix.test_suite }})
-  #   needs: set-matrix
-  #   if: ${{ needs.set-matrix.outputs.matrix != '' && fromJSON(needs.set-matrix.outputs.matrix).include[0] != null }}
-  #   uses: pytorch/test-infra/.github/workflows/linux_job_v2.yml@main
-  #   strategy:
-  #     fail-fast: false
-  #     matrix:
-  #       test_suite: [features]
-  #       runner_config: ${{ fromJSON(needs.set-matrix.outputs.matrix).include }}
-  #   with:
-  #     runner: ${{ matrix.runner_config.runner }}
-  #     gpu-arch-type: ${{ matrix.runner_config['gpu-arch-type'] }}
-  #     gpu-arch-version: ${{ matrix.runner_config['gpu-arch-version'] }}
-  #     docker-image: ${{ matrix.runner_config['docker-image'] }}
-  #     repository: pytorch/torchtitan
-  #     upload-artifact: integration-8gpu-xpu-${{ matrix.test_suite }}-outputs
-  #     timeout: 60
-  #     script: |
-  #       GPU_ARCH_TYPE="${{ matrix.runner_config['gpu-arch-type'] }}" \
-  #       TORCH_VERSION="${{ matrix.runner_config['torch-version'] }}" \
-  #       INDEX_URL="${{ matrix.runner_config['index-url'] }}" \
-  #       TEST_SUITE="${{ matrix.test_suite }}" \
-  #       EXPORT_RESULTS="true" \
-  #       TEST_NAME="all" \
-  #       TEST_SCOPE="" \
-  #       bash .github/scripts/integration_test_real_pg.sh
+  integration-real-pg:
+    name: XPU 8 GPU Integration (Real PG - ${{ matrix.test_suite }})
+    needs: set-matrix
+    if: ${{ needs.set-matrix.outputs.matrix != '' && fromJSON(needs.set-matrix.outputs.matrix).include[0] != null }}
+    uses: pytorch/test-infra/.github/workflows/linux_job_v2.yml@main
+    strategy:
+      fail-fast: false
+      matrix:
+        test_suite: [features]
+        runner_config: ${{ fromJSON(needs.set-matrix.outputs.matrix).include }}
+    with:
+      runner: ${{ matrix.runner_config.runner }}
+      gpu-arch-type: ${{ matrix.runner_config['gpu-arch-type'] }}
+      gpu-arch-version: ${{ matrix.runner_config['gpu-arch-version'] }}
+      docker-image: ${{ matrix.runner_config['docker-image'] }}
+      repository: pytorch/torchtitan
+      upload-artifact: integration-8gpu-xpu-${{ matrix.test_suite }}-outputs
+      timeout: 60
+      script: |
+        GPU_ARCH_TYPE="${{ matrix.runner_config['gpu-arch-type'] }}" \
+        TORCH_VERSION="${{ matrix.runner_config['torch-version'] }}" \
+        INDEX_URL="${{ matrix.runner_config['index-url'] }}" \
+        TEST_SUITE="${{ matrix.test_suite }}" \
+        EXPORT_RESULTS="true" \
+        TEST_NAME="all" \
+        TEST_SCOPE="" \
+        bash .github/scripts/integration_test_real_pg.sh
