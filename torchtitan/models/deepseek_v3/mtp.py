@@ -12,19 +12,17 @@ from typing import Any, cast
 import spmd_types as spmd
 import torch
 import torch_remat as remat
-from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.fsdp import DataParallelMeshDims
 
 from torchtitan.components.loss import CrossEntropyLoss, IGNORE_INDEX, Loss
-from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
-from torchtitan.config.parallelism import FSDPSymmMemScope, ParallelismConfig
-from torchtitan.distributed.fsdp import apply_fsdp_to_decoder
+from torchtitan.config import PrecisionConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import (
     annotate_input_spmd_types,
     spmd_dense_sp_enabled,
     spmd_mesh_group,
 )
+from torchtitan.distributed.storage import FullyShardConfig
 from torchtitan.models.base.model import FlopsEstimator
 from torchtitan.models.base.module import Module, ModuleList
 from torchtitan.models.common.attention import (
@@ -260,27 +258,11 @@ class MTPDecoder(Decoder):
         precision: PrecisionConfig,
         parallelism: ParallelismConfig,
     ) -> None:
-        from torchtitan.distributed.fsdp import (
-            resolve_fsdp_mesh,
-            resolve_sparse_fsdp_mesh,
-        )
-
-        dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
-        edp_mesh, edp_mesh_dims = resolve_sparse_fsdp_mesh(parallelism_context)
         apply_fsdp_to_mtp_decoder(
             self,
-            dp_mesh,
-            param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
-            reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
-            pp_enabled=parallelism_context.pp_enabled,
-            cpu_offload=parallelism.fsdp_enable_cpu_offloading,
-            reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
-            ep_degree=parallelism_context.ep,
-            edp_mesh=edp_mesh,
-            dp_mesh_dims=dp_mesh_dims,
-            edp_mesh_dims=edp_mesh_dims,
-            symm_mem_scope=parallelism.fsdp_symm_mem_scope,
-            unshard_in_current_stream=parallelism.fsdp_unshard_in_current_stream,
+            parallelism_context=parallelism_context,
+            precision=precision,
+            parallelism=parallelism,
         )
 
     def preprocess_inputs(
@@ -488,23 +470,14 @@ class MTPDecoder(Decoder):
 
 def apply_fsdp_to_mtp_decoder(
     model: MTPDecoder,
-    dp_mesh: DeviceMesh,
-    param_dtype: torch.dtype,
-    reduce_dtype: torch.dtype,
-    pp_enabled: bool,
-    cpu_offload: bool = False,
-    reshard_after_forward_policy: str = "default",
-    ep_degree: int = 1,
-    edp_mesh: DeviceMesh | None = None,
-    dp_mesh_dims: DataParallelMeshDims | None = None,
-    edp_mesh_dims: DataParallelMeshDims | None = None,
-    symm_mem_scope: FSDPSymmMemScope = None,
     *,
-    unshard_in_current_stream: bool = False,
+    parallelism_context: ParallelismContext,
+    precision: PrecisionConfig,
+    parallelism: ParallelismConfig,
 ) -> None:
-    if unshard_in_current_stream and model.mtp_layers is not None:
-        # tok_embeddings runs once per MTP depth, which the explicit
-        # prefetching chain in apply_fsdp_to_decoder does not model.
+    if parallelism.fsdp_unshard_in_current_stream and model.mtp_layers is not None:
+        # tok_embeddings runs once per MTP depth, which FSDP2's explicit
+        # prefetching chain (FullyShardConfig.apply_to_decoder) does not model.
         raise ValueError(
             "parallelism.fsdp_unshard_in_current_stream is not supported for models "
             "with MTP layers."
@@ -518,20 +491,13 @@ def apply_fsdp_to_mtp_decoder(
                 model.layers[key] = layer
                 mtp_layer_keys.append(key)
 
-        apply_fsdp_to_decoder(
+        # FSDP2 only: FlexShardConfig.validate_model rejects models that
+        # override Decoder._apply_fsdp, as this one's callers do.
+        FullyShardConfig().apply_to_decoder(
             model,
-            dp_mesh=dp_mesh,
-            param_dtype=param_dtype,
-            reduce_dtype=reduce_dtype,
-            pp_enabled=pp_enabled,
-            cpu_offload=cpu_offload,
-            reshard_after_forward_policy=reshard_after_forward_policy,
-            ep_degree=ep_degree,
-            edp_mesh=edp_mesh,
-            dp_mesh_dims=dp_mesh_dims,
-            edp_mesh_dims=edp_mesh_dims,
-            symm_mem_scope=symm_mem_scope,
-            unshard_in_current_stream=unshard_in_current_stream,
+            parallelism_context=parallelism_context,
+            precision=precision,
+            parallelism=parallelism,
         )
     finally:
         for key in mtp_layer_keys:
