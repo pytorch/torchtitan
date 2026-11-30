@@ -26,9 +26,25 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.rl.controller.controller import Controller
-from torchtitan.rl.rollout.serialized_group import serialize_rollout_group
-from torchtitan.rl.rollout.types import RolloutGroup, RolloutTurnID
-from torchtitan.rl.trainer.batcher import Batcher, MicrobatchPacker, TrainingMicrobatch
+from torchtitan.rl.rollout.serialized_group import (
+    serialize_rollout_group,
+    SerializedRolloutGroup,
+)
+from torchtitan.rl.rollout.serialized_group_handle import (
+    RolloutGroupBuffers,
+    SerializedRolloutGroupHandle,
+)
+from torchtitan.rl.rollout.types import (
+    RolloutGroup,
+    RolloutGroupMetadata,
+    RolloutTurnID,
+)
+from torchtitan.rl.trainer.batcher import (
+    Batcher,
+    MicrobatchPacker,
+    TrainingBatchPlan,
+    TrainingMicrobatch,
+)
 from torchtitan.rl.trainer.microbatch_group_reader import (
     _NUM_MICROBATCH_GROUPS_READ_AHEAD,
     MicrobatchGroupReader,
@@ -41,6 +57,8 @@ from torchtitan.rl.trainer.training_sample_builder import (
 )
 
 from tests.rl.unit_tests.cpu.test_training_sample_spec import _NAN, _rollout
+
+from tests.rl.unit_tests.cpu.transport.test_torch_transport_rdma import loopback_buffers
 
 _SEQ_LEN = 16
 _NUM_TOKENS_PER_MICROBATCH = 32
@@ -93,6 +111,37 @@ def _packer() -> MicrobatchPacker:
 
 def _plan_columns(*, dp_degree: int, num_pp_microbatches: int) -> list[ReplicaColumn]:
     """Plan `_groups()` with the batcher, and cut each DP rank's column as the controller does."""
+    plan, finished_by_id = _plan(
+        dp_degree=dp_degree, num_pp_microbatches=num_pp_microbatches
+    )
+    return _columns(
+        plan,
+        {group_id: serialized for group_id, (_, serialized) in finished_by_id.items()},
+        dp_degree=dp_degree,
+    )
+
+
+def _columns(
+    plan: TrainingBatchPlan,
+    serialized_groups_by_id: dict[
+        int, SerializedRolloutGroup | SerializedRolloutGroupHandle
+    ],
+    *,
+    dp_degree: int,
+) -> list[ReplicaColumn]:
+    """Cut each DP rank's column of `plan` as the controller does."""
+    controller = SimpleNamespace(
+        trainer_dp_degree=dp_degree, _serialized_groups_by_id=serialized_groups_by_id
+    )
+    return Controller._replica_columns(controller, plan)
+
+
+def _plan(
+    *, dp_degree: int, num_pp_microbatches: int
+) -> tuple[
+    TrainingBatchPlan, dict[int, tuple[RolloutGroupMetadata, SerializedRolloutGroup]]
+]:
+    """Plan `_groups()` with the batcher."""
     batcher = Batcher.Config().build(
         num_tokens_per_microbatch_per_dp_rank=_NUM_TOKENS_PER_MICROBATCH,
         max_context_length=_SEQ_LEN,
@@ -109,13 +158,7 @@ def _plan_columns(*, dp_degree: int, num_pp_microbatches: int) -> list[ReplicaCo
         for rollout_group_metadata, _ in finished_by_id.values()
     ]
     assert batch is not None
-    controller = SimpleNamespace(
-        trainer_dp_degree=dp_degree,
-        _serialized_groups_by_id={
-            group_id: serialized for group_id, (_, serialized) in finished_by_id.items()
-        },
-    )
-    return Controller._replica_columns(controller, batch)
+    return batch, finished_by_id
 
 
 def _reference_packed_column(column: ReplicaColumn) -> list[list[TrainingMicrobatch]]:
@@ -205,6 +248,7 @@ def _run_rank(
             column=column,
             training_sample_builder=TrainingSampleBuilder.Config().build(),
             microbatch_packer=_packer(),
+            rdma_byte_buffers=None,
         )
         try:
             microbatch_groups = list(reader)
@@ -308,6 +352,77 @@ def test_a_leader_that_fails_to_pack_fails_every_rank_of_its_replica(
             assert "KeyError" in error
 
 
+def test_a_leader_reads_only_its_rollouts_from_the_workers() -> None:
+    """With some groups kept in their rollout workers, each leader's column carries only their
+    handles; the leader reads the rollouts they name (one read call, before its first group) and
+    packs exactly what it packs with every group by value."""
+    owner, reader_buffers = loopback_buffers()
+    group_buffers = RolloutGroupBuffers(min_bytes=1, buffers=owner)
+    plan, finished_by_id = _plan(dp_degree=2, num_pp_microbatches=1)
+    groups_by_id = {group.group_id: group for group in _groups()}
+    # Even group ids stay in their worker, odd ones go by value.
+    serialized_by_id = {
+        group_id: (
+            group_buffers.serialize(groups_by_id[group_id])[1]
+            if group_id % 2 == 0
+            else serialized
+        )
+        for group_id, (_, serialized) in finished_by_id.items()
+    }
+
+    for column in _columns(plan, serialized_by_id, dp_degree=2):
+        assert column.rollout_group_handles
+        assert all(handle.group_id % 2 == 0 for handle in column.rollout_group_handles)
+        assert all(group.group_id % 2 == 1 for group in column.rollout_groups)
+        num_handle_bytes = sum(
+            handle.num_bytes for handle in column.rollout_group_handles
+        )
+        num_regions = sum(
+            len(handle.regions()) for handle in column.rollout_group_handles
+        )
+        expected = _reference_packed_column(column)
+        reader_buffers._transport.read_ranges.clear()
+        reader = MicrobatchGroupReader(
+            num_microbatch_groups=len(column.microbatch_groups),
+            replica_group=None,
+            column=column,
+            training_sample_builder=TrainingSampleBuilder.Config().build(),
+            microbatch_packer=_packer(),
+            rdma_byte_buffers=reader_buffers,
+        )
+
+        _assert_microbatches_equal(list(reader), expected)
+        assert reader.read_bytes == num_handle_bytes
+        assert reader.read_s > 0
+        # Adjacent regions merge into one read, with the alignment padding between them.
+        bytes_read = sum(length for _, length in reader_buffers._transport.read_ranges)
+        assert num_handle_bytes <= bytes_read < num_handle_bytes + 64 * num_regions
+        assert len(reader_buffers._transport.read_ranges) < num_regions
+
+
+def test_a_leader_whose_read_fails_raises_from_the_reader() -> None:
+    owner, reader_buffers = loopback_buffers()
+    group_buffers = RolloutGroupBuffers(min_bytes=1, buffers=owner)
+    plan, _ = _plan(dp_degree=1, num_pp_microbatches=1)
+    [column] = _columns(
+        plan,
+        {group.group_id: group_buffers.serialize(group)[1] for group in _groups()},
+        dp_degree=1,
+    )
+    reader_buffers._transport.fail_reads = True
+    reader = MicrobatchGroupReader(
+        num_microbatch_groups=len(column.microbatch_groups),
+        replica_group=None,
+        column=column,
+        training_sample_builder=TrainingSampleBuilder.Config().build(),
+        microbatch_packer=_packer(),
+        rdma_byte_buffers=reader_buffers,
+    )
+
+    with pytest.raises(RuntimeError, match="NIXL_ERR_REMOTE_DISCONNECT"):
+        list(reader)
+
+
 def fake_column(microbatch_groups: list[list[list[int]]]) -> ReplicaColumn:
     """A column whose specs `fake_training_sample_builder` turns into the given ints, all from
     one empty rollout group."""
@@ -329,6 +444,7 @@ def fake_column(microbatch_groups: list[list[list[int]]]) -> ReplicaColumn:
         rollout_groups=[
             serialize_rollout_group(RolloutGroup(group_id=0, rollouts=[]))[1]
         ],
+        rollout_group_handles=[],
     )
 
 
@@ -357,6 +473,7 @@ def _counting_reader(
         microbatch_packer=SimpleNamespace(
             pack_planned=lambda specs, samples: (pack or default_pack)(samples)
         ),
+        rdma_byte_buffers=None,
     )
 
 
@@ -447,7 +564,9 @@ def test_the_leader_frees_each_groups_bytes_before_the_next_is_built() -> None:
         num_microbatch_groups=1,
         replica_group=None,
         column=ReplicaColumn(
-            microbatch_groups=[[specs]], rollout_groups=rollout_groups
+            microbatch_groups=[[specs]],
+            rollout_groups=rollout_groups,
+            rollout_group_handles=[],
         ),
         training_sample_builder=builder,
         microbatch_packer=SimpleNamespace(
@@ -455,6 +574,7 @@ def test_the_leader_frees_each_groups_bytes_before_the_next_is_built() -> None:
                 preprocess_images=lambda: len(samples)
             )
         ),
+        rdma_byte_buffers=None,
     )
     del rollout_groups
 
@@ -505,7 +625,11 @@ def test_the_leader_raises_when_a_sample_disagrees_with_its_spec(builder_class) 
     reader = MicrobatchGroupReader(
         num_microbatch_groups=1,
         replica_group=None,
-        column=ReplicaColumn(microbatch_groups=[[[spec]]], rollout_groups=[serialized]),
+        column=ReplicaColumn(
+            microbatch_groups=[[[spec]]],
+            rollout_groups=[serialized],
+            rollout_group_handles=[],
+        ),
         training_sample_builder=builder,
         # The spec's labels fill the microbatch.
         microbatch_packer=MicrobatchPacker.Config().build(
@@ -515,6 +639,7 @@ def test_the_leader_raises_when_a_sample_disagrees_with_its_spec(builder_class) 
             temperature=1.0,
             vision_processor=None,
         ),
+        rdma_byte_buffers=None,
     )
 
     with pytest.raises(ValueError, match="rollout_to_training_sample_specs"):

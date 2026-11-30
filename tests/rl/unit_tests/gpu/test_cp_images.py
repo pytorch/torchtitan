@@ -252,6 +252,7 @@ def _build_trainer(layout: str) -> Trainer:
         pad_id=EOS,
         temperature=1.0,
         vision_processor=VISION_PROCESSOR,
+        rollout_groups_by_rdma=False,
     )
 
 
@@ -306,7 +307,9 @@ def _run(layout: str) -> dict[str, dict]:
         if cp_mesh is None or cp_mesh.get_local_rank() == 0:
             # One group of one microbatch: every spec of the case, in rollout order.
             column = ReplicaColumn(
-                microbatch_groups=[[specs]], rollout_groups=[serialized]
+                microbatch_groups=[[specs]],
+                rollout_groups=[serialized],
+                rollout_group_handles=[],
             )
             asyncio.run(trainer.receive_replica_column(column))
         # Without CP, both FSDP ranks train the microbatch: the global counts double.
