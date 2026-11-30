@@ -40,7 +40,7 @@ from torch.distributed.tensor import DTensor, Shard
 if TYPE_CHECKING:
     from torchtitan.components.checkpointer import CheckpointManager
     from torchtitan.components.optim import Optim
-    from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
+    from torchtitan.config import DebugConfig, PrecisionConfig
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.distributed.parallelism_context import ParallelismContext
     from torchtitan.models.base.model import BaseModel
@@ -68,10 +68,9 @@ class StorageConfig(ABC):
         model_config: BaseModel.Config,
         *,
         parallelism: ParallelismConfig,
-        training: TrainingConfig,
         debug: DebugConfig,
     ) -> None:
-        """Reject the model, parallelism and training settings it
+        """Reject the model, parallelism and debug settings it
         doesn't support. ``validate_model_training_config`` calls this."""
 
     def validate_trainer(

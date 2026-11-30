@@ -250,9 +250,7 @@ def validate_model_training_config(
             "debug.spmd_typechecking."
         )
 
-    parallelism.storage.validate_model(
-        model, parallelism=parallelism, training=training, debug=debug
-    )
+    parallelism.storage.validate_model(model, parallelism=parallelism, debug=debug)
 
     validate_context_parallel(model, parallelism)
 
