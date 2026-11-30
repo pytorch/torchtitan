@@ -5,11 +5,9 @@
 # LICENSE file in the root directory of this source tree.
 
 import unittest
-from unittest.mock import MagicMock, patch
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.deepseek_v4 import build_model_config
-from torchtitan.models.deepseek_v4.model import DeepSeekV4Model
 from torchtitan_recipes.tests.models.deepseek_v4 import (
     deepseek_v4_debugmodel,
     deepseek_v4_mtp_debugmodel,
@@ -43,27 +41,6 @@ class TestDeepSeekV4MTPConfig(unittest.TestCase):
         mtp_config = config.mtp_layers[0].sharding_config
         assert mtp_config is not None
         self.assertIsNotNone(mtp_config.input_shardings)
-
-    @patch("torchtitan.models.deepseek_v4.model.apply_fsdp_to_mtp_decoder")
-    def test_uses_mtp_fsdp_path(self, apply_fsdp_to_mtp_decoder):
-        model = MagicMock(spec=DeepSeekV4Model)
-        parallelism_context = object()
-        precision = object()
-        parallelism = object()
-
-        DeepSeekV4Model._apply_fsdp(
-            model,
-            parallelism_context=parallelism_context,
-            precision=precision,
-            parallelism=parallelism,
-        )
-
-        apply_fsdp_to_mtp_decoder.assert_called_once_with(
-            model,
-            parallelism_context=parallelism_context,
-            precision=precision,
-            parallelism=parallelism,
-        )
 
 
 if __name__ == "__main__":

@@ -208,6 +208,13 @@ class FullyShardConfig(StorageConfig):
         ep_degree = parallelism_context.ep
         cpu_offload = parallelism.fsdp_enable_cpu_offloading
         unshard_in_current_stream = parallelism.fsdp_unshard_in_current_stream
+        if unshard_in_current_stream and getattr(model, "mtp_layers", None) is not None:
+            # tok_embeddings runs once per MTP depth, which the explicit
+            # prefetching chain below does not model.
+            raise ValueError(
+                "parallelism.fsdp_unshard_in_current_stream is not supported for "
+                "models with MTP layers."
+            )
         embedding, norm_and_lm_head, blocks = decoder_sharding_units(
             model,
             dp_mesh=dp_mesh,

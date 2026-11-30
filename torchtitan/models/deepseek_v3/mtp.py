@@ -14,7 +14,6 @@ import torch
 import torch_remat as remat
 
 from torchtitan.components.loss import CrossEntropyLoss, IGNORE_INDEX, Loss
-from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import (
@@ -22,7 +21,6 @@ from torchtitan.distributed.spmd_types import (
     spmd_dense_sp_enabled,
     spmd_mesh_group,
 )
-from torchtitan.distributed.storage import FullyShardConfig
 from torchtitan.models.base.model import FlopsEstimator
 from torchtitan.models.base.module import Module, ModuleList
 from torchtitan.models.common.attention import (
@@ -251,20 +249,6 @@ class MTPDecoder(Decoder):
             *([] if self.mtp_layers is None else ["mtp_layers"]),
         ]
 
-    def _apply_fsdp(
-        self,
-        *,
-        parallelism_context: ParallelismContext,
-        precision: PrecisionConfig,
-        parallelism: ParallelismConfig,
-    ) -> None:
-        apply_fsdp_to_mtp_decoder(
-            self,
-            parallelism_context=parallelism_context,
-            precision=precision,
-            parallelism=parallelism,
-        )
-
     def preprocess_inputs(
         self,
         input_dict: dict[str, Any],
@@ -466,42 +450,6 @@ class MTPDecoder(Decoder):
                 for item in outputs
             )
         return predictions
-
-
-def apply_fsdp_to_mtp_decoder(
-    model: MTPDecoder,
-    *,
-    parallelism_context: ParallelismContext,
-    precision: PrecisionConfig,
-    parallelism: ParallelismConfig,
-) -> None:
-    if parallelism.fsdp_unshard_in_current_stream and model.mtp_layers is not None:
-        # tok_embeddings runs once per MTP depth, which FSDP2's explicit
-        # prefetching chain (FullyShardConfig.apply_to_decoder) does not model.
-        raise ValueError(
-            "parallelism.fsdp_unshard_in_current_stream is not supported for models "
-            "with MTP layers."
-        )
-    mtp_layer_keys = []
-    try:
-        if model.mtp_layers is not None:
-            first_mtp_layer_id = len(model.layers)
-            for i, layer in enumerate(model.mtp_layers):
-                key = str(first_mtp_layer_id + i)
-                model.layers[key] = layer
-                mtp_layer_keys.append(key)
-
-        # FSDP2 only: FlexShardConfig.validate_model rejects models that
-        # override Decoder._apply_fsdp, as this one's callers do.
-        FullyShardConfig().apply_to_decoder(
-            model,
-            parallelism_context=parallelism_context,
-            precision=precision,
-            parallelism=parallelism,
-        )
-    finally:
-        for key in mtp_layer_keys:
-            del model.layers[key]
 
 
 class MTPCrossEntropyLoss(Loss[tuple[torch.Tensor, ...]]):
