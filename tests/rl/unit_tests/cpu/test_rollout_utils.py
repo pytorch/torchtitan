@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 from renderers import PlaceholderRange
 from torchtitan.rl.rollout import Rollout, RolloutGroup, RolloutStatus, RolloutTurn
+from torchtitan.rl.rollout.serialized_group import _rollout_turn_lengths
 from torchtitan.rl.rollout.types import Prompt, PromptImage, RolloutTurnID, split_prompt
 
 from torchtitan.rl.trainer.training_sample_builder import (
@@ -29,7 +30,9 @@ def rollout_to_training_samples(rollout: Rollout) -> list[TrainingSample]:
     its lengths, then build them from its arrays (which checks its prompt prefixes). The
     builder's config only filters groups, so a default builder builds the same samples."""
     builder = TrainingSampleBuilder.Config().build()
-    specs = builder.rollout_to_training_sample_specs(rollout, num_mtp_layers=0)
+    specs = builder.rollout_to_training_sample_specs(
+        rollout, _rollout_turn_lengths(rollout), num_mtp_layers=0
+    )
     return builder.rollout_to_training_samples(rollout, training_sample_specs=specs)
 
 
@@ -39,6 +42,7 @@ def _plan_and_build_training_samples(
     """The batcher's path: plan from the group's lengths, then build from its arrays."""
     spec_group = builder.plan_training_samples(
         rollout_group=group,
+        turn_lengths=tuple(map(_rollout_turn_lengths, group.rollouts)),
         num_mtp_layers=0,
     )
     samples = builder.build_training_samples(
@@ -579,6 +583,7 @@ def test_group_filters_preserve_group_id_for_commit() -> None:
     def plan_training_samples(group: RolloutGroup) -> TrainingSampleSpecGroup:
         return builder.plan_training_samples(
             rollout_group=group,
+            turn_lengths=tuple(map(_rollout_turn_lengths, group.rollouts)),
             num_mtp_layers=0,
         )
 

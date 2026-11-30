@@ -480,3 +480,39 @@ class RolloutGroup:
     recorder_lines: str = ""
     """The group's `RolloutSampleRecorder` JSONL lines, encoded by the rollout worker that scored
     it (`finish_rollout_group`); the controller appends them."""
+
+
+@dataclass(frozen=True, slots=True)
+class RolloutTurnLengths:
+    """The lengths of a turn's arrays that deciding and planning read instead of the arrays."""
+
+    num_prompt_delta_tokens: int
+    """`len(prompt_delta_token_ids)`."""
+
+    num_completion_tokens: int
+    """`len(completion_token_ids)`."""
+
+    completion_nonfinite_logprob_offsets: tuple[int, ...]
+    """Positions in the completion whose generator logprob is not finite (no loss there);
+    usually empty. Positions, not a count: an MTP depth's loss-token count skips a sample's
+    first positions, so it depends on where they are."""
+
+
+@dataclass(frozen=True, slots=True)
+class RolloutGroupMetadata:
+    """A rollout group without its bytes: what the batcher decides and plans from
+    (`serialize_rollout_group` makes it in the rollout worker).
+
+    `group` keeps every field except the bytes: each `np.ndarray` field of each turn is cut to 0
+    rows (same dtype and trailing shape, e.g. int32 [0, 32] for top-k ids) and each image's
+    `data` is b"". The turns keep their class.
+
+    So any value derived from a turn's arrays is 0 on a metadata turn, with no error (e.g.
+    `len(turn.completion_token_ids)` and the delta part of `turn.num_prompt_tokens`): read
+    lengths from `turn_lengths`.
+    """
+
+    group: RolloutGroup
+
+    turn_lengths: tuple[tuple[RolloutTurnLengths, ...], ...]
+    """[rollout][turn], in `group.rollouts` and `Rollout.turns` order."""

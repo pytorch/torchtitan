@@ -29,6 +29,11 @@ from torchtitan.rl.rollout.rollouter import (
     MessageEnvRolloutWorker,
     Rollouter,
 )
+from torchtitan.rl.rollout.serialized_group import (
+    serialize_rollout_group,
+    SerializedRolloutGroup,
+)
+from torchtitan.rl.rollout.types import RolloutGroupMetadata
 
 
 class _ChooseRunGroupEndpoint:
@@ -39,12 +44,16 @@ class _ChooseRunGroupEndpoint:
         self.cancelled = asyncio.Event()
         self.error: Exception | None = None
 
-    def choose(self, **kwargs) -> asyncio.Future[RolloutGroup]:
+    def choose(
+        self, **kwargs
+    ) -> asyncio.Future[tuple[RolloutGroupMetadata, SerializedRolloutGroup]]:
         self.calls.append(kwargs)
         self.started.set()
         return asyncio.create_task(self._execute(kwargs))
 
-    async def _execute(self, kwargs) -> RolloutGroup:
+    async def _execute(
+        self, kwargs
+    ) -> tuple[RolloutGroupMetadata, SerializedRolloutGroup]:
         try:
             await self.release.wait()
         except asyncio.CancelledError:
@@ -52,7 +61,9 @@ class _ChooseRunGroupEndpoint:
             raise
         if self.error is not None:
             raise self.error
-        return RolloutGroup(group_id=kwargs["group_id"], rollouts=[])
+        return serialize_rollout_group(
+            RolloutGroup(group_id=kwargs["group_id"], rollouts=[])
+        )
 
 
 def test_rollout_worker_actor_builds_its_worker_and_inits_its_logger(
@@ -334,7 +345,8 @@ def test_rollout_group_dispatch_uses_choose(monkeypatch) -> None:
         ]
 
         actor_mesh.run_group.release.set()
-        assert (await dispatch).group_id == 1
+        rollout_group_metadata, _ = await dispatch
+        assert rollout_group_metadata.group.group_id == 1
         await rollouter.close()
         assert actor_mesh.stopped
 

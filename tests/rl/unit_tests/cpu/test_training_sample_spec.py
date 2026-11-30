@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import dataclasses
-import weakref
 
 import numpy as np
 import pytest
@@ -20,6 +19,10 @@ from renderers import PlaceholderRange
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
 from torchtitan.models.qwen3_5 import QWEN3_5_VISION_PROCESSOR_KWARGS
 from torchtitan.rl.observability import metrics as m
+from torchtitan.rl.rollout.serialized_group import (
+    _rollout_turn_lengths,
+    serialize_rollout_group,
+)
 from torchtitan.rl.rollout.types import (
     Prompt,
     PromptImage,
@@ -30,10 +33,11 @@ from torchtitan.rl.rollout.types import (
     RolloutTurnID,
     split_prompt,
 )
-from torchtitan.rl.trainer.batcher import Batcher
+from torchtitan.rl.trainer.batcher import Batcher, MicrobatchPacker
 from torchtitan.rl.trainer.training_sample_builder import (
     TrainingSample,
     TrainingSampleBuilder,
+    TrainingSampleSpecGroup,
 )
 
 from tests.rl.unit_tests.cpu.test_rollout_utils import rollout_to_training_samples
@@ -164,6 +168,16 @@ def _builder() -> TrainingSampleBuilder:
     return TrainingSampleBuilder.Config().build()
 
 
+def _plan_training_samples(
+    builder: TrainingSampleBuilder, group: RolloutGroup, *, num_mtp_layers: int = 0
+) -> TrainingSampleSpecGroup:
+    return builder.plan_training_samples(
+        rollout_group=group,
+        turn_lengths=tuple(map(_rollout_turn_lengths, group.rollouts)),
+        num_mtp_layers=num_mtp_layers,
+    )
+
+
 def _assert_samples_equal(actual: TrainingSample, expected: TrainingSample) -> None:
     for sample_field in dataclasses.fields(expected):
         actual_value = getattr(actual, sample_field.name)
@@ -182,22 +196,16 @@ def test_spec_token_counts_equal_the_packed_counts(
 ) -> None:
     group = _trainable_group()
     builder = _builder()
-    spec_group = builder.plan_training_samples(
-        rollout_group=group, num_mtp_layers=num_mtp_layers
-    )
+    spec_group = _plan_training_samples(builder, group, num_mtp_layers=num_mtp_layers)
     specs = spec_group.training_sample_specs
     samples = builder.build_training_samples(
         training_sample_specs=specs, rollout_group=group
     )
-    batcher = Batcher.Config(
-        num_mtp_layers=num_mtp_layers,
-        per_sample_pad_multiple=per_sample_pad_multiple,
-        rdma_min_tensor_bytes=None,
+    packer = MicrobatchPacker.Config(
+        per_sample_pad_multiple=per_sample_pad_multiple, num_mtp_layers=num_mtp_layers
     ).build(
         num_tokens_per_microbatch_per_dp_rank=64,
         max_context_length=64,
-        num_prompts_per_train_step=1,
-        dp_degree=1,
         pad_id=0,
         temperature=1.0,
         vision_processor=VisionProcessor.Config(**QWEN3_5_VISION_PROCESSOR_KWARGS),
@@ -215,7 +223,7 @@ def test_spec_token_counts_equal_the_packed_counts(
             sample.image_placeholders,
         )
         assert spec.num_response_tokens == int(sample.loss_mask[1:].sum())
-        microbatch = batcher._pack_training_samples([sample])
+        microbatch = packer.pack([sample])
         assert list(spec.loss_token_counts) == microbatch.loss_token_counts.tolist()
         assert list(spec.routing_token_counts) == (
             microbatch.routing_token_counts.tolist()
@@ -236,45 +244,77 @@ def test_spec_token_counts_equal_the_packed_counts(
 
 @pytest.mark.parametrize("dp_degree", [1, 2])
 def test_plan_global_counts_equal_the_packed_microbatches(dp_degree: int) -> None:
-    batcher = Batcher.Config(
-        num_mtp_layers=3, per_sample_pad_multiple=8, rdma_min_tensor_bytes=None
-    ).build(
+    group = _trainable_group()
+    packer_config = MicrobatchPacker.Config(per_sample_pad_multiple=8, num_mtp_layers=3)
+    batcher = Batcher.Config(microbatch_packer=packer_config).build(
         num_tokens_per_microbatch_per_dp_rank=32,
         max_context_length=32,
         num_prompts_per_train_step=1,
         dp_degree=dp_degree,
+    )
+    rollout_group_metadata, _ = serialize_rollout_group(group)
+    plan, _ = batcher.add_group(rollout_group_metadata=rollout_group_metadata)
+
+    assert plan is not None
+    cells = [
+        microbatch_specs
+        for group_specs in plan.microbatch_groups
+        for row in group_specs
+        for microbatch_specs in row
+    ]
+    samples = iter(
+        _builder().build_training_samples(
+            training_sample_specs=[spec for specs in cells for spec in specs],
+            rollout_group=group,
+        )
+    )
+    packer = packer_config.build(
+        num_tokens_per_microbatch_per_dp_rank=32,
+        max_context_length=32,
         pad_id=0,
         temperature=1.0,
         vision_processor=VisionProcessor.Config(**QWEN3_5_VISION_PROCESSOR_KWARGS),
     )
-    batch, _ = batcher.add_group(rollout_group=_trainable_group())
-
-    assert batch is not None
-    microbatches = [
-        microbatch
-        for group in batch.microbatch_groups
-        for row in group
-        for microbatch in row
-    ]
+    microbatches = [packer.pack([next(samples) for _ in specs]) for specs in cells]
     assert torch.equal(
-        batch.global_loss_token_counts,
+        plan.global_loss_token_counts,
         torch.stack([microbatch.loss_token_counts for microbatch in microbatches]).sum(
             0
         ),
     )
     assert torch.equal(
-        batch.global_routing_token_counts,
+        plan.global_routing_token_counts,
         torch.stack(
             [microbatch.routing_token_counts for microbatch in microbatches]
         ).sum(0),
     )
-    assert batch.global_loss_token_counts.dtype == torch.int64
+    assert plan.global_loss_token_counts.dtype == torch.int64
 
 
-def test_plan_training_samples_keeps_the_filters_and_metrics() -> None:
-    spec_group = _builder().plan_training_samples(
-        rollout_group=_trainable_group(), num_mtp_layers=0
+def test_plan_training_samples_reads_lengths_and_keeps_the_filters_and_metrics() -> None:
+    builder = _builder()
+    group = _trainable_group()
+    rollout_group_metadata, _ = serialize_rollout_group(group)
+    # The metadata has no bytes: every array is empty and every image file is b"".
+    for rollout in rollout_group_metadata.group.rollouts:
+        for turn in rollout.turns:
+            assert len(turn.completion_token_ids) == len(turn.completion_logprobs) == 0
+            assert all(image.data == b"" for image in turn.prompt_delta_images)
+
+    # From the metadata: the same specs and metrics as from the full group.
+    spec_group = builder.plan_training_samples(
+        rollout_group=rollout_group_metadata.group,
+        turn_lengths=rollout_group_metadata.turn_lengths,
+        num_mtp_layers=0,
     )
+
+    assert spec_group.training_sample_specs == [
+        dataclasses.replace(
+            spec,
+            images=tuple(dataclasses.replace(image, data=b"") for image in spec.images),
+        )
+        for spec in _plan_training_samples(builder, group).training_sample_specs
+    ]
 
     assert m.MetricsProcessor._aggregate_metrics(spec_group.metrics) == {
         "rollout/x/mean": 1.0,
@@ -306,10 +346,13 @@ def test_plan_training_samples_keeps_the_filters_and_metrics() -> None:
 def test_building_a_rollout_that_breaks_split_prompt_raises(
     prompt_prefix_len: int, prompt_delta_token_ids: list[int], match: str
 ) -> None:
-    """The prompt prefix checks read token values, so sample building runs them."""
+    """The prompt prefix checks read token values, so sample building runs them, on the trainer
+    DP replica leader: a failure there fails the replica and stops the run."""
     rollout = _rollout(0, [([1, 2], [-0.5]), ([1, 2, 200, 7], [-0.5])])
     builder = _builder()
-    specs = builder.rollout_to_training_sample_specs(rollout, num_mtp_layers=0)
+    specs = builder.rollout_to_training_sample_specs(
+        rollout, _rollout_turn_lengths(rollout), num_mtp_layers=0
+    )
     rollout.turns[1] = dataclasses.replace(
         rollout.turns[1],
         prompt_prefix_len=prompt_prefix_len,
@@ -327,16 +370,16 @@ def test_specs_of_a_rollout_that_reuses_more_tokens_than_there_are_raise() -> No
     rollout.turns[0].prompt_prefix_len = 2000
 
     with pytest.raises(ValueError, match="previous turn has only 0"):
-        _builder().rollout_to_training_sample_specs(rollout, num_mtp_layers=0)
+        _builder().rollout_to_training_sample_specs(
+            rollout, _rollout_turn_lengths(rollout), num_mtp_layers=0
+        )
 
 
 def test_plan_training_samples_drops_failed_and_zero_std_groups() -> None:
     builder = _builder()
 
     def plan_training_samples(group: RolloutGroup) -> list[str]:
-        spec_group = builder.plan_training_samples(
-            rollout_group=group, num_mtp_layers=0
-        )
+        spec_group = _plan_training_samples(builder, group)
         assert spec_group.training_sample_specs == []
         return sorted(
             key
@@ -363,100 +406,3 @@ def test_plan_training_samples_drops_failed_and_zero_std_groups() -> None:
     assert plan_training_samples(zero_std) == [
         "training_sample_builder/num_groups_dropped_zero_std/sum"
     ]
-
-
-class _MaskedSampleBuilder(TrainingSampleBuilder):
-    """Builds samples that mask their last completion token, which the specs count."""
-
-    def _build_training_sample(self, spec, rollout, **kwargs) -> TrainingSample:
-        sample = super()._build_training_sample(spec, rollout, **kwargs)
-        loss_mask = sample.loss_mask.copy()
-        loss_mask[-1] = False
-        return dataclasses.replace(sample, loss_mask=loss_mask)
-
-
-class _LongerSampleBuilder(TrainingSampleBuilder):
-    """Builds samples one masked token longer than their specs."""
-
-    def _build_training_sample(self, spec, rollout, **kwargs) -> TrainingSample:
-        sample = super()._build_training_sample(spec, rollout, **kwargs)
-        return dataclasses.replace(
-            sample,
-            token_ids=np.append(sample.token_ids, 0),
-            loss_mask=np.append(sample.loss_mask, False),
-            logprobs=np.append(sample.logprobs, np.float32(0)),
-            advantage=np.append(sample.advantage, np.float32(0)),
-        )
-
-
-@pytest.mark.parametrize(
-    "builder_class",
-    [_MaskedSampleBuilder, _LongerSampleBuilder],
-    ids=["mask", "length"],
-)
-def test_packing_raises_when_a_sample_disagrees_with_its_spec(builder_class) -> None:
-    """A sample whose loss mask drifts from its spec would silently rescale the loss, whose
-    divisor is the specs' counts summed, and a longer one overfills the microbatch the specs
-    planned (here, exactly full); packing raises a `ValueError` naming the two methods."""
-    batcher = Batcher.Config(rdma_min_tensor_bytes=None).build(
-        num_tokens_per_microbatch_per_dp_rank=5,
-        max_context_length=5,
-        num_prompts_per_train_step=1,
-        dp_degree=1,
-        pad_id=0,
-        temperature=1.0,
-    )
-    group = RolloutGroup(
-        group_id=0,
-        rollouts=[
-            _rollout(0, [([1, 2], [-0.1, -0.2])], reward=0.0),
-            _rollout(1, [([1, 2], [-0.3])], reward=1.0),
-        ],
-    )
-    batcher._training_sample_builder = builder_class(TrainingSampleBuilder.Config())
-
-    with pytest.raises(ValueError, match="rollout_to_training_sample_specs"):
-        batcher.add_group(rollout_group=group)
-
-
-def test_the_step_trigger_frees_each_groups_arrays_before_the_next_is_built() -> None:
-    """The step's arrays and their samples (copies) are never all alive at once: each group's
-    arrays go as soon as its samples exist."""
-    num_groups = 3
-    array_refs: list[weakref.ref] = []
-    num_alive_at_build = []
-
-    class _CountingBuilder(TrainingSampleBuilder):
-        def build_training_samples(self, *, training_sample_specs, rollout_group):
-            num_alive_at_build.append(
-                sum(array_ref() is not None for array_ref in array_refs)
-            )
-            return super().build_training_samples(
-                training_sample_specs=training_sample_specs,
-                rollout_group=rollout_group,
-            )
-
-    batcher = Batcher.Config(rdma_min_tensor_bytes=None).build(
-        num_tokens_per_microbatch_per_dp_rank=64,
-        max_context_length=64,
-        num_prompts_per_train_step=num_groups,
-        dp_degree=1,
-        pad_id=0,
-        temperature=1.0,
-    )
-    batcher._training_sample_builder = _CountingBuilder(TrainingSampleBuilder.Config())
-    for group_id in range(num_groups):
-        group = RolloutGroup(
-            group_id=group_id,
-            rollouts=[
-                _rollout(0, [([1, 2], [-0.1, -0.2])], group_id=group_id, reward=0.0),
-                _rollout(1, [([1, 2], [-0.3])], group_id=group_id, reward=1.0),
-            ],
-        )
-        array_refs.append(weakref.ref(group.rollouts[0].turns[0].completion_logprobs))
-        batch, _ = batcher.add_group(rollout_group=group)
-        del group
-
-    assert batch is not None
-    # Groups are built in id order; each one's arrays are gone before the next starts.
-    assert num_alive_at_build == [3, 2, 1]

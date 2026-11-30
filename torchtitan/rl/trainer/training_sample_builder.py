@@ -6,7 +6,7 @@
 
 """Converts one generated rollout group into trainable training_samples, in two halves.
 
-    plan_training_samples:   group -> rollout filter -> group filters
+    plan_training_samples:   group + its turn lengths -> rollout filter -> group filters
                              -> rollout_to_training_sample_specs -> sample filters
                              -> TrainingSampleSpecGroup                              (lengths only)
     build_training_samples:  specs + their rollout group -> one TrainingSample per spec,
@@ -14,14 +14,14 @@
 
 `rollout_to_training_sample_specs` decides from lengths which turns form each sample and checks
 the turns. `build_training_samples` builds each planned sample from its turns' arrays, laying
-the tokens out again (`_build_training_sample`); `Batcher._pack_planned` checks that the two agree.
+the tokens out again (`_build_training_sample`); `MicrobatchPacker.pack_planned` checks that the two agree.
 """
 
 import logging
 import math
 import statistics
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from renderers import PlaceholderRange
@@ -29,7 +29,7 @@ from renderers import PlaceholderRange
 from torchtitan.config import Configurable
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import Rollout, RolloutGroup
-from torchtitan.rl.rollout.types import PromptImage, RolloutTurnID
+from torchtitan.rl.rollout.types import PromptImage, RolloutTurnID, RolloutTurnLengths
 
 logger = logging.getLogger(__name__)
 
@@ -116,7 +116,8 @@ class TrainingSampleSpec:
     min_policy_version: int
     max_policy_version: int
     images: tuple[PromptImage, ...] = ()
-    """`TrainingSample.images`."""
+    """`TrainingSample.images`. `build_training_samples` takes each file's bytes from the rollout, not from
+    here: specs are decided from the rollout group's metadata, whose image files are b""."""
     image_placeholders: tuple[PlaceholderRange, ...] = ()
     """`TrainingSample.image_placeholders`."""
 
@@ -144,9 +145,8 @@ class _SampleSpecInProgress:
     max_policy_version: int
     last_turn_id: int
     num_tokens: int = 0
-    # Per turn: where its completion starts in the sample's tokens, its number of completion
-    # tokens, and the positions in the completion whose logprob is not finite (no loss there).
-    completions: list[tuple[int, int, tuple[int, ...]]] = field(default_factory=list)
+    # Per turn: where its completion starts in the sample's tokens, and the turn's lengths.
+    completions: list[tuple[int, RolloutTurnLengths]] = field(default_factory=list)
     images: tuple[PromptImage, ...] = ()
     image_placeholders: tuple[PlaceholderRange, ...] = ()
 
@@ -158,11 +158,12 @@ class _SampleSpecInProgress:
         loss_token_counts = []
         for depth in range(num_mtp_layers + 1):
             num_loss_tokens = 0
-            for start, num_completion_tokens, nonfinite_offsets in self.completions:
+            for start, lengths in self.completions:
                 first = max(start, depth + 1)
-                end = start + num_completion_tokens
+                end = start + lengths.num_completion_tokens
                 num_loss_tokens += max(end - first, 0) - sum(
-                    start + offset >= first for offset in nonfinite_offsets
+                    start + offset >= first
+                    for offset in lengths.completion_nonfinite_logprob_offsets
                 )
             loss_token_counts.append(num_loss_tokens)
         num_shifted_tokens = self.num_tokens - 1
@@ -177,8 +178,8 @@ class _SampleSpecInProgress:
             ),
             # A completion token at index 0 (an empty first prompt) is no label.
             num_response_tokens=sum(
-                num_completion_tokens - (start == 0)
-                for start, num_completion_tokens, _ in self.completions
+                lengths.num_completion_tokens - (start == 0)
+                for start, lengths in self.completions
             ),
             min_policy_version=self.min_policy_version,
             max_policy_version=self.max_policy_version,
@@ -189,25 +190,27 @@ class _SampleSpecInProgress:
 
 def _select_rollouts_to_train(
     rollouts: list[Rollout],
-) -> tuple[list[Rollout], list[m.Metric]]:
-    """Keep the rollouts that can train, and count the dropped ones by reason.
+    turn_lengths: tuple[tuple[RolloutTurnLengths, ...], ...],
+) -> tuple[list[tuple[Rollout, tuple[RolloutTurnLengths, ...]]], list[m.Metric]]:
+    """Keep the rollouts that can train, each with its turn lengths, and count the dropped ones
+    by reason. It reads lengths, not arrays.
 
     Drop reasons, in the order checked:
     - untrainable: a status that never trains, e.g. ERROR_INFRA
     - empty_turn: no turn, or a turn with no completion tokens (a rollouter bug)
     - no_advantage: a trainable rollout with no advantage (a rollouter bug)
     """
-    rollouts_to_train: list[Rollout] = []
+    rollouts_to_train: list[tuple[Rollout, tuple[RolloutTurnLengths, ...]]] = []
     num_rollouts_dropped: Counter[str] = Counter()
-    for rollout in rollouts:
+    for rollout, rollout_lengths in zip(rollouts, turn_lengths, strict=True):
         # Rollout tagged as untrainable, e.g. due to ERROR_INFRA
         if not rollout.status.is_trainable():
             num_rollouts_dropped["untrainable"] += 1
             continue
 
         # Sanity check: filter a rollout with no turn, or a turn with no completion.
-        if not rollout.turns or any(
-            len(turn.completion_token_ids) == 0 for turn in rollout.turns
+        if not rollout_lengths or any(
+            lengths.num_completion_tokens == 0 for lengths in rollout_lengths
         ):
             logger.warning(
                 "rollout %s/rollout=%d has no turn, or a turn with no completion; dropping it",
@@ -227,7 +230,7 @@ def _select_rollouts_to_train(
             num_rollouts_dropped["no_advantage"] += 1
             continue
 
-        rollouts_to_train.append(rollout)
+        rollouts_to_train.append((rollout, rollout_lengths))
 
     # One key per reason, e.g. training_sample_builder/num_rollouts_dropped/empty_turn.
     metrics = [
@@ -301,6 +304,7 @@ class TrainingSampleBuilder(Configurable):
         builder = config.async_loop.batcher.training_sample_builder.build()
         spec_group = builder.plan_training_samples(
             rollout_group=rollout_group,
+            turn_lengths=tuple(map(_rollout_turn_lengths, rollout_group.rollouts)),
             num_mtp_layers=0,
         )
         samples = builder.build_training_samples(
@@ -325,21 +329,25 @@ class TrainingSampleBuilder(Configurable):
         self,
         *,
         rollout_group: RolloutGroup,
+        turn_lengths: tuple[tuple[RolloutTurnLengths, ...], ...],
         num_mtp_layers: int,
     ) -> TrainingSampleSpecGroup:
         """Apply data-validity filters and plan the surviving rollouts' training samples, from
         the group's lengths and rewards.
 
-        It builds no sample, so the step can be planned before any sample's tokens are copied.
+        It reads no array of `rollout_group`, so the step can be planned without them: a filter
+        added here reads lengths from `turn_lengths`, not from a turn's arrays.
 
         Args:
             rollout_group: The scored group; its ids, rewards, advantages, policy versions,
-                prompt prefix lengths, images and its arrays' lengths are read.
+                prompt prefix lengths and images are read, not its arrays.
+            turn_lengths: [rollout][turn] -> the turn's lengths (`_rollout_turn_lengths` of each
+                rollout).
             num_mtp_layers: MTP depth of the token counts.
 
         Example:
             # rollouts=[] from a failed generation
-            plan_training_samples(rollout_group=failed_group, num_mtp_layers=0)
+            plan_training_samples(rollout_group=failed_group, turn_lengths=(), num_mtp_layers=0)
             # -> TrainingSampleSpecGroup(group_id=..., training_sample_specs=[], metrics=[failure_metric])
         """
         metrics: list[m.Metric] = list(rollout_group.metrics)
@@ -356,7 +364,7 @@ class TrainingSampleBuilder(Configurable):
 
         # ======== Pick the rollouts to train ========
         rollouts_to_train, dropped_metrics = _select_rollouts_to_train(
-            rollout_group.rollouts
+            rollout_group.rollouts, turn_lengths
         )
         metrics += dropped_metrics
 
@@ -364,7 +372,7 @@ class TrainingSampleBuilder(Configurable):
         # scored rollouts counts too: e.g. 3 of 4 are ERROR_INFRA, and the one left has advantage 0.
         rewards = [
             rollout.reward
-            for rollout in rollouts_to_train
+            for rollout, _ in rollouts_to_train
             if rollout.reward is not None
         ]
         is_zero_std = len(rollout_group.rollouts) > 1 and (
@@ -393,9 +401,9 @@ class TrainingSampleBuilder(Configurable):
         training_sample_specs: list[TrainingSampleSpec] = []
         branches_per_rollout: list[float] = []
         num_samples_dropped_no_valid_tokens = 0
-        for rollout in rollouts_to_train:
+        for rollout, rollout_lengths in rollouts_to_train:
             rollout_training_sample_specs = self.rollout_to_training_sample_specs(
-                rollout, num_mtp_layers=num_mtp_layers
+                rollout, rollout_lengths, num_mtp_layers=num_mtp_layers
             )
             # Keep samples with a token usable by the RL loss.
             kept = [
@@ -424,7 +432,7 @@ class TrainingSampleBuilder(Configurable):
         max_policy_versions = [
             spec.max_policy_version for spec in training_sample_specs
         ]
-        advantages = [rollout.advantage for rollout in rollouts_to_train]
+        advantages = [rollout.advantage for rollout, _ in rollouts_to_train]
         metrics += [
             m.Metric(
                 "training_sample_builder/num_training_samples",
@@ -464,11 +472,12 @@ class TrainingSampleBuilder(Configurable):
     def rollout_to_training_sample_specs(
         self,
         rollout: Rollout,
+        turn_lengths: tuple[RolloutTurnLengths, ...],
         *,
         num_mtp_layers: int,
     ) -> list[TrainingSampleSpec]:
         """Plan a scored `Rollout`'s training samples from its turns' lengths: usually one, or
-        several where its turns branch. It copies no token.
+        several where its turns branch. It reads no array of `rollout`.
 
         Override this to change how a rollout becomes trainable samples (the extension point of
         this class). Turns that share a growing prefix (each prompt continues the previous prompt +
@@ -503,11 +512,12 @@ class TrainingSampleBuilder(Configurable):
 
         A turn that reuses more tokens than the previous turn has raises here. The check that
         reads token values (a turn that could reuse more, `_check_prompt_prefixes`) runs in
-        `rollout_to_training_samples`.
+        `rollout_to_training_samples`, on the trainer DP replica leader.
 
         Args:
             rollout: The scored rollout; reads its ids, advantage, policy versions, prompt prefix
-                lengths, images, its arrays' lengths and which completion logprobs are finite.
+                lengths and images, not its arrays.
+            turn_lengths: Each turn's lengths (`_rollout_turn_lengths(rollout)`).
             num_mtp_layers: MTP depth of the token counts.
         """
         if rollout.advantage is None:
@@ -520,11 +530,11 @@ class TrainingSampleBuilder(Configurable):
         prev_len = 0
         prev_images: tuple[PromptImage, ...] = ()
         prev_image_placeholders: tuple[PlaceholderRange, ...] = ()
-        for turn_idx, rollout_turn in enumerate(rollout.turns):
+        for turn_idx, (rollout_turn, lengths) in enumerate(
+            zip(rollout.turns, turn_lengths, strict=True)
+        ):
             prompt_prefix_len = rollout_turn.prompt_prefix_len
-            num_prompt_delta_tokens = len(rollout_turn.prompt_delta_token_ids)
-            num_completion_tokens = len(rollout_turn.completion_token_ids)
-            num_prompt_tokens = prompt_prefix_len + num_prompt_delta_tokens
+            num_prompt_tokens = prompt_prefix_len + lengths.num_prompt_delta_tokens
             # Too many: e.g. prev = [0, 1, 2, 3] has 4 tokens; a turn can't reuse 6. Checked here,
             # from lengths, so the oversize filter can't drop such a rollout before it raises.
             if prompt_prefix_len > prev_len:
@@ -587,17 +597,10 @@ class TrainingSampleBuilder(Configurable):
                 # A new sample starts with the full prompt.
                 spec_in_progress.num_tokens += num_prompt_tokens
             else:
-                spec_in_progress.num_tokens += num_prompt_delta_tokens
+                spec_in_progress.num_tokens += lengths.num_prompt_delta_tokens
 
-            finite = np.isfinite(rollout_turn.completion_logprobs)
-            spec_in_progress.completions.append(
-                (
-                    spec_in_progress.num_tokens,
-                    num_completion_tokens,
-                    () if finite.all() else tuple(np.flatnonzero(~finite).tolist()),
-                )
-            )
-            spec_in_progress.num_tokens += num_completion_tokens
+            spec_in_progress.completions.append((spec_in_progress.num_tokens, lengths))
+            spec_in_progress.num_tokens += lengths.num_completion_tokens
             spec_in_progress.last_turn_id = turn_idx
             spec_in_progress.images = images
             spec_in_progress.image_placeholders = image_placeholders
@@ -608,7 +611,7 @@ class TrainingSampleBuilder(Configurable):
                 spec_in_progress.max_policy_version, rollout_turn.max_policy_version
             )
 
-            prev_len = num_prompt_tokens + num_completion_tokens
+            prev_len = num_prompt_tokens + lengths.num_completion_tokens
             prev_images, prev_image_placeholders = images, image_placeholders
 
         if spec_in_progress is not None:
@@ -631,7 +634,8 @@ class TrainingSampleBuilder(Configurable):
 
         It first checks the rollout's prompt prefixes (`_check_prompt_prefixes`), as sample
         building did before the batcher split. A rollout that breaks the `split_prompt` contract
-        raises `ValueError`, which stops the run.
+        raises `ValueError`; on a trainer DP replica leader that fails the replica, so the run
+        stops.
 
         Args:
             rollout: The full rollout (with arrays).
@@ -647,6 +651,12 @@ class TrainingSampleBuilder(Configurable):
                 (position, spec)
             )
         last_turn_id = max(spec.last_turn_id for spec in training_sample_specs)
+        # Each image file from the rollout, not from the specs (see `TrainingSampleSpec.images`).
+        image_data = {
+            image.hash_value: image.data
+            for turn in rollout.turns
+            for image in turn.prompt_delta_images
+        }
         samples_by_position: dict[int, TrainingSample] = {}
         # (position, spec, its first turn's shared prefix) until the spec's last turn.
         in_progress: list[tuple[int, TrainingSampleSpec, list[np.ndarray]]] = []
@@ -673,7 +683,9 @@ class TrainingSampleBuilder(Configurable):
                 position, spec, prefix = entry
                 if spec.last_turn_id != turn_id:
                     continue
-                sample = self._build_training_sample(spec, rollout, prefix=prefix)
+                sample = self._build_training_sample(
+                    spec, rollout, prefix=prefix, image_data=image_data
+                )
                 samples_by_position[position] = sample
                 # A sample's turns continue one another, so its tokens are this turn's
                 # prompt + completion, in one array.
@@ -728,6 +740,7 @@ class TrainingSampleBuilder(Configurable):
         rollout: Rollout,
         *,
         prefix: list[np.ndarray],
+        image_data: dict[str, bytes],
     ) -> TrainingSample:
         """The sample `spec` describes, from turns `spec.rollout_id.turn_id` to
         `spec.last_turn_id` of `rollout`: `prefix` (the first turn's shared prefix of the
@@ -765,6 +778,9 @@ class TrainingSampleBuilder(Configurable):
             loss_mask=np.concatenate(loss_mask),
             logprobs=np.concatenate(logprobs, dtype=np.float32),
             advantage=np.concatenate(advantage),
-            images=spec.images,
+            images=tuple(
+                replace(image, data=image_data[image.hash_value])
+                for image in spec.images
+            ),
             image_placeholders=spec.image_placeholders,
         )

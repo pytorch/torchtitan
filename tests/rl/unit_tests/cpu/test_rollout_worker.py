@@ -486,8 +486,8 @@ def test_group_keeps_each_image_file_once_until_its_last_generate_call() -> None
 
     registered: list[_RegisteredFile] = []
 
-    def register_rdma_object(value, *, min_bytes):
-        registered.append(_RegisteredFile(value))
+    def register_rdma_object(data):
+        registered.append(_RegisteredFile(data))
         return registered[-1]
 
     token_env_config = SimpleNamespace(build=lambda **kwargs: _TwoTurnImageTokenEnv())
