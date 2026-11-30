@@ -6,9 +6,18 @@ modeling backend with Titan's MoE replacement.
 
 ## Numerical Equivalence Summary
 
-All models are tested with production-scale hidden dimensions, reduced
-expert count (E=8), and single-layer configs. HF is the gold standard —
-Titan's MoE output is compared against unmodified HF forward.
+With FP32 combine, the [single-layer comparison](.claude/skills/add_moe_model/scripts/numerical_equivalence.py)
+matched HF outputs exactly for Qwen3 MoE, Mixtral and OLMoE on CPU. The run
+used BF16, two routes per token, seed 42, PyTorch 2.15.0 and Transformers 5.24.1.
+
+For Qwen2 MoE, DeepSeek-V2/V3, GLM-4.7 and GLM-5, the comparison failed
+because the adapter returns separate shared-expert weights for `w1` and
+`w3`. In a separate check, copying the HF gate and up projections into
+Titan's `shared_experts.w13.weight` made the outputs match exactly.
+Gemma 4 still differs in its router and activation.
+
+**The table below predates FP32 combine.** It compares single-layer models
+with production-scale hidden dimensions and eight experts.
 
 | Model | model_type | Status | KL div | max_diff | cos_sim | Round-trip |
 |-------|-----------|--------|--------|----------|---------|------------|
@@ -25,9 +34,8 @@ Titan's MoE output is compared against unmodified HF forward.
 
 ## Known Sources of Numerical Difference
 
-### Dispatcher precision (affects all WARN models)
+### Dispatcher precision
 
-The table above uses the previous bf16 scatter-add and needs to be rerun.
 `LocalTokenDispatcher.combine()` gathers each token's rows in router order,
 multiplies by the scores and sums in float32, then casts to the output dtype.
 

@@ -495,15 +495,9 @@ def test_model(model_type: str, device: torch.device, seed: int = 42) -> dict:
         _transfer_weights_via_adapter(hf_moe_block, titan_moe)
         titan_moe.eval()
 
-    # 5. Forward through titan MoE
-    tt_out = titan_moe(x)
-
-    # 6. Compare — reshape to common shape if needed (HF MoE may flatten
-    # batch and sequence dims while titan preserves them)
-    if hf_out.shape != tt_out.shape:
-        hf_out = hf_out.reshape(tt_out.shape)
-
-    return _compare_outputs(hf_out, tt_out, model_type)
+    # Titan's MoE takes one row per token.
+    tt_out = titan_moe(x.flatten(0, 1))
+    return _compare_outputs(hf_out.reshape_as(tt_out), tt_out, model_type)
 
 
 # ---------------------------------------------------------------------------
