@@ -40,7 +40,7 @@ from torchtitan.distributed.activation_remat import (
     FullActivationRematConfig,
 )
 from torchtitan.distributed.context_parallel import HeadTailCPLoadBalancer
-from torchtitan.distributed.flex_shard_backend import FlexShardBackend
+from torchtitan.distributed.flex_shard_backend import FlexShardConfig
 from torchtitan.models.base import BaseModel
 from torchtitan.models.common.attention import (
     FlexInnerAttention,
@@ -298,7 +298,7 @@ def llama3_debugmodel_checkpoint_and_hf_save() -> Trainer.Config:
 def llama3_debugmodel_flex_shard_checkpoint_load() -> Trainer.Config:
     """Resumes the FSDP2 checkpoint at step 5 with FlexShard, and saves at step 10."""
     config = llama3_debugmodel(seq_len=2048)
-    config.parallelism.fsdp_backend = FlexShardBackend.Config()
+    config.parallelism.storage = FlexShardConfig()
     config.checkpointer = CheckpointManager.Config(
         interval=5,
         last_save_model_only=False,
@@ -312,7 +312,7 @@ def llama3_debugmodel_flex_shard_hf_checkpoint_load() -> Trainer.Config:
     The integration runner supplies the per-test output directory to each run.
     """
     config = llama3_debugmodel(seq_len=2048)
-    config.parallelism.fsdp_backend = FlexShardBackend.Config()
+    config.parallelism.storage = FlexShardConfig()
     # A folder of its own, so that this run doesn't resume the full checkpoints.
     config.checkpointer = CheckpointManager.Config(folder="hf_load", load_only=True)
     test_output_dir = os.getenv(
