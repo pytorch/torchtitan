@@ -13,7 +13,7 @@ import spmd_types as spmd
 import torch
 import torch_remat as remat
 
-from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
+from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
@@ -163,29 +163,13 @@ class DeepSeekV4Model(Decoder):
         precision: PrecisionConfig,
         parallelism: ParallelismConfig,
     ) -> None:
-        from torchtitan.distributed.fsdp import (
-            resolve_fsdp_mesh,
-            resolve_sparse_fsdp_mesh,
-        )
-
-        dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
-        edp_mesh, edp_mesh_dims = resolve_sparse_fsdp_mesh(parallelism_context)
         apply_fsdp_to_mtp_decoder(
             # DeepSeek V4 has the decoder and MTP layer structure required by
             # this helper, but uses its own MTP implementation.
             self,  # pyrefly: ignore [bad-argument-type]
-            dp_mesh,
-            param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
-            reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
-            pp_enabled=parallelism_context.pp_enabled,
-            cpu_offload=parallelism.fsdp_enable_cpu_offloading,
-            reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
-            ep_degree=parallelism_context.ep,
-            edp_mesh=edp_mesh,
-            dp_mesh_dims=dp_mesh_dims,
-            edp_mesh_dims=edp_mesh_dims,
-            symm_mem_scope=parallelism.fsdp_symm_mem_scope,
-            unshard_in_current_stream=parallelism.fsdp_unshard_in_current_stream,
+            parallelism_context=parallelism_context,
+            precision=precision,
+            parallelism=parallelism,
         )
 
     @dataclass(kw_only=True, slots=True)
