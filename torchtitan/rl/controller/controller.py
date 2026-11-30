@@ -461,6 +461,19 @@ class Controller(Configurable):
                     f"{training_temperature}: the trainer divides the logits by it. "
                     "For greedy validation, set async_loop.validation.temperature=0."
                 )
+            min_healthy_generators = self.generator_router.min_healthy_generators
+            if min_healthy_generators is not None:
+                if not 1 <= min_healthy_generators <= self.num_generators:
+                    raise ValueError(
+                        "generator_router.min_healthy_generators must be between 1 and "
+                        f"num_generators ({self.num_generators}), got {min_healthy_generators}"
+                    )
+                if self.model_state_dict_transport is None:
+                    raise ValueError(
+                        "generator_router.min_healthy_generators requires "
+                        "model_state_dict_transport, not TorchStore "
+                        "(model_state_dict_transport=None)"
+                    )
             group_size = self.async_loop.num_samples_per_prompt
             rollouts_per_worker = self.rollouter.rollouts_per_worker
             # TODO: place single rollouts on workers, instead of groups
@@ -679,16 +692,11 @@ class Controller(Configurable):
         if self.generator_router is not None:
             try:
                 close_results = await self.generator_router.close_generators.call_one()
-                for idx, result in enumerate(close_results):
+                for idx, result in close_results.items():
                     if isinstance(result, BaseException):
-                        actor_name = (
-                            "generator"
-                            if len(close_results) == 1
-                            else f"generator[{idx}]"
-                        )
                         logger.error(
-                            "%s.close failed",
-                            actor_name,
+                            "generator[%d].close failed",
+                            idx,
                             exc_info=(type(result), result, result.__traceback__),
                         )
             except Exception:
@@ -1041,7 +1049,8 @@ class Controller(Configurable):
         _generator_loop waits for the generators' engine loops, which run until close; _trainer_loop is
         the only finite loop -- it runs num_training_steps, then returns, which drives shutdown.
         _generator_loop watches the training loop only: an engine loop that dies during the validation
-        after training shows up as failed validation rollouts.
+        after training shows up as failed validation rollouts. With `generator_router.min_healthy_generators`,
+        a crashed engine loop fails the run only once fewer generators than that are healthy.
 
         Shutdown (healthy):  _trainer_loop finishes N steps -> run() finally ->
           group_buffer.close()  (wakes _data_input_loop / _rollout_loop / _batcher_loop blocked on the buffer)
@@ -1125,8 +1134,9 @@ class Controller(Configurable):
             name="trainer",
         )
 
-        # Engine loops run until the generators close, so this ends only if one stops mid-run.
-        # Otherwise a crashed generator would only show up as failed rollouts.
+        # Engine loops run until the generators close, so this ends only if one stops mid-run, and with
+        # `min_healthy_generators` a crash ends it only once too few generators remain healthy. Without
+        # this task a crashed generator would only show up as failed rollouts.
         generator_task = asyncio.create_task(
             self._generator_loop(), name="generator_wait_engine_loop"
         )
@@ -1188,7 +1198,8 @@ class Controller(Configurable):
         await self._maybe_validate_after_training(step=num_training_steps)
 
     async def _generator_loop(self) -> None:
-        """Wait until every generator's engine loop exits; raise as soon as one crashes."""
+        """Wait until every healthy generator's engine loop exits. Raise as soon as one crashes, or with
+        `generator_router.min_healthy_generators` set, once a crash leaves fewer generators than that healthy."""
         await self.generator_router.wait_engine_loop.call_one()
 
     def _should_validate(self, step: int) -> bool:
@@ -1392,9 +1403,9 @@ class Controller(Configurable):
         See `Generator.load_model_state_dict` for how a generator applies the load between steps.
 
         Impact on off-policiness: no sample is born stale, because the buffer admits new rollout
-        groups only after the generators load the new policy.
+        groups only after the healthy generators load the new policy.
 
-        A failed pull puts its error into `training_batch_queue`, so this loop raises it at
+        A pull that raises puts its error into `training_batch_queue`, so this loop raises it at
         its next wait for a batch instead of waiting forever. If that batch is already queued, the
         error is raised where this loop awaits the pull instead.
 
@@ -1590,7 +1601,7 @@ class Controller(Configurable):
         *,
         training_batch_queue: "asyncio.Queue[TrainerStepBatch | Exception | None]",
     ) -> float:
-        """Load policy ``version`` into every generator, then admit the next rollout groups; returns
+        """Load policy ``version`` into every healthy generator, then admit the next rollout groups; returns
         the pull's wall time in seconds."""
         try:
             with sl.log_trace_span("generator_pull_model_state_dict"):
@@ -1608,8 +1619,9 @@ class Controller(Configurable):
         #   per-generator release (router surfaces each pull's completion -> release that generator's
         #   share / resume it early); needs the born-fresh invariant to hold per-generator, not globally.
 
-        # Born-fresh: admit the next groups only now that the generators are on `version`, so a new
-        # rollout starts at the current version (keeps policy_age within the derived freshness bound).
+        # Born-fresh: admit the next groups only now that the healthy generators, the only ones that take
+        # new turns, are on `version`, so a new rollout starts at the current version (keeps policy_age
+        # within the derived freshness bound).
         await self._group_buffer.release_active_groups(
             self.config.async_loop.num_prompts_per_train_step, reason="trained"
         )
