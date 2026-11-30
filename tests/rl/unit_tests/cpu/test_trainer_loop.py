@@ -235,7 +235,7 @@ def test_next_push_waits_for_the_previous_pull() -> None:
     assert events.index("release 5 trained") < second_push
 
 
-def test_next_push_waits_for_the_stop_of_a_generator_that_failed_the_pull() -> None:
+def test_only_the_next_push_waits_for_the_stop_of_a_generator_that_failed_the_pull() -> None:
     async def slow_stop():
         for _ in range(5):
             await asyncio.sleep(0)
@@ -246,9 +246,46 @@ def test_next_push_waits_for_the_stop_of_a_generator_that_failed_the_pull() -> N
         num_training_steps=2,
     )
 
-    # Generator 1 may still read the staging buffer that push 2 rewrites.
+    # Admission doesn't wait for generator 1's stop, since it takes no new turns, but push 2 does:
+    # generator 1 may still read the staging buffer that push 2 rewrites.
     second_push = [i for i, event in enumerate(events) if event == "push start"][1]
-    assert "stop 1" in events[:second_push]
+    assert events.index("release 5 trained") < events.index("stop 1") < second_push
+
+
+def test_generators_that_failed_the_pull_stop_at_once() -> None:
+    num_started = 0
+    both_started = asyncio.Event()
+
+    async def stop_once_both_started():
+        nonlocal num_started
+        num_started += 1
+        if num_started == 2:
+            both_started.set()
+        # Each stop ends only once both started, so stopping one at a time times out.
+        await asyncio.wait_for(both_started.wait(), timeout=5)
+
+    events: list[str] = []
+    _run(
+        _controller(
+            events, failed_generators=(1, 2), on_stop_generator=stop_once_both_started
+        ),
+        num_training_steps=1,
+    )
+
+    assert sorted(event for event in events if event.startswith("stop")) == [
+        "stop 1",
+        "stop 2",
+    ]
+
+
+def test_the_setup_pull_stops_each_generator_whose_pull_failed() -> None:
+    events: list[str] = []
+    controller = _controller(events, failed_generators=(1,))
+
+    asyncio.run(controller._pull_model_state_dict(0, admit_next_groups=False))
+
+    # Setup admits no groups, but generator 1 may still read the staging buffer the first push rewrites.
+    assert events == ["pull 0", "stop 1"]
 
 
 def test_last_push_and_pull_finish_before_the_loop_returns() -> None:
