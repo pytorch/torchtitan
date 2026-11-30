@@ -22,8 +22,8 @@ from torchtitan.config import Function
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 from torchtitan.distributed.flex_shard_backend import holds_flex_shard_params
 from torchtitan.distributed.local_compile import local_compile
-from torchtitan.distributed.sharding_backend import PartialBackwards
 from torchtitan.distributed.spmd_types import current_spmd_mesh, spmd_mesh_size
+from torchtitan.distributed.storage import PartialBackwards
 
 # PyTorch's default ignore index for cross-entropy loss
 IGNORE_INDEX = -100
@@ -828,7 +828,7 @@ class ChunkedLossWrapper(Loss[LossInput]):
         if partial_backwards is None and holds_flex_shard_params(lm_head):
             raise ValueError(
                 "FlexShard sharded lm_head, so set_lm_head needs "
-                "FlexShardBackend.partial_backwards(model, 'lm_head') as "
+                "FlexShardConfig.partial_backwards(model, 'lm_head') as "
                 "partial_backwards."
             )
         self.lm_head = lm_head
