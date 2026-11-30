@@ -94,6 +94,5 @@ does not cover every element of a generator shard, or on `Partial` and uneven
 4. Load: the generator copies its weights from the prefetch buffers, unpacking
    packed keys (`copy_prefetched_`).
 
-The controller finishes pull N before push N+1, so a single staging buffer is
-enough. A generator whose pull failed may still read it during push N+1, which
-tears only its own prefetch buffer, and it never loads that buffer.
+The controller finishes pull N, and stops each generator whose pull failed,
+before push N+1, so a single staging buffer is enough.

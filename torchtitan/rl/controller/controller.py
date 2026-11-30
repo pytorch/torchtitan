@@ -914,7 +914,12 @@ class Controller(Configurable):
         with sl.log_trace_span("trainer_push_model_state_dict"):
             await self.trainer.all_ranks.push_model_state_dict.call()
         with sl.log_trace_span("generator_pull_model_state_dict"):
-            await self.generator_router.pull_model_state_dict.call_one(self.start_step)
+            failed = await self.generator_router.pull_model_state_dict.call_one(
+                self.start_step
+            )
+        # Generators whose pull failed may still read the staging buffer, which the first training step's push rewrites.
+        for index in failed:
+            await actor_system.stop_generator(index)
 
     @sl.log_trace_span("_collect_validation_rollouts")
     async def _collect_validation_rollouts(
@@ -1397,6 +1402,7 @@ class Controller(Configurable):
             Controller: await push N       (forward/backward N+1 would hold back its reply; see the await)
             Controller: start pull N -> release groups, in the background
                           |-> Generators: load policy N (cpu_prefetch: prefetch it into pinned CPU memory first)
+                          |-> Actor system: stop each generator whose pull failed
                           |-> Group buffer: admit the next rollout groups
             Trainer:    forward/backward N+1
 
@@ -1601,13 +1607,19 @@ class Controller(Configurable):
         *,
         training_batch_queue: "asyncio.Queue[TrainerStepBatch | Exception | None]",
     ) -> float:
-        """Load policy ``version`` into every healthy generator, then admit the next rollout groups; returns
-        the pull's wall time in seconds."""
+        """Load policy ``version`` into every healthy generator, stop each generator whose pull failed,
+        then admit the next rollout groups. Returns the pull's wall time in seconds."""
         try:
             with sl.log_trace_span("generator_pull_model_state_dict"):
                 start = time.perf_counter()
-                await self.generator_router.pull_model_state_dict.call_one(version)
+                failed = await self.generator_router.pull_model_state_dict.call_one(
+                    version
+                )
                 pull_s = time.perf_counter() - start
+            # The generators whose pull failed may still read the staging buffer, and the next push
+            # rewrites it only after `_trainer_loop` awaits this task.
+            for index in failed:
+                await self.actor_system.stop_generator(index)
         except Exception as error:
             # No groups get admitted, so no batch follows: hand the error to `_trainer_loop`, which waits for one.
             # A full queue means `_trainer_loop` already has its batch and raises when it awaits this task.

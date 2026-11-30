@@ -412,6 +412,28 @@ def test_shutdown_continues_after_generator_close_failure(tmp_path):
     ]
 
 
+def test_stop_generator_stops_only_its_mesh_and_close_skips_it():
+    events: list[str] = []
+    actor_system = _actor_system(
+        "mesh.stop[router]",
+        "mesh.stop[trainer]",
+        "mesh.stop[generator0]",
+        "mesh.stop[generator1]",
+        events=events,
+    )
+
+    asyncio.run(actor_system.stop_generator(1))
+    assert events == ["mesh.stop[generator1]"]
+
+    asyncio.run(actor_system.stop())
+    assert events == [
+        "mesh.stop[generator1]",
+        "mesh.stop[router]",
+        "mesh.stop[trainer]",
+        "mesh.stop[generator0]",
+    ]
+
+
 class _FakeHostMesh:
     """Records the visible devices of each proc mesh spawned on it."""
 

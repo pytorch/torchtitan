@@ -520,7 +520,7 @@ def test_a_failed_pull_keeps_the_survivors_until_too_few_remain(
             ):
                 await pull
             return
-        await pull
+        assert await pull == [0, 1]
 
         # s0's generator failed, so its next turn moves to the survivor.
         assert _route(router, session_id="s0") == "gen2"
