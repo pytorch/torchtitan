@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""``parallelism.fsdp_backend=FlexShardBackend.Config()`` against FSDP2, bit for bit."""
+"""``parallelism.storage=FlexShardConfig()`` against FSDP2, bit for bit."""
 
 import os
 from contextlib import nullcontext
@@ -33,16 +33,16 @@ from torch.testing._internal.distributed.checkpoint_utils import with_temp_dir
 
 from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
-from torchtitan.components.optim import AdamW, OptimizersContainer
+from torchtitan.components.optim import AdamW, GradientClipper, OptimizersContainer
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.configs import DebugConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import ContextParallelTransform
 from torchtitan.distributed import utils as dist_utils
-from torchtitan.distributed.flex_shard_backend import FlexShardBackend
+from torchtitan.distributed.flex_shard_backend import FlexShardConfig
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
-from torchtitan.distributed.sharding_backend import FullyShardBackend, ShardingBackend
+from torchtitan.distributed.storage import FullyShardConfig, StorageConfig
 from torchtitan.models.common.attention import FlexInnerAttention
 from torchtitan.models.common.attention.cp_attention import (
     AllGatherKVFlexInnerAttention,
@@ -58,6 +58,16 @@ pytestmark = pytest.mark.multi_gpu
 
 # Tokens per cp rank: CP's flex attention needs a 128-token block on each.
 _SEQ_LEN = 128
+
+
+def _use_storage(
+    parallelism: ParallelismConfig, parallelism_context: ParallelismContext
+) -> None:
+    # Both backends shard over one context's meshes: a second context would
+    # build new ones, which FSDP2's mesh check rejects. So before each model
+    # shards or trains, the context takes its storage config, as from_config
+    # does.
+    parallelism_context.storage = parallelism.storage
 
 
 def _build_tied_llama3_config(flavor: str, **kwargs):
@@ -84,7 +94,7 @@ class TestFlexShardDecoder(DTensorTestBase):
         self,
         build_config,
         flavor: str,
-        fsdp_backend: ShardingBackend.Config,
+        storage: StorageConfig,
         reshard_after_forward: str,
         parallelism_context: ParallelismContext,
     ):
@@ -94,7 +104,7 @@ class TestFlexShardDecoder(DTensorTestBase):
             enable_sequence_parallel=parallelism_context.enable_sequence_parallel,
             context_parallel_degree=parallelism_context.cp,
             expert_parallel_degree=parallelism_context.ep,
-            fsdp_backend=fsdp_backend,
+            storage=storage,
             fsdp_reshard_after_forward=reshard_after_forward,
         )
         model_config = build_config(
@@ -108,6 +118,7 @@ class TestFlexShardDecoder(DTensorTestBase):
             model_config = ContextParallelTransform(
                 inner_attention_map={FlexInnerAttention: AllGatherKVFlexInnerAttention}
             ).transform(model_config)
+        _use_storage(parallelism, parallelism_context)
         with parallelism_context.activate_spmd(), torch.device("meta"):
             model = model_config.build()
         model = model.parallelize(
@@ -185,6 +196,8 @@ class TestFlexShardDecoder(DTensorTestBase):
         *,
         optim=None,
     ):
+        _use_storage(parallelism, parallelism_context)
+        gradient_clipper = GradientClipper.Config().build()
         if optim is None:
             optim = torch.optim.AdamW(model.parameters(), lr=1e-3, foreach=True)
         # Vocab-parallel under TP, as in the recipes.
@@ -194,7 +207,7 @@ class TestFlexShardDecoder(DTensorTestBase):
             loss_fn = ChunkedLossWrapper.Config(loss_fn=loss_config).build()
             loss_fn.set_lm_head(
                 model.lm_head,
-                partial_backwards=parallelism.fsdp_backend.build().partial_backwards(
+                partial_backwards=parallelism_context.storage.partial_backwards(
                     model, "lm_head"
                 ),
             )
@@ -240,11 +253,8 @@ class TestFlexShardDecoder(DTensorTestBase):
                     with spmd.no_typecheck():
                         loss.backward()
                 losses.append(loss.detach())
-            grad_norm = parallelism.fsdp_backend.build().clip_grad_norm_(
-                list(model.parameters()),
-                1.0,
-                foreach=True,
-                parallelism_context=parallelism_context,
+            grad_norm = gradient_clipper.clip_grad_norm_(
+                list(model.parameters()), 1.0, parallelism_context=parallelism_context
             )
             grads = {
                 fqn: _local(param.grad).clone()
@@ -299,14 +309,14 @@ class TestFlexShardDecoder(DTensorTestBase):
             fsdp2, *fsdp2_setup = self._build(
                 build_config,
                 flavor,
-                FullyShardBackend.Config(),
+                FullyShardConfig(),
                 reshard_after_forward,
                 parallelism_context,
             )
             flex, *flex_setup = self._build(
                 build_config,
                 flavor,
-                FlexShardBackend.Config(),
+                FlexShardConfig(),
                 reshard_after_forward,
                 parallelism_context,
             )
@@ -394,7 +404,7 @@ class TestFlexShardDecoder(DTensorTestBase):
     @with_comms
     def test_matches_fsdp2_with_tied_weights_and_chunked_loss(self):
         # With tied weights, lm_head's bucket is also tok_embeddings', and
-        # flex_shard_bucket finds it by the shared weight's second name.
+        # FlexShardConfig._bucket finds it by the shared weight's second name.
         self._check_matches_fsdp2(
             ep=1,
             cases=[((_build_tied_llama3_config, "debugmodel_tied"), "default", 2)],
@@ -502,11 +512,11 @@ class TestFlexShardDecoder(DTensorTestBase):
             enable_sequence_parallel=tp > 1,
         )
 
-        def build(fsdp_backend, folder, **config):
+        def build(storage, folder, **config):
             model, *setup = self._build(
                 build_qwen3_config,
                 "debugmodel_moe",
-                fsdp_backend,
+                storage,
                 "default",
                 parallelism_context,
             )
@@ -534,9 +544,7 @@ class TestFlexShardDecoder(DTensorTestBase):
             )
             return model, setup, optimizers, checkpointer
 
-        model, setup, optimizers, checkpointer = build(
-            FullyShardBackend.Config(), "fsdp2"
-        )
+        model, setup, optimizers, checkpointer = build(FullyShardConfig(), "fsdp2")
         self._train(model, *setup, 1, False, optim=optimizers)
         checkpointer.save(3)
         checkpointer.save(3, last_step=True)
@@ -545,7 +553,7 @@ class TestFlexShardDecoder(DTensorTestBase):
         # FlexShard's own initialization differs from FSDP2's, so only a load
         # gives it FSDP2's values.
         flex, _, flex_optimizers, checkpointer = build(
-            FlexShardBackend.Config(),
+            FlexShardConfig(),
             "flex",
             initial_load_path=os.path.join(self.temp_dir, "fsdp2", "step-3"),
             initial_load_model_only=False,
@@ -594,9 +602,9 @@ class TestFlexShardDecoder(DTensorTestBase):
             enable_sequence_parallel=tp > 1,
         )
 
-        def build(build_config, flavor, fsdp_backend, folder, **config):
+        def build(build_config, flavor, storage, folder, **config):
             model, *setup = self._build(
-                build_config, flavor, fsdp_backend, "default", parallelism_context
+                build_config, flavor, storage, "default", parallelism_context
             )
             checkpointer = CheckpointManager(
                 CheckpointManager.Config(folder=os.path.join(flavor, folder), **config),
@@ -614,7 +622,7 @@ class TestFlexShardDecoder(DTensorTestBase):
             fsdp2, setup, export = build(
                 build_config,
                 flavor,
-                FullyShardBackend.Config(),
+                FullyShardConfig(),
                 "fsdp2",
                 last_save_in_hf=True,
             )
@@ -624,7 +632,7 @@ class TestFlexShardDecoder(DTensorTestBase):
             flex, _, checkpointer = build(
                 build_config,
                 flavor,
-                FlexShardBackend.Config(),
+                FlexShardConfig(),
                 "flex",
                 initial_load_path=os.path.join(
                     self.temp_dir, flavor, "fsdp2", "exports", "step-3"
