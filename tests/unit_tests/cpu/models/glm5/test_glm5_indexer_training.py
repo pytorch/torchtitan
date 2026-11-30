@@ -39,11 +39,10 @@ def test_indexer_rejects_unsupported_topk_before_device_build(topk):
 
 
 @pytest.mark.parametrize(
-    ("hip", "major", "cp", "supported"),
-    [(None, 7, True, False), (None, 8, True, True),
-     (None, 8, False, False), (None, 9, False, True), ("6", 9, True, False)],
+    ("hip", "major", "supported"),
+    [(None, 7, False), (None, 8, True), (None, 9, True), ("6", 9, False)],
 )
-def test_selector_training_device_preflight(hip, major, cp, supported):
+def test_selector_training_device_preflight(hip, major, supported):
     from torchtitan.models.glm5.dsa import validate_selector_device
 
     with (
@@ -51,10 +50,10 @@ def test_selector_training_device_preflight(hip, major, cp, supported):
         patch.object(torch.cuda, "get_device_capability", return_value=(major, 0)),
     ):
         if supported:
-            validate_selector_device(torch.device("cuda:0"), cp_enabled=cp)
+            validate_selector_device(torch.device("cuda:0"))
         else:
             with pytest.raises(ValueError, match="requires NVIDIA SM"):
-                validate_selector_device(torch.device("cuda:0"), cp_enabled=cp)
+                validate_selector_device(torch.device("cuda:0"))
 
 
 def test_training_configuration_does_not_mutate_source():
