@@ -20,7 +20,7 @@ from torchtitan.distributed.activation_remat import (
     DefaultActivationRematConfig,
 )
 from torchtitan.distributed.context_parallel import PTRRFlexAttentionCPLoadBalancer
-from torchtitan.distributed.flex_shard_backend import FlexShardBackend
+from torchtitan.distributed.flex_shard_backend import FlexShardConfig
 from torchtitan.models.common.attention import (
     FlexInnerAttention,
     MLAAttention,
@@ -91,7 +91,7 @@ def llama3_debugmodel_fsdp2_tp2_cp2() -> Trainer.Config:
 
 def llama3_debugmodel_fsdp2_tp2_cp2_flex_shard() -> Trainer.Config:
     config = llama3_debugmodel_fsdp2_tp2_cp2()
-    config.parallelism.fsdp_backend = FlexShardBackend.Config()
+    config.parallelism.storage = FlexShardConfig()
     return config
 
 
@@ -175,7 +175,7 @@ def deepseek_v3_debugmodel_fsdp8_ep8() -> Trainer.Config:
 
 def deepseek_v3_debugmodel_fsdp8_ep8_flex_shard() -> Trainer.Config:
     config = deepseek_v3_debugmodel_fsdp8_ep8()
-    config.parallelism.fsdp_backend = FlexShardBackend.Config()
+    config.parallelism.storage = FlexShardConfig()
     return config
 
 

@@ -105,7 +105,7 @@ weights and FSDP's `MixedPrecisionPolicy` casts them to bf16 before the forward,
 so the forward is numerically identical to the generator's bf16 path.
 Parameters listed in `preserve_dtype_params` stay in their master dtype on both
 sides. The trainer always wraps the model in FSDP
-(`Decoder._apply_fsdp` applies `apply_fsdp_to_decoder` for the trainer), so this
+(`Decoder._apply_fsdp` applies `FullyShardConfig.apply_to_decoder` for the trainer), so this
 cast happens even at `data_parallel_shard_degree=1`, where FSDP
 acts purely as a mixed-precision boundary (the degree-1 all-gather is a no-op but
 still casts to bf16). No extra GPUs are required relative to TP-only. With
