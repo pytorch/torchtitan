@@ -32,11 +32,12 @@ from torchtitan.config import Configurable
 from torchtitan.models.common.mtp import get_mtp_token_counts
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.observability import metrics as m
-from torchtitan.rl.rollout.types import PromptImage, RolloutGroup
+from torchtitan.rl.rollout.types import PromptImage, RolloutGroup, RolloutTurnID
 from torchtitan.rl.trainer.training_sample_builder import (
     TrainingSample,
     TrainingSampleBuilder,
-    TrainingSampleGroup,
+    TrainingSampleSpec,
+    TrainingSampleSpecGroup,
 )
 from torchtitan.rl.transport.rdma_microbatch import (
     RDMAMicrobatch,
@@ -232,6 +233,14 @@ class Batcher(Configurable):
     """Accumulate `num_prompts_per_train_step` groups and packs
     `[num_microbatches][dp_degree]` flat `TrainingMicrobatch`es.
 
+    The metadata half plans each group's samples from its lengths
+    (`TrainingSampleBuilder.plan_training_samples`), then the step from their specs; the bytes
+    half builds the planned samples from the groups' arrays and packs them:
+
+        add_group:  plan_training_samples (lengths) -> accumulate (specs, group)
+        when num_prompts_per_train_step trainable groups:
+                    plan (specs) -> build_training_samples (specs, group) -> pack -> TrainerStepBatch
+
     Example:
         # num_prompts_per_train_step=2, dp_degree=2, 256 tokens/rank
         # The trigger is 2 trainable GROUPS, regardless of how many samples/tokens each contains.
@@ -244,8 +253,8 @@ class Batcher(Configurable):
             temperature=1.0,
             register_rdma_microbatch=MonarchRDMAMicrobatch.register,
         )
-        pending, _ = batcher.add_training_samples(training_sample_group=group0)
-        batch, _ = batcher.add_training_samples(training_sample_group=group1)
+        pending, _ = batcher.add_group(rollout_group=group0)
+        batch, _ = batcher.add_group(rollout_group=group1)
         # pending is None; batch.microbatch_groups: [num_groups][1][2 ranks];
         # each RDMAMicrobatch reads back a TrainingMicrobatch with input: [256 tokens]
 
@@ -350,7 +359,11 @@ class Batcher(Configurable):
         self._dp_degree = dp_degree
         # Trainer PP runs this many consecutive microbatches per pipeline step.
         self._num_pp_microbatches = num_pp_microbatches
-        self._groups_for_next_batch: list[TrainingSampleGroup] = []
+        # Each accumulated group's specs, and the group itself if it has specs: its step
+        # builds the samples from it.
+        self._groups_for_next_batch: list[
+            tuple[TrainingSampleSpecGroup, RolloutGroup | None]
+        ] = []
         self._num_consecutive_zero_output_groups = 0
         self._rdma_min_tensor_bytes = config.rdma_min_tensor_bytes
         self._register_rdma_microbatch = register_rdma_microbatch
@@ -402,23 +415,10 @@ class Batcher(Configurable):
     def add_group(
         self, *, rollout_group: RolloutGroup
     ) -> tuple[TrainerStepBatch | None, bool]:
-        """Build one rollout group's training samples and add them; see `add_training_samples`."""
-        with sl.log_trace_span("training_sample_builder"):
-            training_sample_group = self._training_sample_builder.build_from_group(
-                rollout_group=rollout_group
-            )
-        with sl.log_trace_span("batcher_pack"):
-            return self.add_training_samples(
-                training_sample_group=training_sample_group
-            )
-
-    def add_training_samples(
-        self, *, training_sample_group: TrainingSampleGroup
-    ) -> tuple[TrainerStepBatch | None, bool]:
         """Add one group and report whether any samples survive batcher filtering.
 
         Args:
-            training_sample_group: One rollout group's trainable samples plus rollout metrics.
+            rollout_group: One scored rollout group plus its rollout metrics.
 
         Example:
             batcher = Batcher.Config().build(
@@ -430,25 +430,33 @@ class Batcher(Configurable):
                 temperature=1.0,
                 register_rdma_microbatch=MonarchRDMAMicrobatch.register,
             )
-            batcher.add_training_samples(training_sample_group=group0)  # -> (None, True)
-            batcher.add_training_samples(training_sample_group=group1)  # -> (TrainerStepBatch, True)
+            batcher.add_group(rollout_group=group0)  # -> (None, True)
+            batcher.add_group(rollout_group=group1)  # -> (TrainerStepBatch, True)
         """
+        with sl.log_trace_span("training_sample_builder"):
+            training_sample_spec_group = (
+                self._training_sample_builder.plan_training_samples(
+                    rollout_group=rollout_group,
+                    num_mtp_layers=self._num_mtp_layers,
+                )
+            )
+
         # Drop samples longer than seq_len, the model's context length
-        samples = training_sample_group.training_samples
-        kept = [s for s in samples if self.num_tokens_to_pack(s) <= self.seq_len]
-        num_dropped = len(samples) - len(kept)
+        specs = training_sample_spec_group.training_sample_specs
+        kept = [spec for spec in specs if self.num_tokens_to_pack(spec) <= self.seq_len]
+        num_dropped = len(specs) - len(kept)
         if num_dropped:
             logger.warning(
                 "Batcher dropped %d/%d sample(s) exceeding seq_len=%d.",
                 num_dropped,
-                len(samples),
+                len(specs),
                 self.seq_len,
             )
-            training_sample_group = replace(
-                training_sample_group,
-                training_samples=kept,
+            training_sample_spec_group = replace(
+                training_sample_spec_group,
+                training_sample_specs=kept,
                 metrics=[
-                    *training_sample_group.metrics,
+                    *training_sample_spec_group.metrics,
                     m.Metric(
                         "batcher/num_samples_dropped_oversized",
                         m.Sum(float(num_dropped)),
@@ -456,17 +464,20 @@ class Batcher(Configurable):
                 ],
             )
 
-        group_is_trainable = bool(training_sample_group.training_samples)
+        group_is_trainable = bool(training_sample_spec_group.training_sample_specs)
         # Keep every group, including groups made empty by rollout, builder, or
         # batcher filtering. Empty groups do not count toward the trainable-group
         # target, but they ride with the next training batch so its `group_ids`
         # covers every terminal input. The controller commits those IDs only
         # at the optimizer/checkpoint boundary; dropping an empty group here would
         # leave its dataloader entry pending forever.
-        self._groups_for_next_batch.append(training_sample_group)
+        self._groups_for_next_batch.append(
+            (training_sample_spec_group, rollout_group if group_is_trainable else None)
+        )
         self._record_untrainable_groups(group_is_trainable=group_is_trainable)
         num_trainable_groups = sum(
-            bool(group.training_samples) for group in self._groups_for_next_batch
+            bool(group.training_sample_specs)
+            for group, _ in self._groups_for_next_batch
         )
         if num_trainable_groups < self._num_prompts_per_train_step:
             return None, group_is_trainable  # accumulate until one full batch is ready
@@ -519,42 +530,73 @@ class Batcher(Configurable):
         )
 
     def _pack_one_training_batch(self) -> TrainerStepBatch:
-        """Pack the oldest accumulated groups (up to `num_prompts_per_train_step` trainable groups) into one batch."""
-        (
-            training_samples,
-            metrics,
-            num_rollout_groups,
-            num_metric_only_groups,
-            group_ids,
-        ) = self._take_groups()
-        assignments = self._assign_training_samples_to_microbatches(
-            training_samples, num_pp_microbatches=self._num_pp_microbatches
-        )
-        microbatches = [
-            [self._pack_training_samples(samples) for samples in rank_assignments]
-            for rank_assignments in assignments
-        ]
-        global_loss_token_counts: torch.Tensor | None = None
-        global_routing_token_counts: torch.Tensor | None = None
-        for rank_microbatches in microbatches:
-            for microbatch in rank_microbatches:
-                if global_loss_token_counts is None:
-                    global_loss_token_counts = torch.zeros_like(
-                        microbatch.loss_token_counts
+        """Plan the oldest accumulated groups (up to `num_prompts_per_train_step` trainable groups)
+        into one batch from their specs, then build and pack its samples."""
+        with sl.log_trace_span("batcher_plan"):
+            (
+                training_sample_specs,
+                metrics,
+                num_rollout_groups,
+                num_metric_only_groups,
+                group_ids,
+                rollout_groups,
+            ) = self._take_groups()
+            assignments = self._assign_training_samples_to_microbatches(
+                training_sample_specs, num_pp_microbatches=self._num_pp_microbatches
+            )
+            # Integer sums, so equal to the packed microbatches' counts summed in any order.
+            num_depths = self._num_mtp_layers + 1
+            global_loss_token_counts = torch.tensor(
+                [
+                    sum(spec.loss_token_counts[depth] for spec in training_sample_specs)
+                    for depth in range(num_depths)
+                ],
+                dtype=torch.int64,
+            )
+            global_routing_token_counts = torch.tensor(
+                [
+                    sum(
+                        spec.routing_token_counts[depth]
+                        for spec in training_sample_specs
                     )
-                    global_routing_token_counts = torch.zeros_like(
-                        microbatch.routing_token_counts
+                    for depth in range(num_depths)
+                ],
+                dtype=torch.int64,
+            )
+        with sl.log_trace_span("batcher_build_training_samples"):
+            # One group at a time, freeing its arrays once its samples exist, so the step's
+            # arrays and its samples (copies) are never all alive together.
+            specs_by_group_id: dict[int, list[TrainingSampleSpec]] = {}
+            for rank_assignments in assignments:
+                for specs in rank_assignments:
+                    for spec in specs:
+                        specs_by_group_id.setdefault(
+                            spec.rollout_id.group_id, []
+                        ).append(spec)
+            samples_by_id: dict[RolloutTurnID, TrainingSample] = {}
+            rollout_groups.reverse()
+            while rollout_groups:
+                rollout_group = rollout_groups.pop()
+                group_specs = specs_by_group_id[rollout_group.group_id]
+                samples = self._training_sample_builder.build_training_samples(
+                    training_sample_specs=group_specs, rollout_group=rollout_group
+                )
+                del rollout_group
+                for spec, sample in zip(group_specs, samples, strict=True):
+                    samples_by_id[spec.rollout_id] = sample
+        with sl.log_trace_span("batcher_pack"):
+            microbatches = [
+                [
+                    self._pack_planned(
+                        specs, [samples_by_id.pop(spec.rollout_id) for spec in specs]
                     )
-                global_loss_token_counts.add_(microbatch.loss_token_counts)
-                assert global_routing_token_counts is not None
-                global_routing_token_counts.add_(microbatch.routing_token_counts)
-        assert global_loss_token_counts is not None
-        assert global_routing_token_counts is not None
-        num_global_loss_tokens = int(global_loss_token_counts.reshape(-1)[0].item())
+                    for specs in rank_assignments
+                ]
+                for rank_assignments in assignments
+            ]
+        num_global_loss_tokens = int(global_loss_token_counts[0])
         num_response_tokens = sum(
-            int(microbatch.loss_mask.sum().item())
-            for rank_microbatches in microbatches
-            for microbatch in rank_microbatches
+            spec.num_response_tokens for spec in training_sample_specs
         )
         num_pp_microbatches = self._num_pp_microbatches
         return TrainerStepBatch(
@@ -577,62 +619,69 @@ class Batcher(Configurable):
                 ),
                 *self._packing_metrics(
                     assignments,
-                    training_samples,
+                    training_sample_specs,
                     num_rollout_groups,
                     num_metric_only_groups,
                 ),
             ],
             group_ids=group_ids,
             # Trainer computes policy_age from these at consume time (faithful to what it trains on).
-            # min_policy_version is the oldest version this training_sample was sampled under.
+            # min_policy_version is the oldest version this sample was sampled under.
             min_policy_versions=[
-                training_sample.min_policy_version
-                for training_sample in training_samples
+                spec.min_policy_version for spec in training_sample_specs
             ],
         )
 
     def _take_groups(
         self,
-    ) -> tuple[list[TrainingSample], list[m.Metric], int, int, list[int]]:
+    ) -> tuple[
+        list[TrainingSampleSpec],
+        list[m.Metric],
+        int,
+        int,
+        list[int],
+        list[RolloutGroup],
+    ]:
         """Pop accumulated groups oldest-first until `num_prompts_per_train_step` are taken."""
-        taken_training_samples: list[TrainingSample] = []
+        taken_training_sample_specs: list[TrainingSampleSpec] = []
         taken_metrics: list[m.Metric] = []
         num_trainable_groups = 0
         cut = 0
-        for group in self._groups_for_next_batch:
+        for group, _ in self._groups_for_next_batch:
             if num_trainable_groups >= self._num_prompts_per_train_step:
                 break
             cut += 1
             taken_metrics.extend(group.metrics)
-            if group.training_samples:
+            if group.training_sample_specs:
                 num_trainable_groups += 1
 
         # Pack in group-id order so on-policy runs stay reproducible whatever the finish order.
-        taken_groups = sorted(
-            self._groups_for_next_batch[:cut], key=lambda taken: taken.group_id
+        taken = sorted(
+            self._groups_for_next_batch[:cut], key=lambda taken: taken[0].group_id
         )
-        for group in taken_groups:
-            taken_training_samples.extend(group.training_samples)
+        for group, _ in taken:
+            taken_training_sample_specs.extend(group.training_sample_specs)
 
         # surplus carried over
         self._groups_for_next_batch = self._groups_for_next_batch[cut:]
         num_metric_only_groups: int = cut - num_trainable_groups
 
         return (
-            taken_training_samples,
+            taken_training_sample_specs,
             taken_metrics,
             num_trainable_groups,
             num_metric_only_groups,
-            [group.group_id for group in taken_groups],
+            [group.group_id for group, _ in taken],
+            [rollout_group for _, rollout_group in taken if rollout_group is not None],
         )
 
     def _assign_training_samples_to_microbatches(
         self,
-        training_samples: list[TrainingSample],
+        specs: list[TrainingSampleSpec],
         *,
         num_pp_microbatches: int = 1,
-    ) -> list[list[list[TrainingSample]]]:
-        """Pack samples into an FFD-derived grid and balance its attention work.
+    ) -> list[list[list[TrainingSampleSpec]]]:
+        """Pack samples (their specs) into an FFD-derived grid and balance its attention work.
 
         T is the token capacity per DP rank, D the DP degree, and M the number
         of PP microbatches per scheduling step. First-fit decreasing (FFD)
@@ -661,16 +710,16 @@ class Batcher(Configurable):
         num_tokens_per_rank = self._num_tokens_per_microbatch
 
         # Step 1: find the bin count with FFD, retaining its fallback packing.
-        ordered_samples = sorted(
-            training_samples,
+        ordered_specs = sorted(
+            specs,
             key=self.num_tokens_to_pack,
             reverse=True,
         )
-        ffd_bins: list[list[TrainingSample]] = []
+        ffd_bins: list[list[TrainingSampleSpec]] = []
         ffd_bin_num_tokens: list[int] = []
 
-        for training_sample in ordered_samples:
-            num_tokens = self.num_tokens_to_pack(training_sample)
+        for spec in ordered_specs:
+            num_tokens = self.num_tokens_to_pack(spec)
             destination = next(
                 (
                     index
@@ -688,7 +737,7 @@ class Batcher(Configurable):
                 ffd_bin_num_tokens.append(0)
                 destination = len(ffd_bins) - 1
 
-            ffd_bins[destination].append(training_sample)
+            ffd_bins[destination].append(spec)
             ffd_bin_num_tokens[destination] += num_tokens
 
         # Step 2: make the [G][M][D] grid rectangular.
@@ -699,7 +748,7 @@ class Batcher(Configurable):
         )
 
         # Step 3: repack across the entire grid, preserving the FFD bin count.
-        bins = self._pack_with_lpt(ordered_samples, target_num_bins=target_num_bins)
+        bins = self._pack_with_lpt(ordered_specs, target_num_bins=target_num_bins)
         if bins is None:
             bins = ffd_bins
             self._expand_bins_by_splitting(bins, target_num_bins=target_num_bins)
@@ -721,7 +770,7 @@ class Batcher(Configurable):
             for rank_indices in bin_indices_by_rank
         ]
 
-    def _attention_workload(self, training_samples: list[TrainingSample]) -> int:
+    def _attention_workload(self, specs: list[TrainingSampleSpec]) -> int:
         """Estimate document and tail-padding attention as squared lengths.
 
         ``packed_attention_cost`` of the bin's samples: padding positions reset
@@ -731,17 +780,17 @@ class Batcher(Configurable):
         # TODO(rl): Account for hybrid sliding-window or linear-attention layers, and for
         #   vision encoder work (distinct images per bin), which image affinity concentrates.
         return packed_attention_cost(
-            [self.num_tokens_to_pack(sample) for sample in training_samples],
+            [self.num_tokens_to_pack(spec) for spec in specs],
             num_tokens=self._num_tokens_per_microbatch,
             max_context_length=self.seq_len,
         )
 
     def _pack_with_lpt(
         self,
-        ordered_samples: list[TrainingSample],
+        ordered_specs: list[TrainingSampleSpec],
         *,
         target_num_bins: int,
-    ) -> list[list[TrainingSample]] | None:
+    ) -> list[list[TrainingSampleSpec]] | None:
         """Put longest samples first into a feasible bin that already holds one of their
         images, else into the highest-workload feasible bin.
 
@@ -754,14 +803,14 @@ class Batcher(Configurable):
         then discards this partial assignment and uses the FFD fallback.
         """
         num_tokens_per_bin = self._num_tokens_per_microbatch
-        bins: list[list[TrainingSample]] = [[] for _ in range(target_num_bins)]
+        bins: list[list[TrainingSampleSpec]] = [[] for _ in range(target_num_bins)]
         bin_num_tokens = [0] * target_num_bins
         bin_workloads = [self._attention_workload([])] * target_num_bins
         bin_image_hashes: list[set[str]] = [set() for _ in range(target_num_bins)]
 
-        for sample in ordered_samples:
-            num_tokens = self.num_tokens_to_pack(sample)
-            image_hashes = {image.hash_value for image in sample.images}
+        for spec in ordered_specs:
+            num_tokens = self.num_tokens_to_pack(spec)
+            image_hashes = {image.hash_value for image in spec.images}
             destination = max(
                 (
                     index
@@ -784,7 +833,7 @@ class Batcher(Configurable):
             if destination is None:
                 return None
 
-            bins[destination].append(sample)
+            bins[destination].append(spec)
             bin_num_tokens[destination] += num_tokens
             bin_workloads[destination] = self._attention_workload(bins[destination])
             bin_image_hashes[destination] |= image_hashes
@@ -793,7 +842,7 @@ class Batcher(Configurable):
 
     def _expand_bins_by_splitting(
         self,
-        bins: list[list[TrainingSample]],
+        bins: list[list[TrainingSampleSpec]],
         *,
         target_num_bins: int,
     ) -> None:
@@ -819,7 +868,7 @@ class Batcher(Configurable):
         heapq.heapify(donor_heap)
 
         while len(bins) < target_num_bins:
-            new_bin: list[TrainingSample] = []
+            new_bin: list[TrainingSampleSpec] = []
             new_bin_num_tokens = 0
             skipped_donors: list[tuple[int, int, int]] = []
 
@@ -833,18 +882,18 @@ class Batcher(Configurable):
                 new_bin_workload = self._attention_workload(new_bin)
                 current_max_workload = max(donor_workload, new_bin_workload)
                 best_move: tuple[int, int, int, int] | None = None
-                for sample_index, sample in enumerate(donor):
-                    num_tokens = self.num_tokens_to_pack(sample)
+                for spec_index, spec in enumerate(donor):
+                    num_tokens = self.num_tokens_to_pack(spec)
                     if new_bin_num_tokens + num_tokens > num_tokens_per_bin:
                         continue
                     donor_after = self._attention_workload(
-                        donor[:sample_index] + donor[sample_index + 1 :]
+                        donor[:spec_index] + donor[spec_index + 1 :]
                     )
-                    new_bin_after = self._attention_workload([*new_bin, sample])
+                    new_bin_after = self._attention_workload([*new_bin, spec])
                     max_after = max(donor_after, new_bin_after)
                     if max_after >= current_max_workload:
                         continue
-                    move = (max_after, -num_tokens, sample_index, donor_after)
+                    move = (max_after, -num_tokens, spec_index, donor_after)
                     if best_move is None or move < best_move:
                         best_move = move
 
@@ -852,11 +901,11 @@ class Batcher(Configurable):
                     skipped_donors.append((negative_workload, -len(donor), donor_index))
                     continue
 
-                _, negative_num_tokens, sample_index, donor_after = best_move
+                _, negative_num_tokens, spec_index, donor_after = best_move
                 num_tokens = -negative_num_tokens
-                sample = donor[sample_index]
-                donor.pop(sample_index)
-                new_bin.append(sample)
+                spec = donor[spec_index]
+                donor.pop(spec_index)
+                new_bin.append(spec)
                 new_bin_num_tokens += num_tokens
 
                 if len(donor) > 1:
@@ -885,8 +934,8 @@ class Batcher(Configurable):
 
         bins.extend([] for _ in range(target_num_bins - len(bins)))
 
-    def num_tokens_to_pack(self, training_sample: TrainingSample) -> int:
-        """Tokens this training_sample contributes to a packed input.
+    def num_tokens_to_pack(self, spec: TrainingSampleSpec) -> int:
+        """Tokens the sample `spec` describes contributes to a packed input.
 
         The loss-target split drops the last token (``input_ids = raw[:-1]``), and batch-invariant
         mode rounds the length up to ``per_sample_pad_multiple``.
@@ -896,8 +945,56 @@ class Batcher(Configurable):
             # token_ids of length 6, per_sample_pad_multiple=1     -> 5
             # token_ids of length 6, per_sample_pad_multiple=8     -> 8
         """
-        num_tokens = len(training_sample.token_ids) - 1
+        num_tokens = spec.num_tokens - 1
         return round_up(num_tokens, self._per_sample_pad_multiple)
+
+    def _pack_planned(
+        self,
+        specs: list[TrainingSampleSpec],
+        training_samples: list[TrainingSample],
+    ) -> TrainingMicrobatch:
+        """`_pack_training_samples(training_samples)` for a microbatch the batcher planned from `specs` (the
+        samples' specs, in the same order), checking the samples against them.
+
+        The step's global token counts are the specs' counts summed, and the loss is divided by
+        them, so a sample that disagrees with its spec would silently rescale the loss.
+
+        Raises:
+            ValueError: A sample's length is not its spec's `num_tokens`, or the packed loss-
+                or routing-token counts are not the specs' counts summed.
+        """
+        disagreement = (
+            "the samples TrainingSampleBuilder.build_training_samples built disagree with the specs "
+            "TrainingSampleBuilder.rollout_to_training_sample_specs planned them from."
+        )
+        for spec, training_sample in zip(specs, training_samples, strict=True):
+            if len(training_sample.token_ids) != spec.num_tokens:
+                raise ValueError(
+                    f"Sample {spec.rollout_id} has {len(training_sample.token_ids)} tokens, but "
+                    f"its spec has {spec.num_tokens}: {disagreement}"
+                )
+        microbatch = self._pack_training_samples(training_samples)
+        num_depths = self._num_mtp_layers + 1
+        expected_loss_token_counts = [
+            sum(spec.loss_token_counts[depth] for spec in specs)
+            for depth in range(num_depths)
+        ]
+        expected_routing_token_counts = [
+            sum(spec.routing_token_counts[depth] for spec in specs)
+            for depth in range(num_depths)
+        ]
+        loss_token_counts = microbatch.loss_token_counts.tolist()
+        routing_token_counts = microbatch.routing_token_counts.tolist()
+        if (
+            loss_token_counts != expected_loss_token_counts
+            or routing_token_counts != expected_routing_token_counts
+        ):
+            raise ValueError(
+                f"A packed microbatch has loss-token counts {loss_token_counts} and routing-token "
+                f"counts {routing_token_counts}, but its specs sum to "
+                f"{expected_loss_token_counts} and {expected_routing_token_counts}: {disagreement}"
+            )
+        return microbatch
 
     # TODO(async-rl): make packing pluggable -- a `Packer` protocol on `Batcher.Config` (e.g. `TextPacker`)
     #   so callers swap logic per modality, and move the image path (`_pack_image_inputs`, the
@@ -1130,39 +1227,37 @@ class Batcher(Configurable):
         self,
         *,
         num_microbatches: int,
-        training_samples: list[TrainingSample],
+        specs: list[TrainingSampleSpec],
     ) -> float:
         num_tokens_per_rank = self._num_tokens_per_microbatch
         total_slots = num_microbatches * self._dp_degree * num_tokens_per_rank
-        num_real_tokens = sum(len(sample.token_ids) - 1 for sample in training_samples)
+        num_real_tokens = sum(spec.num_tokens - 1 for spec in specs)
         return (total_slots - num_real_tokens) / total_slots
 
     def _packing_metrics(
         self,
-        assignments: list[list[list[TrainingSample]]],
-        training_samples: list[TrainingSample],
+        assignments: list[list[list[TrainingSampleSpec]]],
+        specs: list[TrainingSampleSpec],
         num_rollout_groups: int,
         num_metric_only_groups: int,
     ) -> list[m.Metric]:
         """Per-training-batch packing + count metrics. (policy age is logged at trainer consume time.)"""
         padding_frac = self._padding_fraction(
             num_microbatches=len(assignments),
-            training_samples=training_samples,
+            specs=specs,
         )
         image_metrics = []
         if self._vision_processor is not None:
             # Images the trainer encodes (once per microbatch) vs images the samples show.
             num_encoded_images = sum(
-                len({image.hash_value for sample in bin_ for image in sample.images})
+                len({image.hash_value for spec in bin_ for image in spec.images})
                 for row in assignments
                 for bin_ in row
             )
             image_metrics = [
                 m.Metric(
                     "train_batch/num_sample_images",
-                    m.NoReduce(
-                        float(sum(len(sample.images) for sample in training_samples))
-                    ),
+                    m.NoReduce(float(sum(len(spec.images) for spec in specs))),
                 ),
                 m.Metric(
                     "train_batch/num_encoded_images",
@@ -1188,6 +1283,6 @@ class Batcher(Configurable):
             ),
             m.Metric(
                 "train_batch/num_training_samples",
-                m.NoReduce(float(len(training_samples))),
+                m.NoReduce(float(len(specs))),
             ),
         ]
