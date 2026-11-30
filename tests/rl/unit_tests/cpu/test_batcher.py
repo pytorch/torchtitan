@@ -28,7 +28,10 @@ from torchtitan.models.qwen3_5 import QWEN3_5_VISION_PROCESSOR_KWARGS
 from torchtitan.rl.rollout.types import PromptImage, RolloutTurnID
 
 from torchtitan.rl.trainer.batcher import Batcher
-from torchtitan.rl.trainer.training_sample_builder import TrainingSample
+from torchtitan.rl.trainer.training_sample_builder import (
+    TrainingSample,
+    TrainingSampleSpec,
+)
 
 
 def _make_samples(lengths: list[int]) -> list[TrainingSample]:
@@ -46,6 +49,26 @@ def _make_samples(lengths: list[int]) -> list[TrainingSample]:
     ]
 
 
+def _spec(sample: TrainingSample) -> TrainingSampleSpec:
+    """A spec with `sample`'s length and images: all the planner reads."""
+    return TrainingSampleSpec(
+        rollout_id=sample.rollout_id,
+        last_turn_id=sample.rollout_id.turn_id,
+        num_tokens=len(sample.token_ids),
+        loss_token_counts=(0,),
+        routing_token_counts=(0,),
+        num_response_tokens=0,
+        min_policy_version=sample.min_policy_version,
+        max_policy_version=sample.max_policy_version,
+        images=sample.images,
+        image_placeholders=sample.image_placeholders,
+    )
+
+
+def _make_specs(lengths: list[int]) -> list[TrainingSampleSpec]:
+    return [_spec(sample) for sample in _make_samples(lengths)]
+
+
 def test_padding_workload_matches_existing_full_length_segments() -> None:
     batcher = Batcher.Config(max_num_documents=20, rdma_min_tensor_bytes=None).build(
         num_tokens_per_microbatch_per_dp_rank=60,
@@ -58,8 +81,12 @@ def test_padding_workload_matches_existing_full_length_segments() -> None:
     long_samples = _make_samples([8] * 6)
     short_samples = _make_samples([1] * 20)
 
-    assert batcher._attention_workload(long_samples) == 6 * 8**2 + 10**2 + 2**2
-    assert batcher._attention_workload(short_samples) == 20 + 4 * 10**2
+    assert batcher._attention_workload(list(map(_spec, long_samples))) == (
+        6 * 8**2 + 10**2 + 2**2
+    )
+    assert batcher._attention_workload(list(map(_spec, short_samples))) == (
+        20 + 4 * 10**2
+    )
     assert batcher._attention_workload([]) == 6 * 10**2
 
     for samples in (long_samples, short_samples, []):
@@ -79,7 +106,7 @@ def test_lpt_uses_padding_workload_for_full_length_documents() -> None:
         pad_id=0,
         temperature=1.0,
     )
-    samples = _make_samples([8] * 3 + [2] * 16)
+    samples = _make_specs([8] * 3 + [2] * 16)
 
     assignments = batcher._assign_training_samples_to_microbatches(samples)
 
@@ -104,7 +131,7 @@ def test_lpt_does_not_leave_a_full_length_document_in_an_expensive_bin() -> None
         pad_id=0,
         temperature=1.0,
     )
-    samples = _make_samples([10, 5, 5, 5, 5])
+    samples = _make_specs([10, 5, 5, 5, 5])
 
     assignments = batcher._assign_training_samples_to_microbatches(samples)
 
@@ -124,7 +151,7 @@ def test_lpt_rebalances_ffd_bins_with_document_limit() -> None:
         pad_id=0,
         temperature=1.0,
     )
-    samples = _make_samples([4, 4, 3, 3, 3, 3, 2, 2])
+    samples = _make_specs([4, 4, 3, 3, 3, 3, 2, 2])
 
     assignments = batcher._assign_training_samples_to_microbatches(samples)
 
@@ -155,7 +182,7 @@ def test_lpt_falls_back_when_ffd_fits_but_lpt_cannot() -> None:
         pad_id=0,
         temperature=1.0,
     )
-    samples = _make_samples([3] * 8 + [2] * 9)
+    samples = _make_specs([3] * 8 + [2] * 9)
     assert batcher._pack_with_lpt(samples, target_num_bins=7) is None
 
     assignments = batcher._assign_training_samples_to_microbatches(samples)
@@ -180,7 +207,7 @@ def test_three_pp_microbatches_balance_rank_costs_within_step() -> None:
         pad_id=0,
         temperature=1.0,
     )
-    samples = _make_samples([10, 9, 8, 7, 6, 5])
+    samples = _make_specs([10, 9, 8, 7, 6, 5])
 
     assignments = batcher._assign_training_samples_to_microbatches(
         samples, num_pp_microbatches=3
@@ -221,7 +248,7 @@ def test_packing_preserves_all_samples_and_capacity_constraints() -> None:
         )
 
         assignments = batcher._assign_training_samples_to_microbatches(
-            samples, num_pp_microbatches=num_pp_microbatches
+            list(map(_spec, samples)), num_pp_microbatches=num_pp_microbatches
         )
 
         assert len(assignments) % num_pp_microbatches == 0
@@ -233,9 +260,11 @@ def test_packing_preserves_all_samples_and_capacity_constraints() -> None:
                 )
                 if max_num_documents is not None:
                     assert len(rank_samples) <= max_num_documents
-                microbatch = batcher._pack_training_samples(rank_samples)
+                microbatch = batcher._pack_training_samples(
+                    [samples[spec.rollout_id.rollout_id] for spec in rank_samples]
+                )
                 assert int((~microbatch.padding_mask).sum()) == sum(
-                    len(sample.token_ids) - 1 for sample in rank_samples
+                    spec.num_tokens - 1 for spec in rank_samples
                 )
         assert sorted(
             sample.rollout_id.rollout_id
@@ -280,7 +309,7 @@ def test_per_sample_padding_preserves_shifted_fields(pad_multiple) -> None:
     assert microbatch.loss_token_counts.tolist() == [6]
     assert microbatch.routing_token_counts.tolist() == [8]
     lengths = {1: [5, 3], 4: [8, 4], 8: [8, 8]}[pad_multiple]
-    assert [batcher.num_tokens_to_pack(sample) for sample in samples] == lengths
+    assert [batcher.num_tokens_to_pack(_spec(sample)) for sample in samples] == lengths
     assert microbatch.positions.tolist() == [
         position
         for length in (*lengths, 24 - sum(lengths))
@@ -545,7 +574,7 @@ def test_packing_keeps_samples_of_an_image_together(image_paths) -> None:
             for index in range(3)
         ]
 
-    [row] = batcher._assign_training_samples_to_microbatches(samples)
+    [row] = batcher._assign_training_samples_to_microbatches(list(map(_spec, samples)))
 
     hashes_per_microbatch = sorted(
         sorted({image.hash_value for sample in bin_ for image in sample.images})
@@ -566,7 +595,9 @@ def test_token_budget_need_not_be_a_multiple_of_the_context() -> None:
     )
     samples = _make_samples([10, 10, 4])
 
-    assignments = batcher._assign_training_samples_to_microbatches(samples)
+    assignments = batcher._assign_training_samples_to_microbatches(
+        list(map(_spec, samples))
+    )
     microbatch = batcher._pack_training_samples(samples)
     metadata = create_varlen_metadata_for_document(
         microbatch.positions,
