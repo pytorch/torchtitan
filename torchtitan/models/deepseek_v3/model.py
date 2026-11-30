@@ -198,9 +198,6 @@ class DeepSeekV3Model(MTPDecoder):
             )
             mtp_outputs.append(mtp_output)
 
-        # MTP consumes the pre-norm hidden state, so the final norm runs after
-        # the MTP pass: FSDP then gathers the norm/lm_head unit at the end
-        # instead of holding it unsharded through the MTP blocks.
         h = self._pre_lm_head_norm_and_gather(h)
         outputs = (h, *mtp_outputs)
         if self._skip_lm_head:

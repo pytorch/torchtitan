@@ -187,7 +187,10 @@ class MTPDecoder(Decoder):
             # The chain above has the last decoder layer prefetch the first MTP
             # block, but the MTP pass first runs tok_embeddings.
             decoder_layers[-1].set_modules_to_forward_prefetch(
-                [cast(FSDPModule, self.tok_embeddings), self.mtp_layers[0]]
+                [
+                    cast(FSDPModule, self.tok_embeddings),
+                    cast(FSDPModule, self.mtp_layers[0]),
+                ]
             )
 
         # Tied, tok_embeddings shares the norm/lm_head unit, which does not

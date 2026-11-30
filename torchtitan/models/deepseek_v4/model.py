@@ -333,9 +333,6 @@ class DeepSeekV4Model(MTPDecoder):
             padding_mask,
             aux_loss_denominators,
         )
-        # MTP consumes the pre-norm hidden state, so the final norm runs after
-        # the MTP pass: FSDP then gathers the norm/lm_head unit at the end
-        # instead of holding it unsharded through the MTP blocks.
         h_TD = self._pre_lm_head_norm_and_gather(self.hc_head(h_TMD))
         outputs = [h_TD] + mtp_outputs
         return tuple(
