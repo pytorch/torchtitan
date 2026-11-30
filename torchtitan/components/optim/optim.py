@@ -45,7 +45,7 @@ class GradientClipper(Configurable):
         *,
         parallelism_context: ParallelismContext,
     ) -> torch.Tensor:
-        """Clip gradients with ``parallelism_context.sharding_backend``, which
+        """Clip gradients with ``parallelism_context.storage``, which
         knows how the parameters are sharded.
 
         Use ``foreach=True``.
@@ -53,7 +53,7 @@ class GradientClipper(Configurable):
         with an equivalent value on every rank. Preserve non-finite values and
         do not reuse the returned norm as the clip coefficient or scratch.
         """
-        return parallelism_context.sharding_backend.clip_grad_norm_(
+        return parallelism_context.storage.clip_grad_norm_(
             parameters,
             max_norm,
             foreach=True,
