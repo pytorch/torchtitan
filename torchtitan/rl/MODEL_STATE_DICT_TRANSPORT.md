@@ -89,9 +89,11 @@ does not cover every element of a generator shard, or on `Partial` and uneven
    (`stage`), with no collectives.
 3. Pull: each generator rank issues its reads (`read`) and waits for them,
    raising after 60s plus the time its bytes take at `min_read_bytes_per_s`. A
-   timeout leaves the reads in flight; restart the job.
+   timeout leaves the reads in flight, so that generator never loads again: it
+   leaves routing (`min_healthy_generators`) or the run fails.
 4. Load: the generator copies its weights from the prefetch buffers, unpacking
    packed keys (`copy_prefetched_`).
 
 The controller finishes pull N before push N+1, so a single staging buffer is
-enough.
+enough. A generator whose pull failed may still read it during push N+1, which
+tears only its own prefetch buffer, and it never loads that buffer.

@@ -250,7 +250,7 @@ class _RouterCloseEndpoint:
         self._router = router
 
     async def call_one(self):
-        return await self._router._fanout("close", return_exceptions=True)
+        return await self._router.close_generators()
 
 
 class _StubRouterHandle:

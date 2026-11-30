@@ -56,13 +56,17 @@ class _Actor:
         )
         self.load_model_state_dict = _Endpoint(wait=wait_pull, raises=raises_pull)
         self.release_sessions = _Endpoint()
+        self.release_groups = _Endpoint()
 
 
-def _router(actors, *, strategy=None, hot_swap=False) -> InterGeneratorRouter:
+def _router(
+    actors, *, strategy=None, hot_swap=False, min_healthy_generators=None
+) -> InterGeneratorRouter:
     return InterGeneratorRouter(
         InterGeneratorRouter.Config(
             strategy=strategy or LeastLoadedRoutingStrategy.Config(),
             hot_swap=hot_swap,
+            min_healthy_generators=min_healthy_generators,
         ),
         generators=[ServiceHandle(all_ranks=actor, rank0=actor) for actor in actors],
     )
@@ -253,6 +257,28 @@ def test_release_session_unpins_it_and_frees_its_kv_on_its_generator():
     assert _route(router, session_id="s0") == "gen1"
 
 
+@pytest.mark.parametrize("min_healthy_generators", [1, None])
+def test_a_generator_whose_router_call_fails_gets_no_more_calls(
+    min_healthy_generators,
+):
+    async def _run():
+        actors = [_Actor("gen0"), _Actor("gen1")]
+        actors[0].release_groups.raises = True
+        router = _router(actors, min_healthy_generators=min_healthy_generators)
+
+        if min_healthy_generators is None:
+            with pytest.raises(RuntimeError, match="endpoint failed"):
+                await router.release_groups([3])
+            return
+        await router.release_groups([3])
+        await router.release_groups([4])
+
+        assert actors[0].release_groups.calls == [(([3],), {})]
+        assert actors[1].release_groups.calls == [(([3],), {}), (([4],), {})]
+
+    asyncio.run(_run())
+
+
 def test_sticky_session_rejects_non_positive_max_sessions():
     with pytest.raises(ValueError, match="max_sessions must be positive"):
         StickySessionRoutingStrategy.Config(max_sessions=0).build()
@@ -387,6 +413,44 @@ def test_wait_engine_loop_raises_when_one_rank_crashes_while_its_peer_hangs():
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("min_healthy_generators", [1, 2])
+def test_wait_engine_loop_keeps_waiting_after_a_generator_crashes(
+    min_healthy_generators,
+):
+    async def _run():
+        engine_loops_exit = asyncio.Event()
+
+        async def crashed():
+            raise RuntimeError("engine loop crashed")
+
+        async def running():
+            await engine_loops_exit.wait()
+
+        crashing, healthy = _Actor("gen0"), _Actor("gen1")
+        crashing.wait_engine_loop = _StreamEndpoint(crashed, running)
+        healthy.wait_engine_loop = _StreamEndpoint(running, running)
+        router = _router(
+            [crashing, healthy], min_healthy_generators=min_healthy_generators
+        )
+        wait = asyncio.create_task(router.wait_engine_loop())
+
+        if min_healthy_generators == 2:
+            with pytest.raises(RuntimeError, match="engine loop crashed"):
+                await asyncio.wait_for(wait, timeout=5)
+            return
+
+        async def crash_handled():
+            while router._generators[0].healthy:
+                await asyncio.sleep(0)
+
+        await asyncio.wait_for(crash_handled(), timeout=5)
+        assert not wait.done()
+        engine_loops_exit.set()
+        await asyncio.wait_for(wait, timeout=5)
+
+    asyncio.run(_run())
+
+
 def test_wait_engine_loop_returns_once_every_rank_exits():
     async def _run():
         async def exited():
@@ -426,6 +490,45 @@ def test_pull_logs_and_names_every_generator_whose_pull_fails(caplog):
         "Generator 0 failed to load policy version 4",
         "Generator 1 failed to load policy version 4",
     ]
+
+
+@pytest.mark.parametrize("min_healthy_generators", [1, 2])
+def test_a_failed_pull_keeps_the_survivors_until_too_few_remain(
+    min_healthy_generators,
+):
+    async def _run():
+        actors = [
+            _Actor("gen0", raises_pull=True),
+            _Actor("gen1", raises_prefetch=True),
+            _Actor("gen2"),
+        ]
+        router = _router(
+            actors,
+            strategy=StickySessionRoutingStrategy.Config(),
+            min_healthy_generators=min_healthy_generators,
+        )
+        assert [_route(router, session_id=s) for s in ("s0", "s1")] == [
+            "gen0",
+            "gen1",
+        ]
+
+        pull = asyncio.wait_for(router.pull_model_state_dict(4), timeout=5.0)
+        if min_healthy_generators == 2:
+            with pytest.raises(
+                RuntimeError,
+                match=r"Generators \[0, 1\] failed to load policy version 4",
+            ):
+                await pull
+            return
+        await pull
+
+        # s0's generator failed, so its next turn moves to the survivor.
+        assert _route(router, session_id="s0") == "gen2"
+        # s1's generator failed too, so releasing s1 calls no generator.
+        await router.release_session("s1")
+        assert actors[1].release_sessions.calls == []
+
+    asyncio.run(_run())
 
 
 def test_pull_logs_a_failure_while_a_slow_generator_still_loads(caplog):
