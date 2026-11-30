@@ -78,6 +78,7 @@ class StorageConfig(ABC):
         *,
         checkpointer: CheckpointManager.Config | None,
         optim: Optim.Config,
+        parallelism: ParallelismConfig,
         trainer: type | None,
     ) -> None:
         """Reject the trainer components it doesn't support.
