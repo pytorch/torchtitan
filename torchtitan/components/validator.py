@@ -273,7 +273,7 @@ class Validator(BaseValidator):
                 loss_sum, metrics = self.loss_fn(predictions, labels)
                 loss_metrics = [metrics]
                 del predictions
-            self.parallelism_context.sharding_backend.reshard_after_eval(model_parts)
+            self.parallelism_context.storage.reshard_after_eval(model_parts)
         return loss_sum.detach(), loss_metrics
 
     @sl.log_trace_span("eval")

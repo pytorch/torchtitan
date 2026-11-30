@@ -281,7 +281,7 @@ Until PP integration is complete, enabling MTP with PP should remain unsupported
 
 ### 2. FlexShard
 
-`parallelism.fsdp_backend=FlexShardBackend.Config()` rejects MTP layers (`FlexShardBackend.validate_model`), for two reasons:
+`parallelism.storage=FlexShardConfig()` rejects MTP layers (`FlexShardConfig.validate_model`), for two reasons:
 
 - The LM head runs once per objective, and FlexShard sums those calls' gradients in bf16, where FSDP2 sums them in fp32. The other gradients differ from FSDP2's too, from the first step.
-- `eh_proj`, `enorm`, `hnorm` and `mtp_norm` have no `param_init`, so they initialize through `reset_parameters()`, which would run on each rank's local shard. `FlexShardBackend.validate_model` rejects such modules for every model, since `eh_proj`'s shards would then not be slices of one device's initialization.
+- `eh_proj`, `enorm`, `hnorm` and `mtp_norm` have no `param_init`, so they initialize through `reset_parameters()`, which would run on each rank's local shard. `FlexShardConfig.validate_model` rejects such modules for every model, since `eh_proj`'s shards would then not be slices of one device's initialization.
