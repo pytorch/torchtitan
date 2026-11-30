@@ -81,21 +81,19 @@ not guarantee identical BF16 outputs, losses, or gradients.
 
 ## Compiling score multiplication
 
-Any model using the common dispatcher or scored `GroupedLinear` can enable
-`score_scale` in `model.local_compile.regions`. Qwen3.5 and its derivatives
-enable it by default. To opt in from another recipe, use
+`score_scale` compiles score multiplication in local and all-to-all combine, including the TorchAO paths. With DeepEP, the region scales W2's input in `GroupedLinear` or the expert output after postprocessing.
+
+Qwen3.5 and its derivatives, including Qwen3.8 Flash Next, enable the region by default. Any other model that uses these paths can opt in from its recipe.
 
 ```python
 config.model.local_compile.regions.append("score_scale")
 ```
 
-With BF16 activations, eager execution writes an FP32 product before the
-downcast. At 262,144 rows and 2,048 features, that temporary alone is 2 GiB.
-Inductor can fuse the multiply and cast in forward and reduce the score
-gradient without storing an FP32 matrix in backward. The reduction order can
-change the last bits of the score gradient and can vary with the row count, so
-the region is marked `batch_invariant=False`. Step peak memory may stay the
-same if another operation sets the peak.
+HybridEP and Dist-MoE use their own scoring implementations. GPT-OSS scales its expert bias outside this region.
+
+With BF16 activations, eager execution writes an FP32 product before the cast. At 262,144 rows and 2,048 features, that temporary alone is 2 GiB. Inductor can fuse the multiply and cast in forward and avoid storing an FP32 matrix in backward. Peak memory may stay the same if another operation sets the peak. For small tensors, the compiled call can be slower.
+
+The score gradient is the FP32 dot product of the unscaled row and the gradient of the scaled row. Inductor's summation order can differ from eager execution and vary with the row count. If scores are close at the top-k cutoff, even a small difference in the score gradient can change expert selection and loss after a router update. For batch-invariant mode, remove `score_scale` from `model.local_compile.regions`.
 
 `score_scale` has no independent [remat policy](../../../distributed/ACTIVATION_REMAT.md).
 Local and DeepEP score multiplication replay with the block even when W2's

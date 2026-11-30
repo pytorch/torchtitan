@@ -141,18 +141,12 @@ def test_local_compile_rejects_fullgraph_false() -> None:
 
 
 def test_local_compile_rejects_non_batch_invariant_region(monkeypatch) -> None:
-    @local_compile("test_non_batch_invariant", batch_invariant=False)
-    def fn(value: int) -> int:
-        return value
-
     monkeypatch.setattr(
         "torchtitan.distributed.local_compile.is_in_batch_invariant_mode",
         lambda: True,
     )
-    with pytest.raises(
-        ValueError, match=r"test_non_batch_invariant.*local_compile\.regions"
-    ):
-        LocalCompileConfig(regions=["test_non_batch_invariant"]).apply()
+    with pytest.raises(ValueError, match=r"score_scale.*local_compile\.regions"):
+        LocalCompileConfig(regions=["score_scale"]).apply()
 
 
 def test_loss_functions_use_local_compile(monkeypatch) -> None:
