@@ -112,6 +112,30 @@ def test_greedy_training_sampling_raises() -> None:
         dataclasses.replace(config, generator=generator)
 
 
+# The recipe runs one generator and uses `model_state_dict_transport`.
+@pytest.mark.parametrize(
+    "min_healthy_generators, overrides, match",
+    [
+        (0, {}, r"between 1 and num_generators \(1\), got 0"),
+        (2, {}, r"between 1 and num_generators \(1\), got 2"),
+        (
+            1,
+            {"model_state_dict_transport": None},
+            "requires model_state_dict_transport",
+        ),
+    ],
+)
+def test_min_healthy_generators_out_of_range_or_with_torchstore_raises(
+    min_healthy_generators, overrides, match
+) -> None:
+    config = _controller_config_with_groups(num_groups=16, group_size=8)
+    generator_router = dataclasses.replace(
+        config.generator_router, min_healthy_generators=min_healthy_generators
+    )
+    with pytest.raises(ValueError, match=match):
+        dataclasses.replace(config, generator_router=generator_router, **overrides)
+
+
 def test_rollout_loop_keeps_the_metrics_a_worker_sent_with_its_group() -> None:
     """A rollout worker adds its own metrics to each training group (e.g. its event-loop lag).
     The controller adds the rollout metrics next to them."""
