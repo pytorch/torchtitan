@@ -51,7 +51,10 @@ def test_absorbed_matches_expanded_output_and_all_gradients(cp):
         patch("torchtitan.models.glm5.dsa.gather_attn", wraps=gather_attn) as kernel,
     ):
         actual = model(*inputs, attention_metadata=metadata, topk_indices_QS=indices, scale=0.37)
-    assert kernel.call_args.args[2].shape == (1, 1, 8, latent + rope)
+    _, local, (pool_latent, pool_rope), _ = kernel.call_args.args
+    assert local is None
+    assert pool_latent.shape == (1, 1, 8, latent)
+    assert pool_rope.shape == (1, 1, 8, rope)
     assert kernel.call_args.kwargs["scale"] == 0.37
     assert set(model.state_dict()) == {"wkv_b.weight"}
     reference = [x.detach().clone().requires_grad_() for x in (*inputs, model.wkv_b.weight)]

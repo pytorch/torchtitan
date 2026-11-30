@@ -119,9 +119,7 @@ class Glm5MLAAttention(MLAAttention):
             recompute=self.remat_should_recompute("q_absorb"),
         )(q_nope_THN, key_weight_HNL)
         remat.recompute_needs_tensor(q_latent_THL)
-        q_abs_THD = torch.cat((q_latent_THL, q_rope_THR), dim=-1)
-        pool_KD = torch.cat((latent_KL, rope_KR), dim=-1)
-        return q_abs_THD, pool_KD, value_weight_HVL
+        return (q_latent_THL, q_rope_THR), (latent_KL, rope_KR), value_weight_HVL
 
     def forward(self, q_THK, kv_c_normed_TL, k_shared_TR, **kwargs):
         q_abs_THD, pool_KD, value_weight_HVL = self.prepare_absorbed(
@@ -134,7 +132,7 @@ class Glm5MLAAttention(MLAAttention):
         output_THD = remat.region(
             self.inner_attention, self.remat_region_name("inner_attention"),
             recompute=self.remat_should_recompute("inner_attention"),
-        )(q_abs_THD, pool_KD, **kwargs)
+        )(q_abs_THD[0], pool_KD[0], q_rope=q_abs_THD[1], k_rope=pool_KD[1], **kwargs)
         remat.recompute_needs_tensor(output_THD)
         return remat.region(
             project_value, self.remat_region_name("v_project"),
@@ -172,7 +170,7 @@ class Glm5MLAAttention(MLAAttention):
         output = self.attend_absorbed(
             query, pool, value_weight, topk_indices_QS=empty, **kwargs
         )
-        return output, query, pool
+        return output, torch.cat(query, dim=-1), torch.cat(pool, dim=-1)
 
 
 class Glm5CPMLAAttention(Glm5MLAAttention, AllGatherKVMLAFlexAttention):
@@ -562,6 +560,8 @@ class Glm5SparseAttention(InnerAttention):
         attention_metadata: DsaMetadata,
         topk_indices_QS: torch.Tensor,
         scale: float,
+        q_rope: torch.Tensor | None = None,
+        k_rope: torch.Tensor | None = None,
         indexer_features: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         aux_loss_denominator: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -613,6 +613,8 @@ class Glm5SparseAttention(InnerAttention):
                         scale,
                         features,
                         aux_loss_denominator,
+                        None if q_rope is None else q_rope[start:stop],
+                        k_rope,
                     )
                 )
             return torch.cat(outputs)
@@ -623,6 +625,8 @@ class Glm5SparseAttention(InnerAttention):
             scale,
             indexer_features,
             aux_loss_denominator,
+            q_rope,
+            k_rope,
         )
 
     def _attend(
@@ -633,6 +637,8 @@ class Glm5SparseAttention(InnerAttention):
         scale,
         indexer_features,
         aux_loss_denominator,
+        q_rope,
+        k_rope,
     ):
         Q = q_THK.shape[0]
         K = k_KH.shape[0]
@@ -640,11 +646,16 @@ class Glm5SparseAttention(InnerAttention):
         with spmd.no_typecheck():
             query_1HQD = q_THK.transpose(0, 1).unsqueeze(0)
             pool_1HKD = k_KH[None, None]
+            split_mla = q_rope is not None
+            if split_mla:
+                assert k_rope is not None
+                query_1HQD = (query_1HQD, q_rope.transpose(0, 1).unsqueeze(0))
+                pool_1HKD = (pool_1HKD, k_rope[None, None])
             # No local window: real document/causal rules are already in indices.
             # Explicit offsets select the gathered (not dense) reference path.
             output_1HQD, aux = gather_attn(
                 query_1HQD,
-                k_KH.new_zeros(()).expand(1, 1, Q, k_KH.shape[-1]),
+                None if split_mla else k_KH.new_zeros(()).expand(1, 1, Q, k_KH.shape[-1]),
                 pool_1HKD,
                 indices_QS.unsqueeze(0),
                 sliding_window_size=0,
@@ -684,6 +695,9 @@ class Glm5SparseAttention(InnerAttention):
                 scores_QS = torch.cat(scores)
                 scores_QS = scores_QS / (qi_QNH.shape[1] * qi_QNH.shape[2]) ** 0.5
                 scores_QS = scores_QS.masked_fill(indices_QS < 0, -torch.inf)
+                if split_mla:
+                    q_THK = torch.cat((q_THK.detach(), q_rope.detach()), dim=-1)
+                    k_KH = torch.cat((k_KH.detach(), k_rope.detach()), dim=-1)
                 output_THV = self.indexer_loss(
                     q_THK.detach(),
                     k_KH.detach(),
