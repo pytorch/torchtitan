@@ -92,4 +92,7 @@ xpu = [
 
   # RuntimeError: Distributed package doesn't have NCCL built in
   "pp_max_outstanding_sends",     # PLUS the varlen backend issue in intel/torch-xpu-ops#6022
+
+  "sft",             # torch-xpu-ops TensorCompareKernels.cpp:194 assert `input_[0] != 0` -> SIGABRT, needs upstream fix
+  "sft_multiturn",   # same TensorCompareKernels.cpp assertion as `sft`
 ]
