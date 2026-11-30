@@ -17,6 +17,7 @@ Shape suffix legend:
 
 from __future__ import annotations
 
+import logging
 import pickle
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -30,13 +31,31 @@ from torchtitan.components.data.loader import BaseDataLoader
 from torchtitan.components.tokenizer import BaseTokenizer
 
 from . import utils
+from .blended_dataset import BlendedDataset
 from .builder import build
+from .concatenated_dataset import ConcatenatedDataset
+from .gpt_dataset import GPTDataset
 from .sampler import MegatronBatchSampler
 from .utils import Split
 
 __all__ = ["MegatronDataLoader"]
 
-_STATE_VERSION = 1
+logger = logging.getLogger(__name__)
+
+# 2: one global consumed_samples plus the index fingerprint (1 was per rank).
+_STATE_VERSION = 2
+
+
+def _fingerprint(
+    dataset: BlendedDataset | ConcatenatedDataset | GPTDataset,
+) -> str:
+    """Identify the sample order: the cache hash of each built index."""
+    if isinstance(dataset, ConcatenatedDataset):
+        # Its parts are Subsets of GPTDatasets; it has no hash of its own.
+        return ",".join(
+            subset.dataset.unique_description_hash for subset in dataset.datasets
+        )
+    return dataset.unique_description_hash
 
 
 class MegatronDataLoader(BaseDataLoader):
@@ -169,7 +188,6 @@ class MegatronDataLoader(BaseDataLoader):
         self._config = config
         self._dp_world_size = dp_world_size
         self._dp_rank = dp_rank
-        self._rank_id = f"dp_rank_{dp_rank}"
         self._consumed_samples = 0
         self._iterator: Iterator[TrainerBatch] | None = None
 
@@ -215,6 +233,7 @@ class MegatronDataLoader(BaseDataLoader):
             raise ValueError(
                 f"split {config.split!r} gives the {config.split_name!r} split no data"
             )
+        self._index_fingerprint = _fingerprint(self._dataset)
 
         self._samples_per_global_batch = self._micro_batch_size * dp_world_size
         # The sampler drops the last partial global batch.
@@ -276,10 +295,12 @@ class MegatronDataLoader(BaseDataLoader):
         return self._iterator
 
     def state_dict(self) -> dict[str, Any]:
+        # Global, not per rank: every rank holds the same values, as in
+        # lm-engine, so a run can resume with a different DP degree.
         return {
             "version": _STATE_VERSION,
-            "dp_world_size": self._dp_world_size,
-            self._rank_id: {"consumed_samples": self._consumed_samples},
+            "consumed_samples": self._consumed_samples,
+            "index_fingerprint": self._index_fingerprint,
         }
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
@@ -289,16 +310,19 @@ class MegatronDataLoader(BaseDataLoader):
             raise ValueError(
                 f"unsupported MegatronDataLoader state version {state_dict.get('version')}"
             )
-        if state_dict.get("dp_world_size") != self._dp_world_size:
-            raise ValueError(
-                f"checkpoint was saved with dp_world_size "
-                f"{state_dict.get('dp_world_size')}, but this run uses "
-                f"{self._dp_world_size}"
+        if state_dict["index_fingerprint"] != self._index_fingerprint:
+            # e.g. training.steps or the global batch changed num_samples, which
+            # reshuffles the index: consumed_samples then points into a new
+            # sample order, so some data repeats and some is skipped.
+            logger.warning(
+                "MegatronDataLoader: the sample index differs from the "
+                "checkpoint's (data_paths, data_weights, split, seed, or "
+                "num_samples changed), so resuming at sample "
+                f"{state_dict['consumed_samples']} follows a different sample "
+                "order"
             )
-        if self._rank_id not in state_dict:
-            raise ValueError(f"checkpoint has no dataloader state for {self._rank_id}")
         self.close()
-        self._consumed_samples = state_dict[self._rank_id]["consumed_samples"]
+        self._consumed_samples = state_dict["consumed_samples"]
 
     def close(self) -> None:
         # Dropping the generator releases its DataLoader and worker processes.

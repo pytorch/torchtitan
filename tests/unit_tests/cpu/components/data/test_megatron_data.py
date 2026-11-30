@@ -9,6 +9,7 @@ ported from lm-engine's ``tests/megatron_data_test.py`` and
 ``tests/blended_megatron_dataset_builder_test.py``. No process group is
 initialized here, so the code takes its single-process (rank 0) paths."""
 
+import logging
 import os
 import pathlib
 import pickle
@@ -459,18 +460,84 @@ def test_loader_repeat_wraps_to_first_batch(tmp_path) -> None:
     wrapped = next(iterator)
 
     torch.testing.assert_close(wrapped["input"], first["input"])
-    assert loader.state_dict()["dp_rank_0"]["consumed_samples"] == 2
+    assert loader.state_dict()["consumed_samples"] == 2
 
 
-def test_loader_state_dict_is_per_rank(tmp_path) -> None:
-    loader = _loader(tmp_path, dp_world_size=2, dp_rank=1)
-    next(iter(loader))
-    assert loader.state_dict() == {
-        "version": 1,
-        "dp_world_size": 2,
+def test_loader_state_dict_is_global(tmp_path) -> None:
+    rank0 = _loader(tmp_path, dp_world_size=2, dp_rank=0)
+    rank1 = _loader(tmp_path, dp_world_size=2, dp_rank=1)
+    next(iter(rank0))
+    next(iter(rank1))
+    state = rank1.state_dict()
+    # Every rank holds the same state, keyed the same way.
+    assert state == rank0.state_dict()
+    assert state == {
+        "version": 2,
         # One global batch is 2 samples on each of 2 ranks.
-        "dp_rank_1": {"consumed_samples": 4},
+        "consumed_samples": 4,
+        "index_fingerprint": rank1._dataset.unique_description_hash,
     }
+
+
+def _global_batches(loaders: list[MegatronDataLoader], num_steps: int):
+    """The global sample stream: each step concatenates every rank's batch."""
+    iterators = [iter(loader) for loader in loaders]
+    return [
+        torch.cat([next(it)["input"] for it in iterators]) for _ in range(num_steps)
+    ]
+
+
+@pytest.mark.parametrize("dp_world_size", [1, 4])
+def test_loader_resumes_with_different_dp_degree(tmp_path, dp_world_size) -> None:
+    """Resuming on a different DP degree at the same global batch (4 samples)
+    continues the same global sample stream, as in lm-engine."""
+    reference = _global_batches(
+        [_loader(tmp_path, dp_world_size=2, dp_rank=r) for r in range(2)], 5
+    )
+    saved = [_loader(tmp_path, dp_world_size=2, dp_rank=r) for r in range(2)]
+    _global_batches(saved, 2)
+    state = saved[0].state_dict()
+
+    resumed = [
+        _loader(
+            tmp_path,
+            dp_world_size=dp_world_size,
+            dp_rank=r,
+            num_tokens_per_batch=4 * 8 // dp_world_size,
+        )
+        for r in range(dp_world_size)
+    ]
+    for loader in resumed:
+        loader.load_state_dict(state)
+    for actual, expected in zip(_global_batches(resumed, 3), reference[2:]):
+        torch.testing.assert_close(actual, expected)
+
+
+def test_loader_warns_when_index_changed(tmp_path, caplog) -> None:
+    saved = _loader(tmp_path)
+    next(iter(saved))
+    state = saved.state_dict()
+
+    same = _loader(tmp_path)
+    with caplog.at_level(logging.WARNING):
+        same.load_state_dict(state)
+    assert "sample index differs" not in caplog.text
+
+    # A longer run indexes more samples, which reshuffles the order.
+    longer = _loader(tmp_path, num_samples=200)
+    with caplog.at_level(logging.WARNING):
+        longer.load_state_dict(state)
+    assert "sample index differs" in caplog.text
+    assert longer.state_dict()["consumed_samples"] == 2
+
+
+def test_loader_fingerprints_concatenated_dataset(tmp_path) -> None:
+    other = str(tmp_path / "other")
+    _write(other, _numbered_documents(num_documents=40, length=7))
+    loader = _loader(tmp_path, data_paths=[str(tmp_path / "numbered"), other])
+    assert isinstance(loader._dataset, ConcatenatedDataset)
+    parts = loader.state_dict()["index_fingerprint"].split(",")
+    assert len(parts) == 2 and parts[0] != parts[1]
 
 
 def test_loader_load_empty_state_is_noop(tmp_path) -> None:
@@ -483,9 +550,9 @@ def test_loader_load_empty_state_is_noop(tmp_path) -> None:
 @pytest.mark.parametrize(
     "state",
     [
-        {"version": 2, "dp_world_size": 1, "dp_rank_0": {"consumed_samples": 0}},
-        {"version": 1, "dp_world_size": 4, "dp_rank_0": {"consumed_samples": 0}},
-        {"version": 1, "dp_world_size": 1, "dp_rank_3": {"consumed_samples": 0}},
+        # The per-rank format before the global one.
+        {"version": 1, "dp_world_size": 1, "dp_rank_0": {"consumed_samples": 0}},
+        {"version": 3, "consumed_samples": 0, "index_fingerprint": ""},
     ],
 )
 def test_loader_load_state_dict_rejects_mismatch(tmp_path, state) -> None:
@@ -645,6 +712,37 @@ class TestMegatronDataLoaderDistributed(DTensorTestBase):
         assert not torch.equal(gathered[0], gathered[1])
 
         loader.close()
+        dist.barrier()
+        if self.rank == 0:
+            shutil.rmtree(tmp_path)
+
+    @with_comms
+    def test_dcp_round_trip_with_different_dp_degree(self):
+        """Every rank saves identical global keys; DCP keeps one copy and each
+        rank of a run with another DP degree reads it back."""
+        import torch.distributed.checkpoint as dcp
+
+        shared = [tempfile.mkdtemp() if self.rank == 0 else None]
+        dist.broadcast_object_list(shared, src=0)
+        tmp_path = pathlib.Path(shared[0])
+        if self.rank == 0:
+            _write(str(tmp_path / "numbered"), _numbered_documents(40, 7))
+        dist.barrier()
+
+        saved = _loader(tmp_path, dp_world_size=2, dp_rank=self.rank)
+        iterator = iter(saved)
+        for _ in range(3):
+            next(iterator)
+        dcp.save({"dataloader": saved}, checkpoint_id=str(tmp_path / "ckpt"))
+
+        # Both processes are now one DP rank each of a DP=1 run (e.g. TP=2).
+        resumed = _loader(tmp_path, num_tokens_per_batch=32)
+        dcp.load({"dataloader": resumed}, checkpoint_id=str(tmp_path / "ckpt"))
+        assert resumed.state_dict() == saved.state_dict()
+        assert resumed.state_dict()["consumed_samples"] == 12
+
+        saved.close()
+        resumed.close()
         dist.barrier()
         if self.rank == 0:
             shutil.rmtree(tmp_path)
