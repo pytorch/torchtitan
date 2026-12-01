@@ -232,6 +232,7 @@ def test_verifiers_worker_sends_muse_glimmer_renderer_config(
 
     worker = object.__new__(VerifiersRolloutWorker)
     worker._config = SimpleNamespace(connection_timeout_sec=5.0, renderer_multiplex=8)
+    worker._recorder_config = RolloutSampleRecorder.Config()
     worker._env_server_address = "tcp://127.0.0.1:1"
     worker._generation_server = SimpleNamespace(
         start=AsyncMock(), base_url="http://127.0.0.1:2/v1"
@@ -247,7 +248,6 @@ def test_verifiers_worker_sends_muse_glimmer_renderer_config(
             tokenizer_config=cast(HuggingFaceTokenizer.Config, None),
             renderer_config=config,
             hf_assets_path="muse-checkpoint",
-            rollout_recorder_config=RolloutSampleRecorder.Config(),
             dump_dir=str(tmp_path),
             worker_rank=0,
         )
@@ -318,7 +318,6 @@ def test_setup_spawns_workers_with_the_env_server_address_and_close_stops_the_wo
             tokenizer_config="tokenizer_config",
             renderer_config=from_renderers(Qwen3RendererConfig()),
             hf_assets_path="hf_assets_path",
-            rollout_recorder_config=RolloutSampleRecorder.Config(),
             dump_dir="dump_dir",
         )
         await rollouter.close()

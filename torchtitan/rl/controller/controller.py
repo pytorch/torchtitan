@@ -130,7 +130,6 @@ from torchtitan.rl.generator.mooncake_master import start_master
 from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import RolloutGroup
-from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
 from torchtitan.rl.rollout.rollouter import Rollouter
 from torchtitan.rl.rollout.types import Completion, GenerateFn, ReleaseSessionFn
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
@@ -359,13 +358,6 @@ class Controller(Configurable):
         renderer: RendererConfig
         """The model's chat template; renders messages to token ids and parses completions
         back. E.g. `from_renderers(Qwen3RendererConfig(enable_thinking=False))`."""
-
-        rollout_recorder: RolloutSampleRecorder.Config = field(
-            default_factory=RolloutSampleRecorder.Config
-        )
-        """JSONL recorder to save sampled rollouts to disk for further inspection and debugging. Each
-        rollout worker records the groups it runs to its own file under `dump_folder`, e.g.
-        `rollout_samples.rank_3.jsonl`."""
 
         trainer: Trainer.Config
         """Trainer config. Controls the trainer model, optimizer, training, parallelism."""
@@ -855,7 +847,6 @@ class Controller(Configurable):
                 tokenizer_config=config.tokenizer,
                 renderer_config=config.renderer,
                 hf_assets_path=config.hf_assets_path,
-                rollout_recorder_config=config.rollout_recorder,
                 dump_dir=config.dump_folder,
                 vision_processor_config=config.vision_processor,
             )

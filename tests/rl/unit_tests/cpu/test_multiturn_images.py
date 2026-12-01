@@ -35,6 +35,7 @@ from torchtitan.models.qwen3_5.renderer import (
 from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.rollout import RolloutStatus
 from torchtitan.rl.rollout.message_env import MessageEnvInitOutput, MessageEnvStepOutput
+from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
 from torchtitan.rl.rollout.rollouter import MessageEnvRolloutWorker
 from torchtitan.rl.rollout.token_env import TokenEnv
 from torchtitan.rl.rollout.types import Completion
@@ -177,6 +178,7 @@ def test_rollout_keeps_each_image_on_its_placeholders(
             message_env=None,
             token_env=None,
             advantage=_Config(None),
+            recorder=RolloutSampleRecorder.Config(),
             rdma_min_image_bytes=None,
         )
     )
