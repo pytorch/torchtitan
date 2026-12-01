@@ -420,10 +420,12 @@ class NaViTEncoder(Module):
         global_slens = _annotate_vision_activation_type(global_slens)
         with spmd.no_typecheck():
             full_attention_mask = create_block_diagonal_varlen_metadata(
-                global_slens, max(all_global_slens)
+                global_slens, max_segment_length=max(all_global_slens)
             )
             sparse_attention_mask = (
-                create_block_diagonal_varlen_metadata(sp_slens_cat, max_window_tokens)
+                create_block_diagonal_varlen_metadata(
+                    sp_slens_cat, max_segment_length=max_window_tokens
+                )
                 if sp_slens_cat is not None
                 else None
             )

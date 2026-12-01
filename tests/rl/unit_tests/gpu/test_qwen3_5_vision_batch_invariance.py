@@ -22,9 +22,10 @@ def test_vision_features_do_not_depend_on_the_pack(monkeypatch):
     same encoded alone and packed with other items, in any order.
 
     The trainer and the generator pack different images together, so RL needs
-    this. Varlen attention starts its tiles at each frame; FlexInnerAttention's
-    tiles start at the packed sequence's start, so the features would change
-    with the patches packed before the item.
+    this. Varlen attention runs each frame as its own sequence; FlexInnerAttention
+    splits the whole packed sequence into 128-patch blocks from its start, so an
+    item's blocks, and its features, would change with the patches packed before
+    it.
     """
     # Pins num_splits=1 in the varlen kernel, as batch-invariant mode does.
     monkeypatch.setattr(attention_module, "is_in_batch_invariant_mode", lambda: True)

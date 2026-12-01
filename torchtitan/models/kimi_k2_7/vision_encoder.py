@@ -357,6 +357,9 @@ class MoonViTEncoder(Module):
 
         # BlockMask creation and use in FlexInnerAttention are blackboxed from
         # typechecking.
+        # TODO: use varlen attention, as the Qwen3.5 encoder does (#6360). Flex
+        # splits the pack into blocks from its start, so in batch-invariant mode
+        # an item's features depend on the items packed before it.
         with spmd.no_typecheck():
             attention_mask = create_block_diagonal_mask(
                 segment_lengths,

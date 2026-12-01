@@ -236,9 +236,10 @@ class PatchMerger(Module):
 class Qwen35VisionEncoder(Module):
     """Qwen3.5 Vision Encoder with varlen attention.
 
-    Processes visual items as one packed patch sequence. Varlen attention starts
-    its tiles at each frame, so an item's features do not depend on the items
-    packed with it, as batch-invariant mode requires.
+    Processes visual items as one packed patch sequence. Varlen attention runs
+    each frame as its own sequence (offsets from ``cu_seqlens``), so an item's
+    features do not depend on the items packed before it, as batch-invariant
+    mode requires.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -378,7 +379,9 @@ class Qwen35VisionEncoder(Module):
         # so every per-item loop below builds shapes without a device sync.
         grids = grid_thw.tolist()  # [[t, h, w], ...]
         segment_lengths = torch.repeat_interleave(
-            grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]
+            grid_thw[:, 1] * grid_thw[:, 2],
+            grid_thw[:, 0],
+            output_size=sum(t for t, _, _ in grids),
         )
         total_tokens = pixel_values.shape[0]
         expected_tokens = sum(t * h * w for t, h, w in grids)
@@ -395,7 +398,7 @@ class Qwen35VisionEncoder(Module):
         # Attention metadata creation is blackboxed from typechecking.
         with spmd.no_typecheck():
             attention_mask = create_block_diagonal_varlen_metadata(
-                segment_lengths, max(h * w for _, h, w in grids)
+                segment_lengths, max_segment_length=max(h * w for _, h, w in grids)
             )
 
         for layer in self.layers.values():

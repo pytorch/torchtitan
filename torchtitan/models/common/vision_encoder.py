@@ -73,7 +73,7 @@ def create_block_diagonal_mask(
 
 
 def create_block_diagonal_varlen_metadata(
-    segment_lengths: torch.Tensor, max_segment_length: int
+    segment_lengths: torch.Tensor, *, max_segment_length: int
 ) -> VarlenAttentionMetadata:
     """Varlen metadata for full attention within each contiguous packed segment."""
     cu_seqlens = F.pad(torch.cumsum(segment_lengths, 0, dtype=torch.int32), (1, 0))
