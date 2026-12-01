@@ -41,8 +41,8 @@ from torchtitan.experiments.graph_trainer.common_utils import (
     _MODULE_FQN,
     _NOT_IN_LAYERS,
     collect_forward_recompute_regions,
-    RECOMPUTE_REGION,
     matches_module_fqn_pattern,
+    RECOMPUTE_REGION,
 )
 from torchtitan.experiments.graph_trainer.cpu_offload import (
     tag_all_offloadable_activations,

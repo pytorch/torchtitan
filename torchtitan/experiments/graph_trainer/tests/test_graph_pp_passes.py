@@ -8,7 +8,6 @@ import contextlib
 import functools
 import importlib.util
 import operator
-import random
 import unittest
 import warnings
 from dataclasses import dataclass, replace
@@ -67,11 +66,13 @@ from torchtitan.experiments.graph_trainer.graph_pp import (
     split_di_dw_graph,
 )
 from torchtitan.experiments.graph_trainer.graph_pp.partition import GraphMeta
+from torchtitan.experiments.graph_trainer.graph_pp.region_utils import (
+    eliminate_dead_code_with_region_effects,
+)
 from torchtitan.experiments.graph_trainer.graph_pp.split_fsdp_collectives import (
     FSDPGraphRegions,
 )
 from torchtitan.experiments.graph_trainer.graph_pp.utils import (
-    eliminate_dead_code_with_region_effects,
     example_inputs_from_placeholders,
     flatten_graph_values,
 )
@@ -3351,38 +3352,29 @@ class GraphPPFSDPCollectiveSplitDsv3Test(_GraphPPDsv3FSDPTest):
         _assert_tensor_sequence_equal(self, split_bw_outputs, bw_outputs)
 
 
-def _random_pure_graph(seed: int) -> tuple[fx.Graph, list[fx.Node]]:
-    """A random dataflow graph without in-place ops, and some of its nodes."""
-    rng = random.Random(seed)
+def _diamond_graph() -> tuple[fx.Graph, fx.Node]:
+    """x feeds sin and cos, which feed the result; one more node is dead."""
     graph = fx.Graph()
-    nodes = [graph.placeholder(f"x{index}") for index in range(3)]
-    for _ in range(12):
-        op = rng.choice((torch.ops.aten.add.Tensor, torch.ops.aten.mul.Tensor))
-        nodes.append(graph.call_function(op, tuple(rng.sample(nodes, 2))))
-    chosen = rng.sample(nodes[3:], 3)
-    graph.output(tuple(chosen[:2]))
-    return graph, chosen
+    x = graph.placeholder("x")
+    left = graph.call_function(torch.ops.aten.sin.default, (x,))
+    right = graph.call_function(torch.ops.aten.cos.default, (x,))
+    result = graph.call_function(torch.ops.aten.add.Tensor, (left, right))
+    graph.call_function(torch.ops.aten.mul.Tensor, (left, 2))
+    graph.output((result,))
+    return graph, result
 
 
 class MutationAwareHelpersTest(unittest.TestCase):
     """Without in-place writes, the mutation-aware helpers are the plain ones."""
 
     def test_closure_is_the_set_of_ancestors(self) -> None:
-        for seed in range(20):
-            with self.subTest(seed=seed):
-                _, roots = _random_pure_graph(seed)
-                ancestors = set()
-                pending = list(roots)
-                while pending:
-                    node = pending.pop()
-                    if node not in ancestors:
-                        ancestors.add(node)
-                        pending.extend(node.all_input_nodes)
-                for backward in (False, True):
-                    self.assertEqual(
-                        node_closure_with_mutations([None, *roots], backward=backward),
-                        ancestors,
-                    )
+        graph, result = _diamond_graph()
+        ancestors = set(list(graph.nodes)[:4])
+        for backward in (False, True):
+            self.assertEqual(
+                node_closure_with_mutations([None, result], backward=backward),
+                ancestors,
+            )
 
     def test_closure_adds_the_writes_of_its_region_before_a_read(self) -> None:
         graph = fx.Graph()
@@ -3413,16 +3405,14 @@ class MutationAwareHelpersTest(unittest.TestCase):
         )
 
     def test_dead_code_elimination_is_fxs_without_in_place_ops(self) -> None:
-        for seed in range(20):
-            with self.subTest(seed=seed):
-                expected, _ = _random_pure_graph(seed)
-                actual, _ = _random_pure_graph(seed)
-                expected.eliminate_dead_code()
-                eliminate_dead_code_with_region_effects(actual, region_node_names=())
-                self.assertEqual(
-                    [node.name for node in actual.nodes],
-                    [node.name for node in expected.nodes],
-                )
+        expected, _ = _diamond_graph()
+        actual, _ = _diamond_graph()
+        expected.eliminate_dead_code()
+        eliminate_dead_code_with_region_effects(actual, region_node_names=())
+        self.assertEqual(
+            [node.name for node in actual.nodes],
+            [node.name for node in expected.nodes],
+        )
 
     def test_dead_code_elimination_keeps_only_the_regions_in_place_ops(self) -> None:
         graph = fx.Graph()

@@ -23,8 +23,10 @@ from torch.fx.experimental.symbolic_shapes import (
 )
 
 from torchtitan.experiments.graph_trainer.debug_utils import tlparse_log_graph_pass
-from torchtitan.experiments.graph_trainer.graph_pp.utils import (
+from torchtitan.experiments.graph_trainer.graph_pp.region_utils import (
     eliminate_dead_code_with_region_effects,
+)
+from torchtitan.experiments.graph_trainer.graph_pp.utils import (
     is_fake_tensor_node,
     output_names,
     placeholder_names,

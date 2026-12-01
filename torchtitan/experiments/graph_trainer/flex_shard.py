@@ -37,7 +37,10 @@ from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext, utils as dist_utils
 from torchtitan.distributed.flex_shard_backend import flex_shard_grad_norm
-from torchtitan.distributed.fsdp import linear_param_shard_placements
+from torchtitan.distributed.fsdp import (
+    get_fsdp_reshard_after_forward_policy,
+    linear_param_shard_placements,
+)
 from torchtitan.distributed.sharding_backend import ShardingBackend
 from torchtitan.distributed.spmd_types import spmd_axes
 from torchtitan.experiments.graph_trainer.common_utils import (
@@ -47,8 +50,9 @@ from torchtitan.experiments.graph_trainer.common_utils import (
 from torchtitan.experiments.graph_trainer.flex_shard_passes import (
     deduplicate_flex_shard_unshard_pass,
     flex_shard_fsdp_scheduling,
+    flex_shard_save_nodes,
     get_flex_shard_graph_regions,
-    prepare_flex_shard_recompute,
+    mark_flex_shard_unshard_recompute_regions_pass,
 )
 from torchtitan.experiments.graph_trainer.fsdp_strategy import FsdpGraphStrategy
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
@@ -75,7 +79,12 @@ def _ep_group(
 ) -> ProcessGroup | None:
     """The EP group, if ``layout`` splits a parameter across EP."""
     ep_mesh = parallelism_context.get_optional_mesh("ep")
-    if ep_mesh is None or not isinstance(layout.local_type.get("ep"), spmd.Shard):
+    if ep_mesh is None:
+        return None
+    if not isinstance(layout.local_type.get("ep"), spmd.Shard) and not any(
+        axes == "ep" or isinstance(axes, tuple) and "ep" in axes
+        for axes in layout.partition_spec or ()
+    ):
         return None
     return ep_mesh.get_group("ep")
 
@@ -407,13 +416,7 @@ class FlexShardStrategy(FsdpGraphStrategy):
     """FlexShard: plain local shards, whose traced collectives carry annotations."""
 
     def apply_to_model(self, model, *, parallelism_context, precision, parallelism):
-        backend = parallelism_context.sharding_backend
-        if not isinstance(backend, GraphTrainerFlexShardBackend):
-            raise ValueError(
-                "FlexShard needs a ParallelismContext built with "
-                f"GraphTrainerFlexShardBackend, got {type(backend).__name__}."
-            )
-        backend.apply_to_decoder(
+        parallelism_context.sharding_backend.apply_to_decoder(
             model,
             parallelism_context=parallelism_context,
             precision=precision,
@@ -445,9 +448,15 @@ class FlexShardStrategy(FsdpGraphStrategy):
         )
 
     def prepare_memory_policy(self, gm, *, policy_fn, parallelism, save_unshards):
-        return prepare_flex_shard_recompute(
-            gm, policy_fn=policy_fn, parallelism=parallelism
+        reshard_after_forward = get_fsdp_reshard_after_forward_policy(
+            parallelism.fsdp_reshard_after_forward,
+            pp_enabled=parallelism.pipeline_parallel_degree > 1,
         )
+        if policy_fn is not None:
+            mark_flex_shard_unshard_recompute_regions_pass(
+                gm, policy_fn=policy_fn, strict=reshard_after_forward
+            )
+        return flex_shard_save_nodes(gm, reshard_after_forward=reshard_after_forward)
 
     def validate_config(self, compile_config: "GraphTrainerCompileConfig") -> None:
         policy = compile_config.memory_policy

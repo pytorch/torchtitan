@@ -56,6 +56,7 @@ jobs:
 
           USE_CPP=0 uv pip install --pre -r .github/requirements-torchao.txt \
             --index-url https://download.pytorch.org/whl/nightly/cu130
+          uv pip install --no-deps -r .github/requirements-flex-shard.txt
           uv pip install "flash-attn-4[cu13]>=4.0.0b31"
           uv pip install \
             "git+https://github.com/meta-pytorch/dist_moe.git@main"
@@ -71,6 +72,9 @@ jobs:
 
           NCCL_NVLS_ENABLE=0 pytest \
             torchtitan/experiments/graph_trainer/tests/test_numerics.py::TestDistMoePipelineNumerics \
+            -v
+          NCCL_NVLS_ENABLE=0 pytest \
+            torchtitan/experiments/graph_trainer/tests/test_bitwise_deterministic.py::TestGptOssBitwiseDeterministic \
             -v
 
           rm -rf "$RUNNER_TEMP/artifacts-to-be-uploaded/graph_trainer_b200"/*/checkpoint

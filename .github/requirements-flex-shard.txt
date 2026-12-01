@@ -1,0 +1,3 @@
+# GraphTrainer needs the make_fx tracing hooks and collective annotations in
+# this revision; they are not yet on FlexShard main.
+flex-shard @ git+https://github.com/meta-pytorch/flex_shard.git@bf65f3808dc11b00244c2b544d352bdce3f1d586

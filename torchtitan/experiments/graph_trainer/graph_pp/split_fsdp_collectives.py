@@ -23,14 +23,16 @@ from torchtitan.experiments.graph_trainer.fsdp_patterns import (
     find_fsdp_unshard_outputs_by_param,
     is_all_gather_into_tensor,
 )
+from torchtitan.experiments.graph_trainer.graph_pp.region_utils import (
+    eliminate_dead_code_with_region_effects,
+    remove_region_side_effect_outputs,
+    set_flat_graph_outputs,
+)
 from torchtitan.experiments.graph_trainer.graph_pp.utils import (
     allow_fx_graph_extraction_of_side_effectful_ops,
-    eliminate_dead_code_with_region_effects,
     graph_outputs,
     output_names,
     placeholder_names,
-    remove_region_side_effect_outputs,
-    set_flat_graph_outputs,
     unique_in_order,
 )
 

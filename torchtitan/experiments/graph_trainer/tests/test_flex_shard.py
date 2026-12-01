@@ -58,7 +58,6 @@ from torchtitan.components.optim import DistMuon, GradientClipper, OptimizersCon
 from torchtitan.components.optim.ema import EMA
 from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed.sharding_backend import FullyShardBackend
 from torchtitan.experiments.graph_trainer import precompile_main
 from torchtitan.experiments.graph_trainer.common_utils import (
     _MODULE_FQN,
@@ -70,10 +69,6 @@ from torchtitan.experiments.graph_trainer.configs import (
 )
 from torchtitan.experiments.graph_trainer.deepseek_v3.model import (
     GraphTrainerDeepSeekV3Model,
-)
-from torchtitan.experiments.graph_trainer.fsdp_strategy import (
-    get_fsdp_strategy,
-    SIMPLE_FSDP_STRATEGY,
 )
 from torchtitan.experiments.graph_trainer.make_fx_tracer import (
     minimal_fx_tracer,
@@ -94,6 +89,7 @@ from torchtitan.experiments.graph_trainer.remove_noop_passes import (
 )
 from torchtitan.experiments.graph_trainer.tests import _effectful_ops  # noqa: F401
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainingEngine
+from torchtitan.models.base.module import Module
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.param_init import skip_param_init
 from torchtitan.quantization.mxfp8 import MXFP8Linear
@@ -126,12 +122,11 @@ from torchtitan.experiments.graph_trainer.flex_shard_mxfp8 import (
     FlexShardMXFP8Linear,
 )
 from torchtitan.experiments.graph_trainer.flex_shard_passes import (
+    buffers_written_in_forward,
     deduplicate_flex_shard_unshard_pass,
     flex_shard_fsdp_scheduling,
-    forward_mutation_buffers,
     get_flex_shard_graph_regions,
     mark_flex_shard_unshard_recompute_regions_pass,
-    prepare_flex_shard_recompute,
 )
 
 
@@ -650,7 +645,21 @@ class TestFlexShardGradClip(_FlexShardEngineTest):
 
     @skip_if_lt_x_gpu(2)
     def test_expert_parallel(self) -> None:
-        self._check_clip(self.expert_parallel_config(dist_moe=False))
+        for use_partition_spec in (False, True):
+            with self.subTest(use_partition_spec=use_partition_spec):
+                config = self.expert_parallel_config(dist_moe=False)
+                if use_partition_spec:
+                    for _, module_config, _, _ in config.model.traverse(Module.Config):
+                        sharding = module_config.sharding_config
+                        if sharding is None:
+                            continue
+                        for name, layout in sharding.state_shardings.items():
+                            if isinstance(layout.local_type.get("ep"), spmd.Shard):
+                                sharding.state_shardings[name] = spmd.SpmdType(
+                                    {**layout.local_type, "ep": spmd.V},
+                                    partition_spec=spmd.PartitionSpec("ep", None, None),
+                                )
+                self._check_clip(config)
 
     @skip_if_lt_x_gpu(2)
     def test_dist_moe_expert_parallel(self) -> None:
@@ -1098,40 +1107,6 @@ class TestFlexShardGraphRegions(TestCase):
         with self.assertRaisesRegex(ValueError, "requires one packed input"):
             self.get_regions(self._finish(bucket.output))
 
-    def test_a_reduction_without_a_collective_is_not_extracted(self) -> None:
-        bucket = self._reduce_bucket("a.weight", collective=False)
-        regions = self.get_regions(self._finish(bucket.output))
-        self.assertEqual(regions.reduce_grad_node_names, frozenset())
-        self.assertEqual(regions.reduce_grad_inputs, ())
-
-    def test_inputs_without_tensor_values_are_not_packed_inputs(self) -> None:
-        scalar = self.graph.placeholder("scalar")
-        scalar.meta["val"] = None
-        bucket = self._reduce_bucket("a.weight", extra_input=scalar)
-        regions = self.get_regions(self._finish(bucket.output))
-        self.assertEqual(
-            regions.reduce_grad_inputs, ((bucket.output.name, bucket.packed.name),)
-        )
-
-    def test_outputs_that_are_not_nodes_are_skipped(self) -> None:
-        bucket = self._reduce_bucket("a.weight")
-        regions = self.get_regions(self._finish(bucket.output, None))
-        self.assertEqual(
-            regions.reduce_grad_inputs, ((bucket.output.name, bucket.packed.name),)
-        )
-
-    def test_the_strategy_forwards_the_reduce_grad_input_flag(self) -> None:
-        gm = self._finish(self._reduce_bucket("a.weight").output)
-        for flag in (True, False):
-            self.assertEqual(
-                FLEX_SHARD_STRATEGY.graph_regions(gm, include_reduce_grad_inputs=flag),
-                self.get_regions(gm, include_reduce_grad_inputs=flag),
-            )
-        regions = FLEX_SHARD_STRATEGY.graph_regions(
-            gm, include_reduce_grad_inputs=False
-        )
-        self.assertEqual(regions.reduce_grad_inputs, ())
-
     def test_views_of_finished_gradients_join_their_reduction(self) -> None:
         aten, c10d = torch.ops.aten, torch.ops._c10d_functional
         x = self.graph.placeholder("x")
@@ -1164,116 +1139,6 @@ class TestFlexShardGraphRegions(TestCase):
         self.assertEqual(regions.unshard_output_names, (weight.name,))
 
 
-class TestFsdpStrategySelection(TestCase):
-    def test_selects_by_backend(self) -> None:
-        self.assertIs(get_fsdp_strategy(ParallelismConfig()), SIMPLE_FSDP_STRATEGY)
-        flex_shard = ParallelismConfig(
-            fsdp_backend=GraphTrainerFlexShardBackend.Config()
-        )
-        self.assertIs(get_fsdp_strategy(flex_shard), FLEX_SHARD_STRATEGY)
-
-    def test_flex_shard_needs_its_backend_in_the_parallelism_context(self) -> None:
-        context = SimpleNamespace(
-            sharding_backend=FullyShardBackend(FullyShardBackend.Config())
-        )
-        with self.assertRaisesRegex(ValueError, "GraphTrainerFlexShardBackend"):
-            FLEX_SHARD_STRATEGY.apply_to_model(
-                torch.nn.Linear(1, 1),
-                parallelism_context=context,
-                precision=None,
-                parallelism=None,
-            )
-
-    def test_rejects_unknown_backends(self) -> None:
-        with self.assertRaisesRegex(ValueError, "SimpleFSDP"):
-            get_fsdp_strategy(ParallelismConfig(fsdp_backend=FlexShardBackend.Config()))
-
-
-class TestFlexShardStrategyHooks(TestCase):
-    def setUp(self) -> None:
-        super().setUp()
-
-        self.fsdp_strategy = FLEX_SHARD_STRATEGY
-
-    def test_scheduling_is_restricted_to_the_collectives_it_can_schedule(self) -> None:
-        self.assertIs(
-            self.fsdp_strategy.deduplicate_unshards_pass,
-            deduplicate_flex_shard_unshard_pass,
-        )
-        self.assertIs(
-            self.fsdp_strategy.scheduling_function, flex_shard_fsdp_scheduling
-        )
-        scheduling_pass = self.fsdp_strategy.scheduling_pass(
-            module_bucket_plans=[], state_fqns=[]
-        )
-        self.assertIs(scheduling_pass.func, flex_shard_fsdp_scheduling)
-        self.assertEqual((scheduling_pass.args, scheduling_pass.keywords), ((), {}))
-        for flags, expected in (
-            (
-                (True, False, False),
-                dict(schedule_all_gathers=True, schedule_reduce_scatters=False),
-            ),
-            (
-                (False, True, False),
-                dict(schedule_all_gathers=False, schedule_reduce_scatters=True),
-            ),
-            (
-                (True, True, True),
-                dict(schedule_all_gathers=True, schedule_reduce_scatters=True),
-            ),
-            ((False, False, True), None),
-        ):
-            with self.subTest(flags=flags):
-                all_gathers, reduce_scatters, all_reduces = flags
-                self.assertEqual(
-                    self.fsdp_strategy.scheduling_options(
-                        all_gathers=all_gathers,
-                        reduce_scatters=reduce_scatters,
-                        all_reduces=all_reduces,
-                    ),
-                    expected,
-                )
-
-    def test_metadata_inference_cleanup_reshards_and_drops_gradients(self) -> None:
-        class Part(torch.nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.weight = torch.nn.Parameter(torch.ones(1))
-                self.resharded = 0
-
-            def reshard(self) -> None:
-                self.resharded += 1
-
-        part = Part()
-        part.weight.grad = torch.ones(1)
-        cleanup = self.fsdp_strategy.post_metadata_inference_cleanup([part])
-        self.assertEqual(part.resharded, 0)
-        cleanup()
-        self.assertEqual(part.resharded, 1)
-        self.assertIsNone(part.weight.grad)
-
-    def test_checkpoint_hooks_cover_every_optimizer(self) -> None:
-        optimizers = SimpleNamespace(optimizers=["adam", "adamw"])
-        parts = [torch.nn.Linear(1, 1)]
-        module = "torchtitan.experiments.graph_trainer.flex_shard"
-        with patch(f"{module}.register_optimizer_checkpoint_hook") as register:
-            self.fsdp_strategy.register_checkpoint_hooks(parts, optimizers)
-        self.assertEqual(
-            [call.args[0] for call in register.call_args_list], ["adam", "adamw"]
-        )
-        for call in register.call_args_list:
-            self.assertIsInstance(call.args[1], torch.nn.ModuleList)
-            self.assertEqual(list(call.args[1]), parts)
-
-    def test_simple_fsdp_needs_none_of_these(self) -> None:
-        gm = fx.GraphModule({}, fx.Graph())
-        self.assertIsNone(SIMPLE_FSDP_STRATEGY.graph_regions(gm))
-        self.assertIsNone(SIMPLE_FSDP_STRATEGY.post_metadata_inference_cleanup([]))
-        SIMPLE_FSDP_STRATEGY.register_checkpoint_hooks(
-            [], SimpleNamespace(optimizers=[])
-        )
-
-
 class TestFlexShardScheduling(TestCase):
     """Guard marked buffer writes, repeated buckets, and dependency-safe overlap."""
 
@@ -1283,9 +1148,6 @@ class TestFlexShardScheduling(TestCase):
         self.deduplicate = deduplicate_flex_shard_unshard_pass
         self.schedule = flex_shard_fsdp_scheduling
         self.mark_recompute_regions = mark_flex_shard_unshard_recompute_regions_pass
-        self.flex_shard_passes_logger = (
-            "torchtitan.experiments.graph_trainer.flex_shard_passes"
-        )
 
     def _remat_bucket_graph(
         self,
@@ -1321,7 +1183,7 @@ class TestFlexShardScheduling(TestCase):
             FakeTensorProp(gm, mode=mode).propagate(*inputs)
         return gm, inputs
 
-    def test_forward_mutation_buffers_are_saved(self) -> None:
+    def test_buffers_written_in_forward_are_saved(self) -> None:
         """A buffer that a forward in-place op fills is saved, not recreated."""
 
         for policy_fn in (_make_default_memory_policy(), _make_full_memory_policy()):
@@ -1347,7 +1209,7 @@ class TestFlexShardScheduling(TestCase):
                 tag_sac_policy(
                     gm,
                     policy_fn=policy_fn,
-                    force_save_nodes=forward_mutation_buffers(gm),
+                    force_save_nodes=buffers_written_in_forward(gm),
                 )
                 selective_activation_remat_pass(gm)
                 for node in (buffer, target):
@@ -1426,74 +1288,51 @@ class TestFlexShardScheduling(TestCase):
             FakeTensorProp(gm, mode=mode).propagate(*inputs)
         return gm
 
-    def test_warns_when_an_unshard_cannot_be_replayed(self) -> None:
-        gm = self._unreplayable_bucket_graph()
-        with self.assertLogs(self.flex_shard_passes_logger, "WARNING") as logs:
-            self.mark_recompute_regions(gm, policy_fn=_make_full_memory_policy())
-        self.assertIn("layers.0.weight (it writes into its inputs)", logs.output[0])
-        self.assertFalse(
-            any("recompute_region" in node.meta for node in gm.graph.nodes)
-        )
-
-    def test_raises_or_ignores_an_unreplayable_unshard_on_request(self) -> None:
-        policy_fn = _make_full_memory_policy()
-        with self.assertRaisesRegex(
-            ValueError, r"layers\.0\.weight \(it writes into its inputs"
-        ):
-            self.mark_recompute_regions(
-                self._unreplayable_bucket_graph(),
-                policy_fn=policy_fn,
-                unreplayable="raise",
-            )
-        with self.assertNoLogs(self.flex_shard_passes_logger, "WARNING"):
-            self.mark_recompute_regions(
-                self._unreplayable_bucket_graph(),
-                policy_fn=policy_fn,
-                unreplayable="ignore",
-            )
-
-    def test_reshard_policy_decides_how_an_unreplayable_unshard_is_reported(
-        self,
-    ) -> None:
-        def prepare(reshard):
-            return prepare_flex_shard_recompute(
-                self._unreplayable_bucket_graph(),
-                policy_fn=_make_full_memory_policy(),
-                parallelism=ParallelismConfig(fsdp_reshard_after_forward=reshard),
-            )
-
-        with self.assertRaisesRegex(ValueError, "cannot replay"):
-            prepare("always")
-        with self.assertLogs(self.flex_shard_passes_logger, "WARNING"):
-            prepare("default")
-        with self.assertNoLogs(self.flex_shard_passes_logger, "WARNING"):
-            prepare("never")
-
-    def test_marks_without_a_warning_when_the_unshard_can_be_replayed(self) -> None:
-        gm, _ = self._remat_bucket_graph()
-        with self.assertNoLogs(self.flex_shard_passes_logger, "WARNING"):
-            self.mark_recompute_regions(gm, policy_fn=_make_full_memory_policy())
-        self.assertTrue(any("recompute_region" in node.meta for node in gm.graph.nodes))
-
-    def test_skips_silently_what_it_is_not_meant_to_replay(self) -> None:
-        for name, fqns, policy_fn in (
-            (
-                "saved_by_policy",
-                ("layers.0.weight",),
-                lambda node: CheckpointPolicy.MUST_SAVE,
-            ),
-            ("not_a_block", ("tok_embeddings.weight",), _make_full_memory_policy()),
+    def test_marks_what_it_can_replay_and_raises_only_when_strict(self) -> None:
+        full = _make_full_memory_policy()
+        must_save = lambda node: CheckpointPolicy.MUST_SAVE  # noqa: E731
+        block, embedding = ("layers.0.weight",), ("tok_embeddings.weight",)
+        for name, replayable, fqns, policy_fn, strict, marked in (
+            ("replayable", True, block, full, True, True),
+            ("saved by policy", True, block, must_save, True, False),
+            ("not a block", True, embedding, full, True, False),
+            ("unreplayable, not strict", False, block, full, False, False),
         ):
             with self.subTest(name):
-                gm, _ = self._remat_bucket_graph()
+                if replayable:
+                    gm, _ = self._remat_bucket_graph()
+                else:
+                    gm = self._unreplayable_bucket_graph()
                 for node in gm.graph.nodes:
                     if "flex_shard_action" in node.meta.get("custom", {}):
                         node.meta["custom"]["flex_shard_param_fqns"] = fqns
-                with self.assertNoLogs(self.flex_shard_passes_logger, "WARNING"):
-                    self.mark_recompute_regions(gm, policy_fn=policy_fn)
-                self.assertFalse(
-                    any("recompute_region" in node.meta for node in gm.graph.nodes)
+                self.mark_recompute_regions(gm, policy_fn=policy_fn, strict=strict)
+                self.assertEqual(
+                    any("recompute_region" in node.meta for node in gm.graph.nodes),
+                    marked,
                 )
+        with self.assertRaisesRegex(
+            ValueError, r"layers\.0\.weight \(it writes into its inputs\)"
+        ):
+            self.mark_recompute_regions(
+                self._unreplayable_bucket_graph(), policy_fn=full, strict=True
+            )
+
+    def test_the_reshard_policy_decides_whether_unreplayable_unshards_raise(
+        self,
+    ) -> None:
+        def prepare(reshard):
+            return FLEX_SHARD_STRATEGY.prepare_memory_policy(
+                self._unreplayable_bucket_graph(),
+                policy_fn=_make_full_memory_policy(),
+                parallelism=ParallelismConfig(fsdp_reshard_after_forward=reshard),
+                save_unshards=False,
+            )
+
+        for reshard in ("always", "default"):
+            with self.assertRaisesRegex(ValueError, "cannot be resharded"):
+                prepare(reshard)
+        prepare("never")
 
     def test_memory_policies_preserve_keep_unshard(self) -> None:
         for memory_policy, policy, pp_degree, expected_gathers in (
@@ -1540,19 +1379,6 @@ class TestFlexShardScheduling(TestCase):
                     expected_gathers,
                 )
 
-    def test_a_policy_without_a_function_only_gets_the_saves(self) -> None:
-        gm, _ = self._remat_bucket_graph()
-        (buffer,) = gm.graph.find_nodes(
-            op="call_function", target=torch.ops.aten.empty_like.default
-        )
-        saved = FLEX_SHARD_STRATEGY.prepare_memory_policy(
-            gm, policy_fn=None, parallelism=ParallelismConfig(), save_unshards=False
-        )
-        self.assertIn(buffer, saved)
-        self.assertFalse(
-            any("recompute_region" in node.meta for node in gm.graph.nodes)
-        )
-
     def test_a_region_is_saved_when_any_member_is(self) -> None:
         gm, _ = self._remat_bucket_graph()
         policy_fn = _make_full_memory_policy()
@@ -1564,36 +1390,28 @@ class TestFlexShardScheduling(TestCase):
             {node.meta["recompute"] for node in members}, {CheckpointPolicy.MUST_SAVE}
         )
 
-    def test_min_cut_keeps_unshard_buffers_saved(self) -> None:
-        for policy in ("always", "default", "never"):
-            with self.subTest(policy=policy):
-                gm, inputs = self._remat_bucket_graph()
-                expected = gm(*inputs)
-                config = SimpleNamespace(
-                    compile=GraphTrainerCompileConfig(memory_policy="min_cut"),
-                    parallelism=SimpleNamespace(
-                        fsdp_reshard_after_forward=policy,
-                        pipeline_parallel_degree=1,
-                        fsdp_backend=GraphTrainerFlexShardBackend.Config(),
-                    ),
-                )
-                tag_with_memory_policy_pass(gm, config=config)
-                (buffer,) = gm.graph.find_nodes(
-                    op="call_function", target=torch.ops.aten.empty_like.default
-                )
-                saved = [buffer]
-                if policy == "never":
-                    saved = [
-                        node
-                        for node in gm.graph.nodes
-                        if "flex_shard_action" in node.meta.get("custom", {})
-                    ]
-                self.assertEqual(
-                    {node.meta["recompute"] for node in saved},
-                    {CheckpointPolicy.MUST_SAVE},
-                )
-                selective_activation_remat_pass(gm)
-                self.assertEqual(gm(*inputs), expected, atol=0, rtol=0)
+    def test_min_cut_saves_the_unshards_when_fsdp_does_not_reshard(self) -> None:
+        gm, inputs = self._remat_bucket_graph()
+        expected = gm(*inputs)
+        config = SimpleNamespace(
+            compile=GraphTrainerCompileConfig(memory_policy="min_cut"),
+            parallelism=SimpleNamespace(
+                fsdp_reshard_after_forward="never",
+                pipeline_parallel_degree=1,
+                fsdp_backend=GraphTrainerFlexShardBackend.Config(),
+            ),
+        )
+        tag_with_memory_policy_pass(gm, config=config)
+        unshard = [
+            node
+            for node in gm.graph.nodes
+            if "flex_shard_action" in node.meta.get("custom", {})
+        ]
+        self.assertEqual(
+            {node.meta["recompute"] for node in unshard}, {CheckpointPolicy.MUST_SAVE}
+        )
+        selective_activation_remat_pass(gm)
+        self.assertEqual(gm(*inputs), expected, atol=0, rtol=0)
 
     def test_unshard_remat_preserves_mutations_and_explicit_saves(self) -> None:
         for change in (

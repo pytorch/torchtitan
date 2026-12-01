@@ -185,6 +185,7 @@ class BitwiseDeterministicBase(unittest.TestCase):
             return {}
         attention_metadata = model._get_attention_metadata(
             self.positions,
+            padding_mask=torch.zeros_like(self.labels, dtype=torch.bool),
             max_num_documents=BATCH_SIZE,
         )
         return {"attention_metadata": attention_metadata}
@@ -854,6 +855,11 @@ class TestGptOssBitwiseDeterministic(BitwiseDeterministicBase):
     build_model_config = staticmethod(build_gpt_oss_model_config)
     model_flavor = "debugmodel"
     annotate_model = staticmethod(annotate_graph_trainer_model)
+
+    def setUp(self):
+        if self.attn_backend == "varlen" and not has_cuda_capability(10, 0):
+            self.skipTest("GPT-OSS varlen LSE backward requires FA4 on SM100")
+        super().setUp()
 
     def test_aot_fx_trace_vs_eager(self):
         """aot_fx_trace and eager produce bitwise identical losses and grads."""

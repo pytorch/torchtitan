@@ -4,7 +4,20 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""FX passes that schedule, deduplicate and recompute FlexShard's bucket collectives."""
+"""FX passes that schedule, deduplicate and recompute FlexShard's bucket collectives.
+
+flex_shard annotates every traced unshard and reduce-grad node with ``custom``
+metadata: its action, phase (prepare, execute or finish), parameter FQNs and
+mesh axes. This module derives three groupings from them:
+
+- A bucket region is the run of nodes that unshards or reduces one bucket
+  (``_collect_bucket_regions``). Dedupe, scheduling and GraphPP extraction reuse
+  or move whole regions.
+- A recompute region is an unshard region that SAC replays in backward as a unit
+  (``RECOMPUTE_REGION``, set by ``mark_flex_shard_unshard_recompute_regions_pass``).
+- A finish write is a view of a finished gradient bucket. It joins that bucket's
+  reduce-grad region.
+"""
 
 import copy
 import logging
@@ -26,10 +39,6 @@ from flex_shard import (
 from torch.utils._pytree import tree_leaves
 from torch.utils.checkpoint import _is_cacheable_effect, CheckpointPolicy
 
-from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed.fsdp import (
-    get_fsdp_reshard_after_forward_policy,
-)
 from torchtitan.experiments.graph_trainer.common_utils import (
     _is_backward_node,
     RECOMPUTE_REGION,
@@ -40,13 +49,13 @@ from torchtitan.experiments.graph_trainer.fsdp_patterns import (
     is_reduce_scatter_tensor,
     is_wait_tensor,
 )
+from torchtitan.experiments.graph_trainer.graph_pp.region_utils import (
+    has_users_outside_region,
+)
 from torchtitan.experiments.graph_trainer.graph_pp.split_fsdp_collectives import (
     FSDPGraphRegions,
 )
-from torchtitan.experiments.graph_trainer.graph_pp.utils import (
-    graph_outputs,
-    has_users_outside_region,
-)
+from torchtitan.experiments.graph_trainer.graph_pp.utils import graph_outputs
 from torchtitan.experiments.graph_trainer.mutation_utils import (
     base_tensor_for_mutation_target,
     mutation_target_nodes,
@@ -235,9 +244,11 @@ def _annotate_reduce_grad_finish_writes(graph: fx.Graph) -> None:
 def _collect_bucket_regions(
     graph: fx.Graph,
 ) -> defaultdict[tuple[Literal["unshard", "reduce_grad"], bool], list[list[fx.Node]]]:
+    """Group the annotated collective nodes into bucket regions.
+
+    Annotates views of finished gradient buckets first, so they join their region.
     """
-    Collect bucket regions based on fx nodes custom meta, propagated from flex_shard.
-    """
+    _annotate_reduce_grad_finish_writes(graph)
     buckets = defaultdict(list)
     region_key = None
     phase = None
@@ -323,14 +334,14 @@ def mark_flex_shard_unshard_recompute_regions_pass(
     example_inputs: tuple | None = None,
     *,
     policy_fn: Callable[[fx.Node], CheckpointPolicy],
-    unreplayable: Literal["ignore", "warn", "raise"] = "warn",
+    strict: bool = False,
 ) -> fx.GraphModule:
     """Mark fresh-storage unshards so SAC replays their initialization together.
 
     A transformer block's unshard that SAC cannot replay as a group stays
-    unmarked; ``forward_mutation_buffers`` then keeps its buffers saved, which
-    costs memory but not correctness. ``unreplayable`` says whether to ignore
-    such a block, log a warning about it, or raise.
+    unmarked, and its buffers stay saved for backward. That costs memory but not
+    correctness, unless ``strict`` asks for the buffers to be resharded, in which
+    case it raises.
 
     INPUT:
         gather          # Fetch parameter shards.
@@ -417,21 +428,19 @@ def mark_flex_shard_unshard_recompute_regions_pass(
                 node.meta["custom"] = dict(
                     node.meta["custom"], module_fqn=".".join(owner)
                 )
-        if blockers and unreplayable != "ignore":
-            message = (
-                "SAC cannot replay the unshard of these blocks as a group, so "
-                "their unsharded parameters stay saved for backward: "
+        if blockers and strict:
+            raise ValueError(
+                "SAC cannot replay the unshard of these blocks in backward, so they "
+                "cannot be resharded after forward. Set "
+                "parallelism.fsdp_reshard_after_forward='never' to keep them saved: "
                 + "; ".join(blockers)
             )
-            if unreplayable == "raise":
-                raise ValueError(message)
-            logger.warning("FlexShard: %s", message)
         module.graph.lint()
         module.recompile()
     return gm
 
 
-def forward_mutation_buffers(gm: fx.GraphModule) -> set[fx.Node]:
+def buffers_written_in_forward(gm: fx.GraphModule) -> set[fx.Node]:
     """Buffers that forward in-place ops outside a recompute region write.
 
     Remat could recreate such a buffer without the write. Backward must reuse
@@ -457,34 +466,15 @@ def forward_mutation_buffers(gm: fx.GraphModule) -> set[fx.Node]:
     return buffers
 
 
-def prepare_flex_shard_recompute(
-    gm: fx.GraphModule,
-    *,
-    policy_fn: Callable[[fx.Node], CheckpointPolicy] | None,
-    parallelism: ParallelismConfig,
+def flex_shard_save_nodes(
+    gm: fx.GraphModule, *, reshard_after_forward: bool
 ) -> set[fx.Node]:
-    """Mark fresh unshards; return the nodes SAC must save besides its policy.
+    """The nodes SAC must save besides its policy.
 
     Those are the buffers that forward in-place ops write and, when FSDP does not
-    reshard after forward, the unshards that microbatches reuse. A policy without
-    a per-node ``policy_fn``, like min-cut, gets the saves only: its unshards stay
-    unmarked, so their buffers stay saved.
+    reshard after forward, the unshards that microbatches reuse.
     """
-    reshard_after_forward = get_fsdp_reshard_after_forward_policy(
-        parallelism.fsdp_reshard_after_forward,
-        pp_enabled=parallelism.pipeline_parallel_degree > 1,
-    )
-    if not reshard_after_forward:
-        unreplayable = "ignore"
-    elif parallelism.fsdp_reshard_after_forward == "always":
-        unreplayable = "raise"
-    else:
-        unreplayable = "warn"
-    if policy_fn is not None:
-        mark_flex_shard_unshard_recompute_regions_pass(
-            gm, policy_fn=policy_fn, unreplayable=unreplayable
-        )
-    save = forward_mutation_buffers(gm)
+    save = buffers_written_in_forward(gm)
     if not reshard_after_forward:
         save.update(
             node
@@ -626,7 +616,6 @@ def get_flex_shard_graph_regions(
 ) -> FSDPGraphRegions:
     unshard_nodes = set()
     reduce_regions = []
-    _annotate_reduce_grad_finish_writes(gm.graph)
     for (action, backward), regions in _collect_bucket_regions(gm.graph).items():
         for region in regions:
             if action == "unshard" and not backward:
@@ -794,7 +783,6 @@ def flex_shard_fsdp_scheduling(
             for node in module.graph.nodes
         }
         writes = mutation_write_sets(module.graph, aliases)
-        _annotate_reduce_grad_finish_writes(module.graph)
         buckets = _collect_bucket_regions(module.graph)
         for (action, _), regions in buckets.items():
             if action not in collective_predicates:

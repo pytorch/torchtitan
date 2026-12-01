@@ -35,7 +35,6 @@ from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.sharding_backend import FullyShardBackend
 from torchtitan.experiments.graph_trainer.common_utils import (
-    RECOMPUTE_REGION,
     _EP_TOKEN_COUNT_EXCHANGE,
     _EP_TOKEN_COUNT_SYNC,
     _EP_TOKEN_EXCHANGE,
@@ -46,6 +45,7 @@ from torchtitan.experiments.graph_trainer.common_utils import (
     apply_simple_fsdp,
     get_default_transformer_block_buckets,
     get_simple_fsdp_mesh,
+    RECOMPUTE_REGION,
 )
 from torchtitan.experiments.graph_trainer.configs import (
     EpOverlapConfig,
