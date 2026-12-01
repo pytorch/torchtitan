@@ -63,7 +63,7 @@ from torchtitan.experiments.graph_trainer.tests._trainer_test_utils import (
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
 from torchtitan.models.common.attention import FlexInnerAttention
 from torchtitan.models.common.aux_loss import AuxLoss
-from torchtitan.tools.utils import has_cuda_capability
+from torchtitan.tools.utils import get_cuda_flash_attention_impl, has_cuda_capability
 from torchtitan.trainer import Trainer
 
 SEED = 42
@@ -854,6 +854,13 @@ class TestGptOssBitwiseDeterministic(BitwiseDeterministicBase):
     build_model_config = staticmethod(build_gpt_oss_model_config)
     model_flavor = "debugmodel"
     annotate_model = staticmethod(annotate_graph_trainer_model)
+
+    def setUp(self):
+        # Varlen raises when backpropagating through the sinks' lse without
+        # FA4. The flex subclass covers GPT-OSS on other hardware.
+        if self.attn_backend == "varlen" and get_cuda_flash_attention_impl() != "FA4":
+            self.skipTest("GPT-OSS varlen training needs FA4 (SM100)")
+        super().setUp()
 
     def test_aot_fx_trace_vs_eager(self):
         """aot_fx_trace and eager produce bitwise identical losses and grads."""
