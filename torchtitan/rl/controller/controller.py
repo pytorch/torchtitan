@@ -1633,7 +1633,8 @@ class Controller(Configurable):
         try:
             return await self._pull_model_state_dict(version, admit_next_groups=True)
         except Exception as error:
-            # A failed pull admits no groups, so no batch follows: hand the error to `_trainer_loop`, which waits for one.
+            # A failed pull admits no groups, so no batch follows, and a failed stop fails the run anyway:
+            # hand the error to `_trainer_loop`, which may be waiting for a batch.
             # A full queue means `_trainer_loop` already has its batch and raises when it awaits this task.
             if not training_batch_queue.full():
                 training_batch_queue.put_nowait(error)
