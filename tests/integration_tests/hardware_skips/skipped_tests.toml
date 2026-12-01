@@ -33,62 +33,62 @@ rocm = [
 
 xpu = [
   ###########################################################################################
-  # XPU support is in progress. intel/torch-xpu-ops#6022 adds Varlen forward support 
-  "default",                            
-  "2d_eager",                           
-  "2d_eager_no_sp",                     
-  "full_checkpoint",                    
-  "model_only_hf_checkpoint",           
-  "last_save_model_only_bf16",          
-  "pp_dp_1f1b",                         
-  "pp_tp_gpipe",                        
-  "ddp",                                
-  "hsdp",                               
-  "hsdp+tp",                            
-  "fsdp+cp",                            
-  "fsdp+cp_ulysses_varlen",             
-  "fsdp+tp+cp_ulysses_varlen",          
-  "fsdp+cp+varlen_attn",                
-  "fsdp+varlen_attn+per_op_sac",        
-  "fsdp_optimizer_accelerator_graph",   
-  "fsdp_per_group_accelerator_graph",   
-  "fsdp_deferred_gradient_reduction",   
-  "fsdp_reshard_always",                
-  "optional_checkpoint",                
-  "optimizer_bf16_states",              
-  "override_fused_swiglu",              
-  "cp_ulysses_varlen",                  
-  "gradient_accumulation",              
-  "shared_eval_accelerator_graph",      
-  "sdc_replay_accelerator_graph",       
-  "pp_1f1b",                            
+  # XPU support is in progress. intel/torch-xpu-ops#6022 adds Varlen forward support
+  "default",
+  "2d_eager",
+  "2d_eager_no_sp",
+  "full_checkpoint",
+  "model_only_hf_checkpoint",
+  "last_save_model_only_bf16",
+  "pp_dp_1f1b",
+  "pp_tp_gpipe",
+  "ddp",
+  "hsdp",
+  "hsdp+tp",
+  "fsdp+cp",
+  "fsdp+cp_ulysses_varlen",
+  "fsdp+tp+cp_ulysses_varlen",
+  "fsdp+cp+varlen_attn",
+  "fsdp+varlen_attn+per_op_sac",
+  "fsdp_optimizer_accelerator_graph",
+  "fsdp_per_group_accelerator_graph",
+  "fsdp_deferred_gradient_reduction",
+  "fsdp_reshard_always",
+  "optional_checkpoint",
+  "optimizer_bf16_states",
+  "override_fused_swiglu",
+  "cp_ulysses_varlen",
+  "gradient_accumulation",
+  "shared_eval_accelerator_graph",
+  "sdc_replay_accelerator_graph",
+  "pp_1f1b",
   ###########################################################################################
 
   ###########################################################################################
   # torch._grouped_mm XPU oneDNN regression, see pytorch/pytorch#205756
-  "pp_dp_tp",                           
+  "pp_dp_tp",
   "fsdp_pp_deferred_gradient_reduction",
   "fsdp_pp_optimizer_accelerator_graph",
-  "pp_looped_1f1b",                     
-  "pp_looped_zero_bubble",              
-  "pp_zbv",                             
-  "pp_custom_csv",                      
-  "lora",                               
+  "pp_looped_1f1b",
+  "pp_looped_zero_bubble",
+  "pp_zbv",
+  "pp_custom_csv",
+  "lora",
   ###########################################################################################
 
   ###########################################################################################
   # operator 'torchtitan::higher_precision_rms_norm' is not currently implemented for the XPU device
-  "override_higher_precision_rms_norm",         
-  "override_higher_precision_rms_norm_qk_norm", 
+  "override_higher_precision_rms_norm",
+  "override_higher_precision_rms_norm_qk_norm",
   ###########################################################################################
 
   ###########################################################################################
-  # XPU graph capture corrupts below tests, See https://github.com/pytorch/torchtitan/issues/6207 
-  "cp",                                  
-  "hsdp+cp_with_dp_shard",                
-  "validation_tp_cp_pp",                  
-  "fsdp+tp+cp",                          
-  "override_fused_swiglu_moe",           
+  # XPU graph capture corrupts below tests, See https://github.com/pytorch/torchtitan/issues/6207
+  "cp",
+  "hsdp+cp_with_dp_shard",
+  "validation_tp_cp_pp",
+  "fsdp+tp+cp",
+  "override_fused_swiglu_moe",
   ###########################################################################################
 
   ###########################################################################################

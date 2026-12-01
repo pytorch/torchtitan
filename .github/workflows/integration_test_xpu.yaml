@@ -3,10 +3,10 @@ name: Integration Tests (XPU)
 on:
   push:
     tags:
-      - ciflow/xpu/*    
+      - ciflow/xpu/*
     paths-ignore:
       - 'torchtitan/experiments/**'
- 
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_number || github.ref }}
   cancel-in-progress: true
@@ -18,7 +18,7 @@ permissions:
 jobs:
   set-matrix:
     # Skip scheduled runs on forks, where they would only fail and email the fork owner
-    if: github.repository_owner == 'pytorch' || github.event_name != 'schedule'  
+    if: github.repository_owner == 'pytorch' || github.event_name != 'schedule'
     uses: ./.github/workflows/set-matrix.yaml
     with:
       gpu-arch: xpu
@@ -29,7 +29,7 @@ jobs:
   # that reusable workflow, via calculate-docker-image) to the image PR2's
   # docker-builds.yml matrix entry builds and pushes to ECR; gpu-arch-type:
   # xpu routes it through the shared workflow's own setup-xpu@main /
-  # teardown-xpu@main steps for GPU_FLAG and runner setup. 
+  # teardown-xpu@main steps for GPU_FLAG and runner setup.
   # No XPU goldens exist yet, so numerics are exported
   # (EXPORT_RESULTS=true) and uploaded instead of compared.
   integration-real-pg:
