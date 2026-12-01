@@ -93,7 +93,7 @@ def test_cpu_receive_cleanup_preserves_lru_order_across_local_ids():
     scheduler = kv_offload_scheduler.KVOffloadScheduler.__new__(
         kv_offload_scheduler.KVOffloadScheduler
     )
-    # vLLM 0.33 Scheduler state the code paths below read.
+    # vLLM 0.34 Scheduler state the code paths below read.
     scheduler._kv_fetch_stages = None
     scheduler.deferred_loads = {}
     scheduler.aux_output_connector = None
@@ -191,7 +191,7 @@ def _coordinate_worker(rank, rendezvous):
             scheduler = kv_offload_scheduler.KVOffloadScheduler.__new__(
                 kv_offload_scheduler.KVOffloadScheduler
             )
-            # vLLM 0.33 Scheduler state the code paths below read.
+            # vLLM 0.34 Scheduler state the code paths below read.
             scheduler._kv_fetch_stages = None
             scheduler.deferred_loads = {}
             scheduler.aux_output_connector = None
@@ -238,7 +238,6 @@ def _coordinate_worker(rank, rendezvous):
                     )
                     output = ModelRunnerOutput(
                         req_ids=[local_ids["load"]],
-                        req_id_to_index={local_ids["load"]: 0},
                         sampled_token_ids=[[rank]],
                         kv_connector_output=kv,
                     )
@@ -321,7 +320,7 @@ def test_priority_ties_use_shared_request_ids(suffix):
     scheduler = kv_offload_scheduler.KVOffloadScheduler.__new__(
         kv_offload_scheduler.KVOffloadScheduler
     )
-    # vLLM 0.33 Scheduler state the code paths below read.
+    # vLLM 0.34 Scheduler state the code paths below read.
     scheduler._kv_fetch_stages = None
     scheduler.deferred_loads = {}
     scheduler.aux_output_connector = None
@@ -372,7 +371,7 @@ def test_terminal_cleanup_preserves_block_identity(late_receive, finished_status
     scheduler = kv_offload_scheduler.KVOffloadScheduler.__new__(
         kv_offload_scheduler.KVOffloadScheduler
     )
-    # vLLM 0.33 Scheduler state the code paths below read.
+    # vLLM 0.34 Scheduler state the code paths below read.
     scheduler._kv_fetch_stages = None
     scheduler.deferred_loads = {}
     scheduler.aux_output_connector = None
@@ -392,7 +391,11 @@ def test_terminal_cleanup_preserves_block_identity(late_receive, finished_status
     scheduler.running = []
     scheduler.waiting = FCFSRequestQueue()
     scheduler.kv_holding_waiting = FCFSRequestQueue()
+    scheduler.async_kv_waiting = FCFSRequestQueue()
     scheduler.deferred_waiting = set()
+    scheduler._parked_reservations = {}
+    scheduler._parked_reserved_blocks = 0
+    scheduler._aborted_kv_loads = set()
     scheduler.encoder_cache_manager = EncoderCacheManager(0)
     scheduler.block_size = 16
     manager = scheduler.kv_cache_manager = KVCacheManager(
