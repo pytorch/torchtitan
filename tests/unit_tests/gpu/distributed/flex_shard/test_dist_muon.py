@@ -645,7 +645,10 @@ class TestDistMuonCpuOffload(DTensorTestBase):
     @with_comms
     def test_accelerator_ns_device_matches_gpu_resident_run(self):
         mesh = init_device_mesh(
-            self.device_type, (self.world_size,), mesh_dim_names=("dp_shard",)
+            self.device_type,
+            (self.world_size,),
+            mesh_dim_names=("dp_shard",),
+            backend_override={"dp_shard": self.backend},
         )
         compute_sharding_by_fqn = {
             # Redistributed to one owner rank.

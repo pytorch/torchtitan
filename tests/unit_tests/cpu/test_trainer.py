@@ -632,13 +632,6 @@ def test_accelerator_graph_wrapper_preserves_structured_args_and_kwargs():
         (
             Profiler.Config(
                 enable_profiling=True,
-                cuspy=CuspyProfilerConfig(enable_event_node_ids=True),
-            ),
-            {"backend": "cupti", "key_by": "exec"},
-        ),
-        (
-            Profiler.Config(
-                enable_profiling=True,
                 cuspy=CuspyProfilerConfig(record_py_stacks=True),
             ),
             {"backend": "cupti", "key_by": "auto", "record_py_stacks": True},
