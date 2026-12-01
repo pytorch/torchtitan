@@ -94,18 +94,20 @@ ActivationRematConfig(
 )
 ```
 
-Block names are exact FQNs in the original model: `layers.<id>` for decoder
-blocks and `<encoder>.layers.<id>` (e.g. `vision_encoder.layers.3`) for
-encoder blocks, which `apply(encoder, module_fqn="vision_encoder")` matches
-against. Pipeline splitting keeps original layer ids, so an override follows
-its block to whichever stage holds it. Malformed names, empty overrides and a
-block named by two overrides raise at config time; a name the model lacks is
-not detected, since each pipeline stage holds only some blocks. Within a
-block's result, `recompute_regions` still wins over `save_regions`, so an
-override that sets only `save_regions` cannot retain a region the base
-recomputes; override `recompute_regions` too. The fixed presets accept
-overrides that set only the offload fields; use `ActivationRematConfig` to
-change what they retain.
+Block names are exact FQNs in the original model, `<container fqn>.<id>`:
+`layers.<id>` for decoder blocks, `mtp_layers.<id>` for multi-token
+prediction blocks and `<encoder>.layers.<id>` (e.g. `vision_encoder.layers.3`)
+for encoder blocks. Each model lists its block containers in
+`BaseModel._remat_block_container_fqns`, and `parallelize` passes them to
+`apply(model, block_container_fqns=...)`. Pipeline splitting keeps original
+layer ids, so an override follows its block to whichever stage holds it.
+Empty overrides and a block named by two overrides raise at config time; a
+name the model lacks is not detected, since each pipeline stage holds only
+some blocks. Within a block's result, `recompute_regions` still wins over
+`save_regions`, so an override that sets only `save_regions` cannot retain a
+region the base recomputes; override `recompute_regions` too. The fixed
+presets accept overrides that set only the offload fields; use
+`ActivationRematConfig` to change what they retain.
 
 ## Saved-tensor hooks
 
@@ -302,11 +304,13 @@ communication regions:
   and the expert-major permute; `combine` covers the unpermute, the combine
   all-to-all and the score-weighted scatter-add. The DeepEP and HybridEP
   dispatchers instead declare `ep_communication.dispatch` and
-  `ep_communication.combine` around their kernels. Both save or replay
-  dispatch and combine together, following `ep_communication`. A replay must
-  receive tokens in the forward's order, so DeepEP uses a deterministic buffer, which
-  adds a sort to every dispatch. HybridEP derives token positions from prefix
-  scans. `FullActivationRematConfig` replays both backends' communication.
+  `ep_communication.combine`. `ep_communication` controls dispatch replay only.
+  The combine region, including local unpermutation, is always saved; its
+  backward needs only the dispatch handle. A replay must receive tokens in the
+  forward's order, so DeepEP uses a deterministic buffer, which adds a sort to
+  every dispatch. HybridEP derives token positions from prefix scans. See
+  [router-score absorption](../models/common/moe/ROUTER_SCORE_ABSORPTION.md)
+  for W2 replay conditions.
 - Shared-expert linear regions. The shared `w2.tp_reduce` region is the
   `Partial -> Shard(0)` reduce-scatter when sequence parallelism is enabled;
   save it together with `w2.linear`.
