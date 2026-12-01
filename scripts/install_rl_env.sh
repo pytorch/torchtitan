@@ -65,7 +65,8 @@ if [[ "$skip_base" == "0" ]]; then
 fi
 
 # torchvision nightlies use torch's stable ABI and need only torch>=2.14, so
-# their date can differ from torch's.
+# their date can differ from torch's. If a new torch nightly breaks vLLM's Python
+# code, pin the last good one with --constraint (torch==<version>).
 uv pip install --upgrade torch torchvision --pre \
   --extra-index-url "https://download.pytorch.org/whl/nightly/${cuda}" \
   --index-strategy unsafe-best-match \
