@@ -10,8 +10,16 @@ For equal weight per complete training sample, configure the RL batcher:
 Batcher.Config(loss_reduction="sample_mean")
 ```
 
-Keep the existing policy-loss and `ChunkedLossWrapper` configuration. No change
-to the surrogate, sampling temperature, clipping or old-policy reference is needed.
+Keep the existing policy-loss and `ChunkedLossWrapper` configuration. The RL
+controller's `Config.resolve_overrides()` validates the selected loss owner after
+applying overrides and before controller runtime setup or launcher planning. Only
+`PolicyGradientLoss` implementations, optionally inside `ChunkedLossWrapper`, are
+admitted in sample-mean mode; CE (including the wrapper's default CE) is rejected.
+`ConfigLoader.load()` returns an unresolved recipe, so this check deliberately
+uses the resolved selection rather than the initial constructor's loss.
+
+No change to the surrogate, sampling temperature, clipping or old-policy
+reference is needed.
 A custom policy loss that inherits the base reduction gets the same optional
 weighting; one that overrides `__call__` must forward the two additional loss
 inputs without changing its policy-reference calculation.
@@ -57,7 +65,10 @@ per-microbatch loss inputs and does not support this mode.
 
 GPU validation must cover the consumer's compiled/captured loss path and actual
 DP/FSDP, CP and TP layouts before using this reduction in a training experiment.
-The CPU tests cover global packing/accumulation, eight loss chunks, CP sharding
-and permutation, byte-exact token-default controls and RDMA metadata roundtrip.
+The CPU loss oracles use simulated DP accumulation, synthetic CP tensors over
+gloo, eager FP32/BF16 byte-exact token-default controls and meta-device transfer.
+The existing RDMA suite owns the nested vector/scalar metadata roundtrip tests;
+mock transport coverage is not proof of live RDMA. None of these CPU checks
+establishes FSDP or accelerator-graph equivalence.
 The current global SPMD checker cannot represent the existing policy diagnostic
 MAX partial; strict preprocessing and numerical policy-loss checks are separate.

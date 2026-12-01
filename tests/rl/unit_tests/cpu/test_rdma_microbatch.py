@@ -77,6 +77,10 @@ def _microbatch(num_tokens: int) -> TrainingMicrobatch:
         temperature=torch.ones(num_tokens),
         loss_mask=tokens % 2 == 0,
         advantages=tokens.float() / num_tokens,
+        loss_kwargs={
+            "loss_weights": (tokens % 2 == 0).float() / (num_tokens // 2),
+            "global_loss_sample_count": torch.tensor(3),
+        },
         model_kwargs={
             "routed_expert_ids": torch.arange(num_tokens * 4, dtype=torch.uint8).view(
                 num_tokens, 2, 2
@@ -86,16 +90,19 @@ def _microbatch(num_tokens: int) -> TrainingMicrobatch:
     )
 
 
+@pytest.mark.parametrize("min_bytes", [1, 1024])
 def test_rdma_microbatch_round_trips_every_field_and_drops_its_buffers(
     monkeypatch,
+    min_bytes,
 ) -> None:
     monkeypatch.setattr(rdma_microbatch, "RDMABuffer", _FakeRDMABuffer)
     monkeypatch.setattr(rdma_microbatch, "RDMAAction", _FakeRDMAAction)
-    # At 512 tokens the int64 (4 KiB), float (2 KiB) and routed-id (2 KiB, in model_kwargs)
-    # tensors go by ref; the bool masks (512 B), token counts and empty tensor go by value.
+    # At 512 tokens and a 1 KiB threshold, int64, float and routed-id tensors
+    # (including loss_weights inside loss_kwargs) go by ref. Scalar counts,
+    # bool masks and the empty tensor go by value. At threshold 1, the scalar
+    # count also takes the RDMA path; empty tensors still stay by value.
     microbatch = _microbatch(num_tokens=512)
 
-    min_bytes = 1024
     registered = MonarchRDMAMicrobatch.register(
         microbatch, min_bytes=min_bytes, batch_index=0, dp_rank=0, microbatch_index=0
     )
@@ -112,6 +119,11 @@ def test_rdma_microbatch_round_trips_every_field_and_drops_its_buffers(
     ):
         assert isinstance(rdma_leaf, _TensorRef) == (leaf.nbytes >= min_bytes)
         assert torch.equal(leaf, read_leaf) and leaf.dtype == read_leaf.dtype
+
+    moved = read_microbatch.to_input_dict("meta")
+    assert moved["loss_kwargs"]["loss_weights"].device.type == "meta"
+    assert moved["loss_kwargs"]["global_loss_sample_count"].device.type == "meta"
+    assert read_microbatch.loss_kwargs["global_loss_sample_count"].ndim == 0
 
     asyncio.run(registered.drop())
     tensor_refs = [leaf for leaf in rdma_leaves if isinstance(leaf, _TensorRef)]

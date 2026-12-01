@@ -6,21 +6,29 @@
 
 """Sample-mean reduction must survive packing, global accumulation and chunking."""
 
-import asyncio
 import copy
-import dataclasses
 import unittest
-from typing import cast, Literal
+from typing import Literal
 from unittest.mock import patch
 
 import numpy as np
+import spmd_types as spmd
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
+from spmd_types._checker import typecheck
+from torch.testing._internal.distributed._tensor.common_dtensor import (
+    DTensorTestBase,
+    with_comms,
+)
 from torch.utils import _pytree as pytree
 
 from torchtitan.components.loss import ChunkedLossWrapper, combine_loss_metrics
-from torchtitan.rl.actors.monarch import rdma_microbatch
-from torchtitan.rl.actors.monarch.rdma_microbatch import MonarchRDMAMicrobatch
+from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.context_parallel import HeadTailCPLoadBalancer
+from torchtitan.distributed.parallelism_context import ParallelismContext
+from torchtitan.models.common.decoder_sharding import dense_activation_placement
+from torchtitan.models.llama3 import build_model_config
 from torchtitan.rl.rollout.types import RolloutTurnID
 from torchtitan.rl.trainer.batcher import Batcher
 from torchtitan.rl.trainer.losses import (
@@ -103,27 +111,6 @@ def _kwargs(microbatch, logits):
     return kwargs
 
 
-class _Buffer:
-    def __init__(self, data):
-        self.data = data
-        self.dropped = False
-
-    async def drop(self):
-        self.dropped = True
-
-
-class _Action:
-    def __init__(self):
-        self.reads = []
-
-    def read_remote(self, dst, src):
-        self.reads.append((dst, src))
-
-    async def submit(self):
-        for dst, src in self.reads:
-            dst.copy_(src.data)
-
-
 class TestSampleMeanLoss(unittest.TestCase):
     def _assert_bitwise_equal(self, actual, expected):
         self.assertEqual(actual.dtype, expected.dtype)
@@ -196,6 +183,11 @@ class TestSampleMeanLoss(unittest.TestCase):
             weights[valid].sort().values, torch.tensor([1 / 3] * 3 + [1 / 2] * 2)
         )
         self.assertFalse(weights[mb.padding_mask].any())
+        moved = mb.to_input_dict("meta")["loss_kwargs"]
+        self.assertEqual(moved["loss_weights"].device.type, "meta")
+        self.assertEqual(moved["global_loss_sample_count"].device.type, "meta")
+        self.assertEqual(moved["global_loss_sample_count"].ndim, 0)
+        self.assertEqual(moved["global_loss_sample_count"].dtype, torch.int64)
         logits = torch.zeros(64, 16, requires_grad=True)
         loss, metrics = DAPOLoss.Config().build()(
             logits, mb.labels, batch.global_loss_token_counts, **_kwargs(mb, logits)
@@ -371,48 +363,6 @@ class TestSampleMeanLoss(unittest.TestCase):
                     self._assert_bitwise_equal(loss, expected)
                     self._assert_bitwise_equal(logits.grad, reference.grad)
 
-    def test_packed_metadata_roundtrips_rdma_and_device_transfer(self):
-        mb = _microbatches(_batch([_sample(0, [1.0]), _sample(1, [3.0] * 7)]))[0]
-        with patch.object(rdma_microbatch, "RDMABuffer", _Buffer), patch.object(
-            rdma_microbatch, "RDMAAction", _Action
-        ):
-            for min_bytes in (1, 1024):
-                with self.subTest(min_bytes=min_bytes):
-                    registered = MonarchRDMAMicrobatch.register(
-                        mb,
-                        min_bytes=min_bytes,
-                        batch_index=0,
-                        dp_rank=0,
-                        microbatch_index=0,
-                    )
-                    restored = asyncio.run(registered.read())
-                    torch.testing.assert_close(
-                        dataclasses.asdict(restored),
-                        dataclasses.asdict(mb),
-                        rtol=0,
-                        atol=0,
-                    )
-                    moved = restored.to_input_dict("meta")
-                    self.assertEqual(
-                        moved["loss_kwargs"]["loss_weights"].device.type, "meta"
-                    )
-                    self.assertEqual(
-                        moved["loss_kwargs"]["global_loss_sample_count"].device.type,
-                        "meta",
-                    )
-                    self.assertEqual(
-                        restored.loss_kwargs["global_loss_sample_count"].shape,
-                        torch.Size([]),
-                    )
-                    asyncio.run(registered.drop())
-                    self.assertTrue(
-                        all(
-                            cast(_Buffer, ref.buffer).dropped
-                            for ref in pytree.tree_leaves(registered.fields)
-                            if isinstance(ref, rdma_microbatch._TensorRef)
-                        )
-                    )
-
     def test_weight_metadata_requires_both_weights_and_global_count(self):
         logits = torch.zeros(2, 16)
         kwargs = dict(
@@ -439,6 +389,116 @@ class TestSampleMeanLoss(unittest.TestCase):
                 )
         with self.assertRaises(ValueError):
             Batcher.Config(loss_reduction="sample_mean", num_mtp_layers=1)
+
+
+class TestSampleMeanLossContextParallel(DTensorTestBase):
+    """Synthetic policy tensors over CPU/gloo CP=2, not a full training model."""
+
+    @property
+    def world_size(self):
+        return 2
+
+    @property
+    def device_type(self):
+        return "cpu"
+
+    @with_comms
+    def test_sample_mean_loss_and_gradients_survive_cp_permutation(self):
+        with patch("torchtitan.distributed.parallelism_context.device_type", "cpu"):
+            parallelism_context = ParallelismContext(
+                dp_replicate=1,
+                dp_shard=1,
+                cp=2,
+                tp=1,
+                pp=1,
+                ep=1,
+                world_size=2,
+                enable_sequence_parallel=False,
+            )
+            parallelism_context.build_mesh()
+        with torch.device("meta"):
+            model = build_model_config(
+                "debugmodel", parallelism=ParallelismConfig()
+            ).build()
+        torch.manual_seed(42)
+        labels = torch.arange(64)
+        logits = torch.randn(64, 64)
+        generator_logprobs = -F.cross_entropy(logits, labels, reduction="none")
+        generator_logprobs[20] = -torch.inf
+        loss_mask = torch.zeros(64, dtype=torch.bool)
+        loss_mask[4:6] = True
+        loss_mask[10:35] = True  # Second response crosses the CP shard boundary.
+        valid = loss_mask & torch.isfinite(generator_logprobs)
+        weights = torch.zeros(64)
+        weights[4:6] = 1 / 2
+        weights[10:35] = valid[10:35].float() / 24
+        advantages = torch.ones(64)
+        advantages[10:35] = -3
+        oracle_logits = logits.clone().requires_grad_()
+        oracle_logprobs = -F.cross_entropy(oracle_logits, labels, reduction="none")
+        # Two complete response means, independent of the transported weights.
+        first = -torch.exp(oracle_logprobs[4:6] - generator_logprobs[4:6]).mean()
+        second = (
+            3
+            * torch.exp(
+                oracle_logprobs[10:35][valid[10:35]]
+                - generator_logprobs[10:35][valid[10:35]]
+            )
+        ).mean()
+        oracle = (first + second) / 2
+        oracle.backward()
+
+        for load_balancer in (None, HeadTailCPLoadBalancer.Config()):
+            with self.subTest(load_balancer=type(load_balancer).__name__):
+                input_dict = {
+                    "input": labels.clone(),
+                    "labels": labels.clone(),
+                    "loss_kwargs": {
+                        "generator_logprobs": generator_logprobs.clone(),
+                        "temperature": torch.ones(64),
+                        "advantages": advantages.clone(),
+                        "loss_mask": loss_mask.clone(),
+                        "loss_weights": weights.clone(),
+                        "global_loss_sample_count": torch.tensor(2),
+                    },
+                }
+                token_count = torch.tensor(26)
+                with parallelism_context.activate_spmd():
+                    for value in pytree.tree_leaves(input_dict):
+                        spmd.assert_type(value, spmd.R)
+                    spmd.assert_type(
+                        token_count, {"dp": spmd.R, "cp": spmd.R, "tp": spmd.I}
+                    )
+                    with typecheck(strict_mode="strict", local=False):
+                        _, local_labels, _, loss_kwargs = model.preprocess_inputs(
+                            input_dict,
+                            parallelism_context=parallelism_context,
+                            parallelism=ParallelismConfig(
+                                context_parallel_load_balancer=load_balancer
+                            ),
+                        )
+                    local_logits = logits[local_labels].clone().requires_grad_()
+                    # Stand in for the decoder's CP-local full-vocab lm_head output.
+                    spmd.assert_type(
+                        local_logits,
+                        dense_activation_placement(tp=spmd.I, cp=spmd.S(0)),
+                    )
+                    # The current global checker cannot represent diagnostic MAX
+                    # partials. Preprocessing is strict; policy numerics are eager.
+                    loss, _ = DAPOLoss.Config().build()(
+                        local_logits, local_labels, token_count, **loss_kwargs
+                    )
+                loss.backward()
+                global_loss = loss.detach().clone()
+                dist.all_reduce(global_loss)
+                grad = torch.zeros_like(logits)
+                assert local_logits.grad is not None
+                grad.index_copy_(0, local_labels, local_logits.grad)
+                dist.all_reduce(grad)
+                torch.testing.assert_close(global_loss, oracle, rtol=2e-6, atol=1e-7)
+                torch.testing.assert_close(
+                    grad, oracle_logits.grad, rtol=2e-6, atol=1e-7
+                )
 
 
 if __name__ == "__main__":
