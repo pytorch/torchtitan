@@ -260,12 +260,14 @@ def test_compressed_mla_configures_vllm_native_mla(monkeypatch, build_config):
 @pytest.mark.parametrize(
     "build_config", [build_llama3_config, build_dsv3_config], ids=["flex", "mla_flex"]
 )
-def test_vllm_block_size_matches_pinned_flex_block_n(monkeypatch, build_config):
+def test_attention_kv_cache_block_size_matches_pinned_flex_block_n(
+    monkeypatch, build_config
+):
     monkeypatch.setattr(registry, "has_cuda_capability", lambda *_: True)
     config = build_config(
         "debugmodel", parallelism=ParallelismConfig(), attn_backend="flex"
     )
-    assert registry.vllm_block_size(config) is None
+    assert registry.attention_kv_cache_block_size(config) is None
     # Batch-invariant mode pins flex's BLOCK_N, nested in MLA too.
     BatchInvariantFlexTransform().transform(config)
-    assert registry.vllm_block_size(config) == 16
+    assert registry.attention_kv_cache_block_size(config) == 16
