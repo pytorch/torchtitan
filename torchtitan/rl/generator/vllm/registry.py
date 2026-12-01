@@ -115,7 +115,7 @@ def vllm_attention_backend(cfg: Decoder.Config) -> AttentionBackendEnum | None:
     )
 
 
-def vllm_block_size(cfg: Decoder.Config) -> int | None:
+def attention_kv_cache_block_size(cfg: Decoder.Config) -> int | None:
     """Return the KV cache block size to pass vLLM for ``cfg``, or ``None`` for vLLM's default.
 
     Example:
