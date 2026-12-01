@@ -431,6 +431,16 @@ class DistMoeRuntime(Configurable):
         wgrad_dtype: torch.dtype | None = None,
     ) -> dist_moe.Config:
         """Build the annex context configuration for one local expert module."""
+        from .nvfp4_fwd_bf16_bwd import NVFP4FwdBF16BwdDistMoeRoutedExperts
+
+        if (
+            isinstance(module, NVFP4FwdBF16BwdDistMoeRoutedExperts)
+            and module.interleaved_inference_weights
+            and not self.config.inference
+        ):
+            raise ValueError(
+                "interleaved_inference_weights requires an inference runtime"
+            )
         vmm = (
             None
             if self.config.vmm_capacity_factor is None

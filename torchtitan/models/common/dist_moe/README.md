@@ -6,11 +6,18 @@ in TorchTitan and produces top-k expert IDs and scores. Dist-MoE owns token
 dispatch, grouped expert computation, activation storage, scratch storage, and
 combine as one ordered operation.
 
-TorchTitan supports BF16 and asynchronous MXFP8 Dist-MoE training on NVIDIA
-SM100 or newer. The annex also provides NVFP4 inference, which TorchTitan does
-not expose yet. Dist-MoE requires
+TorchTitan supports BF16, asynchronous MXFP8, and NVFP4-forward/BF16-backward
+Dist-MoE training on NVIDIA SM100 or newer. NVFP4 can prepare interleaved W13
+operands for Mega inference; training keeps canonical weights. Dist-MoE requires
 `precision.param_dtype="bfloat16"` because FSDP unshards its persistent
 parameters in BF16.
+
+NVFP4 requires a compatible Dist-MoE revision whose prepared-weight API supports
+NVFP4, Four-over-Six, BF16 STE backward, and in-place `out=` refill. For Mega
+rollout, it must also support `inference=True` with fused-SwiGLU W13 preparation.
+Select `expert_precision="nvfp4_fwd_bf16_bwd"` on `DistMoeTransform`; set
+`nvfp4_interleaved_inference_weights=True` only for Mega inference. Canonical
+BF16 parameters remain the checkpoint source for either layout.
 
 ## Installation
 
@@ -121,7 +128,7 @@ MXFP8 recipes also convert dense projections and the language-model head.
 ## Configuration Ownership
 
 `DistMoeTransform` replaces each stock `RoutedExperts.Config` directly with the
-selected BF16 or MXFP8 implementation. The replacement keeps TorchTitan's
+selected BF16, MXFP8, or NVFP4-forward/BF16-backward implementation. The replacement keeps TorchTitan's
 structured `GroupedLinear` parameter layout:
 
 - `w13.weight` has shape `[E, 2, F, D]`.
@@ -136,11 +143,12 @@ Per-layer settings belong to the transform:
 
 | Setting | Meaning |
 | --- | --- |
-| `expert_precision` | Select `"bf16"` (default) or the asynchronous `"mxfp8"` expert path. |
-| `inplace_wgrad_accum` | Let annex WGRAD kernels accumulate directly into standard `parameter.grad` storage. This is enabled by default for BF16 and MXFP8 experts. GraphTrainer recipes temporarily disable it because tracing functionalizes parameters into graph inputs; a graph pass must bind those inputs to their leaf `parameter.grad` destinations before enabling accumulation. |
+| `expert_precision` | Select `"bf16"` (default), asynchronous `"mxfp8"`, or `"nvfp4_fwd_bf16_bwd"`. |
+| `inplace_wgrad_accum` | Let annex WGRAD kernels accumulate directly into standard `parameter.grad` storage. This is enabled by default for BF16, MXFP8 and NVFP4 experts. GraphTrainer recipes temporarily disable it because tracing functionalizes parameters into graph inputs; a graph pass must bind those inputs to their leaf `parameter.grad` destinations before enabling accumulation. |
 | `bf16_grouped_gemm_preset` | Optional BF16 FPROP/DGRAD schedule override for expert users. `None` uses the annex's shape-aware production defaults. BF16 WGRAD has its own production schedule. |
-| `block_scaled_config` | MXFP8-only annex policy. `pipeline="staged"` uses separate expert kernels; `pipeline="mega"` uses the fused chunk-pipelined implementation. `fast_math` selects approximate fused-SwiGLU sigmoid math, and `kernel_config` is an expert-only CuTe tuning override. |
+| `block_scaled_config` | MXFP8/NVFP4 annex policy. `pipeline="staged"` uses separate expert kernels; `pipeline="mega"` uses the fused chunk-pipelined implementation. `fast_math` selects approximate fused-SwiGLU sigmoid math, and `kernel_config` is an expert-only CuTe tuning override. NVFP4 can enable `use_four_over_six`. |
 | `mxfp8_mega_fused_inference` | MXFP8 RL generator only; requires `pipeline="mega"`. Prepare weights in the interleaved format so the Mega kernel can fuse SwiGLU into the W13 GEMM, for inference only. Quantized weights and scales match training numerics exactly. |
+| `nvfp4_interleaved_inference_weights` | NVFP4 RL generator only; requires `pipeline="mega"`. Interleave only prepared W13 operands in G8 groups, preserving canonical W2 and BF16 checkpoint weights. |
 
 One `DistMoeRuntime.Config` owns rank-wide resources shared by every local
 Dist-MoE layer:
