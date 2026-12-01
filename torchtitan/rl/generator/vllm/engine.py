@@ -277,6 +277,9 @@ class VLLMEngine(GenerationEngine):
                 "session_kv_holder needs reset_kv_cache_on_model_state_dict_load=False: vLLM "
                 "cannot reset the prefix cache while blocks are held"
             )
+        if parallelism.enable_sequence_parallel:
+            # vLLM 0.33 removed its dense sequence-parallel pass (PassConfig.enable_sp).
+            raise ValueError("VLLMEngine does not support sequence parallelism")
         validate_ep_token_dispatchers(
             model,
             parallelism=parallelism,
