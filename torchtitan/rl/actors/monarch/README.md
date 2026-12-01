@@ -23,8 +23,7 @@ dependency of its own: it declares the service's methods as
 | `generator.py` | `GeneratorActor`, the endpoints of `rl/generator/generator.py`'s `Generator`; supplies `Channel.open` for the data-parallel result fan-in. |
 | `router.py` | `InterGeneratorRouterActor`, the endpoints of `rl/routing/inter_generator.py`'s `InterGeneratorRouter`; enforces that the router is a singleton. |
 | `batcher.py` | `BatcherActor`, the endpoints of `rl/trainer/batcher.py`'s `Batcher`, in its own CPU process. |
-| `rdma_object.py` | `MonarchRDMAObject`, the `RDMAObject` (`rl/transport/rdma_object.py`) on a Monarch RDMA buffer: the owner keeps a large bytes value, and a reader reads it by RDMA. A rollout worker keeps prompt image files for generator rank 0. |
-| `rollout_worker.py` | `RolloutWorkerActor`, a rollout worker in the controller-host CPU pool: runs and scores groups, keeps each training group until the controller releases it after its step, and serves its rollouts to the trainer DP replica leaders (`get_rollouts`), plus the RDMA probe endpoints when `rdma_min_group_bytes` is set; supplies `MonarchRDMAObject.register`. |
+| `rollout_worker.py` | `RolloutWorkerActor`, a rollout worker in the controller-host CPU pool: runs and scores groups, keeps each training group until the controller releases it after its step, and serves its rollouts to the trainer DP replica leaders (`get_rollouts`), plus the RDMA probe endpoints when an RDMA knob is set. |
 | `provisioning.py` | Proc meshes: the trainer and generator GPU meshes (`spawn_proc_mesh`, `PerHostProvisioner`), CPU procs on the controller host (`spawn_cpu_procs`), and the Monarch client's `shutdown`. |
 | `torch_elastic.py` | Sets the torch-elastic env vars (`RANK`, `MASTER_PORT`, ...) on a proc mesh before `init_process_group`; rank 0 keeps its rendezvous store port open so no other socket takes it. |
 | `launcher/` | Scheduler launchers: `MonarchLauncher`, `MonarchControllerWithLauncher` and the shared layout planner (`base.py`), `SlurmLauncher` (`slurm.py`), `PBSLauncher` (`pbs.py`), and the submit command (`submit.py`). |
@@ -144,10 +143,9 @@ other generator call goes through the router's endpoints. These calls appear in
 the controller (and its `GenerateFn`), the rollouter (`.choose()` on the worker
 pool, and each worker's own handle from `RolloutWorkerPoolHandle.by_rank`), the router
 (on generator handles), and a trainer DP replica leader, which fetches the rollouts it
-trains on from the worker a `WorkerRolloutGroupRef` names. The rollout workers and the
-generator see RDMA values (prompt image files) only through the `RDMAObject`
-interface. With `rdma_min_group_bytes` set, the leaders read large groups over torch
-transport (`rl/transport/rdma_rollout_group.py`), which needs no actor-system support.
+trains on from the worker a `WorkerRolloutGroupRef` names. RDMA does not go through the
+actor system: the rollout workers, generator rank 0 and the trainer's DP replica
+leaders use torch transport directly (`rl/transport/torch_transport_rdma.py`).
 
 Another actor framework (e.g. Ray) would add its own `ActorSystem`
 implementation and adapters, wrapping its handles to provide this call

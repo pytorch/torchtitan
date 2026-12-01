@@ -370,7 +370,13 @@ class Trainer(Configurable):
         self._rdma_byte_buffers = RDMAByteBuffers()
         # The reads block; off the event loop, a read that hangs past the controller's timeout
         # leaves this actor able to answer later calls (e.g. shutdown).
-        await asyncio.to_thread(check_rdma_probes, self._rdma_byte_buffers, probes)
+        await asyncio.to_thread(
+            check_rdma_probes,
+            self._rdma_byte_buffers,
+            probes,
+            reader="The trainer DP replica leader",
+            knob="rdma_min_group_bytes",
+        )
 
     async def receive_rollout_workers(self, rollout_workers: list[Any]) -> None:
         """On a DP replica's leader, at setup: each rollout worker's handle, by rank

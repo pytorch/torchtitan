@@ -23,7 +23,6 @@ stays serialized in RDMA-registered memory that a leader reads directly
 from __future__ import annotations
 
 import asyncio
-import itertools
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
@@ -36,10 +35,9 @@ from torchtitan.rl.transport.rdma_rollout_group import (
     RDMARolloutGroupRef,
     read_rdma_rollout_groups,
 )
-from torchtitan.rl.transport.torch_transport_rdma import make_rdma_probe
 
 if TYPE_CHECKING:
-    from torchtitan.rl.transport.torch_transport_rdma import RDMAByteBuffers, RDMAProbe
+    from torchtitan.rl.transport.torch_transport_rdma import RDMAByteBuffers
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,32 +98,32 @@ class RolloutGroupStore:
         rdma_byte_buffers: RDMAByteBuffers | None,
         rdma_min_group_bytes: int | None,
     ) -> None:
-        assert (rdma_byte_buffers is None) == (rdma_min_group_bytes is None)
+        # The worker's buffers may serve prompt image files alone (`rdma_min_image_bytes`).
+        assert rdma_min_group_bytes is None or rdma_byte_buffers is not None
         # This worker's rank in its pool, which each `WorkerRolloutGroupRef` carries.
         self._worker_rank = worker_rank
         self._groups_by_id: dict[int, RolloutGroup] = {}
         self._rdma_byte_buffers = rdma_byte_buffers
         self._rdma_min_group_bytes = rdma_min_group_bytes
         self._rdma_refs_by_group_id: dict[int, RDMARolloutGroupRef] = {}
-        self._rdma_generations = itertools.count(1)
         self._num_pool_registrations_logged = 0
 
     def keep(self, group: RolloutGroup) -> tuple[RolloutGroupMetadata, RolloutGroupRef]:
         """Keep training group `group` here. Returns its metadata for the batcher, made after
-        keeping so it carries the buffer metrics a group kept in registered memory adds, and its
-        ref."""
+        keeping so it carries the metrics keeping adds (with buffers, the worker's pool metrics;
+        for a group kept in registered memory, its serialize time too), and its ref."""
         ref = self._keep(group)
         return RolloutGroupMetadata.from_group(group), ref
 
     def _keep(self, group: RolloutGroup) -> RolloutGroupRef:
-        if self._rdma_byte_buffers is not None:
-            assert self._rdma_min_group_bytes is not None
+        ref: RolloutGroupRef | None = None
+        if self._rdma_min_group_bytes is not None:
+            assert self._rdma_byte_buffers is not None
             start = time.perf_counter()
             ref = keep_in_registered_buffer(
                 group,
                 buffers=self._rdma_byte_buffers,
                 min_bytes=self._rdma_min_group_bytes,
-                generation=next(self._rdma_generations),
             )
             if ref is not None:
                 group.metrics.append(
@@ -135,14 +133,16 @@ class RolloutGroupStore:
                     )
                 )
                 self._rdma_refs_by_group_id[group.group_id] = ref
-                group.metrics.extend(self._pool_metrics())
-                return ref
-        self._groups_by_id[group.group_id] = group
-        return WorkerRolloutGroupRef(
-            worker_rank=self._worker_rank,
-            group_id=group.group_id,
-            rollout_ids=tuple(rollout.rollout_id for rollout in group.rollouts),
-        )
+        if ref is None:
+            self._groups_by_id[group.group_id] = group
+            ref = WorkerRolloutGroupRef(
+                worker_rank=self._worker_rank,
+                group_id=group.group_id,
+                rollout_ids=tuple(rollout.rollout_id for rollout in group.rollouts),
+            )
+        if self._rdma_byte_buffers is not None:
+            group.metrics.extend(self._pool_metrics())
+        return ref
 
     def get(self, group_id: int, rollout_ids: tuple[int, ...]) -> RolloutGroup:
         """The rollouts in `rollout_ids` of a group kept here as it is."""
@@ -165,23 +165,18 @@ class RolloutGroupStore:
                 assert self._rdma_byte_buffers is not None
                 self._rdma_byte_buffers.release(ref.buffer)
 
-    def make_rdma_probe(self) -> RDMAProbe:
-        """A small buffer for every trainer DP replica leader to read at setup, which fails
-        setup if this worker's buffers can't be read (`check_rdma_probes`). It stays allocated
-        for the run (one 64 KiB pool buffer)."""
-        assert self._rdma_byte_buffers is not None
-        return make_rdma_probe(self._rdma_byte_buffers)
-
     def _pool_metrics(self) -> list[m.Metric]:
+        """The worker's buffer pool size, with either knob: the pool never shrinks, and image
+        files (`rdma_min_image_bytes`) share it."""
         assert self._rdma_byte_buffers is not None
         pool = self._rdma_byte_buffers.pool
         new_registrations = pool.num_registrations - self._num_pool_registrations_logged
         self._num_pool_registrations_logged = pool.num_registrations
         return [
-            # 0 once the pool has a free buffer for every group size it sees.
+            # 0 once the pool has a free buffer for every size it sees.
             m.Metric("rollout_worker/pool_registrations", m.Sum(new_registrations)),
             m.Metric("rollout_worker/pool_bytes", m.Max(pool.registered_bytes)),
-            # The pool's buffers handed out to live groups, size-class rounded.
+            # The pool's buffers handed out and not yet released, size-class rounded.
             m.Metric("rollout_worker/pool_bytes_in_use", m.Max(pool.bytes_in_use)),
         ]
 

@@ -33,8 +33,13 @@ from torchtitan.rl.transport.rdma_rollout_group import (
     RDMARolloutGroupRef,
     read_rdma_rollout_groups,
 )
+from torchtitan.rl.transport.torch_transport_rdma import RDMAImageFiles
 
-from tests.rl.unit_tests.cpu.transport.test_torch_transport_rdma import loopback_buffers
+from tests.rl.unit_tests.cpu.transport.test_torch_transport_rdma import (
+    image,
+    image_prompt,
+    loopback_buffers,
+)
 
 
 _IMAGE_BYTES = 1 << 20
@@ -199,11 +204,9 @@ def _assert_rollouts_equal(actual: list[Rollout], expected: list[Rollout]) -> No
             ]
 
 
-def _keep(group: RolloutGroup, buffers, *, generation: int = 1) -> RDMARolloutGroupRef:
+def _keep(group: RolloutGroup, buffers) -> RDMARolloutGroupRef:
     """`group` kept in a registered buffer from `buffers`, as a rollout worker keeps it."""
-    ref = keep_in_registered_buffer(
-        group, buffers=buffers, min_bytes=1, generation=generation
-    )
+    ref = keep_in_registered_buffer(group, buffers=buffers, min_bytes=1)
     assert ref is not None
     return ref
 
@@ -372,6 +375,28 @@ def test_a_read_of_a_reused_buffer_raises_naming_both_tags() -> None:
         read_rdma_rollout_groups([old], reader)
 
 
+def test_a_file_read_after_a_serialized_group_reused_its_buffer_raises() -> None:
+    """A smaller serialized group takes a released file's larger buffer. Its first region's tag
+    starts at byte 48, and the group zeroes the bytes before it, where the file's head tag was: a
+    late read of the file then raises instead of returning a file torn by the group's bytes."""
+    owner, reader = loopback_buffers()
+    group = _group(group_id=1, group_size=2)
+    image_files = RDMAImageFiles(buffers=owner, min_bytes=1, group_id=1)
+    stale = image_files.register(
+        image_prompt(image("a", 4 * _num_array_and_image_bytes(group)))
+    )
+    image_files.release()
+    ref = _keep(group, owner)
+
+    assert owner.pool.num_registrations == 1
+    [read] = read_rdma_rollout_groups([ref], reader)
+    _assert_rollouts_equal(read.rollouts, group.rollouts)
+    with pytest.raises(
+        RuntimeError, match=r"group 1 \(generation 1\).* \(0, 0\) \.\.\."
+    ):
+        stale.read(reader)
+
+
 def test_a_torn_region_raises() -> None:
     owner, reader = loopback_buffers()
     ref = _keep(_multiturn_group(), owner)
@@ -418,7 +443,7 @@ def test_a_group_that_fails_to_serialize_returns_its_buffer_to_the_pool(
 
     monkeypatch.setattr(owner, "allocate", allocate_too_small)
     with pytest.raises(ValueError):
-        keep_in_registered_buffer(_group(), buffers=owner, min_bytes=1, generation=1)
+        keep_in_registered_buffer(_group(), buffers=owner, min_bytes=1)
     assert owner.pool.registered_bytes > 0
     assert owner.pool.bytes_in_use == 0
 
@@ -456,3 +481,34 @@ def test_a_store_keeps_large_groups_in_the_pool_and_reuses_released_buffers() ->
     assert again.buffer.buffer_index == ref.buffer.buffer_index
     assert owner._transport.num_registrations == 1
     assert owner._transport.num_unregistrations == 0
+
+
+def test_a_store_logs_the_pool_with_each_group_when_only_image_files_use_it() -> None:
+    """With only `rdma_min_image_bytes`, groups stay as they are, but the pool the image files
+    use never shrinks, so each kept group logs it; each registration counts once."""
+    owner, _ = loopback_buffers()
+    store = RolloutGroupStore(
+        worker_rank=0, rdma_byte_buffers=owner, rdma_min_group_bytes=None
+    )
+    _, handle = owner.allocate(4 << 20)
+    owner.allocate(1 << 20)
+    owner.release(handle)
+    first = _group(group_id=1, group_size=1)
+    assert isinstance(store.keep(first)[1], WorkerRolloutGroupRef)
+    owner.allocate(4 << 20)  # reuses the released buffer
+    second = _group(group_id=2, group_size=1)
+    store.keep(second)
+
+    def pool_metrics(group: RolloutGroup) -> dict[str, float]:
+        return {
+            metric.key: metric.value.value
+            for metric in group.metrics
+            if metric.key.startswith("rollout_worker/pool")
+        }
+
+    assert pool_metrics(first) == {
+        "rollout_worker/pool_registrations": 2,
+        "rollout_worker/pool_bytes": 5 << 20,
+        "rollout_worker/pool_bytes_in_use": 1 << 20,
+    }
+    assert pool_metrics(second)["rollout_worker/pool_registrations"] == 0
