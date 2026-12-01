@@ -134,9 +134,20 @@ def fsdp_partial_backwards(
             group.reduce_grads = policy.reduce_grads
             group.all_reduce_grads = policy.all_reduce_grads
         for policy in policies:
+            # Before an outer backward, leave the weights as the module's own
+            # forward would: unsharded unless it reshards after forward. The
+            # outer backward reshards them after its own use (e.g. norm in
+            # fully_shard([norm, lm_head])) instead of all-gathering them again.
+            keep_for_outer_backward = (
+                outer_backward_follows and policy.post_forward_mesh_info is None
+            )
             if policy.group in module_groups and (
                 not run_backward
-                or (not manual_finalization and policy.reshard_after_backward)
+                or (
+                    not manual_finalization
+                    and policy.reshard_after_backward
+                    and not keep_for_outer_backward
+                )
             ):
                 # Reshard releases weights; the autograd leaf retains gradients
                 # until outer backward or caller finalization reduces them.
