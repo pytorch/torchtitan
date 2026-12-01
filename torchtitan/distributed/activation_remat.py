@@ -16,7 +16,7 @@ from typing import TypeVar
 import torch
 import torch_remat as remat
 
-from torchtitan.distributed.activation_offload import ActivationOffloader
+from torchtitan.distributed.activation_storage import ActivationStorageManager
 from torchtitan.models.base.module import Module
 
 
@@ -322,9 +322,9 @@ class ActivationRematConfig:
         if overridden:
             logger.info("Block overrides apply to: %s", ", ".join(overridden))
         if self.offloads_activations:
-            # At its first forward, the offloader hooks each block marked
+            # At its first forward, the manager hooks each block marked
             # with _remat_block_fqn above and chains them in run order.
-            ActivationOffloader(model_part, remat_config=self)
+            ActivationStorageManager(model_part, remat_config=self)
 
 
 @dataclass(kw_only=True, slots=True)

@@ -40,8 +40,12 @@ summary lists them as "outside any region", and a large amount there points
 at a missing region.
 
 When the policy offloads anything, `ActivationRematConfig.apply` checkpoints
-the blocks and installs an `ActivationOffloader` on the model part; its
-forward hooks keep it alive, so nothing holds a handle to it. Offloading
+the blocks and installs an `ActivationStorageManager` (activation_storage.py) on
+the model part, which owns the saved-tensor hooks and creates
+`ActivationCpuOffload` (activation_offload.py): the manager asks it whether it
+offloads a save, hands it the storages to offload, and asks for their bytes at
+unpack; the offloader's own forward hooks time the copies, frees and reloads.
+The hooks keep both alive, so nothing holds a handle to them. Offloading
 requires CUDA: `apply` raises on other accelerators. Every block `apply`
 checkpoints is offloaded according to its policy; no block is special-cased.
 

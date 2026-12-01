@@ -297,7 +297,7 @@ class TestActivationCheckpointing(unittest.TestCase):
         model.vision_encoder = ToyModel(("7",))
         model.mtp_layers = ModuleList([TransformerBlock()])
         with unittest.mock.patch(
-            "torchtitan.distributed.activation_remat.ActivationOffloader"
+            "torchtitan.distributed.activation_remat.ActivationStorageManager"
         ) as offloader:
             ActivationRematConfig(save_regions=["*"], offload_block_input=True).apply(
                 model,
