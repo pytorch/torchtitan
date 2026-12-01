@@ -252,6 +252,8 @@ def _forward_layer(plan: SchedulePlan, i: int, num_layers: int) -> None:
         lm_head = fwd.lm_head
         loss = fwd.loss
         norm = fwd.norm
+        # The captured problem returns the first token chunk's slice last.
+        slices = sorted(loss.slice, key=lambda node: node.args[2])
 
         plan.fuse(
             "r020_final_combine_norm",
@@ -269,6 +271,7 @@ def _forward_layer(plan: SchedulePlan, i: int, num_layers: int) -> None:
                 norm._fused_rms_norm,
                 norm.alias[2],
             ],
+            order=[*slices[1:], slices[0]],
         )
 
     plan.fuse(

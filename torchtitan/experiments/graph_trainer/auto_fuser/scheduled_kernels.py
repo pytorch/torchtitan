@@ -79,6 +79,10 @@ def substitute_with_kernels(
     hashes include compiler and host settings. The problem's saved reference and
     input/output descriptions let us check the kernel ABI directly on another host.
     """
+    if unknown := kernels.keys() - manifest["problems"].keys():
+        raise ValueError(
+            f"{problem_dir.name}: unknown kernel problems {sorted(unknown)}"
+        )
     expected_regions = Counter()
     for info in manifest["problems"].values():
         expected_regions[info["region"]] += info["calls"]
@@ -92,10 +96,8 @@ def substitute_with_kernels(
         )
 
     problems = {}
-    solved_regions = set()
-    for key in kernels:
-        region_id = manifest["problems"][key]["region"]
-        solved_regions.add(region_id)
+    for key, info in manifest["problems"].items():
+        region_id = info["region"]
         directory = problem_dir / "kernels" / key
         body = _reference_body(directory / "problem.py")
         spec = json.loads((directory / "spec.json").read_text())
@@ -120,12 +122,11 @@ def substitute_with_kernels(
             )
         problems[signature] = key
 
-    hits = Counter()
+    matches = Counter()
     replacements = {}
+    bindings = []
     for call in calls:
         region_id = call.meta["fusion_region"].split("_", 1)[0]
-        if region_id not in solved_regions:
-            continue
         region = gm.get_submodule(call.target)
         code = normalize_names(region).code.strip().split("\n", 1)[1].strip()
         inputs = [arg.meta["val"] for arg in call.args]
@@ -133,6 +134,12 @@ def substitute_with_kernels(
         contract = tensor_contract(inputs, outputs)
         key = problems.get((region_id, code, json.dumps(contract, sort_keys=True)))
         if key is None:
+            raise ValueError(
+                f"{problem_dir.name}: {call.target} does not match any {region_id} "
+                "reference body and tensor contract"
+            )
+        matches[key] += 1
+        if key not in kernels:
             continue
         if key not in replacements:
             source = kernels[key]
@@ -143,21 +150,24 @@ def substitute_with_kernels(
                 entrypoint=source.entrypoint,
                 impure=region._is_impure,
             )
-        gm.set_submodule(call.target, replacements[key])
-        hits[key] += 1
+        bindings.append((call.target, replacements[key]))
 
-    expected = Counter({key: manifest["problems"][key]["calls"] for key in kernels})
-    if hits != expected:
+    expected = Counter(
+        {key: info["calls"] for key, info in manifest["problems"].items()}
+    )
+    if matches != expected:
         raise ValueError(
-            f"{problem_dir.name}: verified kernel calls differ (missing={expected - hits}, extra={hits - expected})"
+            f"{problem_dir.name}: problem calls differ (missing={expected - matches}, extra={matches - expected})"
         )
+    for target, kernel in bindings:
+        gm.set_submodule(target, kernel)
     logger.info(
         "%s: %d scheduled calls, %d kernel hits across %d specializations, %d reference calls",
         problem_dir.name,
         len(calls),
-        hits.total(),
-        len(hits),
-        len(calls) - hits.total(),
+        len(bindings),
+        len(replacements),
+        len(calls) - len(bindings),
     )
     return gm
 

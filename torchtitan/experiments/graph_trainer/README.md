@@ -184,9 +184,12 @@ and the order of reads and writes to shared storage.
 
 The four [GB300 recipes](../../../torchtitan_recipes/graph_trainer/fusion_schedules)
 register their plans through `config.compile.extra_passes`. Each region name
-starts with its saved problem ID. The pass checks the operator body, tensor
-contracts, kernel source digest and expected call counts. Regions without a
-verified kernel execute their outlined FX operations.
+starts with its saved region ID. The pass checks every specialization's operator
+body, ordered tensor inputs and outputs, and call count against the problem set.
+For example, the DeepSeek weight-quantization schedule places the transposed
+weight before the scale, as the saved reference returns them. Calls with a
+verified kernel also check its source digest. Other calls execute their outlined
+FX operations.
 
 From the TorchTitan root, put the
 [kernel-packs checkout](https://github.com/SherlockNoMad/graph-trainer-kernel-packs)
@@ -206,6 +209,11 @@ The checker runs both recipes in fresh processes on the same GPU, counts calls
 to each verified specialization and compares full-precision loss and gradient
 norm. Use `qwen3_30b` with `NGPU=8`, `gpt_oss_120b` with `NGPU=64`, or
 `deepseek_v3_671b` with `NGPU=256` for the other captured layouts.
+
+The published DeepSeek-V3 671B problems use the out-of-place SwiGLU backward
+from before #6348. The GPT-OSS problems use the varlen attention backward from
+before #6400. Reproducing these two problem sets requires the corresponding
+capture-era model code as well as the PyTorch build in the manifest.
 
 ### Expert Parallel Overlap
 

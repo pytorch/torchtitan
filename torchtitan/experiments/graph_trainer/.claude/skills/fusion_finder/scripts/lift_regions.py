@@ -45,9 +45,11 @@ from regions import key_skeleton, Pattern
 
 from torchtitan.experiments.graph_trainer.auto_fuser.region import (
     RegionOutliner,
-    submodule_storage as submodule_storage,
+    submodule_storage,
 )
 from torchtitan.experiments.graph_trainer.registry import register_graph_pass
+
+__all__ = ["register_lift_passes", "submodule_storage"]
 
 logger = logging.getLogger(__name__)
 

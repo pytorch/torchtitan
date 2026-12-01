@@ -116,10 +116,20 @@ class SchedulePlan:
     """Collect disjoint selections against the original graph, then outline in order."""
 
     indexed_graph: IndexedGraph
-    _regions: list[tuple[str, set[fx.Node]]] = field(default_factory=list, init=False)
+    _regions: list[tuple[str, set[fx.Node], tuple[fx.Node, ...]]] = field(
+        default_factory=list, init=False
+    )
     _claimed: set[fx.Node] = field(default_factory=set, init=False)
 
-    def fuse(self, name: str, targets: Iterable[Selection]) -> None:
+    def fuse(
+        self, name: str, targets: Iterable[Selection], *, order: Iterable[fx.Node] = ()
+    ) -> None:
+        """Fuse the targets and their connecting views and tuple projections.
+
+        In a read-only region, nodes listed in ``order`` fill their existing
+        slots in the given order. Other nodes keep their graph order. This sets the
+        outlined submodule's operations and its input and output tuple positions.
+        """
         members = _members(targets)
         if not members:
             raise ValueError(f"{name}: empty fusion region")
@@ -136,18 +146,39 @@ class SchedulePlan:
                 or torch.Tag.nondeterministic_seeded in node.target.tags
             ):
                 raise ValueError(f"{name}: cannot fuse {node.target}")
-        self._regions.append((name, members))
+        order = tuple(order)
+        if len(set(order)) != len(order) or not members.issuperset(order):
+            raise ValueError(f"{name}: order must contain distinct region members")
+        self._regions.append((name, members, order))
         self._claimed.update(members)
 
     def apply(self) -> list[fx.Node]:
         gm = self.indexed_graph.graph_module
         outliner = RegionOutliner(gm)
         calls = []
-        for i, (name, members) in enumerate(self._regions):
+        for i, (name, members, order) in enumerate(self._regions):
             target = f"fusion_{name}_{i}"
             if hasattr(gm, target):
                 raise ValueError(f"Graph attribute already exists: {target}")
-            call = outliner.outline(members, name=target)
+            pattern_order = None
+            if order:
+                if any(outliner.writes[n] for n in members):
+                    raise ValueError(f"{name}: cannot reorder a region with writes")
+                slots = set(order)
+                requested = iter(order)
+                pattern_order = [
+                    next(requested) if node in slots else node
+                    for node in sorted(members)
+                ]
+                seen = set()
+                for node in pattern_order:
+                    if any(
+                        arg in members and arg not in seen
+                        for arg in node.all_input_nodes
+                    ):
+                        raise ValueError(f"{name}: order puts {node} before its input")
+                    seen.add(node)
+            call = outliner.outline(members, name=target, pattern_order=pattern_order)
             call.meta["fusion_region"] = name
             calls.append(call)
         gm.graph.lint()

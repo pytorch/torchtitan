@@ -4,6 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import operator
+
 import pytest
 import torch
 from torch import fx
@@ -61,7 +63,30 @@ def test_implicit_view_is_claimed_by_its_region():
         plan.fuse("overlapping", [layer.reshape])
 
 
-def test_changed_literal_cannot_hit_a_verified_kernel(tmp_path, monkeypatch):
+def test_schedule_preserves_the_reference_output_order():
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    pair = graph.call_function(torch.ops.aten.unbind.int, (x, 0))
+    first = graph.call_function(operator.getitem, (pair, 0))
+    second = graph.call_function(operator.getitem, (pair, 1))
+    transpose = graph.call_function(torch.ops.aten.t.default, (first,))
+    graph.output((second, transpose))
+    gm = fx.GraphModule({}, graph)
+    value = torch.arange(12).view(2, 2, 3)
+    expected = gm(value)
+    plan = SchedulePlan(IndexedGraph(gm))
+    plan.fuse("weight_quant", [pair, transpose], order=[transpose, second])
+    (call,) = plan.apply()
+    sub = gm.get_submodule(call.target)
+    actual = gm(value)
+    assert all(torch.equal(a, b) for a, b in zip(actual, expected))
+    weight, scale = sub(value)
+    assert torch.equal(weight, expected[1])
+    assert torch.equal(scale, expected[0])
+
+
+@pytest.mark.parametrize("with_kernel", [False, True])
+def test_changed_literal_cannot_match_a_problem(tmp_path, monkeypatch, with_kernel):
     import json
 
     from torchtitan.experiments.graph_trainer.auto_fuser.scheduled_kernels import (
@@ -104,7 +129,11 @@ def test_changed_literal_cannot_hit_a_verified_kernel(tmp_path, monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "cpu")
     manifest = {"problems": {key: {"calls": 1, "region": "r000"}}}
     kernels = {key: KernelSource(path=directory / "kernel.py", sha256="unused")}
-    with pytest.raises(ValueError, match="verified kernel calls differ"):
+    with pytest.raises(ValueError, match="does not match any r000 reference body"):
         substitute_with_kernels(
-            gm, calls, problem_dir=tmp_path, manifest=manifest, kernels=kernels
+            gm,
+            calls,
+            problem_dir=tmp_path,
+            manifest=manifest,
+            kernels=kernels if with_kernel else {},
         )

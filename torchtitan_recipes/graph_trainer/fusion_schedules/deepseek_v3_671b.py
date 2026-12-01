@@ -8,7 +8,7 @@
 
 from pathlib import Path
 
-from torchtitan.experiments.graph_trainer.auto_fuser.schedule import SchedulePlan
+from torchtitan.experiments.graph_trainer.auto_fuser.schedule import SchedulePlan, Scope
 from torchtitan.experiments.graph_trainer.auto_fuser.scheduled_kernels import (
     KernelSource,
     register_schedule,
@@ -70,15 +70,7 @@ def configure_schedule(plan: SchedulePlan) -> None:
         ],
     )
 
-    lm_head = fwd.lm_head
-
-    plan.fuse(
-        "r025_weight_recompute",
-        [
-            lm_head.t,
-            lm_head.triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale,
-        ],
-    )
+    _weight_recompute(plan, fwd.lm_head)
 
 
 def _forward_layer(plan: SchedulePlan, i: int, num_layers: int) -> None:
@@ -199,12 +191,11 @@ def _forward_layer(plan: SchedulePlan, i: int, num_layers: int) -> None:
         attention.wo,
         dense_ffn.w2,
     ):
+        (quant,) = linear.triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale
+        (transpose,) = linear.t
+        weight, scale = sorted(quant.users, key=lambda projection: projection.args[1])
         plan.fuse(
-            "r024_weight_quant",
-            [
-                linear.t,
-                linear.triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale,
-            ],
+            "r024_weight_quant", [quant, transpose], order=[weight, transpose, scale]
         )
 
     plan.fuse(
@@ -480,13 +471,7 @@ def _backward_layer(plan: SchedulePlan, i: int, num_layers: int) -> None:
     )
 
     for linear in (wq_a, wq_b, attention.wo, wkv_a, wkv_b):
-        plan.fuse(
-            "r025_weight_recompute",
-            [
-                linear.t[0],
-                linear.triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale,
-            ],
-        )
+        _weight_recompute(plan, linear)
 
     plan.fuse(
         "r026_q_norm_backward",
@@ -522,6 +507,15 @@ def _backward_layer(plan: SchedulePlan, i: int, num_layers: int) -> None:
             kv_norm.alias[1],
             attention.split_with_sizes,
         ],
+    )
+
+
+def _weight_recompute(plan: SchedulePlan, linear: Scope) -> None:
+    (quant,) = linear.triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale
+    transpose = linear.t[0]
+    projections = sorted(quant.users, key=lambda projection: projection.args[1])
+    plan.fuse(
+        "r025_weight_recompute", [quant, transpose], order=[*projections, transpose]
     )
 
 
