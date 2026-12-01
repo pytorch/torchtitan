@@ -4,14 +4,15 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Opt-in RDMA path for trainer microbatches (`Batcher.Config.rdma_min_tensor_bytes`): the process
-that registers them keeps the large tensors, and each trainer rank reads its own column over a
+"""Default RDMA path for trainer microbatches (`Batcher.Config.rdma_min_tensor_bytes=None` turns it off): the
+process that registers them keeps the large tensors, and each trainer rank reads its own column over a
 `torch.distributed._transport` backend.
 """
 
 from __future__ import annotations
 
 import asyncio
+import bisect
 import contextvars
 import dataclasses
 import math
@@ -24,7 +25,7 @@ from typing import Any, Literal, Protocol, runtime_checkable, TYPE_CHECKING
 
 import torch
 
-# TODO: torch.distributed._transport is a private upstream API; switch to a public one once it exists.
+# TODO: torch.distributed._transport is a private upstream API; switch to a public one once it exists (no upstream issue yet).
 from torch.distributed._transport import new_transport, wait_all
 from torch.utils import _pytree as pytree
 
@@ -39,20 +40,107 @@ _ALIGNMENT = 16
 # Seconds a trainer rank waits for one microbatch's reads before raising.
 _READ_TIMEOUT_S = 60.0
 
-# One transport and its URL per backend per process, shared by the owner and the readers in it. The
-# lock guards only creation: transports lock internally.
-_transports: dict[str, tuple[Any, bytes]] = {}
+# Smallest owner pool chunk; the pool grows by at least its current size, so it registers few chunks.
+_MIN_POOL_CHUNK_BYTES = 64 * 2**20
+
+
+def _aligned(nbytes: int) -> int:
+    return math.ceil(nbytes / _ALIGNMENT) * _ALIGNMENT
+
+
+@dataclasses.dataclass(slots=True)
+class _PoolChunk:
+    """One registered CPU buffer of an `_OwnerPool`; never unregistered."""
+
+    buffer: torch.Tensor
+    remote_buffer: Any
+    """The `RemoteBuffer` of the whole chunk; tensors go out as slices of it."""
+    free: list[tuple[int, int]]
+    """Free (offset, nbytes) ranges, sorted by offset and never adjacent."""
+
+    def allocate(self, nbytes: int) -> int | None:
+        for index, (offset, free_nbytes) in enumerate(self.free):
+            if free_nbytes < nbytes:
+                continue
+            if free_nbytes == nbytes:
+                del self.free[index]
+            else:
+                self.free[index] = (offset + nbytes, free_nbytes - nbytes)
+            return offset
+        return None
+
+    def release(self, offset: int, nbytes: int) -> None:
+        inserted = bisect.bisect(self.free, (offset, nbytes))
+        self.free.insert(inserted, (offset, nbytes))
+        # Merge with the next range, then with the previous one.
+        for index in (inserted, inserted - 1):
+            if index < 0 or index + 1 >= len(self.free):
+                continue
+            (start, length), (next_start, next_length) = self.free[index : index + 2]
+            if start + length == next_start:
+                self.free[index : index + 2] = [(start, length + next_length)]
+
+
+class _OwnerPool:
+    """Registered CPU memory that the owner copies large tensors into, reused across batches.
+
+    Why not register the tensors themselves: a NIXL reader caches each remote registration by address and
+    can't update its key (https://github.com/ai-dynamo/nixl/issues/1267). A later batch allocated at a
+    freed address gets a new key, and the reader's transfers to that address then fail. Pool chunks are
+    registered once and never unregistered, so every address keeps its key. Costs one copy per tensor.
+    TODO: register tensors directly once NIXL readers can update a cached key.
+
+    Not thread-safe: callers hold `_transports_lock`.
+    """
+
+    def __init__(self, transport: Any) -> None:
+        self._transport = transport
+        self._chunks: list[_PoolChunk] = []
+
+    def allocate(self, nbytes: int) -> tuple[_PoolChunk, int]:
+        """Return a chunk and the offset of `nbytes` free bytes in it."""
+        for chunk in self._chunks:
+            offset = chunk.allocate(nbytes)
+            if offset is not None:
+                return chunk, offset
+        pool_nbytes = sum(chunk.buffer.numel() for chunk in self._chunks)
+        buffer = torch.empty(
+            max(nbytes, pool_nbytes, _MIN_POOL_CHUNK_BYTES), dtype=torch.uint8
+        )
+        memory = self._transport.register_memory(buffer)
+        chunk = _PoolChunk(buffer, memory.to_remote_buffer(), [(0, buffer.numel())])
+        self._chunks.append(chunk)
+        offset = chunk.allocate(nbytes)
+        assert offset == 0
+        return chunk, offset
+
+
+# Per backend per process: one owner transport with its URL and pool, and one reader transport. Separate
+# agents, so a process can read what it owns. The lock guards creation and the owner pools: transports
+# lock internally.
+_owners: dict[str, tuple[Any, bytes, _OwnerPool]] = {}
+_readers: dict[str, Any] = {}
 _transports_lock = threading.Lock()
 
 
-def _transport(backend: str) -> tuple[Any, bytes]:
+def _owner(backend: str) -> tuple[Any, bytes, _OwnerPool]:
+    """Callers hold `_transports_lock`."""
+    if backend not in _owners:
+        transport = new_transport(backend)
+        # Bound before any registration: NIXL's URL lists every registration live at bind() time,
+        # and each remote buffer carries its own.
+        _owners[backend] = (transport, transport.bind(), _OwnerPool(transport))
+    return _owners[backend]
+
+
+def _reader_transport(backend: str) -> Any:
     with _transports_lock:
-        if backend not in _transports:
-            transport = new_transport(backend)
-            # Bound before any registration: NIXL's URL lists every registration live at bind() time,
-            # and each remote buffer carries its own.
-            _transports[backend] = (transport, transport.bind())
-        return _transports[backend]
+        if backend not in _readers:
+            # A reader progresses its reads by polling them in wait_all; an idle NIXL progress
+            # thread would spin a core per trainer rank.
+            kwargs = {"enable_prog_thread": False} if backend == "nixl" else {}
+            _readers[backend] = new_transport(backend, **kwargs)
+        return _readers[backend]
 
 
 @runtime_checkable
@@ -115,11 +203,11 @@ class TransportRDMAMicrobatch:
     url: bytes
     """The owner's transport address."""
 
-    registered: list[tuple[Any, torch.Tensor]] = dataclasses.field(
+    registered: list[tuple[_PoolChunk, int, int]] = dataclasses.field(
         default_factory=list, compare=False, repr=False
     )
-    """Owner only, not pickled or copied: each registered tensor and its transport memory, kept until
-    `drop()`."""
+    """Owner only, not pickled or copied: the (chunk, offset, nbytes) pool range holding the tensors, kept
+    until `drop()`."""
 
     def __reduce__(self) -> tuple[Any, ...]:
         return (
@@ -134,6 +222,13 @@ class TransportRDMAMicrobatch:
             ),
         )
 
+    @staticmethod
+    def start_owner(backend: Literal["mooncake", "nixl"]) -> None:
+        """Create this process's owner transport, so a missing backend fails at startup, not at the first
+        `register()`."""
+        with _transports_lock:
+            _owner(backend)
+
     @classmethod
     def register(
         cls,
@@ -145,27 +240,49 @@ class TransportRDMAMicrobatch:
         dp_rank: int,
         microbatch_index: int,
     ) -> TransportRDMAMicrobatch:
-        transport, url = _transport(backend)
-        registered: list[tuple[Any, torch.Tensor]] = []
-
-        def register_tensor(tensor: torch.Tensor) -> _TensorRef:
-            # A view, not a copy. view(-1) needs a contiguous tensor; the batcher builds only contiguous ones.
-            memory = transport.register_memory(tensor.view(-1).view(torch.uint8))
-            registered.append((memory, tensor))
-            return _TensorRef(memory.to_remote_buffer(), tensor.shape, tensor.dtype)
-
         fields = {
             field.name: getattr(microbatch, field.name)
             for field in dataclasses.fields(microbatch)
         }
+
+        def is_large(leaf: Any) -> bool:
+            return isinstance(leaf, torch.Tensor) and leaf.nbytes >= min_bytes
+
+        nbytes = sum(
+            _aligned(leaf.nbytes)
+            for leaf in pytree.tree_leaves(fields)
+            if is_large(leaf)
+        )
+        with _transports_lock:
+            _, url, pool = _owner(backend)
+            chunk, offset = pool.allocate(nbytes) if nbytes else (None, 0)
+        registered = [(chunk, offset, nbytes)] if chunk is not None else []
+
+        def copy_tensor(tensor: torch.Tensor) -> _TensorRef:
+            nonlocal offset
+            assert chunk is not None
+            # Offsets are aligned, so the bytes can be viewed as any dtype.
+            chunk.buffer[offset : offset + tensor.nbytes].view(tensor.dtype).view(
+                tensor.shape
+            ).copy_(tensor)
+            tensor_ref = _TensorRef(
+                chunk.remote_buffer.slice(offset, tensor.nbytes),
+                tensor.shape,
+                tensor.dtype,
+            )
+            offset += _aligned(tensor.nbytes)
+            return tensor_ref
+
+        try:
+            # tree_map_only visits the large tensors in tree_leaves order.
+            fields = pytree.tree_map_only(is_large, copy_tensor, fields)
+        except BaseException:
+            with _transports_lock:
+                for range_chunk, range_offset, range_nbytes in registered:
+                    range_chunk.release(range_offset, range_nbytes)
+            raise
         return cls(
-            fields=pytree.tree_map_only(
-                lambda leaf: (
-                    isinstance(leaf, torch.Tensor) and leaf.nbytes >= min_bytes
-                ),
-                register_tensor,
-                fields,
-            ),
+            fields=fields,
             batch_index=batch_index,
             dp_rank=dp_rank,
             microbatch_index=microbatch_index,
@@ -189,11 +306,11 @@ class TransportRDMAMicrobatch:
         nbytes = 0
         for tensor_ref in tensor_refs:
             offsets.append(nbytes)
-            nbytes += math.ceil(tensor_ref.nbytes / _ALIGNMENT) * _ALIGNMENT
+            nbytes += _aligned(tensor_ref.nbytes)
         # TODO: read into a reused, registered pinned pool. With max_num_documents also set, pinned
         # tensors removed the ~4 ms per microbatch in `TrainingEngine._forward_backward_body`'s TODO.
         buffer = torch.empty(nbytes, dtype=torch.uint8)
-        transport, _ = _transport(self.backend)
+        transport = _reader_transport(self.backend)
         transport.connect(self.url)
         memory = transport.register_memory(buffer)
         reads = (
@@ -205,7 +322,7 @@ class TransportRDMAMicrobatch:
             for tensor_ref, offset in zip(tensor_refs, offsets)
         )
         try:
-            # On a read or submit error, wait_all drains the submitted reads before raising.
+            # Submit errors raise after draining submitted reads; transfer errors may only surface as the timeout.
             await wait_all(reads, timeout=_READ_TIMEOUT_S)
         except (TimeoutError, asyncio.CancelledError):
             # Reads may still be in flight: leave the buffer registered; the step fails.
@@ -228,9 +345,11 @@ class TransportRDMAMicrobatch:
         )
 
     async def drop(self) -> None:
-        transport, _ = _transport(self.backend)
-        for memory, _ in self.registered:
-            transport.unregister_memory(memory)
+        # Freed ranges stay registered and get reused, so a read after drop() returns wrong data
+        # instead of failing. Callers must drop only once every rank's read has completed.
+        with _transports_lock:
+            for chunk, offset, nbytes in self.registered:
+                chunk.release(offset, nbytes)
         self.registered.clear()
 
 

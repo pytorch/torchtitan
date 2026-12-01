@@ -34,14 +34,14 @@ from torchtitan.rl.generator.engine import GenerationEngine, ModelStateDictLoadM
 from torchtitan.rl.generator.engine_loop import EngineLoop, EngineLoopThread
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import EngineRequest, SamplingConfig
-from torchtitan.rl.model_state_dict_transport import (
+from torchtitan.rl.rollout.types import Completion, Prompt
+from torchtitan.rl.routing.intra_generator import IntraGeneratorRouter
+from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
     shard_layout,
     TensorShard,
     TrainerSource,
 )
-from torchtitan.rl.rollout.types import Completion, Prompt
-from torchtitan.rl.routing.intra_generator import IntraGeneratorRouter
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +94,8 @@ class Generator(Configurable):
             disabled.
         vision_processor: How the model turns an image into vision tokens; the engine
             preprocesses image prompts' files with it. None: text only.
+        mooncake_master_address: ``host:port`` of the Mooncake Store master the controller
+            started, passed to the engine. None without a Mooncake Store.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -225,6 +227,7 @@ class Generator(Configurable):
         generator_name: str = "generator",
         open_result_channel: Callable[[], tuple[Any, Any]] | None = None,
         vision_processor: VisionProcessor.Config | None = None,
+        mooncake_master_address: str | None = None,
     ):
         init_logger()
         # TODO: Quiet torchstore's per-op transport-resolve INFO spam (very noisy in CI).
@@ -269,6 +272,7 @@ class Generator(Configurable):
                     ),
                     model_state_dict_load_mode=config.model_state_dict_load_mode,
                     vision_processor=vision_processor,
+                    mooncake_master_address=mooncake_master_address,
                     rank=self._rank,
                     generator_name=generator_name,
                     output_dir=output_dir,

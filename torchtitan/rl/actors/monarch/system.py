@@ -36,14 +36,14 @@ from torchtitan.rl.actors.monarch.trainer import TrainerActor
 from torchtitan.rl.actors.system import ActorSystem, ServiceHandle, TrainerHandle
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
-from torchtitan.rl.model_state_dict_transport import (
-    ModelStateDictTransport,
-    shared_rank_layouts,
-)
 from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 from torchtitan.rl.trainer.batcher import Batcher
 from torchtitan.rl.trainer.trainer import Trainer
+from torchtitan.rl.transport.model_state_dict import (
+    ModelStateDictTransport,
+    shared_rank_layouts,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +103,7 @@ class MonarchActorSystem(ActorSystem):
         # loop for the controller's GIL.
         self._router_mesh = spawn_cpu_procs(1)
         # Same for the batcher: build + pack would contend for the controller's GIL.
-        # It drops its own buffers (maybe_release_oldest_batch): the transport's unregister must run in the owning process.
+        # It drops its own buffers (maybe_release_oldest_batch): the owner pool lives in that process.
         self._batcher_mesh = spawn_cpu_procs(1)
 
         await setup_torch_elastic_env(self._trainer_mesh)

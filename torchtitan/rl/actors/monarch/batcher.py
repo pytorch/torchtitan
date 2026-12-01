@@ -8,11 +8,12 @@
 
 from __future__ import annotations
 
-from monarch.actor import Actor, endpoint
+from monarch.actor import endpoint
 
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
+from torchtitan.rl.actors.monarch.actor import Actor
 from torchtitan.rl.rollout.types import RolloutGroup
 from torchtitan.rl.trainer.batcher import Batcher, TrainerStepBatch
 
@@ -81,7 +82,7 @@ class BatcherActor(Actor, _BatcherActorEndpoints, Batcher):
         batcher = this_host().spawn_procs(per_host={"cpus": 1}).spawn(
             "batcher",
             BatcherActor,
-            Batcher.Config(rdma_min_tensor_bytes=1024),
+            Batcher.Config(),
             num_prompts_per_train_step=2,
             **other_init_kwargs,  # see `_BatcherActorEndpoints.__init__`
         )

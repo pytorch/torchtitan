@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 """Unit tests for `TransportRDMAMicrobatch` and `RDMAMicrobatchPrefetcher`, with the transport
-faked except in one test over real NIXL across processes."""
+faked except in the tests over real NIXL."""
 
 import asyncio
 import contextvars
@@ -24,18 +24,18 @@ from torch.utils import _pytree as pytree
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
 from torchtitan.models.qwen3_5 import QWEN3_5_VISION_PROCESSOR_KWARGS
 from torchtitan.rl.rollout.types import RolloutTurnID
-from torchtitan.rl.trainer import rdma_microbatch
 from torchtitan.rl.trainer.batcher import Batcher, TrainingMicrobatch
-from torchtitan.rl.trainer.rdma_microbatch import (
+from torchtitan.rl.trainer.training_sample_builder import (
+    TrainingSample,
+    TrainingSampleGroup,
+)
+from torchtitan.rl.transport import rdma_microbatch
+from torchtitan.rl.transport.rdma_microbatch import (
     _NUM_MICROBATCHES_READ_AHEAD,
     _TensorRef,
     RDMAMicrobatch,
     RDMAMicrobatchPrefetcher,
     TransportRDMAMicrobatch,
-)
-from torchtitan.rl.trainer.training_sample_builder import (
-    TrainingSample,
-    TrainingSampleGroup,
 )
 
 
@@ -43,18 +43,30 @@ from torchtitan.rl.trainer.training_sample_builder import (
 _fake_memories: dict[int, "_FakeMemory"] = {}
 
 
-def _fake_remote_buffer(memory_id: int) -> "_FakeRemoteBuffer":
-    return _FakeRemoteBuffer(_fake_memories[memory_id])
+def _fake_remote_buffer(
+    memory_id: int, offset: int, nbytes: int
+) -> "_FakeRemoteBuffer":
+    return _FakeRemoteBuffer(_fake_memories[memory_id], offset, nbytes)
 
 
 class _FakeRemoteBuffer:
-    __slots__ = ("memory",)
+    __slots__ = ("memory", "offset", "nbytes")
 
-    def __init__(self, memory: "_FakeMemory") -> None:
+    def __init__(self, memory: "_FakeMemory", offset: int, nbytes: int) -> None:
         self.memory = memory
+        self.offset = offset
+        self.nbytes = nbytes
+
+    def slice(self, offset: int, nbytes: int) -> "_FakeRemoteBuffer":
+        assert offset + nbytes <= self.nbytes
+        return _FakeRemoteBuffer(self.memory, self.offset + offset, nbytes)
 
     def __reduce__(self) -> tuple[object, ...]:
-        return _fake_remote_buffer, (id(self.memory),)
+        return _fake_remote_buffer, (id(self.memory), self.offset, self.nbytes)
+
+    @property
+    def data(self) -> torch.Tensor:
+        return self.memory.data[self.offset : self.offset + self.nbytes]
 
 
 class _FakeMemory:
@@ -64,7 +76,7 @@ class _FakeMemory:
         _fake_memories[id(self)] = self
 
     def to_remote_buffer(self) -> _FakeRemoteBuffer:
-        return _FakeRemoteBuffer(self)
+        return _FakeRemoteBuffer(self, 0, self.data.numel())
 
     def to_mutable_view(self, offset: int, nbytes: int) -> torch.Tensor:
         assert offset + nbytes <= self.data.numel()
@@ -80,7 +92,7 @@ class _FakeWork:
 
     def run(self) -> None:
         assert not self.remote.memory.unregistered
-        self.local.copy_(self.remote.memory.data)
+        self.local.copy_(self.remote.data[: self.local.numel()])
 
 
 class _FakeTransport:
@@ -124,9 +136,19 @@ async def _wait_all(works, *, timeout: float) -> None:
 @pytest.fixture
 def fake_transport(monkeypatch) -> _FakeTransport:
     transport = _FakeTransport("nixl")
+    # One fake plays both owner and reader.
     monkeypatch.setattr(
-        rdma_microbatch, "_transports", {"nixl": (transport, transport.bind())}
+        rdma_microbatch,
+        "_owners",
+        {
+            "nixl": (
+                transport,
+                transport.bind(),
+                rdma_microbatch._OwnerPool(transport),
+            )
+        },
     )
+    monkeypatch.setattr(rdma_microbatch, "_readers", {"nixl": transport})
     monkeypatch.setattr(rdma_microbatch, "wait_all", _wait_all)
     return transport
 
@@ -190,25 +212,28 @@ def test_rdma_microbatch_round_trips_every_field_and_drops_its_buffers(
         assert isinstance(rdma_leaf, _TensorRef) == (leaf.nbytes >= min_bytes)
         assert torch.equal(leaf, read_leaf) and leaf.dtype == read_leaf.dtype
 
-    tensor_refs = [leaf for leaf in rdma_leaves if isinstance(leaf, _TensorRef)]
-    # The reader unregisters its buffer once the reads finish.
-    assert len(fake_transport.memories) == len(tensor_refs) + 1
-    assert fake_transport.memories[-1].unregistered
+    # The owner registers one pool chunk; the reader unregisters its buffer once the reads finish.
+    [pool_memory, read_memory] = fake_transport.memories
+    assert read_memory.unregistered
     asyncio.run(registered.drop())
-    assert tensor_refs and all(
-        tensor_ref.buffer.memory.unregistered for tensor_ref in tensor_refs
-    )
+    # The owner keeps the chunk registered and frees its range for later microbatches.
+    [chunk] = rdma_microbatch._owners["nixl"][2]._chunks
+    assert not pool_memory.unregistered and not registered.registered
+    assert chunk.free == [(0, chunk.buffer.numel())]
 
 
 @pytest.mark.parametrize(
-    ("error", "unregistered"), [(RuntimeError, True), (TimeoutError, False)]
+    ("error", "unregistered"),
+    [(RuntimeError, True), (TimeoutError, False), (asyncio.CancelledError, False)],
 )
 def test_read_failure_unregisters_only_when_reads_are_done(
     fake_transport, monkeypatch, error: type[Exception], unregistered: bool
 ) -> None:
-    """A read error drains the reads, so the reader frees its buffer; a timeout leaves them in flight."""
+    """A read error drains the reads, so the reader frees its buffer; a timeout or cancellation leaves them
+    in flight."""
 
     async def failing_wait_all(works, *, timeout: float) -> None:
+        list(works)  # Issue the reads, as wait_all does.
         raise error
 
     monkeypatch.setattr(rdma_microbatch, "wait_all", failing_wait_all)
@@ -289,34 +314,80 @@ def test_batcher_without_rdma_min_tensor_bytes_never_registers(fake_transport) -
     assert not fake_transport.memories
 
 
-def test_batcher_registers_each_batch_and_releases_the_oldest(fake_transport) -> None:
+def test_batcher_reuses_released_pool_ranges(fake_transport) -> None:
     batcher = _build_batcher(rdma_min_tensor_bytes=1024)
 
-    batches = [
-        batcher.add_training_samples(
+    def add_batch(group_id: int):
+        return batcher.add_training_samples(
             training_sample_group=_training_sample_group(group_id)
         )[0]
-        for group_id in (0, 1)
-    ]
-    asyncio.run(batcher.maybe_release_oldest_batch())
 
-    memories = [
-        [
-            leaf.buffer.memory
+    def pool_ranges(batch) -> list[tuple[int, int]]:
+        return [
+            (id(leaf.buffer.memory), leaf.buffer.offset)
             for group in batch.microbatch_groups
             for row in group
             for microbatch in row
             for leaf in pytree.tree_leaves(microbatch.fields)
             if isinstance(leaf, _TensorRef)
         ]
-        for batch in batches
-    ]
-    assert memories[0] and all(memory.unregistered for memory in memories[0])
-    assert memories[1] and not any(memory.unregistered for memory in memories[1])
+
+    batches = [add_batch(0), add_batch(1)]
+    asyncio.run(batcher.maybe_release_oldest_batch())
+    batches.append(add_batch(2))
+
+    ranges = [pool_ranges(batch) for batch in batches]
+    # Batch 2 reuses batch 0's released range; batch 1, still being read, keeps its own.
+    assert ranges[0] and ranges[2] == ranges[0]
+    assert not set(ranges[1]) & set(ranges[0])
+    assert not any(memory.unregistered for memory in fake_transport.memories)
     assert [batch.microbatch_groups[0][0][0].batch_index for batch in batches] == [
         0,
         1,
+        2,
     ]
+
+
+def test_register_releases_pool_range_when_copy_fails(
+    fake_transport: _FakeTransport,
+) -> None:
+    microbatch = dataclasses.replace(
+        _microbatch(num_tokens=64), advantages=torch.empty(64, device="meta")
+    )
+    with pytest.raises(Exception):
+        TransportRDMAMicrobatch.register(
+            microbatch,
+            backend="nixl",
+            min_bytes=16,
+            batch_index=0,
+            dp_rank=0,
+            microbatch_index=0,
+        )
+    [chunk] = rdma_microbatch._owners["nixl"][2]._chunks
+    assert chunk.free == [(0, chunk.buffer.numel())]
+
+
+def test_owner_pool_merges_freed_ranges_and_grows_without_unregistering(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(rdma_microbatch, "_MIN_POOL_CHUNK_BYTES", 64)
+    transport = _FakeTransport("nixl")
+    pool = rdma_microbatch._OwnerPool(transport)
+
+    allocations = [pool.allocate(32), pool.allocate(32), pool.allocate(16)]
+    (chunk, _), _, (grown, _) = allocations
+    # The third doesn't fit, so the pool registers a second chunk as large as itself.
+    assert [offset for _, offset in allocations] == [0, 32, 0]
+    assert grown is not chunk and grown.buffer.numel() == 64
+    # A freed range merges with the free range after it.
+    chunk.release(32, 32)
+    chunk.release(0, 32)
+    assert chunk.free == [(0, 64)]
+    grown.release(0, 16)
+    assert grown.free == [(0, 64)]
+    assert pool.allocate(64) == (chunk, 0)
+    assert len(transport.memories) == 2
+    assert not any(memory.unregistered for memory in transport.memories)
 
 
 class _ReadMicrobatch(int):
@@ -421,6 +492,77 @@ class _TrainerRank(Actor):
         return [await row[dp_rank].read() for row in rdma_microbatches]
 
 
+@pytest.fixture
+def real_nixl(monkeypatch):
+    """Fresh module-level transports, closed afterwards so no NIXL agent outlives the test."""
+    owners, readers = {}, {}
+    monkeypatch.setattr(rdma_microbatch, "_owners", owners)
+    monkeypatch.setattr(rdma_microbatch, "_readers", readers)
+    yield
+    for transport, *_ in owners.values():
+        transport.close()
+    for transport in readers.values():
+        transport.close()
+
+
+@pytest.mark.usefixtures("real_nixl")
+def test_owner_process_reads_its_own_microbatch() -> None:
+    """Real NIXL: owner and reader are separate agents, so a process can read what it registered."""
+    microbatch = _microbatch(num_tokens=512)
+    registered = TransportRDMAMicrobatch.register(
+        microbatch,
+        backend="nixl",
+        min_bytes=1024,
+        batch_index=0,
+        dp_rank=0,
+        microbatch_index=0,
+    )
+    try:
+        read_microbatch = asyncio.run(registered.read())
+        for leaf, read_leaf in zip(
+            pytree.tree_leaves(dataclasses.asdict(microbatch)),
+            pytree.tree_leaves(dataclasses.asdict(read_microbatch)),
+            strict=True,
+        ):
+            if not isinstance(leaf, torch.Tensor):
+                assert leaf == read_leaf
+                continue
+            assert torch.equal(leaf, read_leaf) and leaf.dtype == read_leaf.dtype
+    finally:
+        asyncio.run(registered.drop())
+
+
+def test_reads_stay_correct_when_owner_memory_is_reused(monkeypatch, real_nixl) -> None:
+    """Real NIXL: a reader caches each remote registration by address and can't update its key, so
+    registering each batch's own tensors broke reads once a later batch reused a freed address with a new
+    key. Without UCX's registration cache every registration gets a new key, so this reproduces it."""
+    # The real_nixl fixture's fresh transports make UCX read the setting.
+    monkeypatch.setenv("UCX_RCACHE_ENABLE", "n")
+    # Fail fast if the bug returns: a broken read otherwise waits out the 60 s timeout.
+    monkeypatch.setattr(rdma_microbatch, "_READ_TIMEOUT_S", 10.0)
+    for batch_index in range(3):
+        microbatch = dataclasses.replace(
+            _microbatch(num_tokens=512),
+            # 16 MiB: large tensors whose addresses the old per-batch registrations would reuse.
+            input=torch.full((2**21,), batch_index),
+        )
+        registered = TransportRDMAMicrobatch.register(
+            microbatch,
+            backend="nixl",
+            min_bytes=1024,
+            batch_index=batch_index,
+            dp_rank=0,
+            microbatch_index=0,
+        )
+        del microbatch
+        try:
+            read_microbatch = asyncio.run(registered.read())
+        finally:
+            asyncio.run(registered.drop())
+        assert torch.equal(read_microbatch.input, torch.full((2**21,), batch_index))
+
+
+@pytest.mark.usefixtures("real_nixl")
 def test_four_ranks_read_their_columns_exactly_across_released_batches() -> None:
     # Real NIXL: UCX uses TCP or shared memory on hosts without RDMA devices.
     batcher_kwargs = dict(
@@ -432,7 +574,9 @@ def test_four_ranks_read_their_columns_exactly_across_released_batches() -> None
         temperature=1.0,
     )
     rdma_batcher = Batcher.Config(rdma_min_tensor_bytes=256).build(**batcher_kwargs)
-    by_value_batcher = Batcher.Config().build(**batcher_kwargs)
+    by_value_batcher = Batcher.Config(rdma_min_tensor_bytes=None).build(
+        **batcher_kwargs
+    )
 
     async def run() -> None:
         mesh = this_host().spawn_procs(per_host={"procs": 4})
@@ -461,7 +605,7 @@ def test_four_ranks_read_their_columns_exactly_across_released_batches() -> None
                         atol=0,
                     )
                 if batch_index > 0:
-                    # Free the previous batch; the next one registers fresh buffers.
+                    # Free the previous batch; the next one reuses its pool ranges.
                     await rdma_batcher.maybe_release_oldest_batch()
             await rdma_batcher.maybe_release_oldest_batch()
         finally:
