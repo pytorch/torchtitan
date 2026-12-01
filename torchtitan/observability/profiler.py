@@ -68,6 +68,9 @@ class CuspyProfilerConfig:
     enable_graph_dependencies: bool = False
     """Record CUDA graph dependency edges."""
 
+    enable_event_node_ids: bool = False
+    """Associate CUDA events with CUDA graph event-record nodes."""
+
     record_py_stacks: bool = False
     """Record each CUDA graph kernel's Python launch stack at capture and save them
     beside the trace as ``rank{rank}_cuda_graph_py_stacks.json.gz``, keyed by
@@ -163,6 +166,7 @@ def _get_cuspy_activity_config(config: CuspyProfilerConfig) -> dict[Any, Any]:
             enable_cuda_sync_events=config.enable_cuda_sync_events,
             enable_environment_counters=config.enable_environment_counters,
             enable_graph_dependencies=config.enable_graph_dependencies,
+            enable_event_node_ids=config.enable_event_node_ids,
         )
     ]
     if config.performance_metrics:
@@ -346,6 +350,7 @@ class Profiler(Configurable):
             if not self.enable_profiling or self.cuspy is None:
                 return None
             return get_cuspy_cuda_graph_annotation_config(
+                enable_event_node_ids=self.cuspy.enable_event_node_ids,
                 record_py_stacks=self.cuspy.record_py_stacks,
             )
 

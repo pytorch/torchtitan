@@ -22,7 +22,6 @@ from torchtitan.components.optim import (
     OptimizersContainer,
 )
 from torchtitan.distributed.flex_shard import BucketConfig
-from torchtitan.distributed.sharding_backend import FullyShardBackend
 from torchtitan.models.common import HiMidLoLinear, Sigmoid
 from torchtitan.models.common.decoder import TransformerBlock
 from torchtitan.models.common.moe import (
@@ -111,7 +110,6 @@ class FakeParallelismContext:
 
     def __init__(self, *, loss_mesh=None):
         self.loss_mesh = loss_mesh
-        self.sharding_backend = FullyShardBackend.Config().build()
 
     def get_optional_mesh(self, name):
         return self.loss_mesh if name == "loss" else None
