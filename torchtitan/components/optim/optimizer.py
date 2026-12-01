@@ -6,14 +6,15 @@
 
 from __future__ import annotations
 
-import fnmatch
 import logging
 import re
+import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field, replace
-from typing import Any, cast, Literal, overload
+from dataclasses import dataclass, field
+from typing import Any, cast, Literal, overload, TYPE_CHECKING
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from torch import Tensor
 from torch.distributed.checkpoint.stateful import Stateful
@@ -27,13 +28,16 @@ from torchtitan.distributed.flex_shard import (
     ComputeLayout,
     DistMuon as FlexShardDistMuon,
 )
-from torchtitan.distributed.utils import build_alternative_fsdp_mesh
 
+from .offloading import init_cpu_offloaded_moments
 from .utils import (
     get_flat_optim_state_dict,
     init_optim_state,
     load_flat_optim_state_dict,
 )
+
+if TYPE_CHECKING:
+    from torchtitan.distributed import ParallelismContext
 
 logger = logging.getLogger(__name__)
 
@@ -58,19 +62,38 @@ class BaseOptimizer(Optimizer, Configurable):
         """Regex matched against parameter fully qualified names."""
 
 
-def _validate_moment_dtype(
+def _validate_adam_moments(
     *,
     moment_dtype: MomentDType,
+    moment_cpu_offload_fraction: float,
     fused: bool | None,
 ) -> None:
     if moment_dtype not in ("parameter", "bfloat16"):
         raise ValueError(f"Unsupported Adam moment dtype {moment_dtype!r}")
     if moment_dtype == "bfloat16" and fused is not True:
         raise ValueError("bfloat16 Adam moments require fused=True")
+    if not 0.0 <= moment_cpu_offload_fraction <= 1.0:
+        raise ValueError(
+            "moment_cpu_offload_fraction must be in [0, 1], got "
+            f"{moment_cpu_offload_fraction}"
+        )
+    if moment_cpu_offload_fraction == 0.0:
+        return
+    if fused is not True:
+        raise ValueError("CPU-offloaded Adam moments require fused=True")
+    accelerator = torch.accelerator.current_accelerator()
+    # A host without an accelerator only builds configs, e.g. CPU recipe tests.
+    if accelerator is not None and (
+        accelerator.type != "cuda" or torch.version.hip is not None
+    ):
+        raise ValueError(
+            "CPU-offloaded Adam moments require CUDA. "
+            "Set moment_cpu_offload_fraction=0."
+        )
 
 
 def _register_bfloat16_moment_hooks(optimizer: torch.optim.Optimizer) -> None:
-    """Create and restore Adam moment tensors in bfloat16."""
+    """Create Adam moment tensors in bfloat16."""
 
     def initialize_moments(
         optimizer: torch.optim.Optimizer, args: tuple, kwargs: dict
@@ -100,16 +123,7 @@ def _register_bfloat16_moment_hooks(optimizer: torch.optim.Optimizer) -> None:
                         memory_format=torch.preserve_format,
                     )
 
-    def restore_moment_dtype(optimizer: torch.optim.Optimizer) -> None:
-        for group in optimizer.param_groups:
-            for param in group["params"]:
-                state = optimizer.state.get(param, {})
-                for key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
-                    if key in state:
-                        state[key] = state[key].to(dtype=torch.bfloat16)
-
     optimizer.register_step_pre_hook(initialize_moments)
-    optimizer.register_load_state_dict_post_hook(restore_moment_dtype)
 
 
 class Adam(torch.optim.Adam, BaseOptimizer):
@@ -123,10 +137,15 @@ class Adam(torch.optim.Adam, BaseOptimizer):
         weight_decay: float = 0.0
         fused: bool | None = True
         moment_dtype: MomentDType = "parameter"
+        moment_cpu_offload_fraction: float = 0.0
+        """Share of local moment bytes kept in pinned CPU memory, where the fused
+        kernel reads and writes them in place. 0 keeps all moments on the device,
+        1 offloads all. See ``CPU_OFFLOADED_MOMENTS.md``."""
 
         def __post_init__(self) -> None:
-            _validate_moment_dtype(
+            _validate_adam_moments(
                 moment_dtype=self.moment_dtype,
+                moment_cpu_offload_fraction=self.moment_cpu_offload_fraction,
                 fused=self.fused,
             )
 
@@ -135,6 +154,7 @@ class Adam(torch.optim.Adam, BaseOptimizer):
         config: Config,
         *,
         params: Iterable[dict[str, Any]] | Iterable[Tensor],
+        parallelism_context: ParallelismContext | None = None,
     ) -> None:
         super().__init__(
             params,
@@ -144,6 +164,14 @@ class Adam(torch.optim.Adam, BaseOptimizer):
             weight_decay=config.weight_decay,
             fused=config.fused,
         )
+        if config.moment_cpu_offload_fraction > 0:
+            init_cpu_offloaded_moments(
+                self,
+                fraction=config.moment_cpu_offload_fraction,
+                moment_dtype=(
+                    torch.bfloat16 if config.moment_dtype == "bfloat16" else None
+                ),
+            )
         if config.moment_dtype == "bfloat16":
             _register_bfloat16_moment_hooks(self)
 
@@ -160,10 +188,15 @@ class AdamW(torch.optim.AdamW, BaseOptimizer):
         foreach: bool | None = None
         fused: bool | None = True
         moment_dtype: MomentDType = "parameter"
+        moment_cpu_offload_fraction: float = 0.0
+        """Share of local moment bytes kept in pinned CPU memory, where the fused
+        kernel reads and writes them in place. 0 keeps all moments on the device,
+        1 offloads all. See ``CPU_OFFLOADED_MOMENTS.md``."""
 
         def __post_init__(self) -> None:
-            _validate_moment_dtype(
+            _validate_adam_moments(
                 moment_dtype=self.moment_dtype,
+                moment_cpu_offload_fraction=self.moment_cpu_offload_fraction,
                 fused=self.fused,
             )
 
@@ -172,6 +205,7 @@ class AdamW(torch.optim.AdamW, BaseOptimizer):
         config: Config,
         *,
         params: Iterable[dict[str, Any]] | Iterable[Tensor],
+        parallelism_context: ParallelismContext | None = None,
     ) -> None:
         super().__init__(
             params,
@@ -182,6 +216,14 @@ class AdamW(torch.optim.AdamW, BaseOptimizer):
             foreach=config.foreach,
             fused=config.fused,
         )
+        if config.moment_cpu_offload_fraction > 0:
+            init_cpu_offloaded_moments(
+                self,
+                fraction=config.moment_cpu_offload_fraction,
+                moment_dtype=(
+                    torch.bfloat16 if config.moment_dtype == "bfloat16" else None
+                ),
+            )
         if config.moment_dtype == "bfloat16":
             _register_bfloat16_moment_hooks(self)
 
@@ -189,11 +231,21 @@ class AdamW(torch.optim.AdamW, BaseOptimizer):
 class DistMuon(FlexShardDistMuon, BaseOptimizer):
     """Configurable TorchTitan wrapper around FlexShard's ``DistMuon``.
 
+    Combined DP/TP transports need their own process groups. This wrapper
+    requests them from ``parallelism_context.build_optimizer_meshes``, which
+    creates every slice on every rank, and passes them to FlexShard as
+    ``transport_meshes``; FlexShard picks each bucket's mesh by rank set. The
+    requested axes depend only on the parallelism degrees, so every rank makes
+    the same calls whichever pipeline stage it owns:
+
+    - ``(dp_shard, tp)``, or ``(dp_shard, cp, tp)`` under CP, when TP > 1;
+    - with the CTA cap, also ``(dp_shard,)`` or ``(dp_shard, cp)``, and
+      ``(edp_shard,)`` when EP > 1, so single-axis transports get capped
+      communicators too.
+
     Note:
         The CTA cap is disabled by default because it is a workload-dependent
-        memory/performance tradeoff. Enabling it builds explicit redistribution
-        meshes backed by resource-independent NCCL child communicators and
-        passes them through ``BucketConfig``. Each communicator adds fixed
+        memory/performance tradeoff. Each capped communicator adds fixed
         memory and may reduce throughput; the cap benefits workloads only when
         the reduction in all-peer connection state outweighs that overhead.
     """
@@ -225,14 +277,13 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
         """Limit NCCL CTAs for DistMuon redistribution only; ``<= 0`` disables.
 
         All-to-all opens connection buffers for every peer and channel. A lower
-        CTA cap reduces this connection state on dedicated child communicators
-        of the ``dp_shard``/``edp_shard`` groups, while FSDP keeps its original
-        communicators. Each child adds fixed workspace memory, and fewer CTAs
-        may reduce all-to-all bandwidth.
+        CTA cap reduces this connection state on dedicated transport communicators,
+        including combined DP/TP groups, while FSDP keeps its original
+        communicators. Each capped communicator adds fixed workspace memory, and
+        fewer CTAs may reduce all-to-all bandwidth.
 
-        A positive value requires NCCL on the FSDP shard axes. Other backends
-        raise ``ValueError``; fake warns and keeps the storage groups without
-        modeling the cap.
+        A positive value requires NCCL. Other backends raise ``ValueError``;
+        fake warns and builds the transport meshes without the cap.
 
         TODO: Replace this temporary all-to-all connection-memory workaround
         with lower-memory redistribution, such as a pull-based symmetric-memory
@@ -244,59 +295,58 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
         config: Config,
         *,
         params: Iterable[dict[str, Any]] | Iterable[Tensor],
+        parallelism_context: ParallelismContext | None = None,
     ) -> None:
-        param_groups = tuple(cast(Iterable[dict[str, Any]], params))
-        bucket_configs = config.bucket_configs
-        if config.max_nccl_ctas_for_comms > 0:
-            if len(param_groups) != 1:
-                raise ValueError("DistMuon requires exactly one parameter group")
-            param_group = param_groups[0]
-            group_names = param_group.get("param_names")
-            if group_names is None:
-                raise ValueError("DistMuon requires param_names")
-            named_parameters = tuple(
-                zip(group_names, param_group["params"], strict=True)
+        max_ctas = (
+            config.max_nccl_ctas_for_comms
+            if config.max_nccl_ctas_for_comms > 0
+            else None
+        )
+        default_backend = dist.get_backend() if dist.is_initialized() else None
+        if max_ctas is not None and default_backend == "fake":
+            warnings.warn(
+                "Redistribution max_ctas is not modeled by the fake process "
+                "group; building transport meshes without the cap",
+                stacklevel=2,
             )
-
-            resolved_bucket_configs = []
-            # OptimizersContainer builds this instance for one local model part;
-            # reuse meshes across its buckets without keeping a run-wide cache.
-            redistribution_mesh_by_storage_mesh: dict[DeviceMesh, DeviceMesh] = {}
-            for bucket_config in bucket_configs:
-                matched_parameter = next(
-                    (
-                        parameter
-                        for fqn, parameter in named_parameters
-                        if any(
-                            fnmatch.fnmatchcase(fqn, pattern)
-                            for pattern in bucket_config.patterns
-                        )
-                    ),
-                    None,
+            max_ctas = None
+        transport_meshes: tuple[DeviceMesh, ...] = ()
+        if parallelism_context is None:
+            if max_ctas is not None:
+                raise ValueError(
+                    "max_nccl_ctas_for_comms requires a parallelism_context"
                 )
-                if matched_parameter is None:
-                    resolved_bucket_configs.append(bucket_config)
-                    continue
-                storage_mesh = cast(Any, matched_parameter).device_mesh
-                if storage_mesh not in redistribution_mesh_by_storage_mesh:
-                    redistribution_mesh_by_storage_mesh[
-                        storage_mesh
-                    ] = build_alternative_fsdp_mesh(
-                        storage_mesh,
-                        max_ctas=config.max_nccl_ctas_for_comms,
+        else:
+            dense_shard_axes: tuple[str, ...] = (
+                ("dp_shard", "cp") if parallelism_context.cp > 1 else ("dp_shard",)
+            )
+            axes_list: list[tuple[str, ...]] = []
+            if parallelism_context.tp > 1:
+                axes_list.append((*dense_shard_axes, "tp"))
+            backend = pg_options = None
+            if max_ctas is not None:
+                if default_backend is None or dist.Backend.NCCL not in default_backend:
+                    raise ValueError(
+                        f"max_nccl_ctas_for_comms requires NCCL, got {default_backend!r}"
                     )
-                resolved_bucket_configs.append(
-                    replace(
-                        bucket_config,
-                        mesh=redistribution_mesh_by_storage_mesh[storage_mesh],
-                    )
-                )
-            bucket_configs = resolved_bucket_configs
-
+                axes_list.append(dense_shard_axes)
+                if parallelism_context.ep > 1:
+                    axes_list.append(("edp_shard",))
+                backend = dist.Backend.NCCL
+                pg_options = dist.ProcessGroupNCCL.Options()
+                pg_options.config.max_ctas = max_ctas
+                pg_options.config.split_share = 0  # pyrefly: ignore [missing-attribute]
+            # One mesh per distinct rank set: axes that cover the same ranks
+            # (e.g. dp_shard and edp_shard) share a mesh, since FlexShard
+            # matches transport meshes by ranks.
+            transport_meshes = parallelism_context.build_optimizer_meshes(
+                axes_list, backend=backend, pg_options=pg_options
+            )
         super().__init__(
-            param_groups,
+            cast(Iterable[dict[str, Any]], params),
             compute_sharding_by_fqn=config.compute_sharding_by_fqn,
-            bucket_configs=bucket_configs,
+            bucket_configs=config.bucket_configs,
+            transport_meshes=transport_meshes,
             lr=config.lr,
             weight_decay=config.weight_decay,
             momentum=config.momentum,
@@ -327,6 +377,9 @@ class OptimizersContainer(Optimizer, Stateful, Configurable):
     Args:
         config (Config): Ordered optimizer configurations.
         model_parts (List[nn.Module]): List of model parts to be optimized.
+        parallelism_context: Passed to every optimizer build, for optimizers
+            that create their own communication groups (e.g. ``DistMuon``).
+            Optional for builds without a device mesh.
         enable_accelerator_graph: Prepare every optimizer for accelerator graph capture.
     """
 
@@ -372,6 +425,7 @@ class OptimizersContainer(Optimizer, Stateful, Configurable):
         config: Config,
         *,
         model_parts: list[nn.Module],
+        parallelism_context: ParallelismContext | None = None,
         enable_accelerator_graph: bool = False,
     ) -> None:
         all_params: list[nn.Parameter] = []
@@ -386,7 +440,9 @@ class OptimizersContainer(Optimizer, Stateful, Configurable):
                     optimizer_config,
                     claimed,
                 )
-                optimizer = optimizer_config.build(params=[param_group])
+                optimizer = optimizer_config.build(
+                    params=[param_group], parallelism_context=parallelism_context
+                )
                 if enable_accelerator_graph:
                     if any(
                         "capturable" not in group for group in optimizer.param_groups
