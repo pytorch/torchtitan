@@ -41,6 +41,7 @@ jobs:
         run: |
           set -eux
 
+          sed -i 's|http://|https://|g' /etc/apt/sources.list
           bash .ci/docker/common/install_base.sh
 
           uv venv --python 3.12
