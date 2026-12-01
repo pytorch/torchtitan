@@ -18,6 +18,11 @@ of once per rank saves the pp * cp * tp - 1 other ranks' CPU, and they need neit
 nor the builder. Image files travel packed; every rank turns them into pixel values itself.
 Before packing the first microbatch group, the leader reads every rollout its column names, all
 reads in flight together (`read_rollout_groups`).
+
+When the next step's plan is already queued as this step's forward/backward starts (off-policy
+runs), the controller starts the next step's prefetchers right after it
+(`MicrobatchGroupPrefetcher.start`), so the leader's reads, sample building and first packs
+overlap the optimizer step instead of delaying the next forward/backward.
 """
 
 from __future__ import annotations
@@ -50,6 +55,13 @@ if TYPE_CHECKING:
 # Groups made ahead of the one the engine waits on. A rank holds at most 4 microbatch groups
 # on the host: these 2, the one waited on, and the previous one, still in the engine's loop.
 _NUM_MICROBATCH_GROUPS_PREFETCHED = 2
+
+
+def _new_prefetch_pool() -> ThreadPoolExecutor:
+    """The one thread that makes a pass's microbatch groups."""
+    return ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="microbatch_group_prefetch"
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,7 +105,8 @@ class MicrobatchGroupPrefetcher:
     `training.preprocess_microbatch_groups_lazily`, it takes each group just before that
     group's forward, so only the first group's wait (which includes reading the rollouts and
     building the whole column) is exposed. Without it (the default), it takes every group
-    before the first forward, so all of the work is exposed.
+    before the first forward, so all of the work is exposed. After `start` (read-ahead, during
+    the previous step's optimizer step), the first groups are made or under way.
 
     Example:
         prefetcher = MicrobatchGroupPrefetcher(
@@ -146,6 +159,10 @@ class MicrobatchGroupPrefetcher:
         # Set once the leader fails to pack, on every rank: later groups raise it without a
         # broadcast, so no rank waits for a group the others never send.
         self._leader_error: str | None = None
+        # The pass's thread and prefetches, when `start` began them before the pass.
+        self._started: tuple[
+            ThreadPoolExecutor, deque[Future[list[TrainingMicrobatch]]]
+        ] | None = None
         # Total times, hidden or not; final once a pass ends. `pack_s` and `read_s` are the
         # leader's, on every rank of the replica; `broadcast_s` is this rank's.
         self.pack_s = 0.0
@@ -154,6 +171,33 @@ class MicrobatchGroupPrefetcher:
 
     def __len__(self) -> int:
         return self._num_microbatch_groups
+
+    def start(self) -> None:
+        """Begin the pass's first groups now, on the background thread: the groups made ahead of
+        the first one the engine waits on, as if the pass had started. Every rank of the replica
+        must call it, since the leader's groups are broadcasts.
+
+        Example:
+            prefetcher.start()        # during the previous step's optimizer step
+            for group in prefetcher:  # the first groups are made or under way
+                train(group)
+        """
+        assert self._started is None and not self._iterated
+        pool = _new_prefetch_pool()
+        prefetches: deque[Future[list[TrainingMicrobatch]]] = deque()
+        for index in range(
+            min(self._num_microbatch_groups, _NUM_MICROBATCH_GROUPS_PREFETCHED)
+        ):
+            prefetches.append(self._submit(pool, index))
+        self._started = (pool, prefetches)
+
+    def close(self) -> None:
+        """Stop a pass `start` began but no one iterated: cancel its queued prefetches and leave the
+        running one to finish (as when a pass is closed early)."""
+        if self._started is not None:
+            pool, _ = self._started
+            self._started = None
+            pool.shutdown(wait=False, cancel_futures=True)
 
     def __iter__(self) -> Iterator[list[TrainingMicrobatch]]:
         # One pass: the leader drops each group's samples once it is packed.
@@ -167,17 +211,13 @@ class MicrobatchGroupPrefetcher:
             with sl.log_trace_span("wait_for_microbatch"):
                 return prefetch.result()
 
-        pool = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="microbatch_group_prefetch"
-        )
-        prefetches: deque[Future[list[TrainingMicrobatch]]] = deque()
+        if self._started is None:
+            pool, prefetches = _new_prefetch_pool(), deque()
+        else:
+            (pool, prefetches), self._started = self._started, None
         try:
-            for index in range(self._num_microbatch_groups):
-                # Copy the actor's context: in a bare thread an actor framework can start a
-                # second client (Monarch does).
-                prefetches.append(
-                    pool.submit(contextvars.copy_context().run, self._prefetch, index)
-                )
+            for index in range(len(prefetches), self._num_microbatch_groups):
+                prefetches.append(self._submit(pool, index))
                 if len(prefetches) > _NUM_MICROBATCH_GROUPS_PREFETCHED:
                     yield wait_for_microbatch_group(prefetches.popleft())
             while prefetches:
@@ -187,6 +227,13 @@ class MicrobatchGroupPrefetcher:
             # prefetches, and don't wait for the running one: a rank receiving from a leader that
             # failed would wait out the gloo timeout.
             pool.shutdown(wait=False, cancel_futures=True)
+
+    def _submit(
+        self, pool: ThreadPoolExecutor, index: int
+    ) -> Future[list[TrainingMicrobatch]]:
+        # Copy the caller's context: in a bare thread an actor framework can start a second
+        # client (Monarch does).
+        return pool.submit(contextvars.copy_context().run, self._prefetch, index)
 
     def _prefetch(self, index: int) -> list[TrainingMicrobatch]:
         if self._leader_error is not None:
