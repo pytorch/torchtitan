@@ -23,8 +23,9 @@ them and arguments. Node names do not matter, and neither do sizes
 counts and ranks of the same model code.
 
 Match ``k`` becomes ``fusion_<id>_i<k> = self.fusion_<id>_i<k>(...)``, a submodule
-holding the matched nodes: the computation a kernel replaces. The call takes the
-place of the match's last node. The nodes between the match's first and last node
+holding the matched nodes: the computation a kernel replaces, on tensors (a
+``getitem`` of a tuple from outside the match stays outside, and the call takes the
+tensor). The call takes the place of the match's last node. The nodes between the match's first and last node
 that depend on it, through a tensor or through a storage they share
 (``storage_effects``), move after the call in their order; nothing else moves. A
 pass raises if it finds no match, or if a path leaves a match and comes back (it
@@ -33,6 +34,7 @@ cannot become one call).
 
 import json
 import logging
+import operator
 import os
 from typing import Any
 
@@ -41,7 +43,10 @@ import torch.fx as fx
 from fusion_finder_capture import match_key, target_name
 from regions import key_skeleton, Pattern
 
-from torchtitan.experiments.graph_trainer.auto_fuser.region import RegionOutliner
+from torchtitan.experiments.graph_trainer.auto_fuser.region import (
+    RegionOutliner,
+    submodule_storage as submodule_storage,
+)
 from torchtitan.experiments.graph_trainer.registry import register_graph_pass
 
 logger = logging.getLogger(__name__)
@@ -79,8 +84,17 @@ def _lift_region(gm: fx.GraphModule, region: dict, pattern: Pattern) -> fx.Graph
         raise ValueError(f"{pass_name}: no instance of the region in this graph")
 
     outliner = RegionOutliner(gm)
-    for k, members in enumerate(matches):
-        outliner.outline(set(members), name=f"fusion_{region['id']}_i{k}")
+    for k, matched in enumerate(matches):
+        # A getitem of a tuple from outside the match stays outside, so the
+        # outlined call takes the tensor it selects.
+        members = [
+            n
+            for n in matched
+            if not (n.target is operator.getitem and n.args[0] not in matched)
+        ]
+        outliner.outline(
+            set(members), name=f"fusion_{region['id']}_i{k}", pattern_order=members
+        )
     gm.graph.lint()
     gm.recompile()
     logger.info(

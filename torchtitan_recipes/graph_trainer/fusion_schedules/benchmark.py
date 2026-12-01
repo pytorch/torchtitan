@@ -20,7 +20,7 @@ from torchtitan.components.optim import (
 from torchtitan.components.optim.optimizer import MomentDType
 from torchtitan.config import PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.config.transform import apply_transforms, MXFP8LinearConverter
+from torchtitan.config.transform import apply_transforms, MXFP8LinearTransform
 from torchtitan.experiments.graph_trainer.configs import (
     GraphTrainerCompileConfig,
     to_graph_trainer_config,
@@ -112,7 +112,7 @@ def _benchmark_config(
 
 
 def _with_dist_moe_mxfp8(config: Trainer.Config) -> Trainer.Config:
-    """Replace routed experts with MXFP8 Dist-MoE."""
+    """Use MXFP8 for attention projections and Dist-MoE routed experts."""
     import dist_moe
 
     from torchtitan.config.transform.dist_moe import DistMoeTransform
@@ -127,12 +127,13 @@ def _with_dist_moe_mxfp8(config: Trainer.Config) -> Trainer.Config:
     config = apply_transforms(
         config,
         [
+            MXFP8LinearTransform(fqns=["attention"]),
             DistMoeTransform(
                 expert_precision="mxfp8",
                 # GraphTrainer traces WGRAD as a functional graph output.
                 inplace_wgrad_accum=False,
                 block_scaled_config=dist_moe.BlockScaledConfig(fast_math=True),
-            )
+            ),
         ],
     )
     # Dist-MoE dispatch never synchronizes with the host, so capture the step
@@ -170,7 +171,6 @@ def qwen3_30b_a3b_dist_moe_mxfp8_8gpu() -> Trainer.Config:
         "30B-A3B",
         seq_len=_SEQ_LEN,
         parallelism=parallelism,
-        converters=[MXFP8LinearConverter.Config(fqns=["attention"])],
     )
     config = _benchmark_config(
         model_config,
@@ -213,16 +213,18 @@ def gpt_oss_120b_mxfp8_64gpu() -> Trainer.Config:
         "120b",
         seq_len=_SEQ_LEN,
         parallelism=parallelism,
-        # TODO: Quantize experts once Dist-MoE supports expert biases or the
-        # torchao MXFP8 grouped GEMM accepts GPT-OSS's dim=2880, which is not a
-        # multiple of its 128-element quantization tile.
-        converters=[MXFP8LinearConverter.Config(fqns=["attention", "lm_head"])],
     )
     config = _benchmark_config(
         model_config,
         parallelism=parallelism,
         micro_batch_size=4,
         global_batch_size=1280,
+    )
+    # TODO: Quantize experts once Dist-MoE supports expert biases or the
+    # torchao MXFP8 grouped GEMM accepts GPT-OSS's dim=2880, which is not a
+    # multiple of its 128-element quantization tile.
+    config = apply_transforms(
+        config, [MXFP8LinearTransform(fqns=["attention", "lm_head"])]
     )
     config.model.local_compile.regions.append("moe_aux_loss")
     return config

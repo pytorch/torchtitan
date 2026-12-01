@@ -45,7 +45,7 @@ def storage_effects(node: fx.Node) -> tuple[list[str], list[str]]:
     return writes, aliased
 
 
-def _submodule_storage(sub: fx.GraphModule) -> tuple[set[int], list[int | str]]:
+def submodule_storage(sub: fx.GraphModule) -> tuple[set[int], list[int | str]]:
     """The inputs (placeholder indices) a lifted submodule writes into, and per
     output its storage: an input's index, or the name of the node inside that
     allocated it."""
@@ -86,7 +86,7 @@ class RegionOutliner:
         for n in gm.graph.nodes:
             sub = gm.get_submodule(n.target) if n.op == "call_module" else None
             if isinstance(sub, fx.GraphModule):
-                written, calls[n] = _submodule_storage(sub)
+                written, calls[n] = submodule_storage(sub)
                 self.base[n] = n
                 self.reads[n] = {self.base[i] for i in n.all_input_nodes}
                 self.writes[n] = {self.base[n.args[i]] for i in written}
@@ -124,7 +124,13 @@ class RegionOutliner:
             self.base[getitem] = self.base[out]
             self.reads[getitem], self.writes[getitem] = set(), set()
 
-    def outline(self, members: set[fx.Node], *, name: str) -> fx.Node:
+    def outline(
+        self,
+        members: set[fx.Node],
+        *,
+        name: str,
+        pattern_order: list[fx.Node] | None = None,
+    ) -> fx.Node:
         """Outline a region after moving its interleaved dependents out of the way."""
 
         moved = []
@@ -159,7 +165,14 @@ class RegionOutliner:
             if node is ordered[-1]:
                 break
             node = node.next
-        call, outputs, projections = _outline(self.gm, ordered, name)
+        # Pure matches use the pattern's topological order so independent ops
+        # have the same input and output order across instances.
+        order = (
+            ordered
+            if pattern_order is None or any(self.writes[n] for n in ordered)
+            else pattern_order
+        )
+        call, outputs, projections = _outline(self.gm, ordered, order, name)
         self._add_call(call, ordered, outputs, projections)
         anchor = projections[-1] if projections else call
         for node in moved:
@@ -169,23 +182,23 @@ class RegionOutliner:
 
 
 def _outline(
-    gm: fx.GraphModule, members: list[fx.Node], name: str
+    gm: fx.GraphModule, members: list[fx.Node], order: list[fx.Node], name: str
 ) -> tuple[fx.Node, list[fx.Node], list[fx.Node]]:
-    """Move ``members`` (in graph order) into submodule ``name``. Returns the call,
-    placed after the last member, the members it outputs, and the ``getitem``
-    nodes of its outputs."""
+    """Move ``members`` (in graph order) into submodule ``name``, in ``order``.
+    Returns the call, placed after the last member, the members it outputs, and the
+    ``getitem`` nodes of its outputs."""
     mset = set(members)
     sub = fx.Graph()
     env: dict[fx.Node, fx.Node] = {}
     inputs: list[fx.Node] = []
-    for n in members:
+    for n in order:
         for i in n.all_input_nodes:
             if i not in mset and i not in env:
                 env[i] = sub.placeholder(i.name)
                 env[i].meta = dict(i.meta)
                 inputs.append(i)
         env[n] = sub.node_copy(n, env.__getitem__)
-    outputs = [n for n in members if any(u not in mset for u in n.users)]
+    outputs = [n for n in order if any(u not in mset for u in n.users)]
     sub.output(tuple(env[n] for n in outputs))
     module = fx.GraphModule(torch.nn.Module(), sub, name)
     # FX treats a GraphModule call as pure: dead code elimination would drop a call
