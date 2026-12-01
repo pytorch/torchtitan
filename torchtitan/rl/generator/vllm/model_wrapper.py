@@ -304,7 +304,8 @@ class VLLMModelWrapper(Module):
             precision=precision,
             device=device,
         )
-        # `_pad_step_to_tp` pads a step to a multiple of TP when TP shards the routed tokens.
+        # `_pad_for_expert_sequence_parallel` pads a step to a multiple of TP when TP
+        # shards the routed tokens.
         max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         validate_ep_token_dispatcher_capacity(
             self.config,
@@ -342,8 +343,10 @@ class VLLMModelWrapper(Module):
         Every EP rank must pass the same count: the largest DP replica's token count
         over TP, rounded up. At TP 4:
 
-            DP 1, ``_pad_step_to_tp`` padded 5 rows to 8  -> 8 / 4 = 2
+            DP 1, padded from 5 rows to 8                -> 8 / 4 = 2
             DP 2, vLLM's counts [5, 3] (before padding)  -> cdiv(5, 4) = 2
+
+        DP 1's padding comes from ``_pad_for_expert_sequence_parallel``.
         """
         tp = self.parallelism_context.tp
         dp_metadata = get_forward_context().dp_metadata
@@ -370,8 +373,9 @@ class VLLMModelWrapper(Module):
         if self._expert_sequence_parallel_size != tp and any(
             isinstance(module, DistMoeRoutedExperts) for module in self.model.modules()
         ):
-            # Dist-MoE splits each step's tokens over TP, but `_pad_step_to_tp` pads
-            # eager steps to a multiple of TP only with EP (expert_sequence_parallel_size).
+            # Dist-MoE splits each step's tokens over TP, but
+            # `_pad_for_expert_sequence_parallel` pads eager steps to a multiple of TP
+            # only with EP (expert_sequence_parallel_size).
             raise ValueError(
                 "Dist-MoE in the generator needs expert_parallel_degree > 1 when "
                 f"tensor_parallel_degree > 1; got tensor_parallel_degree={tp}, "
@@ -442,7 +446,9 @@ class VLLMModelWrapper(Module):
             raise ValueError("Either input_ids or inputs_embeds must be provided")
 
         num_tokens = input_ids.shape[0]
-        input_ids, positions = self._pad_step_to_tp(input_ids, positions)
+        input_ids, positions = self._pad_for_expert_sequence_parallel(
+            input_ids, positions
+        )
         with self.parallelism_context.activate_spmd():
             h = self.model(
                 input_ids,
@@ -452,7 +458,7 @@ class VLLMModelWrapper(Module):
             )
         return h[:num_tokens]
 
-    def _pad_step_to_tp(
+    def _pad_for_expert_sequence_parallel(
         self, tokens: torch.Tensor, positions: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Pad the step's tokens to a multiple of TP with EP. Callers drop the extra rows.
@@ -461,8 +467,15 @@ class VLLMModelWrapper(Module):
                                      positions (5,) or (3, 5)  -> 8 on the last dim
             EP off:                  unchanged
 
-        The MoE splits its tokens evenly over TP, but vLLM runs eager steps of any size.
-        Attention reads only the real rows (its metadata's token count).
+        With EP, the MoE splits each step's tokens evenly over TP, but vLLM runs eager
+        steps of any size: a 3-token decode at TP 4 would crash every rank. This
+        replaces TorchTitan's override of the V1 runner's
+        `_pad_for_sequence_parallelism`, a vLLM method that vLLM 0.33 removed and the V2
+        runner never had. CUDA-graph steps already run at a capture size, which is a
+        multiple of TP (`VLLMCudaGraphConfig`), so only eager steps grow. Attention
+        reads only the real rows (its metadata's token count), and the Dist-MoE padding
+        mask keeps the extra rows off its network. Only the generator needs this: the
+        trainer's token counts already divide by TP.
         """
         num_padding_rows = -tokens.shape[0] % self._expert_sequence_parallel_size
         if num_padding_rows:
@@ -486,7 +499,8 @@ class VLLMModelWrapper(Module):
         padding_mask = get_forward_context().is_padding
         assert padding_mask is not None, "vLLM set no ForwardContext.is_padding"
 
-        # The rows `_pad_step_to_tp` added to reach a multiple of TP are padding too.
+        # The rows `_pad_for_expert_sequence_parallel` added to reach a multiple of TP
+        # are padding too.
         num_padding_rows = num_tokens - padding_mask.shape[0]
         if num_padding_rows:
             padding_mask = F.pad(padding_mask, (0, num_padding_rows), value=True)
