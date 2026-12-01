@@ -4,9 +4,10 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Shared model-agnostic ViT building blocks for VLM vision encoders: a
-block-diagonal FlexInnerAttention mask helper and the pre-norm transformer block
-(attention + MLP) over token-major visual patches.
+"""Shared model-agnostic ViT building blocks for VLM vision encoders:
+block-diagonal attention metadata helpers (FlexInnerAttention mask, varlen
+offsets) and the pre-norm transformer block (attention + MLP) over token-major
+visual patches.
 
 RoPE differs per model, so each encoder passes packed ``(row, column)``
 ``positions`` through the block to the attention (a tensor, so config-based
@@ -25,6 +26,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 import torch_remat as remat
 from torch.nn.attention.flex_attention import BlockMask, create_block_mask
 
@@ -67,6 +69,20 @@ def create_block_diagonal_mask(
         total_tokens,
         total_tokens,
         device=device,
+    )
+
+
+def create_block_diagonal_varlen_metadata(
+    segment_lengths: torch.Tensor, max_segment_length: int
+) -> VarlenAttentionMetadata:
+    """Varlen metadata for full attention within each contiguous packed segment."""
+    cu_seqlens = F.pad(torch.cumsum(segment_lengths, 0, dtype=torch.int32), (1, 0))
+    return VarlenAttentionMetadata(
+        cu_seq_q=cu_seqlens,
+        cu_seq_k=cu_seqlens,
+        max_q=max_segment_length,
+        max_k=max_segment_length,
+        window_size=(-1, -1),
     )
 
 

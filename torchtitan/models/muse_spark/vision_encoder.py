@@ -34,30 +34,14 @@ from torchtitan.models.base.model import FlopsEstimator
 from torchtitan.models.base.module import Module, ModuleDict
 
 from torchtitan.models.common import Linear
-from torchtitan.models.common.attention import (
-    DeterministicVarlenInnerAttention,
-    VarlenAttentionMetadata,
-)
+from torchtitan.models.common.attention import DeterministicVarlenInnerAttention
 from torchtitan.models.common.nn_modules import GELU, LayerNorm
 from torchtitan.models.common.vision_encoder import (
+    create_block_diagonal_varlen_metadata,
     get_packed_vision_grids,
     VisionTransformerBlock,
 )
 from torchtitan.ops.grid_sample import deterministic_grid_sample
-
-
-def _segment_attention_metadata(
-    segment_lengths: torch.Tensor, max_segment_length: int
-) -> VarlenAttentionMetadata:
-    """Full attention within each packed segment."""
-    cu_seqlens = F.pad(torch.cumsum(segment_lengths, 0, dtype=torch.int32), (1, 0))
-    return VarlenAttentionMetadata(
-        cu_seq_q=cu_seqlens,
-        cu_seq_k=cu_seqlens,
-        max_q=max_segment_length,
-        max_k=max_segment_length,
-        window_size=(-1, -1),
-    )
 
 
 def _annotate_vision_activation_type(tensor: torch.Tensor) -> torch.Tensor:
@@ -435,11 +419,11 @@ class NaViTEncoder(Module):
         )
         global_slens = _annotate_vision_activation_type(global_slens)
         with spmd.no_typecheck():
-            full_attention_mask = _segment_attention_metadata(
+            full_attention_mask = create_block_diagonal_varlen_metadata(
                 global_slens, max(all_global_slens)
             )
             sparse_attention_mask = (
-                _segment_attention_metadata(sp_slens_cat, max_window_tokens)
+                create_block_diagonal_varlen_metadata(sp_slens_cat, max_window_tokens)
                 if sp_slens_cat is not None
                 else None
             )
