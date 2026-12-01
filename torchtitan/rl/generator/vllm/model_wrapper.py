@@ -304,7 +304,8 @@ class VLLMModelWrapper(Module):
             precision=precision,
             device=device,
         )
-        # `_pad_step_to_tp` pads a step to a multiple of TP when TP shards the routed tokens.
+        # `_pad_for_expert_sequence_parallel` pads a step to a multiple of TP when TP
+        # shards the routed tokens.
         max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         validate_ep_token_dispatcher_capacity(
             self.config,
@@ -353,8 +354,10 @@ class VLLMModelWrapper(Module):
         Every EP rank must pass the same count: the largest DP replica's token count
         over TP, rounded up. At TP 4:
 
-            DP 1, ``_pad_step_to_tp`` padded 5 rows to 8  -> 8 / 4 = 2
+            DP 1, padded from 5 rows to 8                -> 8 / 4 = 2
             DP 2, vLLM's counts [5, 3] (before padding)  -> cdiv(5, 4) = 2
+
+        DP 1's padding comes from ``_pad_for_expert_sequence_parallel``.
         """
         tp = self.parallelism_context.tp
         dp_metadata = get_forward_context().dp_metadata
@@ -382,8 +385,9 @@ class VLLMModelWrapper(Module):
         if self._expert_sequence_parallel_size != tp and any(
             isinstance(module, DistMoeRoutedExperts) for module in self.model.modules()
         ):
-            # Dist-MoE splits each step's tokens over TP, but `_pad_step_to_tp` pads
-            # eager steps to a multiple of TP only with EP (expert_sequence_parallel_size).
+            # Dist-MoE splits each step's tokens over TP, but
+            # `_pad_for_expert_sequence_parallel` pads eager steps to a multiple of TP
+            # only with EP (expert_sequence_parallel_size).
             raise ValueError(
                 "Dist-MoE in the generator needs expert_parallel_degree > 1 when "
                 f"tensor_parallel_degree > 1; got tensor_parallel_degree={tp}, "
@@ -464,7 +468,9 @@ class VLLMModelWrapper(Module):
             raise ValueError("Either input_ids or inputs_embeds must be provided")
 
         num_tokens = input_ids.shape[0]
-        input_ids, positions = self._pad_step_to_tp(input_ids, positions)
+        input_ids, positions = self._pad_for_expert_sequence_parallel(
+            input_ids, positions
+        )
         with self.parallelism_context.activate_spmd():
             h = self.model(
                 input_ids,
@@ -474,7 +480,7 @@ class VLLMModelWrapper(Module):
             )
         return h[:num_tokens]
 
-    def _pad_step_to_tp(
+    def _pad_for_expert_sequence_parallel(
         self, tokens: torch.Tensor, positions: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Pad the step's tokens to a multiple of TP with EP. Callers drop the extra rows.
