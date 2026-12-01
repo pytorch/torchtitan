@@ -246,6 +246,7 @@ class Batcher(Configurable):
         pad_id: int,
         temperature: float,
         register_rdma_microbatch: RegisterRDMAMicrobatch | None = None,
+        replay_routed_experts: bool = False,
     ) -> None:
         if (
             config.rdma_min_tensor_bytes is not None
@@ -255,7 +256,16 @@ class Batcher(Configurable):
                 "rdma_min_tensor_bytes is set, but no register_rdma_microbatch was given: "
                 "the batcher must run in an actor system that provides RDMA."
             )
-        self._training_sample_builder = config.training_sample_builder.build()
+        if config.num_mtp_layers and replay_routed_experts:
+            raise ValueError(
+                "Router replay does not supply generator routes for MTP layers"
+            )
+        self._replay_routed_experts = replay_routed_experts
+        self._routed_expert_shape: tuple[int, int] | None = None
+        self._routed_expert_dtype: type[np.generic] | None = None
+        self._training_sample_builder = config.training_sample_builder.build(
+            replay_routed_experts=replay_routed_experts
+        )
         self.seq_len = max_context_length
         self._num_rows_per_microbatch, remainder = divmod(
             num_tokens_per_microbatch_per_dp_rank,
@@ -835,12 +845,65 @@ class Batcher(Configurable):
             input_ids = [10, 11, 20, 21, 0, 0, 0, 0]
             labels    = [11, 12, 21, 22, 0, 0, 0, 0]
             positions = [ 0,  1,  0,  1, 0, 1, 2, 3]
+            # Router replay: one row of experts per input token (e10: token 10's), 0 on padding.
+            model_kwargs["routed_expert_ids"] = [e10, e11, e20, e21, 0, 0, 0, 0]
         """
         pad_values = {**_PAD_VALUES, "input_ids": self.pad_id, "labels": self.pad_id}
         keys = list(pad_values)
         packed_fields: dict[str, list[np.ndarray]] = {key: [] for key in keys}
         positions: list[np.ndarray] = []
         padding_mask: list[np.ndarray] = []
+        num_tokens_per_rank = self._num_rows_per_microbatch * self.seq_len
+        if training_samples:
+            has_routes = [
+                sample.routed_expert_ids is not None for sample in training_samples
+            ]
+            if any(has_routes) != all(has_routes) or (
+                self._replay_routed_experts and not all(has_routes)
+            ):
+                raise ValueError(
+                    "Router replay cannot pack samples with missing expert IDs"
+                )
+            for sample in training_samples:
+                rows = sample.routed_expert_ids
+                if rows is None:
+                    if self._routed_expert_shape is not None:
+                        raise ValueError(
+                            "Router replay cannot switch off within a batcher"
+                        )
+                    continue
+                if rows.ndim != 3 or rows.shape[0] != len(sample.token_ids) - 1:
+                    raise ValueError(
+                        "Expert IDs must have shape (trainer inputs, layers, top_k)"
+                    )
+                if rows.dtype.kind not in "iu" or min(rows.shape[1:]) <= 0:
+                    raise ValueError(
+                        "Expert IDs must be non-empty integer layer/top_k rows"
+                    )
+                if np.any(rows < 0) or np.any(rows > np.iinfo(np.uint16).max):
+                    raise ValueError("Expert IDs must be in [0, 65535]")
+                sorted_ids = np.sort(rows, axis=-1)
+                if np.any(sorted_ids[..., 1:] == sorted_ids[..., :-1]):
+                    raise ValueError("Router replay requires distinct top_k expert IDs")
+                shape = (rows.shape[1], rows.shape[2])
+                # uint16 tensors cannot be pickled; int32 preserves every uint16 ID.
+                dtype = np.uint8 if rows.dtype == np.uint8 else np.int32
+                if self._routed_expert_shape is None:
+                    self._routed_expert_shape = shape
+                    self._routed_expert_dtype = dtype
+                elif (
+                    shape != self._routed_expert_shape
+                    or dtype != self._routed_expert_dtype
+                ):
+                    raise ValueError(
+                        "Router replay layer/top_k shape and dtype must stay fixed"
+                    )
+        routed_expert_ids = None
+        if self._routed_expert_shape is not None:
+            routed_expert_ids = np.zeros(
+                (num_tokens_per_rank, *self._routed_expert_shape),
+                self._routed_expert_dtype,
+            )
 
         def pad(key: str, num_tokens: int) -> np.ndarray:
             return np.full(num_tokens, pad_values[key], dtype=_DTYPES[key])
@@ -863,12 +926,15 @@ class Batcher(Configurable):
                 sample_len = ((sample_len + align - 1) // align) * align
 
             # extend row
+            if routed_expert_ids is not None:
+                rows = training_sample.routed_expert_ids
+                start = sum(map(len, positions))
+                routed_expert_ids[start : start + len(rows)] = rows
             for key in keys:
                 packed_fields[key] += [sample[key], pad(key, sample_len - unpadded_len)]
             positions.append(np.arange(sample_len, dtype=np.int64))
             padding_mask.append(np.arange(sample_len) >= unpadded_len)
 
-        num_tokens_per_rank = self._num_rows_per_microbatch * self.seq_len
         pad_len = num_tokens_per_rank - sum(map(len, positions))
         assert pad_len >= 0
         if pad_len > 0:
@@ -906,6 +972,11 @@ class Batcher(Configurable):
             padding_mask=padding_mask_tensor,
             loss_token_counts=loss_token_counts,
             routing_token_counts=routing_token_counts,
+            model_kwargs=(
+                {}
+                if routed_expert_ids is None
+                else {"routed_expert_ids": torch.from_numpy(routed_expert_ids)}
+            ),
         )
 
     def _padding_fraction(

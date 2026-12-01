@@ -154,9 +154,8 @@ def model_config_to_hf_config_dict(cfg: Decoder.Config) -> dict[str, Any]:
         "max_position_embeddings": cfg.max_context_length,  # caps max_model_len
         # Presence required
         "model_type": TORCHTITAN_MODEL_TYPE,  # selects the arch config converter
-        "num_hidden_layers": len(
-            cfg.layers
-        ),  # positive int; only PP/KV-transfer read magnitude
+        # Value used: layer count sizes the routed-expert capture buffers.
+        "num_hidden_layers": len(cfg.layers),
         # Unused
         "rope_theta": rope_theta,  # only used for non-default rope_type; wrapper builds RoPE
         "rms_norm_eps": cfg.norm.eps,  # only minimax-qk-norm fusion reads it; wrapper builds RMSNorm
@@ -183,9 +182,8 @@ def model_config_to_hf_config_dict(cfg: Decoder.Config) -> dict[str, Any]:
         hf["intermediate_size"] = ffn.w13.out_features
 
     if moe is not None:
-        # Presence required: >0 toggles MoE/EP branches.
+        # Value used: these size the routed-expert capture and slot buffers.
         hf["num_experts"] = moe.router.num_experts
-        # Unused: only per-model loaders (qwen3_moe, deepseek_v2, ...) and v1/metrics/perf.py (off) read these.
         hf["num_experts_per_tok"] = moe.router.top_k
         hf["moe_intermediate_size"] = moe.routed_experts.w2.in_features
         hf["decoder_sparse_step"] = 1
@@ -202,6 +200,7 @@ def register_to_vllm(
     checkpointer_config: CheckpointManager.Config | None,
     dist_moe_runtime: DistMoeRuntime.Config | None = None,
     model_state_dict_load_mode: ModelStateDictLoadMode,
+    return_routed_experts: bool = False,
 ) -> None:
     """Register the TorchTitan model class and the TorchTitan config parser with vLLM.
 
@@ -241,6 +240,7 @@ def register_to_vllm(
             weights arrive from TorchStore.
         dist_moe_runtime: ``DistMoeRuntime.Config(inference=True)`` for models
             with Dist-MoE routed experts; ``None`` otherwise.
+        return_routed_experts: Bind each MoE router to vLLM's capture protocol.
         model_state_dict_load_mode: ``Generator.Config``'s field; ``"cpu_prefetch"``
             allocates the pinned CPU copy model state dicts are prefetched into.
     """
@@ -283,6 +283,7 @@ def register_to_vllm(
                 prefix=prefix,
                 dist_moe_runtime=dist_moe_runtime,
                 model_state_dict_load_mode=model_state_dict_load_mode,
+                return_routed_experts=return_routed_experts,
             )
 
     VLLMModelFromSpec.__name__ = VLLM_MODEL_NAME

@@ -61,7 +61,8 @@ class GenerationEngine(Configurable, abc.ABC):
 
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
-        pass
+        return_routed_experts: bool = False
+        """Return generator input-token expert IDs for native MoE router replay."""
 
     @property
     @abc.abstractmethod
