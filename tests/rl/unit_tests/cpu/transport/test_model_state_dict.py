@@ -233,11 +233,6 @@ def test_stacked_pieces_over_mooncake_tcp(monkeypatch):
     # registration, connection, sliced remote reads or the backend itself.
     # MC_FORCE_TCP: without RDMA devices Mooncake cannot read CPU memory.
     monkeypatch.setenv("MC_FORCE_TCP", "1")
-    try:
-        with m.new_transport("mooncake"):
-            pass
-    except RuntimeError as error:
-        pytest.skip(f"the Mooncake transport is not usable here: {error}")
     full = torch.arange(2 * 8 * 6, dtype=torch.float32).reshape(2, 8, 6)
     generator_boxes = _boxes(full.shape, 2, 2)
     outputs = _transfer_w(
