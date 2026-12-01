@@ -115,7 +115,7 @@ class _LoopBlockingWorker(BaseRolloutWorker):
         return group
 
 
-def test_rollout_worker_reports_its_metrics() -> None:
+def test_rollout_worker_reports_its_metrics(tmp_path) -> None:
     """A training group gets the worker's metrics since its previous training group. A validation
     group gets none:
         setup holds the loop for 0.3 s                    not counted
@@ -136,6 +136,9 @@ def test_rollout_worker_reports_its_metrics() -> None:
             tokenizer_config=_NO_OP_CONFIG,
             renderer_config=_NO_OP_CONFIG,
             hf_assets_path="",
+            rollout_recorder_config=RolloutSampleRecorder.Config(),
+            dump_dir=str(tmp_path),
+            worker_rank=0,
         )
         # Setup moved the objects built so far out of garbage collection.
         assert gc.get_freeze_count() > freeze_count_before_setup
@@ -188,6 +191,8 @@ class _WorkerActorMesh:
     def __init__(self) -> None:
         self.setup_async = _SetupEndpoint()
         self.run_group = _ChooseRunGroupEndpoint()
+        # Rollouter.close closes every worker's recorder before stopping the pool.
+        self.close = _SetupEndpoint()
         self.stopped = False
 
     async def stop(self) -> None:
@@ -250,6 +255,7 @@ async def _setup(
         renderer_config="renderer_config",
         hf_assets_path="hf_assets_path",
         rollout_recorder_config=RolloutSampleRecorder.Config(),
+        dump_dir="dump_dir",
     )
     return worker_mesh
 
@@ -274,6 +280,7 @@ def test_setup_spawns_worker_pool_on_controller_host(monkeypatch) -> None:
             renderer_config="renderer_config",
             hf_assets_path="hf_assets_path",
             rollout_recorder_config=recorder_config,
+            dump_dir="dump_dir",
         )
 
         assert host.spawn_kwargs == {"per_host": {"cpus": 3}}
@@ -293,10 +300,12 @@ def test_setup_spawns_worker_pool_on_controller_host(monkeypatch) -> None:
                 "renderer_config": "renderer_config",
                 "hf_assets_path": "hf_assets_path",
                 "rollout_recorder_config": recorder_config,
+                "dump_dir": "dump_dir",
                 "vision_processor_config": None,
             }
         ]
         await rollouter.close()
+        assert worker_mesh.actor_mesh.close.calls == [{}]
         assert worker_mesh.actor_mesh.stopped
         assert worker_mesh.stopped
 

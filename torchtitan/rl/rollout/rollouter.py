@@ -26,6 +26,7 @@ from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.advantage import AdvantageEstimator
 from torchtitan.rl.rollout.data import RLDataset, RolloutDataLoader
 from torchtitan.rl.rollout.message_env import MessageEnv
+from torchtitan.rl.rollout.metrics import compute_rollout_metrics
 from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
 from torchtitan.rl.rollout.rubric import Rubric, RubricOutput
 from torchtitan.rl.rollout.token_env import TokenEnv
@@ -95,11 +96,10 @@ class Rollouter(Configurable):
         Rollouter supports customization at several levels:
           - Sample source: provide source configs for training and validation.
           - Group execution, coarse: override `run_group_rollouts` for your own
-            orchestration. It must return `finish_rollout_group(group,
-            is_validation=is_validation, encoder=RolloutSampleEncoder(rollout_recorder_config))`
-            (the config `setup_async` receives): the controller logs the rollout metrics
-            and records the lines that call adds. The worker then becomes optional -- but
-            override `setup_async` too, or the worker pool is still spawned unused.
+            orchestration. It must return the group with its rollout metrics, and record the
+            group itself, as `BaseRolloutWorker.run_and_record_group` does. The worker then
+            becomes optional -- but override `setup_async` too, or the worker pool is still
+            spawned unused.
           - Group execution, fine: keep the stock orchestration and point `worker`
             at a `MessageEnvRolloutWorker.Config` subclass, overriding only what you need
             (`make_env_group`, `score_group`, `run_group`). A worker whose env isn't a
@@ -177,6 +177,7 @@ class Rollouter(Configurable):
         renderer_config: RendererConfig,
         hf_assets_path: str,
         rollout_recorder_config: RolloutSampleRecorder.Config,
+        dump_dir: str,
         vision_processor_config: VisionProcessor.Config | None = None,
         # Constructor args of each rollout worker known only at setup, e.g. a server address.
         # TODO: VerifiersRollouter is the only user. Once its env runs in the rollout worker, remove
@@ -186,8 +187,8 @@ class Rollouter(Configurable):
         """Spawn one rollout worker per `rollouts_per_worker` training rollouts in flight, rounded up,
         and initialize them.
 
-        ``rollout_recorder_config``: the controller's recorder config; each worker encodes the
-        recorder lines of its groups with it.
+        ``rollout_recorder_config``, ``dump_dir``: each worker records the groups it runs to
+        its own JSONL file under ``dump_dir`` (`BaseRolloutWorker.start_recorder`).
         """
         if self._worker_actors is not None:
             raise RuntimeError("rollout worker pool is already initialized")
@@ -216,11 +217,13 @@ class Rollouter(Configurable):
             renderer_config=renderer_config,
             hf_assets_path=hf_assets_path,
             rollout_recorder_config=rollout_recorder_config,
+            dump_dir=dump_dir,
             vision_processor_config=vision_processor_config,
         )
 
     async def close(self) -> None:
-        """Wait for in-flight `run_group` calls, then stop the rollout worker pool.
+        """Wait for in-flight `run_group` calls, close the workers' recorders, then stop the rollout
+        worker pool.
 
         Close the generators first, so pending `generate_fn` calls fail fast:
 
@@ -231,6 +234,7 @@ class Rollouter(Configurable):
         sessions) instead of being cut off when its worker stops.
         """
         actor_system = self._actor_system
+        worker_actors = self._worker_actors
         self._worker_actors = None
         self._actor_system = None
         calls = tuple(self._inflight_run_group_calls)
@@ -244,6 +248,11 @@ class Rollouter(Configurable):
                 for call in pending:
                     call.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
+        if worker_actors is not None:
+            try:
+                await worker_actors.close.call()
+            except Exception:
+                logger.exception("Closing the rollout workers' recorders failed")
         if actor_system is not None:
             await actor_system.stop_rollout_workers()
 
@@ -274,10 +283,10 @@ class Rollouter(Configurable):
             group_size: Number of sibling rollouts.
             sampling: Sampling config for every generate call in the group.
             is_validation: A validation group: its metrics are named `validation/*` and its
-                recorder lines carry `is_validation` (see `finish_rollout_group`).
+                recorded rollouts carry `is_validation` (see `BaseRolloutWorker.run_and_record_group`).
 
         Returns:
-            One scored `RolloutGroup`, with its rollout metrics and recorder lines.
+            One scored `RolloutGroup`, with its rollout metrics. The worker has recorded it.
         """
         if self._worker_actors is None:
             raise RuntimeError("rollout worker pool is not initialized")
@@ -407,14 +416,19 @@ class BaseRolloutWorker(Configurable, ABC):
         tokenizer_config: HuggingFaceTokenizer.Config,
         renderer_config: RendererConfig,
         hf_assets_path: str,
+        rollout_recorder_config: RolloutSampleRecorder.Config,
+        dump_dir: str,
+        worker_rank: int,
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
         """Called once in the worker process after it is spawned:
         1. build the renderer,
-        2. freeze the setup objects,
-        3. start this process's metrics.
-        A subclass that overrides it calls `super().setup_async(...)` last, or ends with steps 2 and 3 itself.
+        2. start the rollout recorder,
+        3. freeze the setup objects,
+        4. start this process's metrics.
+        A subclass that overrides it calls `super().setup_async(...)` last, or ends with steps 2-4 itself.
 
+        ``rollout_recorder_config``, ``dump_dir``, ``worker_rank``: see `start_recorder`.
         ``vision_processor_config``: `Controller.Config.vision_processor`, for a renderer that
         reads image files; None for text prompts.
         """
@@ -427,6 +441,9 @@ class BaseRolloutWorker(Configurable, ABC):
         self._renderer: Renderer = renderer_config.build(
             tokenizer=tokenizer, vision_processor=vision_processor
         )
+        self.start_recorder(
+            rollout_recorder_config, dump_dir=dump_dir, worker_rank=worker_rank
+        )
 
         # Setup objects live until exit: freeze them, so later full GCs skip them.
         GarbageCollector.freeze(
@@ -435,6 +452,21 @@ class BaseRolloutWorker(Configurable, ABC):
 
         # Start measuring after setup and the freeze: both hold the loop.
         self.start_process_metrics()
+
+    def start_recorder(
+        self,
+        config: RolloutSampleRecorder.Config,
+        *,
+        dump_dir: str,
+        worker_rank: int,
+    ) -> None:
+        """Start recording the groups this worker runs to its own JSONL file under `dump_dir`, named
+        with `worker_rank` (this worker's rank in its pool), e.g. `rollout_samples.rank_3.jsonl`."""
+        self._recorder = config.build(dump_dir=dump_dir, worker_rank=worker_rank)
+
+    def close(self) -> None:
+        """Write every recorded rollout to the file and close it."""
+        self._recorder.close()
 
     def start_process_metrics(self) -> None:
         """Start measuring this process's event-loop lag and thread-pool lag."""
@@ -514,6 +546,40 @@ class BaseRolloutWorker(Configurable, ABC):
         Returns:
             One scored `RolloutGroup`.
         """
+
+    async def run_and_record_group(
+        self,
+        *,
+        generate_fn: GenerateFn,
+        release_session_fn: ReleaseSessionFn,
+        sample: object,
+        group_id: int,
+        group_size: int,
+        sampling: SamplingConfig,
+        is_validation: bool,
+    ) -> RolloutGroup:
+        """Run one group (`run_group`), add its rollout metrics and record it, then return it.
+
+        Validation metrics are named `validation/*`, training metrics `rollout/*`, and the
+        recorded rollouts carry `is_validation`. Recording here, before the controller sees the
+        group, keeps groups it later drops inspectable on disk.
+        """
+        group = await self.run_group(
+            generate_fn=generate_fn,
+            release_session_fn=release_session_fn,
+            sample=sample,
+            group_id=group_id,
+            group_size=group_size,
+            sampling=sampling,
+        )
+        group.metrics.extend(
+            compute_rollout_metrics(
+                prefix="validation" if is_validation else "rollout",
+                rollouts=group.rollouts,
+            )
+        )
+        self._recorder.record(is_validation=is_validation, rollout_groups=[group])
+        return group
 
     async def make_scored_group(
         self,

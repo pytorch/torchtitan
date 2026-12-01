@@ -20,33 +20,14 @@ from torchtitan.rl.rollout import Rollout, RolloutGroup, RolloutStatus, RolloutT
 
 from torchtitan.rl.rollout.recorder import (
     KeepExtremeRewardsFilter,
-    RolloutSampleEncoder,
     RolloutSampleRecorder,
 )
 from torchtitan.rl.rollout.types import PromptImage, RolloutTurnID
 
 
-class _Recorder(RolloutSampleRecorder):
-    """The recorder, plus the encoding a rollout worker does with the same config
-    (`finish_rollout_group`)."""
-
-    def __init__(self, config: RolloutSampleRecorder.Config, *, dump_dir: str) -> None:
-        super().__init__(config, dump_dir=dump_dir)
-        self._worker_encoder = RolloutSampleEncoder(config)
-
-    def record(
-        self, *, is_validation: bool, rollout_groups: list[RolloutGroup]
-    ) -> None:
-        self.append_lines(
-            self._worker_encoder.encode(
-                is_validation=is_validation, rollout_groups=rollout_groups
-            )
-        )
-
-
-def _recorder(tmp_path, **config_kwargs) -> _Recorder:
-    return _Recorder(
-        RolloutSampleRecorder.Config(**config_kwargs), dump_dir=str(tmp_path)
+def _recorder(tmp_path, **config_kwargs) -> RolloutSampleRecorder:
+    return RolloutSampleRecorder.Config(**config_kwargs).build(
+        dump_dir=str(tmp_path), worker_rank=3
     )
 
 
@@ -84,7 +65,7 @@ def _group(group_idx: int, *, rewards: list[float | None]) -> RolloutGroup:
 
 def _close_and_read_lines(recorder: RolloutSampleRecorder, tmp_path) -> list[dict]:
     recorder.close()  # waits for the writer thread
-    path = tmp_path / "rollout_samples.jsonl"
+    path = tmp_path / "rollout_samples.rank_3.jsonl"
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
@@ -201,7 +182,8 @@ def test_record_does_not_wait_for_the_file_write(tmp_path) -> None:
 
     recorder._append = blocked_append
     recorder.record(is_validation=False, rollout_groups=[_group(0, rewards=[1.0])])
-    assert (tmp_path / "rollout_samples.jsonl").read_text() == ""  # write still blocked
+    # The write is still blocked.
+    assert (tmp_path / "rollout_samples.rank_3.jsonl").read_text() == ""
     write_may_finish.set()
     (record,) = _close_and_read_lines(recorder, tmp_path)
     assert record["reward"] == 1.0
@@ -309,11 +291,9 @@ def test_none_policy_version_and_completion_message(tmp_path) -> None:
     assert record["turns"][0]["completion_message"] is None
 
 
-def test_encode_turn_covers_all_rollout_turn_fields() -> None:
-    encoder = RolloutSampleEncoder(
-        RolloutSampleRecorder.Config(log_tensors=True, log_logprobs=True)
-    )
-    encoded = encoder._encode_turn(_turn(completion_logprobs=[-0.5, -1.5]))
+def test_encode_turn_covers_all_rollout_turn_fields(tmp_path) -> None:
+    recorder = _recorder(tmp_path, log_tensors=True, log_logprobs=True)
+    encoded = recorder._encode_turn(_turn(completion_logprobs=[-0.5, -1.5]))
 
     # rollout_id is flattened to turn_id; metrics is not JSON-serializable;
     # prompt_delta_image_placeholders is folded into each prompt_delta_images entry.

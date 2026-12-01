@@ -31,8 +31,7 @@ from torchtitan.rl.controller.work_buffer import (
 from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import RolloutGroup
-from torchtitan.rl.rollout.finished_group import finish_rollout_group
-from torchtitan.rl.rollout.recorder import RolloutSampleEncoder, RolloutSampleRecorder
+from torchtitan.rl.rollout.metrics import compute_rollout_metrics
 from torchtitan.rl.rollout.types import (
     Prompt,
     Rollout,
@@ -121,7 +120,10 @@ def test_rollout_loop_keeps_the_metrics_a_worker_sent_with_its_group() -> None:
     claims = [work, None]
     finalized: list[RolloutGroup] = []
 
-    async def run_group_rollouts(*, group_id: int, **kwargs) -> RolloutGroup:
+    async def run_group_rollouts(
+        *, group_id: int, is_validation: bool, **kwargs
+    ) -> RolloutGroup:
+        assert not is_validation
         worker_metric = m.Metric("rollout_worker/event_loop_lag_ms", m.Max(5.0))
         return RolloutGroup(group_id=group_id, rollouts=[], metrics=[worker_metric])
 
@@ -137,7 +139,6 @@ def test_rollout_loop_keeps_the_metrics_a_worker_sent_with_its_group() -> None:
     )
     controller._sampling = SamplingConfig()
     controller._rollouter = SimpleNamespace(run_group_rollouts=run_group_rollouts)
-    controller.rollout_recorder = SimpleNamespace(append_lines=lambda lines: None)
     controller.generator_router = SimpleNamespace(
         release_groups=SimpleNamespace(call_one=AsyncMock())
     )
@@ -877,7 +878,7 @@ def test_no_window_takes_oldest_ready_group_past_a_stuck_head() -> None:
     asyncio.run(run())
 
 
-def _finalize_one_group_with_rollout_loop(run_group_rollouts, recorder) -> RolloutGroup:
+def _finalize_one_group_with_rollout_loop(run_group_rollouts) -> RolloutGroup:
     """Run `_rollout_loop` on one admitted group and return the group it finalizes."""
 
     async def run() -> RolloutGroup:
@@ -889,7 +890,6 @@ def _finalize_one_group_with_rollout_loop(run_group_rollouts, recorder) -> Rollo
         )
         controller._sampling = SamplingConfig()
         controller._rollouter = SimpleNamespace(run_group_rollouts=run_group_rollouts)
-        controller.rollout_recorder = recorder
         controller.generator_router = SimpleNamespace(
             release_groups=SimpleNamespace(call_one=AsyncMock())
         )
@@ -906,42 +906,16 @@ def _finalize_one_group_with_rollout_loop(run_group_rollouts, recorder) -> Rollo
     return asyncio.run(asyncio.wait_for(run(), timeout=10))
 
 
-def test_rollout_loop_appends_the_worker_lines_and_keeps_the_group_metrics() -> None:
-    """The rollout worker computes the group's rollout metrics and recorder lines; the
-    controller appends the lines and passes the group, with its metrics, to the batcher."""
-    run_group_kwargs = []
-
-    async def run_group_rollouts(*, group_id: int, **kwargs) -> RolloutGroup:
-        run_group_kwargs.append(kwargs)
-        return RolloutGroup(
-            group_id=group_id,
-            rollouts=[],
-            metrics=[m.Metric("rollout/reward", m.Mean(1.0))],
-            recorder_lines='{"group_id": 0}\n',
-        )
-
-    recorder = Mock()
-    group = _finalize_one_group_with_rollout_loop(run_group_rollouts, recorder)
-
-    assert [metric.key for metric in group.metrics] == ["rollout/reward"]
-    assert [kwargs["is_validation"] for kwargs in run_group_kwargs] == [False]
-    recorder.append_lines.assert_called_once_with('{"group_id": 0}\n')
-    # The batcher does not get the lines.
-    assert group.recorder_lines == ""
-
-
 def test_rollout_loop_turns_a_failed_group_into_one_failure_metric() -> None:
     async def run_group_rollouts(**kwargs) -> RolloutGroup:
         raise RuntimeError("scoring failed")
 
-    recorder = Mock()
-    group = _finalize_one_group_with_rollout_loop(run_group_rollouts, recorder)
+    group = _finalize_one_group_with_rollout_loop(run_group_rollouts)
 
     assert (group.group_id, group.rollouts) == (0, [])
     assert m.MetricsProcessor._aggregate_metrics(group.metrics) == {
         "rollout/group_failures/sum": 1.0
     }
-    recorder.append_lines.assert_not_called()
 
 
 async def _block_forever(*args, **kwargs) -> None:
@@ -1254,12 +1228,14 @@ def test_validation_renames_turn_metrics_and_uses_fresh_group_ids() -> None:
 
 
 def _finish_in_worker(group: RolloutGroup, *, is_validation: bool) -> RolloutGroup:
-    """What the rollout worker returns for `group` (`finish_rollout_group`)."""
-    return finish_rollout_group(
-        group,
-        is_validation=is_validation,
-        encoder=RolloutSampleEncoder(RolloutSampleRecorder.Config()),
+    """`group` with the rollout metrics the rollout worker adds (`run_and_record_group`)."""
+    group.metrics.extend(
+        compute_rollout_metrics(
+            prefix="validation" if is_validation else "rollout",
+            rollouts=group.rollouts,
+        )
     )
+    return group
 
 
 def _scored_group(group_id: int, rewards: list[float | None]) -> RolloutGroup:
@@ -1307,7 +1283,6 @@ def test_validate_rolls_out_each_prompt_n_times(
     controller.generator_router = SimpleNamespace(
         release_groups=SimpleNamespace(call_one=AsyncMock())
     )
-    controller.rollout_recorder = Mock()
     groups = [
         _finish_in_worker(_scored_group(-(i + 1), group_rewards), is_validation=True)
         for i, group_rewards in enumerate(rewards)
@@ -1329,16 +1304,6 @@ def test_validate_rolls_out_each_prompt_n_times(
     assert aggregated["validation_reward/_mean"] == expected_mean
     best_of_key = f"validation_reward/best_of_{num_samples_per_prompt}/mean"
     assert aggregated.get(best_of_key) == expected_best_of
-    # The workers' lines, appended in prompt order.
-    assert [
-        call.args[0] for call in controller.rollout_recorder.append_lines.call_args_list
-    ] == [group.recorder_lines for group in groups]
-    # A prompt with no scored rollout records nothing (the filter skips unscored rollouts).
-    assert all(
-        '"is_validation": true' in group.recorder_lines
-        for group in groups
-        if any(rollout.reward is not None for rollout in group.rollouts)
-    )
 
 
 def test_validation_config_rejects_bad_sampling() -> None:

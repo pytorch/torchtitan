@@ -217,7 +217,9 @@ def test_muse_glimmer_renderer_survives_verifiers_worker_config() -> None:
     assert parsed.tool_calls[0].arguments == {"query": "hello"}
 
 
-def test_verifiers_worker_sends_muse_glimmer_renderer_config(monkeypatch) -> None:
+def test_verifiers_worker_sends_muse_glimmer_renderer_config(
+    monkeypatch, tmp_path
+) -> None:
     from renderers import CustomRendererConfig
     from torchtitan.components.renderer import from_renderers
     from torchtitan.components.tokenizer import HuggingFaceTokenizer
@@ -245,6 +247,9 @@ def test_verifiers_worker_sends_muse_glimmer_renderer_config(monkeypatch) -> Non
             tokenizer_config=cast(HuggingFaceTokenizer.Config, None),
             renderer_config=config,
             hf_assets_path="muse-checkpoint",
+            rollout_recorder_config=RolloutSampleRecorder.Config(),
+            dump_dir=str(tmp_path),
+            worker_rank=0,
         )
     )
 
@@ -267,6 +272,11 @@ def test_setup_spawns_workers_with_the_env_server_address_and_close_stops_the_wo
     class _WorkerActors:
         def __init__(self) -> None:
             self.setup_async = SimpleNamespace(call=AsyncMock())
+
+            async def close() -> None:
+                events.append(("close_workers",))
+
+            self.close = SimpleNamespace(call=close)
 
     class _ActorSystem:
         async def spawn_rollout_workers(
@@ -309,6 +319,7 @@ def test_setup_spawns_workers_with_the_env_server_address_and_close_stops_the_wo
             renderer_config=from_renderers(Qwen3RendererConfig()),
             hf_assets_path="hf_assets_path",
             rollout_recorder_config=RolloutSampleRecorder.Config(),
+            dump_dir="dump_dir",
         )
         await rollouter.close()
 
@@ -316,6 +327,7 @@ def test_setup_spawns_workers_with_the_env_server_address_and_close_stops_the_wo
     assert events == [
         ("start_env_server",),
         ("spawn", 2, "tcp://127.0.0.1:5555"),
+        ("close_workers",),
         ("stop_workers",),
         ("close_env_server",),
     ]

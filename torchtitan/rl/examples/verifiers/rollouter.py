@@ -144,6 +144,7 @@ class VerifiersRollouter(Rollouter):
         renderer_config: RendererConfig,
         hf_assets_path: str,
         rollout_recorder_config: RolloutSampleRecorder.Config,
+        dump_dir: str,
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
         """Start the EnvServer, then the rollout workers that connect to it."""
@@ -163,6 +164,7 @@ class VerifiersRollouter(Rollouter):
             renderer_config=renderer_config,
             hf_assets_path=hf_assets_path,
             rollout_recorder_config=rollout_recorder_config,
+            dump_dir=dump_dir,
             worker_kwargs={"env_server_address": env_server_address},
         )
 
@@ -224,6 +226,9 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         tokenizer_config: HuggingFaceTokenizer.Config,
         renderer_config: RendererConfig,
         hf_assets_path: str,
+        rollout_recorder_config: RolloutSampleRecorder.Config,
+        dump_dir: str,
+        worker_rank: int,
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
         """Start this worker's generation server and connect to the EnvServer. Verifiers
@@ -254,6 +259,9 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         )
 
         # The end of `BaseRolloutWorker.setup_async`, which this worker skips: Verifiers builds its own renderer.
+        self.start_recorder(
+            rollout_recorder_config, dump_dir=dump_dir, worker_rank=worker_rank
+        )
         GarbageCollector.freeze(
             "Full GC before freezing the rollout worker's setup objects"
         )

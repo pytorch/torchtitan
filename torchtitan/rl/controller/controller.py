@@ -16,11 +16,10 @@ Detailed diagram:
 _data_input_loop                                      _rollout_loop[N] (group workers)
 +--------------------------------------------------+  +--------------------------------------------------+
 | group_buffer.wait_for_slot()                     |  | work = group_buffer.claim_next()                  |
-| index, sample = rollouter.get_training_sample()  |  | group = rollouter.run_group_rollouts(work)        |
-| work = RolloutGroupWork(group_id, sample)        |  | recorder.append_lines(group.recorder_lines)       |
-| group_buffer.add_work(work)                      |  | group_buffer.finalize_work(group)                 |
-+-----------------------+--------------------------+  +-----------------------+--------------------------+
-                        |                                                     ^ |
+| index, sample = rollouter.get_training_sample()  |  | group = rollouter.run_group_rollouts(work.sample) |
+| work = RolloutGroupWork(group_id, sample)        |  | group_buffer.finalize_work(group)                 |
+| group_buffer.add_work(work)                      |  +-----------------------+--------------------------+
++-----------------------+--------------------------+                          ^ |
                         |                                                     | |
                         | adds work entry                                     | | updates same entry
                         v                                                     | v
@@ -364,7 +363,9 @@ class Controller(Configurable):
         rollout_recorder: RolloutSampleRecorder.Config = field(
             default_factory=RolloutSampleRecorder.Config
         )
-        """JSONL recorder to save sampled rollouts to disk for further inspection and debugging."""
+        """JSONL recorder to save sampled rollouts to disk for further inspection and debugging. Each
+        rollout worker records the groups it runs to its own file under `dump_folder`, e.g.
+        `rollout_samples.rank_3.jsonl`."""
 
         trainer: Trainer.Config
         """Trainer config. Controls the trainer model, optimizer, training, parallelism."""
@@ -647,9 +648,6 @@ class Controller(Configurable):
         self._rollouter: Rollouter = config.rollouter.build(
             max_rollouts_in_flight=config.async_loop.max_rollouts_in_flight
         )
-        self.rollout_recorder = config.rollout_recorder.build(
-            dump_dir=config.dump_folder
-        )
         # TODO: move validation (its schedule, tasks and logging) into a Validator class, like
         # pretraining's (torchtitan/components/validator.py).
         # One task per validation that runs beside training (all its prompts), from its start until
@@ -699,11 +697,6 @@ class Controller(Configurable):
             await self._rollouter.close()
         except Exception:
             logger.exception("rollouter.close failed")
-
-        try:
-            self.rollout_recorder.close()
-        except Exception:
-            logger.exception("rollout_recorder.close failed")
 
         try:
             self.metrics_processor.close()
@@ -863,6 +856,7 @@ class Controller(Configurable):
                 renderer_config=config.renderer,
                 hf_assets_path=config.hf_assets_path,
                 rollout_recorder_config=config.rollout_recorder,
+                dump_dir=config.dump_folder,
                 vision_processor_config=config.vision_processor,
             )
 
@@ -962,7 +956,7 @@ class Controller(Configurable):
                 continue
             rollout_groups.append(result)
 
-        # The rollout workers computed each group's metrics (`finish_rollout_group`).
+        # The rollout workers computed each group's metrics (`run_and_record_group`).
         metrics = [metric for group in rollout_groups for metric in group.metrics]
         # Training logs the same turn metrics, so prefix validation's to keep them apart in W&B:
         #   generator/queue_time_ms -> validation_generator/queue_time_ms
@@ -1023,9 +1017,6 @@ class Controller(Configurable):
             num_samples_per_prompt=validation.num_samples_per_prompt,
             step=step,
         )
-
-        for group in rollout_groups:
-            self.rollout_recorder.append_lines(group.recorder_lines)
 
         t_validate_s = time.perf_counter() - t_validate_start
         validation_metrics.append(m.Metric("timing/validate", m.NoReduce(t_validate_s)))
@@ -1284,9 +1275,9 @@ class Controller(Configurable):
     ) -> None:
         """Generate + score one group at a time; a failed group becomes an empty group + a failure metric.
 
-        Staleness is bounded by the buffer's active-slot budget. Raw rollouts are recorded before any drop,
-        so dropped groups stay inspectable on disk. The rollout worker computes the group's rollout metrics
-        and encodes its recorder lines (see `finish_rollout_group`).
+        Staleness is bounded by the buffer's active-slot budget. The rollout worker computes the group's
+        rollout metrics and records its rollouts before any drop, so dropped groups stay inspectable on disk
+        (see `BaseRolloutWorker.run_and_record_group`).
 
         consumes: a WAITING RolloutGroupWork (group_buffer.claim_next)
             waits for:    a claimable WAITING entry
@@ -1311,9 +1302,6 @@ class Controller(Configurable):
                         sampling=self._sampling,
                         is_validation=False,
                     )
-                # save rollout for inspection; nothing downstream reads the lines
-                self.rollout_recorder.append_lines(group.recorder_lines)
-                group.recorder_lines = ""
             except Exception:
                 logger.exception(f"rollout group {work.group_id} failed; dropping")
                 group = RolloutGroup(
