@@ -16,7 +16,7 @@ import logging
 import math
 from collections import deque
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -51,12 +51,14 @@ class TrainingMicrobatch(TokenizedTrainingMicrobatch):
     temperature: torch.Tensor  # [T]
     loss_mask: torch.Tensor  # [T]
     advantages: torch.Tensor  # [T]
+    loss_kwargs: dict[str, torch.Tensor] = field(default_factory=dict)
+    """Additional loss inputs: optional sample weights [T] and a global scalar count."""
 
     def as_input_dict(self) -> dict[str, Any]:
         """Return the model inputs plus the per-token RL loss arguments.
 
-        ``preprocess_inputs`` shards ``loss_kwargs`` like the labels and
-        returns them separately for the loss.
+        ``preprocess_inputs`` shards per-token ``loss_kwargs`` like the labels,
+        replicates scalar global inputs and returns both separately for the loss.
         """
         # Explicit base call: zero-argument super() fails in slots=True dataclasses.
         return {
@@ -66,6 +68,7 @@ class TrainingMicrobatch(TokenizedTrainingMicrobatch):
                 "temperature": self.temperature,
                 "loss_mask": self.loss_mask,
                 "advantages": self.advantages,
+                **self.loss_kwargs,
             },
         }
 
@@ -116,6 +119,7 @@ _DTYPES: dict[str, type[np.generic]] = {
     "generator_logprobs": np.float32,
     "loss_mask": np.bool_,
     "advantages": np.float32,
+    "loss_weights": np.float32,
 }
 
 
@@ -196,6 +200,12 @@ class Batcher(Configurable):
 
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
+        loss_reduction: Literal["token_mean", "sample_mean"] = "token_mean"
+        """Policy loss reduction. Sample mean first averages valid shifted tokens
+        within each complete TrainingSample, then averages eligible samples across
+        the optimizer batch. A sample can contain multiple turns in one branch;
+        this is not a turn mean or a rollout mean across branches. Metrics retain
+        token normalization. Empty/invalid-only samples have no denominator mass."""
         num_mtp_layers: int = 0
         """Model-derived MTP depth used while preparing token counts."""
         per_sample_pad_multiple: int | None = None
@@ -221,6 +231,12 @@ class Batcher(Configurable):
         )
 
         def __post_init__(self) -> None:
+            if self.loss_reduction not in ("token_mean", "sample_mean"):
+                raise ValueError(f"Unsupported loss_reduction: {self.loss_reduction}")
+            if self.loss_reduction == "sample_mean" and self.num_mtp_layers:
+                raise ValueError(
+                    "Sample-mean policy loss does not support MTP objectives"
+                )
             if self.num_mtp_layers < 0:
                 raise ValueError("num_mtp_layers must be non-negative")
             if self.max_num_documents is not None and self.max_num_documents <= 0:
@@ -282,6 +298,7 @@ class Batcher(Configurable):
         self._per_sample_pad_multiple = config.per_sample_pad_multiple
         self._max_num_documents = config.max_num_documents
         self._num_mtp_layers = config.num_mtp_layers
+        self._loss_reduction = config.loss_reduction
         self._num_prompts_per_train_step = num_prompts_per_train_step
         self._dp_degree = dp_degree
         # Trainer PP runs this many consecutive microbatches per pipeline step.
@@ -462,8 +479,30 @@ class Batcher(Configurable):
         assignments = self._assign_training_samples_to_microbatches(
             training_samples, num_pp_microbatches=self._num_pp_microbatches
         )
+        global_loss_sample_count = None
+        if self._loss_reduction == "sample_mean":
+            # Samples are whole across all DP assignments, before packing or CP/chunk splitting.
+            global_loss_sample_count = torch.tensor(
+                sum(
+                    bool(
+                        (
+                            sample.loss_mask[1:]
+                            & np.isfinite(
+                                sample.logprobs[1:].astype(np.float32, copy=False)
+                            )
+                        ).any()
+                    )
+                    for sample in training_samples
+                ),
+                dtype=torch.int64,
+            )
         microbatches = [
-            [self._pack_training_samples(samples) for samples in rank_assignments]
+            [
+                self._pack_training_samples(
+                    samples, global_loss_sample_count=global_loss_sample_count
+                )
+                for samples in rank_assignments
+            ]
             for rank_assignments in assignments
         ]
         global_loss_token_counts: torch.Tensor | None = None
@@ -498,6 +537,16 @@ class Batcher(Configurable):
             global_routing_token_counts=global_routing_token_counts,
             metrics=[
                 *metrics,
+                *(
+                    [
+                        m.Metric(
+                            "train_batch/num_loss_samples",
+                            m.NoReduce(float(global_loss_sample_count.item())),
+                        )
+                    ]
+                    if global_loss_sample_count is not None
+                    else []
+                ),
                 # Keep this response-level metric exact without adding a second
                 # token-count field to TrainerStepBatch.
                 m.Metric(
@@ -832,7 +881,10 @@ class Batcher(Configurable):
     # TODO(async-rl): make packing pluggable -- a `Packer` protocol on `Batcher.Config` (e.g. `TextPacker`)
     #   so callers swap logic per modality (images, ...).
     def _pack_training_samples(
-        self, training_samples: list[TrainingSample]
+        self,
+        training_samples: list[TrainingSample],
+        *,
+        global_loss_sample_count: torch.Tensor | None = None,
     ) -> TrainingMicrobatch:
         """Concatenate samples into one fixed-size local microbatch.
 
@@ -849,6 +901,12 @@ class Batcher(Configurable):
             model_kwargs["routed_expert_ids"] = [e10, e11, e20, e21, 0, 0, 0, 0]
         """
         pad_values = {**_PAD_VALUES, "input_ids": self.pad_id, "labels": self.pad_id}
+        if self._loss_reduction == "sample_mean":
+            if global_loss_sample_count is None:
+                raise ValueError(
+                    "Sample-mean packing requires the complete batch's eligible sample count"
+                )
+            pad_values["loss_weights"] = 0.0
         keys = list(pad_values)
         packed_fields: dict[str, list[np.ndarray]] = {key: [] for key in keys}
         positions: list[np.ndarray] = []
@@ -917,6 +975,13 @@ class Batcher(Configurable):
                 "loss_mask": training_sample.loss_mask[1:],
                 "advantages": training_sample.advantage[1:],
             }
+            if self._loss_reduction == "sample_mean":
+                valid = sample["loss_mask"] & np.isfinite(
+                    sample["generator_logprobs"].astype(np.float32, copy=False)
+                )
+                sample["loss_weights"] = valid.astype(np.float32) / max(
+                    int(valid.sum()), 1
+                )
             sample_len = len(sample["input_ids"])
             unpadded_len = sample_len
 
@@ -969,6 +1034,14 @@ class Batcher(Configurable):
             temperature=torch.full_like(generator_logprobs, self._temperature),
             loss_mask=loss_mask,
             advantages=packed["advantages"],
+            loss_kwargs=(
+                {
+                    "loss_weights": packed["loss_weights"],
+                    "global_loss_sample_count": global_loss_sample_count,
+                }
+                if global_loss_sample_count is not None
+                else {}
+            ),
             padding_mask=padding_mask_tensor,
             loss_token_counts=loss_token_counts,
             routing_token_counts=routing_token_counts,

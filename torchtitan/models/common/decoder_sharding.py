@@ -4,7 +4,10 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from typing import Any
+
 import spmd_types as spmd
+import torch
 from spmd_types import SpmdType
 
 from torchtitan.distributed.parallelism_context import MeshAxisName
@@ -118,6 +121,22 @@ def decoder_input_sharding() -> dict[str, SpmdType]:
             {DP: spmd.V, CP: spmd.V, TP: spmd.I},
             partition_spec=spmd.PartitionSpec((DP, CP)),
         ),
+    }
+
+
+def loss_input_sharding(
+    loss_kwargs: dict[str, Any], token_layout: SpmdType
+) -> dict[str, SpmdType]:
+    """Token inputs follow labels; scalar tensors are global, replicated inputs.
+
+    Scalars (e.g. global loss denominators) must not be CP-sharded or permuted.
+    Non-tensor loss inputs continue to pass through preprocessing unchanged.
+    """
+    return {
+        name: SpmdType({DP: spmd.R, CP: spmd.R, TP: spmd.I})
+        if isinstance(value, torch.Tensor) and value.ndim == 0
+        else token_layout
+        for name, value in loss_kwargs.items()
     }
 
 

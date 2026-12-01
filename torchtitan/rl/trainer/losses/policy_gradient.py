@@ -63,6 +63,8 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
     drops tokens whose generator logprob is non-finite (vLLM under CUDA graph) rather than
     training them as if on-policy, and divides the summed loss by
     ``global_loss_token_counts``, so gradient accumulation matches a single large batch.
+    Optional fixed ``loss_weights`` and a separate ``global_loss_sample_count``
+    instead reduce the policy loss by complete samples; diagnostics remain token means.
 
     Example (DAPOLoss with ratio_clip_high=0.2):
 
@@ -104,6 +106,8 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
         temperature: torch.Tensor,
         advantages: torch.Tensor,
         loss_mask: torch.Tensor,
+        loss_weights: torch.Tensor | None = None,
+        global_loss_sample_count: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Compute the policy-gradient loss.
 
@@ -115,7 +119,13 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
             loss_mask: [T] bool mask; True for response tokens.
             advantages: [T] per-token advantages (0.0 for prompt/padding).
             global_loss_token_counts: total response tokens with finite generator logprobs
-                across all microbatches and DP ranks; the loss denominator.
+                across all microbatches and DP ranks; the default loss and metric denominator.
+            loss_weights: optional [T] fixed weights, computed before packing/sharding;
+                1 / valid tokens in each complete TrainingSample for sample-mean reduction,
+                zero on prompt/padding/invalid references. Must accompany the global count.
+            global_loss_sample_count: optional scalar count of eligible TrainingSamples
+                across the complete optimizer batch, replicated across DP/CP/TP. Empty
+                samples do not count. Only the policy loss uses this denominator.
 
         Returns:
             (loss, metrics) where loss is a scalar tensor and metrics is a dict of
@@ -150,13 +160,33 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
                 effective_loss_mask, generator_logprobs, scored_logprobs.detach()
             ),
             ratio=ratio,
-            advantages=advantages,
+            advantages=(
+                torch.where(
+                    effective_loss_mask, advantages, torch.zeros_like(advantages)
+                )
+                if loss_weights is not None
+                else advantages
+            ),
         )
 
         token_loss = self.token_loss(tokens)
 
         masked_loss = token_loss * effective_loss_mask
-        loss = _normalize(masked_loss.sum(), global_loss_token_counts)
+        if loss_weights is None and global_loss_sample_count is None:
+            # Keep the token-default operation sequence bitwise unchanged.
+            loss = _normalize(masked_loss.sum(), global_loss_token_counts)
+        else:
+            if loss_weights is None or global_loss_sample_count is None:
+                raise ValueError(
+                    "loss_weights and global_loss_sample_count are required together"
+                )
+            if loss_weights.shape != labels.shape or global_loss_sample_count.ndim != 0:
+                raise ValueError(
+                    "Loss weights must match labels and the global sample count must be scalar"
+                )
+            loss = _normalize(
+                (masked_loss * loss_weights).sum(), global_loss_sample_count
+            )
 
         with torch.no_grad():
             diff_for_metrics = torch.where(

@@ -77,8 +77,9 @@ class BaseModel(Module, ABC):
 
         ``input_dict["loss_kwargs"]``, if present, holds per-microbatch loss
         arguments, e.g. RL advantages. Its tensors share the ``labels`` token
-        dimension and are CP-sharded and SPMD-annotated like ``labels``;
-        non-tensor values pass through. They are returned as ``loss_kwargs``.
+        dimension and are CP-sharded and SPMD-annotated like ``labels``.
+        Scalar tensors are global inputs, replicated across DP/CP and invariant
+        across TP; non-tensor values pass through. All are returned as ``loss_kwargs``.
 
         Additional keyword arguments may provide model-specific preprocessing
         dependencies that are owned outside the trainable model. The trainer
