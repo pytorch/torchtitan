@@ -4,25 +4,29 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Unit tests for `torchtitan.rl.rollout.finished_group`."""
+"""Unit tests for `BaseRolloutWorker.run_and_record_group`."""
 
 from __future__ import annotations
+
+import asyncio
+import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from torchtitan.rl.controller.metrics import compute_rollout_metrics
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import Rollout, RolloutGroup, RolloutStatus, RolloutTurn
-from torchtitan.rl.rollout.finished_group import finish_rollout_group
-from torchtitan.rl.rollout.recorder import RolloutSampleEncoder, RolloutSampleRecorder
+from torchtitan.rl.rollout.metrics import compute_rollout_metrics
+from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
+from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
 from torchtitan.rl.rollout.types import RolloutTurnID
 
 
 def _group(
     group_id: int = 3, *, num_completion_tokens: tuple[int, ...] = (2,) * 4
 ) -> RolloutGroup:
-    """A scored group with messages and a reward breakdown, which the metrics and lines read."""
+    """A scored group with messages and a reward breakdown, which the metrics and records read."""
     rollouts = []
     for rollout_id, num_tokens in enumerate(num_completion_tokens):
         turn = RolloutTurn(
@@ -57,36 +61,68 @@ def _group(
     )
 
 
+class _FixedGroupWorker(BaseRolloutWorker):
+    """Returns the groups it was given, in order, as if it had run them."""
+
+    def __init__(self, groups: list[RolloutGroup]) -> None:
+        super().__init__(
+            SimpleNamespace(
+                rubric=SimpleNamespace(build=lambda: None),
+                advantage=SimpleNamespace(build=lambda: None),
+                rdma_min_image_bytes=None,
+            )
+        )
+        self._groups = iter(groups)
+
+    async def run_group(self, **kwargs) -> RolloutGroup:
+        return next(self._groups)
+
+
+def _run_and_record(worker: _FixedGroupWorker, *, is_validation: bool) -> RolloutGroup:
+    return asyncio.run(
+        worker.run_and_record_group(
+            generate_fn=None,
+            release_session_fn=None,
+            sample=None,
+            group_id=3,
+            group_size=4,
+            sampling=None,
+            is_validation=is_validation,
+        )
+    )
+
+
 @pytest.mark.parametrize("is_validation", [False, True])
-def test_finish_rollout_group_adds_the_metrics_and_lines_of_the_full_group(
-    is_validation: bool,
+def test_worker_adds_the_rollout_metrics_and_records_the_group(
+    tmp_path, is_validation: bool
 ) -> None:
     group = _group()
     prefix = "validation" if is_validation else "rollout"
     expected_metrics = m.MetricsProcessor._aggregate_metrics(
         group.metrics + compute_rollout_metrics(prefix=prefix, rollouts=group.rollouts)
     )
-    recorder_config = RolloutSampleRecorder.Config(log_logprobs=True)
-    expected_lines = RolloutSampleEncoder(recorder_config).encode(
-        is_validation=is_validation, rollout_groups=[group]
+    worker = _FixedGroupWorker([group])
+    worker.start_recorder(
+        RolloutSampleRecorder.Config(), dump_dir=str(tmp_path), worker_rank=5
     )
 
-    finished = finish_rollout_group(
-        group,
-        is_validation=is_validation,
-        encoder=RolloutSampleEncoder(recorder_config),
-    )
+    returned = _run_and_record(worker, is_validation=is_validation)
+    worker.close()
 
-    # The worker returns the scored group itself, with its metrics and lines added.
-    assert finished is group
+    assert returned is group
     assert m.MetricsProcessor._aggregate_metrics(group.metrics) == expected_metrics
     assert f"{prefix}_reward/component/correct/mean" in expected_metrics
-    assert group.recorder_lines == expected_lines
-    assert '"sort: b a"' in group.recorder_lines
-    assert f'"is_validation": {str(is_validation).lower()}' in group.recorder_lines
+    # The default filter keeps the highest and lowest reward of the group.
+    records = [
+        json.loads(line)
+        for line in (tmp_path / "rollout_samples.rank_5.jsonl").read_text().splitlines()
+    ]
+    assert sorted(record["rollout_id"] for record in records) == [0, 3]
+    assert all(record["is_validation"] is is_validation for record in records)
+    assert records[0]["turns"][0]["prompt_messages"][0]["content"] == "sort: b a"
 
 
-def test_validation_metrics_merged_over_groups_equal_the_whole_batch() -> None:
+def test_validation_metrics_merged_over_groups_equal_the_whole_batch(tmp_path) -> None:
     """Validation used to compute its metrics over every rollout at once; the workers now
     compute them per group, and logging merges them."""
     groups = [
@@ -99,10 +135,15 @@ def test_validation_metrics_merged_over_groups_equal_the_whole_batch() -> None:
             rollouts=[rollout for group in groups for rollout in group.rollouts],
         )
     )
-    encoder = RolloutSampleEncoder(RolloutSampleRecorder.Config())
     for group in groups:
         group.metrics.clear()
-        finish_rollout_group(group, is_validation=True, encoder=encoder)
+    worker = _FixedGroupWorker(groups)
+    worker.start_recorder(
+        RolloutSampleRecorder.Config(), dump_dir=str(tmp_path), worker_rank=0
+    )
+    for _ in groups:
+        _run_and_record(worker, is_validation=True)
+    worker.close()
 
     per_group = m.MetricsProcessor._aggregate_metrics(
         [metric for group in groups for metric in group.metrics]

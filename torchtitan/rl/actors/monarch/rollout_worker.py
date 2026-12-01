@@ -22,8 +22,7 @@ from torchtitan.components.renderer import RendererConfig
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.actors.monarch.actor import Actor
-from torchtitan.rl.rollout.finished_group import finish_rollout_group
-from torchtitan.rl.rollout.recorder import RolloutSampleEncoder, RolloutSampleRecorder
+from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
 from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
 from torchtitan.rl.rollout.types import RolloutGroup
 from torchtitan.rl.transport.rdma_object import RDMAProbe
@@ -57,13 +56,16 @@ class RolloutWorkerActor(Actor):
         renderer_config: RendererConfig,
         hf_assets_path: str,
         rollout_recorder_config: RolloutSampleRecorder.Config,
+        dump_dir: str,
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
-        self._encoder = RolloutSampleEncoder(rollout_recorder_config)
         await self._worker.setup_async(
             tokenizer_config=tokenizer_config,
             renderer_config=renderer_config,
             hf_assets_path=hf_assets_path,
+            rollout_recorder_config=rollout_recorder_config,
+            dump_dir=dump_dir,
+            worker_rank=current_rank().rank,
             vision_processor_config=vision_processor_config,
         )
 
@@ -79,19 +81,19 @@ class RolloutWorkerActor(Actor):
         sampling: Any,
         is_validation: bool,
     ) -> RolloutGroup:
-        """Returns the scored group with its rollout metrics and recorder lines (see
-        `finish_rollout_group`)."""
-        group = await self._worker.run_group(
+        return await self._worker.run_and_record_group(
             generate_fn=generate_fn,
             release_session_fn=release_session_fn,
             sample=sample,
             group_id=group_id,
             group_size=group_size,
             sampling=sampling,
+            is_validation=is_validation,
         )
-        return finish_rollout_group(
-            group, is_validation=is_validation, encoder=self._encoder
-        )
+
+    @concurrent_endpoint
+    async def close(self) -> None:
+        self._worker.close()
 
     @concurrent_endpoint
     async def make_rdma_probe(self) -> RDMAProbe:

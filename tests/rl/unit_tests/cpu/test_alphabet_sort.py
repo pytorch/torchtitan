@@ -28,6 +28,7 @@ from torchtitan.rl.examples.alphabet_sort.rubric import score_sorted_list
 from torchtitan.rl.rollout import Rollout, RolloutStatus, RolloutTurn
 
 from torchtitan.rl.rollout.data import IterableRolloutDataLoader
+from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
 from torchtitan.rl.rollout.types import RolloutTurnID
 from torchtitan_recipes.rl.alphabet_sort import _alphabet_sort_rollouter_config
 
@@ -412,7 +413,7 @@ def test_env_walks_through_follow_up_turns() -> None:
 
 
 def test_rollouter_builds_one_env_per_group_member(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
     _patch_names(monkeypatch)
     config = _alphabet_sort_rollouter_config(max_rollout_tokens=2048)
@@ -423,6 +424,9 @@ def test_rollouter_builds_one_env_per_group_member(
             tokenizer_config=HuggingFaceTokenizer.Config(),
             renderer_config=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
             hf_assets_path="tests/assets/tokenizer",
+            rollout_recorder_config=RolloutSampleRecorder.Config(),
+            dump_dir=str(tmp_path),
+            worker_rank=0,
         )
     )
     sample = rollouter.get_training_sample()

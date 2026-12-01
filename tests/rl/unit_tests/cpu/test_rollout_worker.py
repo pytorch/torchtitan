@@ -28,6 +28,7 @@ from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.rollout import Prompt, PromptImage, RolloutGroup, RolloutStatus
 from torchtitan.rl.rollout.advantage import AdvantageEstimator
 from torchtitan.rl.rollout.message_env import MessageEnvInitOutput, MessageEnvStepOutput
+from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
 from torchtitan.rl.rollout.rollouter import MessageEnvRolloutWorker
 from torchtitan.rl.rollout.rubric import RewardFn, Rubric, RubricOutput
 from torchtitan.rl.rollout.token_env import TokenEnv, TokenEnvOutput
@@ -131,7 +132,7 @@ class _GenerateFn:
         )
 
 
-def test_worker_executes_group_without_actor_mesh() -> None:
+def test_worker_executes_group_without_actor_mesh(tmp_path) -> None:
     async def run() -> None:
         generate_fn = _GenerateFn()
         token_env_config = _TokenEnvConfig()
@@ -155,6 +156,9 @@ def test_worker_executes_group_without_actor_mesh() -> None:
             tokenizer_config=HuggingFaceTokenizer.Config(),
             renderer_config=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
             hf_assets_path="tests/assets/tokenizer",
+            rollout_recorder_config=RolloutSampleRecorder.Config(),
+            dump_dir=str(tmp_path),
+            worker_rank=0,
         )
         group = await worker.run_group(
             generate_fn=generate_fn,
@@ -279,7 +283,7 @@ class _RewardRolloutId(RewardFn):
     ],
 )
 def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
-    fails_in: str, errors: list[tuple[str, str]], caplog
+    fails_in: str, errors: list[tuple[str, str]], caplog, tmp_path
 ) -> None:
     class _GenerateFnFailingRolloutZero(_GenerateFn):
         async def __call__(self, prompt, **kwargs) -> Completion:
@@ -309,6 +313,9 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
             tokenizer_config=HuggingFaceTokenizer.Config(),
             renderer_config=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
             hf_assets_path="tests/assets/tokenizer",
+            rollout_recorder_config=RolloutSampleRecorder.Config(),
+            dump_dir=str(tmp_path),
+            worker_rank=0,
         )
         return await worker.run_group(
             generate_fn=_GenerateFnFailingRolloutZero(),
