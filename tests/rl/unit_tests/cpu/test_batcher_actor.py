@@ -32,6 +32,7 @@ _BATCHER_KWARGS = dict(
     dp_degree=2,
     pad_id=0,
     temperature=1.0,
+    replay_routed_experts=True,
 )
 
 
@@ -49,6 +50,7 @@ def _group(group_id: int, rewards: list[float]) -> RolloutGroup:
                     prompt_delta_token_ids=np.array([1, 2, 3], dtype=np.int32),
                     completion_token_ids=np.array([4 + rollout_id, 5], dtype=np.int32),
                     completion_logprobs=np.array([-0.5, -0.25], dtype=np.float32),
+                    routed_expert_ids=np.arange(16, dtype=np.uint8).reshape(4, 2, 2),
                     min_policy_version=0,
                     max_policy_version=0,
                 )

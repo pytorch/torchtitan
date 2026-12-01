@@ -64,6 +64,7 @@ def add_extra_vllm_engine_args(
     # EngineArgs that TorchTitan sets only when the mapped config field is set (or
     # derives from it), so they may be absent from engine_kwargs.
     config_field_by_engine_arg = {
+        "enable_return_routed_experts": "GenerationEngine.Config.return_routed_experts",
         "max_num_batched_tokens": "Generator.Config.max_num_batched_tokens",
         "compilation_config": "VLLMEngine.Config.cuda_graph",
         "seed": "Generator.Config.debug.seed",
@@ -153,6 +154,7 @@ class VLLMEngine(GenerationEngine):
             dist_moe_runtime=dist_moe_runtime,
             batch_invariant=debug.batch_invariant,
             model_state_dict_load_mode=model_state_dict_load_mode,
+            return_routed_experts=config.return_routed_experts,
         )
         engine_args = self._build_engine_args(
             model,
@@ -198,9 +200,23 @@ class VLLMEngine(GenerationEngine):
         dist_moe_runtime: DistMoeRuntime.Config | None,
         batch_invariant: bool,
         model_state_dict_load_mode: ModelStateDictLoadMode,
+        return_routed_experts: bool = False,
     ) -> None:
         """Process-wide vLLM setup before the engine build: register the TorchTitan model
         and config parser with vLLM, and select vLLM's model runner."""
+        if return_routed_experts:
+            from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+
+            if model.first_moe is None:
+                raise ValueError("Router replay requires a MoE generator model")
+            if not all(
+                callable(getattr(GPUModelRunner, name, None))
+                for name in ("init_routed_experts_capturer", "get_routed_experts")
+            ):
+                raise ValueError(
+                    "Router replay requires vLLM V1 routed-experts capture support; "
+                    "this SDK cannot return routes with TorchTitan's V1 worker."
+                )
         register_to_vllm(
             model,
             parallelism=parallelism,
@@ -208,6 +224,7 @@ class VLLMEngine(GenerationEngine):
             checkpointer_config=checkpointer,
             dist_moe_runtime=dist_moe_runtime,
             model_state_dict_load_mode=model_state_dict_load_mode,
+            return_routed_experts=return_routed_experts,
         )
         os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "0"
         if batch_invariant:
@@ -273,6 +290,9 @@ class VLLMEngine(GenerationEngine):
         engine_kwargs["max_num_seqs"] = max_num_seqs
         if max_num_batched_tokens is not None:
             engine_kwargs["max_num_batched_tokens"] = max_num_batched_tokens
+        if self.config.return_routed_experts:
+            # The shipped V1 runner binds a preallocated capturer before graph capture.
+            engine_kwargs["enable_return_routed_experts"] = True
         # Smaller `priority` runs first and is preempted last; we pass `EngineRequest.group_id`
         # (-1 for all validation), so older groups have higher priority (see its docstring).
         # TODO: validation (priority -1) runs before training. Revisit once validation overlaps training.
@@ -396,7 +416,17 @@ class VLLMEngine(GenerationEngine):
             request_outputs = self._engine.step()
         if self._session_kv_holder is not None:
             self._session_kv_holder.after_step()
-        return [_finished_request(request_output) for request_output in request_outputs]
+        finished = [
+            _finished_request(request_output) for request_output in request_outputs
+        ]
+        if self.config.return_routed_experts and any(
+            request.token_ids and request.routed_expert_ids is None
+            for request in finished
+        ):
+            raise ValueError(
+                "vLLM returned no routed expert IDs with router replay enabled"
+            )
+        return finished
 
     def release_sessions(self, session_ids: list[str], group_ids: list[int]) -> None:
         if self._session_kv_holder is not None:
@@ -468,6 +498,7 @@ def _build_sampling_params(sampling: SamplingConfig) -> SamplingParams:
         # stop_token_ids even with skip_tokenizer_init.
         ignore_eos=True,
         seed=sampling.seed,
+        routed_experts_prompt_start=sampling.routed_experts_prompt_start,
         logprobs=0,  # return only the sampled token's logprob (for the GRPO ratio)
         # Token ids in, token ids and logprob floats out: stops are token ids and nothing reads
         # text, so skip vLLM's per-token detokenization and per-token logprob dicts.
@@ -500,6 +531,7 @@ def _finished_request(request_output: RequestOutput) -> FinishedRequest:
         token_logprobs=list(completion_output.logprobs.logprobs),
         finish_reason=completion_output.finish_reason,
         metrics_inputs=_extract_request_metrics_inputs(request_output),
+        routed_expert_ids=completion_output.routed_experts,
     )
 
 

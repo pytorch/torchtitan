@@ -7,6 +7,7 @@
 """Unit tests for direct rollout worker execution."""
 
 import asyncio
+import numpy as np
 import random
 from types import SimpleNamespace
 
@@ -112,6 +113,9 @@ class _GenerateFn:
             token_ids=[4],
             token_logprobs=[-0.5],
             finish_reason="stop",
+            routed_expert_ids=np.arange(len(prompt_token_ids), dtype=np.uint8).reshape(
+                -1, 1, 1
+            ),
         )
 
 
@@ -170,6 +174,14 @@ def test_worker_executes_group_without_actor_mesh() -> None:
             11,
             12,
         ]
+        assert [
+            call[1]["sampling_config"].routed_experts_prompt_start
+            for call in generate_fn.calls
+        ] == [0, 0]
+        for rollout in group.rollouts:
+            np.testing.assert_array_equal(
+                rollout.turns[0].routed_expert_ids.reshape(-1), [0, 1]
+            )
         # Each rollout releases its routing session after its last turn.
         assert released == [
             {"routing_session_id": "group=7/rollout=0"},
@@ -251,7 +263,7 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
             advantage=_Config(None),
         )
     )
-    builder = TrainingSampleBuilder.Config().build()
+    builder = TrainingSampleBuilder.Config().build(replay_routed_experts=True)
 
     async def generate_fn(prompt_token_ids, **kwargs) -> Completion:
         token_ids = [rng.randrange(100) for _ in range(rng.randint(1, 3))]
@@ -261,6 +273,11 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
             request_id=kwargs["request_id"],
             token_ids=token_ids,
             token_logprobs=[-0.5] * len(token_ids),
+            routed_expert_ids=np.array(
+                prompt_token_ids + token_ids[:-1], dtype=np.uint8
+            )[kwargs["sampling_config"].routed_experts_prompt_start :].reshape(
+                -1, 1, 1
+            ),
             finish_reason="stop",
         )
 
@@ -300,5 +317,9 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
             assert [
                 (s.rollout_id.turn_id, s.token_ids.tolist()) for s in samples
             ] == expected
+            for sample in samples:
+                np.testing.assert_array_equal(
+                    sample.routed_expert_ids.reshape(-1), sample.token_ids[:-1]
+                )
 
     asyncio.run(run())
