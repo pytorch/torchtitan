@@ -174,6 +174,7 @@ class MTPDecoder(Decoder):
                 del self.layers[key]
 
         from torchtitan.distributed.fsdp import get_fsdp_reshard_after_forward_policy
+        from torchtitan.distributed.fsdp_lifecycle import complete_fsdp_grouped_forward
 
         decoder_layers = cast(list[FSDPModule], list(self.layers.values()))
         # Same condition as apply_fsdp_to_decoder's explicit prefetching.
@@ -189,6 +190,18 @@ class MTPDecoder(Decoder):
                     cast(FSDPModule, self.mtp_layers[0]),
                 ]
             )
+
+        # With _skip_lm_head (chunked loss), lm_head runs after the model
+        # forward, so the root forward would force-complete the norm/lm_head
+        # unit and hook it onto every model output. The MTP outputs never use
+        # that unit, yet a gradient reaching them after norm's backward resharded
+        # it would all-gather it again. Complete the unit on norm's output.
+        def complete_head_forward(module: Module, _, output: Any) -> Any:
+            if self._skip_lm_head:
+                return complete_fsdp_grouped_forward(cast(FSDPModule, module), output)
+            return output
+
+        cast(Module, self.norm).register_forward_hook(complete_head_forward)
 
         # Tied, tok_embeddings shares the norm/lm_head unit, which does not
         # reshard after forward unless the policy is "always".
