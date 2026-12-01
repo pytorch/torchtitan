@@ -817,6 +817,29 @@ def test_session_kv_holder_rejects_kv_cache_reset_on_model_state_dict_load(tmp_p
         )
 
 
+def test_vllm_engine_rejects_sequence_parallelism(tmp_path):
+    with pytest.raises(ValueError, match="does not support sequence parallelism"):
+        VLLMEngine.Config().build(
+            model=_MODEL_CONFIG,
+            parallelism=InferenceParallelismConfig(enable_sequence_parallel=True),
+            model_path="unused",
+            max_num_seqs=8,
+            precision=PrecisionConfig(),
+            gpu_memory_limit=0.9,
+            max_num_batched_tokens=None,
+            checkpointer=None,
+            dist_moe_runtime=None,
+            debug=DebugConfig(),
+            reset_kv_cache_on_model_state_dict_load=False,
+            model_state_dict_load_mode="cpu_prefetch",
+            vision_processor=None,
+            mooncake_master_address=None,
+            rank=0,
+            generator_name="generator",
+            output_dir=str(tmp_path),
+        )
+
+
 def test_qwen36_27b_perf_config():
     from torchtitan_recipes.rl.alphabet_sort import rl_grpo_qwen3_6_27b_varlen_perf
 
