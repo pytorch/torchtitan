@@ -55,11 +55,11 @@ from torchtitan.rl.generator.vllm.config import (
 )
 from torchtitan.rl.generator.vllm.multimodal_wrapper import image_prompt_to_engine_input
 from torchtitan.rl.generator.vllm.registry import (
+    attention_kv_cache_block_size,
     register_to_vllm,
     TORCHTITAN_CONFIG_FORMAT,
     TORCHTITAN_WORKER_CLS,
     vllm_attention_backend,
-    vllm_block_size,
 )
 from torchtitan.rl.generator.vllm.session_kv_holder import VLLMSessionKVHolder
 from torchtitan.rl.generator.vllm.stat_logger import (
@@ -470,7 +470,7 @@ class VLLMEngine(GenerationEngine):
                 engine_kwargs[
                     "scheduler_cls"
                 ] = "torchtitan.rl.generator.vllm.kv_offload_scheduler.create_kv_offload_scheduler"
-        block_size = vllm_block_size(model)
+        block_size = attention_kv_cache_block_size(model)
         if block_size is not None:
             engine_kwargs["block_size"] = block_size
         vllm_compilation_config = self.config.cuda_graph.get_vllm_compilation_config(
