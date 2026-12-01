@@ -24,7 +24,6 @@ from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.utils import torch_utils as _torch_utils
-from vllm.utils.math_utils import cdiv, round_up
 
 from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
@@ -53,7 +52,7 @@ from torchtitan.rl.generator.model import (
 )
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.vllm.registry import uses_compressed_mla_cache
-from torchtitan.tools.utils import device_type
+from torchtitan.tools.utils import device_type, round_up
 
 
 logger = init_logger(__name__)
@@ -344,7 +343,7 @@ class VLLMModelWrapper(Module):
         over TP, rounded up. At TP 4:
 
             DP 1, padded from 5 rows to 8                -> 8 / 4 = 2
-            DP 2, vLLM's counts [5, 3] (before padding)  -> cdiv(5, 4) = 2
+            DP 2, vLLM's counts [5, 3] (before padding)  -> round_up(5, 4) / 4 = 2
 
         DP 1's padding comes from ``_pad_for_expert_sequence_parallel``.
         """
@@ -360,7 +359,7 @@ class VLLMModelWrapper(Module):
             num_tokens = int(dp_metadata.num_tokens_across_dp_cpu.max())
         # Otherwise DP = 1: the EP group is the TP group, which shares this
         # step's batch, so this rank's own count is every EP rank's count.
-        return cdiv(num_tokens, tp)
+        return round_up(num_tokens, tp) // tp
 
     def _initialize_dist_moe_runtime(
         self,
