@@ -7,7 +7,8 @@ dispatch, grouped expert computation, activation storage, scratch storage, and
 combine as one ordered operation.
 
 TorchTitan supports BF16, asynchronous MXFP8 and NVFP4 weight-only (W4A16)
-Dist-MoE training on NVIDIA SM100 or newer. Dist-MoE requires
+Dist-MoE training on NVIDIA SM100 or newer, with SwiGLU or bounded SiTU-GLU
+expert activations. Dist-MoE requires
 `precision.param_dtype="bfloat16"` because FSDP unshards its persistent
 parameters in BF16.
 
@@ -118,12 +119,13 @@ weight gradients. On the RL generator, `mega_fused_inference=True` runs the
 fused W4A16 Mega kernel on the same NVFP4 codes and scales. See
 `rl_dapo_qwen3_30b_a3b_math_8k_nvfp4_w4a16` in `torchtitan_recipes.rl.dapo_math`.
 
-Verified 671B recipes live in `torchtitan_recipes.models.deepseek_v3`, while
-debug and 16B CI recipes live in `torchtitan_recipes.tests.models.deepseek_v3`.
+Verified 671B recipes live in `torchtitan_recipes.models.deepseek_v3`. Debug and
+16B DeepSeek recipes live in `torchtitan_recipes.tests.models.deepseek_v3`, and
+Kimi K3 debug recipes live in `torchtitan_recipes.tests.models.kimi_k3`.
 GraphTrainer follows the corresponding `graph_trainer` and
 `tests.graph_trainer` ownership. Recipes use `_dist_moe_bf16` and
 `_dist_moe_mxfp8` suffixes and select CUDA-graph-compatible varlen attention.
-MXFP8 recipes also convert dense projections and the language-model head.
+DeepSeek MXFP8 recipes also convert dense projections and the language-model head.
 
 ## Configuration Ownership
 
@@ -137,7 +139,9 @@ structured `GroupedLinear` parameter layout:
 
 This preserves parameter, optimizer, FSDP, and checkpoint ownership. The
 transformed module does not construct the stock activation or token dispatcher,
-because the annex performs those operations internally.
+because the annex performs those operations internally. The transform derives
+either SwiGLU or bounded SiTU-GLU directly from the source activation config and
+rejects other activation contracts.
 
 Per-layer settings belong to the transform:
 

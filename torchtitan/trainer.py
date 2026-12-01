@@ -5,18 +5,15 @@
 # LICENSE file in the root directory of this source tree.
 
 import copy
-import dataclasses
 import json
 import logging
 import os
 import time
 from collections.abc import Iterable, Iterator
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Any
 
 import torch
-from torch.distributed.elastic.multiprocessing.errors import record
 
 from torchtitan.components.checkpointer import DATALOADER
 from torchtitan.components.data.loader import BaseDataLoader, DataloaderExhaustedError
@@ -32,6 +29,7 @@ from torchtitan.config import (
     OverrideConfig,
     PrecisionConfig,
 )
+from torchtitan.config.format import format_config
 from torchtitan.config.validation import validate_model_training_config
 from torchtitan.distributed import utils as dist_utils
 from torchtitan.models.base.model import BaseModel
@@ -120,23 +118,9 @@ class Trainer(Configurable):
                     "load_only=False."
                 )
 
-        def to_dict(self) -> dict[str, Any]:
-            d = {}
-            for f in dataclasses.fields(self):
-                val = getattr(self, f.name)
-                if hasattr(val, "to_dict"):
-                    d[f.name] = val.to_dict()
-                elif dataclasses.is_dataclass(val):
-                    d[f.name] = asdict(val)
-                else:
-                    d[f.name] = val
-            return d
-
         def maybe_log(self) -> None:
             if self.debug.print_config:
-                logger.info(
-                    f"Running with configs: {json.dumps(self.to_dict(), indent=2, ensure_ascii=False)}"
-                )
+                logger.info(f"Running with configs: {format_config(self)}")
 
             if self.debug.save_config_file is not None:
                 config_file = os.path.join(
@@ -165,8 +149,6 @@ class Trainer(Configurable):
     gradient_accumulation_steps: int
     num_pp_microbatches: int
 
-    # Enable debug tracing on failure: https://pytorch.org/docs/stable/elastic/errors.html
-    @record
     def __init__(self, config: Config):
         self.config = config
         config.model = copy.deepcopy(config.model)
@@ -190,8 +172,9 @@ class Trainer(Configurable):
         if parallelism_context.dp_enabled:
             dp_mesh = parallelism_context.get_mesh("dp")
             dp_degree, dp_rank = dp_mesh.size(), dp_mesh.get_local_rank()
+            dp_ranks = torch.distributed.get_process_group_ranks(dp_mesh.get_group())
         else:
-            dp_degree, dp_rank = 1, 0
+            dp_degree, dp_rank, dp_ranks = 1, 0, None
 
         # metrics logging
         self.metrics_processor = config.metrics.build(
@@ -244,6 +227,7 @@ class Trainer(Configurable):
             max_context_length=config.model.max_context_length,
             num_tokens_per_microbatch=num_tokens_per_microbatch,
             vision_processor=self.vision_processor,
+            dp_ranks=dp_ranks,
         )
 
         try:
@@ -399,7 +383,7 @@ class Trainer(Configurable):
                 local_loss_token_counts.reshape(-1),
                 local_routing_token_counts.reshape(-1),
             )
-        ).to(engine.device)
+        ).to(engine.device, non_blocking=True)
         if parallelism_context.dp_enabled:
             global_token_counts = dist_utils.dist_sum_tensor(
                 global_token_counts, parallelism_context.get_mesh("dp")
@@ -415,6 +399,9 @@ class Trainer(Configurable):
             global_loss_token_counts=global_loss_token_counts,
             global_routing_token_counts=global_routing_token_counts,
         )
+        # Emit the previous logged step after this step is queued, so waiting
+        # for its values overlaps with this step on the device.
+        self.metrics_processor.flush()
         global_main_loss_token_count = (
             global_loss_token_counts
             if global_loss_token_counts.ndim == 0
@@ -435,26 +422,21 @@ class Trainer(Configurable):
         mean_num_flops = self._local_num_flops_since_last_log
 
         with sl.log_trace_span("collect_dist_metrics"):
-            sl.log_trace_scalar(
-                {"global_valid_tokens": int(global_main_loss_token_count)}
-            )
-
             # Combine loss metrics over microbatches and loss-mesh ranks; under PP,
             # ranks without the last stage have none.
             # TODO(#4202): migrate loss-metric collection to the distributed
             # tensor logging framework once it lands.
             loss_mesh = parallelism_context.get_optional_mesh("loss")
-            loss_metrics = {
-                key: float(value.item())
-                for key, value in combine_loss_metrics(
+            loss_metrics = dict(
+                combine_loss_metrics(
                     (
                         microbatch_metrics
                         for group_metrics in forward_backward_result.loss_metrics
                         for microbatch_metrics in group_metrics
                     ),
                     mesh=loss_mesh,
-                ).items()
-            }
+                )
+            )
 
             if parallelism_context.dp_cp_enabled:
 
@@ -473,26 +455,24 @@ class Trainer(Configurable):
                     / local_main_loss_token_count
                 )
                 global_avg_loss, global_max_loss, global_ntokens_seen = (
-                    dist_utils.dist_sum(accumulated_loss, loss_mesh),
-                    dist_utils.dist_max(local_avg_loss, loss_mesh),
-                    dist_utils.dist_sum(
-                        torch.tensor(
-                            engine.ntokens_seen,
-                            dtype=torch.int64,
-                            device=engine.device,
+                    dist_utils.dist_sum_tensor(accumulated_loss, loss_mesh),
+                    dist_utils.dist_max_tensor(local_avg_loss, loss_mesh),
+                    dist_utils.dist_sum_tensor(
+                        torch.tensor(engine.ntokens_seen, dtype=torch.int64).to(
+                            engine.device, non_blocking=True
                         ),
                         loss_mesh,
                     ),
                 )
                 if parallelism_context.dp_enabled:
-                    mean_num_flops = dist_utils.dist_mean(
-                        torch.tensor(
-                            mean_num_flops, dtype=torch.float64, device=engine.device
+                    mean_num_flops = dist_utils.dist_mean_tensor(
+                        torch.tensor(mean_num_flops, dtype=torch.float64).to(
+                            engine.device, non_blocking=True
                         ),
                         parallelism_context.get_mesh("dp"),
                     )
             else:
-                global_avg_loss = global_max_loss = float(accumulated_loss.item())
+                global_avg_loss = global_max_loss = accumulated_loss
                 global_ntokens_seen = engine.ntokens_seen
 
         extra_metrics = {
@@ -501,16 +481,16 @@ class Trainer(Configurable):
             **collect_aux_loss_metrics(parallelism_context),
             **loss_metrics,
         }
-        self.metrics_processor.log(
+        self.metrics_processor.log_async(
             engine.num_completed_steps,
             global_avg_loss,
             global_max_loss,
-            float(grad_norm.item()),
+            grad_norm,
             extra_metrics=extra_metrics,
             num_flops=mean_num_flops,
+            trace_scalars={"global_valid_tokens": global_main_loss_token_count},
         )
 
-    @record
     def train(self):
         config = self.config
         engine = self.engine
@@ -546,6 +526,7 @@ class Trainer(Configurable):
                     if config.validator is not None and self.validator.should_validate(
                         engine.num_completed_steps
                     ):
+                        self.metrics_processor.flush()
                         self.validator.validate(
                             engine.model_parts, engine.num_completed_steps
                         )
@@ -562,6 +543,7 @@ class Trainer(Configurable):
                             ),
                             parallelism_context=engine.parallelism_context,
                         )
+            self.metrics_processor.flush()
         except BaseException as e:
             # Pass the failure so an OOM writes the exit memory snapshot. The
             # entry point also calls close() for checkpoint and graph cleanup;
