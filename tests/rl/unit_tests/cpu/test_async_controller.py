@@ -18,7 +18,11 @@ from unittest.mock import AsyncMock, Mock, patch
 import numpy as np
 import pytest
 import torch
-from torchtitan.rl.controller.controller import Controller, ValidationConfig
+from torchtitan.rl.controller.controller import (
+    check_rdma_probes_on_leaders,
+    Controller,
+    ValidationConfig,
+)
 from torchtitan.rl.controller.metrics import (
     compute_perf_ratio_metrics,
     compute_policy_age_metrics,
@@ -32,7 +36,7 @@ from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import RolloutGroup
 from torchtitan.rl.rollout.metrics import compute_rollout_metrics
-from torchtitan.rl.rollout.rollout_group_store import RolloutGroupRef
+from torchtitan.rl.rollout.rollout_group_store import WorkerRolloutGroupRef
 from torchtitan.rl.rollout.types import (
     Prompt,
     Rollout,
@@ -257,6 +261,7 @@ def _leader_microbatch_groups(
                 training_sample_builder=config.training_sample_builder.build(),
                 microbatch_packer=packer,
                 rollout_workers=[worker],
+                rdma_byte_buffers=None,
             )
         )
         for column in Controller._replica_columns(controller, plan)
@@ -832,14 +837,14 @@ async def _admit(buffer: RolloutGroupWorkBuffer, group_id: int) -> None:
     await buffer.add_work(RolloutGroupWork(group_id=group_id, sample=object()))
 
 
-def _ref(group_id: int) -> RolloutGroupRef:
+def _ref(group_id: int) -> WorkerRolloutGroupRef:
     """A ref to an empty group in a rollout worker (never read here)."""
-    return RolloutGroupRef(worker_rank=0, group_id=group_id, rollout_ids=())
+    return WorkerRolloutGroupRef(worker_rank=0, group_id=group_id, rollout_ids=())
 
 
 def _finished_group(
     group_id: int,
-) -> tuple[RolloutGroupMetadata, RolloutGroupRef]:
+) -> tuple[RolloutGroupMetadata, WorkerRolloutGroupRef]:
     """What a rollout worker returns for an empty training group: its metadata and its ref."""
     group = RolloutGroup(group_id=group_id, rollouts=[])
     return RolloutGroupMetadata.from_group(group), _ref(group_id)
@@ -947,7 +952,7 @@ def test_rollout_loop_keeps_the_group_ref_and_metrics() -> None:
 
     async def run_group_rollouts(
         *, group_id: int, **kwargs
-    ) -> tuple[RolloutGroupMetadata, RolloutGroupRef]:
+    ) -> tuple[RolloutGroupMetadata, WorkerRolloutGroupRef]:
         group = RolloutGroup(
             group_id=group_id,
             rollouts=[],
@@ -968,7 +973,7 @@ def test_rollout_loop_keeps_the_group_ref_and_metrics() -> None:
 def test_rollout_loop_turns_a_failed_group_into_one_failure_metric() -> None:
     async def run_group_rollouts(
         **kwargs,
-    ) -> tuple[RolloutGroupMetadata, RolloutGroupRef]:
+    ) -> tuple[RolloutGroupMetadata, WorkerRolloutGroupRef]:
         raise RuntimeError("scoring failed")
 
     rollout_group_metadata, kept_group_ids = _finalize_one_group_with_rollout_loop(
@@ -992,7 +997,7 @@ def test_a_group_that_fails_after_its_worker_kept_it_is_released_as_untrainable(
 
     async def run_group_rollouts(
         **kwargs,
-    ) -> tuple[RolloutGroupMetadata, RolloutGroupRef]:
+    ) -> tuple[RolloutGroupMetadata, WorkerRolloutGroupRef]:
         raise ConnectionError("the reply was lost after the worker kept the group")
 
     batcher = Batcher.Config().build(
@@ -1045,6 +1050,26 @@ def test_a_group_that_fails_after_its_worker_kept_it_is_released_as_untrainable(
 
     assert released == [[0]]
     assert controller._rollout_group_refs_by_id == {}
+
+
+def test_a_probe_read_that_hangs_fails_setup_naming_the_leader_and_hosts() -> None:
+    """A fabric that hangs instead of failing must still fail setup with a clear error."""
+
+    async def hang(probes) -> None:
+        await asyncio.Event().wait()
+
+    leaders = [
+        SimpleNamespace(check_rdma_probes=SimpleNamespace(call_one=AsyncMock())),
+        SimpleNamespace(check_rdma_probes=SimpleNamespace(call_one=hang)),
+    ]
+    probes = [SimpleNamespace(host="worker-b"), SimpleNamespace(host="worker-a")]
+
+    with pytest.raises(
+        ValueError,
+        match=r"DP rank 1 did not finish .* \['worker-a', 'worker-b'\] .* within 0.05 s",
+    ):
+        asyncio.run(check_rdma_probes_on_leaders(leaders, probes, timeout_s=0.05))
+    leaders[0].check_rdma_probes.call_one.assert_awaited_once_with(probes)
 
 
 def test_batcher_loop_drops_and_releases_untrainable_groups_at_once() -> None:

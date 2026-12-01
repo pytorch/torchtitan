@@ -54,6 +54,7 @@ from torchtitan.rl.trainer.training_sample_builder import (
 from tests.rl.unit_tests.cpu.test_rollout_group_store import LocalRolloutWorker
 from tests.rl.unit_tests.cpu.test_training_sample_spec import _NAN, _rollout
 
+from tests.rl.unit_tests.cpu.transport.test_torch_transport_rdma import loopback_buffers
 
 _SEQ_LEN = 16
 _NUM_TOKENS_PER_MICROBATCH = 32
@@ -240,6 +241,7 @@ def _run_rank(
             training_sample_builder=TrainingSampleBuilder.Config().build(),
             microbatch_packer=_packer(),
             rollout_workers=rollout_workers if is_leader else None,
+            rdma_byte_buffers=None,
         )
         try:
             if start_early:
@@ -374,21 +376,28 @@ def test_a_leader_that_fails_to_pack_fails_every_rank_of_its_replica(
 
 
 def test_a_leader_reads_only_its_rollouts_from_the_workers() -> None:
-    """With the groups kept in two rollout workers, each leader reads the rollouts its column
-    names (all reads together, before its first group) and packs exactly what it packs from the
-    full groups."""
-    rollout_workers = [LocalRolloutWorker(rank=0), LocalRolloutWorker(rank=1)]
+    """With some groups kept in registered memory and the others as objects, each leader reads
+    the rollouts its column names (all reads together, before its first group) and packs exactly
+    what it packs from the full groups."""
+    owner, reader_buffers = loopback_buffers()
+    rollout_workers = [
+        LocalRolloutWorker(rank=0, rdma_byte_buffers=owner, rdma_min_group_bytes=1),
+        LocalRolloutWorker(rank=1),
+    ]
     plan = _plan(dp_degree=2, num_pp_microbatches=1)
-    # Even group ids in worker 0, odd ones in worker 1.
+    # Even group ids stay in worker 0's registered memory, odd ones as objects in worker 1.
     refs_by_id = {
         group.group_id: rollout_workers[group.group_id % 2].store.keep(group)[1]
         for group in _groups()
     }
 
     for column in _columns(plan, refs_by_id, dp_degree=2):
+        rdma_refs = [ref for ref in column.rollout_group_refs if ref.group_id % 2 == 0]
+        assert rdma_refs and len(rdma_refs) < len(column.rollout_group_refs)
+        num_rdma_bytes = sum(ref.num_bytes for ref in rdma_refs)
+        num_regions = sum(len(ref.regions()) for ref in rdma_refs)
         expected = _reference_packed_column(column)
-        for worker in rollout_workers:
-            worker.get_calls.clear()
+        reader_buffers._transport.read_ranges.clear()
         prefetcher = MicrobatchGroupPrefetcher(
             num_microbatch_groups=len(column.microbatch_groups),
             replica_group=None,
@@ -396,18 +405,40 @@ def test_a_leader_reads_only_its_rollouts_from_the_workers() -> None:
             training_sample_builder=TrainingSampleBuilder.Config().build(),
             microbatch_packer=_packer(),
             rollout_workers=rollout_workers,
+            rdma_byte_buffers=reader_buffers,
         )
 
         _assert_microbatches_equal(list(prefetcher), expected)
+        assert prefetcher.read_bytes == num_rdma_bytes
         assert prefetcher.read_s > 0
-        # One call per worker, naming only the column's rollouts.
-        for rank, worker in enumerate(rollout_workers):
-            [groups] = worker.get_calls
-            assert groups == [
-                (ref.group_id, ref.rollout_ids)
-                for ref in column.rollout_group_refs
-                if ref.worker_rank == rank
-            ]
+        # Adjacent regions merge into one read, with the alignment padding between them.
+        bytes_read = sum(length for _, length in reader_buffers._transport.read_ranges)
+        assert num_rdma_bytes <= bytes_read < num_rdma_bytes + 64 * num_regions
+        assert len(reader_buffers._transport.read_ranges) < num_regions
+
+
+def test_a_leader_whose_read_fails_raises_from_the_prefetcher() -> None:
+    owner, reader_buffers = loopback_buffers()
+    worker = LocalRolloutWorker(rdma_byte_buffers=owner, rdma_min_group_bytes=1)
+    plan = _plan(dp_degree=1, num_pp_microbatches=1)
+    [column] = _columns(
+        plan,
+        {group.group_id: worker.store.keep(group)[1] for group in _groups()},
+        dp_degree=1,
+    )
+    reader_buffers._transport.fail_reads = True
+    prefetcher = MicrobatchGroupPrefetcher(
+        num_microbatch_groups=len(column.microbatch_groups),
+        replica_group=None,
+        column=column,
+        training_sample_builder=TrainingSampleBuilder.Config().build(),
+        microbatch_packer=_packer(),
+        rollout_workers=[worker],
+        rdma_byte_buffers=reader_buffers,
+    )
+
+    with pytest.raises(RuntimeError, match="NIXL_ERR_REMOTE_DISCONNECT"):
+        list(prefetcher)
 
 
 # The rollout worker `fake_column`'s ref names: pass it as the prefetcher's `rollout_workers`.
@@ -464,6 +495,7 @@ def _counting_prefetcher(
             pack_planned=lambda specs, samples: (pack or default_pack)(samples)
         ),
         rollout_workers=fake_rollout_workers,
+        rdma_byte_buffers=None,
     )
 
 
@@ -614,6 +646,7 @@ def test_the_leader_frees_each_rollout_group_before_the_next_is_built() -> None:
             )
         ),
         rollout_workers=[worker],
+        rdma_byte_buffers=None,
     )
 
     assert list(prefetcher) == [[len(specs)]]
@@ -680,6 +713,7 @@ def test_the_leader_raises_when_a_sample_disagrees_with_its_spec(builder_class) 
             vision_processor=None,
         ),
         rollout_workers=[worker],
+        rdma_byte_buffers=None,
     )
 
     with pytest.raises(ValueError, match="rollout_to_training_sample_specs"):

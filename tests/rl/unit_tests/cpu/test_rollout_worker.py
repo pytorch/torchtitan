@@ -144,6 +144,7 @@ def test_worker_executes_group_without_actor_mesh(tmp_path) -> None:
             advantage=_Config(_AdvantageEstimator()),
             recorder=RolloutSampleRecorder.Config(),
             rdma_min_image_bytes=None,
+            rdma_min_group_bytes=None,
         )
         worker = _CustomWorker(worker_config)
         released = []
@@ -306,6 +307,7 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
                 advantage=AdvantageEstimator.Config(),
                 recorder=RolloutSampleRecorder.Config(),
                 rdma_min_image_bytes=None,
+                rdma_min_group_bytes=None,
             )
         )
         await worker.setup_async(
@@ -348,6 +350,7 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
             advantage=_Config(None),
             recorder=RolloutSampleRecorder.Config(),
             rdma_min_image_bytes=None,
+            rdma_min_group_bytes=None,
         )
     )
 
@@ -428,6 +431,7 @@ def test_rollout_sends_and_records_prompt_images() -> None:
             advantage=_Config(None),
             recorder=RolloutSampleRecorder.Config(),
             rdma_min_image_bytes=None,
+            rdma_min_group_bytes=None,
         )
     )
     generate_fn = _GenerateFn()
@@ -508,6 +512,7 @@ def test_group_keeps_each_image_file_once_until_its_last_generate_call() -> None
             advantage=_Config(_AdvantageEstimator()),
             recorder=RolloutSampleRecorder.Config(),
             rdma_min_image_bytes=64,
+            rdma_min_group_bytes=None,
         ),
         register_rdma_object=register_rdma_object,
     )

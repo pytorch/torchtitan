@@ -67,7 +67,9 @@ def test_rollout_worker_actor_builds_its_worker_and_inits_its_logger(
 ) -> None:
     async def run() -> None:
         worker = object()
-        worker_config = SimpleNamespace(build=lambda: worker, rdma_min_image_bytes=None)
+        worker_config = SimpleNamespace(
+            build=lambda: worker, rdma_min_image_bytes=None, rdma_min_group_bytes=None
+        )
         init_calls = []
         monkeypatch.setattr(
             rollout_worker_module, "current_rank", lambda: SimpleNamespace(rank=2)
@@ -103,6 +105,7 @@ class _LoopBlockingWorker(BaseRolloutWorker):
     def __init__(self) -> None:
         # No rubric or advantage estimator: this worker never scores.
         self._recorder_config = RolloutSampleRecorder.Config()
+        self._rdma_min_group_bytes = None
 
     async def setup_async(self, **kwargs) -> None:
         # Yield first: a lag tracker started before setup would run now, then record the 0.3 s hold.
