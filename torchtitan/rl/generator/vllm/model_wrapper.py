@@ -354,7 +354,9 @@ class VLLMModelWrapper(Module):
             # vLLM DP > 1: vLLM builds DP metadata for every MoE forward (real
             # steps and capture runs alike), and the EP group spans the DP
             # replicas, so every replica uses the largest count:
-            # - without CUDA graphs, DP replicas may run different token counts;
+            # - without CUDA graphs, DP replicas may run different token counts, and
+            #   vLLM syncs them before this wrapper pads each step to a multiple of
+            #   TP, so the max may not divide by TP (hence the round-up);
             # - with CUDA graphs, vLLM already padded every replica to the graph
             #   size outside the model forward, so the max equals this count.
             num_tokens = int(dp_metadata.num_tokens_across_dp_cpu.max())
