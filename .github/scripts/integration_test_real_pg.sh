@@ -2,8 +2,7 @@
 # Real PG (8 GPU) integration suite.
 #
 # Shared by the CUDA job in integration_test.yaml, the ROCm job in
-# integration_test_rocm.yaml, and (once wired up) the XPU job in
-# integration_test_xpu.yaml. They cannot be one job because `uses:` is not
+# integration_test_rocm.yaml, and the XPU job in integration_test_xpu.yaml. They cannot be one job because `uses:` is not
 # templatable and ROCm has to stay on linux_job_v2 -- v3 pulls from the private
 # ECR, which the ROCm runners cannot authenticate to.
 #

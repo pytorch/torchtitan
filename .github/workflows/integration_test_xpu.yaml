@@ -24,14 +24,10 @@ jobs:
       gpu-arch: xpu
 
 
-  # Real PG 8-GPU integration suite, through the real linux_job_v2.yml@main -
-  # same pattern as integration_test_rocm.yaml. docker-image resolves (inside
-  # that reusable workflow, via calculate-docker-image) to the image PR2's
-  # docker-builds.yml matrix entry builds and pushes to ECR; gpu-arch-type:
-  # xpu routes it through the shared workflow's own setup-xpu@main /
-  # teardown-xpu@main steps for GPU_FLAG and runner setup.
-  # No XPU goldens exist yet, so numerics are exported
-  # (EXPORT_RESULTS=true) and uploaded instead of compared.
+  # Same shape as integration_test_rocm.yaml (linux_job_v2). docker-image
+  # resolves to the torchtitan-xpu image that docker-builds.yml builds.
+  # No XPU goldens exist yet, so numerics are exported (EXPORT_RESULTS=true)
+  # and uploaded instead of compared.
   integration-real-pg:
     name: XPU 8 GPU Integration (Real PG - ${{ matrix.test_suite }})
     needs: set-matrix
