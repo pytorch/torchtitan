@@ -15,6 +15,9 @@ controller's `Config.resolve_overrides()` validates the selected loss owner afte
 applying overrides and before controller runtime setup or launcher planning. Only
 `PolicyGradientLoss` implementations, optionally inside `ChunkedLossWrapper`, are
 admitted in sample-mean mode; CE (including the wrapper's default CE) is rejected.
+At most one native chunk wrapper is supported: the engine wires `lm_head` only
+on the outer wrapper, so nested native wrappers are rejected even with a PG leaf.
+A wrapper-shaped config owned by a PG implementation is not a native chunk loop.
 `ConfigLoader.load()` returns an unresolved recipe, so this check deliberately
 uses the resolved selection rather than the initial constructor's loss.
 
