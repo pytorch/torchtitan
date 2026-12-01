@@ -19,6 +19,16 @@ interpretation of the eventual GPU result.
 - CUDA `loss_weights[2,128]` and scalar int64 `global_loss_sample_count` are replay
   inputs. Cases have eligible counts **8, 2, 8, 3, 0, 8**. The second case leaves
   rank 0's numerator/weights/mask unchanged while changing the global denominator.
+- Every packed/moved input, shifted label, advantage, loss mask, generator
+  reference (including NaN and signed infinities), position, padding mask and
+  weight is checked against its raw TrainingSample before reference substitution.
+  Both microbatch count scalars and the global token count are checked against
+  raw eligible/valid counts. The sample oracle rebuilds its entire numerator and
+  denominator from raw samples and consumes no packed payload.
+- All metric key sets must match: sample-mode `loss/mean` matches the raw oracle;
+  every other diagnostic matches current-token-mode normalization with FP32
+  reduction tolerance `rtol=3e-5, atol=3e-6` for both score dtypes. Zero eligibility
+  and missing/invalid references are included. Token-default controls stay byte-exact.
 - DAPO and the SHA-verified external
   `mast_rl.single_update_proximal.SingleUpdateProximalLoss`. The consumer uses
   deliberately disagreeing rollout references while its proximal ratio remains
@@ -122,9 +132,14 @@ PYTHONPATH="$W" "$P" "$W/tests/rl/unit_tests/gpu/sample_mean_admission.py" \
   --consumer-file="$OUT/assets/single_update_proximal.py"
 ```
 
-The four CPU helper methods cover raw counts/rank0 numerator stability,
-FP32/BF16 eager token-baseline and sample-oracle checks, the actual consumer's
-proximal value/derivative, and fail-closed rank aggregation. The JSON explicitly
+The six CPU helper methods cover raw counts/rank0 numerator stability,
+FP32/BF16 eager token-baseline and raw sample-oracle checks, all metric
+normalization/key sets, the actual consumer's proximal value/derivative, and
+fail-closed rank aggregation. Negative subcases corrupt input/labels, masks,
+advantages, finite/NaN/signed-infinite references, padding, positions, weights,
+the second microbatch scalar and token count; separate negatives corrupt a
+metric denominator, objective metric, key sets and finiteness. Every corruption
+must fail before being treated as numerical evidence. The JSON explicitly
 says `gpu_executed=false` and `gpu_validation_passed=false`.
 
 ## Planned footprint

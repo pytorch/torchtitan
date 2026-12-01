@@ -228,6 +228,8 @@ def _samples() -> list[TrainingSample]:
         mask[:3] = False
         references = np.zeros(length + 1, dtype=np.float32)
         references[4] = np.nan
+        references[5] = -np.inf
+        references[6] = np.inf
         samples.append(
             TrainingSample(
                 min_policy_version=0,
@@ -340,11 +342,109 @@ def _scores(
     return torch.cat(result)
 
 
+def _raw_input(sample: TrainingSample, device: torch.device) -> dict[str, Any]:
+    """Independent shifted/padded numerator metadata from one whole raw sample."""
+    length = len(sample.token_ids) - 1
+    if not 0 < length <= TOKENS:
+        raise AssertionError("Raw admission sample has unsupported length")
+    fields = {}
+    for key, values, dtype in (
+        ("input", sample.token_ids[:-1], torch.int64),
+        ("labels", sample.token_ids[1:], torch.int64),
+        ("loss_mask", sample.loss_mask[1:], torch.bool),
+        ("advantages", sample.advantage[1:], torch.float32),
+        ("generator_logprobs", sample.logprobs[1:], torch.float32),
+    ):
+        value = torch.zeros(TOKENS, dtype=dtype, device=device)
+        value[:length] = torch.tensor(values, dtype=dtype, device=device)
+        fields[key] = value
+    fields["positions"] = torch.cat(
+        (
+            torch.arange(length, device=device),
+            torch.arange(TOKENS - length, device=device),
+        )
+    )
+    fields["padding_mask"] = torch.arange(TOKENS, device=device) >= length
+    fields["temperature"] = torch.full((TOKENS,), 0.7, device=device)
+    raw_valid = _valid(sample)
+    raw_weights = raw_valid.astype(np.float32) / max(int(raw_valid.sum()), 1)
+    fields["loss_weights"] = torch.zeros(TOKENS, device=device)
+    fields["loss_weights"][:length] = torch.tensor(raw_weights, device=device)
+    return fields
+
+
+def _assert_references(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    """Preserve missing references and signed infinities, not just finite counts."""
+    if actual.shape != expected.shape or actual.dtype != expected.dtype:
+        raise AssertionError(
+            "Packed generator reference shape/dtype differs from raw sample"
+        )
+    for predicate in (torch.isnan, torch.isposinf, torch.isneginf):
+        if not torch.equal(predicate(actual), predicate(expected)):
+            raise AssertionError(
+                "Packed nonfinite generator references differ from raw sample"
+            )
+    finite = torch.isfinite(expected)
+    _bitwise(actual[finite], expected[finite], "raw generator references")
+
+
+def _validate_payload(
+    case: Case, rank: int, moved: list[dict[str, Any]], device: torch.device
+) -> None:
+    """Check every microbatch before score-based reference substitution."""
+    samples = [sample for row in case.sources for sample in row]
+    eligible = sum(bool(_valid(sample).any()) for sample in samples)
+    valid_tokens = sum(int(_valid(sample).sum()) for sample in samples)
+    if (case.eligible, case.valid_tokens) != (eligible, valid_tokens):
+        raise AssertionError("Case denominators differ from raw samples")
+    _bitwise(
+        case.batch.global_loss_token_counts.to(device),
+        torch.tensor([valid_tokens], dtype=torch.int64, device=device),
+        "raw global token count",
+    )
+    if len(moved) != MICROBATCHES:
+        raise AssertionError("Missing packed microbatch")
+    for mb, item in enumerate(moved):
+        expected = _raw_input(case.sources[mb][rank], device)
+        if set(item) != {"input", "labels", "positions", "padding_mask", "loss_kwargs"}:
+            raise AssertionError("Unexpected packed model field set")
+        kwargs = item["loss_kwargs"]
+        for value in (
+            *[item[key] for key in ("input", "labels", "positions", "padding_mask")],
+            *kwargs.values(),
+        ):
+            if not isinstance(value, torch.Tensor) or value.device != device:
+                raise AssertionError(
+                    "Packed replay input is not on the requested device"
+                )
+        if set(kwargs) != {
+            "generator_logprobs",
+            "temperature",
+            "advantages",
+            "loss_mask",
+            "loss_weights",
+            "global_loss_sample_count",
+        }:
+            raise AssertionError("Unexpected packed loss field set")
+        for key in ("input", "labels", "positions", "padding_mask"):
+            _bitwise(item[key], expected[key], f"raw microbatch {mb}/{key}")
+        for key in ("temperature", "advantages", "loss_mask", "loss_weights"):
+            _bitwise(kwargs[key], expected[key], f"raw microbatch {mb}/{key}")
+        _assert_references(kwargs["generator_logprobs"], expected["generator_logprobs"])
+        # Both microbatch scalars must be checked before selecting kwargs[0].
+        _bitwise(
+            kwargs["global_loss_sample_count"],
+            torch.tensor(eligible, dtype=torch.int64, device=device),
+            f"raw microbatch {mb}/global sample count",
+        )
+
+
 def payload(
     case: Case, rank: int, reference: TinyDecoder, family: str, device: torch.device
 ) -> tuple[torch.Tensor, ...]:
     # Intentionally exercises the production CPU-batcher -> device input boundary.
     moved = [row[rank].to_input_dict(device) for row in case.rows]
+    _validate_payload(case, rank, moved, device)
     tokens = torch.stack([item["input"] for item in moved])
     labels = torch.stack([item["labels"] for item in moved])
     kwargs = [item["loss_kwargs"] for item in moved]
@@ -433,25 +533,30 @@ def _surrogate(
     return -torch.minimum(ratio * advantage, ratio.clamp(0.8, 1.2) * advantage)
 
 
-def oracle(
-    model: TinyDecoder, case: Case, data: list[tuple[torch.Tensor, ...]], family: str
-):
+def oracle(model: TinyDecoder, case: Case, family: str):
     model.zero_grad(set_to_none=True)
-    total = torch.zeros((), device=next(model.parameters()).device)
-    for rank, item in enumerate(data):
-        tokens, labels, references, temperature, advantages, mask, _, _, _ = item
-        for mb in range(MICROBATCHES):
-            logprobs = _scores(model, tokens[mb], labels[mb], temperature[mb])
-            valid = mask[mb] & torch.isfinite(references[mb])
-            token_loss = _surrogate(
-                logprobs, references[mb], advantages[mb], valid, family
+    device = next(model.parameters()).device
+    total = torch.zeros((), device=device)
+    samples = [sample for row in case.sources for sample in row]
+    eligible = sum(bool(_valid(sample).any()) for sample in samples)
+    for row in case.sources:
+        for sample in row:
+            # No packed payload participates in the numerator or denominator.
+            raw = _raw_input(sample, device)
+            logprobs = _scores(model, raw["input"], raw["labels"], raw["temperature"])
+            references = torch.where(
+                torch.isfinite(raw["generator_logprobs"]),
+                logprobs.detach() - (1.5 if family == "proximal" else 0.0),
+                raw["generator_logprobs"],
             )
-            # Independent raw-sample denominators; never consumes transported weights/count.
-            valid_count = int(_valid(case.sources[mb][rank]).sum())
+            valid = raw["loss_mask"] & torch.isfinite(references)
+            token_loss = _surrogate(
+                logprobs, references, raw["advantages"], valid, family
+            )
             value = (
                 torch.where(valid, token_loss, 0).sum()
-                / max(valid_count, 1)
-                / max(case.eligible, 1)
+                / max(int(_valid(sample).sum()), 1)
+                / max(eligible, 1)
             )
             value.backward()
             total = total + value.detach()
@@ -498,6 +603,35 @@ def _compare(
     torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol, msg=label)
     difference = (actual - expected).abs()
     return {"max_abs": float(difference.max().item()), "rtol": rtol, "atol": atol}
+
+
+def _sample_metrics(
+    sample: dict[str, torch.Tensor],
+    token: dict[str, torch.Tensor],
+    expected_loss: torch.Tensor,
+    dtype: torch.dtype,
+) -> list[dict[str, float]]:
+    """Only loss/mean changes reduction; every diagnostic retains token means."""
+    if set(sample) != set(token) or "loss/mean" not in sample:
+        raise AssertionError("Sample/token metric key sets differ")
+    errors = [_compare(sample["loss/mean"], expected_loss, dtype, "sample loss/mean")]
+    for key in sorted(set(sample) - {"loss/mean"}):
+        actual, expected = sample[key], token[key]
+        if actual.shape != expected.shape or actual.dtype != expected.dtype:
+            raise AssertionError(f"Diagnostic shape/dtype changed: {key}")
+        if not torch.isfinite(actual).all() or not torch.isfinite(expected).all():
+            raise AssertionError(f"Nonfinite diagnostic: {key}")
+        # Diagnostics are FP32 for both score dtypes. Allow only documented
+        # chunk/compile reduction roundoff, not a changed sample denominator.
+        torch.testing.assert_close(actual, expected, rtol=3e-5, atol=3e-6, msg=key)
+        errors.append(
+            {
+                "max_abs": float((actual - expected).abs().max().item()),
+                "rtol": 3e-5,
+                "atol": 3e-6,
+            }
+        )
+    return errors
 
 
 def _wrapper(model: TinyDecoder, inner: Any) -> ChunkedLossWrapper:
@@ -654,11 +788,18 @@ def _check_family(reference, family, classes, cases, inputs, rank, mesh, dtype):
         old, token, sample = [results[mode][index] for mode, _, _ in modes]
         for key in ("loss", "norm"):
             _bitwise(token[key], old[key], f"{family}/{case.name}/{key}")
+        if set(token["metrics"]) != set(old["metrics"]) or set(
+            token["gradients"]
+        ) != set(old["gradients"]):
+            raise AssertionError("Token-default metric/gradient key sets changed")
         for key in token["metrics"]:
             _bitwise(token["metrics"][key], old["metrics"][key], key)
         for key in token["gradients"]:
             _bitwise(token["gradients"][key], old["gradients"][key], key)
-        expected, gradients = oracle(reference, case, inputs[index], family)
+        expected, gradients = oracle(reference, case, family)
+        errors.extend(
+            _sample_metrics(sample["metrics"], token["metrics"], expected, dtype)
+        )
         errors.append(
             _compare(sample["loss"], expected, dtype, f"{family}/{case.name}/loss")
         )
@@ -900,20 +1041,123 @@ def _cpu_checks(losses) -> dict[str, Any]:
                             loss = _wrapper(
                                 model, cls(cls.Config(global_vocab_size=VOCAB))
                             )
-                            values = [
-                                _step(model, loss, weighted, item, False)[0].sum()
+                            steps = [
+                                _step(model, loss, weighted, item, False)
                                 for item in data
                             ]
                             snapshots.append(
-                                (torch.stack(values).sum(), _gradients(model, False))
+                                (
+                                    torch.stack(
+                                        [output[0].sum() for output in steps]
+                                    ).sum(),
+                                    _gradients(model, False),
+                                    combine_loss_metrics(output[1] for output in steps),
+                                )
                             )
                         _bitwise(snapshots[0][0], snapshots[1][0], "CPU token loss")
+                        _bitwise(
+                            _norm(snapshots[0][1]),
+                            _norm(snapshots[1][1]),
+                            "CPU token gradnorm",
+                        )
+                        self.assertEqual(set(snapshots[0][2]), set(snapshots[1][2]))
+                        for key in snapshots[0][2]:
+                            _bitwise(snapshots[0][2][key], snapshots[1][2][key], key)
                         for key in snapshots[0][1]:
                             _bitwise(snapshots[0][1][key], snapshots[1][1][key], key)
-                        expected, gradients = oracle(reference, case, data, family)
+                        expected, gradients = oracle(reference, case, family)
+                        _sample_metrics(
+                            snapshots[2][2], snapshots[1][2], expected, dtype
+                        )
                         _compare(snapshots[2][0], expected, dtype, "CPU sample mean")
                         for key in gradients:
                             _compare(snapshots[2][1][key], gradients[key], dtype, key)
+
+        def test_payload_rejects_corrupted_raw_fields_and_second_count(self):
+            reference = TinyDecoder(torch.float32, torch.device("cpu"))
+            for corruption in (
+                "input",
+                "labels",
+                "loss_mask",
+                "advantages",
+                "finite_reference",
+                "nan_reference",
+                "positive_infinity",
+                "negative_infinity",
+                "padding",
+                "positions",
+                "weights",
+                "second_count",
+                "token_count",
+            ):
+                with self.subTest(corruption=corruption):
+                    case = build_cases()[0]
+                    mb = case.rows[1 if corruption == "second_count" else 0][0]
+                    if corruption in ("input", "labels"):
+                        getattr(mb, corruption)[0] = (
+                            getattr(mb, corruption)[0] + 1
+                        ) % VOCAB
+                    elif corruption == "loss_mask":
+                        mb.loss_mask[0] = ~mb.loss_mask[0]
+                    elif corruption == "advantages":
+                        mb.advantages[2] += 1
+                    elif corruption == "finite_reference":
+                        mb.generator_logprobs[0] = -0.5
+                    elif corruption == "nan_reference":
+                        mb.generator_logprobs[3] = 0
+                    elif corruption == "positive_infinity":
+                        mb.generator_logprobs[5] = -torch.inf
+                    elif corruption == "negative_infinity":
+                        mb.generator_logprobs[4] = torch.inf
+                    elif corruption == "padding":
+                        mb.padding_mask[-1] = ~mb.padding_mask[-1]
+                    elif corruption == "positions":
+                        mb.positions[0] += 1
+                    elif corruption == "weights":
+                        mb.loss_kwargs["loss_weights"][2] += 1
+                    elif corruption == "second_count":
+                        # Separate scalar: the first microbatch stays correct.
+                        mb.loss_kwargs["global_loss_sample_count"] = torch.tensor(
+                            case.eligible + 1
+                        )
+                    else:
+                        case.batch.global_loss_token_counts.add_(1)
+                    with self.assertRaises(AssertionError):
+                        payload(case, 0, reference, "dapo", torch.device("cpu"))
+
+        def test_sample_metrics_reject_wrong_denominators_or_key_sets(self):
+            reference = TinyDecoder(torch.float32, torch.device("cpu"))
+            case = build_cases()[0]
+            item = payload(case, 0, reference, "dapo", torch.device("cpu"))
+            model = copy.deepcopy(reference)
+            loss = _wrapper(model, DAPOLoss(DAPOLoss.Config(global_vocab_size=VOCAB)))
+            values, token = _step(model, loss, False, item, False)
+            # A local objective is sufficient to discriminate the diagnostic checker.
+            expected = values.sum()
+            _sample_metrics(token, token, expected, torch.float32)
+            for corruption in (
+                "denominator",
+                "loss_mean",
+                "missing_key",
+                "extra_key",
+                "nonfinite",
+            ):
+                with self.subTest(corruption=corruption):
+                    changed = {key: value.clone() for key, value in token.items()}
+                    if corruption == "denominator":
+                        changed["trainer/entropy/mean"] *= (
+                            case.valid_tokens / case.eligible
+                        )
+                    elif corruption == "loss_mean":
+                        changed["loss/mean"] += 1
+                    elif corruption == "missing_key":
+                        changed.pop("loss/ratio_mean")
+                    elif corruption == "extra_key":
+                        changed["unsupported/mean"] = torch.zeros(())
+                    else:
+                        changed["trainer/entropy/mean"] = torch.tensor(torch.nan)
+                    with self.assertRaises(AssertionError):
+                        _sample_metrics(changed, token, expected, torch.float32)
 
         def test_proximal_ratio_value_and_derivative(self):
             _, cls = losses["proximal"]
