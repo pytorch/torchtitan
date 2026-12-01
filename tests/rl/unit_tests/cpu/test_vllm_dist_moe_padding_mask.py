@@ -110,7 +110,7 @@ def test_forward_follows_the_scalar_in_place():
     assert wrapper._num_valid_tokens is buffer
 
 
-def test_forward_pads_the_step_to_a_multiple_of_tp():
+def test_forward_pads_the_step_for_expert_sequence_parallel():
     # EP over TP 4: 3 real tokens run as 4 rows; the extra row is padding, dropped after.
     wrapper = _wrapper(
         num_valid_tokens=torch.tensor(3, dtype=torch.int32),
