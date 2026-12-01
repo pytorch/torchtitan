@@ -1,6 +1,67 @@
 # Policy-gradient loss reduction
 
-`PolicyGradientLoss` subclasses (DAPO, GRPO, CISPO, IcePop and DPPO) default to
+## Single-update proximal surrogates
+
+Select the surrogate with its public config; both classes inherit DAPO's
+`ratio_clip_low`, `ratio_clip_high` and scoring configuration:
+
+```python
+from torchtitan.rl.trainer.losses import (
+    SingleUpdateProximalLoss,
+    SingleUpdateProximalTISLoss,
+)
+
+plain = SingleUpdateProximalLoss.Config(ratio_clip_high=0.28)
+corrected = SingleUpdateProximalTISLoss.Config(ratio_clip_high=0.28, tis_clip=2.0)
+```
+
+Both require **one optimizer update per freshly consumed batch**. The current
+forward's detached trainer logprobs supply the proximal reference; there is no
+cached old policy or extra scoring forward. For trainer logprob `p_log`, the
+proximal ratio is `exp(p_log - detach(p_log))`: its value is one, but the
+numerator retains its gradient. DAPO clipping applies to this proximal ratio,
+not the trainer/rollout ratio. With the default nonnegative clip widths, plain
+proximal token loss is `-advantage` and its score gradient is `-advantage`.
+With finite rollout references, disagreement affects diagnostics only, not plain
+proximal weighting.
+
+`SingleUpdateProximalTISLoss` additionally multiplies that token loss by a
+**detached FP32** truncated importance-sampling (TIS) weight:
+
+```text
+raw_ratio = exp(float32(detach(p_log)) - float32(detach(q_log)))
+weight = min(raw_ratio, tis_clip)
+token_loss = proximal_token_loss * weight
+```
+
+Here `q_log` is the generator's rollout logprob. `tis_clip` defaults to `2.0`
+and must be positive, finite and representable in FP32 (including subnormals).
+The weight has no lower floor and uses raw scores, not the inherited diagnostic
+log-ratio clamp `[-10, 10]`: underflow can produce zero weight; overflow is capped.
+Neither score is differentiated through the weight. For example, rollout ratios
+`[0.5, 1, 4]` with advantages `[1, -1, 2]` and cap `2` yield corrected losses and
+score gradients `[-0.5, 1, -4]` under default proximal clipping.
+
+Both retain the base loss's sampling-temperature scoring, prompt/padding mask
+and exclusion of non-finite generator logprobs. They support the token-mean and
+sample-mean reductions below without an importance-weighted denominator.
+All diagnostics except `loss/mean` remain normalized by the global valid token
+count. Proximal diagnostics replace DAPO's `loss/ratio_clipped_frac` with:
+
+- `loss/proximal_ratio_mean`
+- `loss/proximal_ratio_clipped_frac`
+- `loss/rollout_ratio_outside_bounds_frac`
+
+TIS additionally reports `loss/tis_weight_mean`,
+`loss/tis_weight_abs_diff_mean` and `loss/tis_clipped_frac`. The inherited
+`loss/ratio_mean`, entropy and logprob-disagreement metrics remain unchanged.
+These surrogates are not multi-update PPO or an on-policy guarantee:
+asynchronous rollouts can still come from a different policy and execution path.
+
+## Token-mean and sample-mean reduction
+
+`PolicyGradientLoss` subclasses (DAPO, GRPO, CISPO, IcePop, DPPO and the
+single-update proximal losses) default to
 summing valid token losses and dividing by the optimizer batch's global valid
 loss-token count. Selecting a different surrogate does not change this reduction.
 
