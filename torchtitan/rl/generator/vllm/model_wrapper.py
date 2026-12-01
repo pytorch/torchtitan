@@ -483,8 +483,15 @@ class VLLMModelWrapper(Module):
                                      positions (5,) or (3, 5)  -> 8 on the last dim
             EP off:                  unchanged
 
-        The MoE splits its tokens evenly over TP, but vLLM runs eager steps of any size.
-        Attention reads only the real rows (its metadata's token count).
+        With EP, the MoE splits each step's tokens evenly over TP, but vLLM runs eager
+        steps of any size: a 3-token decode at TP 4 would crash every rank. This
+        replaces TorchTitan's override of the V1 runner's
+        `_pad_for_sequence_parallelism`, a vLLM method that vLLM 0.33 removed and the V2
+        runner never had. CUDA-graph steps already run at a capture size, which is a
+        multiple of TP (`VLLMCudaGraphConfig`), so only eager steps grow. Attention
+        reads only the real rows (its metadata's token count), and the Dist-MoE padding
+        mask keeps the extra rows off its network. Only the generator needs this: the
+        trainer's token counts already divide by TP.
         """
         num_padding_rows = -tokens.shape[0] % self._expert_sequence_parallel_size
         if num_padding_rows:
