@@ -748,7 +748,8 @@ class ChunkedLossWrapper(Loss[LossInput]):
     chunk on logits from that chunk. ``pred`` and ``labels`` may be aligned
     tuples; their tensor or tuple structure is preserved when calling the inner
     loss. Additional per-token ``loss_inputs`` are chunked along the same
-    sequence dimension and forwarded to the inner loss.
+    sequence dimension and forwarded to the inner loss. Scalar tensor inputs
+    (e.g. global denominators) are forwarded unchanged to every chunk.
 
     The flow:
     1. Model forward with _skip_lm_head=True to get one or more hidden states [T, D]
@@ -885,7 +886,9 @@ class ChunkedLossWrapper(Loss[LossInput]):
             )
             label_chunks_per_output = tuple(_chunk_local(label) for label in labels)
             input_chunks = {
-                key: _chunk_local(value) if isinstance(value, torch.Tensor) else value
+                key: _chunk_local(value)
+                if isinstance(value, torch.Tensor) and value.ndim > 0
+                else value
                 for key, value in loss_inputs.items()
             }
             grad_accumulators = (
