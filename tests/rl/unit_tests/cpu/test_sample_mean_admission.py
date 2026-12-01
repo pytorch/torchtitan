@@ -43,6 +43,15 @@ class _TokenOnlyWrapperConfig(ChunkedLossWrapper.Config):
     z_loss_weight: float | None = None
 
 
+@dataclass(kw_only=True, slots=True)
+class _WrapperShapedPolicyConfig(_TokenOnlyWrapperConfig):
+    """Config shape is not execution: this owner builds a policy loss, not a wrapper."""
+
+    _owner: ClassVar[type | None] = _ExternalPolicyLoss
+    ratio_clip_low: float = 0.2
+    ratio_clip_high: float = 0.2
+
+
 def sample_mean_pg_recipe():
     config = rl_grpo_qwen3_0_6b_varlen(seq_len=64)
     config.async_loop.batcher.loss_reduction = "sample_mean"
@@ -94,12 +103,21 @@ class TestSampleMeanAdmission(unittest.TestCase):
                         ChunkedLossWrapper.Config(loss_fn=loss) if wrapped else loss
                     )
                     config.resolve_overrides()
+        # A wrapper-shaped config with a PG owner does not execute another chunk loop.
+        policy = _WrapperShapedPolicyConfig()
+        self.assertIsInstance(policy.build(), _ExternalPolicyLoss)
+        config = sample_mean_pg_recipe()
+        config.trainer.loss = ChunkedLossWrapper.Config(loss_fn=policy)
+        config.resolve_overrides()
 
     def test_rejects_ce_default_and_nested_wrappers(self):
         for loss in (
             CrossEntropyLoss.Config(),
             ChunkedLossWrapper.Config(),
             ChunkedLossWrapper.Config(loss_fn=ChunkedLossWrapper.Config()),
+            ChunkedLossWrapper.Config(
+                loss_fn=ChunkedLossWrapper.Config(loss_fn=DAPOLoss.Config())
+            ),
             _TokenOnlyWrapperConfig(loss_fn=DAPOLoss.Config()),
         ):
             with self.subTest(loss=type(loss).__qualname__):

@@ -346,13 +346,21 @@ class Controller(Configurable):
             # loss here, after replacements and before any planning or actors.
             if self.async_loop.batcher.loss_reduction == "sample_mean":
                 loss_config = self.trainer.loss
-                while isinstance(loss_config, ChunkedLossWrapper.Config):
+                if isinstance(loss_config, ChunkedLossWrapper.Config):
                     wrapper_cls = loss_config._owner
-                    if wrapper_cls is None or not issubclass(
+                    if wrapper_cls is not None and issubclass(
                         wrapper_cls, ChunkedLossWrapper
                     ):
-                        break
-                    loss_config = loss_config.loss_fn
+                        loss_config = loss_config.loss_fn
+                        inner_cls = loss_config._owner
+                        # The engine sets lm_head only on the outer wrapper.
+                        if inner_cls is not None and issubclass(
+                            inner_cls, ChunkedLossWrapper
+                        ):
+                            raise ValueError(
+                                "sample_mean requires a PolicyGradientLoss behind at most "
+                                "one ChunkedLossWrapper; nested native wrappers are unsupported."
+                            )
                 loss_cls = loss_config._owner
                 if loss_cls is None or not issubclass(loss_cls, PolicyGradientLoss):
                     raise ValueError(
