@@ -180,7 +180,6 @@ class Rollouter(Configurable):
         tokenizer_config: HuggingFaceTokenizer.Config,
         renderer_config: RendererConfig,
         hf_assets_path: str,
-        rollout_recorder_config: RolloutSampleRecorder.Config,
         dump_dir: str,
         vision_processor_config: VisionProcessor.Config | None = None,
         # Constructor args of each rollout worker known only at setup, e.g. a server address.
@@ -191,8 +190,8 @@ class Rollouter(Configurable):
         """Spawn one rollout worker per `rollouts_per_worker` training rollouts in flight, rounded up,
         and initialize them.
 
-        ``rollout_recorder_config``, ``dump_dir``: each worker records the groups it runs to
-        its own JSONL file under ``dump_dir`` (`BaseRolloutWorker.start_recorder`).
+        ``dump_dir``: each worker records the groups it runs to its own JSONL file under it
+        (`BaseRolloutWorker.start_recorder`).
         """
         if self._worker_actors is not None:
             raise RuntimeError("rollout worker pool is already initialized")
@@ -220,7 +219,6 @@ class Rollouter(Configurable):
             tokenizer_config=tokenizer_config,
             renderer_config=renderer_config,
             hf_assets_path=hf_assets_path,
-            rollout_recorder_config=rollout_recorder_config,
             dump_dir=dump_dir,
             vision_processor_config=vision_processor_config,
         )
@@ -384,6 +382,12 @@ class BaseRolloutWorker(Configurable, ABC):
         """Post-scoring advantage estimator. Default = Dr.GRPO (mean-baseline only);
         set `AdvantageEstimator.Config(should_std_normalize=True)` for standard GRPO."""
 
+        recorder: RolloutSampleRecorder.Config = field(
+            default_factory=RolloutSampleRecorder.Config
+        )
+        """Records sampled rollouts to `dump_folder/rollout_samples.rank_<N>.jsonl` for
+        inspection and debugging; each worker writes its own file (`start_recorder`)."""
+
         rdma_min_image_bytes: int | None = None
         """Keep each prompt image file of at least this many bytes in this worker as an RDMA
         object, which generator rank 0 reads, instead of sending it in every `generate` call:
@@ -408,6 +412,7 @@ class BaseRolloutWorker(Configurable, ABC):
         self._rdma_min_image_bytes = config.rdma_min_image_bytes
         self.rubric: Rubric = config.rubric.build()
         self.advantage_estimator: AdvantageEstimator = config.advantage.build()
+        self._recorder_config = config.recorder
         # Created in start_process_metrics, so setup isn't counted as lag.
         self._event_loop_lag: m.EventLoopLag
         self._thread_pool_lag: m.ThreadPoolLag
@@ -418,7 +423,6 @@ class BaseRolloutWorker(Configurable, ABC):
         tokenizer_config: HuggingFaceTokenizer.Config,
         renderer_config: RendererConfig,
         hf_assets_path: str,
-        rollout_recorder_config: RolloutSampleRecorder.Config,
         dump_dir: str,
         worker_rank: int,
         vision_processor_config: VisionProcessor.Config | None = None,
@@ -430,7 +434,7 @@ class BaseRolloutWorker(Configurable, ABC):
         4. start this process's metrics.
         A subclass that overrides it calls `super().setup_async(...)` last, or ends with steps 2-4 itself.
 
-        ``rollout_recorder_config``, ``dump_dir``, ``worker_rank``: see `start_recorder`.
+        ``dump_dir``, ``worker_rank``: see `start_recorder`.
         ``vision_processor_config``: `Controller.Config.vision_processor`, for a renderer that
         reads image files; None for text prompts.
         """
@@ -443,9 +447,7 @@ class BaseRolloutWorker(Configurable, ABC):
         self._renderer: Renderer = renderer_config.build(
             tokenizer=tokenizer, vision_processor=vision_processor
         )
-        self.start_recorder(
-            rollout_recorder_config, dump_dir=dump_dir, worker_rank=worker_rank
-        )
+        self.start_recorder(dump_dir=dump_dir, worker_rank=worker_rank)
 
         # Setup objects live until exit: freeze them, so later full GCs skip them.
         GarbageCollector.freeze(
@@ -455,16 +457,13 @@ class BaseRolloutWorker(Configurable, ABC):
         # Start measuring after setup and the freeze: both hold the loop.
         self.start_process_metrics()
 
-    def start_recorder(
-        self,
-        config: RolloutSampleRecorder.Config,
-        *,
-        dump_dir: str,
-        worker_rank: int,
-    ) -> None:
-        """Start recording the groups this worker runs to its own JSONL file under `dump_dir`, named
-        with `worker_rank` (this worker's rank in its pool), e.g. `rollout_samples.rank_3.jsonl`."""
-        self._recorder = config.build(dump_dir=dump_dir, worker_rank=worker_rank)
+    def start_recorder(self, *, dump_dir: str, worker_rank: int) -> None:
+        """Start recording the groups this worker runs (`Config.recorder`) to its own JSONL file
+        under `dump_dir` (`Controller.Config.dump_folder`), named with `worker_rank` (this
+        worker's rank in its pool), e.g. `rollout_samples.rank_3.jsonl`."""
+        self._recorder = self._recorder_config.build(
+            dump_dir=dump_dir, worker_rank=worker_rank
+        )
 
     def close(self) -> None:
         """Write every recorded rollout to the file and close it."""

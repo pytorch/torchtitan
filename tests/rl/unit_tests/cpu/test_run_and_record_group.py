@@ -69,6 +69,7 @@ class _FixedGroupWorker(BaseRolloutWorker):
             SimpleNamespace(
                 rubric=SimpleNamespace(build=lambda: None),
                 advantage=SimpleNamespace(build=lambda: None),
+                recorder=RolloutSampleRecorder.Config(),
                 rdma_min_image_bytes=None,
             )
         )
@@ -102,9 +103,7 @@ def test_worker_adds_the_rollout_metrics_and_records_the_group(
         group.metrics + compute_rollout_metrics(prefix=prefix, rollouts=group.rollouts)
     )
     worker = _FixedGroupWorker([group])
-    worker.start_recorder(
-        RolloutSampleRecorder.Config(), dump_dir=str(tmp_path), worker_rank=5
-    )
+    worker.start_recorder(dump_dir=str(tmp_path), worker_rank=5)
 
     returned = _run_and_record(worker, is_validation=is_validation)
     worker.close()
@@ -138,9 +137,7 @@ def test_validation_metrics_merged_over_groups_equal_the_whole_batch(tmp_path) -
     for group in groups:
         group.metrics.clear()
     worker = _FixedGroupWorker(groups)
-    worker.start_recorder(
-        RolloutSampleRecorder.Config(), dump_dir=str(tmp_path), worker_rank=0
-    )
+    worker.start_recorder(dump_dir=str(tmp_path), worker_rank=0)
     for _ in groups:
         _run_and_record(worker, is_validation=True)
     worker.close()

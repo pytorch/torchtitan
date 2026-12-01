@@ -95,7 +95,7 @@ class _LoopBlockingWorker(BaseRolloutWorker):
 
     def __init__(self) -> None:
         # No rubric or advantage estimator: this worker never scores.
-        pass
+        self._recorder_config = RolloutSampleRecorder.Config()
 
     async def setup_async(self, **kwargs) -> None:
         # Yield first: a lag tracker started before setup would run now, then record the 0.3 s hold.
@@ -136,7 +136,6 @@ def test_rollout_worker_reports_its_metrics(tmp_path) -> None:
             tokenizer_config=_NO_OP_CONFIG,
             renderer_config=_NO_OP_CONFIG,
             hf_assets_path="",
-            rollout_recorder_config=RolloutSampleRecorder.Config(),
             dump_dir=str(tmp_path),
             worker_rank=0,
         )
@@ -254,7 +253,6 @@ async def _setup(
         tokenizer_config="tokenizer_config",
         renderer_config="renderer_config",
         hf_assets_path="hf_assets_path",
-        rollout_recorder_config=RolloutSampleRecorder.Config(),
         dump_dir="dump_dir",
     )
     return worker_mesh
@@ -273,13 +271,11 @@ def test_setup_spawns_worker_pool_on_controller_host(monkeypatch) -> None:
         )
         rollouter = _rollouter_without_datasets()
 
-        recorder_config = RolloutSampleRecorder.Config(log_logprobs=True)
         await rollouter.setup_async(
             actor_system=MonarchActorSystem(MonarchActorSystem.Config()),
             tokenizer_config="tokenizer_config",
             renderer_config="renderer_config",
             hf_assets_path="hf_assets_path",
-            rollout_recorder_config=recorder_config,
             dump_dir="dump_dir",
         )
 
@@ -299,7 +295,6 @@ def test_setup_spawns_worker_pool_on_controller_host(monkeypatch) -> None:
                 "tokenizer_config": "tokenizer_config",
                 "renderer_config": "renderer_config",
                 "hf_assets_path": "hf_assets_path",
-                "rollout_recorder_config": recorder_config,
                 "dump_dir": "dump_dir",
                 "vision_processor_config": None,
             }

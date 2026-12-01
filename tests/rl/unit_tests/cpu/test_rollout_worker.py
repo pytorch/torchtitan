@@ -144,6 +144,7 @@ def test_worker_executes_group_without_actor_mesh(tmp_path) -> None:
             message_env=_MessageEnvConfig(),
             token_env=token_env_config,
             advantage=_Config(_AdvantageEstimator()),
+            recorder=RolloutSampleRecorder.Config(),
             rdma_min_image_bytes=None,
         )
         worker = _CustomWorker(worker_config)
@@ -156,7 +157,6 @@ def test_worker_executes_group_without_actor_mesh(tmp_path) -> None:
             tokenizer_config=HuggingFaceTokenizer.Config(),
             renderer_config=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
             hf_assets_path="tests/assets/tokenizer",
-            rollout_recorder_config=RolloutSampleRecorder.Config(),
             dump_dir=str(tmp_path),
             worker_rank=0,
         )
@@ -306,6 +306,7 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
                 message_env=_MessageEnvConfig(),
                 token_env=_TokenEnvConfig(),
                 advantage=AdvantageEstimator.Config(),
+                recorder=RolloutSampleRecorder.Config(),
                 rdma_min_image_bytes=None,
             )
         )
@@ -313,7 +314,6 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
             tokenizer_config=HuggingFaceTokenizer.Config(),
             renderer_config=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
             hf_assets_path="tests/assets/tokenizer",
-            rollout_recorder_config=RolloutSampleRecorder.Config(),
             dump_dir=str(tmp_path),
             worker_rank=0,
         )
@@ -348,6 +348,7 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
             message_env=None,
             token_env=None,
             advantage=_Config(None),
+            recorder=RolloutSampleRecorder.Config(),
             rdma_min_image_bytes=None,
         )
     )
@@ -428,6 +429,7 @@ def test_rollout_sends_and_records_prompt_images() -> None:
             message_env=None,
             token_env=None,
             advantage=_Config(None),
+            recorder=RolloutSampleRecorder.Config(),
             rdma_min_image_bytes=None,
         )
     )
@@ -492,6 +494,7 @@ def test_group_keeps_each_image_file_once_until_its_last_generate_call(
             message_env=_MessageEnvConfig(),
             token_env=token_env_config,
             advantage=_Config(_AdvantageEstimator()),
+            recorder=RolloutSampleRecorder.Config(),
             rdma_min_image_bytes=64,
         )
     )

@@ -20,7 +20,6 @@ from torchtitan.rl.controller.controller import AsyncLoopConfig
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import SamplingConfig
-from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 from torchtitan.tools.utils import get_visible_devices_env_var
 
@@ -133,7 +132,6 @@ def _make_stub_rl_trainer(tmp_path):
         async_loop = AsyncLoopConfig()
         metrics = m.MetricsProcessor.Config()
         dump_folder = str(tmp_path)
-        rollout_recorder = RolloutSampleRecorder.Config()
         hf_assets_path = "./tests/assets/tokenizer"
         # __init__ builds these too; stub them so construction does no real work.
         tokenizer = SimpleNamespace(
