@@ -658,6 +658,7 @@ class _TwoLayerModel(nn.Module):
         return self.layers[1](torch.relu(self.layers[0](x)))
 
 
+@instantiate_parametrized_tests
 @unittest.skipUnless(torch.cuda.device_count() >= 2, "requires two CUDA devices")
 class TestDistMuonCpuOffload(DTensorTestBase):
     """FSDP2 CPU offload with Newton-Schulz staged onto the accelerator."""
@@ -671,7 +672,8 @@ class TestDistMuonCpuOffload(DTensorTestBase):
         return "cuda"
 
     @with_comms(backend="cpu:gloo,cuda:nccl")
-    def test_accelerator_ns_device_matches_gpu_resident_run(self):
+    @parametrize("offload_prefetch", [False, True])
+    def test_accelerator_ns_device_matches_gpu_resident_run(self, offload_prefetch):
         mesh = init_device_mesh(
             self.device_type, (self.world_size,), mesh_dim_names=("dp_shard",)
         )
@@ -693,7 +695,12 @@ class TestDistMuonCpuOffload(DTensorTestBase):
             4, 16, generator=torch.Generator().manual_seed(self.rank)
         ).to(self.device_type)
 
-        def run(*, offload: bool, ns_device: Literal["accelerator"] | None):
+        def run(
+            *,
+            offload: bool,
+            ns_device: Literal["accelerator"] | None,
+            prefetch: bool = False,
+        ):
             torch.manual_seed(0)
             model = _TwoLayerModel()
             policy = CPUOffloadPolicy() if offload else OffloadPolicy()
@@ -709,6 +716,7 @@ class TestDistMuonCpuOffload(DTensorTestBase):
                 momentum=0.8,
                 ns_steps=2,
                 ns_device=ns_device,
+                offload_prefetch=prefetch,
             )
             ns_devices: list[torch.device] = []
             original = dist_muon_module._compute_muon_direction
@@ -720,15 +728,18 @@ class TestDistMuonCpuOffload(DTensorTestBase):
             with mock.patch.object(
                 dist_muon_module, "_compute_muon_direction", record_device
             ):
-                for _ in range(2):
+                for step in range(3):
+                    if step == 1:
+                        optimizer.load_state_dict(optimizer.state_dict())
+                        optimizer.param_groups[0]["lr"] *= 0.5
                     model(inputs).square().sum().backward()
                     optimizer.step()
                     optimizer.zero_grad()
             return params, optimizer, ns_devices
 
-        gpu_params, _, gpu_ns_devices = run(offload=False, ns_device=None)
+        gpu_params, gpu_optimizer, gpu_ns_devices = run(offload=False, ns_device=None)
         host_params, host_optimizer, host_ns_devices = run(
-            offload=True, ns_device="accelerator"
+            offload=True, ns_device="accelerator", prefetch=offload_prefetch
         )
 
         rank_device = torch.device(self.device_type, self.rank)
@@ -746,6 +757,12 @@ class TestDistMuonCpuOffload(DTensorTestBase):
         for host_param, gpu_param in zip(host_params, gpu_params, strict=True):
             torch.testing.assert_close(
                 host_param.to_local(), gpu_param.to_local().cpu(), rtol=0, atol=0
+            )
+            torch.testing.assert_close(
+                host_optimizer.state[host_param]["momentum_buffer"].to_local(),
+                gpu_optimizer.state[gpu_param]["momentum_buffer"].to_local().cpu(),
+                rtol=0,
+                atol=0,
             )
 
 
