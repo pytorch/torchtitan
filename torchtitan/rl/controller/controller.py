@@ -101,6 +101,7 @@ from typing import Any
 # and in train.py; see the note there.
 import torch  # noqa: F401
 
+from torchtitan.components.loss import ChunkedLossWrapper
 from torchtitan.components.renderer import RendererConfig
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.config import (
@@ -130,6 +131,7 @@ from torchtitan.rl.rollout.rollouter import Rollouter
 from torchtitan.rl.rollout.types import Completion, GenerateFn, ReleaseSessionFn
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 from torchtitan.rl.trainer.batcher import Batcher, TrainerStepBatch
+from torchtitan.rl.trainer.losses import PolicyGradientLoss
 from torchtitan.rl.trainer.trainer import Trainer
 from torchtitan.tools.garbage_collector import GarbageCollector
 
@@ -339,6 +341,25 @@ class Controller(Configurable):
             self.generator.model = copy.deepcopy(self.generator.model)
             if self.override.imports:
                 apply_overrides(self.override, self)
+
+            # ConfigLoader validates before overrides run. Check the selected
+            # loss here, after replacements and before any planning or actors.
+            if self.async_loop.batcher.loss_reduction == "sample_mean":
+                loss_config = self.trainer.loss
+                while isinstance(loss_config, ChunkedLossWrapper.Config):
+                    wrapper_cls = loss_config._owner
+                    if wrapper_cls is None or not issubclass(
+                        wrapper_cls, ChunkedLossWrapper
+                    ):
+                        break
+                    loss_config = loss_config.loss_fn
+                loss_cls = loss_config._owner
+                if loss_cls is None or not issubclass(loss_cls, PolicyGradientLoss):
+                    raise ValueError(
+                        "async_loop.batcher.loss_reduction='sample_mean' requires "
+                        "a PolicyGradientLoss, optionally inside ChunkedLossWrapper; "
+                        f"selected {type(loss_config).__qualname__}."
+                    )
 
         def maybe_log(self) -> None:
             debug = self.trainer.debug
