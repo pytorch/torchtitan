@@ -67,18 +67,27 @@ def test_dapo_dataset_is_deterministic_and_resumable(monkeypatch) -> None:
     assert all(r"Answer: \boxed{" in sample.prompt for sample in expected)
 
 
-def test_aime_dataset_combines_both_subsets(monkeypatch) -> None:
+@pytest.mark.parametrize("problems_per_subset", [1, 15])
+def test_aime_dataset_combines_both_subsets(monkeypatch, problems_per_subset) -> None:
     def load_dataset(repo_id, subset, *, split):
         del repo_id, split
         answer = r"42^\circ" if subset == "AIME2025-I" else r"\boxed{42}"
-        return Dataset.from_list([{"question": f"{subset} question", "answer": answer}])
+        return Dataset.from_list(
+            [
+                {"question": f"{subset} question {i}", "answer": answer}
+                for i in range(problems_per_subset)
+            ]
+        )
 
     monkeypatch.setattr(math_data, "load_dataset", load_dataset)
-    dataset = AIME2025Dataset.Config(num_samples=2).build()
-    samples = [next(dataset), next(dataset)]
-    assert [sample.ground_truth for sample in samples] == [r"42^\circ", r"\boxed{42}"]
+    dataset = AIME2025Dataset.Config(num_samples=2 * problems_per_subset).build()
+    samples = [next(dataset) for _ in range(2 * problems_per_subset)]
+    assert [sample.ground_truth for sample in samples] == (
+        [r"42^\circ"] * problems_per_subset + [r"\boxed{42}"] * problems_per_subset
+    )
     assert "AIME2025-I question" in samples[0].prompt
-    assert "AIME2025-II question" in samples[1].prompt
+    assert "AIME2025-II question" in samples[problems_per_subset].prompt
+    assert len({sample.prompt for sample in samples}) == 2 * problems_per_subset
     assert all(r"Answer: \boxed{" in sample.prompt for sample in samples)
 
 

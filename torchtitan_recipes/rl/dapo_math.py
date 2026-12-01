@@ -539,6 +539,69 @@ def rl_dapo_qwen3_30b_a3b_math_8k() -> Controller.Config:
     return _qwen3_30b_a3b_dapo_math_8k_config(expert_precision="bf16")
 
 
+def rl_dapo_qwen3_30b_a3b_math_8k_v18() -> Controller.Config:
+    """Base BF16 DAPO: 50 updates, keep two checkpoints, and 30-problem eval."""
+    config = rl_dapo_qwen3_30b_a3b_math_8k()
+    config.async_loop.num_training_steps = 50
+    config.async_loop.validation.steps = 30
+    assert config.trainer.checkpointer is not None
+    config.trainer.checkpointer.keep_latest_k = 2
+    config.dump_folder = "outputs/rl/qwen3_30b_a3b_dapo_math_8k_bf16_v18"
+    config.__post_init__()
+    return config
+
+
+def rl_dapo_qwen3_30b_a3b_math_8k_nvfp4_fwd_bf16_bwd_last8_bf16_four_over_six_v18() -> (
+    Controller.Config
+):
+    """Base DAPO with staged NVFP4 training and interleaved Mega rollout.
+
+    Expert blocks 0-39 use Four-over-Six NVFP4 forward with BF16 backward;
+    blocks 40-47 and dense components remain BF16. Both roles use four GPUs.
+    """
+    from dist_moe import BlockScaledConfig, BlockScaledFormat
+
+    from torchtitan.config import derive
+    from torchtitan.models.common.dist_moe import NVFP4FwdBF16BwdDistMoeRoutedExperts
+    from torchtitan.models.common.moe import MoE
+    from torchtitan.models.qwen3 import Qwen3Model
+
+    from torchtitan_recipes.rl.qwen3_mixed_dist_moe import MixedQwen3DistMoeRuntime
+
+    config = rl_dapo_qwen3_30b_a3b_math_8k_v18()
+    for role in (config.trainer, config.generator):
+        if (
+            not isinstance(role.model, Qwen3Model.Config)
+            or len(role.model.layers) != 48
+        ):
+            raise ValueError("This mixed recipe requires the 48-block Qwen3-30B model")
+        inference = role is config.generator
+        for block in role.model.layers[:-8]:
+            assert isinstance(block.feed_forward, MoE.Config)
+            block.feed_forward = derive(
+                block.feed_forward,
+                MoE.Config,
+                routed_experts=derive(
+                    block.feed_forward.routed_experts,
+                    NVFP4FwdBF16BwdDistMoeRoutedExperts.Config,
+                    block_scaled_config=BlockScaledConfig(
+                        format=BlockScaledFormat.NVFP4,
+                        pipeline="mega" if inference else "staged",
+                        use_four_over_six=True,
+                    ),
+                    interleaved_inference_weights=inference,
+                ),
+            )
+        role.dist_moe_runtime = MixedQwen3DistMoeRuntime.Config(
+            scratch_capacity_factor=4.0, inference=inference
+        )
+    config.dump_folder = (
+        "outputs/rl/qwen3_30b_a3b_dapo_math_8k_nvfp4_last8_bf16_four_over_six_v18"
+    )
+    config.__post_init__()
+    return config
+
+
 def rl_dapo_qwen3_30b_a3b_math_8k_mxfp8() -> Controller.Config:
     """Qwen3-30B-A3B-Base, 8K responses, 32 prompts x 16 samples per step, MXFP8 Dist-MoE experts.
 
