@@ -5,13 +5,14 @@
 # LICENSE file in the root directory of this source tree.
 
 import asyncio
+import hashlib
 import logging
 import os
 import pickle
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import torchstore as ts
@@ -37,6 +38,31 @@ from torchtitan.tools import utils
 from torchtitan.training_engine import TrainingEngine
 
 logger = logging.getLogger(__name__)
+
+
+def stochastic_round_to_bf16_(
+    tensor: torch.Tensor, *, generator: torch.Generator
+) -> None:
+    """Round fp32 values in place onto the bf16 grid, away from zero with probability equal to the dropped fraction.
+
+    Example: 1.0 + 0.25 * 2**-7 (a quarter of the bf16 spacing above 1.0)
+        -> 1.0 + 2**-7 with probability 0.25, else 1.0. The mean equals the input.
+    Non-canonical NaN payloads may become inf or 0.
+
+    Args:
+        tensor: fp32 values, rounded in place. They stay fp32 and are exact in bf16.
+        generator: source of the random bits, on ``tensor``'s device.
+    """
+    random_low_bits = torch.randint(
+        65536,
+        tensor.shape,
+        dtype=torch.int32,
+        device=tensor.device,
+        generator=generator,
+    )
+    # Add 16 random bits below the bf16 mantissa, then drop the low 16 bits. fp32 is
+    # sign-magnitude, so negative values round the same way as positive ones.
+    tensor.view(torch.int32).add_(random_low_bits).bitwise_and_(-65536)
 
 
 class MirroredState(Stateful):
@@ -88,6 +114,17 @@ class Trainer(Configurable):
 
         model: BaseModel.Config
         """Trainer model config, built for ``parallelism``."""
+
+        # TODO: add "error_feedback", the paper's other unbiased rule (+4 B/param residual).
+        bf16_weight_rounding: Literal["nearest", "stochastic"] = "nearest"
+        """How the fp32 master weights round to the bf16 copy that the trainer forward and the generator use.
+
+        - "nearest": updates below half a bf16 spacing (|w| / 256) change no copy until many add up.
+        - "stochastic": round away from zero with probability equal to the dropped fraction, so the copy
+          equals the master on average (arXiv 2610.41073). Rounds the trainable parameters outside
+          ``preserve_dtype_params``, at +4 B each for the master. Each policy version draws a new copy,
+          so only on-policy rollouts come from the copy the trainer forward uses.
+        """
 
     def __init__(
         self,
@@ -154,6 +191,14 @@ class Trainer(Configurable):
         )
 
         engine.load_checkpoint()
+        self._master_weights: dict[str, torch.Tensor] | None = None
+        if config.bf16_weight_rounding == "stochastic":
+            rounded_params = self._rounded_params()
+            self._master_weights = {
+                name: torch.empty_like(param) for name, param in rounded_params.items()
+            }
+            # Before the controller's first push, so the generators start from the copy.
+            self._save_master_and_write_rounded_copy(rounded_params)
         if engine.device.type == "cpu":
             self._push_model_state_dict_stream = None
         else:
@@ -371,8 +416,14 @@ class Trainer(Configurable):
         # scheduler advances in engine.optim_step().
         lr_metrics = engine.optim.lr_schedulers.get_metrics()
 
+        if self._master_weights is not None:
+            # Gradients came from the rounded copy; the optimizer updates the master.
+            with torch.no_grad():
+                for name, param in self._rounded_params().items():
+                    param.copy_(self._master_weights[name])
         grad_norm = engine.optim_step()
-        self._mark_model_state_dict_ready_for_push()
+        if self._master_weights is None:
+            self._mark_model_state_dict_ready_for_push()
         self._resume_state.value = resume_state
 
         # TODO: Move performance, LR, and auxiliary-loss reporting into a shared
@@ -400,6 +451,12 @@ class Trainer(Configurable):
         )
 
         engine.save_checkpoint(last_step=last_step)
+        if self._master_weights is not None:
+            if hasattr(engine, "checkpointer"):
+                # Async staging must read the fp32 master before we overwrite it.
+                engine.checkpointer.maybe_wait_for_staging()
+            self._save_master_and_write_rounded_copy(self._rounded_params())
+            self._mark_model_state_dict_ready_for_push()
         engine.step_profiler()
         device_mem_stats = engine.device_memory_monitor.get_peak_stats()
         engine.device_memory_monitor.reset_peak_stats()
@@ -435,6 +492,49 @@ class Trainer(Configurable):
                 ),
             },
         )
+
+    def _rounded_params(self) -> dict[str, torch.Tensor]:
+        """This rank's local shards rounded to bf16, by canonical FQN.
+
+        Only trainable parameters outside ``preserve_dtype_params`` are rounded.
+        Example: a linear weight and a preserved norm -> {"linear.weight": weight_shard}.
+        """
+        preserved = {
+            id(param)
+            for model_part in self.engine.model_parts
+            for _, param in model_part.named_preserve_dtype_params()
+        }
+        return {
+            canonical_fqn(name): dist_utils.get_local_tensor(param)
+            for model_part in self.engine.model_parts
+            for name, param in model_part.named_parameters()
+            if param.requires_grad and id(param) not in preserved
+        }
+
+    @torch.no_grad()
+    def _save_master_and_write_rounded_copy(
+        self, rounded_params: dict[str, torch.Tensor]
+    ) -> None:
+        """Copy the fp32 master aside, then write its stochastically rounded copy into the parameters.
+
+        The push and the next forward/backward both read this copy. The next
+        ``optim_step`` restores the master before updating it.
+        """
+        seed = self.config.debug.seed or 0
+        for name, param in rounded_params.items():
+            self._master_weights[name].copy_(param)
+            # One seed per (debug.seed, step, parameter name), the same on every rank: replicated
+            # weights (TP norms, HSDP) round alike. The FQN separates weights on different PP stages.
+            # Hash all three into the low 32 bits, which are all a CPU generator uses.
+            # TODO: shards of one weight reuse the noise pattern on different elements. Each element stays
+            # unbiased, but paired elements share random bits under FSDP, TP or EP. The fix adds the shard's
+            # coordinates on its sharded mesh axes only (replicated copies must still round alike), which
+            # needs each parameter's placements; this method sees only local tensors.
+            seed_key = f"{seed}/{self.policy_version}/{name}".encode()
+            generator = torch.Generator(device=param.device).manual_seed(
+                int.from_bytes(hashlib.blake2b(seed_key, digest_size=8).digest())
+            )
+            stochastic_round_to_bf16_(param, generator=generator)
 
     @sl.log_trace_span("push_model_state_dict")
     async def push_model_state_dict(self) -> None:
