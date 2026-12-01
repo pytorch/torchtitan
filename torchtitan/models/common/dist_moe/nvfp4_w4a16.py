@@ -181,6 +181,9 @@ class NVFP4W4A16DistMoeRoutedExperts(DistMoeRoutedExperts):
         def __post_init__(self) -> None:
             """Validate the common expert policies and the NVFP4 block size."""
             DistMoeRoutedExperts.Config.__post_init__(self)
+            # dist_moe supports block-scaled SiTU-GLU for MXFP8 only.
+            if self.activation == "situ_glu":
+                raise ValueError("NVFP4 W4A16 Dist-MoE does not support SiTU-GLU")
             if self.mega_fused_inference and (
                 self.activation != "swiglu" or self.bf16_grouped_gemm_preset is not None
             ):
