@@ -25,8 +25,9 @@ from torchtitan.components.optim import GradientClipper, Optim
 from torchtitan.distributed.accelerator_graph import wrap_with_accelerator_graph
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainingEngine
 from torchtitan.models.common.aux_loss import AuxLoss
+from torchtitan.observability.kernel_spans import KernelSpanRecorder
 from torchtitan.observability.metrics import compute_training_performance_metrics
-from torchtitan.observability.profiler import CuspyProfilerConfig, Profiler
+from torchtitan.observability.profiler import CuspyTraceProfiler, Profiler
 from torchtitan.observability.sdc_replayer import SDCReplayMismatch
 from torchtitan.trainer import Trainer
 from torchtitan.training_engine import (
@@ -625,22 +626,19 @@ def test_accelerator_graph_wrapper_preserves_structured_args_and_kwargs():
     [
         (Profiler.Config(), None),
         (
-            Profiler.Config(enable_profiling=True, cuspy=CuspyProfilerConfig()),
+            Profiler.Config(trace=CuspyTraceProfiler.Config()),
             {"backend": "cupti", "key_by": "auto"},
         ),
         (
-            Profiler.Config(
-                enable_profiling=True,
-                cuspy=CuspyProfilerConfig(enable_event_node_ids=True),
-            ),
-            {"backend": "cupti", "key_by": "exec"},
+            Profiler.Config(trace=CuspyTraceProfiler.Config(record_py_stacks=True)),
+            {"backend": "cupti", "key_by": "auto", "record_py_stacks": True},
         ),
         (
             Profiler.Config(
-                enable_profiling=True,
-                cuspy=CuspyProfilerConfig(record_py_stacks=True),
+                trace=CuspyTraceProfiler.Config(record_py_stacks=True),
+                kernel_spans=KernelSpanRecorder.Config(),
             ),
-            {"backend": "cupti", "key_by": "auto", "record_py_stacks": True},
+            {"backend": "cupti", "key_by": "exec", "record_py_stacks": True},
         ),
     ],
 )
@@ -954,7 +952,10 @@ def no_registered_aux_losses():
 
 @pytest.mark.parametrize("failure_kind", ["none", "oom", "wrapped_oom"])
 def test_train_passes_failure_to_profiler_close(failure_kind: str) -> None:
-    """An OOM ending train() writes the exit memory snapshot; a normal exit does not."""
+    """train() passes the failure that ended it, or None, to the memory snapshot.
+
+    ``MemorySnapshotProfiler.close`` writes the exit snapshot only on an OOM.
+    """
     oom = torch.OutOfMemoryError("test OOM")
     failure = None
     if failure_kind == "oom":
@@ -964,8 +965,8 @@ def test_train_passes_failure_to_profiler_close(failure_kind: str) -> None:
         failure = RuntimeError("pipeline failure")
         failure.__cause__ = oom
     profiler = Profiler(Profiler.Config())
-    memory_profiler = MagicMock()
-    profiler.memory_profiler = memory_profiler
+    memory_snapshot = MagicMock()
+    profiler.memory_snapshot = memory_snapshot
     engine = SimpleNamespace(
         num_completed_steps=0,
         load_checkpoint=MagicMock(),
@@ -979,6 +980,7 @@ def test_train_passes_failure_to_profiler_close(failure_kind: str) -> None:
             config=SimpleNamespace(),
             engine=engine,
             dataloader=object(),
+            metrics_processor=MagicMock(),
             microbatch_generator=MagicMock(return_value=iter(())),
             should_continue_training=MagicMock(return_value=failure is not None),
             train_step=MagicMock(side_effect=failure),
@@ -987,13 +989,13 @@ def test_train_passes_failure_to_profiler_close(failure_kind: str) -> None:
 
     if failure is None:
         with patch("torchtitan.trainer.torch.distributed.get_rank", return_value=1):
-            Trainer.train.__wrapped__(trainer)
-        memory_profiler.step.assert_not_called()
+            Trainer.train(trainer)
+        memory_snapshot.close.assert_called_once_with(None)
     else:
         with pytest.raises(type(failure)) as excinfo:
-            Trainer.train.__wrapped__(trainer)
+            Trainer.train(trainer)
         assert excinfo.value is failure
-        memory_profiler.step.assert_called_once_with(exit_ctx=True)
+        memory_snapshot.close.assert_called_once_with(failure)
 
 
 @pytest.fixture
@@ -1035,7 +1037,8 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(
         should_log=MagicMock(return_value=True),
         step_last_log=0,
         reset=MagicMock(),
-        log=MagicMock(),
+        log_async=MagicMock(),
+        flush=MagicMock(),
     )
     trainer = cast(
         TrainingEngine,
@@ -1084,21 +1087,24 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(
 
     Trainer.train_step(_training_loop(trainer), data_iterator)
 
-    metrics_processor.log.assert_called_once_with(
-        1,
-        6.0,
-        6.0,
-        4.0,
-        extra_metrics={"n_tokens_seen": 3},
-        # A fake process group sums nothing, so the DP mean is the local value.
-        num_flops=600.0,
-    )
+    metrics_processor.log_async.assert_called_once()
+    args, kwargs = metrics_processor.log_async.call_args
+    assert args[0] == 1
+    assert [float(value) for value in args[1:]] == [6.0, 6.0, 4.0]
+    assert {k: float(v) for k, v in kwargs["extra_metrics"].items()} == {
+        "n_tokens_seen": 3
+    }
+    # A fake process group sums nothing, so the DP mean is the local value.
+    assert float(kwargs["num_flops"]) == 600.0
+    assert kwargs["trace_scalars"] == {
+        "global_valid_tokens": loss_token_counts.reshape(-1)[0] * 3
+    }
     # The first step after loading starts a new metrics window.
     metrics_processor.reset.assert_called_once()
     assert trainer.num_completed_steps == 1
 
     metrics_processor.should_log.return_value = False
-    metrics_processor.log.reset_mock()
+    metrics_processor.log_async.reset_mock()
     metrics_processor.reset.reset_mock()
     Trainer.train_step(
         _training_loop(trainer),
@@ -1107,7 +1113,9 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(
         ),
     )
 
-    metrics_processor.log.assert_not_called()
+    metrics_processor.log_async.assert_not_called()
+    # The step emits the previous logged step after queuing its own work.
+    metrics_processor.flush.assert_called()
     # A step in the middle of a window does not start a new one.
     metrics_processor.reset.assert_not_called()
     assert trainer.num_completed_steps == 2
