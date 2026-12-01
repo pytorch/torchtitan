@@ -262,8 +262,8 @@ class _JsonlQueueHandler(QueueHandler):
         This does not speed up writing: the listener writes and flushes each
         record as soon as it dequeues it, whether or not anyone calls flush().
         It only makes the caller wait for the listener to catch up, for
-        callers that need everything in the file now (tests, and
-        ``logging.shutdown`` at exit, where ``close()`` also drains).
+        callers that need everything in the file now (tests). At exit, this
+        module's ``atexit`` hook drains the queue through ``close()``.
 
         ``QueueListener.stop()`` is the wait: it enqueues a sentinel and joins
         the thread, which exits after writing every record ahead of the
