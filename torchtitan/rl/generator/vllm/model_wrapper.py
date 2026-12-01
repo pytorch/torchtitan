@@ -499,7 +499,8 @@ class VLLMModelWrapper(Module):
         padding_mask = get_forward_context().is_padding
         assert padding_mask is not None, "vLLM set no ForwardContext.is_padding"
 
-        # The rows `_pad_step_to_tp` added to reach a multiple of TP are padding too.
+        # The rows `_pad_for_expert_sequence_parallel` added to reach a multiple of TP
+        # are padding too.
         num_padding_rows = num_tokens - padding_mask.shape[0]
         if num_padding_rows:
             padding_mask = F.pad(padding_mask, (0, num_padding_rows), value=True)
