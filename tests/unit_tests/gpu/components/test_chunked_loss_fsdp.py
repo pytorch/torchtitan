@@ -108,6 +108,10 @@ def _count_head_all_gathers(
     config.parallelism.fsdp_reshard_after_forward = reshard_after_forward
     config.parallelism.fsdp_defer_gradient_reduction = deferred
 
+    # TODO: Counting relies on FSDP2 internals (_fsdp_param_group.foreach_all_gather,
+    # FSDPParam._param_fqn) and torch._C._current_graph_task_id. Move to a public
+    # counting point when https://github.com/pytorch/pytorch/pull/203764 removes
+    # FSDPParamGroup.
     head_all_gathers = Counter()
     all_gather = _fsdp_param_group.foreach_all_gather
 
