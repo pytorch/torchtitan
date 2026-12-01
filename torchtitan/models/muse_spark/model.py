@@ -32,7 +32,7 @@ from torchtitan.models.common.attention import (
     VarlenAttentionMetadata,
 )
 from torchtitan.models.common.aux_loss import AuxLoss
-from torchtitan.models.common.decoder import TransformerBlock
+from torchtitan.models.common.decoder import routed_expert_ids_kwargs, TransformerBlock
 from torchtitan.models.common.decoder_sharding import decoder_input_sharding
 from torchtitan.models.common.embedding import Embedding
 from torchtitan.models.common.linear import Linear
@@ -385,6 +385,7 @@ class MuseSparkTransformerBlock(TransformerBlock):
         *,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominator: torch.Tensor | None = None,
+        routed_expert_ids_TK: torch.Tensor | None = None,
     ) -> torch.Tensor:
         attention_input_TD = self.attention_norm(x).to(self.branch_dtype)
         attention_output_TD = self.attention(
@@ -402,6 +403,7 @@ class MuseSparkTransformerBlock(TransformerBlock):
                 ffn_input_TD,
                 padding_mask_T=padding_mask,
                 aux_loss_denominator=aux_loss_denominator,
+                routed_expert_ids_TK=routed_expert_ids_TK,
             )
         else:
             ffn_output_TD = self.feed_forward(ffn_input_TD)
@@ -856,6 +858,7 @@ class MuseSparkModel(MultimodalModel):
         *,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
+        routed_expert_ids: torch.Tensor | None = None,
         pixel_values: torch.Tensor | None = None,
         grid_thw: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
@@ -892,7 +895,7 @@ class MuseSparkModel(MultimodalModel):
             aux_loss_denominator = (
                 None if aux_loss_denominators is None else aux_loss_denominators[0]
             )
-        for layer in self.layers.values():
+        for layer_name, layer in self.layers.items():
             layer_attention_metadata = (
                 None
                 if attention_metadata is None
@@ -904,6 +907,7 @@ class MuseSparkModel(MultimodalModel):
                 positions,
                 padding_mask=padding_mask,
                 aux_loss_denominator=aux_loss_denominator,
+                **routed_expert_ids_kwargs(routed_expert_ids, layer_name),
             )
 
         if self.norm is not None:

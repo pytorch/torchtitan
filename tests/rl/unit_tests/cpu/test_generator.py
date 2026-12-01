@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, Mock, patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -93,7 +94,7 @@ class _FakeLLMEngine:
         self.reset_prefix_cache_calls.append((args, kwargs))
 
 
-def _sample(*, token_ids=(10, 11), finish_reason="stop"):
+def _sample(*, token_ids=(10, 11), finish_reason="stop", routed_experts=None):
     # What vLLM returns with flat_logprobs=True and logprobs=0: one logprob (-0.1) per generated token.
     logprobs = FlatLogprobs()
     for tok in token_ids:
@@ -102,6 +103,7 @@ def _sample(*, token_ids=(10, 11), finish_reason="stop"):
         token_ids=list(token_ids),
         logprobs=logprobs,
         finish_reason=finish_reason,
+        routed_experts=routed_experts,
     )
 
 
@@ -127,6 +129,7 @@ def _request_output(
 def _vllm_engine(*, reset_kv_cache_on_model_state_dict_load=False, model=None):
     """A `VLLMEngine` around a fake `LLMEngine` (no engine build)."""
     engine = VLLMEngine.__new__(VLLMEngine)
+    engine.config = VLLMEngine.Config()
     engine._engine = _FakeLLMEngine()
     engine._reset_kv_cache_on_model_state_dict_load = (
         reset_kv_cache_on_model_state_dict_load
@@ -212,7 +215,15 @@ def test_process_finished_requests_resolves_reply_with_completion():
             [
                 _finished_request(
                     _request_output(
-                        outputs=[_sample(token_ids=(10, 11), finish_reason="length")]
+                        outputs=[
+                            _sample(
+                                token_ids=(10, 11),
+                                finish_reason="length",
+                                routed_experts=np.array(
+                                    [[[2, 3]], [[1, 2]]], dtype=np.uint8
+                                ),
+                            )
+                        ]
                     )
                 )
             ],
@@ -224,6 +235,9 @@ def test_process_finished_requests_resolves_reply_with_completion():
         assert completion.token_ids == [10, 11]
         assert completion.token_logprobs == [-0.1, -0.1]
         assert completion.finish_reason == "length"
+        np.testing.assert_array_equal(
+            completion.routed_expert_ids, [[[2, 3]], [[1, 2]]]
+        )
         assert completion.min_policy_version == 7  # min = version it was admitted under
         assert completion.max_policy_version == 8  # max = live version at finish
         # The request is popped from the in-flight map.

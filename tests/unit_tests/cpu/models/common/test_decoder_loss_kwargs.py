@@ -64,6 +64,9 @@ class TestDecoderLossKwargsContextParallel(DTensorTestBase):
                         {
                             "input": labels_T.clone(),
                             "labels": labels_T,
+                            "routed_expert_ids": labels_T.to(torch.uint8)
+                            .view(-1, 1, 1)
+                            .expand(-1, 2, 2),
                             "loss_kwargs": {
                                 "advantages": labels_T.float() / 10,
                                 "loss_mask": labels_T % 3 != 0,
@@ -90,6 +93,9 @@ class TestDecoderLossKwargsContextParallel(DTensorTestBase):
                 )
                 torch.testing.assert_close(
                     loss_kwargs["loss_mask"], local_labels_T % 3 != 0
+                )
+                torch.testing.assert_close(
+                    model_kwargs["routed_expert_ids"][:, 0, 0].long(), local_labels_T
                 )
                 self.assertEqual(loss_kwargs["reduction"], "sum")
                 self.assertFalse(model_kwargs.keys() & loss_kwargs.keys())
