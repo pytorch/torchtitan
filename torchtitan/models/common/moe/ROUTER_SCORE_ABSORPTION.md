@@ -66,9 +66,7 @@ The combine backend receives weighted outputs in both paths.
 
 ## Precision
 
-Absorbed score products compute in FP32 and then convert back to the activation
-dtype. With a postprocess, DeepEP also uses an FP32 product, while HybridEP
-casts scores to the dispatched activation dtype before multiplying.
+Score products compute in FP32 and then convert back to the activation dtype.
 For example, [`GroupedLinear`](../linear/linear.py) uses type promotion:
 
 ```python
