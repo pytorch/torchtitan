@@ -1,7 +1,6 @@
 name: Integration Tests (XPU)
 
 on:
-  #workflow_dispatch:
   push:
     branches: [ huxue/xpu-ci ]
     tags:
