@@ -39,14 +39,6 @@ case "${IMAGE_NAME}" in
     BASE_IMAGE=rocm/dev-ubuntu-${OS_VERSION}:latest
     ;;
   torchtitan-xpu-ubuntu-24.04-py3)
-    # Layers torchtitan deps on pytorch's official XPU CI image (noble/24.04),
-    # which already ships driver, oneAPI, conda and the jenkins user. Unlike
-    # CUDA/ROCm's pinned vendor tags, this base rolls with pytorch nightly, so
-    # there is no fixed tag to hardcode here: the caller (docker-builds.yml)
-    # must resolve XPU_BASE_IMAGE from the current nightly .ci/docker tree
-    # hash via test-infra's calculate-docker-image action and pass it in. No
-    # fallback - a stale pinned tag would silently build against whatever
-    # nightly snapshot happened to exist when someone last wrote it down.
     OS_VERSION=24.04
     BASE_IMAGE="${XPU_BASE_IMAGE}"
     DOCKERFILE_DIR=xpu

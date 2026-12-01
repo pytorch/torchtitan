@@ -82,17 +82,25 @@ xpu = [
   "override_higher_precision_rms_norm_qk_norm", 
   ###########################################################################################
 
+  ###########################################################################################
+  # XPU graph capture corrupts below tests, See https://github.com/pytorch/torchtitan/issues/6207 
+  "cp",                                  
+  "hsdp+cp_with_dp_shard",                
+  "validation_tp_cp_pp",                  
+  "fsdp+tp+cp",                          
+  "override_fused_swiglu_moe",           
+  ###########################################################################################
 
-  # XPU device-side assert (TensorCompareKernels.cpp:194 `Assertion input_[0] != 0` failed) or Segmentation fault, CP + attention related
-  "cp",                                  # XPU assert: TensorCompareKernels.cpp:194 Assertion `input_[0] != 0` failed (KV-all-gather CP + Flex attention)
-  "hsdp+cp_with_dp_shard",               # XPU assert: TensorCompareKernels.cpp:194 Assertion `input_[0] != 0` failed
-  "validation_tp_cp_pp",                 # Fatal Python error: Segmentation fault
-  "fsdp+tp+cp",                          # Fatal Python error: Segmentation fault
-  "override_fused_swiglu_moe",           # Fatal Python error: Segmentation fault
-
+  ###########################################################################################
   # RuntimeError: Distributed package doesn't have NCCL built in
   "pp_max_outstanding_sends",     # PLUS the varlen backend issue in intel/torch-xpu-ops#6022
+  ###########################################################################################
 
+
+  ###########################################################################################
+   # XPU device-side assert (TensorCompareKernels.cpp:194) on fast GPU reuse in --parallel; passes standalone, likely a driver cleanup race
   "sft",             # torch-xpu-ops TensorCompareKernels.cpp:194 assert `input_[0] != 0` -> SIGABRT, needs upstream fix
   "sft_multiturn",   # same TensorCompareKernels.cpp assertion as `sft`
+  ###########################################################################################
+
 ]
