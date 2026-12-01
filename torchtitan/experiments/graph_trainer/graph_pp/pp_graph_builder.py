@@ -24,6 +24,7 @@ from torchtitan.experiments.graph_trainer.common_utils import (
     maybe_register_blockmask_pytree_node,
 )
 from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
+from torchtitan.experiments.graph_trainer.fsdp_strategy import get_fsdp_strategy
 from torchtitan.experiments.graph_trainer.grad_accumulation import (
     insert_graph_gradient_accumulation,
 )
@@ -1011,6 +1012,9 @@ def _build_stage_graphs(
         num_fwd_outputs=num_fwd_output_values,
         backward_only_input_indices=backward_only_indices,
     )
+    fsdp_strategy = get_fsdp_strategy(config.parallelism)
+    get_regions = fsdp_strategy.graph_regions
+    unshard_regions = get_regions(fw_module, include_reduce_grad_inputs=False)
     fsdp_fw = extract_fsdp_unshard_graph(
         fw_module,
         num_params=num_state_param_values,
@@ -1018,19 +1022,30 @@ def _build_stage_graphs(
         flat_input_indices=partition_meta.fwd_flat_input_indices,
         side_effect_output_names=partition_meta.fwd_side_effect_output_names,
         mode="split" if extract_fsdp_param_unshard else "keep",
+        regions=unshard_regions,
     )
-    partition_meta = dataclasses.replace(
-        partition_meta,
-        fwd_side_effect_output_names=tuple(
+    if unshard_regions is None:
+        fwd_side_effect_output_names = tuple(
             name
             for name in partition_meta.fwd_side_effect_output_names
             if name in fsdp_fw.compute_output_names
-        ),
+        )
+    else:
+        # The extraction keeps one occurrence of an effect output that a user
+        # output also names, so select the effect outputs by position.
+        num_leading = partition_meta.num_fwd_user_outputs
+        num_leading += partition_meta.num_saved_for_backward
+        fwd_side_effect_output_names = fsdp_fw.compute_output_names[num_leading:]
+    partition_meta = dataclasses.replace(
+        partition_meta, fwd_side_effect_output_names=fwd_side_effect_output_names
     )
     fsdp_bw = extract_fsdp_reduce_grad_graph(
         bw_module,
         num_param_grads=num_param_grad_values,
         mode="split" if extract_fsdp_grad_reduction else "keep",
+        regions=get_regions(
+            bw_module, include_reduce_grad_inputs=extract_fsdp_grad_reduction
+        ),
     )
     remove_fsdp_reduction_tail(
         fsdp_fw.compute_module,
@@ -1039,6 +1054,7 @@ def _build_stage_graphs(
     if fsdp_fw.unshard_module is not None:
         unshard_bucketing_pass = _configure_fsdp_bucketing_pass(
             fsdp_bucketing_pass,
+            fsdp_strategy=fsdp_strategy,
             bucket_all_gathers=True,
             bucket_reduce_scatters=False,
             bucket_all_reduces=False,
@@ -1056,6 +1072,7 @@ def _build_stage_graphs(
     if fsdp_bw.reduce_grad_module is not None:
         reduce_grad_bucketing_pass = _configure_fsdp_bucketing_pass(
             fsdp_bucketing_pass,
+            fsdp_strategy=fsdp_strategy,
             bucket_all_gathers=False,
             bucket_reduce_scatters=True,
             bucket_all_reduces=True,

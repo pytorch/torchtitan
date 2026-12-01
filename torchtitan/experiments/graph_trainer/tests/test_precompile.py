@@ -14,6 +14,8 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from torchtitan.distributed import ParallelismContext
+from torchtitan.distributed.sharding_backend import FullyShardBackend
 from torchtitan.experiments.graph_trainer.configs import EpOverlapConfig
 from torchtitan.experiments.graph_trainer.storage import DiskStorageAdapter
 
@@ -303,6 +305,67 @@ class TestConfigFingerprint(unittest.TestCase):
         fp_a = compute_config_fingerprint(model_a, cfg, dims)
         fp_b = compute_config_fingerprint(model_b, cfg, dims)
         self.assertNotEqual(fp_a, fp_b)
+
+    def test_sharding_backend_enters_by_type_not_by_address(self):
+        from torchtitan.experiments.graph_trainer.precompile import (
+            compute_config_fingerprint,
+        )
+
+        class OtherBackend(FullyShardBackend):
+            pass
+
+        def fingerprint(backend):
+            context = ParallelismContext(
+                dp_shard=2,
+                dp_replicate=1,
+                cp=1,
+                tp=1,
+                pp=1,
+                ep=1,
+                world_size=2,
+                enable_sequence_parallel=False,
+                sharding_backend=backend,
+            )
+            return compute_config_fingerprint(
+                _make_stub_model(), _StubCompileConfig(), context
+            )
+
+        self.assertEqual(
+            fingerprint(FullyShardBackend(FullyShardBackend.Config())),
+            fingerprint(FullyShardBackend(FullyShardBackend.Config())),
+        )
+        self.assertNotEqual(
+            fingerprint(FullyShardBackend(FullyShardBackend.Config())),
+            fingerprint(OtherBackend(FullyShardBackend.Config())),
+        )
+
+    def test_flex_shard_placements_enter_the_fingerprint(self):
+        try:
+            import flex_shard
+            from flex_shard.custom_placements import BlockShard, Shard
+        except ImportError:
+            self.skipTest("needs flex_shard")
+        from torchtitan.experiments.graph_trainer.precompile import (
+            compute_config_fingerprint,
+        )
+
+        class Opaque:  # Its default repr holds an address.
+            pass
+
+        model = _make_stub_model(params=[("w", torch.zeros(4, 4))], buffers=[])
+
+        def fingerprint(placement):
+            with patch.object(flex_shard, "get_placements", return_value=(placement,)):
+                return compute_config_fingerprint(
+                    model, _StubCompileConfig(), _StubParallelismContext()
+                )
+
+        # Both split the 4 rows over 2 ranks as 2 + 2, so local shapes are equal.
+        self.assertNotEqual(
+            fingerprint(Shard(0)), fingerprint(BlockShard(blocks_per_rank=(1, 1)))
+        )
+        self.assertEqual(fingerprint(Shard(0)), fingerprint(Shard(0)))
+        self.assertEqual(fingerprint(Opaque()), fingerprint(Opaque()))
 
     def test_parallelism_sensitivity(self):
         from torchtitan.experiments.graph_trainer.precompile import (

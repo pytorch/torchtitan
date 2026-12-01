@@ -587,6 +587,11 @@ class TorchCheckpointingManagerTest(unittest.TestCase):
                     normalized_shape=2, preserve_dtype_params=("weight",)
                 ).build()
                 manager.states[MODEL] = ModelWrapper(model)
+                weight = manager.states[MODEL].cached_state_dict["weight"]
+                weight.global_shape = (4,)
+                weight.global_offsets = ((2,),)
+                weight.local_offsets = ((0,),)
+                weight.local_sizes = ((2,),)
 
                 with mock.patch.object(
                     BackendCheckpointManager.Config,
@@ -600,6 +605,10 @@ class TorchCheckpointingManagerTest(unittest.TestCase):
                 self.assertEqual(torch.int64, saved["step_count"].dtype)
                 self.assertEqual(torch.bool, saved["mask"].dtype)
                 self.assertEqual(torch.float32, saved["norm.weight"].dtype)
+                self.assertEqual(weight.global_shape, saved["weight"].global_shape)
+                self.assertEqual(weight.global_offsets, saved["weight"].global_offsets)
+                self.assertEqual(weight.local_offsets, saved["weight"].local_offsets)
+                self.assertEqual(weight.local_sizes, saved["weight"].local_sizes)
                 manager.close()
 
     def test_last_step_uses_synchronous_manager_and_model_only_payload(self) -> None:

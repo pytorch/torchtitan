@@ -280,30 +280,6 @@ def output_names(gm: fx.GraphModule) -> tuple[str, ...]:
     )
 
 
-def node_closure(values: Iterable[object]) -> set[fx.Node]:
-    """Return all FX nodes needed to compute ``values``.
-
-    Graph output leaves may be FX nodes or Python literals such as ``None``.
-    Literal leaves are ignored because they do not add graph dependencies.
-    """
-
-    closure: set[fx.Node] = set()
-    queue = [value for value in values if isinstance(value, fx.Node)]
-    while queue:
-        node = queue.pop()
-        if node in closure:
-            continue
-        closure.add(node)
-        queue.extend(node.all_input_nodes)
-    return closure
-
-
-def placeholder_dependencies(values: Iterable[object]) -> set[fx.Node]:
-    """Return placeholder nodes in the dependency closure of ``values``."""
-
-    return {node for node in node_closure(values) if node.op == "placeholder"}
-
-
 def node_order(graph: fx.Graph) -> dict[fx.Node, int]:
     """Map each node in ``graph`` to its topological position."""
 

@@ -6,11 +6,15 @@ on:
     paths:
       - 'torchtitan/experiments/graph_trainer/**'
       - '.github/workflows/integration_test_8gpu_graph_trainer_h100.yaml'
+      - '.github/requirements-flex-shard.txt'
+      - '.github/requirements-torchao.txt'
   pull_request:
     types: [labeled, synchronize]
     paths:
       - 'torchtitan/experiments/graph_trainer/**'
       - '.github/workflows/integration_test_8gpu_graph_trainer_h100.yaml'
+      - '.github/requirements-flex-shard.txt'
+      - '.github/requirements-torchao.txt'
   schedule:
     # Runs every 12 hours
     - cron: '0 */12 * * *'
@@ -88,6 +92,9 @@ jobs:
         python -m pip install flash-attn-3 \
           --extra-index-url https://download.pytorch.org/whl/test/cu130
         python -m pip install git+https://github.com/meta-pytorch/autoparallel.git
+        python -m pip install --pre -r .github/requirements-torchao.txt \
+          --index-url ${{ matrix.index-url }}
+        python -m pip install --no-deps -r .github/requirements-flex-shard.txt
 
         mkdir -p "$RUNNER_TEMP/artifacts-to-be-uploaded"
 

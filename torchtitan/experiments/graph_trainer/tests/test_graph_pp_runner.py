@@ -165,7 +165,7 @@ def _build_test_stage_graphs(
         config=types.SimpleNamespace(
             compile=stage.compile_config,
             training=types.SimpleNamespace(disable_accelerator_graphs=False),
-            parallelism=None,
+            parallelism=ParallelismConfig(),
             model=None,
         ),
         compile_graphs=compile_graphs,
