@@ -36,10 +36,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # - docker-image-name: torchtitan-ubuntu-22.04-clang12
-          # - docker-image-name: torchtitan-ubuntu-22.04-clang12
-          #   image-tag-prefix: rl
-          # - docker-image-name: torchtitan-rocm-ubuntu-22.04-clang12
+          - docker-image-name: torchtitan-ubuntu-22.04-clang12
+          - docker-image-name: torchtitan-ubuntu-22.04-clang12
+            image-tag-prefix: rl
+          - docker-image-name: torchtitan-rocm-ubuntu-22.04-clang12
           - docker-image-name: torchtitan-xpu-ubuntu-24.04-py3
     # BuildKit runs out of cluster on the OSDC BuildKit pool, so this runner only
     # streams the (small) .ci/docker context and waits.

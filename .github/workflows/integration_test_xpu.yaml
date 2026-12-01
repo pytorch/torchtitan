@@ -2,7 +2,6 @@ name: Integration Tests (XPU)
 
 on:
   push:
-    branches: [ huxue/xpu-ci ]
     tags:
       - ciflow/xpu/*    
     paths-ignore:
@@ -24,20 +23,6 @@ jobs:
     with:
       gpu-arch: xpu
 
-
-  print-matrix:
-    needs: set-matrix
-    runs-on: ubuntu-latest
-    env:
-      MATRIX: ${{ needs.set-matrix.outputs.matrix }}
-      DOCKER_HASH: ${{ needs.set-matrix.outputs.docker-hash }}
-    steps:
-      - name: Print matrix output
-        run: |
-          echo "Matrix output:"
-          echo "$MATRIX"
-          echo "Docker hash output:"
-          echo "$DOCKER_HASH"
 
   # Real PG 8-GPU integration suite, through the real linux_job_v2.yml@main -
   # same pattern as integration_test_rocm.yaml. docker-image resolves (inside
