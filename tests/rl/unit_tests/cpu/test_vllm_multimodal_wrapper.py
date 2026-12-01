@@ -84,7 +84,7 @@ def test_embed_input_ids_writes_image_embeddings_over_placeholders() -> None:
     assert torch.equal(embeds, expected)
 
 
-def test_forward_pads_the_step_to_a_multiple_of_tp() -> None:
+def test_forward_pads_the_step_for_expert_sequence_parallel() -> None:
     # EP over TP 4: 3 real tokens run the layers as 4 rows; the extra row is dropped after.
     wrapper = object.__new__(VLLMMultimodalModelWrapper)
     layer_input_shapes = []

@@ -399,7 +399,9 @@ class VLLMMultimodalModelWrapper(VLLMModelWrapper, SupportsMultiModal, SupportsM
         """
         assert inputs_embeds is not None and positions is not None
         num_tokens = inputs_embeds.shape[0]
-        inputs_embeds, positions = self._pad_step_to_tp(inputs_embeds, positions)
+        inputs_embeds, positions = self._pad_for_expert_sequence_parallel(
+            inputs_embeds, positions
+        )
         if positions.ndim == 2:
             # TorchTitan's MRoPE takes (num_tokens, 3).
             positions = positions.transpose(0, 1)

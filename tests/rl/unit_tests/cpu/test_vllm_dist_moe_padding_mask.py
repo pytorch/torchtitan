@@ -83,7 +83,7 @@ def test_forward_passes_vllm_padding_mask(forward_context):
     assert kwargs["padding_mask"] is forward_context.is_padding
 
 
-def test_forward_pads_the_step_to_a_multiple_of_tp(forward_context):
+def test_forward_pads_the_step_for_expert_sequence_parallel(forward_context):
     # EP over TP 4: 3 real tokens run as 4 rows; the extra row is padding, dropped after.
     forward_context.is_padding = torch.zeros(3, dtype=torch.bool)
     wrapper = _wrapper(dist_moe=True, tp=4, expert_sequence_parallel_size=4)
