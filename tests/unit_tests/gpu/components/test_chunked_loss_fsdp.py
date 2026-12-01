@@ -29,10 +29,15 @@ class TestChunkedLossFSDP(test_chunked_loss_fsdp.TestChunkedLossFSDP):
 # after forward only under "always". "forward" counts every gather outside
 # autograd, including the chunked loss's unshard before its head passes.
 # With deferred reduction, only the last microbatch reshards after backward.
-# TODO: The deferred llama3 cases count one wasted backward re-gather: on the
-# last microbatch, the first group's backward prefetch targets the previous
-# microbatch's head from a stale post-forward order. Remove it once
-# https://github.com/pytorch/pytorch/pull/200476 lands.
+# TODO(stale prefetch): The deferred llama3 cases count one wasted backward
+# re-gather: on the last microbatch, the first group's backward prefetch
+# targets the previous microbatch's head from a stale post-forward order.
+# Remove it once https://github.com/pytorch/pytorch/pull/200476 lands.
+# TODO(partial_backward): With FSDPModule.partial_backward
+# (https://github.com/pytorch/pytorch/pull/203961), adopted by
+# https://github.com/pytorch/torchtitan/pull/5946, a head group shared with
+# norm stays gathered for the outer backward under "always" too, so the
+# "always" cases lose norm's backward re-gather.
 @pytest.mark.parametrize(
     "recipe, reshard_after_forward, deferred, expected",
     [
@@ -40,15 +45,18 @@ class TestChunkedLossFSDP(test_chunked_loss_fsdp.TestChunkedLossFSDP):
         # backward reuse it, then norm's backward reshards.
         (llama3_debugmodel, "default", False, {"forward": 2}),
         # The head stays gathered from microbatch 0 through microbatch 1, so
-        # one forward gather. The backward gather is the stale prefetch (TODO).
+        # one forward gather. The backward gather is the stale prefetch
+        # (TODO(stale prefetch): backward 0).
         (llama3_debugmodel, "default", True, {"forward": 1, "backward": 1}),
         # Per microbatch: norm's forward gathers and reshards, the loss gathers
-        # again, and norm's backward gathers again after the loss reshards.
+        # again, and norm's backward gathers again after the loss reshards
+        # (TODO(partial_backward): backward 0).
         (llama3_debugmodel, "always", False, {"forward": 4, "backward": 2}),
         # Microbatch 0: norm's forward and the loss gather, and the head stays
         # gathered after backward. Microbatch 1: norm's forward reuses it and
         # reshards, the loss gathers, and backward gathers for norm plus the
-        # stale prefetch (TODO).
+        # stale prefetch (TODO(partial_backward): drops norm's gather;
+        # TODO(stale prefetch): drops the prefetch).
         (llama3_debugmodel, "always", True, {"forward": 3, "backward": 2}),
         # Per microbatch: one gather for tok_embeddings' forward, reused by
         # norm, the loss and backward.
@@ -58,11 +66,13 @@ class TestChunkedLossFSDP(test_chunked_loss_fsdp.TestChunkedLossFSDP):
         # targets it.
         (qwen3_debugmodel, "default", True, {"forward": 1}),
         # Per microbatch: tok_embeddings' forward gathers and reshards, the
-        # loss gathers, and norm's backward gathers after the loss reshards.
+        # loss gathers, and norm's backward gathers after the loss reshards
+        # (TODO(partial_backward): backward 0).
         (qwen3_debugmodel, "always", False, {"forward": 4, "backward": 2}),
         # Microbatch 0: tok_embeddings' forward and the loss gather, and the
         # group stays gathered after backward. Microbatch 1: forward reuses it
-        # and reshards, the loss gathers, and norm's backward gathers.
+        # and reshards, the loss gathers, and norm's backward gathers
+        # (TODO(partial_backward): backward 0).
         (qwen3_debugmodel, "always", True, {"forward": 3, "backward": 1}),
     ],
 )
