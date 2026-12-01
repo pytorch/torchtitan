@@ -560,8 +560,8 @@ class VarlenInnerAttention(InnerAttention, Generic[_VarlenMetadataT]):
 
         out_THV, lse_HT = result
         # TODO: Remove once every torch torchtitan installs includes
-        # pytorch/pytorch#206398; RL still pins an older one
-        # (scripts/install_rl_env.sh). Before it, varlen_attn returned a
+        # pytorch/pytorch#206398; torch 2.15, which the release validation
+        # installs, does not. Before it, varlen_attn returned a
         # non-differentiable lse, so q and k would silently miss the gradient
         # through out_transform.
         if q_THK.requires_grad and not lse_HT.requires_grad:
