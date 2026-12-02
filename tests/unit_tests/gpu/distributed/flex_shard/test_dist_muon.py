@@ -647,18 +647,21 @@ class TestDistMuonInitialExpertStorageContract(DTensorTestBase):
         self.assertTrue(compute_ready_layout.storage_is_compute_ready)
 
 
-class _TwoLayerModel(nn.Module):
+class _CpuOffloadModel(nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self.layers = nn.ModuleList(
-            (nn.Linear(16, 8, bias=False), nn.Linear(8, 16, bias=False))
+            layer
+            for _ in range(4)
+            for layer in (nn.Linear(16, 8, bias=False), nn.Linear(8, 16, bias=False))
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.layers[1](torch.relu(self.layers[0](x)))
+        for layer in self.layers[:-1]:
+            x = torch.relu(layer(x))
+        return self.layers[-1](x)
 
 
-@instantiate_parametrized_tests
 @unittest.skipUnless(torch.cuda.device_count() >= 2, "requires two CUDA devices")
 class TestDistMuonCpuOffload(DTensorTestBase):
     """FSDP2 CPU offload with Newton-Schulz staged onto the accelerator."""
@@ -672,37 +675,28 @@ class TestDistMuonCpuOffload(DTensorTestBase):
         return "cuda"
 
     @with_comms(backend="cpu:gloo,cuda:nccl")
-    @parametrize("offload_prefetch", [False, True])
-    def test_accelerator_ns_device_matches_gpu_resident_run(self, offload_prefetch):
+    def test_accelerator_ns_device_matches_gpu_resident_run(self):
         mesh = init_device_mesh(
             self.device_type, (self.world_size,), mesh_dim_names=("dp_shard",)
         )
         compute_sharding_by_fqn = {
-            # Redistributed to one owner rank.
-            "layers.0.weight": ComputeLayout(
-                shardings_by_mesh_axis={"dp_shard": Owned()},
-                compute_dtype=torch.bfloat16,
-            ),
-            # Compute-ready: each rank's Shard(0) rows are two complete blocks.
-            "layers.1.weight": ComputeLayout(
+            f"layers.{index}.weight": ComputeLayout(
                 shardings_by_mesh_axis={
-                    "dp_shard": BlockShard(dim=0, block_sizes=(4,))
+                    "dp_shard": (
+                        BlockShard(dim=0, block_sizes=(4,)) if index == 6 else Owned()
+                    )
                 },
                 compute_dtype=torch.bfloat16,
-            ),
+            )
+            for index in range(8)
         }
         inputs = torch.randn(
             4, 16, generator=torch.Generator().manual_seed(self.rank)
         ).to(self.device_type)
 
-        def run(
-            *,
-            offload: bool,
-            ns_device: Literal["accelerator"] | None,
-            prefetch: bool = False,
-        ):
+        def run(*, offload: bool, ns_device: Literal["accelerator"] | None):
             torch.manual_seed(0)
-            model = _TwoLayerModel()
+            model = _CpuOffloadModel()
             policy = CPUOffloadPolicy() if offload else OffloadPolicy()
             for module in (*model.layers, model):
                 fully_shard(module, mesh=mesh, offload_policy=policy)
@@ -710,13 +704,20 @@ class TestDistMuonCpuOffload(DTensorTestBase):
             optimizer = DistMuon(
                 [{"params": list(params), "param_names": list(names)}],
                 compute_sharding_by_fqn=compute_sharding_by_fqn,
-                bucket_configs=[BucketConfig(patterns=("layers.*",))],
+                # Six owned matrices exercise staging-slot reuse, followed by
+                # a local-only bucket and another redistribution.
+                bucket_configs=[
+                    BucketConfig(
+                        patterns=tuple(f"layers.{index}.weight" for index in range(6))
+                    ),
+                    BucketConfig(patterns=("layers.6.weight",)),
+                    BucketConfig(patterns=("layers.7.weight",)),
+                ],
                 lr=0.03,
                 weight_decay=0.2,
                 momentum=0.8,
                 ns_steps=2,
                 ns_device=ns_device,
-                offload_prefetch=prefetch,
             )
             ns_devices: list[torch.device] = []
             original = dist_muon_module._compute_muon_direction
@@ -739,7 +740,7 @@ class TestDistMuonCpuOffload(DTensorTestBase):
 
         gpu_params, gpu_optimizer, gpu_ns_devices = run(offload=False, ns_device=None)
         host_params, host_optimizer, host_ns_devices = run(
-            offload=True, ns_device="accelerator", prefetch=offload_prefetch
+            offload=True, ns_device="accelerator"
         )
 
         rank_device = torch.device(self.device_type, self.rank)

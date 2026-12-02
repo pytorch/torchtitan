@@ -22,7 +22,6 @@ from torch.distributed.tensor._utils import _compute_local_shape_and_global_offs
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.optim import Optimizer
 
-from ._ns_offload_prefetch import _NsOffloadPrefetcher
 from ._optimizer_reshard_runtime import _BucketedRedistributionRuntime
 
 from ._optimizer_reshard_schedule import (
@@ -155,13 +154,6 @@ def _initialize_dist_muon(
                 raise ValueError(f"missing compute sharding for Muon parameter {fqn!r}")
 
     tensor_device = optimizer._validate_parameter_storage()
-    prefetcher = None
-    if optimizer._offload_prefetch:
-        if tensor_device.type != "cpu" or optimizer._ns_device is None:
-            raise ValueError(
-                "offload_prefetch requires CPU storage and ns_device='accelerator'"
-            )
-        prefetcher = _NsOffloadPrefetcher(optimizer._ns_device)
     compute_layouts = optimizer._build_parameter_compute_layouts(
         compute_sharding_by_fqn
     )
@@ -180,7 +172,10 @@ def _initialize_dist_muon(
     optimizer._validate_plan_across_ranks()
     optimizer._redistribution_runtime = _BucketedRedistributionRuntime[
         _ParameterComputeLayout
-    ](tensor_device, prefetcher=prefetcher)
+    ](
+        tensor_device,
+        offload_device=optimizer._ns_device if tensor_device.type == "cpu" else None,
+    )
     optimizer._redistribution_runtime.reserve_buffers(
         optimizer._bucket_plans,
         local_tensor_spec=optimizer._local_tensor_spec,
@@ -227,17 +222,9 @@ class DistMuon(Optimizer):
     Momentum, parameters, gradients and redistribution buffers stay where they
     are, so this only changes anything when the parameters live on the host.
 
-    ``offload_prefetch`` overlaps CPU bucket communication with accelerator NS
-    and uses two pinned staging slots to overlap copies within each bucket.
-    It requires CPU parameter storage and ``ns_device="accelerator"``.
-
-    For an existing CPU-offload recipe, select both options in the optimizer::
-
-        DistMuon.Config(..., ns_device="accelerator", offload_prefetch=True)
-
-    Bucket communication overlaps the current compute window. Within that
-    window, two slots pipeline H2D -> NS -> D2H, with each result consumed
-    before its slot is reused.
+    With host storage and accelerator NS, bucket communication automatically
+    overlaps computation, and two pinned staging slots pipeline H2D -> NS ->
+    D2H. Each result is consumed before its slot is reused.
     """
 
     _specs: tuple[_BucketSpec, ...]
@@ -262,10 +249,8 @@ class DistMuon(Optimizer):
         ns_steps: int = 5,
         adjust_lr_fn: str | None = None,
         ns_device: Literal["accelerator"] | None = None,
-        offload_prefetch: bool = False,
     ) -> None:
         self._ns_device = self._resolve_ns_device(ns_device)
-        self._offload_prefetch = offload_prefetch
         defaults = {
             "lr": lr,
             "weight_decay": weight_decay,
@@ -508,7 +493,7 @@ class DistMuon(Optimizer):
             compute_layout.resolved_compute_layout_signature,
             _device_mesh_ranks(compute_layout.param.device_mesh),
             tuple(map(str, compute_layout.param.placements)),
-            self._offload_prefetch,
+            self._ns_device is not None,
             self._group_signature(compute_layout),
         )
 
