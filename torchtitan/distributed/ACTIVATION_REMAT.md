@@ -25,7 +25,8 @@ applied to every transformer block with `config.apply(model)`:
   recomputes every block operation except the regions model code always
   retains with `recompute=False`, such as routing decisions and trailing adds.
 - `DefaultActivationRematConfig` is the trainer's default policy:
-  `save_regions=["*"]` and `recompute_regions=["*routed_experts.w13.*"]`.
+  `save_regions=["*"]` and
+  `recompute_regions=["*routed_experts.w13.*", "*.tp_gather"]`.
   Its regions may change as measurements improve; use `ActivationRematConfig`
   with explicit regions for a fixed policy. It retains every
   model-declared region except the routed-expert `w13` grouped projection, and
@@ -34,8 +35,12 @@ applied to every transformer block with `config.apply(model)`:
   saved: its saved input is the activation output, which replay rebuilds
   anyway, so recomputing it would cost time without freeing memory. EP
   token-dispatcher communication regions stay retained, as the former policy
-  saved all-to-all outputs. A model that declares no regions gets full
-  recomputation under this policy.
+  saved all-to-all outputs. The tensor-parallel input gathers are recomputed:
+  under sequence parallelism a saved gather keeps the full-sequence input of
+  the projections that follow it, TP times the shard, while a recomputed one
+  keeps the shard and re-gathers it in backward (one exposed all-gather per
+  gathered input under synchronous TP). A model that declares no regions gets
+  full recomputation under this policy.
 
 The former operator-level SelectiveAC policy and its
 `force_recompute_mm_shapes_by_fqns` option have been removed. Use

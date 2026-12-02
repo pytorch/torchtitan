@@ -344,7 +344,7 @@ class FullActivationRematConfig(ActivationRematConfig):
 
 
 _DEFAULT_SAVE_REGIONS = ["*"]
-_DEFAULT_RECOMPUTE_REGIONS = ["*routed_experts.w13.*"]
+_DEFAULT_RECOMPUTE_REGIONS = ["*routed_experts.w13.*", "*.tp_gather"]
 
 
 @dataclass(kw_only=True, slots=True)
@@ -353,8 +353,15 @@ class DefaultActivationRematConfig(ActivationRematConfig):
 
     Saves every model-declared region except the routed-expert ``w13`` grouped
     projection, whose saved activations scale with top-k and dominate MoE
-    activation memory. It balances step time and memory for current MoE
-    models and equals saving every region for dense models. Its regions may
+    activation memory, and the tensor-parallel input gathers ``*.tp_gather``.
+    Under sequence parallelism a saved gather keeps the full-sequence input
+    of the projections that follow it, TP times the sequence shard it was
+    gathered from; recomputing it keeps only the shard and re-gathers it in
+    backward for the weight gradients, so TP cuts activation memory by its
+    degree like CP does. Without sequence parallelism the gather is a forward
+    no-op and recomputing it costs nothing. It balances step time and memory
+    for current MoE models and equals saving every region for dense models
+    without TP. Its regions may
     change as measurements improve; use ``ActivationRematConfig`` with
     explicit regions for a fixed policy. ``w2`` stays saved: its saved input is the activation
     output, which replay rebuilds anyway, so recomputing ``w2`` would cost time
