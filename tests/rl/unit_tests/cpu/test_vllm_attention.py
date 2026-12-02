@@ -28,12 +28,14 @@ from vllm.v1.worker.utils import select_common_block_size
         ("FA3", (9, 0), False, 16),
         ("FA4", (10, 0), True, 16),
         ("FA4", (12, 0), False, 16),
+        (None, (8, 0), False, 256),
     ],
 )
 def test_kv_page_size_follows_flash_impl(
     backend, flash_impl, capability, batch_invariant, page_size
 ):
-    """FA4 on SM100/SM103 gets 128-token pages, except in batch-invariant mode; the rest keep 16."""
+    """FA4 on SM100/SM103 gets 128-token pages, except in batch-invariant mode; FA2 needs
+    multiples of 256; the rest keep 16."""
     with (
         patch.object(
             vllm_attention, "get_cuda_flash_attention_impl", return_value=flash_impl

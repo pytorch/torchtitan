@@ -42,11 +42,15 @@ from torchtitan.tools.utils import (
 
 
 class _FlashAttentionPageSize:
-    """Pick the KV kernel page size for FA4 and FA3.
+    """Pick the KV kernel page size for each FlashAttention version.
 
         FA4 on SM100/SM103:  128 tokens, or 16 if batch-invariant
         FA3 (SM90):          vLLM's default (usually the whole KV block), or 16 if batch-invariant
+        FA2 (no FA3/FA4):    a multiple of 256 tokens, as torch's FA2 requires for paged K/V
         other GPUs:          vLLM's default (e.g. SM120, which runs FA4's SM80 kernel)
+
+    vLLM picks the KV cache block size from these sizes (e.g. 256 on SM80) unless the
+    engine sets one.
 
     On SM100/SM103, FA4 loads prefill K/V with one bulk copy (TMA) only when a page
     holds exactly one 128-key tile, and decodes one token per sequence on its SwapAB
@@ -84,6 +88,8 @@ class _FlashAttentionPageSize:
         cls, kv_cache_spec: KVCacheSpec | None = None
     ) -> list[int | MultipleOf]:
         flash_impl = get_cuda_flash_attention_impl()
+        if flash_impl is None:
+            return [MultipleOf(256)]
         if flash_impl == "FA4" and torch.cuda.get_device_capability()[0] == 10:
             return [16] if is_in_batch_invariant_mode() else [128]
         if flash_impl == "FA3" and is_in_batch_invariant_mode():
