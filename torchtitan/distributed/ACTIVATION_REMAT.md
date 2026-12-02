@@ -305,11 +305,13 @@ communication regions:
   their source ranks. It then gathers each token's rows in router order
   and sums the score-weighted outputs in FP32 before casting to the input dtype.
 - For DeepEP and HybridEP, `ep_communication` controls replay of
-  `ep_communication.dispatch`. DeepEP uses a deterministic buffer that
-  sorts each dispatch when replay is enabled. HybridEP preserves token
-  order with prefix scans and applies the same replay policy to combine. DeepEP
-  [always saves `ep_communication.combine`](../models/common/moe/ROUTER_SCORE_ABSORPTION.md#checkpoint-dependencies),
-  even with `FullActivationRematConfig`.
+  `ep_communication.dispatch` only. Both dispatchers always save
+  `ep_communication.combine`, including local unpermutation. Backward
+  reuses the forward dispatch handle. To preserve token order during replay,
+  DeepEP uses a deterministic buffer that sorts each dispatch. HybridEP
+  derives token positions from prefix scans. See
+  [router-score absorption](../models/common/moe/ROUTER_SCORE_ABSORPTION.md#checkpoint-dependencies)
+  for W2 replay conditions.
 - Shared-expert linear regions. The shared `w2.tp_reduce` region is the
   `Partial -> Shard(0)` reduce-scatter when sequence parallelism is enabled;
   save it together with `w2.linear`.
