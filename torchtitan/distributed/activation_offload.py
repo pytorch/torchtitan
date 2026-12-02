@@ -197,7 +197,9 @@ class _OffloadedStorage:
         if self.dequantized is None:
             assert self.device_tensor is not None and self.scales is not None
             dequantized = torch.empty(
-                self.float8.numel, dtype=self.float8.dtype, device="cuda"
+                self.float8.numel,
+                dtype=self.float8.dtype,
+                device=self.device_tensor.device,
             )
             _dequantize_float8(
                 self.device_tensor.view(_FLOAT8_DTYPE), self.scales, dequantized
@@ -398,6 +400,9 @@ class ActivationOffloader:
         # One stream per copy direction: one microbatch's offload and
         # another's reload can run at once (sharing host bandwidth, see
         # ACTIVATION_OFFLOAD.md), and a reload never queues behind an offload.
+        accelerator = torch.accelerator.current_accelerator()
+        assert accelerator is not None
+        self._device_type = accelerator.type
         offloads = remat_config.offloads_activations
         self._offload_stream = torch.cuda.Stream() if offloads else None
         self._reload_stream = torch.cuda.Stream() if offloads else None
@@ -633,7 +638,7 @@ class ActivationOffloader:
             "across transformer blocks"
         )
         kind = info.kind
-        if type(tensor) is not torch.Tensor or tensor.device.type != "cuda":
+        if type(tensor) is not torch.Tensor or tensor.device.type != self._device_type:
             # A subclass parameter (FSDP2's unsharded MXFP8 weight) is a weight,
             # not a retained activation: all its storages are parameter storages.
             if _storages(tensor).issubset(group.parameter_storages):
@@ -931,16 +936,18 @@ class ActivationOffloader:
         # stream waits on the compute stream, which orders the copy after this
         # allocation and after FSDP2's copy-out (see _prefetch_on_grad).
         if offloaded.float8 is None:
-            device_tensor = torch.empty_like(host_buffer, device="cuda")
+            device_tensor = torch.empty_like(host_buffer, device=self._device_type)
             parts = [(device_tensor, host_buffer)]
         else:
             num_blocks = (
                 offloaded.float8.numel + _FLOAT8_BLOCK_SIZE - 1
             ) // _FLOAT8_BLOCK_SIZE
             data_nbytes = num_blocks * _FLOAT8_BLOCK_SIZE
-            device_tensor = torch.empty(data_nbytes, dtype=torch.uint8, device="cuda")
+            device_tensor = torch.empty(
+                data_nbytes, dtype=torch.uint8, device=self._device_type
+            )
             offloaded.scales = torch.empty(
-                num_blocks, dtype=torch.float32, device="cuda"
+                num_blocks, dtype=torch.float32, device=self._device_type
             )
             parts = [
                 (device_tensor, host_buffer[:data_nbytes]),

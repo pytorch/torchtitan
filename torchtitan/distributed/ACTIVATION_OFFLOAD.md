@@ -147,10 +147,12 @@ Offloading copies both into one pinned buffer.
 
 The bf16 storage is freed when the block's forward returns. The first
 `unpack` of a storage dequantizes it, and its other views share the result.
-FP8 on GPU needs no extra streams or pinned memory. The quantize and
-dequantize kernels are `torch.compile`d and need a CUDA GPU with SM89 or newer
-(Triton has no `float8_e4m3fn` conversion before that); `apply` raises on
-older GPUs, ROCm and other accelerators. Only bf16 and fp16 tensors are
+FP8 on GPU needs no extra streams or pinned memory, so unlike offloading it
+is not limited to CUDA: the quantize and dequantize kernels are
+`torch.compile`d and need `float8_e4m3fn` support. On CUDA that means SM89 or
+newer (Triton has no `float8_e4m3fn` conversion before that); `apply` raises
+on older GPUs and on ROCm, which is not verified (MI300's native FP8 is
+`float8_e4m3fnuz`). Only bf16 and fp16 tensors are
 stored in FP8; others are kept as they are: fp32 tensors such as the
 attention log-sum-exp (in FP8 it made a Llama 3 run diverge), integer routing
 data, and the MXFP8 inputs `MXFP8Linear` already saves. The first-forward
