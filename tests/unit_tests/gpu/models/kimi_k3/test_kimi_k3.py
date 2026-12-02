@@ -4,7 +4,9 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import re
 import unittest
+from collections import Counter
 from dataclasses import replace
 from functools import partial
 
@@ -31,7 +33,9 @@ from torchtitan.models.kimi_k3.state_dict_adapter import KimiK3StateDictAdapter
 from torchtitan_recipes.models.kimi_k3 import dist_muon_optimizer
 
 
-def _small_model_config(*, attn_backend: str = "flex") -> KimiK3Model.Config:
+def _small_model_config(
+    *, attn_backend: str = "flex", num_experts: int = 2
+) -> KimiK3Model.Config:
     """Build a reduced KDA+MLA, dense+MoE, multimodal Kimi K3 config."""
     dim = 64
     return kimi_k3_config(
@@ -54,7 +58,7 @@ def _small_model_config(*, attn_backend: str = "flex") -> KimiK3Model.Config:
         dense_hidden_dim=128,
         latent_dim=32,
         expert_hidden_dim=32,
-        num_experts=2,
+        num_experts=num_experts,
         top_k=1,
         num_shared_experts=1,
         vision_encoder=vision_encoder_config(
@@ -140,12 +144,12 @@ class TestKimiK3(unittest.TestCase):
 
     def test_dist_muon_config_uses_native_grouped_linear_fqns(self):
         """DistMuon buckets reference the native routed W13 and W2 parameters."""
-        model_config = _small_model_config()
+        model_config = _small_model_config(num_experts=4)
         optimizer = dist_muon_optimizer(
             model_config,
             muon_lr=1e-3,
             adamw_lr=1e-3,
-            parallelism=ParallelismConfig(),
+            parallelism=ParallelismConfig(data_parallel_shard_degree=3),
         )
         muon_config = next(
             config
@@ -156,6 +160,14 @@ class TestKimiK3(unittest.TestCase):
         with torch.device("meta"):
             model = model_config.build()
         parameter_names = dict(model.named_parameters()).keys()
+        self.assertEqual(
+            Counter(
+                fqn for bucket in muon_config.bucket_configs for fqn in bucket.patterns
+            ),
+            Counter(
+                fqn for fqn in parameter_names if re.search(muon_config.pattern, fqn)
+            ),
+        )
         self.assertTrue(compute_layouts.keys() <= parameter_names)
         for fqn in compute_layouts:
             self.assertRegex(fqn, muon_config.pattern)

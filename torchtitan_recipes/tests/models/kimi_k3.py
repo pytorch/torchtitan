@@ -7,6 +7,7 @@
 """Kimi K3 model configurations used by tests."""
 
 from dataclasses import dataclass, replace
+from typing import cast
 
 from torchtitan.components.data import GrainDataLoader, SingleDatasetConfig
 from torchtitan.components.data.multimodal.mm_collator import MultiModalCollator
@@ -31,11 +32,12 @@ from torchtitan.models.kimi_k3 import (
     KIMI_K3_SPECIAL_TOKENS,
     KIMI_K3_VISION_PROCESSOR_KWARGS,
 )
+from torchtitan.models.kimi_k3.model import KimiK3Model
 from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.trainer import Trainer
 
 from torchtitan_recipes.dist_moe import dist_moe_runtime_config, require_dist_moe
-from torchtitan_recipes.models.kimi_k3 import dist_muon_optimizer
+from torchtitan_recipes.models.kimi_k3 import _dist_muon_buckets, dist_muon_optimizer
 from torchtitan_recipes.tests.models.kimi_k2_7 import (
     _align_dist_muon_expert_compute_layouts,
 )
@@ -140,10 +142,26 @@ def kimi_k3_debugmodel_dist_moe_mxfp8(
 class _KimiK3TrainerConfig(Trainer.Config):
     def __post_init__(self) -> None:
         Trainer.Config.__post_init__(self)
+        original = self.optim.optimizer
         self.optim.optimizer = _align_dist_muon_expert_compute_layouts(
-            self.optim.optimizer,
+            original,
             parallelism=self.parallelism,
         )
+        # Rebind recipe defaults after an EP override. User-defined buckets
+        # may have their own order, patterns and explicit communication meshes.
+        ep_enabled = self.parallelism.expert_parallel_degree > 1
+        for old, new in zip(
+            original.optimizers, self.optim.optimizer.optimizers, strict=True
+        ):
+            if new is not old and isinstance(new, DistMuon.Config):
+                fqns = new.compute_sharding_by_fqn
+                num_layers = len(cast(KimiK3Model.Config, self.model).layers)
+                if tuple(new.bucket_configs) == _dist_muon_buckets(
+                    fqns, num_layers, ep_enabled=not ep_enabled
+                ):
+                    new.bucket_configs = _dist_muon_buckets(
+                        fqns, num_layers, ep_enabled=ep_enabled
+                    )
         # TODO(#3353): Support TP-produced _StridedShard layouts in DistMuon.
         uses_dist_muon = any(
             isinstance(config, DistMuon.Config)

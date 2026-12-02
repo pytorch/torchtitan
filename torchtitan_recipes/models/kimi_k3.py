@@ -7,6 +7,7 @@
 """Full-scale text-only Kimi K3 MXFP8 recipe and shared optimizer policy."""
 
 import os
+from collections.abc import Collection
 from dataclasses import replace
 from typing import cast
 
@@ -92,6 +93,35 @@ def _per_expert_compute_layout(parallelism: ParallelismConfig) -> ComputeLayout:
     )
 
 
+def _dist_muon_buckets(
+    fqns: Collection[str], num_layers: int, *, ep_enabled: bool
+) -> tuple[BucketConfig, ...]:
+    # With EP, routed experts may redistribute over a different process group.
+    # Keep the existing dense and expert windows on that topology.
+    # The leading dense FFN can share movable work with the first MoE pair.
+    first_size = min(1 if ep_enabled else 3, num_layers)
+    windows = [range(first_size)] + [
+        range(start, min(start + 2, num_layers))
+        for start in range(first_size, num_layers, 2)
+    ]
+    buckets = []
+    for window in windows:
+        name = "layers." + "-".join(map(str, window))
+        prefixes = tuple(f"layers.{i}." for i in window)
+        patterns = tuple(fqn for fqn in fqns if fqn.startswith(prefixes))
+        if not ep_enabled:
+            buckets.append(BucketConfig(name=name, patterns=patterns))
+        else:
+            dense = tuple(fqn for fqn in patterns if ".routed_experts." not in fqn)
+            routed = tuple(fqn for fqn in patterns if ".routed_experts." in fqn)
+            buckets.append(BucketConfig(name=name, patterns=dense))
+            if routed:
+                buckets.append(
+                    BucketConfig(name=f"{name}.routed-experts", patterns=routed)
+                )
+    return tuple(buckets)
+
+
 def dist_muon_optimizer(
     model_config: KimiK3Model.Config,
     *,
@@ -173,7 +203,6 @@ def dist_muon_optimizer(
     }
 
     compute_sharding_by_fqn: dict[str, ComputeLayout] = {}
-    routed_fqns_per_layer, non_routed_fqns_per_layer = [], []
     for layer_id, layer in enumerate(model_config.layers):
         attention_table = (
             attention_shardings
@@ -185,66 +214,16 @@ def dist_muon_optimizer(
             if isinstance(layer.feed_forward, DenseFeedForward.Config)
             else moe_shardings
         )
-        layer_shardings = {
-            f"layers.{layer_id}.{module}.{name}.weight": layout
-            for module, table in (
-                ("attention", attention_table),
-                ("feed_forward", feed_forward_table),
-            )
-            for name, layout in table.items()
-        }
-        compute_sharding_by_fqn |= layer_shardings
-        routed_fqns_per_layer.append(
-            [fqn for fqn, layout in layer_shardings.items() if layout is per_expert]
+        compute_sharding_by_fqn.update(
+            {
+                f"layers.{layer_id}.{module}.{name}.weight": layout
+                for module, table in (
+                    ("attention", attention_table),
+                    ("feed_forward", feed_forward_table),
+                )
+                for name, layout in table.items()
+            }
         )
-        non_routed_fqns_per_layer.append(
-            [fqn for fqn, layout in layer_shardings.items() if layout is not per_expert]
-        )
-
-    fsdp_size = parallelism.data_parallel_shard_degree
-    expert_counts = [
-        layer.feed_forward.num_experts
-        for layer in model_config.layers
-        if isinstance(layer.feed_forward, MoE.Config)
-    ]
-    # In plain FSDP, routed experts stay local when they are sharded over the
-    # expert dimension. Include uneven local work in the same bucket so the
-    # planner can place redistributed work around it and prefetch the next bucket.
-    combine_buckets = (
-        not extra_full_attention_block_sizes
-        and 1 < fsdp_size <= min(expert_counts, default=0)
-        and parallelism.expert_parallel_degree == 1
-        and parallelism.data_parallel_replicate_degree == 1
-        and parallelism.tensor_parallel_degree == 1
-        and parallelism.context_parallel_degree == 1
-        and parallelism.pipeline_parallel_degree == 1
-        and not parallelism.fsdp_enable_cpu_offloading
-        and any(count % fsdp_size for count in expert_counts)
-    )
-
-    # Give the large, movable dense projections more room for placement by
-    # including them with the first pair. Keep subsequent windows to two layers.
-    num_layers = len(model_config.layers)
-    first_bucket_size = min(3 if combine_buckets else 1, num_layers)
-    bucket_layer_ids = [list(range(first_bucket_size))] + [
-        list(range(first, min(first + 2, num_layers)))
-        for first in range(first_bucket_size, num_layers, 2)
-    ]
-    bucket_configs = []
-    for layer_ids in bucket_layer_ids:
-        name = "layers." + "-".join(map(str, layer_ids))
-        non_routed = tuple(f for i in layer_ids for f in non_routed_fqns_per_layer[i])
-        routed = tuple(f for i in layer_ids for f in routed_fqns_per_layer[i])
-        bucket_configs.append(
-            BucketConfig(
-                name=name,
-                patterns=non_routed + routed if combine_buckets else non_routed,
-            )
-        )
-        if routed and not combine_buckets:
-            bucket_configs.append(
-                BucketConfig(name=f"{name}.routed-experts", patterns=routed)
-            )
 
     # Muon is designed for matrix parameters; AdamW handles non-matrix
     # parameters (RMSNorm, embeddings, LM head, biases, A_log, dt_bias, the
@@ -266,7 +245,11 @@ def dist_muon_optimizer(
         optimizers=[
             DistMuon.Config(
                 pattern=muon_pattern,
-                bucket_configs=tuple(bucket_configs),
+                bucket_configs=_dist_muon_buckets(
+                    compute_sharding_by_fqn,
+                    len(model_config.layers),
+                    ep_enabled=parallelism.expert_parallel_degree > 1,
+                ),
                 compute_sharding_by_fqn=compute_sharding_by_fqn,
                 lr=muon_lr,
                 weight_decay=0.1,
