@@ -408,7 +408,22 @@ class TestChunkedLossFSDP(DTensorTestBase):
                                 raise RuntimeError(
                                     "Chunked loss changed the caller's FSDP policy"
                                 )
-                            loss.backward()
+                            with patch.object(
+                                dist, "all_gather_single", wraps=dist.all_gather_single
+                            ) as all_gather:
+                                loss.backward()
+                            # Only projection is gathered: the head stays
+                            # unsharded from the chunked loss through backward.
+                            # TODO: Drop the stale backward prefetch of the
+                            # grouped head once
+                            # https://github.com/pytorch/pytorch/pull/200476 lands.
+                            stale_prefetch = layout == "grouped" and deferred and final
+                            expected_gathers = 0 if frozen else 1 + stale_prefetch
+                            if all_gather.call_count != expected_gathers:
+                                raise RuntimeError(
+                                    f"Expected {expected_gathers} backward all-gathers, "
+                                    f"got {all_gather.call_count}"
+                                )
                             expected_loss = (
                                 torch.nn.functional.cross_entropy(
                                     reference.lm_head(reference(inputs)),
