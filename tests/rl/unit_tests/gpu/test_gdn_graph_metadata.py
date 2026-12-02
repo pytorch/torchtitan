@@ -347,6 +347,67 @@ def test_update_block_table_matches_build(step, mode):
         assert other.query_start_loc.tolist() == [0, 1, 2, num_tokens]
 
 
+def test_update_block_table_stages_packed_buffers_of_a_dummy_run():
+    """At DP>1 a FULL dummy run can replay a mixed graph with one-token requests.
+
+    vLLM pads the 2-token mixed graph's dummy to 2 requests of one token, so the
+    builders see max_query_len 1 and build single-token metadata. The graph was
+    captured on the packed path and reads every group's packed buffers.
+    """
+    config = VllmConfig()
+    config.compilation_config = CompilationConfig(
+        mode=CompilationMode.NONE,
+        cudagraph_mode=CUDAGraphMode.FULL,
+        prefill_cudagraph_capture_token_sizes=[1, 2, 4, 8],
+        decode_cudagraph_capture_request_sizes=[1, 2],
+        max_cudagraph_capture_size=8,
+        cudagraph_num_of_warmups=1,
+    )
+    config.scheduler_config = SchedulerConfig(
+        max_model_len=16,
+        max_num_seqs=2,
+        max_num_batched_tokens=8,
+        is_encoder_decoder=False,
+    )
+    spec = MambaSpec(
+        block_size=8,
+        shapes=((3, 512), (2, 128, 128)),
+        dtypes=(torch.bfloat16, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    first, other = (
+        TorchTitanLinearAttentionMetadataBuilder(spec, [], config, torch.device("cpu"))
+        for _ in range(2)
+    )
+    offsets = torch.tensor([0, 1, 2], dtype=torch.int32)
+    # vLLM's dummy runs read zeroed block tables.
+    dummy_table = torch.zeros(2, 2, dtype=torch.int32)
+    common = CommonAttentionMetadata(
+        query_start_loc=offsets,
+        query_start_loc_cpu=offsets,
+        seq_lens=torch.tensor([1, 1], dtype=torch.int32),
+        num_reqs=2,
+        num_actual_tokens=2,
+        max_query_len=1,
+        max_seq_len=1,
+        block_table_tensor=dummy_table,
+        slot_mapping=torch.zeros(2, dtype=torch.int64),
+    )
+    other.build_for_cudagraph_capture(common)
+    # Stale offsets from an earlier step.
+    other.query_start_loc.fill_(-1)
+    other.prefill_query_start_loc.fill_(-1)
+
+    dummy = first.build_for_cudagraph_capture(common)
+    updated = other.update_block_table(dummy, dummy_table, common.slot_mapping)
+
+    assert dummy.execution_path is LinearAttentionExecutionPath.SINGLE_TOKEN
+    assert updated.execution_path is LinearAttentionExecutionPath.SINGLE_TOKEN
+    # The 2-token packed graph reads 2 requests' offsets plus the null interval.
+    assert other.query_start_loc[:4].tolist() == [0, 1, 2, 2]
+    assert torch.equal(other.prefill_query_start_loc, first.prefill_query_start_loc)
+
+
 @pytest.mark.parametrize("decode", [False, True])
 def test_forward_respects_prepared_extent_and_decode_padding(monkeypatch, decode):
     layer = gdn.VLLMInnerGDN.__new__(gdn.VLLMInnerGDN)

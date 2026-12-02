@@ -48,6 +48,10 @@ class TorchTitanLinearAttentionMetadata(GDNAttentionMetadata):
     # Read by packed steps only: the decode requests' slots for the decode kernel;
     # the chunk kernel reads the inherited prefill_* fields (see `_stage_decode_split`).
     decode_state_indices: torch.Tensor | None = None
+    # The packed path's query offsets, set when the build staged the packed buffers:
+    # a packed step, or a FULL capture or dummy build (stage_packed), whose own path
+    # can be single-token. ``update_block_table`` stages them in the next group.
+    packed_query_start_loc: torch.Tensor | None = None
 
 
 def get_linear_attention_metadata(
@@ -297,6 +301,7 @@ class TorchTitanLinearAttentionMetadataBuilder(
             decode_state_indices=self.decode_state_indices[:capacity],
             prefill_query_start_loc=prefill_query_start_loc,
             prefill_state_indices=self.prefill_state_indices[: capacity + 1],
+            packed_query_start_loc=self.query_start_loc[: capacity + 2],
         )
 
     def update_block_table(
@@ -315,16 +320,24 @@ class TorchTitanLinearAttentionMetadataBuilder(
         self._stage_state_indices(blk_table, metadata.state_block_column)
         extent = metadata.has_initial_state.shape[0]
         self.has_initial_state[:extent].copy_(metadata.has_initial_state)
-        # Single-token metadata runs eager or replays decode graphs, both reading the
-        # static decode offsets, so only the packed path copies the query offsets.
-        query_start_loc = self.decode_query_start_loc[: extent + 1]
+        # Stage the packed buffers whenever the first group did. A FULL dummy run of
+        # one-token requests builds single-token metadata, but at DP>1 it can replay
+        # a mixed graph, which reads them.
         decode_split = {}
-        if metadata.execution_path is LinearAttentionExecutionPath.PACKED:
-            query_start_loc = self.query_start_loc[: extent + 1]
-            query_start_loc.copy_(metadata.non_spec_query_start_loc)
+        if metadata.packed_query_start_loc is not None:
+            self.query_start_loc[: metadata.packed_query_start_loc.shape[0]].copy_(
+                metadata.packed_query_start_loc
+            )
             decode_split = self._stage_decode_split(
                 metadata.num_decodes, metadata.decode_state_indices.shape[0]
             )
+        # Single-token metadata runs eager or replays decode graphs, both reading the
+        # static decode offsets.
+        query_start_loc = (
+            self.query_start_loc[: extent + 1]
+            if metadata.execution_path is LinearAttentionExecutionPath.PACKED
+            else self.decode_query_start_loc[: extent + 1]
+        )
         return replace(
             metadata,
             non_spec_query_start_loc=query_start_loc,
