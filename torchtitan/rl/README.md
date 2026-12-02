@@ -100,7 +100,7 @@ The package is organized by responsibility and dependency boundary:
 - `routing/` contains request routing across and within generators.
 - `transport/` contains data movement between actors: `ModelStateDictTransport`
   (`model_state_dict.py`), which moves the trainer's model state dict to the
-  generators, and `RDMAMicrobatch` (`rdma_microbatch.py`), the interface the
+  generators, and `RDMAMicrobatch` (`rdma_microbatch.py`), which the
   batcher and trainer use to move microbatches over RDMA.
 - `actors/` contains the `ActorSystem` interface (`system.py`), which places
   the services on processes and is selected by `Controller.Config.actor_system`,

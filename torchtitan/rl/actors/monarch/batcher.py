@@ -87,6 +87,6 @@ class BatcherActor(Actor, _BatcherActorEndpoints, Batcher):
             **other_init_kwargs,  # see `_BatcherActorEndpoints.__init__`
         )
         await batcher.add_group.call_one(rollout_group=group0)  # -> (None, True)
-        await batcher.add_group.call_one(rollout_group=group1)  # -> (batch of TransportRDMAMicrobatches, True)
+        await batcher.add_group.call_one(rollout_group=group1)  # -> (batch of RDMAMicrobatches, True)
         batcher.maybe_release_oldest_batch.broadcast()  # once every trainer rank has read group1's batch
     """

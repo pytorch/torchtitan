@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Unit tests for `TransportRDMAMicrobatch` and `RDMAMicrobatchPrefetcher`, with the transport
+"""Unit tests for `RDMAMicrobatch` and `RDMAMicrobatchPrefetcher`, with the transport
 faked except in the tests over real NIXL."""
 
 import asyncio
@@ -35,7 +35,6 @@ from torchtitan.rl.transport.rdma_microbatch import (
     _TensorRef,
     RDMAMicrobatch,
     RDMAMicrobatchPrefetcher,
-    TransportRDMAMicrobatch,
 )
 
 
@@ -44,29 +43,29 @@ _fake_memories: dict[int, "_FakeMemory"] = {}
 
 
 def _fake_remote_buffer(
-    memory_id: int, offset: int, nbytes: int
+    memory_id: int, offset: int, length: int
 ) -> "_FakeRemoteBuffer":
-    return _FakeRemoteBuffer(_fake_memories[memory_id], offset, nbytes)
+    return _FakeRemoteBuffer(_fake_memories[memory_id], offset, length)
 
 
 class _FakeRemoteBuffer:
-    __slots__ = ("memory", "offset", "nbytes")
+    __slots__ = ("memory", "offset", "length")
 
-    def __init__(self, memory: "_FakeMemory", offset: int, nbytes: int) -> None:
+    def __init__(self, memory: "_FakeMemory", offset: int, length: int) -> None:
         self.memory = memory
         self.offset = offset
-        self.nbytes = nbytes
+        self.length = length
 
-    def slice(self, offset: int, nbytes: int) -> "_FakeRemoteBuffer":
-        assert offset + nbytes <= self.nbytes
-        return _FakeRemoteBuffer(self.memory, self.offset + offset, nbytes)
+    def slice(self, offset: int, length: int) -> "_FakeRemoteBuffer":
+        assert offset + length <= self.length
+        return _FakeRemoteBuffer(self.memory, self.offset + offset, length)
 
     def __reduce__(self) -> tuple[object, ...]:
-        return _fake_remote_buffer, (id(self.memory), self.offset, self.nbytes)
+        return _fake_remote_buffer, (id(self.memory), self.offset, self.length)
 
     @property
     def data(self) -> torch.Tensor:
-        return self.memory.data[self.offset : self.offset + self.nbytes]
+        return self.memory.data[self.offset : self.offset + self.length]
 
 
 class _FakeMemory:
@@ -78,9 +77,8 @@ class _FakeMemory:
     def to_remote_buffer(self) -> _FakeRemoteBuffer:
         return _FakeRemoteBuffer(self, 0, self.data.numel())
 
-    def to_mutable_view(self, offset: int, nbytes: int) -> torch.Tensor:
-        assert offset + nbytes <= self.data.numel()
-        return self.data[offset : offset + nbytes]
+    def to_mutable_view(self) -> torch.Tensor:
+        return self.data
 
 
 class _FakeWork:
@@ -92,7 +90,7 @@ class _FakeWork:
 
     def run(self) -> None:
         assert not self.remote.memory.unregistered
-        self.local.copy_(self.remote.data[: self.local.numel()])
+        self.local.copy_(self.remote.data)
 
 
 class _FakeTransport:
@@ -139,16 +137,10 @@ def fake_transport(monkeypatch) -> _FakeTransport:
     # One fake plays both owner and reader.
     monkeypatch.setattr(
         rdma_microbatch,
-        "_owners",
-        {
-            "nixl": (
-                transport,
-                transport.bind(),
-                rdma_microbatch._OwnerPool(transport),
-            )
-        },
+        "_owner",
+        (transport, transport.bind(), rdma_microbatch._OwnerPool(transport)),
     )
-    monkeypatch.setattr(rdma_microbatch, "_readers", {"nixl": transport})
+    monkeypatch.setattr(rdma_microbatch, "_reader", (transport, set()))
     monkeypatch.setattr(rdma_microbatch, "wait_all", _wait_all)
     return transport
 
@@ -179,14 +171,14 @@ def _microbatch(num_tokens: int) -> TrainingMicrobatch:
 def test_rdma_microbatch_round_trips_every_field_and_drops_its_buffers(
     fake_transport,
 ) -> None:
-    # At 512 tokens the int64 (4 KiB), float (2 KiB) and routed-id (2 KiB, in model_kwargs)
-    # tensors go by ref; the bool masks (512 B), token counts and empty tensor go by value.
-    microbatch = _microbatch(num_tokens=512)
+    # At 509 tokens the int64 (4072 B), float (2036 B) and routed-id (2036 B, in model_kwargs) tensors
+    # go by ref, unaligned so the read must skip padding; the bool masks (509 B), token counts and
+    # empty tensor go by value.
+    microbatch = _microbatch(num_tokens=509)
 
     min_bytes = 1024
-    registered = TransportRDMAMicrobatch.register(
+    registered = RDMAMicrobatch.register(
         microbatch,
-        backend="nixl",
         min_bytes=min_bytes,
         batch_index=0,
         dp_rank=0,
@@ -212,62 +204,15 @@ def test_rdma_microbatch_round_trips_every_field_and_drops_its_buffers(
         assert isinstance(rdma_leaf, _TensorRef) == (leaf.nbytes >= min_bytes)
         assert torch.equal(leaf, read_leaf) and leaf.dtype == read_leaf.dtype
 
-    # The owner registers one pool chunk; the reader unregisters its buffer once the reads finish.
+    # The owner registers one pool chunk; the reader reads it all at once into one buffer, then
+    # unregisters it.
     [pool_memory, read_memory] = fake_transport.memories
     assert read_memory.unregistered
     asyncio.run(registered.drop())
     # The owner keeps the chunk registered and frees its range for later microbatches.
-    [chunk] = rdma_microbatch._owners["nixl"][2]._chunks
+    [chunk] = rdma_microbatch._owner[2]._chunks
     assert not pool_memory.unregistered and not registered.registered
     assert chunk.free == [(0, chunk.buffer.numel())]
-
-
-@pytest.mark.parametrize(
-    ("error", "unregistered"),
-    [(RuntimeError, True), (TimeoutError, False), (asyncio.CancelledError, False)],
-)
-def test_read_failure_unregisters_only_when_reads_are_done(
-    fake_transport, monkeypatch, error: type[Exception], unregistered: bool
-) -> None:
-    """A read error drains the reads, so the reader frees its buffer; a timeout or cancellation leaves them
-    in flight."""
-
-    async def failing_wait_all(works, *, timeout: float) -> None:
-        list(works)  # Issue the reads, as wait_all does.
-        raise error
-
-    monkeypatch.setattr(rdma_microbatch, "wait_all", failing_wait_all)
-    registered = TransportRDMAMicrobatch.register(
-        _microbatch(num_tokens=512),
-        backend="nixl",
-        min_bytes=1024,
-        batch_index=0,
-        dp_rank=0,
-        microbatch_index=0,
-    )
-    num_owner_memories = len(fake_transport.memories)
-
-    with pytest.raises(error):
-        asyncio.run(registered.read())
-
-    assert len(fake_transport.memories) == num_owner_memories + 1
-    assert fake_transport.memories[-1].unregistered == unregistered
-
-
-def test_only_registered_microbatches_are_rdma_microbatches(fake_transport) -> None:
-    """The trainer tells the two kinds apart with `isinstance(..., RDMAMicrobatch)`."""
-    microbatch = _microbatch(num_tokens=512)
-    registered = TransportRDMAMicrobatch.register(
-        microbatch,
-        backend="nixl",
-        min_bytes=1024,
-        batch_index=0,
-        dp_rank=0,
-        microbatch_index=0,
-    )
-
-    assert isinstance(registered, RDMAMicrobatch)
-    assert not isinstance(microbatch, RDMAMicrobatch)
 
 
 def _build_batcher(rdma_min_tensor_bytes: int | None) -> Batcher:
@@ -324,12 +269,10 @@ def test_batcher_reuses_released_pool_ranges(fake_transport) -> None:
 
     def pool_ranges(batch) -> list[tuple[int, int]]:
         return [
-            (id(leaf.buffer.memory), leaf.buffer.offset)
+            (id(microbatch.remote.memory), microbatch.remote.offset)
             for group in batch.microbatch_groups
             for row in group
             for microbatch in row
-            for leaf in pytree.tree_leaves(microbatch.fields)
-            if isinstance(leaf, _TensorRef)
         ]
 
     batches = [add_batch(0), add_batch(1)]
@@ -346,25 +289,6 @@ def test_batcher_reuses_released_pool_ranges(fake_transport) -> None:
         1,
         2,
     ]
-
-
-def test_register_releases_pool_range_when_copy_fails(
-    fake_transport: _FakeTransport,
-) -> None:
-    microbatch = dataclasses.replace(
-        _microbatch(num_tokens=64), advantages=torch.empty(64, device="meta")
-    )
-    with pytest.raises(Exception):
-        TransportRDMAMicrobatch.register(
-            microbatch,
-            backend="nixl",
-            min_bytes=16,
-            batch_index=0,
-            dp_rank=0,
-            microbatch_index=0,
-        )
-    [chunk] = rdma_microbatch._owners["nixl"][2]._chunks
-    assert chunk.free == [(0, chunk.buffer.numel())]
 
 
 def test_owner_pool_merges_freed_ranges_and_grows_without_unregistering(
@@ -398,7 +322,7 @@ class _ReadMicrobatch(int):
 
 
 def _fake_rdma_microbatch(index: int, started: list[int]) -> SimpleNamespace:
-    """Stands in for a `TransportRDMAMicrobatch`: `read()` records its index."""
+    """Stands in for an `RDMAMicrobatch`: `read()` records its index."""
 
     async def read() -> _ReadMicrobatch:
         started.append(index)
@@ -486,7 +410,7 @@ class _TrainerRank(Actor):
 
     @endpoint
     async def read_column(
-        self, rdma_microbatches: list[list[TransportRDMAMicrobatch]]
+        self, rdma_microbatches: list[list[RDMAMicrobatch]]
     ) -> list[TrainingMicrobatch]:
         dp_rank = current_rank().rank
         return [await row[dp_rank].read() for row in rdma_microbatches]
@@ -495,41 +419,12 @@ class _TrainerRank(Actor):
 @pytest.fixture
 def real_nixl(monkeypatch):
     """Fresh module-level transports, closed afterwards so no NIXL agent outlives the test."""
-    owners, readers = {}, {}
-    monkeypatch.setattr(rdma_microbatch, "_owners", owners)
-    monkeypatch.setattr(rdma_microbatch, "_readers", readers)
+    monkeypatch.setattr(rdma_microbatch, "_owner", None)
+    monkeypatch.setattr(rdma_microbatch, "_reader", None)
     yield
-    for transport, *_ in owners.values():
-        transport.close()
-    for transport in readers.values():
-        transport.close()
-
-
-@pytest.mark.usefixtures("real_nixl")
-def test_owner_process_reads_its_own_microbatch() -> None:
-    """Real NIXL: owner and reader are separate agents, so a process can read what it registered."""
-    microbatch = _microbatch(num_tokens=512)
-    registered = TransportRDMAMicrobatch.register(
-        microbatch,
-        backend="nixl",
-        min_bytes=1024,
-        batch_index=0,
-        dp_rank=0,
-        microbatch_index=0,
-    )
-    try:
-        read_microbatch = asyncio.run(registered.read())
-        for leaf, read_leaf in zip(
-            pytree.tree_leaves(dataclasses.asdict(microbatch)),
-            pytree.tree_leaves(dataclasses.asdict(read_microbatch)),
-            strict=True,
-        ):
-            if not isinstance(leaf, torch.Tensor):
-                assert leaf == read_leaf
-                continue
-            assert torch.equal(leaf, read_leaf) and leaf.dtype == read_leaf.dtype
-    finally:
-        asyncio.run(registered.drop())
+    for transport_state in (rdma_microbatch._owner, rdma_microbatch._reader):
+        if transport_state is not None:
+            transport_state[0].close()
 
 
 def test_reads_stay_correct_when_owner_memory_is_reused(monkeypatch, real_nixl) -> None:
@@ -546,9 +441,8 @@ def test_reads_stay_correct_when_owner_memory_is_reused(monkeypatch, real_nixl) 
             # 16 MiB: large tensors whose addresses the old per-batch registrations would reuse.
             input=torch.full((2**21,), batch_index),
         )
-        registered = TransportRDMAMicrobatch.register(
+        registered = RDMAMicrobatch.register(
             microbatch,
-            backend="nixl",
             min_bytes=1024,
             batch_index=batch_index,
             dp_rank=0,

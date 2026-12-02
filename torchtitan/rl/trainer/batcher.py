@@ -16,7 +16,7 @@ import logging
 import math
 from collections import deque
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal
+from typing import Any
 
 import numpy as np
 import torch
@@ -38,10 +38,7 @@ from torchtitan.rl.trainer.training_sample_builder import (
     TrainingSampleBuilder,
     TrainingSampleGroup,
 )
-from torchtitan.rl.transport.rdma_microbatch import (
-    RDMAMicrobatch,
-    TransportRDMAMicrobatch,
-)
+from torchtitan.rl.transport.rdma_microbatch import RDMAMicrobatch
 from torchtitan.tools.utils import round_up
 
 logger = logging.getLogger(__name__)
@@ -248,7 +245,7 @@ class Batcher(Configurable):
         # pending is None; batch.microbatch_groups: [num_groups][1][2 ranks];
         # each RDMAMicrobatch reads back a TrainingMicrobatch with input: [256 tokens]
 
-    With `rdma_min_tensor_bytes` set, it returns `TransportRDMAMicrobatch`es over `rdma_backend`.
+    With `rdma_min_tensor_bytes` set, it returns `RDMAMicrobatch`es read over NIXL.
 
     With `vision_processor` (`Controller.Config.vision_processor`, the one the renderer and
     the generator use), it packs the samples' images as model inputs: each image token's row
@@ -270,15 +267,13 @@ class Batcher(Configurable):
         CUDA-graph-safe metadata bound without imposing a tighter packing cap.
         """
         rdma_min_tensor_bytes: int | None = 1024
-        """Send microbatch tensors of at least this many bytes as RDMA buffers (`TransportRDMAMicrobatch`),
+        """Send microbatch tensors of at least this many bytes as RDMA buffers (`RDMAMicrobatch`),
         not in the RPC message:
             None: every tensor in the message.
             1024 (default): tensors >= 1 KiB stay in the batcher; token counts (8 B) and empty
             tensors go in the message.
-        1 KiB because registering a buffer costs far more than sending a few bytes."""
-        rdma_backend: Literal["mooncake", "nixl"] = "nixl"
-        """The `torch.distributed._transport` backend for `rdma_min_tensor_bytes`. NIXL (UCX) falls back to
-        TCP without RDMA devices; Mooncake needs RDMA devices or `MC_FORCE_TCP=1`."""
+        1 KiB because a read costs far more than sending a few bytes. Requires NIXL
+        (`scripts/install_rl_env.sh`)."""
         build_mrope_positions: bool = False
         """Give microbatches with images 3D M-RoPE positions (``mrope_positions``), as SFT's
         ``MultiModalCollator.Config.build_mrope_positions`` does: True for models whose image
@@ -304,8 +299,6 @@ class Batcher(Configurable):
                     "rdma_min_tensor_bytes must be None or >= 1 (transports reject empty tensors), "
                     f"got {self.rdma_min_tensor_bytes}"
                 )
-            if self.rdma_min_tensor_bytes is None and self.rdma_backend != "nixl":
-                raise ValueError("rdma_backend requires rdma_min_tensor_bytes")
 
     def __init__(
         self,
@@ -342,9 +335,8 @@ class Batcher(Configurable):
         self._groups_for_next_batch: list[TrainingSampleGroup] = []
         self._num_consecutive_zero_output_groups = 0
         self._rdma_min_tensor_bytes = config.rdma_min_tensor_bytes
-        self._rdma_backend = config.rdma_backend
         if self._rdma_min_tensor_bytes is not None:
-            TransportRDMAMicrobatch.start_owner(self._rdma_backend)
+            RDMAMicrobatch.start_owner()
         # Batches that trainer ranks may still read, oldest first; their pool ranges are reused only after drop().
         self._batches_being_read: deque[list[list[list[RDMAMicrobatch]]]] = deque()
         self._num_batches_registered = 0
@@ -470,9 +462,8 @@ class Batcher(Configurable):
         rdma_microbatch_groups = [
             [
                 [
-                    TransportRDMAMicrobatch.register(
+                    RDMAMicrobatch.register(
                         microbatch,
-                        backend=self._rdma_backend,
                         min_bytes=self._rdma_min_tensor_bytes,
                         batch_index=self._num_batches_registered,
                         dp_rank=dp_rank,
@@ -494,8 +485,8 @@ class Batcher(Configurable):
     async def maybe_release_oldest_batch(self) -> None:
         """Return the oldest batch's pool ranges for reuse; a no-op when `rdma_min_tensor_bytes` is None.
 
-        Call once per trained batch, in training order, after `forward_backward` returns or raises. A raise
-        must end the run: reused ranges would give other ranks' in-flight reads newer data.
+        Call once per trained batch, in training order, only after every rank's `forward_backward` returned:
+        reused ranges would give in-flight reads newer data.
         """
         if self._rdma_min_tensor_bytes is None:
             return

@@ -1452,34 +1452,33 @@ class Controller(Configurable):
                 ):
                     # TODO: each rank's first read is never hidden (~0.5 GB/s per rank, 4 ranks over TCP).
                     # Sending the RDMAMicrobatches during the previous optim_step would hide it.
-                    try:
-                        # Send each DP rank only its column of the grid.
-                        fwd_bwd_results = await asyncio.gather(
-                            *(
-                                trainer_at_dp_rank.forward_backward.call(
-                                    [
-                                        [row[dp_rank] for row in group]
-                                        for group in packed.microbatch_groups
-                                    ],
-                                    packed.global_loss_token_counts,
-                                    packed.global_routing_token_counts,
-                                )
-                                for dp_rank, trainer_at_dp_rank in enumerate(
-                                    self.trainer.by_dp_rank
-                                )
+                    # Send each DP rank only its column of the grid.
+                    fwd_bwd_results = await asyncio.gather(
+                        *(
+                            trainer_at_dp_rank.forward_backward.call(
+                                [
+                                    [row[dp_rank] for row in group]
+                                    for group in packed.microbatch_groups
+                                ],
+                                packed.global_loss_token_counts,
+                                packed.global_routing_token_counts,
+                            )
+                            for dp_rank, trainer_at_dp_rank in enumerate(
+                                self.trainer.by_dp_rank
                             )
                         )
-                        # Under PP, only trainer ranks holding the last stage
-                        # compute the loss; the others return None.
-                        fwd_bwd_metrics = next(
-                            rank_metrics
-                            for rank_metrics in fwd_bwd_results[0].values()
-                            if rank_metrics is not None
-                        )
-                    finally:
-                        # With RDMA, every rank has read its column (or the step failed).
-                        # Not awaited: it would wait behind an in-flight add_group.
-                        self.batcher.maybe_release_oldest_batch.broadcast()
+                    )
+                    # Under PP, only trainer ranks holding the last stage
+                    # compute the loss; the others return None.
+                    fwd_bwd_metrics = next(
+                        rank_metrics
+                        for rank_metrics in fwd_bwd_results[0].values()
+                        if rank_metrics is not None
+                    )
+                    # Every rank has read its column. A failed step skips this (other ranks' reads may
+                    # still be in flight) and ends the run.
+                    # Not awaited: it would wait behind an in-flight add_group.
+                    self.batcher.maybe_release_oldest_batch.broadcast()
 
                     if not math.isfinite(fwd_bwd_metrics["loss/mean"]):
                         logger.error("Loss is NaN/Inf; training diverged")

@@ -140,8 +140,8 @@ meshes themselves. Generator handles come only from the router: its `reserve`
 returns the one a generate call goes to, and every other generator call goes
 through the router's endpoints. These calls appear in the controller (and its
 `GenerateFn`), the rollouter (`.choose()` on the worker pool) and the router (on
-generator handles). The trainer sees RDMA microbatches only through the
-`RDMAMicrobatch` interface.
+generator handles). The trainer reads RDMA microbatches through
+`RDMAMicrobatch`.
 
 Another actor framework (e.g. Ray) would add its own `ActorSystem`
 implementation and adapters, wrapping its handles to provide this call
