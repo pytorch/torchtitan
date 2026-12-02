@@ -181,6 +181,7 @@ class _FixedGroupWorker(BaseRolloutWorker):
         # No rubric or advantage estimator: this worker never scores.
         self._recorder_config = RolloutSampleRecorder.Config()
         self._rdma_min_group_bytes = None
+        self._rdma_byte_buffers = None
 
     async def setup_async(self, *, dump_dir: str, worker_rank: int, **kwargs) -> None:
         self.start_group_store(worker_rank)

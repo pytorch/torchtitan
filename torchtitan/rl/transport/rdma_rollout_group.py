@@ -16,7 +16,9 @@ rebuilds them (`read_rdma_rollout_groups`).
       rollout region = [pickle length | pickled (rollout without arrays, array layout) |
                         padding | each turn's arrays, in turn order, each 64-byte aligned]
       image region = the image file's bytes, once per distinct image the group shows
-      tag = (group_id, generation), written by the worker, checked by the reader
+      tag = REGION_TAG: (group_id, the buffer allocation's generation), written by the worker,
+            checked by the reader; every byte the worker doesn't write is zeroed, including
+            [0:48) before region 0's tag, where an image file's head tag sits if the buffer held one
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from torchtitan.rl.rollout.types import Rollout, RolloutGroup, turn_arrays
+from torchtitan.rl.transport.torch_transport_rdma import REGION_TAG
 
 if TYPE_CHECKING:
     from torchtitan.rl.transport.torch_transport_rdma import (
@@ -44,8 +47,6 @@ _ALIGNMENT = 64
 # What a rollout region starts with: the byte length of the pickled rollout and array layout
 # after it.
 _PICKLE_LENGTH = struct.Struct("<q")
-# What the worker writes before and after each region: (group_id, generation).
-_REGION_TAG = struct.Struct("<qq")
 # Regions closer than this (only alignment padding and tags between them) are read as one range.
 _MERGE_GAP_BYTES = 64
 
@@ -142,8 +143,8 @@ def _serialize(
             protocol=pickle.HIGHEST_PROTOCOL,
         )
         arrays_offset = _align(_PICKLE_LENGTH.size + len(pickled))
-        start = _align(position + _REGION_TAG.size)
-        position = start + arrays_offset + num_array_bytes + _REGION_TAG.size
+        start = _align(position + REGION_TAG.size)
+        position = start + arrays_offset + num_array_bytes + REGION_TAG.size
         rollout_image_hashes.append(
             tuple(
                 dict.fromkeys(
@@ -165,8 +166,8 @@ def _serialize(
         )
     image_spans = {}
     for hash_value, data in image_data.items():
-        start = _align(position + _REGION_TAG.size)
-        position = start + len(data) + _REGION_TAG.size
+        start = _align(position + REGION_TAG.size)
+        position = start + len(data) + REGION_TAG.size
         image_spans[hash_value] = start
 
     buffer = allocate(position)
@@ -185,8 +186,8 @@ def _serialize(
         header = _PICKLE_LENGTH.pack(len(pickled)) + pickled
         region[: len(header)] = np.frombuffer(header, dtype=np.uint8)
         written += [
-            (start - _REGION_TAG.size, start + len(header)),
-            (start + num_bytes, start + num_bytes + _REGION_TAG.size),
+            (start - REGION_TAG.size, start + len(header)),
+            (start + num_bytes, start + num_bytes + REGION_TAG.size),
         ]
         for turn_layout, arrays in zip(rollout_layout, rollout_arrays, strict=True):
             for name, _, _, offset in turn_layout:
@@ -208,7 +209,7 @@ def _serialize(
         start = image_spans[hash_value]
         image_regions[hash_value] = buffer[start : start + len(data)]
         image_regions[hash_value][:] = np.frombuffer(data, dtype=np.uint8)
-        written.append((start - _REGION_TAG.size, start + len(data) + _REGION_TAG.size))
+        written.append((start - REGION_TAG.size, start + len(data) + REGION_TAG.size))
     unwritten_start = 0
     for start, end in sorted(written):
         buffer[unwritten_start:start] = 0
@@ -309,10 +310,6 @@ class RDMARolloutGroupRef:
 
     group_id: int
 
-    generation: int
-    """Unique among the groups this worker keeps in registered buffers, so `(group_id, generation)`
-    names one use of a pooled buffer."""
-
     rollout_ids: tuple[int, ...]
     """Each rollout region's `Rollout.rollout_id`."""
 
@@ -322,6 +319,12 @@ class RDMARolloutGroupRef:
     """Per rollout region: the `PromptImage.hash_value` of each image its turns show."""
 
     image_regions: dict[str, _Region]
+
+    @property
+    def generation(self) -> int:
+        """The buffer allocation's generation (`RDMAByteBufferHandle.generation`), so
+        `(group_id, generation)` names one use of a pooled buffer."""
+        return self.buffer.generation
 
     def regions(self) -> list[_Region]:
         return [*self.rollout_regions, *self.image_regions.values()]
@@ -362,15 +365,15 @@ class RDMARolloutGroupRef:
 
 
 def keep_in_registered_buffer(
-    group: RolloutGroup, *, buffers: RDMAByteBuffers, min_bytes: int, generation: int
+    group: RolloutGroup, *, buffers: RDMAByteBuffers, min_bytes: int
 ) -> RDMARolloutGroupRef | None:
     """Serialize `group` into one registered buffer from `buffers`, tag its regions with
-    `(group_id, generation)` and return where they are, or None (nothing allocated or pickled)
-    when its arrays and distinct image files hold fewer than `min_bytes`. The buffer stays
-    allocated until the caller releases it (`RDMAByteBuffers.release(ref.buffer)`).
+    `(group_id, buffer.generation)` and return where they are, or None (nothing allocated or
+    pickled) when its arrays and distinct image files hold fewer than `min_bytes`. The buffer
+    stays allocated until the caller releases it (`RDMAByteBuffers.release(ref.buffer)`).
 
     Example:
-        ref = keep_in_registered_buffer(group, buffers=buffers, min_bytes=1 << 20, generation=1)
+        ref = keep_in_registered_buffer(group, buffers=buffers, min_bytes=1 << 20)
         # an RDMARolloutGroupRef, or None under 1 MiB
     """
     if _num_array_and_image_bytes(group) < min_bytes:
@@ -390,23 +393,24 @@ def keep_in_registered_buffer(
             buffers.release(buffer)
         raise
     [(destination, buffer)] = registered
-    tag = np.frombuffer(_REGION_TAG.pack(group.group_id, generation), dtype=np.uint8)
+    tag = np.frombuffer(
+        REGION_TAG.pack(group.group_id, buffer.generation), dtype=np.uint8
+    )
 
     def tagged(region: np.ndarray) -> _Region:
         # A view into `destination` with a tag's bytes free on each side.
         start = region.ctypes.data - destination.ctypes.data
         end = start + region.nbytes
-        destination[start - _REGION_TAG.size : start] = tag
-        destination[end : end + _REGION_TAG.size] = tag
+        destination[start - REGION_TAG.size : start] = tag
+        destination[end : end + REGION_TAG.size] = tag
         return _Region(
-            offset=start - _REGION_TAG.size,
-            num_bytes=region.nbytes + 2 * _REGION_TAG.size,
+            offset=start - REGION_TAG.size,
+            num_bytes=region.nbytes + 2 * REGION_TAG.size,
         )
 
     return RDMARolloutGroupRef(
         buffer=buffer,
         group_id=group.group_id,
-        generation=generation,
         rollout_ids=serialized.rollout_ids,
         rollout_regions=tuple(tagged(region) for region in serialized.rollout_regions),
         rollout_image_hashes=serialized.rollout_image_hashes,
@@ -432,7 +436,7 @@ def read_rdma_rollout_groups(
     chunks_by_request = buffers.read(requests)
     groups = []
     for ref, (_, ranges), chunks in zip(refs, requests, chunks_by_request, strict=True):
-        tag = _REGION_TAG.pack(ref.group_id, ref.generation)
+        tag = REGION_TAG.pack(ref.group_id, ref.generation)
 
         def region_bytes(region: _Region) -> np.ndarray:
             # The merged range holding the region, then the region within it, without its tags.
@@ -440,17 +444,17 @@ def read_rdma_rollout_groups(
                 if range_start <= region.offset < range_start + range_length:
                     start = region.offset - range_start
                     data = chunk[start : start + region.num_bytes]
-                    head = data[: _REGION_TAG.size].tobytes()
-                    tail = data[-_REGION_TAG.size :].tobytes()
+                    head = data[: REGION_TAG.size].tobytes()
+                    tail = data[-REGION_TAG.size :].tobytes()
                     if head != tag or tail != tag:
                         raise RuntimeError(
                             f"Rollout group {ref.group_id} (generation "
                             f"{ref.generation}): bytes {region.offset}.."
                             f"{region.offset + region.num_bytes} of its buffer hold "
-                            f"{_REGION_TAG.unpack(head)} ... {_REGION_TAG.unpack(tail)}, so "
+                            f"{REGION_TAG.unpack(head)} ... {REGION_TAG.unpack(tail)}, so "
                             "the rollout worker reused the buffer before this read."
                         )
-                    return data[_REGION_TAG.size : -_REGION_TAG.size]
+                    return data[REGION_TAG.size : -REGION_TAG.size]
             raise AssertionError(f"region {region} is in no read range")
 
         groups.append(

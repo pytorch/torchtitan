@@ -33,9 +33,10 @@ from torchtitan.rl.rollout.rollouter import MessageEnvRolloutWorker
 from torchtitan.rl.rollout.rubric import RewardFn, Rubric, RubricOutput
 from torchtitan.rl.rollout.token_env import TokenEnv, TokenEnvOutput
 from torchtitan.rl.rollout.types import Completion
-from torchtitan.rl.transport.rdma_object import RDMAImageFiles
+from torchtitan.rl.transport.torch_transport_rdma import RDMAImageFiles
 
 from tests.rl.unit_tests.cpu.test_rollout_utils import rollout_to_training_samples
+from tests.rl.unit_tests.cpu.transport.test_torch_transport_rdma import loopback_buffers
 
 
 class _Config:
@@ -379,7 +380,7 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
                 generate_fn=generate_fn,
                 release_session_fn=release_session_fn,
                 env=env,
-                image_files=RDMAImageFiles(register_rdma_object=None, min_bytes=None),
+                image_files=RDMAImageFiles(buffers=None, min_bytes=None, group_id=0),
                 sampling=SamplingConfig(),
                 group_id=0,
                 rollout_id=rollout_id,
@@ -444,7 +445,7 @@ def test_rollout_sends_and_records_prompt_images() -> None:
             generate_fn=generate_fn,
             release_session_fn=release_session_fn,
             env=_ImageTokenEnv(),
-            image_files=RDMAImageFiles(register_rdma_object=None, min_bytes=None),
+            image_files=RDMAImageFiles(buffers=None, min_bytes=None, group_id=0),
             sampling=SamplingConfig(),
             group_id=0,
             rollout_id=0,
@@ -455,7 +456,9 @@ def test_rollout_sends_and_records_prompt_images() -> None:
     assert rollout.turns[0].prompt_delta_image_placeholders == (placeholder,)
 
 
-def test_group_keeps_each_image_file_once_until_its_last_generate_call() -> None:
+def test_group_keeps_each_image_file_once_until_its_last_generate_call(
+    monkeypatch,
+) -> None:
     image = PromptImage(
         hash_value="img-a", source_path="a.png", grid_thw=(1, 4, 4), data=b"x" * 64
     )
@@ -485,24 +488,10 @@ def test_group_keeps_each_image_file_once_until_its_last_generate_call() -> None
                 next_prompt=image_prompt, status=RolloutStatus.ONGOING
             )
 
-    class _RegisteredFile:
-        def __init__(self, data: bytes) -> None:
-            self.data = data
-            self.dropped = False
-
-        async def read(self) -> bytes:
-            assert not self.dropped
-            return self.data
-
-        async def drop(self) -> None:
-            self.dropped = True
-
-    registered: list[_RegisteredFile] = []
-
-    def register_rdma_object(data):
-        registered.append(_RegisteredFile(data))
-        return registered[-1]
-
+    worker_buffers, generator_buffers = loopback_buffers()
+    monkeypatch.setattr(
+        "torchtitan.rl.rollout.rollouter.RDMAByteBuffers", lambda: worker_buffers
+    )
     token_env_config = SimpleNamespace(build=lambda **kwargs: _TwoTurnImageTokenEnv())
     worker = MessageEnvRolloutWorker(
         SimpleNamespace(
@@ -513,15 +502,14 @@ def test_group_keeps_each_image_file_once_until_its_last_generate_call() -> None
             recorder=RolloutSampleRecorder.Config(),
             rdma_min_image_bytes=64,
             rdma_min_group_bytes=None,
-        ),
-        register_rdma_object=register_rdma_object,
+        )
     )
     worker._renderer = None
     read_prompts = []
 
     async def generate_fn(prompt, **kwargs) -> Completion:
         # The generator reads the file while the group runs.
-        read_prompts.append(await prompt.read())
+        read_prompts.append(prompt.read(generator_buffers))
         return await _GenerateFn()(prompt, **kwargs)
 
     async def release_session_fn(**kwargs) -> None:
@@ -542,6 +530,7 @@ def test_group_keeps_each_image_file_once_until_its_last_generate_call() -> None
     group = asyncio.run(run())
 
     assert all(r.status == RolloutStatus.COMPLETED for r in group.rollouts)
-    # 2 siblings x 2 turns read one registered file, dropped after the group.
+    # 2 siblings x 2 turns read one kept file, back in the pool after the group.
     assert [p.images[0].data for p in read_prompts] == [image.data] * 4
-    assert len(registered) == 1 and registered[0].dropped
+    assert worker_buffers.pool.num_registrations == 1
+    assert worker_buffers.pool.bytes_in_use == 0

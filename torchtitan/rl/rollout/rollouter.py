@@ -42,8 +42,12 @@ from torchtitan.rl.rollout.types import (
     RolloutTurn,
     RolloutTurnID,
 )
-from torchtitan.rl.transport.rdma_object import RDMAImageFiles, RegisterRDMAObject
-from torchtitan.rl.transport.torch_transport_rdma import RDMAByteBuffers, RDMAProbe
+from torchtitan.rl.transport.torch_transport_rdma import (
+    make_rdma_probe,
+    RDMAByteBuffers,
+    RDMAImageFiles,
+    RDMAProbe,
+)
 from torchtitan.tools.garbage_collector import GarbageCollector
 
 if TYPE_CHECKING:
@@ -403,9 +407,10 @@ class BaseRolloutWorker(Configurable, ABC):
     until the controller releases it (`keep_group`), and the trainer DP replica leaders read it
     from here (`get_rollouts`).
 
-    With `rdma_min_image_bytes` set, `register_rdma_object` (the actor system's RDMA
-    registration, e.g. `MonarchRDMAObject.register`) is required, and `run_group` keeps a group's
-    large image files in this worker (`RDMAImageFiles`).
+    With either RDMA knob set, the large values this worker keeps share one torch transport
+    buffer pool: a group's large prompt image files
+    (`rdma_min_image_bytes`, `RDMAImageFiles`) and large serialized training groups
+    (`rdma_min_group_bytes`).
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -426,14 +431,19 @@ class BaseRolloutWorker(Configurable, ABC):
         inspection and debugging; each worker writes its own file (`start_recorder`)."""
 
         rdma_min_image_bytes: int | None = None
-        """Keep each prompt image file of at least this many bytes in this worker as an RDMA
-        buffer, which generator rank 0 reads, instead of sending it in every `generate` call:
+        """Keep each prompt image file of at least this many bytes in this worker, in a buffer of
+        its torch transport pool (the one `rdma_min_group_bytes` uses), which generator rank 0
+        reads (NIXL), instead of sending it in every `generate` call:
             None (default): every file in the call.
             e.g. 5_000_000: files of >= 5 MB stay here, one buffer per file per group,
-            until the group's last `generate` call returns.
-        Each read is a round trip back to this worker, so only multi-MB files gain: across GB300
-        hosts with ibverbs, reading broke even with sending at ~2 MB per file, was ~2x faster
-        from 5 MB, and 2-6x slower below 1 MB (e.g. Geometry3K's ~15 KB files)."""
+            until the group's last `generate` call returns; then the buffer goes back to the
+            pool for later files and serialized groups.
+        Each read is a round trip back to this worker, so only multi-MB files can gain. On one
+        host it did not: with 3.4-6.4 MB files (Geometry3K, 2048 px), a `generate` call took
+        16.1-16.3 s p50 either way, so keep it off unless sending the files is measured to cost
+        more (e.g. across hosts). Needs NIXL in every rollout worker and in rank 0 of every
+        generator: setup reads a probe from each worker on each generator's rank 0 and raises if a
+        read fails or does not finish."""
 
         rdma_min_group_bytes: int | None = None
         """Keep each training group whose turn arrays and distinct image files hold at least
@@ -462,8 +472,8 @@ class BaseRolloutWorker(Configurable, ABC):
         def __post_init__(self) -> None:
             if self.rdma_min_image_bytes is not None and self.rdma_min_image_bytes < 1:
                 raise ValueError(
-                    "rdma_min_image_bytes must be None or >= 1 (RDMABuffer rejects empty "
-                    f"buffers), got {self.rdma_min_image_bytes}"
+                    "rdma_min_image_bytes must be None or >= 1, got "
+                    f"{self.rdma_min_image_bytes}"
                 )
             if self.rdma_min_group_bytes is not None and self.rdma_min_group_bytes < 1:
                 raise ValueError(
@@ -471,20 +481,16 @@ class BaseRolloutWorker(Configurable, ABC):
                     f"{self.rdma_min_group_bytes}"
                 )
 
-    def __init__(
-        self,
-        config: Config,
-        *,
-        register_rdma_object: RegisterRDMAObject | None = None,
-    ) -> None:
-        if config.rdma_min_image_bytes is not None and register_rdma_object is None:
-            raise ValueError(
-                "rdma_min_image_bytes is set, but no register_rdma_object was given: the "
-                "rollout worker must run in an actor system that provides RDMA."
-            )
+    def __init__(self, config: Config) -> None:
         self._rdma_min_image_bytes = config.rdma_min_image_bytes
-        self._register_rdma_object = register_rdma_object
         self._rdma_min_group_bytes = config.rdma_min_group_bytes
+        # Used only from the event loop's thread.
+        self._rdma_byte_buffers = (
+            RDMAByteBuffers()
+            if config.rdma_min_image_bytes is not None
+            or config.rdma_min_group_bytes is not None
+            else None
+        )
         # Created in start_group_store, which gets this worker's rank.
         self._group_store: RolloutGroupStore
         self.rubric: Rubric = config.rubric.build()
@@ -556,9 +562,7 @@ class BaseRolloutWorker(Configurable, ABC):
         worker to read the group from."""
         self._group_store = RolloutGroupStore(
             worker_rank=worker_rank,
-            rdma_byte_buffers=(
-                RDMAByteBuffers() if self._rdma_min_group_bytes is not None else None
-            ),
+            rdma_byte_buffers=self._rdma_byte_buffers,
             rdma_min_group_bytes=self._rdma_min_group_bytes,
         )
 
@@ -588,7 +592,12 @@ class BaseRolloutWorker(Configurable, ABC):
         self._group_store.release(group_ids)
 
     def make_rdma_probe(self) -> RDMAProbe:
-        return self._group_store.make_rdma_probe()
+        """A small buffer that each reader of this worker's buffers reads at setup, which fails
+        setup if they can't be read (`check_rdma_probes`): every trainer DP replica leader with
+        `rdma_min_group_bytes` set, and rank 0 of each generator with `rdma_min_image_bytes`
+        set. It stays allocated for the run (one 64 KiB pool buffer)."""
+        assert self._rdma_byte_buffers is not None
+        return make_rdma_probe(self._rdma_byte_buffers)
 
     def start_process_metrics(self) -> None:
         """Start measuring this process's event-loop lag and thread-pool lag."""
@@ -766,13 +775,8 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
         token_env: TokenEnv.Config
         """`TokenEnv` wraps the `MessageEnv` in `make_env_group`."""
 
-    def __init__(
-        self,
-        config: Config,
-        *,
-        register_rdma_object: RegisterRDMAObject | None = None,
-    ) -> None:
-        super().__init__(config, register_rdma_object=register_rdma_object)
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
         self._message_env_config = config.message_env
         self._token_env_config = config.token_env
 
@@ -818,8 +822,9 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
 
         # The siblings' prompts share the group's large image files.
         image_files = RDMAImageFiles(
-            register_rdma_object=self._register_rdma_object,
+            buffers=self._rdma_byte_buffers,
             min_bytes=self._rdma_min_image_bytes,
+            group_id=group_id,
         )
         # TODO(perf): siblings in a group share the first-turn prompt; tokenize it once per group and
         # reuse across the group_size rollouts (truest spot is the worker's first-turn render).
@@ -848,7 +853,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
             await asyncio.gather(*(env.close() for env in envs), return_exceptions=True)
             # The task group has waited for every rollout, so no generate call still reads
             # the group's image files.
-            await image_files.drop()
+            image_files.release()
         group = await self.make_scored_group(
             rollouts=[task.result() for task in tasks], sample=sample, group_id=group_id
         )
@@ -879,7 +884,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
                 with its `routing_session_id`.
             env: The env for this rollout; `run_group` closes it.
             image_files: The group's image files (`RDMAImageFiles`) that every prompt goes
-                through; `run_group` drops them.
+                through; `run_group` releases them.
             sampling: Sampling config for every generate call.
             group_id: The GRPO group id.
             rollout_id: Sibling index within the group; combined with the turn index into the

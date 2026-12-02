@@ -61,7 +61,7 @@ from torchtitan.rl.routing.strategies import (
     RoutingStrategy,
     StickySessionRoutingStrategy,
 )
-from torchtitan.rl.transport.rdma_object import RDMAPrompt
+from torchtitan.rl.transport.torch_transport_rdma import RDMAPrompt
 
 _TIMEOUT_S = 5
 
