@@ -120,7 +120,7 @@ def dist_sum(
 
 
 def dist_mean_tensor(x: torch.Tensor, mesh: DeviceMesh) -> torch.Tensor:
-    """Average a scalar over the mesh and keep the result on its device.
+    """Average a tensor over the mesh and keep the result on its device.
 
     Divides by the number of values the all-reduce summed, not by the mesh size.
     A fake process group's all-reduce changes nothing, so this returns the local
