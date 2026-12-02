@@ -13,8 +13,8 @@ The package is organized by ownership:
 
 - `models/` contains verified recipes for core models.
 - `sft/` contains supervised fine-tuning recipes, one module per dataset.
-- `graph_trainer/`, `torchft/`, and `rl/` mirror their owning experimental or
-  training subsystem.
+- `graph_trainer/`, `torchft/`, `looped_depth/`, and `rl/` mirror their owning
+  experimental or training subsystem.
 - `overrides/` contains opt-in component implementations.
 - `tests/` contains CI-only model fixtures (integration-suite configurations
   live with their test definitions in the repository's `tests/integration_tests/`).
@@ -38,6 +38,7 @@ The package is organized by ownership:
 | `torchtitan_recipes.rl.verifiers_terminal_bench` | RL verifiers terminal bench | `torchtitan/rl/examples/verifiers/terminal_bench/` |
 | `torchtitan_recipes.sft.slake` | SLAKE medical VQA LoRA SFT (Muse Spark, Muse Glimmer) | `torchtitan_recipes/sft/slake.py` |
 | `torchtitan_recipes.decision.qwen3` | Typed-decision (Jev-style) fine-tuning | `torchtitan_recipes/decision/README.md` |
+| `torchtitan_recipes.looped_depth.qwen3_8` | Looped-depth adapter SFT (Qwen3.8-27B, one GPU) | `torchtitan/experiments/looped_depth/README.md` |
 | `torchtitan_recipes.torchft.llama3` | TorchFT replicated training | `torchtitan/experiments/torchft/README.md` |
 
 Select a recipe by its exact import path:
