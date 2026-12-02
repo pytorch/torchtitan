@@ -17,6 +17,10 @@ import pytest
 import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
+from torch.testing._internal.distributed._tensor.common_dtensor import (
+    DTensorTestBase,
+    with_comms,
+)
 from torchtitan.components.data.types import (
     TokenizedTrainingMicrobatch,
     TrainingMicrobatch,
@@ -1119,6 +1123,70 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(
     # A step in the middle of a window does not start a new one.
     metrics_processor.reset.assert_not_called()
     assert trainer.num_completed_steps == 2
+
+
+class TestTrainStepLossMetricsUnderCP(DTensorTestBase):
+    device_type = "cpu"
+
+    @property
+    def world_size(self):
+        return 4
+
+    @with_comms
+    def test_max_loss_is_max_of_dp_rank_means(self):
+        # DP2 x CP2. The collator counts the valid tokens of the whole CP group,
+        # 4 per DP rank. The CP ranks of DP rank 0 hold loss sums 3 and 1, and
+        # those of DP rank 1 hold 4 and 4, so the DP rank means are 1 and 2.
+        mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("dp", "cp"))
+        meshes = {
+            "dp": mesh["dp"],
+            "cp": mesh["cp"],
+            "loss": mesh["dp", "cp"]._flatten("loss"),
+        }
+        local_loss_sum = (3.0, 1.0, 4.0, 4.0)[self.rank]
+        num_global_tokens = 8
+        metrics_processor = SimpleNamespace(
+            should_log=MagicMock(return_value=True),
+            step_last_log=1,
+            log_async=MagicMock(),
+            flush=MagicMock(),
+        )
+        engine = SimpleNamespace(
+            config=SimpleNamespace(),
+            optim=SimpleNamespace(
+                lr_schedulers=SimpleNamespace(get_metrics=MagicMock(return_value={}))
+            ),
+            parallelism_context=SimpleNamespace(
+                dp_enabled=True,
+                dp_cp_enabled=True,
+                get_mesh=meshes.__getitem__,
+                get_optional_mesh=meshes.get,
+            ),
+            gradient_accumulation_steps=1,
+            num_pp_microbatches=1,
+            device=torch.device("cpu"),
+            forward_backward=MagicMock(
+                return_value=ForwardBackwardResult(
+                    torch.tensor(local_loss_sum / num_global_tokens), [], 0
+                )
+            ),
+            optim_step=MagicMock(return_value=torch.tensor(1.0)),
+            metrics_processor=metrics_processor,
+            num_completed_steps=0,
+            ntokens_seen=0,
+        )
+
+        with patch("torchtitan.trainer.collect_aux_loss_metrics", return_value={}):
+            Trainer.train_step(
+                _training_loop(cast(TrainingEngine, engine)),
+                iter([_batch(loss_token_counts=torch.tensor(4))]),
+            )
+
+        _, global_avg_loss, global_max_loss, _ = metrics_processor.log_async.call_args[
+            0
+        ]
+        torch.testing.assert_close(global_avg_loss, torch.tensor(1.5))
+        torch.testing.assert_close(global_max_loss, torch.tensor(2.0))
 
 
 @pytest.mark.parametrize("disable_accelerator_graphs", [False, True])
