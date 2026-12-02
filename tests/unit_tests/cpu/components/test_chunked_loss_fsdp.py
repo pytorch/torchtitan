@@ -414,10 +414,10 @@ class TestChunkedLossFSDP(DTensorTestBase):
                                 loss.backward()
                             # Only projection is gathered: the head stays
                             # unsharded from the chunked loss through backward.
-                            # TODO: Drop the stale backward prefetch of the
-                            # grouped head once
+                            # TODO: Drop the stale backward prefetch of a head
+                            # that runs after projection once
                             # https://github.com/pytorch/pytorch/pull/200476 lands.
-                            stale_prefetch = layout == "grouped" and deferred and final
+                            stale_prefetch = layout != "tied" and deferred and final
                             expected_gathers = 0 if frozen else 1 + stale_prefetch
                             if all_gather.call_count != expected_gathers:
                                 raise RuntimeError(
