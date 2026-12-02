@@ -26,6 +26,7 @@ import torch
 import torchtitan.rl.generator.generator as generator_module
 import torchtitan.rl.generator.vllm.engine as vllm_engine_module
 import vllm.v1.worker.gpu.cudagraph_utils as cudagraph_utils
+import vllm.v1.worker.gpu.model_runner as vllm_model_runner
 from renderers import PlaceholderRange
 from torchstore import RankRole
 from torchtitan.components.optim import AdamW
@@ -59,7 +60,10 @@ from torchtitan.rl.generator.vllm.session_kv_holder import VLLMSessionKVHolder
 from torchtitan.rl.generator.vllm.simple_cpu_offload_connector import (
     SimpleCPUOffloadConnector,
 )
-from torchtitan.rl.generator.vllm.worker import TorchTitanCudaGraphManager
+from torchtitan.rl.generator.vllm.worker import (
+    TorchTitanCudaGraphManager,
+    TorchTitanGPUModelRunner,
+)
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.types import Prompt, PromptImage
 from torchtitan.rl.routing.intra_generator import IntraGeneratorRouter
@@ -1161,10 +1165,6 @@ def test_full_mode_decode_dispatch(
         lambda: batch_invariant,
     )
     manager = _full_mode_graph_manager(monkeypatch)
-    # With DP, vLLM dispatches again after the ranks agree on a size, so the
-    # model state must read the last dispatch: run a different one first.
-    manager.dispatch(1, 1, 1, num_active_loras=0)
-
     descriptor = manager.dispatch(
         num_reqs, num_tokens, uniform_token_count, num_active_loras=0
     )
@@ -1173,7 +1173,43 @@ def test_full_mode_decode_dispatch(
         descriptor.num_tokens,
         descriptor.uniform_token_count,
     ) == expected
-    assert manager.last_dispatched_descriptor is descriptor
+
+
+def _descriptor(mode, num_tokens, num_reqs, uniform_token_count=None):
+    return cudagraph_utils.BatchExecutionDescriptor(
+        cg_mode=mode,
+        num_tokens=num_tokens,
+        num_reqs=num_reqs,
+        uniform_token_count=uniform_token_count,
+    )
+
+
+@pytest.mark.parametrize(
+    "is_hybrid,descriptor,expected",
+    [
+        # 3 decodes padded into the 8-token mixed graph build its packed metadata.
+        (True, _descriptor(CUDAGraphMode.FULL, 8, 3), 8),
+        # vLLM captures the 1-token mixed graph with max_query_len 1: single-token.
+        (True, _descriptor(CUDAGraphMode.FULL, 1, 1), 1),
+        # Decode graphs and eager steps keep the batch's own max_query_len.
+        (True, _descriptor(CUDAGraphMode.FULL, 2, 2, uniform_token_count=1), None),
+        (True, _descriptor(CUDAGraphMode.NONE, 3, 3), None),
+        # Models without GDN/KDA keep vLLM's metadata.
+        (False, _descriptor(CUDAGraphMode.FULL, 8, 3), None),
+    ],
+)
+def test_full_mixed_graph_replay_builds_its_captured_max_query_len(
+    is_hybrid, descriptor, expected
+):
+    runner = object.__new__(TorchTitanGPUModelRunner)
+    runner.model_config = SimpleNamespace(is_hybrid=is_hybrid)
+    batch = SimpleNamespace(max_query_len=None)
+    with patch.object(
+        vllm_model_runner.GPUModelRunner, "prepare_inputs", return_value=batch
+    ):
+        prepared = runner.prepare_inputs(None, None, descriptor, 0)
+    assert prepared is batch
+    assert prepared.max_query_len == expected
 
 
 def test_cuda_graph_default_mode_is_full():

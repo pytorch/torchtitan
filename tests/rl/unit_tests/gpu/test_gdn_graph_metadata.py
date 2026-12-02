@@ -6,8 +6,7 @@
 
 from dataclasses import fields, replace
 from types import SimpleNamespace
-from typing import Any, cast
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -16,8 +15,6 @@ from torchtitan.rl.generator.attention import gdn as paged_gdn
 from torchtitan.rl.generator.vllm.attention import gdn, kda, linear_attention
 from torchtitan.rl.generator.vllm.attention.linear_attention import (
     LinearAttentionExecutionPath,
-    TorchTitanHybridModelState,
-    TorchTitanLinearAttentionBackend,
     TorchTitanLinearAttentionMetadata,
     TorchTitanLinearAttentionMetadataBuilder,
 )
@@ -35,8 +32,6 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.worker.gpu import cudagraph_utils
-from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
-from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 
 def _graph_manager(
@@ -293,9 +288,7 @@ def test_update_block_table_matches_build(step, mode):
         TorchTitanLinearAttentionMetadataBuilder(spec, [], config, torch.device("cpu"))
         for _ in range(3)
     )
-    replays_packed_graph = step in ("padded_single_token", "packed_graph_single_token")
-    for builder in (first, other, reference):
-        builder.replays_packed_graph = replays_packed_graph
+    replays_mixed_graph = step in ("padded_single_token", "packed_graph_single_token")
     offsets = torch.tensor(
         [0, 1, 3] if step == "packed" else [0, 1, 2], dtype=torch.int32
     )
@@ -308,7 +301,11 @@ def test_update_block_table_matches_build(step, mode):
         seq_lens=torch.tensor([16, 2], dtype=torch.int32),
         num_reqs=2,
         num_actual_tokens=num_tokens,
-        max_query_len=2 if step == "packed" else 1,
+        # A FULL mixed-graph replay builds with the graph's size as max_query_len
+        # (TorchTitanGPUModelRunner.prepare_inputs).
+        max_query_len=num_tokens
+        if replays_mixed_graph
+        else (2 if step == "packed" else 1),
         max_seq_len=16,
         block_table_tensor=torch.tensor([[1, 5], [2, 6]], dtype=torch.int32),
         slot_mapping=torch.zeros(num_tokens, dtype=torch.int64),
@@ -345,62 +342,9 @@ def test_update_block_table_matches_build(step, mode):
             assert (
                 got.data_ptr() == getattr(captured, field.name).data_ptr()
             ), field.name
-    if replays_packed_graph:
+    if replays_mixed_graph:
         # The mixed-batch graph reads this builder's offsets.
         assert other.query_start_loc.tolist() == [0, 1, 2, num_tokens]
-
-
-@pytest.mark.parametrize(
-    "cudagraph_mode, replayed_graph, replays_packed_graph",
-    [
-        # 3 decodes padded into the 4-token mixed graph replay its packed kernels.
-        (
-            CUDAGraphMode.FULL,
-            BatchExecutionDescriptor(CUDAGraphMode.FULL, num_tokens=4, num_reqs=2),
-            True,
-        ),
-        (
-            CUDAGraphMode.FULL,
-            BatchExecutionDescriptor(
-                CUDAGraphMode.FULL, num_tokens=2, num_reqs=2, uniform_token_count=1
-            ),
-            False,
-        ),
-        # vLLM captures the 1-token mixed graph with max_query_len 1: single-token.
-        (
-            CUDAGraphMode.FULL,
-            BatchExecutionDescriptor(CUDAGraphMode.FULL, num_tokens=1, num_reqs=1),
-            False,
-        ),
-        # An eager step after a mixed-graph step builds from its own batch.
-        (
-            CUDAGraphMode.NONE,
-            BatchExecutionDescriptor(CUDAGraphMode.FULL, num_tokens=4, num_reqs=2),
-            False,
-        ),
-    ],
-)
-def test_model_state_tells_builders_the_replayed_graph(
-    cudagraph_mode, replayed_graph, replays_packed_graph
-):
-    builder, other_builder = SimpleNamespace(), SimpleNamespace()
-    attn_groups = [
-        [
-            SimpleNamespace(
-                backend=TorchTitanLinearAttentionBackend, metadata_builders=[builder]
-            ),
-            SimpleNamespace(backend=object, metadata_builders=[other_builder]),
-        ]
-    ]
-    model_state = cast(Any, object.__new__(TorchTitanHybridModelState))
-    model_state.cudagraph_manager = SimpleNamespace(
-        last_dispatched_descriptor=replayed_graph
-    )
-    with patch.object(MambaHybridModelState, "prepare_attn") as parent:
-        model_state.prepare_attn(None, cudagraph_mode, (), None, attn_groups, None)
-    parent.assert_called_once()
-    assert builder.replays_packed_graph is replays_packed_graph
-    assert not hasattr(other_builder, "replays_packed_graph")
 
 
 @pytest.mark.parametrize("decode", [False, True])

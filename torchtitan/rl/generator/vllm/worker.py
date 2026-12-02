@@ -7,19 +7,18 @@
 """TorchTitan-owned vLLM worker and model runner customizations."""
 
 from vllm.config import CUDAGraphMode
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     CudaGraphManager,
     ModelCudaGraphManager,
 )
-from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
 from vllm.v1.worker.gpu_worker import Worker as GPUWorker
 
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
-from torchtitan.rl.generator.vllm.attention.linear_attention import (
-    TorchTitanHybridModelState,
-)
 
 
 class TorchTitanCudaGraphManager(ModelCudaGraphManager):
@@ -47,10 +46,6 @@ class TorchTitanCudaGraphManager(ModelCudaGraphManager):
     mixed and decode batches (FULL has no separate decode routine today), or once
     FULL_AND_PIECEWISE with breakable graphs is as fast on RL steps.
     """
-
-    # The last ``dispatch`` result, which a FULL step always replays. Eager steps can
-    # skip ``dispatch`` (``dispatch_cg_and_sync_dp``), so read it on FULL steps only.
-    last_dispatched_descriptor: BatchExecutionDescriptor
 
     def _init_candidates(self) -> None:
         super()._init_candidates()
@@ -106,7 +101,6 @@ class TorchTitanCudaGraphManager(ModelCudaGraphManager):
                 num_active_loras=descriptor.num_active_loras,
                 num_ubatches=num_ubatches,
             )
-        self.last_dispatched_descriptor = descriptor
         return descriptor
 
 
@@ -145,8 +139,48 @@ class TorchTitanGPUModelRunner(GPUModelRunner):
             varlen_decode=vllm_manager.varlen_decode,
             ubatch_runner=vllm_manager.ubatch_runner,
         )
-        if isinstance(self.model_state, TorchTitanHybridModelState):
-            self.model_state.cudagraph_manager = self.cudagraph_manager
+
+    def prepare_inputs(
+        self,
+        scheduler_output: SchedulerOutput,
+        batch_req_state: BatchReqState,
+        batch_desc: BatchExecutionDescriptor,
+        num_active_loras: int,
+    ) -> InputBatch:
+        """Build a FULL mixed-graph replay's attention metadata for the query length the
+        graph was captured with.
+
+        GDN/KDA builders pick their kernels from ``max_query_len``, and vLLM captures each
+        FULL graph with its widest query (``prepare_inputs_to_capture`` in vLLM's
+        ``cudagraph_utils.py``):
+
+            replayed graph               captured max_query_len    GDN/KDA path
+            decode graph, n requests     1                         single-token
+            mixed graph, 1 token         1                         single-token
+            mixed graph, n > 1 tokens    n                         packed
+
+        Example: 3 decodes padded into the 8-token mixed graph have their own
+        ``max_query_len`` 1, which would build single-token metadata for a graph that
+        runs the packed kernels. Setting ``InputBatch.max_query_len`` (vLLM's field for a
+        graph that promises a longer query than the batch has) to 8 builds the packed
+        metadata. Limited to hybrid models, so other models keep vLLM's metadata.
+
+        TODO: drop once vLLM sets ``max_query_len`` for FULL mixed-graph replays itself
+        (today only for adaptive verification).
+        """
+        input_batch = super().prepare_inputs(
+            scheduler_output, batch_req_state, batch_desc, num_active_loras
+        )
+        if (
+            self.model_config.is_hybrid
+            and batch_desc.cg_mode == CUDAGraphMode.FULL
+            and batch_desc.uniform_token_count is None
+        ):
+            # The value vLLM captures a mixed graph with.
+            input_batch.max_query_len = (
+                batch_desc.max_query_len or batch_desc.num_tokens
+            )
+        return input_batch
 
 
 class TorchTitanGPUWorker(GPUWorker):

@@ -14,10 +14,10 @@ each family supplies its state shapes, dtypes and copy functions.
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from enum import auto, Enum
-from typing import Any, TYPE_CHECKING, TypeVar
+from typing import Any, TypeVar
 
 import torch
-from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -28,14 +28,8 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
-from vllm.v1.worker.gpu.input_batch import InputBatch
-from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
-from vllm.v1.worker.utils import AttentionGroup
 
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
-
-if TYPE_CHECKING:
-    from torchtitan.rl.generator.vllm.worker import TorchTitanCudaGraphManager
 
 
 class LinearAttentionExecutionPath(Enum):
@@ -173,9 +167,6 @@ class TorchTitanLinearAttentionMetadataBuilder(
         self.zero_state_block_column = torch.zeros(
             self.num_reqs_capacity, 1, device=device, dtype=torch.long
         )
-        # TorchTitanHybridModelState sets this before each build: True when the step
-        # replays a FULL graph captured for packed batches.
-        self.replays_packed_graph = False
 
     def build(
         self,
@@ -228,10 +219,11 @@ class TorchTitanLinearAttentionMetadataBuilder(
             else (0, 0, 0, 0)
         )
         # If every request is processing one token, use the single-token
-        # (decode-style) path, unless the runner picked a packed FULL graph for the
-        # step. Building it as the packed step makes update_block_table restage its
-        # offsets too.
-        single_token = m.max_query_len == 1 and not self.replays_packed_graph
+        # (decode-style) path. On a FULL mixed-graph replay, max_query_len is the
+        # graph's captured one (TorchTitanGPUModelRunner.prepare_inputs), so the build
+        # matches the capture. Building the packed step makes update_block_table
+        # restage its offsets too.
+        single_token = m.max_query_len == 1
         # A FULL dummy run can replay the mixed-batch graph too (stage_packed).
         decode_split = (
             self._stage_decode_split(num_decodes, capacity)
@@ -367,59 +359,6 @@ class TorchTitanLinearAttentionMetadataBuilder(
         return metadata
 
 
-class TorchTitanHybridModelState(MambaHybridModelState):
-    """vLLM's hybrid model state, telling the GDN/KDA builders which FULL graph replays.
-
-    A FULL replay must build the path its graph was captured with. vLLM captures each
-    graph with its widest query as ``max_query_len``, and the builder picks from it:
-
-      decode graph, n requests     max_query_len 1    single-token path
-      mixed graph, 1 token         max_query_len 1    single-token path
-      mixed graph, n > 1 tokens    max_query_len n    packed path
-
-    Example: 3 decodes padded into the 8-token mixed graph have ``max_query_len`` 1, but
-    that graph runs the packed kernels. This state sets ``replays_packed_graph``, so the
-    builders build packed.
-
-    TODO: drop once vLLM passes the replayed graph's descriptor to
-    ModelState.prepare_attn (today it passes only the CUDA-graph mode).
-    """
-
-    # Set by TorchTitanGPUModelRunner.initialize_kv_cache, before the first FULL replay.
-    cudagraph_manager: "TorchTitanCudaGraphManager"
-
-    def prepare_attn(
-        self,
-        input_batch: InputBatch,
-        cudagraph_mode: CUDAGraphMode,
-        block_tables: tuple[torch.Tensor, ...],
-        slot_mappings: torch.Tensor,
-        attn_groups: list[list[AttentionGroup]],
-        *args,
-        **kwargs,
-    ) -> dict[str, Any]:
-        replays_packed_graph = False
-        if cudagraph_mode == CUDAGraphMode.FULL:
-            descriptor = self.cudagraph_manager.last_dispatched_descriptor
-            replays_packed_graph = (
-                descriptor.uniform_token_count is None and descriptor.num_tokens > 1
-            )
-        for groups in attn_groups:
-            for group in groups:
-                if group.backend is TorchTitanLinearAttentionBackend:
-                    for builder in group.metadata_builders:
-                        builder.replays_packed_graph = replays_packed_graph
-        return super().prepare_attn(
-            input_batch,
-            cudagraph_mode,
-            block_tables,
-            slot_mappings,
-            attn_groups,
-            *args,
-            **kwargs,
-        )
-
-
 _StateShapeT = TypeVar("_StateShapeT", bound=tuple)
 
 
@@ -456,7 +395,6 @@ def configure_hybrid_state(
         return {mamba_type: copy_funcs for mamba_type in mamba_types}
 
     model_cls.is_hybrid = True
-    model_cls.get_model_state_cls = classmethod(lambda cls: TorchTitanHybridModelState)
     model_cls.get_mamba_state_shape_from_config = classmethod(
         lambda cls, vllm_config: get_state_shape(vllm_config)
     )
