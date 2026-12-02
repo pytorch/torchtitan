@@ -966,9 +966,7 @@ class Controller(Configurable):
         )
         if resume_state is not None:
             self._rollouter.load_state_dict(resume_state)
-            logger.info("Restored RL dataloader state")
-            # TODO: Replay cached finished rollouts instead of regenerating all
-            # pending prompts after resume.
+            logger.info("Restored RL rollouter state")
         elif self.start_step > 0:
             logger.warning(
                 "Resumed at step %d without RL data state; the prompt stream "
@@ -1359,6 +1357,11 @@ class Controller(Configurable):
                 index, sample = await asyncio.to_thread(
                     self._rollouter.get_training_sample
                 )
+            # A replayed id whose group was scored before the restart skips generation.
+            restored_group = self._rollouter.pop_restored_group(index)
+            if restored_group is not None:
+                await group_buffer.add_finalized(restored_group)
+                continue
             await group_buffer.add_work(
                 RolloutGroupWork(
                     group_id=index,
@@ -1419,6 +1422,7 @@ class Controller(Configurable):
                 )
             # The group makes no more generation calls, so its cache salts can go.
             await self.generator_router.release_groups.call_one([work.group_id])
+            self._rollouter.record_finalized_group(group)
             await group_buffer.finalize_work(group)
 
             # Drop both refs (work.rollout_group is the group too): held groups made every full GC slow.
