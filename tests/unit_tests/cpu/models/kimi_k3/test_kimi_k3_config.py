@@ -28,6 +28,7 @@ def test_kimi_k3_enables_attention_residual_local_compile() -> None:
         "fp32_to_bf16_split",
         "attention_residual",
         "mla_kv",
+        "score_scale",
     ]
 
 
