@@ -26,6 +26,7 @@ from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.linear import GroupedLinear
 from torchtitan.models.common.moe import MoE
+from torchtitan.tools.utils import device_type
 
 __all__ = [
     "apply_fsdp_to_decoder",
@@ -172,6 +173,12 @@ def resolve_sparse_fsdp_mesh(
     assert sparse_mesh is not None
     replicate = "dp_replicate" if parallelism_context.dp_replicate_enabled else None
     return sparse_mesh, DataParallelMeshDims(shard="edp_shard", replicate=replicate)
+
+
+def _cpu_offload_policy() -> CPUOffloadPolicy:
+    # TODO: remove once torch_tpu fixes pinned host-device copies deadlocking
+    # against compiled activation-checkpointed blocks.
+    return CPUOffloadPolicy(pin_memory=device_type != "tpu")
 
 
 def disable_fsdp_gradient_division(model: nn.Module) -> None:
@@ -333,7 +340,7 @@ def apply_fsdp_to_multimodal_encoder(
         "dp_mesh_dims": dp_mesh_dims,
     }
     if cpu_offload:
-        fsdp_config["offload_policy"] = CPUOffloadPolicy()
+        fsdp_config["offload_policy"] = _cpu_offload_policy()
     fully_shard(encoder, **fsdp_config)
 
 
@@ -407,7 +414,7 @@ def apply_fsdp_to_decoder(
     if dp_mesh_dims is not None:
         fsdp_config["dp_mesh_dims"] = dp_mesh_dims
     if cpu_offload:
-        fsdp_config["offload_policy"] = CPUOffloadPolicy()
+        fsdp_config["offload_policy"] = _cpu_offload_policy()
 
     reshard_after_forward = get_fsdp_reshard_after_forward_policy(
         reshard_after_forward_policy, pp_enabled

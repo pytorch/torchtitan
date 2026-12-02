@@ -11,12 +11,14 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from torch.distributed.fsdp import CPUOffloadPolicy
 from torch.distributed.tensor import Shard
 
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import FSDPSymmMemScope, ParallelismConfig
 from torchtitan.distributed.fsdp import (
     apply_fsdp_to_decoder,
+    apply_fsdp_to_multimodal_encoder,
     enable_fsdp_symm_mem,
     linear_param_shard_placements,
     maybe_store_frozen_params_in_param_dtype_,
@@ -212,3 +214,49 @@ def test_maybe_store_frozen_params_in_param_dtype() -> None:
     assert model.trainable.weight.dtype == torch.float32
     assert model.trainable.bias.dtype == torch.float32
     assert model.preserved.dtype == torch.float32
+
+
+@pytest.mark.parametrize(
+    ("dev_type", "expected_pin_memory"),
+    [("tpu", False), ("cuda", True)],
+)
+def test_cpu_offload_policy_disables_pin_memory_on_tpu(
+    dev_type: str, expected_pin_memory: bool
+) -> None:
+    encoder = Module()
+    encoder.proj = nn.Linear(4, 4, bias=False)
+
+    model = Module()
+    model.enable_weight_tying = False
+    model.tok_embeddings = None
+    model.norm = None
+    model.lm_head = None
+    model.layers = nn.ModuleDict({"0": nn.Linear(4, 4, bias=False)})
+
+    dp_mesh = mock.MagicMock(mesh_dim_names=("dp_shard",))
+
+    with (
+        mock.patch("torchtitan.distributed.fsdp.device_type", dev_type),
+        mock.patch("torchtitan.distributed.fsdp.fully_shard") as fully_shard,
+    ):
+        apply_fsdp_to_multimodal_encoder(
+            encoder,
+            dp_mesh,
+            param_dtype=torch.bfloat16,
+            reduce_dtype=torch.float32,
+            cpu_offload=True,
+        )
+        apply_fsdp_to_decoder(
+            model,
+            dp_mesh,
+            param_dtype=torch.bfloat16,
+            reduce_dtype=torch.float32,
+            pp_enabled=False,
+            cpu_offload=True,
+        )
+
+    assert fully_shard.call_count == 3
+    for call in fully_shard.call_args_list:
+        policy = call.kwargs["offload_policy"]
+        assert isinstance(policy, CPUOffloadPolicy)
+        assert policy.pin_memory is expected_pin_memory
