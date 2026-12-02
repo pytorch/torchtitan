@@ -64,7 +64,6 @@ from torchtitan.models.common.attention import FlexInnerAttention
 from torchtitan.observability.logging import init_logger
 from torchtitan.rl.controller.controller import Controller
 from torchtitan.rl.generator.vllm.registry import (
-    flex_attention_kv_cache_block_size,
     register_to_vllm,
     TORCHTITAN_CONFIG_FORMAT,
     TORCHTITAN_WORKER_CLS,
@@ -254,10 +253,6 @@ def build_inference_engine(config: Controller.Config) -> LLMEngine:
         attention_config=AttentionConfig(backend=backend_enum),
         disable_log_stats=True,
     )
-
-    block_size = flex_attention_kv_cache_block_size(gen_config.model)
-    if block_size is not None:
-        engine_kwargs["block_size"] = block_size
 
     engine_kwargs["max_model_len"] = gen_config.model.max_context_length
     max_num_seqs = config.max_num_seqs_per_generator_dp_rank

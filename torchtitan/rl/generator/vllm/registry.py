@@ -117,29 +117,6 @@ def vllm_attention_backend(cfg: Decoder.Config) -> AttentionBackendEnum | None:
     )
 
 
-def flex_attention_kv_cache_block_size(cfg: Decoder.Config) -> int | None:
-    """Return the KV cache block size flex attention needs for ``cfg``, or ``None``.
-
-    vLLM's flex backend tiles keys by the KV cache block size, so a pinned ``BLOCK_N``
-    (batch-invariant mode) must be the block size for generator flex to match the
-    trainer bitwise. Other backends declare their page sizes on the backend class
-    (``_FlashAttentionPageSize``), and vLLM picks a block size that fits them.
-
-    Example:
-        flex with BLOCK_N pinned to 16 -> 16
-        anything else                   -> None
-    """
-    kernel_config = cfg.first_full_attention.inner_attention
-    if isinstance(kernel_config, MLAAttention.Config):
-        kernel_config = kernel_config.inner_attention
-    if (
-        isinstance(kernel_config, FlexInnerAttention.Config)
-        and "BLOCK_N" in kernel_config.kernel_options
-    ):
-        return kernel_config.kernel_options["BLOCK_N"]
-    return None
-
-
 def model_config_to_hf_config_dict(
     cfg: Decoder.Config, *, serves_images: bool = False
 ) -> dict[str, Any]:
