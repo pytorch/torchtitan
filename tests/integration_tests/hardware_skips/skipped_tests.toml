@@ -25,7 +25,6 @@ rocm = [
   "qwen3_5_fsdp+tp+varlen_attn+per_op_sac",
   "fsdp_symm_mem",
   "fsdp+hybridep",                           # deep_ep/NVSHMEM is CUDA-only, so skip on ROCm.
-  "dist_gemm",                               # symmetric memory is CUDA-only.
   "qwen3_fsdp+deepep",
   "pp_dp_tp",                                # CPU-offloaded Adam moments require CUDA.
 ]

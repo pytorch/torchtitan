@@ -45,7 +45,6 @@ from torchtitan.config import (
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import (
     apply_transforms,
-    AsyncTensorParallelTransform,
     ContextParallelTransform,
     LoRATransform,
     transform_model_config_,
@@ -489,19 +488,6 @@ def _muse_spark_816b_dist_moe_bf16_spmd(
     # global and sliding layers use independently tuned block-mask geometry.
     if attn_backend == "flex":
         use_flex_flash_attention(cast(MuseSparkModel.Config, config.model))
-    if not fake_backend and tensor_parallel_degree > 1:
-        config = apply_transforms(
-            config,
-            [
-                AsyncTensorParallelTransform(
-                    enable_sequence_parallel=True,
-                    disable_inplace_wgrad_accum=True,
-                )
-            ],
-        )
-    # TODO: Enable async TP for FakePG after pytorch/pytorch#200287 lands. Until
-    # then FakePG validates geometry and memory with synchronous TP; only
-    # production recipes enable communication overlap.
     return config
 
 

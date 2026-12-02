@@ -14,22 +14,13 @@ from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.trainer import Trainer
 from torchtitan_recipes.tests import _set_spmd_typechecking
 from torchtitan_recipes.tests.models.deepseek_v3 import deepseek_v3_debugmodel_hybridep
-from torchtitan_recipes.tests.models.llama3 import (
-    llama3_debugmodel,
-    llama3_debugmodel_dist_gemm,
-)
+from torchtitan_recipes.tests.models.llama3 import llama3_debugmodel
 from torchtitan_recipes.tests.models.qwen3_5 import (
     qwen35_debugmodel_moe_lora as _qwen35_debugmodel_moe_lora,
     qwen35_debugmodel_moe_lora_shared_outer as _qwen35_debugmodel_moe_lora_shared_outer,
 )
 
 from tests.integration_tests import IntegrationTestDefinition
-
-
-def llama3_debugmodel_dist_gemm_tp2() -> Trainer.Config:
-    config = llama3_debugmodel_dist_gemm(seq_len=2048)
-    config.parallelism.tensor_parallel_degree = 2
-    return config
 
 
 def llama3_debugmodel_fsdp_symm_mem() -> Trainer.Config:
@@ -220,13 +211,6 @@ def build_h100_tests_list() -> list[IntegrationTestDefinition]:
             test_descr="FSDP+HybridEP: DeepSeek V3 (FSDP4, EP2) and Muse Spark "
             "(FSDP2, TP2 with SP, EP2)",
             test_name="fsdp+hybridep",
-            ngpu=4,
-        ),
-        IntegrationTestDefinition(
-            configs=[llama3_debugmodel_dist_gemm_tp2],
-            test_descr="Dist GEMM: fuse the TP collectives into the attention "
-            "and FFN projections (FSDP2 + TP2)",
-            test_name="dist_gemm",
             ngpu=4,
         ),
         IntegrationTestDefinition(

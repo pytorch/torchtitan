@@ -6,6 +6,7 @@
 
 from .linear import (
     ColumnParallelLinear,
+    gather_and_project,
     GroupedLinear,
     Linear,
     maybe_gather_tp_input,
@@ -14,6 +15,7 @@ from .linear import (
 
 __all__ = [
     "ColumnParallelLinear",
+    "gather_and_project",
     "GroupedLinear",
     "Linear",
     "maybe_gather_tp_input",

@@ -9,20 +9,27 @@ from unittest.mock import ANY, call, patch
 
 import spmd_types as spmd
 import torch
+import torch.nn.functional as F
 
+import torchtitan.models.common.linear.linear as linear_module
 from torchtitan.models.common.linear import Linear, RowParallelLinear
 from torchtitan.models.qwen3_5.moe import SigmoidGatedFeedForward
 
 
 class TestSigmoidGatedFeedForward(unittest.TestCase):
-    def test_shared_input_is_gathered_once_before_the_projection_regions(self):
+    def test_shared_input_is_gathered_once_for_both_projections(self):
         x_TD = torch.randn(4, 4)
         tp_group = object()
 
-        for sp_enabled, expected_names, expected_redistributions in (
+        for (
+            sp_enabled,
+            expected_names,
+            expected_redistributions,
+            expected_fused_gathers,
+        ) in (
             (
                 False,
-                ["linear", "linear", "linear"],
+                ["tp_gather", "linear", "linear", "linear"],
                 [
                     call(
                         x_TD,
@@ -32,18 +39,12 @@ class TestSigmoidGatedFeedForward(unittest.TestCase):
                         backward_options={"op_dtype": x_TD.dtype},
                     )
                 ],
+                0,
             ),
             (
                 True,
-                ["linear", "linear", "linear", "tp_reduce"],
+                ["input_projections", "linear"],
                 [
-                    call(
-                        x_TD,
-                        tp_group,
-                        src=spmd.S(0),
-                        dst=spmd.R,
-                        backward_options={"op_dtype": x_TD.dtype},
-                    ),
                     call(
                         ANY,
                         tp_group,
@@ -51,14 +52,8 @@ class TestSigmoidGatedFeedForward(unittest.TestCase):
                         dst=spmd.S(0),
                         backward_options={"op_dtype": x_TD.dtype},
                     ),
-                    call(
-                        ANY,
-                        tp_group,
-                        src=spmd.P,
-                        dst=spmd.S(0),
-                        backward_options={"op_dtype": x_TD.dtype},
-                    ),
                 ],
+                1,
             ),
         ):
             w2_config = (
@@ -85,13 +80,24 @@ class TestSigmoidGatedFeedForward(unittest.TestCase):
                     "torchtitan.models.qwen3_5.moe.spmd_mesh_group",
                     return_value=tp_group,
                 ),
-                patch(
-                    "torchtitan.models.common.linear.linear.spmd_dense_sp_enabled",
-                    return_value=sp_enabled,
+                patch.object(
+                    linear_module, "spmd_dense_sp_enabled", return_value=sp_enabled
                 ),
-                patch(
-                    "torchtitan.models.common.linear.linear.spmd_mesh_group",
-                    return_value=tp_group,
+                patch.object(linear_module, "spmd_mesh_group", return_value=tp_group),
+                patch.object(linear_module, "uses_symm_mem", return_value=False),
+                patch.object(
+                    linear_module.AllGatherMatmul,
+                    "apply",
+                    side_effect=lambda x, _group, _symm, _inplace, _bias, *weights: (
+                        tuple(F.linear(x, w.flatten(0, -2)) for w in weights)
+                    ),
+                ) as all_gather_matmul,
+                patch.object(
+                    linear_module.MatmulReduceScatter,
+                    "apply",
+                    side_effect=lambda x, _group, _symm, _inplace, bias, w: F.linear(
+                        x, w, bias
+                    ),
                 ),
                 patch(
                     "torchtitan.models.qwen3_5.moe.spmd.redistribute",
@@ -110,6 +116,7 @@ class TestSigmoidGatedFeedForward(unittest.TestCase):
                 expected_names,
             )
             self.assertEqual(redistribute.call_args_list, expected_redistributions)
+            self.assertEqual(all_gather_matmul.call_count, expected_fused_gathers)
 
 
 if __name__ == "__main__":

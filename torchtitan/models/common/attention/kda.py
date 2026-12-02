@@ -28,7 +28,7 @@ from torchtitan.models.common.attn_gym import (
     l2norm,
     require_attn_gym,
 )
-from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
+from torchtitan.models.common.linear import gather_and_project, Linear
 from torchtitan.models.common.nn_modules import Conv1d
 from torchtitan.models.common.norm import GatedRMSNorm
 
@@ -382,29 +382,33 @@ class KDA(LinearAttention):
         positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         del positions
-        # All KDA input projections consume x, so gather once at their common
-        # module boundary.
-        x_TD = maybe_gather_tp_input(self, x_TD)
-
         if x_TD.ndim != 2:
             raise ValueError(
                 f"KDA input must have shape [T, D], got {tuple(x_TD.shape)}."
             )
+        # All KDA input projections consume x, so gather it once for them.
+        forget_a_TK, raw_beta_TH, q_TC, k_TC, v_TC, output_gate_TC = gather_and_project(
+            self,
+            x_TD,
+            self.forget_a,
+            self.beta,
+            self.q_proj,
+            self.k_proj,
+            self.v_proj,
+            self.output_gate,
+        )
 
         raw_gate_THK = local_head_split(
-            self.forget_b(self.forget_a(x_TD)),
-            self.head_dim,
-            cp_shard_dim=0,
+            self.forget_b(forget_a_TK), self.head_dim, cp_shard_dim=0
         )
-        raw_beta_TH = self.beta(x_TD)
         out_THV = remat.region(
             self.inner_attention,
             self.remat_region_name("inner_attention"),
             recompute=self.remat_should_recompute("inner_attention"),
         )(
-            self.q_proj(x_TD),
-            self.k_proj(x_TD),
-            self.v_proj(x_TD),
+            q_TC,
+            k_TC,
+            v_TC,
             raw_gate_THK,
             raw_beta_TH,
             self.q_conv.weight,
@@ -416,7 +420,7 @@ class KDA(LinearAttention):
         )
 
         output_gate_THV = local_head_split(
-            self.output_gate(x_TD), self.head_dim, cp_shard_dim=0
+            output_gate_TC, self.head_dim, cp_shard_dim=0
         )
         # The gated output norm reads the inner_attention and output_gate projection
         # outputs with bare ops.

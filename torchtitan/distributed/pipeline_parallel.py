@@ -166,7 +166,7 @@ def pipeline_llm(
         loss_fn=loss_fn,
     )
     if _splits_backward(pp_schedule):
-        _disable_inplace_wgrad_accum(model_parts)
+        _disable_custom_linear_backward(model_parts)
 
     # This is used in the train loop to determine whether to pass in the input_ids and labels
     has_first_stage = False
@@ -195,29 +195,44 @@ def _splits_backward(schedule: _PipelineSchedule) -> bool:
     )
 
 
-def _disable_inplace_wgrad_accum(model_parts: Sequence[nn.Module]) -> None:
-    """Turn off in-place WGRAD accumulation for a schedule that splits backward.
+def _disable_custom_linear_backward(model_parts: Sequence[nn.Module]) -> None:
+    """Put linears on autograd's own backward for a schedule that splits it.
 
     A split backward runs each microbatch's backward twice, an input-gradient
     pass and a weight-gradient pass, both under autograd.grad(), where the
-    parameters' AccumulateGrad never runs. In-place accumulation adds into
-    ``weight.grad``, clears it and returns the buffer for AccumulateGrad to
-    reattach; in the input pass autograd.grad() discards that buffer, losing
-    the earlier microbatches' gradients. Full-backward schedules (1F1B,
-    Interleaved1F1B, GPipe) keep it: their microbatches add into the running
-    gradient while gradient sync is disabled.
+    parameters' AccumulateGrad never runs. A custom autograd Function cannot
+    tell the passes apart (``ctx.needs_input_grad`` is fixed at forward), so
+    two features built on one turn off here; full-backward schedules (1F1B,
+    Interleaved1F1B, GPipe) keep both:
+
+    - In-place WGRAD accumulation adds into ``weight.grad``, clears it and
+      returns the buffer for AccumulateGrad to reattach; in the input pass
+      autograd.grad() discards that buffer, losing the earlier microbatches'
+      gradients.
+    - A TP collective inside the projection (``collective_matmul``) would run
+      its whole backward, collectives and both GEMMs, in each pass. The
+      projections keep the separate collective and native matmul instead.
+
+    TODO: keep ``collective_matmul`` on once a custom autograd Function can see
+    which input gradients the current backward pass needs (upstream issue to be
+    filed); today only the private ``torch._C._will_engine_execute_node`` tells.
     """
-    num_disabled = 0
+    num_inplace = num_collective = 0
     for model_part in model_parts:
         for module in model_part.modules():
             if getattr(module, "inplace_wgrad_accum", False):
                 # pyrefly: ignore [bad-argument-type]
                 module.inplace_wgrad_accum = False
-                num_disabled += 1
-    if num_disabled:
+                num_inplace += 1
+            if getattr(module, "collective_matmul", False):
+                # pyrefly: ignore [bad-argument-type]
+                module.collective_matmul = False
+                num_collective += 1
+    if num_inplace or num_collective:
         logger.info(
             "The pipeline schedule splits backward into input and weight passes, "
-            f"so in-place WGRAD accumulation is off for {num_disabled} modules."
+            f"so in-place WGRAD accumulation is off for {num_inplace} modules and "
+            f"the TP collective runs outside the projection for {num_collective}."
         )
 
 

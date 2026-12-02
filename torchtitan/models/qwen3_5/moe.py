@@ -20,7 +20,7 @@ from torchtitan.distributed.spmd_types import (
     spmd_sparse_mesh,
 )
 from torchtitan.models.common.feed_forward import DenseFeedForward
-from torchtitan.models.common.linear import Linear
+from torchtitan.models.common.linear import gather_and_project, Linear
 
 
 class SigmoidGatedFeedForward(DenseFeedForward):
@@ -42,17 +42,11 @@ class SigmoidGatedFeedForward(DenseFeedForward):
         sp_enabled = spmd_dense_sp_enabled()
         tp_group = spmd_mesh_group(MeshAxisName.TP)
         if ep_enabled and tp_group is not None:
-            src = spmd.S(0) if sp_enabled else spmd.I
-            x_TD = spmd.redistribute(
-                x_TD,
-                tp_group,
-                src=src,
-                dst=spmd.R,
-                backward_options={"op_dtype": x_TD.dtype},
+            gate_up_T2F, gate_out_T1 = gather_and_project(
+                self, x_TD, self.w13, self.gate
             )
-
-        gate_up_T2F = self.w13(x_TD)
-        gate_out_T1 = self.gate(x_TD)
+        else:
+            gate_up_T2F, gate_out_T1 = self.w13(x_TD), self.gate(x_TD)
         if ep_enabled and sp_enabled and tp_group is not None:
             # The R -> S(0) slice reads the gate projection output with bare ops.
             remat.recompute_needs_tensor(gate_out_T1)

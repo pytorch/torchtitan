@@ -12,7 +12,7 @@ import torch.nn as nn
 from torch.fx.experimental.proxy_tensor import make_fx
 
 from torchtitan.distributed.pipeline_parallel import (
-    _disable_inplace_wgrad_accum,
+    _disable_custom_linear_backward,
     _splits_backward,
 )
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
@@ -124,14 +124,17 @@ class TestSplitBackwardSchedules(unittest.TestCase):
         # Single-stage schedules such as 1F1B and GPipe have no pipeline_order.
         self.assertFalse(_splits_backward(SimpleNamespace(pipeline_order=None)))
 
-    def test_disables_inplace_wgrad_accum(self):
+    def test_disables_custom_linear_backward(self):
         on = HiMidLoLinear.Config(in_features=8, out_features=4).build()
         off = HiMidLoLinear.Config(
             in_features=8, out_features=4, inplace_wgrad_accum=False
         ).build()
-        _disable_inplace_wgrad_accum([nn.Sequential(on, off), nn.Linear(4, 4)])
+        _disable_custom_linear_backward([nn.Sequential(on, off), nn.Linear(4, 4)])
         self.assertFalse(on.inplace_wgrad_accum)
         self.assertFalse(off.inplace_wgrad_accum)
+        # Each pass would otherwise rerun the whole fused collective backward.
+        self.assertFalse(on.collective_matmul)
+        self.assertFalse(off.collective_matmul)
 
 
 if __name__ == "__main__":

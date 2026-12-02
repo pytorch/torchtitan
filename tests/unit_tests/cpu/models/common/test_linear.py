@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import unittest
+from dataclasses import dataclass
 from functools import partial
 from unittest.mock import patch
 
@@ -235,70 +236,112 @@ class TestGroupedLinear(unittest.TestCase):
         self.assertEqual(output_R2F.shape, torch.Size([5, 2, 8]))
 
 
+class _OwnLocalComputeColumnLinear(ColumnParallelLinear):
+    """Stands in for a quantized or LoRA projection: it overrides ``_linear``."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(ColumnParallelLinear.Config):
+        pass
+
+    def _linear(self, input, weight, bias):
+        return F.linear(input, weight, bias)
+
+
+class _OwnLocalComputeRowLinear(RowParallelLinear):
+    @dataclass(kw_only=True, slots=True)
+    class Config(RowParallelLinear.Config):
+        pass
+
+    def _linear(self, input, weight, bias):
+        return F.linear(input, weight, bias)
+
+
 class TestTensorParallelLinearSpmdTypes(unittest.TestCase):
-    def test_collective_types_follow_dense_sp_state(self):
-        input = torch.randn(3, 4)
+    def _collectives(self, column, row, *, dense_sp_enabled):
+        """Run ``column`` and ``row`` with a stand-in TP group and record which
+        collective path each takes: the fused function or ``redistribute``."""
         tp_group = object()
-
-        for dense_sp_enabled, expected_type in (
-            (False, spmd.I),
-            (True, spmd.S(0)),
+        with (
+            patch.object(linear_module, "spmd_mesh_group", return_value=tp_group),
+            patch.object(
+                linear_module, "spmd_dense_sp_enabled", return_value=dense_sp_enabled
+            ),
+            patch.object(linear_module, "uses_symm_mem", return_value=False),
+            patch.object(
+                linear_module.AllGatherMatmul,
+                "apply",
+                side_effect=lambda x, *_args: (x,),
+            ) as all_gather_matmul,
+            patch.object(
+                linear_module.MatmulReduceScatter,
+                "apply",
+                side_effect=lambda x, *_args: x,
+            ) as matmul_reduce_scatter,
+            patch.object(
+                linear_module.spmd,
+                "convert",
+                side_effect=lambda tensor, *_args, **_kwargs: tensor,
+            ),
+            patch.object(
+                linear_module.spmd,
+                "redistribute",
+                side_effect=lambda tensor, *_args, **_kwargs: tensor,
+            ) as redistribute,
         ):
-            with self.subTest(dense_sp_enabled=dense_sp_enabled):
-                column = ColumnParallelLinear.Config(
-                    in_features=4,
-                    out_features=2,
-                ).build()
-                row = RowParallelLinear.Config(
-                    in_features=4,
-                    out_features=2,
-                    bias=True,
-                ).build()
+            column(torch.randn(3, 4))
+            column_src = (
+                redistribute.call_args.kwargs["src"]
+                if redistribute.called
+                else all_gather_matmul.called and "fused"
+            )
+            redistribute.reset_mock()
+            row(torch.randn(3, 4))
+            row_dst = (
+                redistribute.call_args.kwargs["dst"]
+                if redistribute.called
+                else matmul_reduce_scatter.called and "fused"
+            )
+        return column_src, row_dst
 
-                with (
-                    patch.object(
-                        linear_module,
-                        "spmd_mesh_group",
-                        return_value=tp_group,
-                    ),
-                    patch.object(
-                        linear_module,
-                        "spmd_dense_sp_enabled",
-                        return_value=dense_sp_enabled,
-                    ),
-                    patch.object(
-                        linear_module.spmd,
-                        "convert",
-                        side_effect=lambda tensor, *_args, **_kwargs: tensor,
-                    ) as convert,
-                    patch.object(
-                        linear_module.spmd,
-                        "redistribute",
-                        side_effect=lambda tensor, *_args, **_kwargs: tensor,
-                    ) as redistribute,
-                ):
-                    column(input)
-                    assert redistribute.call_args.kwargs["src"] == expected_type
-                    assert redistribute.call_args.kwargs["dst"] == spmd.R
-
-                    row(input)
-                    assert convert.call_args.kwargs["src"] == spmd.I
-                    assert convert.call_args.kwargs["dst"] == spmd.P
-                    assert redistribute.call_args.kwargs["src"] == spmd.P
-                    assert redistribute.call_args.kwargs["dst"] == expected_type
+    def test_collectives_follow_dense_sp_state_and_local_compute(self):
+        """Sequence parallelism fuses the collectives into stock projections;
+        a projection with its own local compute (quantized, LoRA) must keep a
+        separate collective, or the fused matmul would silently replace it."""
+        stock = (
+            ColumnParallelLinear.Config(in_features=4, out_features=4).build(),
+            RowParallelLinear.Config(in_features=4, out_features=2, bias=True).build(),
+        )
+        own_compute = (
+            _OwnLocalComputeColumnLinear.Config(in_features=4, out_features=4).build(),
+            _OwnLocalComputeRowLinear.Config(
+                in_features=4, out_features=2, bias=True
+            ).build(),
+        )
+        for projections, dense_sp_enabled, expected in (
+            (stock, False, (spmd.I, spmd.I)),
+            (stock, True, ("fused", "fused")),
+            (own_compute, False, (spmd.I, spmd.I)),
+            (own_compute, True, (spmd.S(0), spmd.S(0))),
+        ):
+            with self.subTest(
+                projections=type(projections[0]).__name__,
+                dense_sp_enabled=dense_sp_enabled,
+            ):
+                self.assertEqual(
+                    self._collectives(*projections, dense_sp_enabled=dense_sp_enabled),
+                    expected,
+                )
 
     def _row_reduction_dst(self, linear: nn.Module) -> spmd.PerMeshAxisSpmdType:
         """Run ``linear`` with decoder SP registered but disabled for the region
         (as in a vision encoder) and return its output reduction's ``dst``."""
         import torchtitan.distributed.spmd_types as spmd_types_module
-        import torchtitan.models.common.linear.async_linear as async_module
 
         tp_group = object()
         with (
             patch.object(
                 spmd_types_module._MESH_TLS, "dense_sp_enabled", True, create=True
             ),
-            patch.object(async_module, "_tp_group_from_context", return_value=tp_group),
             patch.object(linear_module, "spmd_mesh_group", return_value=tp_group),
             patch.object(
                 linear_module.spmd,
@@ -330,14 +373,6 @@ class TestTensorParallelLinearSpmdTypes(unittest.TestCase):
 
     def test_row_parallel_output_is_invariant_with_dense_sp_disabled(self):
         linear = RowParallelLinear.Config(in_features=4, out_features=2, bias=True)
-        assert self._row_reduction_dst(linear.build()) == spmd.I
-
-    def test_async_row_parallel_falls_back_with_dense_sp_disabled(self):
-        """Async TP converts every RowParallelLinear, including vision encoder
-        ones; without dense SP there is no reduce-scatter to fuse."""
-        from torchtitan.models.common.linear.async_linear import AsyncRowParallelLinear
-
-        linear = AsyncRowParallelLinear.Config(in_features=4, out_features=2, bias=True)
         assert self._row_reduction_dst(linear.build()) == spmd.I
 
 

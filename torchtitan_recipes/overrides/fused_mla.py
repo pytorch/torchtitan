@@ -91,7 +91,7 @@ from torchtitan.models.common.attention.cp_mla import (
     AllGatherKVMLAFlexAttention,
     UlyssesMLAAttention,
 )
-from torchtitan.models.common.linear import maybe_gather_tp_input
+from torchtitan.models.common.linear import gather_and_project
 from torchtitan.models.common.rope import _maybe_check_max_pos, ComplexRoPE
 from torchtitan.models.deepseek_v3.attention import DeepSeekMLAAttention
 
@@ -1032,12 +1032,11 @@ class FusedMLAAttention(DeepSeekMLAAttention):
         if not x.is_cuda:
             return super().forward(x, attention_metadata, positions)
 
-        x = maybe_gather_tp_input(self, x)
-        num_tokens = x.shape[0]
-        if self.q_lora_rank == 0:
-            q = self.wq(x)
-        else:
-            q = self.wq_a(x)
+        q, kv_down = gather_and_project(
+            self, x, self.wq if self.q_lora_rank == 0 else self.wq_a, self.wkv_a
+        )
+        num_tokens = kv_down.shape[0]
+        if self.q_lora_rank != 0:
             # q_norm reads the wq_a projection output with bare ops.
             remat.recompute_needs_tensor(q)
             q = self.wq_b(self.q_norm(q))
@@ -1065,7 +1064,6 @@ class FusedMLAAttention(DeepSeekMLAAttention):
             self.qk_nope_head_dim,
         ).squeeze(0)
 
-        kv_down = self.wkv_a(x)
         kv_latent, k_pe = torch.split(
             kv_down,
             [self.kv_lora_rank, self.qk_rope_head_dim],

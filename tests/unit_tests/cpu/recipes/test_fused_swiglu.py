@@ -10,7 +10,6 @@ import unittest
 
 import torch
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.config.transform import AsyncTensorParallelTransform
 
 from torchtitan.models.common.feed_forward import DenseFeedForward
 from torchtitan.models.common.linear import Linear
@@ -54,43 +53,6 @@ class TestFusedSwiGLU(unittest.TestCase):
         dst.load_state_dict(src.state_dict())
         self.assertTrue(torch.equal(dst.w13.weight, src.w13.weight))
         self.assertTrue(torch.equal(dst.w2.weight, src.w2.weight))
-
-
-def _dist_gemm_ffn_config(**kwargs):
-    from torchtitan.models.common.config_utils import make_ffn_config
-
-    init = {"weight": torch.nn.init.zeros_}
-    return make_ffn_config(
-        dim=_DIM,
-        hidden_dim=_HIDDEN,
-        w13_param_init=init,
-        w2_param_init=init,
-        **kwargs,
-        enable_sp=True,
-    )
-
-
-class TestFusedSwiGLUDistGemmComposition(unittest.TestCase):
-    """The fused activation preserves the async FFN checkpoint layout."""
-
-    def test_overlapping_variant_keeps_w13_checkpoint_layout(self):
-        config = AsyncTensorParallelTransform(
-            enable_sequence_parallel=True, disable_inplace_wgrad_accum=True
-        ).transform(_dist_gemm_ffn_config())
-        config.activation_fn = fused_swiglu(config.activation_fn)
-        fused = config.build()
-        with torch.no_grad():
-            fused.w13.weight.copy_(torch.randn(2, _HIDDEN, _DIM))
-        state_dict = fused.state_dict()
-        self.assertEqual(set(state_dict), {"w13.weight", "w2.weight"})
-
-        reload_config = AsyncTensorParallelTransform(
-            enable_sequence_parallel=True, disable_inplace_wgrad_accum=True
-        ).transform(_dist_gemm_ffn_config())
-        reload_config.activation_fn = fused_swiglu(reload_config.activation_fn)
-        reloaded = reload_config.build()
-        reloaded.load_state_dict(state_dict)
-        torch.testing.assert_close(reloaded.w13.weight, fused.w13.weight)
 
 
 class TestFusedSwiGLUHFAdapter(unittest.TestCase):

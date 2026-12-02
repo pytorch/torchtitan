@@ -8,17 +8,12 @@
 
 from typing import TypeAlias
 
-from .async_tensor_parallel import AsyncTensorParallelTransform
 from .base import ModelConfigTransform
 from .context_parallel import ContextParallelTransform
 from .dist_moe import DistMoeTransform
 from .lm_head_fp32 import LMHeadFP32OutputTransform
 from .lora import LoRATransform
-from .quantization import (
-    MXFP8LinearTransform,
-    NVFP4LinearTransform,
-    QuantizationTransform,
-)
+from .quantization import QuantizationTransform
 from .token_dispatcher import TokenDispatcherTransform
 
 TransformType: TypeAlias = type[ModelConfigTransform]
@@ -48,15 +43,6 @@ _BUILTIN_PRECEDES: tuple[PrecedenceRelation, ...] = (
 
 # Each pair is unordered.
 _BUILTIN_CONFLICTS: tuple[ConflictRelation, ...] = (
-    # Async kernels invoke fused autograd functions directly instead of the
-    # projection's _linear method, which would silently omit LoRA computation.
-    (AsyncTensorParallelTransform, LoRATransform),
-    # Async TP converts only stock ColumnParallelLinear and RowParallelLinear
-    # owners, so it would silently leave quantized projections synchronous, and
-    # quantization does not support the async projection classes. Grouped
-    # quantization touches only routed experts, which async TP never converts.
-    (AsyncTensorParallelTransform, MXFP8LinearTransform),
-    (AsyncTensorParallelTransform, NVFP4LinearTransform),
     # LoRA freezes every non-target config. Applying it more than once would
     # make freezing and adapter configuration depend on transform order.
     (LoRATransform, LoRATransform),

@@ -11,7 +11,6 @@ import spmd_types as spmd
 import torch
 
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.config.transform import AsyncTensorParallelTransform
 from torchtitan.models.common.activation import Sigmoid
 from torchtitan.models.common.attention import (
     FlexInnerAttention,
@@ -20,7 +19,6 @@ from torchtitan.models.common.attention import (
 )
 from torchtitan.models.common.linear import ColumnParallelLinear, RowParallelLinear
 
-from torchtitan.models.common.linear.async_linear import AsyncRowParallelLinear
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
 from torchtitan.models.deepseek_v3 import build_model_config
 from torchtitan.models.deepseek_v3.moe import DeepSeekV3Router
@@ -145,11 +143,6 @@ class TestDeepSeekV3Router(unittest.TestCase):
         self.assertIsNotNone(attention_config.sharding_config.input_shardings)
         assert attention_config.wo.sharding_config is not None
         self.assertIsNotNone(attention_config.wo.sharding_config.output_shardings)
-
-        AsyncTensorParallelTransform(
-            enable_sequence_parallel=True, disable_inplace_wgrad_accum=True
-        ).transform(attention_config)
-        self.assertIs(type(attention_config.wo), AsyncRowParallelLinear.Config)
 
 
 if __name__ == "__main__":

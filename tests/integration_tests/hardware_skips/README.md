@@ -15,7 +15,7 @@ rocm = [
   "sdc_replay_accelerator_graph",
   "fsdp_pp_deferred_gradient_reduction",
   "deepseek_v3_fused_mla_swiglu_fsdp+ep",
-  "dist_gemm",   # symmetric memory is CUDA-only
+  "fsdp_symm_mem",
 ]
 ```
 

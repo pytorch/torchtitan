@@ -6,7 +6,6 @@
 
 """Model config transforms."""
 
-import copy
 import unittest
 from dataclasses import dataclass, field, fields, replace
 
@@ -15,14 +14,11 @@ import spmd_types as spmd
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import (
     apply_transforms,
-    AsyncTensorParallelTransform,
     ContextParallelTransform,
     convert_config_type,
     LMHeadFP32OutputTransform,
     LoRATransform,
     ModelConfigTransform,
-    MXFP8LinearTransform,
-    NVFP4LinearTransform,
     QuantizationTransform,
     TokenDispatcherTransform,
     transform_model_config_,
@@ -54,10 +50,6 @@ from torchtitan.models.common.linear import (
     ColumnParallelLinear,
     Linear,
     RowParallelLinear,
-)
-from torchtitan.models.common.linear.async_linear import (
-    AsyncColumnParallelLinear,
-    AsyncRowParallelLinear,
 )
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
 from torchtitan.models.common.moe import RoutedExperts
@@ -689,147 +681,6 @@ class TestTransformModel(unittest.TestCase):
         self.assertTrue(all("lora_a" in name or "lora_b" in name for name in trainable))
 
 
-class TestAsyncTensorParallelTransform(unittest.TestCase):
-    @staticmethod
-    def _model_config():
-        from torchtitan.models.llama3 import build_model_config
-
-        return build_model_config("debugmodel", parallelism=ParallelismConfig())
-
-    def test_replaces_all_parallel_linear_roles(self):
-        model = AsyncTensorParallelTransform(
-            enable_sequence_parallel=True, disable_inplace_wgrad_accum=True
-        ).transform(self._model_config())
-
-        for layer in model.layers:
-            self.assertIsInstance(
-                layer.attention.qkv_linear.wqkv, AsyncColumnParallelLinear.Config
-            )
-            self.assertIsInstance(layer.attention.wo, AsyncRowParallelLinear.Config)
-            self.assertIsInstance(
-                layer.feed_forward.w13, AsyncColumnParallelLinear.Config
-            )
-            self.assertIsInstance(layer.feed_forward.w2, AsyncRowParallelLinear.Config)
-
-    def test_inplace_wgrad_accum_requires_explicit_opt_out(self):
-        # Switching to async TP must not silently drop in-place WGRAD accumulation.
-        model = self._model_config()
-        with self.assertRaisesRegex(ValueError, "disable_inplace_wgrad_accum=True"):
-            AsyncTensorParallelTransform(enable_sequence_parallel=True).transform(model)
-        # The check runs before any conversion.
-        self.assertNotIsInstance(
-            model.layers[0].feed_forward.w2, AsyncRowParallelLinear.Config
-        )
-
-        model = AsyncTensorParallelTransform(
-            enable_sequence_parallel=True, disable_inplace_wgrad_accum=True
-        ).transform(model)
-        self.assertFalse(model.layers[0].feed_forward.w2.inplace_wgrad_accum)
-        self.assertFalse(model.layers[0].attention.qkv_linear.wqkv.inplace_wgrad_accum)
-
-    def test_sequence_parallel_disabled_raises(self):
-        with self.assertRaisesRegex(
-            ValueError,
-            "requires sequence parallelism",
-        ):
-            AsyncTensorParallelTransform(
-                enable_sequence_parallel=False, disable_inplace_wgrad_accum=True
-            ).transform(self._model_config())
-
-    def test_shared_expert_transforms_only_collective_owning_projection(self):
-        from torchtitan.models.deepseek_v3 import build_model_config
-
-        model = build_model_config("debugmodel", parallelism=ParallelismConfig())
-        moe = model.layers[1].feed_forward
-        assert moe is not None and moe.shared_experts is not None
-
-        transformed = AsyncTensorParallelTransform(
-            enable_sequence_parallel=True, disable_inplace_wgrad_accum=True
-        ).transform(model)
-        transformed_moe = transformed.layers[1].feed_forward
-        assert transformed_moe is not None
-        config = transformed_moe.shared_experts
-        assert config is not None
-
-        self.assertIs(type(config.w13), AsyncColumnParallelLinear.Config)
-        self.assertIs(type(config.w2), AsyncRowParallelLinear.Config)
-
-    def test_muse_glimmer_shared_input_projections_are_plain_linears(self):
-        from torchtitan.models.muse_glimmer import MODEL_FLAVORS
-
-        build_config, max_context_length = MODEL_FLAVORS["debugmodel"]
-        model = build_config(
-            attn_backend="flex",
-            seq_len=max_context_length,
-            parallelism=ParallelismConfig(),
-        )
-        attention = model.layers[0].attention
-
-        self.assertIs(type(attention.qkv_linear.wqkv), Linear.Config)
-        self.assertIs(type(attention.o_gate), Linear.Config)
-        self.assertIsInstance(attention.wo, RowParallelLinear.Config)
-
-        transformed = AsyncTensorParallelTransform(
-            enable_sequence_parallel=True, disable_inplace_wgrad_accum=True
-        ).transform(model)
-        attention = transformed.layers[0].attention
-        self.assertIs(type(attention.qkv_linear.wqkv), Linear.Config)
-        self.assertIs(type(attention.o_gate), Linear.Config)
-        self.assertIsInstance(attention.wo, AsyncRowParallelLinear.Config)
-
-    def test_gpt_oss_biased_output_projection_uses_async_row_parallel(self):
-        from torchtitan.models.gpt_oss import build_model_config
-
-        model = build_model_config(
-            "debugmodel",
-            seq_len=128,
-            attn_backend="flex",
-            parallelism=ParallelismConfig(),
-        )
-        self.assertIs(type(model.layers[0].attention.wo), RowParallelLinear.Config)
-        self.assertTrue(model.layers[0].attention.wo.bias)
-
-        transformed = AsyncTensorParallelTransform(
-            enable_sequence_parallel=True, disable_inplace_wgrad_accum=True
-        ).transform(model)
-
-        self.assertIs(
-            type(transformed.layers[0].attention.wo),
-            AsyncRowParallelLinear.Config,
-        )
-        self.assertTrue(transformed.layers[0].attention.wo.bias)
-
-    def test_async_transform_skips_projection_subclasses(self):
-        config = copy.deepcopy(self._model_config().layers[0].feed_forward)
-        config.w13 = _ConvertedLinear.Config(
-            in_features=config.w13.in_features,
-            out_features=config.w13.out_features,
-            num_linears=config.w13.num_linears,
-            param_init=config.w13.param_init,
-        )
-
-        transformed = AsyncTensorParallelTransform(
-            enable_sequence_parallel=True, disable_inplace_wgrad_accum=True
-        ).transform(config)
-
-        self.assertIs(type(transformed.w13), _ConvertedLinear.Config)
-        self.assertIs(type(transformed.w2), AsyncRowParallelLinear.Config)
-
-    def test_async_transform_conflicts_with_lora(self):
-        config = self._model_config()
-
-        with self.assertRaisesRegex(ValueError, "cannot be combined"):
-            transform_model_config_(
-                config,
-                [
-                    AsyncTensorParallelTransform(
-                        enable_sequence_parallel=True, disable_inplace_wgrad_accum=True
-                    ),
-                    LoRATransform(),
-                ],
-            )
-
-
 class _RecordedQuantization(QuantizationTransform):
     def transform(self, model):
         _Record.order.append("quantization")
@@ -940,20 +791,6 @@ class TestQuantizationAndLMHeadRelations(unittest.TestCase):
                 ValueError, "is a _StandInQuantizedLinear.Config"
             ):
                 transform_model_config_(self._model_config(), transforms)
-
-    def test_dense_quantization_conflicts_with_async_tensor_parallel(self):
-        for quantization in (MXFP8LinearTransform(), NVFP4LinearTransform()):
-            with self.assertRaisesRegex(ValueError, "cannot be combined"):
-                transform_model_config_(
-                    self._model_config(),
-                    [
-                        AsyncTensorParallelTransform(
-                            enable_sequence_parallel=True,
-                            disable_inplace_wgrad_accum=True,
-                        ),
-                        quantization,
-                    ],
-                )
 
 
 if __name__ == "__main__":

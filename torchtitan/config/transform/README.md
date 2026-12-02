@@ -29,31 +29,6 @@ config = apply_transforms(
 )
 ```
 
-Common attention and feed-forward configs contain synchronous tensor-parallel
-projection roles by default. To overlap those collectives with their adjacent
-GEMMs, select the asynchronous implementations with a transform:
-
-```python
-config.parallelism.tensor_parallel_degree = 8
-config = apply_transforms(
-    config,
-    [
-        AsyncTensorParallelTransform(
-            enable_sequence_parallel=config.parallelism.enable_sequence_parallel
-        )
-    ],
-)
-```
-
-Without a TP mesh, the synchronous projection classes behave as ordinary
-linear modules.
-
-The async TP transform matches projection owner classes exactly. It converts
-`ColumnParallelLinear` and `RowParallelLinear`, but leaves arbitrary subclasses
-unchanged because replacing one with an async base class would discard its
-specialized forward behavior. With sequence parallelism disabled, constructing
-the async TP transform is an error before any conversion occurs.
-
 Transforms run on a model config that is already sharded for its parallelism
 (`build_model_config(..., parallelism=...)`). A transform that replaces a config
 keeps its `sharding_config`, or sets the sharding its replacement needs; it
@@ -79,12 +54,10 @@ but the current quantized linear implementations still regenerate quantized
 weight operands on every forward or FSDP unshard. This is avoidable work for
 frozen weights. TODO: Cache their quantized operands across forwards.
 
-Synchronous tensor-parallel boundaries compose with quantization and LoRA.
-Their transforms replace the projection computation while preserving its
-column- or row-parallel role. Async tensor parallelism does not yet support
-converted projections; it conflicts with `LoRATransform`, `MXFP8LinearTransform`
-and `NVFP4LinearTransform`. Grouped quantization changes only routed experts,
-which async TP never converts.
+Tensor-parallel boundaries compose with quantization and LoRA. Their
+transforms replace the projection computation while preserving its column- or
+row-parallel role. Such a projection keeps its TP collective as a separate op
+instead of running it inside the matmul (see `ColumnParallelLinear`).
 
 Use `transform_model_config_` when there is no trainer config. It rewrites the
 model config in place and returns the root. It does not copy or validate the

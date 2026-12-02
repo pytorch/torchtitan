@@ -202,10 +202,6 @@ the override package and defeat the no-touch goal.
 python -m torchtitan.train --module torchtitan_recipes.models.llama3 --config llama3_8b \
     --override torchtitan_recipes.overrides.fused_swiglu.fused_swiglu
 
-# Async tensor-parallel linear subclasses are preserved by the same override:
-python -m torchtitan.train --module torchtitan_recipes.tests.models.llama3 --config llama3_debugmodel_dist_gemm \
-    --override torchtitan_recipes.overrides.fused_swiglu.fused_swiglu
-
 # A target with per-entry kwargs -- attached as target=<json>, quoted as one
 # shell token (my_pkg.triton_rope.triton_rope is a placeholder for your override):
 python -m torchtitan.train --module torchtitan_recipes.models.llama3 --config llama3_8b \

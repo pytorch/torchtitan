@@ -96,3 +96,48 @@ def running_grad(weight_param: torch.Tensor | None) -> torch.Tensor | None:
     if weight_param is None:
         return None
     return weight_param.grad
+
+
+def linear_weight_grad(
+    grad_MN: torch.Tensor,
+    input_MK: torch.Tensor,
+    weight_shape: torch.Size,
+    accumulate_into: torch.Tensor | None,
+) -> torch.Tensor:
+    """WGRAD of ``input_MK @ weight.T``, in the stored weight's shape.
+
+    The stored weight may stack several projections; its flattened rows match
+    ``grad_MN``'s columns. ``accumulate_into`` is the weight parameter when its
+    ``inplace_wgrad_accum`` is on: the WGRAD is then added into its running
+    gradient in the GEMM epilogue and the returned tensor is that gradient (see
+    the module docstring). With None, this is the plain GEMM in the input dtype,
+    as ``F.linear``'s autograd formula computes it.
+    """
+    if accumulate_into is None:
+        return grad_MN.t().mm(input_MK).view(weight_shape)
+    grad = running_grad(accumulate_into)
+    if grad is None:
+        # Produce the WGRAD in the parameter's grad_dtype (e.g. FSDP's fp32
+        # reduce dtype on a microbatch with gradient sync disabled) from the
+        # GEMM's fp32 accumulator, rather than rounding it to the input dtype
+        # for autograd to upcast. grad_dtype None (FSDP deferring the upcast)
+        # accepts any. out_dtype only when it differs from the inputs': CPU has
+        # no mm(out_dtype=) kernel, even when it matches them.
+        grad_dtype = accumulate_into.grad_dtype
+        if grad_dtype is None or grad_dtype == input_MK.dtype:
+            grad_weight = grad_MN.t().mm(input_MK)
+        else:
+            grad_weight = torch.mm(grad_MN.t(), input_MK, out_dtype=grad_dtype)
+        return grad_weight.view(weight_shape)
+    # A later microbatch or chunk: add into the running gradient in the GEMM
+    # epilogue. Then hand the same buffer back and clear the parameter, so
+    # AccumulateGrad reattaches it instead of adding it to itself.
+    grad_NK = grad.view(-1, grad.shape[-1])
+    # Add in the running gradient's dtype. out_dtype only when it differs from
+    # the inputs': CPU has no addmm(out_dtype=) kernel, even when it matches them.
+    if grad.dtype == input_MK.dtype:
+        torch.addmm(grad_NK, grad_MN.t(), input_MK, out=grad_NK)
+    else:
+        torch.addmm(grad_NK, grad_MN.t(), input_MK, out_dtype=grad.dtype, out=grad_NK)
+    accumulate_into.grad = None
+    return grad

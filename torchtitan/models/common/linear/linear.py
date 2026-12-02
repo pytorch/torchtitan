@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 import spmd_types as spmd
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 import torch_remat as remat
@@ -25,8 +26,13 @@ import torch_remat as remat
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
 from torchtitan.models.base.module import Module
+from torchtitan.models.common.linear.collective_matmul import (
+    AllGatherMatmul,
+    MatmulReduceScatter,
+    uses_symm_mem,
+)
 from torchtitan.models.common.linear.inplace_wgrad_accum import (
-    running_grad,
+    linear_weight_grad,
     uses_inplace_wgrad_accum,
 )
 
@@ -73,6 +79,10 @@ class Linear(nn.Linear, Module):
         self.out_features = config.out_features
         self.num_linears = config.num_linears
         self.inplace_wgrad_accum = config.inplace_wgrad_accum
+        # Whether a TP + SP collective runs inside this projection
+        # (AllGatherMatmul / MatmulReduceScatter). Pipeline schedules that split
+        # backward turn it off; see pipeline_parallel._disable_custom_linear_backward.
+        self.collective_matmul = True
         if config.num_linears > 1:
             self.weight = nn.Parameter(
                 self.weight.detach().unflatten(
@@ -147,19 +157,27 @@ class Linear(nn.Linear, Module):
         Explicit operands let those boundaries adjust an operand's SPMD type
         before invoking the selected local compute implementation.
         """
-        if uses_inplace_wgrad_accum(self.inplace_wgrad_accum, weight, self):
-            # The Function's backward does not replicate autocast's casts, and
-            # its in-place addmm(out=) is not autocast-eligible.
-            device_type = input.device.type
-            if torch.amp.is_autocast_available(
-                device_type
-            ) and torch.is_autocast_enabled(device_type):
-                raise RuntimeError(
-                    f"{type(self).__qualname__} has inplace_wgrad_accum=True but "
-                    "runs under autocast; set inplace_wgrad_accum=False."
-                )
+        if self._uses_inplace_wgrad_accum(input, weight):
             return _LinearFunction.apply(input, weight, bias)
         return F.linear(input, *self._flatten_weight_and_bias(weight, bias))
+
+    def _uses_inplace_wgrad_accum(
+        self, input: torch.Tensor, weight: torch.Tensor
+    ) -> bool:
+        """Whether this forward's backward adds WGRAD into ``weight.grad`` in place."""
+        if not uses_inplace_wgrad_accum(self.inplace_wgrad_accum, weight, self):
+            return False
+        # The in-place backward does not replicate autocast's casts, and its
+        # addmm(out=) is not autocast-eligible.
+        device_type = input.device.type
+        if torch.amp.is_autocast_available(device_type) and torch.is_autocast_enabled(
+            device_type
+        ):
+            raise RuntimeError(
+                f"{type(self).__qualname__} has inplace_wgrad_accum=True but "
+                "runs under autocast; set inplace_wgrad_accum=False."
+            )
+        return True
 
 
 @spmd.register_autograd_function
@@ -223,42 +241,7 @@ class _LinearFunction(torch.autograd.Function):
         if ctx.needs_input_grad[0]:
             grad_input = grad_MN.mm(weight_NK).view(input.shape)
         if ctx.needs_input_grad[1]:
-            grad = running_grad(weight)
-            if grad is None:
-                # Produce the WGRAD in the parameter's grad_dtype (e.g. FSDP's
-                # fp32 reduce dtype on a microbatch with gradient sync
-                # disabled) from the GEMM's fp32 accumulator, rather than
-                # rounding it to the input dtype for autograd to upcast.
-                # grad_dtype None (FSDP deferring the upcast) accepts any.
-                # out_dtype only when it differs from the inputs': CPU has no
-                # mm(out_dtype=) kernel, even when it matches them.
-                grad_dtype = weight.grad_dtype
-                if grad_dtype is None or grad_dtype == input_MK.dtype:
-                    grad_weight = grad_MN.t().mm(input_MK)
-                else:
-                    grad_weight = torch.mm(grad_MN.t(), input_MK, out_dtype=grad_dtype)
-                grad_weight = grad_weight.view(weight.shape)
-            else:
-                # A later microbatch or chunk: add into the running gradient in
-                # the GEMM epilogue. Then hand the same buffer back and clear
-                # the parameter, so AccumulateGrad reattaches it instead of
-                # adding it to itself.
-                grad_NK = grad.view(-1, grad.shape[-1])
-                # Add in the running gradient's dtype. out_dtype only when it
-                # differs from the inputs': CPU has no addmm(out_dtype=) kernel,
-                # even when it matches them.
-                if grad.dtype == input_MK.dtype:
-                    torch.addmm(grad_NK, grad_MN.t(), input_MK, out=grad_NK)
-                else:
-                    torch.addmm(
-                        grad_NK,
-                        grad_MN.t(),
-                        input_MK,
-                        out_dtype=grad.dtype,
-                        out=grad_NK,
-                    )
-                weight.grad = None
-                grad_weight = grad
+            grad_weight = linear_weight_grad(grad_MN, input_MK, weight.shape, weight)
         if ctx.needs_input_grad[2]:
             grad_bias = grad_MN.sum(0).view(ctx.bias_shape)
         return grad_input, grad_weight, grad_bias
@@ -271,14 +254,18 @@ def maybe_gather_tp_input(module: Module, x: torch.Tensor) -> torch.Tensor:
     parallelism, and otherwise a forward no-op whose backward all-reduces.
     Modules whose projections share one input call this once at their common
     boundary. Returns ``x`` unchanged without TP.
+
+    Under activation checkpointing the region is always recomputed, whatever
+    the policy: saving the gathered input costs TP times its sequence shard
+    and only skips one all-gather in backward, which ``AllGatherMatmul``
+    always pays too. Without checkpointing, the projections that follow save
+    the gathered input.
     """
     tp_group = spmd_mesh_group(MeshAxisName.TP)
     if tp_group is None:
         return x
     return remat.region(
-        spmd.redistribute,
-        module.remat_region_name("tp_gather"),
-        recompute=module.remat_should_recompute("tp_gather"),
+        spmd.redistribute, module.remat_region_name("tp_gather"), recompute=True
     )(
         x,
         tp_group,
@@ -288,20 +275,102 @@ def maybe_gather_tp_input(module: Module, x: torch.Tensor) -> torch.Tensor:
     )
 
 
+def _collective_matmul_group(*projections: Linear) -> dist.ProcessGroup | None:
+    """The TP group to run inside the projections' matmul, or None.
+
+    Under sequence parallelism the TP collective runs inside the matmul
+    (``AllGatherMatmul`` / ``MatmulReduceScatter``) when every projection uses
+    ``Linear``'s own local compute and has ``collective_matmul`` on. Subclasses
+    that override ``_linear`` (quantized, LoRA) keep the collective as a
+    separate op around their compute, as does TP without sequence parallelism
+    (an all-reduce) and a pipeline schedule that splits backward.
+    """
+    tp_group = spmd_mesh_group(MeshAxisName.TP)
+    if tp_group is None or not spmd_dense_sp_enabled():
+        return None
+    if any(
+        type(projection)._linear is not Linear._linear
+        or not projection.collective_matmul
+        for projection in projections
+    ):
+        return None
+    return tp_group
+
+
+def gather_and_project(
+    owner: Module, x: torch.Tensor, *projections: Linear
+) -> tuple[torch.Tensor, ...]:
+    """Gather a TP input once and apply the ``Linear`` projections that share it.
+
+    For modules whose projections all consume one sequence-sharded input (e.g.
+    KDA, MLA). Under sequence parallelism this is one ``AllGatherMatmul`` for
+    all projections, the remat region ``<owner fqn>.input_projections``: it
+    saves only this rank's sequence shard of ``x`` for the weight gradients.
+    Otherwise (no sequence parallelism, or a quantized or LoRA projection) it
+    is ``maybe_gather_tp_input`` (recomputed under checkpointing) followed by each
+    projection's ``<projection fqn>.linear`` region.
+
+    The fused path applies the projections' weights directly, so each must be
+    a ``Linear`` with ``Linear``'s own ``forward``, and only a single projection
+    may have a bias.
+    """
+    for projection in projections:
+        if type(projection).forward is not Linear.forward:
+            raise ValueError(
+                f"gather_and_project applies {type(projection).__qualname__}'s "
+                "weights directly, which would skip its own forward."
+            )
+    biases = [projection.bias for projection in projections]
+    if len(projections) > 1 and any(bias is not None for bias in biases):
+        raise ValueError(
+            "gather_and_project supports a bias on a single projection only."
+        )
+    tp_group = _collective_matmul_group(*projections)
+    if tp_group is None:
+        x = maybe_gather_tp_input(owner, x)
+        return tuple(projection(x) for projection in projections)
+    # Read each parameter once: a data parallel parametrization (SimpleFSDP)
+    # all-gathers on every read.
+    weights = [projection.weight for projection in projections]
+    outputs = remat.region(
+        AllGatherMatmul.apply,
+        owner.remat_region_name("input_projections"),
+        recompute=owner.remat_should_recompute("input_projections"),
+    )(
+        x,
+        tp_group,
+        uses_symm_mem(tp_group),
+        tuple(
+            projection._uses_inplace_wgrad_accum(x, weight)
+            for projection, weight in zip(projections, weights, strict=True)
+        ),
+        biases[0] if len(projections) == 1 else None,
+        *weights,
+    )
+    return tuple(
+        projection._unflatten_output(output, weight)
+        for projection, output, weight in zip(
+            projections, outputs, weights, strict=True
+        )
+    )
+
+
 class ColumnParallelLinear(Linear):
-    """Prepare an input for a column-parallel Linear.
+    """A Linear whose input is gathered over TP.
 
     This is a ``Linear`` rather than a wrapper around one, so its parameter
-    FQNs remain unchanged. The same module handles both tensor-parallel modes.
-    With sequence parallelism, ``Shard(0) -> Replicate`` is an input all-gather.
-    Without sequence parallelism, ``Invariant -> Replicate`` is a forward no-op
-    whose backward performs the required all-reduce.
+    FQNs remain unchanged. With sequence parallelism the input is all-gathered
+    inside the projection (``AllGatherMatmul``), one remat region
+    ``<fqn>.linear`` that saves only this rank's sequence shard of the input
+    for the weight gradient.
 
-    The redistribution is the remat region ``<fqn>.tp_gather``, a sibling of
-    the projection region ``<fqn>.linear``. When the projection is saved and
-    the redistribution is recomputed, the projection does not retain the
-    gathered input for its weight gradient; replay re-gathers it from the
-    sequence shard.
+    Otherwise the gather is a separate redistribution before the projection
+    (``maybe_gather_tp_input``): ``Invariant -> Replicate`` without sequence
+    parallelism (a forward no-op whose backward all-reduces), or ``Shard(0) ->
+    Replicate`` for a subclass with its own local compute (quantized, LoRA).
+    Under activation checkpointing it is always recomputed, so a saved
+    projection also keeps only the sequence shard and re-gathers the input in
+    backward.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -309,22 +378,41 @@ class ColumnParallelLinear(Linear):
         pass
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        return super().forward(maybe_gather_tp_input(self, input))
+        tp_group = _collective_matmul_group(self)
+        if tp_group is None:
+            return super().forward(maybe_gather_tp_input(self, input))
+        weight, bias = self.weight, self.bias
+        (output,) = remat.region(
+            AllGatherMatmul.apply,
+            self.remat_region_name("linear"),
+            recompute=self.remat_should_recompute("linear"),
+        )(
+            input,
+            tp_group,
+            uses_symm_mem(tp_group),
+            (self._uses_inplace_wgrad_accum(input, weight),),
+            bias,
+            weight,
+        )
+        return self._unflatten_output(output, weight)
 
 
 class RowParallelLinear(Linear):
-    """Reduce the partial output of an independently configured Linear.
+    """A Linear whose partial output is reduced over TP.
 
     This is a ``Linear`` rather than a wrapper around one, so its parameter
-    FQNs remain unchanged. ``Partial -> Shard(0)`` is a reduce-scatter, while
-    ``Partial -> Invariant`` is an all-reduce without it. Dense SP state selects
-    between the two. An invariant bias is converted to a partial contribution
-    before local compute so the reduction adds it exactly once.
+    FQNs remain unchanged. With sequence parallelism the output is
+    reduce-scattered inside the projection (``MatmulReduceScatter``), one remat
+    region ``<fqn>.linear``.
 
-    The projection and the reduction are the separately controlled remat
-    regions ``<fqn>.linear`` and ``<fqn>.tp_reduce``. Saving only the
-    projection keeps its TP-times larger partial output for the replayed
-    reduction; saving only the reduction skips the collective during replay.
+    Otherwise the reduction is a separate redistribution: ``Partial ->
+    Invariant`` (an all-reduce) without sequence parallelism, or ``Partial ->
+    Shard(0)`` (a reduce-scatter) for a subclass with its own local compute
+    (quantized, LoRA). An invariant bias is then converted to a partial
+    contribution before local compute so the reduction adds it exactly once.
+    The reduction is in the projection's ``<fqn>.linear`` region: saving the
+    projection but recomputing the reduction would keep the TP-times larger
+    partial output only to reduce it again in backward.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -333,13 +421,38 @@ class RowParallelLinear(Linear):
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         tp_group = spmd_mesh_group(MeshAxisName.TP)
+        if tp_group is None:
+            return super().forward(input)
         weight, bias = self.weight, self.bias
-        linear_fn = remat.region(
-            self._linear,
+        if _collective_matmul_group(self) is not None:
+            output = remat.region(
+                MatmulReduceScatter.apply,
+                self.remat_region_name("linear"),
+                recompute=self.remat_should_recompute("linear"),
+            )(
+                input,
+                tp_group,
+                uses_symm_mem(tp_group),
+                self._uses_inplace_wgrad_accum(input, weight),
+                bias,
+                weight,
+            )
+            return self._unflatten_output(output, weight)
+        return remat.region(
+            self._linear_and_reduce,
             self.remat_region_name("linear"),
             recompute=self.remat_should_recompute("linear"),
-        )
-        if bias is not None and tp_group is not None:
+        )(input, tp_group, weight, bias)
+
+    def _linear_and_reduce(
+        self,
+        input: torch.Tensor,
+        tp_group: dist.ProcessGroup,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Local compute (native, LoRA, or quantized), then the TP reduction."""
+        if bias is not None:
             bias = spmd.convert(
                 bias,
                 tp_group,
@@ -347,12 +460,13 @@ class RowParallelLinear(Linear):
                 dst=spmd.P,
                 expert_mode=True,
             )
-            # The selected local compute may be native, LoRA, or quantized.
             # Its row-sharded operands and bias jointly produce a partial output.
             # TODO: Remove this suppression once spmd_types recognizes the
             # rowwise F.linear type combination [V, V, P] -> P.
             with spmd.no_typecheck():
-                output = self._unflatten_output(linear_fn(input, weight, bias), weight)
+                output = self._unflatten_output(
+                    self._linear(input, weight, bias), weight
+                )
             if spmd.is_type_checking():
                 spmd.assert_local_type_like(
                     output,
@@ -360,17 +474,8 @@ class RowParallelLinear(Linear):
                     {tp_group: spmd.P},  # pyrefly: ignore [bad-argument-type]
                 )
         else:
-            output = self._unflatten_output(linear_fn(input, weight, bias), weight)
-        if tp_group is None:
-            return output
-
-        # A recomputed reduction after a saved projection keeps the TP-times
-        # larger partial output for replay; save both to avoid it.
-        return remat.region(
-            spmd.redistribute,
-            self.remat_region_name("tp_reduce"),
-            recompute=self.remat_should_recompute("tp_reduce"),
-        )(
+            output = self._unflatten_output(self._linear(input, weight, bias), weight)
+        return spmd.redistribute(
             output,
             tp_group,
             src=spmd.P,
@@ -483,5 +588,6 @@ __all__ = [
     "GroupedLinear",
     "Linear",
     "RowParallelLinear",
+    "gather_and_project",
     "maybe_gather_tp_input",
 ]
