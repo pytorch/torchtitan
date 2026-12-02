@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, Mock, patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -276,6 +277,7 @@ def test_process_finished_requests_resolves_reply_with_completion():
         assert completion.request_id == "r0"
         assert completion.token_ids == [10, 11]
         assert completion.token_logprobs == [-0.1, -0.1]
+        assert completion.topk_token_ids is None
         assert completion.finish_reason == "length"
         assert completion.min_policy_version == 7  # min = version it was admitted under
         assert completion.max_policy_version == 8  # max = live version at finish
@@ -287,6 +289,42 @@ def test_process_finished_requests_resolves_reply_with_completion():
                 "generator/inflight_requests_at_completion/max"
             ]
             == 1
+        )
+
+    asyncio.run(main())
+
+
+def test_process_finished_requests_splits_topk_logprobs():
+    async def main():
+        dispatcher = _dispatcher()
+        reply = concurrent.futures.Future()
+        reply.set_running_or_notify_cancel()
+        generation = OutstandingGeneration(reply=reply)
+        generation.min_policy_version = 7
+        dispatcher._rank0_outstanding_generations = {"r0": generation}
+        # vLLM's layout with logprobs=2: each position holds [sampled, top-1, top-2], and
+        # the sampled token repeats when it is also in the top-k.
+        logprobs = FlatLogprobs()
+        logprobs.append_fast(
+            [10, 10, 3], [-0.1, -0.1, -2.5], iter([1, 1, 2]), [None] * 3
+        )
+        logprobs.append_fast(
+            [11, 4, 11], [-0.7, -0.5, -0.7], iter([2, 1, 2]), [None] * 3
+        )
+        sample = SimpleNamespace(
+            token_ids=[10, 11], logprobs=logprobs, finish_reason="stop"
+        )
+
+        dispatcher.process_finished_requests(
+            [_finished_request(_request_output(outputs=[sample]))], policy_version=7
+        )
+
+        completion = await asyncio.wrap_future(reply)
+        assert completion.token_logprobs == [-0.1, -0.7]
+        assert completion.topk_token_ids.dtype == np.int32
+        assert completion.topk_token_ids.tolist() == [[10, 3], [4, 11]]
+        np.testing.assert_allclose(
+            completion.topk_logprobs, [[-0.1, -2.5], [-0.5, -0.7]], rtol=1e-6
         )
 
     asyncio.run(main())
@@ -710,12 +748,14 @@ _PARALLELISM = InferenceParallelismConfig()
 _MODEL_CONFIG = SimpleNamespace(
     first_full_attention=SimpleNamespace(inner_attention=VarlenInnerAttention.Config()),
     max_context_length=1024,
+    vocab_size=1024,
 )
 
 
 _FLEX_MODEL_CONFIG = SimpleNamespace(
     first_full_attention=SimpleNamespace(inner_attention=FlexInnerAttention.Config()),
     max_context_length=1024,
+    vocab_size=1024,
 )
 
 
@@ -724,6 +764,7 @@ _GDN_MODEL_CONFIG = SimpleNamespace(
     first_full_attention=_FLEX_MODEL_CONFIG.first_full_attention,
     layers=[SimpleNamespace(attention=GDN.Config.__new__(GDN.Config))],
     max_context_length=1024,
+    vocab_size=1024,
 )
 
 
