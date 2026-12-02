@@ -14,6 +14,7 @@ import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.pipelining import PipelineStage
+from torch.distributed.tensor import DTensor
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     with_comms,
@@ -408,6 +409,8 @@ class TestChunkedLossFSDP(DTensorTestBase):
                                 raise RuntimeError(
                                     "Chunked loss changed the caller's FSDP policy"
                                 )
+                            if layout == "separate" and not frozen and (final or not deferred):
+                                assert isinstance(model.lm_head.weight, DTensor)  # resharded
                             with patch.object(
                                 dist, "all_gather_single", wraps=dist.all_gather_single
                             ) as all_gather:
@@ -416,10 +419,11 @@ class TestChunkedLossFSDP(DTensorTestBase):
                             # unsharded from the chunked loss through backward.
                             # TODO: Drop the stale backward prefetch of a head
                             # that runs after projection once
-                            # https://github.com/pytorch/pytorch/pull/200476 lands.
+                            # https://github.com/pytorch/pytorch/pull/200476 lands,
+                            # and change the > below to ==.
                             stale_prefetch = layout != "tied" and deferred and final
                             expected_gathers = 0 if frozen else 1 + stale_prefetch
-                            if all_gather.call_count != expected_gathers:
+                            if all_gather.call_count > expected_gathers:
                                 raise RuntimeError(
                                     f"Expected {expected_gathers} backward all-gathers, "
                                     f"got {all_gather.call_count}"
