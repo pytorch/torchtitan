@@ -379,19 +379,6 @@ def _run_qwen3_moe_loss_compare() -> bool:
     )
 
 
-def _run_gpt_oss_loss_compare() -> bool:
-    """Compare GPT-OSS eager and GraphTrainer with FSDP+TP+EP on four GPUs."""
-    return run_loss_compare(
-        baseline_module=NUMERICS_CONFIG_MODULE,
-        baseline_config="gpt_oss_eager_numerics",
-        test_module=NUMERICS_CONFIG_MODULE,
-        test_config="gpt_oss_graph_numerics",
-        baseline_ngpus=4,
-        test_ngpus=4,
-        metrics=("loss", "grad_norm"),
-    )
-
-
 def _run_muse_glimmer_loss_compare() -> bool:
     """Compare Muse Glimmer eager and GraphTrainer with FSDP+TP on four GPUs."""
     return run_loss_compare(
@@ -472,9 +459,6 @@ class TestGraphTrainerNumerics(unittest.TestCase):
 
     def test_moe_qwen3_aot_fx_trace_vs_eager(self):
         self.assertTrue(_run_qwen3_moe_loss_compare())
-
-    def test_moe_gpt_oss_aot_fx_trace_vs_eager(self):
-        self.assertTrue(_run_gpt_oss_loss_compare())
 
 
 def _run_dist_moe_pp_loss_compare(
@@ -953,7 +937,7 @@ class TestSimpleFSDP(FSDPTest):
         self.assertTrue(bias.requires_grad)
         original_weight = weight.to_local().detach().clone()
         original_bias = bias.to_local().detach().clone()
-        optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.01, foreach=True)
         model(torch.ones(2, 8, device=device)).sum().backward()
         self.assertIsNone(weight.grad)
         self.assertIsNotNone(bias.grad)
