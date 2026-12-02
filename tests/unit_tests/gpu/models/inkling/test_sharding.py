@@ -44,7 +44,7 @@ class TestInklingExpertParallel(DTensorTestBase):
         context.build_mesh()
         with context.activate_spmd():
             config = build_model_config(
-                "debug-small", parallelism=parallelism, seq_len=16
+                "debug-mini", parallelism=parallelism, seq_len=16
             )
             with torch.device("meta"):
                 model = config.build()
@@ -61,8 +61,15 @@ class TestInklingExpertParallel(DTensorTestBase):
             model.init_states()
             block = model.layers["0"]
             moe = block.feed_forward
-            params = [block.attention.wq.weight, moe.router.gate.weight]
-            for weight in (moe.routed_experts.w13.weight, moe.routed_experts.w2.weight):
+            params = [
+                block.attention.wq.weight,
+                moe.router.gate.weight,
+                model.message_query,
+            ]
+            for weight in (
+                moe.routed_experts.w13.weight,
+                moe.routed_experts.w2.weight,
+            ):
                 ep_axis = weight.device_mesh.mesh_dim_names.index("ep")
                 self.assertEqual(weight.placements[ep_axis], Shard(0))
                 self.assertEqual(weight.to_local().size(0), moe.num_experts // 2)
