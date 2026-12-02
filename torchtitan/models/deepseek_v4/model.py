@@ -357,11 +357,11 @@ class DeepSeekV4Model(MTPDecoder):
 
         h_TD = self._pre_lm_head_norm_and_gather(self.hc_head(h_TMD))
         outputs = (h_TD, *mtp_outputs)
-        if self._skip_lm_head:
+        if self._skip_lm_head or self.lm_head is None:
             predictions = outputs
         else:
-            predictions = tuple(
-                self.lm_head(item) if self.lm_head is not None else item
-                for item in outputs
-            )
+            # One lm_head call for all outputs: FSDP reshards the norm/lm_head
+            # unit after the backward of its first call, so one call per output
+            # would all-gather it again in backward.
+            predictions = self.lm_head(torch.cat(outputs)).split(outputs[0].shape[0])
         return predictions
