@@ -9,16 +9,25 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 
 from dataclasses import dataclass
 
 import spmd_types as spmd
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 import torch_remat as remat
 
 from torchtitan.distributed.spmd_types import current_spmd_mesh, spmd_dense_sp_enabled
-from torchtitan.models.common.linear import ColumnParallelLinear, RowParallelLinear
+from torchtitan.models.base.module import Module
+from torchtitan.models.common.linear import (
+    ColumnParallelLinear,
+    input_projection_names,
+    Linear,
+    RowParallelLinear,
+    SharedInputProjections,
+)
 from torchtitan.models.common.linear.inplace_wgrad_accum import (
     reject_inplace_wgrad_accum,
 )
@@ -157,6 +166,97 @@ class AsyncAllGatherLinear(torch.autograd.Function):
         grad_w_shard_n = grad_w_outputs[0].T.contiguous()
         grad_bias = grad_y_shard_n.sum(dim=0) if ctx.has_bias else None
         return grad_x_shard_m, grad_w_shard_n, grad_bias, None, None
+
+
+class AsyncAllGatherMultiLinear(torch.autograd.Function):
+    """All-gather the sequence shard once, then apply several projections.
+
+    The multi-weight form of ``AsyncAllGatherLinear``, for modules whose
+    projections share one gathered input. Over ``R`` ranks, with each local
+    weight ``w_i`` of shape ``[N_i, K]`` (column-sharded or replicated over TP;
+    the local math is the same):
+
+        forward    y_i        = all_gather(x_shard_m) [M, K] @ w_i.T
+                                one fused gather for all projections
+        dgrad      dx_shard_m = reduce_scatter(sum_i dy_i @ w_i)
+                                one fused matmul-reduce-scatter over the
+                                concatenated dy_i and w_i
+        wgrad      dw_i       = (all_gather(x_shard_k.T) [K, M] @ dy_i).T
+                                one fused gather for all projections
+
+    As in ``AsyncAllGatherLinear``, forward saves only ``x_shard_k``, a K-shard
+    of the gathered input, once for all projections, and backward re-gathers it
+    along K. Biases are not supported: no shared-input projection uses one.
+    """
+
+    @staticmethod
+    def forward(  # pyrefly: ignore[bad-override]
+        ctx,
+        x_shard_m: torch.Tensor,
+        group: dist.ProcessGroup,
+        group_name: str,
+        *weights: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        ensure_symm_mem_ops()
+        if not x_shard_m.is_contiguous():
+            x_shard_m = x_shard_m.contiguous()
+
+        x_full, outputs = torch.ops.symm_mem.fused_all_gather_matmul(
+            x_shard_m,
+            [weight.T for weight in weights],
+            0,
+            group_name,
+        )
+        x_shard_k = torch.chunk(x_full, group.size(), dim=1)[group.rank()].contiguous()
+
+        ctx.save_for_backward(x_shard_k, *weights)
+        ctx.group_name = group_name
+        return tuple(outputs)
+
+    @staticmethod
+    def backward(ctx, *grad_ys: torch.Tensor):
+        x_shard_k, *weights = ctx.saved_tensors
+        # Autograd materializes a zero gradient for an output that does not
+        # reach the loss, so every grad_y is a tensor.
+        grad_ys_c = [grad_y.contiguous() for grad_y in grad_ys]
+
+        grad_x_shard_m = torch.ops.symm_mem.fused_matmul_reduce_scatter(
+            torch.cat(grad_ys_c, dim=1),
+            torch.cat(weights, dim=0),
+            "sum",
+            0,
+            ctx.group_name,
+        )
+
+        # See AsyncAllGatherLinear.backward for why x_shard_k is transposed and
+        # why return_A stays enabled.
+        _, grad_w_outputs = torch.ops.symm_mem.fused_all_gather_matmul(
+            x_shard_k.T.contiguous(),
+            grad_ys_c,
+            0,
+            ctx.group_name,
+        )
+        grad_weights = [grad_w.T.contiguous() for grad_w in grad_w_outputs]
+        return grad_x_shard_m, None, None, *grad_weights
+
+
+@spmd.register_decomposition(AsyncAllGatherMultiLinear)
+def _all_gather_multi_linear_reference(
+    x_shard_m: torch.Tensor,
+    group: dist.ProcessGroup,
+    group_name: str,
+    *weights: torch.Tensor,
+) -> tuple[torch.Tensor, ...]:
+    """The synchronous gather and projections, for SPMD type propagation."""
+    del group_name
+    x = spmd.redistribute(
+        x_shard_m,
+        group,
+        src=spmd.S(0),
+        dst=spmd.R,
+        backward_options={"op_dtype": x_shard_m.dtype},
+    )
+    return tuple(F.linear(x, weight) for weight in weights)
 
 
 class AsyncLinearReduceScatter(torch.autograd.Function):
@@ -372,9 +472,92 @@ class AsyncRowParallelLinear(RowParallelLinear):
         return self._unflatten_output(output, weight)
 
 
+def shared_input_projection_configs(
+    owner: Module.Config, owner_fqn: str
+) -> list[tuple[str, str, Linear.Config]]:
+    """Check and return ``(fqn, field name, config)`` of each projection that
+    ``AsyncSharedInputProjections`` fuses for the module configured by ``owner``.
+
+    Raises ``ValueError`` if the owner gathers its input itself (empty
+    ``input_projection_names``) or a projection is not a plain, unstacked
+    ``Linear`` without bias.
+    """
+    owner_cls = owner._owner
+    assert owner_cls is not None
+    names = input_projection_names(owner_cls)
+    if not names:
+        raise ValueError(
+            f"{owner_fqn or 'The model'} ({owner_cls.__qualname__}) gathers its TP "
+            "input itself and cannot use AsyncSharedInputProjections."
+        )
+    projections = []
+    for name in names:
+        projection = getattr(owner, name)
+        if projection is None:
+            continue
+        fqn = f"{owner_fqn}.{name}" if owner_fqn else name
+        if (
+            type(projection) is not Linear.Config
+            or projection.bias
+            or projection.num_linears != 1
+        ):
+            raise ValueError(
+                "Async tensor parallelism fuses the shared input gather only with "
+                "plain, unstacked Linear projections without bias, got "
+                f"{type(projection).__qualname__} at {fqn}."
+            )
+        projections.append((fqn, name, projection))
+    return projections
+
+
+class AsyncSharedInputProjections(SharedInputProjections):
+    """Overlap a shared input all-gather with all the projections that use it.
+
+    Under TP with sequence parallelism, one ``AsyncAllGatherMultiLinear`` call
+    replaces the boundary gather and every projection: one fused gather in
+    forward, and in backward one fused re-gather for the weight gradients and
+    one fused matmul-reduce-scatter for the input gradient. It saves one
+    K-shard of the gathered input instead of the whole gathered input.
+
+    The fused call is the remat region ``<owner fqn>.tp_gather_projections``;
+    the gather's ``tp_gather`` region and the projections' own ``linear``
+    regions are not entered. The projections must be plain, unstacked
+    ``Linear``s without bias; ``shared_input_projection_configs`` checks this
+    at config time.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(SharedInputProjections.Config):
+        pass
+
+    def __call__(self, owner: Module, x: torch.Tensor) -> Sequence[torch.Tensor | None]:
+        tp_group = _tp_group_from_context()
+        if tp_group is None or not spmd_dense_sp_enabled():
+            # No sequence gather to overlap; see AsyncColumnParallelLinear.
+            return super(AsyncSharedInputProjections, self).__call__(owner, x)
+        projections = self._projections(owner)
+        built = [projection for projection in projections if projection is not None]
+        # Read each parameter once: a data parallel parametrization (SimpleFSDP)
+        # all-gathers on every read.
+        weights = [projection.weight for projection in built]
+        outputs = iter(
+            remat.region(
+                AsyncAllGatherMultiLinear.apply,
+                owner.remat_region_name("tp_gather_projections"),
+                recompute=owner.remat_should_recompute("tp_gather_projections"),
+            )(x, tp_group, tp_group.group_name, *weights)
+        )
+        return [
+            None if projection is None else next(outputs) for projection in projections
+        ]
+
+
 __all__ = [
     "AsyncAllGatherLinear",
+    "AsyncAllGatherMultiLinear",
     "AsyncColumnParallelLinear",
     "AsyncLinearReduceScatter",
     "AsyncRowParallelLinear",
+    "AsyncSharedInputProjections",
+    "shared_input_projection_configs",
 ]

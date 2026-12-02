@@ -39,8 +39,10 @@ applied to every transformer block with `config.apply(model)`:
   under sequence parallelism a saved gather keeps the full-sequence input of
   the projections that follow it, TP times the shard, while a recomputed one
   keeps the shard and re-gathers it in backward (one exposed all-gather per
-  gathered input under synchronous TP). A model that declares no regions gets
-  full recomputation under this policy.
+  gathered input under synchronous TP). Under async TP a shared-input module's
+  fused gather and projections are one region, `<module>.tp_gather_projections`,
+  which this policy saves: it keeps a 1/TP shard of the gathered input. A model
+  that declares no regions gets full recomputation under this policy.
 
 The former operator-level SelectiveAC policy and its
 `force_recompute_mm_shapes_by_fqns` option have been removed. Use

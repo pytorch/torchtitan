@@ -30,6 +30,7 @@ from torchtitan.distributed.spmd_types import set_current_spmd_mesh
 
 from torchtitan.models.common.linear.async_linear import (
     AsyncAllGatherLinear,
+    AsyncAllGatherMultiLinear,
     AsyncLinearReduceScatter,
 )
 
@@ -83,6 +84,78 @@ class TestDistLinearPrimitives(DTensorTestBase):
         )
         # wgrad involves no cross-rank reduction -> must be exact
         self.assertEqual(ws.grad, ref_dw.chunk(W, 0)[self.rank], atol=0, rtol=0)
+
+    @with_comms
+    def test_all_gather_multi_linear_matches_unsharded(self):
+        """One gather feeding a column-parallel and a TP-replicated weight.
+
+        This is how a shared-input module (KDA, MLA) mixes projections. The
+        replicated projection's output is Replicate, so its gradient arrives as
+        a per-rank partial; each rank gets dy / W here. Its contribution to dx
+        must still be reduced exactly once.
+        """
+        W = self.world_size
+        M, N_col, N_rep, K = 8 * W, 64, 16, 32
+        mesh = init_device_mesh(self.device_type, (W,), mesh_dim_names=("tp",))
+        group = mesh.get_group("tp")
+        dev = self.device_type
+        torch.manual_seed(0)
+        x = torch.randn(M, K, device=dev, dtype=torch.bfloat16)
+        w_col = torch.randn(N_col, K, device=dev, dtype=torch.bfloat16)
+        w_rep = torch.randn(N_rep, K, device=dev, dtype=torch.bfloat16)
+        dy_col = torch.randn(M, N_col, device=dev, dtype=torch.bfloat16)
+        dy_rep = torch.randn(M, N_rep, device=dev, dtype=torch.bfloat16)
+
+        xr = x.clone().requires_grad_()
+        w_col_r = w_col.clone().requires_grad_()
+        w_rep_r = w_rep.clone().requires_grad_()
+        torch.autograd.backward(
+            [F.linear(xr, w_col_r), F.linear(xr, w_rep_r)], [dy_col, dy_rep]
+        )
+
+        xs = x.chunk(W, 0)[self.rank].clone().requires_grad_()
+        w_col_s = w_col.chunk(W, 0)[self.rank].clone().requires_grad_()
+        w_rep_s = w_rep.clone().requires_grad_()
+        with set_current_spmd_mesh(mesh), typecheck(local=False):
+            spmd.assert_type(xs, {group: spmd.S(0)})
+            spmd.assert_type(w_col_s, {group: spmd.S(0)})
+            spmd.assert_type(w_rep_s, {group: spmd.R})
+            y_col, y_rep = AsyncAllGatherMultiLinear.apply(
+                xs, group, group.group_name, w_col_s, w_rep_s
+            )
+            # Types come from the registered synchronous decomposition: the
+            # column-parallel output varies over TP, the replicated one does not.
+            self.assertEqual(spmd.get_axis_local_type(y_col, group), spmd.V)
+            self.assertEqual(spmd.get_axis_local_type(y_rep, group), spmd.R)
+        torch.autograd.backward(
+            [y_col, y_rep], [dy_col.chunk(W, 1)[self.rank], dy_rep / W]
+        )
+
+        torch.testing.assert_close(
+            y_col,
+            F.linear(x, w_col).chunk(W, 1)[self.rank],
+            atol=self.TOL,
+            rtol=self.TOL,
+        )
+        torch.testing.assert_close(
+            y_rep, F.linear(x, w_rep), atol=self.TOL, rtol=self.TOL
+        )
+        # dgrad sums both projections in one GEMM before the reduce-scatter,
+        # while the reference rounds each projection's dgrad to bf16 first, so
+        # compare against float32 at the bf16 noise floor of the result's scale.
+        ref_dx = (
+            dy_col.float() @ w_col.float() + dy_rep.float() @ w_rep.float()
+        ).chunk(W, 0)[self.rank]
+        torch.testing.assert_close(
+            xs.grad.float(), ref_dx, atol=self.TOL * ref_dx.abs().max().item(), rtol=0
+        )
+        self.assertEqual(
+            w_col_s.grad, w_col_r.grad.chunk(W, 0)[self.rank], atol=0, rtol=0
+        )
+        # The partial replicated wgrad sums to the full one across ranks.
+        torch.testing.assert_close(
+            w_rep_s.grad * W, w_rep_r.grad, atol=self.TOL, rtol=self.TOL
+        )
 
     @with_comms
     def test_all_gather_linear_preserves_stacked_projection_axis(self):

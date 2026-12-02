@@ -54,10 +54,12 @@ from torchtitan.models.common.linear import (
     ColumnParallelLinear,
     Linear,
     RowParallelLinear,
+    SharedInputProjections,
 )
 from torchtitan.models.common.linear.async_linear import (
     AsyncColumnParallelLinear,
     AsyncRowParallelLinear,
+    AsyncSharedInputProjections,
 )
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
 from torchtitan.models.common.moe import RoutedExperts
@@ -753,6 +755,39 @@ class TestAsyncTensorParallelTransform(unittest.TestCase):
 
         self.assertIs(type(config.w13), AsyncColumnParallelLinear.Config)
         self.assertIs(type(config.w2), AsyncRowParallelLinear.Config)
+
+    def test_fuses_shared_input_gathers_with_their_projections(self):
+        # KDA and MLA gather their input once for several plain Linears; async
+        # TP must fuse those too, or they keep the whole gathered input.
+        from torchtitan.models.kimi_k3 import build_model_config
+
+        model = build_model_config("debugmodel", parallelism=ParallelismConfig())
+        with self.assertRaisesRegex(ValueError, "disable_inplace_wgrad_accum=True"):
+            AsyncTensorParallelTransform(enable_sequence_parallel=True).transform(
+                copy.deepcopy(model)
+            )
+
+        transformed = AsyncTensorParallelTransform(
+            enable_sequence_parallel=True, disable_inplace_wgrad_accum=True
+        ).transform(copy.deepcopy(model))
+        for layer in transformed.layers:
+            attention = layer.attention
+            self.assertIs(
+                type(attention.input_projections), AsyncSharedInputProjections.Config
+            )
+            for name in attention._owner.input_projection_names:
+                self.assertFalse(getattr(attention, name).inplace_wgrad_accum)
+
+        # A projection that owns its own collective cannot join the fused gather.
+        kda = model.layers[0].attention
+        assert type(kda.input_projections) is SharedInputProjections.Config
+        kda.beta = ColumnParallelLinear.Config(
+            in_features=kda.beta.in_features, out_features=kda.beta.out_features
+        )
+        with self.assertRaisesRegex(ValueError, "layers.0.attention.beta"):
+            AsyncTensorParallelTransform(
+                enable_sequence_parallel=True, disable_inplace_wgrad_accum=True
+            ).transform(model)
 
     def test_muse_glimmer_shared_input_projections_are_plain_linears(self):
         from torchtitan.models.muse_glimmer import MODEL_FLAVORS

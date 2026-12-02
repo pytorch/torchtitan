@@ -7,7 +7,7 @@
 """Kimi K3.1 DeepSeek Sparse Attention components."""
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import ClassVar, Literal
 
 import spmd_types as spmd
 import torch
@@ -268,6 +268,12 @@ class KimiSparseAttention(InnerAttention):
 
 class KimiDSAAttention(KimiMLAAttention):
     """Kimi K3 gated MLA with a DeepSeek sparse-attention indexer."""
+
+    # The indexer also reads the gathered x, so forward gathers it itself and
+    # does not use input_projections.
+    # TODO: fuse the gather with the projections once the indexer can take its
+    # input from the fused gather.
+    input_projection_names: ClassVar[tuple[str, ...]] = ()
 
     @dataclass(kw_only=True, slots=True)
     class Config(KimiMLAAttention.Config):

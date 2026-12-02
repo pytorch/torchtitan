@@ -7,15 +7,19 @@
 from .linear import (
     ColumnParallelLinear,
     GroupedLinear,
+    input_projection_names,
     Linear,
     maybe_gather_tp_input,
     RowParallelLinear,
+    SharedInputProjections,
 )
 
 __all__ = [
     "ColumnParallelLinear",
     "GroupedLinear",
+    "input_projection_names",
     "Linear",
     "maybe_gather_tp_input",
     "RowParallelLinear",
+    "SharedInputProjections",
 ]

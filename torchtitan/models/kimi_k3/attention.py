@@ -6,7 +6,8 @@
 
 """Kimi K3 multi-head latent attention backends."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import ClassVar
 
 import torch
 import torch_remat as remat
@@ -18,7 +19,7 @@ from torchtitan.models.common.attention import (
     MLAAttention,
     VarlenAttentionMetadata,
 )
-from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
+from torchtitan.models.common.linear import Linear, SharedInputProjections
 from torchtitan.models.common.nn_modules import RMSNorm
 
 __all__ = [
@@ -47,6 +48,9 @@ class KimiMLAAttention(Attention):
     config at all. Attention delegates to the configured MLA backend.
     """
 
+    # The MLA and gate projections all consume x, so x is gathered once for them.
+    input_projection_names: ClassVar[tuple[str, ...]] = ("wq_a", "wkv_a", "gate")
+
     @dataclass(kw_only=True, slots=True)
     class Config(Attention.Config):
         dim: int
@@ -62,6 +66,9 @@ class KimiMLAAttention(Attention):
         gate: Linear.Config
         wo: Linear.Config
         inner_attention: MLAAttention.Config  # pyrefly: ignore[bad-override]
+        input_projections: SharedInputProjections.Config = field(
+            default_factory=SharedInputProjections.Config
+        )
 
         def __post_init__(self) -> None:
             Attention.Config.__post_init__(self)
@@ -105,6 +112,7 @@ class KimiMLAAttention(Attention):
         self.inner_attention = config.inner_attention.build()
         self.gate = config.gate.build()
         self.wo = config.wo.build()
+        self.input_projections = config.input_projections.build()
 
     def forward(
         self,
@@ -119,17 +127,12 @@ class KimiMLAAttention(Attention):
     ) -> torch.Tensor:
         del positions, padding_mask, aux_loss_denominator
 
-        # The MLA and gate projections all consume x. Gather once at their
-        # common attention boundary.
-        x_TD = maybe_gather_tp_input(self, x_TD)
-
-        q_TC = self.wq_a(x_TD)
+        q_TC, compressed_kv_TC, gate_TD = self.input_projections(self, x_TD)
         remat.recompute_needs_tensor(q_TC)
         q_THK = local_head_split(
             self.wq_b(self.q_norm(q_TC)), self.q_head_dim, cp_shard_dim=0
         )
 
-        compressed_kv_TC = self.wkv_a(x_TD)
         remat.recompute_needs_tensor(compressed_kv_TC)
         kv_latent_TC, k_shared_TR = torch.split(
             compressed_kv_TC,
@@ -144,7 +147,6 @@ class KimiMLAAttention(Attention):
             attention_metadata=attention_metadata,
             scale=self.scale,
         )
-        gate_TD = self.gate(x_TD)
         remat.recompute_needs_tensor(out_THV, gate_TD)
         out_TD = out_THV.flatten(-2)
         out_TD = out_TD * torch.sigmoid(gate_TD)

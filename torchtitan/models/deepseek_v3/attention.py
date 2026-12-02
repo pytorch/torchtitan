@@ -6,7 +6,8 @@
 
 """DeepSeek V3 multi-head latent attention."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import ClassVar
 
 import spmd_types as spmd
 import torch
@@ -19,7 +20,7 @@ from torchtitan.models.common.attention import (
     MLAAttention,
     VarlenAttentionMetadata,
 )
-from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
+from torchtitan.models.common.linear import Linear, SharedInputProjections
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.rope import _RotatePairs, ComplexRoPE, RoPE
 
@@ -28,6 +29,10 @@ __all__ = ["DeepSeekMLAAttention"]
 
 class DeepSeekMLAAttention(Attention):
     """DeepSeek V3 multi-head latent attention."""
+
+    # The MLA projection branches all consume x, so x is gathered once for
+    # them. Exactly one of wq (q_lora_rank == 0) and wq_a is built.
+    input_projection_names: ClassVar[tuple[str, ...]] = ("wq", "wq_a", "wkv_a")
 
     @dataclass(kw_only=True, slots=True)
     class Config(Attention.Config):
@@ -47,6 +52,9 @@ class DeepSeekMLAAttention(Attention):
         rope: RoPE.Config
         inner_attention: MLAAttention.Config  # pyrefly: ignore[bad-override]
         mscale: float = 1.0
+        input_projections: SharedInputProjections.Config = field(
+            default_factory=SharedInputProjections.Config
+        )
 
         @property
         def softmax_scale(self) -> float:
@@ -102,6 +110,7 @@ class DeepSeekMLAAttention(Attention):
         self.kv_norm = config.kv_norm.build()
         self.inner_attention = config.inner_attention.build()
         self.wo = config.wo.build()
+        self.input_projections = config.input_projections.build()
         self.softmax_scale = config.softmax_scale
 
         self.rope = config.rope.build()
@@ -112,19 +121,14 @@ class DeepSeekMLAAttention(Attention):
         attention_metadata: FlexAttentionMetadata | VarlenAttentionMetadata,
         positions: torch.Tensor | None = None,
     ):
-        # The MLA projection branches all consume x. Gather once here.
-        x = maybe_gather_tp_input(self, x)
-
-        num_tokens = x.shape[0]
+        q, q_a, kv = self.input_projections(self, x)
+        num_tokens = kv.shape[0]
 
         # Query projection
-        if self.q_lora_rank == 0:
-            q = self.wq(x)
-        else:
-            q = self.wq_a(x)
+        if self.q_lora_rank != 0:
             # q_norm reads the wq_a projection output with bare ops.
-            remat.recompute_needs_tensor(q)
-            q = self.wq_b(self.q_norm(q))
+            remat.recompute_needs_tensor(q_a)
+            q = self.wq_b(self.q_norm(q_a))
 
         # TODO(pianpwk): same QKV:S(1) unflatten case handled by even sharding
         with spmd.local():
@@ -137,7 +141,6 @@ class DeepSeekMLAAttention(Attention):
                 )
 
         # Key-value projection
-        kv = self.wkv_a(x)
         kv, k_pe = torch.split(kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
 
         # rope, the query concat, and kv_norm read the query and wkv_a projection

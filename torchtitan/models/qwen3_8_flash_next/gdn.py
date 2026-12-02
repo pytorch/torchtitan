@@ -27,6 +27,7 @@ interleaved copy (and its backward split) is gone.
 # D = model dimension.
 
 from dataclasses import dataclass
+from typing import ClassVar
 
 import spmd_types as spmd
 import torch
@@ -41,6 +42,11 @@ from .attention import SplitLinear
 
 class SplitInProjGDN(GDN):
     """``GDN`` that reads a ``SplitLinear`` ``in_proj``'s two outputs directly."""
+
+    # ``in_proj`` is a SplitLinear, not a plain Linear, so forward gathers x
+    # itself and does not use input_projections.
+    # TODO: fuse the gather with in_proj's two projections under async TP.
+    input_projection_names: ClassVar[tuple[str, ...]] = ()
 
     @dataclass(kw_only=True, slots=True)
     class Config(GDN.Config):

@@ -14,6 +14,7 @@
 """
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import spmd_types as spmd
@@ -22,6 +23,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch_remat as remat
 
+from torchtitan.config import Configurable
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
 from torchtitan.models.base.module import Module
@@ -288,6 +290,51 @@ def maybe_gather_tp_input(module: Module, x: torch.Tensor) -> torch.Tensor:
     )
 
 
+def input_projection_names(owner: type[Module]) -> tuple[str, ...]:
+    """The attribute names of the projections that share ``owner``'s TP input.
+
+    Owner classes of ``SharedInputProjections`` declare them in an
+    ``input_projection_names`` class attribute; empty means the owner gathers
+    its input itself.
+    """
+    return owner.input_projection_names  # pyrefly: ignore [missing-attribute]
+
+
+class SharedInputProjections(Configurable):
+    """Gather a TP input once and apply the projections that share it.
+
+    A module whose projections all consume one input (e.g. KDA, MLA) gathers it
+    once at its boundary with ``maybe_gather_tp_input`` rather than once per
+    projection, then applies plain ``Linear`` projections to the gathered
+    tensor. The owner module lists those projections by attribute name in its
+    ``input_projection_names`` class attribute and holds this component as
+    ``input_projections``. Calling it returns their outputs in that order, None
+    for a projection the owner did not build. ``AsyncSharedInputProjections``
+    fuses the gather with the projections.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Configurable.Config):
+        pass
+
+    def __init__(self, config: Config):
+        pass
+
+    def __call__(self, owner: Module, x: torch.Tensor) -> Sequence[torch.Tensor | None]:
+        x = maybe_gather_tp_input(owner, x)
+        return [
+            None if projection is None else projection(x)
+            for projection in self._projections(owner)
+        ]
+
+    @staticmethod
+    def _projections(owner: Module) -> list["Linear | None"]:
+        """``owner``'s shared-input projections; None for one it did not build."""
+        return [
+            getattr(owner, name, None) for name in input_projection_names(type(owner))
+        ]
+
+
 class ColumnParallelLinear(Linear):
     """Prepare an input for a column-parallel Linear.
 
@@ -483,5 +530,7 @@ __all__ = [
     "GroupedLinear",
     "Linear",
     "RowParallelLinear",
+    "SharedInputProjections",
+    "input_projection_names",
     "maybe_gather_tp_input",
 ]

@@ -11,7 +11,8 @@
 # H = attention heads, K = query/key head dimension, V = value head dimension,
 # S = state slots, W = convolution kernel width, G = key-head groups.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import ClassVar
 
 import spmd_types as spmd
 import torch
@@ -34,7 +35,7 @@ from torchtitan.models.common.attn_gym import (
     recurrent_gdn,
     require_attn_gym,
 )
-from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
+from torchtitan.models.common.linear import Linear, SharedInputProjections
 from torchtitan.models.common.nn_modules import Conv1d
 from torchtitan.models.common.norm import GatedRMSNorm
 from .attention import create_varlen_metadata_for_document, InnerAttention
@@ -577,6 +578,8 @@ class GDN(LinearAttention):
     (``None``), the packed sequence is processed as a single continuous stream.
     """
 
+    input_projection_names: ClassVar[tuple[str, ...]] = ("in_proj",)
+
     @dataclass(kw_only=True, slots=True)
     class Config(LinearAttention.Config):
         key_head_dim: int
@@ -598,6 +601,9 @@ class GDN(LinearAttention):
         conv_v: Conv1d.Config
         norm: GatedRMSNorm.Config
         out_proj: Linear.Config
+        input_projections: SharedInputProjections.Config = field(
+            default_factory=SharedInputProjections.Config
+        )
 
         @property
         def in_proj_split_sizes(self) -> list[int]:
@@ -649,6 +655,7 @@ class GDN(LinearAttention):
         self.in_proj_split_sizes = config.in_proj_split_sizes
 
         self.in_proj = config.in_proj.build()
+        self.input_projections = config.input_projections.build()
 
         self.conv_q = config.conv_q.build()
         self.conv_k = config.conv_k.build()
@@ -666,10 +673,8 @@ class GDN(LinearAttention):
         x_TD: torch.Tensor,
         attention_metadata: LinearAttentionMetadata | None = None,
     ) -> torch.Tensor:
-        x_TD = maybe_gather_tp_input(self, x_TD)
-
-        num_tokens = x_TD.shape[0]
-        projected_TC = self.in_proj(x_TD)
+        (projected_TC,) = self.input_projections(self, x_TD)
+        num_tokens = projected_TC.shape[0]
         # The split copies the in_proj output with bare ops.
         remat.recompute_needs_tensor(projected_TC)
         mixed_qkv_TC, a_TH, b_TH, gate_THV = _split_in_proj(
