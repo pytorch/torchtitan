@@ -46,7 +46,8 @@ class _FlashAttentionPageSize:
 
         FA4 on SM100/SM103:  128 tokens, or 16 if batch-invariant
         FA3 (SM90):          vLLM's default (usually the whole KV block), or 16 if batch-invariant
-        FA2 (no FA3/FA4):    a multiple of 256 tokens, as torch's FA2 requires for paged K/V
+        FA2 (no FA3/FA4):    a multiple of 256 tokens, as torch's FA2 requires for paged K/V;
+                             also ROCm, which got 256 from the engine before too
         other GPUs:          vLLM's default (e.g. SM120, which runs FA4's SM80 kernel)
 
     vLLM picks the KV cache block size from these sizes (e.g. 256 on SM80) unless the
