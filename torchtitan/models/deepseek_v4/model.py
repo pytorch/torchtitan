@@ -267,11 +267,6 @@ class DeepSeekV4Model(MTPDecoder):
         if len(self.mtp_layers) > 0:
             if self.tok_embeddings is None:
                 raise ValueError("DeepSeek V4 MTP forward requires token embeddings.")
-            if self._skip_lm_head:
-                raise ValueError(
-                    "DeepSeek V4 MTP cannot skip the LM head because chunked "
-                    "cross entropy is not supported."
-                )
             if (
                 not isinstance(tokens, tuple)
                 or len(tokens) != len(self.mtp_layers) + 1
@@ -335,6 +330,8 @@ class DeepSeekV4Model(MTPDecoder):
         )
         h_TD = self._pre_lm_head_norm_and_gather(self.hc_head(h_TMD))
         outputs = [h_TD] + mtp_outputs
+        if self._skip_lm_head:
+            return tuple(outputs)
         return tuple(
             self.lm_head(item) if self.lm_head is not None else item for item in outputs
         )
