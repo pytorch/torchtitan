@@ -297,7 +297,7 @@ class TestApplyFsdpMoESharding(DTensorTestBase):
                     self.assertIs(routed_experts.w2.weight.device_mesh, edp_mesh)
                     self.assertIs(postprocess.weight.device_mesh, edp_mesh)
 
-                optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+                optimizer = torch.optim.SGD(model.parameters(), lr=0.01, foreach=True)
                 tokens = (
                     torch.arange(8, device=self.device_type) + 8 * self.rank
                 ) % config.vocab_size
@@ -438,7 +438,7 @@ class TestSharedOuterLoRAExpertParallel(DTensorTestBase):
                 experts.w2.lora_b.weight.normal_()
 
         optimizer = torch.optim.SGD(
-            [p for p in model.parameters() if p.requires_grad], lr=0.01
+            [p for p in model.parameters() if p.requires_grad], lr=0.01, foreach=True
         )
         tokens = (
             torch.arange(8, device=self.device_type) + 8 * self.rank
