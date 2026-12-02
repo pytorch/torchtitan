@@ -409,14 +409,20 @@ class TestChunkedLossFSDP(DTensorTestBase):
                                 raise RuntimeError(
                                     "Chunked loss changed the caller's FSDP policy"
                                 )
-                            if layout == "separate" and not frozen and (final or not deferred):
-                                assert isinstance(model.lm_head.weight, DTensor)  # resharded
+                            if (
+                                layout == "separate"
+                                and not frozen
+                                and (final or not deferred)
+                            ):
+                                assert isinstance(
+                                    model.lm_head.weight, DTensor
+                                )  # resharded
                             with patch.object(
                                 dist, "all_gather_single", wraps=dist.all_gather_single
                             ) as all_gather:
                                 loss.backward()
-                            # Only projection is gathered: the head stays
-                            # unsharded from the chunked loss through backward.
+                            # Only projection is gathered: the head group is not
+                            # gathered again in backward.
                             # TODO: Drop the stale backward prefetch of a head
                             # that runs after projection once
                             # https://github.com/pytorch/pytorch/pull/200476 lands,
