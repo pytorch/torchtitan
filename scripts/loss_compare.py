@@ -254,6 +254,28 @@ def validate_arguments(
         True if baseline-only mode (all settings identical with import_result),
         False otherwise.
     """
+    # Validate export-result and import-result are mutually exclusive
+    if export_result and import_result:
+        log_print(
+            "Error: --export-result and --import-result cannot be " "used together"
+        )
+        log_print(
+            "       Use export to save results or import to compare "
+            "against saved results"
+        )
+        sys.exit(1)
+
+    # Validate export-result and assert-equal are mutually exclusive
+    if export_result is not None and assert_equal:
+        log_print("Error: --export-result and --assert-equal cannot be used together")
+        sys.exit(1)
+
+    # Validate import-result requires assert-equal
+    if import_result and not assert_equal:
+        log_print("Error: --import-result requires --assert-equal")
+        log_print("       Import is used to verify all losses match")
+        sys.exit(1)
+
     # Validate that we are comparing different settings
     commits_differ = baseline_commit != test_commit
     configs_differ = baseline_config != test_config
@@ -286,23 +308,6 @@ def validate_arguments(
     # Validate steps is a positive integer
     if steps <= 0:
         log_print(f"Error: --steps must be a positive integer, got: {steps}")
-        sys.exit(1)
-
-    # Validate import-result requires assert-equal
-    if import_result and not assert_equal:
-        log_print("Error: --import-result requires --assert-equal")
-        log_print("       Import is used to verify all losses match")
-        sys.exit(1)
-
-    # Validate export-result and import-result are mutually exclusive
-    if export_result and import_result:
-        log_print(
-            "Error: --export-result and --import-result cannot be " "used together"
-        )
-        log_print(
-            "       Use export to save results or import to compare "
-            "against saved results"
-        )
         sys.exit(1)
 
     # Validate import file exists
@@ -1124,8 +1129,8 @@ Examples:
         "--export-result",
         default="",
         help=(
-            "Export losses to specified file path (requires --assert-equal). "
-            "Exports only when losses match. Format: '{step} {loss}' per line."
+            "Run only the baseline and export per-step metrics to the specified file. "
+            "Cannot be used with --assert-equal."
         ),
     )
     parser.add_argument(
@@ -1359,18 +1364,10 @@ def main() -> None:
                 ngpus=args.baseline_ngpus,
             )
 
-            # Export metrics if requested (only after assertion passes)
-            if args.export_result:
-                export_metrics_to_file(
-                    baseline_metrics,
-                    args.export_result,
-                    args.baseline_config,
-                    args.baseline_ngpus,
-                )
-
         # Export metrics in baseline-only mode without assertion
-        # (when --export-result is used with identical settings)
-        if args.export_result and baseline_only_mode and not args.assert_equal:
+        # Requesting an export selects baseline-only mode.
+        # Argument validation rejects combining --export-result with --assert-equal.
+        if args.export_result:
             export_metrics_to_file(
                 baseline_metrics,
                 args.export_result,
