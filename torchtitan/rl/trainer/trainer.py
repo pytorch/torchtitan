@@ -34,10 +34,7 @@ from torchtitan.rl.transport.model_state_dict import (
     TensorShard,
     TrainerSource,
 )
-from torchtitan.rl.transport.rdma_microbatch import (
-    RDMAMicrobatch,
-    RDMAMicrobatchPrefetcher,
-)
+from torchtitan.rl.transport.rdma_object import RDMAMicrobatch, RDMAMicrobatchPrefetcher
 from torchtitan.tools import utils
 from torchtitan.training_engine import TrainingEngine
 

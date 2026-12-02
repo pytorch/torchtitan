@@ -22,7 +22,7 @@ from torchtitan.rl.transport.model_state_dict import (
     TensorShard,
     TrainerSource,
 )
-from torchtitan.rl.transport.rdma_microbatch import RDMAMicrobatch
+from torchtitan.rl.transport.rdma_object import RDMAMicrobatch
 
 
 class _TrainerActorEndpoints:

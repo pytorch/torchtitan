@@ -38,10 +38,7 @@ from torchtitan.rl.trainer.training_sample_builder import (
     TrainingSampleBuilder,
     TrainingSampleGroup,
 )
-from torchtitan.rl.transport.rdma_microbatch import (
-    RDMAMicrobatch,
-    RegisterRDMAMicrobatch,
-)
+from torchtitan.rl.transport.rdma_object import RDMAMicrobatch, RegisterRDMAObject
 from torchtitan.tools.utils import round_up
 
 logger = logging.getLogger(__name__)
@@ -242,7 +239,7 @@ class Batcher(Configurable):
             dp_degree=2,
             pad_id=0,
             temperature=1.0,
-            register_rdma_microbatch=MonarchRDMAMicrobatch.register,
+            register_rdma_object=MonarchRDMAObject.register,
         )
         pending, _ = batcher.add_training_samples(training_sample_group=group0)
         batch, _ = batcher.add_training_samples(training_sample_group=group1)
@@ -250,8 +247,8 @@ class Batcher(Configurable):
         # each RDMAMicrobatch reads back a TrainingMicrobatch with input: [256 tokens]
 
     Unless `rdma_min_tensor_bytes` is None, it returns `RDMAMicrobatch`es registered with
-    `register_rdma_microbatch`, the actor system's RDMA registration (e.g.
-    `MonarchRDMAMicrobatch.register`), which is then required.
+    `register_rdma_object`, the actor system's RDMA registration (e.g.
+    `MonarchRDMAObject.register`), which is then required.
 
     With `vision_processor` (`Controller.Config.vision_processor`, the one the renderer and
     the generator use), it packs the samples' images as model inputs: each image token's row
@@ -273,8 +270,8 @@ class Batcher(Configurable):
         CUDA-graph-safe metadata bound without imposing a tighter packing cap.
         """
         rdma_min_tensor_bytes: int | None = 1024
-        """Send microbatch tensors of at least this many bytes as RDMA buffers (the actor system's
-        `RDMAMicrobatch`), not in the RPC message:
+        """Send microbatch tensors of at least this many bytes as RDMA buffers (registered with the
+        actor system's `RegisterRDMAObject`), not in the RPC message:
             None: every tensor in the message.
             1024 (default): tensors >= 1 KiB stay in the batcher; token counts (8 B) and empty
             tensors go in the message.
@@ -319,15 +316,12 @@ class Batcher(Configurable):
         num_pp_microbatches: int = 1,
         pad_id: int,
         temperature: float,
-        register_rdma_microbatch: RegisterRDMAMicrobatch | None = None,
+        register_rdma_object: RegisterRDMAObject | None = None,
         vision_processor: VisionProcessor.Config | None = None,
     ) -> None:
-        if (
-            config.rdma_min_tensor_bytes is not None
-            and register_rdma_microbatch is None
-        ):
+        if config.rdma_min_tensor_bytes is not None and register_rdma_object is None:
             raise ValueError(
-                f"rdma_min_tensor_bytes={config.rdma_min_tensor_bytes} needs register_rdma_microbatch, "
+                f"rdma_min_tensor_bytes={config.rdma_min_tensor_bytes} needs register_rdma_object, "
                 "which only an actor system provides. Set rdma_min_tensor_bytes=None for an "
                 "in-process batcher."
             )
@@ -353,7 +347,7 @@ class Batcher(Configurable):
         self._groups_for_next_batch: list[TrainingSampleGroup] = []
         self._num_consecutive_zero_output_groups = 0
         self._rdma_min_tensor_bytes = config.rdma_min_tensor_bytes
-        self._register_rdma_microbatch = register_rdma_microbatch
+        self._register_rdma_object = register_rdma_object
         # Batches that trainer ranks may still read, oldest first; each buffer keeps its tensor alive until drop().
         self._batches_being_read: deque[list[list[list[RDMAMicrobatch]]]] = deque()
         self._num_batches_registered = 0
@@ -428,7 +422,7 @@ class Batcher(Configurable):
                 dp_degree=1,
                 pad_id=0,
                 temperature=1.0,
-                register_rdma_microbatch=MonarchRDMAMicrobatch.register,
+                register_rdma_object=MonarchRDMAObject.register,
             )
             batcher.add_training_samples(training_sample_group=group0)  # -> (None, True)
             batcher.add_training_samples(training_sample_group=group1)  # -> (TrainerStepBatch, True)
@@ -473,7 +467,7 @@ class Batcher(Configurable):
         batch = self._pack_one_training_batch()
         if self._rdma_min_tensor_bytes is None:
             return batch, group_is_trainable
-        assert self._register_rdma_microbatch is not None
+        assert self._register_rdma_object is not None
 
         # Trainer ranks read these tensors from this process. Microbatch indices
         # count rows across groups, in training order.
@@ -481,9 +475,10 @@ class Batcher(Configurable):
         rdma_microbatch_groups = [
             [
                 [
-                    self._register_rdma_microbatch(
-                        microbatch,
-                        min_bytes=self._rdma_min_tensor_bytes,
+                    RDMAMicrobatch(
+                        microbatch=self._register_rdma_object(
+                            microbatch, min_bytes=self._rdma_min_tensor_bytes
+                        ),
                         batch_index=self._num_batches_registered,
                         dp_rank=dp_rank,
                         microbatch_index=microbatch_index,
