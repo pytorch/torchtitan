@@ -25,6 +25,7 @@ def force_trainer_logprobs_for_batch_invariance() -> None:
 
     Batch-invariant mode overrides aten ops only, and these Triton kernels never call aten.
     """
+    import vllm.v1.worker.gpu.sample.gumbel as vllm_gumbel
     import vllm.v1.worker.gpu.sample.logprob as vllm_logprob
     import vllm.v1.worker.gpu.sample.prompt_logprob as vllm_prompt_logprob
     import vllm.v1.worker.gpu.sample.states as vllm_sampling_states
@@ -85,10 +86,12 @@ def force_trainer_logprobs_for_batch_invariance() -> None:
         row_temperature = torch.where(row_temperature == 0.0, 1.0, row_temperature)
         logits.div_(row_temperature.unsqueeze(-1))
 
-    # vLLM calls these kernels through these module-level names; prompt_logprob.py
-    # and states.py import them by name.
+    # Rebind each module-level name that holds a kernel: the defining modules
+    # (logprob.py, gumbel.py) and the modules that import them by name
+    # (prompt_logprob.py, states.py).
     vllm_logprob.compute_token_logprobs = generator_compute_token_logprobs
     vllm_prompt_logprob.compute_token_logprobs = generator_compute_token_logprobs
+    vllm_gumbel.apply_temperature = generator_apply_temperature
     vllm_sampling_states.apply_temperature = generator_apply_temperature
     logger.info(
         "Patched vLLM compute_token_logprobs and apply_temperature with PyTorch ops "
