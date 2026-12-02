@@ -334,6 +334,7 @@ def test_forward_backward_accumulates_microbatch_metrics(rdma: bool) -> None:
         trainer.engine = engine
         trainer.config = Trainer.Config(model=MagicMock())
         trainer.dp_rank = 1
+        trainer.dp_size = 2
         trainer._num_rdma_batches_read = 0
         trainer._reduce_forward_backward_metrics = MagicMock(
             side_effect=lambda *, sum_reduced_metrics, max_reduced_metrics: {
@@ -389,9 +390,8 @@ def test_forward_backward_accumulates_microbatch_metrics(rdma: bool) -> None:
         groups = engine.forward_backward.call_args.kwargs["microbatch_groups"]
         assert isinstance(groups, RDMAMicrobatchPrefetcher) == rdma
         assert list(groups) == [[batch], [batch]]
-        assert trainer._step_num_tokens_per_dp_rank == (
-            2 * trainer.config.training.num_tokens_per_microbatch_per_dp_rank
-        )
+        # Two non-padding tokens over two DP ranks.
+        assert trainer._step_num_tokens_per_dp_rank == 1
         if rdma:
             assert trainer._num_rdma_batches_read == 1
             # The read time is reported only when there was a read.
@@ -459,6 +459,7 @@ def test_forward_backward_preprocesses_images_before_training() -> None:
         trainer.engine = engine
         trainer.config = Trainer.Config(model=MagicMock())
         trainer.dp_rank = 0
+        trainer.dp_size = 1
         preprocessed = _rl_microbatch(1)
         microbatch = MagicMock(spec=TrainingMicrobatch)
         microbatch.preprocess_images.return_value = preprocessed
@@ -486,6 +487,7 @@ def test_forward_backward_without_last_pipeline_stage_returns_no_metrics() -> No
         trainer.engine = engine
         trainer.config = Trainer.Config(model=MagicMock())
         trainer.dp_rank = 1
+        trainer.dp_size = 2
         trainer._reduce_forward_backward_metrics = MagicMock()
         # This rank's column: two pipeline steps of two microbatches each.
         microbatch_groups = [
@@ -502,9 +504,7 @@ def test_forward_backward_without_last_pipeline_stage_returns_no_metrics() -> No
             global_loss_token_counts=torch.tensor([3]),
             global_routing_token_counts=torch.tensor([2]),
         )
-        assert trainer._step_num_tokens_per_dp_rank == (
-            4 * trainer.config.training.num_tokens_per_microbatch_per_dp_rank
-        )
+        assert trainer._step_num_tokens_per_dp_rank == 1
         trainer._reduce_forward_backward_metrics.assert_not_called()
         assert result is None
 
