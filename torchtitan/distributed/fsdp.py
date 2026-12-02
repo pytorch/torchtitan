@@ -412,19 +412,27 @@ def apply_fsdp_to_decoder(
     reshard_after_forward = get_fsdp_reshard_after_forward_policy(
         reshard_after_forward_policy, pp_enabled
     )
+    # TODO: remove once XLA handles non-tile-aligned flat FSDP buffers without
+    # multi-minute compile regressions. On TPU, grouping the 1D final norm
+    # (dim / world elements per rank) with the vocab-sized embedding/lm_head
+    # weight misaligns that FSDP unit's flat buffer; leave model.norm in the
+    # root FSDP unit so the vocab-sized unit holds only the aligned 2D weight.
+    group_final_norm = dp_mesh.device_type != "tpu"
     if model.enable_weight_tying:
         # When weights are tied, tok_embeddings and output share the same parameter.
         # Group them together in one FSDP unit to avoid duplicate all-gathers.
-        modules = [
-            m
-            for m in (model.tok_embeddings, model.norm, model.lm_head)
-            if m is not None
-        ]
-        fully_shard(
-            modules,
-            **fsdp_config,
-            reshard_after_forward=reshard_after_forward_policy == "always",
+        candidates = (
+            (model.tok_embeddings, model.norm, model.lm_head)
+            if group_final_norm
+            else (model.tok_embeddings, model.lm_head)
         )
+        modules = [m for m in candidates if m is not None]
+        if modules:
+            fully_shard(
+                modules,
+                **fsdp_config,
+                reshard_after_forward=reshard_after_forward_policy == "always",
+            )
     else:
         if model.tok_embeddings is not None:
             fully_shard(
@@ -443,9 +451,16 @@ def apply_fsdp_to_decoder(
                 model.tok_embeddings.set_unshard_in_backward(False)
         # As an optimization, do not reshard_after_forward the last layers
         # by default since FSDP would prefetch them immediately.
-        if model.norm is not None and model.lm_head is not None:
+        if group_final_norm:
+            if model.norm is not None and model.lm_head is not None:
+                fully_shard(
+                    [model.norm, model.lm_head],
+                    **fsdp_config,
+                    reshard_after_forward=reshard_after_forward_policy == "always",
+                )
+        elif model.lm_head is not None:
             fully_shard(
-                [model.norm, model.lm_head],
+                model.lm_head,
                 **fsdp_config,
                 reshard_after_forward=reshard_after_forward_policy == "always",
             )
@@ -593,18 +608,25 @@ def apply_fsdp_to_decoder(
         if next_transformer_block is not None:
             # pyrefly: ignore [not-callable]
             transformer_block.set_modules_to_forward_prefetch([next_transformer_block])
-        elif model.norm is not None and model.lm_head is not None:
+        elif group_final_norm and model.norm is not None and model.lm_head is not None:
             # pyrefly: ignore [not-callable]
             transformer_block.set_modules_to_forward_prefetch(
                 [model.norm, model.lm_head]
             )
+        elif not group_final_norm and model.lm_head is not None:
+            # pyrefly: ignore [not-callable]
+            transformer_block.set_modules_to_forward_prefetch([model.lm_head])
 
     # set up explicit prefetching for backward
     # pyrefly: ignore [no-matching-overload]
     reversed_transformer_blocks = list(reversed(model.layers.values()))
     prev_transformer_blocks = reversed_transformer_blocks[1:] + [None]
 
-    if model.norm is not None and model.lm_head is not None and len(model.layers) > 0:
+    if (
+        model.lm_head is not None
+        and (not group_final_norm or model.norm is not None)
+        and len(model.layers) > 0
+    ):
         model.lm_head.set_modules_to_backward_prefetch([reversed_transformer_blocks[0]])
 
     for transformer_block, prev_transformer_block in zip(
