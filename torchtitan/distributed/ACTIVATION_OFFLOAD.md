@@ -152,11 +152,11 @@ is not limited to CUDA: the quantize and dequantize kernels are
 `torch.compile`d and need `float8_e4m3fn` support. On CUDA that means SM89 or
 newer (Triton has no `float8_e4m3fn` conversion before that); `apply` raises
 on older GPUs and on ROCm, which is not verified (MI300's native FP8 is
-`float8_e4m3fnuz`). Only bf16 and fp16 tensors are
-stored in FP8; others are kept as they are: fp32 tensors such as the
-attention log-sum-exp (in FP8 it made a Llama 3 run diverge), integer routing
-data, and the MXFP8 inputs `MXFP8Linear` already saves. The first-forward
-summary lists the FP8 bytes per region.
+`float8_e4m3fnuz`). Only bf16 and fp16 tensors are stored in FP8; others are
+kept as they are: fp32 tensors such as the attention log-sum-exp (in FP8 it
+made a Llama 3 run diverge), integer routing data, and the MXFP8 inputs
+`MXFP8Linear` already saves. The first-forward summary lists the FP8 bytes
+per region.
 
 FP8 storage changes numerics, so a region not in `float8_regions` never
 reads FP8 data. A storage is stored in FP8 only if its first save covers all
