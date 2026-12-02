@@ -119,7 +119,6 @@ from torchtitan.rl.actors.system import ActorSystem, TrainerHandle
 from torchtitan.rl.controller.metrics import (
     compute_perf_ratio_metrics,
     compute_policy_age_metrics,
-    compute_rollout_metrics,
     MetricsTimer,
 )
 from torchtitan.rl.controller.work_buffer import (
@@ -131,7 +130,6 @@ from torchtitan.rl.generator.mooncake_master import start_master
 from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import RolloutGroup
-from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
 from torchtitan.rl.rollout.rollouter import Rollouter
 from torchtitan.rl.rollout.types import Completion, GenerateFn, ReleaseSessionFn
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
@@ -360,11 +358,6 @@ class Controller(Configurable):
         renderer: RendererConfig
         """The model's chat template; renders messages to token ids and parses completions
         back. E.g. `from_renderers(Qwen3RendererConfig(enable_thinking=False))`."""
-
-        rollout_recorder: RolloutSampleRecorder.Config = field(
-            default_factory=RolloutSampleRecorder.Config
-        )
-        """JSONL recorder to save sampled rollouts to disk for further inspection and debugging."""
 
         trainer: Trainer.Config
         """Trainer config. Controls the trainer model, optimizer, training, parallelism."""
@@ -647,9 +640,6 @@ class Controller(Configurable):
         self._rollouter: Rollouter = config.rollouter.build(
             max_rollouts_in_flight=config.async_loop.max_rollouts_in_flight
         )
-        self.rollout_recorder = config.rollout_recorder.build(
-            dump_dir=config.dump_folder
-        )
         # TODO: move validation (its schedule, tasks and logging) into a Validator class, like
         # pretraining's (torchtitan/components/validator.py).
         # One task per validation that runs beside training (all its prompts), from its start until
@@ -699,11 +689,6 @@ class Controller(Configurable):
             await self._rollouter.close()
         except Exception:
             logger.exception("rollouter.close failed")
-
-        try:
-            self.rollout_recorder.close()
-        except Exception:
-            logger.exception("rollout_recorder.close failed")
 
         try:
             self.metrics_processor.close()
@@ -862,6 +847,7 @@ class Controller(Configurable):
                 tokenizer_config=config.tokenizer,
                 renderer_config=config.renderer,
                 hf_assets_path=config.hf_assets_path,
+                dump_dir=config.dump_folder,
                 vision_processor_config=config.vision_processor,
             )
 
@@ -939,6 +925,7 @@ class Controller(Configurable):
                     group_id=group_id,
                     group_size=num_samples_per_prompt,
                     sampling=sampling,
+                    is_validation=True,
                 )
                 for group_id, sample in zip(group_ids, samples, strict=True)
             ),
@@ -960,16 +947,12 @@ class Controller(Configurable):
                 continue
             rollout_groups.append(result)
 
-        metrics = compute_rollout_metrics(
-            prefix="validation",
-            rollouts=[
-                rollout for group in rollout_groups for rollout in group.rollouts
-            ],
-        )
+        # The rollout workers computed each group's metrics (`run_and_record_group`).
+        metrics = [metric for group in rollout_groups for metric in group.metrics]
         # Training logs the same turn metrics, so prefix validation's to keep them apart in W&B:
         #   generator/queue_time_ms -> validation_generator/queue_time_ms
         #   math_verify/timeouts    -> validation_math_verify/timeouts
-        # compute_rollout_metrics already names every other key validation/* or validation_reward*.
+        # The workers already named every other key validation/* or validation_reward*.
         for index, metric in enumerate(metrics):
             if not metric.key.startswith("validation"):
                 metrics[index] = m.Metric(f"validation_{metric.key}", metric.value)
@@ -1025,8 +1008,6 @@ class Controller(Configurable):
             num_samples_per_prompt=validation.num_samples_per_prompt,
             step=step,
         )
-
-        self.rollout_recorder.record(is_validation=True, rollout_groups=rollout_groups)
 
         t_validate_s = time.perf_counter() - t_validate_start
         validation_metrics.append(m.Metric("timing/validate", m.NoReduce(t_validate_s)))
@@ -1285,8 +1266,9 @@ class Controller(Configurable):
     ) -> None:
         """Generate + score one group at a time; a failed group becomes an empty group + a failure metric.
 
-        Staleness is bounded by the buffer's active-slot budget. Raw rollouts are recorded before any drop,
-        so dropped groups stay inspectable on disk.
+        Staleness is bounded by the buffer's active-slot budget. The rollout worker computes the group's
+        rollout metrics and records its rollouts before any drop, so dropped groups stay inspectable on disk
+        (see `BaseRolloutWorker.run_and_record_group`).
 
         consumes: a WAITING RolloutGroupWork (group_buffer.claim_next)
             waits for:    a claimable WAITING entry
@@ -1309,16 +1291,8 @@ class Controller(Configurable):
                         group_id=work.group_id,
                         group_size=self.config.async_loop.num_samples_per_prompt,
                         sampling=self._sampling,
+                        is_validation=False,
                     )
-                group.metrics += compute_rollout_metrics(
-                    prefix="rollout", rollouts=group.rollouts
-                )
-
-                # save rollout for inspection
-                self.rollout_recorder.record(
-                    is_validation=False,
-                    rollout_groups=[group],
-                )
             except Exception:
                 logger.exception(f"rollout group {work.group_id} failed; dropping")
                 group = RolloutGroup(

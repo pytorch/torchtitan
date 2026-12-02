@@ -37,6 +37,7 @@ from torchtitan.rl.examples.verifiers.rollouter import (
 )
 from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.observability import metrics as m
+from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
 from torchtitan.rl.rollout.rollouter import log_failed_rollout
 from torchtitan.rl.rollout.types import Completion, Rollout, RolloutStatus
 from verifiers.v1.trace import Error as VerifiersError
@@ -216,7 +217,9 @@ def test_muse_glimmer_renderer_survives_verifiers_worker_config() -> None:
     assert parsed.tool_calls[0].arguments == {"query": "hello"}
 
 
-def test_verifiers_worker_sends_muse_glimmer_renderer_config(monkeypatch) -> None:
+def test_verifiers_worker_sends_muse_glimmer_renderer_config(
+    monkeypatch, tmp_path
+) -> None:
     from renderers import CustomRendererConfig
     from torchtitan.components.renderer import from_renderers
     from torchtitan.components.tokenizer import HuggingFaceTokenizer
@@ -229,6 +232,7 @@ def test_verifiers_worker_sends_muse_glimmer_renderer_config(monkeypatch) -> Non
 
     worker = object.__new__(VerifiersRolloutWorker)
     worker._config = SimpleNamespace(connection_timeout_sec=5.0, renderer_multiplex=8)
+    worker._recorder_config = RolloutSampleRecorder.Config()
     worker._env_server_address = "tcp://127.0.0.1:1"
     worker._generation_server = SimpleNamespace(
         start=AsyncMock(), base_url="http://127.0.0.1:2/v1"
@@ -244,6 +248,8 @@ def test_verifiers_worker_sends_muse_glimmer_renderer_config(monkeypatch) -> Non
             tokenizer_config=cast(HuggingFaceTokenizer.Config, None),
             renderer_config=config,
             hf_assets_path="muse-checkpoint",
+            dump_dir=str(tmp_path),
+            worker_rank=0,
         )
     )
 
@@ -266,6 +272,11 @@ def test_setup_spawns_workers_with_the_env_server_address_and_close_stops_the_wo
     class _WorkerActors:
         def __init__(self) -> None:
             self.setup_async = SimpleNamespace(call=AsyncMock())
+
+            async def close() -> None:
+                events.append(("close_workers",))
+
+            self.close = SimpleNamespace(call=close)
 
     class _ActorSystem:
         async def spawn_rollout_workers(
@@ -307,6 +318,7 @@ def test_setup_spawns_workers_with_the_env_server_address_and_close_stops_the_wo
             tokenizer_config="tokenizer_config",
             renderer_config=from_renderers(Qwen3RendererConfig()),
             hf_assets_path="hf_assets_path",
+            dump_dir="dump_dir",
         )
         await rollouter.close()
 
@@ -314,6 +326,7 @@ def test_setup_spawns_workers_with_the_env_server_address_and_close_stops_the_wo
     assert events == [
         ("start_env_server",),
         ("spawn", 2, "tcp://127.0.0.1:5555"),
+        ("close_workers",),
         ("stop_workers",),
         ("close_env_server",),
     ]
