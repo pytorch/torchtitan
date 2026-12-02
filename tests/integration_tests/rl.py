@@ -129,9 +129,9 @@ def build_b200_rl_test_list() -> list[IntegrationTestDefinition]:
     """Build the B200 RL integration tests: the H100 tests, plus tests that require SM100+."""
     return build_h100_rl_test_list() + [
         # TODO: Add rl_grpo_moe_debug_tp4_ep4 (GPT-OSS MoE varlen TP=4 EP=4)
-        # here once it passes on B200. GPT-OSS sinks backpropagate through the
-        # varlen lse, which needs FA4 (SM100) and pytorch/pytorch#206398; RL's
-        # torch nightly now includes the latter.
+        # here after a first B200 run; it has not run there yet. GPT-OSS sinks
+        # backpropagate through the varlen lse, which needs FA4 (SM100) and
+        # pytorch/pytorch#206398, and RL's environment now has both.
         _rl_test(
             configs=[rl_grpo_moe_debug_dist_moe_tp2_ep4],
             test_descr=(
