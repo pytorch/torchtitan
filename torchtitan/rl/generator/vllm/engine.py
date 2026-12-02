@@ -58,7 +58,6 @@ from torchtitan.rl.generator.vllm.multimodal_wrapper import (
     keep_prefix_cached_image_data,
 )
 from torchtitan.rl.generator.vllm.registry import (
-    attention_kv_cache_block_size,
     register_to_vllm,
     TORCHTITAN_CONFIG_FORMAT,
     TORCHTITAN_WORKER_CLS,
@@ -69,7 +68,7 @@ from torchtitan.rl.generator.vllm.stat_logger import (
     StatLoggerContext,
     VllmOtelStatLogger,
 )
-from torchtitan.tools.utils import device_type
+from torchtitan.tools.utils import device_type, has_cuda_capability
 
 logger = logging.getLogger(__name__)
 
@@ -473,9 +472,9 @@ class VLLMEngine(GenerationEngine):
                 engine_kwargs[
                     "scheduler_cls"
                 ] = "torchtitan.rl.generator.vllm.kv_offload_scheduler.create_kv_offload_scheduler"
-        block_size = attention_kv_cache_block_size(model)
-        if block_size is not None:
-            engine_kwargs["block_size"] = block_size
+        # FA2 requires block_size to be a multiple of 256
+        if not has_cuda_capability(9, 0):
+            engine_kwargs["block_size"] = 256
         vllm_compilation_config = self.config.cuda_graph.get_vllm_compilation_config(
             max_num_seqs=max_num_seqs,
             max_model_len=model.max_context_length,
