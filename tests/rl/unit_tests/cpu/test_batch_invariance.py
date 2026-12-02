@@ -82,8 +82,7 @@ def test_replicated_policy_stats_do_not_infer_layout_from_spmd_context(monkeypat
     torch.testing.assert_close(actual, expected)
 
 
-def test_vllm_sampler_patch_uses_trainer_ops(monkeypatch):
-    """vLLM's sampler computes logprobs and divides by the temperature as the trainer does."""
+def _load_batch_invariance() -> ModuleType:
     # Import by path so this CPU test does not load the RL package initializer,
     # which intentionally requires the optional vLLM runtime.
     module_path = (
@@ -96,6 +95,12 @@ def test_vllm_sampler_patch_uses_trainer_ops(monkeypatch):
     assert spec is not None and spec.loader is not None
     batch_invariance = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(batch_invariance)
+    return batch_invariance
+
+
+def test_vllm_sampler_patch_uses_trainer_ops(monkeypatch):
+    """vLLM's sampler computes logprobs and divides by the temperature as the trainer does."""
+    batch_invariance = _load_batch_invariance()
 
     module_names = (
         "vllm",
@@ -103,11 +108,9 @@ def test_vllm_sampler_patch_uses_trainer_ops(monkeypatch):
         "vllm.v1.worker",
         "vllm.v1.worker.gpu",
         "vllm.v1.worker.gpu.sample",
-        "vllm.v1.worker.gpu.sample.gumbel",
         "vllm.v1.worker.gpu.sample.logprob",
         "vllm.v1.worker.gpu.sample.prompt_logprob",
         "vllm.v1.worker.gpu.sample.states",
-        "vllm.v1.worker.gpu.sample.new_importer",
     )
     modules = {name: ModuleType(name) for name in module_names}
     for name, module in modules.items():
@@ -118,7 +121,7 @@ def test_vllm_sampler_patch_uses_trainer_ops(monkeypatch):
             parent_name, child_name = name.rsplit(".", 1)
             setattr(modules[parent_name], child_name, module)
 
-    # The vLLM functions the patch replaces, and the modules that import them by name.
+    # The vLLM functions the patch replaces, at the names vLLM calls them through.
     def vllm_compute_token_logprobs(logits, token_ids):
         raise AssertionError("vLLM's Triton logprob kernel ran")
 
@@ -130,8 +133,7 @@ def test_vllm_sampler_patch_uses_trainer_ops(monkeypatch):
         modules[
             f"{sampler_package}.{name}"
         ].compute_token_logprobs = vllm_compute_token_logprobs
-    for name in ("gumbel", "states", "new_importer"):
-        modules[f"{sampler_package}.{name}"].apply_temperature = vllm_apply_temperature
+    modules[f"{sampler_package}.states"].apply_temperature = vllm_apply_temperature
 
     calls = []
     compute_logprobs = loss_module.compute_logprobs
@@ -172,6 +174,41 @@ def test_vllm_sampler_patch_uses_trainer_ops(monkeypatch):
     )
     row_temperature = torch.tensor([0.8, 1.0, 0.7])
     assert torch.equal(scaled, logits / row_temperature.unsqueeze(-1).expand_as(logits))
-    # Any vLLM module that imports a function by name gets the PyTorch version.
-    patched = modules[f"{sampler_package}.gumbel"].apply_temperature
-    assert modules[f"{sampler_package}.new_importer"].apply_temperature is patched
+
+
+def test_vllm_sampler_patch_covers_every_vllm_caller(monkeypatch):
+    """No loaded vLLM module still holds the Triton kernels the patch replaces.
+
+    The patch rebinds a fixed list of names; this fails when a vLLM upgrade imports
+    one of the kernels by name in another module.
+    """
+    pytest.importorskip("vllm")
+    import vllm.v1.worker.gpu.model_runner  # noqa: F401  (loads the V2 sampler)
+    import vllm.v1.worker.gpu.sample.gumbel as vllm_gumbel
+    import vllm.v1.worker.gpu.sample.logprob as vllm_logprob
+
+    originals = {
+        "compute_token_logprobs": vllm_logprob.compute_token_logprobs,
+        "apply_temperature": vllm_gumbel.apply_temperature,
+    }
+    vllm_modules = [
+        module
+        for module_name, module in list(sys.modules.items())
+        if module_name.startswith("vllm")
+    ]
+    # Restore vLLM's functions after the test.
+    for module in vllm_modules:
+        for name, original in originals.items():
+            if vars(module).get(name) is original:
+                monkeypatch.setattr(module, name, original)
+
+    _load_batch_invariance().force_trainer_logprobs_for_batch_invariance()
+
+    unpatched = [
+        f"{module.__name__}.{name}"
+        for module in vllm_modules
+        for name, original in originals.items()
+        if vars(module).get(name) is original
+    ]
+    # gumbel.py defines apply_temperature but never calls it.
+    assert unpatched == ["vllm.v1.worker.gpu.sample.gumbel.apply_temperature"]
