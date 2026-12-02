@@ -31,9 +31,10 @@ class SamplingConfig:
     """Maximum number of tokens to generate per completion."""
 
     num_topk_logprobs: int = 0
-    """Per generated token, also return the generator's k most likely token ids and their
-    logprobs; 0 returns only the sampled token's logprob. Filled by the controller from the
-    policy loss's ``ScoreCentering.Config`` on training requests; leave 0 in recipes."""
+    """Top-k logprobs per generated token (the k most likely token ids and their logprobs), on
+    top of the sampled token's logprob, which is always returned; 0 for none. Filled by the
+    controller from the policy loss's ``ScoreCentering.Config`` on training requests; leave 0
+    in recipes."""
 
     seed: int | None = None
     """Per-request RNG seed. The rollouter offsets this per sample so a group's

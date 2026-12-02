@@ -560,6 +560,17 @@ class Controller(Configurable):
                     "the policy loss's ScoreCentering.Config; leave it 0, got "
                     f"{self.generator.sampling.num_topk_logprobs}."
                 )
+            if self.num_topk_logprobs > 0:
+                # Lazy: only VLLMEngine returns top-k logprobs, so vLLM is installed here.
+                from torchtitan.rl.generator.vllm.engine import VLLMEngine
+
+                # TODO: return SGLangEngine's top-k logprobs too.
+                if not isinstance(self.generator.engine, VLLMEngine.Config):
+                    raise ValueError(
+                        "Score centering (ScoreCentering.Config) needs the generator's top-k "
+                        "logprobs, which only VLLMEngine returns; got "
+                        f"{type(self.generator.engine).__qualname__}."
+                    )
 
             if self.trainer.debug.batch_invariant:
                 if torch.version.hip is not None:
@@ -658,7 +669,7 @@ class Controller(Configurable):
             tokenizer=self.tokenizer, vision_processor=vision_processor
         )
 
-        # Carry the base seed, renderer stop tokens and the loss's top-k on the sampling
+        # Carry the base seed, renderer stop tokens and the loss's top-k logprobs on the sampling
         # config so the generator reads them off each request; the rollouter offsets the
         # seed per sample. Avoids the generator depending on request_id format.
         self._sampling = replace(
@@ -856,7 +867,6 @@ class Controller(Configurable):
                 precision=config.precision,
                 model_path=config.hf_assets_path,
                 max_num_seqs=max_num_seqs,
-                max_num_topk_logprobs=config.num_topk_logprobs,
                 output_dir=config.dump_folder,
                 vision_processor=config.vision_processor,
                 mooncake_master_address=mooncake_master_address,

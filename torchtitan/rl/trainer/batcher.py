@@ -149,6 +149,9 @@ class TrainingMicrobatch(TokenizedTrainingMicrobatch):
             generator_topk_token_ids = [[5, 6], [7, 8]]
             # -> generator_topk_token_ids = [[0, 0], [5, 6], [7, 8], [0, 0]]
         """
+        if self.generator_topk_token_ids is not None:
+            # masked_scatter_ ignores surplus rows; check while the mask is on the host (no sync).
+            assert self.generator_topk_token_ids.shape[0] == int(self.loss_mask.sum())
         input_dict = TokenizedTrainingMicrobatch.to_input_dict(
             self, device, non_blocking=non_blocking
         )

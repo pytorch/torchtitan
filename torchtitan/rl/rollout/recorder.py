@@ -118,7 +118,8 @@ class RolloutSampleRecorder(Configurable):
         `RolloutTurn` shows how to rebuild the full prompt."""
         log_logprobs: bool = False
         """Also record the raw per-token completion logprob arrays per turn, plus the
-        generator's top-k when `SamplingConfig.num_topk_logprobs` > 0."""
+        generator's top-k when `SamplingConfig.num_topk_logprobs` > 0. The top-k adds 2 * k
+        numbers per completion token next to its one logprob (65x the logprob dump at k = 32)."""
 
     def __init__(self, config: Config, *, dump_dir: str) -> None:
         self._filter = config.filter.build()
@@ -215,8 +216,6 @@ class RolloutSampleRecorder(Configurable):
         if self._log_logprobs:
             encoded["completion_logprobs"] = turn.completion_logprobs.tolist()
             # Null at k=0, so every dump keeps one schema.
-            # TODO: a separate flag if top-k dumps get too large: they add 2 * k numbers per
-            # completion token next to its one logprob (65x the logprob dump at k=32).
             topk_token_ids = turn.completion_topk_token_ids
             topk_logprobs = turn.completion_topk_logprobs
             encoded["completion_topk_token_ids"] = (

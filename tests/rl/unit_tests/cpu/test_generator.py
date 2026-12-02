@@ -748,12 +748,14 @@ _PARALLELISM = InferenceParallelismConfig()
 _MODEL_CONFIG = SimpleNamespace(
     first_full_attention=SimpleNamespace(inner_attention=VarlenInnerAttention.Config()),
     max_context_length=1024,
+    vocab_size=1024,
 )
 
 
 _FLEX_MODEL_CONFIG = SimpleNamespace(
     first_full_attention=SimpleNamespace(inner_attention=FlexInnerAttention.Config()),
     max_context_length=1024,
+    vocab_size=1024,
 )
 
 
@@ -762,6 +764,7 @@ _GDN_MODEL_CONFIG = SimpleNamespace(
     first_full_attention=_FLEX_MODEL_CONFIG.first_full_attention,
     layers=[SimpleNamespace(attention=GDN.Config.__new__(GDN.Config))],
     max_context_length=1024,
+    vocab_size=1024,
 )
 
 
@@ -846,7 +849,6 @@ def test_session_kv_holder_rejects_kv_cache_reset_on_model_state_dict_load(tmp_p
             precision=PrecisionConfig(),
             gpu_memory_limit=0.9,
             max_num_batched_tokens=None,
-            max_num_topk_logprobs=0,
             checkpointer=None,
             dist_moe_runtime=None,
             debug=DebugConfig(),
@@ -904,7 +906,6 @@ def _build_engine_kwargs(
         precision=PrecisionConfig(),
         gpu_memory_limit=config.gpu_memory_limit,
         max_num_batched_tokens=config.max_num_batched_tokens,
-        max_num_topk_logprobs=0,
         checkpointer=None,
         dist_moe_runtime=None,
         debug=config.debug,
@@ -1054,7 +1055,6 @@ def test_kv_offload_without_prefix_caching_rejected_before_engine_creation():
         ("seed", r"use Generator\.Config\.debug\.seed"),
         ("watermark", r"use VLLMEngine\.Config\.watermark"),
         ("kv_transfer_config", r"use VLLMEngine\.Config\.kv_offload"),
-        ("max_logprobs", r"use ScoreCentering\.Config\.num_topk_logprobs"),
     ],
 )
 def test_extra_engine_args_rejects_torchtitan_owned_keys(key, match):

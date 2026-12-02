@@ -89,7 +89,6 @@ def add_extra_vllm_engine_args(
     # only when their field is set must be listed, since engine_kwargs may lack them.
     config_field_by_engine_arg = {
         "max_num_batched_tokens": "Generator.Config.max_num_batched_tokens",
-        "max_logprobs": "ScoreCentering.Config.num_topk_logprobs",
         "compilation_config": "VLLMEngine.Config.cuda_graph",
         "kv_transfer_config": "VLLMEngine.Config.kv_offload",
         "seed": "Generator.Config.debug.seed",
@@ -244,7 +243,6 @@ class VLLMEngine(GenerationEngine):
         precision: PrecisionConfig,
         gpu_memory_limit: float,
         max_num_batched_tokens: int | None,
-        max_num_topk_logprobs: int,
         checkpointer: CheckpointManager.Config | None,
         dist_moe_runtime: DistMoeRuntime.Config | None,
         debug: DebugConfig,
@@ -317,7 +315,6 @@ class VLLMEngine(GenerationEngine):
             param_dtype=precision.param_dtype,
             gpu_memory_limit=gpu_memory_limit,
             max_num_batched_tokens=max_num_batched_tokens,
-            max_num_topk_logprobs=max_num_topk_logprobs,
             seed=debug.seed,
             serves_images=vision_processor is not None,
             generator_name=generator_name,
@@ -391,7 +388,6 @@ class VLLMEngine(GenerationEngine):
         param_dtype: str,
         gpu_memory_limit: float,
         max_num_batched_tokens: int | None,
-        max_num_topk_logprobs: int,
         seed: int | None,
         serves_images: bool,
         generator_name: str,
@@ -440,8 +436,9 @@ class VLLMEngine(GenerationEngine):
         # Return logprobs of the distribution vLLM samples from (after temperature). vLLM's default
         # returns the raw model's logprobs, before temperature.
         engine_kwargs["logprobs_mode"] = "processed_logprobs"
-        if max_num_topk_logprobs > 0:
-            engine_kwargs["max_logprobs"] = max_num_topk_logprobs
+        # vLLM only checks each request's logprobs=k against this cap (default 20; -1 would block
+        # batch-invariant mode). The controller owns k (SamplingConfig.num_topk_logprobs).
+        engine_kwargs["max_logprobs"] = model.vocab_size
         engine_kwargs["max_num_seqs"] = max_num_seqs
         if max_num_batched_tokens is not None:
             engine_kwargs["max_num_batched_tokens"] = max_num_batched_tokens
@@ -812,36 +809,40 @@ def _finished_request(request_output: RequestOutput) -> FinishedRequest:
             f"{len(request_output.outputs)} for {request_output.request_id}"
         )
 
-    # flat_logprobs=True: vLLM returns logprobs as plain lists instead of one dict per token.
-    # logprobs=0 (num_topk_logprobs=0) keeps only the sampled token: one float per generated token.
+    # flat_logprobs=True: vLLM returns logprobs as flat lists instead of one dict per token.
+    # logprobs=0 (num_topk_logprobs=0) keeps only the sampled token: one entry per generated token.
     completion_output = request_output.outputs[0]
-    flat_logprobs = completion_output.logprobs
-    token_logprobs = list(flat_logprobs.logprobs)
-    topk_token_ids = topk_logprobs = None
+    flat_token_ids = completion_output.logprobs.token_ids
+    flat_logprobs = completion_output.logprobs.logprobs
+    token_logprobs = list(flat_logprobs)
+    topk_token_ids, topk_logprobs = None, None
     num_tokens = len(completion_output.token_ids)
-    if len(token_logprobs) > num_tokens:
-        # logprobs=k > 0: each token holds k + 1 entries, [sampled, top-1, ..., top-k].
+    if len(flat_logprobs) > num_tokens:
+        # logprobs=k > 0: each token holds k + 1 entries, [sampled, top-1, ..., top-k]. E.g. k = 2:
+        #   flat_token_ids [s0, a0, b0, s1, a1, b1] -> sampled [s0, s1], top-k [[a0, b0], [a1, b1]]
         # k is per request (validation asks for 0), so read it from the layout.
-        row_width = len(token_logprobs) // num_tokens
+        num_entries_per_token = len(flat_logprobs) // num_tokens  # k + 1
+        entry_token_ids = np.asarray(flat_token_ids, dtype=np.int32)
+        entry_logprobs = np.asarray(flat_logprobs, dtype=np.float32)
         # A different layout would shift every row silently, so check the sampled column.
-        sampled_token_ids = flat_logprobs.token_ids[::row_width]
-        if len(token_logprobs) != num_tokens * row_width or sampled_token_ids != list(
-            completion_output.token_ids
+        has_full_rows = len(flat_logprobs) == num_tokens * num_entries_per_token
+        sampled_token_ids = entry_token_ids[::num_entries_per_token]
+        if not has_full_rows or not np.array_equal(
+            sampled_token_ids, completion_output.token_ids
         ):
             # TODO: fail only this request instead: raising inside the engine step stops the engine
             # loop and fails every request on this generator. Not done yet: no other layout is known.
             raise RuntimeError(
                 f"vLLM logprobs of request {request_output.request_id} are not "
-                f"[sampled, top-1, ..., top-k] rows: {len(token_logprobs)} entries for "
+                f"[sampled, top-1, ..., top-k] rows: {len(flat_logprobs)} entries for "
                 f"{num_tokens} tokens"
             )
-        topk_token_ids = np.asarray(flat_logprobs.token_ids, dtype=np.int32).reshape(
-            num_tokens, row_width
-        )[:, 1:]
-        topk_logprobs = np.asarray(token_logprobs, dtype=np.float32).reshape(
-            num_tokens, row_width
-        )[:, 1:]
-        token_logprobs = token_logprobs[::row_width]
+        # [num_tokens, k + 1]: column 0 is the sampled token.
+        entry_token_ids = entry_token_ids.reshape(num_tokens, num_entries_per_token)
+        entry_logprobs = entry_logprobs.reshape(num_tokens, num_entries_per_token)
+        topk_token_ids, topk_logprobs = entry_token_ids[:, 1:], entry_logprobs[:, 1:]
+        # Values as vLLM returned them (Python floats), like the k = 0 path.
+        token_logprobs = token_logprobs[::num_entries_per_token]
     return FinishedRequest(
         request_id=request_output.request_id,
         token_ids=list(completion_output.token_ids),
