@@ -40,7 +40,7 @@ class LinearAttentionExecutionPath(Enum):
     # Without drafts: chunk kernel + decode kernel for 1-token rows. With drafts: prefill kernels on
     # every token, verify kernels on the first S tokens (see `_build_with_drafts`).
     PACKED = auto()
-    # Drafts only: every row runs vLLM's verify kernels (rows with drafts, 1-token rows after context).
+    # Drafts only: every row runs the verify kernels (rows with drafts, 1-token rows after context).
     VERIFY = auto()
 
 
@@ -296,7 +296,7 @@ class TorchTitanLinearAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     ) -> TorchTitanLinearAttentionMetadata:
         """Stage a step with drafts so one graph runs any mix of rows.
 
-        vLLM's verify kernels run the rows with drafts, and the 1-token rows after context
+        The verify kernels run the rows with drafts, and the 1-token rows after context
         (they resume a state where the last verify left it). Attention Gym's prefill kernels
         run the other rows. Each kernel gets the null slot (0) on the rows it doesn't own.
 
