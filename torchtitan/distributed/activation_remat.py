@@ -156,9 +156,9 @@ class ActivationRematConfig:
     retained tensors are stored in block-wise FP8 (float8_e4m3fn, one float32
     scale per 128 elements): on GPU, or on CPU if the region also matches
     ``offload_regions``. Block inputs are never stored in FP8. Changes
-    numerics, and needs a CUDA GPU with SM89 or newer. A storage is stored in
-    FP8 only if its first save covers all of it; a later save of it from a
-    region not listed here raises.
+    numerics; on CUDA it needs SM89 or newer, and ROCm is not supported yet. A
+    storage is stored in FP8 only if its first save covers all of it; a later
+    save of it from a region not listed here raises.
     """
 
     block_overrides: list[BlockRematOverride] = field(default_factory=list)
@@ -322,12 +322,24 @@ class ActivationRematConfig:
                 "Activation offload requires CUDA, but the accelerator is "
                 f"{accelerator}. Keep offload_block_input and offload_regions off."
             )
-        if self.quantizes_activations and not has_cuda_capability(8, 9):
-            raise ValueError(
-                "FP8 activation storage needs a CUDA GPU with SM89 or newer "
-                "(Triton has no float8_e4m3fn conversion before SM89) and is "
-                "not verified on ROCm. Keep float8_regions off."
-            )
+        if self.quantizes_activations:
+            if accelerator is None:
+                raise ValueError(
+                    "FP8 activation storage needs an accelerator. Keep "
+                    "float8_regions off."
+                )
+            if torch.version.hip is not None:
+                raise ValueError(
+                    "FP8 activation storage is not verified on ROCm (MI300's "
+                    "native FP8 is float8_e4m3fnuz, not float8_e4m3fn). Keep "
+                    "float8_regions off."
+                )
+            if accelerator.type == "cuda" and not has_cuda_capability(8, 9):
+                raise ValueError(
+                    "FP8 activation storage needs SM89 or newer on CUDA (Triton "
+                    "has no float8_e4m3fn conversion before SM89). Keep "
+                    "float8_regions off."
+                )
 
         # TODO: Validate unmatched patterns and block_overrides names once
         # validation can account for all pipeline stages instead of only this
