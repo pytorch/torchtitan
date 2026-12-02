@@ -880,8 +880,8 @@ def test_draft_verify_graph_follows_the_dummy_key() -> None:
     for graph_pool, eager_pool in zip(graph_layer.kv_cache, eager_layer.kv_cache):
         assert torch.equal(graph_pool, eager_pool)
 
-    # The verify kernels leave the padding unwritten. With new_empty returning NaN (vLLM's
-    # verify kernel allocates its output with it), only the zeroing makes the padding zero.
+    # The verify kernels leave the padding unwritten. With new_empty returning NaN (the verify
+    # GDN allocates its output with it), only the zeroing makes the padding zero.
     probe_metadata = _draft_step(eager_builder, **padded, num_tokens=16)
     assert probe_metadata.execution_path is LinearAttentionExecutionPath.VERIFY
     probe_layer = _qwen3_5_gdn_layer(num_speculative_tokens=3, num_slots=17)
@@ -889,7 +889,11 @@ def test_draft_verify_graph_follows_the_dummy_key() -> None:
     with patch.object(
         torch.Tensor,
         "new_empty",
-        lambda self, *size, **kwargs: self.new_full(size, torch.nan, **kwargs),
+        lambda self, *size, **kwargs: self.new_full(
+            size[0] if len(size) == 1 and not isinstance(size[0], int) else size,
+            torch.nan,
+            **kwargs,
+        ),
     ):
         padded_output = _run(probe_layer, probe_metadata, probe_tokens, weights)
     assert not padded_output[12:].any()
@@ -1053,10 +1057,7 @@ def _run(layer, metadata, tokens, weights) -> torch.Tensor:
         no_compile_layers={}, attn_metadata={"gdn": metadata}, slot_mapping={}
     )
     with torch.inference_mode(), override_forward_context(context):
-        # vLLM's conv update writes its output over its input.
-        output = layer._forward(
-            mixed_qkv.clone(), a, b, conv_weight, None, A_log, dt_bias
-        )
+        output = layer._forward(mixed_qkv, a, b, conv_weight, None, A_log, dt_bias)
     return output.float()
 
 
