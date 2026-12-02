@@ -153,13 +153,50 @@ class Linear(nn.Linear, Module):
         return a gradient in its shape.
 
         LoRA and quantized subclasses override this method so column- and
-        row-parallel ``forward`` methods continue to own their collectives.
+        row-parallel ``forward`` methods continue to own their collectives
+        (unless the subclass also overrides ``_all_gather_linear`` and
+        ``_linear_reduce_scatter``, as MXFP8 does).
         Explicit operands let those boundaries adjust an operand's SPMD type
         before invoking the selected local compute implementation.
         """
         if self._uses_inplace_wgrad_accum(input, weight):
             return _LinearFunction.apply(input, weight, bias)
         return F.linear(input, *self._flatten_weight_and_bias(weight, bias))
+
+    def _all_gather_linear(
+        self,
+        input: torch.Tensor,
+        group: dist.ProcessGroup,
+        use_symm_mem: bool,
+        inplace_wgrad_accum: tuple[bool, ...],
+        bias: torch.Tensor | None,
+        *weights: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        """All-gather a sequence-sharded input over TP and apply ``_linear``'s
+        compute with each of ``weights`` (one flattened output each).
+
+        ``bias`` belongs to the first weight. A subclass that overrides
+        ``_linear`` keeps the separate collective unless it also overrides
+        this and ``_linear_reduce_scatter`` (see ``_collective_matmul_group``).
+        """
+        return AllGatherMatmul.apply(
+            input, group, use_symm_mem, inplace_wgrad_accum, bias, *weights
+        )
+
+    def _linear_reduce_scatter(
+        self,
+        input: torch.Tensor,
+        group: dist.ProcessGroup,
+        use_symm_mem: bool,
+        inplace_wgrad_accum: bool,
+        bias: torch.Tensor | None,
+        weight: torch.Tensor,
+    ) -> torch.Tensor:
+        """Apply ``_linear``'s compute to a feature-sharded input, then
+        reduce-scatter the partial output over TP along the sequence."""
+        return MatmulReduceScatter.apply(
+            input, group, use_symm_mem, inplace_wgrad_accum, bias, weight
+        )
 
     def _uses_inplace_wgrad_accum(
         self, input: torch.Tensor, weight: torch.Tensor
@@ -279,22 +316,45 @@ def _collective_matmul_group(*projections: Linear) -> dist.ProcessGroup | None:
     """The TP group to run inside the projections' matmul, or None.
 
     Under sequence parallelism the TP collective runs inside the matmul
-    (``AllGatherMatmul`` / ``MatmulReduceScatter``) when every projection uses
-    ``Linear``'s own local compute and has ``collective_matmul`` on. Subclasses
-    that override ``_linear`` (quantized, LoRA) keep the collective as a
-    separate op around their compute, as does TP without sequence parallelism
-    (an all-reduce) and a pipeline schedule that splits backward.
+    (``_all_gather_linear`` / ``_linear_reduce_scatter``) when every projection
+    has ``collective_matmul`` on and its collective matmuls belong with its
+    ``_linear`` (``Linear``'s own, or MXFP8's). Subclasses that override only
+    ``_linear`` (LoRA, NVFP4) keep the collective as a separate op around their
+    compute, as does TP without sequence parallelism (an all-reduce) and a
+    pipeline schedule that splits backward.
     """
     tp_group = spmd_mesh_group(MeshAxisName.TP)
     if tp_group is None or not spmd_dense_sp_enabled():
         return None
-    if any(
-        type(projection)._linear is not Linear._linear
-        or not projection.collective_matmul
+    if not all(
+        projection.collective_matmul and _owns_collective_matmul(type(projection))
+        for projection in projections
+    ):
+        return None
+    # TODO: quantized collective matmuls take one weight; several MXFP8
+    # projections would need their DGRAD weight operands concatenated along the
+    # contraction dim, whose swizzled scales do not concatenate.
+    if len(projections) > 1 and any(
+        type(projection)._all_gather_linear is not Linear._all_gather_linear
         for projection in projections
     ):
         return None
     return tp_group
+
+
+def _owns_collective_matmul(cls: type[Linear]) -> bool:
+    """Whether the class defining ``cls``'s ``_linear`` also defines its
+    collective matmuls, so they compute what ``_linear`` would. A subclass that
+    overrides only ``_linear`` (LoRA, NVFP4, or LoRA on MXFP8) does not."""
+
+    def defining_class(name: str) -> type:
+        return next(base for base in cls.__mro__ if name in vars(base))
+
+    owner = defining_class("_linear")
+    return all(
+        defining_class(name) is owner
+        for name in ("_all_gather_linear", "_linear_reduce_scatter")
+    )
 
 
 def gather_and_project(
@@ -306,7 +366,8 @@ def gather_and_project(
     KDA, MLA). Under sequence parallelism this is one ``AllGatherMatmul`` for
     all projections, the remat region ``<owner fqn>.input_projections``: it
     saves only this rank's sequence shard of ``x`` for the weight gradients.
-    Otherwise (no sequence parallelism, or a quantized or LoRA projection) it
+    Otherwise (no sequence parallelism, a projection that overrides only
+    ``_linear``, or several MXFP8 projections) it
     is ``maybe_gather_tp_input`` (recomputed under checkpointing) followed by each
     projection's ``<projection fqn>.linear`` region.
 
@@ -333,7 +394,7 @@ def gather_and_project(
     # all-gathers on every read.
     weights = [projection.weight for projection in projections]
     outputs = remat.region(
-        AllGatherMatmul.apply,
+        projections[0]._all_gather_linear,
         owner.remat_region_name("input_projections"),
         recompute=owner.remat_should_recompute("input_projections"),
     )(
@@ -360,14 +421,15 @@ class ColumnParallelLinear(Linear):
 
     This is a ``Linear`` rather than a wrapper around one, so its parameter
     FQNs remain unchanged. With sequence parallelism the input is all-gathered
-    inside the projection (``AllGatherMatmul``), one remat region
+    inside the projection (``_all_gather_linear``: ``AllGatherMatmul``, or
+    MXFP8's), one remat region
     ``<fqn>.linear`` that saves only this rank's sequence shard of the input
     for the weight gradient.
 
     Otherwise the gather is a separate redistribution before the projection
     (``maybe_gather_tp_input``): ``Invariant -> Replicate`` without sequence
     parallelism (a forward no-op whose backward all-reduces), or ``Shard(0) ->
-    Replicate`` for a subclass with its own local compute (quantized, LoRA).
+    Replicate`` for a subclass that overrides only ``_linear`` (NVFP4, LoRA).
     Under activation checkpointing it is always recomputed, so a saved
     projection also keeps only the sequence shard and re-gathers the input in
     backward.
@@ -383,7 +445,7 @@ class ColumnParallelLinear(Linear):
             return super().forward(maybe_gather_tp_input(self, input))
         weight, bias = self.weight, self.bias
         (output,) = remat.region(
-            AllGatherMatmul.apply,
+            self._all_gather_linear,
             self.remat_region_name("linear"),
             recompute=self.remat_should_recompute("linear"),
         )(
@@ -402,13 +464,14 @@ class RowParallelLinear(Linear):
 
     This is a ``Linear`` rather than a wrapper around one, so its parameter
     FQNs remain unchanged. With sequence parallelism the output is
-    reduce-scattered inside the projection (``MatmulReduceScatter``), one remat
+    reduce-scattered inside the projection (``_linear_reduce_scatter``:
+    ``MatmulReduceScatter``, or MXFP8's), one remat
     region ``<fqn>.linear``.
 
     Otherwise the reduction is a separate redistribution: ``Partial ->
     Invariant`` (an all-reduce) without sequence parallelism, or ``Partial ->
     Shard(0)`` (a reduce-scatter) for a subclass with its own local compute
-    (quantized, LoRA). An invariant bias is then converted to a partial
+    (NVFP4, LoRA). An invariant bias is then converted to a partial
     contribution before local compute so the reduction adds it exactly once.
     The reduction is in the projection's ``<fqn>.linear`` region: saving the
     projection but recomputing the reduction would keep the TP-times larger
@@ -426,7 +489,7 @@ class RowParallelLinear(Linear):
         weight, bias = self.weight, self.bias
         if _collective_matmul_group(self) is not None:
             output = remat.region(
-                MatmulReduceScatter.apply,
+                self._linear_reduce_scatter,
                 self.remat_region_name("linear"),
                 recompute=self.remat_should_recompute("linear"),
             )(

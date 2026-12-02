@@ -127,8 +127,10 @@ def llama3_debugmodel_varlen_attn(
 
 def llama3_debugmodel_mxfp8(
     seq_len: int | None = DEFAULT_DEBUG_MODEL_SEQ_LEN,
+    *,
+    parallelism: ParallelismConfig | None = None,
 ) -> Trainer.Config:
-    config = llama3_debugmodel(seq_len=seq_len)
+    config = llama3_debugmodel(seq_len=seq_len, parallelism=parallelism)
     config.model = build_model_config(
         "debugmodel_mxfp8",
         seq_len=seq_len,

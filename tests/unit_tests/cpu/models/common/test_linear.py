@@ -256,6 +256,51 @@ class _OwnLocalComputeRowLinear(RowParallelLinear):
         return F.linear(input, weight, bias)
 
 
+class _OwnCollectiveCompute:
+    """Stands in for MXFP8: its own ``_linear`` and collective matmuls."""
+
+    def _linear(self, input, weight, bias):
+        return F.linear(input, weight, bias)
+
+    def _all_gather_linear(self, input, *_args):
+        return (input,)
+
+    def _linear_reduce_scatter(self, input, *_args):
+        return input
+
+
+class _OwnCollectiveColumnLinear(_OwnCollectiveCompute, ColumnParallelLinear):
+    @dataclass(kw_only=True, slots=True)
+    class Config(ColumnParallelLinear.Config):
+        pass
+
+
+class _OwnCollectiveRowLinear(_OwnCollectiveCompute, RowParallelLinear):
+    @dataclass(kw_only=True, slots=True)
+    class Config(RowParallelLinear.Config):
+        pass
+
+
+class _LoRAOnOwnCollectiveColumnLinear(_OwnCollectiveColumnLinear):
+    """Stands in for LoRA on MXFP8: overrides only ``_linear``."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(_OwnCollectiveColumnLinear.Config):
+        pass
+
+    def _linear(self, input, weight, bias):
+        return F.linear(input, weight, bias)
+
+
+class _LoRAOnOwnCollectiveRowLinear(_OwnCollectiveRowLinear):
+    @dataclass(kw_only=True, slots=True)
+    class Config(_OwnCollectiveRowLinear.Config):
+        pass
+
+    def _linear(self, input, weight, bias):
+        return F.linear(input, weight, bias)
+
+
 class TestTensorParallelLinearSpmdTypes(unittest.TestCase):
     def _collectives(self, column, row, *, dense_sp_enabled):
         """Run ``column`` and ``row`` with a stand-in TP group and record which
@@ -290,23 +335,21 @@ class TestTensorParallelLinearSpmdTypes(unittest.TestCase):
         ):
             column(torch.randn(3, 4))
             column_src = (
-                redistribute.call_args.kwargs["src"]
-                if redistribute.called
-                else all_gather_matmul.called and "fused"
+                redistribute.call_args.kwargs["src"] if redistribute.called else "fused"
             )
             redistribute.reset_mock()
             row(torch.randn(3, 4))
             row_dst = (
-                redistribute.call_args.kwargs["dst"]
-                if redistribute.called
-                else matmul_reduce_scatter.called and "fused"
+                redistribute.call_args.kwargs["dst"] if redistribute.called else "fused"
             )
         return column_src, row_dst
 
     def test_collectives_follow_dense_sp_state_and_local_compute(self):
-        """Sequence parallelism fuses the collectives into stock projections;
-        a projection with its own local compute (quantized, LoRA) must keep a
-        separate collective, or the fused matmul would silently replace it."""
+        """Sequence parallelism fuses the collectives into stock projections
+        and into ones that bring collective matmuls matching their own compute
+        (MXFP8). A projection that overrides only ``_linear`` (NVFP4, LoRA,
+        LoRA on MXFP8) must keep a separate collective, or a fused matmul would
+        silently replace its compute."""
         stock = (
             ColumnParallelLinear.Config(in_features=4, out_features=4).build(),
             RowParallelLinear.Config(in_features=4, out_features=2, bias=True).build(),
@@ -317,11 +360,23 @@ class TestTensorParallelLinearSpmdTypes(unittest.TestCase):
                 in_features=4, out_features=2, bias=True
             ).build(),
         )
+        own_collective = (
+            _OwnCollectiveColumnLinear.Config(in_features=4, out_features=4).build(),
+            _OwnCollectiveRowLinear.Config(in_features=4, out_features=2).build(),
+        )
+        lora_on_own_collective = (
+            _LoRAOnOwnCollectiveColumnLinear.Config(
+                in_features=4, out_features=4
+            ).build(),
+            _LoRAOnOwnCollectiveRowLinear.Config(in_features=4, out_features=2).build(),
+        )
         for projections, dense_sp_enabled, expected in (
             (stock, False, (spmd.I, spmd.I)),
             (stock, True, ("fused", "fused")),
             (own_compute, False, (spmd.I, spmd.I)),
             (own_compute, True, (spmd.S(0), spmd.S(0))),
+            (own_collective, True, ("fused", "fused")),
+            (lora_on_own_collective, True, (spmd.S(0), spmd.S(0))),
         ):
             with self.subTest(
                 projections=type(projections[0]).__name__,

@@ -177,11 +177,19 @@ def kimi_k3_debugmodel_dist_moe_mxfp8_fsdp2_ep2_cp2_pp2() -> Trainer.Config:
     )
 
 
-def llama3_debugmodel_mxfp8_fsdp2() -> Trainer.Config:
+def llama3_debugmodel_mxfp8_fsdp2_tp2() -> Trainer.Config:
+    """MXFP8 projections with FSDP's weight cache and TP + SP, whose
+    collectives run inside the projections (fused MXFP8 kernels on a real PG)."""
     from torchtitan_recipes.tests.models.llama3 import llama3_debugmodel_mxfp8
 
-    config = llama3_debugmodel_mxfp8()
-    config.parallelism.data_parallel_shard_degree = 2
+    config = llama3_debugmodel_mxfp8(
+        parallelism=ParallelismConfig(
+            pipeline_parallel_schedule="Interleaved1F1B",
+            data_parallel_shard_degree=2,
+            tensor_parallel_degree=2,
+        )
+    )
+    _set_spmd_typechecking(config, typechecking=True)
     return config
 
 
@@ -332,10 +340,11 @@ def build_b200_tests_list() -> list[IntegrationTestDefinition]:
             use_real_pg=True,
         ),
         IntegrationTestDefinition(
-            configs=[llama3_debugmodel_mxfp8_fsdp2],
-            test_descr="MXFP8 linear with an FSDP-managed weight cache",
-            test_name="mxfp8_linear_fsdp",
-            ngpu=2,
+            configs=[llama3_debugmodel_mxfp8_fsdp2_tp2],
+            test_descr="MXFP8 linear with an FSDP-managed weight cache and TP + SP",
+            test_name="mxfp8_linear_fsdp_tp",
+            ngpu=4,
+            use_real_pg=True,
         ),
         IntegrationTestDefinition(
             configs=[llama3_debugmodel_nvfp4_fsdp2],

@@ -193,7 +193,8 @@ Every `Linear` declares its own regions, so model code calls it directly:
   Under sequence parallelism the collective runs inside the projection
   (`AllGatherMatmul` / `MatmulReduceScatter` in
   `models/common/linear/collective_matmul.py`). Otherwise (no sequence
-  parallelism, or a subclass with its own local compute: quantized, LoRA) it is
+  parallelism, or a subclass that overrides only the local compute: NVFP4, LoRA;
+  MXFP8 brings its own collective matmuls) it is
   a separate op: the input gather is the region `<fqn>.tp_gather`, always
   recomputed inside a checkpointed block whatever the policy (without
   checkpointing the projection saves the gathered input), and the output

@@ -412,10 +412,9 @@ def _muse_spark_816b_dist_moe_bf16_spmd(
         raise ValueError("expert_parallel_degree must divide the logical world size")
 
     # These are BF16-only scale recipes. Muse inner attention and the LM head
-    # remain BF16, and TorchTitan has no asynchronous MXFP8 TP path, so an
-    # MXFP8 long-context recipe would quantize only a minority of the critical
-    # path while exposing TP communication. Keep MXFP8 coverage in the debug
-    # recipe until those two execution paths exist.
+    # remain BF16, so an MXFP8 long-context recipe would quantize only a
+    # minority of the critical path. Keep MXFP8 coverage in the debug recipe
+    # until those execution paths exist.
     base = muse_spark_816b_a42b(seq_len=seq_len, attn_backend=attn_backend)
     # Set before _with_dist_moe enables CUDA graphs, which Trainer.Config
     # validation checks against varlen attention.
