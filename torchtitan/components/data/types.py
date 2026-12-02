@@ -21,7 +21,8 @@ class TrainingMicrobatch(ABC):
     """A data-parallel-rank-local input to one training forward/backward.
 
     ``loss_token_counts`` is scalar for one objective and has one entry per
-    objective for MTP. ``routing_token_counts`` has one entry per routing depth.
+    objective for MTP. ``routing_token_counts`` has one entry per routing depth;
+    entry 0 is the microbatch's non-padding token count, which throughput reads.
     Both are local counts; the standard trainer accumulates and reduces them.
     """
 

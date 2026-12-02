@@ -72,13 +72,11 @@ def test_async_log_uses_the_window_at_log_time(monkeypatch) -> None:
     processor.device_memory_monitor = _FakeMemoryMonitor()
     processor.gpu_peak_flops = None
     processor.has_quantization = False
-    processor.ntokens_since_last_log = 0
     processor.data_loading_times = []
     processor.step_last_log = 0
     processor._pending = None
 
     processor.reset()
-    processor.ntokens_since_last_log += 800
     processor.data_loading_times.append(1.0)
     now[0] = 104.0
     metrics.sl.set_step(1, relative_step=1)
@@ -90,6 +88,7 @@ def test_async_log_uses_the_window_at_log_time(monkeypatch) -> None:
         torch.tensor(0.5),
         {"n_tokens_seen": torch.tensor(800)},
         num_flops=0.0,
+        num_tokens=torch.tensor(800.0),
         trace_scalars={"global_valid_tokens": torch.tensor(800)},
     )
     assert logged == {}
@@ -97,7 +96,6 @@ def test_async_log_uses_the_window_at_log_time(monkeypatch) -> None:
     # The next step starts a window and fetches its data before the flush.
     metrics.sl.set_step(2, relative_step=2)
     processor.reset()
-    processor.ntokens_since_last_log += 800
     now[0] = 110.0
     processor.flush()
 

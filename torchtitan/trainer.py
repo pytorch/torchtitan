@@ -188,6 +188,7 @@ class Trainer(Configurable):
             has_quantization=engine.has_quantization,
         )
         self._local_num_flops_since_last_log = 0
+        self._local_num_tokens_since_last_log = 0
         color = self.metrics_processor.color
 
         self.num_pp_microbatches = (
@@ -329,10 +330,6 @@ class Trainer(Configurable):
                 # If data runs out during gradient accumulation, that
                 # entire step will not be executed.
                 raise DataloaderExhaustedError() from ex
-            ntokens_microbatch = (
-                self.config.training.num_tokens_per_microbatch_per_dp_rank
-            )
-            self.metrics_processor.ntokens_since_last_log += ntokens_microbatch
             self.metrics_processor.data_loading_times.append(
                 time.perf_counter() - data_load_start
             )
@@ -351,6 +348,7 @@ class Trainer(Configurable):
         if self.metrics_processor.step_last_log == engine.num_completed_steps:
             self.metrics_processor.reset()
             self._local_num_flops_since_last_log = 0
+            self._local_num_tokens_since_last_log = 0
 
         # Keep these variables local to shorten the code as these are
         # the major variables that are used in the training loop.
@@ -421,6 +419,9 @@ class Trainer(Configurable):
         lr_metrics = engine.optim.lr_schedulers.get_metrics() if should_log else {}
         grad_norm = engine.optim_step()
         self._local_num_flops_since_last_log += forward_backward_result.num_flops
+        # Throughput counts only non-padding tokens of the main objective.
+        # The counts are on CPU, so this does not sync with the device.
+        self._local_num_tokens_since_last_log += int(local_routing_token_counts[0])
 
         # log metrics
         if not should_log:
@@ -428,6 +429,7 @@ class Trainer(Configurable):
 
         accumulated_loss = forward_backward_result.loss
         mean_num_flops = self._local_num_flops_since_last_log
+        mean_num_tokens = self._local_num_tokens_since_last_log
 
         with sl.log_trace_span("collect_dist_metrics"):
             # Combine loss metrics over microbatches and loss-mesh ranks; under PP,
@@ -481,12 +483,12 @@ class Trainer(Configurable):
                     ),
                 )
                 if parallelism_context.dp_enabled:
-                    mean_num_flops = dist_utils.dist_mean_tensor(
-                        torch.tensor(mean_num_flops, dtype=torch.float64).to(
-                            engine.device, non_blocking=True
-                        ),
+                    mean_num_flops, mean_num_tokens = dist_utils.dist_mean_tensor(
+                        torch.tensor(
+                            [mean_num_flops, mean_num_tokens], dtype=torch.float64
+                        ).to(engine.device, non_blocking=True),
                         parallelism_context.get_mesh("dp"),
-                    )
+                    ).unbind()
             else:
                 global_avg_loss = global_max_loss = accumulated_loss
                 global_ntokens_seen = engine.ntokens_seen
@@ -504,6 +506,7 @@ class Trainer(Configurable):
             grad_norm,
             extra_metrics=extra_metrics,
             num_flops=mean_num_flops,
+            num_tokens=mean_num_tokens,
             trace_scalars={"global_valid_tokens": global_main_loss_token_count},
         )
 
