@@ -20,7 +20,7 @@ pytest.importorskip("verifiers")
 
 from aiohttp import ClientSession
 
-from torchtitan.rl.actors.system import ActorSystem
+from torchtitan.rl.actors.system import ActorSystem, RolloutWorkerPoolHandle
 from torchtitan.rl.examples.verifiers.data import VerifiersTaskSample
 from torchtitan.rl.examples.verifiers.generation_server import (
     _parse_sampling_config,
@@ -271,7 +271,7 @@ def test_setup_spawns_workers_with_the_env_server_address_and_close_stops_the_wo
 
     class _WorkerActors:
         def __init__(self) -> None:
-            self.setup_async = SimpleNamespace(call=AsyncMock())
+            self.setup_async = SimpleNamespace(call_one=AsyncMock())
 
             async def close() -> None:
                 events.append(("close_workers",))
@@ -283,7 +283,10 @@ def test_setup_spawns_workers_with_the_env_server_address_and_close_stops_the_wo
             self, config, *, num_workers, num_threads, **kwargs
         ):
             events.append(("spawn", num_workers, kwargs["env_server_address"]))
-            return _WorkerActors()
+            workers = _WorkerActors()
+            return RolloutWorkerPoolHandle(
+                all_workers=workers, by_rank=[workers] * num_workers
+            )
 
         async def stop_rollout_workers(self) -> None:
             events.append(("stop_workers",))

@@ -14,9 +14,8 @@ from torchtitan.components.data.multimodal.vision_processor import VisionProcess
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.rl.actors.monarch.actor import Actor
-from torchtitan.rl.actors.monarch.rdma_object import MonarchRDMAObject
-from torchtitan.rl.rollout.types import RolloutGroup
-from torchtitan.rl.trainer.batcher import Batcher, TrainerStepBatch
+from torchtitan.rl.rollout.types import RolloutGroupMetadata
+from torchtitan.rl.trainer.batcher import Batcher, TrainingBatchPlan
 
 
 class _BatcherActorEndpoints:
@@ -29,8 +28,6 @@ class _BatcherActorEndpoints:
         num_prompts_per_train_step: int,
         dp_degree: int,
         num_pp_microbatches: int = 1,
-        pad_id: int,
-        temperature: float,
         output_dir: str,
         enable_structured_logging: bool,
         vision_processor: VisionProcessor.Config | None = None,
@@ -49,23 +46,16 @@ class _BatcherActorEndpoints:
             num_prompts_per_train_step=num_prompts_per_train_step,
             dp_degree=dp_degree,
             num_pp_microbatches=num_pp_microbatches,
-            pad_id=pad_id,
-            temperature=temperature,
-            register_rdma_object=MonarchRDMAObject.register,
             vision_processor=vision_processor,
         )
 
     @endpoint
     async def add_group(
-        self, *, rollout_group: RolloutGroup
-    ) -> tuple[TrainerStepBatch | None, bool]:
+        self, *, rollout_group_metadata: RolloutGroupMetadata
+    ) -> tuple[TrainingBatchPlan | None, bool]:
         """Plain `@endpoint`, not `@concurrent_endpoint`: calls run one at a time, so groups reach the
         stateful batcher in arrival order. `async` because Monarch rejects mixing sync and async endpoints."""
-        return super().add_group(rollout_group=rollout_group)
-
-    @endpoint
-    async def maybe_release_oldest_batch(self) -> None:
-        await super().maybe_release_oldest_batch()
+        return super().add_group(rollout_group_metadata=rollout_group_metadata)
 
     @endpoint
     async def sync_log_step(self, step: int) -> None:
@@ -88,7 +78,10 @@ class BatcherActor(Actor, _BatcherActorEndpoints, Batcher):
             num_prompts_per_train_step=2,
             **other_init_kwargs,  # see `_BatcherActorEndpoints.__init__`
         )
-        await batcher.add_group.call_one(rollout_group=group0)  # -> (None, True)
-        await batcher.add_group.call_one(rollout_group=group1)  # -> (batch of RDMAMicrobatches, True)
-        batcher.maybe_release_oldest_batch.broadcast()  # once every trainer rank has read group1's batch
+        await batcher.add_group.call_one(
+            rollout_group_metadata=rollout_group_metadata_0
+        )  # -> (None, True)
+        await batcher.add_group.call_one(
+            rollout_group_metadata=rollout_group_metadata_1
+        )  # -> (TrainingBatchPlan, True)
     """
