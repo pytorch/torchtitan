@@ -64,7 +64,6 @@ from torchtitan.models.common.attention import FlexInnerAttention
 from torchtitan.observability.logging import init_logger
 from torchtitan.rl.controller.controller import Controller
 from torchtitan.rl.generator.vllm.registry import (
-    attention_kv_cache_block_size,
     register_to_vllm,
     TORCHTITAN_CONFIG_FORMAT,
     TORCHTITAN_WORKER_CLS,
@@ -257,9 +256,10 @@ def build_inference_engine(config: Controller.Config) -> LLMEngine:
         disable_log_stats=True,
     )
 
-    block_size = attention_kv_cache_block_size(gen_config.model)
-    if block_size is not None:
-        engine_kwargs["block_size"] = block_size
+    from torchtitan.tools.utils import has_cuda_capability
+
+    if not has_cuda_capability(9, 0) and not use_flex:
+        engine_kwargs["block_size"] = 256  # set blocksize to be 256 to align with FA2
 
     engine_kwargs["max_model_len"] = gen_config.model.max_context_length
     max_num_seqs = config.max_num_seqs_per_generator_dp_rank
