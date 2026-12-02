@@ -6,7 +6,7 @@
 
 from dataclasses import dataclass
 from functools import cache
-from typing import TYPE_CHECKING
+from typing import Literal, TYPE_CHECKING
 
 import spmd_types as spmd
 import torch
@@ -308,17 +308,14 @@ class InnerIndexer(Module):
         )
         k = min(self.topk, attention_metadata.max_k // self.ratio)
         with torch.no_grad():
-            topk_indices = lightning_indexer(
-                idx_q.unsqueeze(0),
-                idx_k.unsqueeze(0),
-                idx_w.unsqueeze(0),
+            topk_indices = self.select(
+                idx_q,
+                idx_k,
+                idx_w,
                 k,
-                causal=True,
-                compress_ratio=self.ratio,
-                cu_seqlens=attention_metadata.cu_seq_q,
-                cu_seqlens_k=attention_metadata.cu_seq_compressed,
+                attention_metadata=attention_metadata,
                 impl="fused" if fused else "reference",
-            ).squeeze(0)
+            )
 
         if not return_scores:
             return topk_indices, idx_q.new_empty((idx_q.size(0), 0))
@@ -332,6 +329,29 @@ class InnerIndexer(Module):
         topk_scores = (logits_THK.relu() * idx_w.unsqueeze(-1)).sum(dim=1)
         topk_scores = topk_scores.masked_fill(~valid_TK, -torch.inf)
         return topk_indices, topk_scores
+
+    def select(
+        self,
+        idx_q,
+        idx_k,
+        idx_w,
+        topk: int,
+        *,
+        attention_metadata: "DeepSeekV4CompressedSparseAttentionMetadata",
+        impl: Literal["fused", "reference"],
+    ) -> torch.Tensor:
+        """Return int32 ``[T, topk]`` document-local selections."""
+        return lightning_indexer(
+            idx_q.unsqueeze(0),
+            idx_k.unsqueeze(0),
+            idx_w.unsqueeze(0),
+            topk,
+            causal=True,
+            compress_ratio=self.ratio,
+            cu_seqlens=attention_metadata.cu_seq_q,
+            cu_seqlens_k=attention_metadata.cu_seq_compressed,
+            impl=impl,
+        ).squeeze(0)
 
 
 class SparseIndexerLoss(AuxLoss):

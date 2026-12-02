@@ -28,7 +28,7 @@ Sparse attention runs Attention Gym `gather_attn` with `(latent, rope)` pairs.
 | Tensor / sequence parallelism | Supported; each rank needs 16 to 128 query heads for the Attention Gym pair kernel |
 | Expert parallelism | Supported |
 | Pipeline parallelism | Supported |
-| Context parallel | Not supported |
+| Context parallel | Attention Gym native CP for KDA; DSA supports all-gather K/V with contiguous partitions |
 
 ## Numerical Parity
 

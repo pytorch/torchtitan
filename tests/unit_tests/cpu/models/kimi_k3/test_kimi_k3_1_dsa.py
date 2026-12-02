@@ -5,8 +5,10 @@
 # LICENSE file in the root directory of this source tree.
 
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -14,7 +16,12 @@ from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.common.attention import materialize_mla_kv
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.deepseek_v4.compressor import InnerIndexer, SparseIndexerLoss
-from torchtitan.models.kimi_k3.dsa import AbsorbedKVProjection, KimiSparseAttention
+from torchtitan.models.kimi_k3 import dsa
+from torchtitan.models.kimi_k3.dsa import (
+    AbsorbedKVProjection,
+    AllGatherKVKimiSparseAttention,
+    KimiSparseAttention,
+)
 from torchtitan.models.kimi_k3_1 import build_model_config
 
 
@@ -56,7 +63,8 @@ def _reference(
     return torch.stack(outputs_THV), torch.stack(losses).sum()
 
 
-def test_sparse_attention_and_indexer_loss_match_oracle() -> None:
+@pytest.mark.parametrize("cp_size", [1, 2])
+def test_sparse_attention_and_indexer_loss_match_oracle(cp_size: int) -> None:
     torch.manual_seed(19)
     lengths = [3, 5, 2]
     padding_mask = torch.tensor([False] * 8 + [True, True])
@@ -73,7 +81,10 @@ def test_sparse_attention_and_indexer_loss_match_oracle() -> None:
     with patch.dict(AuxLoss._group_counts, clear=True), patch.dict(
         AuxLoss.group_acc, clear=True
     ):
-        config = KimiSparseAttention.Config(
+        attention_type = (
+            KimiSparseAttention if cp_size == 1 else AllGatherKVKimiSparseAttention
+        )
+        config = attention_type.Config(
             wkv_b=AbsorbedKVProjection.Config(
                 kv_lora_rank=14, num_heads=2, qk_nope_head_dim=4, v_head_dim=5
             ),
@@ -92,18 +103,43 @@ def test_sparse_attention_and_indexer_loss_match_oracle() -> None:
         with torch.no_grad():
             attention.wkv_b.weight.normal_()
         positions = torch.cat([torch.arange(length) for length in lengths]).int()
-        actual = attention(
-            *main,
-            idx_q_TIE=idx_q_TIE,
-            idx_k_TE=idx_k_TE,
-            idx_w_TI=idx_w_TI,
-            attention_metadata=config.build_attention_metadata(
-                positions, padding_mask=padding_mask, max_context_length=10
-            ),
-            scale=0.173,
-            aux_loss_denominator=torch.tensor(8.0),
-            padding_mask=padding_mask,
+        metadata = config.build_attention_metadata(
+            positions, padding_mask=padding_mask, max_context_length=10
         )
+        local_len = 10 // cp_size
+        outputs = []
+        for cp_rank in range(cp_size):
+            local = slice(cp_rank * local_len, (cp_rank + 1) * local_len)
+            with patch.object(
+                dsa,
+                "spmd_mesh_group",
+                return_value=SimpleNamespace(size=lambda: cp_size),
+            ), patch.object(dsa.dist, "get_rank", return_value=cp_rank), patch.object(
+                dsa,
+                "cp_all_gather_tensors",
+                return_value=(kv_c_normed_TL, k_shared_TR, idx_k_TE),
+            ):
+                outputs.append(
+                    attention(
+                        q_THK[local],
+                        kv_c_normed_TL[local],
+                        k_shared_TR[local],
+                        idx_q_TIE=idx_q_TIE[local],
+                        idx_k_TE=idx_k_TE[local],
+                        idx_w_TI=idx_w_TI[local],
+                        attention_metadata=(
+                            metadata
+                            if cp_size == 1
+                            else attention.prepare_cp_metadata(
+                                metadata, permutation=None
+                            )
+                        ),
+                        scale=0.173,
+                        aux_loss_denominator=torch.tensor(8.0),
+                        padding_mask=padding_mask[local],
+                    )
+                )
+        actual = torch.cat(outputs)
         kv_THP = F.linear(kv_c_normed_TL, attention.wkv_b.weight).unflatten(-1, (2, -1))
         k_THK, v_THV = materialize_mla_kv(q_THK, kv_THP, k_shared_TR)
         expected, expected_kl = _reference(

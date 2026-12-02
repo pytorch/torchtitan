@@ -6,14 +6,19 @@
 
 """Kimi K3.1 DeepSeek Sparse Attention components."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import spmd_types as spmd
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch_remat as remat
 
+from torchtitan.config import TORCH_DTYPE_MAP
+from torchtitan.distributed.context_parallel import cp_all_gather_tensors
+from torchtitan.distributed.parallelism_context import MeshAxisName
+from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import (
     Attention,
@@ -21,7 +26,12 @@ from torchtitan.models.common.attention import (
     InnerAttention,
     local_head_split,
 )
-from torchtitan.models.common.attn_gym import AuxRequest, gather_attn
+from torchtitan.models.common.attention.cp_attention import CPInnerAttention
+from torchtitan.models.common.attn_gym import (
+    AuxRequest,
+    gather_attn,
+    paged_lightning_indexer,
+)
 from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
 from torchtitan.models.common.nn_modules import LayerNorm
 
@@ -36,6 +46,8 @@ from .attention import KimiMLAAttention
 
 __all__ = [
     "AbsorbedKVProjection",
+    "AllGatherKVKimiSparseAttention",
+    "ContextParallelInnerIndexer",
     "KimiDSAAttention",
     "KimiDSAIndexer",
     "KimiSparseAttention",
@@ -205,7 +217,6 @@ class KimiSparseAttention(InnerAttention):
         padding_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         aux_loss = self.aux_loss if self.training else None
-        cu_seqlens = attention_metadata.cu_seq_q
         topk_indices_TS, topk_scores_TS = self.inner_indexer(
             idx_q_TIE,
             idx_k_TE,
@@ -234,8 +245,8 @@ class KimiSparseAttention(InnerAttention):
                 (kv_c_normed_TL[None, None], k_shared_TR[None, None]),
                 topk_indices_TS.unsqueeze(0),
                 sliding_window_size=0,
-                cu_seqlens=cu_seqlens,
-                cu_seqlens_k=cu_seqlens,
+                cu_seqlens=attention_metadata.cu_seq_q,
+                cu_seqlens_k=attention_metadata.cu_seq_k,
                 scale=scale,
                 impl=self.impl,
                 return_aux=AuxRequest(lse=aux_loss is not None),
@@ -264,6 +275,109 @@ class KimiSparseAttention(InnerAttention):
                 out_THV, spmd.get_local_type(q_THK), spmd.get_partition_spec(q_THK)
             )
         return out_THV
+
+
+class ContextParallelInnerIndexer(InnerIndexer):
+    """InnerIndexer for this rank's queries, which can start inside a document."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(InnerIndexer.Config):
+        pass
+
+    def select(
+        self,
+        idx_q,
+        idx_k,
+        idx_w,
+        topk: int,
+        *,
+        attention_metadata: DeepSeekV4CompressedSparseAttentionMetadata,
+        impl: Literal["fused", "reference"],
+    ) -> torch.Tensor:
+        assert attention_metadata.seqused_k is not None
+        block_table = attention_metadata.cu_seq_compressed[:-1, None] + torch.arange(
+            attention_metadata.max_k // self.ratio,
+            dtype=torch.int32,
+            device=idx_k.device,
+        )
+        return paged_lightning_indexer(
+            idx_q,
+            idx_k.unsqueeze(1),
+            idx_w,
+            block_table,
+            attention_metadata.cu_seq_q,
+            attention_metadata.seqused_k,
+            topk=topk,
+            compress_ratio=self.ratio,
+            impl=impl,
+        )
+
+
+class AllGatherKVKimiSparseAttention(
+    CPInnerAttention[
+        DeepSeekV4CompressedSparseAttentionMetadata,
+        DeepSeekV4CompressedSparseAttentionMetadata,
+    ],
+    KimiSparseAttention,
+):
+    """KimiSparseAttention with sharded queries and all-gathered latent and keys."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(CPInnerAttention.Config, KimiSparseAttention.Config):
+        reduce_dtype: Literal["float32", "bfloat16"] = "float32"
+        """Dtype of the backward reduce-scatter."""
+
+        def __post_init__(self) -> None:
+            KimiSparseAttention.Config.__post_init__(self)
+            self.inner_indexer = ContextParallelInnerIndexer.Config(
+                ratio=self.inner_indexer.ratio, topk=self.inner_indexer.topk
+            )
+
+    @staticmethod
+    def prepare_cp_metadata(
+        attention_metadata: DeepSeekV4CompressedSparseAttentionMetadata,
+        *,
+        permutation: torch.Tensor | None,
+    ) -> DeepSeekV4CompressedSparseAttentionMetadata:
+        if permutation is not None:
+            raise ValueError(
+                "AllGatherKVKimiSparseAttention requires contiguous token shards "
+                "without a permutation."
+            )
+        cp_group = spmd_mesh_group(MeshAxisName.CP)
+        if cp_group is None:
+            raise RuntimeError(
+                "CP metadata preparation requires an active multi-rank CP mesh axis."
+            )
+        cu_seq = attention_metadata.cu_seq_q
+        num_local_tokens = cu_seq[-1] // cp_group.size()
+        start = dist.get_rank(cp_group) * num_local_tokens
+        end = start + num_local_tokens
+        return replace(
+            attention_metadata,
+            cu_seq_q=cu_seq.clamp(min=start, max=end) - start,
+            seqused_k=(cu_seq[1:].clamp(max=end) - cu_seq[:-1]).clamp(min=0),
+        )
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self.reduce_dtype = TORCH_DTYPE_MAP[config.reduce_dtype]
+
+    def forward(
+        self,
+        q_THK: torch.Tensor,
+        kv_c_normed_TL: torch.Tensor,
+        k_shared_TR: torch.Tensor,
+        *,
+        idx_k_TE: torch.Tensor,
+        **kwargs,
+    ) -> torch.Tensor:
+        kv_c_normed_TL, k_shared_TR, idx_k_TE = cp_all_gather_tensors(
+            (kv_c_normed_TL, k_shared_TR, idx_k_TE), reduce_dtype=self.reduce_dtype
+        )
+        return KimiSparseAttention.forward(
+            self, q_THK, kv_c_normed_TL, k_shared_TR, idx_k_TE=idx_k_TE, **kwargs
+        )
 
 
 class KimiDSAAttention(KimiMLAAttention):
