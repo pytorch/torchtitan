@@ -80,7 +80,10 @@ class TestParallelismContextValidation(unittest.TestCase):
             enable_sequence_parallel=False,
         )
         parallelism_context = ParallelismContext.from_config(
-            config, DistributedTopology(world_size=8), dump_folder=""
+            config,
+            DistributedTopology(world_size=8),
+            dump_folder="",
+            axis_backend_overrides={},
         )
         self.assertEqual(parallelism_context.dp_replicate, 2)
         self.assertEqual(
@@ -107,6 +110,29 @@ class TestParallelismContextValidation(unittest.TestCase):
             enable_sequence_parallel=False,
         )
         self.assertEqual(parallelism_context.dp_shard, 2)
+
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_validation_backend_overrides(self):
+        """Process-group options that would reach no process group raise: a name
+        that is not a mesh axis (a typo), and dp_shard under CP, where FSDP uses
+        the flattened (dp_shard, cp) group."""
+        degrees = dict(dp_replicate=1, tp=1, pp=1, ep=1, enable_sequence_parallel=False)
+        with self.assertRaisesRegex(ValueError, r"unknown mesh axes \['dp-shard'\]"):
+            ParallelismContext(
+                dp_shard=1,
+                cp=1,
+                world_size=1,
+                axis_backend_overrides={"dp-shard": "nccl"},
+                **degrees,
+            )
+        with self.assertRaisesRegex(ValueError, r"under context parallelism"):
+            ParallelismContext(
+                dp_shard=2,
+                cp=2,
+                world_size=4,
+                axis_backend_overrides={"dp_shard": "nccl"},
+                **degrees,
+            )
 
     @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
     def test_validation_invalid_world_size(self):
@@ -398,6 +424,7 @@ class TestParallelismContextMeshOperations(unittest.TestCase):
                 ParallelismConfig(save_parallelism_folder="sub/parallelism"),
                 DistributedTopology(world_size=1),
                 dump_folder=dump_folder,
+                axis_backend_overrides={},
             )
             with open(
                 os.path.join(dump_folder, "sub", "parallelism", "rank_0.json")
@@ -432,7 +459,10 @@ class TestParallelismContextMeshOperations(unittest.TestCase):
     @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
     def test_from_config_skips_mesh_build_without_parallelism_folder(self):
         parallelism_context = ParallelismContext.from_config(
-            ParallelismConfig(), DistributedTopology(world_size=1), dump_folder=""
+            ParallelismConfig(),
+            DistributedTopology(world_size=1),
+            dump_folder="",
+            axis_backend_overrides={},
         )
         self.assertEqual(parallelism_context._single_axis_meshes, {})
 
@@ -444,7 +474,7 @@ class TestParallelismContextMeshOperations(unittest.TestCase):
             real_pp_group_for_fake_spmd=group,
         )
         parallelism_context = ParallelismContext.from_config(
-            ParallelismConfig(), topology, dump_folder=""
+            ParallelismConfig(), topology, dump_folder="", axis_backend_overrides={}
         )
 
         parallelism_context.build_mesh()

@@ -515,6 +515,18 @@ def init_distributed(
     # cannot access PGs, e.g. current_spmd_mesh().get_group("tp") to perform the collectives they need.
     torch.autograd.set_multithreading_enabled(False)
 
+    if comm_config.process_group_options and enable_cpu_backend:
+        # The world group is then "<device>:<backend>,cpu:gloo"; an axis override
+        # names one backend and would drop gloo for that axis's CPU collectives.
+        raise ValueError(
+            "comm.process_group_options is not supported with "
+            "parallelism.fsdp_enable_cpu_offloading"
+        )
+    if comm_config.sm_carveout:
+        # TODO: switch to a public API once PyTorch has one; the private hook
+        # comes from https://github.com/pytorch/pytorch/pull/144974.
+        torch._C._set_sm_carveout_experimental(comm_config.sm_carveout)
+
     if comm_config.backend in {"fake", "real_pp_fake_spmd"}:
         logical_world_size = _env_int("NGPU")
         if comm_config.backend == "real_pp_fake_spmd":

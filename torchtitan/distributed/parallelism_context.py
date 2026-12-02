@@ -22,7 +22,7 @@ import socket
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, TYPE_CHECKING
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -31,7 +31,11 @@ from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torchtitan.tools.utils import device_type
 
 if TYPE_CHECKING:
+    # The type DeviceMesh uses for a backend override's options.
+    from torch._C._distributed_c10d import Backend as C10dBackend
+
     from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.distributed.process_group_options import ProcessGroupOptions
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +114,11 @@ class ParallelismContext:
     ep: int
     world_size: int
     enable_sequence_parallel: bool
+    axis_backend_overrides: dict[str, str | tuple[str, C10dBackend.Options]] = field(
+        default_factory=dict
+    )
+    """Backend, or ``(backend, options)``, for the process group of a mesh axis.
+    Inactive and size-1 axes stay on the fake backend regardless."""
     _real_pp_group_for_fake_spmd: dist.ProcessGroup | None = None
     # Cache by axis name(s); DeviceMesh equality is by identity, so reuse the
     # same object instead of re-slicing a submesh on every lookup.
@@ -131,6 +140,7 @@ class ParallelismContext:
         topology: DistributedTopology,
         *,
         dump_folder: str,
+        axis_backend_overrides: dict[str, str | tuple[str, C10dBackend.Options]],
     ) -> ParallelismContext:
         """Construct the parallelism context from config and topology."""
         parallelism_context = cls(
@@ -142,6 +152,7 @@ class ParallelismContext:
             ep=parallelism_config.expert_parallel_degree,
             world_size=topology.world_size,
             enable_sequence_parallel=parallelism_config.enable_sequence_parallel,
+            axis_backend_overrides=axis_backend_overrides,
             _real_pp_group_for_fake_spmd=topology.real_pp_group_for_fake_spmd,
         )
         if parallelism_config.save_parallelism_folder is not None:
@@ -188,6 +199,19 @@ class ParallelismContext:
         self._validate()
 
     def _validate(self):
+        unknown = sorted(set(self.axis_backend_overrides) - set(MeshAxisName))
+        if unknown:
+            raise ValueError(
+                f"Process-group options for unknown mesh axes {unknown}; "
+                f"mesh axes are {[axis.value for axis in MeshAxisName]}"
+            )
+        if self.cp > 1 and MeshAxisName.DP_SHARD in self.axis_backend_overrides:
+            # FSDP then shards over the flattened (dp_shard, cp) group, which a
+            # per-axis option does not reach.
+            raise ValueError(
+                "Process-group options for 'dp_shard' do not reach FSDP under "
+                "context parallelism (FSDP uses the flattened dp_shard x cp group)"
+            )
         dp_replicate, dp_shard, cp, tp, pp, ep = (
             self.dp_replicate,
             self.dp_shard,
@@ -292,6 +316,8 @@ class ParallelismContext:
             for axis, degree in zip(axis_names, axis_degrees, strict=True):
                 if degree == 1 or not self._axis_is_active(axis, degree):
                     backend_override[axis] = "fake"
+                elif axis in self.axis_backend_overrides:
+                    backend_override[axis] = self.axis_backend_overrides[axis]
 
             return world_mesh._unflatten(
                 0,
@@ -496,12 +522,12 @@ class ParallelismContext:
         self,
         axes_list: Sequence[tuple[str, ...]],
         *,
-        backend: str | None = None,
-        pg_options: Any = None,
+        process_group_options: ProcessGroupOptions | None = None,
     ) -> tuple[DeviceMesh, ...]:
         """Create 1D meshes for optimizer communication (DistMuon's all-to-all).
 
-        Creates a new group, with ``backend`` and ``pg_options``, for every slice
+        Creates a new group, with ``process_group_options`` (None: the default
+        backend and options), for every slice
         of each ``axes`` in ``axes_list``, and returns this rank's meshes, one per
         distinct rank set. Axes covering the same ranks (e.g. ``dp_shard`` and
         ``edp_shard`` with dp_shard=2, tp=2, ep=2) share one mesh, so callers
@@ -518,6 +544,12 @@ class ParallelismContext:
         """
         if not self._single_axis_meshes:
             self.build_mesh()
+        backend, pg_options = None, None
+        if process_group_options is not None:
+            override = process_group_options.backend_override
+            backend, pg_options = (
+                override if isinstance(override, tuple) else (override, None)
+            )
         rank = dist.get_rank()
         created_rank_sets: set[tuple[int, ...]] = set()
         meshes = []
