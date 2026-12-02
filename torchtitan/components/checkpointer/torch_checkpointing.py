@@ -48,6 +48,7 @@ from torch_checkpointing.staging import CheckpointStagerConfig
 from torch_checkpointing.storage.base_storage import StorageConfig
 from torch_checkpointing.storage.filesystem import LocalFileSystemStorageConfig
 from torch_checkpointing.storage.fsspec_storage import FsspecStorageConfig
+from torch_checkpointing.types import RankInfo
 from torchtitan.components.optim import (  # noqa: N811
     EMA as EMAContainer,
     LRSchedulersContainer,
@@ -231,6 +232,10 @@ def _sync_save_config(*, use_barrier: bool = True) -> SyncCheckpointSaverConfig:
     )
 
 
+def _is_fake_process_group() -> bool:
+    return dist.is_initialized() and dist.get_backend() == "fake"
+
+
 def _default_backend_config(
     save_config: CheckpointSaverConfig,
     *,
@@ -258,6 +263,13 @@ def _default_backend_config(
         subprocess_init_fn=subprocess_init_fn,
         subprocess_init_args=subprocess_init_args,
         pre_finalize_callback=pre_finalize_callback,
+        # A fake process group has no peers to write shards or join barriers, so
+        # each process saves its own shards as a one-rank checkpoint.
+        rank_info=(
+            RankInfo(global_rank=0, global_world_size=1, role_rank=0, role_world_size=1)
+            if _is_fake_process_group()
+            else None
+        ),
     )
 
 
@@ -299,6 +311,19 @@ class TorchCheckpointingManager(BaseCheckpointManager):
         self.purge_thread: threading.Thread | None = None
 
         self.folder = filesystem.join(base_folder, config.folder)
+        if _is_fake_process_group():
+            # Each process writes a one-rank checkpoint, so it needs its own
+            # folder. The fake rank is unique per process, also under
+            # real-PP/fake-SPMD, where each PP process has a distinct logical rank.
+            self.folder = filesystem.join(self.folder, f"rank_{dist.get_rank()}")
+            # The one-rank RankInfo makes the backend read rank 0's shards from a
+            # native multi-rank checkpoint. HF loads reshard by the process group rank.
+            if config.initial_load_path and not config.initial_load_in_hf:
+                raise ValueError(
+                    "A native checkpoint in checkpointer.initial_load_path cannot "
+                    "be loaded under a fake process group. Use a Hugging Face "
+                    "checkpoint instead."
+                )
         # The backend wraps a path in Path(), which drops empty and "." segments,
         # while probes and retention use the URI as written. With such a segment
         # a save lands where a later resume does not look.
@@ -572,6 +597,13 @@ class TorchCheckpointingManager(BaseCheckpointManager):
         return self._is_resumable_checkpoint(checkpoint_dir) or self._is_hf_checkpoint(
             checkpoint_dir, MODEL
         )
+
+    def _should_purge(self) -> bool:
+        # Under a fake process group, each process is the only writer of its own
+        # rank_<r> folder, so each one runs its own retention.
+        if _is_fake_process_group():
+            return self.keep_latest_k > 0 and self._storage.isdir(self.folder)
+        return super()._should_purge()
 
     def _maybe_wait_for_staging(self) -> None:
         # BaseCheckpointManager.close() calls this to wait for in-flight staging.

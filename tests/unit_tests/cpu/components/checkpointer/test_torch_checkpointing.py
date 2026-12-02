@@ -28,6 +28,7 @@ from safetensors.torch import save_file
 from torch.distributed.checkpoint.stateful import Stateful
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.tensor import DTensor, Shard
+from torch.testing._internal.distributed.fake_pg import FakeStore
 from torch_checkpointing.barriers import DefaultStoreBarrierConfig
 from torch_checkpointing.checkpoint_layout import SafetensorsSerialization
 from torch_checkpointing.checkpoint_manager import (
@@ -1327,6 +1328,54 @@ class TorchCheckpointingManagerTest(unittest.TestCase):
         dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
         try:
             round_trip(init_device_mesh("cpu", (1,)))
+        finally:
+            dist.destroy_process_group()
+
+    def test_fake_process_group_round_trip_through_a_real_backend(self) -> None:
+        def build_manager(model: nn.Module, base_folder: str, **config: Any):
+            return TorchCheckpointingManager.Config(
+                interval=1, keep_latest_k=2, **config
+            ).build(
+                model_parts=[model],
+                optimizers=_Stateful("optimizer"),
+                lr_schedulers=_Stateful("scheduler"),
+                ema=None,
+                extra_states={"train_state": _Stateful("train")},
+                sd_adapter=None,
+                base_folder=base_folder,
+            )
+
+        expected = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+        dist.init_process_group("fake", store=FakeStore(), rank=2, world_size=4)
+        try:
+            with tempfile.TemporaryDirectory() as base_folder:
+                model = nn.Linear(2, 2, bias=False)
+                model.weight.data.copy_(expected)
+                manager = build_manager(model, base_folder)
+                try:
+                    for step in (1, 2, 3):
+                        self.assertTrue(manager.save(curr_step=step))
+                finally:
+                    manager.close()
+                # Rank 2 runs its own retention, so keep_latest_k=2 drops step 1.
+                rank_folder = os.path.join(base_folder, "checkpoint", "rank_2")
+                self.assertEqual(sorted(os.listdir(rank_folder)), ["step-2", "step-3"])
+
+                model = nn.Linear(2, 2, bias=False)
+                manager = build_manager(model, base_folder)
+                try:
+                    self.assertTrue(manager.load())
+                finally:
+                    manager.close()
+                torch.testing.assert_close(model.weight.detach(), expected)
+
+                # A native initial load would read rank 0's shards.
+                with self.assertRaisesRegex(ValueError, "fake process group"):
+                    build_manager(
+                        model,
+                        base_folder,
+                        initial_load_path=os.path.join(base_folder, "checkpoint"),
+                    )
         finally:
             dist.destroy_process_group()
 
