@@ -448,9 +448,14 @@ class Batcher(Configurable):
                 rollout_group=rollout_group
             )
         with sl.log_trace_span("batcher_pack"):
-            return self.add_training_samples(
+            batch, has_samples = self.add_training_samples(
                 training_sample_group=training_sample_group
             )
+
+        if batch is not None:
+            # This process's RAM, logged with the step this batch trains.
+            batch = replace(batch, metrics=[*batch.metrics, *m.ram_metrics("batcher")])
+        return batch, has_samples
 
     def add_training_samples(
         self, *, training_sample_group: TrainingSampleGroup
