@@ -34,6 +34,7 @@ from torchtitan.distributed.activation_storage import ActivationStorageManager
 from torchtitan.models.base.module import Module, ModuleDict
 from torchtitan.models.common.linear import Linear
 from torchtitan.quantization._fsdp_tensor import _ShardedFSDPTensor
+from torchtitan.quantization.mxfp8.storage import MXFP8ActivationStorage
 
 # Legend: T = tokens, D = model dim, F = hidden dim.
 
@@ -164,6 +165,29 @@ class _TwoRegionBlock(Module):
         )(sin_TD)
         remat.recompute_needs_tensor(out_TD)
         return x_TD + out_TD
+
+
+class _SharedSaveBlock(Module):
+    """Two save regions, "cos" and "sin", both save the output of a third."""
+
+    def forward(self, x_TD: torch.Tensor) -> torch.Tensor:
+        y_TD = remat.region(
+            lambda x_TD: x_TD * 2,
+            self.remat_region_name("double"),
+            recompute=self.remat_should_recompute("double"),
+        )(x_TD)
+        cos_TD = remat.region(
+            torch.cos,
+            self.remat_region_name("cos"),
+            recompute=self.remat_should_recompute("cos"),
+        )(y_TD)
+        sin_TD = remat.region(
+            torch.sin,
+            self.remat_region_name("sin"),
+            recompute=self.remat_should_recompute("sin"),
+        )(y_TD)
+        remat.recompute_needs_tensor(cos_TD, sin_TD)
+        return x_TD + cos_TD + sin_TD
 
 
 class _SavesTwoTensor(torch.autograd.Function):
@@ -762,6 +786,81 @@ class TestActivationOffload(unittest.TestCase):
                 for event in (f"reload {i - 1}", f"hook {i - 1}")
             ],
         )
+
+
+def _mxfp8(regions: list[str]) -> MXFP8ActivationStorage.Config:
+    return MXFP8ActivationStorage.Config(regions=regions)
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and torch.cuda.get_device_capability() >= (10, 0),
+    "requires CUDA SM100+",
+)
+class TestMXFP8ActivationStorage(unittest.TestCase):
+    """MXFP8ActivationStorage, on GPU and composed with offload, in bf16."""
+
+    _ACTIVATION_BYTES = _NUM_TOKENS * _DIM * 2
+
+    def setUp(self):
+        torch.manual_seed(0)
+        self.reference = _Model(_TwoRegionBlock).to(torch.bfloat16)
+        self.inputs = [
+            torch.randn(_NUM_TOKENS, _DIM, device="cuda", dtype=torch.bfloat16)
+            for _ in range(2)
+        ]
+
+    def _build(self, **remat_kwargs) -> _Model:
+        return _build(
+            ActivationRematConfig(save_regions=["*"], **remat_kwargs), self.reference
+        )
+
+    def test_offload_moves_mxfp8_bytes_unchanged(self):
+        baseline = self._build()
+        on_gpu = self._build(storage_format=_mxfp8(["*"]))
+        offloaded = self._build(storage_format=_mxfp8(["*"]), offload_regions=["*"])
+        expected = _grads(baseline, self.inputs)
+        actual_on_gpu = _grads(on_gpu, self.inputs)
+        actual_offloaded = _grads(offloaded, self.inputs)
+        for e, g, o in zip(expected, actual_on_gpu, actual_offloaded, strict=True):
+            torch.testing.assert_close(o, g, rtol=0, atol=0)
+            # MXFP8 round trips randn with ~3% relative error; 10% leaves margin
+            # for its propagation through six blocks.
+            self.assertLess(((g - e).float().norm() / e.float().norm()).item(), 0.1)
+        stats = _offloader(on_gpu).forward_stats
+        # Per block: "sin" retains x * 2, "cos" retains sin_TD and its output.
+        self.assertEqual(
+            stats.encoded_bytes_by_region,
+            {
+                "sin": _NUM_LAYERS * self._ACTIVATION_BYTES,
+                "cos": 2 * _NUM_LAYERS * self._ACTIVATION_BYTES,
+            },
+        )
+        bf16_bytes = 3 * _NUM_LAYERS * self._ACTIVATION_BYTES
+        # One byte per element plus one scale byte per 32 elements.
+        self.assertEqual(stats.encoding_bytes, bf16_bytes // 2 + bf16_bytes // 64)
+        self.assertEqual(stats.encoded_still_resident_bytes, 0)
+        self.assertEqual(
+            _offload_stats(offloaded).offloaded_bytes, stats.encoding_bytes
+        )
+
+    def test_mxfp8_storage_is_never_read_unselected(self):
+        with self.subTest("a save from an unlisted region raises"):
+            # "cos" and "sin" both save y_TD; only "cos" is listed.
+            self.reference = _Model(_SharedSaveBlock).to(torch.bfloat16)
+            model = self._build(storage_format=_mxfp8(["cos"]))
+            with self.assertRaisesRegex(ValueError, "stored in MXFP8ActivationStorage"):
+                _grads(model, self.inputs[:1])
+        with self.subTest("a partial first save stays bf16"):
+            # Only q, k and v slices of the fused buffer are saved; encoding
+            # it would also read bytes no save covers.
+            self.reference = _Model(_FusedSlicesBlock).to(torch.bfloat16)
+            model = self._build(storage_format=_mxfp8(["*"]))
+            _grads(model, self.inputs[:1])
+            declined = _offloader(model).forward_stats.encoding_declined_bytes
+            self.assertEqual(
+                declined["first save does not cover its whole storage"],
+                _NUM_LAYERS * 3 * self._ACTIVATION_BYTES,
+            )
 
 
 def _run_fsdp_cpu_offload_composition(rank: int, world_size: int, port: int) -> None:

@@ -18,6 +18,7 @@ import torch_remat as remat
 
 from torchtitan.distributed.activation_storage import ActivationStorageManager
 from torchtitan.models.base.module import Module
+from torchtitan.quantization.mxfp8.storage import MXFP8ActivationStorage
 
 
 logger = logging.getLogger(__name__)
@@ -141,6 +142,17 @@ class ActivationRematConfig:
     Offloading is per storage: a save of an already-offloaded storage is
     offloaded whatever its region, and one of a storage another save keeps
     on GPU stays there, since offloading it would free nothing.
+    """
+
+    storage_format: MXFP8ActivationStorage.Config | None = None
+    """
+    The format retained tensors of selected save regions are stored in, on
+    GPU or, where ``offload_regions`` also matches, on CPU; ``None`` keeps
+    every retained tensor in its own dtype. The first save of a storage
+    decides; a later save of a storage stored in the format, from a region the
+    format does not select, raises. Changes numerics: backward, and any
+    recomputation that reads a retained tensor (e.g. the SwiGLU input retained
+    as ``feed_forward.w13.*``'s output), reads the decoded values.
     """
 
     block_overrides: list[BlockRematOverride] = field(default_factory=list)
@@ -321,7 +333,7 @@ class ActivationRematConfig:
         )
         if overridden:
             logger.info("Block overrides apply to: %s", ", ".join(overridden))
-        if self.offloads_activations:
+        if self.offloads_activations or self.storage_format is not None:
             # At its first forward, the manager hooks each block marked
             # with _remat_block_fqn above and chains them in run order.
             ActivationStorageManager(model_part, remat_config=self)

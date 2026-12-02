@@ -130,6 +130,31 @@ to CPU, and `apply` then installs the offloader, which runs the copies
 overlapped with compute. See
 [ACTIVATION_OFFLOAD.md](ACTIVATION_OFFLOAD.md).
 
+`storage_format` chooses the format retained tensors of selected regions are
+stored in, independently of where they live:
+
+| `storage_format` selects | `offload_regions` matches | stored as |
+| --- | --- | --- |
+| no | no | own dtype on GPU |
+| no | yes | own dtype on CPU |
+| yes | no | the format on GPU |
+| yes | yes | the format on CPU |
+
+`ActivationStorageManager` (activation_storage.py) encodes a storage at its
+first save and decodes it at its first unpack; the CPU offloader moves the
+encoded bytes without knowing the format. A later save of an encoded storage
+from a region the format does not select raises. The only format is
+`MXFP8ActivationStorage` (torchtitan/quantization/mxfp8/storage.py). Backward,
+and recomputation that reads a retained tensor, read the decoded values. For
+example, a dense FFN's `w13` output is the SwiGLU input that the activation's
+recomputation reads:
+
+```python
+DefaultActivationRematConfig(
+    storage_format=MXFP8ActivationStorage.Config(regions=["feed_forward.w13.*"])
+)
+```
+
 ## Diagnosing the effective policy
 
 After applying a remat policy, use `torch_remat`'s trace

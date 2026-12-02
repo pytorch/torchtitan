@@ -12,11 +12,20 @@ block is one group: forward hooks on the block install torch_remat saved-tensor
 hooks around its remat checkpoint, so ``pack`` sees exactly what the checkpoint
 keeps for backward, with its kind and save region.
 
-The manager decides, per storage, whether a retained tensor stays as it is or
-goes to a storage backend, and at unpack rebuilds each saved view from the
-backend's copy of the whole storage. It knows nothing about streams or copies:
-the backend owns which storages it takes, when they move and when they come
-back. The only backend is CPU offload (activation_offload.py). See
+The manager decides, per storage, how a retained tensor is stored, and at
+unpack rebuilds each saved view from the stored copy of the whole storage. It
+composes two optional components, each asked whether it wants a save:
+
+    storage format (storage_format)    what the bytes are: encode at the first
+                                       save, decode at the first unpack
+    CPU offload (offload_regions)      where the bytes live: moves whatever it
+                                       is given, on its own schedule
+
+    store:  storage bytes -> format.encode -> offload.store, or keep on GPU
+    load:   offload.load, or the GPU bytes -> format.decode -> view
+
+Neither component knows about the other, and the manager knows nothing about
+streams, copies or encodings. See
 torchtitan/distributed/ACTIVATION_REMAT.md for the saved-tensor hook contract.
 """
 
@@ -30,6 +39,7 @@ from typing import Any, TYPE_CHECKING
 import torch
 import torch.nn as nn
 import torch_remat as remat
+from torch.multiprocessing.reductions import StorageWeakRef
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 from torch.utils._pytree import tree_flatten
 
@@ -41,6 +51,7 @@ if TYPE_CHECKING:
         ActivationRematConfig,
         BlockRematPolicy,
     )
+    from torchtitan.quantization.mxfp8.storage import MXFP8ActivationStorage
 
 
 logger = logging.getLogger(__name__)
@@ -59,7 +70,37 @@ class SavedActivationStats:
     # counts once, at its real size: an expanded or sliced view pins its
     # storage, not its logical size.
     skipped_bytes: dict[str, int] = field(default_factory=dict)
+    # Bytes stored in the storage format, by save region.
+    encoded_bytes_by_region: dict[str, int] = field(default_factory=dict)
+    # Bytes of the encodings.
+    encoding_bytes: int = 0
+    # Storages a save selected for the format that stayed in their dtype, by
+    # reason.
+    encoding_declined_bytes: dict[str, int] = field(default_factory=dict)
+    # Encoded, but the original was still referenced elsewhere when the
+    # block's forward returned, so encoding freed no GPU memory.
+    encoded_still_resident_bytes: int = 0
     _skipped_storages: set[int] = field(default_factory=set)
+
+
+@dataclass(eq=False)
+class _StoredStorage:
+    """How one stored storage is stored; each save's ``_StoredView`` points
+    here."""
+
+    # Why remat retained the tensor that first saved this storage.
+    kind: remat.SavedTensorKind
+    # The save region of the first save, or "block input".
+    region: str
+    # The original storage's size, which decoding restores.
+    nbytes: int
+    # Whether the bytes are in the storage format.
+    encoded: bool = False
+    # Where the bytes are: the offloader's record, else the GPU bytes.
+    offloaded: Any = None
+    device_tensor: torch.Tensor | None = None
+    # The decoded storage, shared by every view, from the first unpack.
+    decoded: torch.Tensor | None = None
 
 
 @dataclass(eq=False)
@@ -72,9 +113,17 @@ class SaveGroup:
     # _store_or_keep). Collected when the group opens, after FSDP2's
     # pre-forward hook has unsharded them.
     parameter_storages: set[int]
-    # The backend's record of each stored storage, keyed by storage pointer
-    # so repeated saves share one record.
-    storages: dict[int, Any] = field(default_factory=dict)
+    # Each stored storage of this call, keyed by storage pointer so repeated
+    # saves share one record. The weak reference tells a live storage from a
+    # freed one whose address a later storage reuses: an encoded storage's
+    # original may be freed during the block. Cleared when the block's forward
+    # returns; views keep their records alive.
+    records: dict[int, tuple[StorageWeakRef, _StoredStorage]] = field(
+        default_factory=dict
+    )
+    # Originals of this call's encoded storages and their bytes, to report the
+    # ones still referenced when the block's forward returns.
+    encoded_originals: list[tuple[StorageWeakRef, int]] = field(default_factory=list)
     # Storages a save of this call kept on GPU because its region was not
     # selected. Storing another save of them would free nothing.
     kept_storages: set[int] = field(default_factory=set)
@@ -85,8 +134,7 @@ class _StoredView:
     """The payload autograd holds in place of one stored tensor: where the
     tensor sits in its stored storage."""
 
-    # The backend's record of the whole storage.
-    storage: Any
+    storage: _StoredStorage
     dtype: torch.dtype
     size: torch.Size
     stride: tuple[int, ...]
@@ -112,7 +160,7 @@ class ActivationStorageManager:
     """Saved-tensor hooks for the transformer blocks of one model part.
 
     Installed by ``ActivationRematConfig.apply`` when the policy offloads
-    anything; the forward hooks it registers keep it alive. Registers forward
+    anything or sets a storage format; the forward hooks it registers keep it alive. Registers forward
     hooks on the model part and, at its first forward, on every transformer
     block under it that ``apply`` checkpointed: the decoder blocks, and those
     of any encoder within it. Each block's forward runs under this manager's
@@ -123,7 +171,16 @@ class ActivationStorageManager:
     """
 
     def __init__(self, model_part: nn.Module, *, remat_config: "ActivationRematConfig"):
-        self._cpu_offload = ActivationCpuOffload(model_part)
+        self._cpu_offload = (
+            ActivationCpuOffload(model_part)
+            if remat_config.offloads_activations
+            else None
+        )
+        self._format: "MXFP8ActivationStorage | None" = (
+            remat_config.storage_format.build()
+            if remat_config.storage_format is not None
+            else None
+        )
         # The group whose block forward is running, and its saved-tensor
         # hooks: the block's pre-hook enters them and its post-hook exits
         # them, so they cannot be one ``with`` statement.
@@ -203,6 +260,11 @@ class ActivationStorageManager:
             return
         self._current_hooks.close()
         self._current_group = None
+        for original, nbytes in group.encoded_originals:
+            if not original.expired():
+                self.forward_stats.encoded_still_resident_bytes += nbytes
+        group.encoded_originals.clear()
+        group.records.clear()
 
     def _model_part_pre_forward(
         self, module: nn.Module, args: Any, kwargs: Any
@@ -228,13 +290,36 @@ class ActivationStorageManager:
             self._log_first_forward_summary()
 
     def _log_first_forward_summary(self) -> None:
+        stats = self.forward_stats
         logger.info(
             "Activation storage, first forward of this model part: kept on GPU %s",
+            {k: f"{v / 2**20:.1f} MiB" for k, v in stats.skipped_bytes.items()},
+        )
+        if self._format is None:
+            return
+        name = type(self._format).__name__
+        logger.info(
+            "%s, first forward of this model part: %.1f MiB stored as %.1f MiB "
+            "%s, declined %s",
+            name,
+            sum(stats.encoded_bytes_by_region.values()) / 2**20,
+            stats.encoding_bytes / 2**20,
             {
                 k: f"{v / 2**20:.1f} MiB"
-                for k, v in self.forward_stats.skipped_bytes.items()
+                for k, v in stats.encoded_bytes_by_region.items()
+            },
+            {
+                k: f"{v / 2**20:.1f} MiB"
+                for k, v in stats.encoding_declined_bytes.items()
             },
         )
+        if stats.encoded_still_resident_bytes:
+            logger.warning(
+                "%s: %.1f MiB stayed resident on GPU in its own dtype because "
+                "another reference held its storage; encoding it saved no memory.",
+                name,
+                stats.encoded_still_resident_bytes / 2**20,
+            )
 
     def _pack(self, tensor: torch.Tensor) -> Any:
         packed = self._store_or_keep(tensor)
@@ -289,12 +374,29 @@ class ActivationStorageManager:
             region = None
         else:
             region = info.region
+        record = _live_record(group, storage_ptr)
+        offload = (
+            region is not None
+            and self._cpu_offload is not None
+            and self._cpu_offload.selects(region, policy)
+        )
+        encode = (
+            region is not None
+            and kind is not remat.SavedTensorKind.CHECKPOINT_INPUT
+            and self._format is not None
+            and self._format.selects(region)
+        )
+        if record is not None and record.encoded and not encode:
+            raise ValueError(
+                f"Activation storage: a save from {region or 'outside any region'} "
+                f"in {group.module_fqn} reads a storage that {record.region} stored "
+                f"in {type(self._format).__name__}, which does not select it. Add "
+                f"the region to the format's regions or remove {record.region}."
+            )
         # An already-stored storage is stored for every save of it. A tensor
         # retained for recomputation (recompute_needs_tensor), not by a save
         # region, is never stored; large ones show up in the summary.
-        selected = storage_ptr in group.storages or (
-            region is not None and self._cpu_offload.selects(region, policy)
-        )
+        selected = record is not None or offload or encode
         if region is None:
             region = "outside any region"
         if not selected:
@@ -319,12 +421,15 @@ class ActivationStorageManager:
         # Store the whole storage, even for a partial view: other saves
         # often view the rest (e.g. q, k and v slices of a fused QKV output),
         # and only once all are stored does dropping the GPU copy free it.
-        stored = group.storages.get(storage.data_ptr())
-        if stored is None:
-            stored = self._cpu_offload.store(storage, kind, region)
-            group.storages[storage.data_ptr()] = stored
+        if record is None:
+            record = self._store(
+                group, tensor, storage, kind, region, offload=offload, encode=encode
+            )
+            if record is None:
+                group.kept_storages.add(storage_ptr)
+                return tensor
         return _StoredView(
-            stored,
+            record,
             tensor.dtype,
             tensor.size(),
             tensor.stride(),
@@ -332,6 +437,49 @@ class ActivationStorageManager:
             weakref.ref(tensor),
             tensor._version,
         )
+
+    def _store(
+        self,
+        group: SaveGroup,
+        tensor: torch.Tensor,
+        storage: torch.UntypedStorage,
+        kind: remat.SavedTensorKind,
+        region: str,
+        *,
+        offload: bool,
+        encode: bool,
+    ) -> _StoredStorage | None:
+        """Store the storage that ``tensor``, its first save in this call,
+        views: encoded if selected and possible, then on CPU if selected.
+        Return None to keep it as it is (encoding declined, not offloaded)."""
+        stats = self.forward_stats
+        nbytes = storage.nbytes()
+        data = torch.empty(0, dtype=torch.uint8, device=storage.device).set_(storage)
+        record = _StoredStorage(kind=kind, region=region, nbytes=nbytes)
+        if encode:
+            assert self._format is not None
+            reason = self._format.decline_reason(tensor, nbytes)
+            if reason is None:
+                data = self._format.encode(data)
+                record.encoded = True
+                by_region = stats.encoded_bytes_by_region
+                by_region[region] = by_region.get(region, 0) + nbytes
+                stats.encoding_bytes += data.numel()
+                group.encoded_originals.append((StorageWeakRef(storage), nbytes))
+            else:
+                declined = stats.encoding_declined_bytes
+                declined[reason] = declined.get(reason, 0) + nbytes
+                if not offload:
+                    return None
+        if offload:
+            assert self._cpu_offload is not None
+            record.offloaded = self._cpu_offload.store(
+                data.untyped_storage(), kind, region
+            )
+        else:
+            record.device_tensor = data
+        group.records[storage.data_ptr()] = (StorageWeakRef(storage), record)
+        return record
 
     def _skip(self, tensor: torch.Tensor, reason: str) -> torch.Tensor:
         stats = self.forward_stats
@@ -358,10 +506,41 @@ class ActivationStorageManager:
         # The backend's copy holds the whole storage, so the saved tensor is
         # the same view of it as of the original.
         return (
-            self._cpu_offload.load(packed.storage)
+            self._load(packed.storage)
             .view(packed.dtype)
             .as_strided(packed.size, packed.stride, packed.storage_offset)
         )
+
+    def _load(self, record: _StoredStorage) -> torch.Tensor:
+        """The whole storage on GPU, as a flat uint8 tensor."""
+        if record.decoded is not None:
+            return record.decoded
+        if record.offloaded is not None:
+            assert self._cpu_offload is not None
+            data = self._cpu_offload.load(record.offloaded)
+        else:
+            data = record.device_tensor
+            assert data is not None
+        if not record.encoded:
+            return data
+        assert self._format is not None
+        # Decoded once; every view of the storage shares it.
+        record.decoded = self._format.decode(data, record.nbytes)
+        record.offloaded = record.device_tensor = None
+        return record.decoded
+
+
+def _live_record(group: SaveGroup, storage_ptr: int) -> _StoredStorage | None:
+    """The record of the live storage at ``storage_ptr``, if stored in this
+    call; a record whose storage was freed (its address reused) is dropped."""
+    entry = group.records.get(storage_ptr)
+    if entry is None:
+        return None
+    storage, record = entry
+    if storage.expired():
+        del group.records[storage_ptr]
+        return None
+    return record
 
 
 def _check_version(tensor: torch.Tensor, saved_version: int) -> None:
