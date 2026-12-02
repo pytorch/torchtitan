@@ -22,7 +22,6 @@ import unittest
 from unittest.mock import patch
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 
@@ -66,20 +65,12 @@ class _RecordingLayer(nn.Module):
         return x
 
 
-class _SegmentAttentionReference(nn.Module):
+class _IdentityVisionAttention(nn.Module):
     """CPU stand-in for the vision encoder's varlen attention (the flash varlen
-    kernel is CUDA-only): softmax attention within each ``cu_seq_q`` segment."""
+    kernel is CUDA-only); these tests don't read the vision features."""
 
     def forward(self, q_THK, k_THK, v_THV, *, attention_metadata, scale=None):
-        bounds = attention_metadata.cu_seq_q.tolist()
-        out_THV = []
-        for start, end in zip(bounds[:-1], bounds[1:]):
-            q_HTK, k_HTK, v_HTV = (
-                t[start:end].transpose(0, 1) for t in (q_THK, k_THK, v_THV)
-            )
-            out_HTV = F.scaled_dot_product_attention(q_HTK, k_HTK, v_HTV, scale=scale)
-            out_THV.append(out_HTV.transpose(0, 1))
-        return torch.cat(out_THV)
+        return v_THV
 
 
 class TestQwen35MRoPEPositions(unittest.TestCase):
@@ -96,7 +87,7 @@ class TestQwen35MRoPEPositions(unittest.TestCase):
         ).build()
         # The model runs the vision encoder on every batch (dummy inputs for text).
         for block in model.vision_encoder.layers.values():
-            block.attn.inner_attention = _SegmentAttentionReference()
+            block.attn.inner_attention = _IdentityVisionAttention()
         sink: dict = {}
         for key in list(model.layers.keys()):
             layer = model.layers[key]
