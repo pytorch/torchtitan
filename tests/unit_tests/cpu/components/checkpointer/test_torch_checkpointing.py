@@ -802,6 +802,7 @@ class TorchCheckpointingManagerTest(unittest.TestCase):
                 model.weight = nn.Parameter(torch.ones(2, dtype=torch.bfloat16))
                 model.register_buffer("step_count", torch.ones(2, dtype=torch.int64))
                 model.register_buffer("mask", torch.ones(2, dtype=torch.bool))
+                model.register_buffer("expert_bias_E", torch.tensor([0.12345678]))
                 model.norm = RMSNorm.Config(
                     normalized_shape=2, preserve_dtype_params=("weight",)
                 ).build()
@@ -818,6 +819,12 @@ class TorchCheckpointingManagerTest(unittest.TestCase):
                 self.assertEqual(expected, saved["weight"].dtype)
                 self.assertEqual(torch.int64, saved["step_count"].dtype)
                 self.assertEqual(torch.bool, saved["mask"].dtype)
+                torch.testing.assert_close(
+                    saved["expert_bias_E"],
+                    model.expert_bias_E.to(expected),
+                    rtol=0,
+                    atol=0,
+                )
                 self.assertEqual(torch.float32, saved["norm.weight"].dtype)
                 manager.close()
 

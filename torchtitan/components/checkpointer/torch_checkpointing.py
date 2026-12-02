@@ -559,7 +559,10 @@ class TorchCheckpointingManager(BaseCheckpointManager):
         if self.last_save_model_only:
             model = self._full_model()
             model_state = export_state_dict(
-                model.state_dict(), dtype=self.export_dtype, model_parts=model.model
+                model.state_dict(),
+                dtype=self.export_dtype,
+                model_parts=model.model,
+                preserve_buffer_dtype=self.last_save_in_hf,
             )
             states: dict[str, Any] = {MODEL: model_state}
             logger.info(

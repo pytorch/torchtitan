@@ -53,7 +53,10 @@ def convert_to_hf(
 
     # apply export dtype, then convert state dict tt->hf
     state_dict = export_state_dict(
-        state_dict, dtype=TORCH_DTYPE_MAP[export_dtype], model_parts=model.model
+        state_dict,
+        dtype=TORCH_DTYPE_MAP[export_dtype],
+        model_parts=model.model,
+        preserve_buffer_dtype=True,
     )
     hf_state_dict = sd_adapter.to_hf(state_dict)
 

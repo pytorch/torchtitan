@@ -190,12 +190,18 @@ class ModelWrapper(Stateful):
 
 
 def export_state_dict(
-    state_dict: dict[str, Any], *, dtype: torch.dtype, model_parts: list[nn.Module]
+    state_dict: dict[str, Any],
+    *,
+    dtype: torch.dtype,
+    model_parts: list[nn.Module],
+    preserve_buffer_dtype: bool = False,
 ) -> dict[str, Any]:
     """Cast the floating-point tensors of a model state dict to ``dtype``.
 
     Parameters of ``model_parts`` listed in ``preserve_dtype_params`` are never
     cast to a lower precision. Model parts that are not a ``Module`` list none.
+    For HF exports, ``preserve_buffer_dtype`` leaves persistent buffers in
+    their current dtype, whether it is wider or narrower than ``dtype``.
     """
     preserve_dtype_keys = {
         canonical_fqn(key)
@@ -203,14 +209,31 @@ def export_state_dict(
         if isinstance(model, Module)
         for key, _ in model.named_preserve_dtype_params()
     }
+    buffer_keys = (
+        {
+            canonical_fqn(key)
+            for model in model_parts
+            for key, _ in model.named_buffers(remove_duplicate=False)
+        }
+        if preserve_buffer_dtype
+        else set()
+    )
     exported = {}
+    exported_buffers: list[torch.Tensor] = []
     for key, value in state_dict.items():
         if isinstance(value, torch.Tensor) and value.is_floating_point():
-            value = value.to(
-                torch.promote_types(value.dtype, dtype)
-                if key in preserve_dtype_keys
-                else dtype
-            )
+            if key in buffer_keys:
+                # Safetensors needs distinct storage for each buffer alias.
+                if any(_shares_storage(value, other) for other in exported_buffers):
+                    value = value.clone()
+                else:
+                    exported_buffers.append(value)
+            else:
+                value = value.to(
+                    torch.promote_types(value.dtype, dtype)
+                    if key in preserve_dtype_keys
+                    else dtype
+                )
         exported[key] = value
     return exported
 
@@ -822,7 +845,9 @@ class BaseCheckpointManager(Configurable, ABC):
         """Whether the final model-only checkpoint uses Hugging Face safetensors."""
 
         export_dtype: Literal["float16", "bfloat16", "float32"] = "float32"
-        """Model dtype used by a final model-only checkpointer."""
+        """Model dtype used by a final model-only checkpoint. Hugging Face
+        exports keep persistent buffers in their original dtype.
+        """
 
         keep_latest_k: int = 10
         """Number of recent checkpoints to retain, or zero to retain all."""

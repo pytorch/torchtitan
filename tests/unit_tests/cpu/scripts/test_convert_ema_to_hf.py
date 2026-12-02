@@ -13,6 +13,7 @@ from unittest import mock
 
 import torch
 import torch.distributed.checkpoint as dcp
+from scripts.checkpoint_conversion.convert_to_hf import convert_to_hf
 from scripts.checkpoint_conversion.utils import build_model_config_for_conversion
 from torchtitan.components.checkpointer import ModelWrapper
 from torchtitan.components.optim import EMA
@@ -69,8 +70,9 @@ class TestConvertEmaToHf(unittest.TestCase):
     # Buffers get their own sentinels so master-vs-EMA can be told apart in the
     # export. buffer_name is filled whether or not buffer_patterns tracks it.
     buffer_name = "expert_bias_E"
-    buffer_trained = 3.0
-    buffer_averaged = -55.0
+    # Exactly representable in FP32, but not in BF16.
+    buffer_trained = 3.1259765625
+    buffer_averaged = -55.0625
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -220,13 +222,23 @@ class TestConvertEmaToHf(unittest.TestCase):
                     for key, value in load_file(str(shard)).items()
                 }
                 self.assertTrue(tensors)
-                self.assertEqual({v.dtype for v in tensors.values()}, {torch_dtype})
-                # the sentinel, rounded into the export dtype
-                want = torch.tensor(AVERAGED, dtype=torch_dtype).item()
-                dont = torch.tensor(TRAINED, dtype=torch_dtype).item()
-                firsts = {float(v.flatten()[0]) for v in tensors.values() if v.numel()}
-                self.assertNotIn(dont, firsts)
-                self.assertIn(want, firsts)
+                for key, value in tensors.items():
+                    if key.endswith(".e_score_correction_bias"):
+                        expected = (
+                            self.buffer_averaged
+                            if self.buffer_patterns
+                            else self.buffer_trained
+                        )
+                        torch.testing.assert_close(
+                            value,
+                            torch.full_like(value, expected, dtype=torch.float32),
+                            rtol=0,
+                            atol=0,
+                        )
+                    else:
+                        self.assertEqual(value.dtype, torch_dtype, key)
+                        want = torch.full_like(value, AVERAGED)
+                        torch.testing.assert_close(value, want, rtol=0, atol=0)
 
     def test_unmatched_ema_key_is_rejected_not_silently_dropped(self):
         """EMA is keyed by named_parameters() FQNs, which coincide with the
@@ -295,6 +307,31 @@ class TestConvertEmaToHfUntrackedBuffers(TestConvertEmaToHf):
     model_name = "deepseek_v3"
     model_flavor = "debugmodel"
     buffer_patterns: list[str] = []
+
+    def test_trained_hf_export_keeps_expert_bias_in_float32(self):
+        from safetensors.torch import load_file
+
+        ckpt, _ = self._write_checkpoint()
+        out = Path(self.tmp) / "hf_trained"
+        convert_to_hf(
+            Path(ckpt), out, self.model_name, self.model_flavor, None, "bfloat16"
+        )
+        tensors = {
+            key: value
+            for shard in out.glob("*.safetensors")
+            for key, value in load_file(shard).items()
+        }
+        bias = tensors["model.layers.1.mlp.gate.e_score_correction_bias"]
+        torch.testing.assert_close(
+            bias,
+            torch.full_like(bias, self.buffer_trained, dtype=torch.float32),
+            rtol=0,
+            atol=0,
+        )
+        head = tensors["lm_head.weight"]
+        torch.testing.assert_close(
+            head, torch.full_like(head, TRAINED, dtype=torch.bfloat16), rtol=0, atol=0
+        )
 
     def test_untracked_buffers_come_from_the_master_weights(self):
         from safetensors.torch import load_file

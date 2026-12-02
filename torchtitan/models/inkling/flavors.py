@@ -1,0 +1,249 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Native Inkling 2 Small decoder configurations."""
+
+from dataclasses import dataclass
+from functools import partial
+
+from torch import nn
+
+from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.models.common import Linear, Sigmoid, SiTUGLU, VocabParallelEmbedding
+from torchtitan.models.common.decoder_sharding import (
+    lm_head_sharding_config,
+    norm_sharding_config,
+    replicated_state_sharding_config,
+    token_embedding_sharding_config,
+)
+from torchtitan.models.common.linear import GroupedLinear
+from torchtitan.models.common.moe import MoE, RoutedExperts, TokenChoiceTopKRouter
+from torchtitan.models.common.moe.sharding import (
+    moe_sharding_config,
+    routed_expert_linear_sharding_config,
+    routed_experts_sharding_config,
+    router_gate_sharding_config,
+    router_sharding_config,
+)
+
+from .attention import InklingAttention, InklingInnerAttention
+from .model import InklingBlock, InklingLMHead, InklingModel, InklingRMSNorm
+from .moe import InklingRouterGate, InklingTokenDispatcher
+
+
+@dataclass(kw_only=True, frozen=True)
+class _Shape:
+    dim: int
+    num_layers: int
+    num_heads: int
+    num_experts: int
+    expert_hidden_dim: int
+    num_kv_heads: int = 8
+    head_dim: int = 128
+    d_rel: int = 16
+    rel_extent: int = 1024
+    sliding_window: int = 1024
+    full_attention_every: int = 6
+    log_scaling_n_floor: int = 8192
+    block_size: int = 6
+    top_k: int = 8
+    vocab_size: int = 201024
+    output_vocab_size: int = 200058
+
+
+_DEBUG = _Shape(
+    dim=64,
+    num_layers=2,
+    num_heads=4,
+    num_kv_heads=2,
+    head_dim=16,
+    d_rel=4,
+    rel_extent=8,
+    sliding_window=4,
+    full_attention_every=2,
+    log_scaling_n_floor=128000,
+    block_size=1,
+    num_experts=4,
+    expert_hidden_dim=32,
+    top_k=2,
+    vocab_size=2020,
+    output_vocab_size=2020,
+)
+MODEL_FLAVORS = {
+    "2-small": _Shape(
+        dim=4608, num_layers=48, num_heads=48, num_experts=384, expert_hidden_dim=2304
+    ),
+    "debug-small": _DEBUG,
+}
+
+_NORMAL = partial(nn.init.normal_, std=0.02)
+_CONV_KERNEL = 4
+_MAX_CONTEXT = 1048576
+
+
+def _linear(in_features: int, out_features: int) -> Linear.Config:
+    return Linear.Config(
+        in_features=in_features,
+        out_features=out_features,
+        inplace_wgrad_accum=False,
+        param_init={"weight": _NORMAL},
+        sharding_config=replicated_state_sharding_config("weight"),
+    )
+
+
+def _norm(dim: int) -> InklingRMSNorm.Config:
+    return InklingRMSNorm.Config(
+        normalized_shape=dim,
+        eps=1e-6,
+        param_init={"weight": nn.init.ones_},
+        sharding_config=norm_sharding_config(enable_sp=False),
+    )
+
+
+def _attention(shape: _Shape, *, full: bool) -> InklingAttention.Config:
+    dim = shape.dim
+    q_width = shape.num_heads * shape.head_dim
+    kv_width = shape.num_kv_heads * shape.head_dim
+    num_taps = shape.num_kv_heads * _CONV_KERNEL
+    init = {
+        "q_scale": nn.init.ones_,
+        "rel_scale": nn.init.ones_,
+        "rel_proj": _NORMAL,
+        "k_conv_weight": nn.init.zeros_ if full else _NORMAL,
+        "v_conv_weight": nn.init.zeros_ if full else _NORMAL,
+    }
+    return InklingAttention.Config(
+        n_heads=shape.num_heads,
+        n_kv_heads=shape.num_kv_heads,
+        head_dim=shape.head_dim,
+        d_rel=shape.d_rel,
+        rel_extent=shape.rel_extent if full else shape.sliding_window,
+        log_scaling_n_floor=shape.log_scaling_n_floor,
+        inner_attention=InklingInnerAttention.Config(
+            sliding_window=None if full else shape.sliding_window
+        ),
+        wq=_linear(dim, q_width),
+        wk=_linear(dim, kv_width),
+        wv=_linear(dim, kv_width),
+        wo=_linear(q_width, dim),
+        wr=_linear(dim, shape.num_heads * shape.d_rel),
+        wgate=_linear(dim, q_width),
+        wsink=_linear(dim, shape.num_heads),
+        wk_taps=_linear(dim, num_taps) if full else None,
+        wv_taps=_linear(dim, num_taps) if full else None,
+        conv_kernel_size=_CONV_KERNEL,
+        param_init=init,
+        preserve_dtype_params=() if full else ("k_conv_weight", "v_conv_weight"),
+        sharding_config=replicated_state_sharding_config(*init),
+    )
+
+
+def _moe(shape: _Shape, *, enable_ep: bool) -> MoE.Config:
+    expert_layout = routed_expert_linear_sharding_config(enable_ep=enable_ep)
+    return MoE.Config(
+        num_experts=shape.num_experts,
+        load_balance_coeff=1e-3,
+        router=TokenChoiceTopKRouter.Config(
+            num_experts=shape.num_experts,
+            gate=InklingRouterGate.Config(
+                in_features=shape.dim,
+                out_features=shape.num_experts,
+                inplace_wgrad_accum=False,
+                param_init={"weight": _NORMAL},
+                preserve_dtype_params=("weight",),
+                sharding_config=router_gate_sharding_config(),
+            ),
+            score_func=Sigmoid.Config(),
+            top_k=shape.top_k,
+            route_norm=True,
+            route_scale=8.0,
+            sharding_config=router_sharding_config(),
+        ),
+        routed_experts=RoutedExperts.Config(
+            w13=GroupedLinear.Config(
+                group_size=shape.num_experts,
+                in_features=shape.dim,
+                out_features=shape.expert_hidden_dim,
+                num_linears=2,
+                param_init={"weight": _NORMAL},
+                sharding_config=expert_layout,
+            ),
+            w2=GroupedLinear.Config(
+                group_size=shape.num_experts,
+                in_features=shape.expert_hidden_dim,
+                out_features=shape.dim,
+                param_init={"weight": _NORMAL},
+                sharding_config=expert_layout,
+            ),
+            token_dispatcher=InklingTokenDispatcher.Config(
+                num_experts=shape.num_experts, top_k=shape.top_k
+            ),
+            activation_fn=SiTUGLU.Config(beta=4.0, linear_beta=25.0),
+            sharding_config=routed_experts_sharding_config(),
+        ),
+        sharding_config=moe_sharding_config(enable_sp=False),
+    )
+
+
+def _block(shape: _Shape, *, index: int, enable_ep: bool) -> InklingBlock.Config:
+    init = {"mlp_query": nn.init.zeros_, "attention_conv": _NORMAL, "ffn_conv": _NORMAL}
+    if index > 0:
+        init["attn_query"] = nn.init.zeros_
+    return InklingBlock.Config(
+        layer_idx=index,
+        block_size=shape.block_size,
+        conv_kernel=_CONV_KERNEL,
+        attention=_attention(shape, full=(index + 1) % shape.full_attention_every == 0),
+        attention_norm=_norm(shape.dim),
+        ffn_norm=_norm(shape.dim),
+        feed_forward=_moe(shape, enable_ep=enable_ep),
+        param_init=init,
+        preserve_dtype_params=tuple(init),
+        sharding_config=replicated_state_sharding_config(*init),
+    )
+
+
+def build_model_config(
+    flavor: str, *, parallelism: ParallelismConfig, seq_len: int | None = None
+) -> InklingModel.Config:
+    """Build native Inkling with data parallelism and optional expert parallelism."""
+    shape = MODEL_FLAVORS[flavor]
+    InklingModel.validate_parallelism(parallelism)
+    ep = parallelism.expert_parallel_degree
+    if ep < 1 or shape.num_experts % ep:
+        raise ValueError(
+            f"expert_parallel_degree ({ep}) must divide num_experts ({shape.num_experts})."
+        )
+    if seq_len is not None and not 1 <= seq_len <= _MAX_CONTEXT:
+        raise ValueError(f"seq_len must be in [1, {_MAX_CONTEXT}], got {seq_len}.")
+    init = {"final_query": nn.init.zeros_}
+    return InklingModel.Config(
+        dim=shape.dim,
+        vocab_size=shape.vocab_size,
+        max_context_length=seq_len if seq_len is not None else _MAX_CONTEXT,
+        layers=[
+            _block(shape, index=i, enable_ep=ep > 1) for i in range(shape.num_layers)
+        ],
+        tok_embeddings=VocabParallelEmbedding.Config(
+            num_embeddings=shape.vocab_size,
+            embedding_dim=shape.dim,
+            param_init={"weight": _NORMAL},
+            sharding_config=token_embedding_sharding_config(enable_sp=False),
+        ),
+        embed_norm=_norm(shape.dim),
+        norm=_norm(shape.dim),
+        lm_head=InklingLMHead.Config(
+            in_features=shape.dim,
+            out_features=shape.output_vocab_size,
+            inplace_wgrad_accum=False,
+            softcap=30.0,
+            param_init={"weight": _NORMAL},
+            sharding_config=lm_head_sharding_config(),
+        ),
+        param_init=init,
+        preserve_dtype_params=tuple(init),
+        sharding_config=replicated_state_sharding_config(*init),
+    )
