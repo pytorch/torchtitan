@@ -337,8 +337,8 @@ class Validator(BaseValidator):
                         local_loss_token_count.add_(
                             microbatch.loss_token_counts.reshape(-1)[0]
                         )
-                        self.metrics_processor.ntokens_since_last_log += (
-                            microbatch.labels.numel()
+                        self.metrics_processor.ntokens_since_last_log += int(
+                            microbatch.routing_token_counts[0]
                         )
                         input_dict = microbatch.to_input_dict(device_type)
                         microbatch_group.append(input_dict)

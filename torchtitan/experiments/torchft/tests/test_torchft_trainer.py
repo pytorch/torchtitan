@@ -284,6 +284,7 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
             model=Mock(traverse=lambda _: iter((("aux_loss", Mock(), None, None),))),
         ),
         _local_num_flops_since_last_log=0,
+        _local_num_tokens_since_last_log=0,
         gradient_accumulation_steps=1,
         num_pp_microbatches=1,
     )
@@ -291,7 +292,9 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
     logged_sums = [
         torch.tensor(4.0),
         torch.tensor(8),
-        torch.tensor(400.0 * dp_degree * (2 if use_ft_pg else 1), dtype=torch.float64),
+        torch.tensor([400.0, 3.0], dtype=torch.float64)
+        * dp_degree
+        * (2 if use_ft_pg else 1),
     ]
 
     def dist_sum_tensor(value, mesh, *ft_pg):
@@ -311,7 +314,8 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
     microbatch = SimpleNamespace(
         labels=torch.arange(4),
         loss_token_counts=torch.tensor(4),
-        routing_token_counts=torch.tensor([4]),
+        # One of the four tokens is padding.
+        routing_token_counts=torch.tensor([3]),
         as_input_dict=lambda: {
             "positions": torch.arange(4),
             "padding_mask": torch.zeros(4, dtype=torch.bool),
@@ -336,12 +340,13 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
     )
     torch.testing.assert_close(
         forward_backward_args["global_routing_token_counts"],
-        torch.tensor([4 * dp_degree]),
+        torch.tensor([3 * dp_degree]),
     )
     trainer.metrics_processor.log_async.assert_called_once()
     _, logged_loss, *_ = trainer.metrics_processor.log_async.call_args.args
     assert logged_loss == (4.0 if dp_cp_enabled and not use_ft_pg else 2.0)
     assert trainer.metrics_processor.log_async.call_args.kwargs["num_flops"] == 400
+    assert trainer.metrics_processor.log_async.call_args.kwargs["num_tokens"] == 3
     reduces_flops = dp_cp_enabled and (dp_degree > 1 or use_ft_pg)
     logged_sum_calls = [
         call.args
