@@ -27,8 +27,14 @@ Configuration is provided by Python recipe functions. See
 """
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Literal, TYPE_CHECKING
 
+import torch
+
+if TYPE_CHECKING:
+    # Runtime import would be circular: torchtitan.distributed imports
+    # torchtitan.config.
+    from torchtitan.distributed.process_group_options import ProcessGroupOptions
 
 CommBackend = Literal["default", "fake", "real_pp_fake_spmd"]
 
@@ -153,6 +159,23 @@ class CommConfig:
     save_traces_file_prefix: str = "rank_"
     """Flight recorder trace files prefix"""
 
+    process_group_options: "dict[str, ProcessGroupOptions]" = field(
+        default_factory=dict
+    )
+    """Process-group options per mesh axis name, e.g.
+    ``{"dp_shard": NCCLProcessGroupOptions(min_ctas=16, max_ctas=16)}``; other
+    axes keep the backend's defaults. Raises for a name that is not a mesh axis,
+    for ``dp_shard`` under context parallelism (FSDP then uses the flattened
+    ``dp_shard`` x ``cp`` group, which a per-axis option does not reach), and
+    with ``parallelism.fsdp_enable_cpu_offloading`` (an axis override would drop
+    the CPU gloo backend of that axis)."""
+
+    sm_carveout: int = 0
+    """SMs that GEMMs leave free for communication kernels (0: off), set with
+    ``torch._C._set_sm_carveout_experimental``. Kernels that do not read the
+    setting ignore it; measured on cuBLAS bf16 matmuls and ``torch._grouped_mm``.
+    Requires a CUDA build; raises otherwise."""
+
     backend: CommBackend = "default"
     """Communication topology used for training or distributed debugging.
 
@@ -170,6 +193,15 @@ class CommConfig:
     to ``"fake"``; ``"real_pp_fake_spmd"`` uses physical ``RANK`` as its PP
     coordinate. See ``docs/debugging.md`` for launch examples and limitations.
     """
+
+    def __post_init__(self) -> None:
+        if self.process_group_options and self.backend != "default":
+            raise ValueError(
+                "comm.process_group_options requires comm.backend='default', "
+                f"got {self.backend!r}"
+            )
+        if self.sm_carveout and torch.version.cuda is None:
+            raise ValueError("comm.sm_carveout requires a CUDA build of PyTorch")
 
 
 @dataclass(kw_only=True, slots=True)
