@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.rl.actors.system import TrainerHandle
 from torchtitan.rl.controller.controller import Controller, ValidationConfig
 from torchtitan.rl.observability import metrics as m
@@ -53,9 +54,17 @@ class _Endpoint:
 
 
 def _controller(
-    events: list[str], *, on_push=None, on_pull=None, on_forward_backward=None
+    events: list[str],
+    *,
+    on_push=None,
+    on_pull=None,
+    on_forward_backward=None,
+    checkpointer: CheckpointManager.Config | None = None,
 ) -> Controller:
-    """A controller with only the state `_trainer_loop` reads; each actor call appends to `events`."""
+    """A controller with only the state `_trainer_loop` reads; each actor call appends to `events`.
+
+    `controller.resume_states` records the `resume_state` each optimizer step receives.
+    """
     version = 0
 
     async def forward_backward(*args):
@@ -64,10 +73,11 @@ def _controller(
             await on_forward_backward(version + 1)
         return _RankValues({"loss/mean": 1.0})
 
-    async def optim_step(**kwargs):
+    async def optim_step(*, resume_state, last_step):
         nonlocal version
         version += 1
         events.append(f"optim {version}")
+        controller.resume_states.append(resume_state)
         return _RankValues(SimpleNamespace(policy_version=version, metrics={}))
 
     async def push():
@@ -91,8 +101,10 @@ def _controller(
             max_offpolicy_steps=None,
             num_prompts_per_train_step=5,
             validation=ValidationConfig(),
-        )
+        ),
+        trainer=SimpleNamespace(checkpointer=checkpointer),
     )
+    controller.resume_states = []
     controller.start_step = 0
     controller._trainer_policy_version = 0
     controller._validation_tasks = []
@@ -122,7 +134,7 @@ def _controller(
     controller._rollouter = SimpleNamespace(
         sync_log_step=sync_log_step,
         commit_training_sample_ids=lambda group_ids: None,
-        state_dict=lambda: {},
+        state_dict=lambda: {"step": version + 1},
     )
     controller._group_buffer = SimpleNamespace(
         metrics=lambda: [], release_active_groups=release_active_groups
@@ -239,6 +251,35 @@ def test_push_time_is_logged_at_its_step_and_pull_time_one_step_late() -> None:
     assert first[GENERATOR_PULL_KEY].value.value == 0.0
     # Step 2 logs step 1's pull, which has run by then.
     assert second[GENERATOR_PULL_KEY].value.value > 0.0
+
+
+def test_resume_state_is_sent_only_on_checkpoint_steps() -> None:
+    """The resume state (dataloader + scored groups) rides the optimizer step call only on
+    the steps the trainer's checkpointer saves: the first step, every interval, the last step."""
+    controller = _controller(
+        [],
+        checkpointer=CheckpointManager.Config(
+            interval=3, enable_first_step_checkpoint=True
+        ),
+    )
+    _run(controller, num_training_steps=7)
+
+    assert controller.resume_states == [
+        {"step": 1},
+        None,
+        {"step": 3},
+        None,
+        None,
+        {"step": 6},
+        {"step": 7},
+    ]
+
+
+def test_no_resume_state_without_a_checkpointer() -> None:
+    controller = _controller([])
+    _run(controller, num_training_steps=2)
+
+    assert controller.resume_states == [None, None]
 
 
 def test_push_failure_fails_the_loop() -> None:

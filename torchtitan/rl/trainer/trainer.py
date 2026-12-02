@@ -373,9 +373,15 @@ class Trainer(Configurable):
 
     @sl.log_trace_span("optim_step")
     async def optim_step(
-        self, *, resume_state: dict[str, Any], last_step: bool = False
+        self, *, resume_state: dict[str, Any] | None, last_step: bool = False
     ) -> OptimizerStepOutput:
-        """Clip gradients, step optimizer + LR scheduler, return updated state."""
+        """Clip gradients, step optimizer + LR scheduler, return updated state.
+
+        Args:
+            resume_state: Controller state written with this step's checkpoint. The
+                controller sends it only on checkpoint steps and ``None`` otherwise.
+            last_step: Whether this is the final training step.
+        """
         # TODO: Accept optional optimizer params (e.g. learning rate)
         # to allow controller-owned schedules.
 
@@ -386,6 +392,15 @@ class Trainer(Configurable):
 
         grad_norm = engine.optim_step()
         self._mark_model_state_dict_ready_for_push()
+        checkpointer_config = self.config.checkpointer
+        # A checkpoint without this step's resume state would silently replay
+        # prompts that were already trained.
+        if checkpointer_config is not None and checkpointer_config.should_save(
+            self.policy_version, last_step=last_step
+        ):
+            assert (
+                resume_state is not None
+            ), f"checkpoint step {self.policy_version} received no resume_state"
         self._resume_state.value = resume_state
 
         # TODO: Move performance, LR, and auxiliary-loss reporting into a shared
