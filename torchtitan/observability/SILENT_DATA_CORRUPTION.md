@@ -71,14 +71,10 @@ Accelerator graphs currently require `sdc_replayer.num_replays=1`. Additional re
 would require restoring graph-owned gradient and optional-buffer storage
 without changing its captured addresses.
 
-Gradients and buffers with the `torch.sparse_coo` layout are coalesced before
-checksumming their stored indices and values in order. The checksum reuses a
-bounded set of positional weights across blocks of stored words. Coalescing
-combines duplicate coordinates without allocating a dense copy of the table.
-
-Dense tensors use the existing XOR-based `torch.hash_tensor` mode. This
-checksum is order-insensitive, so permutations and some repeated-value
-corruptions can collide today.
+Tensors with the `torch.sparse_coo` layout are coalesced before their indices and
+values are hashed separately, without a dense copy. Both layouts use the
+XOR-based `torch.hash_tensor` mode, so permutations and some repeated-value
+corruptions can collide.
 
 ## Failure reporting
 
