@@ -108,6 +108,7 @@ def test_vllm_sampler_patch_uses_trainer_ops(monkeypatch):
         "vllm.v1.worker",
         "vllm.v1.worker.gpu",
         "vllm.v1.worker.gpu.sample",
+        "vllm.v1.worker.gpu.sample.gumbel",
         "vllm.v1.worker.gpu.sample.logprob",
         "vllm.v1.worker.gpu.sample.prompt_logprob",
         "vllm.v1.worker.gpu.sample.states",
@@ -133,7 +134,8 @@ def test_vllm_sampler_patch_uses_trainer_ops(monkeypatch):
         modules[
             f"{sampler_package}.{name}"
         ].compute_token_logprobs = vllm_compute_token_logprobs
-    modules[f"{sampler_package}.states"].apply_temperature = vllm_apply_temperature
+    for name in ("gumbel", "states"):
+        modules[f"{sampler_package}.{name}"].apply_temperature = vllm_apply_temperature
 
     calls = []
     compute_logprobs = loss_module.compute_logprobs
@@ -210,5 +212,4 @@ def test_vllm_sampler_patch_covers_every_vllm_caller(monkeypatch):
         for name, original in originals.items()
         if vars(module).get(name) is original
     ]
-    # gumbel.py defines apply_temperature but never calls it.
-    assert unpatched == ["vllm.v1.worker.gpu.sample.gumbel.apply_temperature"]
+    assert unpatched == []
