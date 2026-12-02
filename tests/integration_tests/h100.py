@@ -27,9 +27,12 @@ from tests.integration_tests import IntegrationTestDefinition
 
 
 def llama3_debugmodel_dist_gemm_tp2() -> Trainer.Config:
-    config = llama3_debugmodel_dist_gemm(seq_len=2048)
-    config.parallelism.tensor_parallel_degree = 2
-    return config
+    return llama3_debugmodel_dist_gemm(
+        seq_len=2048,
+        parallelism=ParallelismConfig(
+            pipeline_parallel_schedule="Interleaved1F1B", tensor_parallel_degree=2
+        ),
+    )
 
 
 def llama3_debugmodel_fsdp_symm_mem() -> Trainer.Config:

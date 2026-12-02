@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Sequence
 
 from dataclasses import dataclass
@@ -31,12 +30,6 @@ from torchtitan.models.common.linear import (
 from torchtitan.models.common.linear.inplace_wgrad_accum import (
     reject_inplace_wgrad_accum,
 )
-
-
-logger = logging.getLogger(__name__)
-
-
-_WARNED_NO_TP = False
 
 
 def ensure_symm_mem_ops():
@@ -356,17 +349,6 @@ class AsyncLinearReduceScatter(torch.autograd.Function):
         return grad_x_shard_k, grad_w_shard_k, grad_bias, None, None
 
 
-def _warn_once_no_tp_overlap() -> None:
-    """Warn when async TP was selected but no multi-rank TP group is active."""
-    global _WARNED_NO_TP
-    if not _WARNED_NO_TP:
-        _WARNED_NO_TP = True
-        logger.warning(
-            "Async tensor parallelism was selected but tensor parallelism is not "
-            "active; running the synchronous linear implementation."
-        )
-
-
 def _tp_group_from_context() -> dist.ProcessGroup | None:
     """The TP process group from the current spmd_types mesh context, or None.
 
@@ -375,8 +357,10 @@ def _tp_group_from_context() -> dist.ProcessGroup | None:
     unavailable during ``__init__`` and ``parallelize`` -- and reading it here
     means these modules need no ``parallelize`` override and hold no group state.
 
-    None means "run the stock projection": either no mesh context or TP is degree
-    1, in which case there is no collective to fuse.
+    None means "run the stock projection": either no mesh context (outside an
+    SPMD region, where the synchronous projection runs no collective either) or
+    TP is degree 1. Training with async TP requires TP with sequence
+    parallelism; ``validate_model_training_config`` checks this at config time.
     """
     mesh = current_spmd_mesh()
     if mesh is None or "tp" not in (mesh.mesh_dim_names or ()):
@@ -403,10 +387,7 @@ class AsyncColumnParallelLinear(ColumnParallelLinear):
                 "AsyncColumnParallelLinear does not support converted linear modules"
             )
         tp_group = _tp_group_from_context()
-        if tp_group is None:
-            _warn_once_no_tp_overlap()
-            return super().forward(input)
-        if not spmd_dense_sp_enabled():
+        if tp_group is None or not spmd_dense_sp_enabled():
             # Without sequence parallelism (e.g. inside a vision encoder, see
             # disable_dense_sp) there is no sequence collective to overlap.
             return super().forward(input)
@@ -447,10 +428,7 @@ class AsyncRowParallelLinear(RowParallelLinear):
                 "AsyncRowParallelLinear does not support converted linear modules"
             )
         tp_group = _tp_group_from_context()
-        if tp_group is None:
-            _warn_once_no_tp_overlap()
-            return super().forward(input)
-        if not spmd_dense_sp_enabled():
+        if tp_group is None or not spmd_dense_sp_enabled():
             # Without sequence parallelism (e.g. inside a vision encoder, see
             # disable_dense_sp) there is no sequence collective to overlap.
             return super().forward(input)

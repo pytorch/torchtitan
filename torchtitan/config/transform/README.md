@@ -46,7 +46,8 @@ config = apply_transforms(
 ```
 
 Without a TP mesh, the synchronous projection classes behave as ordinary
-linear modules.
+linear modules. The asynchronous ones require tensor parallelism with sequence
+parallelism; the trainer config raises if they are used without it.
 
 The async TP transform matches projection owner classes exactly. It converts
 `ColumnParallelLinear` and `RowParallelLinear`, but leaves arbitrary subclasses

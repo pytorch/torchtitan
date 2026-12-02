@@ -255,7 +255,43 @@ def validate_model_training_config(
             "debug.spmd_typechecking."
         )
 
+    _validate_async_tensor_parallel(model, parallelism)
     validate_context_parallel(model, parallelism)
+
+
+def _validate_async_tensor_parallel(
+    model: "Module.Config", parallelism: "ParallelismConfig"
+) -> None:
+    """Async TP modules fuse TP sequence collectives, so require TP with SP."""
+    from torchtitan.models.base.module import Module
+    from torchtitan.models.common.linear.async_linear import (
+        AsyncColumnParallelLinear,
+        AsyncRowParallelLinear,
+        AsyncSharedInputProjections,
+        shared_input_projection_configs,
+    )
+
+    # A shared-input owner must declare plain projections for the fused gather.
+    shared = list(model.traverse(AsyncSharedInputProjections.Config))
+    for fqn, _, owner, _ in shared:
+        assert isinstance(owner, Module.Config)
+        shared_input_projection_configs(owner, fqn.rpartition(".")[0])
+
+    if parallelism.tensor_parallel_degree > 1 and parallelism.enable_sequence_parallel:
+        return
+    for fqn, _, _, _ in [
+        *model.traverse(AsyncColumnParallelLinear.Config),
+        *model.traverse(AsyncRowParallelLinear.Config),
+        *shared,
+    ]:
+        raise ValueError(
+            f"{fqn} uses async tensor parallelism, which requires "
+            "tensor_parallel_degree > 1 with sequence parallelism, got "
+            f"tensor_parallel_degree={parallelism.tensor_parallel_degree} and "
+            "enable_sequence_parallel="
+            f"{parallelism.enable_sequence_parallel}. Do not apply "
+            "AsyncTensorParallelTransform without them."
+        )
 
 
 def validate_context_parallel(

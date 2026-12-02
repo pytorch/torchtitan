@@ -729,6 +729,74 @@ class TestAsyncTensorParallelTransform(unittest.TestCase):
         self.assertFalse(model.layers[0].feed_forward.w2.inplace_wgrad_accum)
         self.assertFalse(model.layers[0].attention.qkv_linear.wqkv.inplace_wgrad_accum)
 
+    def test_training_config_requires_tp_with_sequence_parallelism(self):
+        # Async modules without TP used to warn and run the synchronous path.
+        from torchtitan.config import DebugConfig, TrainingConfig
+        from torchtitan.config.validation import validate_model_training_config
+
+        def validate(parallelism: ParallelismConfig) -> None:
+            validate_model_training_config(
+                model,
+                parallelism=parallelism,
+                training=TrainingConfig(disable_accelerator_graphs=True),
+                debug=DebugConfig(),
+                activation_remat=None,
+                max_num_documents=None,
+            )
+
+        model = AsyncTensorParallelTransform(
+            enable_sequence_parallel=True, disable_inplace_wgrad_accum=True
+        ).transform(self._model_config())
+        for parallelism in (
+            ParallelismConfig(),
+            ParallelismConfig(tensor_parallel_degree=2, enable_sequence_parallel=False),
+        ):
+            with self.assertRaisesRegex(ValueError, "uses async tensor parallelism"):
+                validate(parallelism)
+        validate(ParallelismConfig(tensor_parallel_degree=2))
+
+    def test_owner_that_gathers_itself_rejects_fused_gather(self):
+        # KimiDSAAttention's indexer reads the gathered input, so it keeps its
+        # own gather: the transform skips it, and placing the fused gather on it
+        # by hand would be silently ignored, so validation rejects it.
+        from torchtitan.config import DebugConfig, TrainingConfig
+        from torchtitan.config.validation import validate_model_training_config
+        from torchtitan.models.kimi_k3.dsa import KimiDSAAttention
+        from torchtitan.models.kimi_k3_1 import build_model_config
+
+        parallelism = ParallelismConfig(
+            tensor_parallel_degree=2, expert_parallel_degree=2
+        )
+        model = AsyncTensorParallelTransform(
+            enable_sequence_parallel=True, disable_inplace_wgrad_accum=True
+        ).transform(build_model_config("debugmodel", parallelism=parallelism))
+
+        def validate() -> None:
+            validate_model_training_config(
+                model,
+                parallelism=parallelism,
+                training=TrainingConfig(disable_accelerator_graphs=True),
+                debug=DebugConfig(),
+                activation_remat=None,
+                max_num_documents=None,
+            )
+
+        validate()
+        dsa_layers = [
+            layer
+            for layer in model.layers
+            if isinstance(layer.attention, KimiDSAAttention.Config)
+        ]
+        self.assertTrue(dsa_layers)
+        for layer in dsa_layers:
+            self.assertIs(
+                type(layer.attention.input_projections),
+                SharedInputProjections.Config,
+            )
+        dsa_layers[0].attention.input_projections = AsyncSharedInputProjections.Config()
+        with self.assertRaisesRegex(ValueError, "gathers its TP input itself"):
+            validate()
+
     def test_sequence_parallel_disabled_raises(self):
         with self.assertRaisesRegex(
             ValueError,
