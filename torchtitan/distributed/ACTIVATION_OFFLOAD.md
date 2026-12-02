@@ -129,33 +129,40 @@ through `block_overrides`, and is independent of where the tensor goes:
 Block inputs are never stored in FP8: the backward replay starts from them.
 
 ```python
-DefaultActivationRematConfig(
-    float8_regions=["feed_forward.w13.*", "moe.*.w13.*"],
-)
+# dense: the SwiGLU input
+DefaultActivationRematConfig(float8_regions=["feed_forward.w13.*"])
+
+# MoE: everything the preset retains; it recomputes the routed experts' w13
+DefaultActivationRematConfig(float8_regions=["*"])
 ```
 
 `pack` quantizes a whole storage once, like offloading copies a whole
-storage, into one uint8 buffer:
+storage:
 
 ```
-storage, n elements (any views)  ->  [ e4m3 data: ceil(n/128)*128 B | float32 scales: ceil(n/128)*4 B ]
+storage, n elements  ->  e4m3 data: ceil(n/128)*128 B  +  float32 scales: ceil(n/128)*4 B
 ```
+
+Offloading copies both into one pinned buffer.
 
 The bf16 storage is freed when the block's forward returns. The first
 `unpack` of a storage dequantizes it, and its other views share the result.
 FP8 on GPU needs no extra streams or pinned memory. The quantize and
-dequantize kernels are `torch.compile`d; on CUDA they need SM89 or newer
-(Triton has no `float8_e4m3fn` conversion before that), and `apply` raises
-on older GPUs. Only bf16 and fp16 tensors are stored in FP8; others are
-kept as they are: fp32 tensors such as the attention log-sum-exp (in FP8 it
-made a Llama 3 run diverge), integer routing data, and the MXFP8 inputs
-`MXFP8Linear` already saves. The first-forward summary lists the FP8 bytes
-per region.
+dequantize kernels are `torch.compile`d and need a CUDA GPU with SM89 or newer
+(Triton has no `float8_e4m3fn` conversion before that); `apply` raises on
+older GPUs, ROCm and other accelerators. Only bf16 and fp16 tensors are
+stored in FP8; others are kept as they are: fp32 tensors such as the
+attention log-sum-exp (in FP8 it made a Llama 3 run diverge), integer routing
+data, and the MXFP8 inputs `MXFP8Linear` already saves. The first-forward
+summary lists the FP8 bytes per region.
 
-FP8 storage changes numerics. As with offloading, the first save of a
-storage decides how all its saves are stored: if a region stored in FP8
-saves a fused QKV output, attention reads the FP8 copy of its q, k and v
-views too.
+FP8 storage changes numerics, so a region not in `float8_regions` never
+reads FP8 data. A storage is stored in FP8 only if its first save covers all
+of it: a slice of a fused buffer stays in its dtype, since quantizing would
+also read bytes no save covers. A later save of an FP8 storage by a region
+not in `float8_regions`, or with another dtype, raises a `ValueError` naming
+both regions. For example, `attention.wo.linear` saves the attention output
+that `attention.inner_attention` also saves: select both or neither.
 
 ## How it works
 

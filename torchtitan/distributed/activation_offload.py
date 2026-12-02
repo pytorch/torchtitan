@@ -69,6 +69,15 @@ _FLOAT8_DTYPE = torch.float8_e4m3fn
 _FLOAT8_SOURCE_DTYPES = (torch.bfloat16, torch.float16)
 
 
+def _covers_storage(tensor: torch.Tensor) -> bool:
+    order = sorted(range(tensor.dim()), key=tensor.stride, reverse=True)
+    return bool(
+        tensor.storage_offset() == 0
+        and tensor.nbytes == tensor.untyped_storage().nbytes()
+        and tensor.permute(order).is_contiguous()
+    )
+
+
 @torch.compile(dynamic=True)
 def _quantize_float8(
     flat: torch.Tensor, data: torch.Tensor, scales: torch.Tensor
@@ -80,9 +89,8 @@ def _quantize_float8(
         flat.float(), (0, num_blocks * _FLOAT8_BLOCK_SIZE - flat.numel())
     ).view(num_blocks, _FLOAT8_BLOCK_SIZE)
     block_scales = (
-        blocks.abs().amax(dim=1, keepdim=True).clamp_min(1e-12)
-        / torch.finfo(_FLOAT8_DTYPE).max
-    )
+        blocks.abs().amax(dim=1, keepdim=True) / torch.finfo(_FLOAT8_DTYPE).max
+    ).clamp_min(torch.finfo(torch.float32).tiny)
     data.copy_((blocks / block_scales).to(_FLOAT8_DTYPE).view(-1))
     scales.copy_(block_scales.view(-1))
 
@@ -206,6 +214,7 @@ class _Float8Encoding:
 
     dtype: torch.dtype
     numel: int
+    region: str
 
 
 @dataclass
@@ -389,9 +398,6 @@ class ActivationOffloader:
         # One stream per copy direction: one microbatch's offload and
         # another's reload can run at once (sharing host bandwidth, see
         # ACTIVATION_OFFLOAD.md), and a reload never queues behind an offload.
-        accelerator = torch.accelerator.current_accelerator()
-        assert accelerator is not None
-        self._device_type = accelerator.type
         offloads = remat_config.offloads_activations
         self._offload_stream = torch.cuda.Stream() if offloads else None
         self._reload_stream = torch.cuda.Stream() if offloads else None
@@ -627,7 +633,7 @@ class ActivationOffloader:
             "across transformer blocks"
         )
         kind = info.kind
-        if type(tensor) is not torch.Tensor or tensor.device.type != self._device_type:
+        if type(tensor) is not torch.Tensor or tensor.device.type != "cuda":
             # A subclass parameter (FSDP2's unsharded MXFP8 weight) is a weight,
             # not a retained activation: all its storages are parameter storages.
             if _storages(tensor).issubset(group.parameter_storages):
@@ -683,9 +689,22 @@ class ActivationOffloader:
         # often view the rest (e.g. q, k and v slices of a fused QKV output),
         # and only once all are offloaded does dropping the GPU copy free it.
         offloaded = group.storages.get(storage.data_ptr())
+        if offloaded is not None and offloaded.float8 is not None:
+            if not quantize or tensor.dtype != offloaded.float8.dtype:
+                raise ValueError(
+                    f"{group.module_fqn}: a storage that {offloaded.float8.region} "
+                    f"stores in FP8 is also saved by {region} as {tensor.dtype}, "
+                    "which would read the FP8 copy. Select both regions in "
+                    "float8_regions, or neither."
+                )
         if offloaded is None:
+            if quantize and not _covers_storage(tensor):
+                quantize = False
+                if not offload:
+                    group.kept_storages.add(storage_ptr)
+                    return self._skip(tensor, "FP8 save covers part of its storage")
             if quantize:
-                offloaded = self._quantize(storage, tensor.dtype, kind)
+                offloaded = self._quantize(storage, tensor.dtype, kind, region)
                 group.float8_storages.append(storage)
                 by_region = self.forward_stats.float8_bytes_by_region
                 by_region[region] = by_region.get(region, 0) + storage.nbytes()
@@ -729,6 +748,7 @@ class ActivationOffloader:
         storage: torch.UntypedStorage,
         dtype: torch.dtype,
         kind: remat.SavedTensorKind,
+        region: str,
     ) -> _OffloadedStorage:
         flat = torch.empty(0, dtype=dtype, device=storage.device).set_(storage)
         num_blocks = (flat.numel() + _FLOAT8_BLOCK_SIZE - 1) // _FLOAT8_BLOCK_SIZE
@@ -743,7 +763,7 @@ class ActivationOffloader:
             host_buffer=None,
             kind=kind,
             state=_State.ON_GPU,
-            float8=_Float8Encoding(dtype=dtype, numel=flat.numel()),
+            float8=_Float8Encoding(dtype=dtype, numel=flat.numel(), region=region),
             scales=scales,
             source=StorageWeakRef(storage),
         )

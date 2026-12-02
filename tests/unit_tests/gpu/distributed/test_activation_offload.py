@@ -127,31 +127,28 @@ class _FusedSlicesBlock(Module):
         return x_TD + out_TD
 
 
-class _FusedProjectionsBlock(Module):
-    """Two save regions that each project the slices of one fused buffer, like
-    q, k and v of a fused QKV projection. Once the first buffer is stored in
-    FP8, the second can land at its address."""
+class _SameSizeSavesBlock(Module):
+    """Two save regions that each save a new buffer of the same size. Once the
+    first is stored in FP8, the second can land at its address."""
 
     def __init__(self):
         super().__init__()
         self.weight_DD = torch.nn.Parameter(torch.randn(_DIM, _DIM) / _DIM)
 
-    def _fused_projections(self, x_TD: torch.Tensor) -> torch.Tensor:
-        q_TD, k_TD, v_TD = torch.cat([x_TD * 2, x_TD * 3, x_TD * 4], dim=1).split(
-            _DIM, dim=1
-        )
-        return q_TD @ self.weight_DD + k_TD @ self.weight_DD + v_TD @ self.weight_DD
+    def _projection(self, x_TD: torch.Tensor, scale: float) -> torch.Tensor:
+        return (x_TD * scale) @ self.weight_DD
 
     def forward(self, x_TD: torch.Tensor) -> torch.Tensor:
-        for name in ("first", "second"):
+        outs = []
+        for name, scale in (("first", 2.0), ("second", 3.0)):
             out_TD = remat.region(
-                self._fused_projections,
+                functools.partial(self._projection, scale=scale),
                 self.remat_region_name(name),
                 recompute=self.remat_should_recompute(name),
             )(x_TD)
             remat.recompute_needs_tensor(out_TD)
-            x_TD = x_TD + out_TD
-        return x_TD
+            outs.append(out_TD)
+        return x_TD + outs[0] + outs[1]
 
 
 class _ExpandedSaveBlock(Module):
@@ -642,7 +639,7 @@ class TestActivationOffload(unittest.TestCase):
     @unittest.skipUnless(has_cuda_capability(8, 9), "FP8 storage needs SM89+")
     def test_float8_storage_matches_within_tolerance(self):
         """FP8 storage is within 5% on GPU, and offloading it changes nothing."""
-        self.reference = _Model(_FusedProjectionsBlock).bfloat16()
+        self.reference = _Model(_SameSizeSavesBlock).bfloat16()
         self.inputs = [x_TD.bfloat16() for x_TD in self.inputs]
         configs = {
             "gpu": ActivationRematConfig(save_regions=["*"], float8_regions=["*"]),
@@ -661,7 +658,7 @@ class TestActivationOffload(unittest.TestCase):
                 self.assertEqual(
                     stats.float8_bytes_by_region,
                     dict.fromkeys(
-                        ["first", "second"], _NUM_LAYERS * 4 * activation_bytes
+                        ["first", "second"], _NUM_LAYERS * 2 * activation_bytes
                     ),
                 )
                 self.assertEqual(stats.still_resident_bytes, {})
@@ -674,18 +671,6 @@ class TestActivationOffload(unittest.TestCase):
         for e, a, b in zip(expected, actual["gpu"], actual["cpu"], strict=True):
             self.assertLess(((a - e).norm() / e.norm()).item(), 0.05)
             torch.testing.assert_close(b, a, rtol=0, atol=0)
-
-    @unittest.skipUnless(has_cuda_capability(8, 9), "FP8 storage needs SM89+")
-    def test_float8_storage_frees_its_source(self):
-        """Quantizing frees each source storage, leaving only its packed bytes."""
-        self.reference = _Model(_FusedSlicesBlock).bfloat16()
-        self.inputs = [x_TD.bfloat16() for x_TD in self.inputs]
-        saved, stats = self._forward_memory_saved(
-            ActivationRematConfig(save_regions=["*"], float8_regions=["*"])
-        )
-        quantized_bytes = _NUM_LAYERS * 5 * _NUM_TOKENS * _DIM * 2
-        self.assertEqual(saved, quantized_bytes - stats.float8_packed_bytes)
-        self.assertLess(stats.float8_packed_bytes, quantized_bytes * 0.52)
 
     def test_forward_frees_offloaded_block_inputs(self):
         saved, stats = self._forward_memory_saved(_full_remat_offloading_inputs())
