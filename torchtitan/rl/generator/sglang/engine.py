@@ -235,8 +235,6 @@ class SGLangEngine(GenerationEngine):
                 "SGLangEngine serves text prompts only; image prompts "
                 "(Controller.Config.vision_processor) need VLLMEngine."
             )
-        if parallelism.enable_sequence_parallel:
-            raise ValueError("SGLangEngine does not support sequence parallelism")
         if SGLANG_RETURN_ORIGINAL_LOGPROB:
             raise ValueError(
                 "SGLANG_RETURN_ORIGINAL_LOGPROB makes SGLang return logprobs before "
