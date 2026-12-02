@@ -21,7 +21,7 @@ import torch
 from torchtitan.rl.actors.system import TrainerHandle
 from torchtitan.rl.controller.controller import Controller, ValidationConfig
 from torchtitan.rl.observability import metrics as m
-from torchtitan.rl.rollout.rollout_group_store import RolloutGroupRef
+from torchtitan.rl.rollout.rollout_group_store import WorkerRolloutGroupRef
 from torchtitan.rl.rollout.types import RolloutTurnID
 from torchtitan.rl.trainer.batcher import TrainingBatchPlan
 
@@ -102,6 +102,7 @@ def _controller(
             num_prompts_per_train_step=5,
             validation=ValidationConfig(),
         ),
+        rollouter=SimpleNamespace(worker=SimpleNamespace(rdma_min_group_bytes=None)),
     )
     controller.start_step = 0
     controller._trainer_policy_version = 0
@@ -157,9 +158,9 @@ def _controller(
     return controller
 
 
-def _ref(group_id: int, *, num_rollouts: int) -> RolloutGroupRef:
+def _ref(group_id: int, *, num_rollouts: int) -> WorkerRolloutGroupRef:
     """A ref to a group of `num_rollouts` rollouts in a rollout worker (never read here)."""
-    return RolloutGroupRef(
+    return WorkerRolloutGroupRef(
         worker_rank=0, group_id=group_id, rollout_ids=tuple(range(num_rollouts))
     )
 

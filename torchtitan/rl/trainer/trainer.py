@@ -44,6 +44,11 @@ from torchtitan.rl.transport.model_state_dict import (
     TensorShard,
     TrainerSource,
 )
+from torchtitan.rl.transport.torch_transport_rdma import (
+    check_rdma_probes,
+    RDMAByteBuffers,
+    RDMAProbe,
+)
 from torchtitan.tools import utils
 from torchtitan.training_engine import TrainingEngine
 
@@ -274,6 +279,9 @@ class Trainer(Configurable):
         # Set by `start_prefetching` (during the previous step's optimizer step); the next
         # `forward_backward` trains on it.
         self._started_prefetcher: MicrobatchGroupPrefetcher | None = None
+        # Reads rollout groups kept in RDMA memory over torch transport; set on leaders by
+        # `check_rdma_probes` (`BaseRolloutWorker.Config.rdma_min_group_bytes`).
+        self._rdma_byte_buffers: RDMAByteBuffers | None = None
 
     @property
     def policy_version(self) -> int:
@@ -350,6 +358,20 @@ class Trainer(Configurable):
         )
         return out
 
+    async def check_rdma_probes(self, probes: list[RDMAProbe]) -> None:
+        """On a DP replica's leader, at setup when rollout groups go by RDMA: start this
+        leader's torch transport and read each rollout worker's probe (`check_rdma_probes`).
+
+        Raises:
+            ValueError: torch transport is unavailable, or a probe read failed; the message
+                names the hosts.
+        """
+        assert self._is_replica_leader and self._rdma_byte_buffers is None
+        self._rdma_byte_buffers = RDMAByteBuffers()
+        # The reads block; off the event loop, a read that hangs past the controller's timeout
+        # leaves this actor able to answer later calls (e.g. shutdown).
+        await asyncio.to_thread(check_rdma_probes, self._rdma_byte_buffers, probes)
+
     async def receive_rollout_workers(self, rollout_workers: list[Any]) -> None:
         """On a DP replica's leader, at setup: each rollout worker's handle, by rank
         (`RolloutWorkerPoolHandle.by_rank`), which the leader fetches its rollouts from."""
@@ -389,6 +411,7 @@ class Trainer(Configurable):
             training_sample_builder=self._training_sample_builder,
             microbatch_packer=self._microbatch_packer,
             rollout_workers=self._rollout_workers,
+            rdma_byte_buffers=self._rdma_byte_buffers,
         )
 
     @sl.log_trace_span("forward_backward")
@@ -482,6 +505,10 @@ class Trainer(Configurable):
             ),
             "timing/trainer/broadcast_microbatches/max": torch.tensor(
                 prefetcher.broadcast_s, device=engine.device
+            ),
+            # Bytes read by RDMA; 0 when every group is fetched by endpoint call.
+            "trainer/rdma_read_bytes/max": torch.tensor(
+                float(prefetcher.read_bytes), device=engine.device
             ),
         }
         metrics.update(

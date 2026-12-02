@@ -26,6 +26,7 @@ from torchtitan.rl.actors.monarch.rdma_object import MonarchRDMAObject
 from torchtitan.rl.rollout.rollout_group_store import RolloutGroupRef
 from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
 from torchtitan.rl.rollout.types import RolloutGroup, RolloutGroupMetadata
+from torchtitan.rl.transport.torch_transport_rdma import RDMAProbe
 
 
 class RolloutWorkerActor(Actor):
@@ -115,6 +116,10 @@ class RolloutWorkerActor(Actor):
     @concurrent_endpoint
     async def close(self) -> None:
         self._worker.close()
+
+    @concurrent_endpoint
+    async def make_rdma_probe(self) -> RDMAProbe:
+        return self._worker.make_rdma_probe()
 
     @concurrent_endpoint
     async def sync_log_step(self, step: int) -> None:

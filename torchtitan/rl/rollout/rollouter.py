@@ -43,6 +43,7 @@ from torchtitan.rl.rollout.types import (
     RolloutTurnID,
 )
 from torchtitan.rl.transport.rdma_object import RDMAImageFiles, RegisterRDMAObject
+from torchtitan.rl.transport.torch_transport_rdma import RDMAByteBuffers, RDMAProbe
 from torchtitan.tools.garbage_collector import GarbageCollector
 
 if TYPE_CHECKING:
@@ -241,7 +242,7 @@ class Rollouter(Configurable):
     @property
     def worker_handles_by_rank(self) -> list[Any]:
         """Each rollout worker's own handle, by rank (`RolloutWorkerPoolHandle.by_rank`): what a
-        trainer DP replica leader fetches a `RolloutGroupRef`'s rollouts from."""
+        trainer DP replica leader fetches a `WorkerRolloutGroupRef`'s rollouts from."""
         assert self._worker_handles_by_rank is not None
         return self._worker_handles_by_rank
 
@@ -288,9 +289,14 @@ class Rollouter(Configurable):
 
     def release_groups(self, group_ids: list[int]) -> None:
         """Tell every rollout worker that these groups are released: the worker that keeps each
-        one drops it. One-way, not awaited."""
+        one drops it (a registered buffer goes back to its pool). One-way, not awaited."""
         assert self._worker_actors is not None
         self._worker_actors.release_groups.broadcast(group_ids)
+
+    async def make_rdma_probes(self) -> list[RDMAProbe]:
+        """One probe buffer per rollout worker (`check_rdma_probes`)."""
+        assert self._worker_actors is not None
+        return list((await self._worker_actors.make_rdma_probe.call()).values())
 
     async def run_group_rollouts(
         self,
@@ -429,11 +435,40 @@ class BaseRolloutWorker(Configurable, ABC):
         hosts with ibverbs, reading broke even with sending at ~2 MB per file, was ~2x faster
         from 5 MB, and 2-6x slower below 1 MB (e.g. Geometry3K's ~15 KB files)."""
 
+        rdma_min_group_bytes: int | None = None
+        """Keep each training group whose turn arrays and distinct image files hold at least
+        this many bytes in one registered buffer in this worker (`rl/transport/rdma_rollout_group.py`), so each trainer DP replica
+        leader reads the rollouts it trains on over torch transport (NIXL) instead of fetching
+        them with an endpoint call. The worker keeps the buffer until the weight pull after the
+        step that trains the group, then reuses it for a later group:
+            None (default): every training group stays here as Python objects, and each leader
+                fetches its rollouts (`WorkerRolloutGroupRef`).
+            e.g. 1 << 20: groups of >= 1 MiB by RDMA, smaller ones fetched.
+        Use it for groups of MBs: score-centering top-k logprobs at long completions (k=32:
+        17 MB per 16-rollout group at 4K tokens), routed experts, or images. Keep small groups
+        fetched: a leader reads every group of its column before its first microbatch, and
+        reading all of alphabet sort's small groups by RDMA (256 per step, 2.5 MB per leader)
+        took 116 ms instead of 71 ms fetched; ~1 MiB is a reasonable threshold.
+        Needs NIXL (`nixl==1.5.0` and `nixl-cu13`, installed by `scripts/install_rl_env.sh`) in
+        every rollout worker and trainer DP replica leader, whatever
+        `ModelStateDictTransport.Config.backend` is: the two are separate transports. Setup reads
+        a probe from each worker on each leader and raises if a read fails or does not finish.
+        Each process with a torch transport keeps one CPU core busy: NIXL's progress thread polls
+        without sleeping (0.99 cores while idle, with the pinned 1.5.0 and with 1.5.2).
+        A worker's pool never shrinks, because a NIXL reader keeps stale sections of
+        unregistered buffers. A group reuses the smallest
+        free buffer that fits, so the pool grows only when no free buffer is large enough."""
+
         def __post_init__(self) -> None:
             if self.rdma_min_image_bytes is not None and self.rdma_min_image_bytes < 1:
                 raise ValueError(
                     "rdma_min_image_bytes must be None or >= 1 (RDMABuffer rejects empty "
                     f"buffers), got {self.rdma_min_image_bytes}"
+                )
+            if self.rdma_min_group_bytes is not None and self.rdma_min_group_bytes < 1:
+                raise ValueError(
+                    "rdma_min_group_bytes must be None or >= 1, got "
+                    f"{self.rdma_min_group_bytes}"
                 )
 
     def __init__(
@@ -449,6 +484,7 @@ class BaseRolloutWorker(Configurable, ABC):
             )
         self._rdma_min_image_bytes = config.rdma_min_image_bytes
         self._register_rdma_object = register_rdma_object
+        self._rdma_min_group_bytes = config.rdma_min_group_bytes
         # Created in start_group_store, which gets this worker's rank.
         self._group_store: RolloutGroupStore
         self.rubric: Rubric = config.rubric.build()
@@ -518,7 +554,13 @@ class BaseRolloutWorker(Configurable, ABC):
         """Start keeping the training groups this worker runs. `worker_rank` (this worker's rank
         in its pool) goes into each group's ref, so a trainer DP replica leader knows which
         worker to read the group from."""
-        self._group_store = RolloutGroupStore(worker_rank=worker_rank)
+        self._group_store = RolloutGroupStore(
+            worker_rank=worker_rank,
+            rdma_byte_buffers=(
+                RDMAByteBuffers() if self._rdma_min_group_bytes is not None else None
+            ),
+            rdma_min_group_bytes=self._rdma_min_group_bytes,
+        )
 
     def keep_group(
         self, group: RolloutGroup, *, is_validation: bool
@@ -541,9 +583,12 @@ class BaseRolloutWorker(Configurable, ABC):
         ]
 
     def release_groups(self, group_ids: list[int]) -> None:
-        """Drop the released groups kept here; the controller sends every worker the same ids,
-        so the others are ignored."""
+        """Drop the released groups kept here (a registered buffer goes back to its pool); the
+        controller sends every worker the same ids, so the others are ignored."""
         self._group_store.release(group_ids)
+
+    def make_rdma_probe(self) -> RDMAProbe:
+        return self._group_store.make_rdma_probe()
 
     def start_process_metrics(self) -> None:
         """Start measuring this process's event-loop lag and thread-pool lag."""

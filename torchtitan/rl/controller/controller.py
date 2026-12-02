@@ -155,6 +155,7 @@ from torchtitan.rl.trainer.microbatch_group_prefetcher import ReplicaColumn
 from torchtitan.rl.trainer.trainer import Trainer
 from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
 from torchtitan.rl.transport.rdma_object import RDMAPrompt
+from torchtitan.rl.transport.torch_transport_rdma import RDMAProbe
 from torchtitan.tools.garbage_collector import GarbageCollector
 
 logger = logging.getLogger(__name__)
@@ -332,6 +333,44 @@ def _default_actor_system_config() -> ActorSystem.Config:
     from torchtitan.rl.actors.monarch.system import MonarchActorSystem
 
     return MonarchActorSystem.Config()
+
+
+# A leader reads every rollout worker's probe at once, so a read that hangs fails within NIXL's
+# 30 s read timeout; this also covers connecting to every worker first. A fabric that hangs
+# instead of failing (e.g. a wrong UCX_NET_DEVICES) must still fail setup.
+_RDMA_PROBE_TIMEOUT_S = 60.0
+
+
+async def check_rdma_probes_on_leaders(
+    leaders: list[Any],
+    probes: list[RDMAProbe],
+    *,
+    timeout_s: float = _RDMA_PROBE_TIMEOUT_S,
+) -> None:
+    """Have every trainer DP replica leader read every rollout worker's probe
+    (`Trainer.check_rdma_probes`), so a broken RDMA path fails at setup, not in the first step.
+
+    Raises:
+        ValueError: a leader did not finish within ``timeout_s``. A leader whose read fails
+            raises its own ``ValueError`` naming the hosts.
+    """
+
+    async def check(dp_rank: int, leader: Any) -> None:
+        try:
+            await asyncio.wait_for(leader.check_rdma_probes.call_one(probes), timeout_s)
+        except TimeoutError:
+            hosts = sorted({probe.host for probe in probes})
+            raise ValueError(
+                f"The trainer DP replica leader of DP rank {dp_rank} did not finish reading the "
+                f"rollout worker probes from {hosts} over torch transport within {timeout_s:g} s. "
+                "Check UCX_TLS and UCX_NET_DEVICES, or set "
+                "BaseRolloutWorker.Config.rdma_min_group_bytes=None to fetch rollout groups with "
+                "endpoint calls instead."
+            ) from None
+
+    await asyncio.gather(
+        *(check(dp_rank, leader) for dp_rank, leader in enumerate(leaders))
+    )
 
 
 class Controller(Configurable):
@@ -874,6 +913,21 @@ class Controller(Configurable):
                     )
                     for leader in self.trainer.leader_by_dp_rank
                 )
+            )
+
+        if config.rollouter.worker.rdma_min_group_bytes is not None:
+            # Each trainer DP replica leader reads one probe from each rollout worker, so a host
+            # whose RDMA reads fail raises here instead of in the first step.
+            with sl.log_trace_span("rdma_group_probe"):
+                probes = await self._rollouter.make_rdma_probes()
+                await check_rdma_probes_on_leaders(
+                    self.trainer.leader_by_dp_rank, probes
+                )
+            logger.info(
+                "Rollout groups of >= %d bytes stay in the rollout workers' registered memory; "
+                "trainer DP replica leaders read them over torch transport (UCX_TLS=%s)",
+                config.rollouter.worker.rdma_min_group_bytes,
+                os.environ.get("UCX_TLS"),
             )
 
         if config.model_state_dict_transport is not None:
