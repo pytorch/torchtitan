@@ -11,7 +11,10 @@ import torch
 from torch.optim import Adam
 
 from torchtitan.components.optimizer import OptimizersContainer
-from torchtitan.components.optimizer.lr_scheduler import LRSchedulersContainer
+from torchtitan.components.optimizer.lr_scheduler import (
+    LRSchedulersContainer,
+    PowerLRSchedulersContainer,
+)
 from torchtitan.config import ConfigManager
 
 
@@ -315,3 +318,71 @@ class TestLRScheduler(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _lm_engine_power(n, *, a, b, c, lr, warmup):
+    """lm-engine ``PowerScheduler._lr_lambda`` at its step ``n``."""
+    power = lambda x: min(1, a / lr * (x * c) ** b)  # noqa: E731
+    if n <= warmup:
+        return power(warmup) * n / warmup
+    return power(n)
+
+
+def _power_lrs(config, *, lrs, steps):
+    params = [torch.nn.Parameter(torch.zeros(1)) for _ in lrs]
+    optimizer = Adam([{"params": [p], "lr": lr} for p, lr in zip(params, lrs)])
+    scheduler = config.build(optimizers=[optimizer], training_steps=steps)
+    history = []
+    for _ in range(steps):
+        history.append([group["lr"] for group in optimizer.param_groups])
+        optimizer.step()
+        scheduler.step()
+    return history
+
+
+class TestPowerLRScheduler(unittest.TestCase):
+    def test_matches_lm_engine_power_schedule(self):
+        # A tiny c so the power law falls below the peak within the run.
+        a, b, c, lr, warmup, steps = 4.0, -0.51, 1000, 1e-2, 5, 200
+        config = PowerLRSchedulersContainer.Config(
+            warmup_steps=warmup, power_scale=a, power_exponent=b, tokens_per_step=c
+        )
+        history = _power_lrs(config, lrs=[lr, lr / 4], steps=steps)
+        for step, (peak_group, other_group) in enumerate(history):
+            # torchtitan's step k is lm-engine's step k + 1.
+            expected = lr * _lm_engine_power(
+                step + 1, a=a, b=b, c=c, lr=lr, warmup=warmup
+            )
+            self.assertAlmostEqual(peak_group, expected, places=12)
+            # Every param group scales by the same factor.
+            self.assertAlmostEqual(other_group, peak_group / 4, places=12)
+        self.assertLess(history[-1][0], lr)
+
+    def test_exponential_decay_runs_from_power_value_to_min_lr(self):
+        a, b, c, lr, steps = 4.0, -0.51, 1000, 1e-2, 100
+        config = PowerLRSchedulersContainer.Config(
+            warmup_steps=5,
+            power_scale=a,
+            power_exponent=b,
+            tokens_per_step=c,
+            decay_ratio=0.2,
+            min_lr_factor=0.1,
+        )
+        history = [lrs[0] for lrs in _power_lrs(config, lrs=[lr], steps=steps)]
+        decay_start = 80
+        # Continuous at the switch, monotone through the decay, ends at the floor.
+        start = lr * _lm_engine_power(decay_start, a=a, b=b, c=c, lr=lr, warmup=5)
+        self.assertAlmostEqual(history[decay_start - 1], start, places=12)
+        decay = history[decay_start - 1 :]
+        self.assertTrue(all(x > y for x, y in zip(decay, decay[1:])))
+        self.assertAlmostEqual(history[-1], 0.1 * lr, places=12)
+
+    def test_config_validation(self):
+        with self.assertRaises(ValueError):
+            PowerLRSchedulersContainer.Config(
+                warmup_steps=5, power_scale=4.0, power_exponent=0.5, tokens_per_step=1
+            )
+        with self.assertRaises(ValueError):
+            PowerLRSchedulersContainer.Config(
+                warmup_steps=0, power_scale=4.0, tokens_per_step=1
+            )

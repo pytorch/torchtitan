@@ -72,7 +72,7 @@ class MegatronDataLoader(BaseDataLoader):
 
     @dataclass(kw_only=True, slots=True)
     class Config(BaseDataLoader.Config):
-        data_paths: Annotated[list[str], tyro.conf.Suppress]
+        data_paths: list[str]
         """Megatron dataset prefixes (``<prefix>.bin`` / ``<prefix>.idx``); an
         ``msc://`` prefix reads through the multi-storage client."""
 
@@ -85,7 +85,7 @@ class MegatronDataLoader(BaseDataLoader):
         index cache key, so changing it (e.g. a different step count) gives a
         different sample order."""
 
-        data_weights: Annotated[list[float] | None, tyro.conf.Suppress] = None
+        data_weights: list[float] | None = None
         """Sampling weight per prefix (BlendedDataset); None concatenates the
         datasets in proportion to their size (ConcatenatedDataset)."""
 
@@ -96,7 +96,7 @@ class MegatronDataLoader(BaseDataLoader):
             Literal["train", "valid", "test"], tyro.conf.Suppress
         ] = "train"
 
-        data_cache_path: Annotated[str | None, tyro.conf.Suppress] = None
+        data_cache_path: str | None = None
         """Where the index cache is written; defaults to ``<prefix>/cache``."""
 
         node_uses_local_storage: Annotated[bool, tyro.conf.Suppress] = False

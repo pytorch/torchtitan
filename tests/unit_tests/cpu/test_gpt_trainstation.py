@@ -11,18 +11,42 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
+from torchtitan.config import ConfigManager
 
 from torchtitan.models.common.attention import GQAttention
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.gpt_trainstation import gpt_trainstation_configs
 from torchtitan.models.gpt_trainstation.config_registry import (
     dist_muon_optimizer,
+    gpt_trainstation_130m,
+    gpt_trainstation_2b,
     gpt_trainstation_debugmodel,
     gpt_trainstation_debugmodel_megatron,
     mup_adamw_optimizer,
 )
+from torchtitan.models.gpt_trainstation.trainer import GptTrainstationTrainer
+from torchtitan.trainer import Trainer
 
 _SEQ_LEN = 64
+
+
+def _fake_trainer_init(tokenizer_vocab_size: int):
+    """Stand-in for Trainer.__init__ that only builds a tokenizer stub."""
+
+    class _Tokenizer:
+        def get_vocab_size(self) -> int:
+            return tokenizer_vocab_size
+
+    def init(self, config):
+        self.tokenizer = _Tokenizer()
+
+    return init
+
+
+def _parse_130m(*extra: str):
+    return ConfigManager().parse_args(
+        ["--module", "gpt_trainstation", "--config", "gpt_trainstation_130m", *extra]
+    )
 
 
 class _CausalAttention(nn.Module):
@@ -332,3 +356,111 @@ def test_debugmodel_megatron_feeds_model(tmp_path) -> None:
     loss = F.cross_entropy(logits.float(), batch["labels"])
     assert torch.isfinite(loss)
     loss.backward()
+
+
+def test_130m_size_and_forward() -> None:
+    torch.manual_seed(0)
+    build_config, _ = gpt_trainstation_configs["130m"]
+    config = build_config(
+        "flex", seq_len=_SEQ_LEN, initializer_range=0.02, attention_multiplier=None
+    )
+    assert len(config.layers) == 24
+    assert all(layer.moe is None for layer in config.layers)
+    model = _build_for_cpu(config)
+
+    # The embedding is tied to the LM head, so it is counted once.
+    assert model.tok_embeddings.weight is model.lm_head.weight
+    num_params = sum(p.numel() for p in model.parameters())
+    num_embedding = model.tok_embeddings.weight.numel()
+    assert 125e6 < num_params - num_embedding < 135e6
+
+    tokens = torch.randint(0, config.vocab_size, (_SEQ_LEN,))
+    logits = model(tokens, torch.arange(_SEQ_LEN), None)
+    assert logits.shape == (_SEQ_LEN, config.vocab_size)
+    assert torch.isfinite(logits).all()
+
+
+def test_130m_trainer_config_matches_lm_engine_mup() -> None:
+    config = gpt_trainstation_130m()
+    model = config.model_spec.model
+    assert model.enable_weight_tying
+    assert model.tok_embeddings.param_init["weight"].keywords["std"] == 0.02
+
+    scheduler = config.lr_scheduler
+    assert scheduler.tokens_per_step == config.training.num_tokens_per_train_step
+
+
+def test_130m_mup_cli_overrides_rebuild_model_and_optimizer(monkeypatch) -> None:
+    config = _parse_130m(
+        "--mup.m_width", "4",
+        "--mup.m_emb", "None",
+        "--mup.m_residual", "0.5",
+        "--mup.attention_multiplier", "0.02",
+        "--mup.lr", "5e-3",
+    )  # fmt: skip
+    assert isinstance(config, GptTrainstationTrainer.Config)
+
+    # Only the rebuild before Trainer.__init__ is under test.
+    monkeypatch.setattr(Trainer, "__init__", _fake_trainer_init(128148))
+    GptTrainstationTrainer(config)
+
+    model = config.model_spec.model
+    layer = model.layers[0]
+    assert (model.m_width, model.m_emb) == (4.0, None)
+    assert layer.m_residual == 0.5
+    assert layer.attention.attention_multiplier == 0.02
+    # Registry default init std; m_width still divides the hidden init and lr.
+    assert model.tok_embeddings.param_init["weight"].keywords["std"] == 0.02
+    wo_std = layer.attention.wo.param_init["weight"].keywords["std"]
+    assert wo_std == pytest.approx(0.02 / 2 / (2 * len(model.layers)) ** 0.5)
+    kwargs = [g.optimizer_kwargs for g in config.optimizer.param_groups]
+    assert [k["lr"] for k in kwargs] == pytest.approx([5e-3, 5e-3, 5e-3 / 4])
+    assert all(k["eps"] == 1e-10 for k in kwargs)
+    # No --vocab_size: the dense default, already a multiple of 128.
+    assert model.vocab_size == 128256
+
+
+def test_130m_vocab_size_cli_pads_and_rebuilds(monkeypatch) -> None:
+    config = _parse_130m("--vocab_size", "100000")
+    monkeypatch.setattr(Trainer, "__init__", _fake_trainer_init(99000))
+    GptTrainstationTrainer(config)
+
+    padded = 100096  # next multiple of 128
+    model = config.model_spec.model
+    assert model.vocab_size == padded
+    assert model.tok_embeddings.num_embeddings == padded
+    assert model.lm_head.out_features == padded
+    assert config.loss.loss_fn.global_vocab_size == padded
+
+
+def test_130m_vocab_size_smaller_than_tokenizer_raises(monkeypatch) -> None:
+    config = _parse_130m("--vocab_size", "1000")
+    monkeypatch.setattr(Trainer, "__init__", _fake_trainer_init(128148))
+    with pytest.raises(ValueError, match="smaller than the tokenizer"):
+        GptTrainstationTrainer(config)
+
+
+def test_2b_size_and_standard_parametrization(monkeypatch) -> None:
+    # flex_flash (FA4) checks for a Hopper or Blackwell GPU at config time.
+    monkeypatch.setattr(
+        "torchtitan.tools.utils.has_cuda_capability", lambda major, minor: True
+    )
+    config = gpt_trainstation_2b().model_spec.model
+    inner_attention = config.layers[0].attention.inner_attention
+    assert inner_attention.kernel_options == {"BACKEND": "FLASH"}
+    assert len(config.layers) == 32
+    assert config.m_width is None and config.m_emb is None
+    layer = config.layers[0]
+    assert layer.moe is None and layer.m_residual is None
+    assert layer.attention.n_heads == 20 and layer.attention.n_kv_heads == 5
+    # Normal init: std 0.02, divided by sqrt(2 * 32) for out projections.
+    assert config.tok_embeddings.param_init["weight"].keywords["std"] == 0.02
+    assert layer.attention.wo.param_init["weight"].keywords["std"] == 0.02 / 8
+    assert layer.feed_forward.w2.param_init["weight"].keywords["std"] == 0.02 / 8
+
+    with torch.device("meta"):
+        model = config.build()
+    assert model.tok_embeddings.weight is model.lm_head.weight
+    num_params = sum(p.numel() for p in model.parameters())
+    num_embedding = model.tok_embeddings.weight.numel()
+    assert 2.2e9 < num_params - num_embedding < 2.25e9

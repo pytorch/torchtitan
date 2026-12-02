@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from .lr_scheduler import LRSchedulersContainer
+from .lr_scheduler import LRSchedulersContainer, PowerLRSchedulersContainer
 from .optimizer import (
     default_adamw,
     OptimizersContainer,
@@ -15,6 +15,7 @@ from .optimizer import (
 
 __all__ = [
     "LRSchedulersContainer",
+    "PowerLRSchedulersContainer",
     "OptimizersContainer",
     "ParamGroupConfig",
     "default_adamw",

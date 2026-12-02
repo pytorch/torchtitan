@@ -9,8 +9,9 @@ import logging
 import math
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
+import tyro
 from torch.distributed.checkpoint.stateful import Stateful
 from torch.optim.lr_scheduler import LambdaLR, LRScheduler
 from torchtitan.config import Configurable
@@ -22,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "LRSchedulersContainer",
+    "PowerLRSchedulersContainer",
 ]
 
 
@@ -248,3 +250,110 @@ class LRSchedulersContainer(Stateful, Configurable):
             scheduler.last_epoch = last_epoch
             scheduler._step_count = last_epoch + 1
             scheduler._last_lr = scheduler.get_lr()
+
+
+def _power_with_exponential_decay(
+    current_step: int,
+    *,
+    warmup_steps: int,
+    decay_start_step: int | None,
+    total_steps: int,
+    power_scale_over_lr: float,
+    power_exponent: float,
+    tokens_per_step: int,
+    min_lr_factor: float,
+) -> float:
+    """LR factor of lm-engine's ``power`` schedule, with an optional final
+    exponential decay (lm-engine's ``exponential`` schedule).
+
+    ``power(n) = min(1, power_scale / lr * (n * tokens_per_step) ** power_exponent)``,
+    i.e. the LR is ``min(lr, a * tokens_seen ** b)``. Warmup is linear up to
+    ``power(warmup_steps)``. The decay goes from ``power(decay_start_step)`` to
+    ``min_lr_factor`` along lm-engine's exponential curve.
+    """
+    # 0-indexed step; n is the number of optimizer steps taken after this one.
+    n = current_step + 1
+
+    def power(num_steps: int) -> float:
+        tokens_seen = num_steps * tokens_per_step
+        return min(1.0, power_scale_over_lr * tokens_seen**power_exponent)
+
+    if n <= warmup_steps:
+        return power(warmup_steps) * n / warmup_steps
+    if decay_start_step is None or n <= decay_start_step:
+        return power(n)
+
+    start = power(decay_start_step)
+    num_decay_steps = total_steps - decay_start_step
+    progress = min(n - decay_start_step, num_decay_steps)
+    e = math.e
+    return (start - min_lr_factor) * e / (e - 1) * math.exp(
+        -progress / num_decay_steps
+    ) + (min_lr_factor * e - start) / (e - 1)
+
+
+class PowerLRSchedulersContainer(LRSchedulersContainer):
+    """lm-engine's power-law LR schedule (``lr_decay_style: power``).
+
+    The LR is ``min(lr, a * tokens_seen ** b)``: flat at the peak until the
+    power law drops below it, then decaying with the number of tokens seen
+    (https://arxiv.org/abs/2408.13359). With ``decay_ratio`` set, the last
+    ``decay_ratio`` of the steps instead decay exponentially to
+    ``min_lr_factor``, as lm-engine's ``exponential`` schedule does in a final
+    phase. ``decay_type`` does not apply.
+
+    ``a`` is taken relative to the largest base LR across param groups (the
+    peak; lm-engine uses param group 0, which is the peak-LR group under muP),
+    so every group scales by the same factor.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(LRSchedulersContainer.Config):
+        power_scale: Annotated[float, tyro.conf.Suppress]
+        """lm-engine ``a``: by convention 4 x the global batch size in samples."""
+
+        power_exponent: Annotated[float, tyro.conf.Suppress] = -0.51
+        """lm-engine ``b``."""
+
+        tokens_per_step: Annotated[int, tyro.conf.Suppress]
+        """lm-engine ``c``: global batch size in tokens
+        (``training.num_tokens_per_train_step``)."""
+
+        def __post_init__(self) -> None:
+            if self.power_scale <= 0:
+                raise ValueError("power_scale must be positive")
+            if self.power_exponent >= 0:
+                raise ValueError("power_exponent must be negative")
+            if self.tokens_per_step <= 0:
+                raise ValueError("tokens_per_step must be positive")
+            if self.warmup_steps <= 0:
+                raise ValueError("the power schedule needs warmup_steps > 0")
+
+        # pyrefly: ignore [bad-override]
+        def build(self, *, optimizers, training_steps):
+            total_steps = (
+                self.total_steps if self.total_steps is not None else training_steps
+            )
+            warmup_steps = min(self.warmup_steps, total_steps)
+            decay_start_step = None
+            if self.decay_ratio is not None:
+                decay_start_step = total_steps - round(total_steps * self.decay_ratio)
+                if decay_start_step < warmup_steps:
+                    raise ValueError(
+                        f"warmup ({warmup_steps}) overlaps the decay phase, which "
+                        f"starts at step {decay_start_step}"
+                    )
+            peak_lr = max(
+                group["lr"] for optimizer in optimizers for group in optimizer.param_groups
+            )
+            lr_lambda = functools.partial(
+                _power_with_exponential_decay,
+                warmup_steps=warmup_steps,
+                decay_start_step=decay_start_step,
+                total_steps=total_steps,
+                power_scale_over_lr=self.power_scale / peak_lr,
+                power_exponent=self.power_exponent,
+                tokens_per_step=self.tokens_per_step,
+                min_lr_factor=self.min_lr_factor,
+            )
+            return PowerLRSchedulersContainer(optimizers, lr_lambda)

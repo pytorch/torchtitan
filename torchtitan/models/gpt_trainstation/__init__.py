@@ -4,16 +4,21 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""GptTrainstation: one GQA decoder mixing dense MLP and MoE layers, for test coverage.
+"""GptTrainstation: a GQA decoder with muP, mixing dense MLP and MoE layers.
 
-Every layer uses GQA (CosSin RoPE, QK norm). The debug flavor repeats a
-four-layer FFN pattern so that every pipeline stage of a 2-stage split sees
-every FFN type:
+Every layer uses GQA (CosSin RoPE, QK norm). Flavors:
+
+``debugmodel`` repeats a four-layer FFN pattern so that every pipeline stage of
+a 2-stage split sees every FFN type:
 
     layer % 4 == 0: dense MLP
     layer % 4 == 1: MoE, softmax router, routed experts only
     layer % 4 == 2: MoE, sigmoid router, shared experts, aux loss
     layer % 4 == 3: dense MLP
+
+``130m`` is a dense 24-layer model with about 130M non-embedding parameters.
+``2b`` is a dense 32-layer model with about 2.2B non-embedding parameters,
+without muP.
 """
 
 import math
@@ -65,6 +70,9 @@ __all__ = [
 _NORM_INIT = {"weight": nn.init.ones_}
 _EPS = 1e-6
 
+# The deepseek-v4-d1 tokenizer's 128,148 ids padded to a multiple of 128.
+DENSE_VOCAB_SIZE = 128256
+
 
 @dataclass(kw_only=True, slots=True)
 class MuPConfig:
@@ -82,7 +90,7 @@ class MuPConfig:
 
 
 # Arbitrary (untuned) values; the debug model only needs muP exercised.
-_DEBUG_MUP = MuPConfig(m_width=2.0, m_emb=12.0, m_residual=0.22)
+_DEBUG_MUP = MuPConfig(m_width=2, m_emb=12, m_residual=0.22)
 
 
 def _normal_init(std: float) -> dict[str, Callable]:
@@ -115,6 +123,55 @@ def _experts_init(
         "w2_EDF": out_proj_init["weight"],
         "w3_EFD": hidden_init["weight"],
     }
+
+
+def _mup_inits(
+    *, initializer_range: float, mup: MuPConfig | None, n_layers: int
+) -> tuple[dict[str, Callable], dict[str, Callable]]:
+    """lm-engine "mup" init, or its "normal" init when ``mup`` is None.
+
+    Both are plain normal (not truncated). Returns ``(hidden_init,
+    out_proj_init)``: hidden matrices use std ``initializer_range /
+    sqrt(m_width)`` (``initializer_range`` without muP), and output projections
+    (attention wo, FFN and expert down projections) additionally divide by
+    ``sqrt(2 * n_layers)``. The embedding and LM head use std
+    ``initializer_range`` (see ``_model_config``).
+    """
+    hidden_std = initializer_range
+    if mup is not None:
+        hidden_std /= math.sqrt(mup.m_width)
+    out_proj_std = hidden_std / math.sqrt(2 * n_layers)
+    return _normal_init(hidden_std), _normal_init(out_proj_std)
+
+
+def _model_config(
+    *,
+    dim: int,
+    vocab_size: int,
+    layers: list[GptTrainstationTransformerBlock.Config],
+    mup: MuPConfig | None,
+    initializer_range: float,
+    enable_weight_tying: bool = False,
+) -> GptTrainstationModel.Config:
+    return GptTrainstationModel.Config(
+        dim=dim,
+        vocab_size=vocab_size,
+        tok_embeddings=Embedding.Config(
+            num_embeddings=vocab_size,
+            embedding_dim=dim,
+            param_init={"weight": partial(nn.init.normal_, std=initializer_range)},
+        ),
+        norm=_norm(dim),
+        lm_head=Linear.Config(
+            in_features=dim,
+            out_features=vocab_size,
+            param_init=_normal_init(initializer_range),
+        ),
+        layers=layers,
+        m_emb=mup.m_emb if mup is not None else None,
+        m_width=mup.m_width if mup is not None else None,
+        enable_weight_tying=enable_weight_tying,
+    )
 
 
 def _norm(dim: int) -> RMSNorm.Config:
@@ -194,13 +251,9 @@ def _debugmodel(
 
     inner_attention = get_attention_config(attn_backend)
     rope = CosSinRoPE.Config(dim=head_dim, max_context_length=seq_len, theta=1000000.0)
-    # lm-engine "mup" init (plain normal, not truncated): the embedding and LM
-    # head use std initializer_range, hidden matrices initializer_range /
-    # sqrt(m_width), and output projections (attention wo, FFN and expert down
-    # projections) additionally divide by sqrt(2 * n_layers).
-    hidden_std = initializer_range / math.sqrt(_DEBUG_MUP.m_width)
-    hidden_init = _normal_init(hidden_std)
-    out_proj_init = _normal_init(hidden_std / math.sqrt(2 * n_layers))
+    hidden_init, out_proj_init = _mup_inits(
+        initializer_range=initializer_range, mup=_DEBUG_MUP, n_layers=n_layers
+    )
 
     layers = []
     for layer_id in range(n_layers):
@@ -251,28 +304,130 @@ def _debugmodel(
             )
         )
 
-    return GptTrainstationModel.Config(
+    return _model_config(
         dim=dim,
         vocab_size=vocab_size,
-        tok_embeddings=Embedding.Config(
-            num_embeddings=vocab_size,
-            embedding_dim=dim,
-            param_init={"weight": partial(nn.init.normal_, std=initializer_range)},
-        ),
-        norm=_norm(dim),
-        lm_head=Linear.Config(
-            in_features=dim,
-            out_features=vocab_size,
-            param_init=_normal_init(initializer_range),
-        ),
         layers=layers,
-        m_emb=_DEBUG_MUP.m_emb,
-        m_width=_DEBUG_MUP.m_width,
+        mup=_DEBUG_MUP,
+        initializer_range=initializer_range,
     )
+
+
+def _dense(
+    attn_backend: str,
+    moe_comm_backend: str = "standard",
+    non_blocking_capacity_factor: float | None = None,
+    *,
+    seq_len: int,
+    initializer_range: float,
+    attention_multiplier: float | None,
+    dim: int,
+    n_layers: int,
+    n_heads: int,
+    n_kv_heads: int,
+    head_dim: int,
+    hidden_dim: int,
+    mup: MuPConfig | None,
+    vocab_size: int = DENSE_VOCAB_SIZE,
+) -> GptTrainstationModel.Config:
+    """Dense model sized for the deepseek-v4-d1 tokenizer.
+
+    ``mup=None`` builds a standard-parametrization model (no muP multipliers,
+    lm-engine's "normal" init). The embedding is tied to the LM head. The
+    default vocab is the tokenizer's 128,148 ids padded to a multiple of 128.
+    """
+    if moe_comm_backend != "standard" or non_blocking_capacity_factor is not None:
+        raise ValueError(
+            "Dense flavors have no MoE layers; moe_comm_backend and "
+            "non_blocking_capacity_factor do not apply."
+        )
+    inner_attention = get_attention_config(attn_backend)
+    rope = CosSinRoPE.Config(dim=head_dim, max_context_length=seq_len, theta=1000000.0)
+    hidden_init, out_proj_init = _mup_inits(
+        initializer_range=initializer_range, mup=mup, n_layers=n_layers
+    )
+
+    layers = [
+        GptTrainstationTransformerBlock.Config(
+            attention=make_gqa_config(
+                dim=dim,
+                n_heads=n_heads,
+                n_kv_heads=n_kv_heads,
+                head_dim=head_dim,
+                wqkv_param_init=hidden_init,
+                wo_param_init=out_proj_init,
+                inner_attention=inner_attention,
+                rope=rope,
+                qk_norm=_norm(head_dim),
+                attention_multiplier=attention_multiplier,
+            ),
+            attention_norm=_norm(dim),
+            ffn_norm=_norm(dim),
+            feed_forward=_ffn(
+                dim=dim,
+                hidden_dim=hidden_dim,
+                hidden_init=hidden_init,
+                out_proj_init=out_proj_init,
+            ),
+            moe=None,
+            m_residual=mup.m_residual if mup is not None else None,
+        )
+        for _ in range(n_layers)
+    ]
+
+    return _model_config(
+        dim=dim,
+        vocab_size=vocab_size,
+        layers=layers,
+        mup=mup,
+        initializer_range=initializer_range,
+        enable_weight_tying=True,
+    )
+
+
+# 24 layers: 129.8M non-embedding params plus an 82.1M tied embedding.
+_dense_130m = partial(
+    _dense,
+    dim=640,
+    n_layers=24,
+    n_heads=10,
+    n_kv_heads=5,
+    head_dim=64,
+    hidden_dim=2176,
+    mup=None,
+)
+
+# 32 layers: 2.22B non-embedding params plus a 328.3M tied embedding. Standard
+# parametrization (no muP).
+_dense_2b = partial(
+    _dense,
+    dim=2560,
+    n_layers=32,
+    n_heads=20,
+    n_kv_heads=5,
+    head_dim=128,
+    hidden_dim=6912,
+    mup=None,
+)
+
+
+_dense_7b = partial(
+    _dense,
+    dim=4096,
+    n_layers=40,
+    n_heads=32,
+    n_kv_heads=8,
+    head_dim=128,
+    hidden_dim=11008,
+    mup=None,
+)
 
 
 gpt_trainstation_configs = {
     "debugmodel": (_debugmodel, 4096),
+    "130m": (_dense_130m, 4096),
+    "2b": (_dense_2b, 4096),
+    "7b": (_dense_7b, 4096),
 }
 
 
@@ -291,8 +446,17 @@ def model_registry(
     non_blocking_capacity_factor: float | None = None,
     initializer_range: float = 0.02,
     attention_multiplier: float | None = None,
+    mup_override: MuPConfig | None = None,
+    vocab_size: int | None = None,
     converters: list[ModelConfigConverter.Config] | None = None,
 ) -> ModelSpec:
+    """Build a flavor's ModelSpec.
+
+    ``mup_override`` replaces a dense flavor's built-in muP multipliers; ``None``
+    keeps the flavor's own (which is no muP for ``2b`` and ``7b``).
+    ``vocab_size`` replaces a dense flavor's vocab size, used as given (no
+    padding); ``None`` keeps ``DENSE_VOCAB_SIZE``.
+    """
     get_config, max_context_len = gpt_trainstation_configs[flavor]
     context_len = seq_len or max_context_len
     if context_len > max_context_len:
@@ -300,6 +464,13 @@ def model_registry(
             f"Requested seq_len {context_len} exceeds max context length "
             f"{max_context_len} for flavor {flavor}"
         )
+    dense_overrides = {}
+    if mup_override is not None:
+        dense_overrides["mup"] = mup_override
+    if vocab_size is not None:
+        dense_overrides["vocab_size"] = vocab_size
+    if dense_overrides and flavor == "debugmodel":
+        raise ValueError("mup_override and vocab_size apply only to the dense flavors.")
     config = get_config(
         attn_backend=attn_backend,
         moe_comm_backend=moe_comm_backend,
@@ -307,6 +478,7 @@ def model_registry(
         seq_len=context_len,
         initializer_range=initializer_range,
         attention_multiplier=attention_multiplier,
+        **dense_overrides,
     )
     if converters is not None:
         validate_converter_compatibility(converters)
