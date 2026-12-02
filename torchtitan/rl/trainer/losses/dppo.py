@@ -53,7 +53,8 @@ class DPPOLoss(PolicyGradientLoss):
 
         max_ratio: float = 5.0
         """Truncate the detached ratio ``p / p_gen`` at this value. Unlike a PPO clip, a
-        truncated token keeps its gradient, scaled by ``max_ratio``."""
+        truncated token keeps its gradient, scaled by ``max_ratio``. 5 is the DPPO paper's
+        default (App. E)."""
 
         def __post_init__(self) -> None:
             if self.divergence_threshold <= 0 or self.max_ratio < 1:
