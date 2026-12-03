@@ -39,6 +39,7 @@ from torchtitan.distributed.flex_shard import (
     ComputeLayout,
     dist_muon as dist_muon_module,
     Owned,
+    PYTORCH_MUON_KERNELS,
 )
 from torchtitan.distributed.flex_shard._optimizer_reshard_schedule import (
     _RedistributionBucketPlan,
@@ -46,6 +47,9 @@ from torchtitan.distributed.flex_shard._optimizer_reshard_schedule import (
 from torchtitan.distributed.flex_shard.dist_muon import (
     _adjust_muon_learning_rate,
     DistMuon,
+)
+from torchtitan.distributed.flex_shard.kernels.cuda.triton import (
+    cuda_triton_muon_kernels,
 )
 from torchtitan.distributed.parallelism_context import ParallelismContext
 
@@ -148,10 +152,18 @@ class TestDistMuon(DTensorTestBase):
         torch.testing.assert_close(output_tensor, expected)
 
     @parametrize("block_sizes", [(4,), (4, 2)])
+    @parametrize("kernel_backend", ["pytorch", "cuda_triton"])
     @with_comms(eager_init=True)
     def test_matches_plain_muon_across_flat_checkpoint(
-        self, block_sizes: tuple[int, ...]
+        self,
+        block_sizes: tuple[int, ...],
+        kernel_backend: Literal["pytorch", "cuda_triton"],
     ):
+        kernels = (
+            cuda_triton_muon_kernels()
+            if kernel_backend == "cuda_triton"
+            else PYTORCH_MUON_KERNELS
+        )
         lr = 0.03
         num_repeats = 3
         matrix_row_sizes = block_sizes * num_repeats
@@ -215,10 +227,17 @@ class TestDistMuon(DTensorTestBase):
                 momentum=0.8,
                 nesterov=True,
                 ns_steps=ns_steps,
+                kernels=kernels,
             )
 
+        # Each rank owns 2 * 513 elements, exercising multiple Triton blocks and a tail.
+        num_columns = 513
         redistributed_value = (
-            torch.arange(12, device=device).reshape(4, 3).float().div_(10).add_(1)
+            torch.arange(4 * num_columns, device=device)
+            .reshape(4, num_columns)
+            .float()
+            .div_(10)
+            .add_(1)
         )
         local_blocks_value = (
             torch.arange(12, 12 + num_rows * 3, device=device)
@@ -328,7 +347,10 @@ class TestDistMuon(DTensorTestBase):
             )
 
         first_redistributed_grad = (
-            torch.arange(1, 13, device=device).reshape(4, 3).float().div_(17)
+            torch.arange(1, 4 * num_columns + 1, device=device)
+            .reshape(4, num_columns)
+            .float()
+            .div_(17)
         )
         first_local_blocks_grad = (
             torch.arange(13, 13 + num_rows * 3, device=device)
@@ -354,6 +376,9 @@ class TestDistMuon(DTensorTestBase):
         )
         init_optim_state(resumed_optimizer)
         load_flat_optim_state_dict(resumed_optimizer, flat_state_dict)
+        lr *= 0.5
+        resumed_optimizer.param_groups[0]["lr"] = lr
+        reference_optimizer.param_groups[0]["lr"] = lr
 
         second_redistributed_grad = first_redistributed_grad.flip(0).contiguous()
         second_local_blocks_grad = first_local_blocks_grad.flip(0).contiguous()

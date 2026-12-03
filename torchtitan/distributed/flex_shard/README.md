@@ -102,6 +102,24 @@ provide the first TorchTitan integration. Their shared optimizer configuration:
 The same construction can be used by Kimi-family, Kimi-VL, and Moonlight
 recipes.
 
+## Custom local kernels
+
+`DistMuon` defaults to reference PyTorch ops (`PYTORCH_MUON_KERNELS`). Opt into
+the CUDA Triton elementwise kernels (`momentum_` and `decay_and_update_`) by
+passing a `MuonKernels` bundle at construction time:
+
+```python
+from torchtitan.distributed.flex_shard.kernels.cuda.triton import (
+    cuda_triton_muon_kernels,
+)
+
+DistMuon.Config(..., kernels=cuda_triton_muon_kernels())
+```
+
+Standalone `flex_shard.DistMuon` accepts the same `kernels=...` argument. The
+CUDA Triton bundle requires CUDA FP32 or BF16 parameter storage and preserves
+eager rounding. Newton-Schulz and redistribution remain in PyTorch.
+
 ## Package boundary
 
 FlexShard currently lives in TorchTitan while its API matures. We intend to
