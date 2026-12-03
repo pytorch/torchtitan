@@ -12,11 +12,11 @@ import asyncio
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from torchtitan.config import Configurable
 from torchtitan.observability import structured_logger as sl
-from torchtitan.rl.actors.system import ServiceHandle
+from torchtitan.rl.actors.system import GeneratorIncarnation, ServiceHandle
 from torchtitan.rl.routing.strategies import (
     RoutingStrategy,
     StickySessionRoutingStrategy,
@@ -38,11 +38,18 @@ class _GeneratorHandle(RoutingCandidate):
     """Rank-0 handle of the same generator. Used for calls that only rank 0 needs
     to run."""
 
+    generator: GeneratorIncarnation
+    """Which generator, and which of its restarts, this handle reaches."""
+
     reserved_load: int = 0
     """Number of in-flight generate calls reserved on this generator."""
 
     draining: bool = False
     """True while the generator drains for a model state dict load (hot_swap=False only)."""
+
+    state: Literal["healthy", "joining", "dead"] = "healthy"
+    """``"joining"`` from a restart until its first successful pull: it gets router calls but no turns and
+    doesn't count as healthy. ``"dead"`` once a failure took it out of routing: it gets neither."""
 
 
 class InterGeneratorRouter(Configurable):
@@ -110,17 +117,31 @@ class InterGeneratorRouter(Configurable):
         config: Config,
         *,
         generators: Sequence[ServiceHandle],
+        min_healthy_generators: int | None,
     ):
         self._config = config
+        # ``GeneratorFaultTolerance.Config.min_healthy_generators``, or None: any generator failure fails the run.
+        self._min_healthy_generators = min_healthy_generators
         self._generators = [
-            _GeneratorHandle(actor=generator.all_ranks, rank0_actor=generator.rank0)
-            for generator in generators
+            _GeneratorHandle(
+                actor=handle.all_ranks,
+                rank0_actor=handle.rank0,
+                generator=GeneratorIncarnation(index, 0),
+            )
+            for index, handle in enumerate(generators)
         ]
         if not self._generators:
             raise ValueError("InterGeneratorRouter requires at least one generator")
 
         self._strategy = config.strategy.build()
         self._reservations: dict[str, _GeneratorHandle] = {}
+        # Each generator ``_mark_failed`` took out of routing, and each engine loop error once too few
+        # generators remain healthy, until ``next_failed_generator`` returns or raises it.
+        self._failed_generators: asyncio.Queue[
+            GeneratorIncarnation | Exception
+        ] = asyncio.Queue()
+        # Watch each generator's engine loop until ``close_generators``.
+        self._engine_loop_watches: list[asyncio.Task[None]] = []
 
     def reserve(self, request_id: str, *, routing_session_id: str | None) -> Any:
         """Pick a generator for one generate call, reserve one load unit on it, and
@@ -131,16 +152,19 @@ class InterGeneratorRouter(Configurable):
 
         routing_ctx = RoutingContext(session_id=routing_session_id)
         pinned = self._strategy.pinned_candidate(routing_ctx)
-        if pinned is not None and pinned.draining:
+        if pinned is not None and pinned.state == "healthy" and pinned.draining:
             # Stay on the draining generator, which queues the turn until its load is
             # applied; the strategy would re-pin the session just because it drains.
             h = pinned
         else:
+            healthy = [g for g in self._generators if g.state == "healthy"]
+            if not healthy:
+                raise RuntimeError("No healthy generator is left to route to")
             # Prefer generators that aren't draining: a draining one holds new work
             # back, which its reserved load doesn't reflect. All of them drain
             # together at the start of a load, so then use any.
-            candidates = [g for g in self._generators if not g.draining]
-            h = self._strategy.choose(routing_ctx, candidates or self._generators)
+            candidates = [g for g in healthy if not g.draining]
+            h = self._strategy.choose(routing_ctx, candidates or healthy)
         # TODO: one load unit per call ignores the request's size, the KV that sessions
         #   hold between turns (vLLM reports only running requests' KV), and tokens
         #   generated so far. Reserve by a token or KV estimate, ideally refreshed from
@@ -151,64 +175,108 @@ class InterGeneratorRouter(Configurable):
         #   return the generator index and have callers keep the handle list.
         return h.rank0_actor
 
-    def release_reservation(self, request_id: str) -> None:
-        """Free the load unit ``reserve`` placed for ``request_id``. Routing
-        bookkeeping only; unlike ``release_session``, it doesn't call a generator."""
-        self._reservations.pop(request_id).reserved_load -= 1
+    def release_reservation(
+        self, request_id: str, *, unavailable_error: BaseException | None = None
+    ) -> bool:
+        """Free the load unit ``reserve`` placed for ``request_id``, calling no generator, and return whether its
+        generator is out of routing, where ``unavailable_error`` puts it with ``min_healthy_generators`` set."""
+        h = self._reservations.pop(request_id)
+        h.reserved_load -= 1
+        if (
+            unavailable_error is not None
+            and self._min_healthy_generators is not None
+            and h.state != "dead"
+        ):
+            # This turn takes the generator out of routing, so log its error once as the reason.
+            logger.error(
+                f"Generator {h.generator.index} failed request {request_id}",
+                exc_info=unavailable_error,
+            )
+            self._mark_failed(h)
+        return h.state == "dead"
 
-    async def _fanout(
-        self,
-        method: str,
-        *args,
-        return_exceptions: bool = False,
-        **kwargs,
-    ) -> list[Any | BaseException]:
-        """Call ``method`` on every generator concurrently and gather results.
+    def report_failure(self, generator: GeneratorIncarnation) -> bool:
+        """Take ``generator`` out of routing for a failure outside a router call, such as its process dying, and
+        return whether training goes on. A report from a replaced or still restarting incarnation changes nothing."""
+        h = self._generators[generator.index]
+        if h.generator != generator:
+            return self._enough_healthy()
+        # Router code calls ``_mark_failed``: on the router actor, this name is the endpoint.
+        return self._mark_failed(h)
 
-        Args:
-            method: Actor endpoint name to call on every generator.
-            *args: Positional arguments forwarded to each call.
-            return_exceptions: If False (default), the first exception
-                propagates immediately; if True, each call's exception is
-                returned in the list instead of raised. Either way, a failure
-                never cancels the other calls.
-            **kwargs: Keyword arguments forwarded to each call.
+    def _mark_failed(self, h: _GeneratorHandle) -> bool:
+        """With ``min_healthy_generators`` set, take ``h`` out of routing for good, as a restart rejoins with a new
+        handle. Returns whether enough generators stay healthy to keep training, never with None."""
+        if self._min_healthy_generators is not None and h.state != "dead":
+            h.state = "dead"
+            self._failed_generators.put_nowait(h.generator)
+            num_healthy = sum(g.state == "healthy" for g in self._generators)
+            logger.warning(
+                f"Generator {h.generator.index} left routing, {num_healthy} of {len(self._generators)} "
+                "generators remain healthy"
+            )
+        return self._enough_healthy()
 
-        Returns:
-            One entry per generator, in order: its result, or its exception when
-            ``return_exceptions`` is True.
-        """
-        return await asyncio.gather(
-            *[getattr(h.actor, method).call(*args, **kwargs) for h in self._generators],
-            return_exceptions=return_exceptions,
+    def _enough_healthy(self) -> bool:
+        """Whether at least ``min_healthy_generators`` generators are healthy, always False with None."""
+        minimum = self._min_healthy_generators
+        return (
+            minimum is not None
+            and sum(h.state == "healthy" for h in self._generators) >= minimum
         )
 
-    async def wait_engine_loop(self) -> None:
-        """Wait for every generator rank's engine loop; raise on the first one that crashes.
+    async def _fanout(self, method: str, *args, **kwargs) -> None:
+        """Call ``method`` on every generator not dead concurrently. A failed call raises, or with
+        ``min_healthy_generators`` set, takes its generator out of routing and raises once fewer remain."""
 
-        ``call()`` returns only once every rank of a mesh has replied, but when one rank's
-        engine loop crashes, its TP peers stay blocked in collectives and may not reply until
-        those time out. ``stream()`` yields each rank's reply as it arrives, so the first
-        crash raises at once.
-        """
+        async def call(h: _GeneratorHandle) -> None:
+            try:
+                await getattr(h.actor, method).call(*args, **kwargs)
+            except Exception:
+                logger.exception(f"Generator {h.generator.index} {method} failed")
+                if not self._mark_failed(h):
+                    raise
 
-        async def wait(generator: _GeneratorHandle) -> None:
-            for reply in generator.actor.wait_engine_loop.stream():
+        await asyncio.gather(*(call(h) for h in self._generators if h.state != "dead"))
+
+    async def _watch_engine_loop(self, h: _GeneratorHandle) -> None:
+        """Report ``h``'s engine loop crash or exit through ``_mark_failed``, and queue the error for
+        ``next_failed_generator`` once too few generators remain, which without a minimum is every time."""
+        index = h.generator.index
+        try:
+            # ``stream()`` yields each rank's reply as it arrives, so a crash counts while its TP peers block.
+            for reply in h.actor.wait_engine_loop.stream():
                 await reply
+            raise RuntimeError(f"Generator {index}'s engine loop exited")
+        except Exception as error:
+            logger.exception(f"Generator {index} wait_engine_loop failed")
+            if not self._mark_failed(h):
+                self._failed_generators.put_nowait(error)
 
-        await asyncio.gather(*(wait(generator) for generator in self._generators))
+    async def next_failed_generator(self) -> GeneratorIncarnation:
+        """Wait until a generator leaves routing and return it. Raises an engine loop error queued once
+        too few generators remained, which without a minimum is every one."""
+        failed = await self._failed_generators.get()
+        if isinstance(failed, Exception):
+            raise failed
+        return failed
 
-    async def pull_model_state_dict(self, policy_version: int) -> None:
-        """Pull the given policy version's state dict into every generator.
+    async def pull_model_state_dict(
+        self, policy_version: int
+    ) -> list[GeneratorIncarnation]:
+        """Pull the given policy version's state dict into every generator not dead, and route to each
+        joining generator once its pull succeeds, so a restart takes turns only with the trainer's weights.
 
-        Once every pull ends, raises a ``RuntimeError`` naming each generator whose pull
-        failed, after logging each failure.
+        Once every pull ends, raises a ``RuntimeError`` naming each generator whose pull failed, after
+        logging each failure. With ``min_healthy_generators`` set, a generator whose pull failed leaves
+        routing instead, and this raises only once fewer remain. Otherwise returns those generators.
+        They may still read the trainer's staging buffer, so stop them before the next push.
 
         Args:
             policy_version: Trainer policy version whose state dict to pull.
         """
 
-        async def _pull_one(index: int, h: _GeneratorHandle) -> None:
+        async def _pull_one(h: _GeneratorHandle) -> None:
             try:
                 # Transfer over RDMA while the generator remains available. A no-op
                 # with model_state_dict_load_mode="gpu_fetch", where the load does it.
@@ -224,9 +292,15 @@ class InterGeneratorRouter(Configurable):
             except Exception:
                 # Log now, so a slow or stuck generator can't delay or hide this failure.
                 logger.exception(
-                    f"Generator {index} failed to load policy version {policy_version}"
+                    f"Generator {h.generator.index} failed to load policy version {policy_version}"
                 )
+                self._mark_failed(h)
                 raise
+            if h.state == "joining":
+                h.state = "healthy"
+                logger.info(
+                    f"Generator {h.generator.index} rejoined routing at policy version {policy_version}"
+                )
 
         # Start the pulls in parallel. Technically we could do rolling sync to
         # maintain availability during model state dict loads, but that's not a priority
@@ -234,44 +308,69 @@ class InterGeneratorRouter(Configurable):
         # TODO(perf): stagger the per-generator fetches when num_generators is large so they don't
         #   all read the trainer's CPU-staged weights at once -- bounds trainer host RAM. Matters for
         #   big models / many generators, not at small scale.
-        results = await asyncio.gather(
-            *[_pull_one(index, h) for index, h in enumerate(self._generators)],
+        pulled = [h for h in self._generators if h.state != "dead"]
+        outcomes = await asyncio.gather(
+            *[_pull_one(h) for h in pulled],
             return_exceptions=True,
         )
+        results = dict(zip((h.generator for h in pulled), outcomes, strict=True))
         failed = [
-            index
-            for index, result in enumerate(results)
+            generator
+            for generator, result in results.items()
             if isinstance(result, BaseException)
         ]
-        # TODO: once the router tracks generator health, report the failed generators there. A failed
-        #   generator may still be reading the trainer's staging buffer, so stop it before the next push.
-        if failed:
+        if failed and not self._enough_healthy():
             raise RuntimeError(
-                f"Generators {failed} failed to load policy version {policy_version}"
+                f"Generators {[generator.index for generator in failed]} failed to load "
+                f"policy version {policy_version}"
             ) from results[failed[0]]
+        return failed
 
     async def start_engine_loop(self) -> None:
-        """Start the engine loop on every rank of every generator."""
+        """Start the engine loop on every rank of every generator, then watch each healthy one."""
         await self._fanout("start_engine_loop")
+        self._engine_loop_watches = [
+            asyncio.create_task(self._watch_engine_loop(h))
+            for h in self._generators
+            if h.state != "dead"
+        ]
+
+    async def join_generator(
+        self, generator: GeneratorIncarnation, handle: ServiceHandle
+    ) -> None:
+        """Start the engine loop of ``generator``, a restart of one that left routing, and route to it once
+        its first pull succeeds. Its engine loop runs before any pull, as at startup."""
+        h = _GeneratorHandle(
+            actor=handle.all_ranks,
+            rank0_actor=handle.rank0,
+            generator=generator,
+            state="joining",
+        )
+        await h.actor.start_engine_loop.call()
+        assert self._generators[generator.index].state == "dead"
+        self._generators[generator.index] = h
+        self._engine_loop_watches.append(
+            asyncio.create_task(self._watch_engine_loop(h))
+        )
 
     async def sync_log_step(self, step: int) -> None:
-        """Set the step counter in this process and in every generator rank."""
+        """Set the step counter in this process and in every generator rank not dead."""
         sl.set_step(step)
         await self._fanout("sync_log_step", step)
 
     async def release_session(self, routing_session_id: str) -> None:
         """Forget a routing session after its rollout's last generation call, and tell its
-        generator to release the session's held KV."""
+        generator, if not dead, to release the session's held KV."""
         pinned = self._strategy.pinned_candidate(
             RoutingContext(session_id=routing_session_id)
         )
         self._strategy.release_session(routing_session_id)
         # Without a pin (non-sticky routing), `release_groups` frees the held KV at group end.
-        if pinned is not None:
+        if pinned is not None and pinned.state != "dead":
             await pinned.rank0_actor.release_sessions.call_one([routing_session_id])
 
     async def release_groups(self, group_ids: list[int]) -> None:
-        """Tell every generator that these rollout groups are finished."""
+        """Tell every generator not dead that these rollout groups are finished."""
         # TODO: evaluate if we need this group-level release, since we already release
         # at the end of every rollout. Two things only this release does today:
         #   - forget the weight version each group first ran under. The group's later requests are
@@ -280,6 +379,17 @@ class InterGeneratorRouter(Configurable):
         #   - free the held KV under non-sticky routing (see `release_session`).
         await self._fanout("release_groups", group_ids)
 
-    async def close_generators(self) -> list[Any | BaseException]:
-        """Close every generator, returning each one's result or exception."""
-        return await self._fanout("close", return_exceptions=True)
+    async def close_generators(self) -> dict[int, Any | BaseException]:
+        """Stop watching the engine loops, then close every generator not dead, returning each one's
+        result or exception by its index."""
+        for watch in self._engine_loop_watches:
+            watch.cancel()
+        await asyncio.gather(*self._engine_loop_watches, return_exceptions=True)
+        closed = [
+            index for index, h in enumerate(self._generators) if h.state != "dead"
+        ]
+        results = await asyncio.gather(
+            *[self._generators[index].actor.close.call() for index in closed],
+            return_exceptions=True,
+        )
+        return dict(zip(closed, results, strict=True))
