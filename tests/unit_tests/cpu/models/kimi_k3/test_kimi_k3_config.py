@@ -29,6 +29,7 @@ def test_kimi_k3_enables_attention_residual_local_compile() -> None:
         "attention_residual",
         "attn_output_gate",
         "mla_kv",
+        "indexer_teacher",
     ]
 
 
