@@ -293,9 +293,10 @@ class FluxModel(BaseModel):
         precision: PrecisionConfig,
         parallelism: ParallelismConfig,
     ) -> None:
-        if parallelism.fsdp_unshard_in_current_stream:
+        if parallelism.storage_sharding.unshard_in_current_stream:
             raise ValueError(
-                "parallelism.fsdp_unshard_in_current_stream is not supported for Flux."
+                "parallelism.storage_sharding.unshard_in_current_stream is not "
+                "supported for Flux."
             )
 
         from torch.distributed.fsdp import CPUOffloadPolicy, fully_shard
@@ -318,7 +319,7 @@ class FluxModel(BaseModel):
         }
         if dp_mesh_dims is not None:
             fsdp_config["dp_mesh_dims"] = dp_mesh_dims
-        if parallelism.fsdp_enable_cpu_offloading:
+        if parallelism.storage_sharding.enable_cpu_offloading:
             fsdp_config["offload_policy"] = CPUOffloadPolicy()
 
         for module in (self.img_in, self.time_in, self.vector_in, self.txt_in):
@@ -327,7 +328,7 @@ class FluxModel(BaseModel):
             fully_shard(block, **fsdp_config)
         fully_shard(self.final_layer, **fsdp_config, reshard_after_forward=False)
         fully_shard(self, **fsdp_config)
-        enable_fsdp_symm_mem(self, parallelism.fsdp_symm_mem_scope)
+        enable_fsdp_symm_mem(self, parallelism.storage_sharding.symm_mem_scope)
         disable_fsdp_gradient_division(self)
 
     def preprocess_inputs(

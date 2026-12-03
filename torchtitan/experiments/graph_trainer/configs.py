@@ -73,7 +73,7 @@ class SPMDGradientAccumulationConfig:
           graph; later microbatches reuse the unsharded parameters
 
     ``first_microbatch`` keeps parameters unsharded until the end of the step,
-    which implies ``parallelism.fsdp_reshard_after_forward`` = ``never`` for
+    which implies ``parallelism.storage_sharding.reshard_after_forward`` = ``never`` for
     the compiled graphs.
     """
 
