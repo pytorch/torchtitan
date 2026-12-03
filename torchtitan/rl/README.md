@@ -76,7 +76,8 @@ The package is organized by responsibility and dependency boundary:
 
 - `controller/` contains the controller: the async rollout and training loop
   (which also schedules the trainer's model state dict push and the
-  generators' pull), the bounded work buffer, and controller metrics.
+  generators' pull), the bounded work buffer, controller metrics, and
+  generator fault tolerance, which stops failed generators.
 - `trainer/` contains the standalone trainer service, its batching,
   training-sample construction, losses, and the controller state it
   checkpoints. Each component defines the data types it produces (e.g.
