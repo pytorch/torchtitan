@@ -69,7 +69,7 @@ Requirements and limits:
   masked IS.
 - `DPPOLoss`: its trust region reads each tail token's own `p_v`, so the tail fold is exact
   only while no tail token can move past `divergence_threshold` (see `ScoreCentering`'s
-  docstring). With k = 32 that needs `rho < 0.14` with `A > 0`.
+  docstring). With k = 32 and the default threshold 0.2, that needs `rho < 0.14` with `A > 0`.
 
 Metrics: `score_centering/generator_topk_mass/mean` and `score_centering/trainer_topk_mass/mean`
 (the probability mass the top-k covers; the tail model approximates the rest) and

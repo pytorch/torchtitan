@@ -45,11 +45,10 @@ class ScoreCentering(Configurable):
 
     A weight that also reads ``p`` (DPPO drops a token once ``sign(A) * (p - q)`` passes a
     threshold) differs across tail tokens. Under the tail model a tail token moves by
-    ``(1 - rho) * p_v``, which grows with ``p_v``, so ``w`` is evaluated at the largest
-    ``p_v`` a tail token can have: ``min(trainer tail mass, min_H q / rho)``, since a tail
-    token is outside the generator's top-k. That is exact unless a tail token could move past
-    the threshold, e.g. k = 32 needs ``rho < 0.14`` with ``A > 0``; past it the whole tail
-    counts as dropped.
+    ``(1 - rho) * p_v``, and ``w`` is evaluated at ``p = 0``: no tail token is dropped. That
+    is exact while no tail token moves past the threshold. A tail token is outside the
+    generator's top-k, so ``p_v <= min_H q / rho``: with k = 32 and the default threshold 0.2,
+    a tail token can cross only when ``rho < 0.14`` with ``A > 0``.
 
     Example (k = 2, w = 1): p = [0.40, 0.30, 0.15, 0.10, 0.05],
     q = [0.50, 0.22, 0.14, 0.09, 0.05] -> rho = 0.28 / 0.30, c = [0.127, -0.060]. Averaged over
@@ -126,13 +125,9 @@ class ScoreCentering(Configurable):
             generator_probs = torch.exp(generator_logprobs)
             trainer_topk_mass = trainer_probs.sum(-1)
             generator_topk_mass = generator_probs.sum(-1)
-            log_trainer_tail_mass = torch.log(
-                (1 - trainer_topk_mass).clamp_min(_MIN_TAIL_MASS)
-            )
-            log_rho = (
-                torch.log((1 - generator_topk_mass).clamp_min(_MIN_TAIL_MASS))
-                - log_trainer_tail_mass
-            )
+            log_rho = torch.log(
+                (1 - generator_topk_mass).clamp_min(_MIN_TAIL_MASS)
+            ) - torch.log((1 - trainer_topk_mass).clamp_min(_MIN_TAIL_MASS))
             # q * w(p / q) in log space: inside a ratio band q * (p / q) is p, exactly and
             # without overflow when q underflows.
             weighted_generator_probs = torch.exp(
@@ -143,15 +138,13 @@ class ScoreCentering(Configurable):
                     trainer_logprobs,
                 )
             )
-            # A weight that reads p (DPPO) is evaluated at the largest p a tail token can
-            # have under the tail model: at most the whole tail's trainer mass, and, since a
-            # tail token is outside the generator's top-k, q_v = rho * p_v <= min_H q.
-            log_max_tail_trainer_prob = torch.minimum(
-                log_trainer_tail_mass, generator_logprobs.amin(-1) - log_rho
-            )
+            # A weight that reads p (DPPO) is evaluated at p = 0, where no tail token passes
+            # its trust region (see the docstring for when that is exact).
             alpha = torch.exp(
                 log_rho
-                + log_token_weight(-log_rho, advantages, log_max_tail_trainer_prob)
+                + log_token_weight(
+                    -log_rho, advantages, torch.full_like(log_rho, -torch.inf)
+                )
             )
             coefficients = torch.where(
                 row_mask,
