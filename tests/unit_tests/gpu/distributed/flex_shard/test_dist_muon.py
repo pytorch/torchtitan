@@ -683,7 +683,9 @@ class TestDistMuonCpuOffload(DTensorTestBase):
             f"layers.{index}.weight": ComputeLayout(
                 shardings_by_mesh_axis={
                     "dp_shard": (
-                        BlockShard(dim=0, block_sizes=(4,)) if index == 6 else Owned()
+                        BlockShard(dim=0, block_sizes=(4,))
+                        if index in (5, 6)
+                        else Owned()
                     )
                 },
                 compute_dtype=torch.bfloat16,
@@ -704,8 +706,9 @@ class TestDistMuonCpuOffload(DTensorTestBase):
             optimizer = DistMuon(
                 [{"params": list(params), "param_names": list(names)}],
                 compute_sharding_by_fqn=compute_sharding_by_fqn,
-                # Six owned matrices exercise staging-slot reuse, followed by
-                # a local-only bucket and another redistribution.
+                # Five owned matrices and one compute-ready matrix exercise
+                # staging-slot reuse in a mixed bucket, followed by a local-only
+                # bucket and another redistribution.
                 bucket_configs=[
                     BucketConfig(
                         patterns=tuple(f"layers.{index}.weight" for index in range(6))

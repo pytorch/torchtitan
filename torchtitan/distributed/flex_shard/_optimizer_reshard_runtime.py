@@ -110,7 +110,7 @@ def _execute_packed_all_to_all(
     *,
     output: Tensor,
     input: Tensor,
-    async_op: bool = False,
+    async_op: bool,
 ) -> torch.distributed.Work | None:
     if not schedule.has_remote_transfers:
         output[: schedule.output_buffer_numel].copy_(
@@ -332,13 +332,13 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         self,
         device: torch.device,
         *,
-        compute_device: torch.device | None = None,
+        compute_device: torch.device | None,
     ) -> None:
         # pyrefly: ignore [read-only]
         self._device = device
         self._context: _CommunicationContext | None = None
         self._local_slot = _BufferSlot()
-        self._prefetcher = (
+        self._host_stager = (
             _HostComputeStager(compute_device) if compute_device is not None else None
         )
 
@@ -370,7 +370,7 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         redistributed_index = 0
         for plan in plans:
             if isinstance(plan, _LocalBucketPlan):
-                if self._prefetcher is None:
+                if self._host_stager is None:
                     for item in plan.items:
                         _include_compute_scratch_requirement(
                             local_requirements,
@@ -409,11 +409,11 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
                     math.prod(storage_partition.tensor_shape)
                 )
                 compute_partition = redistribution_plan.compute_partition(participant)
-                if self._prefetcher is None and (
+                if self._host_stager is None and (
                     compute_numel := math.prod(compute_partition.tensor_shape)
                 ):
                     wire_requirements.include_compute_scratch(compute_numel)
-            if self._prefetcher is None:
+            if self._host_stager is None:
                 for item in plan.unredistributed_items:
                     _include_compute_scratch_requirement(
                         requirements,
@@ -442,8 +442,8 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         Host storage, tensor metadata, communication resources, and plans remain owned.
         """
         self._local_slot.release()
-        if self._prefetcher is not None:
-            self._prefetcher.release()
+        if self._host_stager is not None:
+            self._host_stager.release()
         if self._context is not None:
             for slot in self._context.slots:
                 slot.buffers.release()
@@ -482,7 +482,7 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
             nonlocal next_plan_to_prefetch
             if prefetched or context is None:
                 return
-            if self._prefetcher is not None:
+            if self._host_stager is not None:
                 while next_plan_to_prefetch < len(plans) and isinstance(
                     plans[next_plan_to_prefetch], _LocalBucketPlan
                 ):
@@ -505,7 +505,7 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         try:
             for plan_index, plan in enumerate(plans):
                 if isinstance(plan, _LocalBucketPlan):
-                    if self._prefetcher is not None and context is not None:
+                    if self._host_stager is not None and context is not None:
                         next_plan_to_prefetch = max(
                             next_plan_to_prefetch, plan_index + 1
                         )
@@ -520,7 +520,7 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
                             prepare=prepare,
                             compute=compute,
                             finalize=finalize,
-                            prefetcher=self._prefetcher,
+                            host_stager=self._host_stager,
                         )
                     next_plan_to_prefetch = max(next_plan_to_prefetch, plan_index + 1)
                     continue
@@ -550,10 +550,10 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
                     self._enqueue_compute_to_storage(
                         pending_return, context, finalize=finalize
                     )
-                if self._prefetcher is not None and previous_work is not None:
+                if self._host_stager is not None and previous_work is not None:
                     self._release(previous_work, caller, finalize=finalize)
                 redistributed_index += 1
-                if self._prefetcher is not None:
+                if self._host_stager is not None:
                     # Submit the next exchange before host-side compute waits.
                     prefetch_next()
                 self._compute_bucket(
@@ -566,10 +566,10 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
                     compute=compute,
                     finalize=finalize,
                 )
-                if self._prefetcher is None and previous_work is not None:
+                if self._host_stager is None and previous_work is not None:
                     self._release(previous_work, caller, finalize=finalize)
                 previous = work
-                if self._prefetcher is None:
+                if self._host_stager is None:
                     prefetch_next()
 
             assert not prefetched
@@ -620,7 +620,7 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
                 plan.storage_to_compute_schedule,
                 output=compute_fragment_buffer,
                 input=storage_buffer,
-                async_op=self._prefetcher is not None,
+                async_op=self._host_stager is not None,
             )
             slot.compute_input_ready.record(transfer)
         return work
@@ -648,7 +648,7 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
                 prepare=prepare,
                 compute=compute,
                 finalize=finalize,
-                prefetcher=self._prefetcher,
+                host_stager=self._host_stager,
             )
             if slot.pending_work is not None:
                 slot.pending_work.wait()
@@ -658,7 +658,7 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
                 work,
                 slot.buffers,
                 compute=compute,
-                prefetcher=self._prefetcher,
+                host_stager=self._host_stager,
             )
             slot.compute_done.record(caller_stream)
 
@@ -679,9 +679,9 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
                 input=work.compute_fragment_buffer[
                     work.plan.compute_to_storage_offset :
                 ],
-                async_op=self._prefetcher is not None,
+                async_op=self._host_stager is not None,
             )
-            if self._prefetcher is None:
+            if self._host_stager is None:
                 _finalize_redistributed(work, work.slot.buffers, finalize=finalize)
             work.slot.done.record(transfer)
 
@@ -692,7 +692,7 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         *,
         finalize: Callable[[_ItemT, Tensor], None],
     ) -> None:
-        if self._prefetcher is not None:
+        if self._host_stager is not None:
             if work.slot.pending_work is not None:
                 work.slot.pending_work.wait()
                 work.slot.pending_work = None
@@ -710,10 +710,10 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         prepare: Callable[[_ItemT, Tensor], None],
         compute: Callable[[_ItemT, Tensor], None],
         finalize: Callable[[_ItemT, Tensor], None],
-        prefetcher: _HostComputeStager | None = None,
+        host_stager: _HostComputeStager | None,
     ) -> None:
-        if prefetcher is not None:
-            prefetcher.run(
+        if host_stager is not None:
+            host_stager.run(
                 [
                     _StagedJob(
                         *local_tensor_spec(item)[:2],
@@ -772,7 +772,7 @@ def _compute_redistributed(
     slot: _BufferSlot,
     *,
     compute: Callable[[_ItemT, Tensor], None],
-    prefetcher: _HostComputeStager | None = None,
+    host_stager: _HostComputeStager | None,
 ) -> None:
     plan = work.plan
     participant = plan.group.local_participant
@@ -781,7 +781,7 @@ def _compute_redistributed(
     returned_fragment_buffer = work.compute_fragment_buffer[
         plan.compute_to_storage_offset :
     ]
-    jobs = [] if prefetcher is not None else None
+    jobs = [] if host_stager is not None else None
     for index, (item, redistribution_plan) in enumerate(
         zip(
             plan.redistributed_items,
@@ -825,9 +825,9 @@ def _compute_redistributed(
         _pack_compute_tensor(
             compute_tensor, buffer=returned_fragment_buffer, spans=output_spans
         )
-    if prefetcher is not None:
+    if host_stager is not None:
         assert jobs is not None
-        prefetcher.run(jobs)
+        host_stager.run(jobs)
 
 
 def _unpack_compute_tensor(
