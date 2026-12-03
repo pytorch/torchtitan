@@ -327,7 +327,17 @@ class InnerIndexer(Module):
         gather_indices_TK = compressed_gather_indices(
             topk_indices, attention_metadata, self.ratio
         )
-        selected_TKD = idx_k[gather_indices_TK]
+        # Every invalid (-1) slot maps to row 0 in compressed_gather_indices.
+        # `idx_k[...]` backward walks each row's duplicates serially and rounds to
+        # bf16 on every add (~3.3s/layer and 4-10% error at K=2048). Spread invalid
+        # slots across rows (masked to -inf below; max(..., 1) guards empty pool S=0)
+        # and gather with F.embedding, whose backward sums duplicates in fp32.
+        row_ids_T1 = (
+            torch.arange(topk_indices.size(0), device=topk_indices.device)
+            % max(idx_k.size(0), 1)
+        ).unsqueeze(-1)
+        gather_indices_TK = torch.where(valid_TK, gather_indices_TK, row_ids_T1)
+        selected_TKD = F.embedding(gather_indices_TK, idx_k)
         logits_THK = torch.einsum("thd,tkd->thk", idx_q, selected_TKD)
         topk_scores = (logits_THK.relu() * idx_w.unsqueeze(-1)).sum(dim=1)
         topk_scores = topk_scores.masked_fill(~valid_TK, -torch.inf)
