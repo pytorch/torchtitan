@@ -379,8 +379,8 @@ class Generator(Configurable):
     async def wait_engine_loop(self) -> None:
         """Wait until this rank's engine loop exits, raising whatever crashed it.
 
-        The controller watches this so a crashed loop fails the run, instead of leaving a closed
-        generator that fails every call routed to it.
+        The router watches this so a crashed loop takes its generator out of routing or fails the run,
+        instead of leaving a closed generator that fails every call routed to it.
         """
         await self._engine_loop.wait()
 
@@ -402,7 +402,8 @@ class Generator(Configurable):
         the controller attaches to the rollout turn. If the engine rejects the request
         when the engine loop admits it (e.g. a prompt that leaves no room for an
         output token), only this call raises the engine's error (with vLLM,
-        `VLLMValidationError` or `ValueError`).
+        `VLLMValidationError` or `ValueError`). Once this generator's engine loop has crashed, every
+        call raises `GeneratorUnavailableError`.
 
         Args:
             prompt: One prompt: its tokens and images, with their files' bytes (the engine
