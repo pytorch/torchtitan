@@ -53,6 +53,10 @@ class _InterGeneratorRouterActorEndpoints:
         await super().wait_engine_loop()
 
     @concurrent_endpoint
+    async def next_failed_generator(self) -> int:
+        return await super().next_failed_generator()
+
+    @concurrent_endpoint
     async def sync_log_step(self, step: int) -> None:
         await super().sync_log_step(step)
 
