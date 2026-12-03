@@ -16,6 +16,8 @@ import dataclasses
 from typing import cast
 
 import torch
+import torch.nn.functional as F
+import vllm.envs as envs
 from torch.distributed.tensor import DTensor
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
@@ -38,8 +40,11 @@ from torchtitan.models.common.attention import (
 from torchtitan.models.common.attention.gdn import GDN
 from torchtitan.models.common.attention.kda import KDA
 from torchtitan.models.common.decoder import Decoder
-from torchtitan.models.common.dist_moe import DistMoeRuntime
+from torchtitan.models.common.dist_moe import DistMoeRoutedExperts, DistMoeRuntime
+from torchtitan.models.qwen3_8_flash_next.attention import QSAAttention
+from torchtitan.models.qwen3_8_flash_next.embedding import PLELayer
 from torchtitan.rl.generator.engine import ModelStateDictLoadMode
+from torchtitan.rl.generator.local_compile import inference_regions
 from torchtitan.rl.generator.model import (
     build_dist_moe_runtime,
     build_inference_model,
@@ -51,7 +56,7 @@ from torchtitan.rl.generator.model import (
 )
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.vllm.registry import uses_compressed_mla_cache
-from torchtitan.tools.utils import device_type
+from torchtitan.tools.utils import device_type, round_up
 
 
 logger = init_logger(__name__)
@@ -74,7 +79,34 @@ def _replace_vllm_layer_configs(model_config):
         new_layer_cfg = layer_cfg
 
         attention_cfg = getattr(layer_cfg, "attention", None)
-        if isinstance(attention_cfg, Attention.Config) and not isinstance(
+        if isinstance(attention_cfg, QSAAttention.Config):
+            from torchtitan.rl.generator.vllm.attention.qsa import (
+                VLLMQSAIndexer,
+                VLLMQSAInnerAttention,
+            )
+
+            indexer = attention_cfg.indexer
+            indexer = VLLMQSAIndexer.Config(
+                **{
+                    field.name: getattr(indexer, field.name)
+                    for field in dataclasses.fields(indexer)
+                },
+                layer_idx=layer_idx,
+            )
+            inner = VLLMQSAInnerAttention.Config(
+                compress_ratio=attention_cfg.inner_attention.compress_ratio,
+                indexer_loss=attention_cfg.inner_attention.indexer_loss,
+                layer_idx=layer_idx,
+                num_kv_heads=attention_cfg.n_kv_heads,
+                head_dim=attention_cfg.head_dim,
+                sharding_config=attention_cfg.inner_attention.sharding_config,
+            )
+            attention_cfg = dataclasses.replace(
+                attention_cfg, indexer=indexer, inner_attention=inner
+            )
+            new_layer_cfg = dataclasses.replace(new_layer_cfg, attention=attention_cfg)
+
+        elif isinstance(attention_cfg, Attention.Config) and not isinstance(
             attention_cfg, LinearAttention.Config
         ):
             (
@@ -177,9 +209,43 @@ def _replace_vllm_layer_configs(model_config):
                 ),
             )
 
+        ple_cfg = getattr(layer_cfg, "ple", None)
+        if isinstance(ple_cfg, PLELayer.Config):
+            from torchtitan.rl.generator.vllm.model.ple import VLLMPLELayer
+
+            if not isinstance(attention_cfg, GDN.Config):
+                raise ValueError(
+                    f"layers[{layer_idx}]: Flash-Next PLE generation keys its history "
+                    "on the same layer's GDN state slots, so the layer needs GDN "
+                    "attention"
+                )
+            ple_cfg = VLLMPLELayer.Config(
+                **{
+                    field.name: getattr(ple_cfg, field.name)
+                    for field in dataclasses.fields(ple_cfg)
+                },
+                state_metadata_prefix=f"model.layers.{layer_idx}.linear_attn",
+            )
+            new_layer_cfg = dataclasses.replace(new_layer_cfg, ple=ple_cfg)
+
         new_layers.append(new_layer_cfg)
 
-    return dataclasses.replace(model_config, layers=new_layers)
+    model_config = dataclasses.replace(model_config, layers=new_layers)
+    # TODO: Inference regions are always enabled, so users cannot opt out. Model
+    # this as a ModelConfigTransform applied to the generator model config (for
+    # example by default in torchtitan_recipes/rl/model_configs.py) so a recipe
+    # can choose the generator's regions.
+    regions = model_config.local_compile.regions
+    return dataclasses.replace(
+        model_config,
+        local_compile=dataclasses.replace(
+            model_config.local_compile,
+            regions=[
+                *regions,
+                *(name for name in inference_regions() if name not in regions),
+            ],
+        ),
+    )
 
 
 # NOTE: Monkeypatch vLLM's weak_ref_tensor to handle DTensor
@@ -286,6 +352,7 @@ class VLLMModelWrapper(Module):
 
         model_config = copy.deepcopy(model_config)
         self.config = _replace_vllm_layer_configs(model_config)
+        self._expert_sequence_parallel_size = parallelism.expert_sequence_parallel_size
         logger.debug(f"Creating model with config: {self.config.to_dict()}")
 
         if vllm_config.model_config.dtype != TORCH_DTYPE_MAP[precision.param_dtype]:
@@ -301,15 +368,15 @@ class VLLMModelWrapper(Module):
             precision=precision,
             device=device,
         )
-        # TorchTitanGPUModelRunner pads a step to a multiple of TP when TP shards the
-        # routed tokens.
-        token_multiple = parallelism.expert_sequence_parallel_size
+        # `_pad_for_expert_sequence_parallel` pads a step to a multiple of TP when TP
+        # shards the routed tokens.
         max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         validate_ep_token_dispatcher_capacity(
             self.config,
             parallelism=parallelism,
-            max_num_tokens_per_step=-(-max_num_batched_tokens // token_multiple)
-            * token_multiple,
+            max_num_tokens_per_step=round_up(
+                max_num_batched_tokens, self._expert_sequence_parallel_size
+            ),
         )
         self._initialize_dist_moe_runtime(
             dist_moe_runtime, max_num_batched_tokens, device
@@ -334,40 +401,32 @@ class VLLMModelWrapper(Module):
         if self.parallelism_context.tp_enabled and not is_in_batch_invariant_mode():
             _patch_vllm_all_reduce()
 
-    def set_num_valid_tokens(self, num_valid_tokens: int) -> None:
-        """Publish how many of this step's tokens are real, for the padding mask.
-
-        vLLM pads a step (tensor-parallel rounding, CUDA-graph capture size,
-        data-parallel equalization) before the model runs. The runner calls this
-        with the unpadded count. It is a device write with no host sync, so it
-        can run before every graph replay. A no-op for models without Dist-MoE.
-        """
-        if self._num_valid_tokens is not None:
-            self._num_valid_tokens.fill_(num_valid_tokens)
-
     def _dist_moe_num_local_input_tokens(self, num_tokens: int) -> int:
         """Return the Dist-MoE row count every EP rank passes in this step.
 
-        Every EP rank must pass the same count, and the routed tokens are split
-        evenly over TP, so this is the step's token count over TP.
+        Every EP rank must pass the same count: the largest DP replica's token count
+        over TP, rounded up. At TP 4:
+
+            DP 1, padded from 5 rows to 8                -> 8 / 4 = 2
+            DP 2, vLLM's counts [5, 3] (before padding)  -> round_up(5, 4) / 4 = 2
+
+        DP 1's padding comes from ``_pad_for_expert_sequence_parallel``.
         """
         tp = self.parallelism_context.tp
-        # TorchTitanGPUModelRunner pads every step to a multiple of TP when TP
-        # shards the routed tokens, and every DP replica does the same.
-        assert num_tokens % tp == 0, f"TP={tp} does not divide {num_tokens} tokens"
         dp_metadata = get_forward_context().dp_metadata
         if dp_metadata is not None:
             # vLLM DP > 1: vLLM builds DP metadata for every MoE forward (real
             # steps and capture runs alike), and the EP group spans the DP
             # replicas, so every replica uses the largest count:
-            # - without CUDA graphs, DP replicas may run different token counts;
+            # - without CUDA graphs, DP replicas may run different token counts, and
+            #   vLLM syncs them before this wrapper pads each step to a multiple of
+            #   TP, so the max may not divide by TP (hence the round-up);
             # - with CUDA graphs, vLLM already padded every replica to the graph
             #   size outside the model forward, so the max equals this count.
             num_tokens = int(dp_metadata.num_tokens_across_dp_cpu.max())
-            assert num_tokens % tp == 0, f"TP={tp} does not divide {num_tokens} tokens"
         # Otherwise DP = 1: the EP group is the TP group, which shares this
         # step's batch, so this rank's own count is every EP rank's count.
-        return num_tokens // tp
+        return round_up(num_tokens, tp) // tp
 
     def _initialize_dist_moe_runtime(
         self,
@@ -375,8 +434,19 @@ class VLLMModelWrapper(Module):
         max_num_batched_tokens: int,
         device: torch.device,
     ) -> None:
-        """Build the Dist-MoE runtime (see ``build_dist_moe_runtime``) and the
-        device scalar of each step's real token count."""
+        """Build the Dist-MoE runtime (see ``build_dist_moe_runtime``)."""
+        tp = self.parallelism_context.tp
+        if self._expert_sequence_parallel_size != tp and any(
+            isinstance(module, DistMoeRoutedExperts) for module in self.model.modules()
+        ):
+            # Dist-MoE splits each step's tokens over TP, but
+            # `_pad_for_expert_sequence_parallel` pads eager steps to a multiple of TP
+            # only with EP (expert_sequence_parallel_size).
+            raise ValueError(
+                "Dist-MoE in the generator needs expert_parallel_degree > 1 when "
+                f"tensor_parallel_degree > 1; got tensor_parallel_degree={tp}, "
+                f"expert_parallel_degree={self.parallelism_context.ep}."
+            )
         self._dist_moe_runtime = build_dist_moe_runtime(
             self.model,
             runtime_config,
@@ -384,15 +454,11 @@ class VLLMModelWrapper(Module):
             device=device,
             max_num_tokens_per_step=max_num_batched_tokens,
         )
-        self._num_valid_tokens: torch.Tensor | None = None
-        if self._dist_moe_runtime is not None:
-            # The runner writes each step's real token count here before the
-            # forward runs, and forward builds the padding mask from it on the
-            # device, so CUDA-graph replay sees the current count. The address must
-            # stay fixed from before capture. Until a step publishes, every token
-            # counts as real.
-            self._num_valid_tokens = torch.full(
-                (), torch.iinfo(torch.int32).max, dtype=torch.int32, device=device
+        if self._dist_moe_runtime is not None and not envs.VLLM_MOE_SKIP_PADDING:
+            raise ValueError(
+                "Dist-MoE in the generator needs VLLM_MOE_SKIP_PADDING=1 (vLLM's "
+                "default); got 0. Only then does vLLM rewrite ForwardContext.is_padding "
+                "every step, and Dist-MoE uses it to skip padding rows."
             )
 
     # TODO: followup with potentially adding extra kwarg ``sinks`` to vLLM attn
@@ -451,6 +517,10 @@ class VLLMModelWrapper(Module):
         if input_ids is None:
             raise ValueError("Either input_ids or inputs_embeds must be provided")
 
+        num_tokens = input_ids.shape[0]
+        input_ids, positions = self._pad_for_expert_sequence_parallel(
+            input_ids, positions
+        )
         with self.parallelism_context.activate_spmd():
             h = self.model(
                 input_ids,
@@ -458,29 +528,59 @@ class VLLMModelWrapper(Module):
                 positions=positions,
                 **self._prepare_step_kwargs(input_ids.shape[0]),
             )
-        return h
+        return h[:num_tokens]
+
+    def _pad_for_expert_sequence_parallel(
+        self, tokens: torch.Tensor, positions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pad the step's tokens to a multiple of TP with EP. Callers drop the extra rows.
+
+            TP 4 with EP, 5 tokens:  tokens (5,) or (5, dim)  -> 8 rows
+                                     positions (5,) or (3, 5)  -> 8 on the last dim
+            EP off:                  unchanged
+
+        With EP, the MoE splits each step's tokens evenly over TP, but vLLM runs eager
+        steps of any size: a 3-token decode at TP 4 would crash every rank. This
+        replaces TorchTitan's override of the V1 runner's
+        `_pad_for_sequence_parallelism`, a vLLM method that vLLM 0.33 removed and the V2
+        runner never had. CUDA-graph steps already run at a capture size, which is a
+        multiple of TP (`VLLMCudaGraphConfig`), so only eager steps grow. Attention
+        reads only the real rows (its metadata's token count), and the Dist-MoE padding
+        mask keeps the extra rows off its network. Only the generator needs this: the
+        trainer's token counts already divide by TP.
+        """
+        num_padding_rows = -tokens.shape[0] % self._expert_sequence_parallel_size
+        if num_padding_rows:
+            # F.pad lists dims from the last one: (0, 0) per trailing dim, then dim 0.
+            tokens = F.pad(tokens, (0, 0) * (tokens.ndim - 1) + (0, num_padding_rows))
+            positions = F.pad(positions, (0, num_padding_rows))
+        return tokens, positions
 
     def _prepare_step_kwargs(self, num_tokens: int) -> dict[str, torch.Tensor]:
         """Set this step's Dist-MoE token count and return the layers' padding-mask kwarg.
 
         Call once per forward.
         """
-        # Rows past the real token count are padding that vLLM added (true
-        # for padding). Only the MoE reads this mask: Dist-MoE routes those
-        # rows to expert -1. Attention takes its metadata from vLLM, which
-        # already excludes padding.
+        # Only Dist-MoE reads the padding mask: padding rows go to expert -1.
         if self._dist_moe_runtime is None:
             return {}
-        assert self._num_valid_tokens is not None
+
+        # True for the rows vLLM added: padding to a CUDA-graph size (the same on every DP
+        # replica), or an idle DP rank's dummy batch. vLLM refills this buffer before every
+        # step, so a CUDA-graph replay reads the current mask.
+        padding_mask = get_forward_context().is_padding
+        assert padding_mask is not None, "vLLM set no ForwardContext.is_padding"
+
+        # The rows `_pad_for_expert_sequence_parallel` added to reach a multiple of TP
+        # are padding too.
+        num_padding_rows = num_tokens - padding_mask.shape[0]
+        if num_padding_rows:
+            padding_mask = F.pad(padding_mask, (0, num_padding_rows), value=True)
+
         self._dist_moe_runtime.set_num_local_input_tokens_per_call(
             self._dist_moe_num_local_input_tokens(num_tokens)
         )
-        return {
-            "padding_mask": torch.arange(
-                num_tokens, device=self._num_valid_tokens.device
-            )
-            >= self._num_valid_tokens
-        }
+        return {"padding_mask": padding_mask}
 
     def compute_logits(
         self,

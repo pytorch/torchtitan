@@ -4,9 +4,9 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Shared model-agnostic ViT building blocks for VLM vision encoders: a
-block-diagonal FlexInnerAttention mask helper and the pre-norm transformer block
-(attention + MLP) over token-major visual patches.
+"""Shared model-agnostic ViT building blocks for VLM vision encoders: the
+block-diagonal varlen attention metadata helper and the pre-norm transformer
+block (attention + MLP) over token-major visual patches.
 
 RoPE differs per model, so each encoder passes packed ``(row, column)``
 ``positions`` through the block to the attention (a tensor, so config-based
@@ -25,14 +25,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 import torch_remat as remat
-from torch.nn.attention.flex_attention import BlockMask, create_block_mask
 
-from torchtitan.distributed.local_compile import compile
 from torchtitan.distributed.spmd_types import disable_dense_sp
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import (
-    FlexInnerAttention,
+    DeterministicVarlenInnerAttention,
     local_head_split,
     VarlenAttentionMetadata,
 )
@@ -40,33 +39,18 @@ from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
 from torchtitan.models.common.nn_modules import GELU, LayerNorm, RMSNorm
 from torchtitan.models.common.rope import RoPE
 
-compiled_create_block_mask = compile(create_block_mask)
 
-
-def create_block_diagonal_mask(
-    segment_lengths: torch.Tensor,
-    total_tokens: int,
-    device: torch.device,
-) -> BlockMask:
-    """Create a FlexInnerAttention mask over contiguous packed segments."""
-    segment_ids = torch.repeat_interleave(
-        torch.arange(segment_lengths.shape[0], device=device, dtype=torch.int32),
-        segment_lengths.to(device=device, dtype=torch.int32),
-        # Avoid reading segment_lengths.sum() back to the host to size the
-        # output; the packed token count is already available from its shape.
-        output_size=total_tokens,
-    )
-
-    def mask_mod(b, h, q_idx, kv_idx):
-        return segment_ids[q_idx] == segment_ids[kv_idx]
-
-    return compiled_create_block_mask(
-        mask_mod,
-        1,
-        None,
-        total_tokens,
-        total_tokens,
-        device=device,
+def create_block_diagonal_varlen_metadata(
+    segment_lengths: torch.Tensor, *, max_segment_length: int
+) -> VarlenAttentionMetadata:
+    """Varlen metadata for full attention within each contiguous packed segment."""
+    cu_seqlens = F.pad(torch.cumsum(segment_lengths, 0, dtype=torch.int32), (1, 0))
+    return VarlenAttentionMetadata(
+        cu_seq_q=cu_seqlens,
+        cu_seq_k=cu_seqlens,
+        max_q=max_segment_length,
+        max_k=max_segment_length,
+        window_size=(-1, -1),
     )
 
 
@@ -97,8 +81,8 @@ class VisionMLP(Module):
 class VisionAttention(Module):
     """Multi-head self-attention over visual patches.
 
-    The inner attention is flex (``BlockMask`` metadata) or varlen
-    (``VarlenAttentionMetadata``); the encoder builds the matching metadata.
+    The inner attention is varlen; the encoder builds the
+    ``VarlenAttentionMetadata`` (one sequence per segment).
 
     Separate q/k/v projections (clean per-head ColwiseParallel under TP). RoPE is
     applied via the configured ``rope`` module so this class is reused
@@ -115,7 +99,7 @@ class VisionAttention(Module):
         proj: Linear.Config
         rope: RoPE.Config | None
         inner_attention: Module.Config = field(
-            default_factory=FlexInnerAttention.Config
+            default_factory=DeterministicVarlenInnerAttention.Config
         )
 
         def flops_per_query_key_pair(self) -> int:
@@ -150,7 +134,7 @@ class VisionAttention(Module):
         x: torch.Tensor,
         *,
         positions: torch.Tensor,
-        attention_mask: BlockMask | VarlenAttentionMetadata,
+        attention_mask: VarlenAttentionMetadata,
     ) -> torch.Tensor:
         num_tokens = x.shape[0]
         # The q/k/v projections share one TP-replicated input.
@@ -202,7 +186,7 @@ class VisionTransformerBlock(Module):
         x: torch.Tensor,
         *,
         positions: torch.Tensor,
-        attention_mask: BlockMask | VarlenAttentionMetadata,
+        attention_mask: VarlenAttentionMetadata,
     ) -> torch.Tensor:
         attn_out = self.attn(
             self.norm1(x),
