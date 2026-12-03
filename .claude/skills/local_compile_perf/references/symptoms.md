@@ -4,7 +4,7 @@ Read the kernel table from the profiler (see harness.md), then look up what you 
 
 | Trace symptom | Likely cause | Try (pattern #) |
 |---|---|---|
-| `CatArrayBatchedCopy` / cat or stack kernels in eager glue, incl. a stack in the MoE backward | a cat outside a region, split-backward cats, or an eager unbind of a packed gate/up projection | put producer + cat + consumer in one region; unbind inside it; try both cat lowerings (2, 5) |
+| `CatArrayBatchedCopy` / cat or stack kernels in eager code, incl. a stack in the MoE backward | a cat outside a region, split-backward cats, or an eager unbind of a packed gate/up projection | put producer + cat + consumer in one region; unbind inside it; try both cat lowerings (2, 5) |
 | `triton_red_*` / `triton_per_*` over a dim of size 2-16, or a reduction with `XBLOCK=64` far off ideal | small reduction not unrolled; the dim may be symbolic | static: Python loop, `unroll_reductions_threshold`, `mark_static` inside the region (4, 5); varying width: `autograd.Function` or a GEMM (4, 17) |
 | fp32 SIMT GEMM (`sgemm`, cutlass simt), or a large fp32 copy before a GEMM | fp32 matmul precision differs from the trainer's, or an upcast materialized | match the trainer's fp32 matmul precision, then 13 |
 | Region kernel with many masked loads, slow vs ideal around a cat | pointwise-cat lowering on a bad shape | `max_pointwise_cat_inputs=0` (2) |

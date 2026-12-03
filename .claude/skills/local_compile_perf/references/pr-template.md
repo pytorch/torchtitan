@@ -61,7 +61,7 @@ NOTE: <not tested: loss curve, multi-GPU, ...>
 
 ## When the template doesn't fit
 
-- **Cost step:** take the glue's own kernel time from the profile. Else "85.6 ms of the 240 ms step goes away (Results)".
+- **Cost step:** take the ops' own kernel time from the profile. Else "85.6 ms of the 240 ms step goes away (Results)".
 - **Numbers from elsewhere:** label the line: `(measured one base earlier, same code)`, `(1 process, indicative)`.
 - **Alternatives with numbers:** an `alternatives` section in the Results block; one line each.
 - **Big PR:** correctness gets its own code block.
@@ -131,7 +131,7 @@ stack (biggest first)
 1 skill
 2 mhc                    -35.7%
 3 rope code               0      (enables 4)
-4 attention RoPE glue    -22.2%
+4 attention RoPE ops     -22.2%
 ...
 ```
 
