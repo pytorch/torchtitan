@@ -20,7 +20,8 @@ def force_trainer_logprobs_for_batch_invariance() -> None:
     logprobs match the trainer's bit for bit.
 
         vLLM function            replaced by
-        compute_token_logprobs   the trainer's ``compute_logprobs``, once per token id column
+        compute_token_logprobs   the trainer's ``compute_logprobs`` for the sampled token,
+                                 ``compute_topk_logprobs`` for the top-k
         apply_temperature        ``logits.div_(temperature)``, the trainer's division
 
     Batch-invariant mode overrides aten ops only, and these Triton kernels never call aten.
