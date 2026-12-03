@@ -230,6 +230,9 @@ class Qwen38FlashNextModel(Qwen35Model):
                     "gated_residual",
                     "indexer_scores",
                     "indexer_loss",
+                    "ple_hash_ids",
+                    "ple_gate",
+                    "ple_conv",
                 ]
             )
         )
