@@ -224,7 +224,6 @@ def llama3_debugmodel_tp2_no_sp() -> Trainer.Config:
     config = llama3_debugmodel(
         seq_len=2048,
         parallelism=ParallelismConfig(
-            pipeline_parallel_schedule="Interleaved1F1B",
             tensor_parallel_degree=2,
             enable_sequence_parallel=False,
         ),
