@@ -7,9 +7,13 @@
 import unittest
 
 import torch
+from torch._inductor.utils import run_and_get_code
 
 from torchtitan.distributed.local_compile import LocalCompileConfig
-from torchtitan.models.common.moe.moe import _microbatch_load_balance_local_stats
+from torchtitan.models.common.moe.moe import (
+    _microbatch_load_balance_local_stats,
+    BatchWiseLoadBalanceLoss,
+)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
@@ -73,6 +77,62 @@ class TestMoEAuxLossLocalCompile(unittest.TestCase):
             rtol=1e-5,
             atol=1e-6,
         )
+
+    def test_batchwise_load_balance_loss_compiled_matches_eager(self):
+        generator = torch.Generator(device="cuda").manual_seed(1)
+        scores_TE = torch.softmax(
+            torch.randn(
+                128, 64, device="cuda", dtype=torch.float32, generator=generator
+            ),
+            dim=-1,
+        )
+        expert_ids_TK = torch.topk(scores_TE, k=8, dim=-1, sorted=False).indices
+        routing_map_TE = torch.zeros_like(scores_TE, dtype=torch.bool).scatter_(
+            -1, expert_ids_TK, True
+        )
+        padding_mask_T = torch.zeros(128, device="cuda", dtype=torch.bool)
+        padding_mask_T[::11] = True
+        carrier_TD = torch.randn(
+            128, 32, device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+        denominator = torch.tensor(float((~padding_mask_T).sum().item()), device="cuda")
+
+        aux_loss = (
+            BatchWiseLoadBalanceLoss.Config(num_experts=64, coeff=0.01).build().cuda()
+        )
+
+        def run_step() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            scores = scores_TE.detach().clone().requires_grad_(True)
+            carrier = carrier_TD.detach().clone().requires_grad_(True)
+            out = aux_loss(
+                scores,
+                routing_map_TE,
+                carrier=carrier,
+                padding_mask_T=padding_mask_T,
+                denominator=denominator,
+            )
+            out.sum().backward()
+            assert scores.grad is not None
+            return (
+                scores.grad.clone(),
+                aux_loss._cumulative_expert_counts_E.clone(),
+                aux_loss.instance_acc.clone(),
+            )
+
+        LocalCompileConfig().apply()
+        aux_loss._reset_accumulators()
+        eager_grad, eager_counts, eager_metric = run_step()
+
+        LocalCompileConfig(regions=["moe_aux_loss"]).apply()
+        aux_loss._reset_accumulators()
+        (compiled_grad, compiled_counts, compiled_metric), codes = run_and_get_code(
+            run_step
+        )
+
+        self.assertGreater(len(codes), 0)
+        torch.testing.assert_close(compiled_counts, eager_counts, rtol=0, atol=0)
+        torch.testing.assert_close(compiled_metric, eager_metric, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(compiled_grad, eager_grad, rtol=1e-5, atol=1e-6)
 
 
 if __name__ == "__main__":

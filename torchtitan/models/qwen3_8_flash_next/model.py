@@ -233,6 +233,7 @@ class Qwen38FlashNextModel(Qwen35Model):
                     "ple_hash_ids",
                     "ple_gate",
                     "ple_conv",
+                    "moe_aux_loss",
                 ]
             )
         )

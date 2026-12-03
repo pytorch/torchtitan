@@ -27,7 +27,6 @@ from torchtitan.distributed.spmd_types import (
     spmd_dense_sp_enabled,
     spmd_local_context,
     spmd_mesh_group,
-    spmd_mesh_size,
     spmd_sparse_mesh,
 )
 from torchtitan.models.base.module import Module
@@ -719,9 +718,11 @@ class BatchWiseLoadBalanceLoss(AuxLoss):
     ) -> torch.Tensor:
         """Compute batch-wise balance and inject its router gradient."""
         E = scores_TE.size(-1)
-        # Cast before summing: casting a Partial tensor is non-linear and
-        # rejected by spmd_types.
-        counts_E = routing_map_TE.to(scores_TE.dtype).sum(dim=0)
+        counts_E, prob_sums_E = _microbatch_load_balance_local_stats(
+            scores_TE,
+            routing_map_TE,
+            padding_mask_T,
+        )
 
         # The rolling-count update is a forward side effect, and the snapshot
         # must match the original forward even if later microbatches' forwards
@@ -736,22 +737,14 @@ class BatchWiseLoadBalanceLoss(AuxLoss):
         )(counts_E)
         remat.recompute_needs_tensor(cumulative_counts_E)
         f_E = F.normalize(cumulative_counts_E, p=1, dim=0) * E
-        if spmd_mesh_size("dp") > 1:
-            # f_E is identical on every DP coordinate after the count
-            # all-reduce, but it weights a DP-local score contribution below.
-            # Reinterpret it as Replicate so the type system permits I * V.
-            # Counts are non-differentiable, so the conversion's backward
-            # reduction cannot affect router gradients.
-            f_E = spmd.convert(f_E, "dp", src=spmd.I, dst=spmd.R)
 
-        # CP and TP-under-EP partition one DP coordinate's token stream. DP
-        # remains local here because parameter-gradient reduction combines
-        # these additive score-sum contributions across DP coordinates.
-        with spmd_local_context("dp"):
-            prob_sums_E = self._norm_sum_scores_over_tokens(scores_TE, padding_mask_T)
-            prob_sums_E = self._reduce_token_partials(prob_sums_E)
-            loss = (f_E * prob_sums_E).sum()
-            return self.inject(loss, carrier=carrier, denominator=denominator)
+        # CP and TP-under-EP partition one DP coordinate's token stream, so
+        # reduce those axes to Invariant. DP stays Partial on prob_sums_E and
+        # the loss (f_E is Invariant on DP): parameter-gradient reduction
+        # combines the additive score-sum contributions across DP coordinates.
+        prob_sums_E = self._reduce_token_partials(prob_sums_E)
+        loss = (f_E * prob_sums_E).sum()
+        return self.inject(loss, carrier=carrier, denominator=denominator)
 
 
 class MoE(FeedForward):
