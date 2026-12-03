@@ -112,6 +112,8 @@ def build_rl_test_list() -> list[IntegrationTestDefinition]:
             test_descr="RL GRPO generator processes killed mid-rollout and mid-pull and restarted",
             test_name="rl_grpo_generator_fault_tolerance",
             ngpu=8,
+            # About 3x its run time on 8 A100s, so a hang fails with its log instead of the job timing out.
+            timeout=1200,
         ),
     ]
 
