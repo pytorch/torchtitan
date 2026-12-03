@@ -728,13 +728,14 @@ class TestRematRegions(unittest.TestCase):
                 self.assertEqual(num_reductions, expected_reductions)
                 self.assertIsNotNone(x_TD.grad)
 
-    def test_column_parallel_tp_gather_region_controls_regather(self):
-        # A saved projection whose input gather is recomputed must not retain
-        # the gathered input: replay re-gathers it for the weight gradient.
-        for save_regions, expected_gathers, expected_projections, expect_retained in (
-            ([], 2, 2, False),
-            (["feed_forward.w13.linear"], 2, 1, False),
-            (["feed_forward.w13.*"], 1, 1, True),
+    def test_column_parallel_tp_gather_is_always_recomputed(self):
+        # The input gather is recomputed whatever the policy, so a saved
+        # projection never retains the gathered input: replay re-gathers it for
+        # the weight gradient.
+        for save_regions, expected_projections in (
+            ([], 2),
+            (["feed_forward.w13.linear"], 1),
+            (["*"], 1),
         ):
             with self.subTest(save_regions=save_regions):
                 torch.manual_seed(42)
@@ -788,8 +789,8 @@ class TestRematRegions(unittest.TestCase):
                     retained = not gathered_refs[0].expired()
                     loss.backward()
 
-                self.assertEqual(num_gathers, expected_gathers)
-                self.assertEqual(retained, expect_retained)
+                self.assertEqual(num_gathers, 2)
+                self.assertFalse(retained)
                 block = remat_model.layers["0"]
                 assert isinstance(block, _FeedForwardBlock)
                 self.assertEqual(
@@ -799,13 +800,14 @@ class TestRematRegions(unittest.TestCase):
                 for actual, reference in zip(remat_model.parameters(), expected[2]):
                     torch.testing.assert_close(actual.grad, reference, rtol=0, atol=0)
 
-    def test_shared_tp_gather_region_controls_regather(self):
+    def test_shared_tp_gather_is_always_recomputed(self):
         # maybe_gather_tp_input declares <module fqn>.tp_gather once for all
-        # projections consuming the gathered input.
-        for save_regions, expected_gathers in (
-            ([], 2),
-            (["attention.wa.linear", "attention.wb.linear"], 2),
-            (["attention.tp_gather"], 1),
+        # projections consuming the gathered input; it replays once in backward
+        # whatever the policy.
+        for save_regions in (
+            [],
+            ["attention.wa.linear", "attention.wb.linear"],
+            ["*"],
         ):
             with self.subTest(save_regions=save_regions):
                 torch.manual_seed(42)
@@ -839,7 +841,7 @@ class TestRematRegions(unittest.TestCase):
                     names = _trace_region_names(
                         lambda: _run_forward_backward(remat_model, x_TD)
                     )
-                    self.assertEqual(num_gathers, expected_gathers)
+                    self.assertEqual(num_gathers, 2)
                     actual = _run_forward_backward(remat_model, x_TD)
 
                 self.assertEqual(names[0], "attention.tp_gather")
@@ -849,21 +851,12 @@ class TestRematRegions(unittest.TestCase):
                         actual_grad, expected_grad, rtol=0, atol=0
                     )
 
-    def test_row_parallel_tp_reduce_has_its_own_policy(self):
-        # A saved projection followed by a recomputed reduction keeps the
-        # TP-times larger partial output for replay; any other combination
-        # frees it after the forward.
-        linear, reduce = "feed_forward.w2.linear", "feed_forward.w2.tp_reduce"
-        for (
-            save_regions,
-            expected_reductions,
-            expected_projections,
-            partial_kept,
-        ) in (
-            ([], 2, 2, False),
-            ([linear], 2, 1, True),
-            ([reduce], 1, 2, False),
-            ([linear, reduce], 1, 1, False),
+    def test_row_parallel_reduction_follows_projection(self):
+        # The reduction is in the projection's region, so the TP-times larger
+        # partial output is never kept for a replayed reduction.
+        for save_regions, expected_replays in (
+            ([], 2),
+            (["feed_forward.w2.linear"], 1),
         ):
             with self.subTest(save_regions=save_regions):
                 torch.manual_seed(42)
@@ -909,23 +902,17 @@ class TestRematRegions(unittest.TestCase):
                     with remat.collect_trace() as trace:
                         loss = remat_model(x_remat_TD)
                     gc.collect()
-                    self.assertEqual(not partial_refs[0].expired(), partial_kept)
+                    self.assertTrue(partial_refs[0].expired())
                     loss.backward()
 
                 self.assertEqual(
                     [entry.name for entry in trace.entries],
-                    [
-                        "feed_forward.w13.linear",
-                        "feed_forward.w2.linear",
-                        "feed_forward.w2.tp_reduce",
-                    ],
+                    ["feed_forward.w13.linear", "feed_forward.w2.linear"],
                 )
-                self.assertEqual(num_reductions, expected_reductions)
+                self.assertEqual(num_reductions, expected_replays)
                 block = remat_model.layers["0"]
                 assert isinstance(block, _FeedForwardBlock)
-                self.assertEqual(
-                    block.feed_forward.w2.num_forwards, expected_projections
-                )
+                self.assertEqual(block.feed_forward.w2.num_forwards, expected_replays)
                 torch.testing.assert_close(x_remat_TD.grad, expected[1], rtol=0, atol=0)
                 for actual, reference in zip(remat_model.parameters(), expected[2]):
                     torch.testing.assert_close(actual.grad, reference, rtol=0, atol=0)

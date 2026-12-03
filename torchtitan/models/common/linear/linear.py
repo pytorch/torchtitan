@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 import spmd_types as spmd
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 import torch_remat as remat
@@ -271,6 +272,13 @@ def maybe_gather_tp_input(module: Module, x: torch.Tensor) -> torch.Tensor:
     parallelism, and otherwise a forward no-op whose backward all-reduces.
     Modules whose projections share one input call this once at their common
     boundary. Returns ``x`` unchanged without TP.
+
+    Under activation checkpointing the region is always recomputed, whatever
+    the remat policy: saving the gathered input costs TP times its sequence
+    shard, while recomputing costs one all-gather in backward. A saved
+    projection then keeps only the sequence shard for its weight gradient.
+    The fused kernels of async TP (``AsyncTensorParallelTransform``) also
+    save only the shard and overlap that all-gather with compute.
     """
     tp_group = spmd_mesh_group(MeshAxisName.TP)
     if tp_group is None:
@@ -278,7 +286,7 @@ def maybe_gather_tp_input(module: Module, x: torch.Tensor) -> torch.Tensor:
     return remat.region(
         spmd.redistribute,
         module.remat_region_name("tp_gather"),
-        recompute=module.remat_should_recompute("tp_gather"),
+        recompute=True,
     )(
         x,
         tp_group,
@@ -298,10 +306,10 @@ class ColumnParallelLinear(Linear):
     whose backward performs the required all-reduce.
 
     The redistribution is the remat region ``<fqn>.tp_gather``, a sibling of
-    the projection region ``<fqn>.linear``. When the projection is saved and
-    the redistribution is recomputed, the projection does not retain the
-    gathered input for its weight gradient; replay re-gathers it from the
-    sequence shard.
+    the projection region ``<fqn>.linear``, and is always recomputed under
+    activation checkpointing (see ``maybe_gather_tp_input``): a saved
+    projection does not retain the gathered input for its weight gradient,
+    and replay re-gathers it from the sequence shard.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -321,10 +329,9 @@ class RowParallelLinear(Linear):
     between the two. An invariant bias is converted to a partial contribution
     before local compute so the reduction adds it exactly once.
 
-    The projection and the reduction are the separately controlled remat
-    regions ``<fqn>.linear`` and ``<fqn>.tp_reduce``. Saving only the
-    projection keeps its TP-times larger partial output for the replayed
-    reduction; saving only the reduction skips the collective during replay.
+    The projection and the reduction form one remat region ``<fqn>.linear``:
+    saving the projection while recomputing the reduction would keep the
+    TP-times larger partial output only to reduce it again in backward.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -333,13 +340,23 @@ class RowParallelLinear(Linear):
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         tp_group = spmd_mesh_group(MeshAxisName.TP)
-        weight, bias = self.weight, self.bias
-        linear_fn = remat.region(
-            self._linear,
+        if tp_group is None:
+            return super().forward(input)
+        return remat.region(
+            self._linear_and_reduce,
             self.remat_region_name("linear"),
             recompute=self.remat_should_recompute("linear"),
-        )
-        if bias is not None and tp_group is not None:
+        )(input, tp_group, self.weight, self.bias)
+
+    def _linear_and_reduce(
+        self,
+        input: torch.Tensor,
+        tp_group: dist.ProcessGroup,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Local compute (native, LoRA, or quantized), then the TP reduction."""
+        if bias is not None:
             bias = spmd.convert(
                 bias,
                 tp_group,
@@ -352,7 +369,9 @@ class RowParallelLinear(Linear):
             # TODO: Remove this suppression once spmd_types recognizes the
             # rowwise F.linear type combination [V, V, P] -> P.
             with spmd.no_typecheck():
-                output = self._unflatten_output(linear_fn(input, weight, bias), weight)
+                output = self._unflatten_output(
+                    self._linear(input, weight, bias), weight
+                )
             if spmd.is_type_checking():
                 spmd.assert_local_type_like(
                     output,
@@ -360,17 +379,8 @@ class RowParallelLinear(Linear):
                     {tp_group: spmd.P},  # pyrefly: ignore [bad-argument-type]
                 )
         else:
-            output = self._unflatten_output(linear_fn(input, weight, bias), weight)
-        if tp_group is None:
-            return output
-
-        # A recomputed reduction after a saved projection keeps the TP-times
-        # larger partial output for replay; save both to avoid it.
-        return remat.region(
-            spmd.redistribute,
-            self.remat_region_name("tp_reduce"),
-            recompute=self.remat_should_recompute("tp_reduce"),
-        )(
+            output = self._unflatten_output(self._linear(input, weight, bias), weight)
+        return spmd.redistribute(
             output,
             tp_group,
             src=spmd.P,
