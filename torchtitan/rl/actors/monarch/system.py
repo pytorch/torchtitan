@@ -152,6 +152,7 @@ class MonarchActorSystem(ActorSystem):
         self,
         config: InterGeneratorRouter.Config,
         *,
+        min_healthy_generators: int | None,
         generator_config: Generator.Config,
         **generator_kwargs: Any,
     ) -> Any:
@@ -172,6 +173,7 @@ class MonarchActorSystem(ActorSystem):
             InterGeneratorRouterActor,
             config,
             generators=self._generators,
+            min_healthy_generators=min_healthy_generators,
         )
 
     async def spawn_batcher(self, config: Batcher.Config, **kwargs: Any) -> Any:

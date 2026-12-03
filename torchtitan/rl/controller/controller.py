@@ -116,6 +116,7 @@ from torchtitan.models.common.multimodal import MultimodalModel
 from torchtitan.models.qwen3_5.rope import get_mrope_config
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.actors.system import ActorSystem, TrainerHandle
+from torchtitan.rl.controller.generator_fault_tolerance import GeneratorFaultTolerance
 from torchtitan.rl.controller.metrics import (
     compute_perf_ratio_metrics,
     compute_policy_age_metrics,
@@ -390,6 +391,10 @@ class Controller(Configurable):
         )
         """Generator routing strategy configuration."""
 
+        generator_fault_tolerance: GeneratorFaultTolerance.Config | None = None
+        """Takes failed generators out of routing and keeps training while enough stay healthy, or None
+        to fail the run on any generator failure."""
+
         actor_system: ActorSystem.Config = field(
             default_factory=_default_actor_system_config
         )
@@ -461,17 +466,17 @@ class Controller(Configurable):
                     f"{training_temperature}: the trainer divides the logits by it. "
                     "For greedy validation, set async_loop.validation.temperature=0."
                 )
-            min_healthy_generators = self.generator_router.min_healthy_generators
-            if min_healthy_generators is not None:
+            fault_tolerance = self.generator_fault_tolerance
+            if fault_tolerance is not None:
+                min_healthy_generators = fault_tolerance.min_healthy_generators
                 if not 1 <= min_healthy_generators <= self.num_generators:
                     raise ValueError(
-                        "generator_router.min_healthy_generators must be between 1 and "
+                        "generator_fault_tolerance.min_healthy_generators must be between 1 and "
                         f"num_generators ({self.num_generators}), got {min_healthy_generators}"
                     )
                 if self.model_state_dict_transport is None:
                     raise ValueError(
-                        "generator_router.min_healthy_generators requires "
-                        "model_state_dict_transport. A TorchStore read "
+                        "generator_fault_tolerance requires model_state_dict_transport. A TorchStore read "
                         "(model_state_dict_transport=None) has no deadline and cannot be "
                         "safely cancelled, so a stalled read would hang training instead "
                         "of taking its generator out of routing"
@@ -862,6 +867,11 @@ class Controller(Configurable):
             # TODO: torch.compile with aot_eager backend (inductor crashes the vLLM engine on the shared model path).
             self.generator_router = await actor_system.spawn_generator_router(
                 config.generator_router,
+                min_healthy_generators=(
+                    None
+                    if config.generator_fault_tolerance is None
+                    else config.generator_fault_tolerance.min_healthy_generators
+                ),
                 generator_config=config.generator,
                 precision=config.precision,
                 model_path=config.hf_assets_path,
@@ -1075,9 +1085,9 @@ class Controller(Configurable):
         _generator_loop waits for the generators' engine loops, which run until close; _trainer_loop is
         the only finite loop -- it runs num_training_steps, then returns, which drives shutdown.
         _generator_loop watches the training loop only: an engine loop that dies during the validation
-        after training shows up as failed validation rollouts, or with `generator_router.min_healthy_generators`
-        set, as turns rerun on another generator. With the minimum set, _stop_failed_generators also loops
-        forever, stopping each generator that leaves routing.
+        after training shows up as failed validation rollouts, or with `generator_fault_tolerance` set, as
+        turns rerun on another generator. With it set, `GeneratorFaultTolerance.run` also loops forever,
+        stopping each generator that leaves routing.
 
         Shutdown (healthy):  _trainer_loop finishes N steps -> run() finally ->
           group_buffer.close()  (wakes _data_input_loop / _rollout_loop / _batcher_loop blocked on the buffer)
@@ -1176,10 +1186,13 @@ class Controller(Configurable):
             batcher_task,
             generator_task,
         ]
-        if self.config.generator_router.min_healthy_generators is not None:
+        if self.config.generator_fault_tolerance is not None:
+            fault_tolerance = self.config.generator_fault_tolerance.build(
+                generator_router=self.generator_router, actor_system=self.actor_system
+            )
             background_tasks.append(
                 asyncio.create_task(
-                    self._stop_failed_generators(), name="stop_failed_generators"
+                    fault_tolerance.run(), name="generator_fault_tolerance"
                 )
             )
         try:
@@ -1230,18 +1243,9 @@ class Controller(Configurable):
 
         await self._maybe_validate_after_training(step=num_training_steps)
 
-    async def _stop_failed_generators(self) -> None:
-        """Stop each generator as it leaves routing, so its in-flight turns rerun at once and its ranks stuck
-        behind a crashed peer stop in seconds instead of at the collective timeout."""
-        async with asyncio.TaskGroup() as stops:
-            while True:
-                index = await self.generator_router.next_failed_generator.call_one()
-                logger.info(f"Stopping generator {index}, which left routing")
-                stops.create_task(self.actor_system.stop_generator(index))
-
     async def _generator_loop(self) -> None:
         """Wait until every healthy generator's engine loop exits. Raise as soon as one crashes, or with
-        `generator_router.min_healthy_generators` set, once a crash leaves fewer generators than that healthy."""
+        `generator_fault_tolerance` set, once a crash leaves fewer than `min_healthy_generators` healthy."""
         await self.generator_router.wait_engine_loop.call_one()
 
     def _should_validate(self, step: int) -> bool:

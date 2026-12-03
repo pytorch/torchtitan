@@ -21,6 +21,7 @@ import torch
 from monarch.actor import ActorError
 from torchtitan.rl.actors.monarch.system import MonarchActorSystem
 from torchtitan.rl.controller.controller import Controller, ValidationConfig
+from torchtitan.rl.controller.generator_fault_tolerance import GeneratorFaultTolerance
 from torchtitan.rl.controller.metrics import (
     compute_perf_ratio_metrics,
     compute_policy_age_metrics,
@@ -132,11 +133,13 @@ def test_min_healthy_generators_out_of_range_or_with_torchstore_raises(
     min_healthy_generators, overrides, match
 ) -> None:
     config = _controller_config_with_groups(num_groups=16, group_size=8)
-    generator_router = dataclasses.replace(
-        config.generator_router, min_healthy_generators=min_healthy_generators
+    fault_tolerance = GeneratorFaultTolerance.Config(
+        min_healthy_generators=min_healthy_generators
     )
     with pytest.raises(ValueError, match=match):
-        dataclasses.replace(config, generator_router=generator_router, **overrides)
+        dataclasses.replace(
+            config, generator_fault_tolerance=fault_tolerance, **overrides
+        )
 
 
 def test_rollout_loop_keeps_the_metrics_a_worker_sent_with_its_group() -> None:
@@ -942,7 +945,13 @@ def _run_with_generator_watcher(
         trainer=SimpleNamespace(
             training=SimpleNamespace(num_tokens_per_microbatch_per_dp_rank=8)
         ),
-        generator_router=SimpleNamespace(min_healthy_generators=min_healthy_generators),
+        generator_fault_tolerance=(
+            None
+            if min_healthy_generators is None
+            else GeneratorFaultTolerance.Config(
+                min_healthy_generators=min_healthy_generators
+            )
+        ),
     )
     controller.start_step = 0
     controller._validation_tasks = []
@@ -1011,7 +1020,9 @@ def test_run_stops_each_generator_that_leaves_routing_without_waiting_for_earlie
 
     # The engine loops keep running: generators 1 and 2 leave routing, and the second stop starts
     # while the first is still running.
-    with caplog.at_level(logging.INFO, logger="torchtitan.rl.controller.controller"):
+    with caplog.at_level(
+        logging.INFO, logger="torchtitan.rl.controller.generator_fault_tolerance"
+    ):
         _run_with_generator_watcher(
             _block_forever,
             trainer_loop=train_until_both_stops_start,

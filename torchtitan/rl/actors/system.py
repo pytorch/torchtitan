@@ -104,12 +104,14 @@ class ActorSystem(Configurable, abc.ABC):
         self,
         config: InterGeneratorRouter.Config,
         *,
+        min_healthy_generators: int | None,
         generator_config: Generator.Config,
         **generator_kwargs: Any,
     ) -> Any:
         """Spawn the provisioned generators and the singleton router over them;
         returns the router's single-actor handle, the only way to reach the
-        generators. ``generator_kwargs`` go to ``Generator``'s constructor."""
+        generators. ``min_healthy_generators`` goes to the router and ``generator_kwargs`` to
+        ``Generator``'s constructor."""
 
     @abc.abstractmethod
     async def spawn_batcher(self, config: Batcher.Config, **kwargs: Any) -> Any:
