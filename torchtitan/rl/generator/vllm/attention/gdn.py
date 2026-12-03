@@ -23,7 +23,6 @@ from dataclasses import dataclass
 
 import torch
 from vllm.config import get_current_vllm_config
-from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.mamba_utils import (
     is_conv_state_dim_first,
@@ -37,22 +36,18 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 from torchtitan.models.common.attention import InnerAttention, LinearAttentionMetadata
 from torchtitan.models.common.attention.gdn import GDN
-from torchtitan.models.common.attention.linear_attention import chunk_kernel_options
 from torchtitan.models.common.attn_gym import (
     causal_conv1d_decode,
-    gate_transform,
-    l2norm,
     paged_causal_conv1d,
-    paged_chunk_gdn,
-    recurrent_gdn,
     recurrent_gdn_decode,
 )
 from torchtitan.models.common.decoder import Decoder
+from torchtitan.rl.generator.attention.gdn import paged_gdn
 from torchtitan.rl.generator.vllm.attention.linear_attention import (
     configure_hybrid_state,
+    get_linear_attention_metadata,
     LinearAttentionExecutionPath,
     TorchTitanLinearAttentionBackend,
-    TorchTitanLinearAttentionMetadata,
     unique_state_shape,
 )
 
@@ -111,7 +106,6 @@ class VLLMInnerGDN(InnerAttention, MambaBase):
             )
         self.local_num_k_heads = self.num_k_heads // self.tensor_parallel_size
         self.local_num_v_heads = self.num_v_heads // self.tensor_parallel_size
-        self.local_key_dim = self.local_num_k_heads * self.head_k_dim
 
         if is_conv_state_dim_first():
             raise ValueError(
@@ -172,30 +166,6 @@ class VLLMInnerGDN(InnerAttention, MambaBase):
             self.num_speculative_tokens,
         )
 
-    def _split_qkv(
-        self, mixed_qkv: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Split local fused channels and add a singleton batch dim.
-
-        Query and key are strided views; the caller must pass them through l2norm,
-        which reads strided rows and writes compact ones. Value is copied because
-        paged_chunk_gdn would otherwise copy a strided value itself, more slowly.
-        """
-        num_tokens = mixed_qkv.shape[0]
-        local_key_dim = self.local_key_dim
-        query = mixed_qkv[:, :local_key_dim].view(
-            1, num_tokens, self.local_num_k_heads, self.head_k_dim
-        )
-        key = mixed_qkv[:, local_key_dim : 2 * local_key_dim].view(
-            1, num_tokens, self.local_num_k_heads, self.head_k_dim
-        )
-        value = (
-            mixed_qkv[:, 2 * local_key_dim :]
-            .contiguous()
-            .view(1, num_tokens, self.local_num_v_heads, self.head_v_dim)
-        )
-        return query, key, value
-
     def _forward(
         self,
         mixed_qkv: torch.Tensor,
@@ -216,13 +186,9 @@ class VLLMInnerGDN(InnerAttention, MambaBase):
         ), "Attention Gym convolution kernels do not support bias"
         num_tokens = mixed_qkv.shape[0]
         output_shape = (num_tokens, self.local_num_v_heads, self.head_v_dim)
-        attn_metadata = get_forward_context().attn_metadata
-        # vLLM's profiling/warmup runs have no attention metadata.
-        if attn_metadata is None:
+        gdn_metadata = get_linear_attention_metadata(self.prefix)
+        if gdn_metadata is None:
             return mixed_qkv.new_zeros(output_shape)
-        assert isinstance(attn_metadata, dict)
-        gdn_metadata = attn_metadata[self.prefix]
-        assert isinstance(gdn_metadata, TorchTitanLinearAttentionMetadata)
         assert (
             gdn_metadata.spec_sequence_masks is None
         ), "VLLMInnerGDN does not support speculative decoding"
@@ -238,9 +204,10 @@ class VLLMInnerGDN(InnerAttention, MambaBase):
             and cu_seqlens is not None
             and has_initial_state is not None
         )
-        # SP/model-input rounding need not pad attention metadata. FULL bucket
-        # padding does: its prepared rows and captured slices stay fixed while
-        # the builder restages slots and freshness, including null padding.
+        # Rows that `VLLMModelWrapper._pad_for_expert_sequence_parallel` adds have no
+        # attention metadata; they get zeros below. FULL bucket padding does have
+        # metadata: its prepared rows and captured slices stay fixed while the builder
+        # restages slots and freshness, including null padding.
         if gdn_metadata.execution_path is LinearAttentionExecutionPath.SINGLE_TOKEN:
             num_decode_rows = state_indices.numel()
             output = mixed_qkv.new_empty(output_shape)
@@ -340,7 +307,8 @@ class VLLMInnerGDN(InnerAttention, MambaBase):
                 # Adding keeps each row's one kernel result: both kernels give null slots
                 # zero output (Attention Gym's paged GDN contract).
                 output[:num_decode_rows].add_(decode_output)
-        # Zero the rows past the metadata (eager SP/model-input rounding; see above).
+        # Zero the rows past the metadata (the rows that
+        # `VLLMModelWrapper._pad_for_expert_sequence_parallel` added).
         if num_actual_tokens < num_tokens:
             padding = output.new_zeros(
                 num_tokens - num_actual_tokens, *output.shape[1:]
@@ -359,54 +327,23 @@ class VLLMInnerGDN(InnerAttention, MambaBase):
         all_slots: torch.Tensor,
         has_initial_state: torch.Tensor,
     ) -> torch.Tensor:
-        """Map each cu_seqlens interval to its paged SSM slot in all_slots.
-
-        Null slots skip state writes and produce zero output for padding.
-        """
-        query, key, value = self._split_qkv(conv_output)
-        # Keep the existing FP32 arithmetic while reusing the GDN gate contract.
-        decay = gate_transform(
-            a.unsqueeze(0),
+        """Map each cu_seqlens interval to its paged SSM slot in all_slots (see
+        ``paged_gdn``)."""
+        return paged_gdn(
+            conv_output,
+            a,
+            b,
             A_log,
             dt_bias,
-            kind="softplus",
-            fastmath=False,
-            impl="fused",
+            self.kv_cache[1],
+            cu_seqlens=cu_seqlens,
+            state_indices=all_slots,
+            has_initial_state=has_initial_state,
+            num_k_heads=self.local_num_k_heads,
+            head_k_dim=self.head_k_dim,
+            num_v_heads=self.local_num_v_heads,
+            head_v_dim=self.head_v_dim,
         )
-        update_gate = torch.sigmoid(b).unsqueeze(0)
-        query = l2norm(query, cu_seqlens=cu_seqlens)
-        key = l2norm(key, cu_seqlens=cu_seqlens)
-
-        if is_in_batch_invariant_mode():
-            recurrent_output, _ = recurrent_gdn(
-                query,
-                key,
-                value,
-                decay,
-                update_gate,
-                self.kv_cache[1],
-                cu_seqlens=cu_seqlens,
-                scale=self.head_k_dim**-0.5,
-                state_indices=all_slots,
-                has_initial_state=has_initial_state,
-                # Triton autotuning breaks batch invariance.
-                autotune=False,
-            )
-        else:
-            recurrent_output = paged_chunk_gdn(
-                query,
-                key,
-                value,
-                decay,
-                update_gate,
-                self.kv_cache[1],
-                all_slots,
-                cu_seqlens=cu_seqlens,
-                has_initial_state=has_initial_state,
-                scale=self.head_k_dim**-0.5,
-                kernel_options=chunk_kernel_options(query),
-            )
-        return recurrent_output[0]
 
     def forward(
         self,

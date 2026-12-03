@@ -104,14 +104,14 @@ def parallelize_hf_transformers(
     # Bind local implementations early; torch.compile traces on first use.
     local_compile.apply()
     # Flex attention supports FSDP, TP, CP, and PP (in any combination). Under CP
-    # the flex kernel's local SPMD boundary redistributes
-    # k/v from seq-sharded to CP-Replicate (all-gather); see _attach_flex_kernel
-    # in hf_sharding.py. The CP-sharded BlockMask is built and sharded on its Q
-    # axis upstream (trainer, ptrr balancer). Note: the ptrr balancer requires
-    # the number of Q blocks (seq_len / flex BLOCK_SIZE) to be divisible by the
-    # CP degree; too-short sequences raise "num_tasks N must be divisible by
-    # group_size" from the balancer -- this is a CP+ptrr constraint, independent
-    # of PP.
+    # _wrap_flex_kernel_cp all-gathers k/v across the CP axis with an explicit
+    # funcol call inside the flex kernel's local SPMD region (see
+    # _attach_flex_kernel in hf_sharding.py). The CP-sharded BlockMask is built
+    # and sharded on its Q axis upstream (trainer, ptrr balancer). Note: the
+    # ptrr balancer requires the number of Q blocks (seq_len / flex BLOCK_SIZE)
+    # to be divisible by the CP degree; too-short sequences raise "num_tasks N
+    # must be divisible by group_size" from the balancer -- this is a CP+ptrr
+    # constraint, independent of PP.
 
     # 0. Un-tie embedding/lm_head weights for FSDP compatibility.
     # Some models (Gemma4) share the embedding and lm_head weight
@@ -135,6 +135,15 @@ def parallelize_hf_transformers(
         )
         logger.info("Un-tied embedding/lm_head weights for FSDP compatibility")
 
+    # Only MoE flavors build Titan MoE, so a dense model would leave EP unused.
+    # Check the config: under PP, model.layers holds only this stage's layers.
+    if parallelism.expert_parallel_degree > 1 and not model.model.config.is_moe:
+        raise ValueError(
+            "parallelism.expert_parallel_degree > 1 needs an MoE flavor "
+            f"(TitanMoeModelConfig), got {parallelism.expert_parallel_degree} "
+            "for a dense model."
+        )
+
     # 1. Build and swap Titan MoE (sets _sharding_config, does NOT parallelize)
     if any(getattr(b, "moe_enabled", False) for b in model.layers):
         from torchtitan.experiments.transformers_modeling_backend.moe_replacement import (
@@ -145,7 +154,7 @@ def parallelize_hf_transformers(
 
     # 2. Convert HF modules to Module protocol.
     # The spmd_types backend uses the Module protocol for state distribution,
-    # activation checks, and any TP/EP/CP redistribution.
+    # activation checks, and local SPMD regions.
     from torchtitan.experiments.transformers_modeling_backend.hf_sharding import (
         set_hf_sharding_configs,
     )
@@ -193,6 +202,13 @@ def parallelize_hf_transformers(
 # ---------------------------------------------------------------------------
 # FSDP
 # ---------------------------------------------------------------------------
+
+
+def _has_params(module: nn.Module | None) -> bool:
+    """False for missing modules and PP ``nn.Identity`` placeholders. A
+    parameterless FSDP unit only adds hooks, and FSDP2 warns when the tensor it
+    passes through is a view (e.g. a remat block output)."""
+    return module is not None and next(module.parameters(), None) is not None
 
 
 def apply_fsdp(
@@ -251,12 +267,12 @@ def apply_fsdp(
             [
                 m
                 for m in (model.tok_embeddings, model.norm, model.lm_head)
-                if m is not None
+                if _has_params(m)
             ],
             **fsdp_config,
             reshard_after_forward=reshard_after_forward_policy == "always",
         )
-    elif model.tok_embeddings is not None:
+    elif _has_params(model.tok_embeddings):
         fully_shard(
             model.tok_embeddings,
             **fsdp_config,
@@ -326,9 +342,10 @@ def apply_fsdp(
     # As an optimization, do not reshard_after_forward the last layers by default
     # since FSDP would prefetch them immediately after the forward pass. When
     # weights are tied, norm/lm_head are already grouped with tok_embeddings above.
-    if not tie_word_embeddings and model.norm is not None and model.lm_head is not None:
+    last_modules = [m for m in (model.norm, model.lm_head) if _has_params(m)]
+    if not tie_word_embeddings and last_modules:
         fully_shard(
-            [model.norm, model.lm_head],
+            last_modules,
             **fsdp_config,
             reshard_after_forward=reshard_after_forward_policy == "always",
         )
@@ -349,7 +366,7 @@ def apply_fsdp(
     transformer_blocks = list(model.layers.values())
     next_transformer_blocks = transformer_blocks[1:] + [None]
 
-    if model.tok_embeddings is not None and model.layers is not None:
+    if _has_params(model.tok_embeddings) and model.layers is not None:
         model.tok_embeddings.set_modules_to_forward_prefetch([transformer_blocks[0]])
 
     for transformer_block, next_transformer_block in zip(
@@ -357,26 +374,22 @@ def apply_fsdp(
     ):
         if next_transformer_block is not None:
             transformer_block.set_modules_to_forward_prefetch([next_transformer_block])
-        elif model.norm is not None and model.lm_head is not None:
-            transformer_block.set_modules_to_forward_prefetch(
-                [model.norm, model.lm_head]
-            )
+        elif last_modules:
+            transformer_block.set_modules_to_forward_prefetch(last_modules)
 
     # backward
     reversed_transformer_blocks = list(reversed(model.layers.values()))
     prev_transformer_blocks = reversed_transformer_blocks[1:] + [None]
 
-    if (
-        model.norm is not None
-        and model.lm_head is not None
-        and model.layers is not None
-    ):
-        model.lm_head.set_modules_to_backward_prefetch([reversed_transformer_blocks[0]])
+    if last_modules and model.layers is not None:
+        last_modules[-1].set_modules_to_backward_prefetch(
+            [reversed_transformer_blocks[0]]
+        )
 
     for transformer_block, prev_transformer_block in zip(
         reversed_transformer_blocks, prev_transformer_blocks
     ):
         if prev_transformer_block is not None:
             transformer_block.set_modules_to_backward_prefetch([prev_transformer_block])
-        elif model.tok_embeddings is not None:
+        elif _has_params(model.tok_embeddings):
             transformer_block.set_modules_to_backward_prefetch([model.tok_embeddings])

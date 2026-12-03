@@ -35,16 +35,13 @@ from torchtitan.rl.controller.controller import (
     ValidationConfig,
 )
 from torchtitan.rl.examples.verifiers.dapo_math.data import VerifiersMathTasksetConfig
-from torchtitan.rl.examples.verifiers.data import (
-    register_local_taskset_alias,
-    VerifiersTaskDataset,
-)
-from torchtitan.rl.examples.verifiers.env_server import VerifiersEnvServer
+from torchtitan.rl.examples.verifiers.data import VerifiersTaskDataset
 from torchtitan.rl.examples.verifiers.generation_server import GenerationServer
 from torchtitan.rl.examples.verifiers.rollouter import (
     RewardFromVerifiers,
-    VerifiersRollouter,
+    VerifiersRolloutWorker,
 )
+from torchtitan.rl.examples.verifiers.worker_setup import register_local_taskset_alias
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import SamplingConfig
@@ -52,6 +49,7 @@ from torchtitan.rl.generator.vllm.config import VLLMCudaGraphConfig
 from torchtitan.rl.generator.vllm.engine import VLLMEngine
 from torchtitan.rl.observability.metrics import MetricsProcessor
 from torchtitan.rl.rollout.data import IterableRolloutDataLoader
+from torchtitan.rl.rollout.rollouter import Rollouter
 from torchtitan.rl.rollout.rubric import Rubric
 from torchtitan.rl.trainer.losses import DAPOLoss
 from torchtitan.rl.trainer.trainer import Trainer
@@ -70,37 +68,31 @@ def _math_taskset_config(
     return VerifiersMathTasksetConfig(id=taskset_id, dataset=dataset)
 
 
-def _verifiers_math_rollouter_config(
-    *, max_rollout_tokens: int
-) -> VerifiersRollouter.Config:
-    return VerifiersRollouter.Config(
+def _verifiers_math_rollouter_config(*, max_rollout_tokens: int) -> Rollouter.Config:
+    training_taskset = _math_taskset_config("dapo_math")
+    return Rollouter.Config(
         training_dataloader=IterableRolloutDataLoader.Config(
-            dataset=VerifiersTaskDataset.Config(
-                verifiers_taskset=_math_taskset_config("dapo_math")
-            ),
+            dataset=VerifiersTaskDataset.Config(verifiers_taskset=training_taskset),
         ),
         validation_dataset=VerifiersTaskDataset.Config(
             verifiers_taskset=_math_taskset_config("aime2025"),
         ),
-        verifiers_env_server=VerifiersEnvServer.Config(
+        worker=VerifiersRolloutWorker.Config(
+            rubric=Rubric.Config(
+                reward_fns=[RewardFromVerifiers.Config(weight=1.0)],
+                error_reward=0.0,
+            ),
             environment=vf.SingleAgentEnvConfig(
+                taskset=training_taskset,
                 agent=vf.AgentConfig(
                     runtime=vf.SubprocessConfig(),
                     max_turns=1,
                     harness=VerifiersNullHarnessConfig(id="null"),
                 ),
             ),
-            serve=vf.ServeConfig(
-                pool=vf.StaticPoolConfig(num_workers=1),
-                address="tcp://127.0.0.1:0",
+            generation_server=GenerationServer.Config(
+                max_rollout_tokens=max_rollout_tokens
             ),
-        ),
-        rubric=Rubric.Config(
-            reward_fns=[RewardFromVerifiers.Config(weight=1.0)],
-            error_reward=0.0,
-        ),
-        generation_server=GenerationServer.Config(
-            max_rollout_tokens=max_rollout_tokens
         ),
     )
 
@@ -138,7 +130,7 @@ def _qwen3_4b_verifiers_config(
             num_prompts_per_train_step=8,
             num_samples_per_prompt=16,
             target_offpolicy_steps=4,
-            validation=ValidationConfig(steps=num_validation_samples),
+            validation=ValidationConfig(steps=num_validation_samples, freq=25),
         ),
         rollouter=_verifiers_math_rollouter_config(max_rollout_tokens=max_total_tokens),
         renderer=from_renderers(Qwen3RendererConfig(enable_thinking=True)),
@@ -172,6 +164,7 @@ def _qwen3_4b_verifiers_config(
             ),
             training=TrainingConfig(
                 disable_accelerator_graphs=True,
+                preprocess_microbatch_groups_lazily=True,
                 num_tokens_per_microbatch_per_dp_rank=max_total_tokens,
             ),
             parallelism=trainer_parallelism,

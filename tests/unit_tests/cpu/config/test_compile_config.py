@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 import torch
+from torch.distributed._functional_collectives import AsyncCollectiveTensor
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
 from torchtitan.components.loss import compute_logprobs, cross_entropy_loss, mse_loss
@@ -16,7 +17,6 @@ from torchtitan.distributed.local_compile import local_compile, LocalCompileConf
 from torchtitan.models.common.attention import FlexInnerAttention
 from torchtitan.models.common.attention.attention import _compiled_create_block_mask
 from torchtitan.models.common.moe.moe import _microbatch_load_balance_local_stats
-from torchtitan.models.common.vision_encoder import compiled_create_block_mask
 
 
 class CustomDeviceLocalCompileConfig(LocalCompileConfig):
@@ -99,6 +99,35 @@ def test_local_compile_forwards_compile_kwargs(monkeypatch) -> None:
         "dynamic": True,
         "options": options,
     }
+
+
+def test_local_compile_keeps_grad_of_async_collective_input() -> None:
+    # Async redistributions (e.g. the CP collectives in cp_mla.py) return
+    # un-awaited AsyncCollectiveTensors.
+    class ToAsyncCollective(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            return AsyncCollectiveTensor(x.clone())
+
+        @staticmethod
+        def backward(ctx, grad):
+            return grad
+
+    class AotEagerLocalCompileConfig(LocalCompileConfig):
+        @staticmethod
+        def _compile(reference, **compile_kwargs):
+            compile_kwargs.pop("options", None)
+            return torch.compile(reference, backend="aot_eager", **compile_kwargs)
+
+    @local_compile("test_async_collective_input", batch_invariant=True)
+    def double(value: torch.Tensor) -> torch.Tensor:
+        return value * 2
+
+    AotEagerLocalCompileConfig(regions=["test_async_collective_input"]).apply()
+    weight = torch.ones(3, requires_grad=True)
+    double(ToAsyncCollective.apply(weight)).sum().backward()
+
+    torch.testing.assert_close(weight.grad, torch.full((3,), 2.0))
 
 
 def test_local_compile_rejects_fullgraph_false() -> None:
@@ -192,7 +221,6 @@ def test_custom_config_controls_all_torchtitan_compile_boundaries(
 
     assert callable(FlexInnerAttention._compiled_flex_attn)
     assert callable(_compiled_create_block_mask)
-    assert callable(compiled_create_block_mask)
     expected = {"backend": "custom_device_backend"}
     assert (region.__wrapped__, {**expected, "fullgraph": True}) in compiled_calls
     assert (
@@ -200,4 +228,4 @@ def test_custom_config_controls_all_torchtitan_compile_boundaries(
         {**expected, "fullgraph": True, "recompile_limit": 16},
     ) in compiled_calls
     assert (create_block_mask, expected) in compiled_calls
-    assert sum(reference is create_block_mask for reference, _ in compiled_calls) == 2
+    assert sum(reference is create_block_mask for reference, _ in compiled_calls) == 1
