@@ -102,10 +102,13 @@ def _transfer(
     generator_index=0,
     transfer_dtype=None,
     preserve_dtype_keys=frozenset(),
+    corrupt=None,
 ):
     """Register and stage each trainer rank's ``{key: (local tensor, box)}``, then
     connect, read and load each generator rank's ``{key: (box, dtype)}``; returns
-    the generator ranks' loaded state dicts."""
+    the generator ranks' loaded state dicts.
+
+    ``corrupt`` gets the trainer ranks' transports after staging."""
     boxes = {}
     monkeypatch.setattr(
         m,
@@ -145,6 +148,8 @@ def _transfer(
         )
         trainer.stage(sd)
         trainers.append(trainer)
+    if corrupt is not None:
+        corrupt(trainers)
 
     loaded_sds = []
     for rank, sd in enumerate(generator_sds):
@@ -303,6 +308,48 @@ def test_no_reads(monkeypatch):
         [{"w": (((0, 0), (0, 3)), torch.float32)}],
     )
     assert out["w"].shape == (0, 3)
+
+
+def test_checksums_catch_wrong_bytes(monkeypatch):
+    def flip_bit(trainers):
+        trainers[1]._staging[5] ^= 1
+
+    full = torch.arange(8 * 6, dtype=torch.float32).reshape(8, 6)
+    with pytest.raises(RuntimeError, match="1 of 4 .* w from trainer rank 1"):
+        _transfer_w(
+            monkeypatch,
+            [(full[_index(*box)], box) for box in _boxes(full.shape, 4, 0)],
+            [((0, 0), (8, 6))],
+            dtype=torch.float32,
+            corrupt=flip_bit,
+        )
+
+
+@pytest.mark.parametrize(
+    "full,boxes",
+    [
+        (
+            torch.arange(2 * 5, dtype=torch.float32).reshape(2, 5),
+            [((0, 0), (2, 2)), ((0, 2), (2, 3))],
+        ),
+        (
+            torch.arange(6, dtype=torch.float32),
+            [((0,), (1,)), ((1,), (2,)), ((3,), (3,))],
+        ),
+    ],
+    ids=["strided", "contiguous"],
+)
+def test_checksums_of_unaligned_pieces(monkeypatch, full, boxes):
+    # In the loaded tensor, a piece's rows (strided) or its start (contiguous) are
+    # not aligned to its 8-byte checksum words, so only the generator sums it from
+    # a copy.
+    (out,) = _transfer_w(
+        monkeypatch,
+        [(full[_index(*box)].clone(), box) for box in boxes],
+        [((0,) * full.dim(), tuple(full.shape))],
+        dtype=torch.float32,
+    )
+    torch.testing.assert_close(out, full, rtol=0, atol=0)
 
 
 def test_shared_rank_layouts():

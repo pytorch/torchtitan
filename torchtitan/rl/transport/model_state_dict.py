@@ -37,6 +37,8 @@ _ALIGNMENT = 16
 # Allowance on top of a rank's transfer time, for connection setup and scheduling.
 _READ_TIMEOUT_BASE_S = 60.0
 
+_INT_DTYPES = {1: torch.int8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
+
 
 class TensorShard(NamedTuple):
     """A generator rank's box of one tensor and the dtype it receives it in."""
@@ -69,6 +71,9 @@ class TrainerSource:
     remote_buffer: Any
     """The staging buffer's ``torch.distributed._transport.RemoteBuffer``."""
     url: bytes
+    checksum_byte_offset: int
+    """Offset in the staging buffer of the ``_checksum`` of each staged piece, in
+    ``_piece_slots`` order."""
 
 
 class _Read(NamedTuple):
@@ -80,6 +85,8 @@ class _Read(NamedTuple):
     key: str
     local_byte_offset: int
     """Offset in the generator's prefetch buffer of ``key``."""
+    index: tuple[slice, ...]
+    """The piece's index in the shard."""
 
 
 class _PackedPiece(NamedTuple):
@@ -130,6 +137,35 @@ def _pinned_buffer(nbytes: int) -> torch.Tensor:
 
 def _local(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.to_local() if isinstance(tensor, DTensor) else tensor
+
+
+def _checksum(tensor: torch.Tensor) -> torch.Tensor:
+    """The sum of ``tensor``'s bytes as integers, wrapping in int64, on its device.
+
+    The integers are the widest, up to 8 bytes, that divide a row of the last dim, so
+    the sum depends only on the bytes and the shape; narrower ones are summed through
+    an int64 copy.
+    """
+    if tensor.dim() == 0:
+        tensor = tensor.view(1)
+    itemsize = tensor.element_size()
+    word = next(w for w in (8, 4, 2, 1) if tensor.size(-1) * itemsize % w == 0)
+    # The conditions of view(dtype). Not data_ptr(): tensor subclasses may have none.
+    if word != itemsize and not (
+        tensor.stride(-1) == 1
+        and tensor.storage_offset() * itemsize % word == 0
+        and all(stride * itemsize % word == 0 for stride in tensor.stride()[:-1])
+    ):
+        tensor = tensor.clone(memory_format=torch.contiguous_format)
+    return tensor.view(_INT_DTYPES[word]).sum(dtype=torch.int64)
+
+
+def _piece_slots(pieces: list[dict[str, StagedPiece]]) -> dict[int, int]:
+    """The index of each piece a trainer rank stages, by its byte offset."""
+    byte_offsets = {
+        p.byte_offset for rank_pieces in pieces for p in rank_pieces.values()
+    }
+    return {byte_offset: i for i, byte_offset in enumerate(sorted(byte_offsets))}
 
 
 def shard_layout(state_dict: dict[str, torch.Tensor]) -> dict[str, TensorShard]:
@@ -272,6 +308,10 @@ def _plan_reads(
                     f"{key}: a staged piece is outside the generator shard"
                 )
             numel = math.prod(piece.shape)
+            index = tuple(
+                slice(o - so, o - so + n)
+                for o, so, n in zip(piece.offset, shard.offset, piece.shape)
+            )
             reads.append(
                 _Read(
                     source,
@@ -279,18 +319,10 @@ def _plan_reads(
                     numel * shard.dtype.itemsize,
                     key,
                     offset * shard.dtype.itemsize,
+                    index,
                 )
             )
-            pieces.append(
-                _PackedPiece(
-                    tuple(
-                        slice(o - so, o - so + n)
-                        for o, so, n in zip(piece.offset, shard.offset, piece.shape)
-                    ),
-                    offset,
-                    piece.shape,
-                )
-            )
+            pieces.append(_PackedPiece(index, offset, piece.shape))
             offset += numel
             # Contiguous iff size 1 on every dim before the last one narrower
             # than the shard.
@@ -316,7 +348,8 @@ class ModelStateDictTransport(Configurable):
     The trainer and every generator rank each build one. The trainer stages its
     shards, cast to the generators' dtypes, in one registered pinned CPU buffer laid
     out per generator rank; each generator rank reads its pieces from every trainer
-    rank directly into its own registered prefetch buffers.
+    rank directly into its own registered prefetch buffers. Each load checks every
+    piece against the trainer's checksum of it.
 
     Trainer: ``register_trainer_source`` once, then ``stage`` per push.
     Generator: ``connect_generator`` once, then ``read`` per prefetch and
@@ -335,18 +368,25 @@ class ModelStateDictTransport(Configurable):
     def __init__(self, config: Config):
         self._transport = new_transport(config.backend)
         self._min_read_bytes_per_s = config.min_read_bytes_per_s
-        # Trainer: the staging buffer and, per key with pieces on this rank, the
-        # dtype it is staged in and a (local index, staging view) per piece.
+        # Trainer: the staging buffer; per key with pieces on this rank, the dtype
+        # it is staged in and a (local index, staging view, slot) per piece; and
+        # the staging view of the pieces' checksums, by slot.
         self._staging: torch.Tensor | None = None
         self._staging_plan: dict[
-            str, tuple[torch.dtype, list[tuple[tuple[slice, ...], torch.Tensor]]]
+            str,
+            tuple[torch.dtype, list[tuple[tuple[slice, ...], torch.Tensor, int]]],
         ] = {}
+        self._staged_checksums = torch.empty(0, dtype=torch.int64)
         # Generator: (local view, remote buffer) per read, or None until connected;
-        # the prefetch buffers; and (shard index, packed view) per piece of each
-        # packed key.
+        # the prefetch buffers; (shard index, packed view) per piece of each packed
+        # key; the trainer's checksums of the pieces of every trainer rank this rank
+        # reads from; and per key, (shard index, row in those checksums, trainer
+        # rank) per piece.
         self._reads: list[tuple[Any, Any]] | None = None
         self._prefetched: dict[str, torch.Tensor] = {}
         self._packed: dict[str, list[tuple[tuple[slice, ...], torch.Tensor]]] = {}
+        self._expected_checksums = torch.empty(0, dtype=torch.int64)
+        self._checks: dict[str, list[tuple[tuple[slice, ...], int, int]]] = {}
         # Seconds to wait for the reads, which connect_generator sets from their bytes.
         self._read_timeout_s = _READ_TIMEOUT_BASE_S
 
@@ -391,7 +431,9 @@ class ModelStateDictTransport(Configurable):
             boxes[key] = _global_offset_and_local_shape(tensor)
 
         pieces, nbytes = _staged_pieces(boxes, generator_rank_layouts)
-        staging = _pinned_buffer(max(nbytes, 1))
+        slots = _piece_slots(pieces)
+        # The checksums follow the pieces, whose sizes are aligned.
+        staging = _pinned_buffer(max(nbytes + 8 * len(slots), 1))
         memory = self._transport.register_memory(staging)
         self._staging_plan = {}
         copied = set()
@@ -408,23 +450,43 @@ class ModelStateDictTransport(Configurable):
                     for o, to, n in zip(piece.offset, boxes[key][0], piece.shape)
                 )
                 view = staging[start:end].view(dtype).view(piece.shape)
-                self._staging_plan.setdefault(key, (dtype, []))[1].append((index, view))
+                self._staging_plan.setdefault(key, (dtype, []))[1].append(
+                    (index, view, slots[start])
+                )
         self._staging = staging
-        return TrainerSource(pieces, memory.to_remote_buffer(), self._transport.bind())
+        self._staged_checksums = staging[nbytes : nbytes + 8 * len(slots)].view(
+            torch.int64
+        )
+        return TrainerSource(
+            pieces, memory.to_remote_buffer(), self._transport.bind(), nbytes
+        )
 
     def stage(self, model_state_dict: dict[str, torch.Tensor]) -> None:
-        """Cast this trainer rank's shards and copy them into the staging buffer.
+        """Cast this trainer rank's shards and copy them, and their checksums, into
+        the staging buffer.
 
         The copies are asynchronous; synchronize the current stream before
         generators read.
         """
+        checksums = {}
         with torch.no_grad():
             for key, (dtype, copies) in self._staging_plan.items():
                 # Cast on the device: a casting device-to-host copy_ goes through
                 # a pageable temporary and casts on the CPU.
                 local = _local(model_state_dict[key]).to(dtype)
-                for index, view in copies:
-                    view.copy_(local[index], non_blocking=True)
+                for index, view, slot in copies:
+                    piece = local[index]
+                    view.copy_(piece, non_blocking=True)
+                    checksums[slot] = _checksum(piece)
+            if checksums:
+                # With CPU offloading, parameters are on the CPU and buffers aren't.
+                device = checksums[0].device
+                self._staged_checksums.copy_(
+                    torch.stack(
+                        [checksums[s].to(device) for s in range(len(checksums))]
+                    ),
+                    non_blocking=True,
+                )
 
     def connect_generator(
         self,
@@ -469,6 +531,31 @@ class ModelStateDictTransport(Configurable):
             )
             for r in reads
         ]
+        # The checksums of every piece of each trainer rank this rank reads from,
+        # one read per trainer rank.
+        slots, rows, num_rows = {}, {}, 0
+        for source in sorted({r.source for r in reads}):
+            slots[source] = _piece_slots(sources[source].pieces)
+            rows[source] = num_rows
+            num_rows += len(slots[source])
+        self._expected_checksums = torch.empty(num_rows, dtype=torch.int64)
+        if num_rows:
+            memory = self._transport.register_memory(self._expected_checksums)
+            for source, row in rows.items():
+                nbytes = 8 * len(slots[source])
+                self._reads.append(
+                    (
+                        memory.to_mutable_view(8 * row, nbytes),
+                        sources[source].remote_buffer.slice(
+                            sources[source].checksum_byte_offset, nbytes
+                        ),
+                    )
+                )
+        self._checks = {}
+        for r in reads:
+            self._checks.setdefault(r.key, []).append(
+                (r.index, rows[r.source] + slots[r.source][r.byte_offset], r.source)
+            )
         self._prefetched = prefetched_model_state_dict
         self._packed = {
             key: [
@@ -488,7 +575,8 @@ class ModelStateDictTransport(Configurable):
         )
 
     async def read(self) -> None:
-        """Fill the prefetch buffers from the trainer's staging buffers.
+        """Fill the prefetch buffers, and the checksums of the trainer ranks they
+        come from, from the trainer's staging buffers.
 
         A timeout leaves the transfers in flight: the prefetch buffers are
         undefined and the job must restart.
@@ -496,13 +584,20 @@ class ModelStateDictTransport(Configurable):
         assert self._reads is not None, "connect_generator must be called first"
         if not self._reads:
             return
+        # So that a checksum read that never lands fails the check.
+        self._expected_checksums.fill_(torch.iinfo(torch.int64).min)
         await self._transport.read_batch_async(
             self._reads, timeout=self._read_timeout_s
         )
 
     def copy_prefetched_(self, state_dict: dict[str, torch.Tensor]) -> Iterable[str]:
         """Copy ``state_dict`` in place from the prefetch buffers, unpacking packed
-        keys. Returns its keys."""
+        keys, and check every piece it got against the trainer's checksum. Returns
+        its keys.
+
+        Raises:
+            RuntimeError: if a piece's checksum differs from the trainer's.
+        """
         unpacked = False
         with torch.no_grad():
             for key, tensor in state_dict.items():
@@ -518,4 +613,18 @@ class ModelStateDictTransport(Configurable):
         # the prefetch buffers.
         if unpacked and torch.accelerator.is_available():
             torch.accelerator.current_stream().synchronize()
+        checks = [(key, *c) for key in state_dict for c in self._checks.get(key, ())]
+        if checks:
+            with torch.no_grad():
+                loaded = torch.stack(
+                    [_checksum(_local(state_dict[k])[i]) for k, i, _, _ in checks]
+                ).cpu()
+            expected = self._expected_checksums[[row for _, _, row, _ in checks]]
+            bad = (loaded != expected).nonzero().flatten().tolist()
+            if bad:
+                key, _, _, source = checks[bad[0]]
+                raise RuntimeError(
+                    f"{len(bad)} of {len(checks)} model state dict pieces differ from "
+                    f"the trainer's checksums, e.g. {key} from trainer rank {source}"
+                )
         return state_dict.keys()
