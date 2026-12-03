@@ -57,6 +57,7 @@ class _Actor:
         self.load_model_state_dict = _Endpoint(wait=wait_pull, raises=raises_pull)
         self.release_sessions = _Endpoint()
         self.release_groups = _Endpoint()
+        self.start_engine_loop = _Endpoint()
 
 
 def _router(
@@ -437,9 +438,11 @@ class _StreamEndpoint:
         return (reply() for reply in self.replies)
 
 
-@pytest.mark.parametrize("min_healthy_generators", [None, 2])
-def test_wait_engine_loop_raises_when_one_rank_crashes_while_its_peer_hangs(
-    min_healthy_generators, caplog
+@pytest.mark.parametrize(
+    ("min_healthy_generators", "left_routing"), [(None, []), (2, [0])]
+)
+def test_an_engine_loop_crash_raises_while_its_peer_hangs(
+    min_healthy_generators, left_routing, caplog
 ):
     async def _run():
         peer_blocked = asyncio.Event()
@@ -457,9 +460,15 @@ def test_wait_engine_loop_raises_when_one_rank_crashes_while_its_peer_hangs(
         router = _router(
             [crashing, healthy], min_healthy_generators=min_healthy_generators
         )
+        await router.start_engine_loop()
 
+        for index in left_routing:
+            assert (
+                await asyncio.wait_for(router.next_failed_generator(), timeout=5)
+                == index
+            )
         with pytest.raises(RuntimeError, match="engine loop crashed"):
-            await asyncio.wait_for(router.wait_engine_loop(), timeout=5)
+            await asyncio.wait_for(router.next_failed_generator(), timeout=5)
 
     with caplog.at_level(logging.ERROR, logger="torchtitan.rl.routing.inter_generator"):
         asyncio.run(_run())
@@ -468,7 +477,7 @@ def test_wait_engine_loop_raises_when_one_rank_crashes_while_its_peer_hangs(
     ]
 
 
-def test_wait_engine_loop_does_not_raise_on_a_crash_above_the_minimum():
+def test_an_engine_loop_crash_above_the_minimum_only_takes_its_generator_out():
     async def _run():
         async def crashed():
             raise RuntimeError("engine loop crashed")
@@ -476,17 +485,22 @@ def test_wait_engine_loop_does_not_raise_on_a_crash_above_the_minimum():
         async def exited():
             return None
 
+        async def running():
+            await asyncio.Event().wait()
+
         crashing, healthy = _Actor("gen0"), _Actor("gen1")
         crashing.wait_engine_loop = _StreamEndpoint(crashed, exited)
-        healthy.wait_engine_loop = _StreamEndpoint(exited, exited)
+        healthy.wait_engine_loop = _StreamEndpoint(running, running)
         router = _router([crashing, healthy], min_healthy_generators=1)
+        await router.start_engine_loop()
 
-        await asyncio.wait_for(router.wait_engine_loop(), timeout=5)
+        assert await asyncio.wait_for(router.next_failed_generator(), timeout=5) == 0
+        assert router._failed_generators.empty()
 
     asyncio.run(_run())
 
 
-def test_wait_engine_loop_returns_once_every_rank_exits():
+def test_an_engine_loop_that_exits_mid_run_raises_without_a_minimum():
     async def _run():
         async def exited():
             return None
@@ -495,8 +509,29 @@ def test_wait_engine_loop_returns_once_every_rank_exits():
         for actor in actors:
             actor.wait_engine_loop = _StreamEndpoint(exited, exited)
         router = _router(actors)
+        await router.start_engine_loop()
 
-        await asyncio.wait_for(router.wait_engine_loop(), timeout=5)
+        with pytest.raises(RuntimeError, match=r"Generator \d's engine loop exited"):
+            await asyncio.wait_for(router.next_failed_generator(), timeout=5)
+
+    asyncio.run(_run())
+
+
+def test_close_generators_stops_watching_before_the_engine_loops_exit():
+    """Closing a generator ends its engine loop, which must not count as a failure."""
+
+    async def _run():
+        actors = [_Actor("gen0"), _Actor("gen1")]
+        for actor in actors:
+            actor.close = _Endpoint()
+            # The engine loop exits once its generator closes.
+            actor.wait_engine_loop = _StreamEndpoint(actor.close.started.wait)
+        router = _router(actors, min_healthy_generators=1)
+        await router.start_engine_loop()
+
+        await asyncio.wait_for(router.close_generators(), timeout=5)
+
+        assert router._failed_generators.empty()
 
     asyncio.run(_run())
 
