@@ -12,12 +12,18 @@ import asyncio
 import contextlib
 import logging
 import os
+import shutil
+import socket
+import subprocess
 import uuid
 from dataclasses import dataclass, field, replace
 from typing import Any, TYPE_CHECKING
 
 import numpy as np
 import verifiers.v1 as vf
+
+# TODO: import `agent_config_fields` from a public Verifiers module once one exports it. A Verifiers bump may move it.
+from verifiers.v1.configs.agent import agent_config_fields
 from verifiers.v1.configs.taskset import TasksetConfig as VerifiersTasksetConfig
 from verifiers.v1.dialects.chat import message_to_wire
 from verifiers.v1.env import RunSlot
@@ -32,6 +38,10 @@ from torchtitan.rl.examples.verifiers.generation_server import (
 )
 from torchtitan.rl.examples.verifiers.worker_setup import register_local_taskset_alias
 from torchtitan.rl.observability import metrics as m
+from torchtitan.rl.rollout.data import (
+    check_paths_exist_on_this_host,
+    KEEP_WORKERS_ON_CONTROLLER_HOST_HINT,
+)
 from torchtitan.rl.rollout.rollouter import BaseRolloutWorker, log_failed_rollout
 from torchtitan.rl.rollout.rubric import RewardFn
 from torchtitan.rl.rollout.types import (
@@ -104,11 +114,23 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
 
         # TODO: evaluate sharing this renderer pool with TitanRL's native rollout path.
         renderer_multiplex: int = 256
-        """Maximum concurrent rollouts sharing one Verifiers renderer instance."""
+        """Max in-flight model calls per Verifiers renderer (excludes tool time). When every
+        renderer hits this limit, the worker loads another (~170 MB, 0.5-1.5 s for Qwen3.5)
+        and keeps it until exit."""
+
+        docker_version_timeout_s: float = 60.0
+        """Timeout (seconds) for the startup `docker version` check when agents use Docker.
+        Prevents a hung Docker daemon from blocking job startup indefinitely."""
 
         def __post_init__(self) -> None:
             if self.renderer_multiplex <= 0:
                 raise ValueError("renderer_multiplex must be positive")
+
+            if self.docker_version_timeout_s <= 0:
+                raise ValueError(
+                    "docker_version_timeout_s must be positive, got "
+                    f"{self.docker_version_timeout_s}"
+                )
 
         def to_dict(self) -> dict[str, Any]:
             return {
@@ -118,6 +140,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                 "generation_server": self.generation_server.to_dict(),
                 "run_id": self.run_id,
                 "renderer_multiplex": self.renderer_multiplex,
+                "docker_version_timeout_s": self.docker_version_timeout_s,
             }
 
     def __init__(self, config: Config) -> None:
@@ -150,19 +173,22 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         tokenizer_config: HuggingFaceTokenizer.Config,
         renderer_config: RendererConfig,
         hf_assets_path: str,
+        paths_on_every_host: list[str],
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
-        """Start the local servers this worker's episodes use:
+        """Validate this host, then start the local servers used by Verifiers episodes:
 
-        1. `no_proxy` lists 127.0.0.1, so the local calls below skip the host's HTTP proxy.
-        2. Our generation server: Verifiers' model calls -> `generate_fn`.
-        3. `env.serving()`: Verifiers' interception server (the agent's model calls go through it)
-           and its shared tools. It must stay open until `close`, so an `AsyncExitStack` holds it
-           across the two calls.
+        1. Check that `paths_on_every_host` exist on this host.
+        2. Check `docker version` if any agent runs in Docker.
+        3. Bypass `http_proxy` for loopback (`no_proxy` / `NO_PROXY`).
+        4. Start `GenerationServer` (routes Verifiers model calls to `generate_fn`).
+        5. Enter `env.serving()` (Verifiers' interception server and shared tools) until `close`.
 
-        Verifiers builds its renderer from `renderer_config` and the tokenizer files in
-        `hf_assets_path`, so `tokenizer_config` is unused.
+        `tokenizer_config` is unused: Verifiers builds its renderer from `renderer_config` and
+        `hf_assets_path`.
         """
+        check_paths_exist_on_this_host(paths=paths_on_every_host)
+
         del tokenizer_config
         if vision_processor_config is not None:
             # TODO: pass the vision processor to the renderer this worker's train client builds.
@@ -176,6 +202,47 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                 "Verifiers' train client builds the renderer from a `renderers` config, the same "
                 "config TitanRL uses: configure the renderer with from_renderers(...)"
             )
+
+        # Check this host's `docker` CLI and daemon once at startup so a broken Docker host fails
+        # the job right away.
+        agent_configs = agent_config_fields(self._verifiers_env.config).values()
+        if any(
+            isinstance(agent_config.runtime, vf.DockerConfig)
+            for agent_config in agent_configs
+        ):
+            host = socket.gethostname()
+            how_to_fix = (
+                "The env's agents run in Docker (`runtime=vf.DockerConfig()`). Please give every "
+                "host that runs rollout workers a Docker daemon that the job's OS user can run, or "
+                "give the agents a runtime that needs no local Docker. "
+                f"{KEEP_WORKERS_ON_CONTROLLER_HOST_HINT}"
+            )
+            docker_cli = shutil.which("docker")
+            if docker_cli is None:
+                raise RuntimeError(
+                    f"Host {host} has no `docker` CLI on PATH. {how_to_fix}"
+                )
+
+            try:
+                docker_version_result = await asyncio.to_thread(
+                    subprocess.run,
+                    [docker_cli, "version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=self._config.docker_version_timeout_s,
+                )
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(
+                    f"`docker version` got no answer in {self._config.docker_version_timeout_s:g} s "
+                    f"on host {host}. If the daemon is only slow, raise "
+                    f"rollouter.worker.docker_version_timeout_s. {how_to_fix}"
+                ) from None
+
+            if docker_version_result.returncode != 0:
+                raise RuntimeError(
+                    f"`docker version` failed on host {host}. {how_to_fix} "
+                    f"Docker's error: {docker_version_result.stderr.strip()}"
+                )
 
         # Bypass `http_proxy` for loopback calls: Verifiers' HTTP client proxies 127.0.0.1 unless
         # `no_proxy` lists it. Append the loopback names: ".corp" -> ".corp,127.0.0.1,localhost".

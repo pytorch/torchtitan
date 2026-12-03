@@ -153,6 +153,7 @@ def test_worker_executes_group_without_actor_mesh() -> None:
             tokenizer_config=HuggingFaceTokenizer.Config(),
             renderer_config=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
             hf_assets_path="tests/assets/tokenizer",
+            paths_on_every_host=[],
         )
         group = await worker.run_group(
             generate_fn=generate_fn,
@@ -308,6 +309,7 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
             tokenizer_config=HuggingFaceTokenizer.Config(),
             renderer_config=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
             hf_assets_path="tests/assets/tokenizer",
+            paths_on_every_host=[],
         )
         return await worker.run_group(
             generate_fn=_GenerateFnFailingRolloutZero(),

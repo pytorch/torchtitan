@@ -211,6 +211,7 @@ def test_a_group_runs_end_to_end_in_a_rollout_worker(
                     Qwen3RendererConfig(enable_thinking=False)
                 ),
                 hf_assets_path="tests/assets/tokenizer",
+                paths_on_every_host=[],
             )
         )
         try:

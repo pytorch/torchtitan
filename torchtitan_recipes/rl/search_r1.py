@@ -57,7 +57,11 @@ from torchtitan.rl.generator.vllm.engine import VLLMEngine
 from torchtitan.rl.observability.metrics import MetricsProcessor
 from torchtitan.rl.rollout.advantage import AdvantageEstimator
 from torchtitan.rl.rollout.data import IterableRolloutDataLoader
-from torchtitan.rl.rollout.rollouter import MessageEnvRolloutWorker, Rollouter
+from torchtitan.rl.rollout.rollouter import (
+    MessageEnvRolloutWorker,
+    Rollouter,
+    RolloutWorkerRoles,
+)
 from torchtitan.rl.rollout.rubric import Rubric
 from torchtitan.rl.rollout.token_env import TokenEnv
 from torchtitan.rl.trainer.losses import DAPOLoss
@@ -91,6 +95,12 @@ def _search_r1_rollouter_config() -> Rollouter.Config:
             ),
             advantage=AdvantageEstimator.Config(should_std_normalize=True),
         ),
+        # Pin workers to the controller host: `message_env.search_url` defaults to 127.0.0.1, so
+        # remote workers would fail to reach it and get empty results.
+        # TODO: spread workers across generator hosts by serving the retriever on a reachable
+        #   address and setting `message_env.search_url`. Blocked: the user launches the retriever
+        #   manually (see `examples/search_r1/README.md`), so the recipe cannot know its address.
+        worker_roles=RolloutWorkerRoles(generator=None, controller=True),
     )
 
 

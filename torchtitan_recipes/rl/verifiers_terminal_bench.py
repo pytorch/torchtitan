@@ -11,6 +11,8 @@ The recipes train on ``local/tmax@v1``, the TMax tasks exported by
 Terminal-Bench 2.1 Harbor dataset, which the ``harbor`` CLI downloads into
 ``~/.cache/harbor`` on first use. Edit the ids below to use other datasets.
 The Muse Glimmer example is capped at its model's 16K context length.
+On more than one host, every host that runs rollout workers needs the Harbor
+cache and Docker: see "More than one host" in the Terminal-Bench README.
 """
 
 import verifiers.v1 as vf
@@ -124,6 +126,8 @@ def _terminal_bench_rollouter_config(
                     ),
                     # TODO: set `Rollouter.Config.worker_close_timeout_s` from a measured Docker
                     #   teardown at worker close (each worker stops its containers on its threads).
+                    # TODO: cap concurrent containers per host (each rollout holds one) so many
+                    #   workers don't overload Docker. Blocked: no run has measured the host limit.
                     runtime=vf.DockerConfig(),
                     max_turns=max_turns,
                     timeout=AgentTimeoutConfig(

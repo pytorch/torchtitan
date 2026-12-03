@@ -220,6 +220,7 @@ def test_muse_glimmer_renderer_survives_verifiers_worker_config() -> None:
 def test_setup_async_builds_the_train_client_and_bypasses_the_proxy(
     monkeypatch,
 ) -> None:
+    import verifiers.v1 as vf
     from renderers import CustomRendererConfig
     from torchtitan.components.renderer import from_renderers
     from torchtitan.components.tokenizer import HuggingFaceTokenizer
@@ -239,7 +240,11 @@ def test_setup_async_builds_the_train_client_and_bypasses_the_proxy(
     worker._generation_server = SimpleNamespace(
         start=AsyncMock(), base_url="http://127.0.0.1:2/v1"
     )
-    worker._verifiers_env = SimpleNamespace(serving=serving_env)
+    worker._verifiers_env = SimpleNamespace(
+        serving=serving_env,
+        # The default runtime is not Docker, so setup runs no `docker version`.
+        config=vf.SingleAgentEnvConfig(),
+    )
     worker._serving = contextlib.AsyncExitStack()
     renderers_config = CustomRendererConfig(
         import_path="torchtitan.models.muse_glimmer.renderer.MuseGlimmerRenderer",
@@ -252,6 +257,7 @@ def test_setup_async_builds_the_train_client_and_bypasses_the_proxy(
             tokenizer_config=cast(HuggingFaceTokenizer.Config, None),
             renderer_config=config,
             hf_assets_path="muse-checkpoint",
+            paths_on_every_host=[],
         )
     )
 
@@ -267,6 +273,19 @@ def test_setup_async_builds_the_train_client_and_bypasses_the_proxy(
     # Both spellings keep their entries, and Verifiers' calls to 127.0.0.1 skip the proxy.
     expected = ".corp.internal,metadata.internal,127.0.0.1,localhost"
     assert os.environ["no_proxy"] == os.environ["NO_PROXY"] == expected
+
+
+def test_setup_async_fails_naming_a_missing_dataset_path(tmp_path) -> None:
+    worker = object.__new__(VerifiersRolloutWorker)
+    with pytest.raises(RuntimeError, match=f"{tmp_path / 'x'} is missing on host"):
+        asyncio.run(
+            worker.setup_async(
+                tokenizer_config=None,
+                renderer_config=None,
+                hf_assets_path="",
+                paths_on_every_host=[str(tmp_path / "x")],
+            )
+        )
 
 
 def test_trainable_token_spans() -> None:

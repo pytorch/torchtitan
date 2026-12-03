@@ -600,7 +600,10 @@ def test_the_close_endpoint_reaches_each_worker_process(tmp_path):
             await asyncio.gather(
                 *(
                     host_workers.setup_async.call(
-                        tokenizer_config=None, renderer_config=None, hf_assets_path=""
+                        tokenizer_config=None,
+                        renderer_config=None,
+                        hf_assets_path="",
+                        paths_on_every_host=[],
                     )
                     for host_workers in workers.by_host
                 )

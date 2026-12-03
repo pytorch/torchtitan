@@ -11,6 +11,7 @@ import itertools
 import logging
 import math
 import random
+import socket
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
@@ -25,7 +26,11 @@ from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.config import Configurable
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.advantage import AdvantageEstimator
-from torchtitan.rl.rollout.data import RLDataset, RolloutDataLoader
+from torchtitan.rl.rollout.data import (
+    check_paths_exist_on_this_host,
+    RLDataset,
+    RolloutDataLoader,
+)
 from torchtitan.rl.rollout.message_env import MessageEnv
 from torchtitan.rl.rollout.rubric import Rubric, RubricOutput
 from torchtitan.rl.rollout.token_env import TokenEnv
@@ -65,29 +70,26 @@ class RolloutWorkerRoles:
     A host runs workers when at least one role is True and none is False. Example (t0 = trainer +
     controller, t1 = trainer, g0/g1 = generators):
 
-        RolloutWorkerRoles(generator=True, controller=None)                  -> g0 g1
-        RolloutWorkerRoles(trainer=True, generator=True, controller=False)   -> t1 g0 g1
-        RolloutWorkerRoles(trainer=True, generator=True, controller=None)    -> t0 t1 g0 g1
-        RolloutWorkerRoles() (default: controller=True)                      -> t0
-        RolloutWorkerRoles(generator=True) (controller stays True)           -> t0 g0 g1
+        RolloutWorkerRoles() (default: generator=True)               -> g0 g1
+        RolloutWorkerRoles(trainer=True, controller=False)           -> t1 g0 g1
+        RolloutWorkerRoles(trainer=True)                             -> t0 t1 g0 g1
+        RolloutWorkerRoles(generator=None, controller=True)          -> t0
+        RolloutWorkerRoles(controller=True) (generator stays True)   -> t0 g0 g1
 
-    `controller` defaults to True:
+    `generator` defaults to True:
 
-        generator=True              adds generator hosts alongside the controller's host
-        controller=None             the controller role adds no host
-        controller=False            vetoes the controller's host even if another role is True
-        controller host only        leave `generator=None` (`generator=False` vetoes a shared
-                                    controller+generator host, e.g. a 1-host launcher job)
-        no launcher                 all workers run on this host regardless of roles
+        controller host only   set `generator=None, controller=True` (`generator=False` vetoes a
+                               shared controller+generator host, e.g. a 1-host launcher job)
+        no launcher            all workers run on this host regardless of roles
     """
 
     trainer: bool | None = None
     """The trainer's hosts."""
 
-    generator: bool | None = None
+    generator: bool | None = True
     """The generators' hosts."""
 
-    controller: bool | None = True
+    controller: bool | None = None
     """The controller's host (also has the `trainer` role when launched on trainer host 0)."""
 
     def __post_init__(self) -> None:
@@ -257,12 +259,19 @@ class Rollouter(Configurable):
             ),
             worker_roles=self._config.worker_roles,
         )
+
+        # Checked on every worker host at startup. Validation paths are skipped because the
+        # validation dataset is built lazily and may download on first use.
+        paths_on_every_host = (
+            self._config.training_dataloader.dataset.paths_on_every_host
+        )
         await asyncio.gather(
             *(
                 host_workers.setup_async.call(
                     tokenizer_config=tokenizer_config,
                     renderer_config=renderer_config,
                     hf_assets_path=hf_assets_path,
+                    paths_on_every_host=paths_on_every_host,
                     vision_processor_config=vision_processor_config,
                 )
                 for host_workers in self._workers.by_host
@@ -409,7 +418,7 @@ def log_failed_rollout(rollout: Rollout) -> None:
 
     Example:
         "rollout group=3/rollout=1 failed: ERROR_TIMEOUT | TimeoutError: MessageEnv.step timed out
-        after 1800.0s"
+        after 1800.0s | host=gpu-host-7"
     """
     if not rollout.status.is_error():
         return
@@ -430,6 +439,9 @@ def log_failed_rollout(rollout: Rollout) -> None:
     other_logs = {key: value for key, value in rollout.logs.items() if key != "errors"}
     if other_logs:
         parts.append(" ".join(f"{key}={value}" for key, value in other_logs.items()))
+
+    # Rollout workers can run on any host of the job: name it.
+    parts.append(f"host={socket.gethostname()}")
 
     logger.warning(" | ".join(parts))
 
@@ -462,17 +474,22 @@ class BaseRolloutWorker(Configurable, ABC):
         tokenizer_config: HuggingFaceTokenizer.Config,
         renderer_config: RendererConfig,
         hf_assets_path: str,
+        paths_on_every_host: list[str],
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
         """Called once in the worker process after it is spawned:
-        1. build the renderer,
-        2. freeze the setup objects,
-        3. start this process's metrics.
-        A subclass that overrides it calls `super().setup_async(...)` last, or ends with steps 2 and 3 itself.
+        1. check that the training dataset's paths exist on this host,
+        2. build the renderer,
+        3. freeze the setup objects,
+        4. start this process's metrics.
+        A subclass that overrides it calls `super().setup_async(...)` last, or does steps 1, 3 and 4 itself.
 
         ``vision_processor_config``: `Controller.Config.vision_processor`, for a renderer that
         reads image files; None for text prompts.
         """
+        # A missing path fails the job at start, with the path and the host.
+        check_paths_exist_on_this_host(paths=paths_on_every_host)
+
         tokenizer = tokenizer_config.build(tokenizer_path=hf_assets_path)
         vision_processor = (
             vision_processor_config.build()
