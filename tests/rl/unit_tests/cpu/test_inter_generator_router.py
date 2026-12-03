@@ -66,9 +66,9 @@ def _router(
         InterGeneratorRouter.Config(
             strategy=strategy or LeastLoadedRoutingStrategy.Config(),
             hot_swap=hot_swap,
-            min_healthy_generators=min_healthy_generators,
         ),
         generators=[ServiceHandle(all_ranks=actor, rank0=actor) for actor in actors],
+        min_healthy_generators=min_healthy_generators,
     )
 
 
