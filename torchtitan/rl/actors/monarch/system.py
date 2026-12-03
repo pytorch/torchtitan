@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import torchstore as ts
-from monarch.actor import ProcMesh
+from monarch.actor import ActorError, ProcMesh
 from monarch.rdma import get_rdma_backend
 
 from torchtitan.config.parallelism import ParallelismConfig
@@ -35,6 +35,7 @@ from torchtitan.rl.actors.monarch.router import InterGeneratorRouterActor
 from torchtitan.rl.actors.monarch.torch_elastic import setup_torch_elastic_env
 from torchtitan.rl.actors.monarch.trainer import TrainerActor
 from torchtitan.rl.actors.system import ActorSystem, ServiceHandle, TrainerHandle
+from torchtitan.rl.generator.engine_loop import GeneratorUnavailableError
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
@@ -78,7 +79,9 @@ class MonarchActorSystem(ActorSystem):
         self.config = config
         self._host_meshes = host_meshes
         self._trainer_mesh: ProcMesh | None = None
-        self._generator_meshes: list[ProcMesh] = []
+        self._generator_meshes: list[ProcMesh | None] = []
+        # Each stopped generator's ``mesh.stop()``, in flight or done, for repeat calls and ``stop`` to await.
+        self._generator_stops: dict[int, asyncio.Future[None]] = {}
         self._router_mesh: ProcMesh | None = None
         self._batcher_mesh: ProcMesh | None = None
         self._rollout_worker_mesh: ProcMesh | None = None
@@ -149,6 +152,7 @@ class MonarchActorSystem(ActorSystem):
         self,
         config: InterGeneratorRouter.Config,
         *,
+        min_healthy_generators: int | None,
         generator_config: Generator.Config,
         **generator_kwargs: Any,
     ) -> Any:
@@ -169,6 +173,7 @@ class MonarchActorSystem(ActorSystem):
             InterGeneratorRouterActor,
             config,
             generators=self._generators,
+            min_healthy_generators=min_healthy_generators,
         )
 
     async def spawn_batcher(self, config: Batcher.Config, **kwargs: Any) -> Any:
@@ -205,6 +210,20 @@ class MonarchActorSystem(ActorSystem):
         self._rollout_worker_mesh = None
         if worker_mesh is not None:
             await worker_mesh.stop()
+
+    async def stop_generator(self, index: int) -> None:
+        if index not in self._generator_stops:
+            generator_mesh = self._generator_meshes[index]
+            self._generator_meshes[index] = None
+            self._generator_stops[index] = asyncio.ensure_future(generator_mesh.stop())
+        # A cancelled caller leaves ``mesh.stop()`` running for the other callers and ``stop``.
+        await asyncio.shield(self._generator_stops[index])
+
+    @staticmethod
+    def is_generator_unavailable(error: Exception) -> bool:
+        return isinstance(error, ActorError) and isinstance(
+            error.exception, GeneratorUnavailableError
+        )
 
     async def initialize_torchstore(self) -> None:
         # StorageVolumes are spawned on the trainer mesh so they are colocated
@@ -270,14 +289,21 @@ class MonarchActorSystem(ActorSystem):
             )
             if mesh is not None
         ]
+        generator_stops = list(self._generator_stops.items())
         self._router_mesh, self._batcher_mesh = None, None
         self._trainer_mesh, self._generator_meshes = None, []
         self._trainer, self._generators = None, []
+        self._generator_stops = {}
         for i, mesh in enumerate(meshes):
             try:
                 await mesh.stop()
             except Exception:
                 logger.exception("mesh.stop[%d] failed", i)
+        for index, generator_stop in generator_stops:
+            try:
+                await generator_stop
+            except Exception:
+                logger.exception("stop_generator(%d) failed", index)
 
     def shutdown(self) -> None:
         shutdown()
