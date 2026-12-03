@@ -576,3 +576,27 @@ def test_pull_logs_a_failure_while_a_slow_generator_still_loads(caplog):
 
     with caplog.at_level(logging.ERROR, logger="torchtitan.rl.routing.inter_generator"):
         asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    ("min_healthy_generators", "training_goes_on"), [(1, True), (2, False)]
+)
+def test_report_failure_takes_a_generator_out_of_routing_once(
+    min_healthy_generators, training_goes_on
+):
+    """Monarch reports one dead process once per failed mesh, so a repeat report changes nothing."""
+
+    async def _run():
+        router = _router(
+            [_Actor("gen0"), _Actor("gen1")],
+            min_healthy_generators=min_healthy_generators,
+        )
+
+        assert router.report_failure(0) is training_goes_on
+        assert router.report_failure(0) is training_goes_on
+
+        assert _route(router) == "gen1"
+        assert await asyncio.wait_for(router.next_failed_generator(), timeout=5) == 0
+        assert router._failed_generators.empty()
+
+    asyncio.run(_run())

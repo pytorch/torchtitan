@@ -14,7 +14,13 @@ from dataclasses import dataclass
 from typing import Any
 
 import torchstore as ts
-from monarch.actor import ActorError, concurrent_endpoint, ProcMesh, this_proc
+from monarch.actor import (
+    ActorError,
+    concurrent_endpoint,
+    MeshFailure,
+    ProcMesh,
+    this_proc,
+)
 from monarch.rdma import get_rdma_backend
 
 from torchtitan.config.parallelism import ParallelismConfig
@@ -56,8 +62,17 @@ class _GeneratorOwnerActor(Actor):
     """Spawns and stops one generator's procs from the controller's proc, so Monarch reports
     their failures to this actor."""
 
-    def __init__(self, placement: RolePlacement) -> None:
+    def __init__(self, placement: RolePlacement, *, index: int) -> None:
         self._procs = placement.spawn_procs()
+        self._index = index
+        # With fault tolerance on, the router this actor reports the generator's failures to.
+        self._router: Any | None = None
+        self._stopped = False
+
+    @concurrent_endpoint
+    async def set_router(self, router: Any) -> None:
+        """Report the generator's failures to ``router`` from now on."""
+        self._router = router
 
     @concurrent_endpoint
     async def spawn_generator(
@@ -73,7 +88,20 @@ class _GeneratorOwnerActor(Actor):
     @concurrent_endpoint
     async def stop_procs(self) -> None:
         """Stop the generator's procs, even while ``spawn_generator`` waits on them."""
+        self._stopped = True
         await self._procs.stop()
+
+    async def __supervise__(self, failure: MeshFailure) -> bool:
+        """Report a failure of the generator's procs or actors to the router, which keeps training going
+        while enough generators stay healthy. Without a router, the failure goes on to the controller, which exits."""
+        if self._router is None:
+            return False
+        if self._stopped:
+            # Stopped on purpose, after leaving routing or at close, when the router may be gone:
+            # a proc that died first can still report after the stop.
+            return True
+        logger.warning("Generator %d failed: %s", self._index, failure.report())
+        return await self._router.report_failure.call_one(self._index)
 
 
 class MonarchActorSystem(ActorSystem):
@@ -129,9 +157,11 @@ class MonarchActorSystem(ActorSystem):
             num_generators=num_generators,
         )
         self._generator_owners = [
-            this_proc().spawn(f"{name}_owner", _GeneratorOwnerActor, placement)
-            for name, placement in zip(
-                generator_role_names(num_generators), generator_placements
+            this_proc().spawn(
+                f"{name}_owner", _GeneratorOwnerActor, placement, index=index
+            )
+            for index, (name, placement) in enumerate(
+                zip(generator_role_names(num_generators), generator_placements)
             )
         ]
         # One process, so the router is a singleton and every caller reaches
@@ -199,13 +229,19 @@ class MonarchActorSystem(ActorSystem):
                 )
             )
         )
-        return self._router_mesh.spawn(
+        router = self._router_mesh.spawn(
             "generator_router",
             InterGeneratorRouterActor,
             config,
             generators=self._generators,
             min_healthy_generators=min_healthy_generators,
         )
+        if min_healthy_generators is not None:
+            # A dead generator process takes its generator out of routing instead of ending the run.
+            await asyncio.gather(
+                *(owner.set_router.call_one(router) for owner in self._generator_owners)
+            )
+        return router
 
     async def spawn_batcher(self, config: Batcher.Config, **kwargs: Any) -> Any:
         if config.rdma_min_tensor_bytes is not None and get_rdma_backend() == "none":
