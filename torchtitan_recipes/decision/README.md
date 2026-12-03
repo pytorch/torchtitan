@@ -122,7 +122,8 @@ python -m torchtitan_recipes.decision.prepare_data \
     --input /path/to/train.jsonl --calibration /path/to/calibration.jsonl --eval /path/to/final_test.jsonl
 ```
 
-Point `config.dataloader.dataset.dataset.source.load_dataset_kwargs["data_files"]`
-to `./assets/hf/gs1-distribution/train.jsonl` in your recipe function and pass
-`--data ./assets/hf/gs1-distribution` to the evaluator. Accuracy and ECE use the
-target probability of the predicted option as its expected correctness.
+In `torchtitan_recipes/decision/qwen3.py`, change `data_path` inside
+`_decision_config` to `./assets/hf/gs1-distribution/train.jsonl` before
+launching training. Pass `--data ./assets/hf/gs1-distribution` to the
+evaluator. Accuracy and ECE use the target probability of the predicted option
+as its expected correctness.
