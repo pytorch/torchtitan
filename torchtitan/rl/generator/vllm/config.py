@@ -44,9 +44,11 @@ class VLLMCudaGraphConfig:
 
     - ``"NONE"``: disable compilation and CUDA graph capture.
     - ``"FULL_DECODE_ONLY"``: graph pure-decode batches; prefill / mixed
-      batches run eager. Cheap (no inductor compile).
+      batches run eager. Cheap (no inductor compile). With MTP drafts, the
+      drafter runs eagerly too.
     - ``"FULL"`` (default): graph the whole forward, prefill included, attention
-      captured too.
+      captured too. With MTP drafts, the drafter replays piecewise graphs: its
+      attention runs eagerly between graph pieces (see ``get_vllm_compilation_config``).
     """
 
     capture_sizes: list[int] | None = None
@@ -105,6 +107,13 @@ class VLLMCudaGraphConfig:
 
         All modes capture with ``mode=CompilationMode.NONE`` to avoid nesting
         vLLM's Inductor compile with TorchTitan local compile.
+
+        ``FULL`` with drafts (k > 0) needs vLLM's breakable CUDA graphs for the drafter
+        (``VLLMEngine`` turns them on):
+
+            verify-only step (every row verifies k drafts)   FULL verify graph
+            step with prefill                                FULL mixed graph
+            MTP drafter                                      piecewise graph, attention eager
         """
         if self.mode == "NONE":
             return CompilationConfig(
