@@ -20,6 +20,8 @@ import string
 from pathlib import Path
 from typing import Any
 
+from datasets import load_dataset
+
 LETTERS = string.ascii_uppercase
 MAX_STATE_CHARS = 4000
 MIN_CANDIDATES = 2
@@ -69,8 +71,6 @@ def valid_option_count(count: int) -> bool:
 
 
 def flatten(split: str) -> list[dict]:
-    from datasets import load_dataset
-
     dataset = load_dataset("avbiswas/bev-decision-150K", split=split)
     option_rng = random.Random(f"options:{split}")
     rows = []

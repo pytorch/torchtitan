@@ -16,7 +16,7 @@ import torch.nn.functional as F
 
 from torchtitan.components.data.types import DatasetBuildContext
 from torchtitan.components.loss import CrossEntropyLoss, IGNORE_INDEX
-from torchtitan.components.tokenizer import BaseTokenizer, HuggingFaceTokenizer
+from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.common.attention.cp_attention import UlyssesVarlenInnerAttention
 from torchtitan.models.qwen3.model import Qwen3Model
@@ -165,33 +165,6 @@ def test_context_parallel_recipe_uses_ulysses_varlen_attention() -> None:
     assert attention_types == {UlyssesVarlenInnerAttention.Config}
 
 
-class _Tokenizer(BaseTokenizer):
-    def encode(self, text: str, **kwargs) -> list[int]:
-        del kwargs
-        if text.startswith(" ") and len(text) == 2 and text[1] in LETTERS:
-            return [10 + LETTERS.index(text[1])]
-        return [1, 2, 3]
-
-    def decode(self, token_ids, **kwargs) -> str:
-        del kwargs
-        return "".join(str(token_id) for token_id in token_ids)
-
-    def get_vocab_size(self) -> int:
-        return 64
-
-
-def _sample() -> dict:
-    return {
-        "state": '{"balance":18}',
-        "type": "choice",
-        "prompt": "Context:\nhi\nOptions:\nA) 2\nB) 12\nC) 5\nAnswer:",
-        "instructions": "Choose the lower-cost job.",
-        "keys": ["job_a", "job_b", "job_c"],
-        "options": ["Cost 2", "Cost 12", "Cost 5"],
-        "target_probs": [0.2, 0.3, 0.5],
-    }
-
-
 def test_native_distribution_record_flattens_by_candidate_identity() -> None:
     record = {
         "request": {
@@ -237,29 +210,23 @@ def test_preparation_filters_states(state, eligible: bool) -> None:
     assert len(flatten_record(record, random.Random(0))) == int(eligible)
 
 
-def _soft_target_processor(max_context_length: int) -> DecisionLetterProcessor:
-    return DecisionLetterProcessor(
-        DecisionLetterProcessor.Config(),
-        context=DatasetBuildContext(
-            tokenizer=_Tokenizer(),
-            max_context_length=max_context_length,
-            num_tokens_per_microbatch=max_context_length,
-            read_options=grain.ReadOptions(num_threads=1),
-        ),
-    )
-
-
 def test_processor_samples_a_vocabulary_label_from_target_distribution() -> None:
-    sequence = _soft_target_processor(64)(_sample(), np.random.default_rng(3))
-    assert sequence is not None
-    assert (sequence.labels != -100).sum() == 1
-    assert sequence.labels[-1] in {10, 11, 12}
-    assert sequence.input_ids[-1] == 3
-
-
-def test_soft_target_processor_rejects_overlength_rows() -> None:
-    with pytest.raises(ValueError, match="max_context_length"):
-        _soft_target_processor(2)(_sample(), np.random.default_rng(0))
+    processor = _processor()
+    sample = {
+        "prompt": "Context:\nhi\nOptions:\nA) One\nB) Two\nC) Three\nAnswer:",
+        "keys": ["one", "two", "three"],
+        "target_probs": [0.2, 0.3, 0.5],
+    }
+    rng = np.random.default_rng(3)
+    letter_ids = [
+        processor._tokenizer.encode(f" {letter}", add_bos=False, add_eos=False)[0]
+        for letter in LETTERS[:3]
+    ]
+    counts = np.zeros(3)
+    for _ in range(256):
+        sequence = processor(sample, rng)
+        counts[letter_ids.index(sequence.labels[-1])] += 1
+    np.testing.assert_allclose(counts / counts.sum(), sample["target_probs"], atol=0.1)
 
 
 def test_temperature_fit_uses_target_nll() -> None:

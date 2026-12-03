@@ -101,6 +101,7 @@ and Qwen3.5-0.8B-Base revision `dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68`.
 | Qwen3.5-0.8B-Base | — | 0.4780 | 0.6036 | 0.0542 | 2.103 |
 | Full-vocabulary CE | 42 | 0.7553 | 0.3214 | 0.0122 | 0.987 |
 | Full-vocabulary CE | 43 | 0.7520 | 0.3313 | 0.0157 | 0.990 |
+
 Both full-vocabulary CE runs improved accuracy, Brier, and ECE over the base
 checkpoint.
 
@@ -113,8 +114,8 @@ and a `distribution`. Preparation aligns probabilities by candidate ID,
 applies the shared prompt format and state length limit, and excludes sampled
 calibration and evaluation states from training. The processor samples an
 answer letter from the target probabilities and applies full-vocabulary CE.
-The local distribution-v4.5 data used in earlier experiments is not public,
-so those measurements cannot be independently reproduced from this repository.
+The distribution-v4.5 dataset is private and is not distributed with this
+repository. Users must provide their own GS1-format JSONL files.
 
 ```bash
 python -m torchtitan_recipes.decision.prepare_data \

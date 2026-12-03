@@ -153,10 +153,6 @@ def qwen3_1_7b_decision(parallelism: ParallelismConfig | None = None) -> Trainer
         model_config=model_config,
         parallelism=parallelism,
         hf_assets_path="./assets/hf/Qwen3-1.7B-Base",
-        data_path="./assets/hf/bev-decision-150K/train.jsonl",
-        loss_fn=CrossEntropyLoss.Config(
-            global_vocab_size=decoder_vocab_size(model_config)
-        ),
         batch_contexts=16,
         prefetch_microbatches=16,
         warmup_steps=20,
@@ -186,12 +182,11 @@ def qwen3_5_0_8b_decision(
         model_config=model_config,
         parallelism=parallelism,
         hf_assets_path=assets,
-        data_path="./assets/hf/bev-decision-150K/train.jsonl",
-        loss_fn=CrossEntropyLoss.Config(
-            global_vocab_size=decoder_vocab_size(model_config)
-        ),
+        # The 8K context needs a smaller microbatch to fit the tested A800 run.
         batch_contexts=2,
+        # Keep queued batches bounded with the smaller, longer-context microbatch.
         prefetch_microbatches=2,
+        # The 120-step comparison uses no warmup, preserving the tested schedule.
         warmup_steps=0,
         steps=120,
     )
@@ -202,13 +197,17 @@ def _decision_config(
     model_config,
     parallelism,
     hf_assets_path,
-    data_path,
-    loss_fn,
     batch_contexts,
     prefetch_microbatches,
     warmup_steps,
     steps,
 ):
+    data_path = "./assets/hf/bev-decision-150K/train.jsonl"
+    loss_fn = CrossEntropyLoss.Config(
+        global_vocab_size=decoder_vocab_size(model_config)
+    )
+    # Bounds static gathered answer positions for CUDA graphs. The 256-document
+    # cap covers both recipes at their measured average of about 180 tokens per row.
     max_num_documents = 256
     return Trainer.Config(
         loss=AnswerTokenLoss.Config(
