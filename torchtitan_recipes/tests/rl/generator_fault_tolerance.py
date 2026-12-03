@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""A CI recipe that kills generator processes mid-run on a schedule, for generator fault tolerance."""
+"""A CI recipe that injects generator failures mid-run on a schedule, for generator fault tolerance."""
 
 import logging
 import os
@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class GeneratorFailure:
-    """A SIGKILL of rank ``rank`` of the generator incarnation named ``generator``, in an engine step or at
+    """A failure of rank ``rank`` of the generator incarnation named ``generator``, in an engine step or at
     the start of a model state dict load."""
 
     generator: str
@@ -41,6 +41,9 @@ class GeneratorFailure:
     waits_for: str | None = None
     """Fires only once this generator incarnation served turns after its first load, such as another
     generator's restart."""
+    action: Literal["sigkill", "sigstop", "raise"] = "sigkill"
+    """Kill the process, freeze it, or raise inside the engine, which ends the engine loop in a step and
+    fails the pull in a load."""
 
 
 def _markers_dir(output_dir: str) -> str:
@@ -112,10 +115,17 @@ class GeneratorFailureInjector:
             except FileExistsError:
                 continue
             logger.info(
-                f"Injecting failure {index}: SIGKILL of rank {self._rank} of "
+                f"Injecting failure {index}: {failure.action} on rank {self._rank} of "
                 f"{self._generator_name} at a {at} after {self._num_loads} loads"
             )
-            os.kill(os.getpid(), signal.SIGKILL)
+            if failure.action == "raise":
+                raise RuntimeError(
+                    f"Injected failure {index} of {self._generator_name}"
+                )
+            os.kill(
+                os.getpid(),
+                signal.SIGKILL if failure.action == "sigkill" else signal.SIGSTOP,
+            )
 
 
 class FailureInjectingVLLMEngine(VLLMEngine):

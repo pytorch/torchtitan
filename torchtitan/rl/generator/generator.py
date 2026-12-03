@@ -280,10 +280,13 @@ class Generator(Configurable):
             )
             # The prefetch buffers below and each prefetch's TorchStore read pin memory through
             # the CUDA runtime, on the calling thread's device. Both run on this thread, which
-            # would otherwise use device 0, rank 0's GPU.
-            torch.accelerator.set_device_index(
-                self._engine_loop_thread.call(torch.accelerator.current_device_index)
-            )
+            # would otherwise use device 0, rank 0's GPU. A CPU engine has no device to copy.
+            if torch.accelerator.is_available():
+                torch.accelerator.set_device_index(
+                    self._engine_loop_thread.call(
+                        torch.accelerator.current_device_index
+                    )
+                )
             logger.info("Generator engine initialized")
 
         # The default PG was initialized during engine build. Confirm the configured
