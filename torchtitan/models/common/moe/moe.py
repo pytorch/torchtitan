@@ -65,19 +65,37 @@ from .token_dispatcher import (
 
 @local_compile("moe_masked_output_postprocess", batch_invariant=False)
 def _masked_output_postprocess(
-    postprocess: Module, routed_output_RD: torch.Tensor, offsets_E: torch.Tensor
+    postprocess: Module,
+    routed_output_RD: torch.Tensor,
+    scores_R: torch.Tensor,
+    offsets_E: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run ``postprocess`` on non-blocking HybridEP output with capacity rows.
+    """Run ``postprocess`` on EP-routed rows, then scale each row by its router score.
 
-    HybridEP sizes the routed rows to its capacity. Rows past the last offset
-    are never written: not by w2 in forward, and not by the combine backward.
-    Mask them around the postprocess so its forward stays finite and its
-    parameters get no gradient from them. ``torch.where`` also drops NaN
-    garbage. Compiling the region fuses both masks into the postprocess kernels.
+    ::
+
+        offsets_E   dispatcher                  what runs
+        None        DeepEP, blocking HybridEP   postprocess -> scale
+        given       non-blocking HybridEP       mask -> postprocess -> scale -> mask
+
+    Non-blocking HybridEP sizes the routed rows to its capacity. Rows past the last
+    offset are never written: not by w2 in forward, and not by the combine backward.
+    Mask them and their scores so the forward stays finite and the parameters and
+    scores get no gradient from them. ``torch.where`` also drops NaN garbage.
+    Compiling the region fuses the masks and the score scaling into the postprocess
+    kernels.
     """
+    # Promote the product without saving a float32 output copy.
+    scores_R1 = scores_R.reshape(-1, 1).to(torch.float32)
+    if offsets_E is None:
+        routed_output_RD = postprocess(routed_output_RD)
+        return (routed_output_RD * scores_R1).to(routed_output_RD.dtype)
+
     row_ids_R = torch.arange(routed_output_RD.shape[0], device=offsets_E.device)
     valid_R1 = (row_ids_R < offsets_E[-1]).unsqueeze(-1)
     routed_output_RD = postprocess(torch.where(valid_R1, routed_output_RD, 0))
+    scores_R1 = torch.where(valid_R1, scores_R1, 0.0)
+    routed_output_RD = (routed_output_RD * scores_R1).to(routed_output_RD.dtype)
     return torch.where(valid_R1, routed_output_RD, 0)
 
 
@@ -190,26 +208,26 @@ class RoutedExperts(Module):
                 remat.recompute_needs_tensor(routed_output_RD)
             routed_output_RD = routed_output_RD.type_as(routed_input_RD)
             if self.output_postprocess is not None:
-                # Non-blocking HybridEP leaves rows past offsets_E[-1] unwritten.
-                # DeepEP needs no mask: training uses its compact layout, which
-                # has no such rows, and its expand layout runs only without grad.
-                if (
-                    isinstance(self.token_dispatcher, HybridEPTokenDispatcher)
-                    and self.token_dispatcher.non_blocking_capacity_factor is not None
-                ):
+                if isinstance(metadata, EPDispatchMetadata):
+                    # Non-blocking HybridEP leaves rows past offsets_E[-1] unwritten.
+                    # DeepEP needs no mask: training uses its compact layout, which
+                    # has no such rows, and its expand layout runs only without grad.
+                    needs_mask = (
+                        isinstance(self.token_dispatcher, HybridEPTokenDispatcher)
+                        and self.token_dispatcher.non_blocking_capacity_factor
+                        is not None
+                    )
+                    # A nonlinear postprocess must run before score multiplication.
+                    # The postprocess region reads scores_R, a dispatch output.
+                    remat.recompute_needs_tensor(metadata.scores_R)
                     routed_output_RD = _masked_output_postprocess(
-                        self.output_postprocess, routed_output_RD, offsets_E
+                        self.output_postprocess,
+                        routed_output_RD,
+                        metadata.scores_R,
+                        offsets_E=offsets_E if needs_mask else None,
                     )
                 else:
                     routed_output_RD = self.output_postprocess(routed_output_RD)
-                if isinstance(metadata, EPDispatchMetadata):
-                    # A nonlinear postprocess must run before score multiplication.
-                    remat.recompute_needs_tensor(routed_output_RD, metadata.scores_R)
-                    # Promote the product without saving a float32 output copy.
-                    routed_output_RD = (
-                        routed_output_RD
-                        * metadata.scores_R.reshape(-1, 1).to(torch.float32)
-                    ).to(routed_output_RD.dtype)
         out_TD = self.token_dispatcher.combine(
             routed_output_RD,
             metadata,
