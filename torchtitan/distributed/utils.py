@@ -154,7 +154,7 @@ def set_determinism(
     device: torch.device,
     debug_config: DebugConfig,
     distinct_seed_mesh_axes: list[str],
-) -> None:
+) -> int:
     """
     Set the same distributed RNG seed for all axes in the world mesh, but use
     different seeds across axes named by ``distinct_seed_mesh_axes``. For
@@ -171,6 +171,9 @@ def set_determinism(
         device: Device to use
         debug_config: Debug config to use
         distinct_seed_mesh_axes: Mesh axis names that receive distinct seeds.
+
+    Returns:
+        The base seed every rank agrees on, before per-axis offsets.
     """
     if debug_config.deterministic:
         logger.info("Deterministic algorithm enabled (expect perf degradation).")
@@ -223,7 +226,7 @@ def set_determinism(
             torch.manual_seed(seed)
             os.environ["PYTHONHASHSEED"] = str(seed % 2**32)
             logger.debug(f"Single-process job using seed: {seed}")
-        return
+        return seed if seed is not None else torch.initial_seed()
 
     # to ensure we can control which ranks have same or different seeds, all ranks agree on a starting seed.
     # if user provides one, we use this. Otherwise rank 0 rolls the dice and everyone else uses that.
@@ -234,6 +237,7 @@ def set_determinism(
         torch.distributed.broadcast(seed_tensor, src=0)
         seed = seed_tensor.to("cpu").view(torch.uint64).item()
     assert isinstance(seed, int)
+    base_seed = seed
 
     # Set distinct seeds across the requested mesh axes.
     # For PP + SPMD cases, we want to separate the world into the SPMD mesh and the PP mesh,
@@ -283,6 +287,7 @@ def set_determinism(
         torch.distributed.tensor._random.manual_seed(
             seed, parallelism_context.world_mesh
         )
+    return base_seed
 
 
 @contextlib.contextmanager
