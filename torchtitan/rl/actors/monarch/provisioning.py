@@ -115,6 +115,25 @@ class HostMeshes:
     gpus_per_node: int
 
 
+@dataclass(frozen=True)
+class RolePlacement:
+    """Where one role's procs go: their host mesh, GPUs per host, launch env (the
+    visible-devices mask) and ``bootstrap`` setup callable."""
+
+    host_mesh: HostMesh
+    gpus_per_host: int
+    env: dict[str, str]
+    bootstrap: Callable[[], None]
+
+    def spawn_procs(self) -> ProcMesh:
+        """Spawn the role's procs. Monarch reports their failures to the calling actor."""
+        return self.host_mesh.spawn_procs(
+            per_host={"gpus": self.gpus_per_host},
+            bootstrap=self.bootstrap,
+            bootstrap_command=default_bootstrap_cmd().with_env(self.env),
+        )
+
+
 def generator_role_names(num_generators: int) -> list[str]:
     """Generator mesh and actor names: ``generator``, or ``generator_<i>`` for several."""
     if num_generators == 1:
@@ -139,14 +158,14 @@ def compute_generator_world_size(p: InferenceParallelismConfig) -> int:
     return p.data_parallel_degree * p.tensor_parallel_degree
 
 
-def _spawn_proc_mesh(
+def _place_role(
     host_mesh: HostMesh,
     role_world_size: int,
     provisioner: PerHostProvisioner,
     *,
     bootstrap: Callable[[], None],
-) -> ProcMesh:
-    """Spawn one role's proc mesh on ``host_mesh``, splitting ``role_world_size``
+) -> RolePlacement:
+    """Place one role's procs on ``host_mesh``, splitting ``role_world_size``
     evenly across the mesh's hosts.
 
     Assumes ``_check_gpus_per_host`` passed: the split is even and the GPUs fit.
@@ -154,11 +173,7 @@ def _spawn_proc_mesh(
     nodes = len(host_mesh)
     role_gpus_per_node = role_world_size // nodes
     env = provisioner.allocate(role_gpus_per_node)
-    return host_mesh.spawn_procs(
-        per_host={"gpus": role_gpus_per_node},
-        bootstrap=bootstrap,
-        bootstrap_command=default_bootstrap_cmd().with_env(env),
-    )
+    return RolePlacement(host_mesh, role_gpus_per_node, env, bootstrap)
 
 
 def _check_gpus_per_host(
@@ -216,8 +231,8 @@ def spawn_proc_mesh(
     host_meshes: HostMeshes | None = None,
     *,
     num_generators: int = 1,
-) -> tuple[ProcMesh, list[ProcMesh]]:
-    """Spawn the trainer and generator proc meshes.
+) -> tuple[ProcMesh, list[RolePlacement]]:
+    """Spawn the trainer's proc mesh and place each generator's procs.
 
     Args:
         trainer_world_size: Number of GPU procs to spawn for the trainer.
@@ -227,10 +242,11 @@ def spawn_proc_mesh(
             the same host mesh object get non-overlapping GPU ranges on it. None means
             both roles are spawned on ``this_host()`` by using non-overlapping
             GPU ranges.
-        num_generators: Number of generator proc meshes to spawn.
+        num_generators: Number of generators to place.
 
     Returns:
-        The ``(trainer_mesh, generator_meshes)`` proc meshes.
+        The trainer's proc mesh and each generator's placement, which the
+        generator's owner spawns.
     """
     total_generator_gpus = num_generators * per_generator_world_size
     total_gpus = trainer_world_size + total_generator_gpus
@@ -259,14 +275,14 @@ def spawn_proc_mesh(
                 id(host_mesh),
                 PerHostProvisioner([str(index) for index in range(gpus_per_node)]),
             )
-        trainer_mesh = _spawn_proc_mesh(
+        trainer_placement = _place_role(
             trainer_host_mesh,
             trainer_world_size,
             provisioners[id(trainer_host_mesh)],
             bootstrap=_preimport_torch,
         )
-        generator_meshes = [
-            _spawn_proc_mesh(
+        generator_placements = [
+            _place_role(
                 gen_host_mesh,
                 per_generator_world_size,
                 provisioners[id(gen_host_mesh)],
@@ -297,25 +313,23 @@ def spawn_proc_mesh(
                 f"visible ({env_var}={visible_devices!r})"
             )
         provisioner = PerHostProvisioner(device_ids)
-        trainer_mesh = host_mesh.spawn_procs(
-            per_host={"gpus": trainer_world_size},
-            bootstrap=_preimport_torch,
-            bootstrap_command=default_bootstrap_cmd().with_env(
-                provisioner.allocate(trainer_world_size)
-            ),
+        trainer_placement = RolePlacement(
+            host_mesh,
+            trainer_world_size,
+            provisioner.allocate(trainer_world_size),
+            _preimport_torch,
         )
-        generator_meshes = [
-            host_mesh.spawn_procs(
-                per_host={"gpus": per_generator_world_size},
-                bootstrap=_bootstrap_generator,
-                bootstrap_command=default_bootstrap_cmd().with_env(
-                    provisioner.allocate(per_generator_world_size)
-                ),
+        generator_placements = [
+            RolePlacement(
+                host_mesh,
+                per_generator_world_size,
+                provisioner.allocate(per_generator_world_size),
+                _bootstrap_generator,
             )
             for _ in range(num_generators)
         ]
 
-    return trainer_mesh, generator_meshes
+    return trainer_placement.spawn_procs(), generator_placements
 
 
 def spawn_cpu_procs(num_procs: int) -> ProcMesh:

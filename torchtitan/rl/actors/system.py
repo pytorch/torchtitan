@@ -37,6 +37,17 @@ class ServiceHandle:
 
 
 @dataclass(frozen=True, slots=True)
+class GeneratorIncarnation:
+    """One process lifetime of a generator: a restart keeps its index and starts a new incarnation."""
+
+    index: int
+    """Position in the list ``spawn_generator_router`` spawned."""
+
+    incarnation: int
+    """0 for the generator ``spawn_generator_router`` spawned, one more for each restart."""
+
+
+@dataclass(frozen=True, slots=True)
 class TrainerHandle(ServiceHandle):
     """Handles to the trainer's actors, also grouped by data-parallel rank."""
 
@@ -52,8 +63,10 @@ class ActorSystem(Configurable, abc.ABC):
     ``Batcher``, ``BaseRolloutWorker``) are framework-free classes; an actor system
     runs each in its framework's actors. The controller builds it from
     ``Controller.Config.actor_system`` (or takes one its launcher built) and
-    drives it: ``provision`` once, then a ``spawn_*`` call per service, and
-    ``stop`` on close. The rollouter spawns and stops its worker pool through it.
+    drives it: ``provision`` once, then a ``spawn_*`` call per service,
+    ``stop_generator`` for each generator that leaves routing before training ends,
+    ``restart_generator`` to restart one in place, and ``stop`` on close. The
+    rollouter spawns and stops its worker pool through it.
 
     The name follows Akka/Pekko, where an actor system is the container that
     creates actors, places them and stops them
@@ -103,12 +116,14 @@ class ActorSystem(Configurable, abc.ABC):
         self,
         config: InterGeneratorRouter.Config,
         *,
+        min_healthy_generators: int | None,
         generator_config: Generator.Config,
         **generator_kwargs: Any,
     ) -> Any:
         """Spawn the provisioned generators and the singleton router over them;
         returns the router's single-actor handle, the only way to reach the
-        generators. ``generator_kwargs`` go to ``Generator``'s constructor."""
+        generators. ``min_healthy_generators`` goes to the router and ``generator_kwargs`` to
+        ``Generator``'s constructor."""
 
     @abc.abstractmethod
     async def spawn_batcher(self, config: Batcher.Config, **kwargs: Any) -> Any:
@@ -131,6 +146,22 @@ class ActorSystem(Configurable, abc.ABC):
     @abc.abstractmethod
     async def stop_rollout_workers(self) -> None:
         """Stop the rollout worker pool, if any."""
+
+    @abc.abstractmethod
+    async def stop_generator(self, generator: GeneratorIncarnation) -> None:
+        """Stop ``generator`` and free its processes. A repeat call, and ``stop``, return only once those
+        processes are stopped."""
+
+    @abc.abstractmethod
+    async def restart_generator(self, generator: GeneratorIncarnation) -> ServiceHandle:
+        """Spawn ``generator``, a later incarnation of a stopped one, on its index's hosts and connect it to
+        the trainer's model state dict sources. ``stop_generator`` stops it, even mid-spawn."""
+
+    @staticmethod
+    @abc.abstractmethod
+    def is_generator_unavailable(error: Exception) -> bool:
+        """Whether ``error`` from a generator call means that generator can no longer serve.
+        Static so a ``GenerateFn`` shipped to another process can carry it."""
 
     @abc.abstractmethod
     async def initialize_torchstore(self) -> None:
