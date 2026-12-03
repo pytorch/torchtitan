@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import fields, replace
 from typing import Any, cast, Literal
 
 from renderers import Message, ToolSpec
@@ -80,7 +80,11 @@ from torchtitan.models.common.moe import (
 )
 
 from torchtitan.models.muse_spark import build_model_config, MUSE_SPARK_SPECIAL_TOKENS
-from torchtitan.models.muse_spark.model import MuseSparkModel, MuseSparkMultimodalModel
+from torchtitan.models.muse_spark.model import (
+    MuseSparkModel,
+    MuseSparkMultimodalModel,
+    MuseSparkRMSNormWithInputScale,
+)
 from torchtitan.models.muse_spark.renderer import MuseSparkRendererConfig
 from torchtitan.models.muse_spark.tokenizer import MuseSparkTokenizer
 from torchtitan.observability.metrics import MetricsProcessor
@@ -140,6 +144,10 @@ def _with_dist_moe(
     """Configure and replace Muse routed experts with Dist-MoE."""
     try:
         from torchtitan.config.transform.dist_moe import DistMoeTransform
+        from torchtitan.models.common.dist_moe import (
+            DistMoeInputScaledRMSNorm,
+            DistMoeRoutedExperts,
+        )
         from torchtitan.models.common.dist_moe.runtime import DistMoeRuntime
     except ModuleNotFoundError as error:
         if error.name != "dist_moe":
@@ -175,6 +183,17 @@ def _with_dist_moe(
             )
         ],
     )
+    # Dist-MoE fuses the post-expert norm with its score weighting and top-k
+    # reduction when the norm is its own module type. Same fields, so the
+    # checkpoint key, init and the transform's dense-mesh layout carry over.
+    for _fqn, routed_experts, _parent, _attr in config.model.traverse(
+        DistMoeRoutedExperts.Config
+    ):
+        norm = routed_experts.output_postprocess
+        if type(norm) is MuseSparkRMSNormWithInputScale.Config:
+            routed_experts.output_postprocess = DistMoeInputScaledRMSNorm.Config(
+                **{field.name: getattr(norm, field.name) for field in fields(norm)}
+            )
     # The standard Muse override fuses SwiGLU inside stock routed experts.
     # Dist-MoE replaces every debug and 816B expert and owns that fusion, so
     # retaining the override would leave no legitimate target. RoPE is compiled
