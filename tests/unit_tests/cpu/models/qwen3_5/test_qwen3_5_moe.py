@@ -10,7 +10,7 @@ from unittest.mock import ANY, call, patch
 import spmd_types as spmd
 import torch
 
-from torchtitan.models.common.linear import Linear, RowParallelLinear
+from torchtitan.models.common.linear import Linear, RowParallelLinear, SharedInputLinear
 from torchtitan.models.qwen3_5.moe import SigmoidGatedFeedForward
 
 
@@ -22,7 +22,7 @@ class TestSigmoidGatedFeedForward(unittest.TestCase):
         for sp_enabled, expected_names, expected_redistributions in (
             (
                 False,
-                ["linear", "linear", "linear"],
+                ["tp_gather", "linear", "linear", "linear"],
                 [
                     call(
                         x_TD,
@@ -35,7 +35,7 @@ class TestSigmoidGatedFeedForward(unittest.TestCase):
             ),
             (
                 True,
-                ["linear", "linear", "linear"],
+                ["tp_gather", "linear", "linear", "linear"],
                 [
                     call(
                         x_TD,
@@ -67,9 +67,11 @@ class TestSigmoidGatedFeedForward(unittest.TestCase):
                 else Linear.Config(in_features=8, out_features=4)
             )
             shared_expert = SigmoidGatedFeedForward.Config(
-                w13=Linear.Config(in_features=4, out_features=8, num_linears=2),
+                w13=SharedInputLinear.Config(
+                    in_features=4, out_features=8, num_linears=2
+                ),
                 w2=w2_config,
-                gate=Linear.Config(in_features=4, out_features=1),
+                gate=SharedInputLinear.Config(in_features=4, out_features=1),
             ).build()
             with (
                 self.subTest(sp_enabled=sp_enabled),

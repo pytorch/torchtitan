@@ -30,10 +30,13 @@ from torchtitan.distributed.spmd_types import (
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.linear import (
     ColumnParallelLinear,
+    gather_and_project,
     GroupedLinear,
     Linear,
     RowParallelLinear,
+    SharedInputLinear,
 )
+from torchtitan.models.common.linear.async_linear import AsyncSharedInputLinear
 
 
 class TestLinear(unittest.TestCase):
@@ -149,6 +152,47 @@ class TestLinear(unittest.TestCase):
         linear = config.build()
         self.assertIsInstance(linear, Linear)
         self.assertEqual(linear.weight.shape, torch.Size([16, 32]))
+
+
+class TestGatherAndProject(unittest.TestCase):
+    """gather_and_project's projections must declare the SharedInputLinear role,
+    and async TP's fused path needs all of them converted."""
+
+    @staticmethod
+    def _projection(cls):
+        return cls.Config(in_features=4, out_features=4).build()
+
+    def test_without_tp_applies_each_projection(self):
+        owner = Linear.Config(in_features=4, out_features=4).build()
+        a, b = (self._projection(SharedInputLinear) for _ in range(2))
+        x = torch.randn(3, 4)
+        out_a, out_b = gather_and_project(x, owner=owner, projections=(a, b))
+        torch.testing.assert_close(out_a, a(x))
+        torch.testing.assert_close(out_b, b(x))
+
+    def test_rejects_projection_without_the_role(self):
+        owner = Linear.Config(in_features=4, out_features=4).build()
+        with self.assertRaisesRegex(ValueError, "SharedInputLinear"):
+            gather_and_project(
+                torch.randn(3, 4),
+                owner=owner,
+                projections=(
+                    self._projection(SharedInputLinear),
+                    self._projection(Linear),
+                ),
+            )
+
+    def test_rejects_partially_converted_projections(self):
+        owner = Linear.Config(in_features=4, out_features=4).build()
+        with self.assertRaisesRegex(ValueError, "subclass among them"):
+            gather_and_project(
+                torch.randn(3, 4),
+                owner=owner,
+                projections=(
+                    self._projection(SharedInputLinear),
+                    self._projection(AsyncSharedInputLinear),
+                ),
+            )
 
 
 class TestGroupedLinear(unittest.TestCase):

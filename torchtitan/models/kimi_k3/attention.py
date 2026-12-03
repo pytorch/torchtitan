@@ -18,7 +18,7 @@ from torchtitan.models.common.attention import (
     MLAAttention,
     VarlenAttentionMetadata,
 )
-from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
+from torchtitan.models.common.linear import gather_and_project, Linear
 from torchtitan.models.common.nn_modules import RMSNorm
 
 __all__ = [
@@ -119,17 +119,15 @@ class KimiMLAAttention(Attention):
     ) -> torch.Tensor:
         del positions, padding_mask, aux_loss_denominator
 
-        # The MLA and gate projections all consume x. Gather once at their
-        # common attention boundary.
-        x_TD = maybe_gather_tp_input(self, x_TD)
-
-        q_TC = self.wq_a(x_TD)
+        # The MLA and gate projections all consume x, so gather it once for them.
+        q_TC, compressed_kv_TC, gate_TD = gather_and_project(
+            x_TD, owner=self, projections=(self.wq_a, self.wkv_a, self.gate)
+        )
         remat.recompute_needs_tensor(q_TC)
         q_THK = local_head_split(
             self.wq_b(self.q_norm(q_TC)), self.q_head_dim, cp_shard_dim=0
         )
 
-        compressed_kv_TC = self.wkv_a(x_TD)
         remat.recompute_needs_tensor(compressed_kv_TC)
         kv_latent_TC, k_shared_TR = torch.split(
             compressed_kv_TC,
@@ -144,7 +142,6 @@ class KimiMLAAttention(Attention):
             attention_metadata=attention_metadata,
             scale=self.scale,
         )
-        gate_TD = self.gate(x_TD)
         remat.recompute_needs_tensor(out_THV, gate_TD)
         out_TD = out_THV.flatten(-2)
         out_TD = out_TD * torch.sigmoid(gate_TD)

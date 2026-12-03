@@ -21,7 +21,13 @@ from torchtitan.distributed.accelerator_graph import (
     wrap_fwd_bwd_with_accelerator_graph,
 )
 
-from torchtitan.models.common import Conv1d, GatedRMSNorm, Linear, Sigmoid
+from torchtitan.models.common import (
+    Conv1d,
+    GatedRMSNorm,
+    Linear,
+    SharedInputLinear,
+    Sigmoid,
+)
 from torchtitan.models.common.attention import (
     create_varlen_metadata_for_document,
     LinearAttentionMetadata,
@@ -40,8 +46,13 @@ _HAS_ATTENTION_GYM_KDA = (
 
 
 def _kda_config() -> KDA.Config:
-    def linear(in_features: int, out_features: int) -> Linear.Config:
-        return Linear.Config(
+    def linear(
+        in_features: int,
+        out_features: int,
+        config_cls: type[Linear.Config] = SharedInputLinear.Config,
+    ) -> Linear.Config:
+        # KDA's input projections share the gathered input.
+        return config_cls(
             in_features=in_features,
             out_features=out_features,
             bias=False,
@@ -69,7 +80,7 @@ def _kda_config() -> KDA.Config:
         k_conv=conv(),
         v_conv=conv(),
         forget_a=linear(32, 128),
-        forget_b=linear(128, projection_dim),
+        forget_b=linear(128, projection_dim, Linear.Config),
         beta=linear(32, 2),
         output_gate=linear(32, projection_dim),
         inner_attention=InnerKDA.Config(

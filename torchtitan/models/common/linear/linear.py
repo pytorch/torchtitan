@@ -296,6 +296,26 @@ def maybe_gather_tp_input(module: Module, x: torch.Tensor) -> torch.Tensor:
     )
 
 
+class SharedInputLinear(Linear):
+    """A ``Linear`` whose TP input its owner module gathers once and shares
+    with sibling projections.
+
+    The owner applies these projections with ``gather_and_project(x,
+    owner=..., projections=...)`` (``torchtitan.models.common.linear``), e.g. KDA's
+    q/k/v/gate projections or MLA's low-rank down projections. The role works
+    like ``ColumnParallelLinear``'s: the module computes like a plain
+    ``Linear`` on the already gathered input, and async TP
+    (``AsyncTensorParallelTransform``) replaces it with
+    ``AsyncSharedInputLinear`` so ``gather_and_project`` runs one fused
+    all-gather matmul for all of the owner's projections. Its weight may be
+    sharded over output features or replicated over TP.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Linear.Config):
+        pass
+
+
 class ColumnParallelLinear(Linear):
     """Prepare an input for a column-parallel Linear.
 
@@ -494,6 +514,7 @@ __all__ = [
     "ColumnParallelLinear",
     "GroupedLinear",
     "Linear",
-    "RowParallelLinear",
     "maybe_gather_tp_input",
+    "RowParallelLinear",
+    "SharedInputLinear",
 ]

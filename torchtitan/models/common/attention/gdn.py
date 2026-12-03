@@ -6,12 +6,12 @@
 
 """Gated DeltaNet linear attention backed by Attention Gym."""
 
+from dataclasses import dataclass
+
 # Shape suffixes:
 # B = batch, T = packed tokens, D = model dimension, C = projection channels,
 # H = attention heads, K = query/key head dimension, V = value head dimension,
 # S = state slots, W = convolution kernel width, G = key-head groups.
-
-from dataclasses import dataclass
 
 import spmd_types as spmd
 import torch
@@ -34,7 +34,7 @@ from torchtitan.models.common.attn_gym import (
     recurrent_gdn,
     require_attn_gym,
 )
-from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
+from torchtitan.models.common.linear import gather_and_project, Linear
 from torchtitan.models.common.nn_modules import Conv1d
 from torchtitan.models.common.norm import GatedRMSNorm
 from .attention import create_varlen_metadata_for_document, InnerAttention
@@ -666,10 +666,10 @@ class GDN(LinearAttention):
         x_TD: torch.Tensor,
         attention_metadata: LinearAttentionMetadata | None = None,
     ) -> torch.Tensor:
-        x_TD = maybe_gather_tp_input(self, x_TD)
-
-        num_tokens = x_TD.shape[0]
-        projected_TC = self.in_proj(x_TD)
+        (projected_TC,) = gather_and_project(
+            x_TD, owner=self, projections=(self.in_proj,)
+        )
+        num_tokens = projected_TC.shape[0]
         # The split copies the in_proj output with bare ops.
         remat.recompute_needs_tensor(projected_TC)
         mixed_qkv_TC, a_TH, b_TH, gate_THV = _split_in_proj(

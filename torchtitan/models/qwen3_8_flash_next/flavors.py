@@ -23,6 +23,7 @@ from torchtitan.models.common import (
     Identity,
     Linear,
     RowParallelLinear,
+    SharedInputLinear,
     Sigmoid,
     Softmax,
     VocabParallelEmbedding,
@@ -215,7 +216,8 @@ def _ple_config(
 
 def _shared_experts_config(*, dim, hidden_dim, layer_id, enable_sp):
     return SigmoidGatedFeedForward.Config(
-        w13=Linear.Config(
+        # w13 and the sigmoid gate share the gathered input.
+        w13=SharedInputLinear.Config(
             in_features=dim,
             out_features=hidden_dim,
             num_linears=2,
@@ -228,7 +230,7 @@ def _shared_experts_config(*, dim, hidden_dim, layer_id, enable_sp):
             param_init=_depth_init(layer_id),
             enable_sp=enable_sp,
         ),
-        gate=Linear.Config(
+        gate=SharedInputLinear.Config(
             in_features=dim,
             out_features=1,
             param_init=_LINEAR_INIT,
