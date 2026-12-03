@@ -579,57 +579,31 @@ class MetricsProcessor(Configurable):
             self.step_last_log = step - 1
         return step == 1 or step % self.config.log_freq == 0
 
-    def log(
-        self,
-        step: int,
-        global_avg_loss: float | torch.Tensor,
-        global_max_loss: float | torch.Tensor,
-        grad_norm: float | torch.Tensor,
-        extra_metrics: dict[str, Any] | None = None,
-        *,
-        num_flops: float | torch.Tensor,
-    ):
-        """
-        Log training metrics including loss, throughput, and memory statistics.
-
-        Args:
-            step: Current training step
-            global_avg_loss: Global average loss across all valid tokens on all ranks
-                Defined as global_loss_sum / global_valid_tokens
-            global_max_loss: Maximum local loss across all ranks
-                Defined as max(local_loss_sum / local_valid_tokens)
-            grad_norm: Gradient norm after clipping
-            extra_metrics: Optional additional metrics to log
-            num_flops: Mean model-wide logical FLOPs per DP replica in this interval
-
-        """
-        self.log_async(
-            step,
-            global_avg_loss,
-            global_max_loss,
-            grad_norm,
-            extra_metrics,
-            num_flops=num_flops,
-        )
-        self.flush()
-
     def log_async(
         self,
         step: int,
-        global_avg_loss: float | torch.Tensor,
-        global_max_loss: float | torch.Tensor,
-        grad_norm: float | torch.Tensor,
+        global_avg_loss: torch.Tensor,
+        global_max_loss: torch.Tensor,
+        grad_norm: torch.Tensor,
         extra_metrics: dict[str, Any] | None = None,
         *,
         num_flops: float | torch.Tensor,
         trace_scalars: dict[str, torch.Tensor] | None = None,
     ) -> None:
-        """Like ``log``, but emit the metrics at the next ``flush()``.
+        """Queue training metrics of ``step``; the next ``flush()`` emits them.
 
         Tensor values are copied to the host without waiting for the device, so
         the host can queue the next step while the device finishes this one.
         The throughput window ends when the device reaches this call.
-        ``trace_scalars`` are emitted as structured trace records of ``step``.
+
+        Args:
+            step: Current training step.
+            global_avg_loss: global_loss_sum / global_valid_tokens.
+            global_max_loss: max over ranks of local_loss_sum / local_valid_tokens.
+            grad_norm: Gradient norm after clipping.
+            extra_metrics: Additional metrics to log.
+            num_flops: Mean model-wide logical FLOPs per DP replica in this interval.
+            trace_scalars: Emitted as structured trace records of ``step``.
         """
         self.flush()
         values = {

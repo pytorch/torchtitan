@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from typing import Any
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from vllm import EngineArgs, LLMEngine, SamplingParams
@@ -430,6 +431,9 @@ class VLLMEngine(GenerationEngine):
         # Return logprobs of the distribution vLLM samples from (after temperature). vLLM's default
         # returns the raw model's logprobs, before temperature.
         engine_kwargs["logprobs_mode"] = "processed_logprobs"
+        # vLLM only checks each request's logprobs=k against this cap (default 20; -1 would block
+        # batch-invariant mode). The controller owns k (SamplingConfig.num_topk_logprobs).
+        engine_kwargs["max_logprobs"] = model.vocab_size
         engine_kwargs["max_num_seqs"] = max_num_seqs
         if max_num_batched_tokens is not None:
             engine_kwargs["max_num_batched_tokens"] = max_num_batched_tokens
@@ -772,7 +776,8 @@ def _build_sampling_params(sampling: SamplingConfig) -> SamplingParams:
         # stop_token_ids even with skip_tokenizer_init.
         ignore_eos=True,
         seed=sampling.seed,
-        logprobs=0,  # return only the sampled token's logprob (for the GRPO ratio)
+        # The sampled token's logprob (for the GRPO ratio), plus the top-k if requested.
+        logprobs=sampling.num_topk_logprobs,
         # Token ids in, token ids and logprob floats out: stops are token ids and nothing reads
         # text, so skip vLLM's per-token detokenization and per-token logprob dicts.
         detokenize=False,
@@ -795,15 +800,48 @@ def _finished_request(request_output: RequestOutput) -> FinishedRequest:
             f"{len(request_output.outputs)} for {request_output.request_id}"
         )
 
-    # flat_logprobs=True: vLLM returns logprobs as plain lists instead of one dict per token.
-    # logprobs=0 keeps only the sampled token, so `.logprobs` has exactly one float per generated token.
+    # flat_logprobs=True: vLLM returns logprobs as flat lists instead of one dict per token.
+    # logprobs=0 (num_topk_logprobs=0) keeps only the sampled token: one entry per generated token.
     completion_output = request_output.outputs[0]
+    flat_token_ids = completion_output.logprobs.token_ids
+    flat_logprobs = completion_output.logprobs.logprobs
+    token_logprobs = list(flat_logprobs)
+    topk_token_ids, topk_logprobs = None, None
+    num_tokens = len(completion_output.token_ids)
+    if len(flat_logprobs) > num_tokens:
+        # logprobs=k > 0: each token holds k + 1 entries, [sampled, top-1, ..., top-k]. E.g. k = 2:
+        #   flat_token_ids [s0, a0, b0, s1, a1, b1] -> sampled [s0, s1], top-k [[a0, b0], [a1, b1]]
+        # k is per request (validation asks for 0), so read it from the layout.
+        num_entries_per_token = len(flat_logprobs) // num_tokens  # k + 1
+        entry_token_ids = np.asarray(flat_token_ids, dtype=np.int32)
+        entry_logprobs = np.asarray(flat_logprobs, dtype=np.float32)
+        # A different layout would shift every row silently, so check the sampled column.
+        has_full_rows = len(flat_logprobs) == num_tokens * num_entries_per_token
+        sampled_token_ids = entry_token_ids[::num_entries_per_token]
+        if not has_full_rows or not np.array_equal(
+            sampled_token_ids, completion_output.token_ids
+        ):
+            # TODO: fail only this request instead: raising inside the engine step stops the engine
+            # loop and fails every request on this generator. Not done yet: no other layout is known.
+            raise RuntimeError(
+                f"vLLM logprobs of request {request_output.request_id} are not "
+                f"[sampled, top-1, ..., top-k] rows: {len(flat_logprobs)} entries for "
+                f"{num_tokens} tokens"
+            )
+        # [num_tokens, k + 1]: column 0 is the sampled token.
+        entry_token_ids = entry_token_ids.reshape(num_tokens, num_entries_per_token)
+        entry_logprobs = entry_logprobs.reshape(num_tokens, num_entries_per_token)
+        topk_token_ids, topk_logprobs = entry_token_ids[:, 1:], entry_logprobs[:, 1:]
+        # Values as vLLM returned them (Python floats), like the k = 0 path.
+        token_logprobs = token_logprobs[::num_entries_per_token]
     return FinishedRequest(
         request_id=request_output.request_id,
         token_ids=list(completion_output.token_ids),
-        token_logprobs=list(completion_output.logprobs.logprobs),
+        token_logprobs=token_logprobs,
         finish_reason=completion_output.finish_reason,
         metrics_inputs=_extract_request_metrics_inputs(request_output),
+        topk_token_ids=topk_token_ids,
+        topk_logprobs=topk_logprobs,
     )
 
 
