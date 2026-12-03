@@ -7,7 +7,7 @@
 """Full-scale text-only Kimi K3 MXFP8 recipes and shared optimizer policy."""
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import replace
 from typing import cast
 
@@ -308,6 +308,7 @@ def _kimi_k3_gb300(
     ep: int = 64,
     model_part_sizes: list[int] | None = None,
     block_regions: Callable[[int], tuple[list[str], list[str]]],
+    offload_block_input_layers: Collection[int] = (),
 ) -> Trainer.Config:
     """Kimi K3 text-only throughput recipe on ``num_gpus`` GB300s.
 
@@ -418,12 +419,11 @@ def _kimi_k3_gb300(
             cp_attention.inner_attention = replace(
                 cp_attention.inner_attention, sdpa_backends=["FLASH_ATTENTION"]
             )
-    groups: dict[tuple[tuple[str, ...], tuple[str, ...]], list[str]] = {}
+    groups: dict[tuple[tuple[str, ...], tuple[str, ...], bool], list[str]] = {}
     for layer_id in range(_NUM_LAYERS):
         save, offload = block_regions(layer_id)
-        groups.setdefault((tuple(save), tuple(offload)), []).append(
-            f"layers.{layer_id}"
-        )
+        key = (tuple(save), tuple(offload), layer_id in offload_block_input_layers)
+        groups.setdefault(key, []).append(f"layers.{layer_id}")
     optimizer = dist_muon_optimizer(
         model, muon_lr=8e-4, adamw_lr=8e-4, parallelism=parallelism
     )
@@ -478,8 +478,9 @@ def _kimi_k3_gb300(
                     blocks=blocks,
                     save_regions=list(save),
                     offload_regions=list(offload),
+                    offload_block_input=offload_block_input,
                 )
-                for (save, offload), blocks in groups.items()
+                for (save, offload, offload_block_input), blocks in groups.items()
             ],
         ),
         dist_moe_runtime=DistMoeRuntime.Config(),
@@ -585,14 +586,13 @@ def kimi_k3_dist_moe_mxfp8_gb300_512_64k() -> Trainer.Config:
     )
 
 
-def kimi_k3_dist_moe_mxfp8_gb300_512_256k() -> Trainer.Config:
-    """512 GB300, 256K: PP1/CP16/DP32/EP64, 4 microbatches of 16K tokens per GPU.
-
-    Core attention is saved on GPU on the last 12 MLA layers and saved and
-    offloaded on the other 12; Dist-MoE's saved state is offloaded on every
-    MoE layer.
-    """
-    mla_on_gpu = _MLA_LAYERS[-12:]
+def _pp1_256k_block_regions(
+    num_mla_on_gpu: int,
+) -> Callable[[int], tuple[list[str], list[str]]]:
+    """256K PP1: core attention saved on GPU on the last ``num_mla_on_gpu`` MLA layers and
+    saved + offloaded on the other MLA layers; Dist-MoE's saved state offloaded on every MoE
+    layer; everything else recomputed."""
+    mla_on_gpu = _MLA_LAYERS[len(_MLA_LAYERS) - num_mla_on_gpu :]
 
     def block_regions(i: int) -> tuple[list[str], list[str]]:
         moe = [_DIST_MOE] if i > 0 else []
@@ -602,8 +602,22 @@ def kimi_k3_dist_moe_mxfp8_gb300_512_256k() -> Trainer.Config:
             return [_CORE_ATTENTION, *moe], [_CORE_ATTENTION_AND_ALL_TO_ALL, *moe]
         return moe, moe
 
+    return block_regions
+
+
+def kimi_k3_dist_moe_mxfp8_gb300_512_256k() -> Trainer.Config:
+    """512 GB300, 256K: PP1/CP16/DP32/EP64, 4 microbatches of 16K tokens per GPU.
+
+    Core attention is saved on GPU on the last 12 MLA layers and saved and
+    offloaded on the other 12; Dist-MoE's saved state is offloaded on every
+    MoE layer.
+    """
     return _kimi_k3_gb300(
-        num_gpus=512, seq_len=262144, pp=1, cp=16, block_regions=block_regions
+        num_gpus=512,
+        seq_len=262144,
+        pp=1,
+        cp=16,
+        block_regions=_pp1_256k_block_regions(num_mla_on_gpu=12),
     )
 
 
@@ -632,3 +646,107 @@ def kimi_k3_dist_moe_mxfp8_gb300_512_1m() -> Trainer.Config:
     config.training = replace(config.training, disable_accelerator_graphs=True)
     config.comm = replace(config.comm, train_timeout_seconds=1800)
     return config
+
+
+def kimi_k3_dist_moe_mxfp8_gb300_256_4k() -> Trainer.Config:
+    """256 GB300, 4K: PP4/VPP2/FSDP64/EP64, 64 microbatches of 4K tokens per GPU.
+
+    The 512-GPU 4K layout on half the GPUs, so each GPU holds twice the expert
+    and FSDP state. Dist-MoE's saved state is offloaded on every MoE layer,
+    and model parts' last blocks offload only that. Layers 79-92 also save
+    core attention on GPU.
+    """
+    part_sizes = [11] + [12] * 6 + [10]
+    last_blocks = {sum(part_sizes[: k + 1]) - 1 for k in range(len(part_sizes))}
+    linears = [_PROJECTIONS, _FFN_LINEARS]
+
+    def block_regions(i: int) -> tuple[list[str], list[str]]:
+        moe = [_DIST_MOE] if i > 0 else []
+        save = [*linears, *moe, *([_CORE_ATTENTION] if i >= 79 else [])]
+        return save, moe if i in last_blocks else [*linears, *moe]
+
+    return _kimi_k3_gb300(
+        num_gpus=256,
+        seq_len=4096,
+        pp=4,
+        cp=1,
+        model_part_sizes=part_sizes,
+        block_regions=block_regions,
+    )
+
+
+def kimi_k3_dist_moe_mxfp8_gb300_256_16k() -> Trainer.Config:
+    """256 GB300, 16K: PP8/VPP2/CP4/DP8/EP32, 128 microbatches of 4K tokens per GPU.
+
+    The 512-GPU 64K recipe's model parts and policy (attention projections
+    saved and offloaded, FFN linears recomputed, model parts' last blocks
+    keep their saves on GPU, layers 80-92 also save core attention), without
+    the MLA core attention saves, and with Dist-MoE's saved state offloaded
+    on the remaining layers.
+    """
+    part_sizes = [6] * 9 + [5] + [6] * 5 + [4]
+    part_ends = [sum(part_sizes[: k + 1]) - 1 for k in range(len(part_sizes))]
+
+    def block_regions(i: int) -> tuple[list[str], list[str]]:
+        save = [_PROJECTIONS, *([_CORE_ATTENTION] if i >= 80 else [])]
+        if i in part_ends:
+            return save, []
+        if i >= 80:
+            return save, [_PROJECTIONS]
+        moe = [_DIST_MOE] if i > 0 else []
+        return [*save, *moe], [_PROJECTIONS, *moe]
+
+    return _kimi_k3_gb300(
+        num_gpus=256,
+        seq_len=16384,
+        pp=8,
+        cp=4,
+        ep=32,
+        model_part_sizes=part_sizes,
+        block_regions=block_regions,
+    )
+
+
+def kimi_k3_dist_moe_mxfp8_gb300_256_64k() -> Trainer.Config:
+    """256 GB300, 64K: PP4/VPP2/CP16/DP4/EP64, 64 microbatches of 4K tokens per GPU.
+
+    Attention projections and FFN linears are saved and offloaded in every
+    layer, model parts' last blocks included. Layers 1-83 also offload
+    Dist-MoE's saved state, and layers 0-83 their block inputs. Layers 84-92
+    save core attention on GPU instead, and the last layer (92) keeps all its
+    saves on GPU.
+    """
+
+    def block_regions(i: int) -> tuple[list[str], list[str]]:
+        linears = [_PROJECTIONS, _FFN_LINEARS]
+        if i == 92:
+            return [*linears, _CORE_ATTENTION], []
+        if i >= 84:
+            return [*linears, _CORE_ATTENTION], linears
+        moe = [_DIST_MOE] if i > 0 else []
+        return [*linears, *moe], [*linears, *moe]
+
+    return _kimi_k3_gb300(
+        num_gpus=256,
+        seq_len=65536,
+        pp=4,
+        cp=16,
+        model_part_sizes=[12] * 7 + [9],
+        block_regions=block_regions,
+        offload_block_input_layers=range(84),
+    )
+
+
+def kimi_k3_dist_moe_mxfp8_gb300_256_256k() -> Trainer.Config:
+    """256 GB300, 256K: PP1/CP16/DP16/EP64, 4 microbatches of 16K tokens per GPU.
+
+    The 512-GPU 256K recipe, with core attention offloaded on every MLA layer
+    but the last (92), whose copies no following compute can hide.
+    """
+    return _kimi_k3_gb300(
+        num_gpus=256,
+        seq_len=262144,
+        pp=1,
+        cp=16,
+        block_regions=_pp1_256k_block_regions(num_mla_on_gpu=1),
+    )

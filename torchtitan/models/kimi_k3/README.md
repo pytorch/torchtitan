@@ -76,6 +76,10 @@ row.
 | `kimi_k3_dist_moe_mxfp8_gb300_512_64k` | 512 GB300 | PP8 / VPP2 / CP8 / FSDP8 / EP64 | 33.55M | 1,394 | 1,076.4 |
 | `kimi_k3_dist_moe_mxfp8_gb300_512_256k` | 512 GB300 | CP16 / FSDP32 / EP64 | 33.55M | 892 | 1,076.0 |
 | `kimi_k3_dist_moe_mxfp8_gb300_512_1m` | 512 GB300 | CP32 / FSDP16 / EP64 | 33.55M | 378 | 1,113.2 |
+| `kimi_k3_dist_moe_mxfp8_gb300_256_4k` | 256 GB300 | PP4 / VPP2 / FSDP64 / EP64 | 16.78M | 1,753 | 1,103.5 |
+| `kimi_k3_dist_moe_mxfp8_gb300_256_16k` | 256 GB300 | PP8 / VPP2 / CP4 / FSDP8 / EP32 | 16.78M | 1,509 | 1,000.2 |
+| `kimi_k3_dist_moe_mxfp8_gb300_256_64k` | 256 GB300 | PP4 / VPP2 / CP16 / FSDP4 / EP64 | 16.78M | 1,244 | 960.4 |
+| `kimi_k3_dist_moe_mxfp8_gb300_256_256k` | 256 GB300 | CP16 / FSDP16 / EP64 | 16.78M | 899 | 1,085.1 |
 
 Throughput is the median of updates 8-12 of a 12-update run, with
 `CUDA_DEVICE_MAX_CONNECTIONS=32` set in the launch environment.
