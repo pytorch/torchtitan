@@ -196,7 +196,10 @@ def llama3_debugmodel_sdc_replay_accelerator_graph() -> Trainer.Config:
 def llama3_debugmodel_default() -> Trainer.Config:
     config = llama3_debugmodel(seq_len=2048)
     _set_spmd_typechecking(config, typechecking=True)
-    config.profiler.trace = KinetoTraceProfiler.Config()
+    # TODO: re-enable once rocprofiler-sdk stops deadlocking in queue
+    # interposition when Kineto starts tracing (rocm10.1/gfx950 hangs at step 2).
+    if torch.version.hip is None:
+        config.profiler.trace = KinetoTraceProfiler.Config()
     config.metrics.loggers = [TensorBoardLogger.Config()]
     return config
 
