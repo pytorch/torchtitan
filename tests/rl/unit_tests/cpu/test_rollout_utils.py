@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 from renderers import PlaceholderRange
@@ -362,11 +364,19 @@ def test_prefix_that_is_not_the_longest_raises(
         ([], [1, 2], (0, [])),  # empty prompt
     ],
 )
-def test_split_prompt(prompt, previous, expected) -> None:
-    prompt_prefix_len, prompt_delta_token_ids = split_prompt(
-        Prompt(token_ids=prompt), previous=Prompt(token_ids=previous)
-    )
+@pytest.mark.parametrize("token_ids_as", ["prompt", "array"])
+def test_split_prompt(prompt, previous, expected, token_ids_as) -> None:
+    # The native rollout passes `Prompt`s; the Verifiers converter passes int32 arrays.
+    if token_ids_as == "prompt":
+        prompt_prefix_len, prompt_delta_token_ids = split_prompt(
+            Prompt(token_ids=prompt), previous=Prompt(token_ids=previous)
+        )
+    else:
+        prompt_prefix_len, prompt_delta_token_ids = split_prompt(
+            np.array(prompt, np.int32), previous=np.array(previous, np.int32)
+        )
     assert (prompt_prefix_len, prompt_delta_token_ids.tolist()) == expected
+    assert prompt_delta_token_ids.dtype == np.int32
 
 
 @pytest.mark.parametrize(
@@ -602,3 +612,28 @@ def test_group_filters_preserve_group_id_for_commit() -> None:
     filtered_groups = [failed, untrainable, zero_std, no_valid_tokens]
     assert [group.group_id for group in filtered_groups] == [7, 8, 9, 10]
     assert all(not group.training_samples for group in filtered_groups)
+
+
+def test_topk_rows_follow_loss_tokens_across_turns() -> None:
+    first = replace(
+        _turn(prompt_token_ids=[1, 2], completion_token_ids=[4, 5], version=0),
+        completion_topk_token_ids=np.array([[4, 9], [5, 8]], dtype=np.int32),
+        completion_topk_logprobs=np.array([[-0.1, -2.0], [-0.2, -3.0]], np.float32),
+    )
+    second = replace(
+        _turn(prompt_token_ids=[1, 2, 4, 5, 9], completion_token_ids=[7], version=0),
+        completion_topk_token_ids=np.array([[7, 3]], dtype=np.int32),
+        completion_topk_logprobs=np.array([[-0.3, -1.5]], np.float32),
+    )
+
+    [training_sample] = rollout_to_training_samples(
+        _scored_rollout([first, second], reward=1.0, advantage=0.5)
+    )
+
+    # One row per loss token; the prompt and the env reply (token 9) get none.
+    assert training_sample.token_ids.tolist() == [1, 2, 4, 5, 9, 7]
+    assert training_sample.loss_mask.tolist() == [False, False, True, True, False, True]
+    assert training_sample.topk_token_ids.tolist() == [[4, 9], [5, 8], [7, 3]]
+    np.testing.assert_allclose(
+        training_sample.topk_logprobs, [[-0.1, -2.0], [-0.2, -3.0], [-0.3, -1.5]]
+    )
