@@ -216,8 +216,7 @@ def build_inference_engine(config: Controller.Config) -> LLMEngine:
     use_flex = isinstance(attention_backend, FlexInnerAttention.Config)
 
     # Mirror the production Generator so the test exercises the same
-    # batch-invariant path (v2 runner is required for the logprob-kernel patch).
-    os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "0"
+    # batch-invariant path.
     if use_flex:
         os.environ["VLLM_ATTENTION_BACKEND"] = "FLEX_ATTENTION"
         backend_enum = AttentionBackendEnum.FLEX_ATTENTION
@@ -254,11 +253,6 @@ def build_inference_engine(config: Controller.Config) -> LLMEngine:
         attention_config=AttentionConfig(backend=backend_enum),
         disable_log_stats=True,
     )
-
-    from torchtitan.tools.utils import has_cuda_capability
-
-    if not has_cuda_capability(9, 0) and not use_flex:
-        engine_kwargs["block_size"] = 256  # set blocksize to be 256 to align with FA2
 
     engine_kwargs["max_model_len"] = gen_config.model.max_context_length
     max_num_seqs = config.max_num_seqs_per_generator_dp_rank

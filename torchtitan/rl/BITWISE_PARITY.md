@@ -65,12 +65,16 @@ back to the trainer's ops:
     `VarlenInnerAttention` through vLLM's `CUSTOM` backend -- the same FA3 varlen
     kernel as the trainer. The shared `num_splits=1` fix above removes the only
     batch-dependent split-k, so the two match bitwise.
+    Not yet on H100 at head dim 192 (MLA models such as Kimi K3): FA3 gives the
+    trainer's unpaged call 128-key tiles and the generator's paged calls 96, which
+    likely explains why their logprobs differ there (TODO in `_FlashAttentionPageSize`).
   - *Flex* (Qwen3 flex): the generator runs vLLM's `FLEX_ATTENTION` backend.
     `BatchInvariantFlexTransform` (a `ModelConfigTransform` the recipe applies
     to both the trainer and generator model configs) pins
-    `BLOCK_M = BLOCK_N = 16` and `BACKEND = "TRITON"` on every `FlexInnerAttention`
-    layer, so both sides use the same Triton tile size and avoid the
-    `flex_decode` kernel.
+    `BLOCK_M = 16`, `BLOCK_N = 64` and `BACKEND = "TRITON"` on every
+    `FlexInnerAttention` layer, so both sides use the same Triton tile sizes and
+    avoid the `flex_decode` kernel. vLLM tiles keys by its KV cache block size (64
+    by default), so `BLOCK_N` follows that default.
   - *GPT-OSS* (varlen + per-layer sliding window + attention sinks): the same
     `CUSTOM` varlen path and `num_splits=1` as Varlen, with the sliding-window
     size baked into each layer's `VarlenInnerAttention` config (identical on both

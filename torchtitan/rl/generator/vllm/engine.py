@@ -54,10 +54,7 @@ from torchtitan.rl.generator.vllm.config import (
     SimpleCPUKVOffloadConfig,
     VLLMCudaGraphConfig,
 )
-from torchtitan.rl.generator.vllm.multimodal_wrapper import (
-    image_prompt_to_engine_input,
-    keep_prefix_cached_image_data,
-)
+from torchtitan.rl.generator.vllm.multimodal_wrapper import image_prompt_to_engine_input
 from torchtitan.rl.generator.vllm.registry import (
     register_to_vllm,
     TORCHTITAN_CONFIG_FORMAT,
@@ -69,7 +66,7 @@ from torchtitan.rl.generator.vllm.stat_logger import (
     StatLoggerContext,
     VllmOtelStatLogger,
 )
-from torchtitan.tools.utils import device_type, has_cuda_capability
+from torchtitan.tools.utils import device_type
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +116,8 @@ def _validate_platform(
     """Reject what TorchTitan's vLLM path supports only on CUDA (and ROCm)."""
     if device_type == "cuda":
         return
+    # XPU runs vLLM's own worker (`TORCHTITAN_WORKER_CLS`), which lacks TorchTitan's
+    # FULL decode graphs; lifting this check needs TorchTitan's worker there first.
     if config.cuda_graph.mode != "NONE":
         raise ValueError(
             f"vLLM CUDA graphs need CUDA; set cuda_graph.mode='NONE' on {device_type}."
@@ -331,8 +330,6 @@ class VLLMEngine(GenerationEngine):
                     output_dir=output_dir,
                 )
             )
-        if vision_processor is not None:
-            keep_prefix_cached_image_data()
         logger.info("Initializing LLMEngine from EngineArgs...")
         self._engine = LLMEngine.from_engine_args(
             engine_args, stat_loggers=stat_loggers
@@ -362,7 +359,8 @@ class VLLMEngine(GenerationEngine):
         vision_processor: VisionProcessor.Config | None,
     ) -> None:
         """Process-wide vLLM setup before the engine build: register the TorchTitan model
-        and config parser with vLLM, and select vLLM's model runner."""
+        and config parser with vLLM, and in batch-invariant mode swap vLLM's sampler
+        kernels for the trainer's PyTorch ops."""
         register_to_vllm(
             model,
             parallelism=parallelism,
@@ -372,7 +370,6 @@ class VLLMEngine(GenerationEngine):
             model_state_dict_load_mode=model_state_dict_load_mode,
             vision_processor=vision_processor,
         )
-        os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "0"
         if batch_invariant:
             force_trainer_logprobs_for_batch_invariance()
 
@@ -476,9 +473,6 @@ class VLLMEngine(GenerationEngine):
                 engine_kwargs[
                     "scheduler_cls"
                 ] = "torchtitan.rl.generator.vllm.kv_offload_scheduler.create_kv_offload_scheduler"
-        # FA2 requires block_size to be a multiple of 256
-        if not has_cuda_capability(9, 0):
-            engine_kwargs["block_size"] = 256
         vllm_compilation_config = self.config.cuda_graph.get_vllm_compilation_config(
             max_num_seqs=max_num_seqs,
             max_model_len=model.max_context_length,
