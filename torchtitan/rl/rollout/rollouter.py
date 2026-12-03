@@ -38,6 +38,7 @@ from torchtitan.rl.rollout.types import (
     RolloutTurn,
     RolloutTurnID,
 )
+from torchtitan.rl.transport.rdma_object import keep_image_files, rdma_error, RDMAObject
 from torchtitan.tools.garbage_collector import GarbageCollector
 
 if TYPE_CHECKING:
@@ -363,7 +364,13 @@ def log_failed_rollout(rollout: Rollout) -> None:
 
 class BaseRolloutWorker(Configurable, ABC):
     """Runs one rollout group in a rollout worker process, then scores it and computes its
-    advantages. Subclasses implement `run_group`."""
+    advantages. Subclasses implement `run_group`.
+
+    With `rdma_min_image_bytes` set, `run_group` keeps a group's large image files in this
+    worker (`keep_image_files`) as `RDMAObject`s, on torch transport with NIXL (`nixl==1.5.0` and
+    `nixl-cu13`, installed by `scripts/install_rl_env.sh`, needed by every reader too), whose
+    progress thread keeps one CPU core busy per process.
+    """
 
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
@@ -376,7 +383,28 @@ class BaseRolloutWorker(Configurable, ABC):
         """Post-scoring advantage estimator. Default = Dr.GRPO (mean-baseline only);
         set `AdvantageEstimator.Config(should_std_normalize=True)` for standard GRPO."""
 
+        rdma_min_image_bytes: int | None = None
+        """Keep each prompt image file of at least this many bytes in this worker as an RDMA
+        object, which generator rank 0 reads, instead of sending it in every `generate` call:
+            None (default): every file in the call.
+            e.g. 5_000_000: files of >= 5 MB stay here, one object per file per group,
+            until the group's last `generate` call returns.
+        Across 2 GB300 hosts over NIXL, one call at a time, a read beat sending from 1 MB (5 MB:
+        3.2 vs 7.0 ms, 10 MB: 3.5 vs 11.0 ms); with 32 calls in flight reads took a flat 200-290
+        ms, faster than sending only at 10 MB. On one host sending was as fast or faster at every
+        size. Kept files also add the pool's copy to this worker's memory (one host, 2,048 calls
+        of 10 MB: peak RSS 1.9 -> 3.2 GiB) and lower generator rank 0's (10.8 -> 5.8 GiB). A
+        failed read ends the run (`RDMAError`)."""
+
+        def __post_init__(self) -> None:
+            if self.rdma_min_image_bytes is not None and self.rdma_min_image_bytes < 1:
+                raise ValueError(
+                    "rdma_min_image_bytes must be None or >= 1, got "
+                    f"{self.rdma_min_image_bytes}"
+                )
+
     def __init__(self, config: Config) -> None:
+        self._rdma_min_image_bytes = config.rdma_min_image_bytes
         self.rubric: Rubric = config.rubric.build()
         self.advantage_estimator: AdvantageEstimator = config.advantage.build()
         # Created in start_process_metrics, so setup isn't counted as lag.
@@ -612,6 +640,8 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
             group_size=group_size,
         )
 
+        # The siblings' prompts share the group's large image files, by hash.
+        image_files: dict[str, RDMAObject] = {}
         # TODO(perf): siblings in a group share the first-turn prompt; tokenize it once per group and
         # reuse across the group_size rollouts (truest spot is the worker's first-turn render).
         try:
@@ -622,6 +652,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
                             generate_fn=generate_fn,
                             release_session_fn=release_session_fn,
                             env=env,
+                            image_files=image_files,
                             sampling=(
                                 sampling
                                 if sampling.seed is None
@@ -636,6 +667,10 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
         finally:
             # close the envs
             await asyncio.gather(*(env.close() for env in envs), return_exceptions=True)
+        # Every rollout returned, so no generate call still reads the group's image files. An
+        # error that escapes the task group (`RDMAError`, or cancellation at shutdown) ends the run
+        # and keeps them: generator rank 0 may still be reading for a cancelled sibling.
+        await asyncio.gather(*(file.drop() for file in image_files.values()))
         group = await self.make_scored_group(
             rollouts=[task.result() for task in tasks], sample=sample, group_id=group_id
         )
@@ -648,6 +683,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
         generate_fn: GenerateFn,
         release_session_fn: ReleaseSessionFn,
         env: TokenEnv,
+        image_files: dict[str, RDMAObject],
         sampling: SamplingConfig,
         group_id: int,
         rollout_id: int,
@@ -664,6 +700,8 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
             release_session_fn: Async callable this rollout calls once after its last turn,
                 with its `routing_session_id`.
             env: The env for this rollout; `run_group` closes it.
+            image_files: The group's image files kept in this worker, by hash
+                (`keep_image_files`); `run_group` drops them.
             sampling: Sampling config for every generate call.
             group_id: The GRPO group id.
             rollout_id: Sibling index within the group; combined with the turn index into the
@@ -688,7 +726,11 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
 
                 # generator call
                 completion = await generate_fn(
-                    prompt=env_step.next_prompt,
+                    prompt=keep_image_files(
+                        env_step.next_prompt,
+                        image_files,
+                        min_bytes=self._rdma_min_image_bytes,
+                    ),
                     request_id=turn_rollout_id.to_string(),
                     group_id=group_id,
                     routing_session_id=routing_session_id,
@@ -732,6 +774,9 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
             status = env_step.status
             errors = env_step.errors
         except Exception as error:
+            if (error_from_rdma := rdma_error(error)) is not None:
+                # A broken RDMA path fails every later read too: end the run.
+                raise error_from_rdma from error
             # An exception is ERROR_INFRA.
             # TODO: at shutdown, every rollout still generating lands here and logs a failure.
             # Raise a typed error on generator close, and skip the log for it.

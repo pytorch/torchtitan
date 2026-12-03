@@ -614,7 +614,9 @@ class VLLMEngine(GenerationEngine):
             image_pixel_values = self._pixel_values_lru_cache.get(image.hash_value)
             if image_pixel_values is None:
                 try:
-                    pixels, _ = self._vision_processor.resize_and_normalize(image.data)
+                    pixels, _ = self._vision_processor.resize_and_normalize(
+                        image.file_bytes()
+                    )
                 except RuntimeError as error:
                     # torchvision raises RuntimeError for a truncated or non-image file, which
                     # gets past rendering (it reads only the header): fail just its rollout.

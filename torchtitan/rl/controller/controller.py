@@ -143,6 +143,7 @@ from torchtitan.rl.trainer.training_batch_builder import (
     TrainingBatchBuilder,
 )
 from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
+from torchtitan.rl.transport.rdma_object import rdma_error
 from torchtitan.tools.garbage_collector import GarbageCollector
 
 logger = logging.getLogger(__name__)
@@ -1036,6 +1037,8 @@ class Controller(Configurable):
         num_failed_groups = 0
         for group_id, result in zip(group_ids, group_results, strict=True):
             if isinstance(result, BaseException):
+                if (error_from_rdma := rdma_error(result)) is not None:
+                    raise error_from_rdma from result
                 logger.error(
                     f"validation group {group_id} (step={step}) failed; dropping",
                     exc_info=(type(result), result, result.__traceback__),
@@ -1411,7 +1414,9 @@ class Controller(Configurable):
                     is_validation=False,
                     rollout_groups=[group],
                 )
-            except Exception:
+            except Exception as error:
+                if (error_from_rdma := rdma_error(error)) is not None:
+                    raise error_from_rdma from error
                 logger.exception(f"rollout group {work.group_id} failed; dropping")
                 group = RolloutGroup(
                     group_id=work.group_id,

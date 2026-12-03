@@ -109,6 +109,10 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         def __post_init__(self) -> None:
             if self.renderer_multiplex <= 0:
                 raise ValueError("renderer_multiplex must be positive")
+            if self.rdma_min_image_bytes is not None:
+                raise ValueError(
+                    "rdma_min_image_bytes is set, but Verifiers prompts have no images"
+                )
 
         def to_dict(self) -> dict[str, Any]:
             return {
@@ -118,6 +122,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                 "generation_server": self.generation_server.to_dict(),
                 "run_id": self.run_id,
                 "renderer_multiplex": self.renderer_multiplex,
+                "rdma_min_image_bytes": self.rdma_min_image_bytes,
             }
 
     def __init__(self, config: Config) -> None:
