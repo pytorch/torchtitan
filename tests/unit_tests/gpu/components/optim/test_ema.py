@@ -15,6 +15,7 @@ import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
 from torchtitan.components.optim import EMA
+from torchtitan.tools.utils import device_type
 
 
 class _ModelWithExpertBias(nn.Module):
@@ -28,34 +29,14 @@ class _ModelWithExpertBias(nn.Module):
 
 
 @unittest.skipUnless(torch.accelerator.is_available(), "requires an accelerator")
-class _EMACpuOffloadTestBase(unittest.TestCase):
+class TestEMACpuOffload(unittest.TestCase):
     """Exercises offload_to_cpu under real FSDP2 DTensor params -- the DTensor
     local-shard allocation and checkpoint materialization require real
     DTensors.
     """
 
-    device: torch.device
-    device_type: str
-
     @classmethod
     def setUpClass(cls):
-        current = torch.accelerator.current_accelerator(check_available=True)
-        if not hasattr(cls, "device_type"):
-            if current is None:
-                raise unittest.SkipTest("requires an available accelerator")
-            cls.device_type = current.type
-
-        if cls.device_type == "cuda":
-            cls.device = torch.device("cuda", 0)
-            torch.cuda.set_device(cls.device)
-        else:
-            if current is None:
-                raise unittest.SkipTest("requires an available accelerator")
-            cls.device = (
-                current if current.index is not None else torch.device(current.type, 0)
-            )
-            torch.accelerator.set_device_index(cls.device)
-
         cls._owns_pg = not dist.is_initialized()
         if cls._owns_pg:
             # Give the one-rank group its own store and device. Do not set
@@ -63,12 +44,13 @@ class _EMACpuOffloadTestBase(unittest.TestCase):
             # after this class, later tests that spawn ranks inherit them,
             # and the default backend picks each rank's device from
             # LOCAL_RANK, so every rank would use device 0.
+            torch.accelerator.set_device_index(0)
             dist.init_process_group(
-                backend=dist.get_default_backend_for_device(cls.device_type),
+                backend=dist.get_default_backend_for_device(device_type),
                 store=dist.HashStore(),
                 rank=0,
                 world_size=1,
-                device_id=cls.device,
+                device_id=torch.device(device_type, 0),
             )
 
     @classmethod
@@ -80,8 +62,8 @@ class _EMACpuOffloadTestBase(unittest.TestCase):
         from torch.distributed.device_mesh import init_device_mesh
         from torch.distributed.fsdp import fully_shard
 
-        mesh = init_device_mesh(self.device_type, (1,), mesh_dim_names=("dp_shard",))
-        model = nn.Sequential(nn.Linear(32, 32), nn.Linear(32, 32)).to(self.device_type)
+        mesh = init_device_mesh(device_type, (1,), mesh_dim_names=("dp_shard",))
+        model = nn.Sequential(nn.Linear(32, 32), nn.Linear(32, 32)).to(device_type)
         fully_shard(model, mesh=mesh)
         return model
 
@@ -89,13 +71,11 @@ class _EMACpuOffloadTestBase(unittest.TestCase):
         from torch.distributed.device_mesh import init_device_mesh
         from torch.distributed.fsdp import fully_shard
 
-        mesh = init_device_mesh(self.device_type, (1,), mesh_dim_names=("dp_shard",))
-        model = _ModelWithExpertBias().to(self.device_type)
+        mesh = init_device_mesh(device_type, (1,), mesh_dim_names=("dp_shard",))
+        model = _ModelWithExpertBias().to(device_type)
         fully_shard(model, mesh=mesh)
         return model
 
-
-class TestEMACpuOffload(_EMACpuOffloadTestBase):
     def test_construction_does_not_crash_on_dtensor_pin_memory(self):
         """Regression test for NYI: aten._pin_memory.default -- DTensor has
         no pin_memory() dispatch support, so construction must operate on
@@ -413,11 +393,7 @@ class TestEMACpuOffload(_EMACpuOffloadTestBase):
         finally:
             shutil.rmtree(ckpt_dir, ignore_errors=True)
 
-
-@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
-class TestEMACpuOffloadCUDA(_EMACpuOffloadTestBase):
-    device_type = "cuda"
-
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA (torch.cuda._sleep)")
     def test_compute_stream_waits_for_the_offload_read(self):
         """The offload stream reads the live params; nothing may overwrite them
         until that read completes. Without the ordering, the next iteration's
@@ -466,6 +442,7 @@ class TestEMACpuOffloadCUDA(_EMACpuOffloadTestBase):
                     f"stream's read of the live params (EMA mean {mean})",
                 )
 
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA (torch.cuda._sleep)")
     def test_materialized_dtensor_is_safe_to_read_from_another_stream(self):
         """state_dict() hands these tensors to DCP, whose stager copies them
         from its own stream with no wait against the compute stream. An async
