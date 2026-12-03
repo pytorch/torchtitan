@@ -66,11 +66,9 @@ The combine backend receives weighted outputs in both paths.
 
 ## Precision
 
-After W2 and any output postprocess, Local, AllToAll, and TorchAO use the
-inverse permutation saved during dispatch to gather each token's rows in
-router order. They multiply by the scores and sum in FP32, then cast once
-to the input dtype. Eager combine still materializes the weighted rows in
-FP32. The score gradient needs the unscaled rows.
+After W2 and any output postprocessing, the local, all-to-all, and TorchAO dispatchers use the same weighted sum. The inverse permutation from dispatch restores each token's rows to router order. Combine multiplies and sums in FP32, then casts once to the input dtype. Eager combine materializes the weighted rows in FP32. The score gradient needs the unscaled rows.
+
+For example, one token has BF16 scores `[0.375, 0.5, 0.125]` and expert outputs `[171, -128, 0]` in router order. In FP32 the products sum to `64.125 - 64 + 0 = 0.125`. Rounding each product to BF16 first gives `64 - 64 + 0 = 0`.
 
 With DeepEP and HybridEP, each FP32 score product is cast to the activation dtype.
 For example, [`GroupedLinear`](../linear/linear.py) uses type promotion:

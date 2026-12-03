@@ -36,18 +36,19 @@ class TestCombine(unittest.TestCase):
     def test_combine_sums_in_router_order_before_rounding(self):
         dispatcher = LocalTokenDispatcher.Config(num_experts=3, top_k=3).build()
         ids_TK = torch.tensor([[2, 0, 1], [1, 2, 0]])
-        scores_TK = torch.tensor([[0.25, 0.25, 0.5], [0.4995, 0.5, 0.0005]])
         x_TD = torch.ones(2, 1, dtype=torch.bfloat16)
+        scores_TK = x_TD.new_tensor([[0.25, 0.25, 0.5], [0.375, 0.5, 0.125]])
         routing_map_TE = torch.ones(2, 3, dtype=torch.bool)
         _, _, metadata = dispatcher.dispatch(x_TD, scores_TK, ids_TK, routing_map_TE)
 
-        # Each expert returns one row per token. In expert order token 0 loses
-        # the small term. Rounding the products to bf16 erases token 1's sum.
-        rows_ND = torch.tensor([-(2**27), 0, 1, -1, 2**27, 1], dtype=x_TD.dtype)[
-            :, None
-        ]
+        # Each pair gives one expert's outputs for tokens 0 and 1.
+        # Summing in expert order loses token 0's 0.5. For token 1, BF16
+        # rounds 0.375 * 171 to 64, which cancels 0.5 * -128.
+        rows_ND = x_TD.new_tensor([[-(2**27), 0], [1, 171], [2**27, -128]]).view(
+            -1, 1
+        )
         actual = dispatcher.combine(rows_ND, metadata, x_TD)
-        expected = torch.tensor([[0.5], [0.0005]], dtype=x_TD.dtype)
+        expected = x_TD.new_tensor([[0.5], [0.125]])
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     def test_combine_gradients_in_eager_and_compiled(self):
