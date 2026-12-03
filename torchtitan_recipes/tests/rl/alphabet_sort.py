@@ -974,6 +974,9 @@ def rl_grpo_moe_debug_tp4_ep4() -> Controller.Config:
 def rl_grpo_checkpoint_save() -> Controller.Config:
     config = rl_grpo_qwen3_0_6b_varlen_checkpoint_test(seq_len=1024)
     config.num_generators = 2
+    # CI runs this in ``rl_grpo_checkpoint_resume``, so ``Controller._stop_failed_generators`` runs on real
+    # Monarch in a run without a failure. With both generators required, any generator failure still fails the run.
+    config.generator_router.min_healthy_generators = 2
     config.trainer.parallelism.data_parallel_shard_degree = 2
     config.trainer.parallelism.tensor_parallel_degree = 1
     config.generator.parallelism.tensor_parallel_degree = 2
