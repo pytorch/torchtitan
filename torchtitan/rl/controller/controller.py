@@ -1117,13 +1117,13 @@ class Controller(Configurable):
     async def run(self) -> None:
         """Start every async loop and run until training completes or a stage crashes.
 
-        Producers (_data_input_loop, _rollout_loop[N], _batcher_loop) loop forever, and
-        _generator_loop waits for the generators' engine loops, which run until close; _trainer_loop is
+        Producers (_data_input_loop, _rollout_loop[N], _batcher_loop) loop forever, and so does the task
+        that takes the generators the router reports failed: _generator_loop, or with
+        `generator_fault_tolerance` set, `GeneratorFaultTolerance.run`, which stops each one. _trainer_loop is
         the only finite loop -- it runs num_training_steps, then returns, which drives shutdown.
-        _generator_loop watches the training loop only: an engine loop that dies during the validation
+        That task watches the training loop only: an engine loop that dies during the validation
         after training shows up as failed validation rollouts, or with `generator_fault_tolerance` set, as
-        turns rerun on another generator. With it set, `GeneratorFaultTolerance.run` also loops forever,
-        stopping each generator that leaves routing.
+        turns rerun on another generator.
 
         Shutdown (healthy):  _trainer_loop finishes N steps -> run() finally ->
           group_buffer.close()  (wakes _data_input_loop / _rollout_loop / _batcher_loop blocked on the buffer)
@@ -1207,12 +1207,19 @@ class Controller(Configurable):
             name="trainer",
         )
 
-        # Engine loops run until the generators close, so this ends only if one stops mid-run.
-        # Otherwise a crashed generator would only show up as failed rollouts, or with
-        # `min_healthy_generators` set, as turns rerun on another generator.
-        generator_task = asyncio.create_task(
-            self._generator_loop(), name="generator_wait_engine_loop"
-        )
+        # One task takes the generators the router reports failed and raises the engine loop crash that
+        # ends training.
+        if self.config.generator_fault_tolerance is None:
+            generator_task = asyncio.create_task(
+                self._generator_loop(), name="generator_failures"
+            )
+        else:
+            fault_tolerance = self.config.generator_fault_tolerance.build(
+                generator_router=self.generator_router, actor_system=self.actor_system
+            )
+            generator_task = asyncio.create_task(
+                fault_tolerance.run(), name="generator_fault_tolerance"
+            )
 
         # run everything until trainer finishes its number of steps
         # or some other loop breaks
@@ -1222,15 +1229,6 @@ class Controller(Configurable):
             batcher_task,
             generator_task,
         ]
-        if self.config.generator_fault_tolerance is not None:
-            fault_tolerance = self.config.generator_fault_tolerance.build(
-                generator_router=self.generator_router, actor_system=self.actor_system
-            )
-            background_tasks.append(
-                asyncio.create_task(
-                    fault_tolerance.run(), name="generator_fault_tolerance"
-                )
-            )
         try:
             # TODO: on resume, restart the validation that was still running when the previous run
             # stopped. The checkpoint doesn't record it, so it is lost unless the start step is due.
@@ -1280,9 +1278,9 @@ class Controller(Configurable):
         await self._maybe_validate_after_training(step=num_training_steps)
 
     async def _generator_loop(self) -> None:
-        """Wait until every healthy generator's engine loop exits. Raise as soon as one crashes, or with
-        `generator_fault_tolerance` set, once a crash leaves fewer than `min_healthy_generators` healthy."""
-        await self.generator_router.wait_engine_loop.call_one()
+        """Raise once a generator's engine loop crashes or exits: without `generator_fault_tolerance`, no
+        generator leaves routing, so the router hands this loop nothing else."""
+        await self.generator_router.next_failed_generator.call_one()
 
     def _should_validate(self, step: int) -> bool:
         """Whether a validation comes due at `step`: step 0 if `validate_at_step_0`, else each multiple

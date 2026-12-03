@@ -128,8 +128,11 @@ class InterGeneratorRouter(Configurable):
 
         self._strategy = config.strategy.build()
         self._reservations: dict[str, _GeneratorHandle] = {}
-        # Each generator ``_mark_failed`` took out of routing, until ``next_failed_generator`` returns it.
-        self._failed_generators: asyncio.Queue[int] = asyncio.Queue()
+        # Each generator ``_mark_failed`` took out of routing, and each engine loop error once too few
+        # generators remain healthy, until ``next_failed_generator`` returns or raises it.
+        self._failed_generators: asyncio.Queue[int | Exception] = asyncio.Queue()
+        # Watch each generator's engine loop until ``close_generators``.
+        self._engine_loop_watches: list[asyncio.Task[None]] = []
 
     def reserve(self, request_id: str, *, routing_session_id: str | None) -> Any:
         """Pick a generator for one generate call, reserve one load unit on it, and
@@ -227,36 +230,26 @@ class InterGeneratorRouter(Configurable):
             *(call(index, h) for index, h in enumerate(self._generators) if h.healthy)
         )
 
-    async def wait_engine_loop(self) -> None:
-        """Wait for the engine loop of every rank of every healthy generator. A crash raises, or with
-        ``min_healthy_generators`` set, takes its generator out of routing and raises once fewer remain.
-
-        ``call()`` returns only once every rank of a mesh has replied, but when one rank's
-        engine loop crashes, its TP peers stay blocked in collectives and may not reply until
-        those time out. ``stream()`` yields each rank's reply as it arrives, so a crash is
-        handled at once.
-        """
-
-        async def wait(index: int, generator: _GeneratorHandle) -> None:
-            try:
-                for reply in generator.actor.wait_engine_loop.stream():
-                    await reply
-            except Exception:
-                logger.exception(f"Generator {index} wait_engine_loop failed")
-                if not self._mark_failed(index):
-                    raise
-
-        await asyncio.gather(
-            *(
-                wait(index, generator)
-                for index, generator in enumerate(self._generators)
-                if generator.healthy
-            )
-        )
+    async def _watch_engine_loop(self, index: int, h: _GeneratorHandle) -> None:
+        """Report generator ``index``'s engine loop crash or exit through ``_mark_failed``, and queue the error
+        for ``next_failed_generator`` once too few generators remain, which without a minimum is every time."""
+        try:
+            # ``stream()`` yields each rank's reply as it arrives, so a crash counts while its TP peers block.
+            for reply in h.actor.wait_engine_loop.stream():
+                await reply
+            raise RuntimeError(f"Generator {index}'s engine loop exited")
+        except Exception as error:
+            logger.exception(f"Generator {index} wait_engine_loop failed")
+            if not self._mark_failed(index):
+                self._failed_generators.put_nowait(error)
 
     async def next_failed_generator(self) -> int:
-        """Wait until a generator leaves routing and return its index."""
-        return await self._failed_generators.get()
+        """Wait until a generator leaves routing and return its index. Raises an engine loop error queued
+        once too few generators remained, which without a minimum is every one."""
+        failed = await self._failed_generators.get()
+        if isinstance(failed, Exception):
+            raise failed
+        return failed
 
     async def pull_model_state_dict(self, policy_version: int) -> list[int]:
         """Pull the given policy version's state dict into every healthy generator.
@@ -315,8 +308,13 @@ class InterGeneratorRouter(Configurable):
         return failed
 
     async def start_engine_loop(self) -> None:
-        """Start the engine loop on every rank of every generator."""
+        """Start the engine loop on every rank of every generator, then watch each healthy one."""
         await self._fanout("start_engine_loop")
+        self._engine_loop_watches = [
+            asyncio.create_task(self._watch_engine_loop(index, h))
+            for index, h in enumerate(self._generators)
+            if h.healthy
+        ]
 
     async def sync_log_step(self, step: int) -> None:
         """Set the step counter in this process and in every healthy generator rank."""
@@ -345,7 +343,11 @@ class InterGeneratorRouter(Configurable):
         await self._fanout("release_groups", group_ids)
 
     async def close_generators(self) -> dict[int, Any | BaseException]:
-        """Close every healthy generator, returning each one's result or exception by its index."""
+        """Stop watching the engine loops, then close every healthy generator, returning each one's
+        result or exception by its index."""
+        for watch in self._engine_loop_watches:
+            watch.cancel()
+        await asyncio.gather(*self._engine_loop_watches, return_exceptions=True)
         closed = [index for index, h in enumerate(self._generators) if h.healthy]
         results = await asyncio.gather(
             *[self._generators[index].actor.close.call() for index in closed],

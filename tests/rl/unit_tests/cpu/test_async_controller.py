@@ -936,10 +936,10 @@ def _run_with_generator_watcher(
     validation=None,
     on_close=None,
     min_healthy_generators=None,
-    next_failed_generator=None,
     stop_generator=None,
 ) -> Controller:
-    """Run Controller.run with stub loops: `watcher` waits on the engine loops, `trainer_loop` trains, the rest block."""
+    """Run Controller.run with stub loops: `watcher` is the router's `next_failed_generator`, `trainer_loop` trains,
+    the rest block."""
     controller = object.__new__(Controller)
     controller.config = SimpleNamespace(
         async_loop=SimpleNamespace(
@@ -978,8 +978,7 @@ def _run_with_generator_watcher(
     controller.tokenizer = SimpleNamespace(eos_id=0)
     controller._sampling = SimpleNamespace(temperature=1.0)
     controller.generator_router = SimpleNamespace(
-        wait_engine_loop=SimpleNamespace(call_one=watcher),
-        next_failed_generator=SimpleNamespace(call_one=next_failed_generator),
+        next_failed_generator=SimpleNamespace(call_one=watcher)
     )
     controller.actor_system = SimpleNamespace(stop_generator=stop_generator)
     with (
@@ -1005,13 +1004,11 @@ def test_run_fails_when_an_engine_loop_crashes() -> None:
         _run_with_generator_watcher(crashed)
 
 
-def test_run_fails_when_the_engine_loops_exit_mid_run() -> None:
+def test_run_fails_when_the_generator_task_returns() -> None:
     async def exited() -> None:
         return None
 
-    with pytest.raises(
-        RuntimeError, match="generator_wait_engine_loop exited unexpectedly"
-    ):
+    with pytest.raises(RuntimeError, match="generator_failures exited unexpectedly"):
         _run_with_generator_watcher(exited)
 
 
@@ -1039,10 +1036,9 @@ def test_run_stops_each_generator_that_leaves_routing_without_waiting_for_earlie
         logging.INFO, logger="torchtitan.rl.controller.generator_fault_tolerance"
     ):
         _run_with_generator_watcher(
-            _block_forever,
+            failed_generators.get,
             trainer_loop=train_until_both_stops_start,
             min_healthy_generators=1,
-            next_failed_generator=failed_generators.get,
             stop_generator=stop_generator,
         )
 
@@ -1059,9 +1055,8 @@ def test_run_fails_when_a_generator_stop_fails() -> None:
 
     with pytest.raises(ExceptionGroup) as raised:
         _run_with_generator_watcher(
-            _block_forever,
+            failed_generators.get,
             min_healthy_generators=1,
-            next_failed_generator=failed_generators.get,
             stop_generator=stop_generator,
         )
     assert [str(error) for error in raised.value.exceptions] == ["stop failed"]
