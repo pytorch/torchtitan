@@ -67,6 +67,7 @@ def _validator(*, schedule=None, first=True, last=True):
     validator.dp_world_size = 1
     validator.dp_rank = 0
     validator.tokenizer = None
+    validator.vision_processor = None
     validator.seq_len = 8
     validator.num_tokens_per_microbatch = 8
     validator.metrics_processor = SimpleNamespace(
@@ -351,7 +352,7 @@ def _measure_pool(mode, results):
     parameter = torch.nn.Parameter(torch.ones(8 * 1024 * 1024, device="cuda"))
     inputs = torch.ones_like(parameter)
     accelerator_graph_manager.maybe_initialize()
-    optimizer = torch.optim.SGD([parameter], lr=0.01)
+    optimizer = torch.optim.SGD([parameter], lr=0.01, foreach=True)
 
     def eval_body():
         scratch = torch.empty_like(parameter)

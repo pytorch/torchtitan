@@ -17,70 +17,100 @@ package and dependencies: [`dapo_math/`](./dapo_math) (single-turn math) and
 
 ## Integration flow
 
-![TorchTitan and Verifiers integration architecture](../../../../assets/images/rl_verifiers_integration_architecture.svg)
+One group, top to bottom. Each column is a process, or the agent in its runtime.
 
-1. [`data.py`](./data.py) loads a Verifiers taskset in the TitanRL controller,
-   where TitanRL samples each rollout task. It converts the task's typed data
-   to a plain dictionary because `VerifiersEnvClient` sends that data as
-   msgpack over ZMQ to the separately spawned environment-server process. The
-   server reconstructs the typed task before running the Verifiers environment.
-2. [`env_server.py`](./env_server.py) currently spawns and owns the Verifiers server as
-   a separate local process on the TitanRL controller host. The configured
-   Verifiers runtime is independent: for example, `SubprocessConfig` or
-   `DockerConfig` for the agent.
-3. [`generation_server.py`](./generation_server.py) exposes TitanRL's `GenerateFn` through the
-   HTTP token-generation protocol expected by Verifiers. It also retains the
-   policy-version span and metrics that are absent from Verifiers traces.
-4. `rollouter.py` sends samples to Verifiers and converts the
-   returned trace graph into TitanRL `RolloutTurn` objects. TitanRL then applies
-   its rubric and advantage estimator normally.
+```text
+     controller      rollout worker                    agent        router     generator
+     (Rollouter)     (VerifiersRolloutWorker: env,     (runtime)
+                     interception, GenerationServer)
+          |                  |                            |            |           |
+ 1        |--run_group------>|                            |            |           |
+          |                  |                            |            |           |
+ 2        |                  |--start, per rollout------->|            |           |
+          |                  |                            |            |           |
+ 3        |                  |<--chat request-------------|            |           |
+          |                  |                            |            |           |
+ 4        |                  |--reserve------------------------------->|           |
+          |                  |--generate------------------------------------------>|
+          |                  |                            |            |           |
+ 5        |                  |--reply-------------------->|            |           |
+          |                  |                            |            |           |
+ 6        |                  |--grade-------------------->|            |           |
+          |                  |                            |            |           |
+ 7        |                  |--release_session----------------------->|           |
+          |                  |                            |            |           |
+ 8        |<--scored group---|                            |            |           |
+          |                  |                            |            |           |
+ 9        |--release_groups------------------------------------------->|           |
+```
 
-The training dataset is the single source of the environment taskset config.
-`VerifiersRollouter.Config` copies it into the environment-server config, so an
-experiment must not configure the same taskset a second time.
+1. The controller sends one task to a rollout worker. The task is plain data from
+   [`data.py`](./data.py).
+2. The worker's Verifiers env runs the task once per rollout of the group (`env.run_slot`). It
+   starts the agent in the env's runtime, e.g. a local process or a Docker container. Verifiers
+   reports each trace it starts (`on_trace`), and the worker registers that trace id in its
+   GenerationServer as a session of this group.
+3. Each agent turn, the agent sends a chat request to Verifiers' interception server, in the
+   worker. Verifiers' train client renders the messages to token ids and sends them to the worker's
+   [`GenerationServer`](./generation_server.py), over HTTP on the loopback address.
+4. The GenerationServer finds the call's group by its session id, the trace id (a session it
+   doesn't know gets 422). It calls TitanRL's `generate_fn`, which reserves a generator at the
+   router and then calls that generator.
+5. The GenerationServer answers with the tokens and logprobs, and keeps the call's policy version
+   and generator metrics: the trace has no field for them. The agent gets its reply. Steps 3 to
+   5 repeat every turn.
+6. When the agent stops, Verifiers grades the rollout, e.g. by running the task's tests.
+7. The worker releases the routing session of each trace Verifiers made, a retried attempt's
+   included.
+8. The worker turns the rollout's trainable trace into TitanRL rollout turns
+   ([`rollouter.py`](./rollouter.py)), turns Verifiers' grades into rewards, computes the group's
+   advantages, and returns it.
+9. The group makes no more model calls. Through the router, the controller tells each generator to
+   forget the group: the policy version its prompts are cached under, and any KV cache it still
+   holds for the group.
 
-For CPU-heavy environments, increase the Verifiers worker-pool size first. A
-future implementation could instead place the environment server in a Monarch
-actor. That would require routable ZMQ and generation-server addresses plus
-actor-owned startup and shutdown; the current integration does not provide
-that placement mode.
+Shutdown:
+
+1. Stop admitting groups.
+2. Close the generators, so model calls still waiting fail fast.
+3. Drain the running groups.
+4. Each worker's `close` cancels its episodes, which stops their sandboxes. Then it stops serving
+   the env, then the GenerationServer.
+5. Stop the worker processes.
+
+A killed worker skips `close`, so its sandboxes stay up.
+
+How many processes: the controller and the rollout workers (one per `rollouts_per_worker` training
+rollouts in flight, rounded up). Each worker loads the env and runs its episodes; an agent runs in the
+env's runtime.
 
 ## Add an experiment
 
-Create one package per task, with its own dependency list:
+For a task `my_task`:
 
 ```text
-verifiers/
-  data.py
-  env_server.py
-  generation_server.py
-  rollouter.py
-  my_task/
-    __init__.py
-    recipe module
-    data.py
-    requirements.txt
-    rollouter.py
+torchtitan/rl/examples/verifiers/my_task/
+  __init__.py
+  data.py                                  # your Taskset and its TasksetConfig
+  requirements.txt                         # its dependencies
+torchtitan_recipes/rl/verifiers_my_task.py # recipe functions that return a Controller.Config
 ```
 
-1. In `data.py`, define the Verifiers `Taskset` and `TasksetConfig`.
-2. In `rollouter.py`, put that config in
-   `VerifiersTaskDataset.Config.verifiers_taskset`. Configure the agent,
-   harness, runtime, and worker pool, but leave
-   `verifiers_env_server.environment.taskset` unset; `VerifiersRollouter`
-   derives it from the training dataset.
-3. In `recipe module`, select the rollouter from `Controller.Config`.
-4. Place the module under `torchtitan/rl/examples` or pass its fully qualified
-   module path to `--module`.
-
-Run the recipe with:
+Install its dependencies with `pip install -r torchtitan/rl/examples/verifiers/my_task/requirements.txt`.
+Start the recipe from a copy of
+[`verifiers_dapo_math.py`](../../../../torchtitan_recipes/rl/verifiers_dapo_math.py), and change its
+`Rollouter.Config`: your `TasksetConfig` in its training and validation datasets, and your agent,
+harness and runtime in `worker.environment`. Pass the same training taskset object to the
+training dataset and to `worker.environment`: the worker builds each task with the env's taskset.
+So the validation dataset's taskset needs the same task class and task config.
+Then run:
 
 ```bash
 python -m torchtitan.rl.train \
-  --module verifiers.my_task \
-  --config <config-name>
+  --module torchtitan_recipes.rl.verifiers_my_task \
+  --config <recipe function name>
 ```
 
 See [DAPO Math](./dapo_math) for a complete single-turn example and
 [Terminal-Bench](./terminal_bench) for a multi-turn agent example. This
-integration pins Verifiers 0.4.0 and uses its `verifiers.v1` API.
+integration pins Verifiers 0.4.1 and uses its `verifiers.v1` API.

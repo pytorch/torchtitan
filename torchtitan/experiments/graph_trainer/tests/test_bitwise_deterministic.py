@@ -44,11 +44,11 @@ from torchtitan.experiments.graph_trainer.deepseek_v3 import (
 from torchtitan.experiments.graph_trainer.ep_eager_chunk import (
     maybe_apply_ep_overlap_eager_chunking,
 )
-from torchtitan.experiments.graph_trainer.gpt_oss import (
-    build_model_config as build_gpt_oss_model_config,
-)
 from torchtitan.experiments.graph_trainer.llama3 import (
     build_model_config as build_llama3_model_config,
+)
+from torchtitan.experiments.graph_trainer.muse_glimmer import (
+    build_model_config as build_muse_glimmer_model_config,
 )
 from torchtitan.experiments.graph_trainer.qwen3 import (
     build_model_config as build_qwen3_model_config,
@@ -231,7 +231,7 @@ class BitwiseDeterministicBase(unittest.TestCase):
             parallelism_context=self.parallelism_context,
             max_num_documents=BATCH_SIZE,
         )
-        optimizer = torch.optim.Adam(model.parameters(), lr=1e-4)
+        optimizer = torch.optim.Adam(model.parameters(), lr=1e-4, foreach=True)
 
         for _ in range(NUM_STEPS):
             optimizer.zero_grad()
@@ -348,7 +348,7 @@ class BitwiseDeterministicBase(unittest.TestCase):
             )
 
         # Step 4: Run training steps using the loaded artifact
-        optimizer = torch.optim.Adam(model.parameters(), lr=1e-4)
+        optimizer = torch.optim.Adam(model.parameters(), lr=1e-4, foreach=True)
         for _ in range(NUM_STEPS):
             optimizer.zero_grad()
             outputs = run_traced(loaded_result, module=model)(
@@ -845,14 +845,14 @@ class TestQwen3MoEFlexAttnBitwiseDeterministic(BitwiseDeterministicBase):
         self._assert_runs_match(run_a, run_b, "numerics_changing_optim run-to-run: ")
 
 
-class TestGptOssBitwiseDeterministic(BitwiseDeterministicBase):
-    """Bitwise determinism tests for the GPT-OSS debug model.
+class TestMuseGlimmerBitwiseDeterministic(BitwiseDeterministicBase):
+    """Bitwise determinism tests for the text-only Muse Glimmer debug model.
 
-    Covers attention sinks, sliding-window attention, and biased grouped
-    experts.
+    Covers sliding-window and full attention layers, the embedding with a
+    scaleless norm, and the soft-capped lm_head.
     """
 
-    build_model_config = staticmethod(build_gpt_oss_model_config)
+    build_model_config = staticmethod(build_muse_glimmer_model_config)
     model_flavor = "debugmodel"
     annotate_model = staticmethod(annotate_graph_trainer_model)
 
@@ -865,11 +865,6 @@ class TestGptOssBitwiseDeterministic(BitwiseDeterministicBase):
 
     def test_precompile_vs_trace(self):
         """Precompiled aot_fx_trace (save/load roundtrip) matches direct trace."""
-        if self.attn_backend == "flex":
-            # FlexInnerAttention's BlockMask mask_mod closures are Python code objects
-            # that pickle.dumps cannot serialize. The Varlen subclass covers this
-            # path with tensor-based sequence metadata.
-            self.skipTest("FlexInnerAttention graphs contain unpicklable code objects")
         run_traced = self._run_steps(copy.deepcopy(self.model), GraphTrainer)
         run_precompile = self._run_steps_with_precompile(copy.deepcopy(self.model))
 
@@ -891,8 +886,8 @@ class TestGptOssBitwiseDeterministic(BitwiseDeterministicBase):
         self._assert_runs_match(run_a, run_b, "numerics_changing_optim run-to-run: ")
 
 
-class TestGptOssFlexAttnBitwiseDeterministic(TestGptOssBitwiseDeterministic):
-    """Bitwise determinism tests for GPT-OSS with FlexInnerAttention."""
+class TestMuseGlimmerFlexAttnBitwiseDeterministic(TestMuseGlimmerBitwiseDeterministic):
+    """Bitwise determinism tests for Muse Glimmer with FlexInnerAttention."""
 
     attn_backend = "flex"
 

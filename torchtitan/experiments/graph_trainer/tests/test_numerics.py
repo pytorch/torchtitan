@@ -379,13 +379,13 @@ def _run_qwen3_moe_loss_compare() -> bool:
     )
 
 
-def _run_gpt_oss_loss_compare() -> bool:
-    """Compare GPT-OSS eager and GraphTrainer with FSDP+TP+EP on four GPUs."""
+def _run_muse_glimmer_loss_compare() -> bool:
+    """Compare Muse Glimmer eager and GraphTrainer with FSDP+TP on four GPUs."""
     return run_loss_compare(
         baseline_module=NUMERICS_CONFIG_MODULE,
-        baseline_config="gpt_oss_eager_numerics",
+        baseline_config="muse_glimmer_eager_numerics",
         test_module=NUMERICS_CONFIG_MODULE,
-        test_config="gpt_oss_graph_numerics",
+        test_config="muse_glimmer_graph_numerics",
         baseline_ngpus=4,
         test_ngpus=4,
         metrics=("loss", "grad_norm"),
@@ -429,6 +429,9 @@ class TestGraphTrainerNumerics(unittest.TestCase):
     def test_dense_llama3_hsdp_graph_pp_vs_eager(self):
         self.assertTrue(_run_hsdp_llama3_pp_loss_compare())
 
+    def test_dense_muse_glimmer_aot_fx_trace_vs_eager(self):
+        self.assertTrue(_run_muse_glimmer_loss_compare())
+
     @unittest.skip(
         "Disabled: flaky single-rank crash in DSv3 MoE EP all-to-all. Losses "
         "match eager bitwise for ~12 steps, then one EP rank hard-crashes; "
@@ -456,9 +459,6 @@ class TestGraphTrainerNumerics(unittest.TestCase):
 
     def test_moe_qwen3_aot_fx_trace_vs_eager(self):
         self.assertTrue(_run_qwen3_moe_loss_compare())
-
-    def test_moe_gpt_oss_aot_fx_trace_vs_eager(self):
-        self.assertTrue(_run_gpt_oss_loss_compare())
 
 
 def _run_dist_moe_pp_loss_compare(
@@ -937,7 +937,7 @@ class TestSimpleFSDP(FSDPTest):
         self.assertTrue(bias.requires_grad)
         original_weight = weight.to_local().detach().clone()
         original_bias = bias.to_local().detach().clone()
-        optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.01, foreach=True)
         model(torch.ones(2, 8, device=device)).sum().backward()
         self.assertIsNone(weight.grad)
         self.assertIsNotNone(bias.grad)
