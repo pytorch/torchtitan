@@ -656,6 +656,7 @@ def build_model_tests_list() -> list[IntegrationTestDefinition]:
             test_name="llama3_fsdp+tp+pp",
             ngpu=8,
             golden_numerics_path="tests/assets/losses/real_pg/{gpu_arch}/llama3_pp.txt",
+            loss_compare_seed_config=llama3_debugmodel_fsdp2_tp2_pp2,
             use_real_pg=True,
         ),
         # Integration Test Cases for DeepSeek V3
@@ -680,6 +681,7 @@ def build_model_tests_list() -> list[IntegrationTestDefinition]:
             golden_numerics_path=(
                 "tests/assets/losses/{execution_mode}/{gpu_arch}/deepseek_v3.txt"
             ),
+            loss_compare_seed_config=deepseek_v3_debugmodel_fsdp8_ep8,
         ),
         IntegrationTestDefinition(
             configs=[deepseek_v3_debugmodel_fsdp2_cp2_pp2_ep4],
@@ -775,6 +777,7 @@ def build_model_tests_list() -> list[IntegrationTestDefinition]:
             golden_numerics_path=(
                 "tests/assets/losses/{execution_mode}/{gpu_arch}/gpt_oss.txt"
             ),
+            loss_compare_seed_config=gpt_oss_debugmodel_flex_fsdp4_tp2_ep4,
         ),
         IntegrationTestDefinition(
             configs=[gpt_oss_debugmodel_flex_fsdp2_cp2_pp2_ep4_sac],
@@ -809,6 +812,7 @@ def build_model_tests_list() -> list[IntegrationTestDefinition]:
             golden_numerics_path=(
                 "tests/assets/losses/{execution_mode}/{gpu_arch}/muse_glimmer.txt"
             ),
+            loss_compare_seed_config=muse_glimmer_debugmodel_fsdp8,
         ),
         IntegrationTestDefinition(
             configs=[muse_glimmer_debugmodel_mm_fsdp2_tp2],

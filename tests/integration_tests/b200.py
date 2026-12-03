@@ -300,7 +300,6 @@ def build_b200_tests_list() -> list[IntegrationTestDefinition]:
             test_name="kimi_k3_mm_muon",
             ngpu=2,
             golden_numerics_path="tests/assets/losses/real_pg/kimi_k3_b200.txt",
-            loss_compare_seed_config=kimi_k3_debugmodel_mm,
         ),
         IntegrationTestDefinition(
             configs=[kimi_k3_debugmodel_fsdp2_tp2_ep2_pp2_vpp4],
@@ -363,12 +362,9 @@ def build_b200_tests_list() -> list[IntegrationTestDefinition]:
             test_name="qwen3_8_flash_next_dist_moe_fsdp_ep_accelerator_graph",
             ngpu=2,
             use_real_pg=True,
-            # TODO: add a B200 golden (checked bitwise against the same config
-            # run eagerly) so replay reusing stale state also fails. Blocked:
-            # the B200 lane stops at its pytest step on main
-            # (test_eager_dist_moe_recipe_supports_accelerator_graphs_with_pipeline_parallelism
-            # in tests/unit_tests/cpu/models/common/test_dist_moe.py), so no
-            # integration test runs to produce the golden.
+            golden_numerics_path=(
+                "tests/assets/losses/real_pg/qwen3_8_flash_next_b200.txt"
+            ),
         ),
         IntegrationTestDefinition(
             configs=[deepseek_v3_debugmodel_dist_moe_mxfp8_fsdp2_ep2_pp2],

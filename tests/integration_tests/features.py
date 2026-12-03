@@ -1189,6 +1189,7 @@ def build_features_test_list() -> list[IntegrationTestDefinition]:
             golden_numerics_path=(
                 "tests/assets/losses/{execution_mode}/{gpu_arch}/sft.txt"
             ),
+            loss_compare_seed_config=llama3_debugmodel_sft,
         ),
         IntegrationTestDefinition(
             configs=[llama3_debugmodel_sft_multiturn],

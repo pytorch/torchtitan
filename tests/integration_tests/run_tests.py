@@ -315,7 +315,7 @@ def run_single_test(
                 )
             if not export_numerics:
                 command.append("--assert-equal")
-            if use_fake_pg:
+            if use_fake_pg or test_flavor.loss_compare_seed_config is None:
                 command.append("--no-seed-checkpoint")
 
             result = subprocess.run(

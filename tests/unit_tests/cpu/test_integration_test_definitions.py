@@ -159,7 +159,10 @@ def test_config_module_resolves_python_m_entrypoint(monkeypatch) -> None:
     assert get_importable_config_module(config_fn) == "tests.integration_tests.example"
 
 
-def test_numerics_run_uses_seed_config(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("use_seed_config", [True, False])
+def test_numerics_run_seed_checkpoint(
+    monkeypatch, tmp_path: Path, use_seed_config: bool
+) -> None:
     captured_command = None
 
     def seed_config():
@@ -178,14 +181,18 @@ def test_numerics_run_uses_seed_config(monkeypatch, tmp_path: Path) -> None:
         test_name="seed_config_test",
         ngpu=1,
         golden_numerics_path=str(golden_path),
-        loss_compare_seed_config=seed_config,
+        loss_compare_seed_config=seed_config if use_seed_config else None,
     )
 
     run_single_test(test, str(tmp_path))
 
     assert captured_command is not None
-    assert f"--seed-module={seed_config.__module__}" in captured_command
-    assert f"--seed-config={seed_config.__name__}" in captured_command
+    if use_seed_config:
+        assert f"--seed-module={seed_config.__module__}" in captured_command
+        assert f"--seed-config={seed_config.__name__}" in captured_command
+        assert "--no-seed-checkpoint" not in captured_command
+    else:
+        assert "--no-seed-checkpoint" in captured_command
 
 
 def test_split_backward_pp_cases_exercise_varlen_accelerator_graphs() -> None:
