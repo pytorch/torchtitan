@@ -22,11 +22,11 @@ Shape suffixes:
 
 import math
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import spmd_types as spmd
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from torchtitan.distributed.spmd_types import disable_dense_sp
 
@@ -42,6 +42,22 @@ from torchtitan.models.common.vision_encoder import (
     VisionTransformerBlock,
 )
 from torchtitan.ops.grid_sample import deterministic_grid_sample
+
+
+def _concat_or_unwrap(tensors: list[torch.Tensor]) -> torch.Tensor:
+    """``torch.cat``, without copying when there is only one tensor."""
+    return tensors[0] if len(tensors) == 1 else torch.cat(tensors)
+
+
+class _ResolutionEntry(NamedTuple):
+    """Per-resolution metadata shared by every frame of the same ``(grid_h, grid_w)``."""
+
+    pos_emb: torch.Tensor  # (G, D), raster order
+    positions: torch.Tensor  # (G, 2) RoPE (row, col), in window order when perm_pair is set
+    perm_pair: tuple[
+        torch.Tensor, torch.Tensor
+    ] | None  # (sp_perm, inv_perm); None for 1 window
+    window_lengths: list[int]  # empty when sparse_attention_factor is 1
 
 
 def _annotate_vision_activation_type(tensor: torch.Tensor) -> torch.Tensor:
@@ -243,10 +259,14 @@ class NaViTEncoder(Module):
     ) -> torch.Tensor:
         position_weights = self.positional_embedding_vlm
         dtype = position_weights.dtype
+        # grid_sample assigns one thread per spatial point across channels; a
+        # contiguous NCHW copy makes neighboring points read neighboring
+        # addresses (coalesced, bitwise equal).
         pos_emb_DHW = (
             position_weights.view(self.pos_emb_grid_h, self.pos_emb_grid_w, -1)
             .permute(2, 0, 1)
             .unsqueeze(0)
+            .contiguous()
         )
         inv_h = 1.0 / grid_h
         inv_w = 1.0 / grid_w
@@ -297,66 +317,58 @@ class NaViTEncoder(Module):
 
     def _get_sparse_perm_and_slens(
         self, grid_h: int, grid_w: int, device: torch.device
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        gh, gw = self.pos_emb_grid_h, self.pos_emb_grid_w
-        pad_h = math.ceil(grid_h / gh) * gh
-        pad_w = math.ceil(grid_w / gw) * gw
+    ) -> tuple[torch.Tensor | None, list[int]]:
+        """Group one frame's tokens by attention window; return token order and window lengths.
 
-        idx = torch.arange(grid_h * grid_w, device=device).view(grid_h, grid_w)
-        idx = _annotate_vision_activation_type(idx)
-        idx = F.pad(idx, (0, pad_w - grid_w, 0, pad_h - grid_h), value=-1).flatten()
-        idx = idx.view(pad_h // gh, gh, pad_w // gw, gw)
-        idx = idx.permute(0, 2, 1, 3).reshape(-1)
+        Example (window 2x2, frame 2x4):
 
-        sp_perm = idx[idx != -1]
-        valid = (idx != -1).view(-1, gh * gw)
-        sp_slens = valid.sum(dim=1).to(torch.int32)
-        return sp_perm, sp_slens
+            tokens   0 1 2 3      windows   [0 1 4 5]  [2 3 6 7]
+                     4 5 6 7
+            -> (tensor([0, 1, 4, 5, 2, 3, 6, 7]), [4, 4])
 
-    def _embed_image(
-        self,
-        patches_NP: torch.Tensor,
-        grid_h: int,
-        grid_w: int,
-        device: torch.device,
-        dtype: torch.dtype,
-    ) -> tuple[
-        torch.Tensor, torch.Tensor, int, int, int, torch.Tensor | None, torch.Tensor
-    ]:
+        A frame that fits in one window is already in order: (None, [grid_h * grid_w]).
+        """
+        window_h, window_w = self.pos_emb_grid_h, self.pos_emb_grid_w
+        window_lengths = [
+            (min(row + window_h, grid_h) - row) * (min(col + window_w, grid_w) - col)
+            for row in range(0, grid_h, window_h)
+            for col in range(0, grid_w, window_w)
+        ]
+        if len(window_lengths) == 1:
+            return None, window_lengths
+
         num_tokens = grid_h * grid_w
-        patches_NP = reorder_patch_vector_channel_temporal(
-            patches_NP,
-            patch_size=self.patch_size,
-            patch_temporal=self.patch_temporal,
+        windows_per_row = math.ceil(grid_w / window_w)
+        token_ids = _annotate_vision_activation_type(
+            torch.arange(num_tokens, device=device)
         )
+        window_ids = (token_ids // grid_w // window_h) * windows_per_row + (
+            (token_ids % grid_w) // window_w
+        )
+        # Stable sort keeps tokens in raster order within each window.
+        return torch.argsort(window_ids, stable=True), window_lengths
 
-        x_TD = self.conv1_linear(patches_NP.to(device=device, dtype=dtype))
-        pos_emb_GD = self._get_pos_emb(grid_h, grid_w, device)
-        x_TD = self.ln_pre(x_TD + pos_emb_GD.to(dtype))
-
+    def _build_resolution_entry(
+        self, grid_h: int, grid_w: int, device: torch.device, dtype: torch.dtype
+    ) -> _ResolutionEntry:
+        pos_emb_GD = self._get_pos_emb(grid_h, grid_w, device).to(dtype)
         positions_GC = self._make_rope_positions(grid_h, grid_w, device)
+        perm_pair: tuple[torch.Tensor, torch.Tensor] | None = None
+        window_lengths: list[int] = []
 
-        sp_perm: torch.Tensor | None = None
-        sp_slens = torch.empty(0, dtype=torch.int32, device=device)
         if self.sparse_attention_factor > 1:
-            sp_perm, sp_slens = self._get_sparse_perm_and_slens(grid_h, grid_w, device)
-            x_TD = x_TD[sp_perm]
-            positions_GC = positions_GC[sp_perm]
+            sp_perm, window_lengths = self._get_sparse_perm_and_slens(
+                grid_h, grid_w, device
+            )
+            if sp_perm is not None:
+                inv_perm = torch.empty_like(sp_perm)
+                inv_perm[sp_perm] = _annotate_vision_activation_type(
+                    torch.arange(grid_h * grid_w, device=device)
+                )
+                perm_pair = (sp_perm, inv_perm)
+                positions_GC = positions_GC[sp_perm]
 
-        return x_TD, positions_GC, num_tokens, grid_h, grid_w, sp_perm, sp_slens
-
-    def _finalize_image(
-        self,
-        x_TD: torch.Tensor,
-        grid_h: int,
-        grid_w: int,
-        sp_perm: torch.Tensor | None,
-    ) -> torch.Tensor:
-        if sp_perm is not None:
-            inv_perm = torch.argsort(sp_perm)
-            x_TD = x_TD[inv_perm]
-        x_TD = self.ln_post(x_TD)
-        return self._pixel_shuffle_downsample(x_TD, grid_h, grid_w)
+        return _ResolutionEntry(pos_emb_GD, positions_GC, perm_pair, window_lengths)
 
     # Vision activations are never sequence-sharded, so they stay TP-invariant.
     @disable_dense_sp()
@@ -366,58 +378,136 @@ class NaViTEncoder(Module):
         *,
         grid_thw: torch.Tensor,
     ) -> torch.Tensor:
-        grids = grid_thw.tolist()
+        """Encode packed image and video patches; return merged tokens in input order.
 
+        Example (downsample_factor 2):
+
+            grid_thw = [[2, 24, 32], [1, 32, 32]]    # a 2-frame video, then an image
+            pixel_values_NP: 2,560 rows               # 2 * 24 * 32 + 32 * 32
+            -> (640, 4 * latent_dim)                  # 192 + 192 + 256 merged tokens
+        """
+        grids = grid_thw.tolist()
         device = self.conv1_linear.weight.device
         dtype = self.conv1_linear.weight.dtype
-        sf = self.sparse_attention_factor
+        sparse_factor = self.sparse_attention_factor
+        window_h, window_w = self.pos_emb_grid_h, self.pos_emb_grid_w
 
-        all_x: list[torch.Tensor] = []
-        all_positions: list[torch.Tensor] = []
-        all_sp_slens: list[torch.Tensor] = []
+        # One patch projection across all packed frames.
+        patches_NP = reorder_patch_vector_channel_temporal(
+            pixel_values_NP,
+            patch_size=self.patch_size,
+            patch_temporal=self.patch_temporal,
+        )
+        x_TD = self.conv1_linear(patches_NP.to(device=device, dtype=dtype))
+
+        # Frames of the same spatial size share one resolution entry.
+        resolution_cache: dict[tuple[int, int], _ResolutionEntry] = {}
+        for temporal, grid_h, grid_w in grids:
+            if temporal == 0:
+                continue
+            hw = (grid_h, grid_w)
+            if hw not in resolution_cache:
+                resolution_cache[hw] = self._build_resolution_entry(
+                    grid_h, grid_w, device, dtype
+                )
+
+        # Repeat each entry per frame and shift window orders by token offset.
+        pos_parts: list[torch.Tensor] = []
+        rope_parts: list[torch.Tensor] = []
+        all_sp_slens: list[int] = []
         all_global_slens: list[int] = []
         max_window_tokens = 0
-        per_frame_meta: list[tuple[int, int, int, torch.Tensor | None]] = []
+        per_frame_meta: list[tuple[int, int, int]] = []
+        needs_permute = any(
+            entry.perm_pair is not None for entry in resolution_cache.values()
+        )
+        perm_parts: list[torch.Tensor] = []
+        inv_perm_parts: list[torch.Tensor] = []
 
         offset = 0
         for temporal, grid_h, grid_w in grids:
-            num_spatial_patches = grid_h * grid_w
-            for _ in range(temporal):
-                frame_patches_NP = pixel_values_NP[
-                    offset : offset + num_spatial_patches
-                ]
-                offset += num_spatial_patches
-                (
-                    x_TD,
-                    positions_TC,
-                    num_tokens,
-                    grid_h,
-                    grid_w,
-                    sp_perm,
-                    sp_slens,
-                ) = self._embed_image(frame_patches_NP, grid_h, grid_w, device, dtype)
-                all_x.append(x_TD)
-                all_positions.append(positions_TC)
-                if sp_slens.numel() > 0:
-                    all_sp_slens.append(sp_slens)
-                    max_window_tokens = max(
-                        max_window_tokens,
-                        min(grid_h, self.pos_emb_grid_h)
-                        * min(grid_w, self.pos_emb_grid_w),
+            if temporal == 0:
+                continue
+            num_tokens = grid_h * grid_w
+            entry = resolution_cache[(grid_h, grid_w)]
+            if temporal > 1:
+                pos_parts.append(
+                    entry.pos_emb.expand(temporal, -1, -1).reshape(
+                        temporal * num_tokens, -1
                     )
-                all_global_slens.append(num_tokens)
-                per_frame_meta.append((grid_h, grid_w, num_tokens, sp_perm))
+                )
+                rope_parts.append(
+                    entry.positions.expand(temporal, -1, -1).reshape(
+                        temporal * num_tokens, -1
+                    )
+                )
+            else:
+                pos_parts.append(entry.pos_emb)
+                rope_parts.append(entry.positions)
 
-        x_TD = torch.cat(all_x, dim=0)
-        positions_TC = torch.cat(all_positions, dim=0)
+            if entry.window_lengths:
+                max_window_tokens = max(
+                    max_window_tokens,
+                    min(grid_h, window_h) * min(grid_w, window_w),
+                )
+                all_sp_slens.extend(entry.window_lengths * temporal)
 
-        sp_slens_cat = torch.cat(all_sp_slens) if all_sp_slens else None
-        global_slens = torch.tensor(
-            all_global_slens,
-            device=device,
-            dtype=torch.int32,
-        )
-        global_slens = _annotate_vision_activation_type(global_slens)
+            if needs_permute:
+                if entry.perm_pair is not None:
+                    sp_perm, inv_perm = entry.perm_pair
+                    if temporal == 1:
+                        perm_parts.append(sp_perm + offset)
+                        inv_perm_parts.append(inv_perm + offset)
+                    else:
+                        frame_offsets = _annotate_vision_activation_type(
+                            torch.arange(temporal, device=device) * num_tokens + offset
+                        )
+                        perm_parts.append(
+                            (sp_perm + frame_offsets[:, None]).reshape(-1)
+                        )
+                        inv_perm_parts.append(
+                            (inv_perm + frame_offsets[:, None]).reshape(-1)
+                        )
+                else:
+                    identity = _annotate_vision_activation_type(
+                        torch.arange(
+                            offset, offset + temporal * num_tokens, device=device
+                        )
+                    )
+                    perm_parts.append(identity)
+                    inv_perm_parts.append(identity)
+
+            all_global_slens.extend([num_tokens] * temporal)
+            per_frame_meta.extend([(grid_h, grid_w, num_tokens)] * temporal)
+            offset += temporal * num_tokens
+
+        pos_emb_TD = _concat_or_unwrap(pos_parts)
+        positions_TC = _concat_or_unwrap(rope_parts)
+        x_TD = self.ln_pre(x_TD + pos_emb_TD)
+
+        if needs_permute:
+            batch_perm = _concat_or_unwrap(perm_parts)
+            batch_inv_perm = _concat_or_unwrap(inv_perm_parts)
+            x_TD = x_TD[batch_perm]
+        else:
+            batch_inv_perm = None
+
+        # Copy global and window segment lengths to the device in one transfer.
+        num_global = len(all_global_slens)
+        if all_sp_slens:
+            packed_slens = _annotate_vision_activation_type(
+                torch.tensor(
+                    all_global_slens + all_sp_slens, device=device, dtype=torch.int32
+                )
+            )
+            global_slens, sp_slens_cat = packed_slens.split(
+                [num_global, len(all_sp_slens)]
+            )
+        else:
+            global_slens = _annotate_vision_activation_type(
+                torch.tensor(all_global_slens, device=device, dtype=torch.int32)
+            )
+            sp_slens_cat = None
         with spmd.no_typecheck():
             full_attention_mask = create_block_diagonal_varlen_metadata(
                 global_slens, max_segment_length=max(all_global_slens)
@@ -432,7 +522,9 @@ class NaViTEncoder(Module):
 
         num_layers = len(self.layers)
         for layer_id, layer in enumerate(self.layers.values()):
-            use_full_attention = layer_id == num_layers - 1 or (layer_id + 1) % sf == 0
+            use_full_attention = (
+                layer_id == num_layers - 1 or (layer_id + 1) % sparse_factor == 0
+            )
             if use_full_attention:
                 attention_mask = full_attention_mask
             else:
@@ -444,12 +536,23 @@ class NaViTEncoder(Module):
                 attention_mask=attention_mask,
             )
 
+        if batch_inv_perm is not None:
+            x_TD = x_TD[batch_inv_perm]
+        x_TD = self.ln_post(x_TD)
+
+        if len(per_frame_meta) == 1:
+            grid_h, grid_w, _ = per_frame_meta[0]
+            return self._pixel_shuffle_downsample(x_TD, grid_h, grid_w)
+
         outputs: list[torch.Tensor] = []
         offset = 0
-        for grid_h, grid_w, num_tokens, sp_perm in per_frame_meta:
-            frame_TD = x_TD[offset : offset + num_tokens]
+        for grid_h, grid_w, num_tokens in per_frame_meta:
+            outputs.append(
+                self._pixel_shuffle_downsample(
+                    x_TD[offset : offset + num_tokens], grid_h, grid_w
+                )
+            )
             offset += num_tokens
-            outputs.append(self._finalize_image(frame_TD, grid_h, grid_w, sp_perm))
         return torch.cat(outputs)
 
 
