@@ -524,9 +524,7 @@ def test_forward_backward_preprocesses_images_before_training() -> None:
         microbatch = MagicMock(spec=TrainingMicrobatch)
         microbatch.preprocess_images.return_value = preprocessed
 
-        await Trainer.forward_backward(
-            trainer, [[microbatch]], torch.tensor([1]), torch.tensor([1])
-        )
+        await Trainer.forward_backward(trainer, [[microbatch]], torch.tensor([1.0]))
 
         groups = engine.forward_backward.call_args.kwargs["microbatch_groups"]
         assert groups == [[preprocessed]]

@@ -7,6 +7,7 @@
 import pytest
 import torch
 
+from torchtitan.components.loss import divide_token_sum_metrics
 from torchtitan.rl.trainer.losses import (
     CISPOLoss,
     DAPOLoss,
@@ -150,21 +151,21 @@ def _dppo_logits_grad_and_metrics(
     generator_probs: list[float],
     advantages: list[float],
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Run `DPPOLoss` on [T, 2] logits whose label-0 probability is `trainer_probs`."""
+    """Run `DPPOLoss` on [T, 2] logits whose label-0 probability is `trainer_probs`; its mean
+    metrics are divided by the T tokens, as the controller does."""
     probs = torch.tensor(trainer_probs)
     logits = torch.stack([probs, 1 - probs], dim=-1).log().requires_grad_()
     num_tokens = len(trainer_probs)
     loss, metrics = loss_config.build()(
         logits,
         torch.zeros(num_tokens, dtype=torch.long),
-        torch.tensor(num_tokens),
         generator_logprobs=torch.tensor(generator_probs).log(),
         temperature=torch.ones(num_tokens),
         advantages=torch.tensor(advantages),
         loss_mask=torch.ones(num_tokens, dtype=torch.bool),
     )
     loss.backward()
-    return logits.grad, metrics
+    return logits.grad, divide_token_sum_metrics(metrics, torch.tensor(num_tokens))
 
 
 def test_dppo_drops_tokens_that_moved_past_threshold() -> None:
