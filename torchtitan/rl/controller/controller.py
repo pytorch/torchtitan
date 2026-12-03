@@ -758,12 +758,14 @@ class Controller(Configurable):
     def _make_generate_fn(self) -> GenerateFn:
         """Build the rollouter's `GenerateFn`: reserve a generator from the generator router, pinning sticky
         routing on `routing_session_id` (a sample's turns reuse one generator's prefix KV), and call it
-        directly."""
+        directly. A failed call whose generator is out of routing reruns once on another one under the
+        same request id."""
         # TODO: make this a pluggable config (a GenerateFn factory) so non-router generate backends can be swapped in.
-        # Bind the router handle to a local so the closure captures it instead of
+        # Bind the router handle and `is_generator_unavailable` to locals so the closure captures them instead of
         # `self`. A GenerateFn may be shipped to another process, where an actor
         # handle serializes cheaply and the whole controller does not.
         generator_router = self.generator_router
+        is_generator_unavailable = self.actor_system.is_generator_unavailable
 
         @sl.log_trace_span("generate")
         async def generate(
@@ -777,19 +779,41 @@ class Controller(Configurable):
             # TODO: a cancelled caller releases while the generator still runs its call,
             #   and a caller that dies never releases. Moot today: nothing cancels a
             #   generate call, and a dead rollout worker fails the run.
-            generator = await generator_router.reserve.call_one(
-                request_id, routing_session_id=routing_session_id
-            )
-            try:
-                return await generator.generate.call_one(
-                    prompt,
-                    request_id=request_id,
-                    group_id=group_id,
-                    routing_session_id=routing_session_id,
-                    sampling_config=sampling_config,
+            reran = False
+            while True:
+                generator = await generator_router.reserve.call_one(
+                    request_id, routing_session_id=routing_session_id
                 )
-            finally:
+                try:
+                    completion = await generator.generate.call_one(
+                        prompt,
+                        request_id=request_id,
+                        group_id=group_id,
+                        routing_session_id=routing_session_id,
+                        sampling_config=sampling_config,
+                    )
+                except Exception as error:
+                    # A generator stopped by `stop_generator` raises Monarch's supervision error, which
+                    # `is_generator_unavailable` doesn't count, but it left routing before the stop, so its turn reruns.
+                    unavailable_error = (
+                        error if is_generator_unavailable(error) else None
+                    )
+                    left_routing = await generator_router.release_reservation.call_one(
+                        request_id, unavailable_error=unavailable_error
+                    )
+                    # Rerun at most once, so a request that crashes the engine costs at most two generators.
+                    if reran or not left_routing:
+                        raise
+                    logger.warning(
+                        f"Rerunning request {request_id} on another generator after {error!r}"
+                    )
+                    reran = True
+                    continue
+                except BaseException:
+                    generator_router.release_reservation.broadcast(request_id)
+                    raise
                 generator_router.release_reservation.broadcast(request_id)
+                return completion
 
         return generate
 
@@ -1087,7 +1111,8 @@ class Controller(Configurable):
         _generator_loop waits for the generators' engine loops, which run until close; _trainer_loop is
         the only finite loop -- it runs num_training_steps, then returns, which drives shutdown.
         _generator_loop watches the training loop only: an engine loop that dies during the validation
-        after training shows up as failed validation rollouts.
+        after training shows up as failed validation rollouts, or with `generator_router.min_healthy_generators`
+        set, as turns rerun on another generator.
 
         Shutdown (healthy):  _trainer_loop finishes N steps -> run() finally ->
           group_buffer.close()  (wakes _data_input_loop / _rollout_loop / _batcher_loop blocked on the buffer)
@@ -1172,7 +1197,8 @@ class Controller(Configurable):
         )
 
         # Engine loops run until the generators close, so this ends only if one stops mid-run.
-        # Otherwise a crashed generator would only show up as failed rollouts.
+        # Otherwise a crashed generator would only show up as failed rollouts, or with
+        # `min_healthy_generators` set, as turns rerun on another generator.
         generator_task = asyncio.create_task(
             self._generator_loop(), name="generator_wait_engine_loop"
         )
