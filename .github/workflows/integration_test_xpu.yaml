@@ -49,6 +49,7 @@ jobs:
       upload-artifact: integration-8gpu-xpu-${{ matrix.test_suite }}-outputs
       timeout: 60
       script: |
+        CCL_SYCL_ALLREDUCE_SMALL_THRESHOLD=0 \
         GPU_ARCH_TYPE="${{ matrix.runner_config['gpu-arch-type'] }}" \
         TORCH_VERSION="${{ matrix.runner_config['torch-version'] }}" \
         INDEX_URL="${{ matrix.runner_config['index-url'] }}" \
