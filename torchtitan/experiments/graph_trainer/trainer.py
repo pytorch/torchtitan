@@ -478,6 +478,10 @@ class GraphTrainer(Trainer):
                     "training.preprocess_microbatch_groups_lazily is not supported "
                     "with GraphTrainer."
                 )
+            if self.comm.process_group_options:
+                raise ValueError(
+                    "comm.process_group_options is not supported with GraphTrainer."
+                )
             if self.compile.trace_optimizer_step:
                 if self.parallelism.pipeline_parallel_degree > 1:
                     raise ValueError(
