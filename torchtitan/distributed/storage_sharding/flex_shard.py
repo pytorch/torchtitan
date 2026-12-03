@@ -4,10 +4,10 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""FlexShard (meta-pytorch/flex_shard) as a ``StorageConfig``, in place of
+"""FlexShard (meta-pytorch/flex_shard) as a ``StorageShardingConfig``, in place of
 FSDP2's ``fully_shard``.
 
-With ``parallelism.storage=FlexShardConfig()``, ``apply_to_decoder``
+With ``parallelism.storage_sharding=FlexShardConfig()``, ``apply_to_decoder``
 gives FlexShard one ``fsdp2_compatible`` bucket for each unit FSDP2 would pass to
 ``fully_shard``, with the same placements, mixed precision and reshard policy.
 The buckets' collectives then match FSDP2's byte for byte, so training from the
@@ -37,15 +37,16 @@ import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import DeviceMesh
 
-from torchtitan.distributed.storage import StorageConfig
+from torchtitan.distributed.storage_sharding.protocol import StorageShardingConfig
 
 if TYPE_CHECKING:
+    from torch.distributed.fsdp import DataParallelMeshDims
+
     from torchtitan.components.checkpointer import CheckpointManager
     from torchtitan.components.loss import Loss
     from torchtitan.components.optim import Optim
     from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
     from torchtitan.config.parallelism import ParallelismConfig
-    from torchtitan.distributed.parallelism_context import ParallelismContext
     from torchtitan.models.base.model import BaseModel
     from torchtitan.models.common.decoder import Decoder
 
@@ -55,7 +56,7 @@ __all__ = ["FlexShardConfig"]
 
 
 @dataclass(kw_only=True, slots=True)
-class FlexShardConfig(StorageConfig):
+class FlexShardConfig(StorageShardingConfig):
     """FlexShard, bitwise identical to FSDP2's ``fully_shard`` for what it
     supports. ``validate_model`` and ``validate_trainer`` reject the rest. Each
     rejection is temporary: it goes once FlexShard supports the feature."""
@@ -90,20 +91,26 @@ class FlexShardConfig(StorageConfig):
             )
             if degree != 1
         ]
-        if parallelism.fsdp_symm_mem_scope is not None:
+        if self.symm_mem_scope is not None:
             unsupported.append(
-                f"parallelism.fsdp_symm_mem_scope={parallelism.fsdp_symm_mem_scope!r}"
+                f"parallelism.storage_sharding.symm_mem_scope={self.symm_mem_scope!r}"
             )
-        if parallelism.fsdp_enable_cpu_offloading:
-            unsupported.append("parallelism.fsdp_enable_cpu_offloading=True")
-        if parallelism.fsdp_unshard_in_current_stream:
-            unsupported.append("parallelism.fsdp_unshard_in_current_stream=True")
-        if parallelism.fsdp_defer_gradient_reduction:
+        if self.enable_cpu_offloading:
+            unsupported.append(
+                "parallelism.storage_sharding.enable_cpu_offloading=True"
+            )
+        if self.unshard_in_current_stream:
+            unsupported.append(
+                "parallelism.storage_sharding.unshard_in_current_stream=True"
+            )
+        if self.defer_gradient_reduction:
             # FlexShard has no equivalent of FSDP2's set_is_last_backward.
-            unsupported.append("parallelism.fsdp_defer_gradient_reduction=True")
+            unsupported.append(
+                "parallelism.storage_sharding.defer_gradient_reduction=True"
+            )
 
-        # Decoder._apply_fsdp is the only path that applies storage, so a
-        # model that overrides it would shard with FSDP2.
+        # Decoder._apply_fsdp is the only path that applies storage sharding, so
+        # a model that overrides it would shard with FSDP2.
         model_cls = model_config._owner
         if getattr(model_cls, "_apply_fsdp", None) is not Decoder._apply_fsdp:
             name = (
@@ -150,7 +157,7 @@ class FlexShardConfig(StorageConfig):
         # sharded, after distributed init and the model build.
         if find_spec("flex_shard") is None:
             raise ImportError(
-                "parallelism.storage=FlexShardConfig() needs flex_shard "
+                "parallelism.storage_sharding=FlexShardConfig() needs flex_shard "
                 "(github.com/meta-pytorch/flex_shard), which isn't installed. "
                 ".github/workflows/unit_test_gpu.yaml installs the commit torchtitan "
                 "is tested with."
@@ -183,7 +190,8 @@ class FlexShardConfig(StorageConfig):
         if any(isinstance(o, DistMuon.Config) for o in optim.optimizer.optimizers):
             # DistMuon needs DTensor parameters.
             unsupported.append("DistMuon")
-        # Only GradientClipper is known to clip through the storage config.
+        # Only GradientClipper is known to clip through the storage sharding
+        # config.
         # Another clipper might clip FlexShard's plain local shards by each rank's
         # own norm, with no error.
         if type(optim.gradient_clipper) is not GradientClipper.Config:
@@ -211,9 +219,12 @@ class FlexShardConfig(StorageConfig):
         self,
         model: "Decoder",
         *,
-        parallelism_context: "ParallelismContext",
+        dp_mesh: DeviceMesh,
+        dp_mesh_dims: "DataParallelMeshDims | None",
+        edp_mesh: DeviceMesh | None,
+        edp_mesh_dims: "DataParallelMeshDims | None",
+        pp_enabled: bool,
         precision: "PrecisionConfig",
-        parallelism: "ParallelismConfig",
     ) -> None:
         """Shard ``model`` with FlexShard (meta-pytorch/flex_shard), one
         ``fsdp2_compatible`` bucket per sharding unit.
@@ -238,21 +249,20 @@ class FlexShardConfig(StorageConfig):
         )
 
         from torchtitan.config import TORCH_DTYPE_MAP
-        from torchtitan.distributed.fsdp import (
-            decoder_sharding_units,
-            resolve_fsdp_mesh,
-        )
+        from torchtitan.distributed.fsdp import decoder_storage_sharding_units
         from torchtitan.models.base.module import Module
         from torchtitan.models.common.param_init import skip_param_init
 
-        dp_mesh, _ = resolve_fsdp_mesh(parallelism_context)
-        # validate_model allows only dp_shard.
+        # validate_model allows only dp_shard: the buckets shard over dp_mesh
+        # itself, and there is no expert mesh.
         assert dp_mesh.mesh_dim_names == ("dp_shard",), dp_mesh.mesh_dim_names
-        embedding, norm_and_lm_head, blocks = decoder_sharding_units(
+        assert edp_mesh is None
+        del dp_mesh_dims, edp_mesh_dims
+        embedding, norm_and_lm_head, blocks = decoder_storage_sharding_units(
             model,
             dp_mesh=dp_mesh,
-            reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
-            pp_enabled=parallelism_context.pp_enabled,
+            reshard_after_forward_policy=self.reshard_after_forward,
+            pp_enabled=pp_enabled,
         )
         units = [unit for unit in (embedding, norm_and_lm_head) if unit is not None]
         units += blocks
@@ -341,7 +351,7 @@ class FlexShardConfig(StorageConfig):
         norm_type: float = 2.0,
         error_if_nonfinite: bool = False,
         foreach: bool | None,
-        parallelism_context: "ParallelismContext",
+        pp_mesh: DeviceMesh | None,
     ) -> torch.Tensor:
         # validate_model has checked that flex_shard is installed.
         # pyrefly: ignore [missing-import]
@@ -374,14 +384,14 @@ class FlexShardConfig(StorageConfig):
             max_norm=max_norm,
             norm_type=norm_type,
             foreach=foreach,
-            pp_mesh=parallelism_context.get_optional_mesh("pp"),
+            pp_mesh=pp_mesh,
         )
 
     @staticmethod
     def _raise_if_unsupported(unsupported: list[str]) -> None:
         if unsupported:
             raise ValueError(
-                "parallelism.storage=FlexShardConfig() does not support "
+                "parallelism.storage_sharding=FlexShardConfig() does not support "
                 f"{', '.join(unsupported)} yet."
             )
 

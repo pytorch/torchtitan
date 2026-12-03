@@ -4,9 +4,6 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from types import SimpleNamespace
-from typing import cast
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -19,10 +16,8 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     with_comms,
 )
 from torchtitan.config import PrecisionConfig
-from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.fsdp import apply_fsdp_to_multimodal_encoder
-from torchtitan.distributed.parallelism_context import ParallelismContext
-from torchtitan.distributed.storage import FullyShardConfig
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.distributed.utils import dtensor_rng_tracker_off
 from torchtitan.models.base.module import Module
 from torchtitan.models.muse_spark.flavors import muse_spark_navit_encoder_config
@@ -139,24 +134,15 @@ class TestVisionEncoderCPUOffload(DTensorTestBase):
             reduce_dtype=torch.float32,
             cpu_offload=cpu_offload,
         )
-        with (
-            patch(
-                "torchtitan.distributed.fsdp.resolve_fsdp_mesh",
-                return_value=(mesh, None),
-            ),
-            patch(
-                "torchtitan.distributed.fsdp.resolve_sparse_fsdp_mesh",
-                return_value=(None, None),
-            ),
-        ):
-            FullyShardConfig().apply_to_decoder(
-                model,  # pyrefly: ignore [bad-argument-type]
-                parallelism_context=cast(
-                    ParallelismContext, SimpleNamespace(pp_enabled=False, ep=1)
-                ),
-                precision=PrecisionConfig(),
-                parallelism=ParallelismConfig(fsdp_enable_cpu_offloading=cpu_offload),
-            )
+        FullyShardConfig(enable_cpu_offloading=cpu_offload).apply_to_decoder(
+            model,  # pyrefly: ignore [bad-argument-type]
+            dp_mesh=mesh,
+            dp_mesh_dims=None,
+            edp_mesh=None,
+            edp_mesh_dims=None,
+            pp_enabled=False,
+            precision=PrecisionConfig(),
+        )
         # trainer.py materializes the whole model on CPU under cpu offload.
         model.to_empty(device="cpu" if cpu_offload else self.device_type)
         with torch.no_grad():

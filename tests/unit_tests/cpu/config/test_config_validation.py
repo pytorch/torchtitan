@@ -14,7 +14,7 @@ from torchtitan.components.validator import Validator
 from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.validation import validate_model_training_config
-from torchtitan.distributed.flex_shard_backend import FlexShardConfig
+from torchtitan.distributed.storage_sharding import FlexShardConfig, FullyShardConfig
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe.token_dispatcher import HybridEPTokenDispatcher
@@ -64,10 +64,14 @@ def test_per_group_accelerator_graph_config_restrictions() -> None:
                 disable_accelerator_graphs=True,
             )
         )
-    with pytest.raises(ValueError, match="fsdp_defer_gradient_reduction=False"):
+    with pytest.raises(
+        ValueError, match="storage_sharding.defer_gradient_reduction=False"
+    ):
         TrainingEngine.Config(
             training=TrainingConfig(accelerator_graph_per_microbatch_group=True),
-            parallelism=ParallelismConfig(fsdp_defer_gradient_reduction=True),
+            parallelism=ParallelismConfig(
+                storage_sharding=FullyShardConfig(defer_gradient_reduction=True)
+            ),
         )
     with pytest.raises(ValueError, match="do not support SDC replay"):
         TrainingEngine.Config(
@@ -312,12 +316,12 @@ def test_microbatch_tokens_match_activation_sharding() -> None:
 
 # CPU CI doesn't install flex_shard, which FlexShardConfig.validate_model requires
 # last.
-@mock.patch("torchtitan.distributed.flex_shard_backend.find_spec", mock.Mock())
+@mock.patch("torchtitan.distributed.storage_sharding.flex_shard.find_spec", mock.Mock())
 def test_flex_shard_rejects_models_it_cannot_shard_or_initialize() -> None:
     # Overriding _apply_fsdp bypasses the FlexShard path, so it must raise rather
     # than silently shard with FSDP2.
     def validate(config):
-        config.parallelism.storage = FlexShardConfig()
+        config.parallelism.storage_sharding = FlexShardConfig()
         config.training.disable_accelerator_graphs = True
         validate_model_training_config(
             config.model,
@@ -370,11 +374,15 @@ def test_varlen_accelerator_graphs_require_document_bound() -> None:
 def test_cpu_offload_requires_distinct_dp_shard_seeds() -> None:
     with pytest.raises(ValueError, match="distinct_seed_mesh_axes"):
         TrainingEngine.Config(
-            parallelism=ParallelismConfig(fsdp_enable_cpu_offloading=True),
+            parallelism=ParallelismConfig(
+                storage_sharding=FullyShardConfig(enable_cpu_offloading=True)
+            ),
         )
 
     TrainingEngine.Config(
-        parallelism=ParallelismConfig(fsdp_enable_cpu_offloading=True),
+        parallelism=ParallelismConfig(
+            storage_sharding=FullyShardConfig(enable_cpu_offloading=True)
+        ),
         debug=DebugConfig(distinct_seed_mesh_axes=["pp", "dp_shard"]),
     )
 
@@ -385,6 +393,8 @@ def test_cpu_offload_requires_distinct_dp_shard_seeds() -> None:
 def test_cpu_offload_rejects_tp_and_cp(degrees: dict[str, int]) -> None:
     with pytest.raises(ValueError, match="identical parameter shards"):
         TrainingEngine.Config(
-            parallelism=ParallelismConfig(fsdp_enable_cpu_offloading=True, **degrees),
+            parallelism=ParallelismConfig(
+                storage_sharding=FullyShardConfig(enable_cpu_offloading=True), **degrees
+            ),
             debug=DebugConfig(distinct_seed_mesh_axes=["pp", "dp_shard"]),
         )

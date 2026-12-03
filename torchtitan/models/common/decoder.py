@@ -230,12 +230,22 @@ class Decoder(BaseModel):
         precision: PrecisionConfig,
         parallelism: ParallelismConfig,
     ) -> None:
-        # The storage config GradientClipper clips with, so the two agree.
-        parallelism_context.storage.apply_to_decoder(
+        from torchtitan.distributed.fsdp import (
+            resolve_fsdp_mesh,
+            resolve_sparse_fsdp_mesh,
+        )
+
+        dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
+        edp_mesh, edp_mesh_dims = resolve_sparse_fsdp_mesh(parallelism_context)
+        # The storage sharding config GradientClipper clips with, so the two agree.
+        parallelism_context.storage_sharding.apply_to_decoder(
             self,
-            parallelism_context=parallelism_context,
+            dp_mesh=dp_mesh,
+            dp_mesh_dims=dp_mesh_dims,
+            edp_mesh=edp_mesh,
+            edp_mesh_dims=edp_mesh_dims,
+            pp_enabled=parallelism_context.pp_enabled,
             precision=precision,
-            parallelism=parallelism,
         )
 
     def __init__(self, config: Config):
