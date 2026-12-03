@@ -728,16 +728,22 @@ class TestRematRegions(unittest.TestCase):
                 self.assertEqual(num_reductions, expected_reductions)
                 self.assertIsNotNone(x_TD.grad)
 
-    def test_column_parallel_tp_gather_is_always_recomputed(self):
-        # The input gather is recomputed whatever the policy, so a saved
-        # projection never retains the gathered input: replay re-gathers it for
-        # the weight gradient.
-        for save_regions, expected_projections in (
-            ([], 2),
-            (["feed_forward.w13.linear"], 1),
-            (["*"], 1),
+    def test_column_parallel_tp_gather_region_controls_regather(self):
+        # A saved projection whose input gather is recomputed must not retain
+        # the gathered input: replay re-gathers it for the weight gradient.
+        # The default policy saves "*" but recomputes "*.tp_gather".
+        for policy, expected_gathers, expected_projections, expect_retained in (
+            (ActivationRematConfig(save_regions=[]), 2, 2, False),
+            (
+                ActivationRematConfig(save_regions=["feed_forward.w13.linear"]),
+                2,
+                1,
+                False,
+            ),
+            (ActivationRematConfig(save_regions=["feed_forward.w13.*"]), 1, 1, True),
+            (DefaultActivationRematConfig(), 2, 1, False),
         ):
-            with self.subTest(save_regions=save_regions):
+            with self.subTest(policy=policy):
                 torch.manual_seed(42)
                 feed_forward = DenseFeedForward.Config(
                     w13=ColumnParallelLinear.Config(
@@ -752,7 +758,7 @@ class TestRematRegions(unittest.TestCase):
                 )
                 baseline = _RematModel(_FeedForwardBlock(feed_forward))
                 remat_model = deepcopy(baseline)
-                ActivationRematConfig(save_regions=save_regions).apply(remat_model)
+                policy.apply(remat_model)
                 num_gathers = 0
                 gathered_refs = []
 
@@ -789,8 +795,8 @@ class TestRematRegions(unittest.TestCase):
                     retained = not gathered_refs[0].expired()
                     loss.backward()
 
-                self.assertEqual(num_gathers, 2)
-                self.assertFalse(retained)
+                self.assertEqual(num_gathers, expected_gathers)
+                self.assertEqual(retained, expect_retained)
                 block = remat_model.layers["0"]
                 assert isinstance(block, _FeedForwardBlock)
                 self.assertEqual(
@@ -800,14 +806,13 @@ class TestRematRegions(unittest.TestCase):
                 for actual, reference in zip(remat_model.parameters(), expected[2]):
                     torch.testing.assert_close(actual.grad, reference, rtol=0, atol=0)
 
-    def test_shared_tp_gather_is_always_recomputed(self):
+    def test_shared_tp_gather_region_controls_regather(self):
         # maybe_gather_tp_input declares <module fqn>.tp_gather once for all
-        # projections consuming the gathered input; it replays once in backward
-        # whatever the policy.
-        for save_regions in (
-            [],
-            ["attention.wa.linear", "attention.wb.linear"],
-            ["*"],
+        # projections consuming the gathered input.
+        for save_regions, expected_gathers in (
+            ([], 2),
+            (["attention.wa.linear", "attention.wb.linear"], 2),
+            (["attention.tp_gather"], 1),
         ):
             with self.subTest(save_regions=save_regions):
                 torch.manual_seed(42)
@@ -841,7 +846,7 @@ class TestRematRegions(unittest.TestCase):
                     names = _trace_region_names(
                         lambda: _run_forward_backward(remat_model, x_TD)
                     )
-                    self.assertEqual(num_gathers, 2)
+                    self.assertEqual(num_gathers, expected_gathers)
                     actual = _run_forward_backward(remat_model, x_TD)
 
                 self.assertEqual(names[0], "attention.tp_gather")

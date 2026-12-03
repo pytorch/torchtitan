@@ -25,11 +25,12 @@ applied to every transformer block with `config.apply(model)`:
   recomputes every block operation except the regions model code always
   retains with `recompute=False`, such as routing decisions and trailing adds.
 - `DefaultActivationRematConfig` is the trainer's default policy:
-  `save_regions=["*"]` and `recompute_regions=["*routed_experts.w13.*"]`.
+  `save_regions=["*"]` and
+  `recompute_regions=["*routed_experts.w13.*", "*.tp_gather"]`.
   Its regions may change as measurements improve; use `ActivationRematConfig`
   with explicit regions for a fixed policy. It retains every
   model-declared region except the routed-expert `w13` grouped projection and
-  the TP input gathers (`*.tp_gather`, always recomputed), and recomputes
+  the TP input gathers (`*.tp_gather`), and recomputes
   operations outside those regions. Routed-expert grouped matmul
   activations scale with top-k and dominate MoE activation memory. `w2` stays
   saved: its saved input is the activation output, which replay rebuilds
@@ -192,10 +193,11 @@ Every `Linear` declares its own regions, so model code calls it directly:
   same way, e.g. `moe.routed_experts.w13.grouped_mm`.
 - `ColumnParallelLinear` adds `<fqn>.tp_gather` before the projection: an
   input all-gather under sequence parallelism, and otherwise a forward no-op
-  whose backward all-reduces. It is always recomputed, whatever the policy:
-  a saved projection keeps only the sequence shard of its input, and backward
+  whose backward all-reduces. Recomputing it while saving the projection
+  (the default policy) keeps only the sequence shard of its input: backward
   replays the all-gather for the weight gradient instead of retaining the
-  TP-times larger gathered input.
+  TP-times larger gathered input. A policy with spare memory can save it
+  (e.g. `ActivationRematConfig(save_regions=["*"])`) and skip that all-gather.
 - `RowParallelLinear` runs its TP reduction inside `<fqn>.linear`. Saving the
   projection while recomputing the reduction would keep the TP-times larger
   partial output only to reduce it again in backward.
@@ -207,7 +209,7 @@ region: a saved outer region cannot contain a recomputed inner region.
 When several plain `Linear` projections share one TP input, the module gathers
 it once at their common boundary with `maybe_gather_tp_input(self, x)`, which
 declares `<module fqn>.tp_gather` with the same semantics as the
-`ColumnParallelLinear` gather, including always being recomputed. Every
+`ColumnParallelLinear` gather. Every
 attention module wraps its kernel in `<module fqn>.inner_attention`.
 
 ## Declaring recomputation dependencies

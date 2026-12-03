@@ -47,7 +47,7 @@ class Linear(nn.Linear, Module):
     The local projection is the remat region ``<fqn>.linear``, so every
     subclass, including quantized and LoRA ones that override ``_linear``,
     declares the same region. ``ColumnParallelLinear`` declares its input
-    gather as the sibling region ``<fqn>.tp_gather`` (always recomputed);
+    gather as the sibling region ``<fqn>.tp_gather``;
     ``RowParallelLinear`` runs its reduction inside ``<fqn>.linear``. Callers
     must not wrap a ``Linear`` call in another region: a saved outer region
     cannot contain a recomputed one.
@@ -275,10 +275,10 @@ def maybe_gather_tp_input(module: Module, x: torch.Tensor) -> torch.Tensor:
     Modules whose projections share one input call this once at their common
     boundary. Returns ``x`` unchanged without TP.
 
-    Under activation checkpointing the region is always recomputed, whatever
-    the remat policy: saving the gathered input costs TP times its sequence
-    shard, while recomputing costs one all-gather in backward. A saved
-    projection then keeps only the sequence shard for its weight gradient.
+    Saving the gathered input costs TP times its sequence shard; recomputing
+    it costs one all-gather in backward, after which a saved projection keeps
+    only the sequence shard for its weight gradient.
+    ``DefaultActivationRematConfig`` recomputes it (``*.tp_gather``).
     """
     tp_group = spmd_mesh_group(MeshAxisName.TP)
     if tp_group is None:
@@ -286,7 +286,7 @@ def maybe_gather_tp_input(module: Module, x: torch.Tensor) -> torch.Tensor:
     return remat.region(
         spmd.redistribute,
         module.remat_region_name("tp_gather"),
-        recompute=True,
+        recompute=module.remat_should_recompute("tp_gather"),
     )(
         x,
         tp_group,
@@ -306,10 +306,10 @@ class ColumnParallelLinear(Linear):
     whose backward performs the required all-reduce.
 
     The redistribution is the remat region ``<fqn>.tp_gather``, a sibling of
-    the projection region ``<fqn>.linear``, and is always recomputed under
-    activation checkpointing (see ``maybe_gather_tp_input``): a saved
-    projection does not retain the gathered input for its weight gradient,
-    and replay re-gathers it from the sequence shard. Async TP
+    the projection region ``<fqn>.linear``. When the projection is saved and
+    the redistribution is recomputed (the default policy), the projection does
+    not retain the gathered input for its weight gradient; replay re-gathers
+    it from the sequence shard. Async TP
     (``AsyncTensorParallelTransform``) replaces this module with one whose
     fused kernels also save only the shard and overlap that all-gather.
     """
