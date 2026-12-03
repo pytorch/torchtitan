@@ -12,14 +12,11 @@ from contextlib import contextmanager
 from unittest.mock import Mock
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.pipelining import PipelineStage
 from torch.distributed.pipelining._utils import InferenceMode
 from torch.distributed.pipelining.schedules import Schedule1F1B, ScheduleInterleaved1F1B
-from torch.testing._internal.distributed._tensor.common_dtensor import (
-    DTensorTestBase,
-    with_comms,
-)
 
 from torchtitan.models.kimi_k3.pipeline_parallel import _swap_in_attn_res_stages
 from torchtitan.models.kimi_k3.pipeline_parallel.cache import PPRankLocalCache
@@ -125,16 +122,15 @@ def _linear_stage_metadata(num_stages: int) -> dict[int, dict]:
     }
 
 
-class TestStageSwap(DTensorTestBase):
+class TestStageSwap(unittest.TestCase):
     """Core's stages are rebuilt as AttnRes stages on the schedule, one rank on gloo."""
 
-    @property
-    def device_type(self) -> str:
-        return "cpu"
+    def setUp(self):
+        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
 
-    @property
-    def world_size(self) -> int:
-        return 1
+    def tearDown(self):
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
     @staticmethod
     def _stage(index: int, num_stages: int) -> PipelineStage:
@@ -161,7 +157,6 @@ class TestStageSwap(DTensorTestBase):
         # The declared metadata reaches the rebuilt stage, so no inference pass runs.
         self.assertFalse(InferenceMode.needs_dynamic(new._user_meta, True))
 
-    @with_comms
     def test_forward_enters_registered_pipeline_context(self):
         """Dist-MoE selects each microbatch's activation slot through this context."""
         entered = []
@@ -188,7 +183,6 @@ class TestStageSwap(DTensorTestBase):
 
         self.assertEqual(entered, [(0, 2)])
 
-    @with_comms
     def test_single_stage_schedule(self):
         old = self._stage(0, 1)
         schedule = Schedule1F1B(old, n_microbatches=1, loss_fn=_loss)
@@ -196,7 +190,6 @@ class TestStageSwap(DTensorTestBase):
         self._assert_rebuilt(old, new)
         self.assertIs(schedule._stage, new)
 
-    @with_comms
     def test_multi_stage_schedule(self):
         old = [self._stage(index, 2) for index in range(2)]
         schedule = ScheduleInterleaved1F1B(old, n_microbatches=2, loss_fn=_loss)

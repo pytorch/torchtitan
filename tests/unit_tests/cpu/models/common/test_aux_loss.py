@@ -511,6 +511,13 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
     def device_type(self):
         return "cpu"
 
+    @with_comms
+    def test_load_balance_loss(self):
+        # The checks share one test so the eight processes are spawned once.
+        self._check_pp_reduction_sums_stages()
+        self._check_reduction_matches_reference()
+        self._check_batch_wise_reduction_matches_reference()
+
     def _build_dims(self, **overrides):
         """ParallelismContext on CPU; ``overrides`` replace the default dp2/cp2/tp2."""
         from torchtitan.distributed.parallelism_context import ParallelismContext
@@ -547,8 +554,7 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
         )
         return parallelism_context, dense_mesh
 
-    @with_comms
-    def test_pp_reduction_sums_stages(self):
+    def _check_pp_reduction_sums_stages(self):
         """collect_aux_loss_metrics sums the pipeline stages -- every layer
         lives on exactly one stage -- and divides by the build-time instance
         count, i.e. it reports the mean over layers.  Averaging the stages
@@ -651,16 +657,14 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
         )
         _clear_aux_loss_registry()
 
-    @with_comms
-    def test_reduction_matches_reference(self):
+    def _check_reduction_matches_reference(self):
         """Loss, gradient and collected metric match the per-DP-rank reference:
         P->I over CP and TP, with and without the typechecker."""
         for use_typecheck in (True, False):
             with self.subTest(use_typecheck=use_typecheck):
                 self._run_reduction_case(use_typecheck=use_typecheck)
 
-    @with_comms
-    def test_batch_wise_reduction_matches_reference(self):
+    def _check_batch_wise_reduction_matches_reference(self):
         parallelism_context, dense_mesh = self._setup_mesh()
         from torchtitan.distributed.spmd_types import set_current_spmd_mesh
         from torchtitan.models.common.decoder_sharding import (

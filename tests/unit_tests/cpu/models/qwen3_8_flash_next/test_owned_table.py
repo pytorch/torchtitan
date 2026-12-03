@@ -45,7 +45,12 @@ class TestOwnedTable(DTensorTestBase):
         return "gloo"
 
     @with_comms
-    def test_hf_fragments_round_trip_without_gathering(self):
+    def test_owned_table(self):
+        # The checks share one test so the four processes are spawned once.
+        self._check_hf_fragments_round_trip_without_gathering()
+        self._check_dtensor_layout_matches_row_owners()
+
+    def _check_hf_fragments_round_trip_without_gathering(self):
         """PLE fragments avoid gathers; fused projections retain their row shards."""
         key = "layers.1.ple.ple_embedding.ngram_embedding.weight"
         path = [tempfile.mkdtemp() if self.rank == 0 else None]
@@ -193,9 +198,8 @@ class TestOwnedTable(DTensorTestBase):
             if self.rank == 0:
                 shutil.rmtree(path[0])
 
-    @with_comms
     @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
-    def test_dtensor_layout_matches_row_owners(self):
+    def _check_dtensor_layout_matches_row_owners(self):
         """DTensor storage must agree with SPMD allocation.
 
         Initialization uses DTensor RNG, which supports only CUDA-like devices.

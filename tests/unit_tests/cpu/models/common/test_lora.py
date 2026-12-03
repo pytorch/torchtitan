@@ -16,10 +16,6 @@ import torch
 import torch.nn.functional as F
 from spmd_types import SpmdType
 from spmd_types.checker import typecheck
-from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
-    parametrize,
-)
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     with_comms,
@@ -986,9 +982,15 @@ class TestLoRATensorParallelTypecheck(DTensorTestBase):
     def world_size(self) -> int:
         return 2
 
-    @parametrize("enable_sp", [True, False])
     @with_comms
-    def test_row_parallel_adapters_typecheck(self, enable_sp: bool):
+    def test_tensor_parallel(self):
+        # The checks share one test so the two processes are spawned once.
+        for enable_sp in (True, False):
+            with self.subTest(enable_sp=enable_sp):
+                self._check_row_parallel_adapters_typecheck(enable_sp)
+        self._check_vision_adapters_match_unsharded()
+
+    def _check_row_parallel_adapters_typecheck(self, enable_sp: bool):
         parallelism_context = ParallelismContext(
             dp_replicate=1,
             dp_shard=1,
@@ -1036,8 +1038,7 @@ class TestLoRATensorParallelTypecheck(DTensorTestBase):
         self.assertEqual(output.shape, x_local.shape)
         self.assertIsNotNone(feed_forward.w2.lora_b.weight.grad)
 
-    @with_comms
-    def test_vision_adapters_match_unsharded(self):
+    def _check_vision_adapters_match_unsharded(self):
         """TP2 LoRA output and adapter grads match a TP1 run of the same weights.
 
         Vision linears are CP-invariant; the vision adapter is also TP-invariant.
@@ -1132,6 +1133,3 @@ class TestLoRATensorParallelTypecheck(DTensorTestBase):
                     torch.distributed.all_gather(shards, grad.contiguous())
                     grad = torch.cat(shards, dim=tp_type.dim)
                 torch.testing.assert_close(grad, expected_grad, **tolerance, msg=name)
-
-
-instantiate_parametrized_tests(TestLoRATensorParallelTypecheck)

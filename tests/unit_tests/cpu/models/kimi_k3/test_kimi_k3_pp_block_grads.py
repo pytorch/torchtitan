@@ -155,6 +155,12 @@ class TestKimiK3PipelineExactBlockGradients(DTensorTestBase):
     def world_size(self) -> int:
         return 4
 
+    @with_comms
+    def test_block_gradients(self):
+        # The checks share one test so the four processes are spawned once.
+        self._check_rank_cache_matches_whole_stack_and_single_device()
+        self._check_forward_only_eval_between_steps()
+
     def _run_pipeline(
         self,
         split: list[list[int]],
@@ -239,8 +245,7 @@ class TestKimiK3PipelineExactBlockGradients(DTensorTestBase):
         sent = sum(len(layout.delta_to_send(s)) for s in range(num_stages))
         return _train(modules, step, dtype), sent
 
-    @with_comms
-    def test_rank_cache_matches_whole_stack_and_single_device(self):
+    def _check_rank_cache_matches_whole_stack_and_single_device(self):
         for dtype in (torch.bfloat16, torch.float32):
             for name, split in SPLITS.items():
                 with self.subTest(dtype=dtype, split=name):
@@ -265,8 +270,7 @@ class TestKimiK3PipelineExactBlockGradients(DTensorTestBase):
                                     losses, ref_losses, rtol=0, atol=0
                                 )
 
-    @with_comms
-    def test_forward_only_eval_between_steps(self):
+    def _check_forward_only_eval_between_steps(self):
         for name, split in SPLITS.items():
             with self.subTest(split=name):
                 reference = _run_single_device(split, torch.float32)
