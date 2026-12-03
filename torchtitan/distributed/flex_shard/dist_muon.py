@@ -44,6 +44,12 @@ from ._optimizer_reshard_schedule import (
     _TensorRegion,
     _validate_bucket_plans_across_ranks,
 )
+from .kernels.muon import (
+    decay_and_update_ as _pytorch_decay_and_update_,
+    momentum_ as _pytorch_momentum_,
+    MuonKernels,
+    PYTORCH_MUON_KERNELS,
+)
 from .optimizer_reshard import (
     _BucketSpec,
     BlockShard,
@@ -218,6 +224,11 @@ class DistMuon(Optimizer):
     back.
     Momentum, parameters, gradients and redistribution buffers stay where they
     are, so this only changes anything when the parameters live on the host.
+
+    ``kernels`` selects the ``MuonKernels`` bundle for local momentum and
+    parameter update stages. Defaults to ``PYTORCH_MUON_KERNELS``. Kernels are
+    validated via ``kernels.check_supported`` before planning and frozen for
+    the lifetime of the optimizer; they do not affect ``state_dict``.
     """
 
     _specs: tuple[_BucketSpec, ...]
@@ -242,7 +253,13 @@ class DistMuon(Optimizer):
         ns_steps: int = 5,
         adjust_lr_fn: str | None = None,
         ns_device: Literal["accelerator"] | None = None,
+        kernels: MuonKernels = PYTORCH_MUON_KERNELS,
     ) -> None:
+        if not isinstance(kernels, MuonKernels):
+            raise TypeError(
+                f"kernels must be a MuonKernels instance, got {type(kernels).__name__}"
+            )
+        self._kernels = kernels
         self._ns_device = self._resolve_ns_device(ns_device)
         defaults = {
             "lr": lr,
@@ -258,6 +275,9 @@ class DistMuon(Optimizer):
         self._param_groups_frozen = False
         super().__init__(_normalize_param_groups(params), defaults)
         self._validate_groups()
+        self._kernels.check_supported(
+            p for group in self.param_groups for p in group["params"]
+        )
         self._param_groups_frozen = True
         _initialize_dist_muon(
             self,
@@ -631,6 +651,7 @@ class DistMuon(Optimizer):
             momentum=group["momentum"],
             nesterov=group["nesterov"],
             out=out,
+            kernel=self._kernels.momentum_,
         )
         torch.autograd.graph.increment_version(momentum_state)
 
@@ -670,9 +691,6 @@ class DistMuon(Optimizer):
         local_param = compute_layout.param.to_local()
         if compute_layout.storage_is_compute_ready:
             local_param = local_param.detach()
-        row_scale = self._direction_row_scale_by_fqn.get(compute_layout.fqn)
-        if row_scale is not None:
-            direction.mul_(row_scale)
         _apply_muon_update(
             local_param,
             direction,
@@ -680,6 +698,8 @@ class DistMuon(Optimizer):
             weight_decay=group["weight_decay"],
             adjust_lr_fn=group["adjust_lr_fn"],
             compute_matrix_shape=compute_layout.lr_reference_shape,
+            row_scale=self._direction_row_scale_by_fqn.get(compute_layout.fqn),
+            kernel=self._kernels.decay_and_update_,
         )
         torch.autograd.graph.increment_version(compute_layout.param)
 
@@ -1769,18 +1789,17 @@ def _prepare_muon_input(
     momentum: float,
     nesterov: bool,
     out: Tensor,
+    kernel: Callable[..., None] = _pytorch_momentum_,
 ) -> Tensor:
     """Update momentum and prepare the Tensor passed to Muon computation."""
-    momentum_buffer.lerp_(gradient, 1 - momentum)
-    if nesterov:
-        torch.lerp(
-            gradient,
-            momentum_buffer,
-            momentum,
-            out=out,
-        )
-    else:
-        out.copy_(momentum_buffer)
+    kernel(
+        gradient,
+        momentum_buffer,
+        out,
+        weight=1 - momentum,
+        momentum=momentum,
+        nesterov=nesterov,
+    )
     return out
 
 
@@ -1882,6 +1901,8 @@ def _apply_muon_update(
     weight_decay: float,
     adjust_lr_fn: str | None,
     compute_matrix_shape: torch.Size | tuple[int, ...],
+    row_scale: Tensor | None = None,
+    kernel: Callable[..., None] = _pytorch_decay_and_update_,
 ) -> Tensor:
     """Apply decoupled weight decay and a computed Muon direction."""
     adjusted_lr = _adjust_muon_learning_rate(
@@ -1889,8 +1910,13 @@ def _apply_muon_update(
         adjust_lr_fn,
         compute_matrix_shape,
     )
-    parameter.mul_(1 - lr * weight_decay)
-    parameter.add_(direction, alpha=-adjusted_lr)
+    kernel(
+        parameter,
+        direction,
+        decay=1 - lr * weight_decay,
+        alpha=-adjusted_lr,
+        row_scale=row_scale,
+    )
     return parameter
 
 

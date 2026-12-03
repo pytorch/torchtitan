@@ -27,6 +27,8 @@ from torchtitan.distributed.flex_shard import (
     BucketConfig,
     ComputeLayout,
     DistMuon as FlexShardDistMuon,
+    MuonKernels,
+    PYTORCH_MUON_KERNELS,
 )
 
 from .offloading import init_cpu_offloaded_moments
@@ -273,6 +275,10 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
         Newton-Schulz there and copies the result back. Momentum, parameters,
         gradients and the exchange between ranks stay where they are, so this only
         changes anything when the parameters live on the host."""
+        kernels: MuonKernels = PYTORCH_MUON_KERNELS
+        """Open-box kernel bundle for local momentum and parameter updates.
+        Defaults to PyTorch ops; custom bundles (e.g., CUDA Triton) are opt-in
+        and validated at optimizer construction."""
         max_nccl_ctas_for_comms: int = -1  # Cap NCCL CTAs to save memory; <=0 disables.
         """Limit NCCL CTAs for DistMuon redistribution only; ``<= 0`` disables.
 
@@ -289,6 +295,12 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
         with lower-memory redistribution, such as a pull-based symmetric-memory
         implementation.
         """
+
+        def __post_init__(self) -> None:
+            if not isinstance(self.kernels, MuonKernels):
+                raise ValueError(
+                    f"kernels must be a MuonKernels instance, got {type(self.kernels).__name__}"
+                )
 
     def __init__(
         self,
@@ -356,6 +368,7 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
             ns_steps=config.ns_steps,
             adjust_lr_fn=config.adjust_lr_fn,
             ns_device=config.ns_device,
+            kernels=config.kernels,
         )
 
 
