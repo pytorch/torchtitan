@@ -235,6 +235,7 @@ class KimiK3Model(Decoder):
                     "fused_binary_activation",
                     "fp32_to_bf16_split",
                     "attention_residual",
+                    "attn_output_gate",
                     "mla_kv",
                 ]
             )
