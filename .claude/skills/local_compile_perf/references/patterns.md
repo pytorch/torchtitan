@@ -13,7 +13,7 @@ Each pattern: what blocks Inductor, the rewrite, and what we measured (GB300, fw
 | 7 | scale the narrower tensor in a region | MoE module -12.8% |
 | 8 | int16 sort keys | 72.9 -> 30.4 µs |
 | 9 | per-entry unroll of tiny loops | 309 -> ~100 µs |
-| 10 | router ops as one region | 356.7 -> 135.9 µs |
+| 10 | router glue as one region | 356.7 -> 135.9 µs |
 | 11 | data-dependent shapes, fakes, host syncs | correctness, syncs |
 | 12 | graph budget: moved to measurement.md | |
 | 13 | fp32 GEMMs, exact bf16 splits | 3262 -> 1291 µs; 0.288 -> 0.065 ms |
@@ -27,7 +27,7 @@ Each pattern: what blocks Inductor, the rewrite, and what we measured (GB300, fw
 
 ## 1. Complex ops -> real arithmetic
 
-Inductor has no codegen for complex multiply. It keeps the ATen complex kernel and cannot fuse the split/cat ops around it ("Torchinductor does not support code generation for complex operators", printed only on a cold compile).
+Inductor has no codegen for complex multiply. It keeps the ATen complex kernel and cannot fuse the split/cat glue around it ("Torchinductor does not support code generation for complex operators", printed only on a cold compile).
 
 ```python
 # before: complex RoPE
@@ -156,9 +156,9 @@ order = torch.argsort(keys, stable=True)   # identical permutation
 
 A Sinkhorn loop on `[T, 4, 4]` realizes every iteration (each column sum reads the previous step transposed): 163 kernels, 309 µs. Writing it as 16 per-entry `[T]` tensors gives 37 kernels, ~100 µs, bitwise in fp32/fp64. Cost: much longer cold compile (+~3 min). Present it as a trade-off.
 
-## 10. Router ops as one region
+## 10. Router glue as one region
 
-Sigmoid scores, expert bias, group-limited top-k and token sums: compile them as one side-effect-free function (`_route`) and keep counters, bias updates and aux-loss injection in eager. Inductor lowers `topk` as an ATen fallback (no fusion). For group-limited routers, argmax rounds fuse instead; ungrouped routers keep `topk`. Router ops at [T, 256]: 4k 356.7 -> 135.9 µs.
+Sigmoid scores, expert bias, group-limited top-k and token sums: compile them as one side-effect-free function (`_route`) and keep counters, bias updates and aux-loss injection in eager. Inductor lowers `topk` as an ATen fallback (no fusion). For group-limited routers, argmax rounds fuse instead; ungrouped routers keep `topk`. Router glue at [T, 256]: 4k 356.7 -> 135.9 µs.
 
 ## 11. Data-dependent shapes and fakes
 

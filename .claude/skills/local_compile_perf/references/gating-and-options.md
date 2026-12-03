@@ -37,9 +37,9 @@ Example: MoE dispatch/combine as a gather-sum costs +3.8 to +4.1 ms per 2 layers
 
 It matters, so measure with the AC mode the recipe uses.
 
-- **Activation remat (`torch_remat`):** code outside declared remat regions is always replayed in the backward, including eager ops around `local_compile` regions. A bare consumer of a remat region's output needs `remat.recompute_needs_tensor`. Check how your compile regions line up with the remat regions: a compile region that falls outside a remat region is replayed. Nest compile inside remat, never remat inside a compiled region.
+- **Activation remat (`torch_remat`):** code outside declared remat regions is always replayed in the backward, including eager glue around `local_compile` regions. A bare consumer of a remat region's output needs `remat.recompute_needs_tensor`. Check how your compile regions line up with the remat regions: a compile region that falls outside a remat region is replayed. Nest compile inside remat, never remat inside a compiled region.
 
-- **Full AC:** each block's forward runs twice. Region forwards run twice too, so a region's forward win counts double, and so does any eager code left outside regions.
+- **Full AC:** each block's forward runs twice. Region forwards run twice too, so a region's forward win counts double, and so does any eager glue left outside regions.
 
 ## Parallelism checklist
 

@@ -1,15 +1,15 @@
 ---
 name: local-compile-perf
-description: "Make a torchtitan model train faster with `local_compile` regions and compile-friendly rewrites: measure, find the slow non-GEMM ops, rewrite them, verify. Use when asked to speed up a model, layer or op with torch.compile, or to review such a change."
+description: "Make a torchtitan model train faster with `local_compile` regions and compile-friendly rewrites: measure, find the slow glue, rewrite it, verify. Use when asked to speed up a model, layer or op with torch.compile, or to review such a change."
 ---
 
 # Speeding up a model with local compile
 
-The method: measure a model's layers against their ideal time, find the non-GEMM ops that run far slower than the bytes they move, and rewrite or regroup them so Inductor fuses them into fast kernels. Then verify numerics, graph counts and parallelism, and deliver small changes.
+The method: measure a model's layers against their ideal time, find the glue ops that run far slower than the bytes they move, and rewrite or regroup them so Inductor fuses them into fast kernels. Then verify numerics, graph counts and parallelism, and deliver small changes.
 
 Terms:
 - **Region:** a function decorated with `@local_compile` (`torchtitan/distributed/local_compile.py`), compiled on its own with `torch.compile(fullgraph=True)` when listed in the model's `local_compile.regions`. It traces through everything it calls (callees are inlined); `fullgraph` only forbids graph breaks.
-- **Non-GEMM ops:** everything that isn't a GEMM or attention: norms, RoPE, residual adds, routing, permutes, casts, scores.
+- **Glue:** everything that isn't a GEMM or attention: norms, RoPE, residual adds, routing, permutes, casts, scores.
 - **Ideal time:** minimum bytes moved / measured HBM bandwidth (or a FLOP floor for GEMMs).
 - **Per-layer (block) compile:** `torch.compile` on each transformer block. Used here as a baseline, not a deliverable.
 - **Graph budget:** compiled graphs per region; `recompile_limit` is 8 by default and `fullgraph` turns overflow into an error.
@@ -22,10 +22,10 @@ Terms:
 ```text
 eager:   x -> [norm] -> HBM -> [rope] -> HBM -> [cat] -> HBM -> out   (3 kernels, 3 round trips)
 region:  x -> [norm + rope + cat] -> out                              (1 kernel, inputs read once)
-win available = measured time - ideal time
+win available = measured glue time - ideal time
 ```
 
-- GEMMs and attention dominate a step; compile rarely speeds them up. The budget is the non-GEMM ops.
+- GEMMs and attention dominate a step; compile rarely speeds them up. The budget is the glue.
 - Compile wins when Inductor can see and fuse the ops. Complex numbers, opaque custom ops, extern GEMV, data-dependent shapes and symbolic small sizes block or degrade fusion; rewriting around them is most of the work.
 - Every region costs graphs, cold-compile seconds and host launch time. At small token counts, host time can cancel kernel wins; CUDA-graphing the whole model after the regions are applied removes that host time on replay, which is why every number is also reported under CUDA graphs (step 7).
 
@@ -68,8 +68,8 @@ Before investing in an idea: negative-results.md. If compile itself fails: compi
    - fp32 matmul precision matching the trainer.
    - check that the expected attention backend actually loaded (kernel names in the profile) and pin optional deps (requirements.txt); a missing FA4 or a stale attn-gym silently falls back to a slow path (deceiving-quirks.md).
    - record wall and kernel time, peak memory, kernel count; check attention against its FLOP floor. When attention is the largest item and far from its floor, it's a backend choice (flex, varlen, FA4, cuDNN): report it with the floor rather than trying a region.
-   - per-layer compile caveats: attention inlined into an outer compile loses its own region options (flex attention got 25% slower), so compare non-GEMM ops only.
-2. **Ideal times and best known kernels** per non-GEMM op; build a measured / ideal / best-known table. The best known kernel for the same op (the tree's overrides, quack, Liger, Megatron, Transformer Engine, FA4) is a reachable target, and diffing its profile against yours kernel by kernel shows where the gap is. DSv3: FusedMLA proved 1.24 ms was reachable in `mla_qk`; the diff found RoPE's complex mul (0.42 ms).
+   - per-layer compile caveats: attention inlined into an outer compile loses its own region options (flex attention got 25% slower), so compare glue only.
+2. **Ideal times and best known kernels** per glue op; build a measured / ideal / best-known table. The best known kernel for the same op (the tree's overrides, quack, Liger, Megatron, Transformer Engine, FA4) is a reachable target, and diffing its profile against yours kernel by kernel shows where the gap is. DSv3: FusedMLA proved 1.24 ms was reachable in `mla_qk`; the diff found RoPE's complex mul (0.42 ms).
 3. **Profile and diff** eager vs regions vs per-layer compile by kernel; look up each symptom in symptoms.md.
 4. **Rank** by (measured − ideal) × share of the layer. Items under ~1% are usually not worth a PR unless they fix correctness or remove a host sync.
 5. **Pick a fix**, roughly cheapest first:
