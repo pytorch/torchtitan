@@ -236,6 +236,7 @@ class KimiK3Model(Decoder):
                     "fp32_to_bf16_split",
                     "attention_residual",
                     "mla_kv",
+                    "quantile_balancer",
                 ]
             )
         )

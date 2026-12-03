@@ -504,27 +504,13 @@ class QuantileBalancer(Module):
             return
 
         with spmd.no_typecheck(), torch.no_grad():
-            lower_bound = expert_bias_E.min() - 1.0
-            bin_width = (
-                expert_bias_E.max() - expert_bias_E.min() + 2.0
-            ) / self.num_bins
-            required_bias_TE = cutoff_T1 - scores_TE
-            bin_indices_TE = torch.floor(
-                (required_bias_TE - lower_bound) / bin_width
-            ).to(torch.int64)
-            bin_indices_ET = bin_indices_TE.clamp_(0, self.num_bins - 1).transpose(0, 1)
-            histogram_updates_ET = torch.ones_like(
-                bin_indices_ET,
-                dtype=self.required_bias_histogram_EB.dtype,
-            )
-            if padding_mask_T is not None:
-                histogram_updates_ET = histogram_updates_ET * (
-                    ~padding_mask_T
-                ).unsqueeze(0)
-            self.required_bias_histogram_EB.scatter_add_(
-                1,
-                bin_indices_ET,
-                histogram_updates_ET,
+            _accumulate_bias_histogram(
+                histogram_EB=self.required_bias_histogram_EB,
+                scores_TE=scores_TE,
+                cutoff_T1=cutoff_T1,
+                expert_bias_E=expert_bias_E,
+                padding_mask_T=padding_mask_T,
+                num_bins=self.num_bins,
             )
 
     def estimate_expert_bias(
@@ -561,6 +547,42 @@ class QuantileBalancer(Module):
                 self.num_bins,
                 dtype=torch.int32,
             )
+
+
+# Round divisions as eager does: Triton's default fast division can move a value
+# 1 ulp from a bin edge into the neighboring bin.
+@local_compile(
+    "quantile_balancer",
+    batch_invariant=False,
+    options={"eager_numerics.division_rounding": True},
+)
+def _accumulate_bias_histogram(
+    *,
+    histogram_EB: torch.Tensor,
+    scores_TE: torch.Tensor,
+    cutoff_T1: torch.Tensor,
+    expert_bias_E: torch.Tensor,
+    padding_mask_T: torch.Tensor | None,
+    num_bins: int,
+) -> None:
+    """Compute per-expert required-bias bins and accumulate into ``histogram_EB``."""
+    lower_bound = expert_bias_E.min() - 1.0
+    bin_width = (expert_bias_E.max() - expert_bias_E.min() + 2.0) / num_bins
+
+    required_bias_TE = cutoff_T1 - scores_TE
+    bin_indices_TE = torch.floor((required_bias_TE - lower_bound) / bin_width).to(
+        torch.int64
+    )
+    bin_indices_ET = bin_indices_TE.clamp_(0, num_bins - 1).transpose(0, 1)
+
+    histogram_updates_ET = torch.ones_like(
+        bin_indices_ET,
+        dtype=histogram_EB.dtype,
+    )
+    if padding_mask_T is not None:
+        histogram_updates_ET = histogram_updates_ET * (~padding_mask_T).unsqueeze(0)
+
+    histogram_EB.scatter_add_(1, bin_indices_ET, histogram_updates_ET)
 
 
 @local_compile("moe_aux_loss", batch_invariant=False)
