@@ -70,32 +70,29 @@ base -> fine-tuned.
 whose error rate stays at or below 5%. These are in-distribution results: test
 questions come from the same source datasets as training.
 
-## Qwen3.5 candidate-distribution fine-tuning
+## Qwen3.5 soft-target fine-tuning
 
-`qwen3_5_distribution` defaults to the same public
+`qwen3_5_0_8b_decision` defaults to the same public
 [BEV dataset](https://huggingface.co/datasets/avbiswas/bev-decision-150K) as Jev.
-It uses 120 steps and 16,384 tokens per microbatch with data parallelism.
+It uses full-vocabulary cross-entropy on an answer letter sampled from each
+row's target distribution. This is an unbiased estimator of soft-target
+cross-entropy. BEV targets are one-hot. The recipe uses 120 steps and 16,384
+tokens per microbatch with data parallelism.
 
 ```bash
 python scripts/download_hf_assets.py --repo_id Qwen/Qwen3.5-0.8B-Base --assets tokenizer safetensors config
 python -m torchtitan_recipes.decision.prepare_data
-NGPU=1 MODULE=torchtitan_recipes.decision.qwen3 CONFIG=qwen3_5_distribution ./run_train.sh --output-dir outputs/distribution
+NGPU=1 MODULE=torchtitan_recipes.decision.qwen3 CONFIG=qwen3_5_0_8b_decision ./run_train.sh --output-dir outputs/decision-qwen3-5
 python -m torchtitan_recipes.decision.evaluate --hf-assets ./assets/hf/Qwen3.5-0.8B-Base \
-    --checkpoint outputs/distribution/checkpoint/exports/step-120
+    --checkpoint outputs/decision-qwen3-5/checkpoint/exports/step-120
 ```
 
-The candidate objective computes NLL plus `brier_weight` times expected
-multiclass Brier over the listed options. Pass `CrossEntropyLoss.Config()`
-as `loss_fn` to train on the same answer tokens with full-vocabulary CE.
-Both objectives sample an answer from the target probabilities, which are
-one-hot for BEV.
+### Reproduce the Qwen3.5 results
 
-### Reproduce the objective comparison
-
-Run each objective with seeds 42 and 43, setting both `config.debug.seed`
-and `config.dataloader.seed` in a recipe function. Each run uses one A800
-and CUDA graphs. Fit temperature by minimizing NLL on the calibration split
-and report metrics on the 1,500 disjoint evaluation questions.
+Run the recipe with seeds 42 and 43, setting both `config.debug.seed` and
+`config.dataloader.seed` in a recipe function. Each run uses one A800 and CUDA
+graphs. Fit temperature by minimizing NLL on the calibration split and report
+metrics on the 1,500 disjoint evaluation questions.
 The benchmark uses BEV revision `11ed9b5b879e7f9524e7c89c1037d498c54206f0`
 and Qwen3.5-0.8B-Base revision `dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68`.
 
@@ -104,21 +101,20 @@ and Qwen3.5-0.8B-Base revision `dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68`.
 | Qwen3.5-0.8B-Base | — | 0.4780 | 0.6036 | 0.0542 | 2.103 |
 | Full-vocabulary CE | 42 | 0.7553 | 0.3214 | 0.0122 | 0.987 |
 | Full-vocabulary CE | 43 | 0.7520 | 0.3313 | 0.0157 | 0.990 |
-| Candidate NLL + Brier | 42 | 0.7733 | 0.3183 | 0.0242 | 1.001 |
-| Candidate NLL + Brier | 43 | 0.7420 | 0.3456 | 0.0205 | 1.052 |
-
-Both objectives improved accuracy, Brier, and ECE over the base checkpoint
-in both seeds. Candidate NLL + Brier had the lower Brier at seed 42, and
-full-vocabulary CE had the lower Brier at seed 43.
+Both full-vocabulary CE runs improved accuracy, Brier, and ECE over the base
+checkpoint.
 
 ### Use GS1-format soft targets
 
-For local GS1-format data, pass separate train, calibration, and evaluation
-JSONL files to `prepare_data`. Each record has a `request` with typed
-questions and a `targets` mapping keyed by question ID. Each target gives
-`candidate_ids` and a `distribution`. Preparation aligns probabilities by
-candidate ID, applies the shared prompt format and state length limit, and
-excludes sampled calibration and evaluation states from training.
+For GS1-format data, pass separate train, calibration, and evaluation JSONL
+files to `prepare_data`. Each record has a `request` with typed questions and
+a `targets` mapping keyed by question ID. Each target gives `candidate_ids`
+and a `distribution`. Preparation aligns probabilities by candidate ID,
+applies the shared prompt format and state length limit, and excludes sampled
+calibration and evaluation states from training. The processor samples an
+answer letter from the target probabilities and applies full-vocabulary CE.
+The local distribution-v4.5 data used in earlier experiments is not public,
+so those measurements cannot be independently reproduced from this repository.
 
 ```bash
 python -m torchtitan_recipes.decision.prepare_data \

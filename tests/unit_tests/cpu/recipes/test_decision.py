@@ -20,13 +20,10 @@ from torchtitan.components.tokenizer import BaseTokenizer, HuggingFaceTokenizer
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.common.attention.cp_attention import UlyssesVarlenInnerAttention
 from torchtitan.models.qwen3.model import Qwen3Model
-from torchtitan_recipes.decision.evaluate import fit_inverse_temperature
+from torchtitan_recipes.decision.evaluate import fit_temperature
 from torchtitan_recipes.decision.prepare_data import flatten_record, LETTERS, render
 from torchtitan_recipes.decision.qwen3 import (
     AnswerTokenLoss,
-    CANDIDATE_LABEL_START,
-    CandidateDistributionLoss,
-    CandidateLetterProcessor,
     DecisionLetterProcessor,
     qwen3_1_7b_decision,
 )
@@ -59,14 +56,6 @@ def test_only_answer_letter_is_supervised() -> None:
 
     assert seq.input_ids.tolist() == prompt
     assert seq.labels.tolist() == [IGNORE_INDEX] * (len(prompt) - 1) + [answer_id]
-
-
-def test_misaligned_targets_raise() -> None:
-    with pytest.raises(ValueError, match="aligned target probabilities"):
-        _processor()(
-            {"prompt": "Answer:", "keys": ["yes", "no"], "target_probs": [1.0]},
-            np.random.default_rng(0),
-        )
 
 
 def test_overlong_prompt_raises() -> None:
@@ -248,9 +237,9 @@ def test_preparation_filters_states(state, eligible: bool) -> None:
     assert len(flatten_record(record, random.Random(0))) == int(eligible)
 
 
-def _distribution_processor(max_context_length: int) -> DecisionLetterProcessor:
-    return CandidateLetterProcessor(
-        CandidateLetterProcessor.Config(),
+def _soft_target_processor(max_context_length: int) -> DecisionLetterProcessor:
+    return DecisionLetterProcessor(
+        DecisionLetterProcessor.Config(),
         context=DatasetBuildContext(
             tokenizer=_Tokenizer(),
             max_context_length=max_context_length,
@@ -260,55 +249,20 @@ def _distribution_processor(max_context_length: int) -> DecisionLetterProcessor:
     )
 
 
-def test_processor_carries_candidate_count_and_samples_target_label() -> None:
-    sequence = _distribution_processor(64)(_sample(), np.random.default_rng(3))
+def test_processor_samples_a_vocabulary_label_from_target_distribution() -> None:
+    sequence = _soft_target_processor(64)(_sample(), np.random.default_rng(3))
     assert sequence is not None
     assert (sequence.labels != -100).sum() == 1
-    assert sequence.labels[-1] in {
-        CANDIDATE_LABEL_START - offset for offset in (26, 27, 28)
-    }
+    assert sequence.labels[-1] in {10, 11, 12}
     assert sequence.input_ids[-1] == 3
 
 
-def test_distribution_processor_rejects_overlength_rows() -> None:
+def test_soft_target_processor_rejects_overlength_rows() -> None:
     with pytest.raises(ValueError, match="max_context_length"):
-        _distribution_processor(2)(_sample(), np.random.default_rng(0))
+        _soft_target_processor(2)(_sample(), np.random.default_rng(0))
 
 
-def test_sampled_nll_brier_has_soft_target_expectation() -> None:
-    weight = 0.7
-    loss_fn = CandidateDistributionLoss(
-        CandidateDistributionLoss.Config(brier_weight=weight)
-    )
-    loss_fn.set_tokenizer(_Tokenizer())
-    with pytest.raises(RuntimeError, match="encoded option counts"):
-        loss_fn(torch.zeros((1, 40)), torch.tensor([10]))
-    logits = torch.zeros((1, 40))
-    logits[0, 10:13] = torch.tensor([1.0, -0.5, 0.25])
-    probs = torch.softmax(logits[0, 10:13], dim=-1)
-    target = torch.tensor([0.2, 0.3, 0.5])
-    observed = 0.0
-    for index, probability in enumerate(target):
-        loss, _ = loss_fn(
-            logits,
-            torch.tensor([CANDIDATE_LABEL_START - 26 - index]),
-            torch.tensor(1.0),
-        )
-        observed += float(probability * loss)
-    expected_nll = -(target * probs.log()).sum()
-    expected_brier = probs.square().sum() + 1 - 2 * (target * probs).sum()
-    torch.testing.assert_close(
-        torch.tensor(observed), expected_nll + weight * expected_brier
-    )
-
-
-@pytest.mark.parametrize("target", [0.49, 0.5, 0.51, 0.9, 1.0])
-def test_temperature_fit_handles_optima_outside_the_old_grid(target) -> None:
+def test_temperature_fit_uses_target_nll() -> None:
     logits = [torch.tensor([0.0, 4.0])]
-    rows = [{"target_probs": [1 - target, target]}]
-    scale = fit_inverse_temperature(logits, rows)
-    if target == 1:
-        assert scale == float("inf")
-    else:
-        expected = torch.logit(torch.tensor(max(target, 0.5), dtype=torch.float64))
-        assert scale == pytest.approx(float(expected) / 4)
+    rows = [{"target_probs": [0.1, 0.9]}]
+    assert fit_temperature(logits, rows) == pytest.approx(np.exp(0.6))
