@@ -376,6 +376,13 @@ class BaseRolloutWorker(Configurable, ABC):
         """Post-scoring advantage estimator. Default = Dr.GRPO (mean-baseline only);
         set `AdvantageEstimator.Config(should_std_normalize=True)` for standard GRPO."""
 
+        def max_num_topk_logprobs(self, num_topk_logprobs: int) -> int:
+            """The most top-k logprobs this worker's generate calls ask for, when the policy loss
+            trains on `num_topk_logprobs` per token (score centering's k, else 0). The generator
+            engine caps requests at it: vLLM rejects a request over it and sizes a KV cache
+            reserve by it. A worker whose requests ask for more than the loss's k overrides it."""
+            return num_topk_logprobs
+
     def __init__(self, config: Config) -> None:
         self.rubric: Rubric = config.rubric.build()
         self.advantage_estimator: AdvantageEstimator = config.advantage.build()
