@@ -201,9 +201,13 @@ def llama3_debugmodel_default() -> Trainer.Config:
     return config
 
 
-def llama3_debugmodel_tp2() -> Trainer.Config:
+def llama3_debugmodel_tp2_fused_swiglu_higher_precision_rms_norm() -> Trainer.Config:
     config = llama3_debugmodel(seq_len=2048)
     _set_spmd_typechecking(config, typechecking=True)
+    config.override.imports = [
+        "torchtitan_recipes.overrides.fused_swiglu.fused_swiglu",
+        "torchtitan_recipes.overrides.higher_precision_rms_norm.higher_precision_rms_norm",
+    ]
     config.parallelism.tensor_parallel_degree = 2
     return config
 
@@ -242,6 +246,9 @@ def llama3_debugmodel_full_checkpoint_save() -> Trainer.Config:
 def llama3_debugmodel_full_checkpoint_load() -> Trainer.Config:
     config = llama3_debugmodel_full_checkpoint_save()
     config.training.steps = 20
+    # Resume from the full step-10 checkpoint; export step 20 as bf16 weights.
+    config.checkpointer.last_save_model_only = True
+    config.checkpointer.export_dtype = "bfloat16"
     return config
 
 
@@ -272,29 +279,6 @@ def llama3_debugmodel_hf_checkpoint_load() -> Trainer.Config:
     )
     config.checkpointer.initial_load_model_only = True
     config.checkpointer.initial_load_in_hf = True
-    return config
-
-
-def llama3_debugmodel_last_save_model_only_bf16() -> Trainer.Config:
-    config = llama3_debugmodel_full_checkpoint_save()
-    config.checkpointer.last_save_model_only = True
-    config.checkpointer.export_dtype = "bfloat16"
-    return config
-
-
-def llama3_debugmodel_pp2_1f1b() -> Trainer.Config:
-    """PP-only, so it leaves SPMD type checking off.
-
-    Type checking needs at least one SPMD axis greater than 1; collapsing
-    every dense SPMD axis to size 1 trips DTensor's rejection of a Shard
-    placement on a degenerate axis.
-    """
-    config = llama3_debugmodel(seq_len=2048)
-    config.parallelism.pipeline_parallel_degree = 2
-    config.parallelism.num_pp_microbatches = 8
-    config.parallelism.pipeline_parallel_schedule = "1F1B"
-    config.parallelism.data_parallel_shard_degree = 1
-    config.training.num_tokens_per_microbatch_per_dp_rank = 2048
     return config
 
 
@@ -403,7 +387,12 @@ def llama3_debugmodel_fsdp2_tp2_pp2_load() -> Trainer.Config:
 
 
 def llama3_debugmodel_pp4_interleaved_1f1b() -> Trainer.Config:
-    """PP-only; see ``llama3_debugmodel_pp2_1f1b`` for why type checking is off."""
+    """PP-only, so it leaves SPMD type checking off.
+
+    Type checking needs at least one SPMD axis greater than 1; collapsing
+    every dense SPMD axis to size 1 trips DTensor's rejection of a Shard
+    placement on a degenerate axis.
+    """
     config = llama3_debugmodel(seq_len=2048)
     config.parallelism.pipeline_parallel_degree = 4
     config.parallelism.num_pp_microbatches = 8
@@ -599,12 +588,6 @@ def llama3_debugmodel_hsdp2x2_cp2() -> Trainer.Config:
     )
 
 
-def llama3_debugmodel_fsdp2_tp2_cp2() -> Trainer.Config:
-    config = llama3_debugmodel_fsdp2_cp2()
-    config.parallelism.tensor_parallel_degree = 2
-    return config
-
-
 def llama3_debugmodel_fsdp_reshard_always() -> Trainer.Config:
     config = llama3_debugmodel(seq_len=2048)
     _set_spmd_typechecking(config, typechecking=True)
@@ -711,24 +694,6 @@ def llama3_debugmodel_validation_tp2_cp2_pp2() -> Trainer.Config:
             )
         ],
     )
-
-
-def llama3_debugmodel_fused_swiglu_tp2() -> Trainer.Config:
-    config = llama3_debugmodel(seq_len=2048)
-    _set_spmd_typechecking(config, typechecking=True)
-    config.override.imports = ["torchtitan_recipes.overrides.fused_swiglu.fused_swiglu"]
-    config.parallelism.tensor_parallel_degree = 2
-    return config
-
-
-def llama3_debugmodel_higher_precision_rms_norm_tp2() -> Trainer.Config:
-    config = llama3_debugmodel(seq_len=2048)
-    _set_spmd_typechecking(config, typechecking=True)
-    config.override.imports = [
-        "torchtitan_recipes.overrides.higher_precision_rms_norm.higher_precision_rms_norm"
-    ]
-    config.parallelism.tensor_parallel_degree = 2
-    return config
 
 
 def qwen3_debugmodel_higher_precision_rms_norm_tp2() -> Trainer.Config:
@@ -870,11 +835,12 @@ def build_features_test_list() -> list[IntegrationTestDefinition]:
         ),
         IntegrationTestDefinition(
             configs=[
-                llama3_debugmodel_tp2,
+                llama3_debugmodel_tp2_fused_swiglu_higher_precision_rms_norm,
                 llama3_debugmodel_ce_loss_tp2,
             ],
             test_descr=(
-                "2D eager (ChunkedLossWrapper + standard CE loss with TP+loss_parallel)"
+                "2D eager (ChunkedLossWrapper with fused SwiGLU and higher-precision "
+                "RMSNorm overrides + standard CE loss with TP+loss_parallel)"
             ),
             test_name="2d_eager",
         ),
@@ -888,7 +854,10 @@ def build_features_test_list() -> list[IntegrationTestDefinition]:
                 llama3_debugmodel_full_checkpoint_save,
                 llama3_debugmodel_full_checkpoint_load,
             ],
-            test_descr="Checkpoint Integration Test - Save Load Full Checkpoint",
+            test_descr=(
+                "Checkpoint Integration Test - Save Load Full Checkpoint, "
+                "then export model only in bf16"
+            ),
             test_name="full_checkpoint",
             use_real_pg=True,
         ),
@@ -902,19 +871,6 @@ def build_features_test_list() -> list[IntegrationTestDefinition]:
                 "HF definition and format"
             ),
             test_name="model_only_hf_checkpoint",
-            use_real_pg=True,
-        ),
-        IntegrationTestDefinition(
-            configs=[llama3_debugmodel_last_save_model_only_bf16],
-            test_descr="Checkpoint Integration Test - Save Model Only bf16",
-            test_name="last_save_model_only_bf16",
-            use_real_pg=True,
-        ),
-        IntegrationTestDefinition(
-            configs=[llama3_debugmodel_pp2_1f1b],
-            test_descr="PP 1D test 1F1B",
-            test_name="pp_1f1b",
-            ngpu=2,
             use_real_pg=True,
         ),
         IntegrationTestDefinition(
@@ -1017,12 +973,6 @@ def build_features_test_list() -> list[IntegrationTestDefinition]:
             ngpu=4,
         ),
         IntegrationTestDefinition(
-            configs=[llama3_debugmodel_hsdp2x2],
-            test_descr="HSDP",
-            test_name="hsdp",
-            ngpu=4,
-        ),
-        IntegrationTestDefinition(
             configs=[llama3_debugmodel_cp4],
             test_descr="KV-all-gather CP with Flex attention",
             test_name="cp",
@@ -1033,12 +983,6 @@ def build_features_test_list() -> list[IntegrationTestDefinition]:
             test_descr="HSDP+TP",
             test_name="hsdp+tp",
             ngpu=8,
-        ),
-        IntegrationTestDefinition(
-            configs=[llama3_debugmodel_fsdp2_cp2],
-            test_descr="FSDP+CP",
-            test_name="fsdp+cp",
-            ngpu=4,
         ),
         IntegrationTestDefinition(
             configs=[llama3_debugmodel_ulysses_cp2],
@@ -1082,12 +1026,6 @@ def build_features_test_list() -> list[IntegrationTestDefinition]:
             configs=[llama3_debugmodel_hsdp2x2_cp2],
             test_descr="HSDP+CP (with dp_shard)",
             test_name="hsdp+cp_with_dp_shard",
-            ngpu=8,
-        ),
-        IntegrationTestDefinition(
-            configs=[llama3_debugmodel_fsdp2_tp2_cp2],
-            test_descr="FSDP+TP+CP",
-            test_name="fsdp+tp+cp",
             ngpu=8,
         ),
         IntegrationTestDefinition(
@@ -1136,18 +1074,6 @@ def build_features_test_list() -> list[IntegrationTestDefinition]:
             test_name="validation_tp_cp_pp",
             ngpu=8,
             use_real_pg=True,
-        ),
-        IntegrationTestDefinition(
-            configs=[llama3_debugmodel_fused_swiglu_tp2],
-            test_descr="Override: use Triton SwiGLU activation (FSDP2 + TP2)",
-            test_name="override_fused_swiglu",
-            ngpu=4,
-        ),
-        IntegrationTestDefinition(
-            configs=[llama3_debugmodel_higher_precision_rms_norm_tp2],
-            test_descr="Override: use higher-precision RMSNorm (FSDP2 + TP2)",
-            test_name="override_higher_precision_rms_norm",
-            ngpu=4,
         ),
         IntegrationTestDefinition(
             configs=[qwen3_debugmodel_higher_precision_rms_norm_tp2],
