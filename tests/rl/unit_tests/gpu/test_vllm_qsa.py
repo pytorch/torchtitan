@@ -18,6 +18,7 @@ pytest.importorskip(
     reason="Paged QSA tests require the Attention Gym decode indexer",
 )
 
+from torchtitan.components.data.multimodal.mrope import get_mrope_positions
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.qwen3_8_flash_next import build_model_config
 from torchtitan.models.qwen3_8_flash_next.attention import QSAIndexMetadata
@@ -34,7 +35,10 @@ def make_cache(monkeypatch):
     config = SimpleNamespace(
         cache_config=SimpleNamespace(cache_dtype="auto", block_size=16),
         model_config=SimpleNamespace(
-            dtype=torch.bfloat16, enforce_eager=False, max_model_len=64
+            dtype=torch.bfloat16,
+            enforce_eager=False,
+            max_model_len=64,
+            uses_mrope=False,
         ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=64, max_num_seqs=4),
         num_speculative_tokens=0,
@@ -148,9 +152,17 @@ def test_paged_qsa_mixed_queries_tail_and_padding(make_cache):
     assert torch.count_nonzero(output[11:]) == 0
 
 
-def test_indexer_completed_blocks_across_prefill_and_decode(make_cache):
-    """Chunked cache pooling and selected blocks must match the trainer."""
+@pytest.mark.parametrize("mrope", [False, True], ids=["1d", "mrope"])
+def test_indexer_completed_blocks_across_prefill_and_decode(make_cache, mrope):
+    """Chunked cache pooling and selected blocks must match the trainer.
+
+    With M-RoPE (image prompts) a completed block's key rotates at its first token's 3D
+    position. Here an image's placeholders take positions 5-12, so the block of
+    positions 12-15 starts on an image token that an earlier step held, and the ring
+    must return its position.
+    """
     torch.manual_seed(42)
+    qsa.get_current_vllm_config().model_config.uses_mrope = mrope
     config = (
         build_model_config("debugmodel", seq_len=64, parallelism=ParallelismConfig())
         .layers[3]
@@ -179,11 +191,20 @@ def test_indexer_completed_blocks_across_prefill_and_decode(make_cache):
             :, :, :4
         ]
     )
+    # M-RoPE positions take three int32 coordinates, two 16-bit lanes each, in a
+    # value as wide as the key.
+    ring_width = config.head_dim * (2 if mrope else 1)
     indexer.raw_cache.bind_kv_cache(
-        torch.randn(2, 1, 16, config.head_dim, device="cuda", dtype=torch.bfloat16)[
-            :, :, :4
-        ]
+        torch.randn(2, 1, 16, ring_width, device="cuda", dtype=torch.bfloat16)[:, :, :4]
     )
+    step_lengths = (3, 1, 9, 6, 1)
+    total_length = sum(step_lengths)
+    if mrope:
+        # A 1 x 2 x 4 grid of merged patches at token 5: positions 5-12 are image tokens.
+        rope_positions = get_mrope_positions(total_length, [(5, (1, 2, 4))]).cuda()
+        assert rope_positions[12].tolist() == [5, 6, 8]
+    else:
+        rope_positions = torch.arange(total_length, device="cuda")
     context = qsa.get_forward_context().attn_metadata
     candidate_builder = _metadata_builder(indexer.cache)
     raw_builder = _metadata_builder(indexer.raw_cache)
@@ -191,11 +212,13 @@ def test_indexer_completed_blocks_across_prefill_and_decode(make_cache):
     inputs = []
     offset = 0
     block_table = torch.tensor([[2, 1]], device="cuda", dtype=torch.int32)
-    for length in (3, 1, 9, 6, 1):
-        positions = torch.cat(
+    for length in step_lengths:
+        positions = torch.arange(offset, offset + length, device="cuda")
+        # vLLM pads the step with a row at position 0.
+        step_rope_positions = torch.cat(
             (
-                torch.arange(offset, offset + length, device="cuda"),
-                torch.zeros(1, device="cuda", dtype=torch.int64),
+                rope_positions[offset : offset + length],
+                torch.zeros_like(rope_positions[:1]),
             )
         )
         x = torch.randn(
@@ -208,10 +231,7 @@ def test_indexer_completed_blocks_across_prefill_and_decode(make_cache):
         raw_keys.append(indexer.index_qk_proj(x)[:length, -config.head_dim :])
         common = _common_metadata(
             block_table=block_table,
-            slot_mapping=(
-                block_table[0, positions[:length] // 16].long() * 16
-                + positions[:length] % 16
-            ),
+            slot_mapping=(block_table[0, positions // 16].long() * 16 + positions % 16),
             query_start_loc=torch.tensor([0, length], device="cuda", dtype=torch.int32),
             seq_lens=torch.tensor([offset + length], device="cuda", dtype=torch.int32),
             num_tokens=length,
@@ -220,7 +240,7 @@ def test_indexer_completed_blocks_across_prefill_and_decode(make_cache):
         context[indexer.cache.prefix] = metadata
         common.block_table_tensor = torch.ones(1, 1, device="cuda", dtype=torch.int32)
         context[indexer.raw_cache.prefix] = raw_builder.build(0, common)
-        selected, _ = indexer(x, positions=positions)
+        selected, _ = indexer(x, positions=step_rope_positions)
         offset += length
         count = offset // 4
         if count:
@@ -233,7 +253,7 @@ def test_indexer_completed_blocks_across_prefill_and_decode(make_cache):
             )
             expected = indexer._rotate(
                 indexer.k_layernorm(pooled)[:, None],
-                torch.arange(count, device="cuda") * 4,
+                rope_positions[torch.arange(count, device="cuda") * 4],
             )[:, 0]
             (cache,) = indexer.cache.views()
             blocks = torch.arange(count, device="cuda")
@@ -242,7 +262,7 @@ def test_indexer_completed_blocks_across_prefill_and_decode(make_cache):
         prefix_positions = torch.arange(offset, device="cuda")
         token_indices, _ = trainer_indexer(
             torch.cat(inputs),
-            positions=prefix_positions,
+            positions=rope_positions[:offset],
             metadata=QSAIndexMetadata.from_inputs(
                 prefix_positions,
                 padding_mask_T=None,

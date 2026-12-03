@@ -30,6 +30,7 @@ from torchtitan.rl.generator.vllm.attention.linear_attention import (
     LinearAttentionExecutionPath,
     TorchTitanLinearAttentionMetadata,
 )
+from torchtitan.rl.generator.vllm.attention.qsa import QSAPagedMetadata
 from torchtitan.rl.generator.vllm.attention.query_positions import vllm_query_requests
 
 # T = packed tokens, C = residual channels, D = model dimension,
@@ -42,6 +43,10 @@ class VLLMPLELayer(PLELayer):
     @dataclass(kw_only=True, slots=True)
     class Config(PLELayer.Config):
         state_metadata_prefix: str
+        # A QSA layer's paged cache. Its step metadata gives each token's position in
+        # its request, which the GDN metadata does not carry and vLLM's positions do
+        # not give for image prompts (M-RoPE).
+        position_metadata_prefix: str
 
     def __init__(self, config: Config):
         super().__init__(config)
@@ -64,6 +69,7 @@ class VLLMPLELayer(PLELayer):
         self.window = max(self.conv_shifts())
         self.id_window = self.ple_embedding.ngram_size - 1
         self.state_metadata_prefix = config.state_metadata_prefix
+        self.position_metadata_prefix = config.position_metadata_prefix
         self._static_forward_context = (
             vllm_config.compilation_config.static_forward_context
         )
@@ -99,21 +105,29 @@ class VLLMPLELayer(PLELayer):
         x_TC,
         *,
         input_ids_T,
-        document_positions_T,
+        document_positions_T=None,
         routing=None,
         padding_mask_T=None,
     ):
+        """``document_positions_T`` is ignored: each token's position in its request
+        comes from the step metadata of ``position_metadata_prefix``."""
         attn_metadata = get_forward_context().attn_metadata
         conv_state_BWC, id_state_BI = self.conv_history_BWC, self.id_history_BI
         embedding = self.ple_embedding
         coordinates = writes = None
+        positions_T = torch.zeros_like(input_ids_T)
         if attn_metadata is None:
+            # vLLM's profiling and warmup runs: no requests, and the output is zeros.
             hashes_TN = embedding.hash_ids(
-                input_ids_T, document_positions_T=document_positions_T
+                input_ids_T, document_positions_T=positions_T
             )
         else:
             assert isinstance(attn_metadata, dict)
             assert conv_state_BWC is not None and id_state_BI is not None
+            position_metadata = attn_metadata[self.position_metadata_prefix]
+            assert isinstance(position_metadata, QSAPagedMetadata)
+            if position_metadata.seq_lens.numel():
+                positions_T = position_metadata.query_positions(input_ids_T.shape[0])[1]
             metadata = attn_metadata[self.state_metadata_prefix]
             assert isinstance(metadata, TorchTitanLinearAttentionMetadata)
             query_start_loc = metadata.non_spec_query_start_loc
@@ -121,7 +135,7 @@ class VLLMPLELayer(PLELayer):
             assert query_start_loc is not None and state_indices is not None
             hashes_TN, coordinates, writes = self._decode_hashes(
                 input_ids_T,
-                document_positions_T,
+                positions_T,
                 query_start_loc,
                 state_indices,
                 id_state_BI,
@@ -163,7 +177,7 @@ class VLLMPLELayer(PLELayer):
         output_TC, conv_rows_TC = self._decode_conv(
             gated_TC,
             normed_TC,
-            document_positions_T,
+            positions_T,
             *coordinates,
             conv_state_BWC,
             conv_rows,
