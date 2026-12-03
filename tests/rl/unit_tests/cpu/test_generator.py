@@ -952,21 +952,13 @@ def test_engine_config_reaches_engine_args(monkeypatch, tmp_path):
                 extra_engine_args={"long_prefill_token_threshold": 4096},
             ),
         ),
+        max_num_topk_logprobs=32,
     )
     assert engine_kwargs["watermark"] == 0.03
     assert engine_kwargs["long_prefill_token_threshold"] == 4096
     assert engine_kwargs["scheduling_policy"] == "priority"
-
-
-def test_max_logprobs_is_the_top_k_cap(monkeypatch, tmp_path):
-    # vLLM's KV cache sizing reserves prompt logprobs at max_logprobs per token, so it
-    # must be the requests' top-k (score centering's k), not the vocab size.
-    engine_kwargs = _build_engine_kwargs(
-        monkeypatch,
-        tmp_path,
-        Generator.Config(model=_MODEL_CONFIG),
-        max_num_topk_logprobs=32,
-    )
+    # The requests' top-k, not the vocab size: vLLM's KV cache sizing reserves prompt
+    # logprobs at max_logprobs per token.
     assert engine_kwargs["max_logprobs"] == 32
 
 
