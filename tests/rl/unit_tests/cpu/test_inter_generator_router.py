@@ -288,6 +288,37 @@ def test_a_failed_router_call_without_a_minimum_logs_its_generator_and_raises(ca
     ]
 
 
+@pytest.mark.parametrize(
+    ("min_healthy_generators", "out_of_routing", "next_generator"),
+    [(1, True, "gen1"), (None, False, "gen0")],
+    ids=["with_minimum", "without_minimum"],
+)
+def test_a_turn_released_as_unavailable_takes_its_generator_out_of_routing(
+    min_healthy_generators, out_of_routing, next_generator, caplog
+):
+    router = _router(
+        [_Actor("gen0"), _Actor("gen1")],
+        strategy=StickySessionRoutingStrategy.Config(repin_load_ratio=None),
+        min_healthy_generators=min_healthy_generators,
+    )
+    turns = [router.reserve(r, routing_session_id="s0").name for r in ("r0", "r1")]
+    assert turns == ["gen0", "gen0"]
+
+    error = RuntimeError("engine loop crashed")
+    with caplog.at_level(
+        logging.WARNING, logger="torchtitan.rl.routing.inter_generator"
+    ):
+        released = router.release_reservation("r0", unavailable_error=error)
+
+    assert released is out_of_routing
+    # The router logs the turn's error as the reason gen0 left routing.
+    assert ("RuntimeError: engine loop crashed" in caplog.text) is out_of_routing
+    # A turn released without the error, such as one cut off by a stop, reruns only if gen0 left routing.
+    assert router.release_reservation("r1") is out_of_routing
+    # The session's next turn moves off gen0 only if gen0 left routing.
+    assert _route(router, session_id="s0") == next_generator
+
+
 def test_sticky_session_rejects_non_positive_max_sessions():
     with pytest.raises(ValueError, match="max_sessions must be positive"):
         StickySessionRoutingStrategy.Config(max_sessions=0).build()

@@ -402,7 +402,8 @@ class Generator(Configurable):
         the controller attaches to the rollout turn. If the engine rejects the request
         when the engine loop admits it (e.g. a prompt that leaves no room for an
         output token), only this call raises the engine's error (with vLLM,
-        `VLLMValidationError` or `ValueError`).
+        `VLLMValidationError` or `ValueError`). Once this generator's engine loop has crashed, every
+        call raises `GeneratorUnavailableError`.
 
         Args:
             prompt: One prompt: its tokens and images, with their files' bytes (the engine
