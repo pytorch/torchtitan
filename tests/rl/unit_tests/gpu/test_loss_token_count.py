@@ -160,7 +160,7 @@ def _build_trainer(
 
 def _pack_batch(*, dp_degree: int, num_pp_microbatches: int) -> TrainerStepBatch:
     batch, _ = (
-        Batcher.Config()
+        Batcher.Config(rdma_min_tensor_bytes=None)
         .build(
             num_tokens_per_microbatch_per_dp_rank=_NUM_TOKENS_PER_MICROBATCH,
             max_context_length=_NUM_TOKENS_PER_MICROBATCH,
@@ -169,6 +169,7 @@ def _pack_batch(*, dp_degree: int, num_pp_microbatches: int) -> TrainerStepBatch
             num_pp_microbatches=num_pp_microbatches,
             pad_id=0,
             temperature=1.0,
+            num_topk_logprobs=0,
         )
         .add_training_samples(
             training_sample_group=_training_sample_group(np.random.default_rng(0))
