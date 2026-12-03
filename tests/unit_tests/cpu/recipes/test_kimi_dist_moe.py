@@ -19,6 +19,10 @@ from torchtitan_recipes.models import kimi_k3
         kimi_k3.kimi_k3_dist_moe_mxfp8_gb300_512_64k,
         kimi_k3.kimi_k3_dist_moe_mxfp8_gb300_512_256k,
         kimi_k3.kimi_k3_dist_moe_mxfp8_gb300_512_1m,
+        kimi_k3.kimi_k3_dist_moe_mxfp8_gb300_256_4k,
+        kimi_k3.kimi_k3_dist_moe_mxfp8_gb300_256_16k,
+        kimi_k3.kimi_k3_dist_moe_mxfp8_gb300_256_64k,
+        kimi_k3.kimi_k3_dist_moe_mxfp8_gb300_256_256k,
     ],
 )
 def test_full_recipe_selects_dist_moe_before_graph_validation(
