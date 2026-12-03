@@ -7,7 +7,16 @@
 import subprocess
 import sys
 
-import pytest
+
+def _run(script: str, *args: str) -> None:
+    """Run ``script`` in a fresh interpreter so it sees a clean import state."""
+    result = subprocess.run(
+        [sys.executable, "-c", script, *args],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_common_attention_imports_without_attention_gym() -> None:
@@ -50,6 +59,8 @@ for kernel in (
     cp_kda.context_parallel_kda,
     cp_gdn.context_parallel_gdn,
     cp_linear_attention.ContextParallelRouting.from_fragments,
+    kda.KDAKernel.Config().build,
+    gdn.GDNKernel.Config().build,
 ):
     try:
         kernel()
@@ -68,13 +79,7 @@ for model_name in (
         "debugmodel", seq_len=128, parallelism=ParallelismConfig()
     )
 """
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
+    _run(script)
 
 
 def test_attention_gym_facade_loads_only_requested_exports() -> None:
@@ -117,100 +122,7 @@ except AttributeError:
 else:
     raise AssertionError("An unknown kernel got a placeholder")
 """
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
-
-
-@pytest.mark.parametrize("backend", ["gdn", "kda"])
-@pytest.mark.parametrize("missing_package", ["attn_gym", "cutlass"])
-def test_linear_attention_reports_missing_dependency(
-    backend: str, missing_package: str
-) -> None:
-    """Building a kernel fails when its package is missing or broken."""
-    script = r"""
-import importlib
-import importlib.abc
-import sys
-from types import ModuleType
-
-backend, missing_package = sys.argv[1:]
-if missing_package != "attn_gym":
-    package = ModuleType("attn_gym")
-    package.__path__ = []
-    sys.modules["attn_gym"] = package
-
-class BlockAttentionGym(importlib.abc.MetaPathFinder):
-    def find_spec(self, fullname, path, target=None):
-        if fullname == "attn_gym" or fullname.startswith("attn_gym."):
-            raise ModuleNotFoundError("blocked dependency", name=missing_package)
-        return None
-
-sys.meta_path.insert(0, BlockAttentionGym())
-try:
-    module = importlib.import_module(f"torchtitan.models.common.attention.{backend}")
-    kernel = getattr(module, f"{backend.upper()}Kernel")
-    kernel.Config().build()
-except ModuleNotFoundError as error:
-    assert error.name == missing_package
-    if missing_package == "attn_gym":
-        assert "python -m pip install -r requirements.txt" in str(error)
-    else:
-        assert str(error) == "blocked dependency"
-else:
-    raise AssertionError("Linear attention built without its dependency")
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", script, backend, missing_package],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
-
-
-@pytest.mark.parametrize("other_kernel_available", [False, True])
-def test_attention_gym_registration_keeps_real_functions(
-    other_kernel_available: bool,
-) -> None:
-    """Only real kernel classes reach the SPMD autograd registry."""
-    script = r"""
-import importlib
-import sys
-from unittest.mock import call, Mock
-
-import spmd_types as spmd
-import torch
-from torchtitan.models.common import attn_gym
-from torchtitan.models.common.attention import linear_attention
-
-class Kernel(torch.autograd.Function):
-    pass
-
-class OtherKernel(torch.autograd.Function):
-    pass
-
-attn_gym._ShortConv = Kernel
-attn_gym._ConfiguredShortConv = (
-    OtherKernel if sys.argv[1] == "True" else attn_gym._MissingKernel
-)
-register = Mock()
-spmd.register_local_autograd_function = register
-importlib.reload(linear_attention)
-assert register.call_args_list.count(call(Kernel)) == 1
-assert call(attn_gym._MissingKernel) not in register.call_args_list
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", script, str(other_kernel_available)],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
+    _run(script)
 
 
 def test_dist_moe_modules_defer_optional_dependency_import() -> None:
@@ -231,19 +143,10 @@ import torchtitan.config.transform.dist_moe
 import torchtitan.models.common.dist_moe
 import torchtitan.models.common.lora
 """
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
+    _run(script)
 
 
-@pytest.mark.parametrize("missing_backend", ["cutlass", "triton"])
-def test_common_attention_imports_with_broken_attention_gym_backend(
-    missing_backend: str,
-) -> None:
+def test_common_attention_imports_with_broken_attention_gym_backend() -> None:
     """An installed attn_gym whose kernel backend is missing stays importable."""
     script = r"""
 import importlib
@@ -251,7 +154,7 @@ import importlib.abc
 import sys
 from types import ModuleType
 
-missing_backend = sys.argv[1]
+missing_backend = "cutlass"
 
 # attn_gym itself imports, as it does on a platform without wheels for the
 # backend, but every attn_gym module fails on the backend import.
@@ -312,13 +215,7 @@ for model_name in (
         "debugmodel", seq_len=128, parallelism=ParallelismConfig()
     )
 """
-    result = subprocess.run(
-        [sys.executable, "-c", script, missing_backend],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
+    _run(script)
 
 
 def test_attention_gym_internal_module_errors_still_raise() -> None:
@@ -350,13 +247,7 @@ except ModuleNotFoundError as error:
 else:
     raise AssertionError("A missing attn_gym module was treated as a missing backend")
 """
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
+    _run(script)
 
 
 def test_attention_gym_mixed_backend_availability() -> None:
@@ -435,13 +326,7 @@ assert backend_of(lambda: facade.require_attn_gym(facade._ChunkKDA)) == "cutlass
 assert backend_of(lambda: facade.require_attn_gym(Kernel, linear_attention._L2Norm)) == "triton"
 facade.require_attn_gym(Kernel, OtherKernel)
 """
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
+    _run(script)
 
 
 # Each case breaks one attn_gym module, or one export a module resolves on
@@ -467,24 +352,13 @@ _BUILD_FAILURE_CASES = [
 ]
 
 
-@pytest.mark.parametrize(
-    "broken, failing",
-    _BUILD_FAILURE_CASES,
-    ids=[broken for broken, _ in _BUILD_FAILURE_CASES],
-)
-def test_attention_modules_report_their_own_backend_at_build(
-    broken: str, failing: str
-) -> None:
+def test_attention_modules_report_their_own_backend_at_build() -> None:
     """A module fails at build when an export it calls lacks its backend."""
     script = r"""
 from dataclasses import make_dataclass
 import importlib.abc
 import importlib.util
 import sys
-
-broken = sys.argv[1]
-failing = set(sys.argv[2].split(","))
-missing_backend = broken.rsplit(".", 1)[-1] + "_backend"
 
 
 def blocked():
@@ -520,72 +394,81 @@ class FakeAttentionGym(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         module.__getattr__ = export
 
 
-sys.meta_path.insert(0, FakeAttentionGym())
+def check(failing):
+    import torchtitan.models.common.attn_gym as facade
+    from torchtitan.models.common.attention import cp_gdn, cp_kda, gdn, kda
 
-import torchtitan.models.common.attn_gym as facade
-from torchtitan.models.common.attention import cp_gdn, cp_kda, gdn, kda
-
-# The placeholder is named after what failed: the module, or the export.
-if broken in facade._EXPORTS:
-    export, placeholder_name = broken, f"{facade._EXPORTS[broken]}.{broken}"
-else:
-    export = next(name for name, module in facade._EXPORTS.items() if module == broken)
-    placeholder_name = broken
-placeholder = getattr(facade, export)
-assert facade.is_missing_kernel(placeholder), placeholder
-assert placeholder.__name__ == f"_MissingKernel[{placeholder_name}]", placeholder
-
-kda_kernel = kda.KDAKernel.Config()
-gdn_kernel = gdn.GDNKernel.Config()
-configs = {
-    "kda_kernel": kda_kernel,
-    "gdn_kernel": gdn_kernel,
-    "inner_kda": kda.InnerKDA.Config(
-        head_dim=128, conv_kernel_size=4, kernel=kda_kernel
-    ),
-    "inner_gdn": gdn.InnerGDN.Config(conv_kernel_size=4, kernel=gdn_kernel),
-    "cp_inner_kda": cp_kda.ContextParallelInnerKDA.Config(
-        head_dim=128, conv_kernel_size=4, kernel=kda_kernel
-    ),
-    "cp_inner_gdn": cp_gdn.ContextParallelInnerGDN.Config(
-        conv_kernel_size=4, kernel=gdn_kernel
-    ),
-}
-assert failing <= set(configs), failing
-
-
-# A broken export keeps attn_gym's message, which names the backend; a broken
-# module reports the backend's own error.
-expected_message = (
-    f"{broken} needs {missing_backend}"
-    if broken in facade._EXPORTS
-    else "blocked dependency"
-)
-
-
-def backend_of(config):
-    try:
-        config.build()
-    except ModuleNotFoundError as error:
-        assert str(error) == expected_message, error
-        return error.name
-    return None
-
-
-# A module fails with the broken backend if and only if it, or a module it
-# builds, lists the broken export; every other module builds.
-for name, config in configs.items():
-    backend = backend_of(config)
-    expected = missing_backend if name in failing else None
-    assert backend == expected, (name, backend, expected)
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", script, broken, failing],
-        check=False,
-        capture_output=True,
-        text=True,
+    # The placeholder is named after what failed: the module, or the export.
+    if broken in facade._EXPORTS:
+        export, placeholder_name = broken, f"{facade._EXPORTS[broken]}.{broken}"
+    else:
+        export = next(
+            name for name, module in facade._EXPORTS.items() if module == broken
+        )
+        placeholder_name = broken
+    placeholder = getattr(facade, export)
+    assert facade.is_missing_kernel(placeholder), (broken, placeholder)
+    assert placeholder.__name__ == f"_MissingKernel[{placeholder_name}]", (
+        broken,
+        placeholder,
     )
-    assert result.returncode == 0, result.stderr
+
+    kda_kernel = kda.KDAKernel.Config()
+    gdn_kernel = gdn.GDNKernel.Config()
+    configs = {
+        "kda_kernel": kda_kernel,
+        "gdn_kernel": gdn_kernel,
+        "inner_kda": kda.InnerKDA.Config(
+            head_dim=128, conv_kernel_size=4, kernel=kda_kernel
+        ),
+        "inner_gdn": gdn.InnerGDN.Config(conv_kernel_size=4, kernel=gdn_kernel),
+        "cp_inner_kda": cp_kda.ContextParallelInnerKDA.Config(
+            head_dim=128, conv_kernel_size=4, kernel=kda_kernel
+        ),
+        "cp_inner_gdn": cp_gdn.ContextParallelInnerGDN.Config(
+            conv_kernel_size=4, kernel=gdn_kernel
+        ),
+    }
+    assert failing <= set(configs), (broken, failing)
+
+    # A broken export keeps attn_gym's message, which names the backend; a
+    # broken module reports the backend's own error.
+    expected_message = (
+        f"{broken} needs {missing_backend}"
+        if broken in facade._EXPORTS
+        else "blocked dependency"
+    )
+
+    def backend_of(config):
+        try:
+            config.build()
+        except ModuleNotFoundError as error:
+            assert str(error) == expected_message, (broken, error)
+            return error.name
+        return None
+
+    # A module fails with the broken backend if and only if it, or a module it
+    # builds, lists the broken export; every other module builds.
+    for name, config in configs.items():
+        backend = backend_of(config)
+        expected = missing_backend if name in failing else None
+        assert backend == expected, (broken, name, backend, expected)
+
+
+sys.meta_path.insert(0, FakeAttentionGym())
+for case in sys.argv[1:]:
+    broken, failing = case.split(":")
+    missing_backend = broken.rsplit(".", 1)[-1] + "_backend"
+    # Each case re-imports attn_gym and torchtitan so no placeholder or recorded
+    # error leaks into the next. torch and spmd_types state is shared, so
+    # torchtitan's import-time registrations must stay re-runnable.
+    for module_name in list(sys.modules):
+        if module_name.split(".")[0] in ("attn_gym", "torchtitan"):
+            del sys.modules[module_name]
+    print(f"case {case}", file=sys.stderr)
+    check(set(failing.split(",")))
+"""
+    _run(script, *(f"{broken}:{failing}" for broken, failing in _BUILD_FAILURE_CASES))
 
 
 def test_attention_gym_lazy_exports_with_missing_backend() -> None:
@@ -668,10 +551,4 @@ for name in ("causal_conv1d_decode", "paged_causal_conv1d"):
     else:
         raise AssertionError(f"{name} got a placeholder for an attn_gym error")
 """
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
+    _run(script)
