@@ -95,6 +95,7 @@ from tests.rl.unit_tests.gpu.test_bitwise_parity import (
     kimi_k3_debug_bitwise_config,
     make_prompt_tokens,
     qwen3_5_debug_bitwise_config,
+    varlen_prefill_logits,
 )
 
 # Each class runs under its own torchrun launch (see the module docstring).
@@ -266,16 +267,26 @@ class SGLangBitwiseParityTestBase(unittest.TestCase):
             return compute_trainer_prefill_logprobs(self.model, token_ids, self.device)
 
     def _check_trainer_vs_sglang_decode(
-        self, prompt_ids: list[list[int]]
+        self, prompt_ids: list[list[int]], *, num_topk_logprobs: int = 0
     ) -> list[FinishedRequest]:
-        """Generate from ``prompt_ids`` and check the completions' logprobs against the
-        trainer's prefill of prompt and completion; return the results."""
-        results = self._generate(prompt_ids)
+        """Generate from ``prompt_ids`` and check the completions' logprobs, and with
+        ``num_topk_logprobs`` score centering's top-k logprobs, against the trainer's prefill
+        of prompt and completion; return the results."""
+        results = self._generate(prompt_ids, num_topk_logprobs=num_topk_logprobs)
         sequences = [
             prompt + result.token_ids
             for prompt, result in zip(prompt_ids, results, strict=True)
         ]
         trainer_lps = self._trainer_logprobs(sequences)
+        trainer_topk = (
+            self._trainer_topk_logprobs(
+                sequences,
+                prompt_lengths=[len(prompt) for prompt in prompt_ids],
+                topk_token_ids=[result.topk_token_ids for result in results],
+            )
+            if num_topk_logprobs
+            else None
+        )
         if dist.get_rank() == 0:
             for i, (prompt, result) in enumerate(zip(prompt_ids, results)):
                 self._assert_bitwise_equal(
@@ -283,60 +294,39 @@ class SGLangBitwiseParityTestBase(unittest.TestCase):
                     trainer_lps[i][len(prompt) - 1 :],
                     result.token_logprobs,
                 )
+                if trainer_topk is not None:
+                    self.assertEqual(
+                        result.topk_token_ids.shape,
+                        (len(result.token_ids), num_topk_logprobs),
+                    )
+                    self._assert_bitwise_equal(
+                        f"seq {i}: trainer prefill vs SGLang decode top-k",
+                        trainer_topk[i],
+                        result.topk_logprobs,
+                    )
         return results
 
     def test_trainer_vs_sglang_decode(self):
+        """SGLang's sampled-token logprobs, and score centering's top-k logprobs, equal the
+        trainer's bitwise (so score centering's coefficients are 0)."""
         # The last two requests share a prompt that no earlier test cached, like two
         # samples of a rollout group: the second must reuse the first's prompt KV.
         shared_prompt = self.prompt_ids[0][::-1]
         prompt_ids = self.prompt_ids[:-2] + [shared_prompt, shared_prompt]
-        results = self._check_trainer_vs_sglang_decode(prompt_ids)
+        results = self._check_trainer_vs_sglang_decode(
+            prompt_ids, num_topk_logprobs=self.NUM_TOPK_LOGPROBS
+        )
         if dist.get_rank() == 0:
             self.assertGreater(results[-1].metrics_inputs.num_cached_tokens, 0)
-
-    def test_trainer_vs_sglang_topk_logprobs(self):
-        """Score centering's top-k logprobs: SGLang's at decode equal the trainer's
-        ``compute_topk_logprobs`` at the same ids, so its coefficients are 0."""
-        results = self._generate(
-            self.prompt_ids, num_topk_logprobs=self.NUM_TOPK_LOGPROBS
-        )
-        sequences = [
-            prompt + result.token_ids
-            for prompt, result in zip(self.prompt_ids, results, strict=True)
-        ]
-        trainer_topk = self._trainer_topk_logprobs(
-            sequences,
-            prompt_lengths=[len(prompt) for prompt in self.prompt_ids],
-            topk_token_ids=[result.topk_token_ids for result in results],
-        )
-        if dist.get_rank() == 0:
-            for i, (result, expected) in enumerate(zip(results, trainer_topk)):
-                self.assertEqual(
-                    result.topk_token_ids.shape,
-                    (len(result.token_ids), self.NUM_TOPK_LOGPROBS),
-                )
-                self._assert_bitwise_equal(
-                    f"seq {i}: trainer prefill vs SGLang decode top-k",
-                    expected,
-                    result.topk_logprobs,
-                )
 
     def _trainer_topk_logprobs(self, sequences, *, prompt_lengths, topk_token_ids):
         """The trainer's ``compute_topk_logprobs`` of ``topk_token_ids`` at each
         completion position, from one packed prefill of ``sequences``."""
         self._before_trainer_forward(sequences)
         with self.parallelism_context.activate_spmd(), torch.no_grad():
-            packed = torch.cat(
-                [torch.tensor(ids, device=self.device) for ids in sequences]
-            )
-            positions = torch.cat(
-                [torch.arange(len(ids), device=self.device) for ids in sequences]
-            )
-            logits = self.model(
-                packed,
-                attention_metadata=self.model._get_attention_metadata(positions),
-                positions=positions,
-            )
+            input_tensors = [torch.tensor(ids, device=self.device) for ids in sequences]
+            packed = torch.cat(input_tensors)
+            logits = varlen_prefill_logits(self.model, input_tensors, self.device)
             # Position p predicts token p + 1: a completion's rows start at prompt - 1.
             packed_token_ids = torch.zeros(
                 packed.shape[0], self.NUM_TOPK_LOGPROBS, dtype=torch.int64

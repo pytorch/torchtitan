@@ -389,21 +389,24 @@ def _flex_prefill_logprobs(model, input_tensors, seq_lens, device):
     return results
 
 
-def _varlen_prefill_logprobs(model, input_tensors, seq_lens, device):
-    """Compute per-sequence logprobs using packed variable-length segments."""
+def varlen_prefill_logits(model, input_tensors, device):
+    """``[sum of lengths, V]`` logits of one packed variable-length prefill of the
+    ``input_tensors`` (one 1-D token tensor per sequence)."""
     packed_ids = torch.cat(input_tensors)
     positions = torch.cat(
-        [torch.arange(seq_len, device=device) for seq_len in seq_lens]
+        [torch.arange(ids.shape[0], device=device) for ids in input_tensors]
     )
-
     # Explicit positions avoid dynamic rope_cache[0:seqlen] slice in RoPE,
     # which can break torch.compile with symbolic shapes.
     # Hybrid models may require different metadata for each attention type.
     attention_metadata = model._get_attention_metadata(positions)
+    return model(packed_ids, attention_metadata=attention_metadata, positions=positions)
 
-    logits = model(
-        packed_ids, attention_metadata=attention_metadata, positions=positions
-    )
+
+def _varlen_prefill_logprobs(model, input_tensors, seq_lens, device):
+    """Compute per-sequence logprobs using packed variable-length segments."""
+    packed_ids = torch.cat(input_tensors)
+    logits = varlen_prefill_logits(model, input_tensors, device)
 
     # Build pre-shifted labels matching the trainer convention:
     # labels[i] = packed_ids[i+1] within each segment, IGNORE_INDEX otherwise.
