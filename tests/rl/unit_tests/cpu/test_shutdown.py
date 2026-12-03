@@ -700,8 +700,8 @@ def test_monarch_actor_system_provisions_every_role_before_spawning(monkeypatch)
     async def setup_torch_elastic_env(mesh):
         events.append(f"torch elastic {mesh}")
 
-    def spawn_owner(name, actor_class, placement):
-        events.append(f"{name} on {placement}")
+    def spawn_owner(name, actor_class, placement, *, index):
+        events.append(f"{name} {index} on {placement}")
 
     monkeypatch.setattr(monarch_system, "spawn_proc_mesh", spawn_proc_mesh)
     monkeypatch.setattr(
@@ -727,8 +727,8 @@ def test_monarch_actor_system_provisions_every_role_before_spawning(monkeypatch)
 
     assert events == [
         "gpu meshes 2+2x2 on host_meshes",
-        "generator_0_owner on placement_0",
-        "generator_1_owner on placement_1",
+        "generator_0_owner 0 on placement_0",
+        "generator_1_owner 1 on placement_1",
         "cpu procs 1",
         "cpu procs 1",
         "torch elastic trainer_mesh",

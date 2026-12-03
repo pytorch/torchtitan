@@ -58,6 +58,10 @@ class _InterGeneratorRouterActorEndpoints:
         await super().wait_engine_loop()
 
     @concurrent_endpoint
+    async def report_failure(self, index: int) -> bool:
+        return super().report_failure(index)
+
+    @concurrent_endpoint
     async def next_failed_generator(self) -> int:
         return await super().next_failed_generator()
 

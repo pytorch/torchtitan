@@ -184,6 +184,12 @@ class InterGeneratorRouter(Configurable):
             self._mark_failed(index)
         return not h.healthy
 
+    def report_failure(self, index: int) -> bool:
+        """Take generator ``index`` out of routing for a failure outside a router call, such as its process
+        dying, as ``_mark_failed`` does for the router's own calls, and return whether training goes on."""
+        # Router code calls ``_mark_failed``: on the router actor, this name is the endpoint.
+        return self._mark_failed(index)
+
     def _mark_failed(self, index: int) -> bool:
         """With ``min_healthy_generators`` set, take generator ``index`` out of routing for good. Returns
         whether enough generators stay healthy to keep training, which is never the case with None."""
