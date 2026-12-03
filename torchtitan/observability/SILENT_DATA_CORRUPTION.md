@@ -55,6 +55,11 @@ gradient return to `None`. The step's first call starts with `None` gradients,
 so it copies nothing; each later checked call holds one copy of this rank's
 gradients while it runs.
 
+Register module-owned tensors that accumulate across microbatches, for example
+with `self.register_buffer("pending_grad", None, persistent=False)`. Replay can
+then restore the accumulator before each execution and check its final value.
+A plain attribute would accumulate the same gradients again on every replay.
+
 Eager execution, `torch.compile`, accelerator graphs, symmetric-memory FSDP,
 distributed GEMM, async TP, DeepEP v2, and HybridEP can
 participate in replay. GraphTrainer uses the same replay boundary. Execution
@@ -70,9 +75,10 @@ replays, a graph replay is checked against an eager first execution, and no CI
 config has checked that yet. Also, a forward that replaces a registered buffer
 would keep writing to the buffer its graph captured, not the restored one.
 
-Replay currently uses the existing XOR-based `torch.hash_tensor` mode. This
-checksum is order-insensitive, so permutations and some repeated-value
-corruptions can collide today.
+Tensors with the `torch.sparse_coo` layout are coalesced before their indices and
+values are hashed separately, without a dense copy. Both layouts use the
+XOR-based `torch.hash_tensor` mode, so permutations and some repeated-value
+corruptions can collide.
 
 ## Failure reporting
 

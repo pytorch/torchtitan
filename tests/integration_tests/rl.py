@@ -22,10 +22,10 @@ from torchtitan_recipes.tests.rl.alphabet_sort import (
     rl_grpo_fsdp2_gen_tp2_no_compile,
     rl_grpo_kimi_k3_debug_batch_invariant,
     rl_grpo_moe_debug_dist_moe_tp2_ep4,
-    rl_grpo_moe_debug_tp4_ep4,
     rl_grpo_moe_debug_tp4_ep4_batch_invariant,
     rl_grpo_pp2_interleaved1f1b_fsdp2_gen_tp2,
     rl_grpo_qwen3_5_debug_tp2_batch_invariant,
+    rl_grpo_qwen3_8_flash_next_debug,
 )
 
 from tests.integration_tests import IntegrationTestDefinition
@@ -70,12 +70,6 @@ def build_rl_test_list() -> list[IntegrationTestDefinition]:
             ngpu=8,
         ),
         _rl_test(
-            configs=[rl_grpo_moe_debug_tp4_ep4],
-            test_descr="RL GRPO GPT-OSS MoE varlen TP=4 EP=4",
-            test_name="rl_grpo_moe_debug_tp4_ep4",
-            ngpu=8,
-        ),
-        _rl_test(
             # Two runs sharing the same dump_folder, with different parallelism
             # to exercise resharding on resume:
             #   run 1: trainer DP=2 (TP=1) + 2 generators (TP=2); train 2 steps,
@@ -83,10 +77,11 @@ def build_rl_test_list() -> list[IntegrationTestDefinition]:
             #   run 2: trainer TP=2 (DP=1) + 1 generator (TP=4); resume from the
             #          step-2 checkpoint and train through step 4.
             # This covers (1) trainer DCP checkpoint resharding (DP->TP),
-            # (2) trainer->generator TorchStore resharding, and (3) the
-            # multi-generator vs single-generator paths. The second run errors
-            # if resume is broken. lr_scheduler.total_steps is pinned so the LR
-            # is identical across save/load.
+            # (2) trainer->generator resharding with ModelStateDictTransport
+            # (run 1) and TorchStore (run 2), and (3) the multi-generator vs
+            # single-generator paths. The second run errors if resume is
+            # broken. lr_scheduler.total_steps is pinned so the LR is identical
+            # across save/load.
             configs=[rl_grpo_checkpoint_save, rl_grpo_checkpoint_resume],
             test_descr="RL GRPO checkpoint save + resume (resharding)",
             test_name="rl_grpo_checkpoint_resume",
@@ -114,7 +109,7 @@ def build_rl_test_list() -> list[IntegrationTestDefinition]:
 
 
 def build_h100_rl_test_list() -> list[IntegrationTestDefinition]:
-    """Build RL integration tests for Attention Gym KDA and vLLM's native MLA, which require SM90+."""
+    """Build RL integration tests for Attention Gym KDA and MLA decode, which require SM90+."""
     return [
         _rl_test(
             configs=[rl_grpo_kimi_k3_debug_batch_invariant],
@@ -132,8 +127,21 @@ def build_h100_rl_test_list() -> list[IntegrationTestDefinition]:
 
 
 def build_b200_rl_test_list() -> list[IntegrationTestDefinition]:
-    """Build the B200 RL integration tests: the H100 tests, plus Dist-MoE, which requires SM100+."""
+    """Build the B200 RL integration tests: the H100 tests, plus tests that require SM100+."""
     return build_h100_rl_test_list() + [
+        # TODO: Add rl_grpo_moe_debug_tp4_ep4 (GPT-OSS MoE varlen TP=4 EP=4)
+        # here after a first B200 run; it has not run there yet. GPT-OSS sinks
+        # backpropagate through the varlen lse, which needs FA4 (SM100) and
+        # pytorch/pytorch#206398, and RL's environment now has both.
+        _rl_test(
+            configs=[rl_grpo_qwen3_8_flash_next_debug],
+            test_descr=(
+                "RL GRPO Flash-Next FSDP2 trainer + TP2/EP2 generator "
+                "with compressed QSA and cached PLE decode graphs"
+            ),
+            test_name="rl_grpo_qwen3_8_flash_next_debug",
+            ngpu=4,
+        ),
         _rl_test(
             configs=[rl_grpo_moe_debug_dist_moe_tp2_ep4],
             test_descr=(

@@ -287,11 +287,11 @@ def test_ft_logs_loss_over_the_loss_tokens_of_every_replica(monkeypatch, dp_cp_e
 
     # Both active replicas hold this replica's values.
     def replica_sum(x, mesh=None, extra_pg=None):
-        return float(x) * (2 if extra_pg is replicate_pg else 1)
+        return x * (2 if extra_pg is replicate_pg else 1)
 
-    monkeypatch.setattr(ft.dist_utils, "dist_sum", replica_sum)
+    monkeypatch.setattr(ft.dist_utils, "dist_sum_tensor", replica_sum)
     monkeypatch.setattr(
-        ft.dist_utils, "dist_max", lambda x, mesh=None, extra_pg=None: float(x)
+        ft.dist_utils, "dist_max_tensor", lambda x, mesh=None, extra_pg=None: x
     )
     monkeypatch.setattr(
         aux_loss,
@@ -313,7 +313,16 @@ def test_ft_logs_loss_over_the_loss_tokens_of_every_replica(monkeypatch, dp_cp_e
             "padding_mask": torch.zeros(4, dtype=torch.bool),
         },
     )
+    # The previous step's ft_pg all-reduces must finish before zero_grad in
+    # forward_backward starts the next quorum.
+    call_order = Mock()
+    call_order.attach_mock(trainer.metrics_processor.flush, "flush")
+    call_order.attach_mock(engine.forward_backward, "forward_backward")
     ft.FaultTolerantTrainer.train_step(trainer, iter([microbatch]))
+    assert [name for name, _, _ in call_order.mock_calls] == [
+        "flush",
+        "forward_backward",
+    ]
 
     engine.forward_backward.assert_called_once()
     forward_backward_args = engine.forward_backward.call_args.kwargs
@@ -326,12 +335,12 @@ def test_ft_logs_loss_over_the_loss_tokens_of_every_replica(monkeypatch, dp_cp_e
     torch.testing.assert_close(
         forward_backward_args["aux_loss_denominators"], torch.tensor([1.0])
     )
-    trainer.metrics_processor.log.assert_called_once()
-    log_call = trainer.metrics_processor.log.call_args
+    trainer.metrics_processor.log_async.assert_called_once()
+    log_call = trainer.metrics_processor.log_async.call_args
     _, logged_loss, logged_max_loss, _ = log_call.args
     # Both replicas' loss sums over both replicas' loss tokens: (8 + 8) / 8.
     assert logged_loss == 2.0
-    # The max over ranks of each rank's sum over its own loss tokens: 8 / 4.
+    # The max over DP ranks of each DP rank's sum over its own loss tokens: 8 / 4.
     assert logged_max_loss == 2.0
     # The aux value sums over the same replicas as the count: (3 + 3) / 8.
     assert log_call.kwargs["extra_metrics"]["load_balance/mean"] == 0.75
@@ -349,7 +358,8 @@ def test_ft_averages_logged_flops_by_active_replica_count(
     loss_mesh = SimpleNamespace(size=lambda: dp_degree * cp_degree)
     dp_mesh = SimpleNamespace(size=lambda: dp_degree) if dp_degree > 1 else None
     ft_pg = Mock(size=lambda: 2) if use_ft_pg else None
-    meshes = {"dp": dp_mesh, "loss": loss_mesh}
+    cp_mesh = SimpleNamespace()
+    meshes = {"dp": dp_mesh, "cp": cp_mesh, "loss": loss_mesh}
     engine = Mock(
         spec=ft.FaultTolerantTrainingEngine,
         config=Mock(training=Mock(disable_accelerator_graphs=True)),
@@ -390,22 +400,39 @@ def test_ft_averages_logged_flops_by_active_replica_count(
         num_pp_microbatches=1,
     )
     # When enabled, the FT group has two active replicas, despite group_size=4.
+    logged_sums = [
+        torch.tensor(4.0),
+        torch.tensor(8),
+        torch.tensor(400.0 * dp_degree * (2 if use_ft_pg else 1), dtype=torch.float64),
+    ]
+
+    def dist_sum_tensor(value, mesh, *ft_pg):
+        # The DP rank's loss sums over CP first; logged values take the mesh and ft_pg.
+        if mesh is cp_mesh:
+            return value * cp_degree
+        return logged_sums.pop(0)
+
     monkeypatch.setattr(
-        ft.dist_utils,
-        "dist_sum",
-        Mock(side_effect=[4.0, 8, 400 * dp_degree * (2 if use_ft_pg else 1)]),
+        ft.dist_utils, "dist_sum_tensor", Mock(side_effect=dist_sum_tensor)
     )
-    monkeypatch.setattr(ft.dist_utils, "dist_max", Mock(return_value=2.0))
+    monkeypatch.setattr(
+        ft.dist_utils, "dist_max_tensor", Mock(return_value=torch.tensor(2.0))
+    )
     monkeypatch.setattr(ft, "collect_aux_loss_metrics", Mock(return_value={}))
 
     ft.FaultTolerantTrainer.train_step(trainer, iter([SimpleNamespace()]))
 
-    assert trainer.metrics_processor.log.call_args.kwargs["num_flops"] == 400
+    assert trainer.metrics_processor.log_async.call_args.kwargs["num_flops"] == 400
     reduces_flops = dp_degree > 1 or use_ft_pg
+    logged_sum_calls = [
+        call.args
+        for call in ft.dist_utils.dist_sum_tensor.call_args_list
+        if len(call.args) == 3
+    ]
     # The loss sum and the seen tokens, then the FLOPs over the DP mesh and the FT group.
-    assert ft.dist_utils.dist_sum.call_count == 2 + reduces_flops
+    assert len(logged_sum_calls) == 2 + reduces_flops
     if reduces_flops:
-        _, reduced_mesh, reduced_ft_pg = ft.dist_utils.dist_sum.call_args.args
+        _, reduced_mesh, reduced_ft_pg = logged_sum_calls[-1]
         assert reduced_mesh is dp_mesh
         assert reduced_ft_pg is ft_pg
 

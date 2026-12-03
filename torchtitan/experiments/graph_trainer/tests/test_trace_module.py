@@ -66,8 +66,10 @@ def make_train_step(model, loss_fn, *, fwd_kwargs=None):
 def create_model(config_cls, model_config, device="cuda", dtype=torch.float32):
     # make_fx traces the backward, which cannot add into weight.grad in place.
     disable_inplace_wgrad_accum(model_config)
-    model = config_cls(model_config)
-    model.to(device=device, dtype=dtype)
+    with torch.device("meta"):
+        model = config_cls(model_config)
+    model.to(dtype=dtype)
+    model.to_empty(device=device)
     with torch.no_grad():
         model.init_states(buffer_device=torch.device(device))
     return model
@@ -976,8 +978,8 @@ class TestTraceModule(unittest.TestCase):
         train_step = make_train_step(model_ref, loss_fn)
         traced = minimal_fx_tracer(train_step, module=model_ref)(tokens, labels)
 
-        opt_ref = torch.optim.Adam(model_ref.parameters(), lr=self.LR)
-        opt_copy = torch.optim.Adam(model_test.parameters(), lr=self.LR)
+        opt_ref = torch.optim.Adam(model_ref.parameters(), lr=self.LR, foreach=True)
+        opt_copy = torch.optim.Adam(model_test.parameters(), lr=self.LR, foreach=True)
 
         for step in range(1, self.NUM_STEPS + 1):
             logits_ref = model_ref(tokens)
@@ -1032,7 +1034,7 @@ class TestTraceModule(unittest.TestCase):
 
     def test_optimizer_passed_without_module_raises(self):
         model = SimpleMLP().to(device=self.DEVICE, dtype=self.DTYPE)
-        opt = torch.optim.Adam(model.parameters())
+        opt = torch.optim.Adam(model.parameters(), foreach=True)
         with self.assertRaises(ValueError, msg="optimizer"):
             minimal_fx_tracer(lambda: None, optimizer=opt)
 
@@ -1297,7 +1299,8 @@ class TestReparametrizeOptimizer(unittest.TestCase):
         weights = [p for n, p in module.named_parameters() if n.endswith("weight")]
         biases = [p for n, p in module.named_parameters() if n.endswith("bias")]
         optimizer = torch.optim.AdamW(
-            [{"params": weights, "lr": 0.1}, {"params": biases, "lr": 0.01}]
+            [{"params": weights, "lr": 0.1}, {"params": biases, "lr": 0.01}],
+            foreach=True,
         )
 
         x = torch.randn(2, 3)
@@ -1744,8 +1747,8 @@ class TestTraceModels(unittest.TestCase):
         if use_regional_inductor:
             _apply_regional_inductor(traced)
 
-        opt_ref = torch.optim.Adam(model_ref.parameters(), lr=lr)
-        opt_copy = torch.optim.Adam(model_test.parameters(), lr=lr)
+        opt_ref = torch.optim.Adam(model_ref.parameters(), lr=lr, foreach=True)
+        opt_copy = torch.optim.Adam(model_test.parameters(), lr=lr, foreach=True)
 
         for step in range(1, num_steps + 1):
             logits_ref = model_ref(*fwd_args, **fwd_kwargs)
@@ -1927,11 +1930,7 @@ class TestTraceModels(unittest.TestCase):
                     qk_nope_head_dim=qk_nope_head_dim,
                     qk_rope_head_dim=rope_dim,
                     v_head_dim=v_head_dim,
-                    rope=ComplexRoPE.Config(
-                        dim=rope_dim,
-                        max_context_length=seq_len,
-                        scaling="none",
-                    ),
+                    rope=ComplexRoPE.Config(dim=rope_dim, max_context_length=seq_len),
                     q_norm=RMSNorm.Config(normalized_shape=1),
                     kv_norm=RMSNorm.Config(normalized_shape=kv_lora_rank),
                     wq=Linear.Config(
@@ -1961,16 +1960,21 @@ class TestTraceModels(unittest.TestCase):
                 self.proj = nn.Linear(dim, vocab_size)
 
             def init_states(self, buffer_device=None):
-                self.attn.rope._init_self_buffers(
+                self.embed.reset_parameters()
+                self.attn.init_states(
                     buffer_device=buffer_device or torch.device("cuda")
                 )
+                self.proj.reset_parameters()
 
             def forward(self, tokens, block_mask):
                 x = self.embed(tokens)
                 x = self.attn(x, block_mask)
                 return self.proj(x)
 
-        model = TinyFlexMLA().to(device=self.DEVICE, dtype=self.DTYPE)
+        with torch.device("meta"):
+            model = TinyFlexMLA()
+        model.to(dtype=self.DTYPE)
+        model.to_empty(device=self.DEVICE)
         with torch.no_grad():
             model.init_states(buffer_device=torch.device(self.DEVICE))
 
@@ -2017,38 +2021,6 @@ class TestTraceModels(unittest.TestCase):
                     custom,
                     f"{node.name} missing compile_with_inductor annotation",
                 )
-
-    # TODO: Fix scatter() dtype mismatch — scatter_add expects self.dtype == src.dtype
-    # but GptOss produces mismatched dtypes during tracing.
-    @unittest.skip("scatter(): Expected self.dtype to be equal to src.dtype")
-    def test_gpt_oss(self):
-        from torchtitan.models.gpt_oss import MODEL_FLAVORS
-        from torchtitan.models.gpt_oss.model import GptOssModel
-
-        build_config, max_context_length = MODEL_FLAVORS["debugmodel"]
-        config = build_config(
-            attn_backend="flex",
-            seq_len=max_context_length,
-            parallelism=ParallelismConfig(),
-        )
-        vocab_size = config.vocab_size
-        model_ref = create_model(GptOssModel, config, self.DEVICE, self.DTYPE)
-        model_test = create_model(GptOssModel, config, self.DEVICE, self.DTYPE)
-        model_test.load_state_dict(model_ref.state_dict())
-        num_tokens = self.BATCH_SIZE * self.SEQ_LEN
-        tokens = torch.randint(0, vocab_size, (num_tokens,), device=self.DEVICE)
-        labels = torch.randint(0, vocab_size, (num_tokens,), device=self.DEVICE)
-        positions = torch.arange(num_tokens, device=self.DEVICE)
-        attention_metadata = model_ref._get_attention_metadata(positions)
-        self._run_bitwise_test(
-            model_ref,
-            model_test,
-            (tokens, positions, attention_metadata),
-            labels,
-            use_regional_inductor=True,
-            num_steps=self.NUM_STEPS,
-            lr=self.LR,
-        )
 
     def test_flex_attention_annotations(self):
         from torchtitan.experiments.graph_trainer.common_utils import (
@@ -2198,8 +2170,8 @@ class TestTraceFSDP(FSDPTest):
         if use_regional_inductor:
             _apply_regional_inductor(traced)
 
-        opt_ref = torch.optim.Adam(model_ref.parameters(), lr=1e-3)
-        opt_copy = torch.optim.Adam(model_test.parameters(), lr=1e-3)
+        opt_ref = torch.optim.Adam(model_ref.parameters(), lr=1e-3, foreach=True)
+        opt_copy = torch.optim.Adam(model_test.parameters(), lr=1e-3, foreach=True)
 
         for step in range(1, 6):
             logits_ref = model_ref(*fwd_args, **fwd_kwargs)
@@ -2274,25 +2246,6 @@ class TestTraceFSDP(FSDPTest):
             use_regional_inductor=True,
             dtype=torch.bfloat16,
             fwd_kwargs={"aux_loss_denominators": torch.tensor([256.0], device="cuda")},
-        )
-
-    # TODO: Fix scatter() dtype mismatch — same root cause as TestTraceModels.test_gpt_oss.
-    @unittest.skip("scatter(): Expected self.dtype to be equal to src.dtype")
-    def test_gpt_oss_fsdp(self):
-        from torchtitan.models.gpt_oss import MODEL_FLAVORS
-        from torchtitan.models.gpt_oss.model import GptOssModel
-
-        build_config, max_context_length = MODEL_FLAVORS["debugmodel"]
-        config = build_config(
-            attn_backend="flex",
-            seq_len=max_context_length,
-            parallelism=ParallelismConfig(),
-        )
-        self._run_fsdp_model_test(
-            GptOssModel,
-            config,
-            use_attention_metadata=True,
-            use_regional_inductor=True,
         )
 
 

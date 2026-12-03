@@ -13,7 +13,6 @@ from datetime import timedelta
 from typing import Any
 
 import torch
-from torch.distributed.elastic.multiprocessing.errors import record
 
 from torchtitan.components.checkpointer import DATALOADER
 from torchtitan.components.data.loader import DataloaderExhaustedError
@@ -176,7 +175,6 @@ class FaultTolerantTrainer(Configurable):
 
     engine: FaultTolerantTrainingEngine
 
-    @record
     def __init__(self, config: Config):
         self.config = config
         config.model = copy.deepcopy(config.model)
@@ -211,6 +209,11 @@ class FaultTolerantTrainer(Configurable):
             if config.tokenizer is not None
             else None
         )
+        self.vision_processor = (
+            config.vision_processor.build()
+            if config.vision_processor is not None
+            else None
+        )
 
         num_pp_microbatches = (
             config.parallelism.num_pp_microbatches
@@ -227,6 +230,7 @@ class FaultTolerantTrainer(Configurable):
             tokenizer=self.tokenizer,
             max_context_length=config.model.max_context_length,
             num_tokens_per_microbatch=num_tokens_per_microbatch,
+            vision_processor=self.vision_processor,
         )
 
         # metrics logging (FT addition: ft_enable, ft_replica_id)
@@ -287,7 +291,8 @@ class FaultTolerantTrainer(Configurable):
         # initialize device memory monitor and get peak flops for MFU calculation
         device_memory_monitor = engine.device_memory_monitor
         gpu_peak_flops = utils.get_peak_flops(device_memory_monitor.device_name)
-        logger.info(f"Peak FLOPS used for computing MFU: {gpu_peak_flops:.3e}")
+        if gpu_peak_flops is not None:
+            logger.info(f"Peak FLOPS used for computing MFU: {gpu_peak_flops:.3e}")
         logger.info(
             f"{engine.device.type.upper()} memory usage for model: "
             f"{engine.model_device_mem_stats.max_reserved_gib:.2f}GiB"
@@ -318,6 +323,7 @@ class FaultTolerantTrainer(Configurable):
                 dp_world_size=dp_degree,
                 dp_rank=dp_rank,
                 tokenizer=self.tokenizer,
+                vision_processor=self.vision_processor,
                 parallelism_context=parallelism_context,
                 loss_fn=engine.loss_fn,
                 metrics_processor=self.metrics_processor,
@@ -381,6 +387,11 @@ class FaultTolerantTrainer(Configurable):
             microbatch_groups.append(
                 [next(data_iterator) for _ in range(self.num_pp_microbatches)]
             )
+        # Emit the previous logged step before forward_backward: its zero_grad
+        # starts the next quorum, which may reconfigure ft_pg, so the previous
+        # step's logging all-reduces on ft_pg must finish first.
+        self.metrics_processor.flush()
+
         # The denominators cover this replica's DP ranks only: the replicas' quorum starts inside
         # forward_backward. So each replica's auxiliary losses weigh its share of the loss tokens.
         forward_backward_result = engine.forward_backward(
@@ -396,9 +407,9 @@ class FaultTolerantTrainer(Configurable):
             return
 
         # Losses are sums; divide by the step's loss tokens (at least 1, so a
-        # step with none logs 0).
-        num_global_loss_tokens = int(engine.global_loss_token_count)
-        loss_token_divisor = max(num_global_loss_tokens, 1)
+        # step with none logs 0). The count stays on the device, so logging
+        # does not wait for the step to finish.
+        loss_token_divisor = engine.global_loss_token_count.clamp_min(1)
         loss_sum = forward_backward_result.loss
         mean_num_flops = self._local_num_flops_since_last_log
         # FT addition: use ft_manager.loss_sync_pg for extra process group
@@ -411,27 +422,32 @@ class FaultTolerantTrainer(Configurable):
             loss_mesh = parallelism_context.get_optional_mesh("loss")
 
             # global_avg_loss: the summed loss over all ranks / the step's loss tokens.
-            # global_max_loss: the max over ranks of this rank's mean loss.
-            local_avg_loss = loss_sum / max(engine.local_loss_token_count, 1)
+            # global_max_loss: the max over DP ranks of the DP rank's mean loss.
+            # local_loss_token_count counts the tokens of the whole CP group, so
+            # the DP rank's loss sum also sums over CP.
+            dp_local_loss_sum = dist_utils.dist_sum_tensor(
+                loss_sum, parallelism_context.get_optional_mesh("cp")
+            )
+            dp_local_avg_loss = dp_local_loss_sum / max(
+                engine.local_loss_token_count, 1
+            )
+            dp_mesh = parallelism_context.get_optional_mesh("dp")
             global_loss_sum, global_max_loss, global_ntokens_seen = (
-                dist_utils.dist_sum(loss_sum, loss_mesh, ft_pg),
-                dist_utils.dist_max(local_avg_loss, loss_mesh, ft_pg),
-                dist_utils.dist_sum(
-                    torch.tensor(
-                        engine.ntokens_seen,
-                        dtype=torch.int64,
-                        device=engine.device,
+                dist_utils.dist_sum_tensor(loss_sum, loss_mesh, ft_pg),
+                dist_utils.dist_max_tensor(dp_local_avg_loss, dp_mesh, ft_pg),
+                dist_utils.dist_sum_tensor(
+                    torch.tensor(engine.ntokens_seen, dtype=torch.int64).to(
+                        engine.device, non_blocking=True
                     ),
                     loss_mesh,
                     ft_pg,
                 ),
             )
             global_avg_loss = global_loss_sum / loss_token_divisor
-            dp_mesh = parallelism_context.get_optional_mesh("dp")
             if dp_mesh is not None or ft_pg is not None:
-                mean_num_flops = dist_utils.dist_sum(
-                    torch.tensor(
-                        mean_num_flops, dtype=torch.float64, device=engine.device
+                mean_num_flops = dist_utils.dist_sum_tensor(
+                    torch.tensor(mean_num_flops, dtype=torch.float64).to(
+                        engine.device, non_blocking=True
                     ),
                     dp_mesh,
                     ft_pg,
@@ -442,9 +458,7 @@ class FaultTolerantTrainer(Configurable):
             if ft_pg is not None:
                 mean_num_flops /= ft_pg.size()
         else:
-            global_avg_loss = global_max_loss = (
-                float(loss_sum.item()) / loss_token_divisor
-            )
+            global_avg_loss = global_max_loss = loss_sum / loss_token_divisor
             global_ntokens_seen = engine.ntokens_seen
 
         extra_metrics = {
@@ -452,20 +466,19 @@ class FaultTolerantTrainer(Configurable):
             "lr": lr,
             **collect_aux_loss_metrics(
                 engine.parallelism_context,
-                num_loss_tokens=num_global_loss_tokens,
+                num_loss_tokens=engine.global_loss_token_count,
                 extra_pg=ft_pg,
             ),
         }
-        self.metrics_processor.log(
+        self.metrics_processor.log_async(
             engine.num_completed_steps,
             global_avg_loss,
             global_max_loss,
-            float(grad_norm.item()),
+            grad_norm,
             extra_metrics=extra_metrics,
             num_flops=mean_num_flops,
         )
 
-    @record
     def train(self):
         config = self.config
         engine = self.engine
@@ -516,6 +529,7 @@ class FaultTolerantTrainer(Configurable):
                     self.config.validator is not None
                     and self.validator.should_validate(engine.num_completed_steps)
                 ):
+                    self.metrics_processor.flush()
                     self.validator.validate(
                         engine.model_parts, engine.num_completed_steps
                     )
@@ -530,6 +544,7 @@ class FaultTolerantTrainer(Configurable):
                         timeout=timedelta(seconds=config.comm.train_timeout_seconds),
                         parallelism_context=engine.parallelism_context,
                     )
+            self.metrics_processor.flush()
 
         if torch.distributed.get_rank() == 0:
             logger.info("Sleeping 2 seconds for other ranks to complete")

@@ -12,13 +12,14 @@ from typing import Any, TYPE_CHECKING
 import torch
 import torch.nn as nn
 
-from torchtitan.components.optim import Optim, OptimizersContainer
+from torchtitan.components.optim import Adam, AdamW, Optim, OptimizersContainer
 from torchtitan.components.optim.utils import (
     get_flat_optim_state_dict,
     init_optim_state,
 )
 
 if TYPE_CHECKING:
+    from torchtitan.distributed.parallelism_context import ParallelismContext
     from torchtitan.experiments.torchft.manager import TorchFTManager
 
 __all__ = ["TorchFTOptim", "TorchFTOptimizersContainer"]
@@ -29,18 +30,29 @@ logger = logging.getLogger(__name__)
 class TorchFTOptimizersContainer(OptimizersContainer):
     @dataclass(kw_only=True, slots=True)
     class Config(OptimizersContainer.Config):
-        pass
+        def __post_init__(self) -> None:
+            if any(
+                isinstance(optimizer, (Adam.Config, AdamW.Config))
+                and optimizer.moment_cpu_offload_fraction > 0
+                for optimizer in self.optimizers
+            ):
+                raise ValueError(
+                    "TorchFT does not support CPU-offloaded Adam moments. Replica "
+                    "recovery would replace them with device tensors."
+                )
 
     def __init__(
         self,
         config: Config,
         *,
         model_parts: list[nn.Module],
+        parallelism_context: "ParallelismContext | None" = None,
         enable_accelerator_graph: bool = False,
     ) -> None:
         super().__init__(
             config,
             model_parts=model_parts,
+            parallelism_context=parallelism_context,
             enable_accelerator_graph=enable_accelerator_graph,
         )
 
