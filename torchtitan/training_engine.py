@@ -612,16 +612,12 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         if not self._forward_backward_accelerator_graph_enabled:
             return
 
-        def prepare_for_capture(
-            microbatch_groups, *, preprocess_microbatch_groups_lazily: bool
-        ) -> None:
+        def prepare_for_capture(microbatch_groups) -> None:
             """Prepare training PP metadata outside capture.
 
             Eval can change the schedule mode after training warmup. Rebuilding
             metadata can synchronize with the CPU, which capture does not allow.
-            The graph wrapper passes the call's arguments, so it takes the lazy flag too.
             """
-            del preprocess_microbatch_groups_lazily
             arg_mbs, kwarg_mbs, target_mbs, loss_kwarg_mbs = microbatch_groups[0]
             with self.parallelism_context.activate_spmd(
                 typechecking=self.config.debug.spmd_typechecking,

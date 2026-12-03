@@ -347,9 +347,9 @@ class Trainer(Configurable):
                 # replica and broadcast it, to cut the trainer's reads by cp * tp. Needs a
                 # per-replica group.
                 # The controller rejects RDMA with PP, so every group holds one microbatch.
-                # TODO: with stream_microbatches, each call's first read is not overlapped: this
-                # method never awaits, so a queued call starts reading only after the previous
-                # call returns. Start the reads when a call arrives.
+                # TODO: with stream_microbatches, each call's first read is not overlapped: a
+                # queued call starts reading only after the previous call returns. Start the
+                # reads when a call arrives.
                 # Made when its engine call starts, so a split call's two reads don't overlap.
                 prefetcher = RDMAMicrobatchPrefetcher(
                     [microbatch for group in call_groups for microbatch in group]
