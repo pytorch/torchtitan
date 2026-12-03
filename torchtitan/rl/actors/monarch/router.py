@@ -65,7 +65,7 @@ class _InterGeneratorRouterActorEndpoints:
         await super().pull_model_state_dict(policy_version)
 
     @concurrent_endpoint
-    async def close_generators(self) -> list[Any | BaseException]:
+    async def close_generators(self) -> dict[int, Any | BaseException]:
         return await super().close_generators()
 
 
