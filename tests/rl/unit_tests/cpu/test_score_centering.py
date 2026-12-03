@@ -68,11 +68,20 @@ def test_log_token_weight_matches_token_loss_gradient(name) -> None:
     assert (weight != ratio).any() and (weight == ratio).any()
 
 
-def _expected_logit_gradient(loss, logits_row, generator_logprobs, advantage, topk_ids):
-    """``sum_y q_y * d loss(y) / d logits`` at one position: the expected update."""
+def _expected_logit_gradient(
+    loss, logits_row, generator_logprobs, advantage, topk_ids, num_padding_entries=0
+):
+    """``sum_y q_y * d loss(y) / d logits`` at one position: the expected update. The head rows
+    get ``num_padding_entries`` padding entries (id 0, logprob -inf) after the top-k."""
     vocab_size = logits_row.shape[0]
     logits = logits_row.expand(vocab_size, vocab_size).clone().requires_grad_(True)
     labels = torch.arange(vocab_size)
+    topk_logprobs = torch.cat(
+        [generator_logprobs[topk_ids], torch.full((num_padding_entries,), -torch.inf)]
+    )
+    topk_ids = torch.cat(
+        [topk_ids, torch.zeros(num_padding_entries, dtype=topk_ids.dtype)]
+    )
     num_topk = topk_ids.shape[0]
     total, _ = loss(
         logits,
@@ -83,9 +92,7 @@ def _expected_logit_gradient(loss, logits_row, generator_logprobs, advantage, to
         advantages=torch.full((vocab_size,), advantage),
         loss_mask=torch.ones(vocab_size, dtype=torch.bool),
         generator_topk_token_ids=topk_ids.expand(vocab_size, num_topk),
-        generator_topk_logprobs=generator_logprobs[topk_ids].expand(
-            vocab_size, num_topk
-        ),
+        generator_topk_logprobs=topk_logprobs.expand(vocab_size, num_topk),
     )
     total.backward()
     return (generator_logprobs.exp()[:, None] * logits.grad).sum(0)
@@ -123,13 +130,15 @@ def test_score_centering_cancels_drift_with_the_full_vocab(name, advantage) -> N
 
 @pytest.mark.parametrize("name", list(_LOSS_CONFIGS))
 @pytest.mark.parametrize("tail_scale", [0.5, 0.95, 1.6])
+@pytest.mark.parametrize("num_padding_entries", [0, 3])
 def test_score_centering_tail_model_is_exact_for_a_proportional_tail(
-    name, tail_scale
+    name, tail_scale, num_padding_entries
 ) -> None:
     """With only the top-k, cancellation is exact when the generator's tail is the trainer's
     scaled by rho, whether the tail's ratio 1 / rho is inside the clip band (0.95) or not.
     For DPPO the tail masses differ by more than its threshold at tail scale 0.5, but no
-    single tail token moves that far."""
+    single tail token moves that far. Padding entries (logprob -inf, as in a Verifiers head a
+    tie shortened) are outside the head: token 0, which they name, stays a tail token."""
     torch.manual_seed(1)
     vocab_size, num_topk = 64, 16
     logits_row = torch.randn(vocab_size) * 0.5
@@ -145,11 +154,12 @@ def test_score_centering_tail_model_is_exact_for_a_proportional_tail(
     base = _LOSS_CONFIGS[name]
 
     centered = _expected_logit_gradient(
-        _with_score_centering(base, num_topk).build(),
+        _with_score_centering(base, num_topk + num_padding_entries).build(),
         logits_row,
         generator_probs.log(),
         1.0,
         head,
+        num_padding_entries,
     )
 
     torch.testing.assert_close(centered, torch.zeros_like(centered), atol=1e-6, rtol=0)

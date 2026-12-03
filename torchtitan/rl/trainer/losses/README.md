@@ -55,8 +55,9 @@ enables score centering, and the RL loss golden checks that it stays a no-op the
 
 Requirements and limits:
 
-- `VLLMEngine` and `SGLangEngine`; Verifiers rollouts, which carry no top-k rows yet, fail
-  the batcher's row check.
+- `VLLMEngine` and `SGLangEngine`, with the message-env and Verifiers rollouters. A Verifiers
+  head can be shorter than k: `renderers` drops the tokens tied with the k-th, and the
+  rollouter pads the head with -inf logprobs, which score centering ignores.
 - Transport costs 8 * k bytes per generated token (k int32 ids and k fp32 logprobs).
 - Trainer cost: the top-k logprobs come from the label's logprob and k + 1 gathered logits
   (`compute_topk_logprobs`). For one loss chunk of 4,096 tokens and a 151,936-token vocabulary
