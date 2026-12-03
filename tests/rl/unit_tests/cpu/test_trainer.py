@@ -616,12 +616,18 @@ def test_forward_backward_preprocesses_images_before_training() -> None:
         )
         trainer.engine = engine
         trainer.config = Trainer.Config(model=MagicMock())
+        engine.device = torch.device("cpu")
         trainer.dp_rank = 0
+        trainer._step_forward_backward_s = 0.0
+        trainer._step_num_tokens_per_dp_rank = 0
+        trainer._step_num_flops = 0
         preprocessed = _rl_microbatch(1)
         microbatch = MagicMock(spec=TrainingMicrobatch)
         microbatch.preprocess_images.return_value = preprocessed
 
-        await Trainer.forward_backward(trainer, [[microbatch]], torch.tensor([1.0]))
+        # Ranks without the last stage wait for the GPU.
+        with patch("torchtitan.rl.trainer.trainer.torch.accelerator.current_stream"):
+            await Trainer.forward_backward(trainer, [[microbatch]], torch.tensor([1.0]))
 
         groups = engine.forward_backward.call_args.kwargs["microbatch_groups"]
         assert groups == [[preprocessed]]
