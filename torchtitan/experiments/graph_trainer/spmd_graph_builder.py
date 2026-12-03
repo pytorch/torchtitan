@@ -73,7 +73,6 @@ def make_fwd_bwd_step(model, loss_fn):
         # annotate_module_fqns won't tag it. Annotate it here so that
         # downstream passes (bucketing, SAC, kernel annotations) can
         # attribute loss nodes in the traced graph.
-        # The loss is a sum; the engine divides the gradients by the loss-token count.
         loss = compute_annotated_loss(loss_fn, pred, labels, {})
         named_params = [
             (name, parameter)

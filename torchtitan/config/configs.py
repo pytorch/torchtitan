@@ -75,11 +75,11 @@ class TrainingConfig:
 
     preprocess_microbatch_groups_lazily: bool = False
     """Preprocess each microbatch group (host-to-device copy, masks) just before its
-    forward/backward, not all groups up front, so RL can read the next microbatches
-    during training. With accelerator graphs, the step's first call is preprocessed before
-    its graph replay, and each later group (under HSDP or deferred gradient reduction, each
-    later call) just before its own. A step that SDC replay checks runs each call several
-    times, so it preprocesses its groups up front.
+    forward/backward, so RL can read the next microbatches during training.
+    A call's groups are still preprocessed together, before they run:
+    (a) the step's first call, with accelerator graphs;
+    (b) a later call, with accelerator graphs under HSDP or deferred gradient reduction;
+    (c) every call of a step that SDC replay checks.
     """
 
 

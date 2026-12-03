@@ -667,7 +667,9 @@ def test_a_captured_step_takes_one_forward_backward_call(
         assert events == ["preprocess 2 aux 1.0"]
         return
     # GraphTrainer's graph and runtime cover the whole step, so they see only one call.
-    with pytest.raises(ValueError, match="each optimizer step in one forward_backward"):
+    with pytest.raises(
+        RuntimeError, match="each optimizer step in one forward_backward"
+    ):
         TrainingEngine.forward_backward(
             engine,
             microbatch_groups=[[_microbatch(2.0, 4)]],
@@ -1102,7 +1104,7 @@ def test_optim_step_divides_gradients_once_by_loss_token_count() -> None:
     torch.testing.assert_close(engine.global_loss_token_count, torch.tensor(4))
     assert not engine._step_started
     # A second optim_step without forward_backward would divide the same gradients again.
-    with pytest.raises(ValueError, match="needs a forward_backward call"):
+    with pytest.raises(RuntimeError, match="needs a forward_backward call"):
         TrainingEngine.optim_step(engine)
     torch.testing.assert_close(parameter.grad, torch.tensor([2.0, 1.0]))
     assert engine.num_completed_steps == 3
