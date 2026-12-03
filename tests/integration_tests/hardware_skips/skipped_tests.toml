@@ -109,8 +109,8 @@ xpu = [
   ###########################################################################################
   # XPU device-side assert (TensorCompareKernels.cpp:194) on fast GPU reuse in --parallel; passes standalone, likely a driver cleanup race
   # TODO(xpu-ci): file this assert against intel/torch-xpu-ops and link the issue here.
-  "sft",             # torch-xpu-ops TensorCompareKernels.cpp:194 assert `input_[0] != 0` -> SIGABRT, needs upstream fix
-  "sft_multiturn",   # same TensorCompareKernels.cpp assertion as `sft`
+  #"sft",             # torch-xpu-ops TensorCompareKernels.cpp:194 assert `input_[0] != 0` -> SIGABRT, needs upstream fix
+  #"sft_multiturn",   # same TensorCompareKernels.cpp assertion as `sft`
   ###########################################################################################
 
 ]

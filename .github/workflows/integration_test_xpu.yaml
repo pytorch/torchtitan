@@ -2,6 +2,8 @@ name: Integration Tests (XPU)
 
 on:
   push:
+    branches:
+      - huxue/xpu-ci-test
     tags:
       - ciflow/xpu/*
     paths-ignore:
