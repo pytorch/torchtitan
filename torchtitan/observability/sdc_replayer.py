@@ -251,7 +251,10 @@ class _ReplayStateProvider:
             else:
                 if snapshot.parameter.grad is not snapshot.original:
                     snapshot.parameter.grad = snapshot.original
-                assert snapshot.value is not None
+                if snapshot.value is None:
+                    raise RuntimeError(
+                        "SDC replay captured a gradient tensor without its values."
+                    )
                 _local_tensor(snapshot.original).copy_(snapshot.value)
 
 

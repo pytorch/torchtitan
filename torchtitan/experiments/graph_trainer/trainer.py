@@ -303,7 +303,11 @@ class GraphTrainingEngine(TrainingEngine):
     ) -> LossAndMetrics:
         """Run microbatch groups through GraphRuntime."""
         assert not defer_fsdp_gradient_reduction
-        assert not preprocess_microbatch_groups_lazily
+        if preprocess_microbatch_groups_lazily:
+            raise RuntimeError(
+                "GraphTrainer does not preprocess microbatch groups lazily; its config rejects "
+                "training.preprocess_microbatch_groups_lazily."
+            )
         accumulated_loss: torch.Tensor | None = None
         loss_metrics: list[list[dict[str, torch.Tensor]]] = []
         for inputs, model_kwargs, labels in microbatch_groups:

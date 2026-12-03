@@ -313,7 +313,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
     """The current ``forward_backward`` call's ``aux_loss_denominators``, on device."""
     _step_started: bool
     _forward_backward_captures_whole_step: bool
-    """A whole-step graph: one ``forward_backward`` call per optimizer step."""
+    """True when this engine runs each optimizer step in one ``forward_backward`` call."""
     device_memory_monitor: DeviceMemoryMonitor
     model_device_mem_stats: DeviceMemStats
     _run_forward_backward: _ForwardBackwardFn
@@ -623,12 +623,16 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         if not self._forward_backward_accelerator_graph_enabled:
             return
 
-        def prepare_for_capture(microbatch_groups) -> None:
+        def prepare_for_capture(
+            microbatch_groups, *, preprocess_microbatch_groups_lazily: bool
+        ) -> None:
             """Prepare training PP metadata outside capture.
 
             Eval can change the schedule mode after training warmup. Rebuilding
             metadata can synchronize with the CPU, which capture does not allow.
+            The graph wrapper passes the call's arguments, so it takes the lazy flag too.
             """
+            del preprocess_microbatch_groups_lazily
             arg_mbs, kwarg_mbs, target_mbs, loss_kwarg_mbs = microbatch_groups[0]
             with self.parallelism_context.activate_spmd(
                 typechecking=self.config.debug.spmd_typechecking,
@@ -729,8 +733,8 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         if not microbatch_groups:
             raise ValueError("microbatch_groups must not be empty.")
         if self._step_started and self._forward_backward_captures_whole_step:
-            raise ValueError(
-                "Whole-step graphs capture one forward_backward call per optimizer step: "
+            raise RuntimeError(
+                "This engine runs each optimizer step in one forward_backward call: "
                 "call optim_step before the next forward_backward."
             )
         if not self._step_started:

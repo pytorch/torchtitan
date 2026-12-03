@@ -674,7 +674,9 @@ def test_a_captured_step_takes_one_forward_backward_call(
         assert events == ["preprocess 2 aux 1.0"]
         return
     # A whole-step graph sees only one call's gradients.
-    with pytest.raises(ValueError, match="capture one forward_backward call"):
+    with pytest.raises(
+        RuntimeError, match="each optimizer step in one forward_backward"
+    ):
         TrainingEngine.forward_backward(
             engine,
             microbatch_groups=[[_microbatch(2.0, 4)]],
@@ -1521,7 +1523,10 @@ def test_engine_prepares_pp_metadata_before_accelerator_graph(
         advantages = torch.ones(1, 4)
         # PP layout: (arg_mbs, kwarg_mbs, target_mbs, loss_kwarg_mbs).
         group = ([(inputs,)], [{}], [labels], [{"advantages": advantages}])
-        wrap.call_args.kwargs["prepare_for_capture"]([group])
+        # The graph wrapper passes the call's keywords to prepare_for_capture too.
+        wrap.call_args.kwargs["prepare_for_capture"](
+            [group], preprocess_microbatch_groups_lazily=False
+        )
         assert prepare.call_args.args == (engine.pp_schedule,)
         assert prepare.call_args.kwargs["args"] == (inputs,)
         assert prepare.call_args.kwargs["target"] is labels

@@ -518,8 +518,8 @@ class Controller(Configurable):
                 )
             if self.async_loop.batcher.stream_microbatches:
                 training = self.trainer.training
-                # Whole-step graphs capture one forward_backward call per step.
-                # Stricter than the engine: it also rejects graphs the model can't capture.
+                # TODO: allow streaming with whole-step graphs (one graph per call); it needs a GPU run.
+                # The check reads the config only, so it also rejects graphs the backend would skip.
                 if not (
                     training.disable_accelerator_graphs
                     or training.accelerator_graph_per_microbatch_group
