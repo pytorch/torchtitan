@@ -287,6 +287,8 @@ class MTPCrossEntropyLoss(Loss[tuple[torch.Tensor, ...]]):
     """Weighted cross-entropy over the main prediction and each MTP depth.
 
     The main term has weight 1; the MTP terms share ``mtp_scale`` equally.
+    Each prediction's unweighted loss and its cross-entropy metrics are returned
+    as metrics under ``mtp/main/`` and ``mtp/depth-<k>/``, e.g. ``mtp/depth-1/loss/mean``.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -345,7 +347,13 @@ class MTPCrossEntropyLoss(Loss[tuple[torch.Tensor, ...]]):
                 loss_token_counts = tuple(
                     count.clamp_min(1) for count in global_loss_token_counts.unbind()
                 )
-        main_loss, _ = self.cross_entropy_loss(pred[0], labels[0], loss_token_counts[0])
+        main_loss, main_metrics = self.cross_entropy_loss(
+            pred[0], labels[0], loss_token_counts[0]
+        )
+        metrics = {"mtp/main/loss/mean": main_loss.detach()}
+        metrics.update(
+            {f"mtp/main/{key}": value for key, value in main_metrics.items()}
+        )
         mtp_loss = pred[0].new_zeros((), dtype=torch.float32)
         if spmd.is_type_checking():
             mtp_loss = spmd.mutate_type(
@@ -356,11 +364,18 @@ class MTPCrossEntropyLoss(Loss[tuple[torch.Tensor, ...]]):
         for depth, (mtp_pred, mtp_labels) in enumerate(
             zip(pred[1:], labels[1:], strict=True), 1
         ):
-            depth_loss, _ = self.cross_entropy_loss(
+            depth_loss, depth_metrics = self.cross_entropy_loss(
                 mtp_pred,
                 mtp_labels,
                 loss_token_counts[depth],
             )
             mtp_loss = mtp_loss + depth_loss * mtp_weight
+            metrics[f"mtp/depth-{depth}/loss/mean"] = depth_loss.detach()
+            metrics.update(
+                {
+                    f"mtp/depth-{depth}/{key}": value
+                    for key, value in depth_metrics.items()
+                }
+            )
         loss = main_loss + mtp_loss
-        return loss, {}
+        return loss, metrics

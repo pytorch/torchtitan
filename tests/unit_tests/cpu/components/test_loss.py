@@ -268,9 +268,15 @@ class TestLoss(unittest.TestCase):
         )
         loss_token_counts = torch.tensor([4, 3, 2])
 
-        loss, _ = loss_fn(logits, labels, loss_token_counts)
+        loss, metrics = loss_fn(logits, labels, loss_token_counts)
 
         torch.testing.assert_close(loss, torch.log(torch.tensor(4.0)) * 1.3)
+        self.assertEqual(
+            sorted(metrics),
+            ["mtp/depth-1/loss/mean", "mtp/depth-2/loss/mean", "mtp/main/loss/mean"],
+        )
+        for value in metrics.values():
+            torch.testing.assert_close(value, torch.log(torch.tensor(4.0)))
         loss.backward()
         torch.testing.assert_close(logits[0].grad[0, 0], torch.tensor(-0.75 / 4))
         torch.testing.assert_close(logits[1].grad[0, 0], torch.tensor(-0.15 * 0.75 / 3))
