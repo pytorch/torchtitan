@@ -82,7 +82,8 @@ devices, and set of parameters receiving gradients. The RL trainer's group count
 changes with packing, so with graphs it sends each step's first group as its own call.
 Under HSDP or deferral, that step reduces one more time with graphs than without, and
 the two runs are not bitwise equal. Each later segment adds one graph launch, and each
-new segment length adds one graph with its own warmup calls. With
+new segment length adds one graph with its own warmup calls. That graph and its copy of
+the segment's inputs stay allocated until teardown. With
 `training.preprocess_microbatch_groups_lazily=True`, the step's first call is
 preprocessed before its replay, and each later segment just before its own.
 

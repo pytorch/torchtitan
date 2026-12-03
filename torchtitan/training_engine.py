@@ -297,8 +297,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
     """The current ``forward_backward`` call's ``aux_loss_denominators``, on device."""
     _step_started: bool
     _forward_backward_captures_whole_step: bool
-    """One ``forward_backward`` call per optimizer step: set by subclasses whose graph or
-    runtime covers the whole step (GraphTrainer)."""
+    """True when this engine runs each optimizer step in one ``forward_backward`` call."""
     device_memory_monitor: DeviceMemoryMonitor
     model_device_mem_stats: DeviceMemStats
     _run_forward_backward: _ForwardBackwardFn
@@ -652,11 +651,9 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             name="forward_backward",
             **graph_kwargs,
         )
-        # TODO: with eval graphs, a later-segment length that still has warmup calls left
-        # keeps all_wrappers_warmed_up False. Then eval and training don't capture until that
-        # length has run twice: training stays eager and validation runs after every update.
-        # No config reaches it today: RL builds no validator, and the core trainer makes one
-        # call per step, so it builds no later-segment graph.
+        # TODO: a later-segment length still in warmup keeps `all_wrappers_warmed_up` False, which
+        # blocks eval capture and, with it, training capture (`ACCELERATOR_GRAPH.md`). Fix before a
+        # trainer with a validator makes several calls per step (none does today).
         self._later_segment_graphs = defaultdict(
             partial(
                 wrap_with_accelerator_graph,
@@ -708,17 +705,20 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         """
         if not microbatch_groups:
             raise ValueError("microbatch_groups must not be empty.")
+
         if self._step_started and self._forward_backward_captures_whole_step:
-            raise ValueError(
+            raise RuntimeError(
                 "This engine runs each optimizer step in one forward_backward call: "
                 "call optim_step before the next forward_backward."
             )
+
         if not self._step_started:
             self.garbage_collector.run(self.num_completed_steps + 1)
             # The first-segment graph needs None gradients: its capture allocates them,
             # and its replays put them back.
             self.optim.zero_grad(set_to_none=True)
             self.local_loss_token_count = 0
+
         # non_blocking: a pageable copy would wait for the work queued before this call.
         self._aux_loss_denominators = aux_loss_denominators.to(
             self.device, non_blocking=True
@@ -850,6 +850,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         else:
             # A generator: lazy preprocessing reads each group just before its replay.
             segments = ([group] for group in microbatch_groups)
+
         # SDC replay reruns a checked call from the same input tensors. A capture keeps its
         # call's input tensors as the graph's inputs, and the call's next replays overwrite
         # them. So later-segment graphs don't capture in a checked call.
@@ -861,6 +862,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         for segment in segments:
             if preprocess_microbatch_groups_lazily:
                 segment = self._preprocess_microbatch_groups(segment)
+
             graph = self._later_segment_graphs[len(segment)]
             if graph.captured:
                 segment_loss, segment_loss_metrics = graph(segment)
@@ -899,6 +901,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                         "call and don't replace `.grad` in later calls, or set "
                         "training.disable_accelerator_graphs=True."
                     )
+
             # The next replay overwrites graph outputs.
             segment_loss = segment_loss.clone()
             loss = segment_loss if loss is None else loss.add_(segment_loss)
@@ -909,7 +912,11 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 ]
                 for group in segment_loss_metrics
             )
-        assert loss is not None
+
+        if loss is None:
+            raise RuntimeError(
+                "forward_backward ran no segments: it got no microbatch groups."
+            )
         return loss, loss_metrics
 
     def _forward_backward_body(

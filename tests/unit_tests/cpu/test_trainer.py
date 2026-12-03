@@ -667,7 +667,9 @@ def test_a_captured_step_takes_one_forward_backward_call(
         assert events == ["preprocess 2 aux 1.0"]
         return
     # GraphTrainer's graph and runtime cover the whole step, so they see only one call.
-    with pytest.raises(ValueError, match="each optimizer step in one forward_backward"):
+    with pytest.raises(
+        RuntimeError, match="each optimizer step in one forward_backward"
+    ):
         TrainingEngine.forward_backward(
             engine,
             microbatch_groups=[[_microbatch(2.0, 4)]],
