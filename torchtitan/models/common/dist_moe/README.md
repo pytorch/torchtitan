@@ -314,6 +314,18 @@ backward, so it must be deterministic and return the same dtype both times.
 Padded routes (expert `-1`) reach it as zero rows, so its output and gradients
 must be finite at zero input; an RMSNorm needs `eps > 0`.
 
+`DistMoeInputScaledRMSNorm` (`rmsnorm(x * (weight + gain_center))`) is the one
+exception: the adapter passes `dist_moe.InputScaledRMSNormPostprocess`
+instead. For BF16 routes with a power-of-two width and top-k that fit its
+tiles, the annex runs the norm, score weighting and top-k sum in one forward
+kernel and fused backward kernels; other shapes run the policy eagerly. Its
+`weight` is a normal parameter: the policy reads it at each call, so it must
+have the route dtype (BF16 under FSDP's `param_dtype`), and its gradient
+reaches `weight.grad` through autograd. The module itself is not called, so
+forward hooks on it don't run. A recipe selects it by replacing the
+`output_postprocess` config, as `_with_dist_moe` does in
+`torchtitan_recipes/models/muse_spark.py`.
+
 The postprocess runs on the token owner, so its gradient is partial over the
 dense token axes. `DistMoeTransform` declares its parameter replicated over DP,
 CP and TP, and FSDP shards it on the dense mesh with the other dense parameters,

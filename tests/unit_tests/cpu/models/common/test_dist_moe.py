@@ -40,6 +40,7 @@ from torchtitan.models.common.attention import VarlenInnerAttention
 from torchtitan.models.common.config_utils import make_routed_experts_config
 from torchtitan.models.common.decoder_sharding import dense_param_placement
 from torchtitan.models.common.dist_moe import (
+    DistMoeInputScaledRMSNorm,
     DistMoeRoutedExperts,
     DistMoeRuntime,
     MXFP8DistMoeRoutedExperts,
@@ -722,10 +723,19 @@ def test_dist_moe_transform_rejects_incompatible_transforms(
         )
 
 
-def test_forward_passes_postprocess_module_and_wgrad_policy() -> None:
-    """Forward passes the postprocess module itself and annex-owned WGRAD policy."""
+@pytest.mark.parametrize("fused_norm", [False, True])
+def test_forward_passes_postprocess_and_wgrad_policy(fused_norm: bool) -> None:
+    """Forward passes the postprocess and annex-owned WGRAD policy.
+
+    ``DistMoeInputScaledRMSNorm`` becomes the fused policy; any other module is
+    passed as itself.
+    """
     stock = _stock_config()
-    stock.output_postprocess = _CallbackPostprocess.Config(dim=32)
+    stock.output_postprocess = (
+        DistMoeInputScaledRMSNorm.Config(normalized_shape=32, eps=1e-6, gain_center=0.5)
+        if fused_norm
+        else _CallbackPostprocess.Config(dim=32)
+    )
     transformed = DistMoeTransform().transform(stock)
     module = cast(DistMoeRoutedExperts, transformed.build())
     module._runtime = _runtime()
@@ -752,7 +762,14 @@ def test_forward_passes_postprocess_module_and_wgrad_policy() -> None:
         )
 
     options = execute.call_args.kwargs["options"]
-    assert options.experts_output_postprocess is module.output_postprocess
+    postprocess = options.experts_output_postprocess
+    if fused_norm:
+        assert isinstance(postprocess, dist_moe.InputScaledRMSNormPostprocess)
+        # FSDP swaps in the unsharded gain, so the policy must read it per call.
+        module.output_postprocess.weight = torch.nn.Parameter(torch.ones(32))
+        assert postprocess.weight_getter() is module.output_postprocess.weight
+    else:
+        assert postprocess is module.output_postprocess
     assert options.inplace_wgrad_accum
     assert options.wgrad_parameter_owners is None
     assert "output_postprocess.weight" in module.state_dict()
