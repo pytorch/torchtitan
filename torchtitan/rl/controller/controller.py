@@ -948,8 +948,8 @@ class Controller(Configurable):
         # `generator.checkpointer`.
         with sl.log_trace_span("trainer_push_model_state_dict"):
             await self.trainer.all_ranks.push_model_state_dict.call()
-        with sl.log_trace_span("generator_pull_model_state_dict"):
-            await self.generator_router.pull_model_state_dict.call_one(self.start_step)
+        # Nothing to admit yet: run() builds the group buffer with every slot free.
+        await self._pull_model_state_dict(self.start_step, admit_next_groups=False)
 
     @sl.log_trace_span("_collect_validation_rollouts")
     async def _collect_validation_rollouts(
@@ -1435,6 +1435,7 @@ class Controller(Configurable):
             Controller: start pull N -> release groups, in the background
                           |-> Generators: load policy N (cpu_prefetch: prefetch it into pinned CPU memory first)
                           |-> Group buffer: admit the next rollout groups
+                          |-> Actor system: stop each generator whose pull failed
             Trainer:    forward/backward N+1
 
         See `Generator.load_model_state_dict` for how a generator applies the load between steps.
@@ -1638,28 +1639,42 @@ class Controller(Configurable):
         *,
         training_batch_queue: "asyncio.Queue[TrainerStepBatch | Exception | None]",
     ) -> float:
-        """Load policy `version` into every healthy generator, then admit the next rollout groups.
-        Returns the pull's wall time in seconds."""
+        """Pull policy `version` and admit the next rollout groups with `_pull_model_state_dict`, handing a
+        failure to `_trainer_loop`. Returns the pull's wall time in seconds."""
         try:
-            with sl.log_trace_span("generator_pull_model_state_dict"):
-                start = time.perf_counter()
-                await self.generator_router.pull_model_state_dict.call_one(version)
-                pull_s = time.perf_counter() - start
+            return await self._pull_model_state_dict(version, admit_next_groups=True)
         except Exception as error:
-            # No groups get admitted, so no batch follows: hand the error to `_trainer_loop`, which waits for one.
+            # A failed pull admits no groups, so no batch follows, and a failed stop fails the run anyway:
+            # hand the error to `_trainer_loop`, which may be waiting for a batch.
             # A full queue means `_trainer_loop` already has its batch and raises when it awaits this task.
             if not training_batch_queue.full():
                 training_batch_queue.put_nowait(error)
             raise
-        # TODO(perf): pull_model_state_dict awaits ALL generators before we release any buffer slots,
-        #   so a generator that finishes its pull early idles until the slowest one. Investigate
-        #   per-generator release (router surfaces each pull's completion -> release that generator's
-        #   share / resume it early); needs the born-fresh invariant to hold per-generator, not globally.
 
-        # Born-fresh: admit the next groups only now that the healthy generators, the only ones that take
-        # new turns, are on `version`, so a new rollout starts at the current version (keeps policy_age
-        # within the derived freshness bound).
-        await self._group_buffer.release_active_groups(
-            self.config.async_loop.num_prompts_per_train_step, reason="trained"
+    async def _pull_model_state_dict(
+        self, version: int, *, admit_next_groups: bool
+    ) -> float:
+        """Load policy `version` into every healthy generator, admit the next rollout groups if
+        `admit_next_groups`, then stop each generator whose pull failed. Returns the pull's wall time in seconds."""
+        with sl.log_trace_span("generator_pull_model_state_dict"):
+            start = time.perf_counter()
+            failed = await self.generator_router.pull_model_state_dict.call_one(version)
+            pull_s = time.perf_counter() - start
+        if admit_next_groups:
+            # TODO(perf): pull_model_state_dict awaits ALL generators before we release any buffer slots,
+            #   so a generator that finishes its pull early idles until the slowest one. Investigate
+            #   per-generator release (router surfaces each pull's completion -> release that generator's
+            #   share / resume it early); needs the born-fresh invariant to hold per-generator, not globally.
+
+            # Born-fresh: admit the next groups only now that the healthy generators, the only ones that take
+            # new turns, are on `version`, so a new rollout starts at the current version (keeps policy_age
+            # within the derived freshness bound).
+            await self._group_buffer.release_active_groups(
+                self.config.async_loop.num_prompts_per_train_step, reason="trained"
+            )
+        # Stop the generators whose pull failed last, so admission doesn't wait for them, but before returning:
+        # they may still read the staging buffer, which the next push rewrites once this returns.
+        await asyncio.gather(
+            *(self.actor_system.stop_generator(index) for index in failed)
         )
         return pull_s

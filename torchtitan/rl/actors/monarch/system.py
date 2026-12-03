@@ -78,7 +78,7 @@ class MonarchActorSystem(ActorSystem):
         self.config = config
         self._host_meshes = host_meshes
         self._trainer_mesh: ProcMesh | None = None
-        self._generator_meshes: list[ProcMesh] = []
+        self._generator_meshes: list[ProcMesh | None] = []
         self._router_mesh: ProcMesh | None = None
         self._batcher_mesh: ProcMesh | None = None
         self._rollout_worker_mesh: ProcMesh | None = None
@@ -203,6 +203,11 @@ class MonarchActorSystem(ActorSystem):
         self._rollout_worker_mesh = None
         if worker_mesh is not None:
             await worker_mesh.stop()
+
+    async def stop_generator(self, index: int) -> None:
+        generator_mesh = self._generator_meshes[index]
+        self._generator_meshes[index] = None
+        await generator_mesh.stop()
 
     async def initialize_torchstore(self) -> None:
         # StorageVolumes are spawned on the trainer mesh so they are colocated
