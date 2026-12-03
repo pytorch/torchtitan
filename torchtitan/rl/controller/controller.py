@@ -556,8 +556,9 @@ class Controller(Configurable):
 
             if self.generator.sampling.num_topk_logprobs != 0:
                 raise ValueError(
-                    "generator.sampling.num_topk_logprobs is filled by the controller from "
-                    "the policy loss's ScoreCentering.Config; leave it 0, got "
+                    "generator.sampling.num_topk_logprobs is filled by the controller (from "
+                    "generator.sampling.top_k with top-k/top-p sampling, else from the policy "
+                    "loss's ScoreCentering.Config); leave it 0, got "
                     f"{self.generator.sampling.num_topk_logprobs}."
                 )
 
@@ -622,7 +623,8 @@ class Controller(Configurable):
             ``top_k``: the rows hold each token's kept set, which the policy loss replays (and
             score centering takes as its head). Otherwise what the policy loss's score centering
             needs, else 0."""
-            if self.generator.sampling.top_k is not None:
+            if self.generator.sampling.filters_vocab:
+                assert self.generator.sampling.top_k is not None
                 return self.generator.sampling.top_k
             score_centering = self._score_centering
             if score_centering is None:

@@ -1041,6 +1041,8 @@ class Batcher(Configurable):
                         f"{training_sample.rollout_id.to_string()} has {num_rows} top-k rows "
                         f"for {num_loss_tokens} loss tokens"
                     )
+                if self._replays_kept_sets:
+                    _check_kept_sets(training_sample)
             # The [0, k] seed gives an empty microbatch [0, k] rows; np.concatenate rejects an empty list.
             k = self._num_topk_logprobs
             topk_token_ids = torch.from_numpy(
@@ -1286,3 +1288,28 @@ class Batcher(Configurable):
                 m.NoReduce(float(len(training_samples))),
             ),
         ]
+
+
+def _check_kept_sets(training_sample: TrainingSample) -> None:
+    """Raise unless each scored loss token's row is its whole kept set: the label once among its
+    kept entries, and logprobs that hold all of the generator's probability. A row that lost
+    kept tokens (e.g. an engine keeping ties past top_k) would bias every ratio the loss
+    replays, without any other error. Rows of tokens the loss drops (a non-finite generator
+    logprob) are not checked."""
+    if training_sample.topk_token_ids is None:  # no loss tokens
+        return
+    loss_mask = training_sample.loss_mask[1:]
+    labels = training_sample.token_ids[1:][loss_mask]
+    scored = np.isfinite(training_sample.logprobs[1:][loss_mask])
+    kept = training_sample.topk_logprobs != -np.inf
+    holds_label = (training_sample.topk_token_ids == labels[:, None]) & kept
+    with np.errstate(divide="ignore"):
+        log_mass = np.logaddexp.reduce(training_sample.topk_logprobs, axis=-1)
+    # Rows are fp32 logprobs renormalized over the kept set: 1e-3 leaves room for rounding.
+    if (holds_label.sum(-1)[scored] != 1).any() or (
+        np.abs(log_mass[scored]) > 1e-3
+    ).any():
+        raise ValueError(
+            f"{training_sample.rollout_id.to_string()}: a top-k row is not its token's "
+            "whole kept set (the label once, logprobs summing to 1)"
+        )

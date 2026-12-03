@@ -172,7 +172,7 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
         kept_trainer_logprobs = kept_mask = None
         if generator_kept_token_ids is not None:
             assert generator_kept_logprobs is not None
-            kept_mask = torch.isfinite(generator_kept_logprobs)
+            kept_mask = generator_kept_logprobs != -torch.inf
             # Score tokens under the distribution the generator sampled from: renormalized
             # over each token's kept set.
             # TODO: the gradient reaches only the kept tokens' logits, so the LM-head backward

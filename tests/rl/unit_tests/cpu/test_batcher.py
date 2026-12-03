@@ -675,18 +675,27 @@ def test_microbatch_ships_topk_rows_for_loss_tokens_only() -> None:
         batcher._pack_training_samples([first, second])
 
     # With top-k/top-p sampling the rows are kept sets padded with -inf, which the loss
-    # receives under its replay arguments.
+    # receives under its replay arguments. Labels: 1 and 3.
     batcher._replays_kept_sets = True
     first, second = _make_samples([3, 3])
     for sample in (first, second):
         sample.loss_mask = np.array([False, True, False, True])
-        sample.topk_token_ids = np.array([[5, 0], [9, 4]], dtype=np.int32)
-        sample.topk_logprobs = np.array(
-            [[0.0, -np.inf], [-0.3, -1.4]], dtype=np.float32
-        )
+        sample.topk_token_ids = np.array([[1, 0], [3, 4]], dtype=np.int32)
+        sample.topk_logprobs = np.log(np.array([[1.0, 0.0], [0.75, 0.25]], np.float32))
     loss_kwargs = batcher._pack_training_samples([first, second]).to_input_dict("cpu")[
         "loss_kwargs"
     ]
     assert "generator_topk_logprobs" not in loss_kwargs
     assert loss_kwargs["generator_kept_logprobs"][0].tolist() == [0.0, -np.inf]
-    assert loss_kwargs["generator_kept_token_ids"][2].tolist() == [9, 4]
+    assert loss_kwargs["generator_kept_token_ids"][2].tolist() == [3, 4]
+    # A row that lost part of its kept set, or its label, would bias the replayed ratios.
+    second.topk_logprobs = np.log(np.array([[1.0, 0.0], [0.75, 0.0]], np.float32))
+    with pytest.raises(ValueError, match="not its token's whole kept set"):
+        batcher._pack_training_samples([first, second])
+    second.topk_logprobs = first.topk_logprobs
+    second.topk_token_ids = np.array([[1, 0], [5, 4]], dtype=np.int32)
+    with pytest.raises(ValueError, match="not its token's whole kept set"):
+        batcher._pack_training_samples([first, second])
+    # The loss drops a token with a non-finite generator logprob, so its row is not checked.
+    second.logprobs[3] = np.nan
+    batcher._pack_training_samples([first, second])

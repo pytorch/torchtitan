@@ -935,14 +935,7 @@ class TestBitwiseParityVarlen(BitwiseParityTestBase):
             completion_rows.append(rows)
             offset += len(ids)
         with type(self).parallelism_context.activate_spmd(), torch.no_grad():
-            positions = torch.cat(
-                [torch.arange(len(ids), device=self.device) for ids in sequences]
-            )
-            logits = self.model(
-                torch.cat(sequences),
-                attention_metadata=self.model._get_attention_metadata(positions),
-                positions=positions,
-            )
+            logits = varlen_prefill_logits(self.model, sequences, self.device)
             trainer_sampled, trainer_kept = compute_kept_set_logprobs(
                 logits,
                 kept_token_ids,

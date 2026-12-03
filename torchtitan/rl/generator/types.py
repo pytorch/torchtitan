@@ -136,4 +136,4 @@ class FinishedRequest:
     topk_logprobs: np.ndarray | None = None
     """[generated_tokens, k] float32 logprobs of `topk_token_ids`. With vocabulary filtering
     (`SamplingConfig.filters_vocab`), each row is the token's kept set, renormalized over it,
-    padded with -inf (and id 0)."""
+    padded with -inf (the padding ids are arbitrary valid ids, e.g. 0 on SGLang)."""

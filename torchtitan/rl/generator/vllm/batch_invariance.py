@@ -81,14 +81,14 @@ def force_trainer_logprobs_for_batch_invariance() -> None:
         kept_sampled, kept = compute_kept_set_logprobs(
             logits,
             kept_token_ids,
-            torch.isfinite(logits.gather(-1, kept_token_ids)),
+            logits.gather(-1, kept_token_ids) != -torch.inf,
             labels=token_ids[:, 0],
             vocab_parallel_group=None,
             global_vocab_size=None,
             temperature=temperature,
         )
         kept_set = torch.cat([kept_sampled.unsqueeze(-1), kept], dim=-1)
-        filtered = torch.isinf(logits).any(dim=-1, keepdim=True)
+        filtered = (logits == -torch.inf).any(dim=-1, keepdim=True)
         return torch.where(filtered, kept_set, full_vocab)
 
     # vLLM's Triton kernel rounds fp32 division less precisely than PyTorch: at

@@ -493,7 +493,8 @@ class SGLangEngine(GenerationEngine):
         # Top-k sampling keeps at most top_k tokens, as vLLM's does: the kept set fits the
         # top-k rows the trainer replays. FlashInfer's sampler keeps every token tied at the
         # cutoff, which bf16 logits often produce. Sampling from the full vocabulary takes
-        # neither backend's path.
+        # neither backend's path (SGLang's Sampler._sample_from_probs samples its
+        # simple_sampling_case with sampling_from_probs_torch on any backend).
         # TODO(https://github.com/sgl-project/sglang/issues/54904): SGLang's PyTorch sampler
         # sorts the whole vocabulary when it captures the sampling mask (~4x FlashInfer);
         # its torch.topk(max_top_k) shortcut would do.
