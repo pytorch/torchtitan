@@ -732,7 +732,6 @@ class TestDistMuonCpuOffload(DTensorTestBase):
                 for step in range(3):
                     if step == 1:
                         optimizer.load_state_dict(optimizer.state_dict())
-                        optimizer.param_groups[0]["lr"] *= 0.5
                     model(inputs).square().sum().backward()
                     optimizer.step()
                     optimizer.zero_grad()

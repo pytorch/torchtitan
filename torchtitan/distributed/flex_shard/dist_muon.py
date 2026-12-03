@@ -174,7 +174,7 @@ def _initialize_dist_muon(
         _ParameterComputeLayout
     ](
         tensor_device,
-        offload_device=optimizer._ns_device if tensor_device.type == "cpu" else None,
+        compute_device=optimizer._ns_device if tensor_device.type == "cpu" else None,
     )
     optimizer._redistribution_runtime.reserve_buffers(
         optimizer._bucket_plans,
@@ -493,7 +493,6 @@ class DistMuon(Optimizer):
             compute_layout.resolved_compute_layout_signature,
             _device_mesh_ranks(compute_layout.param.device_mesh),
             tuple(map(str, compute_layout.param.placements)),
-            self._ns_device is not None,
             self._group_signature(compute_layout),
         )
 
