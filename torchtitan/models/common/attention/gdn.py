@@ -493,8 +493,13 @@ class InnerGDN(InnerAttention):
             routing=routing,
         )
 
+    # combo_kernels packs the independent decay-gate and beta-sigmoid kernels into one launch.
     @staticmethod
-    @local_compile("gdn_gate", batch_invariant=True)
+    @local_compile(
+        "gdn_gate",
+        batch_invariant=True,
+        options={"combo_kernels": True},
+    )
     def _compute_gdn_gates(
         a_TH: torch.Tensor,
         b_TH: torch.Tensor,
