@@ -25,7 +25,7 @@ from torchtitan.rl.actors.monarch.actor import Actor
 from torchtitan.rl.actors.monarch.provisioning import RolePlacement
 from torchtitan.rl.actors.monarch.router import InterGeneratorRouterActor
 from torchtitan.rl.actors.monarch.system import _GeneratorOwnerActor
-from torchtitan.rl.actors.system import ServiceHandle
+from torchtitan.rl.actors.system import GeneratorIncarnation, ServiceHandle
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 
 
@@ -102,12 +102,15 @@ def test_a_dead_generator_process_reaches_the_router_before_the_fault_hook(
     monkeypatch.setattr(monarch.actor, "unhandled_fault_hook", faults.append)
     pid_file = tmp_path / "pid"
 
-    async def run() -> int | None:
+    async def run() -> GeneratorIncarnation | None:
         placement = RolePlacement(
             this_host(), 1, {_PID_FILE_ENV: str(pid_file)}, _record_pid
         )
         owner = this_proc().spawn(
-            "generator_owner", _GeneratorOwnerActor, placement, index=2
+            "generator_owner",
+            _GeneratorOwnerActor,
+            placement,
+            generator=GeneratorIncarnation(2, 0),
         )
         # Losing generator 2 of 3 keeps training on with one required, and ends it with all three.
         router = this_proc().spawn(
@@ -146,5 +149,5 @@ def test_a_dead_generator_process_reaches_the_router_before_the_fault_hook(
     with configured(data_supervision_timeout="2s"):
         failed = asyncio.run(run())
 
-    assert failed == (None if training_goes_on is None else 2)
+    assert failed == (None if training_goes_on is None else GeneratorIncarnation(2, 0))
     assert bool(faults) is (not training_goes_on)
