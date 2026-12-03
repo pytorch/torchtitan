@@ -235,8 +235,6 @@ class SGLangEngine(GenerationEngine):
                 "SGLangEngine serves text prompts only; image prompts "
                 "(Controller.Config.vision_processor) need VLLMEngine."
             )
-        if parallelism.enable_sequence_parallel:
-            raise ValueError("SGLangEngine does not support sequence parallelism")
         if SGLANG_RETURN_ORIGINAL_LOGPROB:
             raise ValueError(
                 "SGLANG_RETURN_ORIGINAL_LOGPROB makes SGLang return logprobs before "
@@ -441,7 +439,7 @@ class SGLangEngine(GenerationEngine):
             # SGLang's default for this backend (its 128-token pages are for its own
             # FA4 backend). 128-token pages would put batch-invariant decode on FA4's
             # SwapAB kernel, which does not match prefill bitwise (see vLLM's
-            # _FA4PageSize).
+            # _FlashAttentionPageSize).
             page_size=1,
             # Smaller `priority` runs first and is preempted last; EngineRequest.group_id
             # (-1 for all validation) puts older groups first (see its docstring).

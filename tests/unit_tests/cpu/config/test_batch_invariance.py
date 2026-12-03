@@ -23,7 +23,7 @@ def test_batch_invariant_flex_transform_pins_kernel_options():
         assert layer.attention.inner_attention.kernel_options == {
             "BACKEND": "TRITON",
             "BLOCK_M": 16,
-            "BLOCK_N": 16,
+            "BLOCK_N": 64,
         }
 
 
@@ -42,5 +42,5 @@ def test_batch_invariant_flex_transform_pins_composed_mla_kernel_options():
         assert inner_attention.inner_attention.kernel_options == {
             "BACKEND": "TRITON",
             "BLOCK_M": 16,
-            "BLOCK_N": 16,
+            "BLOCK_N": 64,
         }
