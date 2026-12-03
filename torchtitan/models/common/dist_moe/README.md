@@ -306,6 +306,11 @@ Dist-MoE adapter converts its current parameter to the annex's typed
 during configuration instead of running after combine or falling back to an
 unfused callback.
 
+The postprocess runs on the token owner, so its gradient is partial over the
+dense token axes. `DistMoeTransform` declares its parameter replicated over DP,
+CP and TP, and FSDP shards it on the dense mesh with the other dense parameters,
+not on the expert mesh.
+
 ## Runtime Lifecycle
 
 TorchTitan owns one optional Dist-MoE runtime through forward/backward setup:
