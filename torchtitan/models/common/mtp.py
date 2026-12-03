@@ -295,10 +295,16 @@ class MTPCrossEntropyLoss(Loss[tuple[torch.Tensor, ...]]):
     class Config(Loss.Config):
         mtp_scale: float = 0.3
         global_vocab_size: int | None = None
+        z_loss_weight: float | None = None
+        """``CrossEntropyLoss.Config.z_loss_weight`` for the main prediction and
+        every MTP depth; ``None`` disables it."""
 
     def __init__(self, config: Config):
         self.cross_entropy_loss = CrossEntropyLoss(
-            CrossEntropyLoss.Config(global_vocab_size=config.global_vocab_size)
+            CrossEntropyLoss.Config(
+                global_vocab_size=config.global_vocab_size,
+                z_loss_weight=config.z_loss_weight,
+            )
         )
         self.mtp_scale = config.mtp_scale
 

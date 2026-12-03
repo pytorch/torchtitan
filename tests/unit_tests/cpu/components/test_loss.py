@@ -282,6 +282,26 @@ class TestLoss(unittest.TestCase):
         torch.testing.assert_close(logits[1].grad[0, 0], torch.tensor(-0.15 * 0.75 / 3))
         torch.testing.assert_close(logits[2].grad[0, 0], torch.tensor(-0.15 * 0.75 / 2))
 
+    def test_mtp_cross_entropy_loss_z_loss_metrics(self):
+        loss_fn = MTPCrossEntropyLoss(
+            MTPCrossEntropyLoss.Config(mtp_scale=0.3, z_loss_weight=0.1)
+        )
+        logits = tuple(torch.zeros(4, 4) for _ in range(2))
+        labels = (
+            torch.zeros(4, dtype=torch.long),
+            torch.tensor([0, 0, 0, IGNORE_INDEX]),
+        )
+
+        loss, metrics = loss_fn(logits, labels, torch.tensor([4, 3]))
+
+        ce = torch.log(torch.tensor(4.0))
+        z = ce**2
+        torch.testing.assert_close(loss, (ce + 0.1 * z) * 1.3)
+        for head in ("main", "depth-1"):
+            torch.testing.assert_close(metrics[f"mtp/{head}/loss/mean"], ce + 0.1 * z)
+            torch.testing.assert_close(metrics[f"mtp/{head}/ce_loss/mean"], ce)
+            torch.testing.assert_close(metrics[f"mtp/{head}/z_loss/mean"], z)
+
     def test_mtp_cross_entropy_loss_without_counts_returns_unnormalized_sum(self):
         loss_fn = MTPCrossEntropyLoss(MTPCrossEntropyLoss.Config(mtp_scale=0.3))
         logits = tuple(torch.zeros(4, 4) for _ in range(2))
