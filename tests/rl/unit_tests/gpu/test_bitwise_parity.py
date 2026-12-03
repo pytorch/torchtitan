@@ -191,6 +191,23 @@ def _set_generator_determinism(debug) -> None:
         torch.manual_seed(debug.seed)
 
 
+def clear_dtensor_sharding_caches() -> None:
+    """Clear DTensor's sharding-propagation caches before building a generator.
+
+    The caches match meshes by equality, not identity. A process that already built
+    other meshes (a parity test's trainer, or an earlier test's engine) holds equal but
+    separate mesh objects, and the generator's params can pick them up:
+      a parity test's trainer mesh   -> fully_shard fails its mesh identity check
+      an earlier test's engine mesh  -> its process groups are gone after vLLM's
+                                        shutdown, so DTensor collectives fail
+    No production impact: production builds one generator per process.
+    """
+    # TODO: delete this helper once DTensor's sharding-propagation caches drop the
+    # entries of meshes whose process groups were destroyed; needs a PyTorch change.
+    torch._C._clear_DTensor_sharding_propagator_cache()
+    DTensor._op_dispatcher.sharding_propagator.propagate_op_sharding.cache_clear()
+
+
 def build_inference_engine(config: Controller.Config) -> LLMEngine:
     """Create a vLLM LLMEngine with torchtitan model from the RL config."""
     gen_config = config.generator
@@ -199,8 +216,7 @@ def build_inference_engine(config: Controller.Config) -> LLMEngine:
     use_flex = isinstance(attention_backend, FlexInnerAttention.Config)
 
     # Mirror the production Generator so the test exercises the same
-    # batch-invariant path (v2 runner is required for the logprob-kernel patch).
-    os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "0"
+    # batch-invariant path.
     if use_flex:
         os.environ["VLLM_ATTENTION_BACKEND"] = "FLEX_ATTENTION"
         backend_enum = AttentionBackendEnum.FLEX_ATTENTION
@@ -208,14 +224,13 @@ def build_inference_engine(config: Controller.Config) -> LLMEngine:
         os.environ["VLLM_ATTENTION_BACKEND"] = "CUSTOM"
         if gen_config.debug.batch_invariant:
             set_batch_invariance(True)
-            # The v2 logprob Triton kernel bypasses the aten overrides. Apply the
-            # same generator-side patch the production Generator does.
-            from torchtitan.rl.generator.vllm.batch_invariance import (
-                force_trainer_logprobs_for_batch_invariance,
-            )
-
-            force_trainer_logprobs_for_batch_invariance()
         backend_enum = AttentionBackendEnum.CUSTOM
+    if gen_config.debug.batch_invariant:
+        from torchtitan.rl.generator.vllm.batch_invariance import (
+            force_trainer_logprobs_for_batch_invariance,
+        )
+
+        force_trainer_logprobs_for_batch_invariance()
 
     _set_generator_determinism(gen_config.debug)
 
@@ -239,11 +254,6 @@ def build_inference_engine(config: Controller.Config) -> LLMEngine:
         disable_log_stats=True,
     )
 
-    from torchtitan.tools.utils import has_cuda_capability
-
-    if not has_cuda_capability(9, 0) and not use_flex:
-        engine_kwargs["block_size"] = 256  # set blocksize to be 256 to align with FA2
-
     engine_kwargs["max_model_len"] = gen_config.model.max_context_length
     max_num_seqs = config.max_num_seqs_per_generator_dp_rank
     engine_kwargs["max_num_seqs"] = max_num_seqs
@@ -252,7 +262,6 @@ def build_inference_engine(config: Controller.Config) -> LLMEngine:
         max_num_seqs=max_num_seqs,
         max_model_len=gen_config.model.max_context_length,
         expert_sequence_parallel_size=expert_sequence_parallel_size,
-        enable_sequence_parallel=gen_config.parallelism.enable_sequence_parallel,
     )
     if vllm_compilation_config is not None:
         engine_kwargs["compilation_config"] = vllm_compilation_config
@@ -501,6 +510,8 @@ def vllm_prefill(engine, all_prompt_ids):
 
 def vllm_generate(engine, all_prompt_ids, max_tokens):
     """Generate tokens and return (generated_ids, decode_logprobs) per sequence."""
+    # TODO(https://github.com/pytorch/torchtitan/pull/5928): add a temperature 0.8 arm.
+    # Greedy skips vLLM's temperature kernel, so this GPU test never runs that patch.
     params = SamplingParams(
         temperature=0.0,
         top_p=1.0,
@@ -671,17 +682,7 @@ class BitwiseParityTestBase(unittest.TestCase):
 
         cls.model, cls.device, cls.parallelism_context = build_trainer_model(config)
 
-        # Workaround: Clear the DTensor sharding-propagation caches here since
-        # this test puts both the trainer and the generator in the same process
-        # and builds equal but separate meshes for them. Without this workaround,
-        # the generator's FSDP params pick up the trainer's mesh objects and
-        # fail fully_shard's mesh identity check. This error happens only in
-        # this specific test setup, no production impact.
-        #
-        # TODO: Revisit DTensor sharding-propagation cache semantics on pytorch side
-        torch._C._clear_DTensor_sharding_propagator_cache()
-        DTensor._op_dispatcher.sharding_propagator.propagate_op_sharding.cache_clear()
-
+        clear_dtensor_sharding_caches()
         cls.engine = build_inference_engine(config)
         if cls.sync_weights_from_trainer:
             _sync_trainer_weights_to_vllm(cls.model, cls.engine)
