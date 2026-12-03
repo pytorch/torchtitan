@@ -12,9 +12,11 @@ from dataclasses import dataclass, field
 
 import spmd_types as spmd
 import torch
+import torch.nn.functional as F
 from einops import rearrange
 from torch import nn, Tensor
 
+from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.base.module import Module, Sequential
@@ -25,7 +27,7 @@ from torchtitan.models.common.attention import (
     VarlenInnerAttention,
 )
 from torchtitan.models.common.linear import Linear
-from torchtitan.models.common.nn_modules import GELU, LayerNorm, RMSNorm
+from torchtitan.models.common.nn_modules import GELU, RMSNorm
 
 DP = MeshAxisName.DP
 CP = MeshAxisName.CP
@@ -120,12 +122,55 @@ def rope(pos: Tensor, dim: int, theta: int) -> Tensor:
     return out.float()
 
 
+_NORM_EPS = 1e-6
+_GELU_APPROXIMATE = "tanh"
+
+
+# Disable Triton FP fusion so compiled forward/backward stay bitwise with eager;
+# combo_kernels packs independent q and k rotations on CUDA (disabled on ROCm
+# where combo_kernels is non-deterministic).
+@local_compile(
+    "flux_rope",
+    batch_invariant=True,
+    options={
+        "combo_kernels": torch.version.hip is None,
+        "triton.enable_fp_fusion": False,
+    },
+)
 def apply_rope(xq: Tensor, xk: Tensor, freqs_cis: Tensor) -> tuple[Tensor, Tensor]:
     xq_ = xq.float().reshape(*xq.shape[:-1], -1, 1, 2)
     xk_ = xk.float().reshape(*xk.shape[:-1], -1, 1, 2)
     xq_out = freqs_cis[..., 0] * xq_[..., 0] + freqs_cis[..., 1] * xq_[..., 1]
     xk_out = freqs_cis[..., 0] * xk_[..., 0] + freqs_cis[..., 1] * xk_[..., 1]
     return xq_out.reshape(*xq.shape).type_as(xq), xk_out.reshape(*xk.shape).type_as(xk)
+
+
+# Takes scalar eps so every block shares one compiled graph instead of
+# specializing per layer. recompile_limit=16 accommodates train, remat, and
+# validation call patterns across DoubleStreamBlock, SingleStreamBlock, and
+# LastLayer (10 distinct stride/shape signatures exceed the default limit of 8).
+@local_compile("flux_adaln", batch_invariant=False, recompile_limit=16)
+def _modulate_norm(
+    x: Tensor,
+    *,
+    scale: Tensor,
+    shift: Tensor,
+    eps: float,
+) -> Tensor:
+    """Apply affine-free AdaLN modulation ``(1 + scale) * layer_norm(x) + shift``."""
+    return (1 + scale) * F.layer_norm(x, (x.shape[-1],), None, None, eps) + shift
+
+
+# Takes scalar approximate so every SingleStreamBlock shares one compiled graph;
+# disabling pointwise autotuning keeps tanh-GELU FMA choices invariant to batch size.
+@local_compile(
+    "flux_single_cat_gelu",
+    batch_invariant=True,
+    options={"triton.autotune_pointwise": False},
+)
+def _cat_attn_and_gelu(attn: Tensor, mlp: Tensor, *, approximate: str) -> Tensor:
+    """Apply GELU to ``mlp`` and concatenate with ``attn`` along the feature dim."""
+    return torch.cat((attn, F.gelu(mlp, approximate=approximate)), dim=2)
 
 
 class EmbedND(Module):
@@ -306,18 +351,11 @@ class DoubleStreamBlock(Module):
 
         self.num_heads = config.num_heads
         self.hidden_size = config.hidden_size
-        ln_cfg = LayerNorm.Config(
-            normalized_shape=config.hidden_size,
-            elementwise_affine=False,
-            eps=1e-6,
-        )
-        gelu_cfg = GELU.Config(approximate="tanh")
+        gelu_cfg = GELU.Config(approximate=_GELU_APPROXIMATE)
 
         self.img_mod = config.img_mod.build()
-        self.img_norm1 = ln_cfg.build()
         self.img_attn = config.img_attn.build()
 
-        self.img_norm2 = ln_cfg.build()
         self.img_mlp = Sequential(
             config.img_mlp_in.build(),
             gelu_cfg.build(),
@@ -325,10 +363,8 @@ class DoubleStreamBlock(Module):
         )
 
         self.txt_mod = config.txt_mod.build()
-        self.txt_norm1 = ln_cfg.build()
         self.txt_attn = config.txt_attn.build()
 
-        self.txt_norm2 = ln_cfg.build()
         self.txt_mlp = Sequential(
             config.txt_mlp_in.build(),
             gelu_cfg.build(),
@@ -365,8 +401,9 @@ class DoubleStreamBlock(Module):
         assert img_mod2 is not None
 
         # prepare image for attention
-        img_modulated = self.img_norm1(img)
-        img_modulated = (1 + img_mod1.scale) * img_modulated + img_mod1.shift
+        img_modulated = _modulate_norm(
+            img, scale=img_mod1.scale, shift=img_mod1.shift, eps=_NORM_EPS
+        )
         img_qkv = self.img_attn.qkv(img_modulated)
         img_q, img_k, img_v = rearrange(
             img_qkv, "B L (K H D) -> K B L H D", K=3, H=self.num_heads
@@ -374,8 +411,9 @@ class DoubleStreamBlock(Module):
         img_q, img_k = self.img_attn.norm(img_q, img_k, img_v)
 
         # prepare txt for attention
-        txt_modulated = self.txt_norm1(txt)
-        txt_modulated = (1 + txt_mod1.scale) * txt_modulated + txt_mod1.shift
+        txt_modulated = _modulate_norm(
+            txt, scale=txt_mod1.scale, shift=txt_mod1.shift, eps=_NORM_EPS
+        )
         txt_qkv = self.txt_attn.qkv(txt_modulated)
         txt_q, txt_k, txt_v = rearrange(
             txt_qkv, "B L (K H D) -> K B L H D", K=3, H=self.num_heads
@@ -398,13 +436,17 @@ class DoubleStreamBlock(Module):
         # calculate the img blocks
         img = img + img_mod1.gate * self.img_attn.proj(img_attn)
         img = img + img_mod2.gate * self.img_mlp(
-            (1 + img_mod2.scale) * self.img_norm2(img) + img_mod2.shift
+            _modulate_norm(
+                img, scale=img_mod2.scale, shift=img_mod2.shift, eps=_NORM_EPS
+            )
         )
 
         # calculate the txt blocks
         txt = txt + txt_mod1.gate * self.txt_attn.proj(txt_attn)
         txt = txt + txt_mod2.gate * self.txt_mlp(
-            (1 + txt_mod2.scale) * self.txt_norm2(txt) + txt_mod2.shift
+            _modulate_norm(
+                txt, scale=txt_mod2.scale, shift=txt_mod2.shift, eps=_NORM_EPS
+            )
         )
         return img, txt
 
@@ -445,13 +487,6 @@ class SingleStreamBlock(Module):
         self.norm = config.norm.build()
 
         self.hidden_size = config.hidden_size
-        self.pre_norm = LayerNorm.Config(
-            normalized_shape=config.hidden_size,
-            elementwise_affine=False,
-            eps=1e-6,
-        ).build()
-
-        self.mlp_act = GELU.Config(approximate="tanh").build()
         self.modulation = config.modulation.build()
         self.inner_attention = config.inner_attention.build()
 
@@ -464,7 +499,7 @@ class SingleStreamBlock(Module):
         attention_metadata: VarlenAttentionMetadata,
     ) -> Tensor:
         mod, _ = self.modulation(vec)
-        x_mod = (1 + mod.scale) * self.pre_norm(x) + mod.shift
+        x_mod = _modulate_norm(x, scale=mod.scale, shift=mod.shift, eps=_NORM_EPS)
         qkv, mlp = torch.split(
             self.linear1(x_mod), [3 * self.hidden_size, self.mlp_hidden_dim], dim=-1
         )
@@ -480,7 +515,9 @@ class SingleStreamBlock(Module):
         attn = rearrange(attn, "B L H D -> B L (H D)")
 
         # compute activation in mlp stream, cat again and run second linear layer
-        output = self.linear2(torch.cat((attn, self.mlp_act(mlp)), 2))
+        output = self.linear2(
+            _cat_attn_and_gelu(attn, mlp, approximate=_GELU_APPROXIMATE)
+        )
         return x + mod.gate * output
 
 
@@ -495,11 +532,6 @@ class LastLayer(Module):
 
     def __init__(self, config: Config):
         super().__init__()
-        self.norm_final = LayerNorm.Config(
-            normalized_shape=config.hidden_size,
-            elementwise_affine=False,
-            eps=1e-6,
-        ).build()
         self.linear = config.linear.build()
         self.adaLN_modulation = Sequential(
             nn.SiLU(),
@@ -507,7 +539,7 @@ class LastLayer(Module):
         )
 
     def forward(self, x: Tensor, vec: Tensor) -> Tensor:
-        shift, scale = self.adaLN_modulation(vec).chunk(2, dim=1)
-        x = (1 + scale[:, None, :]) * self.norm_final(x) + shift[:, None, :]
+        shift, scale = self.adaLN_modulation(vec)[:, None, :].chunk(2, dim=-1)
+        x = _modulate_norm(x, scale=scale, shift=shift, eps=_NORM_EPS)
         x = self.linear(x)
         return x
