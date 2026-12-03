@@ -1615,8 +1615,8 @@ class Controller(Configurable):
                 ):
                     pull_s = await pull_task if pull_task is not None else 0.0
 
-                # Finish the push before forward/backward N+1: forward/backward blocks the trainer's event loop,
-                # so a push still running then would reply after it and start the pull late.
+                # Finish the push before forward/backward N+1: forward/backward blocks the trainer's event loop
+                # while it launches GPU work, so a push still running then would reply late and start the pull late.
                 # TODO: to hide the push, reply from the push's worker thread (or run forward_backward on a thread),
                 # and order optimizer N+1 after the stage on the device, not with a host wait (TorchStore's put still
                 # needs one). Worth it once timing/step/blocking_trainer_push_model_state_dict grows: today 0.12 s
