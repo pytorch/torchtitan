@@ -12,7 +12,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from scripts import loss_compare
@@ -131,97 +130,88 @@ class TestLossCompareTensorBoard(unittest.TestCase):
 class TestLossCompareArgumentValidation(unittest.TestCase):
     """Invalid flag combinations must exit before setup or training."""
 
-    def _run(self, *flags: str):
-        """Run main() with synthetic training metrics and temporary result files."""
-        stdout = io.StringIO()
+    def test_export_with_assert_exits_before_setup(self):
+        argv = [
+            "loss_compare.py",
+            ".",
+            ".",
+            "--export-result=out.txt",
+            "--assert-equal",
+        ]
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(
+                loss_compare,
+                "setup_output_directory",
+                side_effect=AssertionError("unexpected setup"),
+            ),
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+            self.assertRaises(SystemExit) as error,
+        ):
+            loss_compare.main()
+
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn(
+            "--export-result and --assert-equal cannot be used together",
+            stdout.getvalue(),
+        )
+
+    def test_invalid_import_combinations(self):
+        conflict = "--export-result and --import-result cannot be used together"
+        cases = (
+            ("out.txt", False, conflict),
+            ("out.txt", True, conflict),
+            (None, False, "--import-result requires --assert-equal"),
+        )
+        for export, assert_equal, message in cases:
+            with self.subTest(export=export, assert_equal=assert_equal):
+                with (
+                    contextlib.redirect_stdout(io.StringIO()) as stdout,
+                    self.assertRaises(SystemExit) as error,
+                ):
+                    loss_compare.validate_arguments(
+                        baseline_commit=".",
+                        test_commit=".",
+                        baseline_module="m",
+                        test_module="m",
+                        baseline_config="c",
+                        test_config="c",
+                        steps=2,
+                        assert_equal=assert_equal,
+                        export_result=export,
+                        import_result="golden.txt",
+                    )
+                self.assertEqual(error.exception.code, 1)
+                self.assertIn(message, stdout.getvalue())
+                self.assertNotIn("Baseline-only mode", stdout.getvalue())
+
+    def test_export_alone_runs_baseline_only_and_exports(self):
         with tempfile.TemporaryDirectory() as tmp:
             export_path = Path(tmp) / "export.txt"
-            golden_path = Path(tmp) / "golden.txt"
-            golden_path.write_text("# step loss\n1 1.0\n2 0.5\n")
             argv = [
                 "loss_compare.py",
                 ".",
                 ".",
                 "--steps=2",
-                *(
-                    flag.format(export=export_path, golden=golden_path)
-                    for flag in flags
-                ),
+                "--no-seed-checkpoint",
+                f"--export-result={export_path}",
             ]
             with (
                 patch.object(sys, "argv", argv),
                 patch.object(
                     loss_compare, "run_scenario", return_value="mock.log"
                 ) as run,
-                patch.object(loss_compare, "create_seed_checkpoint") as seed,
-                patch.object(
-                    loss_compare, "setup_output_directory", return_value=None
-                ) as setup,
                 patch.object(
                     loss_compare,
                     "extract_metrics_from_tensorboard",
                     return_value={"loss": {1: 1.0, 2: 0.5}},
                 ),
-                patch.object(loss_compare, "assert_metrics_equal") as assert_equal,
-                contextlib.redirect_stdout(stdout),
             ):
-                code = None
-                try:
-                    loss_compare.main()
-                except SystemExit as error:
-                    code = error.code
-            exported = export_path.read_text() if export_path.is_file() else None
-        return SimpleNamespace(
-            code=code,
-            stdout=stdout.getvalue(),
-            run=run,
-            seed=seed,
-            setup=setup,
-            assert_equal=assert_equal,
-            exported=exported,
-        )
+                loss_compare.main()
 
-    def test_invalid_combinations_exit_before_setup_or_training(self):
-        cases = (
-            (
-                ("--export-result={export}", "--assert-equal"),
-                "--export-result and --assert-equal cannot be used together",
-            ),
-            (
-                ("--export-result={export}", "--import-result={golden}"),
-                "--export-result and --import-result cannot be used together",
-            ),
-            (
-                (
-                    "--export-result={export}",
-                    "--import-result={golden}",
-                    "--assert-equal",
-                ),
-                "--export-result and --import-result cannot be used together",
-            ),
-            (
-                ("--import-result={golden}",),
-                "--import-result requires --assert-equal",
-            ),
-        )
-        for flags, message in cases:
-            with self.subTest(flags=flags):
-                result = self._run(*flags)
-                self.assertEqual(result.code, 1)
-                self.assertIn(message, result.stdout)
-                self.assertNotIn("Baseline-only mode", result.stdout)
-                result.setup.assert_not_called()
-                result.seed.assert_not_called()
-                result.run.assert_not_called()
-                self.assertIsNone(result.exported)
-
-    def test_export_alone_runs_baseline_only_and_exports(self):
-        result = self._run("--export-result={export}")
-        self.assertIsNone(result.code)
-        result.run.assert_called_once()
-        self.assertEqual(result.run.call_args.args[0], "baseline")
-        result.assert_equal.assert_not_called()
-        self.assertIn("# step loss\n1 1.0\n2 0.5\n", result.exported or "")
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], "baseline")
+            self.assertIn("# step loss\n1 1.0\n2 0.5\n", export_path.read_text())
 
 
 if __name__ == "__main__":

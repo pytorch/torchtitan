@@ -252,7 +252,7 @@ def validate_arguments(
 
     Returns:
         True when exporting baseline metrics, or when comparing identical
-        settings against imported metrics with --assert-equal. False otherwise.
+        settings against imported metrics. False otherwise.
     """
     # Validate export-result and import-result are mutually exclusive
     if export_result and import_result:
@@ -284,15 +284,15 @@ def validate_arguments(
 
     # Determine baseline-only mode:
     # - With --export-result: always run baseline only (export the losses)
-    # - With --import-result and --assert-equal: run baseline, compare against imported
+    # - With --import-result and identical settings, compare against imported metrics.
     baseline_only = export_result is not None or (
-        all_identical and import_result is not None and assert_equal
+        all_identical and import_result is not None
     )
 
     if export_result:
         log_print("Baseline-only mode: --export-result specified")
         log_print("Will run baseline only and export the losses")
-    elif all_identical and import_result and assert_equal:
+    elif all_identical and import_result:
         log_print("Baseline-only mode: all settings identical with --import-result")
         log_print("Will run baseline only and compare against imported losses")
     elif all_identical:
@@ -1364,9 +1364,7 @@ def main() -> None:
                 ngpus=args.baseline_ngpus,
             )
 
-        # Export metrics in baseline-only mode without assertion
-        # Requesting an export selects baseline-only mode.
-        # Argument validation rejects combining --export-result with --assert-equal.
+        # --export-result selects baseline-only mode and excludes --assert-equal.
         if args.export_result:
             export_metrics_to_file(
                 baseline_metrics,
