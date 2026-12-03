@@ -112,6 +112,7 @@ def _generator_worker(
             parallelism=parallelism,
             model_path="tests/assets/tokenizer",
             max_num_seqs=4,
+            max_num_topk_logprobs=0,
             precision=PrecisionConfig(dtype="bfloat16"),
             gpu_memory_limit=0.15,
             max_num_batched_tokens=1024,

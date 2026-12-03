@@ -864,6 +864,7 @@ class Controller(Configurable):
                 precision=config.precision,
                 model_path=config.hf_assets_path,
                 max_num_seqs=max_num_seqs,
+                max_num_topk_logprobs=config.num_topk_logprobs,
                 output_dir=config.dump_folder,
                 vision_processor=config.vision_processor,
                 mooncake_master_address=mooncake_master_address,

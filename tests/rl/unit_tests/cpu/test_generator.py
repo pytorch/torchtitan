@@ -846,6 +846,7 @@ def test_session_kv_holder_rejects_kv_cache_reset_on_model_state_dict_load(tmp_p
             parallelism=_PARALLELISM,
             model_path="unused",
             max_num_seqs=8,
+            max_num_topk_logprobs=0,
             precision=PrecisionConfig(),
             gpu_memory_limit=0.9,
             max_num_batched_tokens=None,
@@ -890,6 +891,7 @@ def _build_engine_kwargs(
     *,
     generator_name="generator",
     mooncake_master_address=None,
+    max_num_topk_logprobs=0,
 ) -> dict:
     """Build ``config.engine`` as the generator does, with vLLM's ``EngineArgs``,
     ``LLMEngine`` and model registration mocked; return the ``EngineArgs`` kwargs."""
@@ -902,6 +904,7 @@ def _build_engine_kwargs(
         parallelism=config.parallelism,
         model_path="unused",
         max_num_seqs=8,
+        max_num_topk_logprobs=max_num_topk_logprobs,
         precision=PrecisionConfig(),
         gpu_memory_limit=config.gpu_memory_limit,
         max_num_batched_tokens=config.max_num_batched_tokens,
@@ -934,6 +937,18 @@ def test_engine_config_reaches_engine_args(monkeypatch, tmp_path):
     assert engine_kwargs["watermark"] == 0.03
     assert engine_kwargs["long_prefill_token_threshold"] == 4096
     assert engine_kwargs["scheduling_policy"] == "priority"
+
+
+def test_max_logprobs_is_the_top_k_cap(monkeypatch, tmp_path):
+    # vLLM's KV cache sizing reserves prompt logprobs at max_logprobs per token, so it
+    # must be the requests' top-k (score centering's k), not the vocab size.
+    engine_kwargs = _build_engine_kwargs(
+        monkeypatch,
+        tmp_path,
+        Generator.Config(model=_MODEL_CONFIG),
+        max_num_topk_logprobs=32,
+    )
+    assert engine_kwargs["max_logprobs"] == 32
 
 
 def test_mooncake_engine_args(monkeypatch, tmp_path):

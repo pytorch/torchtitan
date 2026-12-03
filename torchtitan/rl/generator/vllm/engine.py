@@ -239,6 +239,7 @@ class VLLMEngine(GenerationEngine):
         parallelism: InferenceParallelismConfig,
         model_path: str,
         max_num_seqs: int,
+        max_num_topk_logprobs: int,
         precision: PrecisionConfig,
         gpu_memory_limit: float,
         max_num_batched_tokens: int | None,
@@ -311,6 +312,7 @@ class VLLMEngine(GenerationEngine):
             parallelism=parallelism,
             model_path=model_path,
             max_num_seqs=max_num_seqs,
+            max_num_topk_logprobs=max_num_topk_logprobs,
             param_dtype=precision.param_dtype,
             gpu_memory_limit=gpu_memory_limit,
             max_num_batched_tokens=max_num_batched_tokens,
@@ -380,6 +382,7 @@ class VLLMEngine(GenerationEngine):
         parallelism: InferenceParallelismConfig,
         model_path: str,
         max_num_seqs: int,
+        max_num_topk_logprobs: int,
         param_dtype: str,
         gpu_memory_limit: float,
         max_num_batched_tokens: int | None,
@@ -431,9 +434,11 @@ class VLLMEngine(GenerationEngine):
         # Return logprobs of the distribution vLLM samples from (after temperature). vLLM's default
         # returns the raw model's logprobs, before temperature.
         engine_kwargs["logprobs_mode"] = "processed_logprobs"
-        # vLLM only checks each request's logprobs=k against this cap (default 20; -1 would block
-        # batch-invariant mode). The controller owns k (SamplingConfig.num_topk_logprobs).
-        engine_kwargs["max_logprobs"] = model.vocab_size
+        # vLLM rejects a request asking for more than max_logprobs top-k logprobs, and its KV
+        # cache sizing reserves memory for max_logprobs prompt logprobs on each token of a
+        # full-length prompt (10 GiB of KV cache at Qwen3's vocab size and 8192 tokens): cap it
+        # at the top-k the requests ask for.
+        engine_kwargs["max_logprobs"] = max_num_topk_logprobs
         engine_kwargs["max_num_seqs"] = max_num_seqs
         if max_num_batched_tokens is not None:
             engine_kwargs["max_num_batched_tokens"] = max_num_batched_tokens
