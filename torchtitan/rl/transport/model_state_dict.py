@@ -31,6 +31,7 @@ from torch.distributed.tensor._utils import compute_local_shape_and_global_offse
 from torch.distributed.tensor.placement_types import _StridedShard
 
 from torchtitan.config import Configurable
+from torchtitan.observability import structured_logger as sl
 
 # Byte alignment of each staged piece, so it can be viewed as any dtype.
 _ALIGNMENT = 16
@@ -393,7 +394,8 @@ class ModelStateDictTransport(Configurable):
 
         pieces, nbytes = _staged_pieces(boxes, generator_rank_layouts)
         staging = _pinned_buffer(max(nbytes, 1))
-        memory = self._transport.register_memory(staging)
+        with sl.log_trace_span("model_state_dict_register_memory"):
+            memory = self._transport.register_memory(staging)
         self._staging_plan = {}
         copied = set()
         for rank_pieces in pieces:
@@ -452,17 +454,19 @@ class ModelStateDictTransport(Configurable):
             rank=rank,
             generator_index=generator_index,
         )
-        for source in sources:
-            self._transport.connect(source.url)
+        with sl.log_trace_span("model_state_dict_connect"):
+            for source in sources:
+                self._transport.connect(source.url)
         locals_ = {
             key: _local(tensor).view(-1)
             for key, tensor in prefetched_model_state_dict.items()
         }
         # Only keys with reads: backends reject registering empty tensors.
-        memories = {
-            key: self._transport.register_memory(locals_[key])
-            for key in {r.key for r in reads}
-        }
+        with sl.log_trace_span("model_state_dict_register_memory"):
+            memories = {
+                key: self._transport.register_memory(locals_[key])
+                for key in {r.key for r in reads}
+            }
         self._reads = [
             (
                 memories[r.key].to_mutable_view(r.local_byte_offset, r.nbytes),
@@ -483,10 +487,11 @@ class ModelStateDictTransport(Configurable):
             ]
             for key, pieces in packed.items()
         }
+        read_nbytes = sum(r.nbytes for r in reads)
         self._read_timeout_s = (
-            _READ_TIMEOUT_BASE_S
-            + sum(r.nbytes for r in reads) / self._min_read_bytes_per_s
+            _READ_TIMEOUT_BASE_S + read_nbytes / self._min_read_bytes_per_s
         )
+        sl.log_trace_scalar({"model_state_dict_read_gb": read_nbytes / 1e9})
 
     async def read(self) -> None:
         """Fill the prefetch buffers from the trainer's staging buffers.
@@ -497,13 +502,15 @@ class ModelStateDictTransport(Configurable):
         assert self._reads is not None, "connect_generator must be called first"
         if not self._reads:
             return
-        works = await asyncio.to_thread(
-            lambda: [
-                self._transport.read(local, remote, async_op=True)
-                for local, remote in self._reads
-            ]
-        )
-        await wait_all(works, timeout=self._read_timeout_s)
+        with sl.log_trace_span("model_state_dict_read_submit"):
+            works = await asyncio.to_thread(
+                lambda: [
+                    self._transport.read(local, remote, async_op=True)
+                    for local, remote in self._reads
+                ]
+            )
+        with sl.log_trace_span("model_state_dict_read_wait"):
+            await wait_all(works, timeout=self._read_timeout_s)
 
     def copy_prefetched_(self, state_dict: dict[str, torch.Tensor]) -> Iterable[str]:
         """Copy ``state_dict`` in place from the prefetch buffers, unpacking packed

@@ -542,7 +542,7 @@ class EngineLoop:
         decision.released_group_ids = released_group_ids
         return decision
 
-    @sl.log_trace_span("load_model_state_dict_copy")
+    @sl.log_trace_span("_load_model_state_dict")
     async def _load_model_state_dict(self, version: int) -> None:
         """ALL RANKS: collectively load the model state dict through `fetch_model_state_dict`,
         wait for every rank to finish, and bump the policy version.
@@ -554,19 +554,25 @@ class EngineLoop:
         """
         error: Exception | None = None
         try:
-            self._engine.load_model_state_dict(self._fetch_model_state_dict)
+            with sl.log_trace_span("load_model_state_dict_copy"):
+                self._engine.load_model_state_dict(self._fetch_model_state_dict)
         except Exception as e:
             # Log now: peers may be stuck in a collective until it times out.
             logger.exception("Model state dict load failed")
             error = e
         failed = torch.tensor([int(error is not None)])
-        await asyncio.to_thread(dist.all_reduce, failed, group=self._broadcast_group)
+        with sl.log_trace_span("load_model_state_dict_wait_for_ranks"):
+            await asyncio.to_thread(
+                dist.all_reduce, failed, group=self._broadcast_group
+            )
         if error is not None:
             raise error
         if failed.item():
             raise RuntimeError("model state dict load failed on another generator rank")
         self.policy_version = version
-        gc.collect()
+        with sl.log_trace_span("gc_collect"):
+            collected = gc.collect()
+        sl.log_trace_scalar({"load_model_state_dict_gc_num_unreachable": collected})
 
     async def _release_resources(self) -> None:
         """Stop the dispatcher, fail the replies it left unresolved, and drop the engine. No-op

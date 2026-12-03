@@ -95,3 +95,11 @@ does not cover every element of a generator shard, or on `Partial` and uneven
 
 The controller finishes pull N before push N+1, so a single staging buffer is
 enough.
+
+## Trace spans
+
+Init logs `model_state_dict_register_memory` (each side's registration),
+`model_state_dict_connect` and, on generators, the bytes each pull reads as
+`model_state_dict_read_gb`; each pull logs `model_state_dict_read_submit` and
+`model_state_dict_read_wait`. Mooncake handshakes on the first read rather than
+in `connect`, so the first pull includes its handshakes.
