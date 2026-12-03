@@ -53,7 +53,13 @@ from torch.distributed.tensor import distribute_tensor, DTensor
 
 from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.components.loss import compute_logprobs, IGNORE_INDEX
-from torchtitan.config import apply_overrides, CommConfig, TORCH_DTYPE_MAP
+from torchtitan.config import (
+    apply_overrides,
+    CommConfig,
+    PrecisionConfig,
+    TORCH_DTYPE_MAP,
+)
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext, utils as dist_utils
 from torchtitan.distributed.batch_invariant import (
     is_in_batch_invariant_mode,
@@ -63,6 +69,8 @@ from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.common.attention import FlexInnerAttention
 from torchtitan.observability.logging import init_logger
 from torchtitan.rl.controller.controller import Controller
+from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
+from torchtitan.rl.generator.vllm.engine import add_extra_vllm_engine_args
 from torchtitan.rl.generator.vllm.registry import (
     register_to_vllm,
     TORCHTITAN_CONFIG_FORMAT,
@@ -257,16 +265,20 @@ def build_inference_engine(config: Controller.Config) -> LLMEngine:
     engine_kwargs["max_model_len"] = gen_config.model.max_context_length
     max_num_seqs = config.max_num_seqs_per_generator_dp_rank
     engine_kwargs["max_num_seqs"] = max_num_seqs
+    if gen_config.max_num_batched_tokens is not None:
+        engine_kwargs["max_num_batched_tokens"] = gen_config.max_num_batched_tokens
     expert_sequence_parallel_size = gen_config.parallelism.expert_sequence_parallel_size
     vllm_compilation_config = gen_config.engine.cuda_graph.get_vllm_compilation_config(
         max_num_seqs=max_num_seqs,
         max_model_len=gen_config.model.max_context_length,
+        max_num_batched_tokens=gen_config.max_num_batched_tokens,
         expert_sequence_parallel_size=expert_sequence_parallel_size,
     )
     if vllm_compilation_config is not None:
         engine_kwargs["compilation_config"] = vllm_compilation_config
     if gen_config.debug.seed is not None:
         engine_kwargs["seed"] = gen_config.debug.seed
+    add_extra_vllm_engine_args(engine_kwargs, gen_config.engine.extra_engine_args)
 
     return LLMEngine.from_engine_args(EngineArgs(**engine_kwargs))
 
@@ -1013,6 +1025,78 @@ class TestBitwiseParityKimiK3DebugVarlen(KimiK3BitwiseParityTestBase):
     BATCH_SIZE = 3
     PROMPT_LENGTH = 64
     MAX_GEN_TOKENS = 128
+
+    def test_vllm_prefill_and_decode_batch_invariance(self):
+        """vLLM prefill and decode must not depend on batch composition."""
+        self._check_vllm_prefill_and_decode_batch_invariance()
+
+
+def flash_next_debug_bitwise_config() -> Controller.Config:
+    """One-GPU random-weight Flash-Next (text), batch-invariant.
+
+    Trainer and generator are unsharded and route experts without Dist-MoE. 64-token
+    prefill steps split each 150-token prompt across steps.
+    """
+    from torchtitan.models.qwen3_8_flash_next import (
+        build_model_config as build_flash_next_model_config,
+    )
+    from torchtitan.models.qwen3_8_flash_next.attention import QSAIndexerLoss
+    from torchtitan_recipes.rl.model_configs import build_rl_model_configs
+
+    config = rl_grpo_qwen3_5_debug_varlen_batch_invariant(seq_len=1024)
+    trainer_parallelism = ParallelismConfig(data_parallel_shard_degree=1)
+    generator_parallelism = InferenceParallelismConfig()
+    config.trainer.model, config.generator.model = build_rl_model_configs(
+        build_flash_next_model_config,
+        "debugmodel",
+        seq_len=1024,
+        trainer_parallelism=trainer_parallelism,
+        generator_parallelism=generator_parallelism,
+        # Without an indexer loss the indexer is frozen, and the generator, which
+        # gets weights only from the trainer here, would never receive it.
+        indexer_loss=QSAIndexerLoss.Config(coeff=1.0, reduce_mesh="loss"),
+    )
+    # Local compile regions do not support batch-invariant mode.
+    for model_config in (config.trainer.model, config.generator.model):
+        model_config.local_compile.regions = []
+    config.trainer = dataclasses.replace(
+        config.trainer, parallelism=trainer_parallelism
+    )
+    config.generator = dataclasses.replace(
+        config.generator,
+        parallelism=generator_parallelism,
+        max_num_batched_tokens=64,
+    )
+    config.generator.engine.cuda_graph.mode = "FULL_DECODE_ONLY"
+    # Flash-Next's cached PLE keeps each request's token history, which a prefix
+    # cache hit would skip.
+    config.generator.engine.extra_engine_args = {"enable_prefix_caching": False}
+    config.precision = PrecisionConfig(dtype="bfloat16")
+    return config
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available()
+    and torch.version.hip is None
+    and torch.cuda.get_device_capability() >= (10, 0),
+    "Flash-Next QSA attention (Attention Gym gather_attn) needs SM100+",
+)
+class TestBitwiseParityFlashNextDebugVarlen(BitwiseParityTestBase):
+    """Flash-Next QSA parity with random weights, one GPU, matched TP=1.
+
+    The generator's paged_sparse_decode reads a row's selected blocks and its tail in
+    separate tiles from position 64 of a prefill, and in separate splits in decode;
+    150-token prompts in 64-token prefill steps cover both. Batch-invariant mode
+    gathers each row's keys and values in the trainer's layout instead.
+    """
+
+    __test__ = True
+    config_fn = staticmethod(flash_next_debug_bitwise_config)
+    attn_backend = "varlen"
+    sync_weights_from_trainer = True
+    BATCH_SIZE = 3
+    PROMPT_LENGTH = 150
+    MAX_GEN_TOKENS = 64
 
     def test_vllm_prefill_and_decode_batch_invariance(self):
         """vLLM prefill and decode must not depend on batch composition."""

@@ -43,7 +43,7 @@ from torchtitan.rl.generator.vllm.attention.query_positions import vllm_query_po
 # T = packed tokens, S = requests, P = pages, N = tokens or states per page,
 # Q = query heads, H = KV heads (query heads in the indexer), K = head dimension,
 # V = value head dimension, D = model dimension, C = projection channels,
-# B = selected blocks, J = selected indices.
+# B = selected blocks, R = tokens per block, J = selected indices.
 
 
 @dataclass
@@ -409,6 +409,8 @@ class VLLMQSAInnerAttention(QSAInnerAttention):
     def __init__(self, config: Config):
         Module.__init__(self)
         self.indexer_loss = None
+        self.compress_ratio = config.compress_ratio
+        self.chunk_size = config.chunk_size
         tp_degree = get_current_vllm_config().parallel_config.tensor_parallel_size
         if config.num_kv_heads % tp_degree:
             raise ValueError("QSA KV heads must be divisible by generator TP")
@@ -417,6 +419,27 @@ class VLLMQSAInnerAttention(QSAInnerAttention):
             num_kv_heads=config.num_kv_heads // tp_degree,
             head_dim=config.head_dim,
         )
+
+    def _request_token_indices(self, blocks_TB, metadata: QSAPagedMetadata):
+        """Each row's selected positions in its request, laid out as the trainer's
+        ``QSAIndexer.forward`` lays out its indices: each selected block's tokens in
+        block order, then the incomplete tail that ends at the row's position. -1
+        marks an empty slot; padding rows have only empty slots.
+        """
+        ratio = self.compress_ratio
+        _, position_T, valid_T = metadata.query_positions(blocks_TB.shape[0])
+        offsets_R = torch.arange(ratio, device=blocks_TB.device)
+        blocks_TB1 = blocks_TB.long()[..., None]
+        block_tokens_TBR = (blocks_TB1 * ratio + offsets_R).masked_fill(
+            blocks_TB1 < 0, -1
+        )
+        # A row's own block is complete when tail_count is 0, and then selectable.
+        tail_count_T1 = ((position_T + 1) % ratio)[:, None]
+        tail_offsets_R = offsets_R[: ratio - 1]
+        tail_tokens_TR = (
+            position_T[:, None] + 1 - tail_count_T1 + tail_offsets_R
+        ).masked_fill(~valid_T[:, None] | (tail_offsets_R >= tail_count_T1), -1)
+        return torch.cat((block_tokens_TBR.flatten(-2), tail_tokens_TR), -1)
 
     def forward(
         self,
@@ -430,10 +453,59 @@ class VLLMQSAInnerAttention(QSAInnerAttention):
         aux_loss_denominator=None,
     ):
         # VLLMQSAIndexer supplies logical block IDs through the shared signature.
-        return self.cache.attend(
-            query_THK,
-            key_THK,
-            value_THV,
-            selected_indices_TJ,
-            scale=scale,
-        )
+        blocks_TB = selected_indices_TJ
+        if not is_in_batch_invariant_mode():
+            return self.cache.attend(
+                query_THK, key_THK, value_THV, blocks_TB, scale=scale
+            )
+        # paged_sparse_decode reads a row's selected blocks and its tail in separate
+        # tiles, or in separate splits merged afterwards, chosen by the row's position
+        # and the step's batch. Its rounding then differs from the trainer's
+        # gather_attn, which reads all of a row's indices in one tile, and from itself
+        # between prefill and decode. So gather each row's keys and values from the
+        # cache in the trainer's layout and run the trainer's attention on them:
+        # gather_attn's result for a row depends on neither the row count nor the key
+        # buffer.
+        # TODO: drop this gather path once Attention Gym's paged_sparse_decode has a
+        # batch-invariant mode that reads each row's blocks and tail as one index list
+        # in one split, whatever the row's position and the step's batch.
+        metadata = self.cache.metadata()
+        if metadata is None or metadata.seq_lens.numel() == 0:
+            return torch.zeros_like(query_THK)
+        self.cache.write(key_THK, value_THV, metadata)
+        key_PNHK, value_PNHV = self.cache.views()
+        page_size = key_PNHK.shape[1]
+        num_tokens = query_THK.shape[0]
+        request_T = metadata.query_positions(num_tokens)[0]
+        tokens_TJ = self._request_token_indices(blocks_TB, metadata)
+        outputs = []
+        # Each chunk gathers chunk_size x J keys and values, as the trainer's
+        # indexer teacher gathers keys: about 2 GiB for K and V at 512 rows, J = 2051
+        # and 2 KV heads of 256. vLLM's memory profile builds no metadata, so it never
+        # runs this path; the KV-cache budget must leave that headroom.
+        for start in range(0, num_tokens, self.chunk_size):
+            rows = slice(start, start + self.chunk_size)
+            chunk_tokens_TJ = tokens_TJ[rows]
+            num_rows, num_selected = chunk_tokens_TJ.shape
+            safe_tokens_TJ = chunk_tokens_TJ.clamp_min(0)
+            pages_TJ = metadata.block_table[
+                request_T[rows, None], safe_tokens_TJ // page_size
+            ].long()
+            offsets_TJ = safe_tokens_TJ % page_size
+            gathered_indices_TJ = (
+                torch.arange(num_rows * num_selected, device=query_THK.device)
+                .view(num_rows, num_selected)
+                .masked_fill(chunk_tokens_TJ < 0, -1)
+                .int()
+            )
+            outputs.append(
+                super().forward(
+                    query_THK[rows],
+                    key_PNHK[pages_TJ, offsets_TJ].flatten(0, 1),
+                    value_PNHV[pages_TJ, offsets_TJ].flatten(0, 1),
+                    selected_indices_TJ=gathered_indices_TJ,
+                    scores_TB=scores_TB[rows],
+                    scale=scale,
+                )
+            )
+        return torch.cat(outputs)
