@@ -81,6 +81,10 @@ class KeepExtremeRewardsFilter(Configurable):
             top = ranked[len(ranked) - k :]
             kept = ranked if len(ranked) <= 2 * k else ranked[:k] + top
             picked.extend(kept)
+
+            # TODO: save DROPPED rollouts so their drop reasons in `Rollout.logs` are inspectable
+            #   (skipped today because they have no reward and aren't errors). Blocked: needs a
+            #   broader config flag name than `keep_errors`.
             if self._keep_errors:
                 kept_ids = {id(rollout) for rollout in kept}
                 picked.extend(
