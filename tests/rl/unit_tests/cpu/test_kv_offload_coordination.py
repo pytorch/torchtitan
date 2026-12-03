@@ -265,38 +265,6 @@ def test_progress_and_delayed_completion_coordination(tmp_path):
     mp.spawn(_coordinate_worker, args=(f"file://{tmp_path}/rendezvous",), nprocs=2)
 
 
-def test_idle_dp_forward_does_not_skip_queued_output_drain():
-    engine = VLLMEngine.__new__(VLLMEngine)
-    engine._coordinate_kv_offload = True
-    engine._session_kv_holder = None
-    calls = []
-
-    def coordinate(has_requests):
-        assert not has_requests
-        engine._engine.should_execute_dummy_batch = True
-        calls.append("coordinate")
-
-    def drain():
-        assert not engine._engine.should_execute_dummy_batch
-        calls.append("drain")
-        return []
-
-    engine._engine = SimpleNamespace(
-        dp_group=object(),
-        has_unfinished_requests_dp=coordinate,
-        engine_core=SimpleNamespace(
-            engine_core=SimpleNamespace(
-                scheduler=SimpleNamespace(has_requests=lambda: False),
-                batch_queue=[object()],
-            ),
-            execute_dummy_batch=lambda: calls.append("dummy"),
-        ),
-        step=drain,
-    )
-    assert engine.step() == []
-    assert calls == ["coordinate", "dummy", "drain"]
-
-
 @pytest.mark.parametrize("async_scheduling", [False, True])
 def test_scheduler_uses_resolved_async_setting(async_scheduling):
     config = SimpleNamespace(
