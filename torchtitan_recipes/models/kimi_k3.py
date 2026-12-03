@@ -7,7 +7,6 @@
 """Full-scale text-only Kimi K3 MXFP8 recipe and shared optimizer policy."""
 
 import os
-from collections.abc import Collection
 from dataclasses import replace
 from typing import cast
 
@@ -95,35 +94,6 @@ def _per_expert_compute_layout(parallelism: ParallelismConfig) -> ComputeLayout:
     )
 
 
-def _dist_muon_buckets(
-    fqns: Collection[str], num_layers: int, *, ep_enabled: bool
-) -> tuple[BucketConfig, ...]:
-    # With EP, routed experts may redistribute over a different process group.
-    # Keep the existing dense and expert windows on that topology.
-    # The leading dense FFN can share movable work with the first MoE pair.
-    first_size = min(1 if ep_enabled else 3, num_layers)
-    windows = [range(first_size)] + [
-        range(start, min(start + 2, num_layers))
-        for start in range(first_size, num_layers, 2)
-    ]
-    buckets = []
-    for window in windows:
-        name = "layers." + "-".join(map(str, window))
-        prefixes = tuple(f"layers.{i}." for i in window)
-        patterns = tuple(fqn for fqn in fqns if fqn.startswith(prefixes))
-        if not ep_enabled:
-            buckets.append(BucketConfig(name=name, patterns=patterns))
-        else:
-            dense = tuple(fqn for fqn in patterns if ".routed_experts." not in fqn)
-            routed = tuple(fqn for fqn in patterns if ".routed_experts." in fqn)
-            buckets.append(BucketConfig(name=name, patterns=dense))
-            if routed:
-                buckets.append(
-                    BucketConfig(name=f"{name}.routed-experts", patterns=routed)
-                )
-    return tuple(buckets)
-
-
 def dist_muon_optimizer(
     model_config: KimiK3Model.Config,
     *,
@@ -208,6 +178,7 @@ def dist_muon_optimizer(
     }
 
     compute_sharding_by_fqn: dict[str, ComputeLayout] = {}
+    routed_fqns_per_layer, non_routed_fqns_per_layer = [], []
     for layer_id, layer in enumerate(model_config.layers):
         attention_table = (
             attention_shardings
@@ -219,16 +190,39 @@ def dist_muon_optimizer(
             if isinstance(layer.feed_forward, DenseFeedForward.Config)
             else moe_shardings
         )
-        compute_sharding_by_fqn.update(
-            {
-                f"layers.{layer_id}.{module}.{name}.weight": layout
-                for module, table in (
-                    ("attention", attention_table),
-                    ("feed_forward", feed_forward_table),
-                )
-                for name, layout in table.items()
-            }
+        layer_shardings = {
+            f"layers.{layer_id}.{module}.{name}.weight": layout
+            for module, table in (
+                ("attention", attention_table),
+                ("feed_forward", feed_forward_table),
+            )
+            for name, layout in table.items()
+        }
+        compute_sharding_by_fqn |= layer_shardings
+        routed_fqns_per_layer.append(
+            [fqn for fqn, layout in layer_shardings.items() if layout is per_expert]
         )
+        non_routed_fqns_per_layer.append(
+            [fqn for fqn, layout in layer_shardings.items() if layout is not per_expert]
+        )
+
+    # Group the dense first layer with the first MoE pair so DistMuon can
+    # balance their work. Routed experts still use separate buckets.
+    num_layers = len(model_config.layers)
+    bucket_layer_ids = [list(range(min(3, num_layers)))] + [
+        list(range(first, min(first + 2, num_layers)))
+        for first in range(3, num_layers, 2)
+    ]
+    bucket_configs = []
+    for layer_ids in bucket_layer_ids:
+        name = "layers." + "-".join(map(str, layer_ids))
+        non_routed = tuple(f for i in layer_ids for f in non_routed_fqns_per_layer[i])
+        routed = tuple(f for i in layer_ids for f in routed_fqns_per_layer[i])
+        bucket_configs.append(BucketConfig(name=name, patterns=non_routed))
+        if routed:
+            bucket_configs.append(
+                BucketConfig(name=f"{name}.routed-experts", patterns=routed)
+            )
 
     # Muon is designed for matrix parameters; AdamW handles non-matrix
     # parameters (RMSNorm, embeddings, LM head, biases, A_log, dt_bias, the
@@ -250,11 +244,7 @@ def dist_muon_optimizer(
         optimizers=[
             DistMuon.Config(
                 pattern=muon_pattern,
-                bucket_configs=_dist_muon_buckets(
-                    compute_sharding_by_fqn,
-                    len(model_config.layers),
-                    ep_enabled=parallelism.expert_parallel_degree > 1,
-                ),
+                bucket_configs=tuple(bucket_configs),
                 compute_sharding_by_fqn=compute_sharding_by_fqn,
                 lr=muon_lr,
                 weight_decay=0.1,
