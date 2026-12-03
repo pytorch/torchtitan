@@ -9,13 +9,15 @@ value (its owner) keeps it, and the process that receives the value reads it by 
 getting it in the message.
 
     rollout worker --RDMAPrompt--> generator rank 0  ==RDMA read==> rollout worker (image files)
+    rollout worker --RDMARolloutGroupRef--> trainer DP replica leader
+                                            ==RDMA read==> rollout worker (rollouts, image files)
 
 A service registers bytes as an `RDMAObject`, sends the object in a message, and the receiver
 reads it. It moves bytes with torch transport (`torch.distributed._transport`) and its "nixl"
 backend, so every owner and reader needs the `nixl` package (`scripts/install_rl_env.sh`).
 
-    RDMAImageFiles (below)
-      -> RDMAObject: register, read, drop; one registered-memory pool per process
+    RDMAImageFiles (below), rollout groups (`rdma_rollout_group.py`)
+      -> RDMAObject: register / allocate, read, drop; one registered-memory pool per process
         -> torch transport: register_memory, to_remote_buffer, read_async
           -> backend: "nixl"
 
@@ -30,8 +32,10 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import collections
 import socket
 import threading
+import weakref
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -137,16 +141,24 @@ class _Endpoint:
             raise ValueError(
                 f"torch transport backend {_BACKEND!r} is unavailable on "
                 f"{socket.gethostname()}: {type(error).__name__}: {error}. Install it "
-                "(scripts/install_rl_env.sh), or turn RDMA off (rdma_min_image_bytes None)."
+                "(scripts/install_rl_env.sh), or turn RDMA off (rdma_min_image_bytes and "
+                "rdma_min_group_bytes None)."
             ) from error
         self.url = self.transport.bind()
         self._pool = _RegisteredBufferPool(self.transport)
         self._connected_urls: set[bytes] = set()
-        # The owner side runs on its actor's event loop; a reader may read from another thread.
+        # The owner side runs on its actor's event loop; a reader may read from another thread
+        # (a trainer leader's prefetch thread).
         self._lock = threading.Lock()
+        # Staging buffers of read values that are no longer referenced. A value's finalizer
+        # appends here instead of taking `_lock`: garbage collection can run it in a thread that
+        # already holds the lock. `allocate` returns them to the pool.
+        self._unreferenced_staging: collections.deque[int] = collections.deque()
 
     def allocate(self, num_bytes: int) -> tuple[int, _PooledBuffer]:
         with self._lock:
+            while self._unreferenced_staging:
+                self._pool.release(self._unreferenced_staging.popleft())
             index = self._pool.acquire(num_bytes)
             return index, self._pool.buffer(index)
 
@@ -154,7 +166,7 @@ class _Endpoint:
         with self._lock:
             self._pool.release(index)
 
-    async def read(self, rdma_object: RDMAObject) -> bytes:
+    async def read(self, rdma_object: RDMAObject) -> memoryview:
         num_bytes = rdma_object.num_bytes
         with self._lock:
             if rdma_object.owner_url not in self._connected_urls:
@@ -167,9 +179,13 @@ class _Endpoint:
             staging.memory.to_mutable_view(0, num_bytes),
             rdma_object.remote_buffer.slice(0, num_bytes),
         )
-        value = staging.tensor.numpy()[:num_bytes].tobytes()
-        self.release(index)
-        return value
+        # The value is the staging buffer itself, not a copy: copying cost more than reading
+        # (256 values of 1.1 MB on one host: ~170 ms to read, ~210 ms more to copy). Once nothing
+        # references the value or a view made from it, its finalizer queues the buffer, and the
+        # next `allocate` returns it to the pool.
+        value = staging.tensor.numpy()[:num_bytes]
+        weakref.finalize(value, self._unreferenced_staging.append, index)
+        return memoryview(value)
 
 
 _process_endpoint: _Endpoint | None = None
@@ -192,7 +208,7 @@ class RDMAObject:
 
     Example:
         rdma_file = RDMAObject.register(image.data)  # owner (a rollout worker)
-        data = await rdma_file.read()  # reader (generator rank 0): the bytes
+        data = await rdma_file.read()  # reader (generator rank 0): a memoryview it owns
         await rdma_file.drop()         # owner, after every reader has read it
     """
 
@@ -208,21 +224,30 @@ class RDMAObject:
     """The registration's index in the owner's pool."""
 
     @classmethod
-    def register(cls, data: bytes | bytearray) -> RDMAObject:
-        """`data`, copied into registered memory."""
+    def allocate(cls, num_bytes: int) -> tuple[np.ndarray, RDMAObject]:
+        """A writable uint8 array of `num_bytes` in registered memory, and the object that reads
+        it once the caller has written it. For a value built in place, without `register`'s copy."""
         endpoint = _endpoint()
-        index, pooled = endpoint.allocate(len(data))
-        pooled.tensor.numpy()[: len(data)] = np.frombuffer(data, dtype=np.uint8)
-        return cls(
+        index, pooled = endpoint.allocate(num_bytes)
+        rdma_object = cls(
             owner_url=endpoint.url,
             remote_buffer=pooled.remote_buffer,
-            num_bytes=len(data),
+            num_bytes=num_bytes,
             buffer_index=index,
         )
+        return pooled.tensor.numpy()[:num_bytes], rdma_object
 
-    async def read(self) -> bytes:
-        """Read the value from its owner into a staging buffer from this reader's pool, and
-        return a copy; the staging buffer goes back to the pool."""
+    @classmethod
+    def register(cls, data: bytes | bytearray) -> RDMAObject:
+        """`data`, copied into registered memory."""
+        destination, rdma_object = cls.allocate(len(data))
+        destination[:] = np.frombuffer(data, dtype=np.uint8)
+        return rdma_object
+
+    async def read(self) -> memoryview:
+        """Read the value from its owner into this reader's registered memory. The memory stays
+        the caller's while the returned view, or anything made from it, is referenced; then it
+        goes back to this reader's pool."""
         return await _endpoint().read(self)
 
     async def drop(self) -> None:
@@ -265,7 +290,7 @@ class RDMAPrompt:
         return replace(
             self.prompt,
             images=tuple(
-                image if file is None else replace(image, data=next(files))
+                image if file is None else replace(image, data=bytes(next(files)))
                 for image, file in zip(
                     self.prompt.images, self.image_files, strict=True
                 )
@@ -371,7 +396,7 @@ async def check_rdma_probes(probes: list[RDMAProbe], *, reader: str, knob: str) 
     for probe, result in zip(probes, results, strict=True):
         if isinstance(result, BaseException):
             failures.append(f"from {probe.host}: {type(result).__name__}: {result}")
-        elif result != _PROBE_BYTES:
+        elif bytes(result) != _PROBE_BYTES:
             failures.append(f"from {probe.host}: wrong bytes")
     if failures:
         raise ValueError(

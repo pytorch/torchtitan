@@ -143,9 +143,9 @@ other generator call goes through the router's endpoints. These calls appear in
 the controller (and its `GenerateFn`), the rollouter (`.choose()` on the worker
 pool, and each worker's own handle from `RolloutWorkerPoolHandle.by_rank`), the router
 (on generator handles), and a trainer DP replica leader, which fetches the rollouts it
-trains on from the worker a `RolloutGroupRef` names. The rollout workers and the
-generator see RDMA values (prompt image files) only through the `RDMAObject`
-interface.
+trains on from the worker a `WorkerRolloutGroupRef` names. The rollout workers and the
+generator and the trainer see RDMA values (prompt image files, large training groups) only
+through the `RDMAObject` interface.
 
 Another actor framework (e.g. Ray) would add its own `ActorSystem`
 implementation and adapters, wrapping its handles to provide this call

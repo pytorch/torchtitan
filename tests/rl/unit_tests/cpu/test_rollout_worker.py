@@ -146,6 +146,7 @@ def test_worker_executes_group_without_actor_mesh(tmp_path) -> None:
             advantage=_Config(_AdvantageEstimator()),
             recorder=RolloutSampleRecorder.Config(),
             rdma_min_image_bytes=None,
+            rdma_min_group_bytes=None,
         )
         worker = _CustomWorker(worker_config)
         released = []
@@ -308,6 +309,7 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
                 advantage=AdvantageEstimator.Config(),
                 recorder=RolloutSampleRecorder.Config(),
                 rdma_min_image_bytes=None,
+                rdma_min_group_bytes=None,
             )
         )
         await worker.setup_async(
@@ -350,6 +352,7 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
             advantage=_Config(None),
             recorder=RolloutSampleRecorder.Config(),
             rdma_min_image_bytes=None,
+            rdma_min_group_bytes=None,
         )
     )
 
@@ -430,6 +433,7 @@ def test_rollout_sends_and_records_prompt_images() -> None:
             advantage=_Config(None),
             recorder=RolloutSampleRecorder.Config(),
             rdma_min_image_bytes=None,
+            rdma_min_group_bytes=None,
         )
     )
     generate_fn = _GenerateFn()
@@ -495,6 +499,7 @@ def test_group_keeps_each_image_file_once_until_its_last_generate_call(
             advantage=_Config(_AdvantageEstimator()),
             recorder=RolloutSampleRecorder.Config(),
             rdma_min_image_bytes=64,
+            rdma_min_group_bytes=None,
         )
     )
     worker._renderer = None
@@ -524,8 +529,11 @@ def test_group_keeps_each_image_file_once_until_its_last_generate_call(
 
     assert all(r.status == RolloutStatus.COMPLETED for r in group.rollouts)
     # 2 siblings x 2 turns read one registered file, dropped after the group: every registration
-    # (the file's, and the reads' staging buffers) is free again.
+    # (the file's, and the reads' staging buffers, unreferenced once copied into the prompts) is
+    # free again.
     assert [p.images[0].data for p in read_prompts] == [image.data] * 4
     assert len({remote.key for remote in transport.reads}) == 1
     endpoint = rdma_object._endpoint()
-    assert len(endpoint._pool._free) == len(endpoint._pool._buffers)
+    assert len(endpoint._pool._free) + len(endpoint._unreferenced_staging) == len(
+        endpoint._pool._buffers
+    )

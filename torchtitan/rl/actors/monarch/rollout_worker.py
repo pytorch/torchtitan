@@ -105,7 +105,7 @@ class RolloutWorkerActor(Actor):
 
     @concurrent_endpoint
     async def release_groups(self, group_ids: list[int]) -> None:
-        self._worker.release_groups(group_ids)
+        await self._worker.release_groups(group_ids)
 
     @concurrent_endpoint
     async def close(self) -> None:

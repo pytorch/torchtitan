@@ -41,6 +41,7 @@ import torch.distributed as dist
 
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.rollout.rollout_group_store import read_rollout_groups
+from torchtitan.rl.transport.rdma_rollout_group import RDMARolloutGroupRef
 
 if TYPE_CHECKING:
     from torchtitan.rl.rollout.rollout_group_store import RolloutGroupRef
@@ -150,7 +151,7 @@ class MicrobatchGroupPrefetcher:
         self._rollout_groups: list[RolloutGroup] = []
         self._training_sample_builder = training_sample_builder
         self._microbatch_packer = microbatch_packer
-        # Fetches the column's rollouts; set on leaders.
+        # Fetches the column's `WorkerRolloutGroupRef`s; set on leaders.
         self._rollout_workers = rollout_workers
         # The leader's built samples, [group][microbatch] -> samples in packing order;
         # each group's leave as it is packed.
@@ -163,10 +164,12 @@ class MicrobatchGroupPrefetcher:
         self._started: tuple[
             ThreadPoolExecutor, deque[Future[list[TrainingMicrobatch]]]
         ] | None = None
-        # Total times, hidden or not; final once a pass ends. `pack_s` and `read_s` are the
-        # leader's, on every rank of the replica; `broadcast_s` is this rank's.
+        # Total times, hidden or not; final once a pass ends. `pack_s` and `read_s` (with
+        # `read_bytes`) are the leader's, on every rank of the replica; `broadcast_s` is this
+        # rank's.
         self.pack_s = 0.0
         self.read_s = 0.0
+        self.read_bytes = 0
         self.broadcast_s = 0.0
 
     def __len__(self) -> int:
@@ -251,7 +254,7 @@ class MicrobatchGroupPrefetcher:
                 raise
             # With the leader's packing and read times so far, so every rank reports them
             # (under PP, only the last stage reports, and the leader is in stage 0).
-            self._send((microbatch_group, self.pack_s, self.read_s))
+            self._send((microbatch_group, self.pack_s, self.read_s, self.read_bytes))
         # On this thread too, so it overlaps training when the engine takes groups lazily.
         return [microbatch.preprocess_images() for microbatch in microbatch_group]
 
@@ -291,6 +294,9 @@ class MicrobatchGroupPrefetcher:
             read_rollout_groups(refs, rollout_workers=self._rollout_workers)
         )
         self.read_s += time.perf_counter() - start
+        self.read_bytes += sum(
+            ref.num_bytes for ref in refs if isinstance(ref, RDMARolloutGroupRef)
+        )
 
     def _build_training_samples(
         self, microbatch_groups: list[list[list[TrainingSampleSpec]]]
@@ -322,7 +328,7 @@ class MicrobatchGroupPrefetcher:
         return [samples_by_id.pop(spec.rollout_id) for spec in specs]
 
     def _send(
-        self, value: tuple[list[TrainingMicrobatch], float, float] | _LeaderError
+        self, value: tuple[list[TrainingMicrobatch], float, float, int] | _LeaderError
     ) -> None:
         if self._replica_group is None:
             return
@@ -333,7 +339,7 @@ class MicrobatchGroupPrefetcher:
     def _receive(self) -> list[TrainingMicrobatch]:
         start = time.perf_counter()
         received: list[
-            tuple[list[TrainingMicrobatch], float, float] | _LeaderError | None
+            tuple[list[TrainingMicrobatch], float, float, int] | _LeaderError | None
         ] = [None]
         dist.broadcast_object_list(received, group=self._replica_group, group_src=0)
         self.broadcast_s += time.perf_counter() - start
@@ -344,5 +350,5 @@ class MicrobatchGroupPrefetcher:
                 f"The DP replica's leader failed to pack a microbatch group: {value.message}"
             )
         assert value is not None
-        microbatch_group, self.pack_s, self.read_s = value
+        microbatch_group, self.pack_s, self.read_s, self.read_bytes = value
         return microbatch_group

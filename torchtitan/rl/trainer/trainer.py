@@ -44,6 +44,7 @@ from torchtitan.rl.transport.model_state_dict import (
     TensorShard,
     TrainerSource,
 )
+from torchtitan.rl.transport.rdma_object import check_rdma_probes, RDMAProbe
 from torchtitan.tools import utils
 from torchtitan.training_engine import TrainingEngine
 
@@ -350,6 +351,18 @@ class Trainer(Configurable):
         )
         return out
 
+    async def check_rdma_probes(self, probes: list[RDMAProbe]) -> None:
+        """On a DP replica's leader, at setup when rollout groups go by RDMA: read each rollout
+        worker's probe (`check_rdma_probes`).
+
+        Raises:
+            ValueError: a probe read failed; the message names the hosts.
+        """
+        assert self._is_replica_leader
+        await check_rdma_probes(
+            probes, reader="The trainer DP replica leader", knob="rdma_min_group_bytes"
+        )
+
     async def receive_rollout_workers(self, rollout_workers: list[Any]) -> None:
         """On a DP replica's leader, at setup: each rollout worker's handle, by rank
         (`RolloutWorkerPoolHandle.by_rank`), which the leader fetches its rollouts from."""
@@ -482,6 +495,10 @@ class Trainer(Configurable):
             ),
             "timing/trainer/broadcast_microbatches/max": torch.tensor(
                 prefetcher.broadcast_s, device=engine.device
+            ),
+            # Bytes read by RDMA; 0 when every group is fetched by endpoint call.
+            "trainer/rdma_read_bytes/max": torch.tensor(
+                float(prefetcher.read_bytes), device=engine.device
             ),
         }
         metrics.update(

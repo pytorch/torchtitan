@@ -349,9 +349,9 @@ async def check_rdma_probes_within_timeout(
     knob: str,
     timeout_s: float = _RDMA_PROBE_TIMEOUT_S,
 ) -> None:
-    """Await `check`, a reader's read of every rollout worker's probe (e.g. the router's call
-    that has rank 0 of every generator read them, `Generator.check_rdma_probes`), so a broken
-    RDMA path fails at setup, not mid-run.
+    """Await `check`: one trainer DP replica leader's read of every rollout worker's probe
+    (`Trainer.check_rdma_probes`), or the router's call that has rank 0 of every generator read
+    them (`Generator.check_rdma_probes`), so a broken RDMA path fails at setup, not mid-run.
 
     Raises:
         ValueError: the reader did not finish within ``timeout_s``. A reader whose read fails
@@ -908,6 +908,28 @@ class Controller(Configurable):
                     )
                     for leader in self.trainer.leader_by_dp_rank
                 )
+            )
+
+        if config.rollouter.worker.rdma_min_group_bytes is not None:
+            # Each trainer DP replica leader reads one probe from each rollout worker, so a host
+            # whose RDMA reads fail raises here instead of in the first step.
+            with sl.log_trace_span("rdma_group_probe"):
+                probes = await self._rollouter.make_rdma_probes()
+                await asyncio.gather(
+                    *(
+                        check_rdma_probes_within_timeout(
+                            leader.check_rdma_probes.call_one(probes),
+                            probes,
+                            reader=f"The trainer DP replica leader of DP rank {dp_rank}",
+                            knob="rdma_min_group_bytes",
+                        )
+                        for dp_rank, leader in enumerate(self.trainer.leader_by_dp_rank)
+                    )
+                )
+            logger.info(
+                "Rollout groups of >= %d bytes stay in the rollout workers as RDMA objects; "
+                "trainer DP replica leaders read them by RDMA",
+                config.rollouter.worker.rdma_min_group_bytes,
             )
 
         if config.model_state_dict_transport is not None:

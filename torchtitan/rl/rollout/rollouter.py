@@ -245,7 +245,7 @@ class Rollouter(Configurable):
     @property
     def worker_handles_by_rank(self) -> list[Any]:
         """Each rollout worker's own handle, by rank (`RolloutWorkerPoolHandle.by_rank`): what a
-        trainer DP replica leader fetches a `RolloutGroupRef`'s rollouts from."""
+        trainer DP replica leader fetches a `WorkerRolloutGroupRef`'s rollouts from."""
         assert self._worker_handles_by_rank is not None
         return self._worker_handles_by_rank
 
@@ -290,16 +290,16 @@ class Rollouter(Configurable):
         if self._worker_actors is not None:
             await self._worker_actors.sync_log_step.call(step)
 
+    def release_groups(self, group_ids: list[int]) -> None:
+        """Tell every rollout worker that these groups are released: the worker that keeps each
+        one drops it (freeing its RDMA objects). One-way, not awaited."""
+        assert self._worker_actors is not None
+        self._worker_actors.release_groups.broadcast(group_ids)
+
     async def make_rdma_probes(self) -> list[RDMAProbe]:
         """One probe object per rollout worker (`check_rdma_probes`)."""
         assert self._worker_actors is not None
         return list((await self._worker_actors.make_rdma_probe.call()).values())
-
-    def release_groups(self, group_ids: list[int]) -> None:
-        """Tell every rollout worker that these groups are released: the worker that keeps each
-        one drops it. One-way, not awaited."""
-        assert self._worker_actors is not None
-        self._worker_actors.release_groups.broadcast(group_ids)
 
     async def run_group_rollouts(
         self,
@@ -406,10 +406,11 @@ class BaseRolloutWorker(Configurable, ABC):
     until the controller releases it (`store_group`), and the trainer DP replica leaders read it
     from here (`get_rollouts`).
 
-    With `rdma_min_image_bytes` set, `run_group` keeps a group's large image files in this
-    worker (`RDMAImageFiles`) as `RDMAObject`s, on torch transport with NIXL (`nixl==1.5.0` and
-    `nixl-cu13`, installed by `scripts/install_rl_env.sh`, needed by every reader too), whose
-    progress thread keeps one CPU core busy per process.
+    With `rdma_min_image_bytes` set, `run_group` keeps a group's large image files in this worker
+    (`RDMAImageFiles`); with `rdma_min_group_bytes` set, `store_group` registers large training groups
+    as RDMA objects (`rl/transport/rdma_rollout_group.py`). Both use `RDMAObject`, on torch
+    transport with NIXL (`nixl==1.5.0` and `nixl-cu13`, installed by `scripts/install_rl_env.sh`,
+    needed by every reader too), whose progress thread keeps one CPU core busy per process.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -442,15 +443,36 @@ class BaseRolloutWorker(Configurable, ABC):
         at every size from 15 KB to 10 MB. Setup has rank 0 of every generator read a probe from
         each worker, so a generator that can't read fails there."""
 
+        rdma_min_group_bytes: int | None = None
+        """Register each training group whose turn arrays and distinct image files hold at least
+        this many bytes in this worker as RDMA objects, one per rollout and per distinct image
+        file (`rl/transport/rdma_rollout_group.py`), so each trainer DP replica leader reads the
+        rollouts it trains on by RDMA instead of fetching them with an endpoint call. The worker
+        frees the objects at the weight pull after the step that trains the group:
+            None (default): every training group stays here as Python objects, and each leader
+                fetches its rollouts (`WorkerRolloutGroupRef`).
+            e.g. 1 << 20: groups of >= 1 MiB by RDMA, smaller ones fetched.
+        Use it for groups of MBs: score-centering top-k logprobs at long completions (k=32:
+        17 MB per 16-rollout group at 4K tokens), routed experts, or images. Keep small groups
+        fetched: a leader reads every group of its column before its first microbatch, so many
+        small reads add up; ~1 MiB is a reasonable threshold. Setup reads a probe from each
+        worker on each leader and raises if a read fails or does not finish."""
+
         def __post_init__(self) -> None:
             if self.rdma_min_image_bytes is not None and self.rdma_min_image_bytes < 1:
                 raise ValueError(
                     "rdma_min_image_bytes must be None or >= 1, got "
                     f"{self.rdma_min_image_bytes}"
                 )
+            if self.rdma_min_group_bytes is not None and self.rdma_min_group_bytes < 1:
+                raise ValueError(
+                    "rdma_min_group_bytes must be None or >= 1, got "
+                    f"{self.rdma_min_group_bytes}"
+                )
 
     def __init__(self, config: Config) -> None:
         self._rdma_min_image_bytes = config.rdma_min_image_bytes
+        self._rdma_min_group_bytes = config.rdma_min_group_bytes
         # Created in start_group_store, which gets this worker's rank.
         self._group_store: RolloutGroupStore
         self.rubric: Rubric = config.rubric.build()
@@ -520,7 +542,10 @@ class BaseRolloutWorker(Configurable, ABC):
         """Start storing the training groups this worker runs. `worker_rank` (this worker's rank
         in its pool) goes into each group's ref, so a trainer DP replica leader knows which
         worker to read the group from."""
-        self._group_store = RolloutGroupStore(worker_rank=worker_rank)
+        self._group_store = RolloutGroupStore(
+            worker_rank=worker_rank,
+            rdma_min_group_bytes=self._rdma_min_group_bytes,
+        )
 
     def store_group(
         self, group: RolloutGroup, *, is_validation: bool
@@ -542,10 +567,10 @@ class BaseRolloutWorker(Configurable, ABC):
             for group_id, rollout_ids in groups
         ]
 
-    def release_groups(self, group_ids: list[int]) -> None:
-        """Drop the released groups kept here; the controller sends every worker the same ids,
-        so the others are ignored."""
-        self._group_store.release(group_ids)
+    async def release_groups(self, group_ids: list[int]) -> None:
+        """Drop the released groups stored here, freeing the RDMA objects of those kept as such;
+        the controller sends every worker the same ids, so the others are ignored."""
+        await self._group_store.release(group_ids)
 
     def make_rdma_probe(self) -> RDMAProbe:
         """A small object that every reader of this worker's RDMA objects reads at setup

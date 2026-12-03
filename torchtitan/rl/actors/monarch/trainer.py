@@ -21,6 +21,7 @@ from torchtitan.rl.transport.model_state_dict import (
     TensorShard,
     TrainerSource,
 )
+from torchtitan.rl.transport.rdma_object import RDMAProbe
 
 
 class _TrainerActorEndpoints:
@@ -58,6 +59,10 @@ class _TrainerActorEndpoints:
     @concurrent_endpoint
     async def sync_log_step(self, step: int, relative_step: int | None = None) -> None:
         await super().sync_log_step(step, relative_step)
+
+    @concurrent_endpoint
+    async def check_rdma_probes(self, probes: list[RDMAProbe]) -> None:
+        await super().check_rdma_probes(probes)
 
     @concurrent_endpoint
     async def receive_rollout_workers(self, rollout_workers: list[Any]) -> None:

@@ -36,7 +36,7 @@ from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import RolloutGroup
 from torchtitan.rl.rollout.metrics import compute_rollout_metrics
-from torchtitan.rl.rollout.rollout_group_store import RolloutGroupRef
+from torchtitan.rl.rollout.rollout_group_store import WorkerRolloutGroupRef
 from torchtitan.rl.rollout.types import (
     Prompt,
     Rollout,
@@ -836,14 +836,14 @@ async def _admit(buffer: RolloutGroupWorkBuffer, group_id: int) -> None:
     await buffer.add_work(RolloutGroupWork(group_id=group_id, sample=object()))
 
 
-def _ref(group_id: int) -> RolloutGroupRef:
+def _ref(group_id: int) -> WorkerRolloutGroupRef:
     """A ref to an empty group in a rollout worker (never read here)."""
-    return RolloutGroupRef(worker_rank=0, group_id=group_id, rollout_ids=())
+    return WorkerRolloutGroupRef(worker_rank=0, group_id=group_id, rollout_ids=())
 
 
 def _finished_group(
     group_id: int,
-) -> tuple[RolloutGroupMetadata, RolloutGroupRef]:
+) -> tuple[RolloutGroupMetadata, WorkerRolloutGroupRef]:
     """What a rollout worker returns for an empty training group: its metadata and its ref."""
     group = RolloutGroup(group_id=group_id, rollouts=[])
     return RolloutGroupMetadata.from_group(group), _ref(group_id)
@@ -951,7 +951,7 @@ def test_rollout_loop_keeps_the_group_ref_and_metrics() -> None:
 
     async def run_group_rollouts(
         *, group_id: int, **kwargs
-    ) -> tuple[RolloutGroupMetadata, RolloutGroupRef]:
+    ) -> tuple[RolloutGroupMetadata, WorkerRolloutGroupRef]:
         group = RolloutGroup(
             group_id=group_id,
             rollouts=[],
@@ -972,7 +972,7 @@ def test_rollout_loop_keeps_the_group_ref_and_metrics() -> None:
 def test_rollout_loop_turns_a_failed_group_into_one_failure_metric() -> None:
     async def run_group_rollouts(
         **kwargs,
-    ) -> tuple[RolloutGroupMetadata, RolloutGroupRef]:
+    ) -> tuple[RolloutGroupMetadata, WorkerRolloutGroupRef]:
         raise RuntimeError("scoring failed")
 
     rollout_group_metadata, kept_group_ids = _finalize_one_group_with_rollout_loop(
@@ -996,7 +996,7 @@ def test_a_group_that_fails_after_its_worker_kept_it_is_released_as_untrainable(
 
     async def run_group_rollouts(
         **kwargs,
-    ) -> tuple[RolloutGroupMetadata, RolloutGroupRef]:
+    ) -> tuple[RolloutGroupMetadata, WorkerRolloutGroupRef]:
         raise ConnectionError("the reply was lost after the worker kept the group")
 
     batcher = Batcher.Config().build(

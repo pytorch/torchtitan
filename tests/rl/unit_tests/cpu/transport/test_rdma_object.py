@@ -16,6 +16,7 @@ import asyncio
 import dataclasses
 from dataclasses import dataclass, replace
 
+import numpy as np
 import pytest
 import torch
 
@@ -151,11 +152,20 @@ def test_a_value_reads_back_from_its_object_alone(monkeypatch) -> None:
     rdma_file = RDMAObject.register(data)
     read = asyncio.run(rdma_file.read())
 
-    assert read == data
+    assert bytes(read) == data and not read.readonly
     # Only the value's bytes are read, from the owner the object names.
     [remote] = transport.reads
     assert (remote.offset, remote.length) == (0, len(data))
     assert transport.connected_urls == [b"loopback"]
+
+
+def test_allocate_builds_a_value_in_place(monkeypatch) -> None:
+    use_loopback_rdma(monkeypatch)
+
+    destination, rdma_file = RDMAObject.allocate(5)
+    destination[:] = np.frombuffer(b"hello", dtype=np.uint8)
+
+    assert bytes(asyncio.run(rdma_file.read())) == b"hello"
 
 
 def test_a_dropped_value_returns_its_registration_to_the_pool(monkeypatch) -> None:
@@ -184,6 +194,26 @@ def test_a_failed_read_keeps_its_staging_buffer_out_of_reuse(monkeypatch) -> Non
 
     assert bytes(asyncio.run(rdma_file.read())) == b"x" * 100
     # The value's registration and two staging buffers: the failed read's was not reused.
+    assert len(transport.registered) == 3
+
+
+def test_a_read_value_keeps_its_staging_buffer_until_nothing_references_it(
+    monkeypatch,
+) -> None:
+    """A read returns its staging buffer, not a copy: the buffer is reused only once neither the
+    value nor a view made from it is referenced."""
+    transport = use_loopback_rdma(monkeypatch)
+    rdma_file = RDMAObject.register(b"v" * 100)
+    array = np.frombuffer(asyncio.run(rdma_file.read()), dtype=np.uint8)
+
+    # The first value lives on in `array`, so this read registers another staging buffer.
+    asyncio.run(rdma_file.read())
+    assert len(transport.registered) == 3
+    assert array.tobytes() == b"v" * 100
+
+    del array
+    # Both staging buffers are free: the next read reuses one.
+    asyncio.run(rdma_file.read())
     assert len(transport.registered) == 3
 
 

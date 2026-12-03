@@ -101,8 +101,9 @@ The package is organized by responsibility and dependency boundary:
 - `routing/` contains request routing across and within generators.
 - `transport/` contains data movement between actors: `ModelStateDictTransport`
   (`model_state_dict.py`), which moves the trainer's model state dict to the
-  generators, and `RDMAObject` (`rdma_object.py`), which moves prompt image files
-  from rollout workers to generator rank 0 over torch transport.
+  generators, and `RDMAObject` (`rdma_object.py`), the one entry point for moving bytes by
+  RDMA (prompt image files, and large rollout groups in `rdma_rollout_group.py`) over torch
+  transport with NIXL.
 - `actors/` contains the `ActorSystem` interface (`system.py`), which places
   the services on processes and is selected by `Controller.Config.actor_system`,
   and its implementations; `actors/monarch/` holds the Monarch actor system and
