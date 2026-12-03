@@ -16,6 +16,7 @@ from torch import nn
 from torch.distributed._functional_collectives import all_reduce, wait_tensor
 from torch.distributed.tensor import DTensor, Replicate
 
+from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.spmd_types import spmd_mesh_group, spmd_mesh_size
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.attn_gym import lightning_indexer
@@ -343,6 +344,20 @@ class InnerIndexer(Module):
         return topk_indices, topk_scores
 
 
+@local_compile("indexer_teacher", batch_invariant=False)
+def _sparse_indexer_teacher_chunk(
+    *,
+    logits_THK: torch.Tensor,
+    attn_lse_TH: torch.Tensor,
+    valid_TK: torch.Tensor,
+    num_heads: int,
+) -> torch.Tensor:
+    """Convert one chunk of scaled teacher logits into head-averaged target weights."""
+    logits_THK = logits_THK - attn_lse_TH[:, :, None].float()
+    logits_THK = logits_THK.masked_fill(~valid_TK[:, None], -torch.inf)
+    return logits_THK.exp().sum(dim=1) / num_heads
+
+
 class SparseIndexerLoss(AuxLoss):
     """Distill selected compressed attention using the main kernel's LSE.
 
@@ -409,9 +424,14 @@ class SparseIndexerLoss(AuxLoss):
                     * self.softmax_scale
                 )
                 # The main kernel includes window, compressed slots and sink.
-                logits_THK = logits_THK - attn_lse_TH[start:stop, :, None].float()
-                logits_THK = logits_THK.masked_fill(~valid_TK[:, None], -torch.inf)
-                targets.append(logits_THK.exp().sum(dim=1) / self.num_heads)
+                targets.append(
+                    _sparse_indexer_teacher_chunk(
+                        logits_THK=logits_THK,
+                        attn_lse_TH=attn_lse_TH[start:stop],
+                        valid_TK=valid_TK,
+                        num_heads=self.num_heads,
+                    )
+                )
         p_TK = torch.cat(targets)
         tp_group = spmd_mesh_group("tp")
         if tp_group is not None:
