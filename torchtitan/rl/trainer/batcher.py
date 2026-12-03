@@ -353,7 +353,6 @@ class Batcher(Configurable):
                 The step's earlier batches weigh their auxiliary losses with an estimate
                 (`aux_loss.py` module docstring). With HSDP or `fsdp_defer_gradient_reduction`,
                 each batch reduces the gradients once, so a step reduces them several times.
-                Needs: no whole-step accelerator graph (config check; it captures one call per step).
         """
         training_sample_builder: TrainingSampleBuilder.Config = field(
             default_factory=TrainingSampleBuilder.Config

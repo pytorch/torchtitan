@@ -73,25 +73,13 @@ class TrainingConfig:
     own CUDA graph capture.
     """
 
-    accelerator_graph_per_microbatch_group: bool = False
-    """Capture and replay one uniform microbatch group.
-
-    Every group must have the same input structure, tensor metadata, and set of
-    parameters receiving gradients. Each replay performs its own FSDP gradient
-    reduction and reshard. With HSDP, each replay also performs the replica
-    all-reduce. This costs one all-reduce per group and may not be bitwise
-    identical to eager accumulation, which all-reduces once.
-    This mode supports RL workloads where the number of microbatch groups can
-    change.
-    """
-    # TODO: Remove this option when multiple accelerator graphs support variable group
-    # counts without duplicating the gradient accumulation logic.
-
     preprocess_microbatch_groups_lazily: bool = False
     """Preprocess each microbatch group (host-to-device copy, masks) just before its
-    forward/backward, not all groups up front, so RL can read the next microbatches
-    during training. Requires ``disable_accelerator_graphs=True``. A step that SDC replay
-    checks runs each call several times, so it preprocesses its groups up front.
+    forward/backward, so RL can read the next microbatches during training.
+    A call's groups are still preprocessed together, before they run:
+    (a) the step's first call, with accelerator graphs;
+    (b) a later call, with accelerator graphs under HSDP or deferred gradient reduction;
+    (c) every call of a step that SDC replay checks.
     """
 
 

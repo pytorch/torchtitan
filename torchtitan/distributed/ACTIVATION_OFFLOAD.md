@@ -341,12 +341,12 @@ is bitwise equal to eager and shares buffers with eager steps.
 **Graph boundary.** Reuse inside a graph is correct only if the graph holds
 both the offload and the reload of every transfer: a replay reuses the host
 addresses recorded at capture, and nothing picks a new buffer. Both
-TorchTitan graph modes do:
+TorchTitan training graphs do (`ACCELERATOR_GRAPH.md`, "Segments"):
 
-| Mode | One graph holds | Pinned memory |
+| Graph | One graph holds | Pinned memory |
 | --- | --- | --- |
-| default | the whole `forward_backward`: every accumulation microbatch, with PP the whole schedule | the eager peak |
-| `accelerator_graph_per_microbatch_group` | one microbatch group (with PP, one schedule step), replayed per group | one group's peak; replays run one after another |
+| first segment | the step's first `forward_backward` call: every microbatch in it, with PP the whole schedule | that call's eager peak |
+| later segment | one segment of a later call: whole microbatch groups | one segment's peak; replays run one after another |
 
 Separate forward and backward graphs with several microbatches in flight
 (e.g. PP 1F1B) would break it: replaying the forward for microbatch 2
