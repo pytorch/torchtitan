@@ -34,8 +34,8 @@ class GeneratorFaultTolerance(Configurable):
         self._actor_system = actor_system
 
     async def run(self) -> None:
-        """Stop each generator as it leaves routing, so its in-flight turns rerun at once and its ranks stuck
-        behind a crashed peer stop in seconds instead of at the collective timeout."""
+        """Stop each generator as it leaves routing, so its turns rerun and its stuck ranks stop at once. Raises
+        an engine loop crash that leaves too few healthy generators, in an `ExceptionGroup` like a failed stop."""
         async with asyncio.TaskGroup() as stops:
             while True:
                 index = await self._generator_router.next_failed_generator.call_one()
