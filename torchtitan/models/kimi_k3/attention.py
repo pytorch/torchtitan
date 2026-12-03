@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import torch
 import torch_remat as remat
 
+from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.common.attention import (
     Attention,
     FlexAttentionMetadata,
@@ -146,6 +147,13 @@ class KimiMLAAttention(Attention):
         )
         gate_TD = self.gate(x_TD)
         remat.recompute_needs_tensor(out_THV, gate_TD)
-        out_TD = out_THV.flatten(-2)
-        out_TD = out_TD * torch.sigmoid(gate_TD)
+        out_TD = self._apply_output_gate(out_THV, gate_TD)
         return self.wo(out_TD)
+
+    @staticmethod
+    @local_compile("attn_output_gate", batch_invariant=True)
+    def _apply_output_gate(
+        out_THV: torch.Tensor, gate_TD: torch.Tensor
+    ) -> torch.Tensor:
+        """Flatten attention heads and gate the output with ``sigmoid(gate_TD)``."""
+        return out_THV.flatten(-2) * torch.sigmoid(gate_TD)
