@@ -807,7 +807,7 @@ class _OutputCollector:
 
     def __init__(self) -> None:
         # Tokens and logprobs received so far, per unfinished request.
-        self._partial: dict[str, _PartialRequest] = {}
+        self._partial_requests: dict[str, _PartialRequest] = {}
         self._finished: list[tuple[FinishedRequest, str | None]] = []
         # SGLang's request object, the arrival time and the first wait queue entry
         # time of each admitted request. SGLang restamps its wait queue entry time
@@ -827,15 +827,15 @@ class _OutputCollector:
         if isinstance(output, BatchTokenIDOutput):
             self._receive_tokens(output)
         elif isinstance(output, AbortReq):
-            partial = self._partial.pop(output.rid, _PartialRequest())
+            partial_request = self._partial_requests.pop(output.rid, _PartialRequest())
             self._admitted.pop(output.rid, None)
             reason = output.finished_reason or {}
             self._finished.append(
                 (
                     FinishedRequest(
                         request_id=output.rid,
-                        token_ids=partial.token_ids,
-                        token_logprobs=partial.token_logprobs,
+                        token_ids=partial_request.token_ids,
+                        token_logprobs=partial_request.token_logprobs,
                         finish_reason="abort",
                         metrics_inputs=RequestMetricsInputs(
                             num_cached_tokens=None, has_stats=False
@@ -858,25 +858,37 @@ class _OutputCollector:
         for i, (request_id, reason) in enumerate(
             zip(output.rids, output.finished_reasons, strict=True)
         ):
-            partial = self._partial.setdefault(request_id, _PartialRequest())
-            partial.token_ids.extend(
+            partial_request = self._partial_requests.setdefault(
+                request_id, _PartialRequest()
+            )
+            partial_request.token_ids.extend(
                 output.output_ids_flat[offsets[i] : offsets[i + 1]]
             )
-            partial.token_logprobs.extend(output.output_token_logprobs_val[i])
+            partial_request.token_logprobs.extend(output.output_token_logprobs_val[i])
             # Requests that ask for no top-k logprobs (top_logprobs_num=0) get no rows.
             if output.output_top_logprobs_val is not None:
-                partial.topk_logprobs.extend(output.output_top_logprobs_val[i])
-                partial.topk_token_ids.extend(output.output_top_logprobs_idx[i])
+                partial_request.topk_logprobs.extend(output.output_top_logprobs_val[i])
+                partial_request.topk_token_ids.extend(output.output_top_logprobs_idx[i])
             if reason is None:
                 continue
-            del self._partial[request_id]
-            token_ids, token_logprobs = partial.token_ids, partial.token_logprobs
+            del self._partial_requests[request_id]
+            token_ids = partial_request.token_ids
+            token_logprobs = partial_request.token_logprobs
             if len(token_logprobs) != len(token_ids):
                 raise ValueError(
                     f"{request_id}: {len(token_ids)} tokens but "
                     f"{len(token_logprobs)} logprobs"
                 )
-            topk_token_ids, topk_logprobs = partial.topk_arrays(request_id)
+            topk_token_ids, topk_logprobs = None, None
+            if partial_request.topk_logprobs:
+                # One list of k values per token. np.asarray raises on ragged rows, and the
+                # batcher checks one row per loss token.
+                topk_token_ids = np.asarray(
+                    partial_request.topk_token_ids, dtype=np.int32
+                )
+                topk_logprobs = np.asarray(
+                    partial_request.topk_logprobs, dtype=np.float32
+                )
             stats = output.request_stats[i] if output.request_stats else None
             num_cached_tokens = None if stats is None else stats.cached_tokens
             if reason["type"] == "abort":
@@ -917,33 +929,9 @@ class _PartialRequest:
 
     token_ids: list[int] = field(default_factory=list)
     token_logprobs: list[float] = field(default_factory=list)
-    # One row of SGLang's top-k per token, when the request asked for them.
-    topk_token_ids: list[Any] = field(default_factory=list)
-    topk_logprobs: list[Any] = field(default_factory=list)
-
-    def topk_arrays(
-        self, request_id: str
-    ) -> tuple[np.ndarray | None, np.ndarray | None]:
-        """The ``[num_tokens, k]`` int32 ids and float32 logprobs; None without top-k."""
-        if not self.topk_logprobs:
-            return None, None
-        topk_token_ids = np.asarray(
-            [np.asarray(row) for row in self.topk_token_ids], dtype=np.int32
-        )
-        topk_logprobs = np.asarray(
-            [np.asarray(row) for row in self.topk_logprobs], dtype=np.float32
-        )
-        num_tokens = len(self.token_ids)
-        if (
-            topk_logprobs.ndim != 2
-            or topk_logprobs.shape[0] != num_tokens
-            or topk_token_ids.shape != topk_logprobs.shape
-        ):
-            raise ValueError(
-                f"{request_id}: top-k rows of shape {topk_logprobs.shape} for "
-                f"{num_tokens} tokens"
-            )
-        return topk_token_ids, topk_logprobs
+    # One row of SGLang's top-k per token (a list of k values), when the request asked for them.
+    topk_token_ids: list[list[int]] = field(default_factory=list)
+    topk_logprobs: list[list[float]] = field(default_factory=list)
 
 
 def _metrics_inputs(

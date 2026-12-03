@@ -59,27 +59,25 @@ def force_trainer_logprobs_for_batch_invariance() -> None:
                 logits, next_token_ids.long(), vocab_parallel_group=None
             )
             # Score centering's top-k (top_logprobs_num > 0): the trainer's
-            # compute_topk_logprobs of the ids SGLang chose.
+            # compute_topk_logprobs of the ids SGLang chose. SGLang keeps one row per request,
+            # each a device view of one [B, max_k] tensor, and copies the rows to the host
+            # after the sampler. A request with top_logprobs_num=0 (validation) in the same
+            # batch has an empty row.
             topk_token_ids = logits_output.next_token_top_logprobs_idx
             if topk_token_ids is not None:
                 rows = [i for i, ids in enumerate(topk_token_ids) if len(ids)]
                 if rows:
                     topk_logprobs = compute_topk_logprobs(
                         logits[rows],
-                        torch.stack(
-                            [
-                                torch.as_tensor(topk_token_ids[i], device=logits.device)
-                                for i in rows
-                            ]
-                        ),
+                        torch.stack([topk_token_ids[i] for i in rows]),
                         vocab_parallel_group=None,
                         global_vocab_size=None,
                         # The logits are already divided by the temperature.
                         temperature=torch.ones(len(rows), device=logits.device),
                     )
                     topk_values = list(logits_output.next_token_top_logprobs_val)
-                    for row, i in enumerate(rows):
-                        topk_values[i] = topk_logprobs[row]
+                    for i, values in zip(rows, topk_logprobs.unbind(), strict=True):
+                        topk_values[i] = values
                     logits_output.next_token_top_logprobs_val = topk_values
             return next_token_ids
 
