@@ -52,8 +52,9 @@ class ActorSystem(Configurable, abc.ABC):
     ``Batcher``, ``BaseRolloutWorker``) are framework-free classes; an actor system
     runs each in its framework's actors. The controller builds it from
     ``Controller.Config.actor_system`` (or takes one its launcher built) and
-    drives it: ``provision`` once, then a ``spawn_*`` call per service, and
-    ``stop`` on close. The rollouter spawns and stops its worker pool through it.
+    drives it: ``provision`` once, then a ``spawn_*`` call per service,
+    ``stop_generator`` for each generator that failed a pull, and ``stop`` on
+    close. The rollouter spawns and stops its worker pool through it.
 
     The name follows Akka/Pekko, where an actor system is the container that
     creates actors, places them and stops them
@@ -129,6 +130,11 @@ class ActorSystem(Configurable, abc.ABC):
     @abc.abstractmethod
     async def stop_rollout_workers(self) -> None:
         """Stop the rollout worker pool, if any."""
+
+    @abc.abstractmethod
+    async def stop_generator(self, index: int) -> None:
+        """Stop the generator at position ``index`` in the list ``spawn_generator_router`` spawned and free its
+        processes."""
 
     @abc.abstractmethod
     async def initialize_torchstore(self) -> None:

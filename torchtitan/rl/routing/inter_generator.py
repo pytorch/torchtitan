@@ -230,12 +230,13 @@ class InterGeneratorRouter(Configurable):
             )
         )
 
-    async def pull_model_state_dict(self, policy_version: int) -> None:
+    async def pull_model_state_dict(self, policy_version: int) -> list[int]:
         """Pull the given policy version's state dict into every healthy generator.
 
         Once every pull ends, raises a ``RuntimeError`` naming each generator whose pull failed, after
         logging each failure. With ``min_healthy_generators`` set, a generator whose pull failed leaves
-        routing instead, and this raises only once fewer remain.
+        routing instead, and this raises only once fewer remain. Otherwise returns those generators.
+        They may still read the trainer's staging buffer, so stop them before the next push.
 
         Args:
             policy_version: Trainer policy version whose state dict to pull.
@@ -279,13 +280,11 @@ class InterGeneratorRouter(Configurable):
             for index, result in results.items()
             if isinstance(result, BaseException)
         ]
-        # TODO: a generator whose pull failed may still be reading the trainer's staging buffer, so stop it
-        #   before the next push. Until then that is harmless: only its own prefetch buffer gets torn bytes,
-        #   and it never loads them.
         if failed and not self._enough_healthy():
             raise RuntimeError(
                 f"Generators {failed} failed to load policy version {policy_version}"
             ) from results[failed[0]]
+        return failed
 
     async def start_engine_loop(self) -> None:
         """Start the engine loop on every rank of every generator."""

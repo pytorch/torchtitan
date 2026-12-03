@@ -510,7 +510,8 @@ def test_a_failed_pull_above_the_minimum_keeps_training_on_the_survivor():
             "gen1",
         ]
 
-        await asyncio.wait_for(router.pull_model_state_dict(4), timeout=5.0)
+        failed = await asyncio.wait_for(router.pull_model_state_dict(4), timeout=5.0)
+        assert failed == [0, 1]
 
         # s0's generator failed, so its next turn moves to the survivor.
         assert _route(router, session_id="s0") == "gen2"
