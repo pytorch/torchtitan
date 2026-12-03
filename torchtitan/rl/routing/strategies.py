@@ -96,9 +96,9 @@ class LeastLoadedRoutingStrategy(RoutingStrategy):
         del config
         self._selection_counter = itertools.count()
         # id(candidate) -> the selection number of its most recent selection.
-        # Object identity is all a strategy gets from RoutingCandidate, and both
-        # routers build their handles once and own them for their own lifetime,
-        # so ids stay valid and the map stays bounded by the candidate count.
+        # Object identity is all a strategy gets from RoutingCandidate. A generator
+        # restart replaces one router handle, so the map grows by one id per restart,
+        # and a recycled id only skews its new handle's tie-breaks until chosen.
         self._last_chosen: dict[int, int] = {}
 
     def choose(

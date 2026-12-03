@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from torchtitan.rl.actors.system import TrainerHandle
+from torchtitan.rl.actors.system import GeneratorIncarnation, TrainerHandle
 from torchtitan.rl.controller.controller import Controller, ValidationConfig
 from torchtitan.rl.observability import metrics as m
 
@@ -88,10 +88,10 @@ def _controller(
             await on_pull()
         return list(failed_generators)
 
-    async def stop_generator(index):
+    async def stop_generator(generator):
         if on_stop_generator is not None:
             await on_stop_generator()
-        events.append(f"stop {index}")
+        events.append(f"stop {generator.index}")
 
     async def release_active_groups(count, *, reason):
         events.append(f"release {count} {reason}")
@@ -242,7 +242,11 @@ def test_only_the_next_push_waits_for_the_stop_of_a_generator_that_failed_the_pu
 
     events: list[str] = []
     _run(
-        _controller(events, failed_generators=(1,), on_stop_generator=slow_stop),
+        _controller(
+            events,
+            failed_generators=(GeneratorIncarnation(1, 0),),
+            on_stop_generator=slow_stop,
+        ),
         num_training_steps=2,
     )
 
@@ -267,7 +271,9 @@ def test_generators_that_failed_the_pull_stop_at_once() -> None:
     events: list[str] = []
     _run(
         _controller(
-            events, failed_generators=(1, 2), on_stop_generator=stop_once_both_started
+            events,
+            failed_generators=(GeneratorIncarnation(1, 0), GeneratorIncarnation(2, 0)),
+            on_stop_generator=stop_once_both_started,
         ),
         num_training_steps=1,
     )
@@ -280,7 +286,7 @@ def test_generators_that_failed_the_pull_stop_at_once() -> None:
 
 def test_the_setup_pull_stops_each_generator_whose_pull_failed() -> None:
     events: list[str] = []
-    controller = _controller(events, failed_generators=(1,))
+    controller = _controller(events, failed_generators=(GeneratorIncarnation(1, 0),))
 
     asyncio.run(controller._pull_model_state_dict(0, admit_next_groups=False))
 

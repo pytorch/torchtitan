@@ -37,6 +37,17 @@ class ServiceHandle:
 
 
 @dataclass(frozen=True, slots=True)
+class GeneratorIncarnation:
+    """One process lifetime of a generator: a restart keeps its index and starts a new incarnation."""
+
+    index: int
+    """Position in the list ``spawn_generator_router`` spawned."""
+
+    incarnation: int
+    """0 for the generator ``spawn_generator_router`` spawned, one more for each restart."""
+
+
+@dataclass(frozen=True, slots=True)
 class TrainerHandle(ServiceHandle):
     """Handles to the trainer's actors, also grouped by data-parallel rank."""
 
@@ -54,7 +65,8 @@ class ActorSystem(Configurable, abc.ABC):
     ``Controller.Config.actor_system`` (or takes one its launcher built) and
     drives it: ``provision`` once, then a ``spawn_*`` call per service,
     ``stop_generator`` for each generator that leaves routing before training ends,
-    and ``stop`` on close. The rollouter spawns and stops its worker pool through it.
+    ``restart_generator`` to restart one in place, and ``stop`` on close. The
+    rollouter spawns and stops its worker pool through it.
 
     The name follows Akka/Pekko, where an actor system is the container that
     creates actors, places them and stops them
@@ -134,9 +146,14 @@ class ActorSystem(Configurable, abc.ABC):
         """Stop the rollout worker pool, if any."""
 
     @abc.abstractmethod
-    async def stop_generator(self, index: int) -> None:
-        """Stop the generator at position ``index`` in the list ``spawn_generator_router`` spawned and free its
-        processes. A repeat call, and ``stop``, return only once those processes are stopped."""
+    async def stop_generator(self, generator: GeneratorIncarnation) -> None:
+        """Stop ``generator`` and free its processes. A repeat call, and ``stop``, return only once those
+        processes are stopped."""
+
+    @abc.abstractmethod
+    async def restart_generator(self, generator: GeneratorIncarnation) -> ServiceHandle:
+        """Spawn ``generator``, a later incarnation of a stopped one, on its index's hosts and connect it to
+        the trainer's model state dict sources. ``stop_generator`` stops it, even mid-spawn."""
 
     @staticmethod
     @abc.abstractmethod

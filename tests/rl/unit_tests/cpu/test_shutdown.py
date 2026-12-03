@@ -19,7 +19,11 @@ from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.rl import train
 from torchtitan.rl.actors.monarch import provisioning, system as monarch_system
 from torchtitan.rl.actors.monarch.system import MonarchActorSystem
-from torchtitan.rl.actors.system import ServiceHandle, TrainerHandle
+from torchtitan.rl.actors.system import (
+    GeneratorIncarnation,
+    ServiceHandle,
+    TrainerHandle,
+)
 from torchtitan.rl.controller.controller import AsyncLoopConfig
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
@@ -289,10 +293,12 @@ def _actor_system(*mesh_names, events, batcher_mesh_name=None) -> MonarchActorSy
     actor_system = MonarchActorSystem(MonarchActorSystem.Config())
     meshes = [_StubMesh(name, events) for name in mesh_names]
     actor_system._router_mesh, actor_system._trainer_mesh = meshes[0], meshes[1]
-    actor_system._generator_owners = [
-        SimpleNamespace(stop_procs=SimpleNamespace(call_one=mesh.stop))
-        for mesh in meshes[2:]
-    ]
+    actor_system._generator_owners = {
+        GeneratorIncarnation(index, 0): SimpleNamespace(
+            stop_procs=SimpleNamespace(call_one=mesh.stop)
+        )
+        for index, mesh in enumerate(meshes[2:])
+    }
     if batcher_mesh_name is not None:
         actor_system._batcher_mesh = _StubMesh(batcher_mesh_name, events)
     return actor_system
@@ -434,7 +440,7 @@ def test_stop_generator_stops_only_its_mesh_and_close_skips_it():
         events=events,
     )
 
-    asyncio.run(actor_system.stop_generator(1))
+    asyncio.run(actor_system.stop_generator(GeneratorIncarnation(1, 0)))
     assert events == ["mesh.stop[generator1]"]
 
     asyncio.run(actor_system.stop())
@@ -461,16 +467,19 @@ def test_a_second_stop_and_close_wait_for_a_generator_stop_whose_first_caller_wa
             await stop_may_end.wait()
             events.append("mesh.stop[generator] ended")
 
-        actor_system._generator_owners[0].stop_procs.call_one = slow_stop
+        generator = GeneratorIncarnation(0, 0)
+        actor_system._generator_owners[generator].stop_procs.call_one = slow_stop
 
         async def record_return(name, stopping):
             await stopping
             events.append(f"{name} returned")
 
         stops = [
-            asyncio.create_task(actor_system.stop_generator(0)),
+            asyncio.create_task(actor_system.stop_generator(generator)),
             asyncio.create_task(
-                record_return("second stop_generator", actor_system.stop_generator(0))
+                record_return(
+                    "second stop_generator", actor_system.stop_generator(generator)
+                )
             ),
             asyncio.create_task(record_return("stop", actor_system.stop())),
         ]
@@ -700,8 +709,8 @@ def test_monarch_actor_system_provisions_every_role_before_spawning(monkeypatch)
     async def setup_torch_elastic_env(mesh):
         events.append(f"torch elastic {mesh}")
 
-    def spawn_owner(name, actor_class, placement, *, index):
-        events.append(f"{name} {index} on {placement}")
+    def spawn_owner(name, actor_class, placement, *, generator):
+        events.append(f"{name} {generator} on {placement}")
 
     monkeypatch.setattr(monarch_system, "spawn_proc_mesh", spawn_proc_mesh)
     monkeypatch.setattr(
@@ -727,8 +736,8 @@ def test_monarch_actor_system_provisions_every_role_before_spawning(monkeypatch)
 
     assert events == [
         "gpu meshes 2+2x2 on host_meshes",
-        "generator_0_owner 0 on placement_0",
-        "generator_1_owner 1 on placement_1",
+        f"generator_0_owner {GeneratorIncarnation(0, 0)} on placement_0",
+        f"generator_1_owner {GeneratorIncarnation(1, 0)} on placement_1",
         "cpu procs 1",
         "cpu procs 1",
         "torch elastic trainer_mesh",
@@ -799,3 +808,64 @@ def test_monarch_actor_system_spans_pipeline_stages_per_dp_rank():
 def test_monarch_actor_system_rejects_a_trainer_not_laid_out_as_dp_cp_tp():
     with pytest.raises(RuntimeError, match="DP rank 0 report DP ranks"):
         _spawn_trainer(_FakeTrainerRanks([0, 1, 0, 1]), dp_degree=2)
+
+
+def test_stop_generator_stops_each_incarnation_of_a_generator_separately():
+    events: list[str] = []
+    actor_system = _actor_system(
+        "mesh.stop[router]", "mesh.stop[trainer]", "mesh.stop[generator]", events=events
+    )
+    restart = GeneratorIncarnation(0, 1)
+    actor_system._generator_owners[restart] = SimpleNamespace(
+        stop_procs=SimpleNamespace(
+            call_one=_StubMesh("mesh.stop[restart]", events).stop
+        )
+    )
+
+    asyncio.run(actor_system.stop_generator(GeneratorIncarnation(0, 0)))
+    asyncio.run(actor_system.stop_generator(restart))
+
+    assert events == ["mesh.stop[generator]", "mesh.stop[restart]"]
+
+
+def test_a_generator_restarting_when_the_actor_system_stops_is_stopped_too(
+    monkeypatch,
+):
+    events: list[str] = []
+    actor_system = MonarchActorSystem(MonarchActorSystem.Config())
+    actor_system._generator_placements = ["placement_0"]
+    actor_system._model_state_dict_transport = "transport"
+
+    async def run() -> None:
+        spawn_started = asyncio.Event()
+
+        async def spawn_generator(name, config, **kwargs):
+            spawn_started.set()
+            await asyncio.Event().wait()
+
+        async def set_router(router):
+            pass
+
+        async def stop_procs():
+            events.append("stop_procs")
+
+        owner = SimpleNamespace(
+            set_router=SimpleNamespace(call_one=set_router),
+            spawn_generator=SimpleNamespace(call_one=spawn_generator),
+            stop_procs=SimpleNamespace(call_one=stop_procs),
+        )
+        monkeypatch.setattr(
+            monarch_system,
+            "this_proc",
+            lambda: SimpleNamespace(spawn=lambda name, *args, **kwargs: owner),
+        )
+        restart = asyncio.create_task(
+            actor_system.restart_generator(GeneratorIncarnation(0, 1))
+        )
+        await asyncio.wait_for(spawn_started.wait(), timeout=5)
+        await asyncio.wait_for(actor_system.stop(), timeout=5)
+        restart.cancel()
+
+    asyncio.run(run())
+
+    assert events == ["stop_procs"]

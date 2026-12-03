@@ -15,7 +15,7 @@ from typing import Any
 from monarch.actor import concurrent_endpoint, current_size
 
 from torchtitan.rl.actors.monarch.actor import Actor
-from torchtitan.rl.actors.system import ServiceHandle
+from torchtitan.rl.actors.system import GeneratorIncarnation, ServiceHandle
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 
 
@@ -54,12 +54,18 @@ class _InterGeneratorRouterActorEndpoints:
         await super().start_engine_loop()
 
     @concurrent_endpoint
-    async def report_failure(self, index: int) -> bool:
-        return super().report_failure(index)
+    async def report_failure(self, generator: GeneratorIncarnation) -> bool:
+        return super().report_failure(generator)
 
     @concurrent_endpoint
-    async def next_failed_generator(self) -> int:
+    async def next_failed_generator(self) -> GeneratorIncarnation:
         return await super().next_failed_generator()
+
+    @concurrent_endpoint
+    async def join_generator(
+        self, generator: GeneratorIncarnation, handle: ServiceHandle
+    ) -> None:
+        await super().join_generator(generator, handle)
 
     @concurrent_endpoint
     async def sync_log_step(self, step: int) -> None:
@@ -74,7 +80,9 @@ class _InterGeneratorRouterActorEndpoints:
         await super().release_groups(group_ids)
 
     @concurrent_endpoint
-    async def pull_model_state_dict(self, policy_version: int) -> list[int]:
+    async def pull_model_state_dict(
+        self, policy_version: int
+    ) -> list[GeneratorIncarnation]:
         return await super().pull_model_state_dict(policy_version)
 
     @concurrent_endpoint
