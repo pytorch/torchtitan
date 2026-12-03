@@ -36,6 +36,9 @@ Dispatch/combine microbenchmarks alone do not measure overlap with expert GEMMs
 or the cost of activation rematerialization. Run at least 10 training steps so
 startup does not dominate the comparison.
 
+See [router-score absorption](ROUTER_SCORE_ABSORPTION.md) for diagrams of DeepEP and HybridEP
+score placement, biased experts, postprocessing, and checkpoint dependencies.
+
 ## Configure a dispatcher
 
 Use `TokenDispatcherTransform` to replace the dispatchers in an existing recipe:
@@ -102,15 +105,16 @@ config.activation_remat = ActivationRematConfig(
 )
 ```
 
-DeepEP and HybridEP save or replay dispatch and combine together under
-`ep_communication`; selecting just its `.dispatch` or `.combine` suffix does
-not control the pair. Full remat replays both. DeepEP then enables deterministic
-receive ordering, adding a sort; HybridEP derives token positions from prefix
-scans. The all-to-all dispatcher instead has independent `dispatch` and
-`combine` regions that include local reordering and collectives.
+For DeepEP and HybridEP, `ep_communication` controls dispatch replay only. The
+combine region, including local unpermutation, is always saved; its backward
+needs only the dispatch handle. A replay must receive tokens in the forward's
+order, so DeepEP uses a deterministic buffer, which adds a sort to every
+dispatch. HybridEP derives token positions from prefix scans. The all-to-all
+dispatcher has independent `dispatch` and `combine` regions that include local
+reordering and collectives.
 
 Dist-MoE always retains its outer region and owns its internal activation
-save/recompute decisions. See [REMAT.md](../../../distributed/REMAT.md) for
+save/recompute decisions. See [ACTIVATION_REMAT.md](../../../distributed/ACTIVATION_REMAT.md) for
 policy details.
 
 ## Dependencies

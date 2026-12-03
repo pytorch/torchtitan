@@ -45,10 +45,11 @@ from vllm.model_executor.model_loader import utils as model_loader_utils
 from vllm.sampling_params import RequestOutputKind
 
 from tests.rl.unit_tests.gpu.test_bitwise_parity import (
-    _make_prompt_tokens,
     _run_engine,
     _sync_trainer_weights_to_vllm,
     build_inference_engine,
+    clear_dtensor_sharding_caches,
+    make_prompt_tokens,
 )
 
 
@@ -120,7 +121,9 @@ def _state_dict_with_random_experts(wrapper, experts, *, seed: int) -> dict:
             if name in expert_names
             else live[name].detach().cpu()
         )
-        for name, buffer in wrapper._prefetched_model_state_dict.items()
+        for name, buffer in (
+            wrapper.model_state_dict_loader.prefetched_model_state_dict.items()
+        )
     }
 
 
@@ -198,7 +201,7 @@ def _check_inference_operands(engine) -> None:
 
     weights_a = _state_dict_with_random_experts(wrapper, experts, seed=0)
     weights_b = _state_dict_with_random_experts(wrapper, experts, seed=1)
-    prompt_ids = _make_prompt_tokens(2, 32, engine.get_tokenizer())
+    prompt_ids = make_prompt_tokens(2, 32, engine.get_tokenizer())
 
     # The CUDA graphs captured at engine startup read these exact tensors and
     # addresses, so every load must refill them in place.
@@ -266,6 +269,8 @@ def test_vllm_generator_enables_mxfp8_mega_inference_weights():
             dist_moe_runtime=config.generator.dist_moe_runtime,
             model_state_dict_load_mode="cpu_prefetch",
         )
+        # An earlier test in this process may have left its meshes in DTensor's caches.
+        clear_dtensor_sharding_caches()
         engine = build_inference_engine(config)
         _check_inference_operands(engine)
     finally:
