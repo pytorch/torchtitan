@@ -16,6 +16,7 @@ from torch import nn
 from torch.distributed._functional_collectives import all_reduce, wait_tensor
 from torch.distributed.tensor import DTensor, Replicate
 
+from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.spmd_types import spmd_mesh_group, spmd_mesh_size
 from torchtitan.models.base.module import Module
@@ -412,6 +413,16 @@ class SparseIndexerLoss(AuxLoss):
         gather_TK = compressed_gather_indices(
             topk_indices_TK, attention_metadata, self.compress_ratio
         )
+
+        # bf16/fp16 GEMM that sums in fp32: ~2.5x faster than the fp32 einsum below (GB300),
+        # and the gathered keys stay half the size. aten::bmm.dtype has no CPU kernel, and
+        # batch-invariant mode overrides only aten::bmm.
+        use_fp32_output_bmm = (
+            q_THD.is_cuda
+            and q_THD.dtype == cmp_k_SD.dtype
+            and q_THD.dtype in (torch.bfloat16, torch.float16)
+            and not is_in_batch_invariant_mode()
+        )
         targets = []
         # Bound gathered keys and fp32 logits by chunk_size, not context length.
         with torch.autocast(device_type=q_THD.device.type, enabled=False):
@@ -420,10 +431,17 @@ class SparseIndexerLoss(AuxLoss):
                 valid_TK = topk_indices_TK[start:stop] >= 0
                 if padding_mask_T is not None:
                     valid_TK = valid_TK & ~padding_mask_T[start:stop, None]
-                keys_TKD = cmp_k_SD[gather_TK[start:stop]].float()
-                logits_THK = torch.einsum(
-                    "thd,tkd->thk", q_THD[start:stop].float(), keys_TKD
-                )
+                keys_TKD = cmp_k_SD[gather_TK[start:stop]]
+                if use_fp32_output_bmm:
+                    logits_THK = torch.bmm(
+                        q_THD[start:stop],
+                        keys_TKD.transpose(-1, -2),
+                        out_dtype=torch.float32,
+                    )
+                else:
+                    logits_THK = torch.einsum(
+                        "thd,tkd->thk", q_THD[start:stop].float(), keys_TKD.float()
+                    )
                 targets.append(
                     _sparse_indexer_teacher_chunk(
                         logits_THK=logits_THK,
