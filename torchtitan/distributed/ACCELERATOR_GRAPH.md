@@ -243,12 +243,11 @@ that storage when gradient values are not needed.
 
 ## Inputs, outputs, and cleanup
 
-`post_validate_fsdp_for_accelerator_graph()` finishes pending grouped forwards and
-reshards full parameters so later capture can reuse their storage. With chunked
-loss, the model skips `lm_head`, then the loss calls it outside the root forward.
-The FSDP group containing `norm` and `lm_head` can still have `norm` pending.
-Validation has no backward callback to clear that state. Eager and captured
-validation use the same cleanup.
+`post_validate_fsdp_for_accelerator_graph()` reshards full parameters so later
+capture can reuse their storage. Root FSDP modules and units with
+`reshard_after_forward=False` keep full parameters after forward, and validation
+has no backward pass to release them. Eager and captured validation use the same
+cleanup.
 
 Before replay, the wrapper copies tensor input values into the buffers used for
 capture. Inputs marked as static are not copied. Their addresses must stay fixed.

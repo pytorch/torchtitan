@@ -23,6 +23,7 @@ from torch.distributed.pipelining.schedules import (
     PipelineScheduleSingle,
     ScheduleInterleaved1F1B,
 )
+from torch.distributed.tensor import DTensor
 
 from torchtitan.components.validator import Validator
 from torchtitan.config.parallelism import ParallelismConfig
@@ -614,11 +615,12 @@ def _run_grouped_eval(rank, port):
         class Model(torch.nn.Module):
             def __init__(self):
                 super().__init__()
+                self.embed = torch.nn.Linear(8, 8, device="cuda")
                 self.norm = torch.nn.Linear(8, 8, device="cuda")
                 self.lm_head = torch.nn.Linear(8, 8, device="cuda")
 
             def forward(self, inputs):
-                return self.norm(inputs)
+                return self.norm(self.embed(inputs))
 
         torch.manual_seed(42)
         mesh = init_device_mesh("cuda", (2,), mesh_dim_names=("dp",))
@@ -636,7 +638,6 @@ def _run_grouped_eval(rank, port):
             )
         inputs = torch.ones(4, 8, device="cuda")
         labels = torch.zeros(4, dtype=torch.long, device="cuda")
-        from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
 
         def evaluate(x):
             with torch.no_grad():
@@ -675,13 +676,10 @@ def _run_grouped_eval(rank, port):
             with torch.no_grad():
                 expected, _ = losses[1](reference(inputs), labels)
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-            state = model.lm_head._get_fsdp_state()
-            assert not state._modules_to_run_forward
-            assert state._state_ctx.iter_forward_root is None
-            assert state._training_state == TrainingState.IDLE
-            assert reference.norm in (
-                reference.lm_head._get_fsdp_state()._modules_to_run_forward
-            )
+            # Released for the graph pool to reuse; reference skips cleanup so
+            # its root embed weight stays unsharded.
+            assert all(isinstance(p, DTensor) for p in model.parameters())
+            assert not isinstance(reference.embed.weight, DTensor)
     finally:
         accelerator_graph_teardown()
         dist.destroy_process_group()

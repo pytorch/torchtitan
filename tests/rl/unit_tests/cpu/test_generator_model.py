@@ -11,7 +11,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.fsdp import fully_shard
+from torch.distributed.fsdp import FSDPModule, fully_shard
 from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
@@ -114,11 +114,15 @@ def test_load_model_state_dict_leaves_out_only_frozen_params(
                 loader.load(_copy_published(loaded, params - {"layers.1.bias"}))
             return
         later = {k: v + 2 for k, v in initial_state_dict.items()}
-        with mock.patch.object(
-            generator_model, "_reshard", wraps=generator_model._reshard
-        ) as reshard:
+        orig_reshard = FSDPModule.reshard
+        resharded = []
+
+        def record_reshard(self, *args, **kwargs):
+            resharded.append(self)
+            return orig_reshard(self, *args, **kwargs)
+
+        with mock.patch.object(FSDPModule, "reshard", record_reshard):
             loader.load(_copy_published(later, {"layers.0.weight"}))
-        resharded = [call.args[0] for call in reshard.call_args_list]
         assert model.layers[0] in resharded
         assert model.layers[1] not in resharded
 
@@ -285,8 +289,9 @@ class TestLoadModelStateDictTwoRanks(DTensorTestBase):
                 for p in group.fsdp_params
             )
 
-        # As in compute_logits: calling lm_head alone leaves the tied group's forward
-        # incomplete, so module.reshard() would skip it.
+        # As in compute_logits: calling lm_head alone outside the root forward
+        # auto-completes the tied group's forward, leaving it IDLE so module.reshard()
+        # and the load's subsequent unshard() run on the current stream.
         model._get_fsdp_state()._lazy_init()  # the root's forward would do this
         with torch.no_grad():
             model.lm_head(torch.zeros(1, 16))
@@ -313,6 +318,7 @@ class TestLoadModelStateDictTwoRanks(DTensorTestBase):
                 )
                 return copy(state_dict)
 
+            all_gather_states.clear()
             with mock.patch.object(
                 comm_ctx, "get_all_gather_streams", record_all_gather_state
             ):

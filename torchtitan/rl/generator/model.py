@@ -27,7 +27,6 @@ from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.components.checkpointer.utils import canonical_fqn
 from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.distributed.fsdp import maybe_store_frozen_params_in_param_dtype_
-from torchtitan.distributed.fsdp_lifecycle import complete_fsdp_grouped_forward
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.distributed.spmd_types import current_spmd_mesh
 from torchtitan.models.common.decoder import Decoder
@@ -548,7 +547,7 @@ class ModelStateDictLoader:
         for module, trainable_params, frozen_params in self._fsdp_load_groups:
             # unshard() is a no-op while the group is unsharded. Resharding registers
             # the sharded parameters and keeps the unsharded storage CUDA graphs read.
-            _reshard(module)
+            module.reshard()
             _restore_sharded_params(module, frozen_params=frozen_params)
             # After a failed fetch, keep unsharding the remaining groups: unshard()
             # all-gathers across the FSDP group and the other ranks are still loading.
@@ -587,22 +586,6 @@ def _sharded_param_storages(module: FSDPModule) -> Iterator[torch.Tensor]:
             if isinstance(sharded_data, _ShardedFSDPTensor):
                 sharded_data = sharded_data._tensor
             yield sharded_data
-
-
-def _reshard(module: FSDPModule) -> None:
-    """Reshard ``module``'s FSDP group, first finishing a forward it was left in.
-
-    The engine computes logits with lm_head alone, so the [norm, lm_head] group (or the
-    tied [tok_embeddings, norm, lm_head] one) stays in the FORWARD state: norm runs in
-    CUDA graph replays, without FSDP hooks. In that state:
-    - ``module.reshard()`` is a no-op (reshard_after_forward=False);
-    - ``module.unshard()`` copies the shards in and all-gathers on FSDP's prefetch
-      streams, which wait for the current stream only in the root's pre-forward, so
-      the load's all-gather would not wait for device work the load queued on the
-      current stream to fill the group's sharded buffers.
-    """
-    complete_fsdp_grouped_forward(module, None)
-    module.reshard()
 
 
 def _restore_sharded_params(

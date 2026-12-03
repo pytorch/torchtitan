@@ -21,7 +21,6 @@ from torch.distributed.tensor import Shard
 
 from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.config.parallelism import FSDPSymmMemScope
-from torchtitan.distributed.fsdp_lifecycle import complete_fsdp_grouped_forward
 from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.linear import GroupedLinear
@@ -45,18 +44,16 @@ logger = logging.getLogger(__name__)
 
 
 def post_validate_fsdp_for_accelerator_graph(model_parts: list[nn.Module]) -> None:
-    """Finish grouped forwards and release full parameters for pool reuse.
+    """Reshard full parameters after validation so later graph capture can reuse their storage.
 
-    Eager and captured validation use the same cleanup. With ChunkedLossWrapper,
-    the model skips lm_head, then the loss calls it after the root forward.
-    A group containing norm and lm_head can still have norm pending. Validation
-    has no backward callback to clear this state.
+    Eager and captured validation use the same cleanup. Root FSDP modules and
+    units with ``reshard_after_forward=False`` keep full parameters after
+    forward, and validation has no backward pass to release them.
     """
     for model in model_parts:
         for module in model.modules():
             if not isinstance(module, FSDPModule):
                 continue
-            complete_fsdp_grouped_forward(module, None)
             module.reshard()
 
 
