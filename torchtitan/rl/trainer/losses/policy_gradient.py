@@ -130,8 +130,8 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
 
         Returns:
             (loss, metrics) where loss is the summed per-token loss and metrics is a dict
-            of scalar tensors: token sums for /mean and /frac keys (the controller divides
-            them by the step's loss-token count), maxima for /max keys.
+            of scalar tensors: token sums for /mean and /frac keys (`divide_token_sum_metrics`
+            turns them into means), maxima for /max keys.
         """
         vocab_parallel_group = spmd_mesh_group("tp")
         # Score tokens under the distribution vLLM sampled from.
