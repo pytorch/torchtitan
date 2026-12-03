@@ -23,6 +23,7 @@ dependency of its own: it declares the service's methods as
 | `generator.py` | `GeneratorActor`, the endpoints of `rl/generator/generator.py`'s `Generator`; supplies `Channel.open` for the data-parallel result fan-in. |
 | `router.py` | `InterGeneratorRouterActor`, the endpoints of `rl/routing/inter_generator.py`'s `InterGeneratorRouter`; enforces that the router is a singleton. |
 | `batcher.py` | `BatcherActor`, the endpoints of `rl/trainer/batcher.py`'s `Batcher`, in its own CPU process. |
+| `torch_transport.py` | `MonarchTransport`, the torch transport backend "monarch" over Monarch RDMA buffers, so `RDMAObject` (`rl/transport/rdma_object.py`) can move bytes over Monarch RDMA (`BaseRolloutWorker.Config.rdma_backend`); every torchtitan Monarch actor registers it when it starts. |
 | `rollout_worker.py` | `RolloutWorkerActor`, a rollout worker in the controller-host CPU pool: runs and scores groups, keeps each training group until the controller releases it after its step, and serves its rollouts to the trainer DP replica leaders (`get_rollouts`). |
 | `provisioning.py` | Proc meshes: the trainer and generator GPU meshes (`spawn_proc_mesh`, `PerHostProvisioner`), CPU procs on the controller host (`spawn_cpu_procs`), and the Monarch client's `shutdown`. |
 | `torch_elastic.py` | Sets the torch-elastic env vars (`RANK`, `MASTER_PORT`, ...) on a proc mesh before `init_process_group`; rank 0 keeps its rendezvous store port open so no other socket takes it. |

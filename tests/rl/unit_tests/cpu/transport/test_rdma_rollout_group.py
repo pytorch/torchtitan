@@ -198,7 +198,7 @@ def _assert_rollouts_equal(actual: list[Rollout], expected: list[Rollout]) -> No
 
 def _register(group: RolloutGroup) -> RDMARolloutGroupRef:
     """`group` registered as RDMA objects on the "loopback" backend, as a rollout worker does."""
-    ref = register_rdma_rollout_group(group, min_bytes=1)
+    ref = register_rdma_rollout_group(group, backend="loopback", min_bytes=1)
     assert ref is not None
     return ref
 
@@ -354,7 +354,12 @@ def test_a_group_under_the_threshold_allocates_nothing(monkeypatch) -> None:
     transport = use_loopback_rdma(monkeypatch)
     group = _group(group_size=2)
 
-    assert register_rdma_rollout_group(group, min_bytes=3 * _IMAGE_BYTES) is None
+    assert (
+        register_rdma_rollout_group(
+            group, backend="loopback", min_bytes=3 * _IMAGE_BYTES
+        )
+        is None
+    )
     assert transport.registered == {}
 
 
@@ -367,7 +372,7 @@ def test_a_group_whose_rollout_fails_to_pickle_allocates_nothing(monkeypatch) ->
     group.rollouts[2] = replace(group.rollouts[2], logs={"callback": lambda: None})
 
     with pytest.raises((pickle.PicklingError, AttributeError)):
-        register_rdma_rollout_group(group, min_bytes=1)
+        register_rdma_rollout_group(group, backend="loopback", min_bytes=1)
     assert transport.registered == {}
 
 

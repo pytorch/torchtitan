@@ -70,6 +70,7 @@ class _FixedGroupWorker(BaseRolloutWorker):
                 rubric=SimpleNamespace(build=lambda: None),
                 advantage=SimpleNamespace(build=lambda: None),
                 recorder=RolloutSampleRecorder.Config(),
+                rdma_backend="nixl",
                 rdma_min_image_bytes=None,
                 rdma_min_group_bytes=None,
             )

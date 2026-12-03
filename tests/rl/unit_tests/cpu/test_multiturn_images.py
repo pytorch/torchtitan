@@ -180,6 +180,7 @@ def test_rollout_keeps_each_image_on_its_placeholders(
             token_env=None,
             advantage=_Config(None),
             recorder=RolloutSampleRecorder.Config(),
+            rdma_backend="nixl",
             rdma_min_image_bytes=None,
             rdma_min_group_bytes=None,
         )
@@ -192,7 +193,7 @@ def test_rollout_keeps_each_image_on_its_placeholders(
             generate_fn=generate_fn,
             release_session_fn=release_session_fn,
             env=env,
-            image_files=RDMAImageFiles(min_bytes=None),
+            image_files=RDMAImageFiles(backend="nixl", min_bytes=None),
             sampling=SamplingConfig(),
             group_id=0,
             rollout_id=0,

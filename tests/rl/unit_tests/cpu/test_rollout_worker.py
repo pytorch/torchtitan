@@ -145,6 +145,7 @@ def test_worker_executes_group_without_actor_mesh(tmp_path) -> None:
             token_env=token_env_config,
             advantage=_Config(_AdvantageEstimator()),
             recorder=RolloutSampleRecorder.Config(),
+            rdma_backend="nixl",
             rdma_min_image_bytes=None,
             rdma_min_group_bytes=None,
         )
@@ -308,6 +309,7 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
                 token_env=_TokenEnvConfig(),
                 advantage=AdvantageEstimator.Config(),
                 recorder=RolloutSampleRecorder.Config(),
+                rdma_backend="nixl",
                 rdma_min_image_bytes=None,
                 rdma_min_group_bytes=None,
             )
@@ -351,6 +353,7 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
             token_env=None,
             advantage=_Config(None),
             recorder=RolloutSampleRecorder.Config(),
+            rdma_backend="nixl",
             rdma_min_image_bytes=None,
             rdma_min_group_bytes=None,
         )
@@ -381,7 +384,7 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
                 generate_fn=generate_fn,
                 release_session_fn=release_session_fn,
                 env=env,
-                image_files=RDMAImageFiles(min_bytes=None),
+                image_files=RDMAImageFiles(backend="nixl", min_bytes=None),
                 sampling=SamplingConfig(),
                 group_id=0,
                 rollout_id=rollout_id,
@@ -432,6 +435,7 @@ def test_rollout_sends_and_records_prompt_images() -> None:
             token_env=None,
             advantage=_Config(None),
             recorder=RolloutSampleRecorder.Config(),
+            rdma_backend="nixl",
             rdma_min_image_bytes=None,
             rdma_min_group_bytes=None,
         )
@@ -446,7 +450,7 @@ def test_rollout_sends_and_records_prompt_images() -> None:
             generate_fn=generate_fn,
             release_session_fn=release_session_fn,
             env=_ImageTokenEnv(),
-            image_files=RDMAImageFiles(min_bytes=None),
+            image_files=RDMAImageFiles(backend="nixl", min_bytes=None),
             sampling=SamplingConfig(),
             group_id=0,
             rollout_id=0,
@@ -498,6 +502,7 @@ def test_group_keeps_each_image_file_once_until_its_last_generate_call(
             token_env=token_env_config,
             advantage=_Config(_AdvantageEstimator()),
             recorder=RolloutSampleRecorder.Config(),
+            rdma_backend="loopback",
             rdma_min_image_bytes=64,
             rdma_min_group_bytes=None,
         )
@@ -533,7 +538,7 @@ def test_group_keeps_each_image_file_once_until_its_last_generate_call(
     # free again.
     assert [p.images[0].data for p in read_prompts] == [image.data] * 4
     assert len({remote.key for remote in transport.reads}) == 1
-    endpoint = rdma_object._endpoint()
+    endpoint = rdma_object._endpoint("loopback")
     assert len(endpoint._pool._free) + len(endpoint._unreferenced_staging) == len(
         endpoint._pool._buffers
     )

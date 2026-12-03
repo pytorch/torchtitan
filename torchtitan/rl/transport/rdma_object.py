@@ -13,13 +13,14 @@ getting it in the message.
                                             ==RDMA read==> rollout worker (rollouts, image files)
 
 A service registers bytes as an `RDMAObject`, sends the object in a message, and the receiver
-reads it. It moves bytes with torch transport (`torch.distributed._transport`) and its "nixl"
-backend, so every owner and reader needs the `nixl` package (`scripts/install_rl_env.sh`).
+reads it. It moves bytes with torch transport (`torch.distributed._transport`), whose backend is
+picked by name (`BaseRolloutWorker.Config.rdma_backend`): "nixl" ships with torch, and "monarch"
+(Monarch RDMA buffers) is `rl/actors/monarch/torch_transport.py`.
 
     RDMAImageFiles (below), rollout groups (`rdma_rollout_group.py`)
-      -> RDMAObject: register / allocate, read, drop; one registered-memory pool per process
+      -> RDMAObject: register / allocate, read, drop; one registered-memory pool per process and backend
         -> torch transport: register_memory, to_remote_buffer, read_async
-          -> backend: "nixl"
+          -> backend: "nixl" | "monarch"
 
 Why the pool never unregisters: each NIXL read loads the owner's metadata for the buffer into the
 reader, and the owner's unregister never reaches the reader. Once the owner registers a new buffer
@@ -124,25 +125,21 @@ class _RegisteredBufferPool:
         return self._buffers[index]
 
 
-_BACKEND = "nixl"
-"""The torch transport backend of every RDMA object (tests swap in an in-process one)."""
-
-
 class _Endpoint:
-    """This process's torch transport: its connection URL, its pool (the values it owns and the
-    staging buffers of its reads alike), and the owners it has connected to."""
+    """This process's torch transport for one backend: its connection URL, its pool (the values
+    it owns and the staging buffers of its reads alike), and the owners it has connected to."""
 
-    def __init__(self) -> None:
+    def __init__(self, backend: str) -> None:
         from torch.distributed._transport import new_transport
 
         try:
-            self.transport = new_transport(_BACKEND, "cpu")
+            self.transport = new_transport(backend, "cpu")
         except Exception as error:
             raise ValueError(
-                f"torch transport backend {_BACKEND!r} is unavailable on "
-                f"{socket.gethostname()}: {type(error).__name__}: {error}. Install it "
-                "(scripts/install_rl_env.sh), or turn RDMA off (rdma_min_image_bytes and "
-                "rdma_min_group_bytes None)."
+                f"torch transport backend {backend!r} is unavailable on "
+                f"{socket.gethostname()}: {type(error).__name__}: {error}. Pick another with "
+                "BaseRolloutWorker.Config.rdma_backend, or turn RDMA off "
+                "(rdma_min_image_bytes and rdma_min_group_bytes None)."
             ) from error
         self.url = self.transport.bind()
         self._pool = _RegisteredBufferPool(self.transport)
@@ -188,17 +185,16 @@ class _Endpoint:
         return memoryview(value)
 
 
-_process_endpoint: _Endpoint | None = None
-_process_endpoint_lock = threading.Lock()
+_endpoints: dict[str, _Endpoint] = {}
+_endpoints_lock = threading.Lock()
 
 
-def _endpoint() -> _Endpoint:
-    """This process's endpoint, started on first use."""
-    global _process_endpoint
-    with _process_endpoint_lock:
-        if _process_endpoint is None:
-            _process_endpoint = _Endpoint()
-        return _process_endpoint
+def _endpoint(backend: str) -> _Endpoint:
+    """This process's endpoint for `backend`, started on first use."""
+    with _endpoints_lock:
+        if backend not in _endpoints:
+            _endpoints[backend] = _Endpoint(backend)
+        return _endpoints[backend]
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,10 +203,14 @@ class RDMAObject:
     registered with torch transport; a reader reads it by RDMA.
 
     Example:
-        rdma_file = RDMAObject.register(image.data)  # owner (a rollout worker)
+        rdma_file = RDMAObject.register(image.data, backend="nixl")  # owner (a rollout worker)
         data = await rdma_file.read()  # reader (generator rank 0): a memoryview it owns
         await rdma_file.drop()         # owner, after every reader has read it
     """
+
+    backend: str
+    """The torch transport backend that registered it, e.g. "nixl" or "monarch"; a reader reads
+    it with the same backend."""
 
     owner_url: bytes
     """The owner's `Transport.bind()`; a reader connects to it once."""
@@ -224,12 +224,13 @@ class RDMAObject:
     """The registration's index in the owner's pool."""
 
     @classmethod
-    def allocate(cls, num_bytes: int) -> tuple[np.ndarray, RDMAObject]:
+    def allocate(cls, num_bytes: int, *, backend: str) -> tuple[np.ndarray, RDMAObject]:
         """A writable uint8 array of `num_bytes` in registered memory, and the object that reads
         it once the caller has written it. For a value built in place, without `register`'s copy."""
-        endpoint = _endpoint()
+        endpoint = _endpoint(backend)
         index, pooled = endpoint.allocate(num_bytes)
         rdma_object = cls(
+            backend=backend,
             owner_url=endpoint.url,
             remote_buffer=pooled.remote_buffer,
             num_bytes=num_bytes,
@@ -238,9 +239,9 @@ class RDMAObject:
         return pooled.tensor.numpy()[:num_bytes], rdma_object
 
     @classmethod
-    def register(cls, data: bytes | bytearray) -> RDMAObject:
+    def register(cls, data: bytes | bytearray, *, backend: str) -> RDMAObject:
         """`data`, copied into registered memory."""
-        destination, rdma_object = cls.allocate(len(data))
+        destination, rdma_object = cls.allocate(len(data), backend=backend)
         destination[:] = np.frombuffer(data, dtype=np.uint8)
         return rdma_object
 
@@ -248,12 +249,12 @@ class RDMAObject:
         """Read the value from its owner into this reader's registered memory. The memory stays
         the caller's while the returned view, or anything made from it, is referenced; then it
         goes back to this reader's pool."""
-        return await _endpoint().read(self)
+        return await _endpoint(self.backend).read(self)
 
     async def drop(self) -> None:
         """On the owner, after every reader has read it: its registration goes back to the pool,
         still registered."""
-        _endpoint().release(self.buffer_index)
+        _endpoint(self.backend).release(self.buffer_index)
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,7 +263,7 @@ class RDMAPrompt:
     the rollout worker, and the rest of the prompt by value. Without them, it is the whole prompt.
 
     Example:
-        image_files = RDMAImageFiles(min_bytes=1 << 20)
+        image_files = RDMAImageFiles(backend="nixl", min_bytes=1 << 20)
         rdma_prompt = image_files.register(prompt)  # rollout worker: a 5 MB file stays here
         prompt = await rdma_prompt.read()           # generator rank 0: one read per kept file
         await image_files.drop()                    # rollout worker, after the group's last call
@@ -310,7 +311,8 @@ class RDMAImageFiles:
     With `min_bytes` None, `register` sends every prompt whole.
     """
 
-    def __init__(self, *, min_bytes: int | None) -> None:
+    def __init__(self, *, backend: str, min_bytes: int | None) -> None:
+        self._backend = backend
         self._min_bytes = min_bytes
         self._files: dict[str, RDMAObject] = {}
         self._dropped = False
@@ -334,7 +336,7 @@ class RDMAImageFiles:
                         "RDMAImageFiles.register after drop(): the group has finished, so "
                         "nothing would drop this file's buffer"
                     )
-                file = RDMAObject.register(image.data)
+                file = RDMAObject.register(image.data, backend=self._backend)
                 self._files[image.hash_value] = file
             image_files.append(file)
         return RDMAPrompt(
@@ -370,9 +372,10 @@ class RDMAProbe:
     rdma_object: RDMAObject
 
 
-def make_rdma_probe() -> RDMAProbe:
+def make_rdma_probe(backend: str) -> RDMAProbe:
     return RDMAProbe(
-        host=socket.gethostname(), rdma_object=RDMAObject.register(_PROBE_BYTES)
+        host=socket.gethostname(),
+        rdma_object=RDMAObject.register(_PROBE_BYTES, backend=backend),
     )
 
 

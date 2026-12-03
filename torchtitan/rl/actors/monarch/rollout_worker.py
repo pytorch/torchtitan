@@ -39,6 +39,7 @@ class RolloutWorkerActor(Actor):
         num_threads: int,
         structured_logger_init_fn: functools.partial[None] | None,
     ) -> None:
+        super().__init__()
         if structured_logger_init_fn is not None:
             structured_logger_init_fn(
                 source="rl_rollout_worker", rank=current_rank().rank

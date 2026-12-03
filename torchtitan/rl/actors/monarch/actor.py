@@ -16,11 +16,18 @@ from monarch.actor import (
     UndeliverableMessageEnvelope,
 )
 
+from torchtitan.rl.actors.monarch.torch_transport import register_monarch_transport
+
 logger = logging.getLogger(__name__)
 
 
 class Actor(MonarchActor):
-    """A Monarch ``Actor`` that drops messages it sends to a stopped or failed actor."""
+    """A Monarch ``Actor`` that drops messages it sends to a stopped or failed actor, in a process
+    that can own and read ``RDMAObject``s on the "monarch" torch transport backend."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        register_monarch_transport()
+        super().__init__(*args, **kwargs)
 
     # Sync, not async: Monarch rejects an async hook on an actor with sync endpoints.
     def _handle_invalid_reference(self, message: UndeliverableMessageEnvelope) -> bool:

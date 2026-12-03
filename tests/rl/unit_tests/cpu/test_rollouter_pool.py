@@ -103,6 +103,7 @@ class _LoopBlockingWorker(BaseRolloutWorker):
     def __init__(self) -> None:
         # No rubric or advantage estimator: this worker never scores.
         self._recorder_config = RolloutSampleRecorder.Config()
+        self._rdma_backend = "nixl"
         self._rdma_min_group_bytes = None
 
     async def setup_async(self, **kwargs) -> None:

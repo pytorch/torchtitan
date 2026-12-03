@@ -17,7 +17,7 @@ trains on and the image files they show, all reads in flight together, and rebui
     one object per distinct image file the group shows: the file's bytes
 
 A leader reads whole objects, so per-rollout objects give it the same selectivity as byte ranges
-of one buffer would, without reads at an offset.
+of one buffer would, on any torch transport backend (Monarch reads take no offset).
 """
 
 from __future__ import annotations
@@ -250,10 +250,10 @@ class RDMARolloutGroupRef:
 
 
 def register_rdma_rollout_group(
-    group: RolloutGroup, *, min_bytes: int
+    group: RolloutGroup, *, backend: str, min_bytes: int
 ) -> RDMARolloutGroupRef | None:
-    """Register each rollout of `group` and each distinct image file it shows as an `RDMAObject`,
-    or return None (nothing pickled or allocated) when its
+    """Register each rollout of `group` and each distinct image file it shows as an `RDMAObject` on
+    torch transport backend `backend`, or return None (nothing pickled or allocated) when its
     arrays and distinct image files hold fewer than `min_bytes`. The objects stay until the
     caller drops them (`RDMARolloutGroupRef.drop`).
 
@@ -262,7 +262,7 @@ def register_rdma_rollout_group(
     object per `hash_value` holds them.
 
     Example:
-        ref = register_rdma_rollout_group(group, min_bytes=1 << 20)
+        ref = register_rdma_rollout_group(group, backend="nixl", min_bytes=1 << 20)
         # an RDMARolloutGroupRef, or None under 1 MiB
     """
     if _num_array_and_image_bytes(group) < min_bytes:
@@ -278,7 +278,9 @@ def register_rdma_rollout_group(
     pickled_rollouts = [_pickle_rollout(rollout) for rollout in group.rollouts]
     rollouts = []
     for pickled_rollout in pickled_rollouts:
-        destination, rdma_object = RDMAObject.allocate(pickled_rollout.num_bytes)
+        destination, rdma_object = RDMAObject.allocate(
+            pickled_rollout.num_bytes, backend=backend
+        )
         _write_rollout(pickled_rollout, destination)
         rollouts.append(rdma_object)
     return RDMARolloutGroupRef(
@@ -296,7 +298,7 @@ def register_rdma_rollout_group(
             for rollout in group.rollouts
         ),
         image_files={
-            hash_value: RDMAObject.register(data)
+            hash_value: RDMAObject.register(data, backend=backend)
             for hash_value, data in image_data.items()
         },
     )

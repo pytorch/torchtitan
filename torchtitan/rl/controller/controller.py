@@ -335,9 +335,10 @@ def _default_actor_system_config() -> ActorSystem.Config:
     return MonarchActorSystem.Config()
 
 
-# A reader reads every rollout worker's probe at once, so a failing read raises within NIXL's
-# 30 s default read timeout and the reader names the hosts; the margin also covers connecting to
-# every worker first. A fabric that hangs instead of failing must still fail setup.
+# A reader reads every rollout worker's probe at once, so a failing read raises within the
+# backend's default read timeout (NIXL 30 s, Monarch 60 s) and the reader names the hosts; the
+# margin also covers connecting to every worker first. A fabric that hangs instead of failing
+# must still fail setup.
 _RDMA_PROBE_TIMEOUT_S = 90.0
 
 

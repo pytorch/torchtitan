@@ -18,6 +18,7 @@ import pytest
 from monarch.actor import ActorError, this_host
 
 from torchtitan.rl.actors.monarch.rollout_worker import RolloutWorkerActor
+from torchtitan.rl.actors.monarch.torch_transport import register_monarch_transport
 from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
 from torchtitan.rl.rollout.rollout_group_store import (
     read_rollout_groups,
@@ -58,6 +59,7 @@ class LocalRolloutWorker:
     ) -> None:
         self.store = RolloutGroupStore(
             worker_rank=rank,
+            rdma_backend="loopback",
             rdma_min_group_bytes=rdma_min_group_bytes,
         )
         self.get_rollouts = SimpleNamespace(call_one=self._get_rollouts)
@@ -178,6 +180,7 @@ class _FixedGroupWorkerConfig:
     """Stands in for a `BaseRolloutWorker.Config`: its worker's group `group_id` is
     `_group(group_id=group_id, group_size=group_size)`."""
 
+    rdma_backend: str = "nixl"
     rdma_min_image_bytes: int | None = None
     rdma_min_group_bytes: int | None = None
 
@@ -189,6 +192,7 @@ class _FixedGroupWorker(BaseRolloutWorker):
     def __init__(self, config: _FixedGroupWorkerConfig) -> None:
         # No rubric or advantage estimator: this worker never scores.
         self._recorder_config = RolloutSampleRecorder.Config()
+        self._rdma_backend = config.rdma_backend
         self._rdma_min_group_bytes = config.rdma_min_group_bytes
 
     async def setup_async(self, *, dump_dir: str, worker_rank: int, **kwargs) -> None:
@@ -202,15 +206,19 @@ class _FixedGroupWorker(BaseRolloutWorker):
 
 
 @pytest.mark.parametrize(
-    "rdma_min_group_bytes", [None, pytest.param(1, marks=requires_nixl)]
+    "rdma_backend", [None, pytest.param("nixl", marks=requires_nixl), "monarch"]
 )
 def test_a_leader_thread_reads_a_training_groups_rollouts_from_its_worker_actor(
-    tmp_path, monkeypatch, rdma_min_group_bytes
+    tmp_path, monkeypatch, rdma_backend
 ) -> None:
     """The rollout worker actors keep each training group they ran and return a ref; a leader's
     prefetch thread fetches the rollouts it names from its own event loop (with
-    `rdma_min_group_bytes`, reads them by RDMA over the real "nixl" torch transport backend),
-    after which the controller releases the groups."""
+    `rdma_backend`, reads them by RDMA over that real torch transport backend; "monarch" uses
+    Monarch's TCP fallback), after which the controller releases the groups."""
+    monkeypatch.setenv("MONARCH_RDMA_DISABLE_IBVERBS", "1")
+    # The leader thread reads in this process; the worker actors register it when they start.
+    register_monarch_transport()
+    rdma_min_group_bytes = None if rdma_backend is None else 1
 
     async def run() -> None:
         mesh = this_host().spawn_procs(per_host={"cpus": 2})
@@ -219,7 +227,8 @@ def test_a_leader_thread_reads_a_training_groups_rollouts_from_its_worker_actor(
                 "rollout_worker",
                 RolloutWorkerActor,
                 worker_config=_FixedGroupWorkerConfig(
-                    rdma_min_group_bytes=rdma_min_group_bytes
+                    rdma_backend=rdma_backend or "nixl",
+                    rdma_min_group_bytes=rdma_min_group_bytes,
                 ),
                 worker_kwargs={},
                 num_threads=1,

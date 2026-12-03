@@ -407,10 +407,9 @@ class BaseRolloutWorker(Configurable, ABC):
     from here (`get_rollouts`).
 
     With `rdma_min_image_bytes` set, `run_group` keeps a group's large image files in this worker
-    (`RDMAImageFiles`); with `rdma_min_group_bytes` set, `store_group` registers large training groups
-    as RDMA objects (`rl/transport/rdma_rollout_group.py`). Both use `RDMAObject`, on torch
-    transport with NIXL (`nixl==1.5.0` and `nixl-cu13`, installed by `scripts/install_rl_env.sh`,
-    needed by every reader too), whose progress thread keeps one CPU core busy per process.
+    (`RDMAImageFiles`); with `rdma_min_group_bytes` set, `store_group` registers large training
+    groups as RDMA objects (`rl/transport/rdma_rollout_group.py`). Both use `RDMAObject` on torch
+    transport backend `rdma_backend`.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -429,6 +428,18 @@ class BaseRolloutWorker(Configurable, ABC):
         )
         """Records sampled rollouts to `dump_folder/rollout_samples.rank_<N>.jsonl` for
         inspection and debugging; each worker writes its own file (`start_recorder`)."""
+
+        rdma_backend: str = "nixl"
+        """The torch transport backend of this worker's RDMA objects (`RDMAObject`, for
+        `rdma_min_image_bytes` and `rdma_min_group_bytes`); each reader uses the backend the
+        object names, so only the owner sets it:
+            "nixl" (default): NIXL, which ships with torch (`nixl==1.5.0` and `nixl-cu13`,
+                installed by `scripts/install_rl_env.sh`, in every reader too). Its progress
+                thread keeps one CPU core busy per process (0.99 cores while idle).
+            "monarch": Monarch RDMA buffers (`rl/actors/monarch/torch_transport.py`); ibverbs, or
+                Monarch's TCP fallback without it. Each read moves the owner's whole pooled
+                registration, which can be any free buffer of at least the value's size class,
+                so many times the value."""
 
         rdma_min_image_bytes: int | None = None
         """Keep each prompt image file of at least this many bytes in this worker as an RDMA
@@ -471,6 +482,7 @@ class BaseRolloutWorker(Configurable, ABC):
                 )
 
     def __init__(self, config: Config) -> None:
+        self._rdma_backend = config.rdma_backend
         self._rdma_min_image_bytes = config.rdma_min_image_bytes
         self._rdma_min_group_bytes = config.rdma_min_group_bytes
         # Created in start_group_store, which gets this worker's rank.
@@ -544,6 +556,7 @@ class BaseRolloutWorker(Configurable, ABC):
         worker to read the group from."""
         self._group_store = RolloutGroupStore(
             worker_rank=worker_rank,
+            rdma_backend=self._rdma_backend,
             rdma_min_group_bytes=self._rdma_min_group_bytes,
         )
 
@@ -575,7 +588,7 @@ class BaseRolloutWorker(Configurable, ABC):
     def make_rdma_probe(self) -> RDMAProbe:
         """A small object that every reader of this worker's RDMA objects reads at setup
         (`check_rdma_probes`), so a reader that can't read fails there."""
-        return make_rdma_probe()
+        return make_rdma_probe(self._rdma_backend)
 
     def start_process_metrics(self) -> None:
         """Start measuring this process's event-loop lag and thread-pool lag."""
@@ -799,7 +812,9 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
         )
 
         # The siblings' prompts share the group's large image files.
-        image_files = RDMAImageFiles(min_bytes=self._rdma_min_image_bytes)
+        image_files = RDMAImageFiles(
+            backend=self._rdma_backend, min_bytes=self._rdma_min_image_bytes
+        )
         # TODO(perf): siblings in a group share the first-turn prompt; tokenize it once per group and
         # reuse across the group_size rollouts (truest spot is the worker's first-turn render).
         try:

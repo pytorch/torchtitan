@@ -103,7 +103,7 @@ The package is organized by responsibility and dependency boundary:
   (`model_state_dict.py`), which moves the trainer's model state dict to the
   generators, and `RDMAObject` (`rdma_object.py`), the one entry point for moving bytes by
   RDMA (prompt image files, and large rollout groups in `rdma_rollout_group.py`) over torch
-  transport with NIXL.
+  transport, backend "nixl" (the default) or "monarch".
 - `actors/` contains the `ActorSystem` interface (`system.py`), which places
   the services on processes and is selected by `Controller.Config.actor_system`,
   and its implementations; `actors/monarch/` holds the Monarch actor system and

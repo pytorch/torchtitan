@@ -76,10 +76,13 @@ has `group_id`, `rollout_ids` (what a read returns) and `select`."""
 
 class RolloutGroupStore:
     """A rollout worker's training groups, from `put` until the controller releases them: as
-    they are, or with `rdma_min_group_bytes` set, as RDMA objects when at least that large.
+    they are, or with `rdma_min_group_bytes` set, as RDMA objects on torch transport backend
+    `rdma_backend` when at least that large.
 
     Example:
-        store = RolloutGroupStore(worker_rank=3, rdma_min_group_bytes=None)
+        store = RolloutGroupStore(
+            worker_rank=3, rdma_backend="nixl", rdma_min_group_bytes=None
+        )
         metadata, ref = store.put(group)       # for the batcher, and a WorkerRolloutGroupRef
         store.get(7, (0, 2))                   # from the worker's `get_rollouts` endpoint
         await store.release([7])               # after the pull of the step that trains it
@@ -89,11 +92,13 @@ class RolloutGroupStore:
         self,
         *,
         worker_rank: int,
+        rdma_backend: str,
         rdma_min_group_bytes: int | None,
     ) -> None:
         # This worker's rank in its pool, which each `WorkerRolloutGroupRef` carries.
         self._worker_rank = worker_rank
         self._groups_by_id: dict[int, RolloutGroup] = {}
+        self._rdma_backend = rdma_backend
         self._rdma_min_group_bytes = rdma_min_group_bytes
         self._rdma_refs_by_group_id: dict[int, RDMARolloutGroupRef] = {}
 
@@ -107,7 +112,9 @@ class RolloutGroupStore:
         if self._rdma_min_group_bytes is not None:
             start = time.perf_counter()
             ref = register_rdma_rollout_group(
-                group, min_bytes=self._rdma_min_group_bytes
+                group,
+                backend=self._rdma_backend,
+                min_bytes=self._rdma_min_group_bytes,
             )
             if ref is not None:
                 group.metrics.append(
