@@ -72,6 +72,8 @@ class ActorSystem(Configurable, abc.ABC):
     - ``.stream(...)``: on every actor, yielding each rank's value as it arrives;
     - ``.broadcast(...)``: on every actor, without waiting for or returning a result.
 
+    A call is sent when it is made, and an actor starts one caller's calls in send order.
+
     These are Monarch's endpoint calls; another framework's actor system wraps its
     handles to provide them.
     """

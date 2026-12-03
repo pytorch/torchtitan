@@ -921,6 +921,8 @@ def rl_grpo_fsdp2_gen_tp2_no_compile() -> Controller.Config:
     config.trainer.parallelism.data_parallel_shard_degree = 2
     config.trainer.parallelism.tensor_parallel_degree = 1
     config.generator.parallelism.tensor_parallel_degree = 2
+    # 1024-token microbatches, so a step streams several batches.
+    config.async_loop.batcher.stream_microbatches = True
     # Covers validations beside training, then the validation after training.
     config.async_loop.validation = ValidationConfig(
         steps=20, freq=2, validate_after_training=True
@@ -928,7 +930,7 @@ def rl_grpo_fsdp2_gen_tp2_no_compile() -> Controller.Config:
     return _configure_ci(
         config,
         steps=5,
-        num_tokens_per_microbatch=2048,
+        num_tokens_per_microbatch=1024,
         max_generated_tokens=256,
         use_hf_assets_from_env=True,
     )
