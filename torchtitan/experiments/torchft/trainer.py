@@ -107,10 +107,7 @@ class FaultTolerantTrainingEngine(TrainingEngine):
             config.parallelism,
             topology,
             dump_folder=self.output_dir,
-            axis_backend_overrides={
-                axis: options.backend_override
-                for axis, options in config.comm.process_group_options.items()
-            },
+            process_group_options=config.comm.process_group_options,
         )
         dist_utils.set_pg_timeouts(
             timeout=timedelta(seconds=config.comm.init_timeout_seconds),

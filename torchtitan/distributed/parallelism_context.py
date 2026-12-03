@@ -31,9 +31,6 @@ from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torchtitan.tools.utils import device_type
 
 if TYPE_CHECKING:
-    # The type DeviceMesh uses for a backend override's options.
-    from torch._C._distributed_c10d import Backend as C10dBackend
-
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.distributed.process_group_options import ProcessGroupOptions
 
@@ -70,6 +67,13 @@ class MeshAxisName(StrEnum):
     PP = "pp"
     EP = "ep"
     EDP_SHARD = "edp_shard"
+
+
+# Under context parallelism ``fully_shard`` shards over the flattened
+# ("dp_shard", "cp") mesh, which it creates as ``"_".join(axis names)`` and
+# reuses when a flattened mesh of that name already exists. Process-group
+# options under this name are applied by flattening it here first.
+_FSDP_CP_SHARD_GROUP = "dp_shard_cp"
 
 
 @dataclass(frozen=True)
@@ -114,11 +118,10 @@ class ParallelismContext:
     ep: int
     world_size: int
     enable_sequence_parallel: bool
-    axis_backend_overrides: dict[str, str | tuple[str, C10dBackend.Options]] = field(
-        default_factory=dict
-    )
-    """Backend, or ``(backend, options)``, for the process group of a mesh axis.
-    Inactive and size-1 axes stay on the fake backend regardless."""
+    process_group_options: dict[str, ProcessGroupOptions] = field(default_factory=dict)
+    """Process-group options per mesh axis name, and for ``dp_shard_cp``: the
+    flattened ``dp_shard`` x ``cp`` group FSDP shards over under context
+    parallelism. Inactive and size-1 axes stay on the fake backend regardless."""
     _real_pp_group_for_fake_spmd: dist.ProcessGroup | None = None
     # Cache by axis name(s); DeviceMesh equality is by identity, so reuse the
     # same object instead of re-slicing a submesh on every lookup.
@@ -140,7 +143,7 @@ class ParallelismContext:
         topology: DistributedTopology,
         *,
         dump_folder: str,
-        axis_backend_overrides: dict[str, str | tuple[str, C10dBackend.Options]],
+        process_group_options: dict[str, ProcessGroupOptions],
     ) -> ParallelismContext:
         """Construct the parallelism context from config and topology."""
         parallelism_context = cls(
@@ -152,7 +155,7 @@ class ParallelismContext:
             ep=parallelism_config.expert_parallel_degree,
             world_size=topology.world_size,
             enable_sequence_parallel=parallelism_config.enable_sequence_parallel,
-            axis_backend_overrides=axis_backend_overrides,
+            process_group_options=process_group_options,
             _real_pp_group_for_fake_spmd=topology.real_pp_group_for_fake_spmd,
         )
         if parallelism_config.save_parallelism_folder is not None:
@@ -199,18 +202,17 @@ class ParallelismContext:
         self._validate()
 
     def _validate(self):
-        unknown = sorted(set(self.axis_backend_overrides) - set(MeshAxisName))
+        valid_names = [axis.value for axis in MeshAxisName] + [_FSDP_CP_SHARD_GROUP]
+        unknown = sorted(set(self.process_group_options) - set(valid_names))
         if unknown:
             raise ValueError(
                 f"Process-group options for unknown mesh axes {unknown}; "
-                f"mesh axes are {[axis.value for axis in MeshAxisName]}"
+                f"valid names are {valid_names}"
             )
-        if self.cp > 1 and MeshAxisName.DP_SHARD in self.axis_backend_overrides:
-            # FSDP then shards over the flattened (dp_shard, cp) group, which a
-            # per-axis option does not reach.
+        if _FSDP_CP_SHARD_GROUP in self.process_group_options and self.cp == 1:
             raise ValueError(
-                "Process-group options for 'dp_shard' do not reach FSDP under "
-                "context parallelism (FSDP uses the flattened dp_shard x cp group)"
+                f"Process-group options for '{_FSDP_CP_SHARD_GROUP}' need context "
+                "parallelism; without it FSDP shards over 'dp_shard'"
             )
         dp_replicate, dp_shard, cp, tp, pp, ep = (
             self.dp_replicate,
@@ -316,8 +318,10 @@ class ParallelismContext:
             for axis, degree in zip(axis_names, axis_degrees, strict=True):
                 if degree == 1 or not self._axis_is_active(axis, degree):
                     backend_override[axis] = "fake"
-                elif axis in self.axis_backend_overrides:
-                    backend_override[axis] = self.axis_backend_overrides[axis]
+                elif axis in self.process_group_options:
+                    backend_override[axis] = self.process_group_options[
+                        axis
+                    ].backend_override
 
             return world_mesh._unflatten(
                 0,
@@ -349,6 +353,13 @@ class ParallelismContext:
             ("pp", "dp_replicate", "dp_shard", "cp", "tp"),
             (self.pp, self.dp_replicate, self.dp_shard, self.cp, self.tp),
         )
+        if _FSDP_CP_SHARD_GROUP in self.process_group_options:
+            full_dense_mesh_for_fsdp["dp_shard", "cp"]._flatten(
+                _FSDP_CP_SHARD_GROUP,
+                backend_override=self.process_group_options[
+                    _FSDP_CP_SHARD_GROUP
+                ].backend_override,
+            )
         full_dense_mesh_for_fwdbwd = unflatten_mesh(
             self._world_mesh,
             ("pp", "dp", "cp", "tp"),

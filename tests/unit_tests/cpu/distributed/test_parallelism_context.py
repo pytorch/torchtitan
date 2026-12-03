@@ -23,14 +23,16 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     with_comms,
 )
+from torch.testing._internal.distributed.fake_pg import FakeStore
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed.fsdp import apply_fsdp_to_decoder
+from torchtitan.distributed.fsdp import apply_fsdp_to_decoder, resolve_fsdp_mesh
 from torchtitan.distributed.parallelism_context import (
     DistributedTopology,
     MeshAxisName,
     ParallelismContext,
     unfold_dp_axes,
 )
+from torchtitan.distributed.process_group_options import ProcessGroupOptions
 from torchtitan.distributed.spmd_types import _per_axis_types, spmd_distribute_tensor
 from torchtitan.models.base.sharding import resolve_placements
 from torchtitan.models.common.attention import InnerAttention
@@ -40,6 +42,15 @@ from torchtitan.models.common.decoder_sharding import (
     token_id_placement,
 )
 from torchtitan.models.llama3 import build_model_config
+
+
+@dataclass(kw_only=True, slots=True)
+class _FakeBackendOptions(ProcessGroupOptions):
+    """Selects the fake backend, so the tests need no NCCL."""
+
+    @property
+    def backend_override(self) -> str:
+        return "fake"
 
 
 class TestParallelismContextValidation(unittest.TestCase):
@@ -83,7 +94,7 @@ class TestParallelismContextValidation(unittest.TestCase):
             config,
             DistributedTopology(world_size=8),
             dump_folder="",
-            axis_backend_overrides={},
+            process_group_options={},
         )
         self.assertEqual(parallelism_context.dp_replicate, 2)
         self.assertEqual(
@@ -112,25 +123,25 @@ class TestParallelismContextValidation(unittest.TestCase):
         self.assertEqual(parallelism_context.dp_shard, 2)
 
     @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
-    def test_validation_backend_overrides(self):
+    def test_validation_process_group_options(self):
         """Process-group options that would reach no process group raise: a name
-        that is not a mesh axis (a typo), and dp_shard under CP, where FSDP uses
-        the flattened (dp_shard, cp) group."""
+        that is neither a mesh axis nor dp_shard_cp (a typo), and dp_shard_cp
+        without CP, where FSDP shards over dp_shard alone."""
         degrees = dict(dp_replicate=1, tp=1, pp=1, ep=1, enable_sequence_parallel=False)
         with self.assertRaisesRegex(ValueError, r"unknown mesh axes \['dp-shard'\]"):
             ParallelismContext(
                 dp_shard=1,
                 cp=1,
                 world_size=1,
-                axis_backend_overrides={"dp-shard": "nccl"},
+                process_group_options={"dp-shard": _FakeBackendOptions()},
                 **degrees,
             )
-        with self.assertRaisesRegex(ValueError, r"under context parallelism"):
+        with self.assertRaisesRegex(ValueError, r"'dp_shard_cp' need context"):
             ParallelismContext(
                 dp_shard=2,
-                cp=2,
-                world_size=4,
-                axis_backend_overrides={"dp_shard": "nccl"},
+                cp=1,
+                world_size=2,
+                process_group_options={"dp_shard_cp": _FakeBackendOptions()},
                 **degrees,
             )
 
@@ -424,7 +435,7 @@ class TestParallelismContextMeshOperations(unittest.TestCase):
                 ParallelismConfig(save_parallelism_folder="sub/parallelism"),
                 DistributedTopology(world_size=1),
                 dump_folder=dump_folder,
-                axis_backend_overrides={},
+                process_group_options={},
             )
             with open(
                 os.path.join(dump_folder, "sub", "parallelism", "rank_0.json")
@@ -462,7 +473,7 @@ class TestParallelismContextMeshOperations(unittest.TestCase):
             ParallelismConfig(),
             DistributedTopology(world_size=1),
             dump_folder="",
-            axis_backend_overrides={},
+            process_group_options={},
         )
         self.assertEqual(parallelism_context._single_axis_meshes, {})
 
@@ -474,7 +485,7 @@ class TestParallelismContextMeshOperations(unittest.TestCase):
             real_pp_group_for_fake_spmd=group,
         )
         parallelism_context = ParallelismContext.from_config(
-            ParallelismConfig(), topology, dump_folder="", axis_backend_overrides={}
+            ParallelismConfig(), topology, dump_folder="", process_group_options={}
         )
 
         parallelism_context.build_mesh()
@@ -1100,6 +1111,50 @@ class TestSingleGPUMixedPrecisionFSDP(DTensorTestBase):
             # bf16 reference. Would fail if mp_policy used param_dtype=fp32 instead,
             # since the ref model runs forward/backward in bf16.
             self.assertEqual(loss, ref_loss)
+
+
+class TestFsdpContextParallelShardGroup(unittest.TestCase):
+    """Process-group options for dp_shard_cp reach the group FSDP shards over
+    under context parallelism."""
+
+    def setUp(self):
+        dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=4)
+
+    def tearDown(self):
+        dist.destroy_process_group()
+
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_fsdp_reuses_the_dp_shard_cp_group_built_with_options(self):
+        """fully_shard flattens ("dp_shard", "cp") as "dp_shard_cp" and reuses a
+        flattened mesh of that name; build_mesh() creating it with the options
+        is what applies them. Without options FSDP creates the group itself."""
+        for options, prebuilt in (
+            ({"dp_shard_cp": _FakeBackendOptions()}, True),
+            ({}, False),
+        ):
+            parallelism_context = ParallelismContext(
+                dp_replicate=1,
+                dp_shard=2,
+                cp=2,
+                tp=1,
+                pp=1,
+                ep=1,
+                world_size=4,
+                enable_sequence_parallel=False,
+                process_group_options=options,
+            )
+            parallelism_context.build_mesh()
+            storage_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
+            assert dp_mesh_dims is not None
+            self.assertEqual(dp_mesh_dims.shard, ("dp_shard", "cp"))
+            flatten_mapping = storage_mesh._get_root_mesh()._flatten_mapping
+            self.assertEqual("dp_shard_cp" in flatten_mapping, prebuilt)
+            if prebuilt:
+                # What fully_shard does with the shard axes ("dp_shard", "cp").
+                self.assertIs(
+                    storage_mesh["dp_shard", "cp"]._flatten("dp_shard_cp"),
+                    flatten_mapping["dp_shard_cp"],
+                )
 
 
 if __name__ == "__main__":

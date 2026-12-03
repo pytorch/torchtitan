@@ -164,9 +164,9 @@ class CommConfig:
     )
     """Process-group options per mesh axis name, e.g.
     ``{"dp_shard": NCCLProcessGroupOptions(min_ctas=16, max_ctas=16)}``; other
-    axes keep the backend's defaults. Raises for a name that is not a mesh axis,
-    for ``dp_shard`` under context parallelism (FSDP then uses the flattened
-    ``dp_shard`` x ``cp`` group, which a per-axis option does not reach), and
+    axes keep the backend's defaults. Under context parallelism FSDP shards over
+    the flattened ``dp_shard`` x ``cp`` group, named ``dp_shard_cp`` here. Raises
+    for any other name, for ``dp_shard_cp`` without context parallelism, and
     with ``parallelism.fsdp_enable_cpu_offloading`` (an axis override would drop
     the CPU gloo backend of that axis)."""
 

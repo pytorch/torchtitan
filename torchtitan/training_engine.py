@@ -361,10 +361,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             config.parallelism,
             topology,
             dump_folder=self.output_dir,
-            axis_backend_overrides={
-                axis: options.backend_override
-                for axis, options in config.comm.process_group_options.items()
-            },
+            process_group_options=config.comm.process_group_options,
         )
         # DeviceMesh subgroups do not inherit the world group's timeout.
         dist_utils.set_pg_timeouts(
