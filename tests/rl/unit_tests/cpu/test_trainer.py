@@ -510,7 +510,7 @@ def test_forward_backward_without_last_pipeline_stage_returns_no_metrics() -> No
     asyncio.run(run())
 
 
-def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
+def test_optim_step_advances_profiler_and_reports_moe_metrics() -> None:
     async def run() -> None:
         trainer = object.__new__(Trainer)
         device_mem_stats = SimpleNamespace(
@@ -546,6 +546,7 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             has_quantization=False,
             device=torch.device("cpu"),
             device_memory_monitor=device_memory_monitor,
+            model_parts=["model part"],
             optim_step=MagicMock(return_value=torch.tensor(2.0)),
             save_checkpoint=MagicMock(),
             step_profiler=MagicMock(),
@@ -555,6 +556,9 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             torch.tensor(2.0),
         )[1]
         trainer.engine = engine
+        trainer.config = SimpleNamespace(
+            model="model config", log_routing_mismatch_per_layer=True
+        )
         trainer._resume_state = MirroredState()
         trainer.gpu_peak_flops = 1000
         trainer._step_compute_start = 0.0
@@ -573,6 +577,10 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
                 "torchtitan.rl.trainer.trainer.collect_aux_loss_metrics",
                 return_value={"aux_loss/mean": torch.tensor(0.5)},
             ),
+            patch(
+                "torchtitan.rl.trainer.trainer.collect_routing_mismatch_metrics",
+                return_value={"moe_routing/set_mismatch_frac": 0.25},
+            ) as collect_routing_mismatch,
             patch(
                 "torchtitan.rl.trainer.trainer.compute_training_performance_metrics",
                 return_value={
@@ -606,7 +614,14 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             "trainer/memory/num_ooms": 0.0,
             "trainer/mfu_percent": 50.0,
             "aux_loss/mean": 0.5,
+            "moe_routing/set_mismatch_frac": 0.25,
         }
+        collect_routing_mismatch.assert_called_once_with(
+            "model config",
+            engine.model_parts,
+            engine.parallelism_context,
+            per_layer=True,
+        )
         engine.optim_step.assert_called_once_with()
         assert trainer._resume_state.value == {"next_index": 3}
         engine.save_checkpoint.assert_called_once_with(last_step=False)

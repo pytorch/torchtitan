@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import cast, Protocol
+from typing import cast, Protocol, TYPE_CHECKING
 
 import spmd_types as spmd
 
@@ -41,12 +41,16 @@ from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.feed_forward import DenseFeedForward, FeedForward
 from torchtitan.models.common.linear import GroupedLinear
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
+from torchtitan.tools.utils import device_type
 
 from .token_dispatcher import (
     EPDispatchMetadata,
     HybridEPTokenDispatcher,
     LocalTokenDispatcher,
 )
+
+if TYPE_CHECKING:
+    from torchtitan.models.common.decoder import Decoder
 
 # Shape suffix legend
 # (https://medium.com/@NoamShazeer/shape-suffixes-good-coding-style-f836e72e24fd):
@@ -255,6 +259,13 @@ class TokenChoiceTopKRouter(Module):
             torch.zeros(config.num_experts, dtype=torch.float32),
             persistent=False,
         )
+        # With router replay, `_ROUTING_MISMATCH_COLUMNS` counts summed until
+        # `collect_routing_mismatch_metrics` reads them.
+        self.register_buffer(
+            "routing_mismatch_counts",
+            torch.zeros(len(_ROUTING_MISMATCH_COLUMNS), dtype=torch.float32),
+            persistent=False,
+        )
 
     def _init_self_buffers(self, *, buffer_device: torch.device | None = None) -> None:
         if buffer_device is None:
@@ -264,6 +275,9 @@ class TokenChoiceTopKRouter(Module):
             self.num_experts,
             dtype=torch.float32,
             device=buffer_device,
+        )
+        self.routing_mismatch_counts = torch.zeros(
+            len(_ROUTING_MISMATCH_COLUMNS), dtype=torch.float32, device=buffer_device
         )
 
     def _select_experts(
@@ -342,6 +356,19 @@ class TokenChoiceTopKRouter(Module):
             keeps_own_ids_T1 = torch.eq(
                 topk_expert_ids_TK.sort(dim=-1).values, replayed_expert_ids_TK
             ).all(dim=-1, keepdim=True)
+
+            # Training forwards only, and not again on a remat recompute.
+            if self.training and not remat.is_recomputing():
+                with torch.no_grad():
+                    self.routing_mismatch_counts.add_(
+                        _count_routing_mismatch(
+                            topk_expert_ids_TK,
+                            replayed_expert_ids_TK,
+                            keeps_own_ids_T1,
+                            padding_mask_T,
+                        )
+                    )
+
             if padding_mask_T is not None:
                 # Padding rows are zeros (expert 0, K times), not a set of K experts.
                 keeps_own_ids_T1 = keeps_own_ids_T1 | padding_mask_T.unsqueeze(-1)
@@ -1248,3 +1275,135 @@ def _should_register_moe_balancing_hook(moe_layers: list[_MoELike]) -> bool:
     # TODO: frozen layers never zero router.tokens_per_expert_E (or the quantile
     # histogram). Add a zero-only hook once something else reads them.
     return not frozen
+
+
+# `TokenChoiceTopKRouter.routing_mismatch_counts`, one count per column.
+_ROUTING_MISMATCH_COLUMNS = (
+    "num_tokens",
+    "num_differing_sets",
+    "num_differing_experts",
+    "num_expert_slots",
+)
+
+
+def _count_routing_mismatch(
+    topk_expert_ids_TK: torch.Tensor,
+    replayed_expert_ids_TK: torch.Tensor,
+    same_set_T1: torch.Tensor,
+    padding_mask_T: torch.Tensor | None,
+) -> torch.Tensor:
+    """The real tokens' `_ROUTING_MISMATCH_COLUMNS` counts; padding is not counted.
+
+    Example (K=2, the second token is padding):
+
+        topk_expert_ids_TK     = [[3, 7], [1, 2]]
+        replayed_expert_ids_TK = [[5, 7], [0, 0]]   # sorted by id
+        # -> [1 token, 1 differing set, 1 differing expert, 2 expert slots]
+    """
+    top_k = topk_expert_ids_TK.shape[-1]
+    # Each row holds K distinct ids, so the matching pairs count the shared experts.
+    num_shared_experts_T = (
+        topk_expert_ids_TK.unsqueeze(-1) == replayed_expert_ids_TK.unsqueeze(-2)
+    ).sum(dim=(-2, -1))
+    is_real_T = (
+        torch.ones_like(num_shared_experts_T, dtype=torch.bool)
+        if padding_mask_T is None
+        else ~padding_mask_T
+    )
+    # Cast before summing: SPMD typechecking rejects casting a Partial (not yet reduced) sum.
+    num_tokens = is_real_T.float().sum()
+    return torch.stack(
+        [
+            num_tokens,
+            (~same_set_T1.squeeze(-1) & is_real_T).float().sum(),
+            ((top_k - num_shared_experts_T) * is_real_T).float().sum(),
+            num_tokens * top_k,
+        ]
+    )
+
+
+def collect_routing_mismatch_metrics(
+    model_config: Decoder.Config,
+    model_parts: list[nn.Module],
+    parallelism_context: ParallelismContext,
+    *,
+    per_layer: bool = False,
+) -> dict[str, float]:
+    """Reduce and reset how often each router's own top-k set differed from the replayed one.
+
+    ``{}`` for a model without MoE layers, or when no router replayed since the last call.
+
+    Example (top-8; layer 3: 30 of 1000 sets differ, by 34 experts; layer 4: 50 sets, 60 experts):
+
+        {"moe_routing/set_mismatch_frac": 0.04,         # 80 / 2000 (token, layer) sets
+         "moe_routing/expert_mismatch_frac": 0.0059,    # 94 / 16000 expert slots
+         # with per_layer; dense layers have no key:
+         "moe_routing/set_mismatch_frac/layer_3": 0.03,
+         "moe_routing/set_mismatch_frac/layer_4": 0.05}
+    """
+    # The same on every pipeline stage, so all stages skip the collectives below alike.
+    if model_config.first_moe is None:
+        return {}
+    routers = {
+        int(layer_name): module
+        for model_part in model_parts
+        for layer_name, layer in model_part.get_submodule("layers").named_children()
+        for module in layer.modules()
+        if isinstance(module, TokenChoiceTopKRouter)
+    }
+    # One row per layer of the whole model: a stage without routers still joins the reductions.
+    counts_LC = torch.zeros(
+        len(model_config.layers),
+        len(_ROUTING_MISMATCH_COLUMNS),
+        dtype=torch.float32,
+        device=device_type,
+    )
+    for layer_id, router in routers.items():
+        counts_LC[layer_id] = router.routing_mismatch_counts
+        router.routing_mismatch_counts.zero_()
+
+    # Under EP each TP rank counts its own token shard; then sum the data ranks and the stages.
+    if parallelism_context.ep_enabled and parallelism_context.tp > 1:
+        torch.distributed.all_reduce(
+            counts_LC, group=parallelism_context.get_dense_tp_mesh().get_group()
+        )
+    for mesh_name in ("loss", "pp"):
+        mesh = parallelism_context.get_optional_mesh(mesh_name)
+        if mesh is not None:
+            torch.distributed.all_reduce(counts_LC, group=mesh.get_group())
+
+    num_tokens_L = counts_LC[:, 0].tolist()
+    if sum(num_tokens_L) == 0:
+        return {}
+    # Every router counts the real tokens of each microbatch that carries ids. One that counted
+    # none never got its slice (its decoder loop or block dropped the ids), so it didn't replay.
+    unreached_layers = [layer_id for layer_id in routers if num_tokens_L[layer_id] == 0]
+    if unreached_layers:
+        raise RuntimeError(
+            f"MoE layers {unreached_layers} received no routed expert ids; their decoder "
+            "loop or block must pass `routed_expert_ids_TK` on to the MoE."
+        )
+
+    (
+        num_tokens,
+        num_differing_sets,
+        num_differing_experts,
+        num_expert_slots,
+    ) = counts_LC.sum(dim=0).tolist()
+    metrics = {
+        "moe_routing/set_mismatch_frac": num_differing_sets / num_tokens,
+        "moe_routing/expert_mismatch_frac": num_differing_experts / num_expert_slots,
+    }
+    if per_layer:
+        metrics |= {
+            f"moe_routing/set_mismatch_frac/layer_{layer_id}": num_differing_sets_layer
+            / num_tokens_layer
+            for layer_id, (
+                num_tokens_layer,
+                num_differing_sets_layer,
+                _,
+                _,
+            ) in enumerate(counts_LC.tolist())
+            if num_tokens_layer > 0
+        }
+    return metrics
