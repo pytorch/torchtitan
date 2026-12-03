@@ -317,6 +317,12 @@ def test_a_turn_released_as_unavailable_takes_its_generator_out_of_routing(
     assert router.release_reservation("r1") is out_of_routing
     # The session's next turn moves off gen0 only if gen0 left routing.
     assert _route(router, session_id="s0") == next_generator
+    if out_of_routing:
+        # The controller stops gen0 once `next_failed_generator` returns it.
+        failed = asyncio.run(
+            asyncio.wait_for(router.next_failed_generator(), timeout=5)
+        )
+        assert failed == 0
 
 
 def test_sticky_session_rejects_non_positive_max_sessions():

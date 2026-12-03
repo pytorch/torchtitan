@@ -1112,7 +1112,8 @@ class Controller(Configurable):
         the only finite loop -- it runs num_training_steps, then returns, which drives shutdown.
         _generator_loop watches the training loop only: an engine loop that dies during the validation
         after training shows up as failed validation rollouts, or with `generator_router.min_healthy_generators`
-        set, as turns rerun on another generator.
+        set, as turns rerun on another generator. With the minimum set, _stop_failed_generators also loops
+        forever, stopping each generator that leaves routing.
 
         Shutdown (healthy):  _trainer_loop finishes N steps -> run() finally ->
           group_buffer.close()  (wakes _data_input_loop / _rollout_loop / _batcher_loop blocked on the buffer)
@@ -1211,6 +1212,12 @@ class Controller(Configurable):
             batcher_task,
             generator_task,
         ]
+        if self.config.generator_router.min_healthy_generators is not None:
+            background_tasks.append(
+                asyncio.create_task(
+                    self._stop_failed_generators(), name="stop_failed_generators"
+                )
+            )
         try:
             # TODO: on resume, restart the validation that was still running when the previous run
             # stopped. The checkpoint doesn't record it, so it is lost unless the start step is due.
@@ -1258,6 +1265,15 @@ class Controller(Configurable):
             self._event_loop_lag.close()
 
         await self._maybe_validate_after_training(step=num_training_steps)
+
+    async def _stop_failed_generators(self) -> None:
+        """Stop each generator as it leaves routing, so its in-flight turns rerun at once and its ranks stuck
+        behind a crashed peer stop in seconds instead of at the collective timeout."""
+        async with asyncio.TaskGroup() as stops:
+            while True:
+                index = await self.generator_router.next_failed_generator.call_one()
+                logger.info(f"Stopping generator {index}, which left routing")
+                stops.create_task(self.actor_system.stop_generator(index))
 
     async def _generator_loop(self) -> None:
         """Wait until every healthy generator's engine loop exits. Raise as soon as one crashes, or with

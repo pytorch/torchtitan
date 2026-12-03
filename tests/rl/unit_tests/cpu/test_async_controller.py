@@ -932,6 +932,9 @@ def _run_with_generator_watcher(
     validate=None,
     validation=None,
     on_close=None,
+    min_healthy_generators=None,
+    next_failed_generator=None,
+    stop_generator=None,
 ) -> Controller:
     """Run Controller.run with stub loops: `watcher` waits on the engine loops, `trainer_loop` trains, the rest block."""
     controller = object.__new__(Controller)
@@ -954,6 +957,7 @@ def _run_with_generator_watcher(
         trainer=SimpleNamespace(
             training=SimpleNamespace(num_tokens_per_microbatch_per_dp_rank=8)
         ),
+        generator_router=SimpleNamespace(min_healthy_generators=min_healthy_generators),
     )
     controller.start_step = 0
     controller._validation_tasks = []
@@ -965,8 +969,10 @@ def _run_with_generator_watcher(
     controller.tokenizer = SimpleNamespace(eos_id=0)
     controller._sampling = SimpleNamespace(temperature=1.0)
     controller.generator_router = SimpleNamespace(
-        wait_engine_loop=SimpleNamespace(call_one=watcher)
+        wait_engine_loop=SimpleNamespace(call_one=watcher),
+        next_failed_generator=SimpleNamespace(call_one=next_failed_generator),
     )
+    controller.actor_system = SimpleNamespace(stop_generator=stop_generator)
     with (
         patch.multiple(
             Controller,
@@ -998,6 +1004,56 @@ def test_run_fails_when_the_engine_loops_exit_mid_run() -> None:
         RuntimeError, match="generator_wait_engine_loop exited unexpectedly"
     ):
         _run_with_generator_watcher(exited)
+
+
+def test_run_stops_each_generator_that_leaves_routing_without_waiting_for_earlier_stops(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    failed_generators: asyncio.Queue[int] = asyncio.Queue()
+    failed_generators.put_nowait(1)
+    failed_generators.put_nowait(2)
+    stopped: list[int] = []
+    both_stops_started = asyncio.Event()
+
+    async def stop_generator(index: int) -> None:
+        stopped.append(index)
+        if len(stopped) == 2:
+            both_stops_started.set()
+        await asyncio.Event().wait()  # Neither stop ends.
+
+    async def train_until_both_stops_start(*args, **kwargs) -> None:
+        await asyncio.wait_for(both_stops_started.wait(), timeout=5)
+
+    # The engine loops keep running: generators 1 and 2 leave routing, and the second stop starts
+    # while the first is still running.
+    with caplog.at_level(logging.INFO, logger="torchtitan.rl.controller.controller"):
+        _run_with_generator_watcher(
+            _block_forever,
+            trainer_loop=train_until_both_stops_start,
+            min_healthy_generators=1,
+            next_failed_generator=failed_generators.get,
+            stop_generator=stop_generator,
+        )
+
+    assert stopped == [1, 2]
+    assert "Stopping generator 2, which left routing" in caplog.text
+
+
+def test_run_fails_when_a_generator_stop_fails() -> None:
+    failed_generators: asyncio.Queue[int] = asyncio.Queue()
+    failed_generators.put_nowait(1)
+
+    async def stop_generator(index: int) -> None:
+        raise RuntimeError("stop failed")
+
+    with pytest.raises(ExceptionGroup) as raised:
+        _run_with_generator_watcher(
+            _block_forever,
+            min_healthy_generators=1,
+            next_failed_generator=failed_generators.get,
+            stop_generator=stop_generator,
+        )
+    assert [str(error) for error in raised.value.exceptions] == ["stop failed"]
 
 
 @pytest.mark.parametrize(
