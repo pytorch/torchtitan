@@ -674,7 +674,9 @@ def test_a_captured_step_takes_one_forward_backward_call(
         assert events == ["preprocess 2 aux 1.0"]
         return
     # SDC replay and whole-step graphs see only one call's gradients.
-    with pytest.raises(ValueError, match="capture one forward_backward call"):
+    with pytest.raises(
+        RuntimeError, match="each optimizer step in one forward_backward"
+    ):
         TrainingEngine.forward_backward(
             engine,
             microbatch_groups=[[_microbatch(2.0, 4)]],

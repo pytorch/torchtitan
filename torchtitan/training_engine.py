@@ -309,7 +309,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
     """The current ``forward_backward`` call's ``aux_loss_denominators``, on device."""
     _step_started: bool
     _forward_backward_captures_whole_step: bool
-    """SDC replay or a whole-step graph: one ``forward_backward`` call per optimizer step."""
+    """True when this engine runs each optimizer step in one ``forward_backward`` call."""
     device_memory_monitor: DeviceMemoryMonitor
     model_device_mem_stats: DeviceMemStats
     _run_forward_backward: _ForwardBackwardFn
@@ -729,22 +729,26 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         """
         if not microbatch_groups:
             raise ValueError("microbatch_groups must not be empty.")
+
         if self._step_started and self._forward_backward_captures_whole_step:
-            raise ValueError(
-                "SDC replay and whole-step graphs capture one forward_backward call per "
-                "optimizer step: call optim_step before the next forward_backward."
+            raise RuntimeError(
+                "This engine runs each optimizer step in one forward_backward call: "
+                "call optim_step before the next forward_backward."
             )
+
         if not self._step_started:
             self.garbage_collector.run(self.num_completed_steps + 1)
             self.optim.zero_grad(
                 set_to_none=not self._accelerator_graph_per_microbatch_group_enabled
             )
             self.local_loss_token_count = 0
+
         # non_blocking: a pageable copy would wait for the work queued before this call.
         self._aux_loss_denominators = aux_loss_denominators.to(
             self.device, non_blocking=True
         )
         self._forward_backward_num_flops = 0
+
         if self.config.training.preprocess_microbatch_groups_lazily:
             # _forward_backward_body preprocesses each group just before its forward/backward.
             step_inputs: list[Any] = microbatch_groups
@@ -849,6 +853,8 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
 
             if self.parallelism_context.dp_replicate_enabled:
                 # All-reduce HSDP replicas only with each call's final accumulated gradient.
+                # TODO: a step of several calls reduces once per call, here and with deferral below.
+                # Once per step saves calls - 1 reductions, but needs to know the step's last call.
                 for model_part in self.model_parts:
                     fsdp_root = cast(FSDPModule, model_part)
                     fsdp_root.set_requires_all_reduce(is_last_accumulation_step)

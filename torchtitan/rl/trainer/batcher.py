@@ -350,12 +350,11 @@ class Batcher(Configurable):
                 keeping at least `dp_degree * num_pp_microbatches` samples for the step's last batch,
                 which has the rest. Samples are packed in arrival order, so the microbatches depend on
                 which groups finish first.
+                The step's earlier batches weigh their auxiliary losses with an estimate
+                (`aux_loss.py` module docstring). With HSDP or `fsdp_defer_gradient_reduction`,
+                each batch reduces the gradients once, so a step reduces them several times.
                 Needs: no SDC replay and no whole-step accelerator graph (config check; both capture
                 one call per step).
-        Either way each loss returns a sum, and the trainer divides the gradients by the step's
-        loss-token count before clipping. Streamed batches divide their auxiliary losses by R / N
-        (routed tokens per loss token) of the step's batches sent so far, this one included:
-        exact for the step's last batch, an estimate for earlier ones.
         """
         training_sample_builder: TrainingSampleBuilder.Config = field(
             default_factory=TrainingSampleBuilder.Config
@@ -608,11 +607,11 @@ class Batcher(Configurable):
         """Streaming: send the unsent samples that fill whole microbatch groups, but keep at least
         `dp_degree * num_pp_microbatches` samples unsent for the step's last batch.
 
-        First-fit decreasing (FFD) packs the unsent samples into bins, and each
-        `dp_degree * num_pp_microbatches` bins form a microbatch group. The samples of the whole
-        groups are packed like any batch (`_assign_training_samples_to_microbatches`); the rest stay
-        unsent. If fewer than `dp_degree * num_pp_microbatches` samples would stay unsent, one group
-        fewer is sent.
+        1. First-fit decreasing (FFD) packs the unsent samples into bins.
+        2. Each `dp_degree * num_pp_microbatches` bins form a microbatch group. The whole groups are
+           sent, packed like any batch (`_assign_training_samples_to_microbatches`).
+        3. If fewer than `dp_degree * num_pp_microbatches` samples would stay unsent, one group fewer
+           is sent.
 
         Cases with dp_degree=2, no PP and 10 tokens per bin, by unsent sample lengths:
             [6, 6, 4, 4, 5, 3] -> FFD bins [6+4] [6+4] [5+3] -> send [6+4] [6+4]; 5 and 3 stay unsent
@@ -620,16 +619,22 @@ class Batcher(Configurable):
             [9, 9, 9, 9, 9, 1] -> FFD bins [9+1] [9] [9] [9] [9] -> send [9+1] [9]: sending 4 bins
                                   would leave one sample; three 9s stay unsent
         """
+        # TODO: balance attention work across DP ranks over a step's streamed batches. CPU replay,
+        # 16 DP ranks, 64K contexts: the slowest rank does 1.50x the mean, vs 1.03x when the step is
+        # packed at once. About 80 lines; needs a GPU run that shows the gain.
         bins = self._first_fit_decreasing(self._unsent_training_samples)
         num_bins_per_microbatch_group = self._num_pp_microbatches * self._dp_degree
         num_sent_bins = (
             len(bins) // num_bins_per_microbatch_group * num_bins_per_microbatch_group
         )
+
         # FFD bins are never empty, so one group fewer always keeps enough samples.
         if sum(map(len, bins[num_sent_bins:])) < num_bins_per_microbatch_group:
             num_sent_bins -= num_bins_per_microbatch_group
+
         if num_sent_bins <= 0:
             return None
+
         # FFD over these bins' samples rebuilds the same bins, so the batch has `num_sent_bins` bins:
         # no padding bins.
         streamed_training_samples = [
@@ -668,6 +673,7 @@ class Batcher(Configurable):
             )
         else:
             samples_to_pack = streamed_training_samples
+
         assignments = self._assign_training_samples_to_microbatches(
             samples_to_pack, num_pp_microbatches=self._num_pp_microbatches
         )
@@ -675,6 +681,7 @@ class Batcher(Configurable):
             [self._pack_training_samples(samples) for samples in rank_assignments]
             for rank_assignments in assignments
         ]
+
         num_loss_tokens = sum(
             int(microbatch.loss_token_count)
             for rank_microbatches in microbatches
@@ -687,6 +694,7 @@ class Batcher(Configurable):
                 for microbatch in rank_microbatches
             ]
         ).sum(dim=0)
+
         # Images the trainer encodes: each microbatch encodes its distinct images once.
         num_encoded_images = (
             0
@@ -697,11 +705,13 @@ class Batcher(Configurable):
                 for bin_ in row
             )
         )
+
         num_pp_microbatches = self._num_pp_microbatches
         microbatch_groups = [
             microbatches[start : start + num_pp_microbatches]
             for start in range(0, len(microbatches), num_pp_microbatches)
         ]
+
         if streamed_training_samples is not None:
             self._num_microbatches_sent += len(assignments)
             self._num_loss_tokens_sent += num_loss_tokens
