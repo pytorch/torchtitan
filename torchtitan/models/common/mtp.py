@@ -154,12 +154,12 @@ class MTPDecoder(Decoder):
                 precision=precision,
                 parallelism=parallelism,
             )
-        if parallelism.fsdp_unshard_in_current_stream:
-            # tok_embeddings runs once per MTP depth, which the explicit
-            # prefetching chain in apply_fsdp_to_decoder does not model.
+        if parallelism.storage_sharding.unshard_in_current_stream:
+            # tok_embeddings runs once per MTP depth, which FSDP2's explicit
+            # prefetching chain (FullyShardConfig.apply_to_decoder) does not model.
             raise ValueError(
-                "parallelism.fsdp_unshard_in_current_stream is not supported for models "
-                "with MTP layers."
+                "parallelism.storage_sharding.unshard_in_current_stream is not "
+                "supported for models with MTP layers."
             )
         # Wrap the MTP layers like decoder layers by appending them to
         # self.layers for the duration of the Decoder FSDP pass.
