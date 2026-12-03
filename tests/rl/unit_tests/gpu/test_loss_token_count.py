@@ -62,6 +62,8 @@ _LAYOUTS = {
     "one_gpu": (1, ParallelismConfig()),
     # HSDP all-reduces the replicas at each call's last group; PP finalizes gradients per group.
     "hsdp": (2, ParallelismConfig(data_parallel_replicate_degree=2)),
+    # FSDP reduce-scatters per group in both runs, so the gradients are bitwise equal.
+    "fsdp": (2, ParallelismConfig(data_parallel_shard_degree=2)),
     "pp": (
         2,
         ParallelismConfig(
