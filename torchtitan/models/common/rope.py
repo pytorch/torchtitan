@@ -499,7 +499,8 @@ class CosSinRoPE(RoPE):
     class Config(RoPE.Config):
         pass
 
-    @local_compile("rope", batch_invariant=True)
+    # combo_kernels rotates q and k in one launch (Inductor skips it for tensors over 51.2M elements).
+    @local_compile("rope", batch_invariant=True, options={"combo_kernels": True})
     def forward(
         self,
         query: torch.Tensor,
