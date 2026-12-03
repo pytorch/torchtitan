@@ -148,7 +148,8 @@ class Completion:
     """[num_tokens, k] int32 ids of the generator's k most likely tokens at each position;
     None unless `SamplingConfig.num_topk_logprobs` > 0."""
     topk_logprobs: np.ndarray | None = None
-    """[num_tokens, k] float32 generator logprobs of `topk_token_ids`."""
+    """[num_tokens, k] float32 generator logprobs of `topk_token_ids`; -inf pads a row shorter
+    than k (a kept set, with top-k/top-p sampling)."""
     finish_reason: str | None = None
     """vLLM `CompletionOutput.finish_reason` ("stop" | "length" | "abort" | "error")"""
 
@@ -335,7 +336,8 @@ class RolloutTurn:
     """The generator's top-k int32 token ids at each completion position (`Completion.topk_token_ids`)."""
 
     completion_topk_logprobs: np.ndarray | None = None  # [num_completion_tokens, k]
-    """The generator's float32 logprobs of `completion_topk_token_ids`."""
+    """The generator's float32 logprobs of `completion_topk_token_ids`; -inf pads a row shorter
+    than k (a kept set with top-k/top-p sampling, or a Verifiers head a tie shortened)."""
 
     # Filtering
     min_policy_version: int | None = None

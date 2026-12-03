@@ -24,8 +24,17 @@ class SamplingConfig:
     """Sampling temperature. 0.0 = greedy, higher = more random."""
 
     top_p: float = 1.0
-    """Nucleus sampling threshold. Must be 1.0: the trainer scores tokens over the full vocabulary,
-    so sampling from a truncated nucleus would bias the gradient."""
+    """Nucleus sampling threshold: sample from the most likely tokens that hold ``top_p`` of the
+    probability. Below 1.0 it needs ``top_k``, which bounds the kept set."""
+
+    top_k: int | None = None
+    """Sample from the ``top_k`` most likely tokens (with ``top_p``, from those of them that hold
+    ``top_p`` of their probability); None keeps every token.
+
+    When ``top_k`` or ``top_p`` filters the vocabulary, a token is sampled from its kept set S,
+    renormalized: ``q_S``. Its logprob is then ``log q_S`` of the sampled token, and its top-k
+    logprobs (``num_topk_logprobs`` >= ``top_k``) are S with ``log q_S``, padded with -inf: the
+    trainer replays them, renormalizing its logprobs over the same tokens."""
 
     max_tokens: int = 100
     """Maximum number of tokens to generate per completion."""
@@ -33,8 +42,8 @@ class SamplingConfig:
     num_topk_logprobs: int = 0
     """Top-k logprobs per generated token (the k most likely token ids and their logprobs), on
     top of the sampled token's logprob, which is always returned; 0 for none. Filled by the
-    controller from the policy loss's ``ScoreCentering.Config`` on training requests; leave 0
-    in recipes."""
+    controller on training requests, from the policy loss's ``ScoreCentering.Config``, or as
+    ``top_k`` when sampling filters the vocabulary; leave 0 in recipes."""
 
     seed: int | None = None
     """Per-request RNG seed. The rollouter offsets this per sample so a group's
@@ -46,14 +55,26 @@ class SamplingConfig:
     are off)."""
 
     def __post_init__(self) -> None:
-        # TODO(mask-replay): to allow top_p < 1, turn on vLLM's `return_sampling_mask` (needs
-        # top_k > 0 and processed logprobs), carry each token's kept ids next to
-        # generator_logprobs, and take the trainer's logsumexp of logits / T over them.
-        if self.top_p < 1.0:
+        if self.top_k is not None and self.top_k < 1:
+            raise ValueError(f"top_k must be None or >= 1, got {self.top_k}")
+        if not 0.0 < self.top_p <= 1.0:
+            raise ValueError(f"top_p must be in (0, 1], got {self.top_p}")
+        if self.top_p < 1.0 and self.top_k is None:
             raise ValueError(
-                f"top_p must be 1.0, got {self.top_p}: the trainer computes logprobs "
-                "over the full vocabulary."
+                f"top_p < 1 (got {self.top_p}) needs top_k, e.g. the model's recommended "
+                "value: the trainer replays each sampled token's kept set, and top_k bounds its "
+                "size (top-p alone can keep most of the vocabulary)."
             )
+        if self.top_k is not None and 0 < self.num_topk_logprobs < self.top_k:
+            raise ValueError(
+                f"num_topk_logprobs ({self.num_topk_logprobs}) must be 0 or >= top_k "
+                f"({self.top_k}): with top-k sampling the top-k logprobs hold the kept set."
+            )
+
+    @property
+    def filters_vocab(self) -> bool:
+        """Whether ``top_k`` or ``top_p`` samples from fewer tokens than the full vocabulary."""
+        return self.top_k is not None or self.top_p < 1.0
 
 
 @dataclass(kw_only=True, slots=True)
@@ -113,4 +134,6 @@ class FinishedRequest:
     topk_token_ids: np.ndarray | None = None
     """[generated_tokens, k] int32; None unless `SamplingConfig.num_topk_logprobs` > 0."""
     topk_logprobs: np.ndarray | None = None
-    """[generated_tokens, k] float32 logprobs of `topk_token_ids`."""
+    """[generated_tokens, k] float32 logprobs of `topk_token_ids`. With vocabulary filtering
+    (`SamplingConfig.filters_vocab`), each row is the token's kept set, renormalized over it,
+    padded with -inf (and id 0)."""

@@ -137,7 +137,7 @@ from torchtitan.rl.rollout.rollouter import Rollouter
 from torchtitan.rl.rollout.types import Completion, GenerateFn, Prompt, ReleaseSessionFn
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 from torchtitan.rl.trainer.batcher import Batcher, TrainerStepBatch
-from torchtitan.rl.trainer.losses import PolicyGradientLoss
+from torchtitan.rl.trainer.losses import PolicyGradientLoss, ScoreCentering
 from torchtitan.rl.trainer.trainer import Trainer
 from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
 from torchtitan.tools.garbage_collector import GarbageCollector
@@ -561,6 +561,33 @@ class Controller(Configurable):
                     f"{self.generator.sampling.num_topk_logprobs}."
                 )
 
+            if self.generator.sampling.filters_vocab:
+                loss = self.trainer.loss
+                if isinstance(loss, ChunkedLossWrapper.Config):
+                    loss = loss.loss_fn
+                if not isinstance(loss, PolicyGradientLoss.Config):
+                    raise ValueError(
+                        "top-k/top-p sampling (generator.sampling.top_k or top_p < 1) needs a "
+                        "PolicyGradientLoss, which replays each token's kept set; got "
+                        f"{type(loss).__qualname__}."
+                    )
+            score_centering = self._score_centering
+            if score_centering is not None:
+                filters_vocab = self.generator.sampling.filters_vocab
+                if filters_vocab and score_centering.num_topk_logprobs is not None:
+                    raise ValueError(
+                        "With top-k/top-p sampling, score centering's head is each token's "
+                        "kept set (generator.sampling.top_k logprobs): set "
+                        "ScoreCentering.Config.num_topk_logprobs=None, got "
+                        f"{score_centering.num_topk_logprobs}."
+                    )
+                if not filters_vocab and score_centering.num_topk_logprobs is None:
+                    raise ValueError(
+                        "Sampling from the full vocabulary, score centering needs "
+                        "ScoreCentering.Config.num_topk_logprobs: the generator's top-k "
+                        "logprobs per token (e.g. 32)."
+                    )
+
             if self.trainer.debug.batch_invariant:
                 if torch.version.hip is not None:
                     raise ValueError(
@@ -591,17 +618,28 @@ class Controller(Configurable):
 
         @property
         def num_topk_logprobs(self) -> int:
-            """Generator top-k logprobs per generated training token: what the policy loss's
-            score centering needs, else 0."""
+            """Generator top-k logprobs per generated training token. With top-k/top-p sampling,
+            ``top_k``: the rows hold each token's kept set, which the policy loss replays (and
+            score centering takes as its head). Otherwise what the policy loss's score centering
+            needs, else 0."""
+            if self.generator.sampling.top_k is not None:
+                return self.generator.sampling.top_k
+            score_centering = self._score_centering
+            if score_centering is None:
+                return 0
+            # An int with full-vocabulary sampling (checked in __post_init__).
+            assert score_centering.num_topk_logprobs is not None
+            return score_centering.num_topk_logprobs
+
+        @property
+        def _score_centering(self) -> ScoreCentering.Config | None:
+            """The policy loss's score centering, if any."""
             loss = self.trainer.loss
             if isinstance(loss, ChunkedLossWrapper.Config):
                 loss = loss.loss_fn
-            if (
-                isinstance(loss, PolicyGradientLoss.Config)
-                and loss.score_centering is not None
-            ):
-                return loss.score_centering.num_topk_logprobs
-            return 0
+            if isinstance(loss, PolicyGradientLoss.Config):
+                return loss.score_centering
+            return None
 
         @property
         def max_num_seqs_per_generator_dp_rank(self) -> int:
@@ -884,6 +922,7 @@ class Controller(Configurable):
                 pad_id=self.tokenizer.eos_id,
                 temperature=self._sampling.temperature,
                 num_topk_logprobs=config.num_topk_logprobs,
+                replays_kept_sets=config.generator.sampling.filters_vocab,
                 output_dir=config.dump_folder,
                 enable_structured_logging=config.trainer.debug.enable_structured_logging,
                 vision_processor=config.vision_processor,

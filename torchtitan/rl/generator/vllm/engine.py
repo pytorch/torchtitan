@@ -428,8 +428,9 @@ class VLLMEngine(GenerationEngine):
             skip_tokenizer_init=True,
         )
         engine_kwargs["max_model_len"] = model.max_context_length
-        # Return logprobs of the distribution vLLM samples from (after temperature). vLLM's default
-        # returns the raw model's logprobs, before temperature.
+        # Return logprobs of the distribution vLLM samples from (after temperature, and over the
+        # kept set with top-k/top-p). vLLM's default returns the raw model's logprobs, before
+        # temperature. On the V2 model runner this also turns off the FlashInfer sampler.
         engine_kwargs["logprobs_mode"] = "processed_logprobs"
         # vLLM only checks each request's logprobs=k against this cap (default 20; -1 would block
         # batch-invariant mode). The controller owns k (SamplingConfig.num_topk_logprobs).
@@ -760,6 +761,8 @@ def _build_sampling_params(sampling: SamplingConfig) -> SamplingParams:
     return SamplingParams(
         temperature=sampling.temperature,
         top_p=sampling.top_p,
+        # 0 disables top-k in vLLM.
+        top_k=0 if sampling.top_k is None else sampling.top_k,
         max_tokens=sampling.max_tokens,
         n=1,  # always expects a single sample per request. Caller can call N times.
         stop_token_ids=sampling.stop_token_ids,
@@ -767,7 +770,10 @@ def _build_sampling_params(sampling: SamplingConfig) -> SamplingParams:
         # stop_token_ids even with skip_tokenizer_init.
         ignore_eos=True,
         seed=sampling.seed,
-        # The sampled token's logprob (for the GRPO ratio), plus the top-k if requested.
+        # The sampled token's logprob (for the GRPO ratio), plus the top-k if requested. With
+        # processed_logprobs (set on the engine), vLLM takes both from the logits after its
+        # top-k/top-p masks, renormalized over the kept set: the top-k (>= top_k) is the kept
+        # set padded with -inf.
         logprobs=sampling.num_topk_logprobs,
         # Token ids in, token ids and logprob floats out: stops are token ids and nothing reads
         # text, so skip vLLM's per-token detokenization and per-token logprob dicts.

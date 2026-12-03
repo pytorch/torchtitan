@@ -32,6 +32,7 @@ class _BatcherActorEndpoints:
         pad_id: int,
         temperature: float,
         num_topk_logprobs: int,
+        replays_kept_sets: bool,
         output_dir: str,
         enable_structured_logging: bool,
         vision_processor: VisionProcessor.Config | None = None,
@@ -53,6 +54,7 @@ class _BatcherActorEndpoints:
             pad_id=pad_id,
             temperature=temperature,
             num_topk_logprobs=num_topk_logprobs,
+            replays_kept_sets=replays_kept_sets,
             register_rdma_microbatch=MonarchRDMAMicrobatch.register,
             vision_processor=vision_processor,
         )

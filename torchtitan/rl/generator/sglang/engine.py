@@ -41,6 +41,7 @@ from sglang.srt.managers.scheduler import (
 )
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import get_parallel, publish, SpawnRanks
+from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.utils.common import next_power_of_2
@@ -104,6 +105,7 @@ _TORCHTITAN_SERVER_ARGS = frozenset(
         "chunked_prefill_size",
         "random_seed",
         "enable_deterministic_inference",
+        "sampling_backend",
         "disable_custom_all_reduce",
         # SGLang's limit counts only the requests in its waiting queue, so it would
         # not count the requests the engine holds back (see
@@ -488,6 +490,14 @@ class SGLangEngine(GenerationEngine):
             server_kwargs["chunked_prefill_size"] = (
                 max_num_batched_tokens * parallelism.data_parallel_degree
             )
+        # Top-k sampling keeps at most top_k tokens, as vLLM's does: the kept set fits the
+        # top-k rows the trainer replays. FlashInfer's sampler keeps every token tied at the
+        # cutoff, which bf16 logits often produce. Sampling from the full vocabulary takes
+        # neither backend's path.
+        # TODO(https://github.com/sgl-project/sglang/issues/54904): SGLang's PyTorch sampler
+        # sorts the whole vocabulary when it captures the sampling mask (~4x FlashInfer);
+        # its torch.topk(max_top_k) shortcut would do.
+        server_kwargs["sampling_backend"] = "pytorch"
         if debug.seed is not None:
             server_kwargs["random_seed"] = debug.seed
             # SGLang samples with each request's seed only in deterministic mode,
@@ -564,6 +574,8 @@ class SGLangEngine(GenerationEngine):
         """
         sglang_requests = []
         rejected: list[tuple[str, Exception]] = []
+        # The top-k row width of each request that asks for kept sets.
+        kept_set_widths: dict[str, int] = {}
         vocab_size = self._scheduler.model_config.vocab_size
         for request in requests:
             prompt = request.prompt.token_ids
@@ -592,6 +604,12 @@ class SGLangEngine(GenerationEngine):
                 if self._reset_kv_cache_on_model_state_dict_load
                 else str(request.min_policy_version)
             )
+            returns_kept_sets = (
+                request.sampling.filters_vocab
+                and request.sampling.num_topk_logprobs > 0
+            )
+            if returns_kept_sets:
+                kept_set_widths[request.request_id] = request.sampling.num_topk_logprobs
             sglang_request = TokenizedGenerateReqInput(
                 rid=request.request_id,
                 input_text=None,
@@ -603,8 +621,15 @@ class SGLangEngine(GenerationEngine):
                 return_logprob=True,
                 # Only the sampled tokens' logprobs, none of the prompt's.
                 logprob_start_len=-1,
-                top_logprobs_num=request.sampling.num_topk_logprobs,
+                # With top-k/top-p, the top-k rows are the kept sets instead.
+                top_logprobs_num=(
+                    0 if returns_kept_sets else request.sampling.num_topk_logprobs
+                ),
                 token_ids_logprob=None,
+                # Each kept token's logprob, renormalized over the kept set.
+                # TODO: move to return_sampling_logprobs once sgl-project/sglang#51439 lands.
+                return_sampling_mask=returns_kept_sets,
+                sampling_logprobs_mode="support" if returns_kept_sets else "selected",
                 stream=False,
                 priority=max(request.group_id, -1),
                 cache_salt=cache_salt,
@@ -631,7 +656,11 @@ class SGLangEngine(GenerationEngine):
         queued: dict[str, Req] = {}
         for req in self._scheduler.waiting_queue:
             if req.rid in admitted:
-                self._output_collector.admit(req, arrival_times[req.rid])
+                self._output_collector.admit(
+                    req,
+                    arrival_times[req.rid],
+                    kept_set_width=kept_set_widths.get(req.rid, 0),
+                )
                 queued[req.rid] = req
         held = set()
         # In admission order, so every TP rank picks the same leaders.
@@ -674,6 +703,8 @@ class SGLangEngine(GenerationEngine):
         params = SamplingParams(
             temperature=sampling.temperature,
             top_p=sampling.top_p,
+            # -1 disables top-k in SGLang.
+            top_k=-1 if sampling.top_k is None else sampling.top_k,
             max_new_tokens=min(
                 sampling.max_tokens, max(self._max_context_length - prompt_length, 0)
             ),
@@ -814,13 +845,18 @@ class _OutputCollector:
         # when it retracts the request.
         self._admitted: dict[str, tuple[Req, float, float]] = {}
 
-    def admit(self, req: Req, arrival_time: float) -> None:
-        """Record an admitted request, for its metrics inputs when it finishes."""
+    def admit(self, req: Req, arrival_time: float, *, kept_set_width: int) -> None:
+        """Record an admitted request, for its metrics inputs when it finishes, and the width
+        of the top-k rows its kept sets fill (0 unless it asked for kept sets)."""
         self._admitted[req.rid] = (
             req,
             arrival_time,
             req.time_stats.wait_queue_entry_time,
         )
+        if kept_set_width:
+            self._partial_requests[req.rid] = _PartialRequest(
+                kept_set_width=kept_set_width
+            )
 
     def send_output(self, output: Any, recv_obj: Any = None) -> None:
         """The sockets' send: token increments (``BatchTokenIDOutput``) and aborts."""
@@ -869,6 +905,10 @@ class _OutputCollector:
             if output.output_top_logprobs_val is not None:
                 partial_request.topk_logprobs.extend(output.output_top_logprobs_val[i])
                 partial_request.topk_token_ids.extend(output.output_top_logprobs_idx[i])
+            # Requests that sample from the full vocabulary get no kept sets.
+            kept_set_chunks = output.output_token_sampling_mask
+            if kept_set_chunks is not None and kept_set_chunks[i] is not None:
+                partial_request.kept_set_chunks.append(kept_set_chunks[i])
             if reason is None:
                 continue
             del self._partial_requests[request_id]
@@ -889,6 +929,14 @@ class _OutputCollector:
                 topk_logprobs = np.asarray(
                     partial_request.topk_logprobs, dtype=np.float32
                 )
+            if partial_request.kept_set_chunks and reason["type"] != "abort":
+                # The loss's generator logprob is the sampled token's in its kept set: the
+                # distribution it was sampled from.
+                (
+                    topk_token_ids,
+                    topk_logprobs,
+                    token_logprobs,
+                ) = partial_request.kept_set_rows(request_id)
             stats = output.request_stats[i] if output.request_stats else None
             num_cached_tokens = None if stats is None else stats.cached_tokens
             if reason["type"] == "abort":
@@ -932,6 +980,57 @@ class _PartialRequest:
     # One row of SGLang's top-k per token (a list of k values), when the request asked for them.
     topk_token_ids: list[list[int]] = field(default_factory=list)
     topk_logprobs: list[list[float]] = field(default_factory=list)
+    # With top-k/top-p: the width of the top-k rows, and SGLang's kept sets, one chunk per
+    # output increment.
+    kept_set_width: int = 0
+    kept_set_chunks: list[SamplingMaskChunk] = field(default_factory=list)
+
+    def kept_set_rows(
+        self, request_id: str
+    ) -> tuple[np.ndarray, np.ndarray, list[float]]:
+        """Each token's kept set as a top-k row, padded to ``kept_set_width`` with id 0 and
+        logprob -inf, and each sampled token's logprob in its kept set.
+
+        Example (width 3): tokens [7, 2], kept sets [5, 7] and [2] with logprobs
+        [-0.4, -1.1] and [0.0] -> ids [[5, 7, 0], [2, 0, 0]],
+        logprobs [[-0.4, -1.1, -inf], [0.0, -inf, -inf]], sampled logprobs [-1.1, 0.0].
+        """
+        lengths = np.concatenate([c.lengths for c in self.kept_set_chunks])
+        kept_token_ids = np.concatenate([c.token_ids for c in self.kept_set_chunks])
+        kept_logprobs = np.concatenate([c.logprobs for c in self.kept_set_chunks])
+        num_tokens = len(self.token_ids)
+        if (
+            len(lengths) != num_tokens
+            or int(lengths.sum()) != len(kept_token_ids)
+            or len(kept_logprobs) != len(kept_token_ids)
+            or (lengths < 1).any()
+        ):
+            raise ValueError(
+                f"{request_id}: {len(lengths)} kept sets of {len(kept_token_ids)} tokens "
+                f"for {num_tokens} tokens"
+            )
+        if (lengths > self.kept_set_width).any():
+            raise ValueError(
+                f"{request_id}: a kept set of {lengths.max()} tokens, wider than its "
+                f"top-k rows ({self.kept_set_width}); SGLang's PyTorch sampling backend "
+                "keeps at most top_k"
+            )
+        row = np.repeat(np.arange(num_tokens), lengths)
+        column = np.arange(len(kept_token_ids)) - np.repeat(
+            np.cumsum(lengths) - lengths, lengths
+        )
+        topk_token_ids = np.zeros((num_tokens, self.kept_set_width), dtype=np.int32)
+        topk_token_ids[row, column] = kept_token_ids
+        topk_logprobs = np.full(
+            (num_tokens, self.kept_set_width), -np.inf, dtype=np.float32
+        )
+        topk_logprobs[row, column] = kept_logprobs
+        is_sampled = kept_token_ids == np.asarray(self.token_ids)[row]
+        if (np.bincount(row[is_sampled], minlength=num_tokens) != 1).any():
+            raise ValueError(
+                f"{request_id}: a sampled token is not once in its kept set"
+            )
+        return topk_token_ids, topk_logprobs, kept_logprobs[is_sampled].tolist()
 
 
 def _metrics_inputs(
