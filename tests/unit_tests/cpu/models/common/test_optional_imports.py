@@ -126,7 +126,7 @@ else:
 
 
 def test_dist_moe_modules_defer_optional_dependency_import() -> None:
-    """Importing Dist-MoE integration modules does not load the backend."""
+    """Engine, recipe and Dist-MoE integration imports do not load the backend."""
     script = r"""
 import importlib.abc
 import sys
@@ -142,6 +142,16 @@ import torchtitan.config.transform
 import torchtitan.config.transform.dist_moe
 import torchtitan.models.common.dist_moe
 import torchtitan.models.common.lora
+import torchtitan.training_engine
+import torchtitan_recipes.models.deepseek_v3 as recipes
+
+try:
+    recipes.deepseek_v3_671b_dist_moe_bf16(seq_len=128)
+except ModuleNotFoundError as error:
+    assert error.name == "dist_moe"
+    assert "optional dist_moe package" in str(error)
+else:
+    raise AssertionError("Dist-MoE recipe unexpectedly loaded without its package")
 """
     _run(script)
 
