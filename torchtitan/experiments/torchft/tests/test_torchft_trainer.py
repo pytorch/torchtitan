@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 from contextlib import nullcontext
+from functools import partial
 from importlib import import_module
 from types import SimpleNamespace
 from typing import Any, cast
@@ -20,6 +21,8 @@ from torchtitan.config import override
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import LoRATransform
 from torchtitan.distributed import DistributedTopology, ParallelismContext
+from torchtitan.models.common import aux_loss
+from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.feed_forward import DenseFeedForward
 from torchtitan.models.llama3 import build_model_config
@@ -237,11 +240,118 @@ def test_ft_training_engine_rejects_optimizer_accelerator_graph() -> None:
     init.assert_not_called()
 
 
+@pytest.mark.parametrize("dp_cp_enabled", [True, False])
+def test_ft_logs_loss_over_the_loss_tokens_of_every_replica(monkeypatch, dp_cp_enabled):
+    # Two active replicas, despite group_size=4.
+    replicate_pg = Mock(size=lambda: 2)
+    engine = Mock(
+        spec=ft.FaultTolerantTrainingEngine,
+        config=Mock(training=Mock(disable_accelerator_graphs=True)),
+        device=torch.device("cpu"),
+        # Size-1 DP and CP meshes: only the replicas reduce.
+        parallelism_context=Mock(
+            dp_enabled=False,
+            dp_cp_enabled=dp_cp_enabled,
+            pp_enabled=False,
+            ep_enabled=False,
+            get_optional_mesh=lambda name: None,
+        ),
+        ft_manager=Mock(loss_sync_pg=replicate_pg, group_size=4),
+        optim=Mock(lr_schedulers=Mock(schedulers=[Mock(get_last_lr=lambda: [0.1])])),
+        num_completed_steps=1,
+        ntokens_seen=4,
+        local_loss_token_count=4,
+        # This replica's 4 loss tokens and another replica's 4.
+        global_loss_token_count=torch.tensor(8),
+        model_config=SimpleNamespace(mtp_layers=None),
+        forward_backward=Mock(
+            return_value=ForwardBackwardResult(torch.tensor(8.0), [], 400)
+        ),
+        optim_step=Mock(return_value=torch.tensor(0.0)),
+    )
+    engine.step_aux_loss_denominators = partial(
+        TrainingEngine.step_aux_loss_denominators, engine
+    )
+    trainer = Mock(
+        spec=ft.FaultTolerantTrainer,
+        engine=engine,
+        metrics_processor=Mock(should_log=Mock(return_value=True)),
+        config=Mock(
+            dataloader=Mock(num_mtp_layers=0),
+            model=Mock(traverse=lambda _: iter((("aux_loss", Mock(), None, None),))),
+        ),
+        _local_num_flops_since_last_log=0,
+        gradient_accumulation_steps=1,
+        num_pp_microbatches=1,
+    )
+
+    # Both active replicas hold this replica's values.
+    def replica_sum(x, mesh=None, extra_pg=None):
+        return x * (2 if extra_pg is replicate_pg else 1)
+
+    monkeypatch.setattr(ft.dist_utils, "dist_sum_tensor", replica_sum)
+    monkeypatch.setattr(
+        ft.dist_utils, "dist_max_tensor", lambda x, mesh=None, extra_pg=None: x
+    )
+    monkeypatch.setattr(
+        aux_loss,
+        "all_reduce",
+        lambda x, reduceOp, group: x * 2 if group is replicate_pg else x,
+    )
+    # One aux-loss layer whose value this step is 3.0 on this replica.
+    monkeypatch.setattr(AuxLoss, "_group_counts", {("dp", "load_balance"): 1})
+    monkeypatch.setattr(
+        AuxLoss, "group_acc", {("dp", "load_balance"): torch.tensor(3.0)}
+    )
+
+    microbatch = SimpleNamespace(
+        labels=torch.arange(4),
+        loss_token_count=torch.tensor(4),
+        routing_token_counts=torch.tensor([4]),
+        as_input_dict=lambda: {
+            "positions": torch.arange(4),
+            "padding_mask": torch.zeros(4, dtype=torch.bool),
+        },
+    )
+    # The previous step's ft_pg all-reduces must finish before zero_grad in
+    # forward_backward starts the next quorum.
+    call_order = Mock()
+    call_order.attach_mock(trainer.metrics_processor.flush, "flush")
+    call_order.attach_mock(engine.forward_backward, "forward_backward")
+    ft.FaultTolerantTrainer.train_step(trainer, iter([microbatch]))
+    assert [name for name, _, _ in call_order.mock_calls] == [
+        "flush",
+        "forward_backward",
+    ]
+
+    engine.forward_backward.assert_called_once()
+    forward_backward_args = engine.forward_backward.call_args.kwargs
+    assert forward_backward_args.keys() == {
+        "microbatch_groups",
+        "aux_loss_denominators",
+    }
+    assert forward_backward_args["microbatch_groups"] == [[microbatch]]
+    # 4 routed tokens per 4 loss tokens on this replica.
+    torch.testing.assert_close(
+        forward_backward_args["aux_loss_denominators"], torch.tensor([1.0])
+    )
+    trainer.metrics_processor.log_async.assert_called_once()
+    log_call = trainer.metrics_processor.log_async.call_args
+    _, logged_loss, logged_max_loss, _ = log_call.args
+    # Both replicas' loss sums over both replicas' loss tokens: (8 + 8) / 8.
+    assert logged_loss == 2.0
+    # The max over DP ranks of each DP rank's sum over its own loss tokens: 8 / 4.
+    assert logged_max_loss == 2.0
+    # The aux value sums over the same replicas as the count: (3 + 3) / 8.
+    assert log_call.kwargs["extra_metrics"]["load_balance/mean"] == 0.75
+    assert log_call.kwargs["extra_metrics"]["n_tokens_seen"] == 8
+
+
 @pytest.mark.parametrize(
     ("dp_degree", "cp_degree", "use_ft_pg"),
     [(1, 1, True), (1, 2, True), (2, 2, True), (1, 2, False), (2, 2, False)],
 )
-def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
+def test_ft_averages_logged_flops_by_active_replica_count(
     monkeypatch, dp_degree, cp_degree, use_ft_pg
 ):
     dp_cp_enabled = dp_degree * cp_degree > 1
@@ -269,6 +379,8 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
         optim=Mock(lr_schedulers=Mock(schedulers=[Mock(get_last_lr=lambda: [0.1])])),
         num_completed_steps=1,
         ntokens_seen=4,
+        local_loss_token_count=4,
+        global_loss_token_count=torch.tensor(4),
         model_config=SimpleNamespace(mtp_layers=None),
         forward_backward=Mock(
             return_value=ForwardBackwardResult(torch.tensor(2.0), [], 400)
@@ -295,10 +407,10 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
     ]
 
     def dist_sum_tensor(value, mesh, *ft_pg):
-        # Token counts are summed over DP only; logged values also take ft_pg.
+        # The DP rank's loss sums over CP first; logged values take the mesh and ft_pg.
         if mesh is cp_mesh:
             return value * cp_degree
-        return logged_sums.pop(0) if ft_pg else value * dp_degree
+        return logged_sums.pop(0)
 
     monkeypatch.setattr(
         ft.dist_utils, "dist_sum_tensor", Mock(side_effect=dist_sum_tensor)
@@ -308,51 +420,44 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
     )
     monkeypatch.setattr(ft, "collect_aux_loss_metrics", Mock(return_value={}))
 
-    microbatch = SimpleNamespace(
-        labels=torch.arange(4),
-        loss_token_counts=torch.tensor(4),
-        routing_token_counts=torch.tensor([4]),
-        as_input_dict=lambda: {
-            "positions": torch.arange(4),
-            "padding_mask": torch.zeros(4, dtype=torch.bool),
-        },
-    )
-    # The previous step's ft_pg all-reduces must finish before zero_grad in
-    # forward_backward starts the next quorum.
-    call_order = Mock()
-    call_order.attach_mock(trainer.metrics_processor.flush, "flush")
-    call_order.attach_mock(engine.forward_backward, "forward_backward")
-    ft.FaultTolerantTrainer.train_step(trainer, iter([microbatch]))
-    assert [name for name, _, _ in call_order.mock_calls] == [
-        "flush",
-        "forward_backward",
-    ]
+    ft.FaultTolerantTrainer.train_step(trainer, iter([SimpleNamespace()]))
 
-    engine.forward_backward.assert_called_once()
-    forward_backward_args = engine.forward_backward.call_args.kwargs
-    assert forward_backward_args["microbatch_groups"] == [[microbatch]]
-    torch.testing.assert_close(
-        forward_backward_args["global_loss_token_counts"], torch.tensor(4 * dp_degree)
-    )
-    torch.testing.assert_close(
-        forward_backward_args["global_routing_token_counts"],
-        torch.tensor([4 * dp_degree]),
-    )
-    trainer.metrics_processor.log_async.assert_called_once()
-    _, logged_loss, *_ = trainer.metrics_processor.log_async.call_args.args
-    assert logged_loss == (4.0 if dp_cp_enabled and not use_ft_pg else 2.0)
     assert trainer.metrics_processor.log_async.call_args.kwargs["num_flops"] == 400
-    reduces_flops = dp_cp_enabled and (dp_degree > 1 or use_ft_pg)
+    reduces_flops = dp_degree > 1 or use_ft_pg
     logged_sum_calls = [
         call.args
         for call in ft.dist_utils.dist_sum_tensor.call_args_list
         if len(call.args) == 3
     ]
-    assert len(logged_sum_calls) == 2 * dp_cp_enabled + reduces_flops
+    # The loss sum and the seen tokens, then the FLOPs over the DP mesh and the FT group.
+    assert len(logged_sum_calls) == 2 + reduces_flops
     if reduces_flops:
         _, reduced_mesh, reduced_ft_pg = logged_sum_calls[-1]
         assert reduced_mesh is dp_mesh
         assert reduced_ft_pg is ft_pg
+
+
+@pytest.mark.parametrize("dp_enabled", [False, True])
+def test_ft_engine_counts_loss_tokens_over_the_replicas(monkeypatch, dp_enabled):
+    engine = object.__new__(ft.FaultTolerantTrainingEngine)
+    dp_mesh, replicate_pg = object(), object()
+    engine.parallelism_context = SimpleNamespace(
+        dp_enabled=dp_enabled, get_mesh=lambda name: {"dp": dp_mesh}[name]
+    )
+    engine.ft_manager = SimpleNamespace(loss_sync_pg=replicate_pg)
+
+    # 2 DP ranks and 3 replicas, each with this rank's count.
+    def fake_dist_sum_tensor(count, mesh=None, extra_pg=None):
+        dp_ranks = 2 if mesh is dp_mesh else 1
+        replicas = 3 if extra_pg is replicate_pg else 1
+        return count * dp_ranks * replicas
+
+    monkeypatch.setattr(ft.dist_utils, "dist_sum_tensor", fake_dist_sum_tensor)
+
+    count = engine._sum_loss_token_count(torch.tensor(4))
+
+    # The all-reduce hook sums gradients over the replicas, so the count covers them too.
+    assert int(count) == (4 * 2 * 3 if dp_enabled else 4 * 3)
 
 
 def test_ft_engine_installs_all_reduce_hook_after_model_initialization() -> None:

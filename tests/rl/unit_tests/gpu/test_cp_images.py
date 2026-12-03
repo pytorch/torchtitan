@@ -59,6 +59,7 @@ from torchtitan.models.common.attention.cp_attention import (
 )
 from torchtitan.models.common.attention.cp_gdn import ContextParallelInnerGDN
 from torchtitan.models.common.attention.gdn import InnerGDN
+from torchtitan.models.common.aux_loss import aux_loss_denominators
 from torchtitan.models.common.config_utils import decoder_vocab_size
 from torchtitan.models.qwen3_5 import (
     build_model_config as build_qwen3_5_model_config,
@@ -283,8 +284,10 @@ def _run(layout: str) -> dict[str, dict]:
         asyncio.run(
             trainer.forward_backward(
                 [[microbatch]],
-                microbatch.loss_token_counts * fsdp,
-                microbatch.routing_token_counts * fsdp,
+                aux_loss_denominators(
+                    microbatch.routing_token_counts * fsdp,
+                    microbatch.loss_token_count * fsdp,
+                ),
             )
         )
         parts = [None] * dist.get_world_size()

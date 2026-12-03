@@ -20,7 +20,7 @@ from torchtitan.components.data.loader import BaseDataLoader, DataloaderExhauste
 
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
 from torchtitan.components.data.types import TrainingMicrobatch
-from torchtitan.components.loss import combine_loss_metrics
+from torchtitan.components.loss import combine_loss_metrics, divide_token_sum_metrics
 from torchtitan.components.tokenizer import BaseTokenizer, HuggingFaceTokenizer
 from torchtitan.components.validator import BaseValidator, Validator
 from torchtitan.config import (
@@ -350,63 +350,20 @@ class Trainer(Configurable):
         # All groups form one optimizer step. Each microbatch group forms one
         # complete PP step, or one local forward/backward when PP is disabled.
         microbatch_groups: list[list[TrainingMicrobatch]] = []
-        local_loss_token_counts: torch.Tensor | None = None
-        local_routing_token_counts: torch.Tensor | None = None
         for _ in range(self.gradient_accumulation_steps):
             microbatch_group = []
             for _ in range(self.num_pp_microbatches):
                 with sl.log_trace_span("fetching_batch"):
-                    microbatch = next(data_iterator)
-                if local_loss_token_counts is None:
-                    local_loss_token_counts = torch.zeros_like(
-                        microbatch.loss_token_counts
-                    )
-                    local_routing_token_counts = torch.zeros_like(
-                        microbatch.routing_token_counts
-                    )
-                local_loss_token_counts.add_(microbatch.loss_token_counts)
-                assert local_routing_token_counts is not None
-                local_routing_token_counts.add_(microbatch.routing_token_counts)
-                microbatch_group.append(microbatch)
+                    microbatch_group.append(next(data_iterator))
             microbatch_groups.append(microbatch_group)
-        assert local_loss_token_counts is not None
-        assert local_routing_token_counts is not None
-        local_main_loss_token_count = (
-            local_loss_token_counts
-            if local_loss_token_counts.ndim == 0
-            else local_loss_token_counts[0]
-        )
-        sl.log_trace_scalar({"local_valid_tokens": int(local_main_loss_token_count)})
-        num_loss_objectives = local_loss_token_counts.numel()
-        global_token_counts = torch.cat(
-            (
-                local_loss_token_counts.reshape(-1),
-                local_routing_token_counts.reshape(-1),
-            )
-        ).to(engine.device, non_blocking=True)
-        if parallelism_context.dp_enabled:
-            global_token_counts = dist_utils.dist_sum_tensor(
-                global_token_counts, parallelism_context.get_mesh("dp")
-            )
-        global_loss_token_counts = global_token_counts[:num_loss_objectives].reshape(
-            local_loss_token_counts.shape
-        )
-        global_routing_token_counts = global_token_counts[num_loss_objectives:].reshape(
-            local_routing_token_counts.shape
-        )
         forward_backward_result = engine.forward_backward(
             microbatch_groups=microbatch_groups,
-            global_loss_token_counts=global_loss_token_counts,
-            global_routing_token_counts=global_routing_token_counts,
+            aux_loss_denominators=engine.step_aux_loss_denominators(microbatch_groups),
         )
         # Emit the previous logged step after this step is queued, so waiting
         # for its values overlaps with this step on the device.
         self.metrics_processor.flush()
-        global_main_loss_token_count = (
-            global_loss_token_counts
-            if global_loss_token_counts.ndim == 0
-            else global_loss_token_counts[0]
-        )
+        sl.log_trace_scalar({"local_valid_tokens": engine.local_loss_token_count})
 
         # Capture the learning rates used by this optimizer update before the
         # scheduler advances in engine.optim_step().
@@ -418,7 +375,11 @@ class Trainer(Configurable):
         if not should_log:
             return
 
-        accumulated_loss = forward_backward_result.loss
+        # Losses are sums; divide by the step's loss tokens (at least 1, so a
+        # step with none logs 0). The count stays on the device, so logging
+        # does not wait for the step to finish.
+        loss_token_divisor = engine.global_loss_token_count.clamp_min(1)
+        loss_sum = forward_backward_result.loss
         mean_num_flops = self._local_num_flops_since_last_log
 
         with sl.log_trace_span("collect_dist_metrics"):
@@ -427,7 +388,7 @@ class Trainer(Configurable):
             # TODO(#4202): migrate loss-metric collection to the distributed
             # tensor logging framework once it lands.
             loss_mesh = parallelism_context.get_optional_mesh("loss")
-            loss_metrics = dict(
+            loss_metrics = divide_token_sum_metrics(
                 combine_loss_metrics(
                     (
                         microbatch_metrics
@@ -435,33 +396,24 @@ class Trainer(Configurable):
                         for microbatch_metrics in group_metrics
                     ),
                     mesh=loss_mesh,
-                )
+                ),
+                engine.global_loss_token_count,
             )
 
             if parallelism_context.dp_cp_enabled:
 
-                # For global_avg_loss, we want the average loss across all ranks:
-                # accumulated_loss = local_loss_sum / global_valid_tokens
-                # global_avg_loss = sum(local_loss_sum) / global_valid_tokens
-                #                 = sum(accumulated_loss)
-                #
-                # For global_max_loss, we want the max of the DP-local average losses.
-                # local_valid_tokens counts the tokens of the whole CP group, so the
-                # DP-local loss sum also sums over CP:
-                # dp_local_avg_loss = dp_local_loss_sum / local_valid_tokens
-                #                   = sum_cp(accumulated_loss) * global_valid_tokens
-                #                     / local_valid_tokens
-                # global_max_loss = max_dp(dp_local_avg_loss)
-                dp_local_loss = dist_utils.dist_sum_tensor(
-                    accumulated_loss, parallelism_context.get_optional_mesh("cp")
+                # global_avg_loss: the summed loss over all ranks / the step's loss tokens.
+                # global_max_loss: the max over DP ranks of the DP rank's mean loss.
+                # local_loss_token_count counts the tokens of the whole CP group, so
+                # the DP rank's loss sum also sums over CP.
+                dp_local_loss_sum = dist_utils.dist_sum_tensor(
+                    loss_sum, parallelism_context.get_optional_mesh("cp")
                 )
-                dp_local_avg_loss = (
-                    dp_local_loss
-                    * global_main_loss_token_count
-                    / local_main_loss_token_count
+                dp_local_avg_loss = dp_local_loss_sum / max(
+                    engine.local_loss_token_count, 1
                 )
-                global_avg_loss, global_max_loss, global_ntokens_seen = (
-                    dist_utils.dist_sum_tensor(accumulated_loss, loss_mesh),
+                global_loss_sum, global_max_loss, global_ntokens_seen = (
+                    dist_utils.dist_sum_tensor(loss_sum, loss_mesh),
                     dist_utils.dist_max_tensor(
                         dp_local_avg_loss, parallelism_context.get_optional_mesh("dp")
                     ),
@@ -472,6 +424,7 @@ class Trainer(Configurable):
                         loss_mesh,
                     ),
                 )
+                global_avg_loss = global_loss_sum / loss_token_divisor
                 if parallelism_context.dp_enabled:
                     mean_num_flops = dist_utils.dist_mean_tensor(
                         torch.tensor(mean_num_flops, dtype=torch.float64).to(
@@ -480,13 +433,15 @@ class Trainer(Configurable):
                         parallelism_context.get_mesh("dp"),
                     )
             else:
-                global_avg_loss = global_max_loss = accumulated_loss
+                global_avg_loss = global_max_loss = loss_sum / loss_token_divisor
                 global_ntokens_seen = engine.ntokens_seen
 
         extra_metrics = {
             "n_tokens_seen": global_ntokens_seen,
             **lr_metrics,
-            **collect_aux_loss_metrics(parallelism_context),
+            **collect_aux_loss_metrics(
+                parallelism_context, num_loss_tokens=engine.global_loss_token_count
+            ),
             **loss_metrics,
         }
         self.metrics_processor.log_async(
@@ -496,7 +451,7 @@ class Trainer(Configurable):
             grad_norm,
             extra_metrics=extra_metrics,
             num_flops=mean_num_flops,
-            trace_scalars={"global_valid_tokens": global_main_loss_token_count},
+            trace_scalars={"global_valid_tokens": engine.global_loss_token_count},
         )
 
     def train(self):

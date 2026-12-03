@@ -121,3 +121,6 @@ jobs:
         python -m pytest -q \
           'tests/rl/unit_tests/gpu/test_kv_offload.py::test_cpu_kv_and_weight_version_isolation[cpu-tp2-dp2-ep4]' \
           'tests/rl/unit_tests/gpu/test_kv_offload.py::test_cpu_kv_and_weight_version_isolation[cpu-hybrid-tail-tp2]'
+
+        # Spawns its own 2-GPU process groups.
+        pytest tests/rl/unit_tests/gpu/test_loss_token_count.py -m multi_gpu -v

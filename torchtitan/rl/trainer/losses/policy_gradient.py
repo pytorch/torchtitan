@@ -23,23 +23,6 @@ from torchtitan.rl.trainer.losses.score_centering import ScoreCentering
 MAX_LOG_RATIO = 10.0
 
 
-def _normalize(
-    value: torch.Tensor,
-    global_loss_token_counts: torch.Tensor | None,
-) -> torch.Tensor:
-    if global_loss_token_counts is None:
-        return value
-    global_loss_token_count = (
-        global_loss_token_counts
-        if global_loss_token_counts.ndim == 0
-        else global_loss_token_counts[0]
-    )
-    # A device tensor is required because the count is a mutable CUDA graph
-    # input. Multiplication also preserves the established CUDA scalar-division
-    # rounding for the float32 RL loss.
-    return value * global_loss_token_count.clamp_min(1).reciprocal()
-
-
 @dataclass(frozen=True, slots=True)
 class ScoredTokens:
     """Per-token inputs of a policy loss's surrogate, all [T]."""
@@ -65,15 +48,16 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
     ``w`` to cancel the drift a trainer/generator mismatch adds to the gradient. This class scores
     the tokens under the distribution the generator sampled from (``softmax(logits / T)``),
     drops tokens whose generator logprob is non-finite (vLLM under CUDA graph) rather than
-    training them as if on-policy, and divides the summed loss by
-    ``global_loss_token_counts``, so gradient accumulation matches a single large batch.
+    training them as if on-policy, and returns the summed loss. The engine divides the
+    gradients by the step's count of those tokens, so gradient accumulation matches a single
+    large batch.
 
     Example (DAPOLoss with ratio_clip_high=0.2):
 
         ratio = p / q:   [1.0,  1.65, (q non-finite)]
         advantages:      [1.0,  1.0,  1.0]
         token_loss:      [-1.0, -1.2, (dropped)]   # ratio 1.65 clipped to 1.2
-        loss = (-1.0 - 1.2) / global_loss_token_count
+        loss = -1.0 - 1.2 = -2.2   # optim_step divides the gradients by the step's loss tokens
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -113,8 +97,8 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
     def token_metrics(self, tokens: ScoredTokens) -> dict[str, torch.Tensor]:
         """[T] per-token metric values, averaged over the loss tokens; none by default.
 
-        Keys end in ``_frac`` or ``_mean``: ``combine_microbatch_metrics`` averages only those
-        across microbatches.
+        Keys end in ``_frac`` or ``_mean``: they are summed over tokens, microbatches and ranks,
+        and ``divide_token_sum_metrics`` divides the sum by the step's loss tokens.
         """
         return {}
 
@@ -123,7 +107,6 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
         self,
         logits: torch.Tensor,
         labels: torch.Tensor,
-        global_loss_token_counts: torch.Tensor | None = None,
         *,
         generator_logprobs: torch.Tensor,
         temperature: torch.Tensor,
@@ -141,15 +124,14 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
             temperature: [T] temperature each token was sampled at.
             loss_mask: [T] bool mask; True for response tokens.
             advantages: [T] per-token advantages (0.0 for prompt/padding).
-            global_loss_token_counts: total response tokens with finite generator logprobs
-                across all microbatches and DP ranks; the loss denominator.
             generator_topk_token_ids: [T, k] the generator's top-k token ids, with
                 ``score_centering`` only.
             generator_topk_logprobs: [T, k] the generator's logprobs of those ids.
 
         Returns:
-            (loss, metrics) where loss is a scalar tensor and metrics is a dict of
-            scalar tensors pre-normalized for SUM reduction across DP ranks.
+            (loss, metrics) where loss is the summed per-token loss and metrics is a dict
+            of scalar tensors: token sums for /mean and /frac keys (`divide_token_sum_metrics`
+            turns them into means), maxima for /max keys.
         """
         vocab_parallel_group = spmd_mesh_group("tp")
         # Score tokens under the distribution vLLM sampled from.
@@ -201,7 +183,7 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
             token_loss = token_loss + advantages * correction
 
         masked_loss = token_loss * effective_loss_mask
-        loss = _normalize(masked_loss.sum(), global_loss_token_counts)
+        loss = masked_loss.sum()
 
         with torch.no_grad():
             diff_for_metrics = torch.where(
@@ -212,34 +194,22 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
             masked_ratio = ratio * effective_loss_mask
             metrics = {
                 "loss/mean": loss.detach(),
-                "loss/ratio_mean": _normalize(
-                    masked_ratio.sum(), global_loss_token_counts
-                ),
+                "loss/ratio_mean": masked_ratio.sum(),
                 **{
-                    key: _normalize(
-                        (value * effective_loss_mask).sum(), global_loss_token_counts
-                    )
+                    key: (value * effective_loss_mask).sum()
                     for key, value in (
                         self.token_metrics(tokens) | score_centering_metrics
                     ).items()
                 },
                 # Mean per-token log-ratio (log p_trainer - log q_generator) over
                 # sampled tokens. This is the k1 Monte-Carlo estimate of -KL(q || p).
-                "bit_wise/logprob_diff/mean": _normalize(
-                    diff_for_metrics.float().sum(), global_loss_token_counts
-                ),
-                "bit_wise/ratio_tokens_different/mean": _normalize(
-                    (
-                        (diff_for_metrics.abs() > 1e-6).float() * effective_loss_mask
-                    ).sum(),
-                    global_loss_token_counts,
-                ),
+                "bit_wise/logprob_diff/mean": diff_for_metrics.float().sum(),
+                "bit_wise/ratio_tokens_different/mean": (
+                    (diff_for_metrics.abs() > 1e-6).float() * effective_loss_mask
+                ).sum(),
                 "bit_wise/logprob_diff/max": diff_for_metrics.abs().max(),
                 # Mean entropy of softmax(logits / temperature) over tokens used by the loss.
-                "trainer/entropy/mean": _normalize(
-                    (token_entropy * effective_loss_mask).sum(),
-                    global_loss_token_counts,
-                ),
+                "trainer/entropy/mean": (token_entropy * effective_loss_mask).sum(),
             }
 
         return loss, metrics

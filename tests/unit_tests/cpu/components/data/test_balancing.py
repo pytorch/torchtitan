@@ -34,7 +34,7 @@ def _microbatch(positions: list[int]) -> TokenizedTrainingMicrobatch:
         labels=zeros,
         positions=torch.tensor(positions),
         padding_mask=torch.zeros(n, dtype=torch.bool),
-        loss_token_counts=torch.tensor(n),
+        loss_token_count=torch.tensor(n),
         routing_token_counts=torch.tensor([n]),
     )
 
