@@ -66,6 +66,14 @@ class _RecordingLayer(nn.Module):
         return x
 
 
+class _IdentityVisionAttention(nn.Module):
+    """CPU stand-in for the vision encoder's varlen attention (the flash varlen
+    kernel is CUDA-only); these tests don't read the vision features."""
+
+    def forward(self, q_THK, k_THK, v_THV, *, attention_metadata, scale=None):
+        return v_THV
+
+
 class TestQwen35MRoPEPositions(unittest.TestCase):
     def _build_stub_model(self):
         (
@@ -78,6 +86,9 @@ class TestQwen35MRoPEPositions(unittest.TestCase):
         model = build_model_config(
             "debugmodel_mm", attn_backend="varlen", parallelism=ParallelismConfig()
         ).build()
+        # The model runs the vision encoder on every batch (dummy inputs for text).
+        for block in model.vision_encoder.layers.values():
+            block.attn.inner_attention = _IdentityVisionAttention()
         sink: dict = {}
         for key in list(model.layers.keys()):
             layer = model.layers[key]
