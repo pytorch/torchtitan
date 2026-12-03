@@ -175,6 +175,7 @@ class SGLangBitwiseParityTestBase(unittest.TestCase):
             parallelism=config.generator.parallelism,
             model_path=config.hf_assets_path,
             max_num_seqs=cls.BATCH_SIZE,
+            max_num_topk_logprobs=cls.NUM_TOPK_LOGPROBS,
             precision=config.precision,
             # Leave room for the trainer model in this process.
             gpu_memory_limit=0.5,
