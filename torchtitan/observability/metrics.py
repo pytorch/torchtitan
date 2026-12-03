@@ -148,7 +148,6 @@ class _PendingLog:
     step: int
     relative_step: int | None
     num_steps: int
-    num_tokens: int
     data_loading_times: list[float]
     device_mem_stats: DeviceMemStats
     window_start: torch.Event | float
@@ -171,7 +170,7 @@ def _copy_to_host(value: Any) -> Any:
 
 def compute_training_performance_metrics(
     *,
-    num_tokens: int,
+    num_tokens: float,
     elapsed_time: float,
     non_data_parallel_size: int,
     num_flops: float,
@@ -559,8 +558,8 @@ class MetricsProcessor(Configurable):
         self.gpu_peak_flops = utils.get_peak_flops(
             self.device_memory_monitor.device_name
         )
-        # Tokens, data-loading times and the timer cover the window since the
-        # last reset(), not only since the last log.
+        # Validation tokens, data-loading times and the timer cover the window
+        # since the last reset(), not only since the last log.
         self.ntokens_since_last_log = 0
         self.data_loading_times = []
         self._window_start = _record_time()
@@ -588,6 +587,7 @@ class MetricsProcessor(Configurable):
         extra_metrics: dict[str, Any] | None = None,
         *,
         num_flops: float | torch.Tensor,
+        num_tokens: float | torch.Tensor,
         trace_scalars: dict[str, torch.Tensor] | None = None,
     ) -> None:
         """Queue training metrics of ``step``; the next ``flush()`` emits them.
@@ -603,6 +603,7 @@ class MetricsProcessor(Configurable):
             grad_norm: Gradient norm after clipping.
             extra_metrics: Additional metrics to log.
             num_flops: Mean model-wide logical FLOPs per DP replica in this interval.
+            num_tokens: Mean non-padding tokens per DP replica in this interval.
             trace_scalars: Emitted as structured trace records of ``step``.
         """
         self.flush()
@@ -611,6 +612,7 @@ class MetricsProcessor(Configurable):
             "loss_metrics/global_max_loss": global_max_loss,
             "grad_norm": grad_norm,
             "num_flops": num_flops,
+            "num_tokens": num_tokens,
             **(extra_metrics or {}),
         }
         assert self.step_last_log is not None
@@ -618,7 +620,6 @@ class MetricsProcessor(Configurable):
             step=step,
             relative_step=sl.get_relative_step(),
             num_steps=step - self.step_last_log,
-            num_tokens=self.ntokens_since_last_log,
             data_loading_times=list(self.data_loading_times),
             device_mem_stats=self.device_memory_monitor.get_peak_stats(),
             values={k: _copy_to_host(v) for k, v in values.items()},
@@ -648,9 +649,10 @@ class MetricsProcessor(Configurable):
         global_max_loss = values.pop("loss_metrics/global_max_loss")
         grad_norm = values.pop("grad_norm")
         num_flops = values.pop("num_flops")
+        num_tokens = values.pop("num_tokens")
 
         performance = compute_training_performance_metrics(
-            num_tokens=pending.num_tokens,
+            num_tokens=num_tokens,
             elapsed_time=time_delta,
             non_data_parallel_size=self.parallelism_context.non_data_parallel_size,
             num_flops=num_flops,

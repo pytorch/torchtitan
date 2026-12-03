@@ -235,6 +235,7 @@ class FluxCollator(Collator):
 
     def __init__(self, config: Config, *, context: DatasetBuildContext) -> None:
         del config
+        self._max_context_length = context.max_context_length
         self._num_rows_per_microbatch, remainder = divmod(
             context.num_tokens_per_microbatch, context.max_context_length
         )
@@ -262,7 +263,8 @@ class FluxCollator(Collator):
             clip=collated["clip"],
             prompt=collated["prompt"],
             loss_token_counts=torch.tensor(num_loss_tokens),
-            routing_token_counts=torch.tensor([num_loss_tokens]),
+            # Flux has no padding, so every token of every row counts.
+            routing_token_counts=torch.tensor([len(rows) * self._max_context_length]),
             timestep=collated.get("timestep"),
         )
 
