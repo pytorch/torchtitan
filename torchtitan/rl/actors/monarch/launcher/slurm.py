@@ -66,6 +66,10 @@ class SlurmLauncher(MonarchLauncher):
     the job reads the job state that ``submit`` writes there.
     """
 
+    # Slurm typically runs the batch script on the first allocated node; `SlurmJob` gives the
+    # first nodes to the trainer mesh (`MonarchLauncher._layout` places it first).
+    controller_on_first_trainer_host = True
+
     @dataclass(kw_only=True, slots=True)
     class Config(MonarchLauncher.Config):
         gpus_per_node: int = 8

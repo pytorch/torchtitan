@@ -474,6 +474,12 @@ class Controller(Configurable):
                     f"rollouter.rollouts_per_worker ({rollouts_per_worker}). Please raise "
                     "rollouter.rollouts_per_worker or lower async_loop.num_samples_per_prompt."
                 )
+
+            # The config loader reruns only root `__post_init__`, so recheck `worker_roles` and
+            # `actor_system` in case a recipe or override mutated them after construction.
+            self.rollouter.worker_roles.__post_init__()
+            self.actor_system.__post_init__()
+
             # TODO: support "gpu_fetch" by reading into generator GPU memory
             # (https://github.com/pytorch/torchtitan/issues/6070).
             if (

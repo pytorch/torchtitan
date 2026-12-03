@@ -45,6 +45,10 @@ class PBSLauncher(MonarchLauncher):
     submit host and the nodes.
     """
 
+    # PBS runs the batch script on the first `PBS_NODEFILE` host; `PBSJob` assigns the first nodes
+    # to the trainer mesh (`MonarchLauncher._layout` places it first).
+    controller_on_first_trainer_host = True
+
     @dataclass(kw_only=True, slots=True)
     class Config(MonarchLauncher.Config):
         gpus_per_node: int = 8
