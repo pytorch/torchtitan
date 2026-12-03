@@ -649,34 +649,15 @@ class VLLMEngine(GenerationEngine):
         """Whether this rank still needs engine steps, also after every request's output
         has returned:
 
-        - ``output_processor.has_unfinished_requests()``: user-visible requests.
-          Upstream ``LLMEngine.has_unfinished_requests`` checks only this (plus its DP
-          all-reduce).
-        - ``scheduler.has_requests()``: requests whose output finished but whose GPU
-          blocks stay pinned until a step processes their CPU save completion, or
-          requests waiting on a CPU load.
-        - ``batch_queue``: with async scheduling, a dispatched batch whose output is
-          not consumed yet.
+        - ``LLMEngine.has_work()``: unfinished requests, requests whose GPU blocks
+          stay pinned until a step processes their CPU save completion or that wait
+          on a CPU load, and dispatched batches whose output is not consumed yet.
         - ``session_kv_holder.has_pending_work``: session release hints waiting on
           those saves.
-
-        Upstream's multiprocess ``EngineCoreProc`` keeps stepping on the same
-        conditions (``has_work()``); the in-process ``LLMEngine`` that
-        ``external_launcher`` uses does not, so the engine loop would otherwise sleep
-        with pinned blocks and unsent hints until the next request.
         """
-        # TODO(acisseJZhong): LLMEngine does not expose pending KV work, so this uses
-        # the private engine_core.engine_core (scheduler, batch_queue):
-        # https://github.com/vllm-project/vllm/issues/69786
-        core = self._engine.engine_core.engine_core
-        return (
-            self._engine.output_processor.has_unfinished_requests()
-            or core.scheduler.has_requests()
-            or bool(core.batch_queue)
-            or (
-                self._session_kv_holder is not None
-                and self._session_kv_holder.has_pending_work
-            )
+        return self._engine.has_work() or (
+            self._session_kv_holder is not None
+            and self._session_kv_holder.has_pending_work
         )
 
     def step(self) -> list[FinishedRequest]:
