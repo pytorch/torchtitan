@@ -263,6 +263,17 @@ class Indexer(Module):
         )
 
 
+@local_compile("sparse_indexer_scores", batch_invariant=False)
+def _weighted_relu_scores(
+    logits_THK: torch.Tensor,
+    idx_w_TH: torch.Tensor,
+    valid_TK: torch.Tensor,
+) -> torch.Tensor:
+    """Aggregate weighted ReLU logits across heads and mask invalid slots."""
+    topk_scores_TK = (logits_THK.relu() * idx_w_TH.unsqueeze(-1)).sum(dim=1)
+    return topk_scores_TK.masked_fill(~valid_TK, -torch.inf)
+
+
 class InnerIndexer(Module):
     """Local-SPMD boundary for discrete selection and differentiable scores."""
 
@@ -340,8 +351,7 @@ class InnerIndexer(Module):
         gather_indices_TK = torch.where(valid_TK, gather_indices_TK, row_ids_T1)
         selected_TKD = F.embedding(gather_indices_TK, idx_k)
         logits_THK = torch.einsum("thd,tkd->thk", idx_q, selected_TKD)
-        topk_scores = (logits_THK.relu() * idx_w.unsqueeze(-1)).sum(dim=1)
-        topk_scores = topk_scores.masked_fill(~valid_TK, -torch.inf)
+        topk_scores = _weighted_relu_scores(logits_THK, idx_w, valid_TK)
         return topk_indices, topk_scores
 
 
@@ -459,23 +469,28 @@ class SparseIndexerLoss(AuxLoss):
             p_TK = wait_tensor(all_reduce(p_TK, "sum", tp_group))
         return p_TK
 
+    @staticmethod
+    @local_compile("indexer_loss", batch_invariant=False)
     def _logged_kl(
-        self,
         p_TK: torch.Tensor,
         t_TK: torch.Tensor,
         logits_TK: torch.Tensor,
         slot_valid_TK: torch.Tensor,
+        *,
+        mass_weighted: bool,
     ) -> torch.Tensor:
+        """Compute summed per-token KL over valid sparse-indexer slots."""
         log_student_TK = F.log_softmax(
             logits_TK.masked_fill(~slot_valid_TK, -torch.inf).masked_fill(
                 ~slot_valid_TK.any(dim=-1, keepdim=True), 0.0
             ),
             dim=-1,
         )
-        weight_TK = p_TK if self.mass_weighted else t_TK
+
+        weight_TK = p_TK if mass_weighted else t_TK
         log_student_TK = log_student_TK.masked_fill(~slot_valid_TK, 0.0)
         weighted_TK = torch.special.xlogy(weight_TK, t_TK) - weight_TK * log_student_TK
-        return weighted_TK.masked_fill(~slot_valid_TK, 0.0)
+        return weighted_TK.masked_fill(~slot_valid_TK, 0.0).sum()
 
     def forward(
         self,
@@ -509,8 +524,12 @@ class SparseIndexerLoss(AuxLoss):
         if padding_mask_T is not None:
             slot_valid_TK = slot_valid_TK & ~padding_mask_T[:, None]
         raw_sum = self._logged_kl(
-            p_TK, t_TK, topk_scores_TK.float(), slot_valid_TK
-        ).sum()
+            p_TK=p_TK,
+            t_TK=t_TK,
+            logits_TK=topk_scores_TK.float(),
+            slot_valid_TK=slot_valid_TK,
+            mass_weighted=self.mass_weighted,
+        )
         # TP-replicated students sum their gradients. Keep the globally correct
         # metric, but contribute only 1/TP of its gradient on each rank.
         tp_size = spmd_mesh_size("tp")
