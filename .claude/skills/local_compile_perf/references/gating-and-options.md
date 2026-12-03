@@ -7,11 +7,13 @@ A gate is an if-branch that picks the rewritten form only when compiling. A rewr
 ```text
 new form slower in eager?
   no  -> one path, no gate (simplest; also helps GraphTrainer)
-  yes -> torch.compiler.is_compiling()
+  yes -> does it also win under GraphTrainer full Inductor?
+           yes -> is_compiling() or get_proxy_mode() is not None  (make_fx is not Dynamo; see inplace_wgrad_accum.py)
+           no / model-dependent -> torch.compiler.is_compiling()
 Dynamo-only hints (mark_static, maybe_mark_dynamic) -> is_compiling()
 ```
 
-Example: MoE dispatch/combine as a gather-sum costs +3.8 to +4.1 ms per 2 layers in eager (screen) but wins under GraphTrainer. The verdict can flip per model and Inductor config: the ComplexRoPE rewrite was slower under GraphTrainer on two models with default cat lowering, and faster on one of them with ConcatKernel.
+Example of the GraphTrainer branch: MoE dispatch/combine as a gather-sum costs +3.8 to +4.1 ms per 2 layers in eager (screen) but wins under GraphTrainer. The verdict can flip per model and Inductor config: the ComplexRoPE rewrite was slower under GraphTrainer on two models with default cat lowering, and faster on one of them with ConcatKernel.
 
 ## Region options
 

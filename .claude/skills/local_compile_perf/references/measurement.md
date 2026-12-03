@@ -62,8 +62,7 @@ For a memory-bound op: ideal = (bytes of every input read once + every output wr
 ## Graph budget
 
 - Count graphs for every shape the model calls the region with (all layers, routed vs shared experts, different head counts), for every training token count, and for a `no_grad` pass (grad mode is a guard, so validation adds a graph per shape class).
-- `recompile_limit=8` with `fullgraph=True` is a hard failure, not a fallback. Headroom helps (we aimed for ≤ 6 of 8). Raise it per region with `@local_compile(..., recompile_limit=16)`: `local_compile` forwards the argument to `torch.compile`, which applies it to that region only (we used 16 in several models). A higher limit costs more compiles and more cached graphs.
-  - otherwise: `torch._dynamo.config.recompile_limit`, globally.
+- `recompile_limit=8` with `fullgraph=True` is a hard failure, not a fallback. Headroom helps (we aimed for ≤ 6 of 8). Raise it per region with `@local_compile(..., recompile_limit=16)`: `local_compile` forwards the argument to `torch.compile`, which applies it to that region only (we used 16 in several models). A higher limit costs more compiles and more cached graphs. Don't raise `torch._dynamo.config.recompile_limit` instead: it applies to every compiled function.
 - Graph count also tells you whether a symbolic size crept in (a static graph followed by a dynamic one).
 - Every new call signature costs one graph per grad mode.
 - A region shared by call sites of different rank or layout multiplies graphs; give call sites stable layouts or separate regions.
