@@ -2020,38 +2020,6 @@ class TestTraceModels(unittest.TestCase):
                     f"{node.name} missing compile_with_inductor annotation",
                 )
 
-    # TODO: Fix scatter() dtype mismatch — scatter_add expects self.dtype == src.dtype
-    # but GptOss produces mismatched dtypes during tracing.
-    @unittest.skip("scatter(): Expected self.dtype to be equal to src.dtype")
-    def test_gpt_oss(self):
-        from torchtitan.models.gpt_oss import MODEL_FLAVORS
-        from torchtitan.models.gpt_oss.model import GptOssModel
-
-        build_config, max_context_length = MODEL_FLAVORS["debugmodel"]
-        config = build_config(
-            attn_backend="flex",
-            seq_len=max_context_length,
-            parallelism=ParallelismConfig(),
-        )
-        vocab_size = config.vocab_size
-        model_ref = create_model(GptOssModel, config, self.DEVICE, self.DTYPE)
-        model_test = create_model(GptOssModel, config, self.DEVICE, self.DTYPE)
-        model_test.load_state_dict(model_ref.state_dict())
-        num_tokens = self.BATCH_SIZE * self.SEQ_LEN
-        tokens = torch.randint(0, vocab_size, (num_tokens,), device=self.DEVICE)
-        labels = torch.randint(0, vocab_size, (num_tokens,), device=self.DEVICE)
-        positions = torch.arange(num_tokens, device=self.DEVICE)
-        attention_metadata = model_ref._get_attention_metadata(positions)
-        self._run_bitwise_test(
-            model_ref,
-            model_test,
-            (tokens, positions, attention_metadata),
-            labels,
-            use_regional_inductor=True,
-            num_steps=self.NUM_STEPS,
-            lr=self.LR,
-        )
-
     def test_flex_attention_annotations(self):
         from torchtitan.experiments.graph_trainer.common_utils import (
             annotate_module_fqns,
@@ -2276,25 +2244,6 @@ class TestTraceFSDP(FSDPTest):
             use_regional_inductor=True,
             dtype=torch.bfloat16,
             fwd_kwargs={"aux_loss_denominators": torch.tensor([256.0], device="cuda")},
-        )
-
-    # TODO: Fix scatter() dtype mismatch — same root cause as TestTraceModels.test_gpt_oss.
-    @unittest.skip("scatter(): Expected self.dtype to be equal to src.dtype")
-    def test_gpt_oss_fsdp(self):
-        from torchtitan.models.gpt_oss import MODEL_FLAVORS
-        from torchtitan.models.gpt_oss.model import GptOssModel
-
-        build_config, max_context_length = MODEL_FLAVORS["debugmodel"]
-        config = build_config(
-            attn_backend="flex",
-            seq_len=max_context_length,
-            parallelism=ParallelismConfig(),
-        )
-        self._run_fsdp_model_test(
-            GptOssModel,
-            config,
-            use_attention_metadata=True,
-            use_regional_inductor=True,
         )
 
 

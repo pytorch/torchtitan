@@ -115,6 +115,13 @@ On GCS, use a bucket with hierarchical namespace (HNS). On a flat bucket a check
 committed by copying each object, so a job preempted mid-commit can leave a `step-N` that
 resume selects and fails to load.
 
+## Fake process groups with `TorchCheckpointingManager`
+
+Under a fake process group (`--comm.backend fake` or `real_pp_fake_spmd`), each process
+saves its own shards as a one-rank checkpoint in `<folder>/rank_<r>/step-N`, where `r`
+is its logical rank, and runs `keep_latest_k` retention on that folder. A native
+`initial_load_path` raises `ValueError`. Hugging Face loads work.
+
 ## Leaving base weights out of checkpoints
 `checkpointer.model_param_checkpoint_type_map` is a `CallableFunction.Config` whose function maps a parameter's canonical FQN to a `ParamCheckpointType`: where the parameter is loaded from and saved to. It requires a base: `initial_load_path`, or `hf_assets_path` with `initial_load_in_hf=True`.
 
