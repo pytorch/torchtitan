@@ -300,6 +300,8 @@ class Trainer(Configurable):
             f"policy_version={self.policy_version}"
         )
         engine = self.engine
+        # No await below: a call queued behind this one starts only after this one returns,
+        # so calls run one at a time, in arrival order.
         forward_backward_start = time.perf_counter()
         microbatches = [
             microbatch for group in microbatch_groups for microbatch in group

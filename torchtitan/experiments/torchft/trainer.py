@@ -393,7 +393,8 @@ class FaultTolerantTrainer(Configurable):
         self.metrics_processor.flush()
 
         # The denominators cover this replica's DP ranks only: the replicas' quorum starts inside
-        # forward_backward. So each replica's auxiliary losses weigh its share of the loss tokens.
+        # forward_backward. So a replica's mean auxiliary loss is weighted by its share of the
+        # step's loss tokens.
         forward_backward_result = engine.forward_backward(
             microbatch_groups=microbatch_groups,
             aux_loss_denominators=engine.step_aux_loss_denominators(microbatch_groups),

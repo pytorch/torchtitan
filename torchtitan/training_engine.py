@@ -55,7 +55,8 @@ from torchtitan.distributed.pipeline_parallel import (
 )
 from torchtitan.models.base import BaseModel
 from torchtitan.models.base.model import FlopsEstimator
-from torchtitan.models.common.aux_loss import aux_loss_denominators, AuxLoss
+from torchtitan.models.common import aux_loss
+from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.metrics import (
     build_device_memory_monitor,
@@ -611,12 +612,16 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         if not self._forward_backward_accelerator_graph_enabled:
             return
 
-        def prepare_for_capture(microbatch_groups) -> None:
+        def prepare_for_capture(
+            microbatch_groups, *, preprocess_microbatch_groups_lazily: bool
+        ) -> None:
             """Prepare training PP metadata outside capture.
 
             Eval can change the schedule mode after training warmup. Rebuilding
             metadata can synchronize with the CPU, which capture does not allow.
+            The graph wrapper passes the call's arguments, so it takes the lazy flag too.
             """
+            del preprocess_microbatch_groups_lazily
             arg_mbs, kwarg_mbs, target_mbs, loss_kwarg_mbs = microbatch_groups[0]
             with self.parallelism_context.activate_spmd(
                 typechecking=self.config.debug.spmd_typechecking,
@@ -719,11 +724,12 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             self.optim.zero_grad(set_to_none=True)
             self.local_loss_token_count = 0
 
-        # non_blocking: a pageable copy would wait for the work queued before this call.
+        # non_blocking: a blocking copy would wait for the work queued before this call.
         self._aux_loss_denominators = aux_loss_denominators.to(
             self.device, non_blocking=True
         )
         self._forward_backward_num_flops = 0
+
         # A checked call runs several times, so it preprocesses its groups once, up front.
         preprocess_lazily = (
             self.config.training.preprocess_microbatch_groups_lazily
@@ -941,6 +947,8 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
 
             if self.parallelism_context.dp_replicate_enabled:
                 # All-reduce HSDP replicas only with each call's final accumulated gradient.
+                # TODO: a step of several calls reduces once per call, here and with deferral below.
+                # Once per step saves calls - 1 reductions, but needs to know the step's last call.
                 for model_part in self.model_parts:
                     fsdp_root = cast(FSDPModule, model_part)
                     fsdp_root.set_requires_all_reduce(is_last_accumulation_step)
@@ -1061,18 +1069,21 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         optimization update (clip, finiteness check, step) and advance its eager state.
         """
         if not self._step_started:
-            raise ValueError(
+            raise RuntimeError(
                 "optim_step needs a forward_backward call since the last optim_step: "
                 "the gradients are already divided by their loss-token count."
             )
+
         current_step = self.num_completed_steps + 1
         if hasattr(self, "checkpointer"):
             self.checkpointer.maybe_wait_for_staging()
-        # non_blocking: a pageable copy would wait for the whole backward before launching the update.
+
+        # non_blocking: a blocking copy would wait for the whole backward before launching the update.
         local_count = torch.tensor(self.local_loss_token_count, dtype=torch.int64).to(
             self.device, non_blocking=True
         )
         self.global_loss_token_count = self._sum_loss_token_count(local_count)
+
         # A step with no loss tokens has no loss gradients; dividing by 1 keeps the auxiliary-loss
         # gradients as they are. The update still runs, so AdamW's momentum and weight decay still
         # move the weights.
@@ -1082,9 +1093,11 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             if parameter.grad is not None:
                 gradient = dist_utils.get_local_tensor(parameter.grad)
                 gradients_by_device.setdefault(gradient.device, []).append(gradient)
+
         # CPU offload keeps gradients on the CPU, where a device divisor is rejected.
         for device, gradients in gradients_by_device.items():
             torch._foreach_div_(gradients, divisor.to(device))
+
         grad_norm = self.optim.step(
             self.loss,
             current_step=current_step,
@@ -1120,10 +1133,12 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 for microbatch in microbatch_group
             ]
         ).sum(dim=0)
-        # non_blocking: a pageable copy would wait for the previous step's update.
+
+        # non_blocking: a blocking copy would wait for the previous step's update.
         counts = local_counts.to(self.device, non_blocking=True)
-        # Only an auxiliary loss reads D. A model without one skips the all-reduce, so dense
-        # models run one collective per step (optim_step's), and get this rank's ratio.
+
+        # Only an auxiliary loss reads the denominators. A model without one skips the all-reduce
+        # (one collective per step, in optim_step) and gets this rank's ratio.
         if (
             self.parallelism_context.dp_enabled
             and next(self.model_config.traverse(AuxLoss.Config), None) is not None
@@ -1131,7 +1146,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             counts = dist_utils.dist_sum_tensor(
                 counts, self.parallelism_context.get_mesh("dp")
             )
-        return aux_loss_denominators(counts[1:], counts[0])
+        return aux_loss.aux_loss_denominators(counts[1:], counts[0])
 
     def _sum_loss_token_count(self, loss_token_count: torch.Tensor) -> torch.Tensor:
         """Sum this rank's loss-token count over the ranks whose gradients the step sums."""

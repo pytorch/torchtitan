@@ -1125,7 +1125,8 @@ class Controller(Configurable):
             window_size=window_size,
         )
 
-        # training_batch_queue
+        # training_batch_queue: one TrainerStepBatch per item. A streamed step is several items;
+        # its last has ends_step=True.
         training_batch_queue: asyncio.Queue[
             TrainerStepBatch | Exception | None
         ] = asyncio.Queue(maxsize=1)
@@ -1485,6 +1486,7 @@ class Controller(Configurable):
                 forward_backward_tasks: list[
                     asyncio.Task[tuple[dict[str, float], tuple[float, float]]]
                 ] = []
+
                 # A failed call cancels the wait for the next batch and the other calls, then raises.
                 async with asyncio.TaskGroup() as forward_backward_calls:
                     while not step_batches or not step_batches[-1].ends_step:
@@ -1501,9 +1503,11 @@ class Controller(Configurable):
                             # trainer may still be computing meanwhile; its own wait is computed below.
                             with sl.log_trace_span("wait_for_training_batch"):
                                 packed = await training_batch_queue.get()
+
                         # Shutdown (None) or a failed pull, raised once the step's calls end.
                         if packed is None or isinstance(packed, Exception):
                             break
+
                         if packed.ends_step:
                             # Policy age is computed HERE, at consumption time, against the live trainer version, so
                             # it is faithful to what this step trains on -- not the version when the batch was packed.
@@ -1522,11 +1526,9 @@ class Controller(Configurable):
                             # arrive. Calls finish in order, so wait for the one before the last.
                             # asyncio.wait returns without raising, so the group raises a failed call once.
                             await asyncio.wait([forward_backward_tasks[-2]])
-                        # The auxiliary losses divide by R / N, the routed tokens per loss token of the
-                        # step's batches sent so far, this one included. Exact for the step's last call.
-                        # An estimate for earlier calls, which can't see the step's later batches: with
-                        # long prompts and short responses (R / N about 5), the step's total auxiliary
-                        # weight can be 0.78-1.23 instead of 1.
+
+                        # R / N (routed tokens per loss token) of the step's batches sent so far, this one
+                        # included: exact for the step's last call, an estimate for earlier ones (`aux_loss.py`).
                         sent_batches = [*step_batches, packed]
                         call_aux_loss_denominators = aux_loss_denominators(
                             sum(batch.routing_token_counts for batch in sent_batches),
@@ -1534,6 +1536,7 @@ class Controller(Configurable):
                                 sum(batch.num_loss_tokens for batch in sent_batches)
                             ),
                         )
+
                         # TODO: the step's first call's first read is never hidden (~0.5 GB/s per rank, 4 ranks
                         # over TCP). Sending its RDMAMicrobatches during the previous optim_step would hide it.
                         sent_s = time.perf_counter()
