@@ -17,15 +17,17 @@ __all__ = ["BatchInvariantFlexTransform"]
 class BatchInvariantFlexTransform(ModelConfigTransform):
     """Pin FlexAttention kernel options for batch-invariant mode.
 
-    Sets fixed BLOCK_M/BLOCK_N=16 and BACKEND=TRITON on all
+    Sets fixed BLOCK_M=16, BLOCK_N=64 and BACKEND=TRITON on all
     FlexInnerAttention layers.
 
     BACKEND=TRITON avoids the flex_decode kernel.
     """
 
-    # The Triton BLOCK_N tile size must be pinned for stable numerics.
+    # The Triton tile sizes must be pinned for stable numerics. They also match vLLM's
+    # flex backend, so the RL generator matches the trainer bitwise: vLLM tiles queries
+    # by 16 and keys by its KV cache block size, 64 by default.
     _BLOCK_M = 16
-    _BLOCK_N = 16
+    _BLOCK_N = 64
 
     def transform(self, model: Module.Config) -> Module.Config:
         for _, config, _, _ in model.traverse(FlexInnerAttention.Config):
