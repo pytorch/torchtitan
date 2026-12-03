@@ -20,6 +20,7 @@ import pytest
 import torch
 from monarch.actor import ActorError
 from torchtitan.rl.actors.monarch.system import MonarchActorSystem
+from torchtitan.rl.actors.system import GeneratorIncarnation
 from torchtitan.rl.controller.controller import Controller, ValidationConfig
 from torchtitan.rl.controller.generator_fault_tolerance import GeneratorFaultTolerance
 from torchtitan.rl.controller.metrics import (
@@ -140,6 +141,15 @@ def test_min_healthy_generators_out_of_range_or_with_torchstore_raises(
         dataclasses.replace(
             config, generator_fault_tolerance=fault_tolerance, **overrides
         )
+
+
+def test_restarts_with_every_generator_required_raise() -> None:
+    config = _controller_config_with_groups(num_groups=16, group_size=8)
+    fault_tolerance = GeneratorFaultTolerance.Config(
+        min_healthy_generators=config.num_generators, max_restarts_per_generator=1
+    )
+    with pytest.raises(ValueError, match="needs min_healthy_generators below"):
+        dataclasses.replace(config, generator_fault_tolerance=fault_tolerance)
 
 
 def test_rollout_loop_keeps_the_metrics_a_worker_sent_with_its_group() -> None:
@@ -1000,14 +1010,14 @@ def test_run_fails_when_the_generator_task_returns() -> None:
 def test_run_stops_each_generator_that_leaves_routing_without_waiting_for_earlier_stops(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    failed_generators: asyncio.Queue[int] = asyncio.Queue()
-    failed_generators.put_nowait(1)
-    failed_generators.put_nowait(2)
-    stopped: list[int] = []
+    failed_generators: asyncio.Queue[GeneratorIncarnation] = asyncio.Queue()
+    failed_generators.put_nowait(GeneratorIncarnation(1, 0))
+    failed_generators.put_nowait(GeneratorIncarnation(2, 0))
+    stopped: list[GeneratorIncarnation] = []
     both_stops_started = asyncio.Event()
 
-    async def stop_generator(index: int) -> None:
-        stopped.append(index)
+    async def stop_generator(generator: GeneratorIncarnation) -> None:
+        stopped.append(generator)
         if len(stopped) == 2:
             both_stops_started.set()
         await asyncio.Event().wait()  # Neither stop ends.
@@ -1027,15 +1037,15 @@ def test_run_stops_each_generator_that_leaves_routing_without_waiting_for_earlie
             stop_generator=stop_generator,
         )
 
-    assert stopped == [1, 2]
+    assert stopped == [GeneratorIncarnation(1, 0), GeneratorIncarnation(2, 0)]
     assert "Stopping generator 2, which left routing" in caplog.text
 
 
 def test_run_fails_when_a_generator_stop_fails() -> None:
-    failed_generators: asyncio.Queue[int] = asyncio.Queue()
-    failed_generators.put_nowait(1)
+    failed_generators: asyncio.Queue[GeneratorIncarnation] = asyncio.Queue()
+    failed_generators.put_nowait(GeneratorIncarnation(1, 0))
 
-    async def stop_generator(index: int) -> None:
+    async def stop_generator(generator: GeneratorIncarnation) -> None:
         raise RuntimeError("stop failed")
 
     with pytest.raises(ExceptionGroup) as raised:

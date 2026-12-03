@@ -109,7 +109,7 @@ def build_rl_test_list() -> list[IntegrationTestDefinition]:
         ),
         _rl_test(
             configs=[rl_grpo_generator_fault_tolerance],
-            test_descr="RL GRPO generator processes killed mid-rollout and mid-pull",
+            test_descr="RL GRPO generator processes killed mid-rollout and mid-pull and restarted",
             test_name="rl_grpo_generator_fault_tolerance",
             ngpu=8,
         ),

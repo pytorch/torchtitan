@@ -474,6 +474,15 @@ class Controller(Configurable):
                         "generator_fault_tolerance.min_healthy_generators must be between 1 and "
                         f"num_generators ({self.num_generators}), got {min_healthy_generators}"
                     )
+                if (
+                    fault_tolerance.max_restarts_per_generator > 0
+                    and min_healthy_generators == self.num_generators
+                ):
+                    raise ValueError(
+                        "generator_fault_tolerance.max_restarts_per_generator needs min_healthy_generators "
+                        f"below num_generators ({self.num_generators}): with every generator required, the "
+                        "first failure fails the run before a restart"
+                    )
                 if self.model_state_dict_transport is None:
                     raise ValueError(
                         "generator_fault_tolerance requires model_state_dict_transport. A TorchStore read "
@@ -1661,7 +1670,7 @@ class Controller(Configurable):
     async def _pull_model_state_dict(
         self, version: int, *, admit_next_groups: bool
     ) -> float:
-        """Load policy `version` into every healthy generator, admit the next rollout groups if
+        """Load policy `version` into every generator not dead, admit the next rollout groups if
         `admit_next_groups`, then stop each generator whose pull failed. Returns the pull's wall time in seconds."""
         with sl.log_trace_span("generator_pull_model_state_dict"):
             start = time.perf_counter()
@@ -1682,6 +1691,6 @@ class Controller(Configurable):
         # Stop the generators whose pull failed last, so admission doesn't wait for them, but before returning:
         # they may still read the staging buffer, which the next push rewrites once this returns.
         await asyncio.gather(
-            *(self.actor_system.stop_generator(index) for index in failed)
+            *(self.actor_system.stop_generator(generator) for generator in failed)
         )
         return pull_s

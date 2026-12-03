@@ -23,20 +23,39 @@ from torchtitan.rl.generator.vllm.engine import VLLMEngine
 from torchtitan_recipes.tests.rl.alphabet_sort import rl_grpo_fsdp2_gen_tp2_no_compile
 
 
+# Generator 2 checks at the pull after the last step that generator 0's restart has rejoined.
+_RESTART_DEADLINE_LOAD = 251
+
+
 class _GeneratorKillVLLMEngine(VLLMEngine):
-    """SIGKILLs TP rank 1 of generator 0 in its first engine step once policy version 1 is loaded,
-    and of generator 1 while it loads policy version 2."""
+    """SIGKILLs TP rank 1 of generator 0 mid-rollout, of generator 1 mid-pull once generator 0's restart
+    has loaded the weights, and of generator 2 at the deadline if the restart never did."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(VLLMEngine.Config):
         pass
 
     def __init__(
-        self, config: Config, *, rank: int, generator_name: str, **kwargs: Any
+        self,
+        config: Config,
+        *,
+        rank: int,
+        generator_name: str,
+        output_dir: str,
+        **kwargs: Any,
     ):
-        super().__init__(config, rank=rank, generator_name=generator_name, **kwargs)
+        super().__init__(
+            config,
+            rank=rank,
+            generator_name=generator_name,
+            output_dir=output_dir,
+            **kwargs,
+        )
         self._dies_in_step = rank == 1 and generator_name == "generator_0"
         self._dies_in_load = rank == 1 and generator_name == "generator_1"
+        self._marks_restart = rank == 0 and generator_name == "generator_0_r1"
+        self._checks_restart = rank == 1 and generator_name == "generator_2"
+        self._restart_mark = os.path.join(output_dir, "generator_0_rejoined")
         self._num_loads = 0
 
     def step(self) -> list[FinishedRequest]:
@@ -49,13 +68,22 @@ class _GeneratorKillVLLMEngine(VLLMEngine):
         self, fetch: Callable[[dict[str, torch.Tensor]], Iterable[str]]
     ) -> None:
         self._num_loads += 1
-        if self._dies_in_load and self._num_loads == 3:
+        rejoined = os.path.exists(self._restart_mark)
+        # With two of the three generators required, generator 2 dying fails the run, which it does
+        # if generator 0's restart has not rejoined by the deadline.
+        if (self._dies_in_load and rejoined) or (
+            self._checks_restart
+            and self._num_loads == _RESTART_DEADLINE_LOAD
+            and not rejoined
+        ):
             os.kill(os.getpid(), signal.SIGKILL)
         super().load_model_state_dict(fetch)
+        if self._marks_restart and self._num_loads == 1:
+            open(self._restart_mark, "w").close()
 
 
 def rl_grpo_generator_fault_tolerance() -> Controller.Config:
-    """Three TP=2 generators, of which two lose a process mid-run while training goes on with one."""
+    """Three TP=2 generators, two of them required, of which two lose a process and restart in place."""
     config = rl_grpo_fsdp2_gen_tp2_no_compile()
     engine = config.generator.engine
     config.generator.engine = _GeneratorKillVLLMEngine.Config(
@@ -65,11 +93,11 @@ def rl_grpo_generator_fault_tolerance() -> Controller.Config:
         }
     )
     config.generator_fault_tolerance = GeneratorFaultTolerance.Config(
-        min_healthy_generators=1
+        min_healthy_generators=2, max_restarts_per_generator=1
     )
-    # Steps take under 1s, so 100 of them outlast Monarch reporting the dead processes, 30s after
-    # they stop answering, by about a minute.
-    config.async_loop.num_training_steps = 100
+    # Steps take under 1s and a restart rejoins within about 100s of its kill, so the deadline, the
+    # last pull, comes more than twice that late.
+    config.async_loop.num_training_steps = _RESTART_DEADLINE_LOAD - 1
     # Skip validation and save only after the last step, so the steps keep that pace.
     config.async_loop.validation = ValidationConfig(steps=0)
     config.trainer.checkpointer.interval = config.async_loop.num_training_steps
