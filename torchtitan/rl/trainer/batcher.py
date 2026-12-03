@@ -14,6 +14,7 @@ import heapq
 import itertools
 import logging
 import math
+import socket
 from collections import deque
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -400,6 +401,8 @@ class Batcher(Configurable):
         self._vision_processor = (
             None if vision_processor is None else vision_processor.build()
         )
+
+        logger.info("The batcher runs on host %s", socket.gethostname())
 
     def _record_untrainable_groups(self, *, group_is_trainable: bool) -> None:
         """Fail when consecutive groups cannot contribute one training sample.
