@@ -36,12 +36,10 @@ class NCCLProcessGroupOptions(ProcessGroupOptions):
     False gives it its own channels and buffers (DistMuon's capped transport
     groups). None: NCCL's choice."""
 
-    def __post_init__(self) -> None:
-        if not dist.is_nccl_available():
-            raise ValueError("NCCLProcessGroupOptions requires PyTorch built with NCCL")
-
     @property
     def backend_override(self) -> tuple[str, dist.ProcessGroupNCCL.Options]:
+        if not dist.is_nccl_available():
+            raise ValueError("NCCLProcessGroupOptions requires PyTorch built with NCCL")
         options = dist.ProcessGroupNCCL.Options()
         if self.min_ctas is not None:
             options.config.min_ctas = self.min_ctas

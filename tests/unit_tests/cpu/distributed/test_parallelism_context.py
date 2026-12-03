@@ -125,8 +125,8 @@ class TestParallelismContextValidation(unittest.TestCase):
     @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
     def test_validation_process_group_options(self):
         """Process-group options that would reach no process group raise: a name
-        that is neither a mesh axis nor dp_shard_cp (a typo), and dp_shard_cp
-        without CP, where FSDP shards over dp_shard alone."""
+        that is not a mesh axis name (a typo), and dp_shard_cp without CP, where
+        FSDP shards over dp_shard alone."""
         degrees = dict(dp_replicate=1, tp=1, pp=1, ep=1, enable_sequence_parallel=False)
         with self.assertRaisesRegex(ValueError, r"unknown mesh axes \['dp-shard'\]"):
             ParallelismContext(

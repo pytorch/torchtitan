@@ -67,13 +67,7 @@ class MeshAxisName(StrEnum):
     PP = "pp"
     EP = "ep"
     EDP_SHARD = "edp_shard"
-
-
-# Under context parallelism ``fully_shard`` shards over the flattened
-# ("dp_shard", "cp") mesh, which it creates as ``"_".join(axis names)`` and
-# reuses when a flattened mesh of that name already exists. Process-group
-# options under this name are applied by flattening it here first.
-_FSDP_CP_SHARD_GROUP = "dp_shard_cp"
+    DP_SHARD_CP = "dp_shard_cp"
 
 
 @dataclass(frozen=True)
@@ -202,17 +196,17 @@ class ParallelismContext:
         self._validate()
 
     def _validate(self):
-        valid_names = [axis.value for axis in MeshAxisName] + [_FSDP_CP_SHARD_GROUP]
+        valid_names = [axis.value for axis in MeshAxisName]
         unknown = sorted(set(self.process_group_options) - set(valid_names))
         if unknown:
             raise ValueError(
                 f"Process-group options for unknown mesh axes {unknown}; "
                 f"valid names are {valid_names}"
             )
-        if _FSDP_CP_SHARD_GROUP in self.process_group_options and self.cp == 1:
+        if MeshAxisName.DP_SHARD_CP in self.process_group_options and self.cp == 1:
             raise ValueError(
-                f"Process-group options for '{_FSDP_CP_SHARD_GROUP}' need context "
-                "parallelism; without it FSDP shards over 'dp_shard'"
+                f"Process-group options for '{MeshAxisName.DP_SHARD_CP}' need "
+                "context parallelism; without it FSDP shards over 'dp_shard'"
             )
         dp_replicate, dp_shard, cp, tp, pp, ep = (
             self.dp_replicate,
@@ -353,11 +347,11 @@ class ParallelismContext:
             ("pp", "dp_replicate", "dp_shard", "cp", "tp"),
             (self.pp, self.dp_replicate, self.dp_shard, self.cp, self.tp),
         )
-        if _FSDP_CP_SHARD_GROUP in self.process_group_options:
+        if MeshAxisName.DP_SHARD_CP in self.process_group_options:
             full_dense_mesh_for_fsdp["dp_shard", "cp"]._flatten(
-                _FSDP_CP_SHARD_GROUP,
+                MeshAxisName.DP_SHARD_CP.value,
                 backend_override=self.process_group_options[
-                    _FSDP_CP_SHARD_GROUP
+                    MeshAxisName.DP_SHARD_CP
                 ].backend_override,
             )
         full_dense_mesh_for_fwdbwd = unflatten_mesh(
