@@ -107,19 +107,21 @@ def _local_tensor(tensor: torch.Tensor) -> torch.Tensor:
 def _hash_tensor(tensor: torch.Tensor) -> torch.Tensor:
     """Return a lightweight device-side digest for replay comparison.
 
-    The hash is order-insensitive and can therefore collide for tensor
-    permutations, including permutations of real and imaginary components.
+    The current hash is order-insensitive and can therefore collide for tensor
+    permutations. Complex tensors are viewed as real components and inherit the
+    same limitation across their real and imaginary values. This hash is used
+    because it is simple to apply across tensors and fast enough for replay.
     """
     local = _local_tensor(tensor).detach()
     if local.numel() == 0:
         return torch.zeros((), dtype=torch.int64, device=local.device)
     if local.layout == torch.sparse_coo:
         # TODO: Use torch.hash_tensor directly when it supports torch.sparse_coo.
-        # See https://github.com/pytorch/torchtitan/issues/6411#issuecomment-7211713912.
+        # See https://github.com/pytorch/pytorch/issues/207685
         coalesced = local.coalesce()
         index_digest = _hash_tensor(coalesced.indices())
         value_digest = _hash_tensor(coalesced.values())
-        # Scale the index digest to keep equal digests from canceling.
+        # The 64-bit FNV prime gives the index and value digests different weights.
         return index_digest * 0x100000001B3 + value_digest
     if local.is_complex():
         # for RoPE caches
