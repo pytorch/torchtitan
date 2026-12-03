@@ -10,7 +10,12 @@ import unittest
 import torch
 
 from torchtitan.distributed.local_compile import LocalCompileConfig
-from torchtitan.models.common.rope import ComplexRoPE, CosSinRoPE
+from torchtitan.models.common.rope import (
+    ComplexRoPE,
+    ComplexVisionRoPE,
+    CosSinRoPE,
+    CosSinVisionRoPE,
+)
 from torchtitan.models.qwen3_5.rope import MRoPE
 
 
@@ -366,6 +371,99 @@ class TestComplexRoPELocalCompile(unittest.TestCase):
             strict=True,
         ):
             torch.testing.assert_close(out, ref)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+class TestVisionRoPELocalCompile(unittest.TestCase):
+    def tearDown(self):
+        LocalCompileConfig().apply()
+        torch._dynamo.reset()
+
+    def _vision_rope_cases(self):
+        return (
+            (
+                "cossin",
+                CosSinVisionRoPE.Config(dim=72, max_context_length=64),
+                True,
+            ),
+            (
+                "complex_interleaved",
+                ComplexVisionRoPE.Config(
+                    dim=72, max_context_length=64, pair_layout="interleaved"
+                ),
+                False,
+            ),
+            (
+                "complex_concatenated",
+                ComplexVisionRoPE.Config(
+                    dim=72, max_context_length=64, pair_layout="concatenated"
+                ),
+                False,
+            ),
+        )
+
+    def _run_fwd_bwd(self, rope, query, key, positions, grad_query, grad_key):
+        query_leaf = query.detach().clone().requires_grad_()
+        key_leaf = key.detach().clone().requires_grad_()
+        outputs = rope(query_leaf, key_leaf, positions)
+        grads = torch.autograd.grad(
+            outputs, (query_leaf, key_leaf), (grad_query, grad_key)
+        )
+        return (*outputs, *grads)
+
+    def test_forward_and_backward_match_eager(self):
+        torch.manual_seed(42)
+        query = torch.randn(64, 8, 72, device="cuda", dtype=torch.bfloat16)
+        key = torch.randn(64, 8, 72, device="cuda", dtype=torch.bfloat16)
+        positions = torch.randint(0, 32, (64, 2), device="cuda")
+        grad_query = torch.randn_like(query)
+        grad_key = torch.randn_like(key)
+
+        for name, config, exact in self._vision_rope_cases():
+            with self.subTest(variant=name):
+                torch._dynamo.reset()
+                rope = config.build().cuda()
+                LocalCompileConfig().apply()
+                eager = self._run_fwd_bwd(
+                    rope, query, key, positions, grad_query, grad_key
+                )
+                LocalCompileConfig(regions=["vision_rope"]).apply()
+                compiled = self._run_fwd_bwd(
+                    rope, query, key, positions, grad_query, grad_key
+                )
+                tol = {"rtol": 0, "atol": 0} if exact else {}
+                for got, expected in zip(compiled, eager, strict=True):
+                    torch.testing.assert_close(got, expected, **tol)
+
+    def test_forward_and_backward_are_batch_invariant(self):
+        torch.manual_seed(42)
+        query = torch.randn(64, 8, 72, device="cuda", dtype=torch.bfloat16)
+        key = torch.randn(64, 8, 72, device="cuda", dtype=torch.bfloat16)
+        positions = torch.randint(0, 32, (64, 2), device="cuda")
+        grad_query = torch.randn_like(query)
+        grad_key = torch.randn_like(key)
+
+        for name, config, _ in self._vision_rope_cases():
+            with self.subTest(variant=name):
+                torch._dynamo.reset()
+                LocalCompileConfig(regions=["vision_rope"]).apply()
+                rope = config.build().cuda()
+                full = self._run_fwd_bwd(
+                    rope, query, key, positions, grad_query, grad_key
+                )
+                first, second = (
+                    self._run_fwd_bwd(rope, *inputs)
+                    for inputs in zip(
+                        query.chunk(2),
+                        key.chunk(2),
+                        positions.chunk(2),
+                        grad_query.chunk(2),
+                        grad_key.chunk(2),
+                        strict=True,
+                    )
+                )
+                for whole, *parts in zip(full, first, second, strict=True):
+                    self.assertTrue(torch.equal(whole, torch.cat(parts)))
 
 
 if __name__ == "__main__":

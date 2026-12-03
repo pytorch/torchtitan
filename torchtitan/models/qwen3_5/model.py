@@ -330,6 +330,7 @@ class Qwen35Model(Decoder):
                     "attn_output_gate",
                     "gdn_gate",
                     "moe_aux_loss",
+                    "vision_rope",
                 ]
             )
         )

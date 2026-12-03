@@ -244,6 +244,7 @@ class KimiK3Model(Decoder):
                     "indexer_teacher",
                     "sparse_indexer_scores",
                     "indexer_loss",
+                    "vision_rope",
                 ]
             )
         )

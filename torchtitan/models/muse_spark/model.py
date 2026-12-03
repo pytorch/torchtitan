@@ -513,6 +513,7 @@ class MuseSparkModel(Decoder):
                     "muse_spark_logit_postprocess",
                     "muse_spark_residual",
                     "muse_spark_rmsnorm",
+                    "vision_rope",
                 ]
             )
         )

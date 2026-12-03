@@ -234,6 +234,7 @@ class Qwen38FlashNextModel(Qwen35Model):
                     "ple_gate",
                     "ple_conv",
                     "moe_aux_loss",
+                    "vision_rope",
                 ]
             )
         )
