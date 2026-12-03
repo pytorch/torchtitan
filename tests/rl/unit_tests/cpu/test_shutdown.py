@@ -285,11 +285,14 @@ def _trainer(actor) -> TrainerHandle:
 
 def _actor_system(*mesh_names, events, batcher_mesh_name=None) -> MonarchActorSystem:
     """A Monarch actor system holding stub meshes: the router's, the trainer's, then
-    one per generator; and the batcher's if named."""
+    one per generator, each stopped by its owner; and the batcher's if named."""
     actor_system = MonarchActorSystem(MonarchActorSystem.Config())
     meshes = [_StubMesh(name, events) for name in mesh_names]
     actor_system._router_mesh, actor_system._trainer_mesh = meshes[0], meshes[1]
-    actor_system._generator_meshes = meshes[2:]
+    actor_system._generator_owners = [
+        SimpleNamespace(stop_procs=SimpleNamespace(call_one=mesh.stop))
+        for mesh in meshes[2:]
+    ]
     if batcher_mesh_name is not None:
         actor_system._batcher_mesh = _StubMesh(batcher_mesh_name, events)
     return actor_system
@@ -458,7 +461,7 @@ def test_a_second_stop_and_close_wait_for_a_generator_stop_whose_first_caller_wa
             await stop_may_end.wait()
             events.append("mesh.stop[generator] ended")
 
-        actor_system._generator_meshes[0].stop = slow_stop
+        actor_system._generator_owners[0].stop_procs.call_one = slow_stop
 
         async def record_return(name, stopping):
             await stopping
@@ -502,6 +505,10 @@ class _FakeHostMesh:
         self.visible_devices.append(bootstrap_command[get_visible_devices_env_var()])
 
 
+def _visible_devices(placement: provisioning.RolePlacement) -> str:
+    return placement.env[get_visible_devices_env_var()]
+
+
 @pytest.fixture
 def bootstrap_cmd_returns_env(monkeypatch):
     """`default_bootstrap_cmd().with_env(env)` returns `env`, so `_FakeHostMesh` can read it."""
@@ -518,7 +525,7 @@ def test_spawn_proc_mesh_gives_roles_sharing_a_host_mesh_disjoint_gpus(
     """Roles on one host mesh get disjoint GPUs; another host mesh starts at GPU 0."""
     mesh_a, mesh_b = _FakeHostMesh(), _FakeHostMesh()
 
-    provisioning.spawn_proc_mesh(
+    _, generators = provisioning.spawn_proc_mesh(
         trainer_world_size=2,
         per_generator_world_size=1,
         host_meshes=provisioning.HostMeshes(
@@ -529,8 +536,15 @@ def test_spawn_proc_mesh_gives_roles_sharing_a_host_mesh_disjoint_gpus(
         num_generators=6,
     )
 
-    assert mesh_a.visible_devices == ["0,1", "2", "3"]
-    assert mesh_b.visible_devices == ["0", "1", "2", "3"]
+    assert mesh_a.visible_devices == ["0,1"]
+    assert [(g.host_mesh, _visible_devices(g)) for g in generators] == [
+        (mesh_a, "2"),
+        (mesh_a, "3"),
+        (mesh_b, "0"),
+        (mesh_b, "1"),
+        (mesh_b, "2"),
+        (mesh_b, "3"),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -554,11 +568,11 @@ def test_spawn_proc_mesh_on_this_host_follows_the_visible_devices_mask(
     else:
         monkeypatch.setenv(get_visible_devices_env_var(), visible)
 
-    provisioning.spawn_proc_mesh(
+    _, generators = provisioning.spawn_proc_mesh(
         trainer_world_size=2, per_generator_world_size=1, num_generators=2
     )
 
-    assert host.visible_devices == expected
+    assert [*host.visible_devices, *map(_visible_devices, generators)] == expected
 
 
 @pytest.mark.parametrize(
@@ -672,9 +686,7 @@ def test_the_close_endpoint_reaches_each_worker_process(tmp_path):
 
 
 def test_monarch_actor_system_provisions_every_role_before_spawning(monkeypatch):
-    """`provision` spawns the GPU meshes on the launcher's hosts, then the router's and
-    the batcher's procs, then sets up torch elastic on each GPU mesh, before any actor
-    is spawned."""
+    """`provision` spawns the trainer's mesh, an owner per generator and the CPU procs, then sets up torch elastic."""
     events: list[str] = []
 
     def spawn_proc_mesh(trainer_world_size, per_generator_world_size, **kwargs):
@@ -683,12 +695,18 @@ def test_monarch_actor_system_provisions_every_role_before_spawning(monkeypatch)
             f"{kwargs['num_generators']}x{per_generator_world_size} "
             f"on {kwargs['host_meshes']}"
         )
-        return "trainer_mesh", ["generator_mesh_0", "generator_mesh_1"]
+        return "trainer_mesh", ["placement_0", "placement_1"]
 
     async def setup_torch_elastic_env(mesh):
         events.append(f"torch elastic {mesh}")
 
+    def spawn_owner(name, actor_class, placement):
+        events.append(f"{name} on {placement}")
+
     monkeypatch.setattr(monarch_system, "spawn_proc_mesh", spawn_proc_mesh)
+    monkeypatch.setattr(
+        monarch_system, "this_proc", lambda: SimpleNamespace(spawn=spawn_owner)
+    )
     monkeypatch.setattr(
         monarch_system,
         "spawn_cpu_procs",
@@ -709,11 +727,11 @@ def test_monarch_actor_system_provisions_every_role_before_spawning(monkeypatch)
 
     assert events == [
         "gpu meshes 2+2x2 on host_meshes",
+        "generator_0_owner on placement_0",
+        "generator_1_owner on placement_1",
         "cpu procs 1",
         "cpu procs 1",
         "torch elastic trainer_mesh",
-        "torch elastic generator_mesh_0",
-        "torch elastic generator_mesh_1",
     ]
 
 
