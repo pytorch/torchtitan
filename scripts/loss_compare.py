@@ -251,8 +251,8 @@ def validate_arguments(
     """Validate command line arguments.
 
     Returns:
-        True if baseline-only mode (all settings identical with import_result),
-        False otherwise.
+        True when exporting baseline metrics, or when comparing identical
+        settings against imported metrics with --assert-equal. False otherwise.
     """
     # Validate export-result and import-result are mutually exclusive
     if export_result and import_result:
