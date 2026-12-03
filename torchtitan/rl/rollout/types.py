@@ -191,10 +191,10 @@ class GenerateFn(Protocol):
 
 
 class ReleaseSessionFn(Protocol):
-    """Tell the generator side that a routing session makes no more calls.
+    """Tell the generator side that a routing session makes no more model calls.
 
-    The Rollouter calls this once per rollout, after its last turn, so a router can drop the
-    session's affinity.
+    Called once per routing session, after its last call, so the generator side can release the
+    session's resources, e.g. its KV cache. Never raises: a failed release is logged.
     """
 
     async def __call__(self, *, routing_session_id: str) -> None:
