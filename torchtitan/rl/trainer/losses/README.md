@@ -59,8 +59,7 @@ Requirements and limits:
   the batcher's row check.
 - Transport costs 8 * k bytes per generated token (k int32 ids and k fp32 logprobs).
 - Trainer cost: the top-k logprobs come from the label's logprob and k + 1 gathered logits
-  (`compute_topk_logprobs`; batch-invariant mode uses a full-vocabulary log-softmax instead,
-  as vLLM does). For one loss chunk of 4,096 tokens and a 151,936-token vocabulary
+  (`compute_topk_logprobs`). For one loss chunk of 4,096 tokens and a 151,936-token vocabulary
   on one GB300 without TP, with the compiled loss region the recipes use, score centering
   (k = 32) raises the loss's peak memory from 1.16 to 2.32 GiB (about one more bf16
   `[T, V_local]`) and its forward + backward from 2.1 to 2.7 ms (eager: 9.27 GiB either way,

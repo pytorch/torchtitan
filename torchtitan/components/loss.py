@@ -617,11 +617,9 @@ def compute_topk_logprobs(
     TP all-reduce of the gathered logits, whose owner shard contributes each logit and the
     others 0, so the result is exact and identical on every rank.
 
-    Batch-invariant mode instead gathers ``log_softmax(logits / temperature)`` over the
-    full vocabulary and ignores ``labels`` and ``label_logprobs``. vLLM's V2 sampler scores
-    its top-k that way, and the formula above rounds differently in the last bit for
-    about 15% of entries. The generators' batch-invariant logprob hooks call this function,
-    so the trainer's and every generator's top-k logprobs match bitwise.
+    In batch-invariant mode the generators' logprob hooks call this function with their
+    sampled tokens and logprobs, which equal the trainer's bitwise, so the trainer's and every
+    generator's top-k logprobs match bitwise.
 
     Example:
 
@@ -633,17 +631,6 @@ def compute_topk_logprobs(
         raise ValueError(
             "global_vocab_size is required for vocab-parallel top-k logprobs"
         )
-    if is_in_batch_invariant_mode():
-        # The same division as compute_logprobs. Batch-invariant mode is for debugging, so
-        # the fp32 [T, V] log_softmax it saves for backward doesn't matter.
-        logits = logits / temperature.unsqueeze(-1).expand_as(logits)
-        if vocab_parallel_group is not None:
-            # dst=I, as in compute_logprobs: backward slices the grad back to this rank's
-            # shard.
-            logits = spmd.redistribute(
-                logits, vocab_parallel_group, src=spmd.S(-1), dst=spmd.I
-            )
-        return torch.log_softmax(logits.float(), dim=-1).gather(-1, token_ids.long())
     # Ignored labels (loss-masked positions) gather a placeholder column; callers mask
     # those rows.
     token_ids = torch.cat([labels.clamp_min(0).unsqueeze(-1), token_ids], dim=-1).long()
