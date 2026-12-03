@@ -186,6 +186,9 @@ class Trainer(Configurable):
             self.dp_rank = 0
         # Batches read over RDMA so far; the next batch's `batch_index` must equal it.
         self._num_rdma_batches_read = 0
+        # forward_backward calls run their engine work and metric collectives one at a time,
+        # in arrival order (asyncio.Lock wakes waiters first in, first out).
+        self._forward_backward_lock = asyncio.Lock()
         # This step's totals over its forward_backward calls; optim_step resets them.
         self._step_forward_backward_s = 0.0
         self._step_num_tokens_per_dp_rank = 0
@@ -300,9 +303,6 @@ class Trainer(Configurable):
             f"policy_version={self.policy_version}"
         )
         engine = self.engine
-        # No await below: a call queued behind this one starts only after this one returns,
-        # so calls run one at a time, in arrival order.
-        forward_backward_start = time.perf_counter()
         microbatches = [
             microbatch for group in microbatch_groups for microbatch in group
         ]
@@ -328,10 +328,13 @@ class Trainer(Configurable):
                         f"{identity}, expected {expected}."
                     )
             self._num_rdma_batches_read += 1
+
         # With graphs, the engine replays the step's first call as one graph, so that call needs
         # the same group count every step. Packing changes a step's group count, so the step's
         # first group goes in its own call. That adds a gradient reduction per step only under
         # HSDP or deferred reduction, which reduce once per call.
+        # `step_started` is False only for the step's first call. That call arrives after `optim_step`, takes the
+        # free lock and runs its engine call before its first await, so a later call of the step reads True.
         if (
             len(microbatch_groups) > 1
             and engine.uses_forward_backward_accelerator_graphs
@@ -340,81 +343,107 @@ class Trainer(Configurable):
             engine_calls = [microbatch_groups[:1], microbatch_groups[1:]]
         else:
             engine_calls = [microbatch_groups]
-        loss_metrics_by_group: list[list[dict[str, torch.Tensor]]] = []
-        for call_groups in engine_calls:
-            if uses_rdma:
-                # TODO: the cp * tp ranks of a DP replica read the same column. Read it once per
-                # replica and broadcast it, to cut the trainer's reads by cp * tp. Needs a
-                # per-replica group.
-                # The controller rejects RDMA with PP, so every group holds one microbatch.
-                # TODO: with stream_microbatches, each call's first read is not overlapped: a
-                # queued call starts reading only after the previous call returns. Start the
-                # reads when a call arrives.
-                # Made when its engine call starts, so a split call's two reads don't overlap.
-                prefetcher = RDMAMicrobatchPrefetcher(
+
+        # One per engine call. Their first reads start now, while the previous call may still run
+        # on the GPU. A split first call's two prefetchers share the link for their first reads.
+        # The controller rejects RDMA with PP, so every group holds one microbatch.
+        # TODO: the cp * tp ranks of a DP replica read the same column. Read it once per replica
+        # and broadcast it, to cut the trainer's reads by cp * tp. Needs a per-replica group.
+        prefetchers = (
+            [
+                RDMAMicrobatchPrefetcher(
                     [microbatch for group in call_groups for microbatch in group]
                 )
-                result = engine.forward_backward(
-                    microbatch_groups=prefetcher,
-                    aux_loss_denominators=aux_loss_denominators,
-                )
-                self._step_read_microbatches_s += prefetcher.read_s
-            else:
-                result = engine.forward_backward(
-                    microbatch_groups=[
-                        [microbatch.preprocess_images() for microbatch in group]
-                        for group in call_groups
-                    ],
-                    aux_loss_denominators=aux_loss_denominators,
-                )
-            loss_metrics_by_group += result.loss_metrics
-            self._step_num_flops += result.num_flops
-        if not engine.pp_has_last_stage:
-            # Ranks with the last stage wait for the GPU when they reduce the loss metrics below.
-            # Wait here too, so this call's busy time includes its GPU work.
-            torch.accelerator.current_stream(engine.device).synchronize()
-            self._step_forward_backward_s += (
-                time.perf_counter() - forward_backward_start
-            )
-            return None
-        microbatch_metrics: list[dict[str, float]] = []
-        # TODO: pick the cross-rank reduce with loss_metric_reduce_op, so /min keys take
-        # the min across ranks too (no RL loss emits /min today).
-        for group_metrics in loss_metrics_by_group:
-            for loss_metrics in group_metrics:
-                microbatch_metrics.append(
-                    self._reduce_forward_backward_metrics(
-                        sum_reduced_metrics={
-                            key: value
-                            for key, value in loss_metrics.items()
-                            if not key.endswith("/max")
-                        },
-                        max_reduced_metrics={
-                            key: value
-                            for key, value in loss_metrics.items()
-                            if key.endswith("/max")
-                        },
+                for call_groups in engine_calls
+            ]
+            if uses_rdma
+            else []
+        )
+
+        if not uses_rdma:
+            # Image files become pixel values now; RDMA prefetchers do it on their read thread.
+            engine_calls = [
+                [
+                    [microbatch.preprocess_images() for microbatch in group]
+                    for group in groups
+                ]
+                for groups in engine_calls
+            ]
+
+        try:
+            # One call at a time, so every rank issues its metric collectives in the same order.
+            async with self._forward_backward_lock:
+                # Busy time starts here: the wait for the lock is the previous call's busy time.
+                forward_backward_start = time.perf_counter()
+                loss_metrics_by_group: list[list[dict[str, torch.Tensor]]] = []
+                for call_inputs in prefetchers if uses_rdma else engine_calls:
+                    result = engine.forward_backward(
+                        microbatch_groups=call_inputs,
+                        aux_loss_denominators=aux_loss_denominators,
                     )
+                    loss_metrics_by_group += result.loss_metrics
+                    self._step_num_flops += result.num_flops
+                self._step_read_microbatches_s += sum(
+                    prefetcher.read_s for prefetcher in prefetchers
                 )
 
-        metrics = combine_microbatch_metrics(microbatch_metrics)
-        if uses_rdma:
-            # The slowest rank's read time this step so far, hidden or not (max over the loss mesh).
-            # Each call reports the step's running total, so the controller's max over the step's calls
-            # (`combine_microbatch_metrics`) is the step total.
-            read_microbatches_s = torch.tensor(
-                self._step_read_microbatches_s, device=engine.device
-            )
-            metrics.update(
-                self._reduce_forward_backward_metrics(
-                    sum_reduced_metrics={},
-                    max_reduced_metrics={
-                        "timing/trainer/read_microbatches/max": read_microbatches_s
-                    },
+                # Wait for the GPU off the event loop, so a queued call can check its microbatches
+                # and start its reads meanwhile. The loss metrics below need the GPU results anyway.
+                await asyncio.to_thread(
+                    torch.accelerator.current_stream(engine.device).synchronize
                 )
-            )
-        self._step_forward_backward_s += time.perf_counter() - forward_backward_start
-        return metrics
+
+                if not engine.pp_has_last_stage:
+                    # Ranks without the last stage compute no loss metrics.
+                    self._step_forward_backward_s += (
+                        time.perf_counter() - forward_backward_start
+                    )
+                    return None
+
+                microbatch_metrics: list[dict[str, float]] = []
+                # TODO: pick the cross-rank reduce with loss_metric_reduce_op, so /min keys take
+                # the min across ranks too (no RL loss emits /min today).
+                for group_metrics in loss_metrics_by_group:
+                    for loss_metrics in group_metrics:
+                        microbatch_metrics.append(
+                            self._reduce_forward_backward_metrics(
+                                sum_reduced_metrics={
+                                    key: value
+                                    for key, value in loss_metrics.items()
+                                    if not key.endswith("/max")
+                                },
+                                max_reduced_metrics={
+                                    key: value
+                                    for key, value in loss_metrics.items()
+                                    if key.endswith("/max")
+                                },
+                            )
+                        )
+
+                metrics = combine_microbatch_metrics(microbatch_metrics)
+                if uses_rdma:
+                    # The slowest rank's read time this step so far, hidden or not (max over the loss mesh).
+                    # Each call reports the step's running total, so the controller's max over the step's
+                    # calls (`combine_microbatch_metrics`) is the step total.
+                    read_microbatches_s = torch.tensor(
+                        self._step_read_microbatches_s, device=engine.device
+                    )
+                    metrics.update(
+                        self._reduce_forward_backward_metrics(
+                            sum_reduced_metrics={},
+                            max_reduced_metrics={
+                                "timing/trainer/read_microbatches/max": read_microbatches_s
+                            },
+                        )
+                    )
+                self._step_forward_backward_s += (
+                    time.perf_counter() - forward_backward_start
+                )
+                return metrics
+        finally:
+            for prefetcher in prefetchers:
+                # Cancels the reads of a call that failed before its engine read them all.
+                prefetcher.close()
 
     @sl.log_trace_span("optim_step")
     async def optim_step(
@@ -517,7 +546,8 @@ class Trainer(Configurable):
         - The TorchStore put runs in an `asyncio.to_thread` worker, so it
           doesn't block this actor's event loop.
         - The controller awaits this push before the next forward/backward,
-          which blocks this actor's event loop and would delay the push's reply.
+          which blocks this actor's event loop while it launches GPU work and
+          would delay the push's reply.
         - The controller awaits the generators' pull of this push before the
           next push overwrites the TorchStore key.
 
