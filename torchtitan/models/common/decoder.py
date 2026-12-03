@@ -334,10 +334,40 @@ class Decoder(BaseModel):
             # weight.
             assert self.tok_embeddings is not None and self.lm_head is not None
             self.tok_embeddings.weight = self.lm_head.weight
-        super().init_states(buffer_device=buffer_device)
-        # ``to_empty()`` and ``RoPE._init_self_buffers()`` give every layer its
-        # own cache again; point identical RoPEs back at one tensor.
-        self._tie_rope_caches()
+        # ``to_empty()`` gave every RoPE its own cache. Share them again so the
+        # copies are freed before init, and let each group build its cache once.
+        groups = self._rope_cache_groups()
+        for group in groups:
+            shared: list[torch.Tensor] = []
+            for rope in group:
+                rope.cache = group[0].cache
+                rope._init_shared_cache = shared
+        try:
+            super().init_states(buffer_device=buffer_device)
+        finally:
+            for group in groups:
+                for rope in group:
+                    rope._init_shared_cache = None
+
+    def _rope_cache_groups(self) -> list[list[RoPE]]:
+        """Group RoPE modules by type and config; each group can share one cache."""
+        groups: list[list[RoPE]] = []
+        for module in self.modules():
+            if not isinstance(module, RoPE):
+                continue
+            group = next(
+                (
+                    g
+                    for g in groups
+                    if type(g[0]) is type(module) and g[0].config == module.config
+                ),
+                None,
+            )
+            if group is None:
+                groups.append([module])
+            else:
+                group.append(module)
+        return groups
 
     def _tie_rope_caches(self) -> None:
         """Share one cache tensor across RoPE modules with equal configs.
@@ -351,27 +381,12 @@ class Decoder(BaseModel):
         ``model.to(...)``) gives every RoPE its own copy again. That costs
         memory but not correctness.
         """
-        # TODO: this lowers steady-state memory only. ``to_empty()`` and each
-        # ``RoPE._init_self_buffers()`` still materialize one cache per RoPE
-        # before they are tied here. If init-time peak memory becomes a problem,
-        # have ``_init_self_buffers`` reuse a cache already built for an equal
-        # config during the same ``init_states`` pass.
-        representatives: list[RoPE] = []
-        for module in self.modules():
-            if not isinstance(module, RoPE):
-                continue
-            rep = next(
-                (
-                    r
-                    for r in representatives
-                    if type(r) is type(module) and r.config == module.config
-                ),
-                None,
-            )
-            if rep is None:
-                representatives.append(module)
-            else:
-                module.cache = rep.cache
+        # TODO: ``to_empty()`` still materializes one cache per RoPE before
+        # ``init_states`` ties them, so peak memory during startup still holds
+        # every copy once.
+        for group in self._rope_cache_groups():
+            for rope in group[1:]:
+                rope.cache = group[0].cache
 
     def forward(
         self,

@@ -192,6 +192,11 @@ class RoPE(Module):
                 return 1.0
             return self.scaling.attention_factor(mscale=mscale)
 
+    # Set by ``Decoder.init_states`` for one pass: RoPEs with equal configs
+    # share one list, the first to initialize appends its cache, and the rest
+    # reuse it instead of building their own.
+    _init_shared_cache: list[torch.Tensor] | None = None
+
     def __init__(self, config: Config):
         super().__init__()
         self.config = config
@@ -258,6 +263,10 @@ class RoPE(Module):
         return self.apply_rotary_emb(query, key, reshaped_cache, inverse=inverse)
 
     def _init_self_buffers(self, *, buffer_device: torch.device | None = None) -> None:
+        shared = self._init_shared_cache
+        if shared:
+            self.cache = shared[0]
+            return
         # TODO: In long-term we need to have buffer abstraction in `Module`` class to infer the buffer_device
         if buffer_device is None:
             # After ``to_empty()``, the existing cache records the target device.
@@ -265,6 +274,8 @@ class RoPE(Module):
             buffer_device = self.cache.device
         with torch.device(buffer_device):
             self.cache = self._precompute_cache()
+        if shared is not None:
+            shared.append(self.cache)
 
 
 class ComplexRoPE(RoPE):

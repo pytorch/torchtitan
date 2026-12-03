@@ -8,11 +8,12 @@
 
 import dataclasses
 import unittest
+from unittest import mock
 
 import torch
 
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.models.common.rope import RoPE
+from torchtitan.models.common.rope import ComplexRoPE, RoPE
 from torchtitan.models.deepseek_v4 import build_model_config as build_dsv4_config
 from torchtitan.models.llama3 import MODEL_FLAVORS
 from torchtitan.models.llama3.model import Llama3Model
@@ -40,6 +41,18 @@ def _ropes(model: torch.nn.Module) -> list[RoPE]:
     return [m for m in model.modules() if isinstance(m, RoPE)]
 
 
+def _init_states_counting_cache_builds(model: torch.nn.Module) -> int:
+    """Run ``init_states`` and return how many ``ComplexRoPE`` caches it built."""
+    with mock.patch.object(
+        ComplexRoPE,
+        "_precompute_cache",
+        autospec=True,
+        side_effect=ComplexRoPE._precompute_cache,
+    ) as build:
+        model.init_states()
+    return build.call_count
+
+
 class TestRoPECacheTying(unittest.TestCase):
     def test_caches_are_shared_after_build(self):
         ropes = _ropes(Llama3Model(_make_config()))
@@ -52,7 +65,7 @@ class TestRoPECacheTying(unittest.TestCase):
         with torch.device("meta"):
             model = Llama3Model(_make_config())
         model.to_empty(device="cpu")
-        model.init_states()
+        self.assertEqual(_init_states_counting_cache_builds(model), 1)
 
         ropes = _ropes(model)
         expected = ropes[0]._precompute_cache()
@@ -87,7 +100,7 @@ class TestDeepSeekV4RoPECacheTying(unittest.TestCase):
         with torch.device("meta"):
             model = config.build()
         model.to_empty(device="cpu")
-        model.init_states()
+        self.assertEqual(_init_states_counting_cache_builds(model), 2)
 
         caches = {}
         for name, module in model.named_modules():
