@@ -235,9 +235,9 @@ class DistMuon(Optimizer):
         if local_kernels not in (None, "triton"):
             raise ValueError(f"Unsupported local kernels: {local_kernels!r}")
         self._ns_device = self._resolve_ns_device(ns_device)
-        self._prepare_input = _prepare_muon_input
-        self._compute_direction = _compute_muon_direction
-        self._apply_parameter_update = _apply_muon_update
+        self._momentum_kernel = None
+        self._normalizer = None
+        self._update_kernel = None
         defaults = {
             "lr": lr,
             "weight_decay": weight_decay,
@@ -264,14 +264,9 @@ class DistMuon(Optimizer):
             muon.check_supported(
                 p for group in self.param_groups for p in group["params"]
             )
-            self._prepare_input = partial(_prepare_muon_input, kernel=muon.momentum_)
-            self._compute_direction = partial(
-                _compute_muon_direction,
-                normalizer=muon.normalize_,
-            )
-            self._apply_parameter_update = partial(
-                _apply_muon_update, kernel=muon.decay_and_update_
-            )
+            self._momentum_kernel = muon.momentum_
+            self._normalizer = muon.normalize_
+            self._update_kernel = muon.decay_and_update_
 
     @staticmethod
     def _resolve_ns_device(ns_device: str | None) -> torch.device | None:
@@ -632,12 +627,13 @@ class DistMuon(Optimizer):
         grad, momentum, momentum_state, group = self._local_gradient_and_momentum(
             compute_layout
         )
-        self._prepare_input(
+        _prepare_muon_input(
             grad,
             momentum,
             momentum=group["momentum"],
             nesterov=group["nesterov"],
             out=out,
+            kernel=self._momentum_kernel,
         )
         torch.autograd.graph.increment_version(momentum_state)
 
@@ -654,7 +650,7 @@ class DistMuon(Optimizer):
             if self._ns_device is None or compute.device == self._ns_device
             else compute.to(self._ns_device, non_blocking=False)
         )
-        self._compute_direction(
+        _compute_muon_direction(
             staged,
             matrix_views=self._matrix_views_by_fqn[compute_layout.fqn],
             lr_reference_shape=(
@@ -666,6 +662,7 @@ class DistMuon(Optimizer):
             ns_coefficients=group["ns_coefficients"],
             ns_steps=group["ns_steps"],
             eps=group["eps"],
+            normalizer=self._normalizer,
         )
         if staged is not compute:
             compute.copy_(staged, non_blocking=False)
@@ -680,13 +677,14 @@ class DistMuon(Optimizer):
         row_scale = self._direction_row_scale_by_fqn.get(compute_layout.fqn)
         if row_scale is not None:
             direction.mul_(row_scale)
-        self._apply_parameter_update(
+        _apply_muon_update(
             local_param,
             direction,
             lr=group["lr"],
             weight_decay=group["weight_decay"],
             adjust_lr_fn=group["adjust_lr_fn"],
             compute_matrix_shape=compute_layout.lr_reference_shape,
+            kernel=self._update_kernel,
         )
         torch.autograd.graph.increment_version(compute_layout.param)
 
