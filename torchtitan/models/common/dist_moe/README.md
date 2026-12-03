@@ -306,6 +306,11 @@ Dist-MoE adapter converts its current parameter to the annex's typed
 during configuration instead of running after combine or falling back to an
 unfused callback.
 
+The postprocess runs on the token owner, so its gradient is partial over the
+dense token axes. `DistMoeTransform` declares its parameter replicated over DP,
+CP and TP, and FSDP shards it on the dense mesh with the other dense parameters,
+not on the expert mesh.
+
 ## Runtime Lifecycle
 
 TorchTitan owns one optional Dist-MoE runtime through forward/backward setup:
@@ -326,9 +331,11 @@ TorchTitan owns one optional Dist-MoE runtime through forward/backward setup:
 The RL vLLM generator owns an inference runtime
 (`DistMoeRuntime.Config(inference=True)`, passed as
 `Generator.Config.dist_moe_runtime`): scratch-only planning, sized for
-vLLM's per-step token budget. vLLM pads every step at the end (TP rounding,
-CUDA-graph size, DP maximum); the runner publishes the unpadded count and the
-model passes a `padding_mask` down to the routed experts.
+vLLM's per-step token budget. vLLM pads a CUDA-graph step at the end to the
+graph's size, the same on every DP replica, and marks those rows in
+`ForwardContext.is_padding`; eager steps run unpadded. The model
+wrapper rounds the step up to a multiple of TP, marks those rows too, and passes
+the mask down to the routed experts as `padding_mask`.
 
 ## Padding Rows
 
