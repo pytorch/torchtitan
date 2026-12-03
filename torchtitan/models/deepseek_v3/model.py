@@ -18,7 +18,7 @@ from torchtitan.models.common.attention import (
     FlexAttentionMetadata,
     VarlenAttentionMetadata,
 )
-from torchtitan.models.common.decoder import TransformerBlock
+from torchtitan.models.common.decoder import routed_expert_ids_kwargs, TransformerBlock
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.mtp import MTPDecoder
 
@@ -52,6 +52,7 @@ class DeepSeekV3TransformerBlock(TransformerBlock):
         *,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominator: torch.Tensor | None = None,
+        routed_expert_ids_TK: torch.Tensor | None = None,
     ):
         attn_out = self.attention(self.attention_norm(x), attention_metadata, positions)
         # The residual add reads the attention output with bare ops.
@@ -62,6 +63,7 @@ class DeepSeekV3TransformerBlock(TransformerBlock):
                 self.ffn_norm(x),
                 padding_mask_T=padding_mask,
                 aux_loss_denominator=aux_loss_denominator,
+                **routed_expert_ids_kwargs(routed_expert_ids_TK),
             )
         else:
             ffn_out = self.feed_forward(self.ffn_norm(x))
@@ -114,6 +116,7 @@ class DeepSeekV3Model(MTPDecoder):
         *,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
+        routed_expert_ids: torch.Tensor | None = None,
     ):
         if not self.mtp_layers:
             return super().forward(
@@ -122,6 +125,7 @@ class DeepSeekV3Model(MTPDecoder):
                 attention_metadata,
                 padding_mask=padding_mask,
                 aux_loss_denominators=aux_loss_denominators,
+                routed_expert_ids=routed_expert_ids,
             )
         if self.tok_embeddings is None:
             raise ValueError("MTP decoder forward requires token embeddings.")
@@ -149,7 +153,7 @@ class DeepSeekV3Model(MTPDecoder):
             main_aux_loss_denominator = (
                 None if aux_loss_denominators is None else aux_loss_denominators[0]
             )
-        for layer in self.layers.values():
+        for layer_name, layer in self.layers.items():
             layer_attention_metadata = (
                 None
                 if attention_metadata is None
@@ -161,6 +165,7 @@ class DeepSeekV3Model(MTPDecoder):
                 positions,
                 padding_mask=padding_mask,
                 aux_loss_denominator=main_aux_loss_denominator,
+                **routed_expert_ids_kwargs(routed_expert_ids, layer_id=int(layer_name)),
             )
 
         prev_depth_hidden = h

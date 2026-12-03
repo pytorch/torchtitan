@@ -28,7 +28,11 @@ from torchtitan.models.common.attention import (
     VarlenInnerAttention,
 )
 from torchtitan.models.common.attention.cp_attention import UlyssesInnerAttention
-from torchtitan.models.common.decoder import Decoder, TransformerBlock
+from torchtitan.models.common.decoder import (
+    Decoder,
+    routed_expert_ids_kwargs,
+    TransformerBlock,
+)
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.rope import RoPE
@@ -178,6 +182,7 @@ class GptOssTransformerBlock(TransformerBlock):
         *,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominator: torch.Tensor | None = None,
+        routed_expert_ids_TK: torch.Tensor | None = None,
     ):
         """
         Forward pass for the Transformer block.
@@ -199,6 +204,7 @@ class GptOssTransformerBlock(TransformerBlock):
             self.ffn_norm(x),
             padding_mask_T=padding_mask,
             aux_loss_denominator=aux_loss_denominator,
+            **routed_expert_ids_kwargs(routed_expert_ids_TK),
         )
         # Trailing add, always saved: it saves nothing for backward, so replay skips
         # it and its inputs need no persisting, matching checkpoint early stop.
