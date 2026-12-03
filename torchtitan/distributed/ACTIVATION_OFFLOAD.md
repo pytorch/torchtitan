@@ -145,7 +145,7 @@ storage, n elements  ->  e4m3 data: ceil(n/128)*128 B  +  float32 scales: ceil(n
 
 Offloading copies both into one pinned buffer.
 
-The bf16 storage is freed when the block's forward returns. The first
+The bf16 storage is freed once nothing else holds it. The first
 `unpack` of a storage dequantizes it, and its other views share the result.
 FP8 on GPU needs no extra streams or pinned memory, so unlike offloading it
 is not limited to CUDA: the quantize and dequantize kernels are

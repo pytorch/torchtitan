@@ -151,6 +151,29 @@ class _SameSizeSavesBlock(Module):
         return x_TD + outs[0] + outs[1]
 
 
+class _MaskedLogsumexpBlock(Module):
+    """A save region whose saved tensor holds -inf: a masked logsumexp's
+    input."""
+
+    def __init__(self):
+        super().__init__()
+        self.weight_DD = torch.nn.Parameter(torch.randn(_DIM, _DIM) / _DIM)
+
+    def _masked_logsumexp(self, x_TD: torch.Tensor) -> torch.Tensor:
+        mask_D = torch.arange(_DIM, device=x_TD.device) % 97 == 0
+        scores_TD = (x_TD @ self.weight_DD).masked_fill(mask_D, -torch.inf)
+        return torch.logsumexp(scores_TD, dim=-1)
+
+    def forward(self, x_TD: torch.Tensor) -> torch.Tensor:
+        lse_T = remat.region(
+            self._masked_logsumexp,
+            self.remat_region_name("lse"),
+            recompute=self.remat_should_recompute("lse"),
+        )(x_TD)
+        remat.recompute_needs_tensor(lse_T)
+        return x_TD + lse_T[:, None]
+
+
 class _ExpandedSaveBlock(Module):
     """A save region that saves a broadcast (stride-0) view of a small tensor,
     whose logical size is far larger than the storage it pins."""
@@ -671,6 +694,22 @@ class TestActivationOffload(unittest.TestCase):
         for e, a, b in zip(expected, actual["gpu"], actual["cpu"], strict=True):
             self.assertLess(((a - e).norm() / e.norm()).item(), 0.05)
             torch.testing.assert_close(b, a, rtol=0, atol=0)
+
+    @unittest.skipUnless(has_cuda_capability(8, 9), "FP8 storage needs SM89+")
+    def test_float8_storage_keeps_infinities(self):
+        """A -inf leaves the other values of its FP8 block, and the gradients,
+        finite."""
+        self.reference = _Model(_MaskedLogsumexpBlock).bfloat16()
+        inputs = [x_TD.bfloat16() for x_TD in self.inputs]
+        remat_config = ActivationRematConfig(save_regions=["*"], float8_regions=["*"])
+        expected = _grads(
+            _build(_without_offload(remat_config), self.reference), inputs
+        )
+        model = _build(remat_config, self.reference)
+        actual = _grads(model, inputs)
+        self.assertIn("lse", _offloader(model).forward_stats.float8_bytes_by_region)
+        for e, a in zip(expected, actual, strict=True):
+            self.assertLess(((a - e).norm() / e.norm()).item(), 0.05)
 
     def test_forward_frees_offloaded_block_inputs(self):
         saved, stats = self._forward_memory_saved(_full_remat_offloading_inputs())

@@ -67,6 +67,8 @@ _MIN_OFFLOAD_BYTES = 1 << 20
 _FLOAT8_BLOCK_SIZE = 128
 _FLOAT8_DTYPE = torch.float8_e4m3fn
 _FLOAT8_SOURCE_DTYPES = (torch.bfloat16, torch.float16)
+_FLOAT8_POS_INF_CODE = 0x7F
+_FLOAT8_NEG_INF_CODE = 0xFF
 
 
 def _covers_storage(tensor: torch.Tensor) -> bool:
@@ -89,9 +91,19 @@ def _quantize_float8(
         flat.float(), (0, num_blocks * _FLOAT8_BLOCK_SIZE - flat.numel())
     ).view(num_blocks, _FLOAT8_BLOCK_SIZE)
     block_scales = (
-        blocks.abs().amax(dim=1, keepdim=True) / torch.finfo(_FLOAT8_DTYPE).max
+        torch.where(blocks.isinf(), 0.0, blocks.abs()).amax(dim=1, keepdim=True)
+        / torch.finfo(_FLOAT8_DTYPE).max
     ).clamp_min(torch.finfo(torch.float32).tiny)
-    data.copy_((blocks / block_scales).to(_FLOAT8_DTYPE).view(-1))
+    block_scales = torch.where(
+        blocks.isnan().any(dim=1, keepdim=True), torch.nan, block_scales
+    )
+    codes = (blocks / block_scales).to(_FLOAT8_DTYPE).view(torch.uint8)
+    codes = torch.where(
+        blocks.isinf(),
+        torch.where(blocks > 0, _FLOAT8_POS_INF_CODE, _FLOAT8_NEG_INF_CODE),
+        codes,
+    )
+    data.view(torch.uint8).copy_(codes.view(-1))
     scales.copy_(block_scales.view(-1))
 
 
@@ -101,8 +113,14 @@ def _dequantize_float8(
 ) -> None:
     """Inverse of _quantize_float8, into the ``out.numel()`` elements of ``out``."""
     num_blocks = scales.numel()
-    blocks = data.view(num_blocks, _FLOAT8_BLOCK_SIZE).float() * scales.view(
-        num_blocks, 1
+    data = data.view(num_blocks, _FLOAT8_BLOCK_SIZE)
+    codes = data.view(torch.uint8)
+    scales = scales.view(num_blocks, 1)
+    blocks = data.float() * scales
+    keeps_inf = ~scales.isnan()
+    blocks = torch.where(keeps_inf & (codes == _FLOAT8_POS_INF_CODE), torch.inf, blocks)
+    blocks = torch.where(
+        keeps_inf & (codes == _FLOAT8_NEG_INF_CODE), -torch.inf, blocks
     )
     out.copy_(blocks.view(-1)[: out.numel()].to(out.dtype))
 
@@ -275,12 +293,11 @@ class _OffloadGroup:
     # _pack). Collected when the group opens, after FSDP2's pre-forward hook
     # has unsharded them.
     parameter_storages: set[int]
-    # Keyed by storage pointer so repeated saves share one transfer.
-    storages: dict[int, _OffloadedStorage] = field(default_factory=dict)
+    # Keyed by storage so repeated saves share one transfer.
+    storages: dict[StorageWeakRef, _OffloadedStorage] = field(default_factory=dict)
     # Storages a save of this call kept on GPU because its region was not
     # selected. Offloading another save of them would free nothing.
     kept_storages: set[int] = field(default_factory=set)
-    float8_storages: list[torch.UntypedStorage] = field(default_factory=list)
     # Recorded on the offload stream when the block's forward returns, after
     # every D2H copy of this group was queued, and only those before it.
     copy_done_event: torch.Event | None = None
@@ -502,7 +519,6 @@ class ActivationOffloader:
             return
         self._current_hooks.close()
         self._current_group = None
-        group.float8_storages.clear()
         if any(o.state is _State.OFFLOADING for o in group.storages.values()):
             # Queued after this group's D2H copies, so the event completes
             # once they all finish. The free point makes the compute stream
@@ -646,8 +662,9 @@ class ActivationOffloader:
             return self._skip(tensor, "not a plain CUDA tensor")
         policy = self._block_policies[group.module_fqn]
         storage_ptr = tensor.untyped_storage().data_ptr()
+        storage_key = StorageWeakRef(tensor.untyped_storage())
         # An already-offloaded storage is offloaded for every save of it.
-        selected = storage_ptr in group.storages
+        selected = storage_key in group.storages
         offload = quantize = False
         if kind is remat.SavedTensorKind.CHECKPOINT_INPUT:
             if not tensor.requires_grad:
@@ -693,7 +710,7 @@ class ActivationOffloader:
         # Offload the whole storage, even for a partial view: other saves
         # often view the rest (e.g. q, k and v slices of a fused QKV output),
         # and only once all are offloaded does dropping the GPU copy free it.
-        offloaded = group.storages.get(storage.data_ptr())
+        offloaded = group.storages.get(storage_key)
         if offloaded is not None and offloaded.float8 is not None:
             if not quantize or tensor.dtype != offloaded.float8.dtype:
                 raise ValueError(
@@ -710,7 +727,6 @@ class ActivationOffloader:
                     return self._skip(tensor, "FP8 save covers part of its storage")
             if quantize:
                 offloaded = self._quantize(storage, tensor.dtype, kind, region)
-                group.float8_storages.append(storage)
                 by_region = self.forward_stats.float8_bytes_by_region
                 by_region[region] = by_region.get(region, 0) + storage.nbytes()
             else:
@@ -724,7 +740,7 @@ class ActivationOffloader:
                 nbytes = self._offload(offloaded)
                 by_region = self.forward_stats.offloaded_bytes_by_region
                 by_region[region] = by_region.get(region, 0) + nbytes
-            group.storages[storage.data_ptr()] = offloaded
+            group.storages[storage_key] = offloaded
         return _OffloadedView(
             offloaded,
             tensor.dtype,
