@@ -95,6 +95,7 @@ import math
 import os
 import time
 import warnings
+from collections.abc import Awaitable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -133,11 +134,12 @@ from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import RolloutGroup
 from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
 from torchtitan.rl.rollout.rollouter import Rollouter
-from torchtitan.rl.rollout.types import Completion, GenerateFn, Prompt, ReleaseSessionFn
+from torchtitan.rl.rollout.types import Completion, GenerateFn, ReleaseSessionFn
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 from torchtitan.rl.trainer.batcher import Batcher, TrainerStepBatch
 from torchtitan.rl.trainer.trainer import Trainer
 from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
+from torchtitan.rl.transport.rdma_object import RDMAProbe, RDMAPrompt
 from torchtitan.tools.garbage_collector import GarbageCollector
 
 logger = logging.getLogger(__name__)
@@ -305,6 +307,39 @@ def _default_actor_system_config() -> ActorSystem.Config:
     from torchtitan.rl.actors.monarch.system import MonarchActorSystem
 
     return MonarchActorSystem.Config()
+
+
+# A reader reads every rollout worker's probe at once, so a failing read raises within NIXL's
+# 30 s default read timeout and the reader names the hosts; the margin also covers connecting to
+# every worker first. A fabric that hangs instead of failing must still fail setup.
+_RDMA_PROBE_TIMEOUT_S = 90.0
+
+
+async def check_rdma_probes_within_timeout(
+    check: Awaitable[None],
+    probes: list[RDMAProbe],
+    *,
+    reader: str,
+    knob: str,
+    timeout_s: float = _RDMA_PROBE_TIMEOUT_S,
+) -> None:
+    """Await `check`, a reader's read of every rollout worker's probe (e.g. the router's call
+    that has rank 0 of every generator read them, `Generator.check_rdma_probes`), so a broken
+    RDMA path fails at setup, not mid-run.
+
+    Raises:
+        ValueError: the reader did not finish within ``timeout_s``. A reader whose read fails
+            raises its own ``ValueError`` naming the hosts.
+    """
+    try:
+        await asyncio.wait_for(check, timeout_s)
+    except TimeoutError:
+        hosts = sorted({probe.host for probe in probes})
+        raise ValueError(
+            f"{reader} did not finish reading the rollout worker probes from {hosts} by RDMA "
+            f"within {timeout_s:g} s. Set BaseRolloutWorker.Config.{knob}=None to send these "
+            "values in endpoint calls instead."
+        ) from None
 
 
 class Controller(Configurable):
@@ -733,7 +768,7 @@ class Controller(Configurable):
 
         @sl.log_trace_span("generate")
         async def generate(
-            prompt: Prompt,
+            prompt: RDMAPrompt,
             *,
             request_id: str,
             group_id: int,
@@ -899,6 +934,20 @@ class Controller(Configurable):
         # loop, so every rank must be running it first).
         with sl.log_trace_span("generator_start_engine_loop"):
             await self.generator_router.start_engine_loop.call_one()
+
+        if config.rollouter.worker.rdma_min_image_bytes is not None:
+            # Rank 0 of each generator reads one probe from each rollout worker, so a generator
+            # host whose RDMA reads fail raises here instead of at its first image prompt. After
+            # the engine loops start: a generator answers once its engine is built, which can take
+            # longer than the probe timeout.
+            with sl.log_trace_span("rdma_image_probe"):
+                probes = await self._rollouter.make_rdma_probes()
+                await check_rdma_probes_within_timeout(
+                    self.generator_router.check_rdma_probes.call_one(probes),
+                    probes,
+                    reader="Rank 0 of a generator",
+                    knob="rdma_min_image_bytes",
+                )
 
         # Initial push and pull: generators pull the trainer's trainable weights at
         # start_step; they load the frozen ones (e.g. a LoRA base) from

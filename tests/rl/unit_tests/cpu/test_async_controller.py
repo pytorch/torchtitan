@@ -18,7 +18,11 @@ from unittest.mock import AsyncMock, Mock, patch
 import numpy as np
 import pytest
 import torch
-from torchtitan.rl.controller.controller import Controller, ValidationConfig
+from torchtitan.rl.controller.controller import (
+    check_rdma_probes_within_timeout,
+    Controller,
+    ValidationConfig,
+)
 from torchtitan.rl.controller.metrics import (
     compute_perf_ratio_metrics,
     compute_policy_age_metrics,
@@ -1278,3 +1282,25 @@ def test_run_cancels_the_in_flight_pull_when_the_trainer_loop_fails() -> None:
         )
 
     assert events == []
+
+
+def test_a_probe_read_that_hangs_fails_setup_naming_the_reader_and_hosts() -> None:
+    """A fabric that hangs instead of failing must still fail setup with a clear error."""
+    probes = [SimpleNamespace(host="worker-b"), SimpleNamespace(host="worker-a")]
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"Rank 0 of a generator did not finish .* \['worker-a', 'worker-b'\] .* "
+            r"within 0.05 s.*Config\.rdma_min_image_bytes=None"
+        ),
+    ):
+        asyncio.run(
+            check_rdma_probes_within_timeout(
+                asyncio.Event().wait(),
+                probes,
+                reader="Rank 0 of a generator",
+                knob="rdma_min_image_bytes",
+                timeout_s=0.05,
+            )
+        )

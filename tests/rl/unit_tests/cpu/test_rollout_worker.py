@@ -33,6 +33,10 @@ from torchtitan.rl.rollout.rubric import RewardFn, Rubric, RubricOutput
 from torchtitan.rl.rollout.token_env import TokenEnv, TokenEnvOutput
 from torchtitan.rl.rollout.types import Completion
 from torchtitan.rl.trainer.training_sample_builder import TrainingSampleBuilder
+from torchtitan.rl.transport import rdma_object
+from torchtitan.rl.transport.rdma_object import RDMAImageFiles
+
+from tests.rl.unit_tests.cpu.transport.test_rdma_object import use_loopback_rdma
 
 
 class _Config:
@@ -139,6 +143,7 @@ def test_worker_executes_group_without_actor_mesh() -> None:
             message_env=_MessageEnvConfig(),
             token_env=token_env_config,
             advantage=_Config(_AdvantageEstimator()),
+            rdma_min_image_bytes=None,
         )
         worker = _CustomWorker(worker_config)
         released = []
@@ -297,6 +302,7 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
                 message_env=_MessageEnvConfig(),
                 token_env=_TokenEnvConfig(),
                 advantage=AdvantageEstimator.Config(),
+                rdma_min_image_bytes=None,
             )
         )
         await worker.setup_async(
@@ -335,6 +341,7 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
             message_env=None,
             token_env=None,
             advantage=_Config(None),
+            rdma_min_image_bytes=None,
         )
     )
     builder = TrainingSampleBuilder.Config().build()
@@ -364,6 +371,7 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
                 generate_fn=generate_fn,
                 release_session_fn=release_session_fn,
                 env=env,
+                image_files=RDMAImageFiles(min_bytes=None),
                 sampling=SamplingConfig(),
                 group_id=0,
                 rollout_id=rollout_id,
@@ -413,6 +421,7 @@ def test_rollout_sends_and_records_prompt_images() -> None:
             message_env=None,
             token_env=None,
             advantage=_Config(None),
+            rdma_min_image_bytes=None,
         )
     )
     generate_fn = _GenerateFn()
@@ -425,11 +434,89 @@ def test_rollout_sends_and_records_prompt_images() -> None:
             generate_fn=generate_fn,
             release_session_fn=release_session_fn,
             env=_ImageTokenEnv(),
+            image_files=RDMAImageFiles(min_bytes=None),
             sampling=SamplingConfig(),
             group_id=0,
             rollout_id=0,
         )
     )
-    assert generate_fn.calls[0][0].images == (image,)
+    assert generate_fn.calls[0][0].prompt.images == (image,)
     assert rollout.turns[0].prompt_delta_images == (image,)
     assert rollout.turns[0].prompt_delta_image_placeholders == (placeholder,)
+
+
+def test_group_keeps_each_image_file_once_until_its_last_generate_call(
+    monkeypatch,
+) -> None:
+    image = PromptImage(
+        hash_value="img-a", source_path="a.png", grid_thw=(1, 4, 4), data=b"x" * 64
+    )
+    image_prompt = Prompt(
+        token_ids=[1, 9, 2],
+        images=(image,),
+        image_placeholders=(PlaceholderRange(offset=1, length=1),),
+    )
+
+    class _TwoTurnImageTokenEnv(_TokenEnv):
+        """Each sibling sends the image in two turns: init, then one ongoing step."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.num_steps = 0
+
+        async def init(self) -> TokenEnvOutput:
+            return TokenEnvOutput(
+                next_prompt=image_prompt, status=RolloutStatus.ONGOING
+            )
+
+        async def step(self, completion: Completion) -> TokenEnvOutput:
+            self.num_steps += 1
+            if self.num_steps == 2:
+                return await super().step(completion)
+            return TokenEnvOutput(
+                next_prompt=image_prompt, status=RolloutStatus.ONGOING
+            )
+
+    transport = use_loopback_rdma(monkeypatch)
+    token_env_config = SimpleNamespace(build=lambda **kwargs: _TwoTurnImageTokenEnv())
+    worker = MessageEnvRolloutWorker(
+        SimpleNamespace(
+            rubric=_Config(_Rubric()),
+            message_env=_MessageEnvConfig(),
+            token_env=token_env_config,
+            advantage=_Config(_AdvantageEstimator()),
+            rdma_min_image_bytes=64,
+        )
+    )
+    worker._renderer = None
+    read_prompts = []
+
+    async def generate_fn(prompt, **kwargs) -> Completion:
+        # The generator reads the file while the group runs.
+        read_prompts.append(await prompt.read())
+        return await _GenerateFn()(prompt, **kwargs)
+
+    async def release_session_fn(**kwargs) -> None:
+        pass
+
+    async def run() -> RolloutGroup:
+        # setup_async is skipped (no renderer); it would start the process metrics.
+        worker.start_process_metrics()
+        return await worker.run_group(
+            generate_fn=generate_fn,
+            release_session_fn=release_session_fn,
+            sample="sample",
+            group_id=0,
+            group_size=2,
+            sampling=SamplingConfig(),
+        )
+
+    group = asyncio.run(run())
+
+    assert all(r.status == RolloutStatus.COMPLETED for r in group.rollouts)
+    # 2 siblings x 2 turns read one registered file, dropped after the group: every registration
+    # (the file's, and the reads' staging buffers) is free again.
+    assert [p.images[0].data for p in read_prompts] == [image.data] * 4
+    assert len({remote.key for remote in transport.reads}) == 1
+    endpoint = rdma_object._endpoint()
+    assert len(endpoint._pool._free) == len(endpoint._pool._buffers)

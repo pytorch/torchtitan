@@ -1,0 +1,371 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Unit tests for `RDMAObject` (`torchtitan.rl.transport.rdma_object`) and for prompt image files a
+rollout worker keeps for generator rank 0 to read (`RDMAImageFiles`). Most use `LoopbackTransport`,
+an in-process torch transport backend ("loopback"); the tests marked `requires_nixl` read across
+processes with the real "nixl" backend and skip without the `nixl` package
+(`scripts/install_rl_env.sh` installs it)."""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+from dataclasses import dataclass, replace
+
+import pytest
+import torch
+
+from monarch.actor import Actor, endpoint, this_host
+from renderers import PlaceholderRange
+from torch.distributed._transport import register_transport
+from torch.distributed._transport._api import Transport
+from torchtitan.rl.rollout.types import Prompt, PromptImage
+from torchtitan.rl.transport import rdma_object
+from torchtitan.rl.transport.rdma_object import (
+    check_rdma_probes,
+    make_rdma_probe,
+    RDMAImageFiles,
+    RDMAObject,
+    RDMAPrompt,
+)
+
+
+@dataclass(frozen=True)
+class _LoopbackRemoteBuffer:
+    key: int
+    offset: int
+    length: int
+
+    def slice(self, offset: int, length: int) -> _LoopbackRemoteBuffer:
+        assert 0 <= offset and offset + length <= self.length
+        return replace(self, offset=self.offset + offset, length=length)
+
+
+@dataclass(frozen=True)
+class _LoopbackView:
+    tensor: torch.Tensor
+    offset: int
+    length: int
+
+
+class _LoopbackMemory:
+    def __init__(self, key: int, tensor: torch.Tensor) -> None:
+        self.key = key
+        self.tensor = tensor
+
+    def to_remote_buffer(self) -> _LoopbackRemoteBuffer:
+        return _LoopbackRemoteBuffer(self.key, 0, self.tensor.numel())
+
+    def to_mutable_view(self, offset: int, length: int) -> _LoopbackView:
+        return _LoopbackView(self.tensor, offset, length)
+
+
+class LoopbackTransport(Transport):
+    """In-process stand-in for a torch transport backend: this process reads its own
+    registrations, and each call is recorded. `fail_reads` makes every read raise, as a host
+    whose RDMA transfers fail."""
+
+    def __init__(self, device: str | None = None) -> None:
+        super().__init__(device)
+        self.registered: dict[int, torch.Tensor] = {}
+        self.reads: list[_LoopbackRemoteBuffer] = []
+        self.connected_urls: list[bytes] = []
+        self.fail_reads = False
+
+    @staticmethod
+    def supported() -> bool:
+        return True
+
+    def bind(self, *, timeout=None) -> bytes:
+        return b"loopback"
+
+    def connect(self, peer_url: bytes, *, timeout=None) -> int:
+        self.connected_urls.append(peer_url)
+        return 0
+
+    def connected(self) -> bool:
+        return bool(self.connected_urls)
+
+    def write(self, local_buffer, remote_buffer, *, async_op=False, timeout=None):
+        raise NotImplementedError
+
+    def read(self, local_buffer, remote_buffer, *, async_op=False, timeout=None):
+        raise NotImplementedError
+
+    def close(self, *, timeout=None) -> None:
+        pass
+
+    def register_memory(self, tensor: torch.Tensor, *, timeout=None) -> _LoopbackMemory:
+        key = len(self.registered)
+        self.registered[key] = tensor
+        return _LoopbackMemory(key, tensor)
+
+    async def read_async(
+        self, local: _LoopbackView, remote: _LoopbackRemoteBuffer, *, timeout=None
+    ) -> None:
+        assert local.length == remote.length
+        if self.fail_reads:
+            raise RuntimeError("RDMA read failed: peer unreachable")
+        local.tensor[local.offset : local.offset + local.length] = self.registered[
+            remote.key
+        ][remote.offset : remote.offset + remote.length]
+        self.reads.append(remote)
+
+    def value(self, rdma_object: RDMAObject) -> bytes:
+        """The bytes `rdma_object` names in its owner (this process)."""
+        remote = rdma_object.remote_buffer
+        return self.registered[remote.key][: rdma_object.num_bytes].numpy().tobytes()
+
+
+def _nixl_available() -> bool:
+    try:
+        from torch.distributed._transport.nixl import NIXLTransport
+
+        return NIXLTransport.supported()
+    except ImportError:
+        return False
+
+
+requires_nixl = pytest.mark.skipif(
+    not _nixl_available(), reason="needs torch transport with the nixl package"
+)
+
+
+def use_loopback_rdma(monkeypatch) -> LoopbackTransport:
+    """Register the "loopback" backend, make it the one `RDMAObject`s use, and start this
+    process's endpoint afresh; returns its transport."""
+    register_transport("loopback", LoopbackTransport, replace=True)
+    monkeypatch.setattr(rdma_object, "_BACKEND", "loopback")
+    monkeypatch.setattr(rdma_object, "_process_endpoint", None)
+    return rdma_object._endpoint().transport
+
+
+def test_a_value_reads_back_from_its_object_alone(monkeypatch) -> None:
+    transport = use_loopback_rdma(monkeypatch)
+    data = bytes(range(256)) * 10
+
+    rdma_file = RDMAObject.register(data)
+    read = asyncio.run(rdma_file.read())
+
+    assert read == data
+    # Only the value's bytes are read, from the owner the object names.
+    [remote] = transport.reads
+    assert (remote.offset, remote.length) == (0, len(data))
+    assert transport.connected_urls == [b"loopback"]
+
+
+def test_a_dropped_value_returns_its_registration_to_the_pool(monkeypatch) -> None:
+    """Registrations are reused, never unregistered: a NIXL reader keeps the metadata of buffers
+    it has read (pytorch#206300)."""
+    transport = use_loopback_rdma(monkeypatch)
+    first = RDMAObject.register(b"a" * 5000)
+    asyncio.run(first.drop())
+
+    second = RDMAObject.register(b"b" * 6000)
+
+    assert second.buffer_index == first.buffer_index
+    assert bytes(asyncio.run(second.read())) == b"b" * 6000
+    # The value's registration and the read's staging buffer.
+    assert len(transport.registered) == 2
+
+
+def test_a_failed_read_keeps_its_staging_buffer_out_of_reuse(monkeypatch) -> None:
+    """A failed or timed-out transfer may still write into its staging buffer."""
+    transport = use_loopback_rdma(monkeypatch)
+    rdma_file = RDMAObject.register(b"x" * 100)
+    transport.fail_reads = True
+    with pytest.raises(RuntimeError, match="peer unreachable"):
+        asyncio.run(rdma_file.read())
+    transport.fail_reads = False
+
+    assert bytes(asyncio.run(rdma_file.read())) == b"x" * 100
+    # The value's registration and two staging buffers: the failed read's was not reused.
+    assert len(transport.registered) == 3
+
+
+def _image(name: str, num_bytes: int) -> PromptImage:
+    return PromptImage(
+        hash_value=name,
+        source_path=f"{name}.png",
+        grid_thw=(1, 2, 2),
+        data=name.encode()[:1] * num_bytes,
+    )
+
+
+def _image_prompt(*images: PromptImage) -> Prompt:
+    return Prompt(
+        token_ids=[1, 2, 3],
+        images=images,
+        image_placeholders=tuple(PlaceholderRange(offset=0, length=1) for _ in images),
+    )
+
+
+def test_image_files_keep_each_large_file_once_and_drop_them(monkeypatch) -> None:
+    transport = use_loopback_rdma(monkeypatch)
+    image_files = RDMAImageFiles(min_bytes=100)
+    large, small = _image("large", 200), _image("small", 1)
+    # A sibling renders the same file into a new bytes object; a later turn adds an image.
+    sibling_large = dataclasses.replace(large, data=bytes(large.data))
+    later_turn = _image_prompt(large, small, _image("new", 300))
+
+    sent = [
+        image_files.register(prompt)
+        for prompt in (
+            _image_prompt(large, small),
+            _image_prompt(sibling_large),
+            later_turn,
+        )
+    ]
+
+    # Each large file is kept once, on the first prompt that carries it.
+    assert [
+        transport.value(file)
+        for file in (sent[0].image_files[0], sent[2].image_files[2])
+    ] == [
+        large.data,
+        later_turn.images[2].data,
+    ]
+    assert sent[0].image_files[0] is sent[1].image_files[0] is sent[2].image_files[0]
+    # Only the object goes with the prompt; small files go by value.
+    assert sent[0].prompt.images[0].data == b"" and sent[0].image_files[1] is None
+    assert sent[0].prompt.images[1].data == small.data
+    read = asyncio.run(sent[2].read())
+    assert [image.data for image in read.images] == [
+        image.data for image in later_turn.images
+    ]
+    assert read.token_ids == later_turn.token_ids
+
+    asyncio.run(image_files.drop())
+    # Both files' registrations are free again: two new files of their sizes reuse them.
+    reused = {
+        RDMAObject.register(b"z" * 200).buffer_index,
+        RDMAObject.register(b"z" * 300).buffer_index,
+    }
+    assert reused == {
+        sent[2].image_files[0].buffer_index,
+        sent[2].image_files[2].buffer_index,
+    }
+    # A sibling still running after the drop can't keep a file nothing would drop.
+    with pytest.raises(RuntimeError, match="after drop"):
+        image_files.register(_image_prompt(large))
+    assert image_files.register(_image_prompt(small)) == RDMAPrompt(
+        _image_prompt(small)
+    )
+
+
+def test_image_files_send_the_prompt_whole_below_the_threshold_or_without_one(
+    monkeypatch,
+) -> None:
+    transport = use_loopback_rdma(monkeypatch)
+    prompt = _image_prompt(_image("small", 10))
+    for image_files in (
+        RDMAImageFiles(min_bytes=11),
+        RDMAImageFiles(min_bytes=None),
+    ):
+        sent = image_files.register(prompt)
+        assert sent == RDMAPrompt(prompt) and sent.prompt is prompt
+        assert asyncio.run(sent.read()) is prompt
+    assert transport.registered == {}
+
+
+def test_probes_fail_setup_naming_each_failing_host(monkeypatch) -> None:
+    transport = use_loopback_rdma(monkeypatch)
+    probes = [
+        replace(make_rdma_probe(), host="worker-a"),
+        replace(make_rdma_probe(), host="worker-b"),
+    ]
+
+    def check() -> None:
+        asyncio.run(
+            check_rdma_probes(
+                probes, reader="Generator rank 0", knob="rdma_min_image_bytes"
+            )
+        )
+
+    check()
+
+    # Worker a's probe holds wrong bytes.
+    transport.registered[probes[0].rdma_object.remote_buffer.key][0] ^= 1
+    with pytest.raises(
+        ValueError,
+        match=r"Generator rank 0 on .*from worker-a: wrong bytes\. Set "
+        r"BaseRolloutWorker\.Config\.rdma_min_image_bytes=None",
+    ):
+        check()
+
+    transport.fail_reads = True
+    with pytest.raises(
+        ValueError,
+        match=r"from worker-a: RuntimeError: RDMA read failed.*; from worker-b: RuntimeError",
+    ):
+        check()
+
+
+class _Reader(Actor):
+    """Another process (e.g. generator rank 0) reading values a test process registered."""
+
+    @endpoint
+    async def read_image_data(self, prompt: RDMAPrompt) -> list[bytes]:
+        # Only the object crossed from the rollout worker.
+        assert [image.data for image in prompt.prompt.images] == [b""]
+        return [image.data for image in (await prompt.read()).images]
+
+    @endpoint
+    async def read(self, rdma_objects: list[RDMAObject]) -> list[bytes]:
+        return [
+            bytes(value)
+            for value in await asyncio.gather(*(o.read() for o in rdma_objects))
+        ]
+
+
+def _with_reader(monkeypatch, run):
+    # This process owns the registered values; the reader runs in a Monarch actor process.
+    monkeypatch.setattr(rdma_object, "_process_endpoint", None)
+
+    async def main():
+        mesh = this_host().spawn_procs(per_host={"procs": 1})
+        try:
+            return await run(mesh.spawn("reader", _Reader))
+        finally:
+            await mesh.stop()
+
+    return asyncio.run(main())
+
+
+@requires_nixl
+def test_image_file_reaches_generator_over_nixl(monkeypatch) -> None:
+    image = _image("photo", 2048)
+    image_files = RDMAImageFiles(min_bytes=1024)
+
+    async def run(reader) -> list[bytes]:
+        try:
+            return await reader.read_image_data.call_one(
+                image_files.register(_image_prompt(image))
+            )
+        finally:
+            await image_files.drop()
+
+    assert _with_reader(monkeypatch, run) == [image.data]
+
+
+@requires_nixl
+def test_a_reader_reads_the_new_value_of_a_reused_registration(monkeypatch) -> None:
+    """A NIXL reader keeps the metadata of every buffer it has read, and the owner's unregister
+    never reaches it, so the pool reuses registrations (pytorch#206300): a value in a dropped
+    value's registration reads back as itself in the process that read the first one."""
+    first, second = b"a" * 5000, b"b" * 6000
+
+    async def run(reader) -> list[bytes]:
+        first_object = RDMAObject.register(first)
+        [read_first] = await reader.read.call_one([first_object])
+        await first_object.drop()
+        second_object = RDMAObject.register(second)
+        assert second_object.buffer_index == first_object.buffer_index
+        [read_second] = await reader.read.call_one([second_object])
+        return [read_first, read_second]
+
+    assert _with_reader(monkeypatch, run) == [first, second]

@@ -38,6 +38,11 @@ from torchtitan.rl.rollout.types import (
     RolloutTurn,
     RolloutTurnID,
 )
+from torchtitan.rl.transport.rdma_object import (
+    make_rdma_probe,
+    RDMAImageFiles,
+    RDMAProbe,
+)
 from torchtitan.tools.garbage_collector import GarbageCollector
 
 if TYPE_CHECKING:
@@ -241,6 +246,11 @@ class Rollouter(Configurable):
         if self._worker_actors is not None:
             await self._worker_actors.sync_log_step.call(step)
 
+    async def make_rdma_probes(self) -> list[RDMAProbe]:
+        """One probe object per rollout worker (`check_rdma_probes`)."""
+        assert self._worker_actors is not None
+        return list((await self._worker_actors.make_rdma_probe.call()).values())
+
     async def run_group_rollouts(
         self,
         *,
@@ -332,7 +342,13 @@ def log_failed_rollout(rollout: Rollout) -> None:
 
 class BaseRolloutWorker(Configurable, ABC):
     """Runs one rollout group in a rollout worker process, then scores it and computes its
-    advantages. Subclasses implement `run_group`."""
+    advantages. Subclasses implement `run_group`.
+
+    With `rdma_min_image_bytes` set, `run_group` keeps a group's large image files in this
+    worker (`RDMAImageFiles`) as `RDMAObject`s, on torch transport with NIXL (`nixl==1.5.0` and
+    `nixl-cu13`, installed by `scripts/install_rl_env.sh`, needed by every reader too), whose
+    progress thread keeps one CPU core busy per process.
+    """
 
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
@@ -345,7 +361,28 @@ class BaseRolloutWorker(Configurable, ABC):
         """Post-scoring advantage estimator. Default = Dr.GRPO (mean-baseline only);
         set `AdvantageEstimator.Config(should_std_normalize=True)` for standard GRPO."""
 
+        rdma_min_image_bytes: int | None = None
+        """Keep each prompt image file of at least this many bytes in this worker as an RDMA
+        object, which generator rank 0 reads, instead of sending it in every `generate` call:
+            None (default): every file in the call.
+            e.g. 5_000_000: files of >= 5 MB stay here, one object per file per group,
+            until the group's last `generate` call returns.
+        Each read is a round trip back to this worker, so only multi-MB files can gain. Across
+        GB300 hosts with ibverbs, over Monarch RDMA, reading broke even with sending at ~2 MB per
+        file, was ~2x faster from 5 MB, and 2-6x slower below 1 MB (e.g. Geometry3K's ~15 KB
+        files). Over NIXL, only one host is measured: a read was 0.5-2.4 ms slower than sending
+        at every size from 15 KB to 10 MB. Setup has rank 0 of every generator read a probe from
+        each worker, so a generator that can't read fails there."""
+
+        def __post_init__(self) -> None:
+            if self.rdma_min_image_bytes is not None and self.rdma_min_image_bytes < 1:
+                raise ValueError(
+                    "rdma_min_image_bytes must be None or >= 1, got "
+                    f"{self.rdma_min_image_bytes}"
+                )
+
     def __init__(self, config: Config) -> None:
+        self._rdma_min_image_bytes = config.rdma_min_image_bytes
         self.rubric: Rubric = config.rubric.build()
         self.advantage_estimator: AdvantageEstimator = config.advantage.build()
         # Created in start_process_metrics, so setup isn't counted as lag.
@@ -386,6 +423,11 @@ class BaseRolloutWorker(Configurable, ABC):
 
         # Start measuring after setup and the freeze: both hold the loop.
         self.start_process_metrics()
+
+    def make_rdma_probe(self) -> RDMAProbe:
+        """A small object that every reader of this worker's RDMA objects reads at setup
+        (`check_rdma_probes`), so a reader that can't read fails there."""
+        return make_rdma_probe()
 
     def start_process_metrics(self) -> None:
         """Start measuring this process's event-loop lag and thread-pool lag."""
@@ -574,6 +616,8 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
             group_size=group_size,
         )
 
+        # The siblings' prompts share the group's large image files.
+        image_files = RDMAImageFiles(min_bytes=self._rdma_min_image_bytes)
         # TODO(perf): siblings in a group share the first-turn prompt; tokenize it once per group and
         # reuse across the group_size rollouts (truest spot is the worker's first-turn render).
         try:
@@ -584,6 +628,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
                             generate_fn=generate_fn,
                             release_session_fn=release_session_fn,
                             env=env,
+                            image_files=image_files,
                             sampling=(
                                 sampling
                                 if sampling.seed is None
@@ -598,6 +643,9 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
         finally:
             # close the envs
             await asyncio.gather(*(env.close() for env in envs), return_exceptions=True)
+            # The task group has waited for every rollout, so no generate call still reads
+            # the group's image files.
+            await image_files.drop()
         group = await self.make_scored_group(
             rollouts=[task.result() for task in tasks], sample=sample, group_id=group_id
         )
@@ -610,6 +658,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
         generate_fn: GenerateFn,
         release_session_fn: ReleaseSessionFn,
         env: TokenEnv,
+        image_files: RDMAImageFiles,
         sampling: SamplingConfig,
         group_id: int,
         rollout_id: int,
@@ -626,6 +675,8 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
             release_session_fn: Async callable this rollout calls once after its last turn,
                 with its `routing_session_id`.
             env: The env for this rollout; `run_group` closes it.
+            image_files: The group's image files (`RDMAImageFiles`) that every prompt goes
+                through; `run_group` drops them.
             sampling: Sampling config for every generate call.
             group_id: The GRPO group id.
             rollout_id: Sibling index within the group; combined with the turn index into the
@@ -650,7 +701,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
 
                 # generator call
                 completion = await generate_fn(
-                    prompt=env_step.next_prompt,
+                    prompt=image_files.register(env_step.next_prompt),
                     request_id=turn_rollout_id.to_string(),
                     group_id=group_id,
                     routing_session_id=routing_session_id,

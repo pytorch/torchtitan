@@ -24,6 +24,7 @@ from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.actors.monarch.actor import Actor
 from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
 from torchtitan.rl.rollout.types import RolloutGroup
+from torchtitan.rl.transport.rdma_object import RDMAProbe
 
 
 class RolloutWorkerActor(Actor):
@@ -81,6 +82,10 @@ class RolloutWorkerActor(Actor):
             group_size=group_size,
             sampling=sampling,
         )
+
+    @concurrent_endpoint
+    async def make_rdma_probe(self) -> RDMAProbe:
+        return self._worker.make_rdma_probe()
 
     @concurrent_endpoint
     async def sync_log_step(self, step: int) -> None:
