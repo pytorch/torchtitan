@@ -571,7 +571,7 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             patch("torchtitan.rl.trainer.trainer.time.perf_counter", return_value=2.0),
             patch(
                 "torchtitan.rl.trainer.trainer.collect_aux_loss_metrics",
-                return_value={"aux_loss/mean": 0.5},
+                return_value={"aux_loss/mean": torch.tensor(0.5)},
             ),
             patch(
                 "torchtitan.rl.trainer.trainer.compute_training_performance_metrics",
