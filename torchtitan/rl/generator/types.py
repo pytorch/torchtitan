@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+import numpy as np
+
 from torchtitan.rl.rollout.types import Prompt
 
 
@@ -28,6 +30,12 @@ class SamplingConfig:
     max_tokens: int = 100
     """Maximum number of tokens to generate per completion."""
 
+    num_topk_logprobs: int = 0
+    """Top-k logprobs per generated token (the k most likely token ids and their logprobs), on
+    top of the sampled token's logprob, which is always returned; 0 for none. Filled by the
+    controller from the policy loss's ``ScoreCentering.Config`` on training requests; leave 0
+    in recipes."""
+
     seed: int | None = None
     """Per-request RNG seed. The rollouter offsets this per sample so a group's
     n=1 requests stay diverse while remaining reproducible (None = nondeterministic)."""
@@ -38,9 +46,9 @@ class SamplingConfig:
     are off)."""
 
     def __post_init__(self) -> None:
-        # TODO(mask-replay): to allow top_p < 1, turn on vLLM's `return_sampling_mask` (needs a vLLM
-        # upgrade, the V2 model runner, top_k > 0 and processed logprobs), carry each token's kept
-        # ids next to generator_logprobs, and take the trainer's logsumexp of logits / T over them.
+        # TODO(mask-replay): to allow top_p < 1, turn on vLLM's `return_sampling_mask` (needs
+        # top_k > 0 and processed logprobs), carry each token's kept ids next to
+        # generator_logprobs, and take the trainer's logsumexp of logits / T over them.
         if self.top_p < 1.0:
             raise ValueError(
                 f"top_p must be 1.0, got {self.top_p}: the trainer computes logprobs "
@@ -102,3 +110,7 @@ class FinishedRequest:
     token_logprobs: list[float]  # [generated_tokens], of each sampled token
     finish_reason: str | None
     metrics_inputs: RequestMetricsInputs
+    topk_token_ids: np.ndarray | None = None
+    """[generated_tokens, k] int32; None unless `SamplingConfig.num_topk_logprobs` > 0."""
+    topk_logprobs: np.ndarray | None = None
+    """[generated_tokens, k] float32 logprobs of `topk_token_ids`."""
