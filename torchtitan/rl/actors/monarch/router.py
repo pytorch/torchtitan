@@ -25,12 +25,17 @@ class _InterGeneratorRouterActorEndpoints:
         config: InterGeneratorRouter.Config,
         *,
         generators: Sequence[ServiceHandle],
+        min_healthy_generators: int | None,
     ) -> None:
         num_actors = math.prod(current_size().values())
         assert (
             num_actors == 1
         ), f"InterGeneratorRouter must be a singleton, but its mesh holds {num_actors} actors"
-        super().__init__(config, generators=generators)
+        super().__init__(
+            config,
+            generators=generators,
+            min_healthy_generators=min_healthy_generators,
+        )
 
     @concurrent_endpoint
     async def reserve(self, request_id: str, *, routing_session_id: str | None) -> Any:

@@ -109,17 +109,16 @@ class InterGeneratorRouter(Configurable):
         under different policy versions. A turn whose session is pinned to a
         draining generator waits for it instead of moving to another one."""
 
-        min_healthy_generators: int | None = None
-        """Fewest healthy generators to keep training with: a failed generator leaves routing for good
-        and the run fails once fewer remain. None: any generator failure fails the run."""
-
     def __init__(
         self,
         config: Config,
         *,
         generators: Sequence[ServiceHandle],
+        min_healthy_generators: int | None,
     ):
         self._config = config
+        # ``GeneratorFaultTolerance.Config.min_healthy_generators``, or None: any generator failure fails the run.
+        self._min_healthy_generators = min_healthy_generators
         self._generators = [
             _GeneratorHandle(actor=generator.all_ranks, rank0_actor=generator.rank0)
             for generator in generators
@@ -173,7 +172,7 @@ class InterGeneratorRouter(Configurable):
         h.reserved_load -= 1
         if (
             unavailable_error is not None
-            and self._config.min_healthy_generators is not None
+            and self._min_healthy_generators is not None
             and h.healthy
         ):
             index = next(i for i, g in enumerate(self._generators) if g is h)
@@ -189,7 +188,7 @@ class InterGeneratorRouter(Configurable):
         """With ``min_healthy_generators`` set, take generator ``index`` out of routing for good. Returns
         whether enough generators stay healthy to keep training, which is never the case with None."""
         h = self._generators[index]
-        if self._config.min_healthy_generators is not None and h.healthy:
+        if self._min_healthy_generators is not None and h.healthy:
             h.healthy = False
             self._failed_generators.put_nowait(index)
             num_healthy = sum(g.healthy for g in self._generators)
@@ -201,7 +200,7 @@ class InterGeneratorRouter(Configurable):
 
     def _enough_healthy(self) -> bool:
         """Whether at least ``min_healthy_generators`` generators are healthy, always False with None."""
-        minimum = self._config.min_healthy_generators
+        minimum = self._min_healthy_generators
         return (
             minimum is not None and sum(h.healthy for h in self._generators) >= minimum
         )
