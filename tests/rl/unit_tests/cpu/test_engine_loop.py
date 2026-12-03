@@ -42,6 +42,7 @@ from torchtitan.rl.generator.engine_loop import (
     EngineLoopQueue,
     EngineLoopThread,
     GenerationMessage,
+    GeneratorUnavailableError,
     LoopAction,
     LoopDecision,
     ModelStateDictLoadMessage,
@@ -1258,7 +1259,11 @@ def test_crash_fails_outstanding_and_queued_calls_and_later_calls(
         for call in (failing_load, *queued):
             with pytest.raises(RuntimeError, match="TorchStore is down"):
                 await asyncio.wait_for(call, _TIMEOUT_S)
-        with pytest.raises(RuntimeError, match="generator is closed"):
+        # Every queued call fails as unavailable, so a generate call's turn can rerun on another generator.
+        assert all(
+            isinstance(call.exception(), GeneratorUnavailableError) for call in queued
+        )
+        with pytest.raises(GeneratorUnavailableError, match="TorchStore is down"):
             await asyncio.wait_for(_generate(engine_loop, "r1"), _TIMEOUT_S)
         # `close` only logs the loop's error, so check that failing the queue didn't replace it.
         exc = engine_loop._future.exception(timeout=_TIMEOUT_S)
@@ -1390,8 +1395,10 @@ def test_close_fails_outstanding_requests_and_later_calls(engine_thread) -> None
         for request in (in_flight, queued):
             with pytest.raises(
                 RuntimeError, match="closed before the request finished"
-            ):
+            ) as excinfo:
                 await request
+            # Turns cut off by close are not rerun on another generator.
+            assert not isinstance(excinfo.value, GeneratorUnavailableError)
         with pytest.raises(RuntimeError, match="closed before the load was applied"):
             await asyncio.wait_for(queued_load, _TIMEOUT_S)
         with pytest.raises(
@@ -1534,7 +1541,7 @@ def test_drain_task_handles_peer_results_on_the_engine_thread(
                 await asyncio.wait_for(_generate(engine_loop, "r0"), _TIMEOUT_S)
         elif peer_result == "unknown":
             generation = _generate(engine_loop, "r0")
-            with pytest.raises(KeyError, match="unknown"):
+            with pytest.raises(GeneratorUnavailableError, match="unknown"):
                 await asyncio.wait_for(generation, _TIMEOUT_S)
             with pytest.raises(KeyError, match="unknown"):
                 await asyncio.wait_for(engine_loop.wait(), _TIMEOUT_S)
@@ -1545,7 +1552,7 @@ def test_drain_task_handles_peer_results_on_the_engine_thread(
                 for record in caplog.records
             )
             with pytest.raises(
-                RuntimeError, match="generator is closed; cannot call generate"
+                GeneratorUnavailableError, match="unknown.*cannot call generate"
             ):
                 await engine_loop.generate(_request("r1"))
         else:
