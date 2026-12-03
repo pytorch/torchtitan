@@ -571,8 +571,7 @@ class EngineLoop:
             raise RuntimeError("model state dict load failed on another generator rank")
         self.policy_version = version
         with sl.log_trace_span("gc_collect"):
-            collected = gc.collect()
-        sl.log_trace_scalar({"load_model_state_dict_gc_num_unreachable": collected})
+            gc.collect()
 
     async def _release_resources(self) -> None:
         """Stop the dispatcher, fail the replies it left unresolved, and drop the engine. No-op

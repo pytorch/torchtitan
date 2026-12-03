@@ -454,9 +454,8 @@ class ModelStateDictTransport(Configurable):
             rank=rank,
             generator_index=generator_index,
         )
-        with sl.log_trace_span("model_state_dict_connect"):
-            for source in sources:
-                self._transport.connect(source.url)
+        for source in sources:
+            self._transport.connect(source.url)
         locals_ = {
             key: _local(tensor).view(-1)
             for key, tensor in prefetched_model_state_dict.items()
@@ -509,8 +508,7 @@ class ModelStateDictTransport(Configurable):
                     for local, remote in self._reads
                 ]
             )
-        with sl.log_trace_span("model_state_dict_read_wait"):
-            await wait_all(works, timeout=self._read_timeout_s)
+        await wait_all(works, timeout=self._read_timeout_s)
 
     def copy_prefetched_(self, state_dict: dict[str, torch.Tensor]) -> Iterable[str]:
         """Copy ``state_dict`` in place from the prefetch buffers, unpacking packed
