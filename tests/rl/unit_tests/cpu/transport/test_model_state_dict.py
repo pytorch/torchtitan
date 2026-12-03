@@ -58,9 +58,11 @@ class _FakeTransport:
     def __init__(self):
         self.url = str(next(self._urls)).encode()
         self.connected = set()
+        self.registered = []
 
     def register_memory(self, tensor):
         assert tensor.numel() > 0 and tensor.is_contiguous()
+        self.registered.append(tensor)
         return _FakeMemory(tensor, self.url)
 
     def bind(self):
@@ -131,9 +133,13 @@ def _transfer(
 
     generator_sds = []
     for shards in generator_shards:
-        sd = {}
-        for key, (box, dtype) in shards.items():
-            sd[key] = torch.zeros(box[1], dtype=dtype)
+        sd = m.prefetch_buffers(
+            {
+                key: torch.empty(box[1], dtype=dtype)
+                for key, (box, dtype) in shards.items()
+            }
+        )
+        for key, (box, _) in shards.items():
             boxes[id(sd[key])] = box
         generator_sds.append(sd)
     rank_layouts = [m.shard_layout(sd) for sd in generator_sds]
@@ -162,6 +168,7 @@ def _transfer(
         generator.connect_generator(
             sd, sources=sources, rank=rank, generator_index=generator_index
         )
+        assert len(generator._transport.registered) <= 1
         asyncio.run(generator.read())
         loaded = {key: torch.full_like(tensor, -1) for key, tensor in sd.items()}
         generator.copy_prefetched_(loaded)
@@ -265,16 +272,18 @@ def test_overlapping_pieces(monkeypatch):
 
 
 def test_mixed_dtypes(monkeypatch):
-    # An odd-sized bf16 key, then a key kept in fp32: the second piece starts at
-    # an aligned offset and keeps its dtype.
+    # An odd-sized bf16 key, then keys kept in fp32, the last 0-d and replicated:
+    # each later piece starts at an aligned offset and keeps its dtype.
     a = torch.arange(2 * 3, dtype=torch.float32).reshape(2, 3)
     b = torch.arange(2 * 4, dtype=torch.float32).reshape(2, 4) / 3
+    s = torch.tensor(7.0)
     (out,) = _transfer(
         monkeypatch,
         [
             {
                 "a": (a[i : i + 1], ((i, 0), (1, 3))),
                 "b": (b[i : i + 1], ((i, 0), (1, 4))),
+                "s": (s, ((), ())),
             }
             for i in range(2)
         ],
@@ -282,13 +291,15 @@ def test_mixed_dtypes(monkeypatch):
             {
                 "a": (((0, 0), (2, 3)), torch.bfloat16),
                 "b": (((0, 0), (2, 4)), torch.float32),
+                "s": (((), ()), torch.float32),
             }
         ],
         transfer_dtype=torch.bfloat16,
-        preserve_dtype_keys=frozenset({"b"}),
+        preserve_dtype_keys=frozenset({"b", "s"}),
     )
     torch.testing.assert_close(out["a"], a.to(torch.bfloat16), rtol=0, atol=0)
     torch.testing.assert_close(out["b"], b, rtol=0, atol=0)
+    torch.testing.assert_close(out["s"], s, rtol=0, atol=0)
 
 
 def test_dtype_mismatch(monkeypatch):
@@ -435,9 +446,10 @@ class TestStageDTensors(DTensorTestBase):
                 dist.all_gather_object(sources, source)
 
                 for rank, layout in enumerate(rank_layouts):
-                    generator_sd = {}
+                    generator_sd = m.prefetch_buffers(
+                        {key: torch.empty(shard.shape) for key, shard in layout.items()}
+                    )
                     for key, shard in layout.items():
-                        generator_sd[key] = torch.zeros(shard.shape)
                         boxes[id(generator_sd[key])] = (shard.offset, shard.shape)
                     generator = ModelStateDictTransport(config)
                     generator.connect_generator(
