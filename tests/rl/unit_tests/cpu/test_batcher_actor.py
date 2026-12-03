@@ -131,6 +131,10 @@ def test_batcher_actor_returns_the_in_process_batch(tmp_path, monkeypatch) -> No
         (False, True),
     ]
     batch_b = results[4][0]
+    # Each batch carries the batcher's RAM.
+    assert {"batcher/ram_gib", "batcher/peak_ram_gib"} <= {
+        metric.key for metric in batch_b.metrics
+    }
     assert [results[2][0].group_ids, batch_b.group_ids] == [[0, 1, 2], [3, 4]]
     # int64 fields (2 KiB) cross processes by ref; the token counts go by value.
     assert isinstance(batch_b.microbatch_groups[0][0][0].fields["input"], _TensorRef)
