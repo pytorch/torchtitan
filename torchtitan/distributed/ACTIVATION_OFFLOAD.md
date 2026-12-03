@@ -34,7 +34,8 @@ Both can differ per block through `block_overrides`
 ([ACTIVATION_REMAT.md](ACTIVATION_REMAT.md#per-block-policies)), e.g. to
 offload only some blocks, or to keep some on GPU (below).
 Offloading in place of recomputing is `save_regions=["*"]` plus offload: only
-the cheap code outside regions is recomputed. Tensors recomputation needs but
+the cheap code outside regions, and the TP input gathers (`*.tp_gather`, which
+model code always recomputes), are recomputed. Tensors recomputation needs but
 no region retains (`recompute_needs_tensor`) stay on GPU; the first-forward
 summary lists them as "outside any region", and a large amount there points
 at a missing region.

@@ -46,9 +46,11 @@ class Linear(nn.Linear, Module):
 
     The local projection is the remat region ``<fqn>.linear``, so every
     subclass, including quantized and LoRA ones that override ``_linear``,
-    declares the same region. Tensor-parallel subclasses declare their
-    collectives as sibling regions. Callers must not wrap a ``Linear`` call in
-    another region: a saved outer region cannot contain a recomputed one.
+    declares the same region. ``ColumnParallelLinear`` declares its input
+    gather as the sibling region ``<fqn>.tp_gather`` (always recomputed);
+    ``RowParallelLinear`` runs its reduction inside ``<fqn>.linear``. Callers
+    must not wrap a ``Linear`` call in another region: a saved outer region
+    cannot contain a recomputed one.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -277,8 +279,6 @@ def maybe_gather_tp_input(module: Module, x: torch.Tensor) -> torch.Tensor:
     the remat policy: saving the gathered input costs TP times its sequence
     shard, while recomputing costs one all-gather in backward. A saved
     projection then keeps only the sequence shard for its weight gradient.
-    The fused kernels of async TP (``AsyncTensorParallelTransform``) also
-    save only the shard and overlap that all-gather with compute.
     """
     tp_group = spmd_mesh_group(MeshAxisName.TP)
     if tp_group is None:
@@ -309,7 +309,9 @@ class ColumnParallelLinear(Linear):
     the projection region ``<fqn>.linear``, and is always recomputed under
     activation checkpointing (see ``maybe_gather_tp_input``): a saved
     projection does not retain the gathered input for its weight gradient,
-    and replay re-gathers it from the sequence shard.
+    and replay re-gathers it from the sequence shard. Async TP
+    (``AsyncTensorParallelTransform``) replaces this module with one whose
+    fused kernels also save only the shard and overlap that all-gather.
     """
 
     @dataclass(kw_only=True, slots=True)

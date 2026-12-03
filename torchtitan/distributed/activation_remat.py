@@ -353,8 +353,9 @@ class DefaultActivationRematConfig(ActivationRematConfig):
 
     Saves every model-declared region except the routed-expert ``w13`` grouped
     projection, whose saved activations scale with top-k and dominate MoE
-    activation memory. It balances step time and memory for current MoE
-    models and equals saving every region for dense models. Its regions may
+    activation memory, and the TP input gathers (``*.tp_gather``), which model
+    code always recomputes. It balances step time and memory for current MoE
+    models and equals saving every policy-controlled region for dense models. Its regions may
     change as measurements improve; use ``ActivationRematConfig`` with
     explicit regions for a fixed policy. ``w2`` stays saved: its saved input is the activation
     output, which replay rebuilds anyway, so recomputing ``w2`` would cost time

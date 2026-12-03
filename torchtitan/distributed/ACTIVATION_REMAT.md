@@ -28,8 +28,9 @@ applied to every transformer block with `config.apply(model)`:
   `save_regions=["*"]` and `recompute_regions=["*routed_experts.w13.*"]`.
   Its regions may change as measurements improve; use `ActivationRematConfig`
   with explicit regions for a fixed policy. It retains every
-  model-declared region except the routed-expert `w13` grouped projection, and
-  recomputes operations outside those regions. Routed-expert grouped matmul
+  model-declared region except the routed-expert `w13` grouped projection and
+  the TP input gathers (`*.tp_gather`, always recomputed), and recomputes
+  operations outside those regions. Routed-expert grouped matmul
   activations scale with top-k and dominate MoE activation memory. `w2` stays
   saved: its saved input is the activation output, which replay rebuilds
   anyway, so recomputing it would cost time without freeing memory. EP
