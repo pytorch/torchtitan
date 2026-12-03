@@ -337,8 +337,8 @@ class TestAuxLossDenominators(_AuxLossTestCase):
             AuxLoss.group_acc[_METRIC_KEY] = group_acc
             return collect_aux_loss_metrics(
                 SimpleNamespace(get_optional_mesh=lambda name: None),
-                num_loss_tokens=num_loss_tokens,
-            )[f"{_METRIC_KEY[1]}/mean"]
+                num_loss_tokens=torch.tensor(num_loss_tokens),
+            )[f"{_METRIC_KEY[1]}/mean"].item()
 
         # Reference: each microbatch's aux loss divided by the step's routed tokens.
         step_routed_tokens = torch.tensor(float(num_tokens * len(microbatches)))
@@ -646,8 +646,10 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
         AuxLoss._group_counts[_METRIC_KEY] = 6
         AuxLoss.group_acc[_METRIC_KEY] = torch.tensor(3.0, dtype=torch.float32)
 
-        metrics = collect_aux_loss_metrics(parallelism_context, num_loss_tokens=1)
-        self.assertAlmostEqual(metrics[f"{_METRIC_KEY[1]}/mean"], 2.0, places=6)
+        metrics = collect_aux_loss_metrics(
+            parallelism_context, num_loss_tokens=torch.tensor(1)
+        )
+        self.assertAlmostEqual(metrics[f"{_METRIC_KEY[1]}/mean"].item(), 2.0, places=6)
         _clear_aux_loss_registry()
 
     def _run_reduction_case(self, *, use_typecheck: bool):
@@ -731,8 +733,12 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
             ref_total += _reference_loss(
                 stream_scores, _routing_map(stream_ids_TK, E), K
             ).item()
-        metrics = collect_aux_loss_metrics(parallelism_context, num_loss_tokens=1)
-        self.assertAlmostEqual(metrics[f"{_METRIC_KEY[1]}/mean"], ref_total, places=4)
+        metrics = collect_aux_loss_metrics(
+            parallelism_context, num_loss_tokens=torch.tensor(1)
+        )
+        self.assertAlmostEqual(
+            metrics[f"{_METRIC_KEY[1]}/mean"].item(), ref_total, places=4
+        )
         _clear_aux_loss_registry()
 
     @with_comms
@@ -818,7 +824,9 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
                 )
 
         _zero_aux_losses([loss])
-        metrics = collect_aux_loss_metrics(parallelism_context, num_loss_tokens=1)
+        metrics = collect_aux_loss_metrics(
+            parallelism_context, num_loss_tokens=torch.tensor(1)
+        )
         ref_metric = (
             _reference_loss(
                 global_scores_TE,
@@ -829,7 +837,7 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
             / denominator
         )
         self.assertAlmostEqual(
-            metrics[f"{_BATCH_METRIC_KEY[1]}/mean"], ref_metric, places=4
+            metrics[f"{_BATCH_METRIC_KEY[1]}/mean"].item(), ref_metric, places=4
         )
         _clear_aux_loss_registry()
 
