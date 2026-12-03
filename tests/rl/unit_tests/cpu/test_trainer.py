@@ -537,7 +537,7 @@ def test_forward_backward_sends_the_step_first_group_alone_with_graphs(
         for index in range(3)
     ]
     # Text-only microbatches: preprocess_images returns the microbatch itself.
-    for microbatch in microbatches:
+    for microbatch in microbatches if not rdma else []:
         microbatch.preprocess_images.return_value = microbatch
 
     denominators = torch.tensor([2.0])
