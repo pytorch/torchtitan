@@ -24,11 +24,13 @@ from torchtitan.rl.observability import metrics as m
 
 from torchtitan.rl.rollout import rollouter as rollouter_module, RolloutGroup
 from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
+from torchtitan.rl.rollout.rollout_group_store import RolloutGroupRef
 from torchtitan.rl.rollout.rollouter import (
     BaseRolloutWorker,
     MessageEnvRolloutWorker,
     Rollouter,
 )
+from torchtitan.rl.rollout.types import RolloutGroupMetadata
 
 
 class _ChooseRunGroupEndpoint:
@@ -39,12 +41,16 @@ class _ChooseRunGroupEndpoint:
         self.cancelled = asyncio.Event()
         self.error: Exception | None = None
 
-    def choose(self, **kwargs) -> asyncio.Future[RolloutGroup]:
+    def choose(
+        self, **kwargs
+    ) -> asyncio.Future[tuple[RolloutGroupMetadata, RolloutGroupRef | None]]:
         self.calls.append(kwargs)
         self.started.set()
         return asyncio.create_task(self._execute(kwargs))
 
-    async def _execute(self, kwargs) -> RolloutGroup:
+    async def _execute(
+        self, kwargs
+    ) -> tuple[RolloutGroupMetadata, RolloutGroupRef | None]:
         try:
             await self.release.wait()
         except asyncio.CancelledError:
@@ -52,7 +58,8 @@ class _ChooseRunGroupEndpoint:
             raise
         if self.error is not None:
             raise self.error
-        return RolloutGroup(group_id=kwargs["group_id"], rollouts=[])
+        group = RolloutGroup(group_id=kwargs["group_id"], rollouts=[])
+        return RolloutGroupMetadata.from_group(group), None
 
 
 def test_rollout_worker_actor_builds_its_worker_and_inits_its_logger(
@@ -182,8 +189,16 @@ class _SetupEndpoint:
     def __init__(self) -> None:
         self.calls: list[dict] = []
 
-    async def call(self, **kwargs) -> None:
+    async def call_one(self, **kwargs) -> None:
         self.calls.append(kwargs)
+
+
+class _CloseEndpoint:
+    def __init__(self) -> None:
+        self.num_calls = 0
+
+    async def call(self) -> None:
+        self.num_calls += 1
 
 
 class _WorkerActorMesh:
@@ -191,8 +206,15 @@ class _WorkerActorMesh:
         self.setup_async = _SetupEndpoint()
         self.run_group = _ChooseRunGroupEndpoint()
         # Rollouter.close closes every worker's recorder before stopping the pool.
-        self.close = _SetupEndpoint()
+        self.close = _CloseEndpoint()
+        # The single-worker handles `slice` returned.
+        self.slices: list[SimpleNamespace] = []
         self.stopped = False
+
+    def slice(self, *, cpus: int) -> SimpleNamespace:
+        worker = SimpleNamespace(setup_async=self.setup_async, rank=cpus)
+        self.slices.append(worker)
+        return worker
 
     async def stop(self) -> None:
         self.stopped = True
@@ -290,17 +312,24 @@ def test_setup_spawns_worker_pool_on_controller_host(monkeypatch) -> None:
             "num_threads": 2,
             "structured_logger_init_fn": structured_logger_init_fn,
         }
+        # Each of the 3 workers is set up with its rank, and the rollouter keeps each one's
+        # handle for the trainer DP replica leaders.
+        workers = worker_mesh.actor_mesh.slices
+        assert [worker.rank for worker in workers] == [0, 1, 2]
+        assert rollouter.worker_handles_by_rank == workers
         assert worker_mesh.actor_mesh.setup_async.calls == [
             {
                 "tokenizer_config": "tokenizer_config",
                 "renderer_config": "renderer_config",
                 "hf_assets_path": "hf_assets_path",
                 "dump_dir": "dump_dir",
+                "worker_rank": worker_rank,
                 "vision_processor_config": None,
             }
+            for worker_rank in range(3)
         ]
         await rollouter.close()
-        assert worker_mesh.actor_mesh.close.calls == [{}]
+        assert worker_mesh.actor_mesh.close.num_calls == 1
         assert worker_mesh.actor_mesh.stopped
         assert worker_mesh.stopped
 
@@ -338,7 +367,8 @@ def test_rollout_group_dispatch_uses_choose(monkeypatch) -> None:
         ]
 
         actor_mesh.run_group.release.set()
-        assert (await dispatch).group_id == 1
+        rollout_group_metadata, _ = await dispatch
+        assert rollout_group_metadata.group.group_id == 1
         await rollouter.close()
         assert actor_mesh.stopped
 

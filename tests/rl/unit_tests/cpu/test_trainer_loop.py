@@ -4,7 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Unit tests for `Controller._trainer_loop`'s model state dict push and pull.
+"""Unit tests for `Controller._trainer_loop`: what each trainer DP replica's leader receives,
+and the model state dict push and pull.
 
 Each step's push finishes before the next step's forward/backward, and its pull
 overlaps that forward/backward. These tests run the loop with fake actors (no GPU /
@@ -15,10 +16,14 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from torchtitan.rl.actors.system import TrainerHandle
 from torchtitan.rl.controller.controller import Controller, ValidationConfig
 from torchtitan.rl.observability import metrics as m
+from torchtitan.rl.rollout.rollout_group_store import RolloutGroupRef
+from torchtitan.rl.rollout.types import RolloutTurnID
+from torchtitan.rl.trainer.batcher import TrainingBatchPlan
 
 TRAINER_PUSH_KEY = "timing/weight_sync/trainer_push_model_state_dict"
 GENERATOR_PULL_KEY = "timing/weight_sync/generator_pull_model_state_dict"
@@ -57,7 +62,10 @@ def _controller(
     """A controller with only the state `_trainer_loop` reads; each actor call appends to `events`."""
     version = 0
 
-    async def forward_backward(*args):
+    async def receive_replica_column(column):
+        pass
+
+    async def forward_backward(**kwargs):
         events.append(f"fwd_bwd {version + 1}")
         if on_forward_backward is not None:
             await on_forward_backward(version + 1)
@@ -90,29 +98,37 @@ def _controller(
             max_offpolicy_steps=None,
             num_prompts_per_train_step=5,
             validation=ValidationConfig(),
-        )
+        ),
     )
     controller.start_step = 0
     controller._trainer_policy_version = 0
     controller._validation_tasks = []
     controller._model_state_dict_pull_tasks = []
     controller._has_pending_validation = False
+    # The groups `_batch_queue`'s batches train, as the batcher loop leaves them.
+    controller._rollout_group_refs_by_id = {
+        group_id: _ref(group_id, num_rollouts=1) for group_id in range(50)
+    }
     trainer = SimpleNamespace(
         sync_log_step=_Endpoint(),
+        receive_replica_column=_Endpoint(receive_replica_column),
         forward_backward=_Endpoint(forward_backward),
         optim_step=_Endpoint(optim_step),
         push_model_state_dict=_Endpoint(push),
     )
     # DP degree 1: every trainer rank is at DP rank 0.
+    controller.trainer_dp_degree = 1
     controller.trainer = TrainerHandle(
-        all_ranks=trainer, rank0=trainer, by_dp_rank=[trainer]
+        all_ranks=trainer,
+        rank0=trainer,
+        by_dp_rank=[trainer],
+        leader_by_dp_rank=[trainer],
     )
     controller.generator_router = SimpleNamespace(
         sync_log_step=_Endpoint(), pull_model_state_dict=_Endpoint(pull)
     )
     controller.batcher = SimpleNamespace(
         sync_log_step=SimpleNamespace(broadcast=lambda step: None),
-        maybe_release_oldest_batch=SimpleNamespace(broadcast=lambda: None),
     )
 
     async def sync_log_step(step):
@@ -122,6 +138,7 @@ def _controller(
         sync_log_step=sync_log_step,
         commit_training_sample_ids=lambda group_ids: None,
         state_dict=lambda: {},
+        release_groups=lambda group_ids: None,
     )
     controller._group_buffer = SimpleNamespace(
         metrics=lambda: [], release_active_groups=release_active_groups
@@ -136,17 +153,48 @@ def _controller(
     return controller
 
 
+def _ref(group_id: int, *, num_rollouts: int) -> RolloutGroupRef:
+    """A ref to a group of `num_rollouts` rollouts in a rollout worker (never read here)."""
+    return RolloutGroupRef(
+        worker_rank=0, group_id=group_id, rollout_ids=tuple(range(num_rollouts))
+    )
+
+
+def _spec(group_id: int, rollout_id: int) -> SimpleNamespace:
+    """All `_trainer_loop` reads of a spec: which rollout it comes from."""
+    return SimpleNamespace(
+        rollout_id=RolloutTurnID(group_id=group_id, rollout_id=rollout_id, turn_id=0)
+    )
+
+
+def _batch(
+    trainable_group_ids: list[int],
+    microbatch_groups: list[list[list[list[SimpleNamespace]]]],
+    *,
+    untrainable_group_id: int,
+) -> TrainingBatchPlan:
+    return TrainingBatchPlan(
+        microbatch_groups=microbatch_groups,
+        global_loss_token_counts=torch.tensor([1]),
+        global_routing_token_counts=torch.tensor([1]),
+        metrics=[],
+        group_ids=[*trainable_group_ids, untrainable_group_id],
+        trainable_group_ids=trainable_group_ids,
+        min_policy_versions=[0],
+    )
+
+
 def _batch_queue(num_batches: int) -> asyncio.Queue:
+    """Batch `i` trains groups 5i..5i+4 (num_prompts_per_train_step=5), one microbatch of their
+    rollout 0, plus one untrainable group."""
     queue: asyncio.Queue = asyncio.Queue()
-    for _ in range(num_batches):
+    for batch_index in range(num_batches):
+        trainable_group_ids = list(range(5 * batch_index, 5 * batch_index + 5))
         queue.put_nowait(
-            SimpleNamespace(
-                microbatch_groups=[],
-                global_loss_token_counts=[1],
-                global_routing_token_counts=None,
-                group_ids=[],
-                min_policy_versions=[0],
-                metrics=[],
+            _batch(
+                trainable_group_ids,
+                [[[[_spec(group_id, 0) for group_id in trainable_group_ids]]]],
+                untrainable_group_id=100 + batch_index,
             )
         )
     return queue
@@ -196,6 +244,31 @@ def test_push_then_pull_then_release_after_each_optimizer_step() -> None:
     ]
 
 
+def test_trained_groups_go_to_the_workers_once_their_step_releases_their_slots() -> None:
+    """A step's trained group ids go to every rollout worker (the one keeping each group drops
+    it) only after its `forward_backward` returned (every leader read is done) and the pull
+    released their slots."""
+    events: list[str] = []
+    controller = _controller(events)
+    controller._rollouter.release_groups = lambda group_ids: events.append(
+        f"release_groups {group_ids}"
+    )
+
+    _run(controller, num_training_steps=2)
+
+    # Batch 0 trains groups 0..4, batch 1 groups 5..9.
+    releases = [event for event in events if event.startswith("release_groups")]
+    assert releases == [
+        "release_groups [0, 1, 2, 3, 4]",
+        "release_groups [5, 6, 7, 8, 9]",
+    ]
+    assert events.index("release_groups [0, 1, 2, 3, 4]") > events.index("fwd_bwd 1")
+    assert (
+        events.index("release_groups [0, 1, 2, 3, 4]")
+        == events.index("release 5 trained") + 1
+    )
+
+
 def test_forward_backward_waits_for_the_previous_push() -> None:
     async def slow_push():
         for _ in range(5):
@@ -238,6 +311,26 @@ def test_push_time_is_logged_at_its_step_and_pull_time_one_step_late() -> None:
     assert first[GENERATOR_PULL_KEY].value.value == 0.0
     # Step 2 logs step 1's pull, which has run by then.
     assert second[GENERATOR_PULL_KEY].value.value > 0.0
+
+
+def test_the_column_send_is_timed_apart_from_forward_backward() -> None:
+    """`timing/step/forward_backward` (and the perf ratios read from it) times training only;
+    sending the leaders their columns has its own step timer."""
+    controller = _controller([])
+
+    async def slow_receive_replica_column(column):
+        await asyncio.sleep(0.05)
+
+    [leader] = controller.trainer.leader_by_dp_rank
+    leader.receive_replica_column = _Endpoint(slow_receive_replica_column)
+    _run(controller, num_training_steps=1)
+
+    [metrics] = controller.logged_metrics
+    assert metrics["timing/step/send_replica_columns"].value.value >= 0.05
+    assert (
+        metrics["timing/step/forward_backward"].value.value
+        < metrics["timing/step/send_replica_columns"].value.value
+    )
 
 
 def test_push_failure_fails_the_loop() -> None:
@@ -311,3 +404,76 @@ def test_failed_step_hands_its_in_flight_pull_to_run_for_teardown() -> None:
         assert not pull.done()
 
     asyncio.run(run())
+
+
+def test_each_leader_receives_its_column_and_only_the_rollouts_it_names() -> None:
+    received = {}
+    forward_backward_calls = []
+
+    def leader(dp_rank: int) -> SimpleNamespace:
+        async def receive_replica_column(column):
+            received[dp_rank] = column
+
+        return SimpleNamespace(receive_replica_column=_Endpoint(receive_replica_column))
+
+    async def forward_backward(**kwargs):
+        forward_backward_calls.append(kwargs)
+        return _RankValues({"loss/mean": 1.0})
+
+    controller = _controller([])
+    controller._rollout_group_refs_by_id = {
+        7: _ref(7, num_rollouts=3),
+        8: _ref(8, num_rollouts=2),
+        9: _ref(9, num_rollouts=1),
+    }
+    replica = SimpleNamespace(
+        forward_backward=_Endpoint(forward_backward),
+        **{
+            name: getattr(controller.trainer.all_ranks, name)
+            for name in ("sync_log_step", "optim_step", "push_model_state_dict")
+        },
+    )
+    controller.trainer_dp_degree = 2
+    controller.trainer = TrainerHandle(
+        all_ranks=replica,
+        rank0=replica,
+        by_dp_rank=[replica, replica],
+        leader_by_dp_rank=[leader(0), leader(1)],
+    )
+    controller.config.async_loop.num_prompts_per_train_step = 2
+    # Two groups of two microbatches per DP rank. Rollout 7/1 lands on both ranks; group 8
+    # only on rank 1; rollout 7/2 nowhere.
+    plan_grid = [
+        [[[_spec(7, 0)], [_spec(7, 1), _spec(8, 1)]]],
+        [[[_spec(7, 1)], [_spec(8, 0)]]],
+    ]
+    queue: asyncio.Queue = asyncio.Queue()
+    queue.put_nowait(_batch([7, 8], plan_grid, untrainable_group_id=100))
+    controller.config.async_loop.num_training_steps = 1
+
+    asyncio.run(controller._trainer_loop(queue, num_training_steps=1))
+
+    assert [received[0].microbatch_groups, received[1].microbatch_groups] == [
+        [[[_spec(7, 0)]], [[_spec(7, 1)]]],
+        [[[_spec(7, 1), _spec(8, 1)]], [[_spec(8, 0)]]],
+    ]
+
+    def rollout_ids(column) -> dict[int, tuple[int, ...]]:
+        return {ref.group_id: ref.rollout_ids for ref in column.rollout_group_refs}
+
+    assert rollout_ids(received[0]) == {7: (0, 1)}
+    assert rollout_ids(received[1]) == {7: (1,), 8: (0, 1)}
+    # Each rank's forward_backward carries no tensor but the global counts.
+    assert (
+        forward_backward_calls
+        == [
+            {
+                "num_microbatch_groups": 2,
+                "global_loss_token_counts": torch.tensor([1]),
+                "global_routing_token_counts": torch.tensor([1]),
+            }
+        ]
+        * 2
+    )
+    # The leaders hold the sent refs now; the untrainable group 9 is not this step's.
+    assert list(controller._rollout_group_refs_by_id) == [9]
