@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, cast, Literal
 
@@ -338,12 +337,6 @@ class MuseSparkRMSNormWithInputScale(MuseSparkRMSNorm):
             input = effective_weight_D * input
         output_TD = F.rms_norm(input, self.normalized_shape, None, self.eps)
         return output_TD.to(input_dtype)
-
-    def to_dist_moe_postprocess(
-        self,
-    ) -> Callable[[torch.Tensor], torch.Tensor]:
-        """Return the learned RMSNorm as an eager Dist-MoE callback."""
-        return self
 
 
 class MuseSparkNormPreservingResidualConnection(Module):
