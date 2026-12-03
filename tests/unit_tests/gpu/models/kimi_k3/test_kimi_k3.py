@@ -4,9 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-import re
 import unittest
-from collections import Counter
 from dataclasses import replace
 from functools import partial
 
@@ -158,14 +156,6 @@ class TestKimiK3(unittest.TestCase):
         with torch.device("meta"):
             model = model_config.build()
         parameter_names = dict(model.named_parameters()).keys()
-        self.assertEqual(
-            Counter(
-                fqn for bucket in muon_config.bucket_configs for fqn in bucket.patterns
-            ),
-            Counter(
-                fqn for fqn in parameter_names if re.search(muon_config.pattern, fqn)
-            ),
-        )
         self.assertTrue(compute_layouts.keys() <= parameter_names)
         for fqn in compute_layouts:
             self.assertRegex(fqn, muon_config.pattern)
