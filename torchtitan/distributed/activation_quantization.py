@@ -12,14 +12,13 @@ saved and dequantizes it when backward first reads it; it keeps the payload on
 GPU or moves it to CPU without knowing the format. See ACTIVATION_STORE.md.
 """
 
-import functools
 from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
 
 from torchtitan.config.configurable import Configurable
-from torchtitan.distributed import local_compile
+from torchtitan.distributed.local_compile import compile
 from torchtitan.tools.utils import has_cuda_capability
 
 
@@ -69,7 +68,6 @@ _FLOAT8_POS_INF_CODE = 0x7F
 _FLOAT8_NEG_INF_CODE = 0xFF
 
 
-@functools.partial(local_compile.compile, dynamic=True)
 def _quantize_float8(
     rows: torch.Tensor, data: torch.Tensor, scales: torch.Tensor
 ) -> None:
@@ -97,7 +95,6 @@ def _quantize_float8(
     scales.copy_(block_scales.view(num_rows, num_blocks))
 
 
-@functools.partial(local_compile.compile, dynamic=True)
 def _dequantize_float8(
     data: torch.Tensor, scales: torch.Tensor, out: torch.Tensor
 ) -> None:
@@ -115,6 +112,10 @@ def _dequantize_float8(
     out.copy_(blocks.view(num_rows, -1)[:, : out.shape[1]].to(out.dtype))
 
 
+_compiled_quantize_float8 = compile(_quantize_float8, dynamic=True)
+_compiled_dequantize_float8 = compile(_dequantize_float8, dynamic=True)
+
+
 @dataclass(frozen=True)
 class _Float8Blockwise1x128Storage(QuantizedStorage):
     num_rows: int
@@ -125,7 +126,7 @@ class _Float8Blockwise1x128Storage(QuantizedStorage):
         out = torch.empty(
             self.num_rows, self.row_len, dtype=self.dtype, device=data.device
         )
-        _dequantize_float8(
+        _compiled_dequantize_float8(
             data.view(_FLOAT8_DTYPE).view(self.num_rows, -1),
             scales.view(torch.float32).view(self.num_rows, -1),
             out,
@@ -183,7 +184,7 @@ class Float8Blockwise1x128Quantizer(ActivationQuantizer):
         scales = torch.empty(
             num_rows, num_blocks, dtype=torch.float32, device=flat.device
         )
-        _quantize_float8(flat.view(num_rows, row_len), data, scales)
+        _compiled_quantize_float8(flat.view(num_rows, row_len), data, scales)
         return (
             _Float8Blockwise1x128Storage(
                 dtype=tensor.dtype, num_rows=num_rows, row_len=row_len
