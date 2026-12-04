@@ -23,8 +23,8 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     with_comms,
 )
+from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed.fsdp import apply_fsdp_to_decoder
 from torchtitan.distributed.parallelism_context import (
     DistributedTopology,
     MeshAxisName,
@@ -32,6 +32,7 @@ from torchtitan.distributed.parallelism_context import (
     unfold_dp_axes,
 )
 from torchtitan.distributed.spmd_types import _per_axis_types, spmd_distribute_tensor
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.models.base.sharding import resolve_placements
 from torchtitan.models.common.attention import InnerAttention
 from torchtitan.models.common.decoder_sharding import (
@@ -971,12 +972,14 @@ class TestSingleGPUMixedPrecisionFSDP(DTensorTestBase):
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-4)
 
         dp_mesh = init_device_mesh(self.device_type, (1,))
-        apply_fsdp_to_decoder(
+        FullyShardConfig().apply_to_decoder(
             model,
-            dp_mesh,
-            param_dtype=torch.bfloat16,
-            reduce_dtype=torch.float32,
+            dp_mesh=dp_mesh,
+            dp_mesh_dims=None,
+            edp_mesh=None,
+            edp_mesh_dims=None,
             pp_enabled=False,
+            precision=PrecisionConfig(),
         )
         optim = torch.optim.Adam(model.parameters(), lr=1e-4)
 

@@ -285,9 +285,9 @@ BW: link bandwidth).
 ![FSDP2 default streams at a backward block boundary](../../assets/images/activation_offload_fsdp_streams.png)
 
 Under `set_unshard_in_current_stream` (TorchTitan's
-`fsdp_unshard_in_current_stream`) or a single rank, FSDP2 runs the copy-in
-on the compute stream, so the compute-stream wait already orders the reload
-after the parameters, and the copy-in stream is idle:
+`parallelism.storage_sharding.unshard_in_current_stream`) or a single rank,
+FSDP2 runs the copy-in on the compute stream, so the compute-stream wait already
+orders the reload after the parameters, and the copy-in stream is idle:
 
 ![FSDP2 unshard_in_current_stream at a backward block boundary](../../assets/images/activation_offload_fsdp_streams_current_stream.png)
 
