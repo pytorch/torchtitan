@@ -164,7 +164,6 @@ class DeepSeekV3Model(MTPDecoder):
             )
 
         prev_depth_hidden = h
-        h = self._pre_lm_head_norm_and_gather(h)
 
         mtp_outputs = []
         for depth, (layer, depth_tokens, mtp_input_valid_mask) in enumerate(
@@ -199,14 +198,15 @@ class DeepSeekV3Model(MTPDecoder):
             )
             mtp_outputs.append(mtp_output)
 
+        h = self._pre_lm_head_norm_and_gather(h)
         outputs = (h, *mtp_outputs)
-        if self._skip_lm_head:
+        if self._skip_lm_head or self.lm_head is None:
             predictions = outputs
         else:
-            predictions = tuple(
-                self.lm_head(item) if self.lm_head is not None else item
-                for item in outputs
-            )
+            # One lm_head call for all outputs: FSDP reshards the norm/lm_head
+            # unit after the backward of its first call, so one call per output
+            # would all-gather it again in backward.
+            predictions = self.lm_head(torch.cat(outputs)).split(outputs[0].shape[0])
         return predictions
 
     @classmethod
