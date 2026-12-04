@@ -35,6 +35,7 @@ from torchtitan.distributed.flex_shard import (
     Owned,
 )
 from torchtitan.distributed.parallelism_context import MeshAxisName
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.models.common.attention.kda import KDA
 from torchtitan.models.common.config_utils import decoder_vocab_size
 from torchtitan.models.common.dist_moe import DistMoeRuntime
@@ -278,7 +279,7 @@ def kimi_k3_dist_moe_mxfp8_gb200_512() -> Trainer.Config:
         pipeline_parallel_schedule="Interleaved1F1B",
         num_pp_microbatches=64,
         pipeline_parallel_max_outstanding_sends=8,
-        fsdp_reshard_after_forward="never",
+        storage_sharding=FullyShardConfig(reshard_after_forward="never"),
     )
     model = build_model_config(
         "Kimi-K3", seq_len=4096, attn_backend="varlen", parallelism=parallelism
