@@ -906,7 +906,6 @@ def _muse_spark_config(
                     dim, layer_id=layer_id, enable_sp=enable_sp
                 ),
                 feed_forward=feed_forward,
-                branch_dtype=branch_dtype,
                 sharding_config=transformer_block_sharding_config(enable_sp=enable_sp),
             )
         )
