@@ -1,0 +1,13 @@
+# Captured 2026-12-04T00:38:27Z by scripts/capture_env.sh
+base_image: rocm/pytorch@sha256:fe66c7b7b2d746d028471685eab44b399c8a31b89a66bf5ca6c6473cd5432fb1
+os: Ubuntu 24.04.5 LTS
+kernel: 6.8.0-124-generic
+cpus: 236; memory: 2752 GiB
+gpus: 8 x AMD Instinct MI355X
+gpu_arch: gfx950
+amdgpu_driver: 6.16.13
+pins (serving/env.sh): VLLM_VERSION=0.33.0 VLLM_ROCM_VARIANT=rocm100 ROCM_SDK_VERSION=10.0.0
+vllm_venv: python 3.12.3, vllm 0.33.0, torch 2.13.0+rocm10.0.0 hip 7.15.26333
+client_venv: python 3.12.3, harbor 0.27.0, vllm-router 0.1.17
+vllm_venv_tarball: venv-vllm-0.33.0-rocm100-py312.tar.zst 8162413669 bytes sha256 fce2ad0259f8ff1d0ac2cb5223c539ab5fbfaa74376cecfd69e2c1b7b28b206b
+code: 8a11b2bdef8903916d54caa73b2b91433d60bc7d+dirty(2 files)

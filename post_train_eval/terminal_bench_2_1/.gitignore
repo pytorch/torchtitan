@@ -1,0 +1,6 @@
+.venv/
+jobs/
+*.env.local
+dune.env
+__pycache__/
+VERSION

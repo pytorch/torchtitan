@@ -1,0 +1,24 @@
+{#- Plain-text chat template for pre-train (base) checkpoints, which ship no chat template.
+    Uses only ordinary text tokens: base models never trained the instruct models' special tokens.
+    Pair with stop sequences ["\nUser:", "\nSystem:"] (STOP_SEQUENCES in the model config), or the
+    model keeps writing the next turn itself. -#}
+{{- bos_token if bos_token else '' -}}
+{%- for message in messages -%}
+{%- set content = message['content'] if message['content'] is string else (message['content'] | map(attribute='text') | join('')) -%}
+{%- if message['role'] == 'system' -%}
+System: {{ content | trim }}
+
+{% elif message['role'] == 'user' -%}
+User: {{ content | trim }}
+
+{% elif message['role'] == 'assistant' -%}
+Assistant: {{ content | trim }}
+
+{% else -%}
+{{ message['role'] | capitalize }}: {{ content | trim }}
+
+{% endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+Assistant:
+{%- endif -%}
