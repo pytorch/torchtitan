@@ -401,12 +401,12 @@ def _split_into_bf16_pieces(
     bit for bit for |x| >= 2^-110. Rounding instead of truncating takes LM-head grad_weight error
     from 1.6e-5 to 8.4e-6 (GB300).
     """
-    # dynamic=True hides the column count from Inductor. Branching on "cols is a multiple of 16"
-    # makes Dynamo guard on it, and Inductor then keeps vectorized stores for the stacked pieces:
-    # 1.45x faster on an LM head (GB300). Other widths compile a second graph at the old speed.
-    # The branch is empty on purpose: only its guard matters, and the GPU graph-count test checks it.
-    # TODO: mark_dynamic(..., specialize_on=[lambda cols: cols % 16 == 0]) on the callers' input is
-    # the public API for this, but on torch 2.17.0.dev20261203 its graph keeps the slow kernel.
+    # dynamic=True hides the column count from Inductor. This empty branch makes Dynamo guard on
+    # "cols is a multiple of 16", so Inductor keeps vector stores for the stacked pieces: 1.45x faster
+    # on an LM head (GB300). Other widths get a second graph at the old speed. The graph-count test
+    # fails if the branch is deleted.
+    # TODO: drop it once Inductor proves the alignment itself; pytorch/pytorch#203678 may do that.
+    # mark_dynamic(..., specialize_on=...) doesn't help: on torch 2.17.0.dev20261203 it keeps the slow kernel.
     if tensor.shape[-1] % 16 == 0:
         pass
 
