@@ -49,7 +49,17 @@ from .embedding import document_starts
 
 
 class SplitLinear(Linear):
-    """Keep projection and gate parameters separate, with grouped output order."""
+    """Keep projection and gate parameters separate, with grouped output order.
+
+    ``forward`` returns one fused ``Linear``'s layout, interleaved per group.
+    With 2 groups::
+
+        projection [p0 | p1]    gates [g0 | g1]    forward [p0 g0 | p1 g1]
+
+    The interleave is a ``torch.cat`` copy. Callers that use the two parts
+    separately read ``projection`` and ``gates`` instead, as ``SplitInProjGDN``
+    and ``QSAAttention`` do.
+    """
 
     @dataclass(kw_only=True, slots=True)
     class Config(Linear.Config):
