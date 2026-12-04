@@ -607,25 +607,35 @@ def compute_topk_logprobs(
     global_vocab_size: int | None,
     temperature: torch.Tensor,
 ) -> torch.Tensor:
-    """Logprobs ``[T, k]`` of ``token_ids[T, k]`` under ``softmax(logits[T, V] / temperature[T])``,
-    from ``label_logprobs[T]``, the logprobs ``compute_logprobs`` gave ``labels[T]``.
+    """Logprobs of ``token_ids`` under ``softmax(logits / temperature)``, computed from the
+    label's logprob instead of a second log-softmax.
 
-    ``log p_v = log p_y + (logits_v - logits_y) / T``: the label's logprob carries the
-    normalizer, so this gathers only k + 1 logits per position and saves no ``[T, V]`` tensor
-    for backward; its gradient reaches the dense softmax term through ``label_logprobs``'
-    own graph. A ``vocab_parallel_group`` means ``logits`` hold this rank's vocab shard: one
-    TP all-reduce of the gathered logits, whose owner shard contributes each logit and the
-    others 0, so the result is exact and identical on every rank.
+    Shapes: ``logits`` [T, V] (or this rank's [T, V_local] vocab shard), ``token_ids`` [T, k],
+    ``labels`` [T], ``label_logprobs`` [T] (what ``compute_logprobs`` returned for
+    ``labels``), ``temperature`` [T]. Returns [T, k].
 
-    In batch-invariant mode the generators' logprob hooks call this function with their
-    sampled tokens and logprobs, which equal the trainer's bitwise, so the trainer's and every
-    generator's top-k logprobs match bitwise.
+    Tokens at the same position share the softmax normalizer, so their logprobs differ by
+    their scaled logit difference:
 
-    Example:
+        log p_v = log p_y + (logits_v - logits_y) / T
 
-        logits = log([[0.5, 0.3, 0.2]]);  temperature = [1.0]
-        labels = [0];  label_logprobs = log([0.5]);  token_ids = [[2, 0]]
-        -> log(0.5) + log([[0.2, 0.5]]) - log(0.5) = log([[0.2, 0.5]])
+    This gathers only k + 1 logits per position and keeps no [T, V] tensor for backward;
+    the gradient through the normalizer flows through ``label_logprobs``.
+
+    Example (V = 3, k = 2, T = 2):
+
+        logits         = [[4.0, 2.0, 0.0]]       # / T = [2.0, 1.0, 0.0]
+        labels         = [1]
+        label_logprobs = [1.0 - 2.41] = [-1.41]  # 2.41 = logsumexp([2.0, 1.0, 0.0])
+        token_ids      = [[0, 2]]
+        result         = -1.41 + ([2.0, 0.0] - 1.0) = [[-0.41, -2.41]]
+
+    With ``vocab_parallel_group``, one TP all-reduce of the gathered logits (the owner shard
+    contributes each logit, the others 0) makes the result exact and identical on every rank.
+
+    In batch-invariant mode the generators' logprob hooks call this function too, with
+    their sampled tokens and logprobs. Those equal the trainer's bitwise, so the top-k
+    logprobs match bitwise as well.
     """
     if vocab_parallel_group is not None and global_vocab_size is None:
         raise ValueError(
