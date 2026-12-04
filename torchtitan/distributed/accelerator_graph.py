@@ -224,6 +224,11 @@ def _unsupported_reason() -> str | None:
         if torch.version.hip is not None:
             return "ROCm is not supported"
         return None
+    if utils.device_type == "xpu":
+        # oneCCL does not yet support SYCL graph recording; capturing a
+        # collective under a graph silently corrupts the loss instead of
+        # raising, so refuse capture until oneCCL adds support.
+        return "oneCCL does not yet support SYCL graph recording on XPU"
     try:
         torch.accelerator.Graph()
     except RuntimeError as e:
