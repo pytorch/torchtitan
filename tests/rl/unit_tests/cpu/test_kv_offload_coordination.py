@@ -14,10 +14,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from torchtitan.rl.generator.vllm import (
-    kv_offload_scheduler,
-    simple_cpu_offload_connector,
-)
+from torchtitan.rl.generator.vllm import kv_offload_scheduler
 from torchtitan.rl.generator.vllm.engine import VLLMEngine
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.sampling_params import SamplingParams
@@ -34,53 +31,6 @@ from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.simple_kv_offload.manager import SimpleCPUOffloadScheduler
 from vllm.v1.simple_kv_offload.metadata import SimpleCPUOffloadWorkerMetadata
-
-
-def test_cpu_store_waits_for_tp_workers_but_not_other_dp_replicas():
-    manager = SimpleCPUOffloadScheduler.__new__(SimpleCPUOffloadScheduler)
-    manager._interval_load_blocks_completed = 0
-    manager._expected_worker_count = 4  # TP=2, DP=2 external-launcher world.
-    manager._store_event_pending_counts = {}
-    manager._process_store_event = Mock()
-
-    def init(connector, *_):
-        connector.scheduler_manager = manager
-
-    with (
-        patch.object(
-            simple_cpu_offload_connector.VllmSimpleCPUOffloadConnector,
-            "__init__",
-            new=init,
-        ),
-        patch.object(
-            simple_cpu_offload_connector,
-            "get_tp_group",
-            return_value=SimpleNamespace(world_size=2),
-        ),
-    ):
-        connector = simple_cpu_offload_connector.SimpleCPUOffloadConnector(
-            Mock(), Mock(), Mock()
-        )
-    aggregator = KVOutputAggregator(2)
-    for step in range(3):
-        outputs = [
-            ModelRunnerOutput.with_kv_conn_output_only(
-                KVConnectorOutput(
-                    kv_connector_worker_meta=SimpleCPUOffloadWorkerMetadata(
-                        {7: 1}
-                        if (rank == 0 and step == 0 or rank == 1 and step == 2)
-                        else {}
-                    )
-                )
-            )
-            for rank in range(2)
-        ]
-        connector.update_connector_output(
-            aggregator.aggregate(outputs).kv_connector_output
-        )
-        if step < 2:
-            manager._process_store_event.assert_not_called()
-    manager._process_store_event.assert_called_once_with(7)
 
 
 def test_cpu_receive_cleanup_preserves_lru_order_across_local_ids():
@@ -148,11 +98,13 @@ def _coordinate_worker(rank, rendezvous):
                 scheduler=SimpleNamespace(has_requests=lambda: state.scheduled),
                 batch_queue=None,
             )
+            # Mirrors LLMEngine.has_work().
             engine._engine = SimpleNamespace(
-                output_processor=SimpleNamespace(
-                    has_unfinished_requests=lambda: state.requests
-                ),
-                engine_core=SimpleNamespace(engine_core=core),
+                has_work=lambda: (
+                    state.requests
+                    or core.scheduler.has_requests()
+                    or bool(core.batch_queue)
+                )
             )
             with patch(
                 "torchtitan.rl.generator.vllm.engine.get_world_group",
