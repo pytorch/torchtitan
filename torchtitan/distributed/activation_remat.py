@@ -154,9 +154,9 @@ class ActivationRematConfig:
     """
     Stores what the config's ``regions`` retain in the format its type
     selects, e.g. ``Float8Blockwise1x128Quantizer.Config``; ``None`` keeps
-    every retained tensor in its dtype. Changes numerics. A storage is
-    quantized only if its first save covers all of it; a later save of it
-    from a region not selected raises.
+    every retained tensor in its dtype. Changes numerics. Raises if a
+    selected region first saves a storage as a slice of it, or if one storage
+    is saved both by a selected region and by a save outside them.
     """
 
     block_overrides: list[BlockRematOverride] = field(default_factory=list)

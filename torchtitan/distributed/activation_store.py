@@ -202,7 +202,10 @@ class ActivationStoreStats:
     offloaded_bytes_by_region: dict[str, int] = field(default_factory=dict)
     quantized_bytes_by_region: dict[str, int] = field(default_factory=dict)
     quantized_payload_bytes: int = 0
+    # Saves of selected regions in a dtype the format does not take, by dtype.
+    unquantized_bytes: dict[str, int] = field(default_factory=dict)
     _skipped_storages: set[int] = field(default_factory=set)
+    _unquantized_storages: set[int] = field(default_factory=set)
 
 
 @dataclass(frozen=True, eq=False)
@@ -245,8 +248,9 @@ class _OffloadGroup:
     # Keyed by storage so repeated saves share one transfer.
     storages: dict[StorageWeakRef, _PackedStorage] = field(default_factory=dict)
     # Storages a save of this call kept on GPU because its region was not
-    # selected. Offloading another save of them would free nothing.
-    kept_storages: set[int] = field(default_factory=set)
+    # selected, and that region. Offloading another save of them would free
+    # nothing.
+    kept_storages: dict[int, str] = field(default_factory=dict)
     # Recorded on the offload stream when the block's forward returns, after
     # every D2H copy of this group was queued, and only those before it.
     copy_done_event: torch.Event | None = None
@@ -548,16 +552,17 @@ class ActivationStore:
             },
             {k: f"{v / 2**20:.1f} MiB" for k, v in stats.skipped_bytes.items()},
         )
-        if stats.quantized_bytes_by_region:
+        if stats.quantized_bytes_by_region or stats.unquantized_bytes:
             logger.info(
                 "Activation quantization, first forward of this model part: "
-                "%.1f MiB stored as %.1f MiB %s",
+                "%.1f MiB stored as %.1f MiB %s, kept in their dtype %s",
                 sum(stats.quantized_bytes_by_region.values()) / 2**20,
                 stats.quantized_payload_bytes / 2**20,
                 {
                     k: f"{v / 2**20:.1f} MiB"
                     for k, v in stats.quantized_bytes_by_region.items()
                 },
+                {k: f"{v / 2**20:.1f} MiB" for k, v in stats.unquantized_bytes.items()},
             )
         if stats.still_resident_bytes:
             logger.warning(
@@ -644,13 +649,21 @@ class ActivationStore:
             and tensor.dtype not in quantizer.source_dtypes
         ):
             quantize = False
+            stats = self.forward_stats
+            if storage_ptr not in stats._unquantized_storages:
+                stats._unquantized_storages.add(storage_ptr)
+                key = str(tensor.dtype)
+                stats.unquantized_bytes[key] = (
+                    stats.unquantized_bytes.get(key, 0)
+                    + tensor.untyped_storage().nbytes()
+                )
             if not offload and not selected:
-                group.kept_storages.add(storage_ptr)
+                group.kept_storages.setdefault(storage_ptr, region)
                 return self._skip(tensor, f"{tensor.dtype} not quantizable")
         if not (selected or offload or quantize):
-            group.kept_storages.add(storage_ptr)
+            group.kept_storages.setdefault(storage_ptr, region)
             return self._skip(tensor, f"{region} not selected")
-        if storage_ptr in group.kept_storages:
+        if storage_ptr in group.kept_storages and not quantize:
             return self._skip(tensor, "storage kept on GPU by another save")
         if storage_ptr in self._model_part_input_storages:
             return self._skip(tensor, "model-part input")
@@ -670,22 +683,27 @@ class ActivationStore:
         # often view the rest (e.g. q, k and v slices of a fused QKV output),
         # and only once all are offloaded does dropping the GPU copy free it.
         packed = group.storages.get(storage_key)
+        if quantize and storage_ptr in group.kept_storages:
+            raise _quantization_conflict(
+                group.module_fqn, region, group.kept_storages[storage_ptr]
+            )
+        if packed is not None and packed.quantized is None and quantize:
+            raise _quantization_conflict(group.module_fqn, region, packed.region)
         if packed is not None and packed.quantized is not None:
-            if not quantize or tensor.dtype != packed.quantized.dtype:
-                raise ValueError(
-                    f"{group.module_fqn}: a storage that {packed.region} stores "
-                    f"quantized is also saved by {region} as {tensor.dtype}, "
-                    "which would read the quantized copy. Select both regions in "
-                    "quantization.regions, or neither."
+            if not quantize:
+                raise _quantization_conflict(group.module_fqn, packed.region, region)
+            if tensor.dtype != packed.quantized.dtype:
+                raise _quantization_conflict(
+                    group.module_fqn, packed.region, f"{region} as {tensor.dtype}"
                 )
         if packed is None:
             if quantize and not _covers_storage(tensor):
-                quantize = False
-                if not offload:
-                    group.kept_storages.add(storage_ptr)
-                    return self._skip(
-                        tensor, "quantized save covers part of its storage"
-                    )
+                raise ValueError(
+                    f"{group.module_fqn}: {region} first saves a storage it "
+                    "would quantize as a slice of it (e.g. q of a fused QKV "
+                    "output), and quantizing the storage would also round the "
+                    f"rest. Leave {region} out of quantization.regions."
+                )
             if quantize:
                 assert quantizer is not None
                 quantized, parts = quantizer.quantize(tensor)
@@ -959,6 +977,17 @@ class ActivationStore:
             .view(packed.dtype)
             .as_strided(packed.size, packed.stride, packed.storage_offset)
         )
+
+
+def _quantization_conflict(
+    module_fqn: str, quantized_region: str, other_region: str
+) -> ValueError:
+    return ValueError(
+        f"{module_fqn}: {quantized_region} quantizes a storage that "
+        f"{other_region} also saves, which would then read the quantized copy "
+        "or keep it unquantized. Select both regions in quantization.regions, "
+        "or neither."
+    )
 
 
 def _check_version(tensor: torch.Tensor, saved_version: int) -> None:
