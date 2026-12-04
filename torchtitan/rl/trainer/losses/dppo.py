@@ -87,10 +87,8 @@ class DPPOLoss(PolicyGradientLoss):
         # The weight reads PolicyGradientLoss's ratio, whose |log r| is clamped.
         clamped = torch.clamp(log_ratio, -MAX_LOG_RATIO, MAX_LOG_RATIO)
         log_weight = torch.clamp(clamped, max=math.log(self.max_ratio))
-        # log p_gen = log p - log r.
-        dropped = self._dropped(
-            trainer_logprobs, trainer_logprobs - log_ratio, advantages
-        )
+        generator_logprobs = trainer_logprobs - log_ratio
+        dropped = self._dropped(trainer_logprobs, generator_logprobs, advantages)
         return torch.where(dropped, -torch.inf, log_weight)
 
     def token_metrics(self, tokens: ScoredTokens) -> dict[str, torch.Tensor]:
