@@ -125,6 +125,8 @@ class Generator(Configurable):
         engine's data-parallel ranks (no effect when data_parallel_degree == 1,
         where there is a single DP rank)."""
 
+        # TODO: only the controller reads this (into each request's `RequestSampling`); move
+        # it to the controller's config, with the recipes that set `generator.sampling`.
         sampling: SamplingConfig = field(default_factory=SamplingConfig)
         """The run's sampling parameters; the controller extends them into each request's
         `RequestSampling`."""

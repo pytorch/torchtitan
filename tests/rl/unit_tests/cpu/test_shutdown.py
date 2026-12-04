@@ -151,7 +151,7 @@ def _make_stub_rl_trainer(tmp_path):
                 get_stop_token_ids=lambda: []
             )
         )
-        # __init__ reads generator.sampling (a dataclass, for replace) and
+        # __init__ reads generator.sampling (a dataclass, for asdict) and
         # generator.debug.seed; resolve_overrides is stubbed below.
         trainer = SimpleNamespace(model=None)
         generator = SimpleNamespace(
