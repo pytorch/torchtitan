@@ -9,11 +9,11 @@ from unittest.mock import patch
 
 import torch
 import torch.nn as nn
-from torch.nn.attention.flex_attention import create_block_mask
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled
 
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.vision_encoder import (
+    create_block_diagonal_varlen_metadata,
     VisionAttention,
     VisionTransformerBlock,
 )
@@ -47,13 +47,8 @@ class TestVisionAttention(unittest.TestCase):
         attention.inner_attention = identity_attention
 
         x_TD = torch.randn(num_tokens, dim)
-        attention_mask = create_block_mask(
-            lambda b, h, q_idx, kv_idx: torch.tensor(True),
-            B=1,
-            H=None,
-            Q_LEN=num_tokens,
-            KV_LEN=num_tokens,
-            device="cpu",
+        attention_mask = create_block_diagonal_varlen_metadata(
+            torch.tensor([num_tokens]), max_segment_length=num_tokens
         )
 
         out_TD = attention(

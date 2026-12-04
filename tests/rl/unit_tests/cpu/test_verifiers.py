@@ -308,6 +308,7 @@ def test_verifiers_trace_preserves_generation_metadata() -> None:
         ),
         group_id=5,
         rollout_id=2,
+        num_topk_logprobs=0,
     )
 
     assert len(turns) == 1
@@ -360,6 +361,7 @@ def test_verifiers_multiturn_trace_matches_titanrl_rollout_structure() -> None:
         ),
         group_id=5,
         rollout_id=2,
+        num_topk_logprobs=0,
     )
 
     assert [turn.min_policy_version for turn in turns] == [3, 3]
@@ -416,6 +418,7 @@ def test_verifiers_second_branch_stores_its_prompt_as_a_delta_on_the_first() -> 
         ),
         group_id=5,
         rollout_id=2,
+        num_topk_logprobs=0,
     )
 
     # The shared node trains once; the second branch's prompt [10, 11, 14] keeps [10, 11] of the
@@ -449,6 +452,7 @@ def test_trace_to_rollout_turns_skips_a_branch_verifiers_marks_untrainable() -> 
         ),
         group_id=0,
         rollout_id=0,
+        num_topk_logprobs=0,
     )
     assert [turn.completion_token_ids.tolist() for turn in turns] == [[3, 4]]
 
@@ -472,6 +476,7 @@ def test_trace_to_rollout_turns_reads_verifiers_arrays() -> None:
         ),
         group_id=0,
         rollout_id=0,
+        num_topk_logprobs=0,
     )
 
     assert [
@@ -485,6 +490,66 @@ def test_trace_to_rollout_turns_reads_verifiers_arrays() -> None:
     assert turns[1].completion_logprobs.tolist() == (
         np.asarray([-0.3, -0.4], dtype=np.float32).tolist()
     )
+
+
+def test_trace_to_rollout_turns_pads_each_tokens_top_k_head_from_the_trace() -> None:
+    """Each completion token's top-k logprobs come from the trace, padded to k with -inf where
+    a tie with the k-th token shortened them."""
+    from verifiers.v1.trace import Branch
+
+    nodes = [
+        _message_node("user", [1, 2]),
+        _message_node(
+            "assistant",
+            [3, 4],
+            [-0.1, -0.2],
+            top_logprobs=([[3, 9], [4]], [[-0.1, -2.5], [-0.2]]),
+        ),
+        _message_node("user", [5]),
+        _message_node(
+            "assistant",
+            [7, 6],
+            [-0.3, -0.7],
+            # Token 6 has none: renderers dropped the tokens tied with the k-th.
+            top_logprobs=([[8, 7], []], [[-1.2, -0.3], []]),
+        ),
+    ]
+    trace = SimpleNamespace(
+        id="trace-1", nodes=nodes, branches=[Branch(index=0, nodes=nodes)]
+    )
+
+    turns = VerifiersRolloutWorker.trace_to_rollout_turns(
+        trace=trace,
+        generation_metadata=VerifiersGenerationMetadata(
+            min_policy_version=1, max_policy_version=1, metrics=[]
+        ),
+        group_id=0,
+        rollout_id=0,
+        num_topk_logprobs=2,
+    )
+
+    assert [turn.completion_topk_token_ids.tolist() for turn in turns] == [
+        [[3, 9], [4, 0]],
+        [[8, 7], [0, 0]],
+    ]
+    assert [turn.completion_topk_logprobs.tolist() for turn in turns] == [
+        np.float32([[-0.1, -2.5], [-0.2, -np.inf]]).tolist(),
+        np.float32([[-1.2, -0.3], [-np.inf, -np.inf]]).tolist(),
+    ]
+    assert turns[0].completion_topk_token_ids.dtype == np.int32
+
+    # A trace without top-k logprobs can't feed score centering.
+    nodes[1].top_logprobs = nodes[3].top_logprobs = None
+    with pytest.raises(ValueError, match="needs top-k logprobs for every token"):
+        VerifiersRolloutWorker.trace_to_rollout_turns(
+            trace=trace,
+            generation_metadata=VerifiersGenerationMetadata(
+                min_policy_version=1, max_policy_version=1, metrics=[]
+            ),
+            group_id=0,
+            rollout_id=0,
+            num_topk_logprobs=2,
+        )
 
 
 @pytest.mark.parametrize(
@@ -512,6 +577,7 @@ def test_trace_to_rollout_turns_refuses_a_node_whose_logprobs_dont_match_its_tok
             ),
             group_id=0,
             rollout_id=0,
+            num_topk_logprobs=0,
         )
 
 
@@ -566,6 +632,7 @@ def test_verifiers_trace_attaches_env_replies_to_the_preceding_turn() -> None:
         ),
         group_id=0,
         rollout_id=0,
+        num_topk_logprobs=0,
     )
 
     assert [turn.completion_message["content"] for turn in turns] == [
@@ -701,7 +768,9 @@ def test_generation_server_forwards_token_request() -> None:
 
         server = GenerationServer.Config(max_rollout_tokens=262144).build()
         server.set_generate_fn(generate_fn)
-        server.start_session(session_id="group=1/rollout=2", group_id=1)
+        server.start_session(
+            session_id="group=1/rollout=2", group_id=1, sampling=_RUN_SAMPLING
+        )
         await server.start()
         try:
             async with ClientSession() as session:
@@ -774,6 +843,139 @@ def test_generation_server_forwards_token_request() -> None:
     asyncio.run(run_test())
 
 
+def test_generation_server_answers_a_top_k_head_request_in_renderers_compact_format() -> None:
+    """With score centering (k = 2), Verifiers' train client asks for k + 2 top logprobs in
+    `renderers`' compact format and picks each token's head from them."""
+    # Private to renderers, pinned at 0.2.0: the decoder Verifiers' train client uses.
+    from renderers.client import _parse_compact_logprobs
+
+    async def run_test() -> tuple[dict, SamplingConfig]:
+        received = []
+
+        async def generate_fn(prompt, *, request_id, group_id, **kwargs):
+            received.append(kwargs["sampling_config"])
+            return Completion(
+                min_policy_version=1,
+                max_policy_version=1,
+                request_id=request_id,
+                token_ids=[31, 99],
+                token_logprobs=[-0.5, -5.0],
+                finish_reason="stop",
+                metrics=[],
+                # The engine's top-4 per token: token 0's sample is among them, token 1's isn't.
+                topk_token_ids=np.int32([[31, 5, 6, 7], [32, 8, 9, 10]]),
+                topk_logprobs=np.float32(
+                    [[-0.5, -2.0, -3.0, -3.5], [-0.7, -2.0, -2.0, -4.0]]
+                ),
+            )
+
+        server = GenerationServer.Config(max_rollout_tokens=1024).build()
+        server.set_generate_fn(generate_fn)
+        server.start_session(
+            session_id="group=1/rollout=2", group_id=1, sampling=_RUN_SAMPLING
+        )
+        await server.start()
+        try:
+            async with ClientSession() as session:
+                response = await session.post(
+                    f"http://{server.host}:{server.port}/inference/v1/generate",
+                    headers={"X-Session-ID": "group=1/rollout=2"},
+                    json={
+                        "token_ids": [10, 11],
+                        "sampling_params": {
+                            "temperature": 1.0,
+                            "top_p": 1.0,
+                            "max_tokens": 2,
+                            "stop_token_ids": [99],
+                            "logprobs": 4,
+                            "extra_args": {"prl_compact_logprobs": True},
+                        },
+                    },
+                )
+                assert response.status == 200
+                (choice,) = (await response.json())["choices"]
+        finally:
+            await server.close()
+        (sampling_config,) = received
+        return choice, sampling_config
+
+    choice, sampling_config = asyncio.run(run_test())
+    assert sampling_config.num_topk_logprobs == 4
+    sampled, head_ids, head_logprobs = _parse_compact_logprobs(choice, [31, 99], 2)
+    assert sampled.tolist() == np.float32([-0.5, -5.0]).tolist()
+    # Token 1's head comes from its top-4, not its sample; their 2nd and 3rd tie at -2.0, so
+    # the head keeps only the first.
+    assert head_ids == [[31, 5], [32]]
+    assert head_logprobs == [
+        np.float32([-0.5, -2.0]).tolist(),
+        np.float32([-0.7]).tolist(),
+    ]
+
+
+def test_generation_server_sends_kept_sets_as_heads_with_top_k_sampling() -> None:
+    """With top-k/top-p sampling the engine's top-k rows are kept sets padded with -inf; the
+    reply carries them as `renderers`' sampling mask, which makes each head its kept set."""
+    from renderers.client import _parse_compact_logprobs
+
+    async def run_test() -> tuple[dict, SamplingConfig]:
+        received = []
+
+        async def generate_fn(prompt, *, request_id, group_id, **kwargs):
+            received.append(kwargs["sampling_config"])
+            return Completion(
+                min_policy_version=1,
+                max_policy_version=1,
+                request_id=request_id,
+                token_ids=[31, 32],
+                token_logprobs=np.log(np.float32([0.8, 1.0])).tolist(),
+                finish_reason="stop",
+                metrics=[],
+                # top_k = 2, 2 + 2 rows: kept sets {31, 5} and {32}, renormalized over them.
+                topk_token_ids=np.int32([[31, 5, 0, 0], [32, 0, 0, 0]]),
+                topk_logprobs=np.log(
+                    np.float32([[0.8, 0.2, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]])
+                ),
+            )
+
+        server = GenerationServer.Config(max_rollout_tokens=1024).build()
+        server.set_generate_fn(generate_fn)
+        server.start_session(
+            session_id="group=1/rollout=2",
+            group_id=1,
+            sampling=SamplingConfig(temperature=1.0, top_k=2, top_p=0.9),
+        )
+        await server.start()
+        try:
+            async with ClientSession() as session:
+                response = await session.post(
+                    f"http://{server.host}:{server.port}/inference/v1/generate",
+                    headers={"X-Session-ID": "group=1/rollout=2"},
+                    json={
+                        "token_ids": [10, 11],
+                        "sampling_params": {
+                            **_SAMPLING_PARAMS,
+                            "top_p": 0.9,
+                            "top_k": 2,
+                            "logprobs": 4,
+                            "extra_args": {"prl_compact_logprobs": True},
+                        },
+                    },
+                )
+                assert response.status == 200
+                (choice,) = (await response.json())["choices"]
+        finally:
+            await server.close()
+        (sampling_config,) = received
+        return choice, sampling_config
+
+    with np.errstate(divide="ignore"):
+        choice, sampling_config = asyncio.run(run_test())
+    assert (sampling_config.top_k, sampling_config.top_p) == (2, 0.9)
+    _, head_ids, head_logprobs = _parse_compact_logprobs(choice, [31, 32], 2)
+    assert head_ids == [[31, 5], [32]]
+    assert head_logprobs == [np.log(np.float32([0.8, 0.2])).tolist(), [0.0]]
+
+
 def test_generation_server_rejects_aborted_generation() -> None:
     async def run_test() -> None:
         async def generate_fn(
@@ -795,7 +997,9 @@ def test_generation_server_rejects_aborted_generation() -> None:
 
         server = GenerationServer.Config(max_rollout_tokens=40960).build()
         server.set_generate_fn(generate_fn)
-        server.start_session(session_id="group=1/rollout=2", group_id=1)
+        server.start_session(
+            session_id="group=1/rollout=2", group_id=1, sampling=_RUN_SAMPLING
+        )
         await server.start()
         try:
             async with ClientSession() as session:
@@ -826,6 +1030,9 @@ def test_generation_server_rejects_aborted_generation() -> None:
     asyncio.run(run_test())
 
 
+# The run sampling the rollouter opens each session with: no top-k, top_p 1.
+_RUN_SAMPLING = SamplingConfig(temperature=1.0)
+
 _SAMPLING_PARAMS = {
     "temperature": 1.0,
     "top_p": 1.0,
@@ -843,7 +1050,7 @@ def test_generation_server_refuses_a_session_with_no_group() -> None:
 
         server = GenerationServer.Config(max_rollout_tokens=40960).build()
         server.set_generate_fn(generate_fn)
-        server.start_session(session_id="ended", group_id=1)
+        server.start_session(session_id="ended", group_id=1, sampling=_RUN_SAMPLING)
         server.end_session(session_id="ended")
         await server.start()
         statuses = []
@@ -888,7 +1095,7 @@ def test_a_call_that_ends_after_end_session_leaves_nothing_behind() -> None:
 
         server = GenerationServer.Config(max_rollout_tokens=40960).build()
         server.set_generate_fn(generate_fn)
-        server.start_session(session_id="s1", group_id=7)
+        server.start_session(session_id="s1", group_id=7, sampling=_RUN_SAMPLING)
         await server.start()
         try:
             async with ClientSession() as session:
@@ -941,7 +1148,9 @@ def test_concurrent_verifiers_groups_keep_their_session_groups() -> None:
         server.set_generate_fn(generate_fn)
         sessions = {"7-a": 7, "7-b": 7, "8-a": 8, "8-b": 8}
         for session_id, group_id in sessions.items():
-            server.start_session(session_id=session_id, group_id=group_id)
+            server.start_session(
+                session_id=session_id, group_id=group_id, sampling=_RUN_SAMPLING
+            )
         await server.start()
         try:
             async with ClientSession() as session:
@@ -991,10 +1200,31 @@ def test_concurrent_verifiers_groups_keep_their_session_groups() -> None:
             {
                 "json": {
                     "token_ids": [10, 11],
-                    "sampling_params": {**_SAMPLING_PARAMS, "top_k": 20},
+                    "sampling_params": {**_SAMPLING_PARAMS, "min_p": 0.05},
                 }
             },
-            id="sampling_key_that_filters",
+            id="min_p",
+        ),
+        pytest.param(
+            {"X-Session-ID": "group=1/rollout=2"},
+            {
+                "json": {
+                    "token_ids": [10, 11],
+                    "sampling_params": {**_SAMPLING_PARAMS, "logprobs": 4},
+                }
+            },
+            id="top_logprobs_not_in_compact_format",
+        ),
+        pytest.param(
+            {"X-Session-ID": "group=1/rollout=2"},
+            {
+                "json": {
+                    "token_ids": [10, 11],
+                    # An env's own sampling override: the run samples without top-k.
+                    "sampling_params": {**_SAMPLING_PARAMS, "top_k": 5},
+                }
+            },
+            id="top_k_other_than_the_runs",
         ),
     ],
 )
@@ -1010,7 +1240,9 @@ def test_generation_server_answers_422_to_a_bad_request(
 
         server = GenerationServer.Config(max_rollout_tokens=40960).build()
         server.set_generate_fn(generate_fn)
-        server.start_session(session_id="group=1/rollout=2", group_id=1)
+        server.start_session(
+            session_id="group=1/rollout=2", group_id=1, sampling=_RUN_SAMPLING
+        )
         await server.start()
         try:
             async with ClientSession() as session:
@@ -1058,7 +1290,9 @@ def test_generation_server_rejects_prompt_without_room_for_output() -> None:
 
         server = GenerationServer.Config(max_rollout_tokens=8).build()
         server.set_generate_fn(generate_fn)
-        server.start_session(session_id="group=1/rollout=2", group_id=1)
+        server.start_session(
+            session_id="group=1/rollout=2", group_id=1, sampling=_RUN_SAMPLING
+        )
         await server.start()
         try:
             async with ClientSession() as session:
@@ -1134,7 +1368,7 @@ def _worker_with_env(*, run_slot, generation_server=None) -> VerifiersRolloutWor
     )
     worker._generation_server = generation_server or SimpleNamespace(
         model_id="model",
-        start_session=lambda *, session_id, group_id: None,
+        start_session=lambda *, session_id, group_id, sampling: None,
         end_session=lambda *, session_id: VerifiersGenerationMetadata(
             min_policy_version=0, max_policy_version=0, metrics=[]
         ),
@@ -1185,10 +1419,12 @@ def _message_node(
     token_ids: list[int],
     logprobs: list[float] | None = None,
     mask: list[bool] | None = None,
+    top_logprobs: tuple[list[list[int]], list[list[float]]] | None = None,
 ):
     """A real Verifiers node. With `logprobs` it is sampled, and all its tokens train unless `mask`
-    says otherwise."""
+    says otherwise. `top_logprobs` is each sampled token's top-k head: (ids, logprobs) rows."""
     from verifiers.v1.graph import MessageNode
+    from verifiers.v1.types import TopLogprobs
 
     sampled = logprobs is not None
     return MessageNode(
@@ -1197,6 +1433,11 @@ def _message_node(
         mask=np.array([sampled] * len(token_ids) if mask is None else mask),
         sampled=sampled,
         **({"logprobs": np.array(logprobs, np.float32)} if sampled else {}),
+        top_logprobs=(
+            None
+            if top_logprobs is None
+            else TopLogprobs.from_top_logprobs(*top_logprobs)
+        ),
     )
 
 
@@ -1555,7 +1796,7 @@ def test_timed_out_rollout_is_logged_and_keeps_no_reward(caplog) -> None:
     )
     generation_server = SimpleNamespace(
         model_id="model",
-        start_session=lambda *, session_id, group_id: None,
+        start_session=lambda *, session_id, group_id, sampling: None,
         end_session=lambda *, session_id: VerifiersGenerationMetadata(
             min_policy_version=0, max_policy_version=0, metrics=[]
         ),
@@ -1604,7 +1845,7 @@ def test_a_dropped_verifiers_trace_is_never_scored(with_turn: bool) -> None:
         run_slot=_run_slot_minting(trace),
         generation_server=SimpleNamespace(
             model_id="model",
-            start_session=lambda *, session_id, group_id: None,
+            start_session=lambda *, session_id, group_id, sampling: None,
             end_session=lambda *, session_id: metadata if with_turn else None,
         ),
     )
@@ -1636,7 +1877,7 @@ def test_rollout_releases_every_session_verifiers_minted() -> None:
         run_slot=run_slot,
         generation_server=SimpleNamespace(
             model_id="model",
-            start_session=lambda *, session_id, group_id: events.append(
+            start_session=lambda *, session_id, group_id, sampling: events.append(
                 f"start {session_id} group {group_id}"
             ),
             end_session=lambda *, session_id: events.append(f"end {session_id}"),
@@ -1687,7 +1928,7 @@ def test_close_cancels_running_rollouts_then_stops_serving() -> None:
             run_slot=run_slot,
             generation_server=SimpleNamespace(
                 model_id="model",
-                start_session=lambda *, session_id, group_id: None,
+                start_session=lambda *, session_id, group_id, sampling: None,
                 end_session=lambda *, session_id: None,
                 set_generate_fn=lambda generate_fn: None,
                 close=close_generation_server,
@@ -1776,13 +2017,12 @@ def test_parse_sampling_config_requires_temperature_top_p_max_tokens() -> None:
         # What Verifiers 0.4.1 sends on every call: values that filter nothing.
         ({"top_k": -1, "min_p": 0.0}, None),
         ({"top_k": 0}, None),
-        ({"top_k": 20}, r"must not filter .* got top_k=20, min_p=0.0"),
-        ({"min_p": 0.05}, r"must not filter .* got top_k=-1, min_p=0.05"),
+        # Top-k sampling: the generators return each token's kept set.
+        ({"top_k": 20}, None),
+        ({"min_p": 0.05}, r"min_p 0.0; got top_k=-1, min_p=0.05"),
     ],
 )
-def test_parse_sampling_config_accepts_only_full_vocabulary_top_k_and_min_p(
-    update, error
-) -> None:
+def test_parse_sampling_config_accepts_top_k_but_not_min_p(update, error) -> None:
     sampling_params = {
         "temperature": 1.0,
         "top_p": 1.0,
@@ -1794,8 +2034,13 @@ def test_parse_sampling_config_accepts_only_full_vocabulary_top_k_and_min_p(
         with pytest.raises(ValueError, match=error):
             _parse_sampling_config(sampling_params)
         return
+    top_k = update.get("top_k", -1)
     assert _parse_sampling_config(sampling_params) == SamplingConfig(
-        temperature=1.0, top_p=1.0, max_tokens=2, stop_token_ids=[99]
+        temperature=1.0,
+        top_p=1.0,
+        top_k=top_k if top_k > 0 else None,
+        max_tokens=2,
+        stop_token_ids=[99],
     )
 
 

@@ -422,10 +422,14 @@ packed_mm_ds = MMSamplePackingConfig(
 config.vision_processor = VisionProcessor.Config(**QWEN3_5_VISION_PROCESSOR_KWARGS)
 config.dataloader = GrainDataLoader.Config(
     dataset=packed_mm_ds,
-    collator=MultiModalCollator.Config(build_mrope_positions=True),
+    collator=MultiModalCollator.Config(),
     streaming_shuffle_buffer_size=128,
 )
 ```
+
+The collator builds 3D M-RoPE positions (`mrope_positions`) when the model's image tokens take
+them, as Qwen3.5's do (`MultimodalModel.Config.uses_mrope_positions`); the trainer passes that
+to the dataloader.
 
 `num_packing_bins` is the number of candidate packed rows kept open, not an input sample buffer.
 
@@ -498,7 +502,7 @@ config.dataloader = GrainDataLoader.Config(
 )
 ```
 
-The default cost, `document_attention_cost`, is the sum of squared attention segment lengths, read from `positions` as the varlen attention metadata does: documents plus the padding tail, which attention computes as segments of `max_context_length`. RL's batcher uses the same model (`packed_attention_cost`).
+The default cost, `document_attention_cost`, is the sum of squared attention segment lengths, read from `positions` as the varlen attention metadata does: documents plus the padding tail, which attention computes as segments of `max_context_length`. RL's training batch builder uses the same model (`packed_attention_cost`).
 
 Only the order within a window changes: every microbatch is still trained once, and each moves by at most `window_size - 1` steps. Local balancing works the same for `dp_replicate`, `dp_shard`, CP, and gradient accumulation when FSDP synchronizes every microbatch (the default). It does not help when ranks synchronize once per several microbatches (pipeline parallelism, `defer_fsdp_gradient_reduction`): there each rank's sum over the step matters, and reordering within a window does not balance it.
 
