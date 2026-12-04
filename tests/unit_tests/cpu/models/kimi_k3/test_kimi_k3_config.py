@@ -4,6 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import subprocess
+import sys
 from typing import cast
 
 from torchtitan.config import apply_overrides, OverrideConfig
@@ -29,8 +31,20 @@ def test_kimi_k3_enables_attention_residual_local_compile() -> None:
         "attention_residual",
         "attn_output_gate",
         "mla_kv",
-        "indexer_teacher",
     ]
+
+
+def test_kimi_k3_registers_its_default_local_compile_regions() -> None:
+    """Plain Kimi K3, without the DSA modules, registers every region its config enables."""
+    # A fresh interpreter: another test may import deepseek_v4, which registers more regions.
+    script = (
+        "from torchtitan_recipes.tests.models.kimi_k3 import kimi_k3_debugmodel\n"
+        "kimi_k3_debugmodel().model.local_compile.apply()\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], check=False, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_triton_attention_residual_override_replaces_all_configs() -> None:
