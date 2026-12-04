@@ -29,6 +29,7 @@ def build_rl_model_configs(
     transforms: Sequence[ModelConfigTransform] = (),
     fp32_lm_head: bool = True,
     disable_moe_load_balancing: bool = True,
+    num_generator_mtp_layers: int = 0,
     **kwargs: Any,
 ) -> tuple[Decoder.Config, Decoder.Config]:
     """Build the ``(trainer, generator)`` model configs of an RL recipe.
@@ -44,11 +45,18 @@ def build_rl_model_configs(
                                     (DisableMoELoadBalancingTransform); a moving
                                     bias grows the trainer-vs-generator logprob gap
     Per-role transforms go through ``apply_transforms(config.generator, ...)``.
+
+    ``num_generator_mtp_layers`` MTP layers go to the generator only, which drafts with
+    them (``VLLMEngine.Config.num_speculative_tokens``): the trainer does not train them,
+    so they stay frozen at the checkpoint's weights and weight syncs leave them out.
     """
+    generator_kwargs = dict(kwargs)
+    if num_generator_mtp_layers:
+        generator_kwargs["num_mtp_layers"] = num_generator_mtp_layers
     model_configs = (
         build_model_config(flavor, parallelism=trainer_parallelism, **kwargs),
         build_model_config(
-            flavor, parallelism=generator_parallelism.to_training(), **kwargs
+            flavor, parallelism=generator_parallelism.to_training(), **generator_kwargs
         ),
     )
     all_transforms = list(transforms)

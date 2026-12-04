@@ -12,6 +12,7 @@ import spmd_types as spmd
 
 import torch
 from torch.nn.attention import current_flash_attention_impl
+from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionType, MultipleOf
@@ -93,9 +94,6 @@ class TorchTitanVarlenInnerAttentionBackend(
             FlashAttentionMetadataBuilder
         ):
             _cudagraph_support = AttentionCGSupport.ALWAYS
-            # Single-token rows first: TorchTitanVarlenInnerAttentionImpl.forward runs them
-            # as their own FA4 call.
-            reorder_batch_threshold = 1
 
         return TorchTitanVarlenInnerAttentionMetadataBuilder
 
@@ -144,6 +142,10 @@ class TorchTitanVarlenInnerAttentionImpl(FlashAttentionImpl):
         self.out_transform = None
 
         self.enable_gqa = self.num_heads > self.num_kv_heads
+        speculative_config = get_current_vllm_config().speculative_config
+        self.decode_query_len = 1 + (
+            speculative_config.num_speculative_tokens if speculative_config else 0
+        )
 
         activate_cuda_flash_attention_impl()
 
@@ -237,41 +239,46 @@ class TorchTitanVarlenInnerAttentionImpl(FlashAttentionImpl):
 
         assert self.alibi_slopes is None, "Alibi slopes not supported yet."
 
-        # TODO(https://github.com/Dao-AILab/flash-attention/issues/3146): FA4 picks one
-        # kernel configuration per call from max_seqlen_q, so the single-token decode rows
-        # of a mixed prefill/decode step lose the configuration they get in a decode-only
-        # step and run 3-8x slower (e.g. at head dim 256, when the GQA ratio does not
-        # divide 128, FA4 turns PackGQA off above 128 query tokens). Until FA4 decides per
-        # sequence, run those rows as their own call. The builder puts them first
-        # (reorder_batch_threshold = 1), so clamping cu_seqlens_q at their token count
-        # splits the batch on device, inside CUDA graphs too. Each call gets the other
-        # call's rows with zero KV length, since FA4 can still process the KV of a row
-        # that has no query tokens:
+        # FA4 picks one kernel configuration per call from max_seqlen_q, so the decode
+        # rows of a mixed prefill/decode step would lose the configuration they get in a
+        # decode-only step and run on the prefill kernel (a step of decode rows next to a
+        # 650-4k token prefill is 1.35-1.40x slower as one call). Run those rows as their
+        # own call instead: two calls on the same buffers. Decode rows have up to
+        # decode_query_len = 1 + num_speculative_tokens tokens, and vLLM's V2 runner
+        # puts them first, so clamping cu_seqlens_q at their token count splits the
+        # batch on device, inside CUDA graphs too. Each call gets the other call's rows
+        # with zero KV length, since FA4 can still process the KV of a row that has no
+        # query tokens:
         #   cu_seqlens_q            [0, 1, 2, 3, 653]   (3 decode rows, one 650-token row)
         #   decode call   min(., 3) [0, 1, 2, 3, 3]     max_seqlen_q 1    seqused_k [k0, k1, k2, 0]
         #   prefill call  max(., 3) [3, 3, 3, 3, 653]   max_seqlen_q 650  seqused_k [0, 0, 0, k3]
-        # A 1-token prompt sorts after the prefills and runs in the prefill call.
+        # A step with no row longer than decode_query_len (every step that only
+        # verifies drafts) is one call.
         cu_seqlens_q = attn_metadata.query_start_loc
         max_seqlen_q = attn_metadata.max_query_len
         seqused_k = attn_metadata.seq_lens
         if (
             current_flash_attention_impl() == "FA4"
-            and max_seqlen_q > 1
+            and max_seqlen_q > self.decode_query_len
             and self.out_transform is None
         ):
-            is_single_token = (cu_seqlens_q[1:] - cu_seqlens_q[:-1]) == 1
-            is_leading_single_token = is_single_token.int().cumprod(0).bool()
-            num_leading_single_tokens = is_leading_single_token.sum(dtype=torch.int32)
+            is_decode_row = (
+                cu_seqlens_q[1:] - cu_seqlens_q[:-1]
+            ) <= self.decode_query_len
+            is_leading_decode_row = is_decode_row.int().cumprod(0).bool()
+            num_leading_decode_tokens = cu_seqlens_q.index_select(
+                0, is_leading_decode_row.sum().view(1)
+            )
             calls = [
                 (
-                    torch.minimum(cu_seqlens_q, num_leading_single_tokens),
-                    1,
-                    torch.where(is_leading_single_token, seqused_k, 0),
+                    torch.minimum(cu_seqlens_q, num_leading_decode_tokens),
+                    self.decode_query_len,
+                    torch.where(is_leading_decode_row, seqused_k, 0),
                 ),
                 (
-                    torch.maximum(cu_seqlens_q, num_leading_single_tokens),
+                    torch.maximum(cu_seqlens_q, num_leading_decode_tokens),
                     max_seqlen_q,
-                    torch.where(is_leading_single_token, 0, seqused_k),
+                    torch.where(is_leading_decode_row, 0, seqused_k),
                 ),
             ]
         else:
