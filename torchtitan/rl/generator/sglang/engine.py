@@ -218,6 +218,7 @@ class SGLangEngine(GenerationEngine):
         parallelism: InferenceParallelismConfig,
         model_path: str,
         max_num_seqs: int,
+        max_num_topk_logprobs: int,
         precision: PrecisionConfig,
         gpu_memory_limit: float,
         max_num_batched_tokens: int | None,
@@ -232,7 +233,8 @@ class SGLangEngine(GenerationEngine):
         generator_name: str,
         output_dir: str,
     ):
-        del generator_name, output_dir
+        # Used by VLLMEngine only: this engine passes each request's top-k as top_logprobs_num.
+        del max_num_topk_logprobs, generator_name, output_dir
         if vision_processor is not None:
             raise ValueError(
                 "SGLangEngine serves text prompts only; image prompts "
