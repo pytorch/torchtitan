@@ -122,6 +122,7 @@ class _LoopBlockingWorker(BaseRolloutWorker):
         # No rubric or advantage estimator: this worker never scores.
         self._recorder_config = RolloutSampleRecorder.Config()
         self._recorder = None
+        self._rdma_min_group_bytes = None
 
     async def setup_async(self, **kwargs) -> None:
         # Yield first: a lag tracker started before setup would run now, then record the 0.3 s hold.

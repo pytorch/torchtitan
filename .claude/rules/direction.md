@@ -25,6 +25,9 @@ Update this file in the same PR that starts, finishes, or reverses a migration.
   passed explicitly from the data side, not inferred later.
 - **Activation recompute**: torch_remat via `torchtitan/distributed/activation_remat.py`
   (`torchtitan/distributed/ACTIVATION_REMAT.md`).
+- **RL RDMA**: bytes values (image files, rollout groups) move through `RDMAObject`
+  (`torchtitan/rl/transport/rdma_object.py`) on torch transport; weights move through
+  `torchtitan/rl/transport/model_state_dict.py`. Don't add another RDMA path.
 - **MoE**: the all-to-all token dispatcher is the reference implementation;
   DeepEP and HybridEP (`torchtitan/distributed/deepep/`) and Dist-MoE
   (`torchtitan/models/common/dist_moe/`) are the maintained fast paths. Build on
