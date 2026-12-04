@@ -164,20 +164,20 @@ class _AudioStage(Module):
         block1: _AudioBlock.Config
         block2: _AudioBlock.Config
 
+        def __post_init__(self) -> None:
+            # Both blocks' convs share one set of packed indices, built from one pad.
+            if self.block2.conv.kernel_size != self.block1.conv.kernel_size:
+                raise ValueError(
+                    "audio stage blocks must share a conv kernel_size, got "
+                    f"{self.block1.conv.kernel_size} and {self.block2.conv.kernel_size}"
+                )
+
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.patchifier: _AudioPatchifier = config.patchifier.build()
         self.block1: _AudioBlock = config.block1.build()
         self.block2: _AudioBlock = config.block2.build()
-
-        # Both blocks' convs share one set of packed indices, built from one pad.
-        kernel_size = config.block1.conv.kernel_size
-        if config.block2.conv.kernel_size != kernel_size:
-            raise ValueError(
-                "audio stage blocks must share a conv kernel_size, got "
-                f"{kernel_size} and {config.block2.conv.kernel_size}"
-            )
-        self.conv_pad = kernel_size - 1
+        self.conv_pad = config.block1.conv.kernel_size - 1
 
     def forward(
         self,
