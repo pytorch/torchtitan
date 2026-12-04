@@ -29,3 +29,88 @@ rocm = [
   "qwen3_fsdp+deepep",
   "pp_dp_tp",                                # CPU-offloaded Adam moments require CUDA.
 ]
+
+
+xpu = [
+  ###########################################################################################
+  # XPU support is in progress. intel/torch-xpu-ops#6022 adds Varlen forward support.
+  # All entries below build llama3_debugmodel/muse_glimmer_debugmodel with no
+  # attn_backend override, which defaults to "varlen" (torchtitan_recipes/tests/
+  # models/llama3.py, muse_glimmer.py), or explicitly request
+  # llama3_debugmodel_varlen_attn.
+  "default",
+  "2d_eager",
+  "2d_eager_no_sp",
+  "full_checkpoint",
+  "model_only_hf_checkpoint",
+  "last_save_model_only_bf16",
+  "pp_dp_1f1b",
+  "pp_tp_gpipe",
+  "ddp",
+  "hsdp",
+  "hsdp+tp",
+  "fsdp+cp_ulysses_varlen",
+  "fsdp+tp+cp_ulysses_varlen",
+  "fsdp+cp+varlen_attn",
+  "fsdp+varlen_attn+per_op_sac",
+  "fsdp_optimizer_accelerator_graph",
+  "fsdp_per_group_accelerator_graph",
+  "fsdp_deferred_gradient_reduction",
+  "fsdp_reshard_always",
+  "optional_checkpoint",
+  "optimizer_bf16_states",
+  "override_fused_swiglu",
+  "cp_ulysses_varlen",
+  "gradient_accumulation",
+  "shared_eval_accelerator_graph",
+  "sdc_replay_accelerator_graph",
+  "pp_1f1b",
+  ###########################################################################################
+
+  ###########################################################################################
+  # Hit both the varlen gap above (intel/torch-xpu-ops#6022) and the torch._grouped_mm
+  # XPU oneDNN regression (pytorch/pytorch#205756); both must be fixed to unskip.
+  "pp_dp_tp",
+  "fsdp_pp_deferred_gradient_reduction",
+  "fsdp_pp_optimizer_accelerator_graph",
+  "pp_looped_1f1b",
+  "pp_looped_zero_bubble",
+  "pp_zbv",
+  "pp_custom_csv",
+  "lora",
+  ###########################################################################################
+
+  ###########################################################################################
+  # operator 'torchtitan::higher_precision_rms_norm' is not currently implemented for the XPU device
+  "override_higher_precision_rms_norm",
+  "override_higher_precision_rms_norm_qk_norm",
+  ###########################################################################################
+
+  ###########################################################################################
+  # XPU graph capture corrupts below tests, See https://github.com/pytorch/torchtitan/issues/6207
+  "cp",
+  "fsdp+cp",
+  "hsdp+cp_with_dp_shard",
+  "validation_tp_cp_pp",
+  "fsdp+tp+cp",
+  "override_fused_swiglu_moe",
+  ###########################################################################################
+
+  ###########################################################################################
+  # torchtitan bug, not an XPU gap: _init_real_pp_fake_spmd hardcodes backend="nccl"
+  # (torchtitan/distributed/utils.py), instead of picking the backend from
+  # torch.distributed.Backend.default_device_backend_map[device_type] like the regular
+  # init path does (which resolves to xccl on XPU). Fix belongs in its own PR.
+  # TODO(xpu-ci): file an issue for the real_pp_fake_spmd nccl hardcode and link it here.
+  "pp_max_outstanding_sends",     # PLUS the varlen backend issue in intel/torch-xpu-ops#6022
+  ###########################################################################################
+
+
+  ###########################################################################################
+  # XPU device-side assert (TensorCompareKernels.cpp:194) on fast GPU reuse in --parallel; passes standalone, likely a driver cleanup race
+  # TODO(xpu-ci): file this assert against intel/torch-xpu-ops and link the issue here.
+  "sft",             # torch-xpu-ops TensorCompareKernels.cpp:194 assert `input_[0] != 0` -> SIGABRT, needs upstream fix
+  "sft_multiturn",   # same TensorCompareKernels.cpp assertion as `sft`
+  ###########################################################################################
+
+]

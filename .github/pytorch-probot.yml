@@ -6,4 +6,5 @@ ciflow_push_tags:
   - ciflow/real-pg
   - ciflow/rl
   - ciflow/rocm
+  - ciflow/xpu
 labeler_config: labeler.yml
