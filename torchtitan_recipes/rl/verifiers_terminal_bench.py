@@ -56,6 +56,7 @@ from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.generator.vllm.config import VLLMCudaGraphConfig
 from torchtitan.rl.generator.vllm.engine import VLLMEngine
+from torchtitan.rl.generator.vllm.speculative import MTPDrafter
 from torchtitan.rl.observability.metrics import MetricsProcessor
 from torchtitan.rl.rollout.data import IterableRolloutDataLoader
 from torchtitan.rl.rollout.recorder import (
@@ -173,6 +174,7 @@ def rl_grpo_qwen35_9b_terminal_bench() -> Controller.Config:
         attn_backend="varlen",
         trainer_parallelism=trainer_parallelism,
         generator_parallelism=generator_parallelism,
+        num_generator_mtp_layers=1,
     )
     return Controller.Config(
         hf_assets_path="./assets/hf/Qwen3.5-9B",
@@ -248,10 +250,11 @@ def rl_grpo_qwen35_9b_terminal_bench() -> Controller.Config:
         generator=Generator.Config(
             model=generator_model,
             engine=VLLMEngine.Config(
-                cuda_graph=VLLMCudaGraphConfig(mode="FULL_DECODE_ONLY")
+                cuda_graph=VLLMCudaGraphConfig(mode="FULL_DECODE_ONLY"),
+                drafter=MTPDrafter.Config(num_speculative_tokens=3),
             ),
             parallelism=generator_parallelism,
-            checkpointer=None,
+            checkpointer=CheckpointManager.Config(initial_load_in_hf=True),
             sampling=SamplingConfig(
                 temperature=1.0,
                 top_p=1.0,

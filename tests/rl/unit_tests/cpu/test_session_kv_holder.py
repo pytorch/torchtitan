@@ -114,7 +114,6 @@ def _scheduler(manager, max_num_scheduled_tokens=0, **attrs) -> SimpleNamespace:
     """The vLLM scheduler attributes the holder reads."""
     return SimpleNamespace(
         kv_cache_manager=manager,
-        vllm_config=SimpleNamespace(speculative_config=None),
         max_num_scheduled_tokens=max_num_scheduled_tokens,
         **attrs,
     )
@@ -390,15 +389,10 @@ def test_free_floor_is_the_watermark_plus_one_prefill_chunk(manager):
     assert holder.free_floor_blocks == 8 + 4 * 7
 
 
-def test_holder_rejects_partial_block_hits_and_speculative_decoding(manager):
+def test_holder_rejects_partial_block_hits(manager):
     manager.coordinator.enable_partial_hash_hits = True
     with pytest.raises(ValueError, match="does not support partial-block prefix hits"):
         VLLMSessionKVHolder.Config().build(scheduler=_scheduler(manager))
-    manager.coordinator.enable_partial_hash_hits = False
-    scheduler = _scheduler(manager)
-    scheduler.vllm_config.speculative_config = object()
-    with pytest.raises(ValueError, match="does not support speculative decoding"):
-        VLLMSessionKVHolder.Config().build(scheduler=scheduler)
 
 
 @pytest.mark.parametrize("queue", ["waiting", "kv_holding_waiting"])

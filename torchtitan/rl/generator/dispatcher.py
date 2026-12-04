@@ -416,8 +416,16 @@ def _prepare_generation_request_metrics(inputs: RequestMetricsInputs) -> list[m.
             ] = first_to_last_token_ms / (inputs.num_generation_tokens - 1)
 
     # Emit each value with both Mean and Max aggregators.
-    return [
+    metrics = [
         metric
         for key, value in metric_values.items()
         for metric in (m.Metric(key, m.Mean(value)), m.Metric(key, m.Max(value)))
     ]
+    if inputs.num_verify_steps:
+        metrics.append(
+            m.Metric(
+                "generator/tokens_per_verify_step",
+                m.Mean(inputs.num_verify_step_tokens, count=inputs.num_verify_steps),
+            )
+        )
+    return metrics
