@@ -260,6 +260,11 @@ def build_model_config(
         indexer_loss_coeff=indexer_loss_coeff,
         parallelism=parallelism,
     )
+
+    # Enable the sparse-indexer regions here: deepseek_v4/compressor.py registers
+    # them, and only Kimi K3.1 imports it.
+    model_config.local_compile.regions.extend(["indexer_teacher"])
+
     num_heads = cast(KimiDSAAttention.Config, model_config.first_full_attention).n_heads
     num_heads_per_rank = num_heads // parallelism.tensor_parallel_degree
     if not 16 <= num_heads_per_rank <= 128:
