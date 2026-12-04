@@ -272,10 +272,9 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                     )
             # The storage config's model checks run in
             # validate_model_training_config (config/validation.py), which
-            # doesn't receive the loss, checkpointer or optimizers, so its
-            # trainer checks run here.
+            # doesn't receive the checkpointer or optimizers, so its trainer
+            # checks run here.
             self.parallelism.storage_sharding.validate_trainer(
-                loss=self.loss,
                 checkpointer=self.checkpointer,
                 optim=self.optim,
                 trainer=type(self)._owner,
@@ -518,7 +517,17 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             model_with_lm_head = cast(Any, model)
             lm_head = model_with_lm_head.lm_head
             assert lm_head is not None, error_message
-            self.loss_fn.set_lm_head(lm_head)
+            self.loss_fn.set_lm_head(
+                lm_head,
+                # Creating a seed checkpoint doesn't shard the model.
+                partial_backwards=(
+                    None
+                    if create_seed_checkpoint
+                    else self.parallelism_context.storage_sharding.partial_backwards(
+                        model, module_fqn="lm_head"
+                    )
+                ),
+            )
             model_with_lm_head._skip_lm_head = True
 
     def _parallelize_kwargs(self) -> dict[str, Any]:
