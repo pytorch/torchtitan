@@ -32,7 +32,7 @@ For a memory-bound op: ideal = (bytes of every input read once + every output wr
 | Summing kernels by name | two 7 µs scatters showed as one 14 µs entry | check kernel counts before attributing |
 | "fp64 reference" calls `.float()` inside | silently computed in fp32 | check the reference's dtypes |
 | Routing replay keyed by call count | broke under AC recompute (the router runs again) | key by layer and step |
-| fp32 matmul precision differs from the trainer's | fp32 router/gate GEMMs ran as SIMT kernels; wrong baseline | set `torch.backends.cuda.matmul.fp32_precision` to what this tree's trainer sets |
+| fp32 matmul precision differs from the trainer's | fp32 router/gate GEMMs ran as SIMT kernels; wrong baseline | set `torch.backends.cuda.matmul.fp32_precision` to what the trainer sets |
 | Another job hits mid-run | a run that started clean showed a 2x outlier wall; start/end `nvidia-smi` checks miss short jobs (one landed inside a timed loop) | poll `nvidia-smi` during the run; report the median of processes within ~1% of the best, with n shown |
 | A crashed run reusing the last result | the harness printed the previous RESULT line after a crash | write a FAILED marker per run |
 | Order effects | a variant always run second carried warm caches or a slower host | rotate order or use fresh processes |
@@ -62,10 +62,7 @@ For a memory-bound op: ideal = (bytes of every input read once + every output wr
 ## Graph budget
 
 - Count graphs for every shape the model calls the region with (all layers, routed vs shared experts, different head counts), for every training token count, and for a `no_grad` pass (grad mode is a guard, so validation adds a graph per shape class).
-- `recompile_limit=8` with `fullgraph=True` is a hard failure, not a fallback. Headroom helps (we aimed for ≤ 6 of 8). Raising the limit (we used 16 in several models) costs more compiles and more cached graphs, and how to do it depends on the tree:
-  - newer upstream main: a per-region `recompile_limit` where the region supports it (e.g. `fused_binary_activation`);
-  - trees that pass `local_compile` kwargs straight to `torch.compile`: there is no such argument there;
-  - otherwise: `torch._dynamo.config.recompile_limit`, globally.
+- `recompile_limit=8` with `fullgraph=True` is a hard failure, not a fallback. Headroom helps (we aimed for ≤ 6 of 8). Raise it per region with `@local_compile(..., recompile_limit=16)`: `local_compile` forwards the argument to `torch.compile`, which applies it to that region only (we used 16 in several models). A higher limit costs more compiles and more cached graphs. Don't raise `torch._dynamo.config.recompile_limit` instead: it applies to every compiled function.
 - Graph count also tells you whether a symbolic size crept in (a static graph followed by a dynamic one).
 - Every new call signature costs one graph per grad mode.
 - A region shared by call sites of different rank or layout multiplies graphs; give call sites stable layouts or separate regions.

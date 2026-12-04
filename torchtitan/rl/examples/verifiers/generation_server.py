@@ -9,30 +9,20 @@
 from __future__ import annotations
 
 import asyncio
-import json
+import base64
 import logging
 from dataclasses import dataclass
 
+import numpy as np
 from aiohttp import web
 
 from torchtitan.config import Configurable
 from torchtitan.rl.observability import metrics as m
-from torchtitan.rl.rollout.types import GenerateFn, Prompt
+from torchtitan.rl.rollout.types import Completion, GenerateFn, Prompt
 
 logger = logging.getLogger(__name__)
 
 _SESSION_ID_HEADER = "X-Session-ID"
-
-# Stands in for the logprobs content list; the handler splices the real list in.
-_LOGPROBS_CONTENT_PLACEHOLDER = "<logprobs content>"
-
-
-GROUP_ID_SAMPLING_PARAM = "torchtitan_group_id"
-"""Sampling parameter carrying a request's rollout group id.
-
-Verifiers forwards extra sampling fields verbatim in ``sampling_params``, so the
-rollouter tags every request of a group with its id.
-"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,14 +47,15 @@ class VerifiersGenerationMetadata:
 class GenerationServer(Configurable):
     """Serves TitanRL's `generate_fn` as the vLLM endpoint that Verifiers' train client calls.
 
-    Each rollout worker runs one, on the controller host:
+    Each rollout worker runs one, on the worker's host:
 
         Verifiers' train client --POST /inference/v1/generate--> GenerationServer
                                   (X-Session-ID: the trace id)        |
                                                                       generate_fn --> generator
                                 <---- token ids + logprobs ----------  <-- Completion --
 
-    Verifiers keeps each completion's tokens and logprobs in its trace. This server keeps what a
+    Verifiers keeps each completion's tokens and logprobs in its trace, and, when its train client
+    asks for top logprobs (score centering), each token's top-k head. This server keeps what a
     trace has no field for: each session's policy versions and generator metrics.
     """
 
@@ -96,6 +87,9 @@ class GenerationServer(Configurable):
         self.bound_port: int | None = None
         self.request_counts: dict[str, int] = {}
         self.generation_metadata: dict[str, VerifiersGenerationMetadata] = {}
+
+        # Each session's rollout group, e.g. {"9f3c": 7}: the generator needs it per call.
+        self.group_ids: dict[str, int] = {}
 
     @property
     def port(self) -> int:
@@ -146,11 +140,15 @@ class GenerationServer(Configurable):
         self.bound_port = None
         self.request_counts.clear()
         self.generation_metadata.clear()
+        self.group_ids.clear()
 
-    def pop_generation_metadata(
-        self, session_id: str
-    ) -> VerifiersGenerationMetadata | None:
-        """Detach the generation metadata accumulated for one rollout."""
+    def start_session(self, *, session_id: str, group_id: int) -> None:
+        """Accept model calls for `session_id`, as calls of rollout group `group_id`."""
+        self.group_ids[session_id] = group_id
+
+    def end_session(self, *, session_id: str) -> VerifiersGenerationMetadata | None:
+        """Refuse further calls for `session_id`, and return its generation metadata."""
+        self.group_ids.pop(session_id, None)
         self.request_counts.pop(session_id, None)
         return self.generation_metadata.pop(session_id, None)
 
@@ -175,21 +173,25 @@ class GenerationServer(Configurable):
 
             503  `generate_fn` is not set yet
             400  a prompt with no room for an output token
-            422  no X-Session-ID header, or a malformed body
+            422  no X-Session-ID header, a session `start_session` didn't open, or a malformed body
             500  `generate_fn` raised, or the completion's token ids and logprobs differ in length
-            502  no completion, or a finish reason other than "stop" or "length"
+            502  no completion, no top-k logprobs when asked for them, or a finish reason other
+                 than "stop" or "length"
 
         Example request and reply (one completion of 2 tokens):
 
             headers  {"X-Session-ID": "9f3c..."}
             body     {"token_ids": [151644, 872, ...],
                       "sampling_params": {"temperature": 1.0, "top_p": 1.0, "max_tokens": 512,
-                                          "stop_token_ids": [151645], "torchtitan_group_id": 7,
-                                          "logprobs": 1, ...}}
+                                          "stop_token_ids": [151645], "logprobs": 1, ...}}
             reply    {"request_id": "9f3c.../request=0",
                       "choices": [{"token_ids": [9707, 151645], "finish_reason": "stop",
-                                   "logprobs": {"content": [{"token": "token_id:9707",
-                                                             "logprob": -0.01}, ...]}}]}
+                                   "completion_logprobs": {"data": "<base64 float32>",
+                                                           "shape": [2], "dtype": "float32"}}]}
+
+        With score centering the request also asks for top-k logprobs
+        (`_requested_num_topk_logprobs`), and the reply carries ``"compact_logprobs"``
+        (`_compact_logprobs`) instead of ``"completion_logprobs"``.
         """
         # ======== Check the request ========
         if self.generate_fn is None:
@@ -208,20 +210,18 @@ class GenerationServer(Configurable):
             prompt_token_ids = _validate_token_ids(
                 body.get("token_ids"), field_name="token_ids"
             )
-            sampling_params = body.get("sampling_params")
-            if not isinstance(sampling_params, dict):
-                raise ValueError("sampling_params must be an object")
-            sampling_params = dict(sampling_params)
-            group_id = sampling_params.pop(GROUP_ID_SAMPLING_PARAM, None)
-            if isinstance(group_id, bool) or not isinstance(group_id, int):
-                raise ValueError(
-                    f"sampling_params.{GROUP_ID_SAMPLING_PARAM} must be an integer"
-                )
-            sampling = _parse_sampling_config(sampling_params)
+            sampling = _parse_sampling_config(body.get("sampling_params"))
             if body.get("features") is not None:
                 raise ValueError("multimodal features are not supported")
         except (TypeError, ValueError) as error:
             return web.json_response({"error": str(error)}, status=422)
+
+        # After reading the body: `end_session` may have run during that await.
+        group_id = self.group_ids.get(session_id)
+        if group_id is None:
+            return web.json_response(
+                {"error": f"session {session_id!r} has no rollout group"}, status=422
+            )
 
         # vLLM needs room for one output token. Keep vLLM's wording: Verifiers' harnesses match it
         # as a context overflow.
@@ -250,6 +250,9 @@ class GenerationServer(Configurable):
         except asyncio.CancelledError:
             raise
         except Exception as error:
+            # TODO: at shutdown, every call still in flight fails here and logs a traceback. Raise a
+            # typed error on generator close and log it at info, without the traceback, as the TODO
+            # in `MessageEnvRolloutWorker` also plans.
             logger.exception("TorchTitan generation failed for %s", request_id)
             return web.json_response({"error": str(error)}, status=500)
 
@@ -264,6 +267,11 @@ class GenerationServer(Configurable):
                 {"error": "completion token IDs and logprobs have different lengths"},
                 status=500,
             )
+        if sampling.num_topk_logprobs > 0 and completion.topk_token_ids is None:
+            return web.json_response(
+                {"error": f"generation returned no top-k logprobs for {request_id}"},
+                status=502,
+            )
         if completion.finish_reason not in ("stop", "length"):
             return web.json_response(
                 {
@@ -273,56 +281,59 @@ class GenerationServer(Configurable):
                 status=502,
             )
 
-        previous = self.generation_metadata.get(session_id)
-        self.generation_metadata[session_id] = VerifiersGenerationMetadata(
-            min_policy_version=(
-                completion.min_policy_version
-                if previous is None
-                else min(previous.min_policy_version, completion.min_policy_version)
-            ),
-            max_policy_version=(
-                completion.max_policy_version
-                if previous is None
-                else max(previous.max_policy_version, completion.max_policy_version)
-            ),
-            # Fold so a long rollout holds one set of generator records, not one per
-            # generation: every full GC walks them.
-            metrics=m.fold(
-                completion.metrics
-                if previous is None
-                else [*previous.metrics, *completion.metrics]
-            ),
-        )
+        # The session may have ended during `generate_fn`: Verifiers stopped waiting for this call,
+        # so its tokens are not in the rollout. Skip its metadata (see the TODO in
+        # `VerifiersRolloutWorker._run_single_rollout`).
+        if session_id in self.group_ids:
+            previous = self.generation_metadata.get(session_id)
+            self.generation_metadata[session_id] = VerifiersGenerationMetadata(
+                min_policy_version=(
+                    completion.min_policy_version
+                    if previous is None
+                    else min(previous.min_policy_version, completion.min_policy_version)
+                ),
+                max_policy_version=(
+                    completion.max_policy_version
+                    if previous is None
+                    else max(previous.max_policy_version, completion.max_policy_version)
+                ),
+                # Fold so a long rollout holds one set of generator records, not one per
+                # generation: every full GC walks them.
+                metrics=m.fold(
+                    completion.metrics
+                    if previous is None
+                    else [*previous.metrics, *completion.metrics]
+                ),
+            )
 
         # ======== Reply ========
-        # Text, not one dict per token: 1.4x faster, and no GC pass every ~700 tokens.
-        # A finite Python float's repr is valid JSON; vLLM's logprobs are Python floats.
-        logprobs_content = ",".join(
-            f'{{"token":"token_id:{token_id}","logprob":{logprob!r}}}'
-            for token_id, logprob in zip(
-                completion.token_ids, completion.token_logprobs
-            )
-        )
-        response_text = json.dumps(
+        # Pack logprobs as one base64 float32 array for `renderers` (16K tokens encode+decode
+        # on CPU: 2.6 ms vs 31 ms for one JSON dict per token).
+        if sampling.num_topk_logprobs > 0:
+            logprobs_field = {"compact_logprobs": _compact_logprobs(completion)}
+        else:
+            logprobs = np.asarray(completion.token_logprobs, dtype=np.float32)
+            logprobs_field = {
+                "completion_logprobs": {
+                    "data": base64.b64encode(logprobs.tobytes()).decode(),
+                    "shape": [len(logprobs)],
+                    "dtype": "float32",
+                }
+            }
+        return web.json_response(
             {
                 "request_id": completion.request_id,
                 "choices": [
                     {
                         "index": 0,
                         "token_ids": completion.token_ids,
-                        "logprobs": {"content": _LOGPROBS_CONTENT_PLACEHOLDER},
+                        **logprobs_field,
                         "finish_reason": completion.finish_reason,
                     }
                 ],
                 "prompt_logprobs": None,
                 "kv_transfer_params": None,
             }
-        )
-        head, _, tail = response_text.rpartition(
-            json.dumps(_LOGPROBS_CONTENT_PLACEHOLDER)
-        )
-        return web.Response(
-            text=f"{head}[{logprobs_content}]{tail}", content_type="application/json"
         )
 
 
@@ -376,12 +387,14 @@ def _parse_sampling_config(value: object):
     }
     protocol_fields = {
         "logprobs",
+        "extra_args",
         "skip_special_tokens",
         "routed_experts_prompt_start",
     }
     unsupported = set(value) - supported - protocol_fields
     if unsupported:
         raise ValueError(f"unsupported sampling parameters: {sorted(unsupported)}")
+    num_topk_logprobs = _requested_num_topk_logprobs(value)
     # Verifiers sends top_k=-1 and min_p=0.0 on every call. Refuse values that filter: the trainer
     # computes logprobs over the full vocabulary. TODO(mask-replay): allow them, as for top_p < 1.
     top_k, min_p = value.get("top_k", -1), value.get("min_p", 0.0)
@@ -407,4 +420,64 @@ def _parse_sampling_config(value: object):
         max_tokens=int(value["max_tokens"]),
         seed=value.get("seed"),
         stop_token_ids=stop_token_ids,
+        num_topk_logprobs=num_topk_logprobs,
     )
+
+
+def _requested_num_topk_logprobs(sampling_params: dict) -> int:
+    """How many top-k logprobs a request asks for, 0 for none. `renderers` sends one of:
+
+        {"logprobs": 1}                                                    -> 0
+        {"logprobs": n, "extra_args": {"prl_compact_logprobs": True}}, n > 1 -> n
+
+    For score centering's k, `renderers` asks for n = k + 2 and keeps at most k per token.
+    """
+    num_logprobs = sampling_params.get("logprobs", 1)
+    extra_args = sampling_params.get("extra_args") or {}
+    if num_logprobs == 1 and not extra_args:
+        return 0
+    if (
+        type(num_logprobs) is int
+        and num_logprobs > 1
+        and extra_args == {"prl_compact_logprobs": True}
+    ):
+        return num_logprobs
+    raise ValueError(
+        "sampling_params must ask for logprobs=1, or logprobs > 1 with extra_args "
+        f"{{'prl_compact_logprobs': True}}; got logprobs={num_logprobs!r}, "
+        f"extra_args={extra_args!r}"
+    )
+
+
+def _compact_logprobs(completion: Completion) -> dict[str, object]:
+    """A completion's logprobs in `renderers`' compact format (``u32-f32-le-v1``, the format
+    prime-rl's vLLM server sends).
+
+    Each token gets a row of ids: its sampled id, then its top-k ids. A matching row holds
+    their logprobs. The reply packs all id rows, then all logprob rows, into one base64 string.
+
+    Example (2 tokens, k = 2):
+
+        sampled ids  [7, 9]               top-k ids  [[7, 3], [4, 5]]
+        id rows      [7, 7, 3], [9, 4, 5]
+        offsets      [0, 3, 6]            (where each row starts)
+        data         base64(6 ids as uint32, then 6 logprobs as float32, little-endian)
+
+    A sampled token that is also in its top-k (7 above) appears twice, with the same
+    logprob; `renderers` checks that the two agree.
+    """
+    assert completion.topk_token_ids is not None
+    assert completion.topk_logprobs is not None
+    token_ids = np.asarray(completion.token_ids)
+    token_logprobs = np.asarray(completion.token_logprobs, dtype=np.float32)
+    ids = np.concatenate([token_ids[:, None], completion.topk_token_ids], axis=1)
+    logprobs = np.concatenate(
+        [token_logprobs[:, None], completion.topk_logprobs], axis=1
+    )
+    data = ids.astype("<u4").tobytes() + logprobs.astype("<f4").tobytes()
+    return {
+        "format": "u32-f32-le-v1",
+        "offsets": list(range(0, ids.size + 1, ids.shape[1])),
+        "num_top_logprobs": completion.topk_token_ids.shape[1],
+        "data": base64.b64encode(data).decode(),
+    }
