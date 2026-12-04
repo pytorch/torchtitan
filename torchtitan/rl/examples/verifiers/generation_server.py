@@ -13,12 +13,17 @@ import base64
 import logging
 from dataclasses import dataclass
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 from aiohttp import web
 
 from torchtitan.config import Configurable
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.types import Completion, GenerateFn, Prompt
+
+if TYPE_CHECKING:
+    from torchtitan.rl.generator.types import SamplingConfig
 
 logger = logging.getLogger(__name__)
 
@@ -55,8 +60,9 @@ class GenerationServer(Configurable):
                                 <---- token ids + logprobs ----------  <-- Completion --
 
     Verifiers keeps each completion's tokens and logprobs in its trace, and, when its train client
-    asks for top logprobs (score centering), each token's top-k head. This server keeps what a
-    trace has no field for: each session's policy versions and generator metrics.
+    asks for top logprobs (score centering or top-k/top-p sampling), each token's top-k head.
+    This server keeps what a trace has no field for: each session's policy versions and
+    generator metrics.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -90,6 +96,8 @@ class GenerationServer(Configurable):
 
         # Each session's rollout group, e.g. {"9f3c": 7}: the generator needs it per call.
         self.group_ids: dict[str, int] = {}
+        # Each session's run sampling, which its calls must keep: see `start_session`.
+        self.sampling_by_session: dict[str, SamplingConfig] = {}
 
     @property
     def port(self) -> int:
@@ -141,14 +149,20 @@ class GenerationServer(Configurable):
         self.request_counts.clear()
         self.generation_metadata.clear()
         self.group_ids.clear()
+        self.sampling_by_session.clear()
 
-    def start_session(self, *, session_id: str, group_id: int) -> None:
-        """Accept model calls for `session_id`, as calls of rollout group `group_id`."""
+    def start_session(
+        self, *, session_id: str, group_id: int, sampling: SamplingConfig
+    ) -> None:
+        """Accept model calls for `session_id`, as calls of rollout group `group_id`. A call
+        whose temperature, top-k or top-p differ from `sampling` (an env's own) answers 422."""
         self.group_ids[session_id] = group_id
+        self.sampling_by_session[session_id] = sampling
 
     def end_session(self, *, session_id: str) -> VerifiersGenerationMetadata | None:
         """Refuse further calls for `session_id`, and return its generation metadata."""
         self.group_ids.pop(session_id, None)
+        self.sampling_by_session.pop(session_id, None)
         self.request_counts.pop(session_id, None)
         return self.generation_metadata.pop(session_id, None)
 
@@ -173,7 +187,8 @@ class GenerationServer(Configurable):
 
             503  `generate_fn` is not set yet
             400  a prompt with no room for an output token
-            422  no X-Session-ID header, a session `start_session` didn't open, or a malformed body
+            422  no X-Session-ID header, a session `start_session` didn't open, a malformed body, or
+                 a temperature, top-k or top-p other than the run's
             500  `generate_fn` raised, or the completion's token ids and logprobs differ in length
             502  no completion, no top-k logprobs when asked for them, or a finish reason other
                  than "stop" or "length"
@@ -191,7 +206,8 @@ class GenerationServer(Configurable):
 
         With score centering the request also asks for top-k logprobs
         (`_requested_num_topk_logprobs`), and the reply carries ``"compact_logprobs"``
-        (`_compact_logprobs`) instead of ``"completion_logprobs"``.
+        (`_compact_logprobs`) instead of ``"completion_logprobs"``. With top-k/top-p sampling it
+        also carries each token's kept set as ``"sampling_mask"`` (`_packed_sampling_mask`).
         """
         # ======== Check the request ========
         if self.generate_fn is None:
@@ -221,6 +237,19 @@ class GenerationServer(Configurable):
         if group_id is None:
             return web.json_response(
                 {"error": f"session {session_id!r} has no rollout group"}, status=422
+            )
+        # The batcher scores every token at the run's temperature, and replays kept sets only
+        # when the run samples with top-k/top-p.
+        run_sampling = self.sampling_by_session[session_id]
+        call_params = (sampling.temperature, sampling.top_k, sampling.top_p)
+        run_params = (run_sampling.temperature, run_sampling.top_k, run_sampling.top_p)
+        if call_params != run_params:
+            return web.json_response(
+                {
+                    "error": f"sampling_params (temperature, top_k, top_p) = {call_params} "
+                    f"differ from the run's {run_params}: the trainer assumes the run's"
+                },
+                status=422,
             )
 
         # vLLM needs room for one output token. Keep vLLM's wording: Verifiers' harnesses match it
@@ -310,7 +339,15 @@ class GenerationServer(Configurable):
         # Pack logprobs as one base64 float32 array for `renderers` (16K tokens encode+decode
         # on CPU: 2.6 ms vs 31 ms for one JSON dict per token).
         if sampling.num_topk_logprobs > 0:
-            logprobs_field = {"compact_logprobs": _compact_logprobs(completion)}
+            logprobs_field: dict[str, object] = {
+                "compact_logprobs": _compact_logprobs(
+                    completion, replays_kept_sets=sampling.filters_vocab
+                )
+            }
+            if sampling.filters_vocab:
+                # The top-k rows are the kept sets (padded with -inf): `renderers` takes each
+                # token's head as its kept set and checks that its logprobs sum to 1.
+                logprobs_field["sampling_mask"] = _packed_sampling_mask(completion)
         else:
             logprobs = np.asarray(completion.token_logprobs, dtype=np.float32)
             logprobs_field = {
@@ -395,12 +432,12 @@ def _parse_sampling_config(value: object):
     if unsupported:
         raise ValueError(f"unsupported sampling parameters: {sorted(unsupported)}")
     num_topk_logprobs = _requested_num_topk_logprobs(value)
-    # Verifiers sends top_k=-1 and min_p=0.0 on every call. Refuse values that filter: the trainer
-    # computes logprobs over the full vocabulary. TODO(mask-replay): allow them, as for top_p < 1.
+    # Verifiers sends top_k=-1 (no top-k, unless the rollouter sets it) and min_p=0.0 on every
+    # call. min_p filtering isn't supported: the generators return no kept sets for it.
     top_k, min_p = value.get("top_k", -1), value.get("min_p", 0.0)
-    if top_k not in (-1, 0) or min_p != 0.0:
+    if type(top_k) is not int or top_k < -1 or min_p != 0.0:
         raise ValueError(
-            "sampling_params must not filter (top_k -1 or 0, min_p 0.0), "
+            "sampling_params need top_k -1, 0 or a positive int, and min_p 0.0; "
             f"got top_k={top_k!r}, min_p={min_p!r}"
         )
 
@@ -417,6 +454,7 @@ def _parse_sampling_config(value: object):
     return SamplingConfig(
         temperature=float(value["temperature"]),
         top_p=float(value["top_p"]),
+        top_k=top_k if top_k > 0 else None,
         max_tokens=int(value["max_tokens"]),
         seed=value.get("seed"),
         stop_token_ids=stop_token_ids,
@@ -449,12 +487,16 @@ def _requested_num_topk_logprobs(sampling_params: dict) -> int:
     )
 
 
-def _compact_logprobs(completion: Completion) -> dict[str, object]:
+def _compact_logprobs(
+    completion: Completion, *, replays_kept_sets: bool
+) -> dict[str, object]:
     """A completion's logprobs in `renderers`' compact format (``u32-f32-le-v1``, the format
     prime-rl's vLLM server sends).
 
-    Each token gets a row of ids: its sampled id, then its top-k ids. A matching row holds
-    their logprobs. The reply packs all id rows, then all logprob rows, into one base64 string.
+    Each token gets a row of ids: its sampled id, then its top-k ids, leaving out -inf entries
+    (they pad a kept set under top-k/top-p sampling, and `renderers` rejects them). A matching
+    row holds their logprobs. The reply packs all id rows, then all logprob rows, into one
+    base64 string.
 
     Example (2 tokens, k = 2):
 
@@ -464,7 +506,9 @@ def _compact_logprobs(completion: Completion) -> dict[str, object]:
         data         base64(6 ids as uint32, then 6 logprobs as float32, little-endian)
 
     A sampled token that is also in its top-k (7 above) appears twice, with the same
-    logprob; `renderers` checks that the two agree.
+    logprob; `renderers` checks that the two agree. A kept set already holds its sampled
+    token, so with `replays_kept_sets` each row is the kept set alone (`renderers` needs it
+    exact): top-k ids [[7, 3], [9, 0]] with -inf on the 0 -> id rows [7, 3], [9].
     """
     assert completion.topk_token_ids is not None
     assert completion.topk_logprobs is not None
@@ -474,10 +518,37 @@ def _compact_logprobs(completion: Completion) -> dict[str, object]:
     logprobs = np.concatenate(
         [token_logprobs[:, None], completion.topk_logprobs], axis=1
     )
-    data = ids.astype("<u4").tobytes() + logprobs.astype("<f4").tobytes()
+    keep = np.ones(ids.shape, dtype=bool)
+    keep[:, 0] = not replays_kept_sets
+    keep[:, 1:] = completion.topk_logprobs != -np.inf
+    data = ids[keep].astype("<u4").tobytes() + logprobs[keep].astype("<f4").tobytes()
     return {
         "format": "u32-f32-le-v1",
-        "offsets": list(range(0, ids.size + 1, ids.shape[1])),
+        "offsets": [0, *np.cumsum(keep.sum(axis=1)).tolist()],
         "num_top_logprobs": completion.topk_token_ids.shape[1],
         "data": base64.b64encode(data).decode(),
+    }
+
+
+def _packed_sampling_mask(completion: Completion) -> dict[str, object]:
+    """Each token's kept set, the entries of its top-k row other than -inf, in the packed form
+    `renderers` reads (prime-rl's): flat int32 ``ids`` and per-token ``counts``.
+
+    Example: top-k ids [[7, 3], [9, 0]], top-k logprobs [[-0.2, -1.7], [0.0, -inf]]
+    -> ids [7, 3, 9], counts [2, 1], each a base64 ``{data, shape, dtype}`` int32 array.
+    """
+    assert completion.topk_token_ids is not None
+    assert completion.topk_logprobs is not None
+    kept = completion.topk_logprobs != -np.inf
+    arrays = {
+        "ids": completion.topk_token_ids[kept].astype(np.int32),
+        "counts": kept.sum(axis=1).astype(np.int32),
+    }
+    return {
+        name: {
+            "data": base64.b64encode(array.tobytes()).decode(),
+            "shape": [len(array)],
+            "dtype": "int32",
+        }
+        for name, array in arrays.items()
     }

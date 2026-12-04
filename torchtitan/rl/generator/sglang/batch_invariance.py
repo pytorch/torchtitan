@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 @functools.cache
 def force_trainer_logprobs_for_batch_invariance() -> None:
-    """Return the sampled and top-k tokens' logprobs from the trainer's functions.
+    """Return the sampled, top-k and kept-set tokens' logprobs from the trainer's functions.
 
     SGLang's sampler returns ``log(probs)`` from its fused temperature-softmax kernel
     or, in its deterministic mode (on with ``DebugConfig.seed``), ``log_softmax`` of
@@ -29,7 +29,11 @@ def force_trainer_logprobs_for_batch_invariance() -> None:
     from sglang.srt.arg_groups.choices import BUILT_IN_SAMPLING_BACKENDS
     from sglang.srt.layers.sampler import register_sampler_backend, Sampler
 
-    from torchtitan.components.loss import compute_logprobs, compute_topk_logprobs
+    from torchtitan.components.loss import (
+        compute_kept_set_logprobs,
+        compute_logprobs,
+        compute_topk_logprobs,
+    )
 
     class TrainerLogprobsSampler(Sampler):
         def forward(
@@ -81,6 +85,36 @@ def force_trainer_logprobs_for_batch_invariance() -> None:
                     for i, values in zip(rows, topk_logprobs.unbind(), strict=True):
                         topk_values[i] = values
                     logits_output.next_token_top_logprobs_val = topk_values
+            # Top-k/top-p rows that ask for their kept sets ("support" logprobs): the
+            # trainer's compute_kept_set_logprobs over SGLang's kept ids, which it sorts by
+            # probability. The trainer replays them in rows of top_k columns, so score them
+            # over the same columns: a wider logsumexp could round differently.
+            sampling_mask = logits_output.sampling_mask_output
+            if sampling_mask is not None and sampling_mask.support_logprobs is not None:
+                support_rows = sampling_info.sampling_support_logprobs_capture_indices
+                batch_rows = sampling_info.sampling_mask_batch_indices.index_select(
+                    0, support_rows
+                )
+                # A host sync, on this debug-only path.
+                width = int(sampling_info.top_ks.index_select(0, batch_rows).max())
+                kept_token_ids = sampling_mask.token_ids.index_select(0, support_rows)[
+                    :, :width
+                ].long()
+                kept_mask = torch.arange(
+                    width, device=logits.device
+                ) < sampling_mask.lengths.index_select(0, support_rows).unsqueeze(-1)
+                _, kept_logprobs = compute_kept_set_logprobs(
+                    logits.index_select(0, batch_rows),
+                    kept_token_ids,
+                    kept_mask,
+                    labels=next_token_ids.index_select(0, batch_rows).long(),
+                    vocab_parallel_group=None,
+                    global_vocab_size=None,
+                    temperature=torch.ones(len(batch_rows), device=logits.device),
+                )
+                support_logprobs = sampling_mask.support_logprobs.clone()
+                support_logprobs[:, :width] = kept_logprobs
+                sampling_mask.support_logprobs = support_logprobs
             return next_token_ids
 
     for backend in BUILT_IN_SAMPLING_BACKENDS:

@@ -255,6 +255,7 @@ def _batcher() -> Batcher:
         pad_id=EOS,
         temperature=1.0,
         num_topk_logprobs=0,
+        replays_kept_sets=False,
         vision_processor=VISION_PROCESSOR,
     )
 

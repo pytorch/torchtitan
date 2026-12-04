@@ -73,6 +73,10 @@ class TrainingMicrobatch(TokenizedTrainingMicrobatch):
     generator_topk_token_ids: torch.Tensor | None = None  # [num_loss_tokens, k]
     """One row per True in loss_mask; `to_input_dict` expands them to [T, k] for the loss."""
     generator_topk_logprobs: torch.Tensor | None = None  # [num_loss_tokens, k]
+    replays_kept_sets: bool = False
+    """Whether the top-k rows are kept sets (top-k/top-p sampling), padded with -inf, which the
+    loss replays: it receives them as ``generator_kept_token_ids`` and
+    ``generator_kept_logprobs``."""
     vision_processor: VisionProcessor.Config | None = None
     """How `preprocess_images` turns ``model_kwargs["image_files"]`` into
     ``pixel_values``. None without images."""
@@ -128,8 +132,9 @@ class TrainingMicrobatch(TokenizedTrainingMicrobatch):
             "advantages": self.advantages,
         }
         if self.generator_topk_token_ids is not None:
-            loss_kwargs["generator_topk_token_ids"] = self.generator_topk_token_ids
-            loss_kwargs["generator_topk_logprobs"] = self.generator_topk_logprobs
+            token_ids_key, logprobs_key = self._row_keys()
+            loss_kwargs[token_ids_key] = self.generator_topk_token_ids
+            loss_kwargs[logprobs_key] = self.generator_topk_logprobs
         # Explicit base call: zero-argument super() fails in slots=True dataclasses.
         return {
             **TokenizedTrainingMicrobatch.as_input_dict(self),
@@ -158,12 +163,18 @@ class TrainingMicrobatch(TokenizedTrainingMicrobatch):
         if self.generator_topk_token_ids is not None:
             loss_kwargs = input_dict["loss_kwargs"]
             loss_mask = loss_kwargs["loss_mask"].unsqueeze(-1)
-            for key in ("generator_topk_token_ids", "generator_topk_logprobs"):
+            for key in self._row_keys():
                 loss_rows = loss_kwargs[key]
                 rows = loss_rows.new_zeros(loss_mask.shape[0], loss_rows.shape[1])
                 # masked_scatter_, unlike indexing with the mask, needs no host sync on CUDA.
                 loss_kwargs[key] = rows.masked_scatter_(loss_mask, loss_rows)
         return input_dict
+
+    def _row_keys(self) -> tuple[str, str]:
+        """The loss's keyword arguments for the top-k rows."""
+        if self.replays_kept_sets:
+            return "generator_kept_token_ids", "generator_kept_logprobs"
+        return "generator_topk_token_ids", "generator_topk_logprobs"
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,6 +291,7 @@ class Batcher(Configurable):
             pad_id=0,
             temperature=1.0,
             num_topk_logprobs=0,
+            replays_kept_sets=False,
             register_rdma_microbatch=MonarchRDMAMicrobatch.register,
         )
         pending, _ = batcher.add_training_samples(training_sample_group=group0)
@@ -358,6 +370,7 @@ class Batcher(Configurable):
         pad_id: int,
         temperature: float,
         num_topk_logprobs: int,
+        replays_kept_sets: bool,
         register_rdma_microbatch: RegisterRDMAMicrobatch | None = None,
         vision_processor: VisionProcessor.Config | None = None,
     ) -> None:
@@ -382,6 +395,7 @@ class Batcher(Configurable):
         self.pad_id = pad_id
         self._temperature = temperature
         self._num_topk_logprobs = num_topk_logprobs
+        self._replays_kept_sets = replays_kept_sets
         self._per_sample_pad_multiple = config.per_sample_pad_multiple
         self._max_num_documents = config.max_num_documents
         self._num_mtp_layers = config.num_mtp_layers
@@ -469,6 +483,7 @@ class Batcher(Configurable):
                 pad_id=0,
                 temperature=1.0,
                 num_topk_logprobs=0,
+                replays_kept_sets=False,
                 register_rdma_microbatch=MonarchRDMAMicrobatch.register,
             )
             batcher.add_training_samples(training_sample_group=group0)  # -> (None, True)
@@ -1026,6 +1041,8 @@ class Batcher(Configurable):
                         f"{training_sample.rollout_id.to_string()} has {num_rows} top-k rows "
                         f"for {num_loss_tokens} loss tokens"
                     )
+                if self._replays_kept_sets:
+                    _check_kept_sets(training_sample)
             # The [0, k] seed gives an empty microbatch [0, k] rows; np.concatenate rejects an empty list.
             k = self._num_topk_logprobs
             topk_token_ids = torch.from_numpy(
@@ -1082,6 +1099,7 @@ class Batcher(Configurable):
             vision_processor=vision_processor,
             generator_topk_token_ids=topk_token_ids,
             generator_topk_logprobs=topk_logprobs,
+            replays_kept_sets=self._replays_kept_sets,
         )
 
     def _pack_image_inputs(
@@ -1270,3 +1288,33 @@ class Batcher(Configurable):
                 m.NoReduce(float(len(training_samples))),
             ),
         ]
+
+
+def _check_kept_sets(training_sample: TrainingSample) -> None:
+    """Raise unless each scored loss token's row is its whole kept set; a row that lost a kept
+    token (e.g. an engine keeping ties past top_k) would bias the replayed ratios silently.
+
+        label 3, ids [3, 4, 0], logprobs [log .75, log .25, -inf]   OK
+        label 3, ids [3, 4, 0], logprobs [log .75, -inf, -inf]      raises: mass .75
+        label 3, ids [5, 4, 0], logprobs [log .75, log .25, -inf]   raises: no label
+        generator logprob NaN (the loss drops the token)            not checked
+    """
+    if training_sample.topk_token_ids is None:  # no loss tokens
+        return
+
+    loss_mask = training_sample.loss_mask[1:]
+    labels = training_sample.token_ids[1:][loss_mask]
+    scored = np.isfinite(training_sample.logprobs[1:][loss_mask])
+    kept = training_sample.topk_logprobs != -np.inf
+    label_counts = ((training_sample.topk_token_ids == labels[:, None]) & kept).sum(-1)
+    log_mass = np.logaddexp.reduce(training_sample.topk_logprobs, axis=-1)
+
+    # Rows are fp32 logprobs renormalized over the kept set: 1e-3 leaves room for rounding.
+    is_bad = scored & ((label_counts != 1) | (np.abs(log_mass) > 1e-3))
+    if is_bad.any():
+        row = int(np.flatnonzero(is_bad)[0])
+        raise ValueError(
+            f"{training_sample.rollout_id.to_string()}: a top-k row is not its token's whole "
+            f"kept set ({int(is_bad.sum())} rows). First, loss token {row}: label {labels[row]} "
+            f"kept {label_counts[row]} times (needs 1), mass {np.exp(log_mass[row]):.6f} (needs 1)"
+        )

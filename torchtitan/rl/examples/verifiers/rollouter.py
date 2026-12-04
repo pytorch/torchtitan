@@ -304,8 +304,10 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                     top_p=sampling.top_p,
                     max_tokens=sampling.max_tokens,
                     seed=sampling.seed,
-                    # top-k logprobs to retrieve for score centering (0: none)
+                    # top-k logprobs to retrieve, for score centering or top-k/top-p replay
+                    # (0: none)
                     logprobs=sampling.num_topk_logprobs,
+                    **({} if sampling.top_k is None else {"top_k": sampling.top_k}),
                 ),
             )
 
@@ -316,7 +318,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                 # Verifiers calls this before the trace's first model call.
                 session_ids.append(trace.id)
                 self._generation_server.start_session(
-                    session_id=trace.id, group_id=group_id
+                    session_id=trace.id, group_id=group_id, sampling=sampling
                 )
 
             # TODO: free each session's KV cache once its agent stops and its last model call ends.
@@ -530,8 +532,8 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         A node shared by several branches is emitted once. Every turn gets the rollout-wide
         min/max policy version from the generation server; generator metrics go on turn 0 only.
 
-        With ``num_topk_logprobs`` > 0 (score centering), each turn also gets its completion
-        tokens' top-k logprobs from the trace (`_padded_topk_logprobs`).
+        With ``num_topk_logprobs`` > 0 (score centering or top-k/top-p sampling), each turn also
+        gets its completion tokens' top-k logprobs from the trace (`_padded_topk_logprobs`).
         """
         if generation_metadata is None:
             if any(any(node.mask) for node in trace.nodes):
@@ -557,7 +559,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
             # int32 and float32 arrays; the turns below keep views of them.
             token_ids = branch.token_ids
             logprobs = branch.logprobs
-            # [num_tokens, k] each, or None without score centering.
+            # [num_tokens, k] each, or None without top-k rows.
             topk_token_ids = topk_logprobs = None
             if num_topk_logprobs > 0:
                 topk_token_ids, topk_logprobs = _padded_topk_logprobs(
@@ -647,7 +649,7 @@ def _padded_topk_logprobs(
     heads: vf.TopLogprobs | None, *, num_tokens: int, k: int
 ) -> tuple[np.ndarray, np.ndarray]:
     """A branch's top-k logprobs as ``[num_tokens, k]`` id and logprob arrays, padded with
-    id 0 and logprob -inf, which score centering ignores.
+    id 0 and logprob -inf, which the loss reads as outside the head.
 
     `renderers` stores each token's top-k flat: token i owns the next ``counts[i]`` entries
     (0 for tokens that weren't sampled).
@@ -662,13 +664,15 @@ def _padded_topk_logprobs(
 
     A sampled token can have fewer than k entries, even none: `renderers` drops every token
     tied with the k-th, so the result doesn't depend on how the engine broke the tie. With
-    bf16 logits such ties are common.
+    bf16 logits such ties are common. With top-k/top-p sampling, a token's entries are its
+    kept set instead.
     """
     # TODO(#6388): Verifiers main replaces TopLogprobs with SamplerSupport
     # (PrimeIntellect-ai/verifiers#3123); read `branch.sampler_support` once a release has it.
     if heads is None or len(heads.counts) != num_tokens:
         raise ValueError(
-            "score centering needs top-k logprobs for every token of a Verifiers trace, "
+            "score centering or top-k/top-p sampling needs top-k logprobs for every token of a "
+            "Verifiers trace, "
             f"got {'none' if heads is None else len(heads.counts)} for {num_tokens} tokens"
         )
     counts = heads.counts[:, None]
