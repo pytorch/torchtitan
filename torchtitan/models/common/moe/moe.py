@@ -63,12 +63,13 @@ from .token_dispatcher import (
 #        for the up/gate projections and (E, D, F) for the down one)
 
 
-@local_compile("moe_masked_output_postprocess", batch_invariant=False)
-def _masked_output_postprocess(
+@local_compile("moe_ep_output_postprocess", batch_invariant=False)
+def _ep_output_postprocess(
     postprocess: Module,
     routed_output_RD: torch.Tensor,
     scores_R: torch.Tensor,
-    offsets_E: torch.Tensor | None = None,
+    *,
+    offsets_E: torch.Tensor | None,
 ) -> torch.Tensor:
     """Run ``postprocess`` on EP-routed rows, then scale each row by its router score.
 
@@ -220,7 +221,7 @@ class RoutedExperts(Module):
                     # A nonlinear postprocess must run before score multiplication.
                     # The postprocess region reads scores_R, a dispatch output.
                     remat.recompute_needs_tensor(metadata.scores_R)
-                    routed_output_RD = _masked_output_postprocess(
+                    routed_output_RD = _ep_output_postprocess(
                         self.output_postprocess,
                         routed_output_RD,
                         metadata.scores_R,

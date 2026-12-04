@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 
 from torchtitan.distributed.local_compile import LocalCompileConfig
-from torchtitan.models.common.moe.moe import _masked_output_postprocess
+from torchtitan.models.common.moe.moe import _ep_output_postprocess
 from torchtitan.models.muse_spark.model import MuseSparkRMSNormWithInputScale
 
 
@@ -61,7 +61,7 @@ class TestMaskedOutputPostprocessScoreScale(unittest.TestCase):
         x_ref = routed_base[:valid_rows].clone().requires_grad_(True)
         s_ref = scores_base[:valid_rows].clone().requires_grad_(True)
         LocalCompileConfig(regions=[]).apply()
-        out_ref = _masked_output_postprocess(
+        out_ref = _ep_output_postprocess(
             post_ref, x_ref, offsets_E=None, scores_R=s_ref
         )
         out_ref.backward(grad_out[:valid_rows])
@@ -70,11 +70,11 @@ class TestMaskedOutputPostprocessScoreScale(unittest.TestCase):
         s_cmp = scores_base[:valid_rows].clone().requires_grad_(True)
         LocalCompileConfig(
             regions=[
-                "moe_masked_output_postprocess",
+                "moe_ep_output_postprocess",
                 "muse_spark_input_scaled_rmsnorm",
             ]
         ).apply()
-        out_cmp = _masked_output_postprocess(
+        out_cmp = _ep_output_postprocess(
             post_cmp, x_cmp, offsets_E=None, scores_R=s_cmp
         )
         out_cmp.backward(grad_out[:valid_rows])
@@ -109,7 +109,7 @@ class TestMaskedOutputPostprocessScoreScale(unittest.TestCase):
         x_pad.requires_grad_(True)
         s_pad.requires_grad_(True)
 
-        out_pad = _masked_output_postprocess(
+        out_pad = _ep_output_postprocess(
             post_cmp, x_pad, offsets_E=offsets_E, scores_R=s_pad
         )
         out_pad.backward(g_pad)
