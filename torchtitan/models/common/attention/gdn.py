@@ -177,6 +177,7 @@ def _chunk_gdn_gradients(
             cu_seqlens=cu_seqlens,
             scale=inputs[0].shape[-1] ** -0.5,
             impl="fused",
+            kernel_options=chunk_kernel_options(normalized_q_BTHK),
         )
         grad_q, grad_k, grad_v, grad_g, grad_beta = torch.autograd.grad(
             output_BTHV, inputs, grad_output
