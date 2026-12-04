@@ -202,12 +202,14 @@ def test_ep_off_built_moe_rejects_ep_gt1() -> None:
             debug=config.debug,
             activation_remat=config.activation_remat,
             max_num_documents=config.dataloader.max_num_documents,
+            loss=config.loss,
         )
 
 
 def test_hf_moe_config_accepts_ep_gt1(tmp_path) -> None:
     """HFTransformerModel builds its MoE and layouts at parallelize time, so its
     config declares no layouts at validation time."""
+    from torchtitan.components.loss import CrossEntropyLoss
     from torchtitan.experiments.transformers_modeling_backend.flavors import (
         build_model_config as build_hf_model_config,
     )
@@ -224,6 +226,7 @@ def test_hf_moe_config_accepts_ep_gt1(tmp_path) -> None:
         debug=DebugConfig(),
         activation_remat=None,
         max_num_documents=None,
+        loss=CrossEntropyLoss.Config(),
     )
 
 
@@ -250,6 +253,7 @@ def test_ep_dense_postprocess_under_routed_experts_passes() -> None:
         debug=config.debug,
         activation_remat=config.activation_remat,
         max_num_documents=config.dataloader.max_num_documents,
+        loss=config.loss,
     )
 
 
@@ -280,6 +284,7 @@ def test_ep_off_routed_experts_checked_as_dense() -> None:
             debug=config.debug,
             activation_remat=config.activation_remat,
             max_num_documents=config.dataloader.max_num_documents,
+            loss=config.loss,
         )
 
 

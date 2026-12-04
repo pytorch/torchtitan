@@ -208,6 +208,7 @@ def test_rl_trainer_validates_model_training_config_before_initialization(
         debug=config.debug,
         activation_remat=config.activation_remat,
         max_num_documents=None,
+        loss=config.loss,
     )
 
 
