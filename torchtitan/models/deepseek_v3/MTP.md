@@ -257,7 +257,7 @@ independent from MoE routing.
 
 ### 4.4 Loss Parallel
 
-When `global_vocab_size` is configured, `MTPCrossEntropyLoss` uses the vocab size required by the loss-parallel cross entropy path. Main and auxiliary predictions share the same cross entropy helper so the loss semantics do not diverge across depths.
+`MTPCrossEntropyLoss.Config.cross_entropy` is the `CrossEntropyLoss.Config` used for every prediction; set its `global_vocab_size` for the loss-parallel cross entropy path. Main and auxiliary predictions share the same cross entropy loss so the loss semantics do not diverge across depths.
 
 ### 4.5 Chunked Loss
 

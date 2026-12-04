@@ -251,7 +251,11 @@ class TestLoss(unittest.TestCase):
         torch.testing.assert_close(routing_token_counts, torch.tensor([4, 3]))
 
     def test_mtp_cross_entropy_loss_rejects_plain_tensor(self):
-        loss_fn = MTPCrossEntropyLoss(MTPCrossEntropyLoss.Config(global_vocab_size=16))
+        loss_fn = MTPCrossEntropyLoss(
+            MTPCrossEntropyLoss.Config(
+                cross_entropy=CrossEntropyLoss.Config(global_vocab_size=16)
+            )
+        )
         pred = torch.zeros(1, 4, 16)
         labels = torch.zeros(1, 4, dtype=torch.long)
 
@@ -284,7 +288,10 @@ class TestLoss(unittest.TestCase):
 
     def test_mtp_cross_entropy_loss_z_loss_metrics(self):
         loss_fn = MTPCrossEntropyLoss(
-            MTPCrossEntropyLoss.Config(mtp_scale=0.3, z_loss_weight=0.1)
+            MTPCrossEntropyLoss.Config(
+                mtp_scale=0.3,
+                cross_entropy=CrossEntropyLoss.Config(z_loss_weight=0.1),
+            )
         )
         logits = tuple(torch.zeros(4, 4) for _ in range(2))
         labels = (
@@ -1499,7 +1506,7 @@ class TestChunkedLossWrapper(unittest.TestCase):
         model_chunked.output.load_state_dict(model_ref.output.state_dict())
         loss_config = MTPCrossEntropyLoss.Config(
             mtp_scale=0.3,
-            global_vocab_size=vocab_size,
+            cross_entropy=CrossEntropyLoss.Config(global_vocab_size=vocab_size),
         )
         full_loss = MTPCrossEntropyLoss(loss_config)
         chunked_loss = ChunkedLossWrapper(

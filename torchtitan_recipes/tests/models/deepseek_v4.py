@@ -375,7 +375,9 @@ def deepseek_v4_mtp_debugmodel(
     )
     return _DeepSeekV4TrainerConfig(
         loss=MTPCrossEntropyLoss.Config(
-            global_vocab_size=decoder_vocab_size(model_config),
+            cross_entropy=CrossEntropyLoss.Config(
+                global_vocab_size=decoder_vocab_size(model_config),
+            ),
         ),
         metrics=MetricsProcessor.Config(log_freq=1),
         model=model_config,

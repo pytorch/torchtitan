@@ -120,7 +120,9 @@ def deepseek_v3_debugmodel_mtp(
     config.dataloader.num_mtp_layers = num_mtp_layers
     config.loss = ChunkedLossWrapper.Config(
         loss_fn=MTPCrossEntropyLoss.Config(
-            global_vocab_size=decoder_vocab_size(config.model),
+            cross_entropy=CrossEntropyLoss.Config(
+                global_vocab_size=decoder_vocab_size(config.model),
+            ),
         ),
     )
     return config
