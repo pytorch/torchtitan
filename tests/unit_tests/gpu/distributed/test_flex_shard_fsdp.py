@@ -176,7 +176,7 @@ class TestFlexShardDecoder(DTensorTestBase):
             loss_fn.set_lm_head(
                 model.lm_head,
                 partial_backwards=parallelism_context.storage_sharding.partial_backwards(
-                    model, "lm_head"
+                    model, module_fqn="lm_head"
                 ),
             )
             model._skip_lm_head = True
@@ -397,6 +397,10 @@ class TestFlexShardDecoder(DTensorTestBase):
                     optimizers=[AdamW.Config(pattern=".*", lr=1e-3)]
                 ),
                 model_parts=[model],
+            )
+            # As Optim does.
+            storage_sharding.declare_optimizer_state_layouts(
+                optimizers.optimizers, model_parts=[model]
             )
             checkpointer = CheckpointManager(
                 CheckpointManager.Config(

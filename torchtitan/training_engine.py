@@ -524,7 +524,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                     None
                     if create_seed_checkpoint
                     else self.parallelism_context.storage_sharding.partial_backwards(
-                        model, "lm_head"
+                        model, module_fqn="lm_head"
                     )
                 ),
             )
