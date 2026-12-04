@@ -37,7 +37,7 @@ class NCCLProcessGroupOptions(ProcessGroupOptions):
     groups). None: NCCL's choice."""
 
     @property
-    def backend_override(self) -> tuple[str, dist.ProcessGroupNCCL.Options]:
+    def backend_override(self) -> tuple[str, C10dBackend.Options]:
         if not dist.is_nccl_available():
             raise ValueError("NCCLProcessGroupOptions requires PyTorch built with NCCL")
         options = dist.ProcessGroupNCCL.Options()
