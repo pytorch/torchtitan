@@ -30,16 +30,15 @@ Example usages:
 
 3. Compare losses between two commits using a different model module:
    loss_compare.py main my_branch \
-       --baseline-module='qwen3' --baseline-config='qwen3_debugmodel'
+       --baseline-module=torchtitan_recipes.tests.models.qwen3 \
+       --baseline-config=qwen3_debugmodel
 
 4. Compare commits with the same command but skip seed checkpoint for
    faster execution:
    loss_compare.py main my_branch --no-seed-checkpoint
 
 5. Compare the same commit with different training configurations:
-   loss_compare.py . . \
-       --baseline-config='llama3_fsdp1' \
-       --test-config='llama3_fsdp2'
+   loss_compare.py . . --test-config=llama3_debugmodel_ce_loss
 
 6. Assert that losses are equal (for CI testing):
    loss_compare.py main my_branch --assert-equal
@@ -55,7 +54,7 @@ Example usages:
    loss_compare.py . . --export-result=baseline_losses.txt
 
 10. Run baseline with a specific config and export the losses:
-    loss_compare.py . . --baseline-config='llama3_fsdp2' \
+    loss_compare.py . . --baseline-config=llama3_debugmodel_ce_loss \
         --export-result=my_config_losses.txt
 
 11. Use a model-equivalent config with a seed-safe optimizer only while
@@ -67,6 +66,7 @@ Example usages:
 
 import argparse
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -116,9 +116,11 @@ def get_log_path(scenario: str, output_folder: str | None) -> str:
 
 def build_base_command(module: str, config: str, job_dump_folder: str) -> str:
     """Build the base command from module and config."""
-    cmd = f"MODULE='{module}' CONFIG='{config}' ./run_train.sh"
-    cmd += f" --output-dir={job_dump_folder}"
-    return cmd
+    output_arg = shlex.quote(f"--output-dir={job_dump_folder}")
+    return (
+        f"MODULE={shlex.quote(module)} CONFIG={shlex.quote(config)} "
+        f"./run_train.sh {output_arg}"
+    )
 
 
 def run_with_realtime_output(cmd: str, logfile: str, env: dict[str, Any]) -> None:
@@ -1050,11 +1052,10 @@ def parse_arguments() -> argparse.Namespace:
 Examples:
   %(prog)s abc123 def456
   %(prog)s abc123 def456 --steps=200
-  %(prog)s abc123 def456 --baseline-module='my_configs' \\
-      --baseline-config='llama3_tp2' --steps=50
+  %(prog)s abc123 def456 --baseline-module=torchtitan_recipes.tests.models.qwen3 \\
+      --baseline-config=qwen3_debugmodel --steps=50
   %(prog)s abc123 def456 --no-seed-checkpoint
-  %(prog)s . . --baseline-config='llama3_fsdp1' \\
-      --test-config='llama3_fsdp2' --steps=30
+  %(prog)s . . --test-config=llama3_debugmodel_ce_loss --steps=30
         """,
     )
 
@@ -1062,8 +1063,8 @@ Examples:
     parser.add_argument("test_commit", help="Git commit hash for test")
     parser.add_argument(
         "--baseline-module",
-        default="llama3",
-        help="Module name for baseline run (default: llama3)",
+        default="torchtitan_recipes.tests.models.llama3",
+        help="Module name for baseline run (default: %(default)s)",
     )
     parser.add_argument(
         "--test-module",

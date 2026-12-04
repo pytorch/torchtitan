@@ -391,6 +391,7 @@ class Qwen35MultimodalModel(Qwen35Model, MultimodalModel):
 
     multimodal_encoder_fqns = ("vision_encoder",)
     pipeline_first_stage_module_fqns = ("vision_encoder",)
+    uses_mrope_positions = True
 
     @dataclass(kw_only=True, slots=True)
     class Config(Qwen35Model.Config, MultimodalModel.Config):
@@ -429,8 +430,9 @@ class Qwen35MultimodalModel(Qwen35Model, MultimodalModel):
             pixel_values = input_dict.get("pixel_values")
             # Under CP, give each token its row in the image embeddings by counting the
             # placeholder tokens (a block of rows per placeholder run, in order), unless the
-            # batch provides the rows: the RL batcher encodes each distinct image once and
-            # points every run that shows it at the same rows, which counting would not.
+            # batch provides the rows: the RL training batch builder encodes each distinct
+            # image once and points every run that shows it at the same rows, which counting
+            # would not.
             if (
                 pixel_values is not None
                 and "image_vision_bank_indices_T" not in input_dict

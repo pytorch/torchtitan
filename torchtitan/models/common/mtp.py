@@ -66,7 +66,11 @@ def get_mtp_token_counts(
     padding_mask: torch.Tensor,
     num_mtp_layers: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return loss-token and routed-token counts for the main and MTP depths."""
+    """Return loss-token and routed-token counts for the main and MTP depths.
+
+    Both are ``[1 + num_mtp_layers]``, except that the loss count is a scalar without MTP
+    layers, as the loss expects.
+    """
     loss_token_counts = [target_mask.sum()]
     routing_token_counts = [(~padding_mask).sum()]
     for depth in range(1, num_mtp_layers + 1):
@@ -88,6 +92,8 @@ def get_mtp_token_counts(
         )
         loss_token_counts.append(shifted_target_mask.sum())
         routing_token_counts.append(routing_mask.sum())
+    if num_mtp_layers == 0:
+        return loss_token_counts[0], torch.stack(routing_token_counts)
     return torch.stack(loss_token_counts), torch.stack(routing_token_counts)
 
 
