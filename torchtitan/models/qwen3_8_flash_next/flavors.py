@@ -566,11 +566,11 @@ def build_model_config(
         raise ValueError("Flash-Next does not support pipeline parallelism")
     if parallelism.context_parallel_degree > 1:
         raise ValueError("Flash-Next QSA and PLE do not support context parallelism")
-    if parallelism.fsdp_enable_cpu_offloading:
+    if parallelism.storage_sharding.enable_cpu_offloading:
         raise ValueError(
             "Row-owned PLE requires device-resident parameters; CPU offload is unsupported"
         )
-    if parallelism.fsdp_defer_gradient_reduction:
+    if parallelism.storage_sharding.defer_gradient_reduction:
         raise ValueError(
             "Row-owned PLE does not support deferred FSDP gradient reduction"
         )

@@ -12,7 +12,7 @@ import pytest
 import torch
 
 from torchtitan.components.optim import GradientClipper, Optim
-from torchtitan.distributed.storage import FullyShardConfig
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.tools.utils import device_type
 
 
@@ -50,14 +50,15 @@ class _TestGradientClipper(GradientClipper):
 def test_default_gradient_clipper_uses_distributed_clip_grad_norm() -> None:
     parameters = [torch.nn.Parameter(torch.tensor(1.0))]
     parallelism_context = MagicMock()
-    parallelism_context.storage = FullyShardConfig()
+    parallelism_context.storage_sharding = FullyShardConfig()
+    parallelism_context.ep_enabled = False
     gradient_clipper_config = Optim.Config().gradient_clipper
     assert isinstance(gradient_clipper_config, GradientClipper.Config)
     gradient_clipper = gradient_clipper_config.build()
     expected_grad_norm = torch.tensor(2.0)
 
     with patch(
-        "torchtitan.distributed.storage.FullyShardConfig.clip_grad_norm_",
+        "torchtitan.distributed.storage_sharding.fsdp.FullyShardConfig.clip_grad_norm_",
         return_value=expected_grad_norm,
     ) as clip_grad_norm:
         grad_norm = gradient_clipper.clip_grad_norm_(
@@ -70,7 +71,8 @@ def test_default_gradient_clipper_uses_distributed_clip_grad_norm() -> None:
         parameters,
         1.0,
         foreach=True,
-        parallelism_context=parallelism_context,
+        edp_mesh=None,
+        pp_mesh=parallelism_context.get_optional_mesh("pp"),
     )
     assert grad_norm is expected_grad_norm
 
@@ -231,7 +233,7 @@ def test_optim_update_uses_configured_grad_clip() -> None:
     optim.gradient_clipper = gradient_clipper
 
     with patch(
-        "torchtitan.distributed.storage.FullyShardConfig.clip_grad_norm_"
+        "torchtitan.distributed.storage_sharding.fsdp.FullyShardConfig.clip_grad_norm_"
     ) as eager_grad_clip:
         grad_norm = optim._update(torch.tensor(1.0))
 

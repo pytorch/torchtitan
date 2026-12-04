@@ -20,10 +20,10 @@ from torch.distributed.device_mesh import DeviceMesh
 
 from torchtitan.config import Function
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
-from torchtitan.distributed.flex_shard_backend import holds_flex_shard_params
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.spmd_types import current_spmd_mesh, spmd_mesh_size
-from torchtitan.distributed.storage import PartialBackwards
+from torchtitan.distributed.storage_sharding.flex_shard import holds_flex_shard_params
+from torchtitan.distributed.storage_sharding.protocol import PartialBackwards
 
 # PyTorch's default ignore index for cross-entropy loss
 IGNORE_INDEX = -100

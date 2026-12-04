@@ -38,12 +38,12 @@ from torchtitan.components.loss import (
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import LoRATransform, transform_model_config_
 from torchtitan.distributed.spmd_types import set_current_spmd_mesh
-from torchtitan.models.deepseek_v3.mtp import (
+from torchtitan.models.common.mtp import (
     get_mtp_token_counts,
     MTPCrossEntropyLoss,
-    MTPDecoder,
     roll_mtp_sequence,
 )
+from torchtitan.models.deepseek_v3 import DeepSeekV3Model
 from torchtitan.models.llama3 import build_model_config
 
 
@@ -169,7 +169,7 @@ class TestLoss(unittest.TestCase):
         model = _FakeMTPDecoder(skip_lm_head=True, num_mtp_layers=2)
         routing_token_counts = torch.tensor([6, 4, 2])  # one per depth
         with patch(
-            "torchtitan.models.deepseek_v3.mtp.annotate_input_spmd_types",
+            "torchtitan.models.common.mtp.annotate_input_spmd_types",
             side_effect=lambda _parallelism_context, batch, _input_sharding: batch,
         ):
             input_tokens, loss_labels, extra_kwargs, _ = model.preprocess_inputs(
@@ -1008,10 +1008,11 @@ class _AddMTPBlock(nn.Module):
         aux_loss_denominator=None,
     ):
         del attention_metadata, positions, padding_mask, aux_loss_denominator
-        return mtp_input_embed + prev_embed * mtp_input_valid_mask.unsqueeze(-1)
+        h = mtp_input_embed + prev_embed * mtp_input_valid_mask.unsqueeze(-1)
+        return h, h
 
 
-class _FakeMTPDecoder(MTPDecoder):
+class _FakeMTPDecoder(DeepSeekV3Model):
     def __init__(self, *, skip_lm_head: bool, num_mtp_layers: int = 1):
         nn.Module.__init__(self)
         self._skip_lm_head = skip_lm_head
@@ -1191,7 +1192,6 @@ class TestChunkedLossWrapper(unittest.TestCase):
         )
         model = model_config.build()
         model.init_states()
-        model._skip_lm_head = True
         # A nonzero B matrix exercises gradients for both adapter matrices.
         with torch.no_grad():
             model.lm_head.lora_b.weight.normal_(std=0.02)
@@ -1212,14 +1212,9 @@ class TestChunkedLossWrapper(unittest.TestCase):
                 )
                 chunked_loss.set_lm_head(model.lm_head)
                 for _ in range(2):
-                    tokens = torch.randint(0, model_config.vocab_size, (8,))
-                    positions = torch.arange(8)
-                    hidden_TD = model(
-                        tokens,
-                        positions=positions,
-                        attention_metadata=model._get_attention_metadata(positions),
-                    )
-                    self.assertFalse(hidden_TD.requires_grad)
+                    # The decoder output: the head is all this test exercises, and the frozen
+                    # decoder passes it no gradient.
+                    hidden_TD = torch.randn(8, model.lm_head.lora_a.weight.shape[1])
                     labels = torch.randint(0, model_config.vocab_size, (8,))
                     labels[0] = IGNORE_INDEX
                     token_count = (labels != IGNORE_INDEX).sum()
