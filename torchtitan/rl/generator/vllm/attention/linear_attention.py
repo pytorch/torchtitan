@@ -16,16 +16,20 @@ from dataclasses import dataclass, replace
 from enum import auto, Enum
 from typing import Any, TypeVar
 
+import numpy as np
 import torch
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
-    AttentionMetadataBuilder,
     CommonAttentionMetadata,
 )
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.gdn_attn import (
+    GDNAttentionMetadata,
+    GDNAttentionMetadataBuilder,
+)
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
@@ -34,7 +38,11 @@ from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 
 class LinearAttentionExecutionPath(Enum):
     SINGLE_TOKEN = auto()
+    # Without drafts: chunk kernel + decode kernel for 1-token rows. With drafts: prefill kernels on
+    # every token, verify kernels on the first S tokens (see `_build_with_drafts`).
     PACKED = auto()
+    # Drafts only: every row runs the verify kernels (rows that verify drafts or resume a state).
+    VERIFY = auto()
 
 
 @dataclass(kw_only=True)
@@ -52,6 +60,9 @@ class TorchTitanLinearAttentionMetadata(GDNAttentionMetadata):
     # a packed step, or a FULL capture or dummy build (stage_packed), whose own path
     # can be single-token. ``update_block_table`` stages them in the next group.
     packed_query_start_loc: torch.Tensor | None = None
+    # Drafts only: True on the tokens of rows the verify kernels run, over the tokens
+    # those kernels see (see `TorchTitanLinearAttentionMetadataBuilder._build_with_drafts`).
+    spec_token_mask: torch.Tensor | None = None
 
 
 def get_linear_attention_metadata(
@@ -101,13 +112,13 @@ class TorchTitanLinearAttentionBackend(AttentionBackend):
         return True
 
 
-class TorchTitanLinearAttentionMetadataBuilder(
-    AttentionMetadataBuilder[TorchTitanLinearAttentionMetadata]
-):
-    """Stage shared request buffers before eager execution or native graph replay."""
+class TorchTitanLinearAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
+    """Stage shared request buffers before eager execution or native graph replay.
 
-    reorder_batch_threshold = 1
-    supports_update_block_table = True
+    A subclass of vLLM's GDN builder, so vLLM's runner passes it the draft and accepted
+    counts (`MambaHybridAttnMetadata.get_extra_attn_kwargs`). Every method and buffer it uses is
+    its own; the parent's `__init__` sets `num_spec` and `use_spec_decode`.
+    """
 
     @classmethod
     def get_cudagraph_support(
@@ -131,9 +142,10 @@ class TorchTitanLinearAttentionMetadataBuilder(
         vllm_config: VllmConfig,
         device: torch.device,
     ) -> None:
-        # The abstract base initializer has a concrete field-initialization body.
-        # pyrefly: ignore[missing-attribute]
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        # The parent turns metadata reuse off for its subclasses; this builder has its own
+        # update_block_table.
+        self.supports_update_block_table = True
         self.kv_cache_spec = kv_cache_spec
         compilation = vllm_config.compilation_config
         if (
@@ -171,11 +183,33 @@ class TorchTitanLinearAttentionMetadataBuilder(
         self.zero_state_block_column = torch.zeros(
             self.num_reqs_capacity, 1, device=device, dtype=torch.long
         )
+        if self.use_spec_decode:
+            # The parent's spec_* buffers have decode_cudagraph_max_bs rows, which can be fewer
+            # than a packed graph's request rows; these replace them under the same names.
+            num_rows = self.num_reqs_capacity + 1
+            self.spec_query_start_loc = torch.zeros(
+                num_rows + 1, device=device, dtype=torch.int32
+            )
+            self.spec_state_indices_tensor = torch.zeros(
+                num_rows, 1 + self.num_spec, device=device, dtype=torch.int32
+            )
+            self.num_accepted_tokens = torch.ones(
+                num_rows, device=device, dtype=torch.int32
+            )
+            # The verify kernels see at most this many leading tokens (see _build_with_drafts).
+            self.max_verify_tokens = (1 + self.num_spec) * self.num_reqs_capacity
+            self.spec_token_mask = torch.zeros(
+                self.max_verify_tokens, device=device, dtype=torch.bool
+            )
+            # Block-table columns of a row's 1 + k slots, after its running-state column.
+            self.spec_block_offsets = torch.arange(1 + self.num_spec, device=device)
 
-    def build(
+    def build(  # type: ignore[override]
         self,
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
+        num_accepted_tokens: torch.Tensor | None = None,
+        num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
         *,
         stage_packed: bool = False,
@@ -217,6 +251,14 @@ class TorchTitanLinearAttentionMetadataBuilder(
             m.compute_num_computed_tokens()[: m.num_reqs] > 0
         )
         self.has_initial_state[m.num_reqs :].zero_()
+        if self.use_spec_decode:
+            return self._build_with_drafts(
+                m,
+                capacity,
+                state_block_column,
+                num_accepted_tokens,
+                num_decode_draft_tokens_cpu,
+            )
         num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
             split_decodes_and_prefills(m, decode_threshold=1)
             if m.num_reqs
@@ -244,7 +286,7 @@ class TorchTitanLinearAttentionMetadataBuilder(
             num_prefill_tokens=num_prefill_tokens,
             num_decodes=num_decodes,
             num_decode_tokens=num_decode_tokens,
-            # The linear attention (GDN/KDA) layer constructors reject speculative decoding.
+            # No drafts here: steps with drafts take _build_with_drafts; KDA rejects drafts.
             num_spec_decodes=0,
             num_spec_decode_tokens=0,
             num_actual_tokens=m.num_actual_tokens,
@@ -265,6 +307,167 @@ class TorchTitanLinearAttentionMetadataBuilder(
             ),
             state_block_column=state_block_column,
             **decode_split,
+        )
+
+    def _build_with_drafts(
+        self,
+        m: CommonAttentionMetadata,
+        capacity: int,
+        state_block_column: torch.Tensor,
+        num_accepted_tokens: torch.Tensor | None,
+        num_decode_draft_tokens_cpu: torch.Tensor | None,
+    ) -> TorchTitanLinearAttentionMetadata:
+        """Stage a step with drafts so one graph runs any mix of rows.
+
+        The verify kernels run the rows vLLM marks as decode rows (a draft count >= 0): rows
+        that verify drafts, and 1-token rows that resume a state where the last verify left
+        it. Attention Gym's prefill kernels run the other rows. Each kernel gets the null
+        slot (0) on the rows it doesn't own.
+
+        Example: k = 3, rows [verify 4, verify 4, 1-token resume, prefill 13], 24 padded
+        tokens, capacity 5, so S = min(24, (1 + 3) x 5) = 20:
+
+            query_start_loc          [0, 4, 8, 9, 22, 24, 24]   row 4: padding (null)
+            spec_query_start_loc     [0, 4, 8, 9, 20, 20, 20]   clamped at S
+            prefill_query_start_loc  [0, 9, 9, 9, 22, 24, 24]   rows 0-2 merged into one null interval
+            spec_state_indices       rows 0-2: their 1 + k slots; others 0
+            prefill_state_indices    row 3: its slot; others 0
+            spec_token_mask          tokens 0-8 True, of the first S
+
+        Every build stages all of these buffers over the same rows, so a FULL graph captured
+        on either path reads valid ones. The path picks the kernels for eager steps and
+        captures:
+
+            VERIFY  a step with no prefill row, or the capture of a uniform decode graph
+                    (requests of 1 + k tokens each)
+            PACKED  any other step or capture: prefill kernels on every token, verify kernels
+                    on the first S
+
+        vLLM's runner passes the counts on every step, and none for captures and FULL dummy
+        runs (`build_for_cudagraph_capture`), which get null slots. It orders rows with
+        drafts first and rows of more than 1 + k tokens last (`sort_batch_req_ids`), so the
+        rows that run the verify kernels end within S.
+        """
+        num_reqs = m.num_reqs
+        num_tokens = m.num_actual_tokens
+        num_rows = capacity + 1
+        num_verify_tokens = min(num_tokens, self.max_verify_tokens)
+        query_start_loc_cpu = m.query_start_loc_cpu[: num_reqs + 1].numpy()
+        query_lens = np.diff(query_start_loc_cpu)
+
+        # ======== Classify rows on the CPU ========
+        is_capture = num_decode_draft_tokens_cpu is None
+        if is_capture:
+            runs_verify_kernels = np.zeros(num_reqs, dtype=bool)
+        else:
+            runs_verify_kernels = (
+                num_decode_draft_tokens_cpu[:num_reqs].numpy() >= 0
+            ) & (query_lens > 0)
+            late_rows = np.flatnonzero(
+                runs_verify_kernels & (query_start_loc_cpu[1:] > num_verify_tokens)
+            )
+            if late_rows.size:
+                row = int(late_rows[0])
+                raise RuntimeError(
+                    f"Row {row} runs GDN's verify kernels (a decode row of vLLM's) but ends "
+                    f"at token {int(query_start_loc_cpu[row + 1])}, past the "
+                    f"{num_verify_tokens} tokens those kernels see. vLLM should put rows of "
+                    "more than 1 + k tokens last (sort_batch_req_ids)"
+                )
+        runs_prefill_kernels = ~runs_verify_kernels & (query_lens > 0)
+
+        if is_capture:
+            verify_len = 1 + self.num_spec
+            uniform_verify = (
+                m.max_query_len == verify_len and num_tokens == num_reqs * verify_len
+            )
+        else:
+            uniform_verify = (
+                not runs_prefill_kernels.any() and num_tokens <= self.max_verify_tokens
+            )
+        path = (
+            LinearAttentionExecutionPath.VERIFY
+            if uniform_verify
+            else LinearAttentionExecutionPath.PACKED
+        )
+
+        # ======== Stage the slots and accepted counts on the GPU ========
+        row_masks = np.zeros((2, num_rows), dtype=bool)
+        row_masks[0, :num_reqs] = runs_verify_kernels
+        row_masks[1, :num_reqs] = runs_prefill_kernels
+        runs_verify_kernels_gpu, runs_prefill_kernels_gpu = async_tensor_h2d(
+            row_masks, device=self.device
+        )
+        spec_slots = torch.gather(
+            m.block_table_tensor[:num_reqs],
+            1,
+            state_block_column + self.spec_block_offsets,
+        )
+        self.spec_state_indices_tensor[:num_reqs].copy_(
+            torch.where(runs_verify_kernels_gpu[:num_reqs, None], spec_slots, 0)
+        )
+        self.spec_state_indices_tensor[num_reqs:].zero_()
+        self.prefill_state_indices[:num_rows].copy_(
+            torch.where(runs_prefill_kernels_gpu, self.state_indices[:num_rows], 0)
+        )
+        self.prefill_state_indices[num_rows:].zero_()
+        self.num_accepted_tokens.fill_(1)
+        if num_accepted_tokens is not None:
+            self.num_accepted_tokens[:num_reqs].copy_(
+                torch.where(
+                    runs_verify_kernels_gpu[:num_reqs],
+                    num_accepted_tokens[:num_reqs],
+                    1,
+                )
+            )
+
+        # ======== Stage the offsets and the token mask ========
+        torch.clamp(
+            self.query_start_loc[: num_rows + 1],
+            max=num_verify_tokens,
+            out=self.spec_query_start_loc[: num_rows + 1],
+        )
+        prefill_query_start_loc = np.full(num_rows + 1, num_tokens, dtype=np.int32)
+        prefill_query_start_loc[: num_reqs + 1] = query_start_loc_cpu
+        # In each run of adjacent rows that run the verify kernels, the later rows start where the
+        # run ends, so the chunk kernel sees the run as one null interval (row-aligned, as in
+        # _stage_decode_split).
+        is_later_in_run = runs_verify_kernels & np.r_[False, runs_verify_kernels[:-1]]
+        is_last_in_run = runs_verify_kernels & ~np.r_[runs_verify_kernels[1:], False]
+        row_index = np.arange(num_reqs)
+        run_last_row = np.minimum.accumulate(
+            np.where(is_last_in_run, row_index, num_reqs)[::-1]
+        )[::-1]
+        prefill_query_start_loc[:num_reqs][is_later_in_run] = query_start_loc_cpu[
+            run_last_row[is_later_in_run] + 1
+        ]
+        self.prefill_query_start_loc[: num_rows + 1].copy_(
+            async_tensor_h2d(prefill_query_start_loc, device=self.device)
+        )
+        spec_token_mask = np.zeros(num_verify_tokens, dtype=bool)
+        verify_tokens = np.repeat(runs_verify_kernels, query_lens)[:num_verify_tokens]
+        spec_token_mask[: verify_tokens.shape[0]] = verify_tokens
+        self.spec_token_mask[:num_verify_tokens].copy_(
+            async_tensor_h2d(spec_token_mask, device=self.device)
+        )
+
+        return TorchTitanLinearAttentionMetadata(
+            execution_path=path,
+            num_prefills=int(runs_prefill_kernels.sum()),
+            num_prefill_tokens=int(query_lens[runs_prefill_kernels].sum()),
+            num_decodes=0,
+            num_decode_tokens=0,
+            num_spec_decodes=int(runs_verify_kernels.sum()),
+            num_spec_decode_tokens=int(query_lens[runs_verify_kernels].sum()),
+            num_actual_tokens=num_tokens,
+            has_initial_state=self.has_initial_state[:num_rows],
+            spec_query_start_loc=self.spec_query_start_loc[: num_rows + 1],
+            spec_state_indices_tensor=self.spec_state_indices_tensor[:num_rows],
+            num_accepted_tokens=self.num_accepted_tokens[:num_rows],
+            prefill_query_start_loc=self.prefill_query_start_loc[: num_rows + 1],
+            prefill_state_indices=self.prefill_state_indices[:num_rows],
+            spec_token_mask=self.spec_token_mask[:num_verify_tokens],
+            state_block_column=state_block_column,
         )
 
     def _stage_decode_split(
@@ -318,6 +521,8 @@ class TorchTitanLinearAttentionMetadataBuilder(
         """
         del slot_mapping
         self._stage_state_indices(blk_table, metadata.state_block_column)
+        if self.use_spec_decode:
+            return self._update_block_table_with_drafts(metadata, blk_table)
         extent = metadata.has_initial_state.shape[0]
         self.has_initial_state[:extent].copy_(metadata.has_initial_state)
         # Stage the packed buffers whenever the first group did. A FULL dummy run of
@@ -344,6 +549,51 @@ class TorchTitanLinearAttentionMetadataBuilder(
             non_spec_state_indices_tensor=self.state_indices[:extent],
             has_initial_state=self.has_initial_state[:extent],
             **decode_split,
+        )
+
+    def _update_block_table_with_drafts(
+        self, metadata: TorchTitanLinearAttentionMetadata, block_table: torch.Tensor
+    ) -> TorchTitanLinearAttentionMetadata:
+        """`update_block_table` for `_build_with_drafts` metadata: this group's slots on the
+        rows where the first group's slots are real, then copies of every other buffer.
+
+            first group:  spec_state_indices [[1, 2, 3, 4], [0, 0, 0, 0]]  prefill_state_indices [0, 5]
+            this group:   spec_state_indices [[7, 8, 9, 10], [0, 0, 0, 0]] prefill_state_indices [0, 11]
+        """
+        num_reqs = metadata.state_block_column.shape[0]
+        num_rows = metadata.has_initial_state.shape[0]
+        num_verify_tokens = metadata.spec_token_mask.shape[0]
+        spec_slots = torch.gather(
+            block_table[:num_reqs],
+            1,
+            metadata.state_block_column + self.spec_block_offsets,
+        )
+        self.spec_state_indices_tensor[:num_reqs].copy_(
+            torch.where(
+                metadata.spec_state_indices_tensor[:num_reqs] != 0, spec_slots, 0
+            )
+        )
+        self.spec_state_indices_tensor[num_reqs:].zero_()
+        self.prefill_state_indices[:num_rows].copy_(
+            torch.where(
+                metadata.prefill_state_indices != 0, self.state_indices[:num_rows], 0
+            )
+        )
+        self.prefill_state_indices[num_rows:].zero_()
+        copies = {
+            "has_initial_state": self.has_initial_state[:num_rows],
+            "spec_query_start_loc": self.spec_query_start_loc[: num_rows + 1],
+            "num_accepted_tokens": self.num_accepted_tokens[:num_rows],
+            "prefill_query_start_loc": self.prefill_query_start_loc[: num_rows + 1],
+            "spec_token_mask": self.spec_token_mask[:num_verify_tokens],
+        }
+        for name, buffer in copies.items():
+            buffer.copy_(getattr(metadata, name))
+        return replace(
+            metadata,
+            spec_state_indices_tensor=self.spec_state_indices_tensor[:num_rows],
+            prefill_state_indices=self.prefill_state_indices[:num_rows],
+            **copies,
         )
 
     def _stage_state_indices(
