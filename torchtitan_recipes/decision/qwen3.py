@@ -53,8 +53,6 @@ from torchtitan.models.qwen3_5 import build_model_config as build_qwen3_5_config
 from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.trainer import Trainer
 
-from .prepare_data import LETTERS
-
 
 class AnswerTokenLoss(ChunkedLossWrapper):
     """Apply lm_head and the loss only at supervised positions.
@@ -115,15 +113,15 @@ class DecisionLetterProcessor(SampleProcessor):
         self._max_context_length = context.max_context_length
 
     def __call__(
-        self, sample: dict[str, Any], rng: np.random.Generator
+        self, sample: dict[str, str], rng: np.random.Generator
     ) -> TextSequence:
+        del rng
         prompt = self._tokenizer.encode(sample["prompt"], add_bos=False, add_eos=False)
-        probs = np.asarray(sample["target_probs"], dtype=np.float64)
-        slot = int(rng.choice(len(probs), p=probs))
-        answer = " " + LETTERS[slot]
-        label_ids = self._tokenizer.encode(answer, add_bos=False, add_eos=False)
+        label_ids = self._tokenizer.encode(
+            sample["answer"], add_bos=False, add_eos=False
+        )
         if len(label_ids) != 1:
-            raise ValueError(f"Answer must be one token, got {answer!r}")
+            raise ValueError(f"Answer must be one token, got {sample['answer']!r}")
         label = label_ids[0]
         # Packing would split an over-length row into separate documents, and
         # the answer token would be supervised without the start of its prompt.
@@ -163,7 +161,7 @@ def qwen3_1_7b_decision(parallelism: ParallelismConfig | None = None) -> Trainer
 def qwen3_5_0_8b_decision(
     parallelism: ParallelismConfig | None = None,
 ) -> Trainer.Config:
-    """Train Qwen3.5-0.8B on sampled answer letters from target distributions."""
+    """Train Qwen3.5-0.8B on BEV decision questions."""
     parallelism = parallelism or ParallelismConfig()
     # This Qwen3.5 recipe has only been validated with data parallelism.
     if (

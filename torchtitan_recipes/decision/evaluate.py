@@ -25,7 +25,7 @@ import torch
 from safetensors.torch import load_file
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from .prepare_data import LETTERS
+LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 
 @torch.no_grad()
@@ -50,36 +50,20 @@ def letter_logits(model, tokenizer, rows: list[dict], batch_size: int = 16):
     return out
 
 
-def target_probs(row, like):
-    target = like.new_tensor(row["target_probs"])
-    return target / target.sum()
-
-
-def fit_temperature(logits, rows) -> float:
-    """Choose the temperature with the lowest target NLL on calibration rows."""
-    temperatures = [math.exp(x / 20) for x in range(-40, 61)]
-    return min(
-        temperatures,
-        key=lambda temperature: sum(
-            -(target_probs(row, scores) * torch.log_softmax(scores / temperature, -1))
-            .sum()
-            .item()
-            for scores, row in zip(logits, rows, strict=True)
-        )
-        / len(rows),
-    )
+def nll(logits, rows, temperature: float) -> float:
+    return sum(
+        -torch.log_softmax(lg / temperature, -1)[r["gold"]].item()
+        for lg, r in zip(logits, rows)
+    ) / len(rows)
 
 
 def metrics(probs, rows, num_bins: int = 10) -> dict:
     n = len(rows)
     conf = [p.max().item() for p in probs]
-    targets = [target_probs(row, p) for p, row in zip(probs, rows, strict=True)]
-    correct = [
-        target[p.argmax()].item() for p, target in zip(probs, targets, strict=True)
-    ]
+    correct = [int(p.argmax().item() == r["gold"]) for p, r in zip(probs, rows)]
     brier = sum(
-        ((p - target).square().sum() + 1 - target.square().sum()).item()
-        for p, target in zip(probs, targets, strict=True)
+        ((p - torch.eye(len(p))[r["gold"]]) ** 2).sum().item()
+        for p, r in zip(probs, rows)
     )
     ece = 0.0
     for b in range(num_bins):
@@ -88,7 +72,7 @@ def metrics(probs, rows, num_bins: int = 10) -> dict:
             gap = sum(correct[i] - conf[i] for i in idx)
             ece += abs(gap) / n
     # Largest k such that the k most confident answers have at most 5% errors.
-    answered, errors = 0, 0.0
+    answered, errors = 0, 0
     order = sorted(range(n), key=lambda j: -conf[j])
     for k, i in enumerate(order, 1):
         errors += 1 - correct[i]
@@ -154,19 +138,21 @@ def main() -> None:
 
     calib, rows = load("calib.jsonl"), load("eval.jsonl")
     calib_logits = letter_logits(model, tokenizer, calib)
-    temperature = fit_temperature(calib_logits, calib)
-    logits = letter_logits(model, tokenizer, rows)
-    probs = [torch.softmax(lg / temperature, -1) for lg in logits]
+    grid = [math.exp(x / 20) for x in range(-40, 61)]
+    temperature = min(grid, key=lambda t: nll(calib_logits, calib, t))
+    probs = [
+        torch.softmax(lg / temperature, -1)
+        for lg in letter_logits(model, tokenizer, rows)
+    ]
 
     report: dict[str, object] = {"temperature": round(temperature, 3)}
     for kind in ("all", "choice", "noul", "score"):
         idx = [i for i, r in enumerate(rows) if kind in ("all", r["type"])]
-        if idx:
-            report[kind] = metrics([probs[i] for i in idx], [rows[i] for i in idx])
+        report[kind] = metrics([probs[i] for i in idx], [rows[i] for i in idx])
     print(json.dumps(report, indent=1))
     for p, row in zip(probs[: args.num_examples], rows):
         print(f"\nstate: {row['state'][:200]!r}\nquestion: {row['instructions']}")
-        print(f"target: {system_one_answer(target_probs(row, p), row)}")
+        print(f"gold: {row['keys'][row['gold']]}")
         print(f"answer: {json.dumps(system_one_answer(p, row))}")
 
 

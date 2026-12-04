@@ -4,7 +4,6 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-import json
 import os
 import random
 
@@ -20,12 +19,12 @@ from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.common.attention.cp_attention import UlyssesVarlenInnerAttention
 from torchtitan.models.qwen3.model import Qwen3Model
-from torchtitan_recipes.decision.evaluate import fit_temperature
-from torchtitan_recipes.decision.prepare_data import flatten_record, LETTERS, render
+from torchtitan_recipes.decision.prepare_data import LETTERS, render
 from torchtitan_recipes.decision.qwen3 import (
     AnswerTokenLoss,
     DecisionLetterProcessor,
     qwen3_1_7b_decision,
+    qwen3_5_0_8b_decision,
 )
 
 _TOKENIZER_PATH = os.path.join(
@@ -47,8 +46,7 @@ def test_only_answer_letter_is_supervised() -> None:
     processor = _processor()
     sample = {
         "prompt": "Context:\nhi\nOptions:\nA) Yes\nB) No\nAnswer:",
-        "keys": ["yes", "no"],
-        "target_probs": [0.0, 1.0],
+        "answer": " B",
     }
     seq = processor(sample, np.random.default_rng(0))
     prompt = processor._tokenizer.encode(sample["prompt"], add_bos=False, add_eos=False)
@@ -61,7 +59,7 @@ def test_only_answer_letter_is_supervised() -> None:
 def test_overlong_prompt_raises() -> None:
     # "x" * n is n tokens with the test tokenizer: 16 fills the context, 17 overflows.
     processor = _processor(max_context_length=16)
-    sample = {"prompt": "x" * 16, "keys": ["a", "b"], "target_probs": [1.0, 0.0]}
+    sample = {"prompt": "x" * 16, "answer": " A"}
     processor(sample, np.random.default_rng(0))
     with pytest.raises(ValueError, match="max_context_length"):
         processor({**sample, "prompt": "x" * 17}, np.random.default_rng(0))
@@ -144,10 +142,9 @@ def test_render_gold_letter_names_labeled_option(
     orders = set()
     for _ in range(20):
         row = render("state", question, rng)
-        gold = row["target_probs"].index(1.0)
-        letter = LETTERS[gold]
+        letter = LETTERS[row["gold"]]
         assert f"\n{letter}) {gold_desc}\n" in row["prompt"]
-        assert row["keys"][gold] == gold_key
+        assert row["keys"][row["gold"]] == gold_key
         orders.add(tuple(row["keys"]))
     # choice and noul are shuffled against letter-position priors; score stays ordered.
     if fixed_order:
@@ -165,71 +162,9 @@ def test_context_parallel_recipe_uses_ulysses_varlen_attention() -> None:
     assert attention_types == {UlyssesVarlenInnerAttention.Config}
 
 
-def test_native_distribution_record_flattens_by_candidate_identity() -> None:
-    record = {
-        "request": {
-            "state": {"balance": 18},
-            "questions": {
-                "choice": {
-                    "type": "choice",
-                    "instructions": "Pick one.",
-                    "criteria": {"a": "A", "b": "B"},
-                }
-            },
-        },
-        "targets": {
-            "choice": {"candidate_ids": ["b", "a"], "distribution": [0.25, 0.75]}
-        },
-    }
-    rows = flatten_record(record, random.Random(0))
-    assert dict(zip(rows[0]["keys"], rows[0]["target_probs"], strict=True)) == {
-        "a": 0.75,
-        "b": 0.25,
-    }
-    assert json.loads(rows[0]["state"]) == {"balance": 18}
-
-
-@pytest.mark.parametrize(
-    ("state", "eligible"),
-    [
-        ([{"type": "image", "path": "image.png"}], False),
-        ("x" * 4001, False),
-        ({"metadata": {"type": "image"}}, True),
-        ({"frames": [{"type": "image", "path": "frame.png"}]}, False),
-    ],
-    ids=["media", "long-state", "metadata", "nested-media"],
-)
-def test_preparation_filters_states(state, eligible: bool) -> None:
-    record = {
-        "request": {
-            "state": state,
-            "questions": {"q": {"type": "choice", "criteria": {"a": "A", "b": "B"}}},
-        },
-        "targets": {"q": {"candidate_ids": ["a", "b"], "distribution": [0.5, 0.5]}},
-    }
-    assert len(flatten_record(record, random.Random(0))) == int(eligible)
-
-
-def test_processor_samples_a_vocabulary_label_from_target_distribution() -> None:
-    processor = _processor()
-    sample = {
-        "prompt": "Context:\nhi\nOptions:\nA) One\nB) Two\nC) Three\nAnswer:",
-        "keys": ["one", "two", "three"],
-        "target_probs": [0.2, 0.3, 0.5],
-    }
-    rng = np.random.default_rng(3)
-    letter_ids = [
-        processor._tokenizer.encode(f" {letter}", add_bos=False, add_eos=False)[0]
-        for letter in LETTERS[:3]
-    ]
-    counts = np.zeros(3)
-    for _ in range(256):
-        sequence = processor(sample, rng)
-        counts[letter_ids.index(sequence.labels[-1])] += 1
-    np.testing.assert_allclose(counts / counts.sum(), sample["target_probs"], atol=0.1)
-
-
-def test_temperature_fit_uses_target_nll() -> None:
-    logits = [torch.tensor([0.0, 4.0])]
-    rows = [{"target_probs": [0.1, 0.9]}]
-    assert fit_temperature(logits, rows) == pytest.approx(np.exp(0.6))
+def test_qwen3_5_recipe_uses_the_measured_training_config() -> None:
+    config = qwen3_5_0_8b_decision()
+    assert config.model.max_context_length == 8192
+    assert config.training.steps == 120
+    assert config.training.num_tokens_per_microbatch_per_dp_rank == 16384
+    assert config.hf_assets_path == "./assets/hf/Qwen3.5-0.8B-Base"

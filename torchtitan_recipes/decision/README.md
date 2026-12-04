@@ -70,14 +70,13 @@ base -> fine-tuned.
 whose error rate stays at or below 5%. These are in-distribution results: test
 questions come from the same source datasets as training.
 
-## Qwen3.5 soft-target fine-tuning
+## Qwen3.5-0.8B fine-tuning
 
 `qwen3_5_0_8b_decision` defaults to the same public
 [BEV dataset](https://huggingface.co/datasets/avbiswas/bev-decision-150K) as Jev.
-It uses full-vocabulary cross-entropy on an answer letter sampled from each
-row's target distribution. This is an unbiased estimator of soft-target
-cross-entropy. BEV targets are one-hot. The recipe uses 120 steps and 16,384
-tokens per microbatch with data parallelism.
+It uses the same BEV labels and full-vocabulary cross-entropy as the Jev
+recipe. The recipe uses 120 steps and 16,384 tokens per microbatch with data
+parallelism.
 
 ```bash
 python scripts/download_hf_assets.py --repo_id Qwen/Qwen3.5-0.8B-Base --assets tokenizer safetensors config
@@ -104,26 +103,3 @@ and Qwen3.5-0.8B-Base revision `dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68`.
 
 Both full-vocabulary CE runs improved accuracy, Brier, and ECE over the base
 checkpoint.
-
-### Use GS1-format soft targets
-
-For GS1-format data, pass separate train, calibration, and evaluation JSONL
-files to `prepare_data`. Each record has a `request` with typed questions and
-a `targets` mapping keyed by question ID. Each target gives `candidate_ids`
-and a `distribution`. Preparation aligns probabilities by candidate ID,
-applies the shared prompt format and state length limit, and excludes sampled
-calibration and evaluation states from training. The processor samples an
-answer letter from the target probabilities and applies full-vocabulary CE.
-The distribution-v4.5 dataset is private and is not distributed with this
-repository. Users must provide their own GS1-format JSONL files.
-
-```bash
-python -m torchtitan_recipes.decision.prepare_data \
-    --input /path/to/train.jsonl --calibration /path/to/calibration.jsonl --eval /path/to/final_test.jsonl
-```
-
-In `torchtitan_recipes/decision/qwen3.py`, change `data_path` inside
-`_decision_config` to `./assets/hf/gs1-distribution/train.jsonl` before
-launching training. Pass `--data ./assets/hf/gs1-distribution` to the
-evaluator. Accuracy and ECE use the target probability of the predicted option
-as its expected correctness.
