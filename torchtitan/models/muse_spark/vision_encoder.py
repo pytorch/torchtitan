@@ -50,14 +50,17 @@ def _concat_or_unwrap(tensors: list[torch.Tensor]) -> torch.Tensor:
 
 
 class _ResolutionEntry(NamedTuple):
-    """Per-resolution metadata shared by every frame of the same ``(grid_h, grid_w)``."""
+    """Per-resolution metadata shared by every frame of the same `(grid_h, grid_w)`.
 
-    pos_emb: torch.Tensor  # (G, D), raster order
-    positions: torch.Tensor  # (G, 2) RoPE (row, col), in window order when perm_pair is set
-    perm_pair: tuple[
-        torch.Tensor, torch.Tensor
-    ] | None  # (sp_perm, inv_perm); None for 1 window
-    window_lengths: list[int]  # empty when sparse_attention_factor is 1
+    `pos_emb_GD` is in raster order. `positions_GC` holds RoPE (row, col), in window
+    order when `perm_pair` is set. `perm_pair` is `(sp_perm, inv_perm)`, or None for a
+    single window. `window_lengths` is empty when `sparse_attention_factor` is 1.
+    """
+
+    pos_emb_GD: torch.Tensor  # noqa: N815
+    positions_GC: torch.Tensor  # noqa: N815
+    perm_pair: tuple[torch.Tensor, torch.Tensor] | None
+    window_lengths: list[int]
 
 
 def _annotate_vision_activation_type(tensor: torch.Tensor) -> torch.Tensor:
@@ -430,20 +433,16 @@ class NaViTEncoder(Module):
                 continue
             num_tokens = grid_h * grid_w
             entry = resolution_cache[(grid_h, grid_w)]
-            if temporal > 1:
-                pos_parts.append(
-                    entry.pos_emb.expand(temporal, -1, -1).reshape(
-                        temporal * num_tokens, -1
-                    )
+            pos_parts.append(
+                entry.pos_emb_GD.expand(temporal, -1, -1).reshape(
+                    temporal * num_tokens, -1
                 )
-                rope_parts.append(
-                    entry.positions.expand(temporal, -1, -1).reshape(
-                        temporal * num_tokens, -1
-                    )
+            )
+            rope_parts.append(
+                entry.positions_GC.expand(temporal, -1, -1).reshape(
+                    temporal * num_tokens, -1
                 )
-            else:
-                pos_parts.append(entry.pos_emb)
-                rope_parts.append(entry.positions)
+            )
 
             if entry.window_lengths:
                 max_window_tokens = max(
@@ -486,11 +485,11 @@ class NaViTEncoder(Module):
         x_TD = self.ln_pre(x_TD + pos_emb_TD)
 
         if needs_permute:
-            batch_perm = _concat_or_unwrap(perm_parts)
-            batch_inv_perm = _concat_or_unwrap(inv_perm_parts)
-            x_TD = x_TD[batch_perm]
+            perm_T = _concat_or_unwrap(perm_parts)
+            inv_perm_T = _concat_or_unwrap(inv_perm_parts)
+            x_TD = x_TD[perm_T]
         else:
-            batch_inv_perm = None
+            inv_perm_T = None
 
         # Copy global and window segment lengths to the device in one transfer.
         num_global = len(all_global_slens)
@@ -536,13 +535,9 @@ class NaViTEncoder(Module):
                 attention_mask=attention_mask,
             )
 
-        if batch_inv_perm is not None:
-            x_TD = x_TD[batch_inv_perm]
+        if inv_perm_T is not None:
+            x_TD = x_TD[inv_perm_T]
         x_TD = self.ln_post(x_TD)
-
-        if len(per_frame_meta) == 1:
-            grid_h, grid_w, _ = per_frame_meta[0]
-            return self._pixel_shuffle_downsample(x_TD, grid_h, grid_w)
 
         outputs: list[torch.Tensor] = []
         offset = 0
@@ -553,7 +548,7 @@ class NaViTEncoder(Module):
                 )
             )
             offset += num_tokens
-        return torch.cat(outputs)
+        return _concat_or_unwrap(outputs)
 
 
 __all__ = [
