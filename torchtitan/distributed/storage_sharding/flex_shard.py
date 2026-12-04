@@ -13,16 +13,24 @@ gives FlexShard one ``fsdp2_compatible`` bucket for each unit FSDP2 would pass t
 The buckets' collectives then match FSDP2's byte for byte, so training from the
 same parameters is bitwise identical.
 
+With expert parallelism, ``fully_shard`` gives an MoE block one group per mesh,
+and the block gets one bucket per group: its routed experts on ``edp_shard``,
+the rest on ``dp_shard``. EP has already split each routed-expert parameter over
+``ep``, and torchtitan declares that split as the parameter's outer layout.
+
 FlexShard parameters and grads are plain local shards, with no DTensor.
 ``apply_to_decoder`` wraps each FlexShard parameter's ``param_init`` function
 with flex_shard's ``init_from_full``: it fills the full parameter and the shard
 keeps its part, as one device would initialize it, while each of FSDP2's DTensor
-shards draws its own random values. ``_grad_norm`` reduces a bucket's
-grad norm as DTensor does. One more difference changes only memory and
-communication: FSDP2 skips the embedding's backward all-gather
+shards draws its own random values. ``_grad_norm`` reduces a bucket's grad norm
+as DTensor does. Two more differences change only memory and
+communication. FSDP2 skips the embedding's backward all-gather
 (``set_unshard_in_backward``), which FlexShard can't yet, so it gathers the
-embedding again in backward, with the same values. FlexShard is imported only
-when it is selected.
+embedding again in backward, with the same values. And an MoE block's expert
+bucket hooks the routed experts, not the block, so FlexShard reshards them as
+soon as the routed experts finish forward or backward, while FSDP2 keeps the
+block's expert group unsharded until the whole block finishes. FlexShard is
+imported only when it is selected.
 """
 
 import logging
@@ -74,6 +82,10 @@ class FlexShardConfig(StorageShardingConfig):
         )
         from torchtitan.models.base.module import Module
         from torchtitan.models.common.decoder import Decoder
+        from torchtitan.models.common.moe import MoE, RoutedExperts
+        from torchtitan.models.common.moe.token_dispatcher import (
+            AllToAllTokenDispatcher,
+        )
         from torchtitan.quantization.utils import has_quantization
 
         # TODO: Remove each rejection once FlexShard supports the feature.
@@ -86,7 +98,6 @@ class FlexShardConfig(StorageShardingConfig):
                 ),
                 ("tensor_parallel_degree", parallelism.tensor_parallel_degree),
                 ("context_parallel_degree", parallelism.context_parallel_degree),
-                ("expert_parallel_degree", parallelism.expert_parallel_degree),
                 ("pipeline_parallel_degree", parallelism.pipeline_parallel_degree),
             )
             if degree != 1
@@ -145,6 +156,28 @@ class FlexShardConfig(StorageShardingConfig):
         # quantized all-gather that MXFP8 and NVFP4 weights implement for FSDP2.
         if has_quantization(model_config):
             unsupported.append("MXFP8 and NVFP4 weights")
+        if parallelism.expert_parallel_degree > 1:
+            # Only RoutedExperts with AllToAllTokenDispatcher has been checked
+            # against FSDP2 under EP. FlexShard's expert bucket treats every
+            # routed-expert parameter as split over ep, but output_postprocess
+            # parameters are replicated over ep (models/common/moe/SHARDING.md),
+            # so their grads would never be summed over it.
+            for _, moe, _, _ in model_config.traverse(MoE.Config):
+                routed_experts = moe.routed_experts
+                if type(routed_experts) is not RoutedExperts.Config:
+                    feature = type(routed_experts).__qualname__
+                elif (
+                    type(routed_experts.token_dispatcher)
+                    is not AllToAllTokenDispatcher.Config
+                ):
+                    feature = type(routed_experts.token_dispatcher).__qualname__
+                elif routed_experts.output_postprocess is not None:
+                    feature = "routed-expert output_postprocess"
+                else:
+                    continue
+                entry = f"{feature} with expert parallelism"
+                if entry not in unsupported:
+                    unsupported.append(entry)
 
         if not training.disable_accelerator_graphs and accelerator_graphs_supported():
             unsupported.append(
@@ -236,6 +269,12 @@ class FlexShardConfig(StorageShardingConfig):
         collectives then match FSDP2's byte for byte. Each sharded parameter's
         ``param_init`` function is wrapped with flex_shard's ``init_from_full``, so
         the shards start as one device's initialization.
+
+        With expert parallelism, ``edp_mesh`` is the sparse mesh, with the
+        ``edp_shard`` and ``ep`` axes. ``fully_shard`` splits an MoE block into one
+        group per mesh, so the block gets two buckets: its routed experts on
+        ``edp_shard``, and its other parameters on ``dp_mesh``. The buckets prefetch
+        as ``FullyShardConfig.apply_to_decoder`` sets FSDP2's groups to.
         """
         # flex_shard is an optional dependency, needed only for FlexShardConfig.
         # pyrefly: ignore [missing-import]
@@ -244,28 +283,63 @@ class FlexShardConfig(StorageShardingConfig):
             custom_placements,
             flex_shard,
             get_flex_shard_global_layouts,
+            GlobalLayout,
             init_from_full,
             MixedPrecisionPolicy,
+            set_global_layout,
         )
 
         from torchtitan.config import TORCH_DTYPE_MAP
-        from torchtitan.distributed.fsdp import decoder_storage_sharding_units
+        from torchtitan.distributed.fsdp import (
+            decoder_prefetch_order,
+            decoder_storage_sharding_units,
+        )
         from torchtitan.models.base.module import Module
         from torchtitan.models.common.param_init import skip_param_init
 
-        # validate_model allows only dp_shard: the buckets shard over dp_mesh
-        # itself, and there is no expert mesh.
-        assert dp_mesh.mesh_dim_names == ("dp_shard",), dp_mesh.mesh_dim_names
-        assert edp_mesh is None
+        # FlexShard's buckets are 1D: validate_model allows only dp_shard and ep.
         del dp_mesh_dims, edp_mesh_dims
         embedding, norm_and_lm_head, blocks = decoder_storage_sharding_units(
             model,
             dp_mesh=dp_mesh,
             reshard_after_forward_policy=self.reshard_after_forward,
             pp_enabled=pp_enabled,
+            ep_degree=1 if edp_mesh is None else edp_mesh["ep"].size(),
+            edp_mesh=edp_mesh,
         )
         units = [unit for unit in (embedding, norm_and_lm_head) if unit is not None]
         units += blocks
+        # validate_model allows only dp_shard and ep.
+        assert dp_mesh.mesh_dim_names == ("dp_shard",), dp_mesh.mesh_dim_names
+        expert_mesh = None
+        if edp_mesh is not None:
+            assert edp_mesh.mesh_dim_names == (
+                "edp_shard",
+                "ep",
+            ), edp_mesh.mesh_dim_names
+            # clip_grad_norm_ reduces these buckets' grad norm over ep too.
+            expert_mesh = edp_mesh["edp_shard"]
+            # EP has split each routed-expert parameter's dim 0, the experts, over
+            # ep. Declaring this rank's part makes the layouts that the wrapped
+            # param_init functions use cover all experts, so each shard is its slice
+            # of one device's init, which briefly holds the parameter with all experts.
+            ep, ep_rank = edp_mesh["ep"].size(), edp_mesh["ep"].get_local_rank()
+            for unit in units:
+                if unit.routed_experts is None:
+                    continue
+                for param in unit.routed_experts.parameters():
+                    num_local_experts, *rest = param.shape
+                    set_global_layout(
+                        param,
+                        GlobalLayout(
+                            global_shape=(num_local_experts * ep, *rest),
+                            global_offsets=(
+                                (num_local_experts * ep_rank, *[0] * len(rest)),
+                            ),
+                            local_offsets=((0,) * param.ndim,),
+                            local_sizes=(tuple(param.shape),),
+                        ),
+                    )
         mp_policy = MixedPrecisionPolicy(
             param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
             reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
@@ -284,11 +358,15 @@ class FlexShardConfig(StorageShardingConfig):
                 for fqn, param in named_params
             }
 
-        def bucket(patterns: list[str], reshard_after_forward: bool) -> BucketSpec:
+        def bucket(
+            patterns: list[str],
+            reshard_after_forward: bool,
+            mesh: DeviceMesh = dp_mesh,
+        ) -> BucketSpec:
             return BucketSpec(
                 patterns,
                 placement_fn=placement_fn,
-                mesh=dp_mesh,
+                mesh=mesh,
                 mp_policy=mp_policy,
                 gradient_divide_factor=1.0,
                 reshard_after_forward=reshard_after_forward,
@@ -296,13 +374,34 @@ class FlexShardConfig(StorageShardingConfig):
             )
 
         module_fqns = {module: fqn for fqn, module in model.named_modules()}
-        buckets = [
-            bucket(
-                [module_fqns[module] for module in unit.modules],
-                unit.reshard_after_forward,
+        param_fqns = {param: fqn for fqn, param in model.named_parameters()}
+        unit_buckets: list[list[BucketSpec]] = []
+        for unit in units:
+            if expert_mesh is None or unit.routed_experts is None:
+                patterns = [module_fqns[module] for module in unit.modules]
+                unit_buckets.append([bucket(patterns, unit.reshard_after_forward)])
+                continue
+            # The expert bucket hooks the routed experts. The other bucket names
+            # the rest of the block's parameters, so it hooks their deepest common
+            # module, the block.
+            expert_params = set(unit.routed_experts.parameters())
+            dense_fqns = [
+                param_fqns[param]
+                for module in unit.modules
+                for param in module.parameters()
+                if param not in expert_params
+            ]
+            unit_buckets.append(
+                [
+                    bucket(dense_fqns, unit.reshard_after_forward),
+                    bucket(
+                        [module_fqns[unit.routed_experts]],
+                        unit.reshard_after_forward,
+                        expert_mesh,
+                    ),
+                ]
             )
-            for unit in units
-        ]
+        buckets = [spec for specs in unit_buckets for spec in specs]
         # fully_shard(model) puts the remaining parameters in the root unit, which
         # FSDP2 does not reshard after forward.
         params_in_units = {
@@ -319,7 +418,7 @@ class FlexShardConfig(StorageShardingConfig):
         if root_fqns:
             buckets.append(bucket(root_fqns, reshard_after_forward=False))
 
-        flex_shard(model, buckets=buckets)
+        flex_shard_module = flex_shard(model, buckets=buckets)
         # FlexShard parameters are plain local shards. Wrap each one's param_init
         # function so that it fills the full parameter and the shard keeps its part:
         # one device's initialization, whatever the sharding. to_empty() replaces
@@ -340,6 +439,30 @@ class FlexShardConfig(StorageShardingConfig):
                         init_from_full, layout=layout, init_fn=module._param_init[name]
                     ),
                 }
+        if expert_mesh is not None:
+            # Every bucket holds parameters, so there is one storage per bucket.
+            assert len(flex_shard_module.sharded_bucket_storages) == len(buckets)
+            storages = iter(flex_shard_module.sharded_bucket_storages)
+            unit_storages = {}
+            for unit, specs in zip(units, unit_buckets):
+                storages_of_unit = [next(storages) for _ in specs]
+                unit_storages.update(dict.fromkeys(unit.modules, storages_of_unit))
+                # FSDP2 unshards a block's expert group with the block, so the
+                # expert bucket prefetches nothing itself.
+                for storage in storages_of_unit[1:]:
+                    storage.set_buckets_to_forward_prefetch([])
+                    storage.set_buckets_to_backward_prefetch([])
+            # FlexShard's default prefetches the next bucket in forward order. A
+            # block's expert bucket would then gather the next block's dense bucket
+            # before EP's device-to-host sync, but the next block's expert bucket
+            # only from that block's start, after the sync. These lists match
+            # FSDP2's schedule instead, which gathers the whole next block from this
+            # block's start.
+            order = [unit_storages[module] for module in decoder_prefetch_order(model)]
+            for current, following in zip(order, order[1:]):
+                current[0].set_buckets_to_forward_prefetch(following)
+                # In backward, FSDP2 prefetches a module's groups in reverse.
+                following[0].set_buckets_to_backward_prefetch(current[::-1])
         logger.info("Applied FlexShard to the model")
 
     @torch.no_grad()
@@ -351,6 +474,7 @@ class FlexShardConfig(StorageShardingConfig):
         norm_type: float = 2.0,
         error_if_nonfinite: bool = False,
         foreach: bool | None,
+        edp_mesh: DeviceMesh | None,
         pp_mesh: DeviceMesh | None,
     ) -> torch.Tensor:
         # validate_model has checked that flex_shard is installed.
@@ -365,10 +489,20 @@ class FlexShardConfig(StorageShardingConfig):
                 # The root bucket holds every parameter that no other bucket does.
                 assert mesh is not None, tuple(p.shape)
                 params_by_mesh[mesh].append(p)
+        # Under EP, the expert buckets on edp_shard hold parameters that EP split
+        # over ep, so their norm reduces over both. FSDP2's DTensor norm reduces
+        # routed-expert grads over edp_shard and ep in one all-reduce, on
+        # torchtitan's loss mesh, which spans the same ranks and which DTensor finds
+        # by layout. _flatten returns that mesh, and raises if its layout differs.
+        reduce_meshes = (
+            {}
+            if edp_mesh is None
+            else {edp_mesh["edp_shard"]: edp_mesh._flatten("loss_mesh")}
+        )
         norms = [
             self._grad_norm(
                 params,
-                mesh=mesh,
+                mesh=reduce_meshes.get(mesh, mesh),
                 norm_type=norm_type,
                 error_if_nonfinite=error_if_nonfinite,
                 foreach=foreach,
@@ -404,11 +538,12 @@ class FlexShardConfig(StorageShardingConfig):
         error_if_nonfinite: bool,
         foreach: bool | None,
     ) -> torch.Tensor:
-        """The norm of the grads of FlexShard parameters ``params``, whose buckets
-        are on the 1D ``mesh`` (``flex_shard.get_mesh``).
+        """The norm of the grads of FlexShard parameters ``params``, reduced over
+        the 1D ``mesh``: their buckets' mesh (``flex_shard.get_mesh``), or the
+        mesh ``clip_grad_norm_`` maps it to under expert parallelism.
 
-        The grads are plain local shards over ``mesh``. This reduces them in the
-        order ``get_total_norm`` does for DTensor grads sharded over ``mesh``, so the
+        The grads are plain local shards. This reduces them in the order
+        ``get_total_norm`` does for DTensor grads sharded over ``mesh``, so the
         result is bitwise equal: each grad's local norm, reduced over the mesh, then
         the norm of those norms.
         """
