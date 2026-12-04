@@ -117,8 +117,8 @@ saved-tensor hooks pack the tensor, so the store records the version at
 
 `quantization` stores what its `regions` retain in a quantized format, picked
 by the config's type. The one format so far, `Float8Blockwise1x128Quantizer`,
-stores `float8_e4m3fn` with one float32 scale per 128 elements, about half
-the bytes of bf16. Kimi K2 stores the inputs of its MoE up-projections and
+stores `float8_e4m3fn` with one float32 scale per 1x128 block, about half the
+bytes of bf16. Kimi K2 stores the inputs of its MoE up-projections and
 SwiGLU this way. `regions` takes glob patterns like `offload_regions`,
 `block_overrides` can replace the config per block, and it is independent of
 where the tensor goes:
@@ -147,8 +147,14 @@ storage. The quantizer returns the payload as flat tensors, which the store
 keeps on GPU or copies into one pinned buffer without knowing the format:
 
 ```
-storage, n elements  ->  e4m3 data: ceil(n/128)*128 B  +  float32 scales: ceil(n/128)*4 B
+storage, R rows of L elements  ->  e4m3 data: R*ceil(L/128)*128 B  +  float32 scales: R*ceil(L/128)*4 B
 ```
+
+Rows run along the stride-1 dimension of the save that covers the storage,
+so blocks follow the tensor's layout, including a transposed one. A row whose
+length is not a multiple of 128 is padded to whole blocks: at GPT-OSS's
+hidden size of 2880 that adds 2%, but a row of 64 elements (a head dimension
+of 64) takes slightly more bytes than in bf16, so such regions save nothing.
 
 The bf16 storage is freed once nothing else holds it. The first `unpack` of
 a storage dequantizes it, and its other views share the result. Unlike
