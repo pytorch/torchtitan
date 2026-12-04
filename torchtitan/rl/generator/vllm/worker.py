@@ -121,6 +121,15 @@ class TorchTitanGPUModelRunner(GPUModelRunner):
         (Qwen3-8B TP2: 11 decode graphs added 0.03 GiB to 1.57).
         """
         super().initialize_kv_cache(kv_cache_config, is_profiling, **kwargs)
+        # TODO: Only Flash-Next's VLLMPLELayer defines allocate_request_states: it
+        # keeps PLE history in model-owned buffers sized from the GDN state slots
+        # bound here, to work around vLLM's one-layer-per-group KV-cache limit (see
+        # the TODO in torchtitan/rl/generator/vllm/model/ple.py). Delete this loop
+        # once PLE can use a vLLM KV-cache state again.
+        for module in self.model.modules():
+            allocate_request_states = getattr(module, "allocate_request_states", None)
+            if allocate_request_states is not None:
+                allocate_request_states()
         # TODO: swap before the estimate too (drop this return) once vLLM's
         # _extrapolate_full_graph_memory charges each FULL graph at its own size.
         if is_profiling:

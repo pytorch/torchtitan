@@ -44,6 +44,11 @@ from torchtitan.models.common.attention.kda import KDA
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.dist_moe import DistMoeRuntime
 from torchtitan.models.qwen3_5.rope import get_mrope_config
+from torchtitan.models.qwen3_8_flash_next.attention import QSAInnerAttention
+from torchtitan.models.qwen3_8_flash_next.model import (
+    Qwen38FlashNextModel,
+    Qwen38FlashNextMultimodalModel,
+)
 from torchtitan.rl.generator.engine import ModelStateDictLoadMode
 from torchtitan.rl.generator.model import get_attention_dimensions
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
@@ -94,8 +99,10 @@ def uses_compressed_mla_cache(inner_attention: InnerAttention.Config) -> bool:
 def vllm_attention_backend(cfg: Decoder.Config) -> AttentionBackendEnum | None:
     """Return the vLLM attention backend for ``cfg``'s full attention layers.
 
-    Returns ``None`` for MLA with a compressed cache: each compressed MLA layer
-    passes TorchTitan's decode and prefill backends to vLLM directly.
+    Returns ``None`` when the attention layers pass their own backends to vLLM:
+    QSA layers, whose paged caches select ``QSAPagedBackend``, and MLA with a
+    compressed cache, where each layer passes TorchTitan's decode and prefill
+    backends directly.
     """
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -103,7 +110,9 @@ def vllm_attention_backend(cfg: Decoder.Config) -> AttentionBackendEnum | None:
     if attention is None:
         raise ValueError("No full attention layer found in the model spec.")
     kernel_config = attention.inner_attention
-    if uses_compressed_mla_cache(kernel_config):
+    if isinstance(kernel_config, QSAInnerAttention.Config) or (
+        uses_compressed_mla_cache(kernel_config)
+    ):
         return None
     if isinstance(kernel_config, MLAAttention.Config):
         kernel_config = kernel_config.inner_attention
@@ -171,7 +180,11 @@ def model_config_to_hf_config_dict(
         ),  # positive int; only PP/KV-transfer read magnitude
         # Unused
         "rope_theta": rope_theta,  # only used for non-default rope_type; wrapper builds RoPE
-        "rms_norm_eps": cfg.norm.eps,  # only minimax-qk-norm fusion reads it; wrapper builds RMSNorm
+        "rms_norm_eps": (
+            cfg.hyper_connection_mixer.hc_norm.eps
+            if isinstance(cfg, Qwen38FlashNextModel.Config)
+            else cfg.norm.eps
+        ),  # only minimax-qk-norm fusion reads it; wrapper builds the norms
         "tie_word_embeddings": getattr(
             cfg, "enable_weight_tying", False
         ),  # multimodal/GGUF only; wrapper ties weights
@@ -299,6 +312,11 @@ def register_to_vllm(
     wrapper_cls = VLLMModelWrapper
     wrapper_kwargs = {}
     processor = None
+    if isinstance(model_config, Qwen38FlashNextModel.Config):
+        if vision_processor is not None or isinstance(
+            model_config, Qwen38FlashNextMultimodalModel.Config
+        ):
+            raise ValueError("Flash-Next RL generation currently supports text only")
     if vision_processor is not None:
         from torchtitan.rl.generator.vllm.multimodal_wrapper import (
             VLLMMultimodalModelWrapper,

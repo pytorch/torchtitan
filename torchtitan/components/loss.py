@@ -601,48 +601,68 @@ def compute_topk_logprobs(
     logits: torch.Tensor,
     token_ids: torch.Tensor,
     *,
+    labels: torch.Tensor,
+    label_logprobs: torch.Tensor,
     vocab_parallel_group: dist.ProcessGroup | None,
     global_vocab_size: int | None,
     temperature: torch.Tensor,
 ) -> torch.Tensor:
-    """Logprobs ``[T, k]`` of ``token_ids[T, k]`` under ``softmax(logits[T, V] / temperature[T])``.
+    """Logprobs of ``token_ids`` under ``softmax(logits / temperature)``, computed from the
+    label's logprob instead of a second log-softmax.
 
-    Like ``compute_logprobs``, but for k token ids per position. A ``vocab_parallel_group``
-    means ``logits`` hold this rank's vocab shard; the result is exact and identical on every
-    rank of the group, without gathering the vocab. Batch-invariant mode gathers the vocab,
-    as ``compute_logprobs`` does; the generators' batch-invariant logprob hooks call this
-    function on their full-vocabulary logits, so the trainer's and the generator's top-k
-    logprobs match bitwise.
+    Shapes: ``logits`` [T, V] (or this rank's [T, V_local] vocab shard), ``token_ids`` [T, k],
+    ``labels`` [T], ``label_logprobs`` [T] (what ``compute_logprobs`` returned for
+    ``labels``), ``temperature`` [T]. Returns [T, k].
 
-    Example:
+    Tokens at the same position share the softmax normalizer, so their logprobs differ by
+    their scaled logit difference:
 
-        logits = log([[0.5, 0.3, 0.2]]);  temperature = [1.0];  token_ids = [[2, 0]]
-        -> log([[0.2, 0.5]])
+        log p_v = log p_y + (logits_v - logits_y) / T
+
+    This gathers only k + 1 logits per position and keeps no [T, V] tensor for backward;
+    the gradient through the normalizer flows through ``label_logprobs``.
+
+    Example (V = 3, k = 2, T = 2):
+
+        logits         = [[4.0, 2.0, 0.0]]       # / T = [2.0, 1.0, 0.0]
+        labels         = [1]
+        label_logprobs = [1.0 - 2.41] = [-1.41]  # 2.41 = logsumexp([2.0, 1.0, 0.0])
+        token_ids      = [[0, 2]]
+        result         = -1.41 + ([2.0, 0.0] - 1.0) = [[-0.41, -2.41]]
+
+    With ``vocab_parallel_group``, one TP all-reduce of the gathered logits (the owner shard
+    contributes each logit, the others 0) makes the result exact and identical on every rank.
+
+    In batch-invariant mode the generators' logprob hooks call this function too, with
+    their sampled tokens and logprobs. Those equal the trainer's bitwise, so the top-k
+    logprobs match bitwise as well.
     """
-    # The same division as compute_logprobs.
-    logits = logits / temperature.unsqueeze(-1).expand_as(logits)
-    token_ids = token_ids.long()
-    if vocab_parallel_group is not None:
-        if global_vocab_size is None:
-            raise ValueError(
-                "global_vocab_size is required for vocab-parallel top-k logprobs"
-            )
-        if not is_in_batch_invariant_mode():
-            return _VocabParallelTopKLogprobs.apply(
-                logits, token_ids, vocab_parallel_group, global_vocab_size
-            )
-        # dst=I, as in compute_logprobs: backward slices the grad back to this rank's shard.
-        logits = spmd.redistribute(
-            logits, vocab_parallel_group, src=spmd.S(-1), dst=spmd.I
+    if vocab_parallel_group is not None and global_vocab_size is None:
+        raise ValueError(
+            "global_vocab_size is required for vocab-parallel top-k logprobs"
         )
-    return torch.log_softmax(logits.float(), dim=-1).gather(-1, token_ids)
+    # Ignored labels (loss-masked positions) gather a placeholder column; callers mask
+    # those rows.
+    token_ids = torch.cat([labels.clamp_min(0).unsqueeze(-1), token_ids], dim=-1).long()
+    if vocab_parallel_group is not None:
+        gathered = _VocabParallelGather.apply(
+            logits, token_ids, vocab_parallel_group, global_vocab_size
+        )
+    else:
+        gathered = logits.gather(-1, token_ids)
+    # compute_logprobs' division, after the gather: elementwise, so the values are the same.
+    scaled = (gathered / temperature.unsqueeze(-1)).float()
+    return label_logprobs.unsqueeze(-1) + (scaled[:, 1:] - scaled[:, :1])
 
 
-class _VocabParallelTopKLogprobs(torch.autograd.Function):
-    """`compute_topk_logprobs` on local `[T, V_local]` logits shards.
+class _VocabParallelGather(torch.autograd.Function):
+    """``logits.gather(-1, token_ids)`` of global ``token_ids`` from local ``[T, V_local]``
+    logits shards, with one TP all-reduce.
 
-    Forward uses three TP all-reduces (max, sumexp, gathered logits); backward needs none,
-    since the output is identical on every rank and each rank owns its shard's gradient.
+    Each id lives on exactly one shard, which contributes its logit; the others contribute
+    0, so ``x + 0`` is exact in any order and accumulation dtype (up to the sign of a zero
+    logit). The output is identical on every rank, so backward needs no collective: each rank
+    scatters the gradient into its own shard.
     """
 
     @staticmethod
@@ -653,7 +673,7 @@ class _VocabParallelTopKLogprobs(torch.autograd.Function):
         token_ids: torch.Tensor,
         tp_group: dist.ProcessGroup,
     ) -> None:
-        """SPMD type: logits S(-1)@TP, token_ids I@TP -> logprobs I@TP."""
+        """SPMD type: logits S(-1)@TP, token_ids I@TP -> gathered logits I@TP."""
         spmd.assert_type(logits, {tp_group: spmd.S(logits.dim() - 1)})
         spmd.assert_type(token_ids, {tp_group: spmd.I})
         spmd.assert_local_type_like(
@@ -678,46 +698,31 @@ class _VocabParallelTopKLogprobs(torch.autograd.Function):
             torch.all((token_ids >= 0) & (token_ids < global_vocab_size)),
             f"top-k token ids must be in [0, {global_vocab_size})",
         )
-        logits_fp32 = logits.float()
-
-        global_max = funcol.all_reduce(
-            torch.amax(logits_fp32, dim=-1, keepdim=True),
-            reduceOp=dist.ReduceOp.MAX.name,
-            group=tp_group,
-        )
-        sumexp = funcol.all_reduce(
-            torch.exp(logits_fp32 - global_max).sum(dim=-1, keepdim=True),
-            reduceOp=dist.ReduceOp.SUM.name,
-            group=tp_group,
-        )
-        logsumexp = global_max + torch.log(sumexp)
-
-        # Each id lives on exactly one shard; the others contribute 0 to the sum.
         local_token_ids = token_ids - vocab_start
         in_shard = (local_token_ids >= 0) & (local_token_ids < local_vocab_size)
         local_token_ids = local_token_ids.clamp(0, local_vocab_size - 1)
-        topk_logits = funcol.all_reduce(
-            torch.where(in_shard, logits_fp32.gather(-1, local_token_ids), 0.0),
+        gathered = funcol.all_reduce(
+            torch.where(in_shard, logits.gather(-1, local_token_ids), 0.0),
             reduceOp=dist.ReduceOp.SUM.name,
             group=tp_group,
         )
-
-        ctx.save_for_backward(logits, logsumexp, local_token_ids, in_shard)
-        return topk_logits - logsumexp
+        ctx.save_for_backward(local_token_ids, in_shard)
+        ctx.logits_shape, ctx.logits_dtype = logits.shape, logits.dtype
+        return gathered
 
     @staticmethod
     # pyrefly: ignore [bad-override]
     def backward(
         ctx, grad_output: torch.Tensor
     ) -> tuple[torch.Tensor, None, None, None]:
-        logits, logsumexp, local_token_ids, in_shard = ctx.saved_tensors
-        # d log p_j / d logit_v = [v == id_j] - softmax_v, summed over the k ids.
-        probs = torch.exp(logits.float() - logsumexp)
-        grad_logits = -grad_output.sum(dim=-1, keepdim=True) * probs
+        local_token_ids, in_shard = ctx.saved_tensors
+        grad_logits = torch.zeros(
+            ctx.logits_shape, dtype=grad_output.dtype, device=grad_output.device
+        )
         grad_logits.scatter_add_(
             -1, local_token_ids, torch.where(in_shard, grad_output, 0.0)
         )
-        return grad_logits.to(logits.dtype), None, None, None
+        return grad_logits.to(ctx.logits_dtype), None, None, None
 
 
 class _DecoderOutputGradientBackProp(torch.autograd.Function):

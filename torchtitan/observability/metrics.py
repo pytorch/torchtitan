@@ -599,7 +599,7 @@ class MetricsProcessor(Configurable):
         Args:
             step: Current training step.
             global_avg_loss: global_loss_sum / global_valid_tokens.
-            global_max_loss: max over ranks of local_loss_sum / local_valid_tokens.
+            global_max_loss: max over DP ranks of local_loss_sum / local_valid_tokens.
             grad_norm: Gradient norm after clipping.
             extra_metrics: Additional metrics to log.
             num_flops: Mean model-wide logical FLOPs per DP replica in this interval.

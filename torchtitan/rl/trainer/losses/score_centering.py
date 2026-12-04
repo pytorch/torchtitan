@@ -43,6 +43,13 @@ class ScoreCentering(Configurable):
         c_v = q_v * w(p_v / q_v) - alpha * p_v   for v in H,
         rho = (1 - sum_H q) / (1 - sum_H p),    alpha = rho * w(1 / rho)
 
+    A weight that also reads ``p`` (DPPO drops a token once ``sign(A) * (p - q)`` passes a
+    threshold) differs across tail tokens. Under the tail model a tail token moves by
+    ``(1 - rho) * p_v``, and ``w`` is evaluated at ``p = 0``: no tail token is dropped. That
+    is exact while no tail token moves past the threshold. A tail token is outside the
+    generator's top-k, so ``p_v <= min_H q / rho``: with k = 32 and the default threshold 0.2,
+    a tail token can cross only when ``rho < 0.14`` with ``A > 0``.
+
     Example (k = 2, w = 1): p = [0.40, 0.30, 0.15, 0.10, 0.05],
     q = [0.50, 0.22, 0.14, 0.09, 0.05] -> rho = 0.28 / 0.30, c = [0.127, -0.060]. Averaged over
     the sampled token, the logit gradient at a constant advantage goes from q - p =
@@ -71,12 +78,16 @@ class ScoreCentering(Configurable):
         self,
         logits: torch.Tensor,
         *,
+        labels: torch.Tensor,
+        label_logprobs: torch.Tensor,
         temperature: torch.Tensor,
         advantages: torch.Tensor,
         loss_mask: torch.Tensor,
         generator_topk_token_ids: torch.Tensor,
         generator_topk_logprobs: torch.Tensor,
-        log_token_weight: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+        log_token_weight: Callable[
+            [torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor
+        ],
         vocab_parallel_group: dist.ProcessGroup | None,
         global_vocab_size: int | None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
@@ -85,12 +96,17 @@ class ScoreCentering(Configurable):
 
         Args:
             logits: [T, V] current-policy logits (a vocab shard under TP).
+            labels: [T] the sampled tokens.
+            label_logprobs: [T] their trainer logprobs (with autograd), from which the top-k
+                logprobs are scored.
             temperature: [T] temperature each token was sampled at.
             advantages: [T] per-token advantages.
             loss_mask: [T] loss tokens with a finite generator logprob.
             generator_topk_token_ids: [T, k] the generator's top-k token ids (0 off the mask).
-            generator_topk_logprobs: [T, k] the generator's logprobs of those ids.
-            log_token_weight: the loss's ``log w(log_ratio, advantages)``; -inf where w = 0.
+            generator_topk_logprobs: [T, k] the generator's logprobs of those ids; -inf pads a
+                head shorter than k, and the padding is outside the head.
+            log_token_weight: the loss's ``log w(log_ratio, advantages, trainer_logprobs)``;
+                -inf where w = 0.
             vocab_parallel_group: TP group when ``logits`` hold a vocab shard, else None.
             global_vocab_size: full vocabulary size; required under TP.
 
@@ -101,18 +117,20 @@ class ScoreCentering(Configurable):
         trainer_topk_logprobs = compute_topk_logprobs(
             logits,
             generator_topk_token_ids,
+            labels=labels,
+            label_logprobs=label_logprobs,
             vocab_parallel_group=vocab_parallel_group,
             global_vocab_size=global_vocab_size,
             temperature=temperature,
         )
-        # Off the loss mask the generator rows are zero placeholders or NaN, and NaN * 0 is
-        # NaN, so mask the inputs, not only the coefficients.
-        row_mask = loss_mask.unsqueeze(-1)
+        # Off the loss mask the generator's heads are zero placeholders or NaN, and NaN * 0
+        # is NaN, so mask the inputs, not only the coefficients.
+        head_mask = loss_mask.unsqueeze(-1) & (generator_topk_logprobs != -torch.inf)
         with torch.no_grad():
-            trainer_logprobs = torch.where(row_mask, trainer_topk_logprobs, 0.0)
-            generator_logprobs = torch.where(row_mask, generator_topk_logprobs, 0.0)
-            trainer_probs = torch.exp(trainer_logprobs)
-            generator_probs = torch.exp(generator_logprobs)
+            trainer_logprobs = torch.where(head_mask, trainer_topk_logprobs, 0.0)
+            generator_logprobs = torch.where(head_mask, generator_topk_logprobs, 0.0)
+            trainer_probs = torch.where(head_mask, torch.exp(trainer_logprobs), 0.0)
+            generator_probs = torch.where(head_mask, torch.exp(generator_logprobs), 0.0)
             trainer_topk_mass = trainer_probs.sum(-1)
             generator_topk_mass = generator_probs.sum(-1)
             log_rho = torch.log(
@@ -123,12 +141,21 @@ class ScoreCentering(Configurable):
             weighted_generator_probs = torch.exp(
                 generator_logprobs
                 + log_token_weight(
-                    trainer_logprobs - generator_logprobs, advantages.unsqueeze(-1)
+                    trainer_logprobs - generator_logprobs,
+                    advantages.unsqueeze(-1),
+                    trainer_logprobs,
                 )
             )
-            alpha = torch.exp(log_rho + log_token_weight(-log_rho, advantages))
+            # A weight that reads p (DPPO) is evaluated at p = 0, where no tail token passes
+            # its trust region (see the docstring for when that is exact).
+            alpha = torch.exp(
+                log_rho
+                + log_token_weight(
+                    -log_rho, advantages, torch.full_like(log_rho, -torch.inf)
+                )
+            )
             coefficients = torch.where(
-                row_mask,
+                head_mask,
                 weighted_generator_probs - alpha.unsqueeze(-1) * trainer_probs,
                 0.0,
             )
@@ -141,8 +168,6 @@ class ScoreCentering(Configurable):
             }
         # log p - sg(log p): the gradient of sum_H c_v * log p_v with a forward value of 0, so
         # loss/mean stays comparable with runs without score centering.
-        # TODO: score the label and the top-k ids in one call; this separate call saves one
-        # more fp32 [T, V_local] per chunk for backward.
         correction = (
             coefficients * (trainer_topk_logprobs - trainer_topk_logprobs.detach())
         ).sum(-1)
