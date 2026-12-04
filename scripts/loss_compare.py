@@ -66,6 +66,7 @@ Example usages:
 
 import argparse
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -115,9 +116,11 @@ def get_log_path(scenario: str, output_folder: str | None) -> str:
 
 def build_base_command(module: str, config: str, job_dump_folder: str) -> str:
     """Build the base command from module and config."""
-    cmd = f"MODULE='{module}' CONFIG='{config}' ./run_train.sh"
-    cmd += f" --output-dir={job_dump_folder}"
-    return cmd
+    output_arg = shlex.quote(f"--output-dir={job_dump_folder}")
+    return (
+        f"MODULE={shlex.quote(module)} CONFIG={shlex.quote(config)} "
+        f"./run_train.sh {output_arg}"
+    )
 
 
 def run_with_realtime_output(cmd: str, logfile: str, env: dict[str, Any]) -> None:
