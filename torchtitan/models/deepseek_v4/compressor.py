@@ -354,6 +354,7 @@ def _sparse_indexer_teacher_chunk(
     num_heads: int,
 ) -> torch.Tensor:
     """Turn a chunk of raw q.k logits into head-averaged teacher target weights."""
+    # attn_lse_TH is from the main attention kernel: window, compressed slots and sink.
     logits_THK = logits_THK * softmax_scale - attn_lse_TH[:, :, None].float()
     logits_THK = logits_THK.masked_fill(~valid_TK[:, None], -torch.inf)
     return logits_THK.exp().sum(dim=1) / num_heads
@@ -423,7 +424,6 @@ class SparseIndexerLoss(AuxLoss):
                 logits_THK = torch.einsum(
                     "thd,tkd->thk", q_THD[start:stop].float(), keys_TKD
                 )
-                # The main kernel includes window, compressed slots and sink.
                 targets.append(
                     _sparse_indexer_teacher_chunk(
                         logits_THK=logits_THK,
