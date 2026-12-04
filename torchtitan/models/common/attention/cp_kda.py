@@ -19,6 +19,7 @@ from torchtitan.models.common.attn_gym import (
     ContextParallelRouting,
     require_attn_gym,
 )
+from torchtitan.ops.permute import permute_rows
 
 from .cp_attention import CPInnerAttention, Ulysses
 from .cp_linear_attention import (
@@ -90,8 +91,10 @@ class UlyssesInnerKDA(Ulysses[LinearAttentionMetadata], InnerKDA):
         )
         if isinstance(attention_metadata, UlyssesLinearAttentionMetadata):
             # All-to-all gathers the shared CP order, not chronological order.
-            packed_THF = packed_THF.index_select(
-                0, attention_metadata.inverse_permutation
+            packed_THF = permute_rows(
+                packed_THF,
+                attention_metadata.inverse_permutation,
+                inverse_perm_R=attention_metadata.permutation,
             )
         q_THK, k_THK, v_THV, raw_gate_THK, beta_TH1 = packed_THF.split(
             [self.head_dim] * 4 + [1], dim=-1
@@ -118,7 +121,11 @@ class UlyssesInnerKDA(Ulysses[LinearAttentionMetadata], InnerKDA):
             attention_metadata=attention_metadata,
         )
         if isinstance(attention_metadata, UlyssesLinearAttentionMetadata):
-            out_THV = out_THV.index_select(0, attention_metadata.permutation)
+            out_THV = permute_rows(
+                out_THV,
+                attention_metadata.permutation,
+                inverse_perm_R=attention_metadata.inverse_permutation,
+            )
         return spmd.redistribute(out_THV, cp_group, src=spmd.S(1), dst=spmd.S(0))
 
 

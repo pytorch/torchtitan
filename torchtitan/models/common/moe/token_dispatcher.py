@@ -15,52 +15,8 @@ from torch.distributed._functional_collectives import all_to_all_single
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh, spmd_mesh_group
 from torchtitan.models.base.module import Module
+from torchtitan.ops.permute import inverse_permutation, permute_rows
 from torchtitan.ops.scatter_add import deterministic_scatter_add
-
-
-@spmd.register_local_autograd_function
-class _PermuteRows(torch.autograd.Function):
-    """Reorder rows, ``out[i] = x[perm[i]]``, where ``perm`` lists every row once.
-
-    Forward and backward are both gathers.
-
-    Example, 3 rows:
-        perm     = [2, 0, 1]                        out row 0 takes x row 2, and so on
-        x        = [a, b, c]
-        out      = x[perm]        = [c, a, b]       forward
-        grad_out = [gc, ga, gb]                     gc is row c's grad
-        grad_x   = grad_out[inv]  = [ga, gb, gc]    backward, inv = [1, 2, 0]
-
-    Why not plain ``x[perm]``:
-    1. Its backward can't assume ``perm`` is a permutation, so it adds the grads into
-       a zero-filled tensor: a sort, a fill and an accumulate.
-    2. A permutation moves each row once, so gathering by ``inv`` gives the same grads.
-    """
-
-    @staticmethod
-    def forward(  # pyrefly: ignore[bad-override]
-        ctx, x_RD: torch.Tensor, perm_R: torch.Tensor
-    ) -> torch.Tensor:
-        ctx.save_for_backward(perm_R)
-        return x_RD[perm_R]
-
-    @staticmethod
-    def backward(ctx, grad_RD: torch.Tensor):  # pyrefly: ignore[bad-override]
-        (perm_R,) = ctx.saved_tensors
-        return grad_RD[_inverse_permutation(perm_R)], None
-
-
-def _inverse_permutation(perm_R: torch.Tensor) -> torch.Tensor:
-    """Return the permutation that undoes ``perm_R``: ``x[perm_R][inv_R] == x``.
-
-    Example:
-        perm_R = [2, 0, 1]     row 2 moved to position 0, so inv_R[2] = 0
-        inv_R  = [1, 2, 0]
-    """
-    positions_R = torch.arange(
-        perm_R.shape[0], device=perm_R.device, dtype=perm_R.dtype
-    )
-    return torch.empty_like(perm_R).scatter_(0, perm_R, positions_R)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -615,7 +571,7 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
 
         num_global_tokens_per_local_expert_e = t_mat.sum(0)
         return (
-            _PermuteRows.apply(routed_input_RD, permuted_indices),
+            permute_rows(routed_input_RD, permuted_indices),
             permuted_indices,
             num_global_tokens_per_local_expert_e,
         )
@@ -623,11 +579,13 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
     def _unpermute(self, routed_output_RD, input_shape, permuted_indices):
         """Reverse expert-major reordering."""
         # Undo _permute with a gather by the inverse permutation: the same rows as the
-        # scatter out[permuted_indices] = y, and faster (see _PermuteRows).
+        # scatter out[permuted_indices] = y, and faster (see permute_rows).
         # input_shape is unused because the gather keeps every row; TorchAO's padded
         # override of this method needs it.
-        return _PermuteRows.apply(
-            routed_output_RD, _inverse_permutation(permuted_indices)
+        return permute_rows(
+            routed_output_RD,
+            inverse_permutation(permuted_indices),
+            inverse_perm_R=permuted_indices,
         )
 
     # pyrefly: ignore [bad-override]

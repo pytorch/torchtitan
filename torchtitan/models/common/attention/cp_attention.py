@@ -23,6 +23,7 @@ from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.distributed.context_parallel import cp_all_gather_tensors
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_mesh_group
+from torchtitan.ops.permute import permute_rows
 
 from .attention import (
     create_attention_mask,
@@ -267,6 +268,7 @@ class AllGatherKVVarlenAttentionMetadata(VarlenAttentionMetadata):
     """Global document offsets and optional K/V reordering indices."""
 
     inverse_permutation: torch.Tensor | None
+    permutation: torch.Tensor | None
 
 
 register_dataclass(AllGatherKVVarlenAttentionMetadata)
@@ -301,6 +303,7 @@ class AllGatherKVVarlen(
         if attention_metadata.cu_seq_k is not attention_metadata.cu_seq_q:
             raise ValueError("Varlen K/V all-gather CP supports only self-attention.")
         inverse_permutation = None
+        permutation_T = None
         if permutation is not None:
             # A permutation must come from global head-tail load balancing.
             if permutation.ndim != 2 or permutation.shape[0] != 1:
@@ -308,8 +311,9 @@ class AllGatherKVVarlen(
                     "Head-tail varlen CP requires a permutation with shape (1, seq_len)."
                 )
             seq_len = permutation.shape[1]
-            inverse_permutation = torch.empty_like(permutation[0])
-            inverse_permutation[permutation[0]] = torch.arange(
+            permutation_T = permutation[0]
+            inverse_permutation = torch.empty_like(permutation_T)
+            inverse_permutation[permutation_T] = torch.arange(
                 seq_len,
                 device=permutation.device,
                 dtype=permutation.dtype,
@@ -320,6 +324,7 @@ class AllGatherKVVarlen(
                 for field in fields(VarlenAttentionMetadata)
             },
             inverse_permutation=inverse_permutation,
+            permutation=permutation_T,
         )
 
     @staticmethod
@@ -410,9 +415,14 @@ class AllGatherKVVarlen(
         else:
             # Head-tail load balancer.
             gathered_k_THK, gathered_v_THV = k_THK, v_THV
+            permutation = attention_metadata.permutation
             with spmd.no_typecheck():
-                k_THK = gathered_k_THK.index_select(0, inverse_permutation)
-                v_THV = gathered_v_THV.index_select(0, inverse_permutation)
+                k_THK = permute_rows(
+                    gathered_k_THK, inverse_permutation, inverse_perm_R=permutation
+                )
+                v_THV = permute_rows(
+                    gathered_v_THV, inverse_permutation, inverse_perm_R=permutation
+                )
             if spmd.is_type_checking():
                 spmd.assert_type_like(k_THK, gathered_k_THK)
                 spmd.assert_type_like(v_THV, gathered_v_THV)

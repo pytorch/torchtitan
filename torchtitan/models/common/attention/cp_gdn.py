@@ -20,6 +20,7 @@ from torchtitan.models.common.attn_gym import (
     l2norm,
     require_attn_gym,
 )
+from torchtitan.ops.permute import permute_rows
 
 from .cp_attention import CPInnerAttention, Ulysses
 from .cp_linear_attention import (
@@ -95,8 +96,10 @@ class UlyssesInnerGDN(Ulysses[LinearAttentionMetadata], InnerGDN):
             packed_qk_THF, cp_group, src=spmd.S(0), dst=spmd.S(1)
         )
         if isinstance(attention_metadata, UlyssesLinearAttentionMetadata):
-            packed_qk_THF = packed_qk_THF.index_select(
-                0, attention_metadata.inverse_permutation
+            packed_qk_THF = permute_rows(
+                packed_qk_THF,
+                attention_metadata.inverse_permutation,
+                inverse_perm_R=attention_metadata.permutation,
             )
         q_THK, k_THK = packed_qk_THF.split([key_head_dim] * 2, dim=-1)
         packed_vab_THF = torch.cat(
@@ -111,8 +114,10 @@ class UlyssesInnerGDN(Ulysses[LinearAttentionMetadata], InnerGDN):
             packed_vab_THF, cp_group, src=spmd.S(0), dst=spmd.S(1)
         )
         if isinstance(attention_metadata, UlyssesLinearAttentionMetadata):
-            packed_vab_THF = packed_vab_THF.index_select(
-                0, attention_metadata.inverse_permutation
+            packed_vab_THF = permute_rows(
+                packed_vab_THF,
+                attention_metadata.inverse_permutation,
+                inverse_perm_R=attention_metadata.permutation,
             )
         v_THV, a_TH1, b_TH1 = packed_vab_THF.split([value_head_dim, 1, 1], dim=-1)
         parameters = tuple(
@@ -137,7 +142,11 @@ class UlyssesInnerGDN(Ulysses[LinearAttentionMetadata], InnerGDN):
             attention_metadata=attention_metadata,
         )
         if isinstance(attention_metadata, UlyssesLinearAttentionMetadata):
-            out_THV = out_THV.index_select(0, attention_metadata.permutation)
+            out_THV = permute_rows(
+                out_THV,
+                attention_metadata.permutation,
+                inverse_perm_R=attention_metadata.inverse_permutation,
+            )
         return spmd.redistribute(out_THV, cp_group, src=spmd.S(1), dst=spmd.S(0))
 
 

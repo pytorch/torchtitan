@@ -148,7 +148,7 @@ class TestVarlenMetadataCudaGraphInputs(TestCase):
                     spec.unflatten(rebuilt), {"metadata": rebuilt_metadata}
                 )
                 tensors = [leaf for leaf in captured if isinstance(leaf, torch.Tensor)]
-                self.assertEqual(len(tensors), 3 if head_tail else 2)
+                self.assertEqual(len(tensors), 4 if head_tail else 2)
                 for first, second in zip(captured, rebuilt, strict=True):
                     if not isinstance(first, torch.Tensor):
                         self.assertEqual(first, second)
