@@ -36,14 +36,13 @@ group. FlexShard is imported only when it is selected.
 
 FlexShard's state dicts hold plain local shards too, so each declares where its
 shards sit in the full tensors (DCP's ``CheckpointableTensor``): the model's,
-through ``declare_state_dict_layouts``, and the optimizer's, through
+from ``apply_to_decoder``, and the optimizers', through
 ``declare_optimizer_state_layouts``. DCP then saves the same checkpoints as for
 FSDP2's DTensors, and either backend loads the other's.
 """
 
 import logging
 import math
-import sys
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -66,74 +65,16 @@ if TYPE_CHECKING:
     from torchtitan.components.optim import Optim
     from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
     from torchtitan.config.parallelism import ParallelismConfig
-    from torchtitan.distributed.fsdp_lifecycle import _PartialBackwardHooks
-    from torchtitan.distributed.storage_sharding.protocol import PartialBackwards
+    from torchtitan.distributed.storage_sharding.protocol import (
+        PartialBackwardHooks,
+        PartialBackwards,
+    )
     from torchtitan.models.base.model import BaseModel
     from torchtitan.models.common.decoder import Decoder
 
 logger = logging.getLogger(__name__)
 
-__all__ = [
-    "FlexShardConfig",
-    "declare_optimizer_state_layouts",
-    "declare_state_dict_layouts",
-    "holds_flex_shard_params",
-]
-
-
-def holds_flex_shard_params(module: nn.Module) -> bool:
-    """Whether FlexShard sharded ``module``'s parameters. Outside forward and
-    backward only: the gathered parameters of a bucket aren't FlexShard's."""
-    # flex_shard is imported only when it is selected, so without it no
-    # parameter is FlexShard's.
-    flex_shard = sys.modules.get("flex_shard")
-    return flex_shard is not None and any(
-        flex_shard.is_flex_shard_param(param) for param in module.parameters()
-    )
-
-
-def declare_state_dict_layouts(model: nn.Module) -> None:
-    """Make ``model.state_dict()`` declare where each FlexShard parameter's
-    local shard sits in the full parameter. Call it after ``flex_shard(model)``.
-
-    Without the layouts, DCP saves and loads each local shard as the whole
-    parameter. Every state dict ``CheckpointManager`` saves or loads comes from
-    ``model.state_dict()``, including the one it takes again after a load.
-    """
-    # pyrefly: ignore [missing-import]
-    from flex_shard import set_state_dict_global_layouts
-
-    # TODO: Drop once a FlexShard module's state_dict() declares its layouts.
-    def hook(module, state_dict, prefix, local_metadata) -> None:
-        set_state_dict_global_layouts(
-            module,
-            {
-                key.removeprefix(prefix): value
-                for key, value in state_dict.items()
-                if key.startswith(prefix)
-            },
-        )
-
-    model.register_state_dict_post_hook(hook)
-
-
-def declare_optimizer_state_layouts(
-    optimizer: torch.optim.Optimizer, model: nn.Module
-) -> None:
-    """Make ``optimizer.state_dict()`` declare where each state of a FlexShard
-    parameter sits in the full state, if FlexShard sharded ``model``, which
-    holds the parameters.
-
-    ``step`` declares no layout, so DCP saves it as replicated, as for FSDP2.
-    flex_shard raises ``NotImplementedError`` for optimizers other than Adam
-    and AdamW. Call it outside forward and backward, as for
-    ``holds_flex_shard_params``.
-    """
-    if holds_flex_shard_params(model):
-        # pyrefly: ignore [missing-import]
-        from flex_shard import register_optimizer_checkpoint_hook
-
-        register_optimizer_checkpoint_hook(optimizer, model)
+__all__ = ["FlexShardConfig"]
 
 
 @dataclass(kw_only=True, slots=True)
@@ -527,7 +468,7 @@ class FlexShardConfig(StorageShardingConfig):
                         init_from_full, layout=layout, init_fn=module._param_init[name]
                     ),
                 }
-        declare_state_dict_layouts(model)
+        self._declare_state_dict_layouts(model)
         if expert_mesh is not None:
             # Every bucket holds parameters, so there is one storage per bucket.
             assert len(flex_shard_module.sharded_bucket_storages) == len(buckets)
@@ -611,9 +552,11 @@ class FlexShardConfig(StorageShardingConfig):
         )
 
     def partial_backwards(
-        self, model: nn.Module, module_fqn: str
+        self, model: nn.Module, *, module_fqn: str
     ) -> "PartialBackwards":
-        return partial(self._partial_backwards, self._bucket(model, module_fqn))
+        return partial(
+            self._partial_backwards, self._bucket(model, module_fqn=module_fqn)
+        )
 
     def reshard_after_eval(self, model_parts: list[nn.Module]) -> None:
         # Closes the forward of norm and lm_head's bucket, which ChunkedLossWrapper
@@ -621,6 +564,34 @@ class FlexShardConfig(StorageShardingConfig):
         # for their group.
         for model in model_parts:
             cast(Any, model).reshard()
+
+    def declare_optimizer_state_layouts(
+        self,
+        optimizers: list[torch.optim.Optimizer],
+        *,
+        model_parts: list[nn.Module],
+    ) -> None:
+        # FlexShard's states are plain local shards. flex_shard's hook makes an
+        # optimizer's state dict declare their layouts, as the model's does. ``step``
+        # declares none, so DCP saves it as replicated, as for FSDP2. flex_shard
+        # raises NotImplementedError for optimizers other than Adam and AdamW.
+        # validate_model has checked that flex_shard is installed.
+        # pyrefly: ignore [missing-import]
+        from flex_shard import is_flex_shard_param, register_optimizer_checkpoint_hook
+
+        for model in model_parts:
+            params = set(model.parameters())
+            # Without data parallelism, nothing is sharded.
+            if not any(is_flex_shard_param(param) for param in params):
+                continue
+            for optimizer in optimizers:
+                # Each optimizer optimizes the parameters of one model part.
+                if any(
+                    param in params
+                    for group in optimizer.param_groups
+                    for param in group["params"]
+                ):
+                    register_optimizer_checkpoint_hook(optimizer, model)
 
     @staticmethod
     def _raise_if_unsupported(unsupported: list[str]) -> None:
@@ -671,7 +642,32 @@ class FlexShardConfig(StorageShardingConfig):
         return total_norm
 
     @staticmethod
-    def _bucket(model: nn.Module, module_fqn: str) -> Any:
+    def _declare_state_dict_layouts(model: nn.Module) -> None:
+        """Make ``model.state_dict()`` declare where each FlexShard parameter's
+        local shard sits in the full parameter. Call it after ``flex_shard(model)``.
+
+        Without the layouts, DCP saves and loads each local shard as the whole
+        parameter. Every state dict ``CheckpointManager`` saves or loads comes from
+        ``model.state_dict()``, including the one it takes again after a load.
+        """
+        # pyrefly: ignore [missing-import]
+        from flex_shard import set_state_dict_global_layouts
+
+        # TODO: Drop once a FlexShard module's state_dict() declares its layouts.
+        def hook(module, state_dict, prefix, local_metadata) -> None:
+            set_state_dict_global_layouts(
+                module,
+                {
+                    key.removeprefix(prefix): value
+                    for key, value in state_dict.items()
+                    if key.startswith(prefix)
+                },
+            )
+
+        model.register_state_dict_post_hook(hook)
+
+    @staticmethod
+    def _bucket(model: nn.Module, *, module_fqn: str) -> Any:
         """The FlexShard bucket that holds the parameters of ``model``'s submodule
         ``module_fqn``, e.g. ``lm_head``'s, which also holds the final norm's, for
         ``_partial_backwards``. FlexShard must have sharded ``model``, and the buckets
@@ -701,7 +697,7 @@ class FlexShardConfig(StorageShardingConfig):
     @contextmanager
     def _partial_backwards(
         bucket: Any, *, run_backward: bool, outer_backward_follows: bool
-    ) -> Iterator["_PartialBackwardHooks"]:
+    ) -> Iterator["PartialBackwardHooks"]:
         """``fsdp_partial_backwards`` for a module whose FSDP2 group is the FlexShard
         ``bucket`` (``_bucket``), with the collectives FSDP2 issues for its group.
 
@@ -718,7 +714,9 @@ class FlexShardConfig(StorageShardingConfig):
         Without backward, the bucket's forward stays open, as FSDP2 leaves its
         group's; ``reshard_after_eval`` closes both.
         """
-        from torchtitan.distributed.fsdp_lifecycle import _PartialBackwardHooks
+        from torchtitan.distributed.storage_sharding.protocol import (
+            PartialBackwardHooks,
+        )
 
         if run_backward and not outer_backward_follows:
             # Calls whose inputs don't require grad have no trigger that finishes
@@ -738,7 +736,7 @@ class FlexShardConfig(StorageShardingConfig):
             bucket.set_requires_gradient_sync(False)
             bucket.set_reshard_after_backward(False)
             # The bucket's forward stays open, so outputs need no hooks.
-            yield _PartialBackwardHooks(
+            yield PartialBackwardHooks(
                 lambda: bucket.set_requires_gradient_sync(True), lambda output: output
             )
         finally:
