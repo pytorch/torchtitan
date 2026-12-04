@@ -350,10 +350,11 @@ def _sparse_indexer_teacher_chunk(
     logits_THK: torch.Tensor,
     attn_lse_TH: torch.Tensor,
     valid_TK: torch.Tensor,
+    softmax_scale: float,
     num_heads: int,
 ) -> torch.Tensor:
-    """Convert one chunk of scaled teacher logits into head-averaged target weights."""
-    logits_THK = logits_THK - attn_lse_TH[:, :, None].float()
+    """Turn a chunk of raw q.k logits into head-averaged teacher target weights."""
+    logits_THK = logits_THK * softmax_scale - attn_lse_TH[:, :, None].float()
     logits_THK = logits_THK.masked_fill(~valid_TK[:, None], -torch.inf)
     return logits_THK.exp().sum(dim=1) / num_heads
 
@@ -419,9 +420,8 @@ class SparseIndexerLoss(AuxLoss):
                 if padding_mask_T is not None:
                     valid_TK = valid_TK & ~padding_mask_T[start:stop, None]
                 keys_TKD = cmp_k_SD[gather_TK[start:stop]].float()
-                logits_THK = (
-                    torch.einsum("thd,tkd->thk", q_THD[start:stop].float(), keys_TKD)
-                    * self.softmax_scale
+                logits_THK = torch.einsum(
+                    "thd,tkd->thk", q_THD[start:stop].float(), keys_TKD
                 )
                 # The main kernel includes window, compressed slots and sink.
                 targets.append(
@@ -429,6 +429,7 @@ class SparseIndexerLoss(AuxLoss):
                         logits_THK=logits_THK,
                         attn_lse_TH=attn_lse_TH[start:stop],
                         valid_TK=valid_TK,
+                        softmax_scale=self.softmax_scale,
                         num_heads=self.num_heads,
                     )
                 )
