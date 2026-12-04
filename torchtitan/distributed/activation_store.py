@@ -690,19 +690,24 @@ class ActivationStore:
         if packed is not None and packed.quantized is None and quantize:
             raise _quantization_conflict(group.module_fqn, region, packed.region)
         if packed is not None and packed.quantized is not None:
+            if tensor.dtype != packed.quantized.dtype:
+                raise ValueError(
+                    f"{group.module_fqn}: {packed.region} quantizes a "
+                    f"{packed.quantized.dtype} tensor that {region} also saves as "
+                    f"{tensor.dtype}, and the quantized copy can only be read back "
+                    f"as {packed.quantized.dtype}. Remove {packed.region} from "
+                    "quantization.regions."
+                )
             if not quantize:
                 raise _quantization_conflict(group.module_fqn, packed.region, region)
-            if tensor.dtype != packed.quantized.dtype:
-                raise _quantization_conflict(
-                    group.module_fqn, packed.region, f"{region} as {tensor.dtype}"
-                )
         if packed is None:
             if quantize and not _covers_storage(tensor):
                 raise ValueError(
-                    f"{group.module_fqn}: {region} first saves a storage it "
-                    "would quantize as a slice of it (e.g. q of a fused QKV "
-                    "output), and quantizing the storage would also round the "
-                    f"rest. Leave {region} out of quantization.regions."
+                    f"{group.module_fqn}: the first save of a buffer comes from "
+                    f"{region} and covers only part of it (a {list(tensor.shape)} "
+                    f"view of a {storage.nbytes() // tensor.element_size()}-element "
+                    "buffer). Quantizing would also round the rest of the buffer, "
+                    f"so remove {region} from quantization.regions."
                 )
             if quantize:
                 assert quantizer is not None
@@ -983,10 +988,10 @@ def _quantization_conflict(
     module_fqn: str, quantized_region: str, other_region: str
 ) -> ValueError:
     return ValueError(
-        f"{module_fqn}: {quantized_region} quantizes a storage that "
-        f"{other_region} also saves, which would then read the quantized copy "
-        "or keep it unquantized. Select both regions in quantization.regions, "
-        "or neither."
+        f"{module_fqn}: {quantized_region} and {other_region} save the same "
+        "tensor (or views of one buffer), which is stored once for both, but "
+        f"only {quantized_region} quantizes it. Add {other_region} to "
+        f"quantization.regions, or remove {quantized_region} from it."
     )
 
 
