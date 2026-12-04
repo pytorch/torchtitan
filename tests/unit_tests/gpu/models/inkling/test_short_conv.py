@@ -69,7 +69,7 @@ def test_residual_depthwise_convolution_and_gradients(lengths: tuple[int, ...]):
 def test_decoder_preserves_document_boundaries_without_metadata():
     torch.manual_seed(42)
     config = build_model_config(
-        "debug-small", seq_len=16, parallelism=ParallelismConfig()
+        "debug-mini", seq_len=16, parallelism=ParallelismConfig()
     )
     with torch.device("cuda"), set_default_dtype(torch.bfloat16):
         model = config.build()

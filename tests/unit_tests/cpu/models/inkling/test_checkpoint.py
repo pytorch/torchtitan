@@ -22,8 +22,9 @@ from torchtitan.tools.utils import set_default_dtype
 from tests.unit_tests.cpu.models.inkling.hf_reference import hf_config
 
 
-def test_canonical_hf_checkpoint_loads_and_exports_every_tensor(tmp_path):
-    config = hf_config()
+@pytest.mark.parametrize("flavor", ["debug-small", "debug-mini"])
+def test_canonical_hf_checkpoint_loads_and_exports_every_tensor(tmp_path, flavor):
+    config = hf_config(flavor)
     from transformers import AutoModelForCausalLM
 
     hf = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16).state_dict()
@@ -33,7 +34,7 @@ def test_canonical_hf_checkpoint_loads_and_exports_every_tensor(tmp_path):
         if value.dtype == torch.float32:
             value.uniform_(-0.1, 0.1)
     save_file(hf, tmp_path / "model.safetensors")
-    config = build_model_config("debug-small", parallelism=ParallelismConfig())
+    config = build_model_config(flavor, parallelism=ParallelismConfig())
     with set_default_dtype(torch.bfloat16):
         model = config.build()
     adapter = model.state_dict_adapter_cls(config, None)
@@ -75,8 +76,11 @@ def test_hf_io_accepts_expert_shards_but_rejects_disjoint_gate_and_up_rows():
         dist.destroy_process_group()
 
 
-def test_published_scales_and_interleaved_rows_load_into_unmodified_causallm(tmp_path):
-    config = hf_config()
+@pytest.mark.parametrize("flavor", ["debug-small", "debug-mini"])
+def test_published_scales_and_interleaved_rows_load_into_unmodified_causallm(
+    tmp_path, flavor
+):
+    config = hf_config(flavor)
     from scripts.checkpoint_conversion.convert_inkling_checkpoint import (
         convert_checkpoint,
     )
@@ -86,6 +90,12 @@ def test_published_scales_and_interleaved_rows_load_into_unmodified_causallm(tmp
     raw, output = tmp_path / "raw", tmp_path / "text"
     config.save_pretrained(raw)
     model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16)
+    if flavor == "debug-mini":
+        # The public snapshot stores Q/MLP and K/V separately. Distinguish all
+        # four query streams when comparing the merged HF message parameter.
+        with torch.no_grad():
+            query = model.model.message_input.query
+            query.copy_(torch.arange(query.numel()).view_as(query))
     state = revert_weight_conversion(model, model.state_dict())
     groups = {}
     for key, value in list(state.items()):
@@ -150,6 +160,10 @@ def test_published_scales_and_interleaved_rows_load_into_unmodified_causallm(tmp
                 )
         assert (experts.down_proj[expert] == -1.5 * 2 ** (expert - 1)).all()
     assert all(p.requires_grad for p in trained.parameters())
+    if flavor == "debug-mini":
+        assert torch.equal(
+            trained.model.message_input.query, model.model.message_input.query
+        )
     torch.testing.assert_close(
         trained.lm_head.weight, model.lm_head.weight, rtol=0, atol=0
     )

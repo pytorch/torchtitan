@@ -5,6 +5,6 @@
 # LICENSE file in the root directory of this source tree.
 
 from .flavors import build_model_config, MODEL_FLAVORS
-from .model import InklingModel
+from .model import InklingMiniModel, InklingModel
 
-__all__ = ["InklingModel", "MODEL_FLAVORS", "build_model_config"]
+__all__ = ["InklingMiniModel", "InklingModel", "MODEL_FLAVORS", "build_model_config"]

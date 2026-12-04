@@ -12,7 +12,10 @@ import torch
 from torchtitan.components.loss import IGNORE_INDEX
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.common.moe import MoE
-from torchtitan_recipes.tests.models.inkling import inkling_debug_small
+from torchtitan_recipes.tests.models.inkling import (
+    inkling_debug_mini,
+    inkling_debug_small,
+)
 
 
 def _first_batch(config):
@@ -55,7 +58,7 @@ def test_c4_segment_predicts_eos_and_ignores_padding():
 
 def test_full_parameter_optimizer_step():
     torch.manual_seed(42)
-    config = inkling_debug_small()
+    config = inkling_debug_mini()
     _, batch = _first_batch(config)
     model = config.model.build()
     model.init_states()
@@ -78,7 +81,7 @@ def test_full_parameter_optimizer_step():
 @torch.no_grad()
 def test_packed_documents_match_independent_logits_and_router_counts():
     torch.manual_seed(42)
-    model = inkling_debug_small().model.build()
+    model = inkling_debug_mini().model.build()
     model.init_states()
     experts = [m for m in model.modules() if isinstance(m, MoE)]
     assert experts
