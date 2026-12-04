@@ -148,9 +148,10 @@ class TestDistMuon(DTensorTestBase):
         torch.testing.assert_close(output_tensor, expected)
 
     @parametrize("block_sizes", [(4,), (4, 2)])
+    @parametrize("momentum_cpu_offload_fraction", [0.0, 1.0])
     @with_comms(eager_init=True)
     def test_matches_plain_muon_across_flat_checkpoint(
-        self, block_sizes: tuple[int, ...]
+        self, block_sizes: tuple[int, ...], momentum_cpu_offload_fraction: float
     ):
         lr = 0.03
         num_repeats = 3
@@ -215,6 +216,7 @@ class TestDistMuon(DTensorTestBase):
                 momentum=0.8,
                 nesterov=True,
                 ns_steps=ns_steps,
+                momentum_cpu_offload_fraction=momentum_cpu_offload_fraction,
             )
 
         redistributed_value = (
@@ -285,6 +287,11 @@ class TestDistMuon(DTensorTestBase):
 
             current_optimizer.step()
             reference_optimizer.step()
+            if momentum_cpu_offload_fraction:
+                for state in current_optimizer.state.values():
+                    self.assertEqual(
+                        state["momentum_buffer"].to_local().device.type, "cpu"
+                    )
 
             rank = mesh.get_local_rank("dp_shard")
             expected_redistributed = reference_redistributed.detach().chunk(

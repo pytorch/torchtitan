@@ -102,6 +102,28 @@ provide the first TorchTitan integration. Their shared optimizer configuration:
 The same construction can be used by Kimi-family, Kimi-VL, and Moonlight
 recipes.
 
+## Momentum CPU offload
+
+Set `DistMuon.Config(..., momentum_cpu_offload_fraction=1.0)` in a TorchTitan
+recipe, or pass the same argument directly to FlexShard `DistMuon`, to store
+momentum in pinned CPU memory. Fractions between zero and one offload whole
+local parameter shards in runtime prepare order until the target bytes are
+reached; zero retains device momentum.
+
+Two device buffers overlap momentum H2D/D2H with the existing optimizer work:
+
+```text
+CPU momentum -> H2D -> GPU momentum update -> D2H -> CPU momentum
+                             |
+                             +-> GPU redistribution -> NS -> parameter update
+```
+
+Parameters, gradients and NS work stay on the accelerator. Device staging
+storage is released after each step. `state_dict()` waits for host writes, and
+loading keeps the pinned buffers. This mode requires contiguous accelerator
+shards and eager optimizer execution; accelerator graph capture raises an error.
+Transfers can cost more than they save on small workloads.
+
 ## Package boundary
 
 FlexShard currently lives in TorchTitan while its API matures. We intend to

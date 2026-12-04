@@ -22,6 +22,7 @@ from torch.distributed.tensor._utils import _compute_local_shape_and_global_offs
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.optim import Optimizer
 
+from ._momentum_offload import _MomentumOffload
 from ._optimizer_reshard_runtime import _BucketedRedistributionRuntime
 
 from ._optimizer_reshard_schedule import (
@@ -242,7 +243,11 @@ class DistMuon(Optimizer):
         ns_steps: int = 5,
         adjust_lr_fn: str | None = None,
         ns_device: Literal["accelerator"] | None = None,
+        momentum_cpu_offload_fraction: float = 0.0,
     ) -> None:
+        if not 0 <= momentum_cpu_offload_fraction <= 1:
+            raise ValueError("momentum_cpu_offload_fraction must be in [0, 1]")
+        self._momentum_offload: _MomentumOffload | None = None
         self._ns_device = self._resolve_ns_device(ns_device)
         defaults = {
             "lr": lr,
@@ -265,6 +270,19 @@ class DistMuon(Optimizer):
             bucket_configs=bucket_configs,
             transport_meshes=transport_meshes,
         )
+        if momentum_cpu_offload_fraction:
+            parameters = []
+            for plan in self._bucket_plans:
+                items = (
+                    plan.items
+                    if isinstance(plan, _LocalBucketPlan)
+                    else (*plan.redistributed_items, *plan.unredistributed_items)
+                )
+                parameters.extend(item.param for item in items)
+            self._momentum_offload = _MomentumOffload(
+                parameters, fraction=momentum_cpu_offload_fraction
+            )
+            self._momentum_offload.restore_state(self.state)
 
     @staticmethod
     def _resolve_ns_device(ns_device: str | None) -> torch.device | None:
@@ -295,16 +313,43 @@ class DistMuon(Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
+        if (
+            self._momentum_offload is not None
+            and self._momentum_offload.handle.is_current_stream_capturing()
+        ):
+            raise ValueError("momentum CPU offload does not support accelerator graphs")
         self._preflight_step()
-        self._redistribution_runtime.run(
-            self._bucket_plans,
-            local_tensor_spec=self._local_tensor_spec,
-            prepare=self._prepare_local,
-            compute=self._compute_update,
-            finalize=self._apply_update,
-        )
+        try:
+            if self._momentum_offload is not None:
+                self._momentum_offload.begin()
+            self._redistribution_runtime.run(
+                self._bucket_plans,
+                local_tensor_spec=self._local_tensor_spec,
+                prepare=self._prepare_local,
+                compute=self._compute_update,
+                finalize=self._apply_update,
+            )
+        finally:
+            if self._momentum_offload is not None:
+                self._momentum_offload.finish()
         self._redistribution_runtime.release_buffers()
         return loss
+
+    def state_dict(self) -> dict[str, Any]:
+        if self._momentum_offload is not None:
+            # CPU checkpoint copies are outside accelerator stream ordering.
+            self._momentum_offload.d2h.synchronize()
+        return super().state_dict()
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        if self._momentum_offload is None:
+            super().load_state_dict(state_dict)
+            return
+        state_dict = self._momentum_offload.prepare_load(state_dict, self.param_groups)
+        try:
+            super().load_state_dict(state_dict)
+        finally:
+            self._momentum_offload.restore_state(self.state)
 
     def add_param_group(self, param_group: dict[str, Any]) -> None:
         if self._param_groups_frozen:
@@ -584,6 +629,23 @@ class DistMuon(Optimizer):
 
     def _validate_momentum(self, compute_layout: _ParameterComputeLayout) -> None:
         momentum = self.state.get(compute_layout.param, {}).get("momentum_buffer")
+        if (
+            self._momentum_offload is not None
+            and compute_layout.param in self._momentum_offload.momenta
+        ):
+            expected = (
+                *compute_layout.storage_layout_signature[:-2],
+                torch.device("cpu"),
+                compute_layout.storage_layout_signature[-1],
+            )
+            if (
+                momentum is not self._momentum_offload.momenta[compute_layout.param]
+                or _storage_layout_signature(momentum) != expected
+            ):
+                raise RuntimeError(
+                    f"offloaded momentum changed for {compute_layout.fqn!r}"
+                )
+            return
         if momentum is None:
             return
         if not isinstance(momentum, DTensor) or not self._has_storage_layout(
@@ -625,6 +687,13 @@ class DistMuon(Optimizer):
         grad, momentum, momentum_state, group = self._local_gradient_and_momentum(
             compute_layout
         )
+        offloaded = (
+            self._momentum_offload is not None
+            and compute_layout.param in self._momentum_offload.momenta
+        )
+        if offloaded:
+            assert self._momentum_offload is not None
+            momentum = self._momentum_offload.acquire(compute_layout.param)
         _prepare_muon_input(
             grad,
             momentum,
@@ -632,6 +701,9 @@ class DistMuon(Optimizer):
             nesterov=group["nesterov"],
             out=out,
         )
+        if offloaded:
+            assert self._momentum_offload is not None
+            self._momentum_offload.store()
         torch.autograd.graph.increment_version(momentum_state)
 
     def _compute_update(
