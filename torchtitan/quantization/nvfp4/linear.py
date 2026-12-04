@@ -255,10 +255,12 @@ class _NVFP4LinearFunction(torch.autograd.Function):
             sr_seed,
             *saved_weight_tensors,
         ) = ctx.saved_tensors
-        # TorchAO's _rht_quantize_row_col draws two Philox offsets from the
-        # default CUDA generator via torch.randint even when only bias needs a
-        # gradient. Keep the quantization call so later ops see the same
-        # default CUDA RNG state.
+        # TODO: Extend TorchAO's _rht_quantize_row_col or add separate kernels
+        # so we quantize rows only for the input gradient and columns only for
+        # the weight gradient. The TorchAO RFC sketches the column-only case
+        # at https://github.com/pytorch/ao/issues/4040#issuecomment-4179409575.
+        # Keep both torch.randint draws for the Philox offsets (column, then row)
+        # so the default CUDA RNG advances as usual, even in bias-only backward.
         sign_vector = list(ctx.sign_vector)
         grad_output_col_amax, grad_output_row_amax = _rht_amax(
             grad_output_MN,
