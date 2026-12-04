@@ -375,8 +375,9 @@ def _narrow_backward(
     return grad_input_TD, grad_weight_OD
 
 
-# dynamic=True: one graph per (number of pieces, dim) whatever the token count, plus one each
-# for 0 and 1 tokens, under Dynamo's recompile limit of 8 (fullgraph=True raises past it).
+# dynamic=True: one graph per (number of pieces, dim, whether cols is a multiple of 16)
+# whatever the token count, plus one each for 0 and 1 tokens. When all cols share one alignment,
+# that stays under Dynamo's recompile limit of 8 (fullgraph=True raises past it).
 @local_compile("fp32_to_bf16_split", batch_invariant=True, dynamic=True)
 def _split_into_bf16_pieces(
     tensor: torch.Tensor, num_pieces: int, dim: int
@@ -400,6 +401,12 @@ def _split_into_bf16_pieces(
     bit for bit for |x| >= 2^-110. Rounding instead of truncating takes LM-head grad_weight error
     from 1.6e-5 to 8.4e-6 (GB300).
     """
+    # dynamic=True hides the column count from Inductor. Branching on "cols is a multiple of 16"
+    # makes Dynamo guard on it, and Inductor then keeps vectorized stores for the stacked pieces:
+    # 1.45x faster on an LM head (GB300). Other widths compile a second graph at the old speed.
+    if tensor.shape[-1] % 16 == 0:
+        pass
+
     hi = tensor.to(torch.bfloat16)
     rest = tensor - _upcast_to_fp32_by_shift(hi)
     if num_pieces == 2:
