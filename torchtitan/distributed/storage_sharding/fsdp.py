@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, cast, TYPE_CHECKING
 
 import torch
@@ -19,7 +20,10 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule, fully_shard
 from torch.distributed.tensor import DTensor, Shard
 
-from torchtitan.distributed.storage_sharding.protocol import StorageShardingConfig
+from torchtitan.distributed.storage_sharding.protocol import (
+    PartialBackwards,
+    StorageShardingConfig,
+)
 
 if TYPE_CHECKING:
     from torch.distributed.fsdp import DataParallelMeshDims
@@ -271,6 +275,18 @@ class FullyShardConfig(StorageShardingConfig):
             foreach=foreach,
             pp_mesh=pp_mesh,
         )
+
+    def partial_backwards(
+        self, model: nn.Module, *, module_fqn: str
+    ) -> PartialBackwards:
+        from torchtitan.distributed.fsdp_lifecycle import fsdp_partial_backwards
+
+        return partial(fsdp_partial_backwards, model.get_submodule(module_fqn))
+
+    def reshard_after_eval(self, model_parts: list[nn.Module]) -> None:
+        from torchtitan.distributed.fsdp import post_validate_fsdp_for_accelerator_graph
+
+        post_validate_fsdp_for_accelerator_graph(model_parts)
 
     @staticmethod
     def _unit_holds_only_embedding_weights(
