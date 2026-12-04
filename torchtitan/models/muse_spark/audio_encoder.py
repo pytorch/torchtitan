@@ -170,28 +170,32 @@ class _AudioStage(Module):
         self.block1: _AudioBlock = config.block1.build()
         self.block2: _AudioBlock = config.block2.build()
 
+        # Both blocks' convs share one set of packed indices, built from one pad.
+        kernel_size = config.block1.conv.kernel_size
+        if config.block2.conv.kernel_size != kernel_size:
+            raise ValueError(
+                "audio stage blocks must share a conv kernel_size, got "
+                f"{kernel_size} and {config.block2.conv.kernel_size}"
+            )
+        self.conv_pad = kernel_size - 1
+
     def forward(
         self,
         value_LC: torch.Tensor,
         *,
-        segment_lengths_N: torch.Tensor | None = None,
+        patch_lengths_N: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """`patch_lengths_N` counts each waveform's rows after this stage's patchifier."""
         value_PD = self.patchifier(value_LC)
-        if segment_lengths_N is None:
+        if patch_lengths_N is None:
             value_PD = self.block1(value_PD)
             return self.block2(value_PD)
 
-        total_length = value_PD.shape[0]
-        pad1 = self.block1.conv.kernel_size - 1
-        pad2 = self.block2.conv.kernel_size - 1
-        idx1 = _build_packed_conv_indices(segment_lengths_N, total_length, pad1)
-        idx2 = (
-            idx1
-            if pad2 == pad1
-            else _build_packed_conv_indices(segment_lengths_N, total_length, pad2)
+        packed_conv_indices = _build_packed_conv_indices(
+            patch_lengths_N, value_PD.shape[0], self.conv_pad
         )
-        value_PD = self.block1(value_PD, packed_conv_indices=idx1)
-        return self.block2(value_PD, packed_conv_indices=idx2)
+        value_PD = self.block1(value_PD, packed_conv_indices=packed_conv_indices)
+        return self.block2(value_PD, packed_conv_indices=packed_conv_indices)
 
 
 class MuseSparkAudioEncoder(Module):
@@ -259,13 +263,13 @@ class MuseSparkAudioEncoder(Module):
         self,
         value_LC: torch.Tensor,
         *,
-        segment_lengths_N: torch.Tensor | None = None,
+        waveform_lengths_N: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        lengths_N = segment_lengths_N
+        patch_lengths_N = waveform_lengths_N
         for layer in self.layers.values():
-            if lengths_N is not None:
-                lengths_N = lengths_N // layer.patchifier.patch_size
-            value_LC = layer(value_LC, segment_lengths_N=lengths_N)
+            if patch_lengths_N is not None:
+                patch_lengths_N = patch_lengths_N // layer.patchifier.patch_size
+            value_LC = layer(value_LC, patch_lengths_N=patch_lengths_N)
         return self.dual_norm(self.o_proj(self.norm(value_LC)))
 
     def forward(
@@ -283,15 +287,6 @@ class MuseSparkAudioEncoder(Module):
         cross waveform boundaries, while peak activation memory scales with the
         total packed length.
         """
-        num_waveforms = waveform_padded_lengths_N.shape[0]
-        if num_waveforms == 0:
-            raise ValueError(
-                "MuseSparkAudioEncoder requires at least one waveform, got "
-                f"waveform_padded_lengths_N of shape {tuple(waveform_padded_lengths_N.shape)}."
-            )
-        if num_waveforms == 1:
+        if waveform_padded_lengths_N.shape[0] == 1:
             return self._encode(waveforms_SC)
-        return self._encode(
-            waveforms_SC,
-            segment_lengths_N=waveform_padded_lengths_N.to(torch.long),
-        )
+        return self._encode(waveforms_SC, waveform_lengths_N=waveform_padded_lengths_N)

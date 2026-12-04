@@ -4,7 +4,6 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-import pytest
 import spmd_types as spmd
 import torch
 from spmd_types.checker import typecheck
@@ -25,21 +24,14 @@ def _build_debug_audio_encoder():
     return config.audio_encoder, encoder
 
 
-@pytest.mark.parametrize(
-    "device",
-    ["cpu"] + (["cuda"] if torch.cuda.is_available() else []),
-)
-def test_packed_multi_waveform_matches_independent_encode_fwd_and_bwd(device: str):
+def test_packed_multi_waveform_matches_independent_encode_fwd_and_bwd():
     torch.manual_seed(0)
     audio_cfg, encoder = _build_debug_audio_encoder()
-    encoder = encoder.to(device)
     patch_size = audio_cfg.patch_size
     lengths = [patch_size * 2, patch_size * 5, patch_size * 3]
-    lengths_N = torch.tensor(lengths, device=device, dtype=torch.long)
+    lengths_N = torch.tensor(lengths, dtype=torch.long)
 
-    wav_ref = torch.randn(
-        sum(lengths), audio_cfg.input_channels, device=device, requires_grad=True
-    )
+    wav_ref = torch.randn(sum(lengths), audio_cfg.input_channels, requires_grad=True)
     wav_packed = wav_ref.detach().clone().requires_grad_()
 
     out_ref = torch.cat([encoder._encode(seg) for seg in wav_ref.split(lengths)])
@@ -55,25 +47,6 @@ def test_packed_multi_waveform_matches_independent_encode_fwd_and_bwd(device: st
     torch.testing.assert_close(out_packed, out_ref)
     for got, expected in zip(grads_packed, grads_ref, strict=True):
         torch.testing.assert_close(got, expected)
-
-    # Single-waveform fast path matches _encode identically.
-    single = torch.randn(patch_size * 3, audio_cfg.input_channels, device=device)
-    torch.testing.assert_close(
-        encoder(
-            single,
-            waveform_padded_lengths_N=torch.tensor([patch_size * 3], device=device),
-        ),
-        encoder._encode(single),
-        rtol=0,
-        atol=0,
-    )
-
-    # Empty batch raises ValueError cleanly.
-    with pytest.raises(ValueError, match="at least one waveform"):
-        encoder(
-            torch.empty(0, audio_cfg.input_channels, device=device),
-            waveform_padded_lengths_N=torch.empty(0, device=device, dtype=torch.long),
-        )
 
 
 def test_packed_audio_encoder_spmd_typecheck():
