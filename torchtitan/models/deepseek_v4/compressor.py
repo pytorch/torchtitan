@@ -66,7 +66,7 @@ def compressed_gather_indices(
         out_int32=True,
     )
     gather_TK = gather_TK + attention_metadata.cu_seq_compressed[doc_T, None]
-    # Empty documents can start at the end of the pool; invalid slots read zero.
+    # Empty documents can start at the end of the pool; invalid slots read row 0.
     return gather_TK.masked_fill(topk_indices_TK < 0, 0)
 
 
@@ -327,11 +327,23 @@ class InnerIndexer(Module):
         gather_indices_TK = compressed_gather_indices(
             topk_indices, attention_metadata, self.ratio
         )
-        # Every invalid (-1) slot maps to row 0 in compressed_gather_indices.
-        # `idx_k[...]` backward walks each row's duplicates serially and rounds to
-        # bf16 on every add (~3.3s/layer and 4-10% error at K=2048). Spread invalid
-        # slots across rows (masked to -inf below; max(..., 1) guards empty pool S=0)
-        # and gather with F.embedding, whose backward sums duplicates in fp32.
+        # Send token t's invalid (-1) slots to row t % S, then gather with F.embedding.
+        # Invalid slots score -inf below, so their gradient is 0. But backward still
+        # adds every slot into the row it reads, and the adds into one row run one at
+        # a time. Example: one document, 4 tokens, S = 4 keys, K = 4 slots, ratio 1
+        # (token t can pick keys 0..t):
+        #     token  topk_indices      gather_indices_TK  after the spread
+        #     t = 0  [0, -1, -1, -1]   [0, 0, 0, 0]       [0, 0, 0, 0]
+        #     t = 1  [0,  1, -1, -1]   [0, 1, 0, 0]       [0, 1, 1, 1]
+        #     t = 2  [0,  1,  2, -1]   [0, 1, 2, 0]       [0, 1, 2, 2]
+        #     t = 3  [0,  1,  2,  3]   [0, 1, 2, 3]       [0, 1, 2, 3]
+        # Before the spread, all 6 invalid slots read row 0. After it, rows 0, 1, 2 get
+        # 3, 2, 1. One 4096-token document with K = 2048 puts ~2.1M on row 0. After the
+        # spread, no row gets more than 2047.
+        # F.embedding's backward sums the repeats in fp32. idx_k[gather_indices_TK]
+        # rounds to bf16 after each add. Gather fwd+bwd at that size (GB300): idx_k[...]
+        # 3.3 s, F.embedding alone 21 ms, F.embedding with the spread 2 ms.
+        # max(S, 1) avoids % 0 when the pool is empty.
         row_ids_T1 = (
             torch.arange(topk_indices.size(0), device=topk_indices.device)
             % max(idx_k.size(0), 1)
