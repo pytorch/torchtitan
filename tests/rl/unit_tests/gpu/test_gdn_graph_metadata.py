@@ -406,6 +406,7 @@ def test_forward_respects_prepared_extent_and_decode_padding(monkeypatch, decode
     layer = gdn.VLLMInnerGDN.__new__(gdn.VLLMInnerGDN)
     torch.nn.Module.__init__(layer)
     layer.prefix, layer.kv_cache = "gdn", (torch.empty(0), torch.empty(0))
+    layer.num_speculative_tokens = 0
     layer.local_num_v_heads = layer.head_v_dim = 1
     extent = 4 if decode else 3
     metadata = TorchTitanLinearAttentionMetadata(
@@ -553,6 +554,7 @@ def test_packed_forward_routes_decode_rows(monkeypatch, capturing):
     layer = gdn.VLLMInnerGDN.__new__(gdn.VLLMInnerGDN)
     torch.nn.Module.__init__(layer)
     layer.prefix, layer.kv_cache = "gdn", (torch.empty(0), torch.empty(0))
+    layer.num_speculative_tokens = 0
     layer.local_num_k_heads = layer.local_num_v_heads = 1
     layer.head_k_dim = layer.head_v_dim = 1
     monkeypatch.setattr(gdn, "is_in_batch_invariant_mode", lambda: False)
@@ -613,6 +615,7 @@ def test_packed_decode_routing_matches_recurrence(monkeypatch) -> None:
     layer = gdn.VLLMInnerGDN.__new__(gdn.VLLMInnerGDN)
     torch.nn.Module.__init__(layer)
     layer.prefix = "gdn"
+    layer.num_speculative_tokens = 0
     layer.local_num_k_heads = layer.local_num_v_heads = 16
     layer.head_k_dim = layer.head_v_dim = 128
     pools = (
@@ -646,6 +649,95 @@ def test_packed_decode_routing_matches_recurrence(monkeypatch) -> None:
 # Qwen3.5-0.8B's local TP=1 GDN shapes: 16 heads of 128, q | k | v channels, width-4 conv.
 _HEADS, _HEAD_DIM = 16, 128
 _CHANNELS = 3 * _HEADS * _HEAD_DIM
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "kinds",
+    [
+        ("trimmed", "verify", "prefill"),
+        ("decode", "verify"),
+        ("verify", "prefill_with_context"),
+    ],
+    ids="+".join,
+)
+def test_speculative_step_matches_step_without_drafts(kinds) -> None:
+    """Each row of a step with drafts on matches the same request in a step without drafts.
+
+        trimmed, verify, prefill:  packed; the scheduler trimmed the 1-token row's drafts and
+                                   its last verify accepted 3, so it reads its state from slot 3
+        decode, verify:            no prefill row, so the step runs only the verify kernels
+        verify, prefill_with_context:  the prefill row reads its history, as a new turn after
+                                       a prefix-cache hit does
+
+    vLLM marks 1-token rows after context as decode rows with 0 drafts. Requests come in
+    vLLM's order: up to 1 + k tokens first, then prefills. The reference step runs the
+    verify row's 4 tokens as one chunk. Outputs, SSM states and conv states must match.
+    """
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    weights = _random_gdn_weights(device)
+    # kind: (query_len, context_len, num_draft_tokens, num_accepted_tokens)
+    shapes = {
+        "decode": (1, 40, 0, 1),
+        "trimmed": (1, 40, 0, 3),
+        "verify": (4, 40, 3, 2),
+        "prefill": (13, 0, -1, 1),
+        "prefill_with_context": (13, 40, -1, 1),
+    }
+    query_lens, context_lens, num_draft_tokens, num_accepted_tokens = zip(
+        *(shapes[kind] for kind in kinds)
+    )
+    # Request i owns slots 4i + 1 to 4i + 4 with drafts, slot i + 1 without.
+    slots = [
+        [4 * index + column for column in range(1, 5)] for index in range(len(kinds))
+    ]
+    drafts_layer = _qwen3_5_gdn_layer(
+        num_speculative_tokens=3, num_slots=4 * len(kinds) + 1
+    )
+    plain_layer = _qwen3_5_gdn_layer(num_speculative_tokens=0, num_slots=len(kinds) + 1)
+    for index, accepted in enumerate(num_accepted_tokens):
+        history = (torch.randn(3, _CHANNELS, device=device) * 0.5).bfloat16()
+        state = torch.randn(_HEADS, _HEAD_DIM, _HEAD_DIM, device=device) * 0.05
+        # A row starts from what its last step kept after `accepted` tokens (1 without drafts).
+        drafts_layer.kv_cache[0][slots[index][0], accepted - 1 : accepted + 2] = history
+        drafts_layer.kv_cache[1][slots[index][accepted - 1]] = state
+        plain_layer.kv_cache[0][index + 1] = history
+        plain_layer.kv_cache[1][index + 1] = state
+    tokens = _random_tokens(sum(query_lens), device)
+
+    drafts_metadata = _draft_step(
+        _draft_builder(),
+        query_lens=list(query_lens),
+        context_lens=list(context_lens),
+        slots=slots,
+        num_draft_tokens=list(num_draft_tokens),
+        num_accepted_tokens=list(num_accepted_tokens),
+    )
+    offsets = torch.tensor([0, *query_lens]).cumsum(0).tolist()
+    plain_metadata = _packed_metadata(
+        offsets,
+        [context + query for context, query in zip(context_lens, query_lens)],
+        list(range(1, len(kinds) + 1)),
+        max_num_seqs=4,
+        device="cuda",
+    )
+    drafts_output = _run(drafts_layer, drafts_metadata, tokens, weights)
+    plain_output = _run(plain_layer, plain_metadata, tokens, weights)
+    for index, kind in enumerate(kinds):
+        rows = slice(offsets[index], offsets[index + 1])
+        _assert_close(drafts_output[rows], plain_output[rows])
+        # A verify row keeps the state after its 4th token in its 4th slot, and its last 3
+        # inputs in conv rows 3-5, where the next step reads them if all 4 are accepted.
+        last_column = 3 if kind == "verify" else 0
+        _assert_close(
+            drafts_layer.kv_cache[1][slots[index][last_column]],
+            plain_layer.kv_cache[1][index + 1],
+        )
+        assert torch.equal(
+            drafts_layer.kv_cache[0][slots[index][0], last_column : last_column + 3],
+            plain_layer.kv_cache[0][index + 1],
+        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -745,6 +837,57 @@ def test_capture_path_follows_the_graph_shape(num_reqs, query_len, path) -> None
     assert metadata.execution_path is path
     assert not metadata.spec_state_indices_tensor.any()
     assert not metadata.prefill_state_indices.any()
+
+
+def _qwen3_5_gdn_layer(num_speculative_tokens: int, num_slots: int) -> gdn.VLLMInnerGDN:
+    """A `VLLMInnerGDN` with random conv and SSM pools; slot 0 is vLLM's null slot.
+
+    The conv pool keeps 3 + k inputs per slot (width - 1 + k), as vLLM allocates it.
+    """
+    layer = gdn.VLLMInnerGDN.__new__(gdn.VLLMInnerGDN)
+    torch.nn.Module.__init__(layer)
+    layer.prefix = "gdn"
+    layer.num_speculative_tokens = num_speculative_tokens
+    layer.local_num_k_heads = layer.local_num_v_heads = _HEADS
+    layer.head_k_dim = layer.head_v_dim = _HEAD_DIM
+    layer.conv_kernel_size = 4
+    conv_rows = 3 + num_speculative_tokens
+    layer.kv_cache = (
+        (torch.randn(num_slots, conv_rows, _CHANNELS, device="cuda") * 0.5).bfloat16(),
+        torch.randn(num_slots, _HEADS, _HEAD_DIM, _HEAD_DIM, device="cuda") * 0.05,
+    )
+    return layer
+
+
+def _random_gdn_weights(device: torch.device) -> tuple[torch.Tensor, ...]:
+    """Random (conv_weight, A_log, dt_bias)."""
+    conv_weight = (torch.randn(_CHANNELS, 4, device=device) / 2).bfloat16()
+    A_log = torch.log1p(torch.rand(_HEADS, device=device) * 15)
+    dt_bias = torch.full((_HEADS,), -3.0, device=device)
+    return conv_weight, A_log, dt_bias
+
+
+def _random_tokens(num_tokens: int, device: torch.device) -> tuple[torch.Tensor, ...]:
+    """(mixed_qkv, a, b) for `num_tokens` tokens."""
+    mixed_qkv = torch.randn(num_tokens, _CHANNELS, device=device, dtype=torch.bfloat16)
+    a, b = torch.randn(2, num_tokens, _HEADS, device=device, dtype=torch.bfloat16)
+    return mixed_qkv, a, b
+
+
+def _run(layer, metadata, tokens, weights) -> torch.Tensor:
+    conv_weight, A_log, dt_bias = weights
+    mixed_qkv, a, b = tokens
+    context = ForwardContext(
+        no_compile_layers={}, attn_metadata={"gdn": metadata}, slot_mapping={}
+    )
+    with torch.inference_mode(), override_forward_context(context):
+        output = layer._forward(mixed_qkv, a, b, conv_weight, None, A_log, dt_bias)
+    return output.float()
+
+
+def _assert_close(got: torch.Tensor, want: torch.Tensor) -> None:
+    error = ((got.float() - want.float()).norm() / want.float().norm()).item()
+    assert error < 1e-2, error
 
 
 def _linear_builder(
