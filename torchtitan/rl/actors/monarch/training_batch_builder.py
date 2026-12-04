@@ -14,9 +14,8 @@ from torchtitan.components.data.multimodal.vision_processor import VisionProcess
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.rl.actors.monarch.actor import Actor
-from torchtitan.rl.actors.monarch.rdma_microbatch import MonarchRDMAMicrobatch
-from torchtitan.rl.rollout.types import RolloutGroup
-from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder, TrainingBatch
+from torchtitan.rl.rollout.types import RolloutGroupMetadata
+from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder, TrainingBatchPlan
 
 
 class _TrainingBatchBuilderActorEndpoints:
@@ -29,14 +28,9 @@ class _TrainingBatchBuilderActorEndpoints:
         num_prompts_per_train_step: int,
         dp_degree: int,
         num_pp_microbatches: int = 1,
-        pad_id: int,
-        temperature: float,
-        num_topk_logprobs: int,
-        replays_kept_sets: bool,
         output_dir: str,
         enable_structured_logging: bool,
         vision_processor: VisionProcessor.Config | None = None,
-        build_mrope_positions: bool = False,
     ) -> None:
         init_logger()
         sl.init_structured_logger(
@@ -52,26 +46,16 @@ class _TrainingBatchBuilderActorEndpoints:
             num_prompts_per_train_step=num_prompts_per_train_step,
             dp_degree=dp_degree,
             num_pp_microbatches=num_pp_microbatches,
-            pad_id=pad_id,
-            temperature=temperature,
-            num_topk_logprobs=num_topk_logprobs,
-            replays_kept_sets=replays_kept_sets,
-            register_rdma_microbatch=MonarchRDMAMicrobatch.register,
             vision_processor=vision_processor,
-            build_mrope_positions=build_mrope_positions,
         )
 
     @endpoint
     async def add_group(
-        self, *, rollout_group: RolloutGroup
-    ) -> tuple[TrainingBatch | None, bool]:
+        self, *, rollout_group_metadata: RolloutGroupMetadata
+    ) -> tuple[TrainingBatchPlan | None, bool]:
         """Plain `@endpoint`, not `@concurrent_endpoint`: calls run one at a time, so groups reach the
         stateful training batch builder in arrival order. `async` because Monarch rejects mixing sync and async endpoints."""
-        return super().add_group(rollout_group=rollout_group)
-
-    @endpoint
-    async def maybe_release_oldest_batch(self) -> None:
-        await super().maybe_release_oldest_batch()
+        return super().add_group(rollout_group_metadata=rollout_group_metadata)
 
     @endpoint
     async def sync_log_step(self, step: int) -> None:
@@ -94,7 +78,10 @@ class TrainingBatchBuilderActor(Actor, _TrainingBatchBuilderActorEndpoints, Trai
             num_prompts_per_train_step=2,
             **other_init_kwargs,  # see `_TrainingBatchBuilderActorEndpoints.__init__`
         )
-        await training_batch_builder.add_group.call_one(rollout_group=group0)  # -> (None, True)
-        await training_batch_builder.add_group.call_one(rollout_group=group1)  # -> (batch of MonarchRDMAMicrobatches, True)
-        training_batch_builder.maybe_release_oldest_batch.broadcast()  # once every trainer rank has read group1's batch
+        await training_batch_builder.add_group.call_one(
+            rollout_group_metadata=rollout_group_metadata_0
+        )  # -> (None, True)
+        await training_batch_builder.add_group.call_one(
+            rollout_group_metadata=rollout_group_metadata_1
+        )  # -> (TrainingBatchPlan, True)
     """

@@ -5,4 +5,4 @@
 # LICENSE file in the root directory of this source tree.
 
 """RL data movement between actors: the trainer's model state dict to the
-generators, and trainer microbatches and prompt image files over RDMA."""
+generators, and prompt image files over torch transport (`rdma_object.py`)."""
