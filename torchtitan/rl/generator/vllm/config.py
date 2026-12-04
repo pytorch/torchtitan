@@ -225,8 +225,11 @@ class SimpleCPUKVOffloadConfig:
                 # Save a block only when it nears eviction from the GPU cache, so CPU
                 # holds blocks the GPU is dropping instead of copies of blocks still
                 # on GPU. vLLM's eager mode (False) saves every full block as it is
-                # computed, which only helps when the GPU prefix cache is dropped
-                # without eviction; RL with KV offload never does that.
+                # computed. That only helps when the GPU prefix cache is cleared
+                # without eviction, which in RL happens only with
+                # Generator.Config.reset_kv_cache_on_model_state_dict_load=True
+                # (reset_prefix_cache on each weight load); VLLMEngine rejects that
+                # flag with KV offload.
                 "lazy_offload": True,
             },
         )
