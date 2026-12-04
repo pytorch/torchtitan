@@ -32,6 +32,7 @@ from torchtitan.rl.controller.work_buffer import (
 from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import RolloutGroup
+from torchtitan.rl.rollout.metrics import compute_rollout_metrics
 from torchtitan.rl.rollout.types import (
     Prompt,
     Rollout,
@@ -114,13 +115,16 @@ def test_greedy_training_sampling_raises() -> None:
 
 
 def test_rollout_loop_keeps_the_metrics_a_worker_sent_with_its_group() -> None:
-    """A rollout worker adds its own metrics to each training group (e.g. its event-loop lag).
-    The controller adds the rollout metrics next to them."""
+    """A rollout worker adds its own metrics to each training group (e.g. its event-loop lag),
+    and the controller keeps them."""
     work = SimpleNamespace(sample="prompt", group_id=7)
     claims = [work, None]
     finalized: list[RolloutGroup] = []
 
-    async def run_group_rollouts(*, group_id: int, **kwargs) -> RolloutGroup:
+    async def run_group_rollouts(
+        *, group_id: int, is_validation: bool, **kwargs
+    ) -> RolloutGroup:
+        assert not is_validation
         worker_metric = m.Metric("rollout_worker/event_loop_lag_ms", m.Max(5.0))
         return RolloutGroup(group_id=group_id, rollouts=[], metrics=[worker_metric])
 
@@ -136,7 +140,6 @@ def test_rollout_loop_keeps_the_metrics_a_worker_sent_with_its_group() -> None:
     )
     controller._sampling = SamplingConfig()
     controller._rollouter = SimpleNamespace(run_group_rollouts=run_group_rollouts)
-    controller.rollout_recorder = SimpleNamespace(record=lambda **kwargs: None)
     controller.generator_router = SimpleNamespace(
         release_groups=SimpleNamespace(call_one=AsyncMock())
     )
@@ -960,6 +963,46 @@ def test_no_window_takes_oldest_ready_group_past_a_stuck_head() -> None:
     asyncio.run(run())
 
 
+def _finalize_one_group_with_rollout_loop(run_group_rollouts) -> RolloutGroup:
+    """Run `_rollout_loop` on one admitted group and return the group it finalizes."""
+
+    async def run() -> RolloutGroup:
+        buffer = _buffer(capacity=1, window_size=None)
+        await _admit(buffer, 0)
+        controller = object.__new__(Controller)
+        controller.config = SimpleNamespace(
+            async_loop=SimpleNamespace(num_samples_per_prompt=1)
+        )
+        controller._sampling = SamplingConfig()
+        controller._rollouter = SimpleNamespace(run_group_rollouts=run_group_rollouts)
+        controller.generator_router = SimpleNamespace(
+            release_groups=SimpleNamespace(call_one=AsyncMock())
+        )
+        loop = asyncio.create_task(
+            controller._rollout_loop(
+                group_buffer=buffer, generate_fn=None, release_session_fn=None
+            )
+        )
+        group = await buffer.take_finalized()
+        await buffer.close()
+        await loop
+        return group
+
+    return asyncio.run(asyncio.wait_for(run(), timeout=10))
+
+
+def test_rollout_loop_turns_a_failed_group_into_one_failure_metric() -> None:
+    async def run_group_rollouts(**kwargs) -> RolloutGroup:
+        raise RuntimeError("scoring failed")
+
+    group = _finalize_one_group_with_rollout_loop(run_group_rollouts)
+
+    assert (group.group_id, group.rollouts) == (0, [])
+    assert m.MetricsProcessor._aggregate_metrics(group.metrics) == {
+        "rollout/group_failures/sum": 1.0
+    }
+
+
 async def _block_forever(*args, **kwargs) -> None:
     await asyncio.Event().wait()
 
@@ -1211,7 +1254,10 @@ def test_validation_renames_turn_metrics_and_uses_fresh_group_ids() -> None:
     """Validation prefixes its turns' metrics with `validation_` (`generator/x` -> `validation_generator/x`,
     `math_verify/x` -> `validation_math_verify/x`). Two validations never share a group id."""
 
-    async def run_group_rollouts(*, group_id: int, **kwargs) -> RolloutGroup:
+    async def run_group_rollouts(
+        *, group_id: int, is_validation: bool, **kwargs
+    ) -> RolloutGroup:
+        assert is_validation
         turn = RolloutTurn(
             rollout_id=RolloutTurnID(group_id=group_id, rollout_id=0, turn_id=0),
             prompt_prefix_len=0,
@@ -1232,7 +1278,8 @@ def test_validation_renames_turn_metrics_and_uses_fresh_group_ids() -> None:
             reward=0.0,
             turns=[turn],
         )
-        return RolloutGroup(group_id=group_id, rollouts=[rollout])
+        group = RolloutGroup(group_id=group_id, rollouts=[rollout])
+        return _finish_in_worker(group, is_validation=is_validation)
 
     controller = object.__new__(Controller)
     controller._validation_group_ids = itertools.count(start=-1, step=-1)
@@ -1263,6 +1310,17 @@ def test_validation_renames_turn_metrics_and_uses_fresh_group_ids() -> None:
     assert keys["validation_math_verify/timeouts/sum"] == 2.0
     assert "generator/queue_time_ms/mean" not in keys
     assert "math_verify/timeouts/sum" not in keys
+
+
+def _finish_in_worker(group: RolloutGroup, *, is_validation: bool) -> RolloutGroup:
+    """`group` with the rollout metrics the rollout worker adds (`run_and_record_group`)."""
+    group.metrics.extend(
+        compute_rollout_metrics(
+            prefix="validation" if is_validation else "rollout",
+            rollouts=group.rollouts,
+        )
+    )
+    return group
 
 
 def _scored_group(group_id: int, rewards: list[float | None]) -> RolloutGroup:
@@ -1310,13 +1368,11 @@ def test_validate_rolls_out_each_prompt_n_times(
     controller.generator_router = SimpleNamespace(
         release_groups=SimpleNamespace(call_one=AsyncMock())
     )
-    controller.rollout_recorder = SimpleNamespace(record=lambda **kwargs: None)
-    run_group_rollouts = AsyncMock(
-        side_effect=[
-            _scored_group(-(i + 1), group_rewards)
-            for i, group_rewards in enumerate(rewards)
-        ]
-    )
+    groups = [
+        _finish_in_worker(_scored_group(-(i + 1), group_rewards), is_validation=True)
+        for i, group_rewards in enumerate(rewards)
+    ]
+    run_group_rollouts = AsyncMock(side_effect=groups)
     controller._rollouter = SimpleNamespace(
         get_validation_samples=lambda steps: ["a", "b"],
         run_group_rollouts=run_group_rollouts,
@@ -1328,6 +1384,7 @@ def test_validate_rolls_out_each_prompt_n_times(
     assert [call.kwargs["group_size"] for call in calls] == [num_samples_per_prompt] * 2
     expected_sampling = SamplingConfig(temperature=1.0, seed=7, stop_token_ids=[1])
     assert [call.kwargs["sampling"] for call in calls] == [expected_sampling] * 2
+    assert [call.kwargs["is_validation"] for call in calls] == [True] * 2
     aggregated = m.MetricsProcessor._aggregate_metrics(metrics)
     assert aggregated["validation_reward/_mean"] == expected_mean
     best_of_key = f"validation_reward/best_of_{num_samples_per_prompt}/mean"
