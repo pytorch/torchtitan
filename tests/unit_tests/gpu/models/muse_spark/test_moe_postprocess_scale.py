@@ -14,7 +14,7 @@ from torchtitan.models.common.moe.moe import _ep_output_postprocess
 from torchtitan.models.muse_spark.model import MuseSparkRMSNormWithInputScale
 
 
-class TestMaskedOutputPostprocessScoreScale(unittest.TestCase):
+class TestEPOutputPostprocess(unittest.TestCase):
     def tearDown(self) -> None:
         LocalCompileConfig(regions=[]).apply()
         torch._dynamo.reset()
