@@ -19,6 +19,7 @@ from torchtitan.models.base.module import Module
 
 # T = local tokens, K = routes per token, N = T*K, D = model width.
 # R = routed rows on this rank, E = global experts, e = local experts.
+# A route pairs token t with top-k slot k. In router order, its index is r = t * K + k.
 
 
 @spmd.register_local_autograd_function
@@ -86,7 +87,7 @@ class LocalDispatchMetadata:
     """Metadata returned by LocalTokenDispatcher.dispatch() for use in combine()."""
 
     topk_scores_TK: torch.Tensor  # noqa: N815
-    # Expert-sorted row for route t * top_k + k.
+    # row_of_route_N[r] is the expert-sorted row for route r.
     row_of_route_N: torch.Tensor  # noqa: N815
 
 
@@ -148,7 +149,7 @@ class LocalTokenDispatcher(Module):
         topk_expert_ids_TK: torch.Tensor,
         routing_map_TE: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, LocalDispatchMetadata]:
-        """Reorder tokens by expert assignment for local expert computation.
+        """Reorder tokens by expert for local computation.
 
         Args:
             x_TD: ``(T, D)`` all input tokens
