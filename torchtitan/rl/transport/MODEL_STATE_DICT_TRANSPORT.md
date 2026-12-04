@@ -82,7 +82,8 @@ does not cover every element of a generator shard, or on `Partial` and uneven
    (`shared_rank_layouts`); each trainer rank allocates and registers its
    staging buffer (`register_trainer_source`); every generator rank registers
    its prefetch buffers, connects to every trainer rank and plans its reads
-   (`connect_generator`).
+   (`connect_generator`). Mooncake handshakes on the first read rather than in
+   `connect`, so the first pull includes the handshakes.
 2. Push: the trainer casts its shards and copies them into the staging buffer
    (`stage`), with no collectives.
 3. Pull: each generator rank issues its reads (`read`) and waits for them,
