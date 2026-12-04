@@ -81,7 +81,7 @@ def llama3_8b_activation_offload(seq_len: int | None = None) -> Trainer.Config:
     graph and NUMA binding: 8.4 GiB less peak memory at unchanged throughput.
     Without CUDA graphs or NUMA binding the copies compete with the CPU that
     launches kernels (2 x GB300: 8.5 GiB less, 5% lower throughput); see
-    torchtitan/distributed/ACTIVATION_OFFLOAD.md.
+    torchtitan/distributed/ACTIVATION_STORE.md.
     The last block stays on GPU: only the loss runs between its forward and its
     backward, so its copies could not overlap compute.
     """

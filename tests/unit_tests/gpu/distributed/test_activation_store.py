@@ -22,14 +22,14 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.elastic.utils.distributed import get_free_port
 from torch.distributed.fsdp import CPUOffloadPolicy, fully_shard
 from torch.testing._internal.two_tensor import TwoTensor
-
-from torchtitan.distributed.activation_offload import ActivationOffloader
 from torchtitan.distributed.activation_remat import (
     ActivationRematConfig,
     BlockRematOverride,
     DefaultActivationRematConfig,
     FullActivationRematConfig,
 )
+
+from torchtitan.distributed.activation_store import ActivationStore
 from torchtitan.models.base.module import Module, ModuleDict
 from torchtitan.models.common.linear import Linear
 from torchtitan.quantization._fsdp_tensor import _ShardedFSDPTensor
@@ -323,8 +323,8 @@ class _Model(Module):
         super().__init__()
         block_cls = block_cls or _Block
         self.layers = ModuleDict({str(i): block_cls() for i in range(_NUM_LAYERS)})
-        # The offloader ActivationRematConfig.apply installed (see _apply).
-        self.offloader: ActivationOffloader | None = None
+        # The store ActivationRematConfig.apply installed (see _apply).
+        self.store: ActivationStore | None = None
 
     def forward(self, x_TD: torch.Tensor) -> torch.Tensor:
         h_TD = x_TD
@@ -339,19 +339,19 @@ def _apply(
     **kwargs,
 ) -> None:
     """Run ``remat_config.apply`` on ``model`` and keep
-    the offloader it installs, if any, on ``model.offloader`` for the
+    the store it installs, if any, on ``model.store`` for the
     assertions: ``apply`` returns nothing, since its hooks keep it alive."""
-    init = ActivationOffloader.__init__
-    created: list[ActivationOffloader] = []
+    init = ActivationStore.__init__
+    created: list[ActivationStore] = []
 
-    def record(offloader, *args, **init_kwargs):
-        init(offloader, *args, **init_kwargs)
-        created.append(offloader)
+    def record(store, *args, **init_kwargs):
+        init(store, *args, **init_kwargs)
+        created.append(store)
 
-    with unittest.mock.patch.object(ActivationOffloader, "__init__", record):
+    with unittest.mock.patch.object(ActivationStore, "__init__", record):
         remat_config.apply(model, **kwargs)
     if created:
-        (model.offloader,) = created
+        (model.store,) = created
 
 
 _NUM_ENCODER_LAYERS = 3
@@ -451,7 +451,7 @@ class TestActivationOffload(unittest.TestCase):
     def _assert_bitwise_equal(self, remat_config: ActivationRematConfig) -> _Model:
         """Compare against the same remat policy without offloading."""
         baseline = _build(_without_offload(remat_config), self.reference)
-        self.assertIsNone(baseline.offloader)
+        self.assertIsNone(baseline.store)
         offloaded = _build(remat_config, self.reference)
         expected = _grads(baseline, self.inputs)
         actual = _grads(offloaded, self.inputs)
@@ -482,7 +482,7 @@ class TestActivationOffload(unittest.TestCase):
         for region, expected_by_region in expected.items():
             with self.subTest(offload_regions=[region]):
                 model = self._assert_bitwise_equal(_save_all([region]))
-                stats = _offloader(model).forward_stats
+                stats = _store(model).forward_stats
                 self.assertEqual(stats.offloaded_bytes_by_region, expected_by_region)
                 self.assertEqual(stats.still_resident_bytes, {})
 
@@ -507,27 +507,27 @@ class TestActivationOffload(unittest.TestCase):
         model(self.inputs[0].clone().requires_grad_(True)).square().mean().backward()
         # Each block keeps one (D,) storage, not a (T, D) view's worth.
         self.assertEqual(
-            _offloader(model).forward_stats.skipped_bytes["smaller than 1 MiB"],
+            _store(model).forward_stats.skipped_bytes["smaller than 1 MiB"],
             _NUM_LAYERS * _DIM * 4,
         )
 
     def test_encoder_blocks_chain_into_the_decoder(self):
         """An encoder's blocks, its last included, offload through the model
-        part's offloader, chained into the decoder blocks in run order."""
+        part's store, chained into the decoder blocks in run order."""
         reference = _EncoderDecoderModel()
         remat_config = _full_remat_offloading_inputs()
         baseline = _build_encoder_decoder(_without_offload(remat_config), reference)
         model = _build_encoder_decoder(remat_config, reference)
         freed = []
-        free_gpu_copies = ActivationOffloader._free_gpu_copies
+        free_gpu_copies = ActivationStore._free_gpu_copies
 
-        def record_free(offloader, group):
+        def record_free(store, group):
             freed.append(group.module_fqn)
-            free_gpu_copies(offloader, group)
+            free_gpu_copies(store, group)
 
         expected = _grads(baseline, self.inputs)
         with unittest.mock.patch.object(
-            ActivationOffloader, "_free_gpu_copies", record_free
+            ActivationStore, "_free_gpu_copies", record_free
         ):
             actual = _grads(model, self.inputs)
         for e, a in zip(expected, actual, strict=True):
@@ -536,7 +536,7 @@ class TestActivationOffload(unittest.TestCase):
         # is the model input) and every decoder block.
         activation_bytes = _NUM_TOKENS * _DIM * 4
         self.assertEqual(
-            _offloader(model).forward_stats.offloaded_bytes,
+            _store(model).forward_stats.offloaded_bytes,
             (_NUM_ENCODER_LAYERS - 1 + _NUM_LAYERS) * activation_bytes,
         )
         # The encoder's last group is freed by decoder block 0's forward.
@@ -552,7 +552,7 @@ class TestActivationOffload(unittest.TestCase):
         # the (D, D) weights would add 6 * _DIM * _DIM * 4 bytes.
         activation_bytes = _NUM_TOKENS * _DIM * 4
         self.assertEqual(
-            _offloader(model).forward_stats.offloaded_bytes,
+            _store(model).forward_stats.offloaded_bytes,
             (_NUM_LAYERS + _NUM_LAYERS - 1) * activation_bytes,
         )
 
@@ -560,7 +560,7 @@ class TestActivationOffload(unittest.TestCase):
         self.reference = _Model(_SubclassSaveBlock)
         model = self._assert_bitwise_equal(_save_all(["*"]))
         self.assertIn(
-            "not a plain CUDA tensor", _offloader(model).forward_stats.skipped_bytes
+            "not a plain CUDA tensor", _store(model).forward_stats.skipped_bytes
         )
 
     def test_storage_freed_elsewhere_raises(self):
@@ -582,9 +582,7 @@ class TestActivationOffload(unittest.TestCase):
         # Blocks 1, 3, 4 and 5: block 0's input is the model input, and
         # block 2 is overridden.
         input_bytes = _NUM_TOKENS * _DIM * 4
-        self.assertEqual(
-            _offloader(model).forward_stats.offloaded_bytes, 4 * input_bytes
-        )
+        self.assertEqual(_store(model).forward_stats.offloaded_bytes, 4 * input_bytes)
 
     def test_override_keeps_the_last_block_on_gpu(self):
         last_block = f"layers.{_NUM_LAYERS - 1}"
@@ -600,13 +598,13 @@ class TestActivationOffload(unittest.TestCase):
         # keeps the last block's on GPU.
         input_bytes = _NUM_TOKENS * _DIM * 4
         self.assertEqual(
-            _offloader(model).forward_stats.offloaded_bytes,
+            _store(model).forward_stats.offloaded_bytes,
             (_NUM_LAYERS - 2) * input_bytes,
         )
 
     def test_detects_in_place_updates_after_the_save(self):
         """Autograd does not check saves that saved-tensor hooks pack; the
-        offloader restores its in-place check for offloaded and kept saves."""
+        store restores its in-place check for offloaded and kept saves."""
         for name, remat_config in (
             ("offloaded block input", _full_remat_offloading_inputs()),
             (
@@ -634,12 +632,12 @@ class TestActivationOffload(unittest.TestCase):
         # backward reads tensors still on CPU.
         model = _build(_full_remat_offloading_inputs(), self.reference)
         with unittest.mock.patch.object(
-            ActivationOffloader, "_prefetch_on_grad"
+            ActivationStore, "_prefetch_on_grad"
         ), self.assertRaisesRegex(RuntimeError, "no reload trigger reloaded"):
             _grads(model, self.inputs[:1])
 
     def _forward_memory_saved(self, remat_config: ActivationRematConfig):
-        """Return (GPU bytes saved after forward, the offloader's forward stats)."""
+        """Return (GPU bytes saved after forward, the store's forward stats)."""
 
         def stashed_bytes(model: _Model) -> int:
             # Models from earlier tests sit in reference cycles (a wrapped
@@ -657,7 +655,7 @@ class TestActivationOffload(unittest.TestCase):
         baseline = _build(_without_offload(remat_config), self.reference)
         offloaded = _build(remat_config, self.reference)
         saved = stashed_bytes(baseline) - stashed_bytes(offloaded)
-        return saved, _offloader(offloaded).forward_stats
+        return saved, _store(offloaded).forward_stats
 
     @unittest.skipUnless(has_cuda_capability(8, 9), "FP8 storage needs SM89+")
     def test_float8_storage_matches_within_tolerance(self):
@@ -676,7 +674,7 @@ class TestActivationOffload(unittest.TestCase):
             with self.subTest(name):
                 model = _build(remat_config, self.reference)
                 actual[name] = _grads(model, self.inputs)
-                stats = _offloader(model).forward_stats
+                stats = _store(model).forward_stats
                 activation_bytes = _NUM_TOKENS * _DIM * 2
                 self.assertEqual(
                     stats.float8_bytes_by_region,
@@ -707,7 +705,7 @@ class TestActivationOffload(unittest.TestCase):
         )
         model = _build(remat_config, self.reference)
         actual = _grads(model, inputs)
-        self.assertIn("lse", _offloader(model).forward_stats.float8_bytes_by_region)
+        self.assertIn("lse", _store(model).forward_stats.float8_bytes_by_region)
         for e, a in zip(expected, actual, strict=True):
             self.assertLess(((a - e).norm() / e.norm()).item(), 0.05)
 
@@ -734,7 +732,7 @@ class TestActivationOffload(unittest.TestCase):
 
     def test_reports_offloads_that_stay_resident(self):
         self.reference = _Model(_InputRetainingBlock)
-        with self.assertLogs("torchtitan.distributed.activation_offload", "WARNING"):
+        with self.assertLogs("torchtitan.distributed.activation_store", "WARNING"):
             saved, stats = self._forward_memory_saved(_full_remat_offloading_inputs())
         self.assertGreater(stats.offloaded_bytes, 0)
         self.assertEqual(
@@ -806,7 +804,7 @@ class TestActivationOffload(unittest.TestCase):
             check_grads()
         # Blocks 1..5 offload one input each; the second microbatch reuses
         # the first one's buffers, in eager mode and in the graph alike.
-        pool = _offloader(model)._host_buffers._free
+        pool = _store(model)._host_buffers._free
         self.assertEqual(
             sum(len(buffers) for buffers in pool.values()), _NUM_LAYERS - 1
         )
@@ -823,17 +821,17 @@ class TestActivationOffload(unittest.TestCase):
                 _grads(baseline, inputs), _grads(model, inputs), strict=True
             ):
                 torch.testing.assert_close(a, e, rtol=0, atol=0)
-        pool = _offloader(model)._host_buffers._free
+        pool = _store(model)._host_buffers._free
         self.assertEqual(list(pool), [_NUM_TOKENS * _DIM * 4])
         # Blocks 1..5 offload one input each.
         self.assertEqual(len(pool[_NUM_TOKENS * _DIM * 4]), _NUM_LAYERS - 1)
 
     def test_reload_trigger_fires_after_later_tensor_hooks(self):
         """Each reload is queued after every tensor hook on the triggering
-        output, even one registered after the offloader's hooks, as FSDP2's
+        output, even one registered after the store's hooks, as FSDP2's
         pre-backward is: fully_shard runs after apply installs offloading."""
         model = _build(_full_remat_offloading_inputs(), self.reference)
-        offloader = _offloader(model)
+        store = _store(model)
         events = []
 
         def register_tensor_hook(block_id, module, args, output):
@@ -843,14 +841,14 @@ class TestActivationOffload(unittest.TestCase):
             block.register_forward_hook(
                 functools.partial(register_tensor_hook, int(block_id))
             )
-        reload_group = offloader._reload_group
+        reload_group = store._reload_group
 
         def record_reload(group):
             events.append(f"reload {group.module_fqn.removeprefix('layers.')}")
             reload_group(group)
 
         with unittest.mock.patch.object(
-            offloader, "_reload_group", side_effect=record_reload
+            store, "_reload_group", side_effect=record_reload
         ):
             _grads(model, self.inputs[:1])
         # Block i's output triggers the reload of group i - 1; the model
@@ -894,13 +892,13 @@ def _run_fsdp_cpu_offload_composition(rank: int, world_size: int, port: int) -> 
 
         expected = _grads(build(_without_offload(remat_config)), inputs)
         model = build(remat_config)
-        offloader = _offloader(model)
+        store = _store(model)
         # Record which streams the reload stream waits on.
         waited_on: list[torch.cuda.Stream] = []
         wait_stream = torch.cuda.Stream.wait_stream
 
         def recording_wait_stream(self, stream):
-            if self == offloader._reload_stream:
+            if self == store._reload_stream:
                 waited_on.append(stream)
             return wait_stream(self, stream)
 
@@ -915,7 +913,7 @@ def _run_fsdp_cpu_offload_composition(rank: int, world_size: int, port: int) -> 
         copy_in_stream = model.get_all_gather_copy_in_stream()
         assert waited_on.count(copy_in_stream) > 0
         assert waited_on.count(copy_in_stream) * 2 == len(waited_on)
-        assert offloader.forward_stats.offloaded_bytes > 0
+        assert store.forward_stats.offloaded_bytes > 0
     finally:
         dist.destroy_process_group()
 
@@ -963,7 +961,7 @@ def _run_fsdp_subclass_parameters(rank: int, world_size: int, port: int) -> None
         actual = _grads(model, inputs)
         for e, a in zip(expected, actual, strict=True):
             torch.testing.assert_close(a.to_local(), e.to_local(), rtol=0, atol=0)
-        assert _offloader(model).forward_stats.offloaded_bytes > 0
+        assert _store(model).forward_stats.offloaded_bytes > 0
     finally:
         dist.destroy_process_group()
 
@@ -984,12 +982,12 @@ class TestActivationOffloadWithFSDPSubclassParameters(unittest.TestCase):
 
 
 def _collect_garbage_before_capture() -> None:
-    """Free earlier tests' dead offloaders before a CUDA graph capture.
+    """Free earlier tests' dead stores before a CUDA graph capture.
 
-    Their pinned buffers sit in reference cycles (model -> hooks -> offloader
+    Their pinned buffers sit in reference cycles (model -> hooks -> store
     -> model) until the garbage collector runs. Freed during a capture, a
     pinned block last used on a stream that the capture joined (PyTorch hands
-    out side streams from a small pool, so a new offloader can reuse a dead
+    out side streams from a small pool, so a new store can reuse a dead
     one's) gets its reuse event recorded into the graph, and the next pinned
     allocation of that size fails with "CUDA error: invalid argument".
     torch.cuda.graph no longer collects garbage on entry by default.
@@ -997,10 +995,10 @@ def _collect_garbage_before_capture() -> None:
     gc.collect()
 
 
-def _offloader(model: _Model) -> ActivationOffloader:
-    offloader = model.offloader
-    assert offloader is not None, "no ActivationOffloader installed on the model"
-    return offloader
+def _store(model: _Model) -> ActivationStore:
+    store = model.store
+    assert store is not None, "no ActivationStore installed on the model"
+    return store
 
 
 if __name__ == "__main__":
