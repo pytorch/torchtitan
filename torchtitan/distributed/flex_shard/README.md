@@ -90,14 +90,16 @@ recipes.
 ## Triton local optimizer updates
 
 Enable Triton local momentum preparation, Newton-Schulz normalization, and
-parameter updates in the TorchTitan optimizer config:
+parameter updates on a constructed DistMuon optimizer before training:
 
 ```python
-DistMuon.Config(..., local_kernels="triton")
+optimizer._set_kernels("triton")
 ```
 
-The standalone FlexShard `DistMuon` constructor also accepts `local_kernels="triton"`.
-The default is PyTorch updates. The Triton path requires CUDA FP32 or BF16 storage.
+This private interface is experimental and may change. It works on both FlexShard
+DistMuon and TorchTitan's DistMuon wrapper. The default is PyTorch updates.
+The Triton path requires CUDA FP32 or BF16 storage. New shapes/strides incur JIT
+cost; small models can be slower, so benchmark on the intended workload.
 Norm reduction, NS matrix multiplications, writeback and redistribution retain their
 PyTorch implementations.
 

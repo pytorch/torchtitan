@@ -148,7 +148,7 @@ class TestDistMuon(DTensorTestBase):
         ):
             redistributed_fqn = "layers.0.redistributed"
             local_blocks_fqn = "layers.0.local_blocks"
-            return DistMuon(
+            optimizer = DistMuon(
                 [
                     {
                         "params": [redistributed, local_blocks],
@@ -184,8 +184,10 @@ class TestDistMuon(DTensorTestBase):
                 momentum=0.8,
                 nesterov=True,
                 ns_steps=ns_steps,
-                local_kernels=local_kernels,
             )
+            if local_kernels is not None:
+                optimizer._set_kernels(local_kernels)
+            return optimizer
 
         # Each rank owns 2 * 513 elements, exercising multiple blocks and a tail.
         num_columns = 513

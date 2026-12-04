@@ -230,10 +230,7 @@ class DistMuon(Optimizer):
         ns_steps: int = 5,
         adjust_lr_fn: str | None = None,
         ns_device: Literal["accelerator"] | None = None,
-        local_kernels: Literal["triton"] | None = None,
     ) -> None:
-        if local_kernels not in (None, "triton"):
-            raise ValueError(f"Unsupported local kernels: {local_kernels!r}")
         self._ns_device = self._resolve_ns_device(ns_device)
         self._momentum_kernel = None
         self._normalizer = None
@@ -258,15 +255,18 @@ class DistMuon(Optimizer):
             compute_sharding_by_fqn=compute_sharding_by_fqn,
             bucket_configs=bucket_configs,
         )
-        if local_kernels == "triton":
-            from .kernels.cuda.triton import muon
 
-            muon.check_supported(
-                p for group in self.param_groups for p in group["params"]
-            )
-            self._momentum_kernel = muon.momentum_
-            self._normalizer = muon.normalize_
-            self._update_kernel = muon.decay_and_update_
+    def _set_kernels(self, backend: Literal["triton"]) -> None:
+        """Select local kernels before training; this interface is experimental."""
+        if backend != "triton":
+            raise ValueError(f"Unsupported local kernels: {backend!r}")
+
+        from .kernels.cuda.triton import muon
+
+        muon.check_supported(p for group in self.param_groups for p in group["params"])
+        self._momentum_kernel = muon.momentum_
+        self._normalizer = muon.normalize_
+        self._update_kernel = muon.decay_and_update_
 
     @staticmethod
     def _resolve_ns_device(ns_device: str | None) -> torch.device | None:
