@@ -20,18 +20,18 @@ from torch.distributed.fsdp import (
 from torch.distributed.tensor import Shard
 
 from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
-from torchtitan.config.parallelism import FSDPSymmMemScope
 from torchtitan.distributed.fsdp_lifecycle import complete_fsdp_grouped_forward
 from torchtitan.distributed.parallelism_context import ParallelismContext
+from torchtitan.distributed.storage_sharding.protocol import SymmMemScope
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.linear import GroupedLinear
 from torchtitan.models.common.moe import MoE
 
 __all__ = [
-    "ShardingUnit",
+    "StorageShardingUnit",
     "apply_fsdp_to_multimodal_encoder",
     "decoder_prefetch_order",
-    "decoder_sharding_units",
+    "decoder_storage_sharding_units",
     "disable_fsdp_gradient_division",
     "enable_fsdp_symm_mem",
     "post_validate_fsdp_for_accelerator_graph",
@@ -102,8 +102,8 @@ def linear_param_shard_placements(
     return placements
 
 
-class ShardingUnit(NamedTuple):
-    """Modules that a ``StorageConfig`` shards together: one ``fully_shard``
+class StorageShardingUnit(NamedTuple):
+    """Modules that a ``StorageShardingConfig`` shards together: one ``fully_shard``
     call with FSDP2, or one bucket with FlexShard.
 
     ``placements`` holds every parameter whose placement isn't ``Shard(0)``,
@@ -117,7 +117,7 @@ class ShardingUnit(NamedTuple):
     routed_experts: nn.Module | None = None
 
 
-def decoder_sharding_units(
+def decoder_storage_sharding_units(
     model: "Decoder",
     *,
     dp_mesh: DeviceMesh,
@@ -125,7 +125,9 @@ def decoder_sharding_units(
     pp_enabled: bool,
     ep_degree: int = 1,
     edp_mesh: DeviceMesh | None = None,
-) -> tuple[ShardingUnit | None, ShardingUnit | None, list[ShardingUnit]]:
+) -> tuple[
+    StorageShardingUnit | None, StorageShardingUnit | None, list[StorageShardingUnit]
+]:
     """Return a decoder's sharding units as
     ``(embedding, norm_and_lm_head, blocks)``.
 
@@ -149,7 +151,7 @@ def decoder_sharding_units(
     if model.enable_weight_tying:
         # When weights are tied, tok_embeddings and output share the same parameter.
         # Group them together in one FSDP unit to avoid duplicate all-gathers.
-        embedding = ShardingUnit(
+        embedding = StorageShardingUnit(
             [
                 m
                 for m in (model.tok_embeddings, model.norm, model.lm_head)
@@ -160,11 +162,13 @@ def decoder_sharding_units(
         )
     else:
         if model.tok_embeddings is not None:
-            embedding = ShardingUnit([model.tok_embeddings], reshard_after_forward, {})
+            embedding = StorageShardingUnit(
+                [model.tok_embeddings], reshard_after_forward, {}
+            )
         # As an optimization, do not reshard_after_forward the last layers
         # by default since FSDP would prefetch them immediately.
         if model.norm is not None and model.lm_head is not None:
-            norm_and_lm_head = ShardingUnit(
+            norm_and_lm_head = StorageShardingUnit(
                 [model.norm, model.lm_head],
                 reshard_after_forward_policy == "always",
                 {},
@@ -203,7 +207,7 @@ def decoder_sharding_units(
                     )
                 )
         blocks.append(
-            ShardingUnit(
+            StorageShardingUnit(
                 [transformer_block],
                 reshard_after_forward,
                 placements,
@@ -300,7 +304,7 @@ def disable_fsdp_gradient_division(model: nn.Module) -> None:
             module.set_gradient_divide_factor(1.0)
 
 
-def enable_fsdp_symm_mem(model: nn.Module, scope: FSDPSymmMemScope) -> None:
+def enable_fsdp_symm_mem(model: nn.Module, scope: SymmMemScope) -> None:
     """Enable symmetric-memory communication for the FSDP modules ``scope`` selects."""
     if scope is None:
         return
@@ -316,7 +320,7 @@ def enable_fsdp_symm_mem(model: nn.Module, scope: FSDPSymmMemScope) -> None:
 def get_fsdp_reshard_after_forward_policy(
     reshard_after_forward_policy: str, pp_enabled: bool
 ) -> bool:
-    """Resolve fsdp_reshard_after_forward policy string to a boolean.
+    """Resolve a reshard_after_forward policy string to a boolean.
 
     Args:
         reshard_after_forward_policy: One of "always", "never", or "default".
@@ -415,19 +419,19 @@ def apply_fsdp_to_multimodal_encoder(
     sharding for the relatively small modality tower. Call before
     ``FullyShardConfig.apply_to_decoder`` so the encoder is already sharded.
 
-    ``cpu_offload`` must match the decoder's, ``parallelism.fsdp_enable_cpu_offloading``.
-    Under ``parallelism.fsdp_enable_cpu_offloading`` the trainer materializes the whole model
-    on CPU, so an encoder sharded without ``CPUOffloadPolicy`` keeps CPU
-    parameters while FSDP produces CUDA gradients for them, and backward dies with
-    "attempting to assign a gradient with device type 'cuda' to a tensor with
-    device type 'cpu'".
+    ``cpu_offload`` must match the decoder's,
+    ``parallelism.storage_sharding.enable_cpu_offloading``. Under it the trainer
+    materializes the whole model on CPU, so an encoder sharded without
+    ``CPUOffloadPolicy`` keeps CPU parameters while FSDP produces CUDA gradients
+    for them, and backward dies with "attempting to assign a gradient with device
+    type 'cuda' to a tensor with device type 'cpu'".
     """
     if unshard_in_current_stream:
         # The explicit prefetching chain in FullyShardConfig.apply_to_decoder does not
         # cover encoders, so their all-gathers would not overlap with compute.
         raise ValueError(
-            "parallelism.fsdp_unshard_in_current_stream is not supported for models "
-            "with multimodal encoders."
+            "parallelism.storage_sharding.unshard_in_current_stream is not supported "
+            "for models with multimodal encoders."
         )
     mp_policy = mixed_precision_policy(
         encoder, param_dtype=param_dtype, reduce_dtype=reduce_dtype

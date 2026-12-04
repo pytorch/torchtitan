@@ -19,7 +19,7 @@ from torch.distributed.fsdp import (
 from torch.distributed.tensor import Shard
 
 from torchtitan.config import PrecisionConfig
-from torchtitan.config.parallelism import FSDPSymmMemScope, ParallelismConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.activation_remat import ActivationRematConfig
 from torchtitan.distributed.fsdp import (
@@ -28,6 +28,7 @@ from torchtitan.distributed.fsdp import (
     get_fsdp_reshard_after_forward_policy,
 )
 from torchtitan.distributed.local_compile import LocalCompileConfig
+from torchtitan.distributed.storage_sharding import SymmMemScope
 
 
 logger = logging.getLogger(__name__)
@@ -135,6 +136,15 @@ def parallelize_hf_transformers(
         )
         logger.info("Un-tied embedding/lm_head weights for FSDP compatibility")
 
+    # Only MoE flavors build Titan MoE, so a dense model would leave EP unused.
+    # Check the config: under PP, model.layers holds only this stage's layers.
+    if parallelism.expert_parallel_degree > 1 and not model.model.config.is_moe:
+        raise ValueError(
+            "parallelism.expert_parallel_degree > 1 needs an MoE flavor "
+            f"(TitanMoeModelConfig), got {parallelism.expert_parallel_degree} "
+            "for a dense model."
+        )
+
     # 1. Build and swap Titan MoE (sets _sharding_config, does NOT parallelize)
     if any(getattr(b, "moe_enabled", False) for b in model.layers):
         from torchtitan.experiments.transformers_modeling_backend.moe_replacement import (
@@ -180,7 +190,7 @@ def parallelize_hf_transformers(
         parallelism=parallelism,
     )
 
-    if parallelism.fsdp_enable_cpu_offloading:
+    if parallelism.storage_sharding.enable_cpu_offloading:
         logger.info("Applied CPU Offloading to the model")
 
     if parallelism_context.cp_enabled:
@@ -208,7 +218,7 @@ def apply_fsdp(
     dp_mesh_dims: DataParallelMeshDims | None = None,
     edp_mesh_dims: DataParallelMeshDims | None = None,
     gradient_divide_factor: int | None = None,
-    symm_mem_scope: FSDPSymmMemScope = None,
+    symm_mem_scope: SymmMemScope = None,
 ):
     """Apply data parallelism (via FSDP2) to the model.
 
