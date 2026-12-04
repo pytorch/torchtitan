@@ -303,7 +303,7 @@ def rl_grpo_gpt_oss_debug_varlen_batch_invariant() -> Controller.Config:
         trainer_parallelism=trainer_parallelism,
         generator_parallelism=generator_parallelism,
         # HiMidLoLinear (router gates, the fp32 lm_head) does not run in batch-invariant mode.
-        transforms=[FullPrecisionLinearTransform()],
+        transforms=[FullPrecisionLinearTransform(param_dtype="bfloat16")],
     )
     # Local compile regions do not support batch-invariant mode.
     for model_config in (trainer_model, generator_model):
@@ -553,7 +553,7 @@ def rl_grpo_qwen3_moe_debug_varlen_batch_invariant(
         trainer_parallelism=trainer_parallelism,
         generator_parallelism=generator_parallelism,
         # HiMidLoLinear (router gates, the fp32 lm_head) does not run in batch-invariant mode.
-        transforms=[FullPrecisionLinearTransform()],
+        transforms=[FullPrecisionLinearTransform(param_dtype="bfloat16")],
     )
     # Local compile regions do not support batch-invariant mode.
     for model_config in (trainer_model, generator_model):
@@ -721,7 +721,7 @@ def rl_grpo_qwen3_5_debug_varlen_batch_invariant(
         trainer_parallelism=config.trainer.parallelism,
         generator_parallelism=config.generator.parallelism,
         # HiMidLoLinear (router gates, the fp32 lm_head) does not run in batch-invariant mode.
-        transforms=[FullPrecisionLinearTransform()],
+        transforms=[FullPrecisionLinearTransform(param_dtype="bfloat16")],
     )
     # Local compile regions do not support batch-invariant mode.
     for model_config in (config.trainer.model, config.generator.model):
@@ -856,7 +856,7 @@ def _set_kimi_k3_batch_invariant(config: Controller.Config) -> Controller.Config
         trainer_parallelism=config.trainer.parallelism,
         generator_parallelism=config.generator.parallelism,
         # HiMidLoLinear (router gates, the fp32 lm_head) does not run in batch-invariant mode.
-        transforms=[FullPrecisionLinearTransform()],
+        transforms=[FullPrecisionLinearTransform(param_dtype="bfloat16")],
     )
     return config
 

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 import spmd_types as spmd
 import torch
@@ -14,6 +15,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
+from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
 from torchtitan.models.base.module import Module
@@ -107,4 +109,26 @@ class VocabParallelEmbedding(nn.Embedding, Module):
         return out * mask.unsqueeze(-1).to(out.dtype)
 
 
-__all__ = ["VocabParallelEmbedding"]
+class CastOutputVocabParallelEmbedding(VocabParallelEmbedding):
+    """``VocabParallelEmbedding`` that casts its output to ``output_dtype``.
+
+    With weight tying the embedding table is the lm_head weight. A
+    ``FullPrecisionLinear`` lm_head keeps that weight in fp32 under mixed
+    precision, so a plain lookup would feed fp32 activations to layers that
+    compute in ``param_dtype``. Casting the looked-up rows gives the same values
+    as a lookup in a ``param_dtype`` table.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(VocabParallelEmbedding.Config):
+        output_dtype: Literal["bfloat16", "float32"]
+
+    def __init__(self, config: Config):
+        super().__init__(config)
+        self.output_dtype = TORCH_DTYPE_MAP[config.output_dtype]
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        return super().forward(input).to(self.output_dtype)
+
+
+__all__ = ["CastOutputVocabParallelEmbedding", "VocabParallelEmbedding"]

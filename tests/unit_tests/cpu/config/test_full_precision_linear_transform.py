@@ -32,7 +32,11 @@ def test_swaps_every_hi_mid_lo_linear():
 
     # Listed out of order: the fp32 lm_head must exist before it is swapped.
     model = transform_model_config_(
-        model, [FullPrecisionLinearTransform(), LMHeadFP32OutputTransform()]
+        model,
+        [
+            FullPrecisionLinearTransform(param_dtype="bfloat16"),
+            LMHeadFP32OutputTransform(),
+        ],
     )
 
     assert not list(model.traverse(HiMidLoLinear.Config))
@@ -54,6 +58,6 @@ def test_rejects_subclasses():
         soft_cap: float = 30.0
 
     with pytest.raises(ValueError, match="only converts a plain HiMidLoLinear.Config"):
-        FullPrecisionLinearTransform().transform(
+        FullPrecisionLinearTransform(param_dtype="bfloat16").transform(
             SubclassConfig(in_features=8, out_features=4)
         )

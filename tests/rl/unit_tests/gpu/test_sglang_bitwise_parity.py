@@ -732,7 +732,7 @@ def _debug_model_config(
     # HiMidLoLinear (router gates, the fp32 lm_head), which becomes FullPrecisionLinear.
     for model_config in (trainer_model, generator_model):
         model_config.local_compile.regions = []
-        FullPrecisionLinearTransform().transform(model_config)
+        FullPrecisionLinearTransform(param_dtype="bfloat16").transform(model_config)
     config.trainer = dataclasses.replace(
         config.trainer, model=trainer_model, parallelism=trainer_parallelism
     )
@@ -831,7 +831,7 @@ def _kimi_k3_debug_dp2_tp2_ep4_config() -> Controller.Config:
     # HiMidLoLinear (router gates, the fp32 lm_head), which becomes FullPrecisionLinear.
     for model_config in (trainer_model, generator_model):
         model_config.local_compile.regions = []
-        FullPrecisionLinearTransform().transform(model_config)
+        FullPrecisionLinearTransform(param_dtype="bfloat16").transform(model_config)
     config.trainer = dataclasses.replace(
         config.trainer, model=trainer_model, parallelism=trainer_parallelism
     )

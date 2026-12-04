@@ -198,6 +198,7 @@ def test_ep_off_built_moe_rejects_ep_gt1() -> None:
         validate_model_training_config(
             config.model,
             parallelism=ParallelismConfig(expert_parallel_degree=2),
+            precision=PrecisionConfig(),
             training=config.training,
             debug=config.debug,
             activation_remat=config.activation_remat,
@@ -220,6 +221,7 @@ def test_hf_moe_config_accepts_ep_gt1(tmp_path) -> None:
     validate_model_training_config(
         model_config,
         parallelism=ParallelismConfig(expert_parallel_degree=2),
+        precision=PrecisionConfig(),
         training=TrainingConfig(),
         debug=DebugConfig(),
         activation_remat=None,
@@ -246,6 +248,7 @@ def test_ep_dense_postprocess_under_routed_experts_passes() -> None:
     validate_model_training_config(
         config.model,
         parallelism=parallelism,
+        precision=PrecisionConfig(),
         training=config.training,
         debug=config.debug,
         activation_remat=config.activation_remat,
@@ -276,6 +279,7 @@ def test_ep_off_routed_experts_checked_as_dense() -> None:
         validate_model_training_config(
             config.model,
             parallelism=ParallelismConfig(tensor_parallel_degree=2),
+            precision=PrecisionConfig(),
             training=config.training,
             debug=config.debug,
             activation_remat=config.activation_remat,
