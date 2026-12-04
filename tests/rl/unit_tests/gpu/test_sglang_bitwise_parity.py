@@ -689,9 +689,9 @@ class TestSGLangBitwiseParityGDNHiCache(TestSGLangBitwiseParityGDN):
         admitted = []
         admit = self.engine._output_collector.admit
 
-        def record_admit(req, arrival_time):
+        def record_admit(req, arrival_time, **kwargs):
             admitted.append(req)
-            admit(req, arrival_time)
+            admit(req, arrival_time, **kwargs)
 
         self.engine._output_collector.admit = record_admit
         try:
