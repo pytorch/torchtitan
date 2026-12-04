@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -56,27 +57,36 @@ def test_spmd_typechecking_config_disables_local_compile() -> None:
     config.__post_init__()
 
 
-def test_integration_run_exports_test_output_dir(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("entrypoint", ["torchtitan.train", "torchtitan.rl.train"])
+@pytest.mark.parametrize("output_dir", ["worker's outputs", "./-runs"])
+def test_integration_run_exports_test_output_dir(
+    monkeypatch, entrypoint: str, output_dir: str
+) -> None:
+    captured_args = []
     captured_env = None
 
     def fake_run_cmd(cmd, timeout=None, env=None):
         nonlocal captured_env
+        captured_args.extend(shlex.split(cmd))
         captured_env = env
         return subprocess.CompletedProcess(cmd, 0, stdout="")
 
     monkeypatch.setattr("tests.integration_tests.run_tests._run_cmd", fake_run_cmd)
     test = IntegrationTestDefinition(
         configs=[llama3_debugmodel],
+        entrypoints=[entrypoint],
         test_name="output_dir_test",
         ngpu=1,
     )
 
-    run_single_test(test, str(tmp_path))
+    run_single_test(test, output_dir)
 
+    expected_output_dir = str(Path(output_dir) / "output_dir_test")
+    assert captured_args[-1] == f"--output-dir={expected_output_dir}"
     assert captured_env is not None
-    assert captured_env["TORCHTITAN_TEST_OUTPUT_DIR"] == str(
-        tmp_path / "output_dir_test"
-    )
+    assert captured_env["TORCHTITAN_TEST_OUTPUT_DIR"] == expected_output_dir
+    if entrypoint == "torchtitan.train":
+        assert captured_env["TORCH_TRACE"] == f"{expected_output_dir}/compile_trace"
 
 
 @pytest.mark.parametrize(
