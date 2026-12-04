@@ -16,15 +16,21 @@ import unittest
 import uuid
 from concurrent.futures import Future
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 import fsspec
+import pytest
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dist_checkpoint
 import torch.nn as nn
 from safetensors import safe_open
+from safetensors.torch import load_file
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
+    checkpoint_wrapper,
+)
 from torch.distributed.checkpoint.api import CheckpointException
 from torch.distributed.checkpoint.state_dict_saver import AsyncSaveResponse
 from torch.utils.data import DataLoader
@@ -33,6 +39,7 @@ from torchtitan.components.checkpointer.base import (
     BaseCheckpointManager,
     CheckpointStorage,
     DATALOADER,
+    export_state_dict,
     FilesystemCheckpointStorage,
     MODEL,
     ModelWrapper,
@@ -40,10 +47,14 @@ from torchtitan.components.checkpointer.base import (
     purge_thread,
 )
 from torchtitan.components.checkpointer.dcp import AsyncMode, CheckpointManager
+from torchtitan.components.checkpointer.torch_checkpointing import (
+    TorchCheckpointingManager,
+)
 from torchtitan.components.optim import EMA
 from torchtitan.config import CallableFunction
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import LoRATransform
+from torchtitan.models.deepseek_v3 import build_model_config as build_deepseek_v3_config
 from torchtitan.models.llama3 import MODEL_FLAVORS as LLAMA3_MODEL_FLAVORS
 from torchtitan.models.llama3.state_dict_adapter import Llama3StateDictAdapter
 from torchtitan.observability import structured_logger as sl
@@ -158,6 +169,74 @@ class DummyTrainerConfig:
             initial_load_path=None,
             initial_load_model_only=False,
         )
+
+
+@pytest.mark.parametrize("manager_cls", [CheckpointManager, TorchCheckpointingManager])
+def test_hf_final_save_preserves_expert_bias_dtype(
+    tmp_path: Path, manager_cls: type[BaseCheckpointManager]
+) -> None:
+    config = build_deepseek_v3_config(
+        "debugmodel", attn_backend="flex", seq_len=16, parallelism=ParallelismConfig()
+    )
+    config.layers = config.layers[:3]
+    for layer in config.layers[1:]:
+        layer.feed_forward.router.aux_loss = None
+    model = config.build()
+    model.init_states()
+    bias = model.layers["1"].feed_forward.expert_bias_E
+    bias.fill_(0.12345678)
+    # The shared buffer has two canonical keys, one under an AC wrapper.
+    model.layers["2"].feed_forward.expert_bias_E = bias
+    model.layers["1"] = checkpoint_wrapper(model.layers["1"])
+
+    manager = manager_cls.Config(
+        folder=str(tmp_path),
+        keep_latest_k=0,
+        last_save_model_only=True,
+        last_save_in_hf=True,
+        export_dtype="bfloat16",
+    ).build(
+        model_parts=[model],
+        optimizers=FakeOptimizersContainer(),
+        lr_schedulers=FakeLRSchedulersContainer(),
+        ema=None,
+        extra_states={},
+        sd_adapter=model.state_dict_adapter_cls(config, None),
+    )
+    try:
+        assert manager.save(curr_step=5, last_step=True)
+    finally:
+        manager.close()
+
+    exported = {
+        key: tensor
+        for shard in (tmp_path / "exports" / "step-5").glob("*.safetensors")
+        for key, tensor in load_file(shard).items()
+    }
+    expected_bias = torch.full(bias.shape, 0.12345678, dtype=torch.float32)
+    for layer in (1, 2):
+        torch.testing.assert_close(
+            exported[f"model.layers.{layer}.mlp.gate.e_score_correction_bias"],
+            expected_bias,
+            rtol=0,
+            atol=0,
+        )
+    torch.testing.assert_close(
+        exported["lm_head.weight"], model.lm_head.weight.bfloat16(), rtol=0, atol=0
+    )
+
+
+def test_hf_export_does_not_promote_float_buffers() -> None:
+    model = nn.Module()
+    buffer = torch.tensor([0.12345678], dtype=torch.bfloat16)
+    model.register_buffer("expert_bias_E", buffer)
+    exported = export_state_dict(
+        model.state_dict(),
+        dtype=torch.float32,
+        model_parts=[model],
+        preserve_buffer_dtype=True,
+    )
+    torch.testing.assert_close(exported["expert_bias_E"], buffer, rtol=0, atol=0)
 
 
 class TestCheckpointManager(unittest.TestCase):
@@ -834,8 +913,10 @@ class TestCheckpointManager(unittest.TestCase):
     ):
         mock_save.side_effect = self.fake_save
         mock_load.side_effect = self.fake_load
-        # Phase 1: save model weights only
+        # Phase 1: save model weights only, retaining the native dtype policy.
+        self.model_part.register_buffer("expert_bias_E", torch.tensor([0.12345678]))
         self.trainer_config.checkpointer.last_save_model_only = True
+        self.trainer_config.checkpointer.export_dtype = "bfloat16"
         manager1 = CheckpointManager(
             model_parts=self.model_parts,
             optimizers=self.optimizers,
@@ -849,6 +930,13 @@ class TestCheckpointManager(unittest.TestCase):
         manager1.save(curr_step=1, last_step=True)
         path1 = os.path.join(self.test_folder, "exports", "step-1")
         self.assertTrue(os.path.isdir(path1))
+        saved = torch.load(os.path.join(path1, "state_dict.pt"), weights_only=True)
+        torch.testing.assert_close(
+            saved["expert_bias_E"],
+            self.model_part.expert_bias_E.bfloat16(),
+            rtol=0,
+            atol=0,
+        )
         # Phase 2: initial load from the export
         cfg = self.trainer_config.checkpointer
         cfg.last_save_model_only = False
@@ -876,6 +964,10 @@ class TestCheckpointManager(unittest.TestCase):
         # New run checkpoints are saved under the configured output folder.
         step2_dir = os.path.join(self.test_folder, "new_checkpoints", "step-2")
         self.assertTrue(os.path.isdir(step2_dir))
+        saved = torch.load(os.path.join(step2_dir, "state_dict.pt"), weights_only=True)
+        torch.testing.assert_close(
+            saved["expert_bias_E"], self.model_part.expert_bias_E, rtol=0, atol=0
+        )
         manager2.initial_load_path = None
         r2 = manager2.load(step=2)
         self.assertTrue(r2)
