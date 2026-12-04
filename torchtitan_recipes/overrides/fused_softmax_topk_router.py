@@ -6,7 +6,9 @@
 
 from dataclasses import dataclass
 
+import spmd_types as spmd
 import torch
+import torch_remat as remat
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
@@ -22,9 +24,10 @@ __all__ = ["FusedSoftmaxTopKRouter", "fused_softmax_topk_router"]
 # T = tokens, E = experts, K = top-k slots, L = softmax reduction lanes,
 # N = elements of a tree sum.
 
-# PyTorch's CUDA softmax uses its warp-per-row kernel up to this row size in
-# FP32. The kernel below reproduces that kernel's reduction order.
-_MAX_NUM_EXPERTS = 2048
+# PyTorch's CUDA softmax backward uses its warp-per-row kernel up to this row
+# size in FP32 (the forward up to 2048). The kernels below reproduce those
+# kernels' reduction orders.
+_MAX_NUM_EXPERTS = 1024
 # The selection loop unrolls K times and the output ordering builds K x K tiles,
 # so K stays at the largest value the GPU test covers. (PyTorch reduces up to 64
 # scores with one tree over at most 32 threads, which the kernel reproduces.)
@@ -42,6 +45,7 @@ def _tree_sum(v_TN, BLOCK_T: tl.constexpr, N: tl.constexpr, LOG2_N: tl.constexpr
 def _softmax_topk_kernel(
     gate_ptr,
     expert_bias_ptr,
+    probs_ptr,
     scores_ptr,
     expert_ids_ptr,
     routing_map_ptr,
@@ -58,6 +62,7 @@ def _softmax_topk_kernel(
     BLOCK_T: tl.constexpr,
     ROUTE_NORM: tl.constexpr,
     HAS_EXPERT_BIAS: tl.constexpr,
+    STORE_PROBS: tl.constexpr,
 ):
     rows_T = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     row_valid_T = rows_T < num_tokens
@@ -90,6 +95,12 @@ def _softmax_topk_kernel(
         other=float("-inf"),
     )
     probs_TE = tl.math.div_rn(libdevice.exp(x_TE - max_T[:, None]), sum_T[:, None])
+    if STORE_PROBS:
+        tl.store(
+            probs_ptr + rows_T[:, None] * E + cols_E[None, :],
+            probs_TE,
+            mask=row_valid_T[:, None] & col_valid_E[None, :],
+        )
     if HAS_EXPERT_BIAS:
         choice_TE = (
             probs_TE + tl.load(expert_bias_ptr + cols_E, mask=col_valid_E)[None, :]
@@ -158,11 +169,278 @@ def _softmax_topk_kernel(
     )
 
 
-class FusedSoftmaxTopKRouter(TokenChoiceTopKRouter):
-    """Inference-only ``TokenChoiceTopKRouter`` with a softmax score.
+@triton.jit
+def _grad_probs_slice(
+    grad_probs_ptr,
+    rows_T,
+    cols_L,
+    mask_TL,
+    expert_ids_TK,
+    grad_scores_TK,
+    E: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    L: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    HAS_GRAD_PROBS: tl.constexpr,
+):
+    slots_K = tl.arange(0, BLOCK_K)
+    scattered_TL = tl.zeros((BLOCK_T, L), tl.float32)
+    for k in tl.static_range(K):
+        is_slot_K = slots_K[None, :] == k
+        expert_id_T = tl.sum(tl.where(is_slot_K, expert_ids_TK, 0), axis=1)
+        grad_T = tl.sum(tl.where(is_slot_K, grad_scores_TK, 0.0), axis=1)
+        scattered_TL = tl.where(
+            cols_L[None, :] == expert_id_T[:, None], grad_T[:, None], scattered_TL
+        )
+    if HAS_GRAD_PROBS:
+        scattered_TL = (
+            tl.load(
+                grad_probs_ptr + rows_T[:, None] * E + cols_L[None, :],
+                mask=mask_TL,
+                other=0.0,
+            )
+            + scattered_TL
+        )
+    return scattered_TL
 
-    Runs everything after the gate projection in one kernel and returns the
-    stock router's outputs bitwise.
+
+@triton.jit
+def _softmax_topk_backward_kernel(
+    probs_ptr,
+    expert_ids_ptr,
+    grad_scores_ptr,
+    grad_probs_ptr,
+    grad_gate_ptr,
+    num_tokens,
+    route_norm_epsilon,
+    route_scale,
+    E: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+    L: tl.constexpr,
+    LOG2_L: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    LOG2_BLOCK_K: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    ROUTE_NORM: tl.constexpr,
+    HAS_GRAD_PROBS: tl.constexpr,
+):
+    rows_T = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
+    row_valid_T = rows_T < num_tokens
+    slots_K = tl.arange(0, BLOCK_K)
+    slot_valid_K = slots_K < K
+    mask_TK = row_valid_T[:, None] & slot_valid_K[None, :]
+    offsets_TK = rows_T[:, None] * K + slots_K[None, :]
+    expert_ids_TK = tl.load(expert_ids_ptr + offsets_TK, mask=mask_TK, other=0)
+    grad_scores_TK = (
+        tl.load(grad_scores_ptr + offsets_TK, mask=mask_TK, other=0.0) * route_scale
+    )
+    if ROUTE_NORM:
+        scores_TK = tl.load(
+            probs_ptr + rows_T[:, None] * E + expert_ids_TK, mask=mask_TK, other=0.0
+        )
+        denominator_T1 = (
+            _tree_sum(scores_TK, BLOCK_T, BLOCK_K, LOG2_BLOCK_K) + route_norm_epsilon
+        )[:, None]
+        grad_denominator_TK = -grad_scores_TK * tl.math.div_rn(
+            tl.math.div_rn(scores_TK, denominator_T1), denominator_T1
+        )
+        grad_denominator_T = _tree_sum(
+            tl.where(slot_valid_K[None, :], grad_denominator_TK, 0.0),
+            BLOCK_T,
+            BLOCK_K,
+            LOG2_BLOCK_K,
+        )
+        grad_scores_TK = (
+            tl.math.div_rn(grad_scores_TK, denominator_T1) + grad_denominator_T[:, None]
+        )
+
+    lanes_L = tl.arange(0, L)
+    lane_sum_TL = tl.zeros((BLOCK_T, L), tl.float32)
+    for it in tl.static_range(BLOCK_E // L):
+        cols_L = it * L + lanes_L
+        mask_TL = row_valid_T[:, None] & (cols_L < E)[None, :]
+        probs_TL = tl.load(
+            probs_ptr + rows_T[:, None] * E + cols_L[None, :], mask=mask_TL, other=0.0
+        )
+        grad_probs_TL = _grad_probs_slice(
+            grad_probs_ptr,
+            rows_T,
+            cols_L,
+            mask_TL,
+            expert_ids_TK,
+            grad_scores_TK,
+            E,
+            K,
+            BLOCK_T,
+            L,
+            BLOCK_K,
+            HAS_GRAD_PROBS,
+        )
+        lane_sum_TL = lane_sum_TL + grad_probs_TL * probs_TL
+    sum_T1 = _tree_sum(lane_sum_TL, BLOCK_T, L, LOG2_L)[:, None]
+    for it in tl.static_range(BLOCK_E // L):
+        cols_L = it * L + lanes_L
+        mask_TL = row_valid_T[:, None] & (cols_L < E)[None, :]
+        probs_TL = tl.load(
+            probs_ptr + rows_T[:, None] * E + cols_L[None, :], mask=mask_TL, other=0.0
+        )
+        grad_probs_TL = _grad_probs_slice(
+            grad_probs_ptr,
+            rows_T,
+            cols_L,
+            mask_TL,
+            expert_ids_TK,
+            grad_scores_TK,
+            E,
+            K,
+            BLOCK_T,
+            L,
+            BLOCK_K,
+            HAS_GRAD_PROBS,
+        )
+        tl.store(
+            grad_gate_ptr + rows_T[:, None] * E + cols_L[None, :],
+            tl.fma(-probs_TL, sum_T1, grad_probs_TL * probs_TL),
+            mask=mask_TL,
+        )
+
+
+def _block_sizes(num_tokens: int, num_experts: int, top_k: int) -> dict[str, int]:
+    block_e = triton.next_power_of_2(num_experts)
+    lanes = min(32, block_e)
+    block_k = triton.next_power_of_2(top_k)
+    return {
+        "BLOCK_E": block_e,
+        "L": lanes,
+        "LOG2_L": lanes.bit_length() - 1,
+        "BLOCK_K": block_k,
+        "LOG2_BLOCK_K": block_k.bit_length() - 1,
+        "BLOCK_T": 1 if num_tokens <= 1024 else 4,
+    }
+
+
+def _softmax_topk(
+    gate_TE: torch.Tensor,
+    expert_bias_E: torch.Tensor | None,
+    *,
+    top_k: int,
+    route_norm: bool,
+    route_norm_epsilon: float,
+    route_scale: float,
+    store_probs: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]:
+    assert gate_TE.dtype == torch.float32 and gate_TE.is_contiguous()
+    assert expert_bias_E is None or (
+        expert_bias_E.dtype == torch.float32 and expert_bias_E.is_contiguous()
+    )
+    num_tokens, num_experts = gate_TE.shape
+    probs_TE = torch.empty_like(gate_TE) if store_probs else None
+    scores_TK = gate_TE.new_empty((num_tokens, top_k))
+    expert_ids_TK = gate_TE.new_empty((num_tokens, top_k), dtype=torch.int64)
+    routing_map_TE = gate_TE.new_empty((num_tokens, num_experts), dtype=torch.bool)
+    block_sizes = _block_sizes(num_tokens, num_experts, top_k)
+    grid = (triton.cdiv(num_tokens, block_sizes["BLOCK_T"]),)
+    _softmax_topk_kernel[grid](
+        gate_TE,
+        expert_bias_E,
+        probs_TE,
+        scores_TK,
+        expert_ids_TK,
+        routing_map_TE,
+        num_tokens,
+        route_norm_epsilon,
+        route_scale,
+        E=num_experts,
+        K=top_k,
+        **block_sizes,
+        ROUTE_NORM=route_norm,
+        HAS_EXPERT_BIAS=expert_bias_E is not None,
+        STORE_PROBS=store_probs,
+        num_warps=4,
+        enable_fp_fusion=False,
+    )
+    return probs_TE, scores_TK, expert_ids_TK, routing_map_TE
+
+
+class _SoftmaxTopK(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        gate_TE: torch.Tensor,
+        expert_bias_E: torch.Tensor | None,
+        top_k: int,
+        route_norm: bool,
+        route_norm_epsilon: float,
+        route_scale: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        probs_TE, scores_TK, expert_ids_TK, routing_map_TE = _softmax_topk(
+            gate_TE,
+            expert_bias_E,
+            top_k=top_k,
+            route_norm=route_norm,
+            route_norm_epsilon=route_norm_epsilon,
+            route_scale=route_scale,
+            store_probs=True,
+        )
+        assert probs_TE is not None
+        ctx.save_for_backward(probs_TE, expert_ids_TK)
+        ctx.mark_non_differentiable(expert_ids_TK, routing_map_TE)
+        ctx.set_materialize_grads(False)
+        ctx.top_k = top_k
+        ctx.route_norm = route_norm
+        ctx.route_norm_epsilon = route_norm_epsilon
+        ctx.route_scale = route_scale
+        return probs_TE, scores_TK, expert_ids_TK, routing_map_TE
+
+    @staticmethod
+    def backward(
+        ctx,
+        grad_probs_TE: torch.Tensor | None,
+        grad_scores_TK: torch.Tensor | None,
+        grad_expert_ids_TK: None,
+        grad_routing_map_TE: None,
+    ) -> tuple[torch.Tensor | None, None, None, None, None, None]:
+        del grad_expert_ids_TK, grad_routing_map_TE
+        if grad_probs_TE is None and grad_scores_TK is None:
+            return None, None, None, None, None, None
+        probs_TE, expert_ids_TK = ctx.saved_tensors
+        if grad_scores_TK is None:
+            grad_scores_TK = probs_TE.new_zeros(expert_ids_TK.shape)
+        num_tokens, num_experts = probs_TE.shape
+        grad_gate_TE = torch.empty_like(probs_TE)
+        block_sizes = _block_sizes(num_tokens, num_experts, ctx.top_k)
+        grid = (triton.cdiv(num_tokens, block_sizes["BLOCK_T"]),)
+        _softmax_topk_backward_kernel[grid](
+            probs_TE,
+            expert_ids_TK,
+            grad_scores_TK.contiguous(),
+            None if grad_probs_TE is None else grad_probs_TE.contiguous(),
+            grad_gate_TE,
+            num_tokens,
+            ctx.route_norm_epsilon,
+            ctx.route_scale,
+            E=num_experts,
+            K=ctx.top_k,
+            **block_sizes,
+            ROUTE_NORM=ctx.route_norm,
+            HAS_GRAD_PROBS=grad_probs_TE is not None,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+        return grad_gate_TE, None, None, None, None, None
+
+
+spmd.register_local_autograd_function(_SoftmaxTopK)
+
+
+class FusedSoftmaxTopKRouter(TokenChoiceTopKRouter):
+    """``TokenChoiceTopKRouter`` with a softmax score, fused after the gate GEMM.
+
+    One kernel runs everything after the gate projection forward, and one runs
+    its backward. Outputs and gate-projection gradients equal the stock
+    router's bitwise.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -205,54 +483,57 @@ class FusedSoftmaxTopKRouter(TokenChoiceTopKRouter):
         aux_loss_denominator: torch.Tensor | None = None,
         **router_kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        del padding_mask_T, aux_loss_denominator, router_kwargs
-        if self.training or torch.is_grad_enabled():
-            raise RuntimeError("FusedSoftmaxTopKRouter is inference-only")
+        del router_kwargs
         gate_TE = self.gate(x_TD)
-        assert gate_TE.dtype == torch.float32 and gate_TE.is_contiguous()
-        assert expert_bias_E is None or (
-            expert_bias_E.dtype == torch.float32 and expert_bias_E.is_contiguous()
-        )
-        num_tokens, num_experts = gate_TE.shape
-        scores_TK = gate_TE.new_empty((num_tokens, self.top_k))
-        expert_ids_TK = gate_TE.new_empty((num_tokens, self.top_k), dtype=torch.int64)
-        routing_map_TE = gate_TE.new_empty((num_tokens, num_experts), dtype=torch.bool)
-        block_e = triton.next_power_of_2(num_experts)
-        lanes = min(32, block_e)
-        block_k = triton.next_power_of_2(self.top_k)
-        block_t = 1 if num_tokens <= 1024 else 4
-        _softmax_topk_kernel[(triton.cdiv(num_tokens, block_t),)](
+        remat.recompute_needs_tensor(gate_TE)
+        if not (self.training or torch.is_grad_enabled()):
+            _, topk_scores_TK, topk_expert_ids_TK, routing_map_TE = _softmax_topk(
+                gate_TE,
+                expert_bias_E,
+                top_k=self.top_k,
+                route_norm=self.route_norm,
+                route_norm_epsilon=self.route_norm_epsilon,
+                route_scale=self.route_scale,
+                store_probs=False,
+            )
+            return topk_scores_TK, topk_expert_ids_TK, routing_map_TE
+        outputs = _SoftmaxTopK.apply(
             gate_TE,
             expert_bias_E,
-            scores_TK,
-            expert_ids_TK,
-            routing_map_TE,
-            num_tokens,
+            self.top_k,
+            self.route_norm,
             self.route_norm_epsilon,
             self.route_scale,
-            E=num_experts,
-            K=self.top_k,
-            BLOCK_E=block_e,
-            L=lanes,
-            LOG2_L=lanes.bit_length() - 1,
-            BLOCK_K=block_k,
-            LOG2_BLOCK_K=block_k.bit_length() - 1,
-            BLOCK_T=block_t,
-            ROUTE_NORM=self.route_norm,
-            HAS_EXPERT_BIAS=expert_bias_E is not None,
-            num_warps=4,
-            enable_fp_fusion=False,
         )
-        return scores_TK, expert_ids_TK, routing_map_TE
+        scores_TE, topk_scores_TK, topk_expert_ids_TK, routing_map_TE = outputs
+        if self.training:
+            masked_routing_map_TE = (
+                routing_map_TE
+                if padding_mask_T is None
+                else routing_map_TE & ~padding_mask_T.unsqueeze(-1)
+            )
+            if not remat.is_recomputing():
+                with torch.no_grad():
+                    self.tokens_per_expert_E.add_(masked_routing_map_TE.sum(dim=0))
+            if self.aux_loss is not None:
+                if aux_loss_denominator is None:
+                    raise ValueError("An auxiliary-loss denominator is required.")
+                topk_scores_TK = self.aux_loss(
+                    scores_TE,
+                    masked_routing_map_TE,
+                    carrier=topk_scores_TK,
+                    padding_mask_T=padding_mask_T,
+                    denominator=aux_loss_denominator,
+                )
+        return topk_scores_TK, topk_expert_ids_TK, routing_map_TE
 
 
 @override(
     target=TokenChoiceTopKRouter.Config,
     exact=True,
-    fqns=["generator.model.*"],
     description=(
-        "Run the RL generator's softmax top-k router after the gate GEMM as one "
-        "Triton kernel, bitwise equal to the stock router."
+        "Run the softmax top-k router after the gate GEMM as one Triton kernel "
+        "forward and one backward, bitwise equal to the stock router."
     ),
 )
 def fused_softmax_topk_router(
