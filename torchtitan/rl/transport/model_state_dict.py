@@ -22,8 +22,9 @@ from typing import Any, Literal, NamedTuple
 import torch
 
 # TODO: torch.distributed._transport, torch.cuda._pin_memory_utils,
-# torch.distributed.tensor._utils and placement_types._StridedShard are private
-# upstream APIs; switch to public ones once they exist (no upstream issue yet).
+# torch.distributed.tensor._utils, placement_types._StridedShard and DTensor's
+# constructor are private upstream APIs; switch to public ones once they exist
+# (no upstream issue yet).
 import torch.cuda._pin_memory_utils as pin_memory_utils
 from torch.distributed._transport import new_transport, wait_all
 from torch.distributed.tensor import DTensor, Partial
@@ -32,7 +33,8 @@ from torch.distributed.tensor.placement_types import _StridedShard
 
 from torchtitan.config import Configurable
 
-# Byte alignment of each staged piece, so it can be viewed as any dtype.
+# Byte alignment of each staged piece and prefetch buffer, so it can be viewed as
+# any dtype.
 _ALIGNMENT = 16
 
 # Allowance on top of a rank's transfer time, for connection setup and scheduling.
@@ -119,18 +121,53 @@ def _pinned_buffer(nbytes: int) -> torch.Tensor:
     """A pinned CPU byte buffer, pageable without an accelerator."""
     if not torch.cuda.is_available():
         return torch.empty(
-            nbytes, dtype=torch.uint8, pin_memory=torch.accelerator.is_available()
+            nbytes,
+            dtype=torch.uint8,
+            device="cpu",
+            pin_memory=torch.accelerator.is_available(),
         )
     # TODO: switch to a device-agnostic API once one exists. Unlike
     # pin_memory=True, this does not round the buffer up to a power of two.
-    buffer = torch.empty(nbytes, dtype=torch.uint8)
+    buffer = torch.empty(nbytes, dtype=torch.uint8, device="cpu")
     pin_memory_utils.pin_memory(buffer.data_ptr(), buffer.nbytes)
-    weakref.finalize(buffer, pin_memory_utils.unpin_memory, buffer.data_ptr())
+    # On the storage, not the tensor: views of the buffer can outlive it.
+    weakref.finalize(
+        buffer.untyped_storage(), pin_memory_utils.unpin_memory, buffer.data_ptr()
+    )
     return buffer
 
 
 def _local(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.to_local() if isinstance(tensor, DTensor) else tensor
+
+
+def prefetch_buffers(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Uninitialized pinned CPU tensors shaped like ``state_dict``'s local tensors, for a
+    generator rank's prefetches to fill. A DTensor's buffer is a DTensor with its spec.
+
+    They are views of one pinned buffer, which ``connect_generator`` registers once:
+    registering hundreds of keys one by one can take tens of seconds on some backends
+    (Mooncake).
+    """
+    locals_ = {key: _local(tensor) for key, tensor in state_dict.items()}
+    offsets = {}
+    nbytes = 0
+    for key, local in locals_.items():
+        offsets[key] = nbytes
+        nbytes += -(-local.nbytes // _ALIGNMENT) * _ALIGNMENT
+    buffer = _pinned_buffer(max(nbytes, 1))
+    buffers = {}
+    for key, tensor in state_dict.items():
+        local = locals_[key]
+        start = offsets[key]
+        view = buffer[start : start + local.nbytes].view(local.dtype).view(local.shape)
+        # Not DTensor.from_local: it moves the local tensor to the mesh's device.
+        buffers[key] = (
+            DTensor(view, tensor._spec, requires_grad=False)
+            if isinstance(tensor, DTensor)
+            else view
+        )
+    return buffers
 
 
 def shard_layout(state_dict: dict[str, torch.Tensor]) -> dict[str, TensorShard]:
@@ -439,13 +476,27 @@ class ModelStateDictTransport(Configurable):
         rank and plan the reads.
 
         Args:
-            prefetched_model_state_dict: The buffers ``read`` fills, whose
-                ``shard_layout`` the trainer staged for. Packed keys hold
-                their pieces out of place; load them with ``copy_prefetched_``.
+            prefetched_model_state_dict: The buffers ``read`` fills, from
+                ``prefetch_buffers``, whose ``shard_layout`` the trainer staged
+                for. Packed keys hold their pieces out of place; load them with
+                ``copy_prefetched_``.
             sources: Every trainer rank's ``register_trainer_source`` result.
             rank: This rank within its generator.
             generator_index: Index of this rank's generator.
+
+        Raises:
+            ValueError: if the buffers are not views of one storage, or if the
+                trainer does not cover a shard exactly once.
         """
+        locals_ = {
+            key: _local(tensor).view(-1)
+            for key, tensor in prefetched_model_state_dict.items()
+        }
+        if len({local.untyped_storage().data_ptr() for local in locals_.values()}) > 1:
+            raise ValueError(
+                "prefetched_model_state_dict must be views of one storage, as "
+                "prefetch_buffers makes them"
+            )
         reads, packed = _plan_reads(
             sources,
             shard_layout(prefetched_model_state_dict),
@@ -454,22 +505,24 @@ class ModelStateDictTransport(Configurable):
         )
         for source in sources:
             self._transport.connect(source.url)
-        locals_ = {
-            key: _local(tensor).view(-1)
-            for key, tensor in prefetched_model_state_dict.items()
-        }
-        # Only keys with reads: backends reject registering empty tensors.
-        memories = {
-            key: self._transport.register_memory(locals_[key])
-            for key in {r.key for r in reads}
-        }
-        self._reads = [
-            (
-                memories[r.key].to_mutable_view(r.local_byte_offset, r.nbytes),
-                sources[r.source].remote_buffer.slice(r.byte_offset, r.nbytes),
+        self._reads = []
+        if reads:
+            storage = locals_[reads[0].key].untyped_storage()
+            memory = self._transport.register_memory(
+                torch.empty(0, dtype=torch.uint8, device=storage.device).set_(storage)
             )
-            for r in reads
-        ]
+            self._reads = [
+                (
+                    memory.to_mutable_view(
+                        locals_[r.key].data_ptr()
+                        - storage.data_ptr()
+                        + r.local_byte_offset,
+                        r.nbytes,
+                    ),
+                    sources[r.source].remote_buffer.slice(r.byte_offset, r.nbytes),
+                )
+                for r in reads
+            ]
         self._prefetched = prefetched_model_state_dict
         self._packed = {
             key: [
