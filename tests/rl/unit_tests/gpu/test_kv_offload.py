@@ -18,6 +18,10 @@ import pytest
 import torch
 
 
+# GPU KV cache blocks per generator; filler requests cycle through all of them.
+_NUM_GPU_BLOCKS = 32
+
+
 def _free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -84,15 +88,15 @@ def _generator_worker(
         model.local_compile.regions = []
         engine = VLLMEngine.Config(
             cuda_graph=VLLMCudaGraphConfig(mode="NONE"),
-            # Eager: every block is in the CPU cache when the test clears the GPU one.
-            kv_offload=SimpleCPUKVOffloadConfig(
-                cpu_bytes_per_rank=1 << 30, lazy_offload=False
-            ),
+            kv_offload=SimpleCPUKVOffloadConfig(cpu_bytes_per_rank=1 << 30),
             session_kv_holder=(VLLMSessionKVHolder.Config() if hold_sessions else None),
             # Pre-SM90 engines already select 256-token blocks. Exercise that
             # granularity on newer GPUs too, without overriding an owned arg.
             extra_engine_args={
                 "async_scheduling": async_scheduling,
+                # A small GPU cache, so filler requests can evict a prompt from it:
+                # lazy offload saves a block only when it nears eviction.
+                "num_gpu_blocks_override": _NUM_GPU_BLOCKS,
                 **(
                     {
                         "prefix_match_unit": prefix_match_unit,
@@ -159,6 +163,39 @@ def _generator_worker(
         results.put(
             ("ready", (block_size, str(torch.cuda.get_device_properties(rank).uuid)))
         )
+        num_fillers = 0
+
+        def evict_gpu_prefix_cache():
+            """Run filler requests through the whole GPU cache, so every cached
+            block is evicted and lazily saved to CPU first."""
+            nonlocal num_fillers
+            filler_len = min(1024, max_model_len - 2)
+            num_requests = _NUM_GPU_BLOCKS * block_size // filler_len + 2
+            for _ in range(num_requests):
+                num_fillers += 1
+                filler = EngineRequest(
+                    request_id=f"filler-{num_fillers}-dp{rank // tp}",
+                    # A distinct first token per filler, so fillers share no cache
+                    # blocks with each other or with the test prompts.
+                    prompt=Prompt(
+                        token_ids=[1000 + num_fillers % 900] + [1999] * (filler_len - 1)
+                    ),
+                    sampling=SamplingConfig(temperature=0.0, max_tokens=1, seed=42),
+                    group_id=1,
+                    routing_session_id="filler",
+                    arrival_time=time.time(),
+                )
+                filler.min_policy_version = loaded_version
+                assert engine.add_requests([filler]) == []
+                deadline = time.monotonic() + 60
+                while engine.has_unfinished_requests():
+                    assert time.monotonic() < deadline, "filler failed to drain"
+                    engine.step()
+                if engine._session_kv_holder is not None:
+                    # Fillers must not stay pinned on GPU as a held session.
+                    engine._session_kv_holder._release("filler")
+
+        max_model_len = engine._engine.vllm_config.model_config.max_model_len
         while (command := commands.get()) is not None:
             if command == "release":
                 pool = scheduler.connector.scheduler_manager.cpu_block_pool
@@ -192,9 +229,14 @@ def _generator_worker(
             ) = command
             if version != loaded_version:
                 load_new_weights(version)
-            # A cold reference bypasses both cache tiers without changing weights.
-            if clear_local or force_cold:
-                # Simulate GPU eviction between turns, not session completion.
+            if clear_local:
+                # Evict the session's prefix from GPU between turns, not session
+                # completion.
+                if engine._session_kv_holder is not None:
+                    engine._session_kv_holder._release("session-0")
+                evict_gpu_prefix_cache()
+            if force_cold:
+                # A cold reference bypasses both cache tiers without changing weights.
                 if engine._session_kv_holder is not None:
                     engine._session_kv_holder._release("session-0")
                 assert engine._engine.reset_prefix_cache(reset_connector=False)
