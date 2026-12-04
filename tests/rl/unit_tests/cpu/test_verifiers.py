@@ -36,7 +36,7 @@ from torchtitan.rl.examples.verifiers.rollouter import (
     verifiers_rollout_logs,
     VerifiersRolloutWorker,
 )
-from torchtitan.rl.generator.types import SamplingConfig
+from torchtitan.rl.generator.types import RequestSampling, SamplingConfig
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.rollouter import log_failed_rollout
 from torchtitan.rl.rollout.types import Completion, Rollout, RolloutStatus
@@ -849,7 +849,7 @@ def test_generation_server_answers_a_top_k_head_request_in_renderers_compact_for
     # Private to renderers, pinned at 0.2.0: the decoder Verifiers' train client uses.
     from renderers.client import _parse_compact_logprobs
 
-    async def run_test() -> tuple[dict, SamplingConfig]:
+    async def run_test() -> tuple[dict, RequestSampling]:
         received = []
 
         async def generate_fn(prompt, *, request_id, group_id, **kwargs):
@@ -917,7 +917,7 @@ def test_generation_server_sends_kept_sets_as_heads_with_top_k_sampling() -> Non
     reply carries them as `renderers`' sampling mask, which makes each head its kept set."""
     from renderers.client import _parse_compact_logprobs
 
-    async def run_test() -> tuple[dict, SamplingConfig]:
+    async def run_test() -> tuple[dict, RequestSampling]:
         received = []
 
         async def generate_fn(prompt, *, request_id, group_id, **kwargs):
@@ -1457,7 +1457,7 @@ def _run_single_rollout(worker, *, release_session_fn=None) -> Rollout:
         worker._run_single_rollout(
             release_session_fn=release_session_fn or AsyncMock(),
             slot=object(),
-            sampling=SamplingConfig(),
+            sampling=RequestSampling(stop_token_ids=[], num_topk_logprobs=0, seed=None),
             group_id=1,
             rollout_id=2,
         )
@@ -1943,7 +1943,9 @@ def test_close_cancels_running_rollouts_then_stops_serving() -> None:
                 sample=VerifiersTaskSample(verifiers_task_data={"name": "task"}),
                 group_id=1,
                 group_size=1,
-                sampling=SamplingConfig(),
+                sampling=RequestSampling(
+                    stop_token_ids=[], num_topk_logprobs=0, seed=None
+                ),
             )
         )
         while not events:
@@ -1989,7 +1991,9 @@ def test_a_rollout_that_raises_fails_its_group_after_its_siblings_stop() -> None
                 sample=VerifiersTaskSample(verifiers_task_data={"name": "task"}),
                 group_id=1,
                 group_size=2,
-                sampling=SamplingConfig(),
+                sampling=RequestSampling(
+                    stop_token_ids=[], num_topk_logprobs=0, seed=None
+                ),
             )
         )
     assert [str(error) for error in raised.value.exceptions] == ["rollout 0 failed"]
@@ -2035,12 +2039,14 @@ def test_parse_sampling_config_accepts_top_k_but_not_min_p(update, error) -> Non
             _parse_sampling_config(sampling_params)
         return
     top_k = update.get("top_k", -1)
-    assert _parse_sampling_config(sampling_params) == SamplingConfig(
+    assert _parse_sampling_config(sampling_params) == RequestSampling(
         temperature=1.0,
         top_p=1.0,
         top_k=top_k if top_k > 0 else None,
         max_tokens=2,
         stop_token_ids=[99],
+        num_topk_logprobs=0,
+        seed=None,
     )
 
 

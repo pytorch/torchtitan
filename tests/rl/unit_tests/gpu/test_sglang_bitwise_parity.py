@@ -83,7 +83,11 @@ from torchtitan.models.muse_glimmer import (
 )
 from torchtitan.rl.controller.controller import Controller
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
-from torchtitan.rl.generator.types import EngineRequest, FinishedRequest, SamplingConfig
+from torchtitan.rl.generator.types import (
+    EngineRequest,
+    FinishedRequest,
+    RequestSampling,
+)
 from torchtitan.rl.rollout.types import Prompt
 from torchtitan.tools.utils import activate_cuda_flash_attention_impl
 from torchtitan_recipes.rl.alphabet_sort import (
@@ -228,7 +232,7 @@ class SGLangBitwiseParityTestBase(unittest.TestCase):
             request = EngineRequest(
                 request_id=f"{time.monotonic_ns()}-{i}",
                 prompt=Prompt(token_ids=ids),
-                sampling=SamplingConfig(
+                sampling=RequestSampling(
                     temperature=1.0,
                     top_k=top_k,
                     top_p=top_p,
@@ -555,8 +559,12 @@ class TestSGLangBitwiseParityVarlen(SGLangBitwiseParityTestBase):
             EngineRequest(
                 request_id=f"{time.monotonic_ns()}-{length}",
                 prompt=Prompt(token_ids=self.prompt_ids[0][:1] * length),
-                sampling=SamplingConfig(
-                    temperature=1.0, max_tokens=self.MAX_GEN_TOKENS, stop_token_ids=[]
+                sampling=RequestSampling(
+                    temperature=1.0,
+                    max_tokens=self.MAX_GEN_TOKENS,
+                    stop_token_ids=[],
+                    num_topk_logprobs=0,
+                    seed=None,
                 ),
                 group_id=i,
                 routing_session_id=f"context-{i}",

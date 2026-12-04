@@ -71,7 +71,7 @@ class TrainingSample:
     """Where each of `images` sits in `token_ids` (see `Prompt.image_placeholders`)."""
     topk_token_ids: np.ndarray | None = None  # int32
     """[num_loss_tokens, k] generator top-k token ids, one row per True in loss_mask. None
-    unless `SamplingConfig.num_topk_logprobs` > 0."""
+    unless `RequestSampling.num_topk_logprobs` > 0."""
     topk_logprobs: np.ndarray | None = None  # float32
     """[num_loss_tokens, k] generator logprobs of `topk_token_ids`."""
 

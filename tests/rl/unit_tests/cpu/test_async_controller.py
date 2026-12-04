@@ -29,7 +29,7 @@ from torchtitan.rl.controller.work_buffer import (
     RolloutGroupWork,
     RolloutGroupWorkBuffer,
 )
-from torchtitan.rl.generator.types import SamplingConfig
+from torchtitan.rl.generator.types import RequestSampling
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import RolloutGroup
 from torchtitan.rl.rollout.types import (
@@ -134,7 +134,9 @@ def test_rollout_loop_keeps_the_metrics_a_worker_sent_with_its_group() -> None:
     controller.config = SimpleNamespace(
         async_loop=SimpleNamespace(num_samples_per_prompt=1)
     )
-    controller._sampling = SamplingConfig()
+    controller._sampling = RequestSampling(
+        stop_token_ids=[], num_topk_logprobs=0, seed=None
+    )
     controller._rollouter = SimpleNamespace(run_group_rollouts=run_group_rollouts)
     controller.rollout_recorder = SimpleNamespace(record=lambda **kwargs: None)
     controller.generator_router = SimpleNamespace(
@@ -1189,10 +1191,17 @@ def test_generate_fn_forwards_the_session_and_releases_on_failure() -> None:
     )
     generate = controller._make_generate_fn()
     prompt = Prompt(token_ids=[1, 2])
+    sampling = RequestSampling(stop_token_ids=[1], num_topk_logprobs=0, seed=None)
 
     with pytest.raises(RuntimeError, match="generator failed"):
         asyncio.run(
-            generate(prompt, request_id="r0", group_id=0, routing_session_id="s0")
+            generate(
+                prompt,
+                request_id="r0",
+                group_id=0,
+                routing_session_id="s0",
+                sampling_config=sampling,
+            )
         )
 
     # The session reaches both routing layers: the router and the generator's DP routing.
@@ -1202,7 +1211,7 @@ def test_generate_fn_forwards_the_session_and_releases_on_failure() -> None:
         request_id="r0",
         group_id=0,
         routing_session_id="s0",
-        sampling_config=None,
+        sampling_config=sampling,
     )
     release.assert_called_once_with("r0")
 
@@ -1248,7 +1257,9 @@ def test_validation_renames_turn_metrics_and_uses_fresh_group_ids() -> None:
         for step in (0, 2):
             _, metrics = await controller._collect_validation_rollouts(
                 samples=["prompt 1", "prompt 2"],
-                sampling=SamplingConfig(),
+                sampling=RequestSampling(
+                    stop_token_ids=[], num_topk_logprobs=0, seed=None
+                ),
                 num_samples_per_prompt=1,
                 step=step,
             )
@@ -1305,7 +1316,9 @@ def test_validate_rolls_out_each_prompt_n_times(
             )
         )
     )
-    controller._sampling = SamplingConfig(temperature=0.8, seed=7, stop_token_ids=[1])
+    controller._sampling = RequestSampling(
+        temperature=0.8, stop_token_ids=[1], num_topk_logprobs=0, seed=7
+    )
     controller._validation_group_ids = itertools.count(start=-1, step=-1)
     controller.generator_router = SimpleNamespace(
         release_groups=SimpleNamespace(call_one=AsyncMock())
@@ -1326,7 +1339,9 @@ def test_validate_rolls_out_each_prompt_n_times(
 
     calls = run_group_rollouts.call_args_list
     assert [call.kwargs["group_size"] for call in calls] == [num_samples_per_prompt] * 2
-    expected_sampling = SamplingConfig(temperature=1.0, seed=7, stop_token_ids=[1])
+    expected_sampling = RequestSampling(
+        temperature=1.0, stop_token_ids=[1], num_topk_logprobs=0, seed=7
+    )
     assert [call.kwargs["sampling"] for call in calls] == [expected_sampling] * 2
     aggregated = m.MetricsProcessor._aggregate_metrics(metrics)
     assert aggregated["validation_reward/_mean"] == expected_mean
