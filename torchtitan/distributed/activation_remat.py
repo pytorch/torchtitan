@@ -16,7 +16,7 @@ from typing import TypeVar
 import torch
 import torch_remat as remat
 
-from torchtitan.distributed.activation_offload import ActivationOffloader
+from torchtitan.distributed.activation_store import ActivationStore
 from torchtitan.models.base.module import Module
 from torchtitan.tools.utils import has_cuda_capability
 
@@ -136,7 +136,7 @@ class ActivationRematConfig:
     not require grad (positions, masks) stay on GPU, as does one sharing
     storage with the model part's own input (e.g. a pipeline stage's input,
     which the stage retains). Setting any offload field makes ``apply``
-    install the CPU offloader; see torchtitan/distributed/ACTIVATION_OFFLOAD.md.
+    install the activation store; see torchtitan/distributed/ACTIVATION_STORE.md.
     """
 
     offload_regions: list[str] = field(default_factory=list)
@@ -281,13 +281,13 @@ class ActivationRematConfig:
         block_container_fqns: Sequence[str] = ("layers",),
     ) -> None:
         """Checkpoint every transformer block of ``model_part`` with
-        ``torch_remat``, and install the offloader on ``model_part`` if the
+        ``torch_remat``, and install the activation store on ``model_part`` if the
         policy offloads or quantizes anything. Offloading needs no step after
         ``fully_shard``: FSDP2 prepends its pre-forward hook, so it runs before
-        the offloader's.
+        the store's.
 
         Call once per model part (each pipeline stage is one), naming every
-        block container in it, so that the model part gets one offloader.
+        block container in it, so that the model part gets one store.
 
         Args:
             model_part: Root module of the model part.
@@ -297,7 +297,7 @@ class ActivationRematConfig:
                 block's FQN, which ``block_overrides`` match against, is
                 ``<container fqn>.<child name>``.
 
-        The offloader needs no handle: the forward hooks it registers on the
+        The store needs no handle: the forward hooks it registers on the
         model part keep it alive, and it logs its first forward's stats.
         """
         transformer_blocks = [
@@ -370,9 +370,9 @@ class ActivationRematConfig:
         if overridden:
             logger.info("Block overrides apply to: %s", ", ".join(overridden))
         if self.offloads_activations or self.quantizes_activations:
-            # At its first forward, the offloader hooks each block marked
+            # At its first forward, the store hooks each block marked
             # with _remat_block_fqn above and chains them in run order.
-            ActivationOffloader(model_part, remat_config=self)
+            ActivationStore(model_part, remat_config=self)
 
 
 @dataclass(kw_only=True, slots=True)

@@ -128,8 +128,8 @@ See torch_remat's
 TorchTitan uses them for CPU offloading and FP8 storage, driven by the remat
 policy: `offload_block_input` and `offload_regions` choose which retained
 tensors go to CPU, `float8_regions` which are stored in block-wise FP8, and
-`apply` then installs the offloader, which runs the copies overlapped with
-compute. See [ACTIVATION_OFFLOAD.md](ACTIVATION_OFFLOAD.md).
+`apply` then installs the activation store, which runs the copies overlapped with
+compute. See [ACTIVATION_STORE.md](ACTIVATION_STORE.md).
 
 ## Diagnosing the effective policy
 
