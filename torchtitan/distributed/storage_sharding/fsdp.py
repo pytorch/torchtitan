@@ -276,7 +276,9 @@ class FullyShardConfig(StorageShardingConfig):
             pp_mesh=pp_mesh,
         )
 
-    def partial_backwards(self, model: nn.Module, module_fqn: str) -> PartialBackwards:
+    def partial_backwards(
+        self, model: nn.Module, *, module_fqn: str
+    ) -> PartialBackwards:
         from torchtitan.distributed.fsdp_lifecycle import fsdp_partial_backwards
 
         return partial(fsdp_partial_backwards, model.get_submodule(module_fqn))
