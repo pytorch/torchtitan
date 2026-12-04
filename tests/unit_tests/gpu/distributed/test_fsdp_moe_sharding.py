@@ -9,21 +9,18 @@ import unittest
 import pytest
 import torch
 import torch.distributed as dist
-from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.tensor import Shard
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     with_comms,
 )
+from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import LoRATransform
-from torchtitan.distributed.fsdp import (
-    apply_fsdp_to_decoder,
-    resolve_fsdp_mesh,
-    resolve_sparse_fsdp_mesh,
-)
+from torchtitan.distributed.fsdp import resolve_sparse_fsdp_mesh
 from torchtitan.distributed.parallelism_context import ParallelismContext
-from torchtitan.distributed.utils import clip_grad_norm_
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.models.base.sharding import ShardingConfig
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE
@@ -126,8 +123,27 @@ def _shard_dim(param: torch.Tensor) -> int | None:
     return None
 
 
+def _fully_shard(
+    model: torch.nn.Module,
+    *,
+    dp_mesh: DeviceMesh,
+    edp_mesh: DeviceMesh | None = None,
+) -> None:
+    """Shard ``model`` with ``FullyShardConfig`` over these meshes, rather than
+    ones resolved from a ``ParallelismContext``."""
+    FullyShardConfig().apply_to_decoder(
+        model,  # pyrefly: ignore [bad-argument-type]
+        dp_mesh=dp_mesh,
+        dp_mesh_dims=None,
+        edp_mesh=edp_mesh,
+        edp_mesh_dims=None,
+        pp_enabled=False,
+        precision=PrecisionConfig(),
+    )
+
+
 class TestApplyFsdpMoESharding(DTensorTestBase):
-    """Test apply_fsdp_to_decoder expert sharding behavior with ep_degree=1 and ep_degree>1."""
+    """Test FullyShardConfig's expert sharding with ep_degree=1 and ep_degree>1."""
 
     @property
     def world_size(self):
@@ -141,14 +157,7 @@ class TestApplyFsdpMoESharding(DTensorTestBase):
         )
         model = _build_qwen3_moe_model(num_experts=4).to(self.device_type)
 
-        apply_fsdp_to_decoder(
-            model,
-            dp_mesh,
-            param_dtype=torch.bfloat16,
-            reduce_dtype=torch.float32,
-            pp_enabled=False,
-            ep_degree=1,
-        )
+        _fully_shard(model, dp_mesh=dp_mesh)
 
         self.assertEqual(_get_expert_shard_dims(model), (2, 1))
 
@@ -160,14 +169,7 @@ class TestApplyFsdpMoESharding(DTensorTestBase):
         )
         model = _build_qwen3_moe_model(num_experts=8).to(self.device_type)
 
-        apply_fsdp_to_decoder(
-            model,
-            dp_mesh,
-            param_dtype=torch.bfloat16,
-            reduce_dtype=torch.float32,
-            pp_enabled=False,
-            ep_degree=1,
-        )
+        _fully_shard(model, dp_mesh=dp_mesh)
 
         self.assertEqual(_get_expert_shard_dims(model), (0, 0))
 
@@ -183,15 +185,7 @@ class TestApplyFsdpMoESharding(DTensorTestBase):
         )
         model = _build_qwen3_moe_model(num_experts=4).to(self.device_type)
 
-        apply_fsdp_to_decoder(
-            model,
-            dp_mesh,
-            param_dtype=torch.bfloat16,
-            reduce_dtype=torch.float32,
-            pp_enabled=False,
-            ep_degree=2,
-            edp_mesh=edp_mesh,
-        )
+        _fully_shard(model, dp_mesh=dp_mesh, edp_mesh=edp_mesh)
 
         self.assertEqual(_get_expert_shard_dims(model), (2, 1))
 
@@ -217,15 +211,7 @@ class TestApplyFsdpMoESharding(DTensorTestBase):
             self.device_type, (self.world_size,), mesh_dim_names=("dp_shard",)
         )
 
-        apply_fsdp_to_decoder(
-            model,
-            dp_mesh,
-            param_dtype=torch.bfloat16,
-            reduce_dtype=torch.float32,
-            pp_enabled=False,
-            ep_degree=2,
-            edp_mesh=edp_mesh,
-        )
+        _fully_shard(model, dp_mesh=dp_mesh, edp_mesh=edp_mesh)
 
         for layer in model.layers.values():
             routed_experts = layer.feed_forward.routed_experts
@@ -247,8 +233,7 @@ class TestApplyFsdpMoESharding(DTensorTestBase):
             enable_sequence_parallel=False,
         )
         parallelism_context.build_mesh()
-        dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
-        edp_mesh, edp_mesh_dims = resolve_sparse_fsdp_mesh(parallelism_context)
+        edp_mesh, _ = resolve_sparse_fsdp_mesh(parallelism_context)
         assert edp_mesh is not None
 
         for num_experts in (4, 8):
@@ -274,16 +259,10 @@ class TestApplyFsdpMoESharding(DTensorTestBase):
                 model.init_states()
                 model._parallelize(parallelism_context)
 
-                apply_fsdp_to_decoder(
-                    model,
-                    dp_mesh,
-                    param_dtype=torch.bfloat16,
-                    reduce_dtype=torch.float32,
-                    pp_enabled=False,
-                    ep_degree=2,
-                    edp_mesh=edp_mesh,
-                    dp_mesh_dims=dp_mesh_dims,
-                    edp_mesh_dims=edp_mesh_dims,
+                model._apply_fsdp(
+                    parallelism_context=parallelism_context,
+                    precision=PrecisionConfig(),
+                    parallelism=ParallelismConfig(),
                 )
 
                 for layer in model.layers.values():
@@ -325,7 +304,12 @@ class TestApplyFsdpMoESharding(DTensorTestBase):
                         "output_postprocess.weight"
                     )
                     self.assertEqual(state_dict[weight_key].shape, (config.dim,))
-                clip_grad_norm_(model.parameters(), max_norm=1.0)
+                FullyShardConfig().clip_grad_norm_(
+                    list(model.parameters()),
+                    1.0,
+                    foreach=None,
+                    pp_mesh=None,
+                )
                 optimizer.step()
                 for layer in model.layers.values():
                     postprocess = layer.feed_forward.routed_experts.output_postprocess
@@ -358,14 +342,7 @@ class TestApplyFsdpMoESharding(DTensorTestBase):
         )
         model = _build_qwen3_moe_model(num_experts=4).to(self.device_type)
 
-        apply_fsdp_to_decoder(
-            model,
-            dp_mesh,
-            param_dtype=torch.bfloat16,
-            reduce_dtype=torch.float32,
-            pp_enabled=False,
-            ep_degree=1,
-        )
+        _fully_shard(model, dp_mesh=dp_mesh)
 
         self.assertEqual(_get_expert_shard_dims(model), (0, 0))
 
@@ -390,8 +367,7 @@ class TestSharedOuterLoRAExpertParallel(DTensorTestBase):
             enable_sequence_parallel=False,
         )
         parallelism_context.build_mesh()
-        dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
-        edp_mesh, edp_mesh_dims = resolve_sparse_fsdp_mesh(parallelism_context)
+        edp_mesh, _ = resolve_sparse_fsdp_mesh(parallelism_context)
         assert edp_mesh is not None
 
         config = _qwen3_moe_config(num_experts=4, enable_sp=False, enable_ep=True)
@@ -408,16 +384,10 @@ class TestSharedOuterLoRAExpertParallel(DTensorTestBase):
         model = config.build().to(self.device_type)
         model.init_states()
         model._parallelize(parallelism_context)
-        apply_fsdp_to_decoder(
-            model,
-            dp_mesh,
-            param_dtype=torch.bfloat16,
-            reduce_dtype=torch.float32,
-            pp_enabled=False,
-            ep_degree=2,
-            edp_mesh=edp_mesh,
-            dp_mesh_dims=dp_mesh_dims,
-            edp_mesh_dims=edp_mesh_dims,
+        model._apply_fsdp(
+            parallelism_context=parallelism_context,
+            precision=PrecisionConfig(),
+            parallelism=ParallelismConfig(),
         )
 
         shared_factors = []
@@ -454,7 +424,12 @@ class TestSharedOuterLoRAExpertParallel(DTensorTestBase):
         for weight in shared_factors:
             assert weight.grad is not None
             self.assertEqual(weight.grad.placements, weight.placements)
-        clip_grad_norm_(model.parameters(), max_norm=1.0)
+        FullyShardConfig().clip_grad_norm_(
+            list(model.parameters()),
+            1.0,
+            foreach=None,
+            pp_mesh=None,
+        )
         optimizer.step()
 
         ep_group = edp_mesh["ep"].get_group()
@@ -483,13 +458,7 @@ class TestLinearStackingDistributed(DTensorTestBase):
         config = build_model_config("debugmodel", parallelism=ParallelismConfig())
         model = config.build().to(self.device_type)
         dp_mesh = init_device_mesh(self.device_type, (self.world_size,))
-        apply_fsdp_to_decoder(
-            model,
-            dp_mesh,
-            param_dtype=torch.bfloat16,
-            reduce_dtype=torch.float32,
-            pp_enabled=False,
-        )
+        _fully_shard(model, dp_mesh=dp_mesh)
 
         w13 = model.layers["0"].feed_forward.w13
         self.assertIsInstance(w13, Linear)
@@ -543,7 +512,6 @@ class TestLinearStackingDistributed(DTensorTestBase):
             enable_sequence_parallel=True,
         )
         parallelism_context.build_mesh()
-        dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
 
         sharded_config = build_model_config(
             "debugmodel",
@@ -559,13 +527,10 @@ class TestLinearStackingDistributed(DTensorTestBase):
         with torch.device("meta"):
             sharded = sharded_config.build()
         sharded._parallelize(parallelism_context)
-        apply_fsdp_to_decoder(
-            sharded,
-            dp_mesh,
-            param_dtype=torch.bfloat16,
-            reduce_dtype=torch.float32,
-            pp_enabled=False,
-            dp_mesh_dims=dp_mesh_dims,
+        sharded._apply_fsdp(
+            parallelism_context=parallelism_context,
+            precision=PrecisionConfig(),
+            parallelism=ParallelismConfig(),
         )
         sharded.to_empty(device=self.device_type)
         sharded.layers["0"].feed_forward.w13.init_states()
@@ -618,13 +583,7 @@ class TestLinearStackingDistributed(DTensorTestBase):
         model = config.build().to(self.device_type)
         model.init_states()
         dp_mesh = init_device_mesh(self.device_type, (self.world_size,))
-        apply_fsdp_to_decoder(
-            model,
-            dp_mesh,
-            param_dtype=torch.bfloat16,
-            reduce_dtype=torch.float32,
-            pp_enabled=False,
-        )
+        _fully_shard(model, dp_mesh=dp_mesh)
 
         adapter = Qwen3StateDictAdapter(config, hf_assets_path=None)
         state_dict = adapter.from_hf(adapter.to_hf(model.state_dict()))

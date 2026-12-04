@@ -23,6 +23,7 @@ from torchtitan.components.data.types import (
 )
 from torchtitan.components.optim import GradientClipper, Optim
 from torchtitan.distributed.accelerator_graph import wrap_with_accelerator_graph
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainingEngine
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.observability.kernel_spans import KernelSpanRecorder
@@ -446,8 +447,10 @@ def test_forward_backward_runs_whole_accumulation(
     )
     engine.config = SimpleNamespace(
         parallelism=SimpleNamespace(
-            fsdp_defer_gradient_reduction=False,
-            fsdp_reshard_after_forward="default",
+            storage_sharding=SimpleNamespace(
+                defer_gradient_reduction=False,
+                reshard_after_forward="default",
+            ),
         ),
         training=SimpleNamespace(
             disable_accelerator_graphs=True,
@@ -662,8 +665,10 @@ def test_training_engine_configures_gradient_accumulation_accelerator_graph(
                 ),
                 parallelism=SimpleNamespace(
                     enable_sequence_parallel=False,
-                    fsdp_defer_gradient_reduction=True,
-                    fsdp_reshard_after_forward="never",
+                    storage_sharding=SimpleNamespace(
+                        defer_gradient_reduction=True,
+                        reshard_after_forward="never",
+                    ),
                 ),
             ),
             parallelism_context=SimpleNamespace(pp_enabled=False),
@@ -722,7 +727,7 @@ def test_training_engine_replays_one_accelerator_graph_per_microbatch_group() ->
                     disable_accelerator_graphs=False,
                 ),
                 parallelism=SimpleNamespace(
-                    fsdp_defer_gradient_reduction=False,
+                    storage_sharding=SimpleNamespace(defer_gradient_reduction=False),
                 ),
             ),
             parallelism_context=SimpleNamespace(pp_enabled=False),
@@ -781,7 +786,7 @@ def test_training_engine_skips_gradient_accumulation_graph_when_unsupported() ->
                 ),
                 parallelism=SimpleNamespace(
                     enable_sequence_parallel=False,
-                    fsdp_defer_gradient_reduction=False,
+                    storage_sharding=SimpleNamespace(defer_gradient_reduction=False),
                 ),
             ),
             parallelism_context=SimpleNamespace(pp_enabled=False),
@@ -853,6 +858,7 @@ def test_optim_update_clips_before_parameter_update() -> None:
         pp_enabled=False,
         ep_enabled=False,
         get_optional_mesh=lambda name: None,
+        storage_sharding=FullyShardConfig(),
     )
     optim.parameters = []
     optim.optimizers = optimizers
@@ -863,7 +869,7 @@ def test_optim_update_clips_before_parameter_update() -> None:
         return torch.tensor(2.0)
 
     with patch(
-        "torchtitan.components.optim.optim.dist_utils.clip_grad_norm_",
+        "torchtitan.distributed.storage_sharding.fsdp.FullyShardConfig.clip_grad_norm_",
         side_effect=clip_grad_norm,
     ):
         grad_norm = optim._update(torch.tensor(1.0))
@@ -1129,7 +1135,9 @@ def test_engine_prepares_pp_metadata_before_accelerator_graph(
             accelerator_graph_per_microbatch_group=per_group,
             preprocess_microbatch_groups_lazily=False,
         ),
-        parallelism=SimpleNamespace(fsdp_defer_gradient_reduction=False),
+        parallelism=SimpleNamespace(
+            storage_sharding=SimpleNamespace(defer_gradient_reduction=False)
+        ),
         debug=SimpleNamespace(spmd_typechecking=False),
     )
     engine.parallelism_context = SimpleNamespace(
@@ -1187,8 +1195,10 @@ def test_engine_replay_checks_whole_accumulation() -> None:
             num_tokens_per_microbatch_per_dp_rank=1,
         ),
         parallelism=SimpleNamespace(
-            fsdp_defer_gradient_reduction=False,
-            fsdp_reshard_after_forward="default",
+            storage_sharding=SimpleNamespace(
+                defer_gradient_reduction=False,
+                reshard_after_forward="default",
+            ),
         ),
     )
     engine.parallelism_context = SimpleNamespace(
@@ -1255,8 +1265,10 @@ def test_replay_failure_propagates_from_engine():
             disable_accelerator_graphs=True, preprocess_microbatch_groups_lazily=False
         ),
         parallelism=SimpleNamespace(
-            fsdp_defer_gradient_reduction=False,
-            fsdp_reshard_after_forward="default",
+            storage_sharding=SimpleNamespace(
+                defer_gradient_reduction=False,
+                reshard_after_forward="default",
+            ),
         ),
     )
     engine.parallelism_context = SimpleNamespace(dp_enabled=False, pp_enabled=False)
@@ -1428,8 +1440,10 @@ def test_accelerator_graph_accumulation_supports_eager_gradient_reduction() -> N
                 ),
                 sdc_replayer=None,
                 parallelism=SimpleNamespace(
-                    fsdp_defer_gradient_reduction=False,
-                    fsdp_reshard_after_forward="never",
+                    storage_sharding=SimpleNamespace(
+                        defer_gradient_reduction=False,
+                        reshard_after_forward="never",
+                    ),
                 ),
             ),
             model_parts=[],
@@ -1474,8 +1488,10 @@ def test_initialize_forward_backward_uses_eager_fsdp_reduction_config(
                     preprocess_microbatch_groups_lazily=lazily,
                 ),
                 parallelism=SimpleNamespace(
-                    fsdp_defer_gradient_reduction=configured_defer,
-                    fsdp_reshard_after_forward="default",
+                    storage_sharding=SimpleNamespace(
+                        defer_gradient_reduction=configured_defer,
+                        reshard_after_forward="default",
+                    ),
                 ),
                 sdc_replayer=None,
             ),

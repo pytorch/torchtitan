@@ -8,11 +8,9 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import math
 import os
 import warnings
-from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
@@ -676,104 +674,3 @@ def set_pg_timeouts(
     ] + [None]
     for group in groups:
         torch.distributed.set_timeout(timeout, group)
-
-
-@torch.no_grad()
-def clip_grad_norm_(
-    parameters: torch.Tensor | Iterable[torch.Tensor],
-    max_norm: float,
-    norm_type: float = 2.0,
-    error_if_nonfinite: bool = False,
-    foreach: bool | None = None,
-    pp_mesh: DeviceMesh | None = None,
-) -> torch.Tensor:
-    """
-    Clip the gradient norm of an iterable of parameters.
-
-    Gradient norm clipping requires computing the gradient norm over the entire model.
-    `torch.nn.utils.clip_grad_norm_` only computes gradient norm along DP/FSDP/TP dimensions.
-    We need to manually reduce the gradient norm across PP stages.
-    See https://github.com/pytorch/torchtitan/issues/596 for details.
-
-    Gradients are not always on the same DTensor mesh. For example:
-    - With EP, routed experts use the sparse mesh while all other parameters
-      use the dense mesh.
-    - With CP, the decoder is FSDP-sharded over dp_shard and cp. The vision
-      encoder is much smaller, so we deliberately do not apply CP to it and
-      shard it over dp_shard only. The two therefore use different meshes.
-    We compute the norm for each mesh separately, then combine them into
-    one total norm.
-
-    Args:
-        parameters: an iterable of Tensors or a single Tensor that will have gradients normalized
-        max_norm (float): max norm of the gradients
-        norm_type (float): type of the used p-norm. Can be ``'inf'`` for
-            infinity norm.
-        error_if_nonfinite (bool): if True, an error is thrown if the total
-            norm of the gradients from :attr:`parameters` is ``nan``,
-            ``inf``, or ``-inf``. Default: False (will switch to True in the future)
-        foreach (bool): use the faster foreach-based implementation.
-            If ``None``, use the foreach implementation for CUDA and CPU native tensors and silently
-            fall back to the slow implementation for other device types.
-            Default: ``None``
-        pp_mesh: Pipeline Parallel device mesh. If not None, will reduce gradient norm across PP stages.
-
-    Returns:
-        Total norm of the parameter gradients (viewed as a single vector).
-
-    """
-    if isinstance(parameters, torch.Tensor):
-        parameters = [parameters]
-
-    # get_total_norm stacks per-parameter norms, so all gradients passed to it
-    # must be on the same mesh. Meshes can differ even over the same devices:
-    # FSDP over dp_shard and cp gives a (dp_shard_cp, tp) mesh, while FSDP
-    # over dp_shard alone keeps (dp_shard, cp, tp). So group gradients by mesh.
-    params_by_mesh: dict[DeviceMesh | None, list[torch.Tensor]] = defaultdict(list)
-    for p in parameters:
-        if p.grad is not None:
-            mesh = p.grad.device_mesh if isinstance(p.grad, DTensor) else None
-            params_by_mesh[mesh].append(p)
-
-    norms = []
-    # An empty list yields tensor(0.), e.g. on a PP rank without gradients.
-    for params in params_by_mesh.values() or [[]]:
-        norm = torch.nn.utils.get_total_norm(
-            [p.grad for p in params if p.grad is not None],
-            norm_type,
-            error_if_nonfinite,
-            foreach,
-        )
-        # If norm is a DTensor, the placements must be
-        # `torch.distributed._tensor.ops.math_ops._NormPartial`. We can simply
-        # reduce the DTensor to get the norm in this tensor's process group
-        # and then convert it to a local tensor.
-        # NOTE: It has two purposes:
-        #       1. to make sure the total norm is computed correctly when PP
-        #          is used (see below)
-        #       2. to return a reduced total_norm tensor whose .item() would
-        #          return the correct value
-        if isinstance(norm, DTensor):
-            # Will reach here if any non-PP parallelism is used.
-            # If only using PP, norm will be a local tensor.
-            norm = norm.full_tensor()
-        norms.append(norm)
-
-    if len(norms) == 1:
-        total_norm = norms[0]
-    elif math.isinf(norm_type):
-        total_norm = torch.stack(norms).amax()
-    else:
-        total_norm = sum(norm**norm_type for norm in norms) ** (1.0 / norm_type)
-
-    if pp_mesh is not None:
-        if math.isinf(norm_type):
-            dist.all_reduce(total_norm, op=dist.ReduceOp.MAX, group=pp_mesh.get_group())
-        else:
-            total_norm **= norm_type
-            dist.all_reduce(total_norm, op=dist.ReduceOp.SUM, group=pp_mesh.get_group())
-            total_norm **= 1.0 / norm_type
-
-    for params in params_by_mesh.values():
-        torch.nn.utils.clip_grads_with_norm_(params, max_norm, total_norm, foreach)
-    return total_norm
