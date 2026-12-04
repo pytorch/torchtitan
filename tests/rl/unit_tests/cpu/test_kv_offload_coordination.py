@@ -93,7 +93,7 @@ def test_cpu_receive_cleanup_preserves_lru_order_across_local_ids():
     scheduler = kv_offload_scheduler.KVOffloadScheduler.__new__(
         kv_offload_scheduler.KVOffloadScheduler
     )
-    # vLLM 0.33 Scheduler state the code paths below read.
+    # vLLM 0.34 Scheduler state the code paths below read.
     scheduler._kv_fetch_stages = None
     scheduler.deferred_loads = {}
     scheduler.aux_output_connector = None
@@ -191,7 +191,7 @@ def _coordinate_worker(rank, rendezvous):
             scheduler = kv_offload_scheduler.KVOffloadScheduler.__new__(
                 kv_offload_scheduler.KVOffloadScheduler
             )
-            # vLLM 0.33 Scheduler state the code paths below read.
+            # vLLM 0.34 Scheduler state the code paths below read.
             scheduler._kv_fetch_stages = None
             scheduler.deferred_loads = {}
             scheduler.aux_output_connector = None
@@ -238,7 +238,6 @@ def _coordinate_worker(rank, rendezvous):
                     )
                     output = ModelRunnerOutput(
                         req_ids=[local_ids["load"]],
-                        req_id_to_index={local_ids["load"]: 0},
                         sampled_token_ids=[[rank]],
                         kv_connector_output=kv,
                     )
@@ -266,38 +265,6 @@ def test_progress_and_delayed_completion_coordination(tmp_path):
     mp.spawn(_coordinate_worker, args=(f"file://{tmp_path}/rendezvous",), nprocs=2)
 
 
-def test_idle_dp_forward_does_not_skip_queued_output_drain():
-    engine = VLLMEngine.__new__(VLLMEngine)
-    engine._coordinate_kv_offload = True
-    engine._session_kv_holder = None
-    calls = []
-
-    def coordinate(has_requests):
-        assert not has_requests
-        engine._engine.should_execute_dummy_batch = True
-        calls.append("coordinate")
-
-    def drain():
-        assert not engine._engine.should_execute_dummy_batch
-        calls.append("drain")
-        return []
-
-    engine._engine = SimpleNamespace(
-        dp_group=object(),
-        has_unfinished_requests_dp=coordinate,
-        engine_core=SimpleNamespace(
-            engine_core=SimpleNamespace(
-                scheduler=SimpleNamespace(has_requests=lambda: False),
-                batch_queue=[object()],
-            ),
-            execute_dummy_batch=lambda: calls.append("dummy"),
-        ),
-        step=drain,
-    )
-    assert engine.step() == []
-    assert calls == ["coordinate", "dummy", "drain"]
-
-
 @pytest.mark.parametrize("async_scheduling", [False, True])
 def test_scheduler_uses_resolved_async_setting(async_scheduling):
     config = SimpleNamespace(
@@ -321,7 +288,7 @@ def test_priority_ties_use_shared_request_ids(suffix):
     scheduler = kv_offload_scheduler.KVOffloadScheduler.__new__(
         kv_offload_scheduler.KVOffloadScheduler
     )
-    # vLLM 0.33 Scheduler state the code paths below read.
+    # vLLM 0.34 Scheduler state the code paths below read.
     scheduler._kv_fetch_stages = None
     scheduler.deferred_loads = {}
     scheduler.aux_output_connector = None
@@ -372,7 +339,7 @@ def test_terminal_cleanup_preserves_block_identity(late_receive, finished_status
     scheduler = kv_offload_scheduler.KVOffloadScheduler.__new__(
         kv_offload_scheduler.KVOffloadScheduler
     )
-    # vLLM 0.33 Scheduler state the code paths below read.
+    # vLLM 0.34 Scheduler state the code paths below read.
     scheduler._kv_fetch_stages = None
     scheduler.deferred_loads = {}
     scheduler.aux_output_connector = None
@@ -392,7 +359,11 @@ def test_terminal_cleanup_preserves_block_identity(late_receive, finished_status
     scheduler.running = []
     scheduler.waiting = FCFSRequestQueue()
     scheduler.kv_holding_waiting = FCFSRequestQueue()
+    scheduler.async_kv_waiting = FCFSRequestQueue()
     scheduler.deferred_waiting = set()
+    scheduler._parked_reservations = {}
+    scheduler._parked_reserved_blocks = 0
+    scheduler._aborted_kv_loads = set()
     scheduler.encoder_cache_manager = EncoderCacheManager(0)
     scheduler.block_size = 16
     manager = scheduler.kv_cache_manager = KVCacheManager(

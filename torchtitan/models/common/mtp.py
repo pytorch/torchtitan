@@ -20,7 +20,10 @@ from torchtitan.distributed.spmd_types import annotate_input_spmd_types
 from torchtitan.models.base.model import FlopsEstimator
 from torchtitan.models.base.module import Module, ModuleList
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
-from torchtitan.models.common.decoder_sharding import decoder_input_sharding
+from torchtitan.models.common.decoder_sharding import (
+    decoder_input_sharding,
+    loss_kwarg_sharding,
+)
 
 
 def roll_mtp_sequence(
@@ -63,7 +66,11 @@ def get_mtp_token_counts(
     padding_mask: torch.Tensor,
     num_mtp_layers: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return loss-token and routed-token counts for the main and MTP depths."""
+    """Return loss-token and routed-token counts for the main and MTP depths.
+
+    Both are ``[1 + num_mtp_layers]``, except that the loss count is a scalar without MTP
+    layers, as the loss expects.
+    """
     loss_token_counts = [target_mask.sum()]
     routing_token_counts = [(~padding_mask).sum()]
     for depth in range(1, num_mtp_layers + 1):
@@ -85,6 +92,8 @@ def get_mtp_token_counts(
         )
         loss_token_counts.append(shifted_target_mask.sum())
         routing_token_counts.append(routing_mask.sum())
+    if num_mtp_layers == 0:
+        return loss_token_counts[0], torch.stack(routing_token_counts)
     return torch.stack(loss_token_counts), torch.stack(routing_token_counts)
 
 
@@ -238,7 +247,9 @@ class MTPDecoder(Decoder):
             input_shardings[f"mtp_input_tokens_{depth}"] = input_shardings["input"]
             input_shardings[f"mtp_labels_{depth}"] = input_shardings["labels"]
             input_shardings[f"mtp_input_valid_mask_{depth}"] = input_shardings["input"]
-        input_shardings.update(dict.fromkeys(loss_kwargs, input_shardings["labels"]))
+        input_shardings.update(
+            loss_kwarg_sharding(loss_kwargs, input_shardings["labels"])
+        )
         input_dict.update(loss_kwargs)
 
         if positions is not None:
