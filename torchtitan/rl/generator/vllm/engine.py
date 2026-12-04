@@ -258,7 +258,7 @@ class VLLMEngine(GenerationEngine):
         self._uses_kv_offload = config.kv_offload is not None
         # Multi-rank offload: TP ranks' schedulers must agree (KVOffloadScheduler,
         # a no-op for TP=1), and all ranks keep stepping while any rank has KV work
-        # (has_unfinished_requests, DP dummy forwards in step).
+        # (has_unfinished_requests).
         self._coordinate_kv_offload = self._uses_kv_offload and (
             parallelism.tensor_parallel_degree * parallelism.data_parallel_degree > 1
         )
@@ -665,10 +665,8 @@ class VLLMEngine(GenerationEngine):
         ``external_launcher`` uses does not, so the engine loop would otherwise sleep
         with pinned blocks and unsent hints until the next request.
         """
-        # TODO(acisseJZhong): LLMEngine exposes neither pending KV work nor DP dummy
-        # forwards, so this and step() use the private engine_core.engine_core
-        # (scheduler, batch_queue), has_unfinished_requests_dp,
-        # should_execute_dummy_batch and execute_dummy_batch:
+        # TODO(acisseJZhong): LLMEngine does not expose pending KV work, so this uses
+        # the private engine_core.engine_core (scheduler, batch_queue):
         # https://github.com/vllm-project/vllm/issues/69786
         core = self._engine.engine_core.engine_core
         return (
@@ -683,16 +681,9 @@ class VLLMEngine(GenerationEngine):
 
     def step(self) -> list[FinishedRequest]:
         """Run one engine step, a TP collective, and return the requests it finished."""
-        if self._coordinate_kv_offload and self._engine.dp_group is not None:
-            core = self._engine.engine_core.engine_core
-            # Idle DP replicas must still join the EP forward. Include KV-only
-            # steps, which upstream executes as dummy forwards under DP.
-            self._engine.has_unfinished_requests_dp(core.scheduler.has_requests())
-            if self._engine.should_execute_dummy_batch:
-                self._engine.should_execute_dummy_batch = False
-                self._engine.engine_core.execute_dummy_batch()
-            # Continue into step even after a dummy forward: this DP replica may
-            # still have queued async outputs and KV completions to drain.
+        # With DP, a step that runs no forward (an idle replica, or KV-only work)
+        # joins the other replicas' forward with a dummy batch inside
+        # LLMEngine.step().
         with torch.no_grad():
             request_outputs = self._engine.step()
         if self._session_kv_holder is not None:

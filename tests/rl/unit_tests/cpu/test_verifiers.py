@@ -308,6 +308,7 @@ def test_verifiers_trace_preserves_generation_metadata() -> None:
         ),
         group_id=5,
         rollout_id=2,
+        num_topk_logprobs=0,
     )
 
     assert len(turns) == 1
@@ -360,6 +361,7 @@ def test_verifiers_multiturn_trace_matches_titanrl_rollout_structure() -> None:
         ),
         group_id=5,
         rollout_id=2,
+        num_topk_logprobs=0,
     )
 
     assert [turn.min_policy_version for turn in turns] == [3, 3]
@@ -416,6 +418,7 @@ def test_verifiers_second_branch_stores_its_prompt_as_a_delta_on_the_first() -> 
         ),
         group_id=5,
         rollout_id=2,
+        num_topk_logprobs=0,
     )
 
     # The shared node trains once; the second branch's prompt [10, 11, 14] keeps [10, 11] of the
@@ -449,6 +452,7 @@ def test_trace_to_rollout_turns_skips_a_branch_verifiers_marks_untrainable() -> 
         ),
         group_id=0,
         rollout_id=0,
+        num_topk_logprobs=0,
     )
     assert [turn.completion_token_ids.tolist() for turn in turns] == [[3, 4]]
 
@@ -472,6 +476,7 @@ def test_trace_to_rollout_turns_reads_verifiers_arrays() -> None:
         ),
         group_id=0,
         rollout_id=0,
+        num_topk_logprobs=0,
     )
 
     assert [
@@ -485,6 +490,66 @@ def test_trace_to_rollout_turns_reads_verifiers_arrays() -> None:
     assert turns[1].completion_logprobs.tolist() == (
         np.asarray([-0.3, -0.4], dtype=np.float32).tolist()
     )
+
+
+def test_trace_to_rollout_turns_pads_each_tokens_top_k_head_from_the_trace() -> None:
+    """Each completion token's top-k logprobs come from the trace, padded to k with -inf where
+    a tie with the k-th token shortened them."""
+    from verifiers.v1.trace import Branch
+
+    nodes = [
+        _message_node("user", [1, 2]),
+        _message_node(
+            "assistant",
+            [3, 4],
+            [-0.1, -0.2],
+            top_logprobs=([[3, 9], [4]], [[-0.1, -2.5], [-0.2]]),
+        ),
+        _message_node("user", [5]),
+        _message_node(
+            "assistant",
+            [7, 6],
+            [-0.3, -0.7],
+            # Token 6 has none: renderers dropped the tokens tied with the k-th.
+            top_logprobs=([[8, 7], []], [[-1.2, -0.3], []]),
+        ),
+    ]
+    trace = SimpleNamespace(
+        id="trace-1", nodes=nodes, branches=[Branch(index=0, nodes=nodes)]
+    )
+
+    turns = VerifiersRolloutWorker.trace_to_rollout_turns(
+        trace=trace,
+        generation_metadata=VerifiersGenerationMetadata(
+            min_policy_version=1, max_policy_version=1, metrics=[]
+        ),
+        group_id=0,
+        rollout_id=0,
+        num_topk_logprobs=2,
+    )
+
+    assert [turn.completion_topk_token_ids.tolist() for turn in turns] == [
+        [[3, 9], [4, 0]],
+        [[8, 7], [0, 0]],
+    ]
+    assert [turn.completion_topk_logprobs.tolist() for turn in turns] == [
+        np.float32([[-0.1, -2.5], [-0.2, -np.inf]]).tolist(),
+        np.float32([[-1.2, -0.3], [-np.inf, -np.inf]]).tolist(),
+    ]
+    assert turns[0].completion_topk_token_ids.dtype == np.int32
+
+    # A trace without top-k logprobs can't feed score centering.
+    nodes[1].top_logprobs = nodes[3].top_logprobs = None
+    with pytest.raises(ValueError, match="needs top-k logprobs for every token"):
+        VerifiersRolloutWorker.trace_to_rollout_turns(
+            trace=trace,
+            generation_metadata=VerifiersGenerationMetadata(
+                min_policy_version=1, max_policy_version=1, metrics=[]
+            ),
+            group_id=0,
+            rollout_id=0,
+            num_topk_logprobs=2,
+        )
 
 
 @pytest.mark.parametrize(
@@ -512,6 +577,7 @@ def test_trace_to_rollout_turns_refuses_a_node_whose_logprobs_dont_match_its_tok
             ),
             group_id=0,
             rollout_id=0,
+            num_topk_logprobs=0,
         )
 
 
@@ -566,6 +632,7 @@ def test_verifiers_trace_attaches_env_replies_to_the_preceding_turn() -> None:
         ),
         group_id=0,
         rollout_id=0,
+        num_topk_logprobs=0,
     )
 
     assert [turn.completion_message["content"] for turn in turns] == [
@@ -772,6 +839,73 @@ def test_generation_server_forwards_token_request() -> None:
         }
 
     asyncio.run(run_test())
+
+
+def test_generation_server_answers_a_top_k_head_request_in_renderers_compact_format() -> None:
+    """With score centering (k = 2), Verifiers' train client asks for k + 2 top logprobs in
+    `renderers`' compact format and picks each token's head from them."""
+    # Private to renderers, pinned at 0.2.0: the decoder Verifiers' train client uses.
+    from renderers.client import _parse_compact_logprobs
+
+    async def run_test() -> tuple[dict, SamplingConfig]:
+        received = []
+
+        async def generate_fn(prompt, *, request_id, group_id, **kwargs):
+            received.append(kwargs["sampling_config"])
+            return Completion(
+                min_policy_version=1,
+                max_policy_version=1,
+                request_id=request_id,
+                token_ids=[31, 99],
+                token_logprobs=[-0.5, -5.0],
+                finish_reason="stop",
+                metrics=[],
+                # The engine's top-4 per token: token 0's sample is among them, token 1's isn't.
+                topk_token_ids=np.int32([[31, 5, 6, 7], [32, 8, 9, 10]]),
+                topk_logprobs=np.float32(
+                    [[-0.5, -2.0, -3.0, -3.5], [-0.7, -2.0, -2.0, -4.0]]
+                ),
+            )
+
+        server = GenerationServer.Config(max_rollout_tokens=1024).build()
+        server.set_generate_fn(generate_fn)
+        server.start_session(session_id="group=1/rollout=2", group_id=1)
+        await server.start()
+        try:
+            async with ClientSession() as session:
+                response = await session.post(
+                    f"http://{server.host}:{server.port}/inference/v1/generate",
+                    headers={"X-Session-ID": "group=1/rollout=2"},
+                    json={
+                        "token_ids": [10, 11],
+                        "sampling_params": {
+                            "temperature": 1.0,
+                            "top_p": 1.0,
+                            "max_tokens": 2,
+                            "stop_token_ids": [99],
+                            "logprobs": 4,
+                            "extra_args": {"prl_compact_logprobs": True},
+                        },
+                    },
+                )
+                assert response.status == 200
+                (choice,) = (await response.json())["choices"]
+        finally:
+            await server.close()
+        (sampling_config,) = received
+        return choice, sampling_config
+
+    choice, sampling_config = asyncio.run(run_test())
+    assert sampling_config.num_topk_logprobs == 4
+    sampled, head_ids, head_logprobs = _parse_compact_logprobs(choice, [31, 99], 2)
+    assert sampled.tolist() == np.float32([-0.5, -5.0]).tolist()
+    # Token 1's head comes from its top-4, not its sample; their 2nd and 3rd tie at -2.0, so
+    # the head keeps only the first.
+    assert head_ids == [[31, 5], [32]]
+    assert head_logprobs == [
+        np.float32([-0.5, -2.0]).tolist(),
+        np.float32([-0.7]).tolist(),
+    ]
 
 
 def test_generation_server_rejects_aborted_generation() -> None:
@@ -996,6 +1130,16 @@ def test_concurrent_verifiers_groups_keep_their_session_groups() -> None:
             },
             id="sampling_key_that_filters",
         ),
+        pytest.param(
+            {"X-Session-ID": "group=1/rollout=2"},
+            {
+                "json": {
+                    "token_ids": [10, 11],
+                    "sampling_params": {**_SAMPLING_PARAMS, "logprobs": 4},
+                }
+            },
+            id="top_logprobs_not_in_compact_format",
+        ),
     ],
 )
 def test_generation_server_answers_422_to_a_bad_request(
@@ -1185,10 +1329,12 @@ def _message_node(
     token_ids: list[int],
     logprobs: list[float] | None = None,
     mask: list[bool] | None = None,
+    top_logprobs: tuple[list[list[int]], list[list[float]]] | None = None,
 ):
     """A real Verifiers node. With `logprobs` it is sampled, and all its tokens train unless `mask`
-    says otherwise."""
+    says otherwise. `top_logprobs` is each sampled token's top-k head: (ids, logprobs) rows."""
     from verifiers.v1.graph import MessageNode
+    from verifiers.v1.types import TopLogprobs
 
     sampled = logprobs is not None
     return MessageNode(
@@ -1197,6 +1343,11 @@ def _message_node(
         mask=np.array([sampled] * len(token_ids) if mask is None else mask),
         sampled=sampled,
         **({"logprobs": np.array(logprobs, np.float32)} if sampled else {}),
+        top_logprobs=(
+            None
+            if top_logprobs is None
+            else TopLogprobs.from_top_logprobs(*top_logprobs)
+        ),
     )
 
 

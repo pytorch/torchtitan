@@ -445,18 +445,26 @@ class Trainer(Configurable):
                 # global_avg_loss = sum(local_loss_sum) / global_valid_tokens
                 #                 = sum(accumulated_loss)
                 #
-                # For global_max_loss, we want the max of local average losses across ranks:
-                # local_avg_loss = local_loss_sum / local_valid_tokens
-                #                = (accumulated_loss * global_valid_tokens) / local_valid_tokens
-                # global_max_loss = max(local_avg_loss)
-                local_avg_loss = (
-                    accumulated_loss
+                # For global_max_loss, we want the max of the DP-local average losses.
+                # local_valid_tokens counts the tokens of the whole CP group, so the
+                # DP-local loss sum also sums over CP:
+                # dp_local_avg_loss = dp_local_loss_sum / local_valid_tokens
+                #                   = sum_cp(accumulated_loss) * global_valid_tokens
+                #                     / local_valid_tokens
+                # global_max_loss = max_dp(dp_local_avg_loss)
+                dp_local_loss = dist_utils.dist_sum_tensor(
+                    accumulated_loss, parallelism_context.get_optional_mesh("cp")
+                )
+                dp_local_avg_loss = (
+                    dp_local_loss
                     * global_main_loss_token_count
                     / local_main_loss_token_count
                 )
                 global_avg_loss, global_max_loss, global_ntokens_seen = (
                     dist_utils.dist_sum_tensor(accumulated_loss, loss_mesh),
-                    dist_utils.dist_max_tensor(local_avg_loss, loss_mesh),
+                    dist_utils.dist_max_tensor(
+                        dp_local_avg_loss, parallelism_context.get_optional_mesh("dp")
+                    ),
                     dist_utils.dist_sum_tensor(
                         torch.tensor(engine.ntokens_seen, dtype=torch.int64).to(
                             engine.device, non_blocking=True

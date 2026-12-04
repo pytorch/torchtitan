@@ -560,17 +560,6 @@ class Controller(Configurable):
                     "the policy loss's ScoreCentering.Config; leave it 0, got "
                     f"{self.generator.sampling.num_topk_logprobs}."
                 )
-            if self.num_topk_logprobs > 0:
-                # Lazy: only VLLMEngine returns top-k logprobs, so vLLM is installed here.
-                from torchtitan.rl.generator.vllm.engine import VLLMEngine
-
-                # TODO: return SGLangEngine's top-k logprobs too.
-                if not isinstance(self.generator.engine, VLLMEngine.Config):
-                    raise ValueError(
-                        "Score centering (ScoreCentering.Config) needs the generator's top-k "
-                        "logprobs, which only VLLMEngine returns; got "
-                        f"{type(self.generator.engine).__qualname__}."
-                    )
 
             if self.trainer.debug.batch_invariant:
                 if torch.version.hip is not None:
