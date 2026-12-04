@@ -206,7 +206,7 @@ def test_compiled_split_matches_eager_split(num_pieces, dim):
     assert torch.equal(compiled.view(torch.int16), eager.view(torch.int16))
 
 
-def test_backward_compiles_the_split_once_per_pieces_and_layout():
+def test_backward_compiles_the_split_once_per_pieces_layout_and_alignment():
     # The split compiles with symbolic shapes (dynamic=True): one graph per (number of pieces,
     # layout, whether out_features is a multiple of 16), whatever the token count (here >= 2).
     torch._dynamo.reset()
