@@ -16,9 +16,9 @@ from typing import TypeVar
 import torch
 import torch_remat as remat
 
+from torchtitan.distributed.activation_quantization import ActivationQuantizer
 from torchtitan.distributed.activation_store import ActivationStore
 from torchtitan.models.base.module import Module
-from torchtitan.tools.utils import has_cuda_capability
 
 
 logger = logging.getLogger(__name__)
@@ -66,8 +66,8 @@ class BlockRematOverride:
     """Replaces the base ``offload_regions`` for these blocks; ``None``
     inherits it."""
 
-    float8_regions: list[str] | None = None
-    """Replaces the base ``float8_regions`` for these blocks; ``None``
+    quantization: ActivationQuantizer.Config | None = None
+    """Replaces the base ``quantization`` for these blocks; ``None``
     inherits it."""
 
     def __post_init__(self) -> None:
@@ -78,7 +78,7 @@ class BlockRematOverride:
             and self.recompute_regions is None
             and self.offload_block_input is None
             and self.offload_regions is None
-            and self.float8_regions is None
+            and self.quantization is None
         ):
             raise ValueError(f"BlockRematOverride for {self.blocks} sets no field.")
 
@@ -91,7 +91,7 @@ class BlockRematPolicy:
     recompute_regions: list[str]
     offload_block_input: bool
     offload_regions: list[str]
-    float8_regions: list[str]
+    quantization: ActivationQuantizer.Config | None
 
     @property
     def offloads_activations(self) -> bool:
@@ -150,15 +150,13 @@ class ActivationRematConfig:
     on GPU stays there, since offloading it would free nothing.
     """
 
-    float8_regions: list[str] = field(default_factory=list)
+    quantization: ActivationQuantizer.Config | None = None
     """
-    Glob patterns of save regions, relative to a transformer block, whose
-    retained tensors are stored in block-wise FP8 (float8_e4m3fn, one float32
-    scale per 128 elements): on GPU, or on CPU if the region also matches
-    ``offload_regions``. Block inputs are never stored in FP8. Changes
-    numerics; on CUDA it needs SM89 or newer, and ROCm is not supported yet. A
-    storage is stored in FP8 only if its first save covers all of it; a later
-    save of it from a region not listed here raises.
+    Stores what the config's ``regions`` retain in the format its type
+    selects, e.g. ``Float8Blockwise1x128Quantizer.Config``; ``None`` keeps
+    every retained tensor in its dtype. Changes numerics. A storage is
+    quantized only if its first save covers all of it; a later save of it
+    from a region not selected raises.
     """
 
     block_overrides: list[BlockRematOverride] = field(default_factory=list)
@@ -213,7 +211,7 @@ class ActivationRematConfig:
             recompute_regions=self.recompute_regions,
             offload_block_input=self.offload_block_input,
             offload_regions=self.offload_regions,
-            float8_regions=self.float8_regions,
+            quantization=self.quantization,
         )
         for override in self.block_overrides:
             if block_fqn in override.blocks:
@@ -228,9 +226,7 @@ class ActivationRematConfig:
                     offload_regions=_override(
                         override.offload_regions, policy.offload_regions
                     ),
-                    float8_regions=_override(
-                        override.float8_regions, policy.float8_regions
-                    ),
+                    quantization=_override(override.quantization, policy.quantization),
                 )
         return policy
 
@@ -249,9 +245,9 @@ class ActivationRematConfig:
 
     @property
     def quantizes_activations(self) -> bool:
-        """Whether this policy stores any retained tensor in FP8."""
-        return bool(self.float8_regions) or any(
-            override.float8_regions for override in self.block_overrides
+        """Whether this policy stores any retained tensor quantized."""
+        return self.quantization is not None or any(
+            override.quantization is not None for override in self.block_overrides
         )
 
     def _check_fixed_regions(
@@ -270,7 +266,7 @@ class ActivationRematConfig:
                 f"{type(self).__name__} is a fixed policy. Use "
                 "ActivationRematConfig with explicit save_regions and "
                 "recompute_regions to customize it (offload_block_input, "
-                "offload_regions and float8_regions can be set on any policy, "
+                "offload_regions and quantization can be set on any policy, "
                 "also per block)."
             )
 
@@ -322,25 +318,6 @@ class ActivationRematConfig:
                 "Activation offload requires CUDA, but the accelerator is "
                 f"{accelerator}. Keep offload_block_input and offload_regions off."
             )
-        if self.quantizes_activations:
-            if accelerator is None:
-                raise ValueError(
-                    "FP8 activation storage needs an accelerator. Keep "
-                    "float8_regions off."
-                )
-            if torch.version.hip is not None:
-                raise ValueError(
-                    "FP8 activation storage is not verified on ROCm (MI300's "
-                    "native FP8 is float8_e4m3fnuz, not float8_e4m3fn). Keep "
-                    "float8_regions off."
-                )
-            if accelerator.type == "cuda" and not has_cuda_capability(8, 9):
-                raise ValueError(
-                    "FP8 activation storage needs SM89 or newer on CUDA (Triton "
-                    "has no float8_e4m3fn conversion before SM89). Keep "
-                    "float8_regions off."
-                )
-
         # TODO: Validate unmatched patterns and block_overrides names once
         # validation can account for all pipeline stages instead of only this
         # model part.

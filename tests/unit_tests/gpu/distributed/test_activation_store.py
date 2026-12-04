@@ -22,13 +22,14 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.elastic.utils.distributed import get_free_port
 from torch.distributed.fsdp import CPUOffloadPolicy, fully_shard
 from torch.testing._internal.two_tensor import TwoTensor
+
+from torchtitan.distributed.activation_quantization import Float8Blockwise1x128Quantizer
 from torchtitan.distributed.activation_remat import (
     ActivationRematConfig,
     BlockRematOverride,
     DefaultActivationRematConfig,
     FullActivationRematConfig,
 )
-
 from torchtitan.distributed.activation_store import ActivationStore
 from torchtitan.models.base.module import Module, ModuleDict
 from torchtitan.models.common.linear import Linear
@@ -40,6 +41,7 @@ from torchtitan.tools.utils import has_cuda_capability
 _DIM = 1024
 _NUM_TOKENS = 4096
 _NUM_LAYERS = 6
+_FP8_ALL = Float8Blockwise1x128Quantizer.Config(regions=["*"])
 
 
 class _Block(Module):
@@ -402,10 +404,10 @@ def _build(
 
 
 def _without_offload(remat_config: ActivationRematConfig) -> ActivationRematConfig:
-    """The same remat policy with every offload and FP8 field cleared."""
+    """The same remat policy with every offload and quantization field cleared."""
     overrides = [
         dataclasses.replace(
-            o, offload_block_input=None, offload_regions=None, float8_regions=None
+            o, offload_block_input=None, offload_regions=None, quantization=None
         )
         for o in remat_config.block_overrides
         if o.save_regions is not None or o.recompute_regions is not None
@@ -414,7 +416,7 @@ def _without_offload(remat_config: ActivationRematConfig) -> ActivationRematConf
         remat_config,
         offload_block_input=False,
         offload_regions=[],
-        float8_regions=[],
+        quantization=None,
         block_overrides=overrides,
     )
 
@@ -663,8 +665,8 @@ class TestActivationOffload(unittest.TestCase):
         self.reference = _Model(_SameSizeSavesBlock).bfloat16()
         self.inputs = [x_TD.bfloat16() for x_TD in self.inputs]
         configs = {
-            "gpu": ActivationRematConfig(save_regions=["*"], float8_regions=["*"]),
-            "cpu": dataclasses.replace(_save_all(["*"]), float8_regions=["*"]),
+            "gpu": ActivationRematConfig(save_regions=["*"], quantization=_FP8_ALL),
+            "cpu": dataclasses.replace(_save_all(["*"]), quantization=_FP8_ALL),
         }
         expected = _grads(
             _build(_without_offload(configs["gpu"]), self.reference), self.inputs
@@ -677,7 +679,7 @@ class TestActivationOffload(unittest.TestCase):
                 stats = _store(model).forward_stats
                 activation_bytes = _NUM_TOKENS * _DIM * 2
                 self.assertEqual(
-                    stats.float8_bytes_by_region,
+                    stats.quantized_bytes_by_region,
                     dict.fromkeys(
                         ["first", "second"], _NUM_LAYERS * 2 * activation_bytes
                     ),
@@ -687,7 +689,7 @@ class TestActivationOffload(unittest.TestCase):
                     self.assertEqual(
                         stats.offloaded_bytes_by_region["first"]
                         + stats.offloaded_bytes_by_region["second"],
-                        stats.float8_packed_bytes,
+                        stats.quantized_payload_bytes,
                     )
         for e, a, b in zip(expected, actual["gpu"], actual["cpu"], strict=True):
             self.assertLess(((a - e).norm() / e.norm()).item(), 0.05)
@@ -699,13 +701,13 @@ class TestActivationOffload(unittest.TestCase):
         finite."""
         self.reference = _Model(_MaskedLogsumexpBlock).bfloat16()
         inputs = [x_TD.bfloat16() for x_TD in self.inputs]
-        remat_config = ActivationRematConfig(save_regions=["*"], float8_regions=["*"])
+        remat_config = ActivationRematConfig(save_regions=["*"], quantization=_FP8_ALL)
         expected = _grads(
             _build(_without_offload(remat_config), self.reference), inputs
         )
         model = _build(remat_config, self.reference)
         actual = _grads(model, inputs)
-        self.assertIn("lse", _store(model).forward_stats.float8_bytes_by_region)
+        self.assertIn("lse", _store(model).forward_stats.quantized_bytes_by_region)
         for e, a in zip(expected, actual, strict=True):
             self.assertLess(((a - e).norm() / e.norm()).item(), 0.05)
 

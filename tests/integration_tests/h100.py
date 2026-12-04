@@ -11,6 +11,7 @@ training process, so it must stay importable from this module.
 """
 
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.activation_quantization import Float8Blockwise1x128Quantizer
 from torchtitan.distributed.activation_remat import DefaultActivationRematConfig
 from torchtitan.trainer import Trainer
 from torchtitan_recipes.tests import _set_spmd_typechecking
@@ -43,7 +44,9 @@ def deepseek_v3_debugmodel_hybridep_fsdp4_ep2() -> Trainer.Config:
     config = deepseek_v3_debugmodel_hybridep(seq_len=2048)
     config.parallelism.data_parallel_shard_degree = 4
     config.parallelism.expert_parallel_degree = 2
-    config.activation_remat = DefaultActivationRematConfig(float8_regions=["*"])
+    config.activation_remat = DefaultActivationRematConfig(
+        quantization=Float8Blockwise1x128Quantizer.Config(regions=["*"])
+    )
     return config
 
 
