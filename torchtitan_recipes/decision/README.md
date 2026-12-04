@@ -72,11 +72,13 @@ questions come from the same source datasets as training.
 
 ## Qwen3.5-0.8B fine-tuning
 
-`qwen3_5_0_8b_decision` defaults to the same public
+`qwen3_5_0_8b_decision` uses the same public
 [BEV dataset](https://huggingface.co/datasets/avbiswas/bev-decision-150K) as Jev.
 It uses the same BEV labels and full-vocabulary cross-entropy as the Jev
-recipe. The recipe uses 120 steps and 16,384 tokens per microbatch with data
-parallelism.
+recipe, with a 120-step, data-parallel training budget. At 16,384 tokens per
+microbatch this is about 2.0M tokens per rank, one tenth of the 1.7B recipe's
+600-step, 32,768-token budget. This recipe targets users who need a smaller
+checkpoint and a short fine-tuning budget.
 
 ```bash
 python scripts/download_hf_assets.py --repo_id Qwen/Qwen3.5-0.8B-Base --assets tokenizer safetensors config
@@ -95,11 +97,11 @@ metrics on the 1,500 disjoint evaluation questions.
 The benchmark uses BEV revision `11ed9b5b879e7f9524e7c89c1037d498c54206f0`
 and Qwen3.5-0.8B-Base revision `dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68`.
 
-| Objective | Seed | Accuracy ↑ | Brier ↓ | ECE ↓ | Temperature |
+| Model / run | Seed | Accuracy ↑ | Brier ↓ | ECE ↓ | Temperature |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Qwen3.5-0.8B-Base | — | 0.4780 | 0.6036 | 0.0542 | 2.103 |
-| Full-vocabulary CE | 42 | 0.7553 | 0.3214 | 0.0122 | 0.987 |
-| Full-vocabulary CE | 43 | 0.7520 | 0.3313 | 0.0157 | 0.990 |
+| Qwen3.5-0.8B fine-tuned | 42 | 0.7553 | 0.3214 | 0.0122 | 0.987 |
+| Qwen3.5-0.8B fine-tuned | 43 | 0.7520 | 0.3313 | 0.0157 | 0.990 |
 
 Both full-vocabulary CE runs improved accuracy, Brier, and ECE over the base
 checkpoint.

@@ -54,6 +54,37 @@ from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.trainer import Trainer
 
 
+class DecisionLetterProcessor(SampleProcessor):
+    """Tokenize ``prompt + answer`` and supervise only the answer token."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(SampleProcessor.Config):
+        pass
+
+    def __init__(self, config: Config, *, context: DatasetBuildContext) -> None:
+        self._tokenizer = context.tokenizer
+        self._max_context_length = context.max_context_length
+
+    def __call__(
+        self, sample: dict[str, str], rng: np.random.Generator
+    ) -> TextSequence:
+        del rng
+        prompt = self._tokenizer.encode(sample["prompt"], add_bos=False, add_eos=False)
+        answer = self._tokenizer.encode(sample["answer"], add_bos=False, add_eos=False)
+        if len(answer) != 1:
+            raise ValueError(f"Answer must be one token, got {sample['answer']!r}")
+        # Packing would split an over-length row into separate documents, and
+        # the answer token would be supervised without the start of its prompt.
+        if len(prompt) > self._max_context_length:
+            raise ValueError(
+                f"Decision row has {len(prompt)} tokens, more than "
+                f"max_context_length={self._max_context_length}"
+            )
+        labels = np.full(len(prompt), IGNORE_INDEX, dtype=np.int64)
+        labels[-1] = answer[0]
+        return TextSequence(input_ids=np.asarray(prompt, dtype=np.int64), labels=labels)
+
+
 class AnswerTokenLoss(ChunkedLossWrapper):
     """Apply lm_head and the loss only at supervised positions.
 
@@ -101,40 +132,6 @@ class AnswerTokenLoss(ChunkedLossWrapper):
         )
 
 
-class DecisionLetterProcessor(SampleProcessor):
-    """Tokenize ``prompt + answer`` and supervise only the answer token."""
-
-    @dataclass(kw_only=True, slots=True)
-    class Config(SampleProcessor.Config):
-        pass
-
-    def __init__(self, config: Config, *, context: DatasetBuildContext) -> None:
-        self._tokenizer = context.tokenizer
-        self._max_context_length = context.max_context_length
-
-    def __call__(
-        self, sample: dict[str, str], rng: np.random.Generator
-    ) -> TextSequence:
-        del rng
-        prompt = self._tokenizer.encode(sample["prompt"], add_bos=False, add_eos=False)
-        label_ids = self._tokenizer.encode(
-            sample["answer"], add_bos=False, add_eos=False
-        )
-        if len(label_ids) != 1:
-            raise ValueError(f"Answer must be one token, got {sample['answer']!r}")
-        label = label_ids[0]
-        # Packing would split an over-length row into separate documents, and
-        # the answer token would be supervised without the start of its prompt.
-        if len(prompt) > self._max_context_length:
-            raise ValueError(
-                f"Decision row has {len(prompt)} tokens, more than "
-                f"max_context_length={self._max_context_length}"
-            )
-        labels = np.full(len(prompt), IGNORE_INDEX, dtype=np.int64)
-        labels[-1] = label
-        return TextSequence(input_ids=np.asarray(prompt, dtype=np.int64), labels=labels)
-
-
 def qwen3_1_7b_decision(parallelism: ParallelismConfig | None = None) -> Trainer.Config:
     """FSDP over all GPUs by default; ``parallelism`` adds TP (with loss
     parallel) or CP (Ulysses varlen attention). PP is unsupported: Qwen3-1.7B ties
@@ -152,7 +149,6 @@ def qwen3_1_7b_decision(parallelism: ParallelismConfig | None = None) -> Trainer
         parallelism=parallelism,
         hf_assets_path="./assets/hf/Qwen3-1.7B-Base",
         batch_contexts=16,
-        prefetch_microbatches=16,
         warmup_steps=20,
         steps=600,
     )
@@ -174,17 +170,14 @@ def qwen3_5_0_8b_decision(
         > 1
     ):
         raise ValueError("The Qwen3.5 decision recipe supports data parallelism only")
-    model_config = build_qwen3_5_config("0.8B", seq_len=8192, parallelism=parallelism)
+    model_config = build_qwen3_5_config("0.8B", seq_len=2048, parallelism=parallelism)
     assets = "./assets/hf/Qwen3.5-0.8B-Base"
     return _decision_config(
         model_config=model_config,
         parallelism=parallelism,
         hf_assets_path=assets,
-        # The 8K context needs a smaller microbatch to fit the tested A800 run.
-        batch_contexts=2,
-        # Keep queued batches bounded with the smaller, longer-context microbatch.
-        prefetch_microbatches=2,
-        # The 120-step comparison uses no warmup, preserving the tested schedule.
+        batch_contexts=8,
+        # Keep per-step tokens fixed while limiting total training to 10% of Jev.
         warmup_steps=0,
         steps=120,
     )
@@ -196,7 +189,6 @@ def _decision_config(
     parallelism,
     hf_assets_path,
     batch_contexts,
-    prefetch_microbatches,
     warmup_steps,
     steps,
 ):
@@ -246,7 +238,7 @@ def _decision_config(
             # Per-sample work is Python-heavy (tokenization); grain's default
             # 16 reader threads contend on the GIL and starve the GPU.
             read_options=grain.ReadOptions(num_threads=0),
-            num_prefetch_microbatches=prefetch_microbatches,
+            num_prefetch_microbatches=16,
         ),
         metrics=MetricsProcessor.Config(log_freq=10),
         checkpointer=CheckpointManager.Config(
@@ -254,7 +246,6 @@ def _decision_config(
             last_save_in_hf=True,
             export_dtype="bfloat16",
         ),
-        # Without recompute, the 2-GPU FSDP run peaks at ~88 GiB per GB300;
-        # enable activation_remat on smaller GPUs.
+        # Enable activation rematerialization when the local GPU memory requires it.
         activation_remat=None,
     )

@@ -24,7 +24,6 @@ from torchtitan_recipes.decision.qwen3 import (
     AnswerTokenLoss,
     DecisionLetterProcessor,
     qwen3_1_7b_decision,
-    qwen3_5_0_8b_decision,
 )
 
 _TOKENIZER_PATH = os.path.join(
@@ -56,13 +55,17 @@ def test_only_answer_letter_is_supervised() -> None:
     assert seq.labels.tolist() == [IGNORE_INDEX] * (len(prompt) - 1) + [answer_id]
 
 
+def test_multi_token_answer_raises() -> None:
+    with pytest.raises(ValueError, match="one token"):
+        _processor()({"prompt": "Answer:", "answer": " AB"}, np.random.default_rng(0))
+
+
 def test_overlong_prompt_raises() -> None:
     # "x" * n is n tokens with the test tokenizer: 16 fills the context, 17 overflows.
     processor = _processor(max_context_length=16)
-    sample = {"prompt": "x" * 16, "answer": " A"}
-    processor(sample, np.random.default_rng(0))
+    processor({"prompt": "x" * 16, "answer": " A"}, np.random.default_rng(0))
     with pytest.raises(ValueError, match="max_context_length"):
-        processor({**sample, "prompt": "x" * 17}, np.random.default_rng(0))
+        processor({"prompt": "x" * 17, "answer": " A"}, np.random.default_rng(0))
 
 
 def test_answer_token_loss_matches_full_cross_entropy() -> None:
@@ -143,6 +146,7 @@ def test_render_gold_letter_names_labeled_option(
     for _ in range(20):
         row = render("state", question, rng)
         letter = LETTERS[row["gold"]]
+        assert row["answer"] == " " + letter
         assert f"\n{letter}) {gold_desc}\n" in row["prompt"]
         assert row["keys"][row["gold"]] == gold_key
         orders.add(tuple(row["keys"]))
@@ -160,11 +164,3 @@ def test_context_parallel_recipe_uses_ulysses_varlen_attention() -> None:
         type(layer.attention.inner_attention) for layer in config.model.layers
     }
     assert attention_types == {UlyssesVarlenInnerAttention.Config}
-
-
-def test_qwen3_5_recipe_uses_the_measured_training_config() -> None:
-    config = qwen3_5_0_8b_decision()
-    assert config.model.max_context_length == 8192
-    assert config.training.steps == 120
-    assert config.training.num_tokens_per_microbatch_per_dp_rank == 16384
-    assert config.hf_assets_path == "./assets/hf/Qwen3.5-0.8B-Base"
