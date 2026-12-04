@@ -237,7 +237,6 @@ class KimiK3Model(Decoder):
                     "attention_residual",
                     "attn_output_gate",
                     "mla_kv",
-                    "indexer_teacher",
                 ]
             )
         )
