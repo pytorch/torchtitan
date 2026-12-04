@@ -169,13 +169,18 @@ class StorageShardingConfig(ABC):
         norm_type: float = 2.0,
         error_if_nonfinite: bool = False,
         foreach: bool | None,
+        edp_mesh: DeviceMesh | None,
         pp_mesh: DeviceMesh | None,
     ) -> torch.Tensor:
         """Clip the grads of ``parameters`` by their total ``norm_type`` norm
         (L2 by default, ``inf`` for the infinity norm), reduced over every rank
         that holds part of them and over ``pp_mesh``, the PP mesh if there is one,
         and return that norm. With ``error_if_nonfinite``, raise if the norm is
-        ``nan`` or infinite."""
+        ``nan`` or infinite.
+
+        ``edp_mesh`` is the mesh ``apply_to_decoder`` sharded the routed experts
+        over (``resolve_sparse_fsdp_mesh``), ``None`` without expert parallelism,
+        for configs whose grads don't carry the meshes they're split over."""
 
     @staticmethod
     def _clip_grads_with_mesh_norms_(

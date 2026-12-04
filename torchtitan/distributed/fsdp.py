@@ -30,6 +30,7 @@ from torchtitan.models.common.moe import MoE
 __all__ = [
     "StorageShardingUnit",
     "apply_fsdp_to_multimodal_encoder",
+    "decoder_prefetch_order",
     "decoder_storage_sharding_units",
     "disable_fsdp_gradient_division",
     "enable_fsdp_symm_mem",
@@ -214,6 +215,23 @@ def decoder_storage_sharding_units(
             )
         )
     return embedding, norm_and_lm_head, blocks
+
+
+def decoder_prefetch_order(model: "Decoder") -> list[nn.Module]:
+    """Return the embedding, each transformer block and the output projection,
+    in forward order, each standing for its sharding unit.
+
+    With explicit prefetching, each unit prefetches the next one in forward and
+    the previous one in backward.
+    """
+    order: list[nn.Module] = list(model.layers.values())
+    if not order:
+        return []
+    if model.tok_embeddings is not None:
+        order.insert(0, model.tok_embeddings)
+    if model.norm is not None and model.lm_head is not None:
+        order.append(model.lm_head)
+    return order
 
 
 def resolve_fsdp_mesh(
