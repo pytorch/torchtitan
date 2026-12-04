@@ -162,18 +162,22 @@ accelerators are not verified yet. Only bf16 and fp16 tensors are stored in
 FP8; others are kept as they are: fp32 tensors such as the attention
 log-sum-exp (in FP8 it made a Llama 3 run diverge), integer routing data, and
 the MXFP8 inputs `MXFP8Linear` already saves. The first-forward summary lists
-the quantized bytes per region.
+the quantized bytes per region and the bytes kept in their dtype.
 
 TODO: if a consumer reads the FP8 payload directly, such as an FP8 backward
 GEMM that skips dequantizing, the layout has to match that kernel's.
 
-Quantized storage changes numerics, so a region not in `quantization.regions`
-never reads quantized data. A storage is quantized only if its first save
-covers all of it: a slice of a fused buffer stays in its dtype, since
-quantizing would also read bytes no save covers. A later save of a quantized
-storage by a region not in `quantization.regions`, or with another dtype,
-raises a `ValueError` naming both regions. For example, `attention.wo.linear` saves the attention output
-that `attention.inner_attention` also saves: select both or neither.
+Quantized storage changes numerics, and it quantizes a tensor's whole
+storage, so it applies only when the first save of a storage covers the whole
+storage (in any dim order). A first save that is a slice of a larger buffer,
+like `q` of a fused QKV output, raises a `ValueError`: quantizing the buffer
+would also round the other slices, which a region outside
+`quantization.regions` may read, and which may hold uninitialized bytes that
+corrupt a block's scale. A storage saved both by a region in
+`quantization.regions` and by one outside it also raises, in either order,
+naming both regions. For example, `attention.wo.linear` saves the attention
+output that `attention.inner_attention` also saves: select both or neither.
+Offloading keeps its first-save rule, since it copies bytes exactly.
 
 ## How it works
 
