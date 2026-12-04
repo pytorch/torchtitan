@@ -11,7 +11,7 @@ transport."""
 
 import asyncio
 import itertools
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -58,6 +58,7 @@ class _FakeTransport:
     def __init__(self):
         self.url = str(next(self._urls)).encode()
         self.connected = set()
+        self.batch_timeouts = []
 
     def register_memory(self, tensor):
         assert tensor.numel() > 0 and tensor.is_contiguous()
@@ -69,14 +70,12 @@ class _FakeTransport:
     def connect(self, url):
         self.connected.add(url)
 
-    def read(self, local, remote, *, async_op):
-        assert remote.url in self.connected
-        assert local.shape == remote.data.shape
-        local.copy_(remote.data)
-
-
-async def _wait_all(works, *, timeout):
-    pass
+    async def read_batch_async(self, transfers, *, timeout):
+        self.batch_timeouts.append(timeout)
+        for local, remote in transfers:
+            assert remote.url in self.connected
+            assert local.shape == remote.data.shape
+            local.copy_(remote.data)
 
 
 def _boxes(shape, num_shards, dim):
@@ -114,20 +113,12 @@ def _transfer(
         lambda tensor: boxes[id(tensor)],
     )
     config = ModelStateDictTransport.Config(backend="nixl", min_read_bytes_per_s=1e3)
-    rank_nbytes = 0
 
     def new_transport(backend):
         assert backend == config.backend
         return _FakeTransport()
 
-    async def wait_all(works, *, timeout):
-        assert (
-            timeout
-            == m._READ_TIMEOUT_BASE_S + rank_nbytes / config.min_read_bytes_per_s
-        )
-
     monkeypatch.setattr(m, "new_transport", new_transport)
-    monkeypatch.setattr(m, "wait_all", wait_all)
 
     generator_sds = []
     for shards in generator_shards:
@@ -163,6 +154,8 @@ def _transfer(
             sd, sources=sources, rank=rank, generator_index=generator_index
         )
         asyncio.run(generator.read())
+        timeout = m._READ_TIMEOUT_BASE_S + rank_nbytes / config.min_read_bytes_per_s
+        assert generator._transport.batch_timeouts == ([timeout] if rank_nbytes else [])
         loaded = {key: torch.full_like(tensor, -1) for key, tensor in sd.items()}
         generator.copy_prefetched_(loaded)
         loaded_sds.append(loaded)
@@ -264,20 +257,7 @@ def test_overlapping_pieces(monkeypatch):
         )
 
 
-@pytest.mark.parametrize("batched", [False, True])
-def test_mixed_dtypes(monkeypatch, batched):
-    batches = []
-    if batched:
-
-        async def read_batch(self, transfers, *, timeout):
-            batches.append((len(transfers), timeout))
-            for local, remote in transfers:
-                self.read(local, remote, async_op=True)
-
-        monkeypatch.setattr(
-            _FakeTransport, "read_batch_async", read_batch, raising=False
-        )
-
+def test_mixed_dtypes(monkeypatch):
     # An odd-sized bf16 key, then a key kept in fp32: the second piece starts at
     # an aligned offset and keeps its dtype.
     a = torch.arange(2 * 3, dtype=torch.float32).reshape(2, 3)
@@ -302,10 +282,6 @@ def test_mixed_dtypes(monkeypatch, batched):
     )
     torch.testing.assert_close(out["a"], a.to(torch.bfloat16), rtol=0, atol=0)
     torch.testing.assert_close(out["b"], b, rtol=0, atol=0)
-    if batched:
-        # Both trainers contribute a piece of each key to one read plan.
-        nbytes = sum(t.nbytes for t in out.values())
-        assert batches == [(4, m._READ_TIMEOUT_BASE_S + nbytes / 1e3)]
 
 
 def test_dtype_mismatch(monkeypatch):
@@ -319,18 +295,14 @@ def test_dtype_mismatch(monkeypatch):
         )
 
 
-@pytest.mark.parametrize("rows", [0, 2])
-def test_zero_or_one_read(monkeypatch, rows):
-    read_batch = AsyncMock()
-    monkeypatch.setattr(_FakeTransport, "read_batch_async", read_batch, raising=False)
-    full = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+def test_no_reads(monkeypatch):
+    # A generator rank whose shards are all empty has nothing to read.
     (out,) = _transfer(
         monkeypatch,
-        [{"w": (full, ((0, 0), (2, 3)))}],
-        [{"w": (((0, 0), (rows, 3)), torch.float32)}],
+        [{"w": (torch.zeros(2, 3), ((0, 0), (2, 3)))}],
+        [{"w": (((0, 0), (0, 3)), torch.float32)}],
     )
-    torch.testing.assert_close(out["w"], full[:rows])
-    read_batch.assert_not_awaited()
+    assert out["w"].shape == (0, 3)
 
 
 def test_shared_rank_layouts():
@@ -419,7 +391,6 @@ class TestStageDTensors(DTensorTestBase):
         global_offset_and_local_shape = m._global_offset_and_local_shape
         with (
             patch.object(m, "new_transport", lambda backend: _FakeTransport()),
-            patch.object(m, "wait_all", _wait_all),
             patch.object(
                 m,
                 "_global_offset_and_local_shape",

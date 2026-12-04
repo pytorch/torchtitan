@@ -12,7 +12,6 @@ See ``MODEL_STATE_DICT_TRANSPORT.md``.
 
 from __future__ import annotations
 
-import asyncio
 import math
 import weakref
 from collections.abc import Iterable
@@ -25,7 +24,7 @@ import torch
 # torch.distributed.tensor._utils and placement_types._StridedShard are private
 # upstream APIs; switch to public ones once they exist (no upstream issue yet).
 import torch.cuda._pin_memory_utils as pin_memory_utils
-from torch.distributed._transport import new_transport, wait_all
+from torch.distributed._transport import new_transport
 from torch.distributed.tensor import DTensor, Partial
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 from torch.distributed.tensor.placement_types import _StridedShard
@@ -491,24 +490,15 @@ class ModelStateDictTransport(Configurable):
     async def read(self) -> None:
         """Fill the prefetch buffers from the trainer's staging buffers.
 
-        A timeout leaves the transfers in flight: the prefetch buffers are
-        undefined and the job must restart.
+        A timeout can leave reads in flight. Keep the buffers registered and
+        restart the job before reusing them.
         """
         assert self._reads is not None, "connect_generator must be called first"
         if not self._reads:
             return
-        # Older wheels only support individual reads. A single piece cannot be grouped.
-        read_batch = getattr(self._transport, "read_batch_async", None)
-        if read_batch is not None and len(self._reads) > 1:
-            await read_batch(self._reads, timeout=self._read_timeout_s)
-            return
-        works = await asyncio.to_thread(
-            lambda: [
-                self._transport.read(local, remote, async_op=True)
-                for local, remote in self._reads
-            ]
+        await self._transport.read_batch_async(
+            self._reads, timeout=self._read_timeout_s
         )
-        await wait_all(works, timeout=self._read_timeout_s)
 
     def copy_prefetched_(self, state_dict: dict[str, torch.Tensor]) -> Iterable[str]:
         """Copy ``state_dict`` in place from the prefetch buffers, unpacking packed
