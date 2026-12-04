@@ -376,8 +376,8 @@ def _narrow_backward(
 
 
 # dynamic=True: one graph per (number of pieces, dim, whether cols is a multiple of 16)
-# whatever the token count, plus one each for 0 and 1 tokens. When all cols share one alignment,
-# that stays under Dynamo's recompile limit of 8 (fullgraph=True raises past it).
+# whatever the token count, plus one each for 0 and 1 tokens. When each (pieces, dim) sees one
+# alignment, that stays under Dynamo's recompile limit of 8 (fullgraph=True raises past it).
 @local_compile("fp32_to_bf16_split", batch_invariant=True, dynamic=True)
 def _split_into_bf16_pieces(
     tensor: torch.Tensor, num_pieces: int, dim: int
@@ -404,6 +404,9 @@ def _split_into_bf16_pieces(
     # dynamic=True hides the column count from Inductor. Branching on "cols is a multiple of 16"
     # makes Dynamo guard on it, and Inductor then keeps vectorized stores for the stacked pieces:
     # 1.45x faster on an LM head (GB300). Other widths compile a second graph at the old speed.
+    # The branch is empty on purpose: only its guard matters, and the GPU graph-count test checks it.
+    # TODO: mark_dynamic(..., specialize_on=[lambda cols: cols % 16 == 0]) on the callers' input is
+    # the public API for this, but on torch 2.17.0.dev20261203 its graph keeps the slow kernel.
     if tensor.shape[-1] % 16 == 0:
         pass
 
