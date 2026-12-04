@@ -27,14 +27,16 @@ from torchtitan.rl.actors.monarch.rdma_microbatch import (
     _TensorRef,
     MonarchRDMAMicrobatch,
 )
-from torchtitan.rl.rollout.types import RolloutTurnID
+from torchtitan.rl.rollout.types import (
+    Rollout,
+    RolloutGroup,
+    RolloutStatus,
+    RolloutTurn,
+    RolloutTurnID,
+)
 from torchtitan.rl.trainer.training_batch_builder import (
     TrainingBatchBuilder,
     TrainingMicrobatch,
-)
-from torchtitan.rl.trainer.training_sample_builder import (
-    TrainingSample,
-    TrainingSampleGroup,
 )
 from torchtitan.rl.transport.rdma_microbatch import (
     _NUM_MICROBATCHES_READ_AHEAD,
@@ -178,23 +180,34 @@ def test_training_batch_builder_rejects_rdma_without_a_registration() -> None:
         )
 
 
-def _training_sample_group(group_id: int, num_samples: int = 1) -> TrainingSampleGroup:
-    samples = [
-        TrainingSample(
-            min_policy_version=0,
-            max_policy_version=0,
+def _rollout_group(group_id: int, num_samples: int = 1) -> RolloutGroup:
+    rollouts = []
+    for rollout_id in range(num_samples):
+        # Distinct token ids per group and sample, so a swapped column shows.
+        token_ids = np.arange(9, dtype=np.int32) + 1000 * group_id + 100 * rollout_id
+        turn = RolloutTurn(
             rollout_id=RolloutTurnID(
                 group_id=group_id, rollout_id=rollout_id, turn_id=0
             ),
-            # Distinct token ids per group and sample, so a swapped column shows.
-            token_ids=np.arange(9) + 1000 * group_id + 100 * rollout_id,
-            loss_mask=np.array([False] + [True] * 8),
-            logprobs=np.zeros(9, dtype=np.float32),
-            advantage=np.ones(9, dtype=np.float32),
+            prompt_prefix_len=0,
+            prompt_delta_token_ids=token_ids[:1],
+            completion_token_ids=token_ids[1:],
+            completion_logprobs=np.zeros(8, dtype=np.float32),
+            min_policy_version=0,
+            max_policy_version=0,
         )
-        for rollout_id in range(num_samples)
-    ]
-    return TrainingSampleGroup(group_id=group_id, training_samples=samples, metrics=[])
+        rollouts.append(
+            Rollout(
+                group_id=group_id,
+                rollout_id=rollout_id,
+                status=RolloutStatus.COMPLETED,
+                turns=[turn],
+                # Distinct rewards: a zero-std group would be dropped.
+                reward=float(rollout_id),
+                advantage=1.0,
+            )
+        )
+    return RolloutGroup(group_id=group_id, rollouts=rollouts)
 
 
 def test_training_batch_builder_without_rdma_min_tensor_bytes_never_registers(
@@ -206,9 +219,7 @@ def test_training_batch_builder_without_rdma_min_tensor_bytes_never_registers(
     monkeypatch.setattr(rdma_microbatch, "RDMABuffer", fail_to_register)
     training_batch_builder = _build_training_batch_builder(rdma_min_tensor_bytes=None)
 
-    batch, _ = training_batch_builder.add_training_samples(
-        training_sample_group=_training_sample_group(0)
-    )
+    batch, _ = training_batch_builder.add_group(rollout_group=_rollout_group(0))
     asyncio.run(training_batch_builder.maybe_release_oldest_batch())
 
     assert isinstance(batch.microbatch_groups[0][0][0], TrainingMicrobatch)
@@ -221,9 +232,7 @@ def test_training_batch_builder_registers_each_batch_and_releases_the_oldest(
     training_batch_builder = _build_training_batch_builder(rdma_min_tensor_bytes=1024)
 
     batches = [
-        training_batch_builder.add_training_samples(
-            training_sample_group=_training_sample_group(group_id)
-        )[0]
+        training_batch_builder.add_group(rollout_group=_rollout_group(group_id))[0]
         for group_id in (0, 1)
     ]
     asyncio.run(training_batch_builder.maybe_release_oldest_batch())
@@ -379,12 +388,10 @@ def test_four_ranks_read_their_columns_exactly_across_released_batches(
         try:
             ranks = mesh.spawn("rank", _TrainerRank)
             for batch_index in range(3):
-                group = _training_sample_group(batch_index, num_samples=8)
-                batch, _ = rdma_training_batch_builder.add_training_samples(
-                    training_sample_group=group
-                )
-                expected, _ = by_value_training_batch_builder.add_training_samples(
-                    training_sample_group=group
+                group = _rollout_group(batch_index, num_samples=8)
+                batch, _ = rdma_training_batch_builder.add_group(rollout_group=group)
+                expected, _ = by_value_training_batch_builder.add_group(
+                    rollout_group=group
                 )
                 # All 4 ranks read at once, while the previous batch is still registered.
                 rows = [row for group in batch.microbatch_groups for row in group]

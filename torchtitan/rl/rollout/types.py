@@ -299,7 +299,7 @@ class RolloutStatus(StrEnum):
 class RolloutTurn:
     """One turn: the prompt fed to the generator + the sampled completion +
     the env's reply, in both token and message space. Rubrics score it and
-    `rollout_to_training_samples` packs the rollout into training tokens.
+    `TrainingSampleBuilder` turns the rollout into training samples.
 
     A turn doesn't store its full prompt. It stores how many leading tokens it copies from the previous
     turn's prompt + completion, then its new tokens and the images among them (`prompt_messages` stay
