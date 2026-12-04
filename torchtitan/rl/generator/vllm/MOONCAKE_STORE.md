@@ -94,7 +94,7 @@ Session handling lives in Titan:
 | Sticky routing | Yes | Yes |
 | Hold a session's prefix on GPU between turns (`session_kv_holder`) | Yes | Yes |
 | Evict a released session's offloaded blocks first | Yes | No: a generator cannot tell whether another still needs a prefix, so Titan never deletes Store keys |
-| Blocks saved | With `lazy_offload=True`, only blocks the GPU is about to evict | Every computed block |
+| Blocks saved | Only blocks the GPU is about to evict | Every computed block |
 | Eviction | CPU LRU plus session release hints | Master watermark eviction (approximate LRU) |
 
 Between turns (e.g. during tool calls) a session's Store blocks compete with
@@ -113,7 +113,7 @@ Terminal-Bench: Qwen3.5-27B, 64K context, sticky routing, 2
 generator hosts with 8 generators x 1 GB300 (TP=1, `gpu_memory_limit=0.30`) or
 4 generators x 2 GB300 (TP=2, `gpu_memory_limit=0.21`). Mooncake over RDMA (4
 NICs per host), 40 GB per worker, one Master per host; local CPU offload with
-`lazy_offload=True`, 40 GiB per rank. The three jobs of each TP started
+40 GiB per rank. The three jobs of each TP started
 together; means over training steps 11-24. Each cell shows TP=1 / TP=2:
 
 | Connector | KV hit rate, TP=1 / TP=2 | Prefill ms, TP=1 / TP=2 | Inter-token latency ms, TP=1 / TP=2 |
