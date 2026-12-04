@@ -180,6 +180,8 @@ def test_vllm_sampler_patch_uses_trainer_ops(monkeypatch):
     assert topk_logits is logits
     torch.testing.assert_close(topk_ids, token_ids[:, 1:].to(torch.int64))
     assert topk_kwargs["vocab_parallel_group"] is None
+    # The top-k is scored from the sampled token's logprob.
+    torch.testing.assert_close(topk_kwargs["labels"], token_ids[:, 0].to(torch.int64))
 
     # Temperature divides like the trainer's compute_logprobs; greedy rows stay unchanged.
     logits = torch.randn(3, 5)
