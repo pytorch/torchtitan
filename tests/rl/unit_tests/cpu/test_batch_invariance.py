@@ -183,6 +183,29 @@ def test_vllm_sampler_patch_uses_trainer_ops(monkeypatch):
     # The top-k is scored from the sampled token's logprob.
     torch.testing.assert_close(topk_kwargs["labels"], token_ids[:, 0].to(torch.int64))
 
+    # A row sampled with top-k/top-p holds -inf outside its kept set, and its top-k is the
+    # kept set padded with -inf: its logprobs are the trainer's compute_kept_set_logprobs over
+    # the row's ids, which the trainer replays. Row 1 sampled from the full vocabulary.
+    logits = torch.tensor([[1.0, -torch.inf, 0.25, 2.0], [-1.0, 0.0, 1.5, 0.5]])
+    token_ids = torch.tensor([[3, 3, 2, 1], [2, 1, 3, 0]], dtype=torch.int32)
+    actual = modules[f"{sampler_package}.logprob"].compute_token_logprobs(
+        logits, token_ids
+    )
+    kept_sampled, kept = loss_module.compute_kept_set_logprobs(
+        logits[:1],
+        token_ids[:1, 1:].long(),
+        torch.tensor([[True, True, False]]),
+        labels=token_ids[:1, 0].long(),
+        vocab_parallel_group=None,
+        global_vocab_size=None,
+        temperature=torch.ones(1),
+    )
+    assert torch.equal(actual[0], torch.cat([kept_sampled, kept[0]]))
+    assert actual[0, -1] == -torch.inf
+    torch.testing.assert_close(
+        actual[1], torch.log_softmax(logits[1], dim=-1)[token_ids[1].long()]
+    )
+
     # Temperature divides like the trainer's compute_logprobs; greedy rows stay unchanged.
     logits = torch.randn(3, 5)
     temperature = torch.tensor([0.0, 0.8, 0.7])  # per request

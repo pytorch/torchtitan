@@ -12,9 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
-import torch.distributed as dist
 
-from torchtitan.components.loss import compute_topk_logprobs
 from torchtitan.config import Configurable
 
 # Floor of each tail mass (the probability outside the top-k): it can round to <= 0 in fp32.
@@ -59,15 +57,17 @@ class ScoreCentering(Configurable):
 
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
-        num_topk_logprobs: int = 32
-        """Generator logprobs per generated token: its top-k tokens. Costs 8 * k bytes per
-        generated token in transport. k = 32 and k = 128 matched full-vocabulary centering in
-        every setting of arXiv 2609.20807 (App. A.4)."""
+        num_topk_logprobs: int | None = 32
+        """Generator logprobs per generated token when it samples from the full vocabulary: its
+        top-k tokens. Costs 8 * k bytes per generated token in transport. k = 32 and k = 128
+        matched full-vocabulary centering in every setting of arXiv 2609.20807 (App. A.4).
+        None with top-k/top-p sampling, where the head is each token's kept set
+        (``SamplingConfig.top_k`` logprobs); the controller checks it against the sampling."""
 
         def __post_init__(self) -> None:
-            if self.num_topk_logprobs < 1:
+            if self.num_topk_logprobs is not None and self.num_topk_logprobs < 1:
                 raise ValueError(
-                    "ScoreCentering.num_topk_logprobs must be >= 1, got "
+                    "ScoreCentering.num_topk_logprobs must be None or >= 1, got "
                     f"{self.num_topk_logprobs}"
                 )
 
@@ -76,66 +76,49 @@ class ScoreCentering(Configurable):
 
     def __call__(
         self,
-        logits: torch.Tensor,
         *,
-        labels: torch.Tensor,
-        label_logprobs: torch.Tensor,
-        temperature: torch.Tensor,
+        trainer_head_logprobs: torch.Tensor,
+        generator_head_logprobs: torch.Tensor,
         advantages: torch.Tensor,
         loss_mask: torch.Tensor,
-        generator_topk_token_ids: torch.Tensor,
-        generator_topk_logprobs: torch.Tensor,
         log_token_weight: Callable[
             [torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor
         ],
-        vocab_parallel_group: dist.ProcessGroup | None,
-        global_vocab_size: int | None,
+        has_tail: bool,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Per-token correction with the gradient of ``sum_H sg(c_v) * log p_v`` (its value is
         0) and per-token metric values.
 
+        With top-k/top-p sampling the head is each token's kept set and the tail is empty
+        (``has_tail=False``): ``alpha`` = 1, and ``alpha * p`` only adds a multiple of
+        ``sum_H p_v * grad(log p_v) = 0``.
+
         Args:
-            logits: [T, V] current-policy logits (a vocab shard under TP).
-            labels: [T] the sampled tokens.
-            label_logprobs: [T] their trainer logprobs (with autograd), from which the top-k
-                logprobs are scored.
-            temperature: [T] temperature each token was sampled at.
+            trainer_head_logprobs: [T, k] the trainer's logprobs of the head tokens (with
+                autograd); over the kept set with top-k/top-p sampling.
+            generator_head_logprobs: [T, k] the generator's logprobs of the head tokens; -inf
+                pads a head shorter than k (e.g. a kept set), and the padding is outside it.
             advantages: [T] per-token advantages.
             loss_mask: [T] loss tokens with a finite generator logprob.
-            generator_topk_token_ids: [T, k] the generator's top-k token ids (0 off the mask).
-            generator_topk_logprobs: [T, k] the generator's logprobs of those ids; -inf pads a
-                head shorter than k, and the padding is outside the head.
             log_token_weight: the loss's ``log w(log_ratio, advantages, trainer_logprobs)``;
                 -inf where w = 0.
-            vocab_parallel_group: TP group when ``logits`` hold a vocab shard, else None.
-            global_vocab_size: full vocabulary size; required under TP.
+            has_tail: False when the head is the whole kept set, so there is no tail to model.
 
         Returns:
             ([T] correction, the caller adds ``advantages * correction`` to the token loss;
             metrics, each a [T] value the caller averages over loss tokens).
         """
-        trainer_topk_logprobs = compute_topk_logprobs(
-            logits,
-            generator_topk_token_ids,
-            labels=labels,
-            label_logprobs=label_logprobs,
-            vocab_parallel_group=vocab_parallel_group,
-            global_vocab_size=global_vocab_size,
-            temperature=temperature,
-        )
         # Off the loss mask the generator's heads are zero placeholders or NaN, and NaN * 0
         # is NaN, so mask the inputs, not only the coefficients.
-        head_mask = loss_mask.unsqueeze(-1) & (generator_topk_logprobs != -torch.inf)
+        head_mask = loss_mask.unsqueeze(-1) & (generator_head_logprobs != -torch.inf)
+        # Off the head the trainer's logprobs may be -inf (kept-set padding).
+        trainer_logprobs = torch.where(head_mask, trainer_head_logprobs, 0.0)
         with torch.no_grad():
-            trainer_logprobs = torch.where(head_mask, trainer_topk_logprobs, 0.0)
-            generator_logprobs = torch.where(head_mask, generator_topk_logprobs, 0.0)
+            generator_logprobs = torch.where(head_mask, generator_head_logprobs, 0.0)
             trainer_probs = torch.where(head_mask, torch.exp(trainer_logprobs), 0.0)
             generator_probs = torch.where(head_mask, torch.exp(generator_logprobs), 0.0)
             trainer_topk_mass = trainer_probs.sum(-1)
             generator_topk_mass = generator_probs.sum(-1)
-            log_rho = torch.log(
-                (1 - generator_topk_mass).clamp_min(_MIN_TAIL_MASS)
-            ) - torch.log((1 - trainer_topk_mass).clamp_min(_MIN_TAIL_MASS))
             # q * w(p / q) in log space: inside a ratio band q * (p / q) is p, exactly and
             # without overflow when q underflows.
             weighted_generator_probs = torch.exp(
@@ -146,14 +129,21 @@ class ScoreCentering(Configurable):
                     trainer_logprobs,
                 )
             )
-            # A weight that reads p (DPPO) is evaluated at p = 0, where no tail token passes
-            # its trust region (see the docstring for when that is exact).
-            alpha = torch.exp(
-                log_rho
-                + log_token_weight(
-                    -log_rho, advantages, torch.full_like(log_rho, -torch.inf)
+            if has_tail:
+                log_rho = torch.log(
+                    (1 - generator_topk_mass).clamp_min(_MIN_TAIL_MASS)
+                ) - torch.log((1 - trainer_topk_mass).clamp_min(_MIN_TAIL_MASS))
+                # A weight that reads p (DPPO) is evaluated at p = 0, where no tail token
+                # passes its trust region (see the docstring for when that is exact).
+                alpha = torch.exp(
+                    log_rho
+                    + log_token_weight(
+                        -log_rho, advantages, torch.full_like(log_rho, -torch.inf)
+                    )
                 )
-            )
+            else:
+                # rho would divide two tail masses that are 0 up to rounding (0 / 0).
+                alpha = torch.ones_like(generator_topk_mass)
             coefficients = torch.where(
                 head_mask,
                 weighted_generator_probs - alpha.unsqueeze(-1) * trainer_probs,
@@ -169,6 +159,6 @@ class ScoreCentering(Configurable):
         # log p - sg(log p): the gradient of sum_H c_v * log p_v with a forward value of 0, so
         # loss/mean stays comparable with runs without score centering.
         correction = (
-            coefficients * (trainer_topk_logprobs - trainer_topk_logprobs.detach())
+            coefficients * (trainer_logprobs - trainer_logprobs.detach())
         ).sum(-1)
         return correction, metrics
