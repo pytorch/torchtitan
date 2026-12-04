@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 from torchtitan.models.common.attention import Attention, LinearAttention
 
 if TYPE_CHECKING:
-    from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
+    from torchtitan.config import DebugConfig, TrainingConfig
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.distributed.activation_remat import ActivationRematConfig
     from torchtitan.distributed.parallelism_context import MeshAxisName
@@ -161,7 +161,6 @@ def validate_model_training_config(
     model: BaseModel.Config,
     *,
     parallelism: ParallelismConfig,
-    precision: PrecisionConfig,
     training: TrainingConfig,
     debug: DebugConfig,
     activation_remat: ActivationRematConfig | None,
@@ -171,7 +170,6 @@ def validate_model_training_config(
     from torchtitan.distributed.accelerator_graph import accelerator_graphs_supported
     from torchtitan.models.common.attention import VarlenInnerAttention
     from torchtitan.models.common.decoder import Decoder
-    from torchtitan.models.common.embedding import CastOutputVocabParallelEmbedding
     from torchtitan.models.common.moe import MoE
     from torchtitan.models.common.moe.token_dispatcher import (
         DeepEPTokenDispatcher,
@@ -180,14 +178,6 @@ def validate_model_training_config(
     )
 
     _validate_declared_parallel_axes(model, parallelism)
-
-    for fqn, embedding, _, _ in model.traverse(CastOutputVocabParallelEmbedding.Config):
-        if embedding.output_dtype != precision.param_dtype:
-            raise ValueError(
-                f"{fqn} casts its output to {embedding.output_dtype}, but "
-                f"precision.param_dtype is {precision.param_dtype}. Pass the same "
-                "param_dtype to FullPrecisionLinearTransform."
-            )
 
     if isinstance(model, Decoder.Config):
         if model.enable_weight_tying and parallelism.pipeline_parallel_degree > 1:

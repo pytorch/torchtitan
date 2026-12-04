@@ -76,8 +76,8 @@ from torchtitan.rl.generator.vllm.registry import (
 )
 from torchtitan.tools import utils
 from torchtitan_recipes.rl.alphabet_sort import (
-    rl_grpo_qwen3_0_6b_flex_batch_invariant,
-    rl_grpo_qwen3_0_6b_varlen_batch_invariant,
+    rl_grpo_qwen3_0_6b_untied_flex_batch_invariant,
+    rl_grpo_qwen3_0_6b_untied_varlen_batch_invariant,
     rl_grpo_qwen3_5_9b_varlen_batch_invariant,
 )
 from torchtitan_recipes.tests.rl.alphabet_sort import (
@@ -610,7 +610,7 @@ class BitwiseParityTestBase(unittest.TestCase):
     PROMPT_LENGTH = 150
     MAX_GEN_TOKENS = 50
 
-    config_fn = staticmethod(rl_grpo_qwen3_0_6b_varlen_batch_invariant)
+    config_fn = staticmethod(rl_grpo_qwen3_0_6b_untied_varlen_batch_invariant)
     attn_backend: str = "varlen"
     min_world_size: int = 1
     hf_assets_env_var: str = "HF_ASSETS_PATH"
@@ -878,7 +878,7 @@ class TestBitwiseParityVarlen(BitwiseParityTestBase):
     """Bitwise parity tests using varlen attention."""
 
     __test__ = True
-    config_fn = staticmethod(rl_grpo_qwen3_0_6b_varlen_batch_invariant)
+    config_fn = staticmethod(rl_grpo_qwen3_0_6b_untied_varlen_batch_invariant)
     attn_backend = "varlen"
 
     def test_trainer_vs_vllm_kept_set_logprobs(self):
@@ -972,7 +972,7 @@ class TestBitwiseParityFlex(BitwiseParityTestBase):
     """Bitwise parity tests using flex attention."""
 
     __test__ = True
-    config_fn = staticmethod(rl_grpo_qwen3_0_6b_flex_batch_invariant)
+    config_fn = staticmethod(rl_grpo_qwen3_0_6b_untied_flex_batch_invariant)
     attn_backend = "flex"
 
 

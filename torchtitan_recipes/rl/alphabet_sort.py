@@ -13,7 +13,7 @@ Each function returns a complete ``Controller.Config``, discoverable by
 
 import dataclasses
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 from renderers import GptOssRendererConfig, Qwen3RendererConfig
 
@@ -88,6 +88,18 @@ def _alphabet_sort_rollouter_config(*, max_rollout_tokens: int) -> Rollouter.Con
             token_env=TokenEnv.Config(max_rollout_tokens=max_rollout_tokens),
         ),
     )
+
+
+def _build_untied_qwen3_model_config(flavor: str, **kwargs: Any) -> Decoder.Config:
+    """Qwen3 with separate tok_embeddings and lm_head weights.
+
+    FullPrecisionLinearTransform keeps the lm_head weight in fp32, which a tied
+    embedding table cannot share. Qwen3-0.6B's HF checkpoint stores
+    ``lm_head.weight`` next to ``model.embed_tokens.weight``, so it loads unchanged.
+    """
+    model_config = build_model_config(flavor, **kwargs)
+    model_config.enable_weight_tying = False
+    return model_config
 
 
 def _qwen3_rl_model_configs(
@@ -314,9 +326,12 @@ def rl_grpo_qwen3_0_6b_varlen_mxfp8() -> Controller.Config:
     return config
 
 
-def rl_grpo_qwen3_0_6b_flex_batch_invariant() -> Controller.Config:
+def rl_grpo_qwen3_0_6b_untied_flex_batch_invariant() -> Controller.Config:
     """GRPO training config for Qwen3-0.6B with flex attention and batch invariance
     for bitwise-identical numerics between trainer and generator (4 GPUs: 2 gen + 2 train).
+
+    The embedding and lm_head weights are untied: batch-invariant mode needs
+    FullPrecisionLinearTransform, which does not support weight tying.
 
     Trainer keeps fp32 master weights; FSDP mixed precision
     (precision.param_dtype="bfloat16", the default) casts them to bf16 for the
@@ -339,7 +354,8 @@ def rl_grpo_qwen3_0_6b_flex_batch_invariant() -> Controller.Config:
         debug=_BATCH_INVARIANT_DEBUG,
         reset_kv_cache_on_model_state_dict_load=True,
     )
-    config.trainer.model, config.generator.model = _qwen3_rl_model_configs(
+    config.trainer.model, config.generator.model = build_rl_model_configs(
+        _build_untied_qwen3_model_config,
         "0.6B",
         seq_len=config.trainer.model.max_context_length,
         attn_backend="flex",
@@ -348,7 +364,7 @@ def rl_grpo_qwen3_0_6b_flex_batch_invariant() -> Controller.Config:
         # HiMidLoLinear (router gates, the fp32 lm_head) does not run in batch-invariant mode.
         transforms=[
             BatchInvariantFlexTransform(),
-            FullPrecisionLinearTransform(param_dtype="bfloat16"),
+            FullPrecisionLinearTransform(),
         ],
     )
     # Local compile regions do not support batch-invariant mode.
@@ -694,12 +710,14 @@ def rl_grpo_qwen3_30b_a3b_varlen_perf() -> Controller.Config:
     return config
 
 
-def rl_grpo_qwen3_0_6b_varlen_batch_invariant(
+def rl_grpo_qwen3_0_6b_untied_varlen_batch_invariant(
     *, seq_len: int = 2048
 ) -> Controller.Config:
     """On-policy GRPO config for Qwen3-0.6B (8 GPUs: trainer TP=2 + 3 generators TP=2).
 
     Enables deterministic + batch-invariant mode for true on-policy RL training.
+    The embedding and lm_head weights are untied: batch-invariant mode needs
+    FullPrecisionLinearTransform, which does not support weight tying.
 
     Trainer keeps fp32 master weights; FSDP mixed precision
     (precision.param_dtype="bfloat16", the default) casts them to bf16 for the
@@ -718,14 +736,15 @@ def rl_grpo_qwen3_0_6b_varlen_batch_invariant(
         data_parallel_degree=1,
         tensor_parallel_degree=2,
     )
-    trainer_model, generator_model = _qwen3_rl_model_configs(
+    trainer_model, generator_model = build_rl_model_configs(
+        _build_untied_qwen3_model_config,
         "0.6B",
         seq_len=seq_len,
         attn_backend="varlen",
         trainer_parallelism=trainer_parallelism,
         generator_parallelism=generator_parallelism,
         # HiMidLoLinear (router gates, the fp32 lm_head) does not run in batch-invariant mode.
-        transforms=[FullPrecisionLinearTransform(param_dtype="bfloat16")],
+        transforms=[FullPrecisionLinearTransform()],
     )
     # Local compile regions do not support batch-invariant mode.
     for model_config in (trainer_model, generator_model):
@@ -912,7 +931,7 @@ def rl_grpo_qwen3_5_9b_varlen_batch_invariant() -> Controller.Config:
         trainer_parallelism=config.trainer.parallelism,
         generator_parallelism=config.generator.parallelism,
         # HiMidLoLinear (router gates, the fp32 lm_head) does not run in batch-invariant mode.
-        transforms=[FullPrecisionLinearTransform(param_dtype="bfloat16")],
+        transforms=[FullPrecisionLinearTransform()],
     )
     # Local compile regions do not support batch-invariant mode.
     for model_config in (config.trainer.model, config.generator.model):

@@ -40,9 +40,7 @@ def test_stage_outputs_gradients_and_checkpoint_keys(num_stages):
     num_tokens = 128
     model_config = config_registry.deepseek_v4_debugmodel(seq_len=num_tokens).model
     # On CPU the router gates run as FullPrecisionLinear (HiMidLoLinear is CUDA-only).
-    model_config = FullPrecisionLinearTransform(param_dtype="bfloat16").transform(
-        model_config
-    )
+    model_config = FullPrecisionLinearTransform().transform(model_config)
     with torch.device("meta"):
         model = model_config.build().double()
     model.to_empty(device="cpu")

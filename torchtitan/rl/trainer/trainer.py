@@ -118,7 +118,6 @@ class Trainer(Configurable):
         validate_model_training_config(
             config.model,
             parallelism=config.parallelism,
-            precision=precision,
             training=config.training,
             debug=config.debug,
             activation_remat=config.activation_remat,

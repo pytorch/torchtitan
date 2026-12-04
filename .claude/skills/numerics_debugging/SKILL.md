@@ -49,9 +49,7 @@ package name, `activation_tracer` is imported by putting `scripts/` on
        config.precision.param_dtype = "float32"
        # HiMidLoLinear (router gates, an fp32 lm_head) computes with bf16
        # weights and raises on fp32 ones; swap it for FullPrecisionLinear.
-       return apply_transforms(
-           config, [FullPrecisionLinearTransform(param_dtype="float32")]
-       )
+       return apply_transforms(config, [FullPrecisionLinearTransform()])
    ```
    `apply_transforms` and `FullPrecisionLinearTransform` come from
    `torchtitan.config.transform`. If the divergence may be in `HiMidLoLinear`

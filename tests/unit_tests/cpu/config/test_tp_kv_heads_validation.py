@@ -33,7 +33,7 @@ try:
         sys.modules["triton"] = MagicMock()
         sys.modules["triton.language"] = MagicMock()
 
-    from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
+    from torchtitan.config import DebugConfig, TrainingConfig
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.config.validation import validate_model_training_config
     from torchtitan.models.common import (
@@ -60,7 +60,6 @@ def _validate(config: "Llama3Model.Config", tp: int) -> None:
     validate_model_training_config(
         config,
         parallelism=ParallelismConfig(tensor_parallel_degree=tp),
-        precision=PrecisionConfig(),
         training=TrainingConfig(
             disable_accelerator_graphs=True,
         ),
@@ -220,7 +219,6 @@ def _validate_flux(
     validate_model_training_config(
         config,
         parallelism=parallelism,
-        precision=PrecisionConfig(),
         training=TrainingConfig(disable_accelerator_graphs=True),
         debug=DebugConfig(),
         activation_remat=None,

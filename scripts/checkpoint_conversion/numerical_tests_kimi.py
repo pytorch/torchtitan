@@ -198,9 +198,7 @@ def run_tt(model_flavor, checkpoint_path, ref, dtype, vision_dtype, force_hf_rou
     model_config = build_model_config(model_flavor, parallelism=ParallelismConfig())
     # HiMidLoLinear (the router gates) computes with bf16 weights; match HF's fp32 gates.
     if dtype == torch.float32:
-        model_config = FullPrecisionLinearTransform(param_dtype="float32").transform(
-            model_config
-        )
+        model_config = FullPrecisionLinearTransform().transform(model_config)
     with torch.device("meta"):
         model = model_config.build()
     # Set both precisions before materializing and initializing buffers.

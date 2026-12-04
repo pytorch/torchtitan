@@ -530,7 +530,7 @@ run_rl_tests() {
     --hf-assets-path "${model_path}" \
     --dump-folder "${ARTIFACTS}/rl_loss_guard" \
     --module torchtitan_recipes.rl.alphabet_sort \
-    --config rl_grpo_qwen3_0_6b_varlen_batch_invariant \
+    --config rl_grpo_qwen3_0_6b_untied_varlen_batch_invariant \
     --import-result tests/assets/losses/rl_grpo_cuda.txt \
     --assert-equal
   python -m tests.integration_tests.run_tests "${ARTIFACTS}/rl/integration" \

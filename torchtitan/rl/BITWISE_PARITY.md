@@ -138,7 +138,7 @@ Run a batch-invariant config via the RL entrypoint, e.g.:
 ```bash
 python -m torchtitan.rl.train \
     --module torchtitan_recipes.rl.alphabet_sort \
-    --config rl_grpo_qwen3_0_6b_varlen_batch_invariant
+    --config rl_grpo_qwen3_0_6b_untied_varlen_batch_invariant
 ```
 
 Batch-invariant configs in

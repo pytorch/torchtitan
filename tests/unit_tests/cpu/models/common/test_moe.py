@@ -50,7 +50,7 @@ from torchtitan.models.muse_spark.moe import MuseSparkMoE
 
 def _on_cpu(router: TokenChoiceTopKRouter.Config) -> TokenChoiceTopKRouter.Config:
     """``router`` with its HiMidLoLinear gate (CUDA-only) swapped for FullPrecisionLinear."""
-    return FullPrecisionLinearTransform(param_dtype="bfloat16").transform(router)
+    return FullPrecisionLinearTransform().transform(router)
 
 
 class _PassthroughRoutedExperts(nn.Module):

@@ -17,8 +17,8 @@ _SEARCH = "torchtitan_recipes.rl.search_r1"
 _BATCH_INVARIANT_CONFIGS = [
     (_ALPHABET_TEST, "rl_grpo_gpt_oss_debug_varlen_batch_invariant"),
     (_ALPHABET_TEST, "rl_grpo_qwen3_moe_debug_varlen_batch_invariant"),
-    (_ALPHABET, "rl_grpo_qwen3_0_6b_varlen_batch_invariant"),
-    (_ALPHABET, "rl_grpo_qwen3_0_6b_flex_batch_invariant"),
+    (_ALPHABET, "rl_grpo_qwen3_0_6b_untied_varlen_batch_invariant"),
+    (_ALPHABET, "rl_grpo_qwen3_0_6b_untied_flex_batch_invariant"),
     (_ALPHABET, "rl_grpo_qwen3_5_9b_varlen_batch_invariant"),
     (_ALPHABET_TEST, "rl_grpo_qwen3_5_debug_varlen_batch_invariant"),
 ]
@@ -42,8 +42,8 @@ _BATCH_INVARIANT_CONFIGS = [
         (_SEARCH, "rl_grpo_qwen3_8b_search_r1"),
         (_ALPHABET_TEST, "rl_grpo_gpt_oss_debug_varlen_batch_invariant"),
         (_ALPHABET_TEST, "rl_grpo_qwen3_moe_debug_varlen_batch_invariant"),
-        (_ALPHABET, "rl_grpo_qwen3_0_6b_varlen_batch_invariant"),
-        (_ALPHABET, "rl_grpo_qwen3_0_6b_flex_batch_invariant"),
+        (_ALPHABET, "rl_grpo_qwen3_0_6b_untied_varlen_batch_invariant"),
+        (_ALPHABET, "rl_grpo_qwen3_0_6b_untied_flex_batch_invariant"),
         (_ALPHABET, "rl_grpo_qwen3_5_9b_varlen_batch_invariant"),
         (_ALPHABET_TEST, "rl_grpo_qwen3_5_debug_varlen_batch_invariant"),
     ],

@@ -168,7 +168,7 @@ def test_vllm_dp_decode_graphs_with_prefilling_peer():
     # Local compile regions do not support batch-invariant mode; nor does HiMidLoLinear
     # (the router gates), which becomes FullPrecisionLinear.
     generator.model.local_compile.regions = []
-    FullPrecisionLinearTransform(param_dtype="bfloat16").transform(generator.model)
+    FullPrecisionLinearTransform().transform(generator.model)
     generator.engine.cuda_graph = VLLMCudaGraphConfig(mode="FULL")
     generator.gpu_memory_limit = 0.5
 

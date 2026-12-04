@@ -87,7 +87,7 @@ from torchtitan.rl.generator.types import EngineRequest, FinishedRequest, Sampli
 from torchtitan.rl.rollout.types import Prompt
 from torchtitan.tools.utils import activate_cuda_flash_attention_impl
 from torchtitan_recipes.rl.alphabet_sort import (
-    rl_grpo_qwen3_0_6b_varlen_batch_invariant,
+    rl_grpo_qwen3_0_6b_untied_varlen_batch_invariant,
 )
 from torchtitan_recipes.rl.model_configs import build_rl_model_configs
 from torchtitan_recipes.tests.rl.alphabet_sort import (
@@ -547,7 +547,7 @@ class TestSGLangBitwiseParityVarlen(SGLangBitwiseParityTestBase):
         self.assertGreater(num_padded, 0)
 
     __test__ = True
-    config_fn = staticmethod(rl_grpo_qwen3_0_6b_varlen_batch_invariant)
+    config_fn = staticmethod(rl_grpo_qwen3_0_6b_untied_varlen_batch_invariant)
 
     def test_context_length_limits(self):
         lengths = [self.max_context_length - 1, self.max_context_length]
@@ -732,7 +732,7 @@ def _debug_model_config(
     # HiMidLoLinear (router gates, the fp32 lm_head), which becomes FullPrecisionLinear.
     for model_config in (trainer_model, generator_model):
         model_config.local_compile.regions = []
-        FullPrecisionLinearTransform(param_dtype="bfloat16").transform(model_config)
+        FullPrecisionLinearTransform().transform(model_config)
     config.trainer = dataclasses.replace(
         config.trainer, model=trainer_model, parallelism=trainer_parallelism
     )
@@ -831,7 +831,7 @@ def _kimi_k3_debug_dp2_tp2_ep4_config() -> Controller.Config:
     # HiMidLoLinear (router gates, the fp32 lm_head), which becomes FullPrecisionLinear.
     for model_config in (trainer_model, generator_model):
         model_config.local_compile.regions = []
-        FullPrecisionLinearTransform(param_dtype="bfloat16").transform(model_config)
+        FullPrecisionLinearTransform().transform(model_config)
     config.trainer = dataclasses.replace(
         config.trainer, model=trainer_model, parallelism=trainer_parallelism
     )

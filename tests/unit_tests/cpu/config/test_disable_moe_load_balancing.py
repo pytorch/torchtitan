@@ -68,9 +68,7 @@ def test_expert_bias_and_params_after_one_step(
     ).build_model_config
     model = build_model_config(flavor, parallelism=ParallelismConfig())
     # On CPU the router gates run as FullPrecisionLinear (HiMidLoLinear is CUDA-only).
-    model = transform_model_config_(
-        model, [FullPrecisionLinearTransform(param_dtype="bfloat16")]
-    )
+    model = transform_model_config_(model, [FullPrecisionLinearTransform()])
     if disable:
         model = transform_model_config_(model, [DisableMoELoadBalancingTransform()])
     # The last MoE layer: DeepSeek-V4's first MoE layers route by token id hash.

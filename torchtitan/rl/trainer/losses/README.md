@@ -50,7 +50,7 @@ generator (vLLM, SGLang)    TrainingBatchBuilder             PolicyGradientLoss
 
 The coefficients `c_v` use the loss's `log_token_weight` (see `ScoreCentering`'s docstring
 for the formula and a worked example). They are 0 when the generator's top-k logprobs equal
-the trainer's, which batch-invariant mode guarantees: `rl_grpo_qwen3_0_6b_varlen_batch_invariant`
+the trainer's, which batch-invariant mode guarantees: `rl_grpo_qwen3_0_6b_untied_varlen_batch_invariant`
 enables score centering, and the RL loss golden checks that it stays a no-op there.
 
 Requirements and limits:
