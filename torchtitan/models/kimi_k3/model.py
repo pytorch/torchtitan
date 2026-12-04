@@ -27,6 +27,7 @@ from torchtitan.models.common.attention import AttentionMetadata, AttentionMetad
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
 from torchtitan.models.common.decoder_sharding import (
     decoder_input_sharding,
+    loss_kwarg_sharding,
     token_id_placement,
 )
 from torchtitan.models.common.linear import maybe_gather_tp_input
@@ -43,6 +44,7 @@ from torchtitan.models.common.multimodal import (
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
 
+from .attention import KimiMLAAttention
 from .moe import KimiLatentMoE
 from .state_dict_adapter import KimiK3StateDictAdapter
 from .vision_encoder import KimiK3VisionEncoder
@@ -154,7 +156,16 @@ class KimiK3TransformerBlock(TransformerBlock):
                 self.attention_res_norm,
             )
         h_TD = self.attention_norm(h_TD)
-        h_TD = self.attention(h_TD, attention_metadata, positions)
+        if isinstance(self.attention, KimiMLAAttention):
+            h_TD = self.attention(
+                h_TD,
+                attention_metadata,
+                positions,
+                padding_mask=padding_mask,
+                aux_loss_denominator=aux_loss_denominator,
+            )
+        else:
+            h_TD = self.attention(h_TD, attention_metadata, positions)
         # The residual add reads the attention output with bare ops.
         remat.recompute_needs_tensor(h_TD)
         prefix_sum_TD = h_TD if self.first_layer_in_block else x_TD + h_TD
@@ -191,11 +202,13 @@ class KimiK3Model(Decoder):
     def _register_optimizer_hooks(
         cls, optimizers, model_parts, parallelism_context
     ) -> None:
+        from torchtitan.models.common.aux_loss import register_aux_loss_zero_hook
         from torchtitan.models.common.moe import register_moe_quantile_balancing_hook
 
         register_moe_quantile_balancing_hook(
             optimizers, model_parts, parallelism_context
         )
+        register_aux_loss_zero_hook(optimizers, model_parts, parallelism_context)
 
     pipeline_last_stage_module_fqns = ("output_res_proj", "output_res_norm")
 
@@ -373,7 +386,9 @@ class KimiK3MultimodalModel(KimiK3Model, MultimodalModel):
         }
         if "vision_bank_indices_T" in input_dict:
             input_shardings["vision_bank_indices_T"] = token_id_placement()
-        input_shardings.update(dict.fromkeys(loss_kwargs, input_shardings["labels"]))
+        input_shardings.update(
+            loss_kwarg_sharding(loss_kwargs, input_shardings["labels"])
+        )
         input_dict.update(loss_kwargs)
         if parallelism_context.cp_enabled:
             input_dict = self._cp_shard(

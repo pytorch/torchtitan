@@ -98,12 +98,12 @@ def _row(
     }
 
 
-def _dataset(rows, *, repeat=False):
+def _dataset(rows, *, repeat=False, context=CONTEXT):
     return MMSamplePackingConfig(
         dataset=SingleDatasetConfig(source=_RowsSourceConfig(rows=tuple(rows))),
         num_packing_bins=2,
     ).build(
-        context=CONTEXT,
+        context=context,
         dataset_iteration_policy=DatasetIterationPolicy(
             seed=0,
             shuffle=False,
@@ -218,6 +218,7 @@ def test_kimi_recipe_vision_processor_matches_vision_encoder(
     )
     assert isinstance(vision_processor.resize, NaViTPatchGridResize.Config)
     assert vision_processor.patch_order == "raster"
+    assert not config.model.uses_mrope_positions
 
 
 @pytest.mark.parametrize(
@@ -237,6 +238,7 @@ def test_muse_recipe_processors_match_vision_encoder(recipe_module, recipe_name)
     assert processor.temporal_patch_size == vision_encoder.patch_temporal
     assert processor.spatial_merge_size == vision_encoder.downsample_factor
     assert processor.patch_order == "raster"
+    assert not config.model.uses_mrope_positions
 
 
 def _assert_matches_vision_encoder(processor_config, vision_encoder):
@@ -269,6 +271,9 @@ def test_qwen_recipe_vision_processor_matches_vision_encoder(
     assert isinstance(config.vision_processor, VisionProcessor.Config)
     assert config.vision_processor.patch_order == "block"
     _assert_matches_vision_encoder(config.vision_processor, config.model.vision_encoder)
+    # The trainer builds M-RoPE positions from this; without them Qwen's image tokens would
+    # silently take 1D positions.
+    assert config.model.uses_mrope_positions
 
 
 def test_qwen35_video_recipe_uses_synthetic_video_dataset():
@@ -330,6 +335,24 @@ def test_packing_preserves_ordered_media_when_merging_rows():
     assert len(row["waveforms"]) == 2
     assert torch.equal(row["waveforms"][0], first_waveform)
     assert torch.equal(row["waveforms"][1], second_waveform)
+
+
+def test_packing_caps_documents_per_microbatch():
+    """Four two-token rows fit in one nine-token microbatch, but max_num_documents = 2 must
+    split them: the varlen attention metadata has room for only that many documents."""
+    rows = list(
+        _dataset(
+            [_row(value) for value in (1, 3, 5, 7)],
+            context=replace(CONTEXT, max_num_documents=2),
+        )
+    )
+
+    real_input_ids = []
+    for row in rows:
+        is_real = ~row["padding_mask"]
+        assert int(((row["positions"] == 0) & is_real).sum()) <= 2
+        real_input_ids.extend(row["input_ids"][is_real].tolist())
+    assert sorted(real_input_ids) == [1, 2, 3, 4, 5, 6, 7, 8]
 
 
 def test_buffered_packing_is_checkpointed_exactly():
@@ -431,7 +454,9 @@ def test_mrope_collator_rejects_raster_patch_order():
     )
 
     with pytest.raises(ValueError, match="MRoPE requires patch_order='block'"):
-        MultiModalCollator.Config(build_mrope_positions=True).build(context=context)
+        MultiModalCollator.Config().build(
+            context=replace(context, build_mrope_positions=True)
+        )
 
 
 def test_mm_finite_underfilled_tail_flushes():

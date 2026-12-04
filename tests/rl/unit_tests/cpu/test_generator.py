@@ -14,16 +14,20 @@ metrics that ride with it), the SamplingParams contract, and the vLLM metric tim
 
 import asyncio
 import concurrent.futures
-from contextlib import nullcontext
+import json
+import os
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, Mock, patch
 
+import numpy as np
 import pytest
 import torch
 
 import torchtitan.rl.generator.generator as generator_module
 import torchtitan.rl.generator.vllm.engine as vllm_engine_module
+import vllm.v1.worker.gpu.cudagraph_utils as cudagraph_utils
+import vllm.v1.worker.gpu.model_runner as vllm_model_runner
 from renderers import PlaceholderRange
 from torchstore import RankRole
 from torchtitan.components.optim import AdamW
@@ -40,7 +44,11 @@ from torchtitan.rl.generator.dispatcher import (
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import EngineRequest, SamplingConfig
-from torchtitan.rl.generator.vllm.config import VLLMCudaGraphConfig
+from torchtitan.rl.generator.vllm.config import (
+    MooncakeStoreKVOffloadConfig,
+    SimpleCPUKVOffloadConfig,
+    VLLMCudaGraphConfig,
+)
 from torchtitan.rl.generator.vllm.engine import (
     _build_sampling_params,
     _extract_request_metrics_inputs,
@@ -50,10 +58,12 @@ from torchtitan.rl.generator.vllm.engine import (
     VLLMEngine,
 )
 from torchtitan.rl.generator.vllm.session_kv_holder import VLLMSessionKVHolder
+from torchtitan.rl.generator.vllm.simple_cpu_offload_connector import (
+    SimpleCPUOffloadConnector,
+)
 from torchtitan.rl.generator.vllm.worker import (
-    TorchTitanCudagraphDispatcher,
+    TorchTitanCudaGraphManager,
     TorchTitanGPUModelRunner,
-    TorchTitanGPUWorker,
 )
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.types import Prompt, PromptImage
@@ -67,6 +77,7 @@ from vllm.config import (
     SchedulerConfig,
     VllmConfig,
 )
+from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.exceptions import VLLMValidationError
 from vllm.logprobs import FlatLogprobs, Logprob
 from vllm.sampling_params import RequestOutputKind
@@ -146,6 +157,8 @@ def _vllm_engine(*, reset_kv_cache_on_model_state_dict_load=False, model=None):
     """A `VLLMEngine` around a fake `LLMEngine` (no engine build)."""
     engine = VLLMEngine.__new__(VLLMEngine)
     engine._engine = _FakeLLMEngine()
+    engine._uses_kv_offload = False
+    engine._coordinate_kv_offload = False
     engine._reset_kv_cache_on_model_state_dict_load = (
         reset_kv_cache_on_model_state_dict_load
     )
@@ -264,6 +277,7 @@ def test_process_finished_requests_resolves_reply_with_completion():
         assert completion.request_id == "r0"
         assert completion.token_ids == [10, 11]
         assert completion.token_logprobs == [-0.1, -0.1]
+        assert completion.topk_token_ids is None
         assert completion.finish_reason == "length"
         assert completion.min_policy_version == 7  # min = version it was admitted under
         assert completion.max_policy_version == 8  # max = live version at finish
@@ -275,6 +289,42 @@ def test_process_finished_requests_resolves_reply_with_completion():
                 "generator/inflight_requests_at_completion/max"
             ]
             == 1
+        )
+
+    asyncio.run(main())
+
+
+def test_process_finished_requests_splits_topk_logprobs():
+    async def main():
+        dispatcher = _dispatcher()
+        reply = concurrent.futures.Future()
+        reply.set_running_or_notify_cancel()
+        generation = OutstandingGeneration(reply=reply)
+        generation.min_policy_version = 7
+        dispatcher._rank0_outstanding_generations = {"r0": generation}
+        # vLLM's layout with logprobs=2: each position holds [sampled, top-1, top-2], and
+        # the sampled token repeats when it is also in the top-k.
+        logprobs = FlatLogprobs()
+        logprobs.append_fast(
+            [10, 10, 3], [-0.1, -0.1, -2.5], iter([1, 1, 2]), [None] * 3
+        )
+        logprobs.append_fast(
+            [11, 4, 11], [-0.7, -0.5, -0.7], iter([2, 1, 2]), [None] * 3
+        )
+        sample = SimpleNamespace(
+            token_ids=[10, 11], logprobs=logprobs, finish_reason="stop"
+        )
+
+        dispatcher.process_finished_requests(
+            [_finished_request(_request_output(outputs=[sample]))], policy_version=7
+        )
+
+        completion = await asyncio.wrap_future(reply)
+        assert completion.token_logprobs == [-0.1, -0.7]
+        assert completion.topk_token_ids.dtype == np.int32
+        assert completion.topk_token_ids.tolist() == [[10, 3], [4, 11]]
+        np.testing.assert_allclose(
+            completion.topk_logprobs, [[-0.1, -2.5], [-0.5, -0.7]], rtol=1e-6
         )
 
     asyncio.run(main())
@@ -331,6 +381,7 @@ def test_build_sampling_params_matches_contract():
         )
     )
     assert params.temperature == 0.3 and params.top_p == 1.0
+    assert params.top_k == 0  # vLLM's "no top-k"
     assert params.max_tokens == 64
     assert params.n == 1
     assert params.logprobs == 0
@@ -373,9 +424,11 @@ def _image_prompt() -> Prompt:
     )
 
 
-def test_admission_passes_group_id_as_priority_and_arrival_time():
+@pytest.mark.parametrize("coordinate_kv_offload", [False, True])
+def test_admission_preserves_priority_arrival_time_and_shared_id(coordinate_kv_offload):
     # Priority is the group id (3), not the pinned version (6); every validation id shares -1.
     engine = _vllm_engine()
+    engine._coordinate_kv_offload = coordinate_kv_offload
     engine.add_requests(
         [
             _engine_request("train", min_policy_version=6, group_id=3),
@@ -388,6 +441,14 @@ def test_admission_passes_group_id_as_priority_and_arrival_time():
     added_kwargs = [kwargs for _, kwargs in llm_engine.add_requests]
     assert [kwargs["priority"] for kwargs in added_kwargs] == [3, -1, -1]
     assert [kwargs["arrival_time"] for kwargs in added_kwargs] == [1.5] * 3
+    for kwargs in added_kwargs:
+        extra = kwargs["params"].extra_args
+        if coordinate_kv_offload:
+            assert (
+                extra["kv_transfer_params"]["shared_request_id"] == kwargs["request_id"]
+            )
+        else:
+            assert extra is None
 
 
 def test_session_kv_holder_tracks_admitted_requests_and_releases_sessions():
@@ -648,9 +709,14 @@ def test_reset_kv_cache_on_model_state_dict_load_controls_cache_reset(
     assert fake.reset_encoder_cache_calls == int(reset_kv_cache and serves_images)
 
 
-def test_sampling_config_rejects_top_p_below_one():
-    with pytest.raises(ValueError, match="top_p must be 1.0, got 0.95"):
+def test_sampling_config_needs_top_k_with_top_p_below_one():
+    # The trainer replays each token's kept set, which top_k bounds and the top-k rows hold.
+    with pytest.raises(ValueError, match="needs top_k"):
         SamplingConfig(top_p=0.95)
+    with pytest.raises(ValueError, match="must be 0 or >= top_k"):
+        SamplingConfig(top_p=0.95, top_k=64, num_topk_logprobs=32)
+    assert SamplingConfig(top_p=0.95, top_k=64, num_topk_logprobs=64).filters_vocab
+    assert not SamplingConfig().filters_vocab
 
 
 # --- vLLM metric timing math (the `_prepare_generation_request_metrics` helper) ---
@@ -688,12 +754,14 @@ _PARALLELISM = InferenceParallelismConfig()
 _MODEL_CONFIG = SimpleNamespace(
     first_full_attention=SimpleNamespace(inner_attention=VarlenInnerAttention.Config()),
     max_context_length=1024,
+    vocab_size=1024,
 )
 
 
 _FLEX_MODEL_CONFIG = SimpleNamespace(
     first_full_attention=SimpleNamespace(inner_attention=FlexInnerAttention.Config()),
     max_context_length=1024,
+    vocab_size=1024,
 )
 
 
@@ -702,6 +770,7 @@ _GDN_MODEL_CONFIG = SimpleNamespace(
     first_full_attention=_FLEX_MODEL_CONFIG.first_full_attention,
     layers=[SimpleNamespace(attention=GDN.Config.__new__(GDN.Config))],
     max_context_length=1024,
+    vocab_size=1024,
 )
 
 
@@ -820,14 +889,20 @@ def test_qwen36_27b_perf_config():
 # --- vLLM engine kwargs (what VLLMEngine passes to EngineArgs) ---
 
 
-def _build_engine_kwargs(monkeypatch, tmp_path, config: Generator.Config) -> dict:
+def _build_engine_kwargs(
+    monkeypatch,
+    tmp_path,
+    config: Generator.Config,
+    *,
+    generator_name="generator",
+    mooncake_master_address=None,
+) -> dict:
     """Build ``config.engine`` as the generator does, with vLLM's ``EngineArgs``,
     ``LLMEngine`` and model registration mocked; return the ``EngineArgs`` kwargs."""
     engine_args = Mock()
     monkeypatch.setattr(vllm_engine_module, "EngineArgs", engine_args)
     monkeypatch.setattr(vllm_engine_module, "LLMEngine", Mock())
     monkeypatch.setattr(vllm_engine_module, "register_to_vllm", Mock())
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
     config.engine.build(
         model=config.model,
         parallelism=config.parallelism,
@@ -842,9 +917,9 @@ def _build_engine_kwargs(monkeypatch, tmp_path, config: Generator.Config) -> dic
         reset_kv_cache_on_model_state_dict_load=False,
         model_state_dict_load_mode="cpu_prefetch",
         vision_processor=None,
-        mooncake_master_address=None,
+        mooncake_master_address=mooncake_master_address,
         rank=0,
-        generator_name="generator",
+        generator_name=generator_name,
         output_dir=str(tmp_path),
     )
     return engine_args.call_args.kwargs
@@ -867,6 +942,111 @@ def test_engine_config_reaches_engine_args(monkeypatch, tmp_path):
     assert engine_kwargs["scheduling_policy"] == "priority"
 
 
+def test_mooncake_engine_args(monkeypatch, tmp_path):
+    store_config = tmp_path / "store.json"
+    store_config.write_text(json.dumps({"protocol": "tcp"}))
+    monkeypatch.setenv("MOONCAKE_CONFIG_PATH", str(store_config))
+    holder_build = Mock()
+    monkeypatch.setattr(VLLMSessionKVHolder.Config, "build", holder_build)
+    config = Generator.Config(
+        model=_MODEL_CONFIG,
+        engine=VLLMEngine.Config(
+            kv_offload=MooncakeStoreKVOffloadConfig(
+                cache_prefix="run-1", save_decode_cache=True
+            ),
+            session_kv_holder=VLLMSessionKVHolder.Config(),
+        ),
+    )
+    assert config.engine.uses_mooncake_store
+    first = _build_engine_kwargs(
+        monkeypatch,
+        tmp_path,
+        config,
+        generator_name="first",
+        mooncake_master_address="controller:1234",
+    )
+    # vLLM reads the controller's master from a copy of the Store config.
+    with open(os.environ["MOONCAKE_CONFIG_PATH"]) as f:
+        assert json.load(f) == {
+            "protocol": "tcp",
+            "master_server_address": "controller:1234",
+        }
+    # Mooncake has no CPU release hints: the session holder gets no connector.
+    scheduler = (
+        vllm_engine_module.LLMEngine.from_engine_args.return_value.engine_core.engine_core.scheduler
+    )
+    holder_build.assert_called_once_with(scheduler=scheduler, offload_connector=None)
+    second = _build_engine_kwargs(
+        monkeypatch, tmp_path, config, generator_name="second"
+    )
+    resolved = first["kv_transfer_config"]
+    assert resolved.kv_connector_module_path == "torchtitan.rl.generator.vllm.mooncake"
+    # Generators on one host must not share a lookup IPC socket.
+    first_port = resolved.kv_connector_extra_config.pop("lookup_rpc_port")
+    second_port = second["kv_transfer_config"].kv_connector_extra_config[
+        "lookup_rpc_port"
+    ]
+    assert first_port != second_port
+    assert resolved.kv_connector_extra_config == {
+        "cache_prefix": "run-1",
+        "save_decode_cache": True,
+    }
+
+
+@pytest.mark.parametrize("hold_sessions", [False, True])
+def test_simple_cpu_offload_uses_shared_coordination_without_store_settings(
+    monkeypatch, tmp_path, hold_sessions
+):
+    holder_build = Mock()
+    monkeypatch.setattr(VLLMSessionKVHolder.Config, "build", holder_build)
+    kwargs = _build_engine_kwargs(
+        monkeypatch,
+        tmp_path,
+        Generator.Config(
+            model=_MODEL_CONFIG,
+            parallelism=InferenceParallelismConfig(tensor_parallel_degree=2),
+            engine=VLLMEngine.Config(
+                kv_offload=SimpleCPUKVOffloadConfig(cpu_bytes_per_rank=1 << 30),
+                session_kv_holder=(
+                    VLLMSessionKVHolder.Config() if hold_sessions else None
+                ),
+            ),
+        ),
+    )
+    resolved = kwargs["kv_transfer_config"]
+    assert KVConnectorFactory.get_connector_class(resolved) is SimpleCPUOffloadConnector
+    assert kwargs["scheduler_cls"].endswith(
+        "kv_offload_scheduler.create_kv_offload_scheduler"
+    )
+    assert resolved.kv_role == "kv_both"
+    assert resolved.kv_connector_extra_config == {
+        "cpu_bytes_to_use_per_rank": 1 << 30,
+        "lazy_offload": True,
+    }
+    if hold_sessions:
+        scheduler = (
+            vllm_engine_module.LLMEngine.from_engine_args.return_value.engine_core.engine_core.scheduler
+        )
+        holder_build.assert_called_once_with(
+            scheduler=scheduler, offload_connector=scheduler.connector
+        )
+    else:
+        holder_build.assert_not_called()
+
+
+def test_mooncake_store_requires_cache_prefix():
+    with pytest.raises(ValueError, match="non-empty cache_prefix"):
+        MooncakeStoreKVOffloadConfig(cache_prefix="")
+
+
+def test_kv_offload_without_prefix_caching_rejected_before_engine_creation():
+    with pytest.raises(ValueError, match="requires prefix caching"):
+        VLLMEngine.Config(
+            kv_offload=SimpleCPUKVOffloadConfig(cpu_bytes_per_rank=1 << 30),
+            extra_engine_args={"enable_prefix_caching": False},
+        )
+
+
 @pytest.mark.parametrize(
     "key, match",
     [
@@ -879,6 +1059,7 @@ def test_engine_config_reaches_engine_args(monkeypatch, tmp_path):
         ),
         ("seed", r"use Generator\.Config\.debug\.seed"),
         ("watermark", r"use VLLMEngine\.Config\.watermark"),
+        ("kv_transfer_config", r"use VLLMEngine\.Config\.kv_offload"),
     ],
 )
 def test_extra_engine_args_rejects_torchtitan_owned_keys(key, match):
@@ -889,19 +1070,6 @@ def test_extra_engine_args_rejects_torchtitan_owned_keys(key, match):
 
 
 # --- CUDA graph config (VLLMCudaGraphConfig.get_vllm_compilation_config) ---
-
-
-def test_cuda_graph_none_mode_preserves_sequence_parallel_config():
-    compilation_config = VLLMCudaGraphConfig(mode="NONE").get_vllm_compilation_config(
-        max_num_seqs=256,
-        max_model_len=4096,
-        expert_sequence_parallel_size=1,
-        enable_sequence_parallel=True,
-    )
-
-    assert compilation_config.cudagraph_mode.name == "NONE"
-    assert compilation_config.pass_config.enable_sp
-    assert compilation_config.pass_config.sp_min_token_num == 1
 
 
 def test_expert_sequence_parallel_padding_filters_cuda_graph_sizes():
@@ -915,10 +1083,10 @@ def test_expert_sequence_parallel_padding_filters_cuda_graph_sizes():
         max_num_seqs=8,
         max_model_len=4096,
         expert_sequence_parallel_size=parallelism.expert_sequence_parallel_size,
-        enable_sequence_parallel=False,
     )
 
-    assert cfg.cudagraph_capture_sizes == [4, 8]
+    assert cfg.prefill_cudagraph_capture_token_sizes == [4, 8]
+    assert cfg.decode_cudagraph_capture_request_sizes == [4, 8]
 
 
 def test_expert_sequence_parallel_padding_keeps_small_cuda_graph_batches():
@@ -926,11 +1094,12 @@ def test_expert_sequence_parallel_padding_keeps_small_cuda_graph_batches():
         max_num_seqs=1,
         max_model_len=4096,
         expert_sequence_parallel_size=8,
-        enable_sequence_parallel=False,
     )
 
-    assert cfg.cudagraph_capture_sizes[0] == 8
-    assert all(size % 8 == 0 for size in cfg.cudagraph_capture_sizes)
+    assert cfg.prefill_cudagraph_capture_token_sizes[0] == 8
+    assert all(size % 8 == 0 for size in cfg.prefill_cudagraph_capture_token_sizes)
+    # max_num_seqs is 1, not a multiple of 8: no decode graph.
+    assert cfg.decode_cudagraph_capture_request_sizes == []
 
 
 def test_expert_sequence_parallel_padding_rejects_no_valid_cuda_graph_sizes():
@@ -941,7 +1110,6 @@ def test_expert_sequence_parallel_padding_rejects_no_valid_cuda_graph_sizes():
             max_num_seqs=3,
             max_model_len=4096,
             expert_sequence_parallel_size=4,
-            enable_sequence_parallel=False,
         )
 
 
@@ -954,62 +1122,26 @@ def test_expert_sequence_parallel_padding_disabled_without_ep():
     assert parallelism.expert_sequence_parallel_size == 1
 
 
-@pytest.mark.parametrize(
-    ("enable_dense_sp", "enable_expert_sp", "expected_num_tokens"),
-    [
-        (False, True, 8),
-        (True, False, 8),
-        (False, False, 5),
-    ],
-)
-def test_sequence_parallel_padding_rounds_runner_tokens(
-    enable_dense_sp, enable_expert_sp, expected_num_tokens
-):
-    model_runner = SimpleNamespace(
-        compilation_config=SimpleNamespace(
-            pass_config=SimpleNamespace(enable_sp=enable_dense_sp)
-        ),
-        vllm_config=SimpleNamespace(
-            parallel_config=SimpleNamespace(
-                enable_expert_parallel=enable_expert_sp,
-                tensor_parallel_size=4,
-            ),
-        ),
-    )
-
-    assert (
-        TorchTitanGPUModelRunner._pad_for_sequence_parallelism(model_runner, 5)
-        == expected_num_tokens
-    )
-
-
-@pytest.mark.parametrize(
-    "num_tokens,valid_modes,batch_invariant,expected",
-    [
-        (2, None, False, (CUDAGraphMode.FULL, True)),
-        # 3 decodes pad to 8, past the largest decode graph (2): mixed graph.
-        (3, None, False, (CUDAGraphMode.FULL, False)),
-        # Batch-invariant runs keep them eager on the decode kernels.
-        (3, None, True, (CUDAGraphMode.NONE, False)),
-        # DP sync pads a decoding rank to a peer's batch and allows only FULL:
-        # a decode graph up to the largest one, else the mixed graph.
-        (2, {CUDAGraphMode.FULL}, False, (CUDAGraphMode.FULL, True)),
-        (16, {CUDAGraphMode.FULL}, True, (CUDAGraphMode.FULL, False)),
-    ],
-)
-def test_full_mode_decode_dispatch(
-    monkeypatch, num_tokens, valid_modes, batch_invariant, expected
-):
+def _full_mode_graph_manager(monkeypatch) -> TorchTitanCudaGraphManager:
+    """A FULL-mode manager on CPU: mixed graphs of 1, 2, 8, 16 tokens, decode graphs of
+    1 and 2 requests, marked captured so ``dispatch`` returns graphs."""
+    # vLLM's manager reads its pipeline stage; CPU tests set up no process groups.
     monkeypatch.setattr(
-        "torchtitan.rl.generator.vllm.worker.is_in_batch_invariant_mode",
-        lambda: batch_invariant,
+        cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    # CPU CI's vLLM platform has no CUDA graph pool, and these tests capture nothing.
+    monkeypatch.setattr(
+        cudagraph_utils.current_platform, "get_global_graph_pool", lambda: None
     )
     # An explicit device: CPU CI has no platform for vLLM to infer one from.
     config = VllmConfig(device_config=DeviceConfig(device="cpu"))
     config.compilation_config = CompilationConfig(
         mode=CompilationMode.NONE,
         cudagraph_mode=CUDAGraphMode.FULL,
-        cudagraph_capture_sizes=[1, 2, 8, 16],
+        prefill_cudagraph_capture_token_sizes=[1, 2, 8, 16],
+        decode_cudagraph_capture_request_sizes=[1, 2],
         max_cudagraph_capture_size=16,
     )
     config.scheduler_config = SchedulerConfig(
@@ -1018,30 +1150,90 @@ def test_full_mode_decode_dispatch(
         max_num_batched_tokens=16,
         is_encoder_decoder=False,
     )
-    dispatcher = TorchTitanCudagraphDispatcher(config)
-    dispatcher.initialize_cudagraph_keys(CUDAGraphMode.FULL)
-
-    mode, descriptor = dispatcher.dispatch(
-        num_tokens, uniform_decode=True, valid_modes=valid_modes
+    manager = TorchTitanCudaGraphManager(
+        config, torch.device("cpu"), CUDAGraphMode.FULL, decode_query_lens={1: 4}
     )
-    assert (mode, descriptor.uniform) == expected
+    manager._graphs_captured = True
+    return manager
 
 
-def test_only_weights_use_cumem_allocator(monkeypatch):
-    base_worker_cls = TorchTitanGPUWorker.__mro__[1]
+def test_full_mode_captures_decode_graphs_next_to_mixed_graphs(monkeypatch):
+    manager = _full_mode_graph_manager(monkeypatch)
+    captured = [
+        (descriptor.num_tokens, descriptor.uniform_token_count)
+        for descriptor in manager._capture_descs[CUDAGraphMode.FULL]
+    ]
+    # Widest first. uniform_token_count 1 marks a decode graph.
+    assert captured == [(16, None), (8, None), (2, 1), (2, None), (1, 1), (1, None)]
+
+
+@pytest.mark.parametrize(
+    "num_reqs,num_tokens,uniform_token_count,batch_invariant,expected",
+    [
+        (2, 2, 1, False, (CUDAGraphMode.FULL, 2, 1)),
+        # 3 decodes are past the largest decode graph (2): the 8-token mixed graph.
+        (3, 3, 1, False, (CUDAGraphMode.FULL, 8, None)),
+        # Batch-invariant runs keep them eager on the decode kernels.
+        (3, 3, 1, True, (CUDAGraphMode.NONE, 3, None)),
+        # DP pads 1 decode to a peer's 2: the 2-request decode graph.
+        (1, 2, 1, False, (CUDAGraphMode.FULL, 2, 1)),
+        # A prefill takes a mixed graph, batch-invariant or not.
+        (1, 5, None, True, (CUDAGraphMode.FULL, 8, None)),
+    ],
+)
+def test_full_mode_decode_dispatch(
+    monkeypatch, num_reqs, num_tokens, uniform_token_count, batch_invariant, expected
+):
     monkeypatch.setattr(
-        base_worker_cls,
-        "_maybe_get_memory_pool_context",
-        lambda self, tag: nullcontext(tag),
+        "torchtitan.rl.generator.vllm.worker.is_in_batch_invariant_mode",
+        lambda: batch_invariant,
     )
-    worker = object.__new__(TorchTitanGPUWorker)
+    manager = _full_mode_graph_manager(monkeypatch)
+    descriptor = manager.dispatch(
+        num_reqs, num_tokens, uniform_token_count, num_active_loras=0
+    )
+    assert (
+        descriptor.cg_mode,
+        descriptor.num_tokens,
+        descriptor.uniform_token_count,
+    ) == expected
 
-    with worker._maybe_get_memory_pool_context("kv_cache") as value:
-        assert value is None
-    with worker._maybe_get_memory_pool_context("weights") as value:
-        assert value == "weights"
-    with worker._maybe_get_memory_pool_context("other") as value:
-        assert value is None
+
+def _descriptor(mode, num_tokens, num_reqs, uniform_token_count=None):
+    return cudagraph_utils.BatchExecutionDescriptor(
+        cg_mode=mode,
+        num_tokens=num_tokens,
+        num_reqs=num_reqs,
+        uniform_token_count=uniform_token_count,
+    )
+
+
+@pytest.mark.parametrize(
+    "is_hybrid,descriptor,expected",
+    [
+        # 3 decodes padded into the 8-token mixed graph build its packed metadata.
+        (True, _descriptor(CUDAGraphMode.FULL, 8, 3), 8),
+        # vLLM captures the 1-token mixed graph with max_query_len 1: single-token.
+        (True, _descriptor(CUDAGraphMode.FULL, 1, 1), 1),
+        # Decode graphs and eager steps keep the batch's own max_query_len.
+        (True, _descriptor(CUDAGraphMode.FULL, 2, 2, uniform_token_count=1), None),
+        (True, _descriptor(CUDAGraphMode.NONE, 3, 3), None),
+        # Models without GDN/KDA keep vLLM's metadata.
+        (False, _descriptor(CUDAGraphMode.FULL, 8, 3), None),
+    ],
+)
+def test_full_mixed_graph_replay_builds_its_captured_max_query_len(
+    is_hybrid, descriptor, expected
+):
+    runner = object.__new__(TorchTitanGPUModelRunner)
+    runner.model_config = SimpleNamespace(is_hybrid=is_hybrid)
+    batch = SimpleNamespace(max_query_len=None)
+    with patch.object(
+        vllm_model_runner.GPUModelRunner, "prepare_inputs", return_value=batch
+    ):
+        prepared = runner.prepare_inputs(None, None, descriptor, 0)
+    assert prepared is batch
+    assert prepared.max_query_len == expected
 
 
 def test_cuda_graph_default_mode_is_full():
@@ -1049,7 +1241,6 @@ def test_cuda_graph_default_mode_is_full():
         max_num_seqs=256,
         max_model_len=4096,
         expert_sequence_parallel_size=1,
-        enable_sequence_parallel=False,
     )
     assert cfg.cudagraph_mode.name == "FULL"
     assert int(cfg.mode) == 0
@@ -1061,7 +1252,6 @@ def test_cuda_graph_full_mode_no_compile():
         max_num_seqs=256,
         max_model_len=4096,
         expert_sequence_parallel_size=1,
-        enable_sequence_parallel=False,
     )
     assert cfg.cudagraph_mode.name == "FULL"
     assert int(cfg.mode) == 0
@@ -1073,9 +1263,8 @@ def test_cuda_graph_decode_only_capture_sizes_cover_max_num_seqs():
         max_num_seqs=500,
         max_model_len=4096,
         expert_sequence_parallel_size=1,
-        enable_sequence_parallel=False,
     )
-    sizes = cfg.cudagraph_capture_sizes
+    sizes = cfg.decode_cudagraph_capture_request_sizes
     assert 40 in sizes  # 34 sequences pad to 40, not 64
     assert sizes[-1] == 500  # a full decode batch has its own graph
 
@@ -1087,13 +1276,13 @@ def test_cuda_graph_full_mode_extends_capture_sizes_to_chunk():
         max_num_seqs=500,
         max_model_len=16384,
         expert_sequence_parallel_size=1,
-        enable_sequence_parallel=False,
         max_num_batched_tokens=16384,
     )
-    sizes = cfg.cudagraph_capture_sizes
+    sizes = cfg.prefill_cudagraph_capture_token_sizes
     assert 40 in sizes  # 34 sequences pad to 40, not 64
-    assert 500 in sizes  # a full decode batch has its own graph
     assert sizes[-1] == 16384  # the largest prefill chunk is graphed
+    # Decode graphs stop at a full decode batch, which has its own graph.
+    assert cfg.decode_cudagraph_capture_request_sizes[-1] == 500
 
 
 def test_cuda_graph_full_mode_caps_sizes_at_the_largest_step():
@@ -1102,14 +1291,13 @@ def test_cuda_graph_full_mode_caps_sizes_at_the_largest_step():
         max_num_seqs=8,
         max_model_len=1000,
         expert_sequence_parallel_size=1,
-        enable_sequence_parallel=False,
     )
     # Packed prefills reach the 2048-token budget, so it is graphed.
     cfg = VLLMCudaGraphConfig(mode="FULL").get_vllm_compilation_config(**kwargs)
-    assert cfg.cudagraph_capture_sizes[-2:] == [1536, 2048]
+    assert cfg.prefill_cudagraph_capture_token_sizes[-2:] == [1536, 2048]
     one_request = {**kwargs, "max_num_seqs": 1}
     cfg = VLLMCudaGraphConfig(mode="FULL").get_vllm_compilation_config(**one_request)
-    assert cfg.cudagraph_capture_sizes[-2:] == [992, 1000]
+    assert cfg.prefill_cudagraph_capture_token_sizes[-2:] == [992, 1000]
     with pytest.raises(ValueError, match="no step reaches"):
         VLLMCudaGraphConfig(
             mode="FULL", capture_sizes=[512, 2048]
@@ -1117,7 +1305,7 @@ def test_cuda_graph_full_mode_caps_sizes_at_the_largest_step():
     cfg = VLLMCudaGraphConfig(mode="FULL_DECODE_ONLY").get_vllm_compilation_config(
         **{**kwargs, "max_num_seqs": 1500}
     )
-    assert cfg.cudagraph_capture_sizes[-1] == 1500
+    assert cfg.decode_cudagraph_capture_request_sizes[-1] == 1500
 
 
 def test_cuda_graph_rejects_nonpositive_max_num_seqs():
@@ -1126,32 +1314,4 @@ def test_cuda_graph_rejects_nonpositive_max_num_seqs():
             max_num_seqs=0,
             max_model_len=4096,
             expert_sequence_parallel_size=1,
-            enable_sequence_parallel=False,
         )
-
-
-def test_inference_parallelism_propagates_dense_sequence_parallelism():
-    parallelism = InferenceParallelismConfig(
-        tensor_parallel_degree=4,
-        enable_sequence_parallel=True,
-    )
-
-    assert parallelism.to_training().enable_sequence_parallel
-
-    compilation_config = VLLMCudaGraphConfig(
-        mode="FULL", capture_sizes=[1, 4, 5, 8]
-    ).get_vllm_compilation_config(
-        max_num_seqs=8,
-        max_model_len=4096,
-        expert_sequence_parallel_size=1,
-        enable_sequence_parallel=parallelism.enable_sequence_parallel,
-    )
-    assert compilation_config.cudagraph_capture_sizes == [1, 4, 5, 8]
-    assert compilation_config.pass_config.enable_sp
-    assert compilation_config.pass_config.sp_min_token_num == 1
-
-
-def test_inference_parallelism_disables_dense_sequence_parallelism():
-    parallelism = InferenceParallelismConfig(tensor_parallel_degree=4)
-
-    assert not parallelism.to_training().enable_sequence_parallel

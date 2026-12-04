@@ -8,15 +8,21 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from hashlib import sha256
 from typing import Any
 
+import numpy as np
 import torch
+import torch.distributed as dist
 from vllm import EngineArgs, LLMEngine, SamplingParams
 from vllm.config import AttentionConfig
+from vllm.distributed import get_world_group
 from vllm.exceptions import VLLMClientError
 from vllm.inputs import EngineInput
 from vllm.outputs import RequestOutput
@@ -43,11 +49,12 @@ from torchtitan.rl.generator.types import (
 from torchtitan.rl.generator.vllm.batch_invariance import (
     force_trainer_logprobs_for_batch_invariance,
 )
-from torchtitan.rl.generator.vllm.config import VLLMCudaGraphConfig
-from torchtitan.rl.generator.vllm.multimodal_wrapper import (
-    image_prompt_to_engine_input,
-    keep_prefix_cached_image_data,
+from torchtitan.rl.generator.vllm.config import (
+    MooncakeStoreKVOffloadConfig,
+    SimpleCPUKVOffloadConfig,
+    VLLMCudaGraphConfig,
 )
+from torchtitan.rl.generator.vllm.multimodal_wrapper import image_prompt_to_engine_input
 from torchtitan.rl.generator.vllm.registry import (
     register_to_vllm,
     TORCHTITAN_CONFIG_FORMAT,
@@ -59,7 +66,7 @@ from torchtitan.rl.generator.vllm.stat_logger import (
     StatLoggerContext,
     VllmOtelStatLogger,
 )
-from torchtitan.tools.utils import device_type, has_cuda_capability
+from torchtitan.tools.utils import device_type
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +87,7 @@ def add_extra_vllm_engine_args(
     config_field_by_engine_arg = {
         "max_num_batched_tokens": "Generator.Config.max_num_batched_tokens",
         "compilation_config": "VLLMEngine.Config.cuda_graph",
+        "kv_transfer_config": "VLLMEngine.Config.kv_offload",
         "seed": "Generator.Config.debug.seed",
         "watermark": "VLLMEngine.Config.watermark",
     }
@@ -108,6 +116,8 @@ def _validate_platform(
     """Reject what TorchTitan's vLLM path supports only on CUDA (and ROCm)."""
     if device_type == "cuda":
         return
+    # XPU runs vLLM's own worker (`TORCHTITAN_WORKER_CLS`), which lacks TorchTitan's
+    # FULL decode graphs; lifting this check needs TorchTitan's worker there first.
     if config.cuda_graph.mode != "NONE":
         raise ValueError(
             f"vLLM CUDA graphs need CUDA; set cuda_graph.mode='NONE' on {device_type}."
@@ -133,6 +143,26 @@ def _validate_platform(
         raise ValueError(
             f"GDN/KDA linear attention is only verified on CUDA, got {device_type}."
         )
+
+
+def _use_mooncake_master(address: str) -> None:
+    """Point this process's Store config (``MOONCAKE_CONFIG_PATH``) at the master the
+    controller started. vLLM reads the master address only from that file, so write
+    a copy with the address."""
+    with open(os.environ["MOONCAKE_CONFIG_PATH"]) as f:
+        store_config = json.load(f)
+    # A copy this function wrote already holds the address.
+    if store_config.get("master_server_address", address) != address:
+        raise ValueError(
+            f"Remove master_server_address from {os.environ['MOONCAKE_CONFIG_PATH']}: "
+            "the controller starts the job's Mooncake master on its host and sets this "
+            f"address for every generator (got {store_config['master_server_address']!r})"
+        )
+    store_config["master_server_address"] = address
+    fd, path = tempfile.mkstemp(prefix="mooncake_store_", suffix=".json")
+    with os.fdopen(fd, "w") as f:
+        json.dump(store_config, f)
+    os.environ["MOONCAKE_CONFIG_PATH"] = path
 
 
 class VLLMEngine(GenerationEngine):
@@ -165,6 +195,13 @@ class VLLMEngine(GenerationEngine):
             no request running: admitted at any watermark
         """
 
+        kv_offload: SimpleCPUKVOffloadConfig | MooncakeStoreKVOffloadConfig | None = (
+            None
+        )
+        """Offload GPU prefix KV: to local CPU DRAM (``SIMPLE_CPU_OFFLOAD.md``) or a
+        Mooncake Store shared across generators (``MOONCAKE_STORE.md``). None: no
+        offload."""
+
         extra_engine_args: dict[str, Any] = field(default_factory=dict)
         """Additional keyword arguments passed to vLLM's ``EngineArgs``, for engine
         options without a dedicated field (e.g. ``{"long_prefill_token_threshold": 4096}``).
@@ -177,7 +214,22 @@ class VLLMEngine(GenerationEngine):
 
         session_kv_holder: VLLMSessionKVHolder.Config | None = None
         """Keep each multi-turn session's cached prefix on GPU between its turns (see
-        `VLLMSessionKVHolder`). None: off."""
+        `VLLMSessionKVHolder`). With SimpleCPU offload configured, also send CPU
+        cache release hints when sessions end. None disables both behaviors."""
+
+        @property
+        def uses_mooncake_store(self) -> bool:
+            return isinstance(self.kv_offload, MooncakeStoreKVOffloadConfig)
+
+        def __post_init__(self):
+            if (
+                isinstance(self.kv_offload, SimpleCPUKVOffloadConfig)
+                and self.extra_engine_args.get("enable_prefix_caching") is False
+            ):
+                raise ValueError(
+                    "SimpleCPUOffloadConnector requires prefix caching: it saves and "
+                    "loads KV blocks by their prefix hashes."
+                )
 
     def __init__(
         self,
@@ -201,8 +253,21 @@ class VLLMEngine(GenerationEngine):
         generator_name: str,
         output_dir: str,
     ):
-        # TODO(acisseJZhong): use it once vLLM's Mooncake Store connector lands.
-        del mooncake_master_address
+        if mooncake_master_address is not None:
+            _use_mooncake_master(mooncake_master_address)
+        self._uses_kv_offload = config.kv_offload is not None
+        # Multi-rank offload: TP ranks' schedulers must agree (KVOffloadScheduler,
+        # a no-op for TP=1), and all ranks keep stepping while any rank has KV work
+        # (has_unfinished_requests).
+        self._coordinate_kv_offload = self._uses_kv_offload and (
+            parallelism.tensor_parallel_degree * parallelism.data_parallel_degree > 1
+        )
+        if config.kv_offload is not None:
+            if reset_kv_cache_on_model_state_dict_load:
+                raise ValueError(
+                    "KV offload requires reset_kv_cache_on_model_state_dict_load=False: "
+                    "asynchronous saves can still hold GPU blocks after requests finish."
+                )
         if (
             config.session_kv_holder is not None
             and reset_kv_cache_on_model_state_dict_load
@@ -251,6 +316,7 @@ class VLLMEngine(GenerationEngine):
             max_num_batched_tokens=max_num_batched_tokens,
             seed=debug.seed,
             serves_images=vision_processor is not None,
+            generator_name=generator_name,
         )
         tp_degree = parallelism.tensor_parallel_degree
         stat_loggers = None
@@ -264,8 +330,6 @@ class VLLMEngine(GenerationEngine):
                     output_dir=output_dir,
                 )
             )
-        if vision_processor is not None:
-            keep_prefix_cached_image_data()
         logger.info("Initializing LLMEngine from EngineArgs...")
         self._engine = LLMEngine.from_engine_args(
             engine_args, stat_loggers=stat_loggers
@@ -274,8 +338,12 @@ class VLLMEngine(GenerationEngine):
         # touches them.
         self._session_kv_holder: VLLMSessionKVHolder | None = None
         if config.session_kv_holder is not None:
+            scheduler = self._engine.engine_core.engine_core.scheduler
             self._session_kv_holder = config.session_kv_holder.build(
-                scheduler=self._engine.engine_core.engine_core.scheduler
+                scheduler=scheduler,
+                offload_connector=scheduler.connector
+                if isinstance(config.kv_offload, SimpleCPUKVOffloadConfig)
+                else None,
             )
 
     @staticmethod
@@ -291,7 +359,8 @@ class VLLMEngine(GenerationEngine):
         vision_processor: VisionProcessor.Config | None,
     ) -> None:
         """Process-wide vLLM setup before the engine build: register the TorchTitan model
-        and config parser with vLLM, and select vLLM's model runner."""
+        and config parser with vLLM, and in batch-invariant mode swap vLLM's sampler
+        kernels for the trainer's PyTorch ops."""
         register_to_vllm(
             model,
             parallelism=parallelism,
@@ -301,10 +370,7 @@ class VLLMEngine(GenerationEngine):
             model_state_dict_load_mode=model_state_dict_load_mode,
             vision_processor=vision_processor,
         )
-        os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "0"
         if batch_invariant:
-            # The vLLM v2 logprob Triton kernel bypasses the batch-invariant aten
-            # overrides; route it through trainer's function to match the trainer exactly.
             force_trainer_logprobs_for_batch_invariance()
 
     def _build_engine_args(
@@ -319,6 +385,7 @@ class VLLMEngine(GenerationEngine):
         max_num_batched_tokens: int | None,
         seed: int | None,
         serves_images: bool,
+        generator_name: str,
     ) -> EngineArgs:
         """Build the vLLM ``EngineArgs`` (see ``GenerationEngine`` for the arguments;
         ``serves_images``: the engine has a vision processor)."""
@@ -361,9 +428,13 @@ class VLLMEngine(GenerationEngine):
             skip_tokenizer_init=True,
         )
         engine_kwargs["max_model_len"] = model.max_context_length
-        # Return logprobs of the distribution vLLM samples from (after temperature). vLLM's default
-        # returns the raw model's logprobs, before temperature.
+        # Return logprobs of the distribution vLLM samples from (after temperature, and over the
+        # kept set with top-k/top-p). vLLM's default returns the raw model's logprobs, before
+        # temperature. On the V2 model runner this also turns off the FlashInfer sampler.
         engine_kwargs["logprobs_mode"] = "processed_logprobs"
+        # vLLM only checks each request's logprobs=k against this cap (default 20; -1 would block
+        # batch-invariant mode). The controller owns k (SamplingConfig.num_topk_logprobs).
+        engine_kwargs["max_logprobs"] = model.vocab_size
         engine_kwargs["max_num_seqs"] = max_num_seqs
         if max_num_batched_tokens is not None:
             engine_kwargs["max_num_batched_tokens"] = max_num_batched_tokens
@@ -384,15 +455,30 @@ class VLLMEngine(GenerationEngine):
         # - None: every full block boundary, as before v0.29. Blocks are still freed
         #   when the request moves past them; hashed ones stay reusable until evicted.
         engine_kwargs["prefix_cache_retention_interval"] = None
-        # FA2 requires block_size to be a multiple of 256
-        if not has_cuda_capability(9, 0):
-            engine_kwargs["block_size"] = 256
+        if self.config.kv_offload is not None:
+            kv_transfer_config = self.config.kv_offload.get_vllm_kv_transfer_config()
+            if isinstance(self.config.kv_offload, MooncakeStoreKVOffloadConfig):
+                # This option names an IPC socket, not a network port. Independent
+                # generators on the same host must not bind/unlink each other's socket;
+                # cache_prefix separates runs that reuse generator names, and hashing
+                # bounds the socket path length.
+                kv_transfer_config.kv_connector_extra_config[
+                    "lookup_rpc_port"
+                ] = sha256(
+                    f"{self.config.kv_offload.cache_prefix}:{generator_name}".encode()
+                ).hexdigest()[
+                    :16
+                ]
+            engine_kwargs["kv_transfer_config"] = kv_transfer_config
+            if self._coordinate_kv_offload:
+                engine_kwargs[
+                    "scheduler_cls"
+                ] = "torchtitan.rl.generator.vllm.kv_offload_scheduler.create_kv_offload_scheduler"
         vllm_compilation_config = self.config.cuda_graph.get_vllm_compilation_config(
             max_num_seqs=max_num_seqs,
             max_model_len=model.max_context_length,
             max_num_batched_tokens=max_num_batched_tokens,
             expert_sequence_parallel_size=parallelism.expert_sequence_parallel_size,
-            enable_sequence_parallel=parallelism.enable_sequence_parallel,
         )
         if vllm_compilation_config is not None:
             engine_kwargs["compilation_config"] = vllm_compilation_config
@@ -462,11 +548,20 @@ class VLLMEngine(GenerationEngine):
             # Both are deterministic and rank 0 broadcasts the same requests to every TP
             # rank, so all ranks reject the same ones; otherwise their collectives hang.
             try:
+                sampling_params = _build_sampling_params(request.sampling)
+                if self._coordinate_kv_offload:
+                    # shared_request_id is a copy of Titan's request.request_id,
+                    # shared by all TP ranks. vLLM may randomize its internal ID;
+                    # this metadata preserves the original ID so the scheduler
+                    # can match KV completions across ranks.
+                    sampling_params.extra_args = {
+                        "kv_transfer_params": {"shared_request_id": request.request_id}
+                    }
                 # vLLM appends a random suffix to the id; the scheduler knows only that one.
                 internal_request_id = self._engine.add_request(
                     request_id=request.request_id,
                     prompt=self._prompt_to_engine_input(request),
-                    params=_build_sampling_params(request.sampling),
+                    params=sampling_params,
                     arrival_time=request.arrival_time,
                     priority=max(request.group_id, -1),
                 )
@@ -533,15 +628,63 @@ class VLLMEngine(GenerationEngine):
         return pixel_values
 
     def has_unfinished_requests(self) -> bool:
-        """Whether any admitted request is still running."""
-        # NOTE: with data parallelism, vLLM's has_unfinished_requests is a CPU (gloo)
-        # all-reduce over the DP group on every call, i.e. every step; SGLangEngine
-        # does the same over the DP x TP world (SGLang's attention DP has no DP-only
-        # group).
-        return self._engine.has_unfinished_requests()
+        """Whether requests or their remaining KV work need more engine steps."""
+        if not self._uses_kv_offload:
+            # NOTE: with data parallelism, vLLM's has_unfinished_requests is a CPU (gloo)
+            # all-reduce over the DP group on every call, i.e. every step; SGLangEngine
+            # does the same over the DP x TP world (SGLang's attention DP has no DP-only
+            # group).
+            return self._engine.has_unfinished_requests()
+
+        # All ranks enter this check before stepping and use the result directly.
+        has_work = self._has_unfinished_local_requests()
+        if self._coordinate_kv_offload:
+            work = torch.tensor(has_work, dtype=torch.int32)
+            dist.all_reduce(
+                work, op=dist.ReduceOp.MAX, group=get_world_group().cpu_group
+            )
+            has_work = bool(work.item())
+        return has_work
+
+    def _has_unfinished_local_requests(self) -> bool:
+        """Whether this rank still needs engine steps, also after every request's output
+        has returned:
+
+        - ``output_processor.has_unfinished_requests()``: user-visible requests.
+          Upstream ``LLMEngine.has_unfinished_requests`` checks only this (plus its DP
+          all-reduce).
+        - ``scheduler.has_requests()``: requests whose output finished but whose GPU
+          blocks stay pinned until a step processes their CPU save completion, or
+          requests waiting on a CPU load.
+        - ``batch_queue``: with async scheduling, a dispatched batch whose output is
+          not consumed yet.
+        - ``session_kv_holder.has_pending_work``: session release hints waiting on
+          those saves.
+
+        Upstream's multiprocess ``EngineCoreProc`` keeps stepping on the same
+        conditions (``has_work()``); the in-process ``LLMEngine`` that
+        ``external_launcher`` uses does not, so the engine loop would otherwise sleep
+        with pinned blocks and unsent hints until the next request.
+        """
+        # TODO(acisseJZhong): LLMEngine does not expose pending KV work, so this uses
+        # the private engine_core.engine_core (scheduler, batch_queue):
+        # https://github.com/vllm-project/vllm/issues/69786
+        core = self._engine.engine_core.engine_core
+        return (
+            self._engine.output_processor.has_unfinished_requests()
+            or core.scheduler.has_requests()
+            or bool(core.batch_queue)
+            or (
+                self._session_kv_holder is not None
+                and self._session_kv_holder.has_pending_work
+            )
+        )
 
     def step(self) -> list[FinishedRequest]:
         """Run one engine step, a TP collective, and return the requests it finished."""
+        # With DP, a step that runs no forward (an idle replica, or KV-only work)
+        # joins the other replicas' forward with a dummy batch inside
+        # LLMEngine.step().
         with torch.no_grad():
             request_outputs = self._engine.step()
         if self._session_kv_holder is not None:
@@ -549,6 +692,8 @@ class VLLMEngine(GenerationEngine):
         return [_finished_request(request_output) for request_output in request_outputs]
 
     def release_sessions(self, session_ids: list[str], group_ids: list[int]) -> None:
+        if not session_ids and not group_ids:
+            return
         if self._session_kv_holder is not None:
             self._session_kv_holder.release(session_ids, group_ids)
 
@@ -616,6 +761,8 @@ def _build_sampling_params(sampling: SamplingConfig) -> SamplingParams:
     return SamplingParams(
         temperature=sampling.temperature,
         top_p=sampling.top_p,
+        # 0 disables top-k in vLLM.
+        top_k=0 if sampling.top_k is None else sampling.top_k,
         max_tokens=sampling.max_tokens,
         n=1,  # always expects a single sample per request. Caller can call N times.
         stop_token_ids=sampling.stop_token_ids,
@@ -623,7 +770,9 @@ def _build_sampling_params(sampling: SamplingConfig) -> SamplingParams:
         # stop_token_ids even with skip_tokenizer_init.
         ignore_eos=True,
         seed=sampling.seed,
-        logprobs=0,  # return only the sampled token's logprob (for the GRPO ratio)
+        # The sampled token's logprob (for the GRPO ratio), plus num_topk_logprobs more per token:
+        # with top-k/top-p sampling, each token's kept set (`FinishedRequest.topk_logprobs`).
+        logprobs=sampling.num_topk_logprobs,
         # Token ids in, token ids and logprob floats out: stops are token ids and nothing reads
         # text, so skip vLLM's per-token detokenization and per-token logprob dicts.
         detokenize=False,
@@ -646,15 +795,48 @@ def _finished_request(request_output: RequestOutput) -> FinishedRequest:
             f"{len(request_output.outputs)} for {request_output.request_id}"
         )
 
-    # flat_logprobs=True: vLLM returns logprobs as plain lists instead of one dict per token.
-    # logprobs=0 keeps only the sampled token, so `.logprobs` has exactly one float per generated token.
+    # flat_logprobs=True: vLLM returns logprobs as flat lists instead of one dict per token.
+    # logprobs=0 (num_topk_logprobs=0) keeps only the sampled token: one entry per generated token.
     completion_output = request_output.outputs[0]
+    flat_token_ids = completion_output.logprobs.token_ids
+    flat_logprobs = completion_output.logprobs.logprobs
+    token_logprobs = list(flat_logprobs)
+    topk_token_ids, topk_logprobs = None, None
+    num_tokens = len(completion_output.token_ids)
+    if len(flat_logprobs) > num_tokens:
+        # logprobs=k > 0: each token holds k + 1 entries, [sampled, top-1, ..., top-k]. E.g. k = 2:
+        #   flat_token_ids [s0, a0, b0, s1, a1, b1] -> sampled [s0, s1], top-k [[a0, b0], [a1, b1]]
+        # k is per request (validation asks for 0), so read it from the layout.
+        num_entries_per_token = len(flat_logprobs) // num_tokens  # k + 1
+        entry_token_ids = np.asarray(flat_token_ids, dtype=np.int32)
+        entry_logprobs = np.asarray(flat_logprobs, dtype=np.float32)
+        # A different layout would shift every row silently, so check the sampled column.
+        has_full_rows = len(flat_logprobs) == num_tokens * num_entries_per_token
+        sampled_token_ids = entry_token_ids[::num_entries_per_token]
+        if not has_full_rows or not np.array_equal(
+            sampled_token_ids, completion_output.token_ids
+        ):
+            # TODO: fail only this request instead: raising inside the engine step stops the engine
+            # loop and fails every request on this generator. Not done yet: no other layout is known.
+            raise RuntimeError(
+                f"vLLM logprobs of request {request_output.request_id} are not "
+                f"[sampled, top-1, ..., top-k] rows: {len(flat_logprobs)} entries for "
+                f"{num_tokens} tokens"
+            )
+        # [num_tokens, k + 1]: column 0 is the sampled token.
+        entry_token_ids = entry_token_ids.reshape(num_tokens, num_entries_per_token)
+        entry_logprobs = entry_logprobs.reshape(num_tokens, num_entries_per_token)
+        topk_token_ids, topk_logprobs = entry_token_ids[:, 1:], entry_logprobs[:, 1:]
+        # Values as vLLM returned them (Python floats), like the k = 0 path.
+        token_logprobs = token_logprobs[::num_entries_per_token]
     return FinishedRequest(
         request_id=request_output.request_id,
         token_ids=list(completion_output.token_ids),
-        token_logprobs=list(completion_output.logprobs.logprobs),
+        token_logprobs=token_logprobs,
         finish_reason=completion_output.finish_reason,
         metrics_inputs=_extract_request_metrics_inputs(request_output),
+        topk_token_ids=topk_token_ids,
+        topk_logprobs=topk_logprobs,
     )
 
 
