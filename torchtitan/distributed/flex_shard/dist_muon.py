@@ -222,9 +222,14 @@ class DistMuon(Optimizer):
     Momentum, parameters, gradients and redistribution buffers stay where they
     are, so this only changes anything when the parameters live on the host.
 
-    With host storage and accelerator NS, bucket communication automatically
-    overlaps computation, and two pinned staging slots pipeline H2D -> NS ->
-    D2H. Each result is consumed before its slot is reused.
+    Host redistribution requires ProcessGroup support for asynchronous
+    all_to_all_single with up to two buckets in flight. Communication lookahead
+    can cross local-only buckets, independently of ``ns_device``.
+    With host storage and accelerator NS, two staging slots pipeline H2D -> NS
+    -> D2H. NS and accelerator scratch use the call-time compute stream. Pinned
+    host capacity persists for the optimizer lifetime; each slot reuses one
+    host buffer for input and output. Construction and checkpoint loading
+    reserve capacities, and each step releases accelerator scratch after use.
     """
 
     _specs: tuple[_BucketSpec, ...]

@@ -723,10 +723,12 @@ class TestDistMuonCpuOffload(DTensorTestBase):
                 ns_device=ns_device,
             )
             ns_devices: list[torch.device] = []
+            step_stream = torch.cuda.Stream()
             original = dist_muon_module._compute_muon_direction
 
             def record_device(prepared, **kwargs):
                 ns_devices.append(prepared.device)
+                self.assertEqual(torch.cuda.current_stream(), step_stream)
                 return original(prepared, **kwargs)
 
             with mock.patch.object(
@@ -736,7 +738,11 @@ class TestDistMuonCpuOffload(DTensorTestBase):
                     if step == 1:
                         optimizer.load_state_dict(optimizer.state_dict())
                     model(inputs).square().sum().backward()
-                    optimizer.step()
+                    caller = torch.cuda.current_stream()
+                    step_stream.wait_stream(caller)
+                    with torch.cuda.stream(step_stream):
+                        optimizer.step()
+                    caller.wait_stream(step_stream)
                     optimizer.zero_grad()
             return params, optimizer, ns_devices
 
