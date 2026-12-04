@@ -7,6 +7,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Generic, Literal, TypeAlias, TypeVar
 
 import spmd_types as spmd
@@ -21,6 +22,7 @@ from torchtitan.config import Function
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.spmd_types import current_spmd_mesh, spmd_mesh_size
+from torchtitan.distributed.storage_sharding.protocol import PartialBackwards
 
 # PyTorch's default ignore index for cross-entropy loss
 IGNORE_INDEX = -100
@@ -809,10 +811,20 @@ class ChunkedLossWrapper(Loss[LossInput]):
         self.num_chunks = config.num_chunks
         self.loss_fn: Callable[..., LossResult] = config.loss_fn.build()
         self.lm_head: nn.Module | None = None
+        self.lm_head_partial_backwards: PartialBackwards | None = None
 
-    def set_lm_head(self, lm_head: nn.Module) -> None:
-        """Set the lm_head module. Must be called before the first __call__."""
+    def set_lm_head(
+        self, lm_head: nn.Module, *, partial_backwards: PartialBackwards | None = None
+    ) -> None:
+        """Set the lm_head module. Must be called before the first __call__.
+
+        ``partial_backwards`` keeps ``lm_head`` unsharded across the chunks: the
+        storage sharding config's ``partial_backwards(model, module_fqn="lm_head")``,
+        which the training engine passes. The default, ``fsdp_partial_backwards``
+        on ``lm_head``, does it for FSDP2.
+        """
         self.lm_head = lm_head
+        self.lm_head_partial_backwards = partial_backwards
 
     def __call__(
         self,
@@ -922,8 +934,10 @@ class ChunkedLossWrapper(Loss[LossInput]):
                 )
             chunk_metrics_list: list[dict[str, torch.Tensor]] = []
 
-            with fsdp_partial_backwards(
-                lm_head,
+            partial_backwards = self.lm_head_partial_backwards or partial(
+                fsdp_partial_backwards, lm_head
+            )
+            with partial_backwards(
                 run_backward=run_backward,
                 outer_backward_follows=decoder_requires_grad,
             ) as fsdp:
