@@ -85,6 +85,14 @@ class TestEPOutputPostprocess(unittest.TestCase):
             (out_cmp.double() - out64).abs().max().item(),
             (out_ref.double() - out64).abs().max().item() + 1e-3,
         )
+        assert (
+            x_cmp.grad is not None
+            and x_ref.grad is not None
+            and x64.grad is not None
+            and s_cmp.grad is not None
+            and s_ref.grad is not None
+            and s64.grad is not None
+        )
         self.assertLessEqual(
             (x_cmp.grad.double() - x64.grad).abs().max().item(),
             (x_ref.grad.double() - x64.grad).abs().max().item() + 1e-3,
@@ -117,6 +125,7 @@ class TestEPOutputPostprocess(unittest.TestCase):
         self.assertTrue(torch.isfinite(out_pad).all())
         torch.testing.assert_close(out_pad[:valid_rows], out_cmp, rtol=0, atol=0)
         self.assertTrue((out_pad[valid_rows:] == 0).all())
+        assert x_pad.grad is not None and s_pad.grad is not None
         self.assertTrue(torch.isfinite(x_pad.grad).all())
         self.assertTrue(torch.isfinite(s_pad.grad).all())
         self.assertTrue((x_pad.grad[valid_rows:] == 0).all())
