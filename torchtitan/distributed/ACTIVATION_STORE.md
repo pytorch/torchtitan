@@ -161,10 +161,10 @@ a storage dequantizes it, and its other views share the result. Unlike
 offloading, quantized storage on GPU needs no extra streams or pinned memory,
 so only the format limits the hardware. The FP8 kernels are plain torch ops
 compiled with `local_compile.compile`, so an out-of-tree backend compiles them
-with its own compiler. `Float8Blockwise1x128Quantizer` raises unless the GPU
-is an NVIDIA GPU with SM89 or newer (Triton has no `float8_e4m3fn` conversion
-before that); ROCm (MI300's native FP8 is `float8_e4m3fnuz`) and other
-accelerators are not verified yet. Only bf16 and fp16 tensors are stored in
+with its own compiler. `Float8Blockwise1x128Quantizer` raises only on NVIDIA
+GPUs older than SM89, where Triton has no `float8_e4m3fn` conversion. It is
+verified on NVIDIA GPUs from SM89; ROCm and other accelerators are not
+verified yet. Only bf16 and fp16 tensors are stored in
 FP8; others are kept as they are: fp32 tensors such as the attention
 log-sum-exp (in FP8 it made a Llama 3 run diverge), integer routing data, and
 the MXFP8 inputs `MXFP8Linear` already saves. The first-forward summary lists
