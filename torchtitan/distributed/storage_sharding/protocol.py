@@ -214,6 +214,17 @@ class StorageShardingConfig(ABC):
         as ``ChunkedLossWrapper`` runs ``lm_head``. Call after sharding."""
 
     @abstractmethod
+    def declare_optimizer_state_layouts(
+        self,
+        optimizers: list[torch.optim.Optimizer],
+        *,
+        model_parts: list[nn.Module],
+    ) -> None:
+        """Make the state dicts of ``optimizers``, which optimize the parameters of
+        ``model_parts``, declare where each state sits in the full state, for DCP.
+        ``Optim`` calls this after building its optimizers."""
+
+    @abstractmethod
     def reshard_after_eval(self, model_parts: list[nn.Module]) -> None:
         """Finish the forwards an eval step leaves open, e.g. ``lm_head``'s
         under ``ChunkedLossWrapper``, and reshard the parameters. Eval has no
