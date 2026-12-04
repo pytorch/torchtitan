@@ -21,6 +21,8 @@ if TYPE_CHECKING:
         recurrent_gdn,
         recurrent_gdn_decode,
         ReplayState,
+        SpecDecodeCheckpoints,
+        SpecDecodeHistory,
         StateCheckpoints,
     )
     from attn_gym.linear._delta_rule.gate import _FusedGate, gate_transform
@@ -49,7 +51,7 @@ if TYPE_CHECKING:
         causal_conv1d_decode,
         paged_causal_conv1d,
     )
-    from attn_gym.linear.short_conv.cute import _ConfiguredShortConv, _ShortConv
+    from attn_gym.linear.short_conv.cute import _ShortConv
     from attn_gym.mla import paged_mla_decode
     from attn_gym.sparse import (
         lightning_indexer,
@@ -63,7 +65,6 @@ __all__ = [
     "AuxRequest",
     "_ChunkGDN",
     "_ChunkKDA",
-    "_ConfiguredShortConv",
     "_ContextParallelChunk",
     "_FusedGate",
     "_L2Norm",
@@ -97,6 +98,8 @@ __all__ = [
     "recurrent_gdn_decode",
     "recurrent_kda_decode",
     "ReplayState",
+    "SpecDecodeCheckpoints",
+    "SpecDecodeHistory",
     "StateCheckpoints",
     "is_missing_kernel",
     "require_attn_gym",
@@ -106,7 +109,6 @@ _EXPORTS = {
     "AuxRequest": "attn_gym.sparse.gather_attn",
     "_ChunkGDN": "attn_gym.linear.gdn.ops",
     "_ChunkKDA": "attn_gym.linear.kda.impl.fused",
-    "_ConfiguredShortConv": "attn_gym.linear.short_conv.cute",
     "_ContextParallelChunk": "attn_gym.linear.context_parallel",
     "_FusedGate": "attn_gym.linear._delta_rule.gate",
     "_L2Norm": "attn_gym.linear.kda.fwd.triton.l2norm_fwd",
@@ -140,6 +142,8 @@ _EXPORTS = {
     "recurrent_gdn_decode": "attn_gym.linear",
     "recurrent_kda_decode": "attn_gym.linear.kda",
     "ReplayState": "attn_gym.linear",
+    "SpecDecodeCheckpoints": "attn_gym.linear",
+    "SpecDecodeHistory": "attn_gym.linear",
     "StateCheckpoints": "attn_gym.linear",
 }
 
