@@ -146,13 +146,16 @@ class Float8Blockwise1x128Quantizer(ActivationQuantizer):
     source_dtypes = (torch.bfloat16, torch.float16)
 
     def __init__(self, config: Config) -> None:
-        # TODO: verify ROCm, whose MI300 FP8 is float8_e4m3fnuz, and other
-        # accelerators.
-        if not has_cuda_capability(8, 9):
+        accelerator = torch.accelerator.current_accelerator()
+        if (
+            accelerator is not None
+            and accelerator.type == "cuda"
+            and torch.version.hip is None
+            and not has_cuda_capability(8, 9)
+        ):
             raise ValueError(
-                "Float8Blockwise1x128Quantizer is verified only on NVIDIA GPUs "
-                "with SM89 or newer (Triton has no float8_e4m3fn conversion "
-                "before SM89)."
+                "Float8Blockwise1x128Quantizer needs SM89 or newer on NVIDIA "
+                "GPUs: Triton has no float8_e4m3fn conversion before SM89."
             )
         super().__init__(config)
 
