@@ -170,14 +170,14 @@ def qwen3_5_0_8b_decision(
         > 1
     ):
         raise ValueError("The Qwen3.5 decision recipe supports data parallelism only")
-    model_config = build_qwen3_5_config("0.8B", seq_len=2048, parallelism=parallelism)
+    model_config = build_qwen3_5_config("0.8B", seq_len=8192, parallelism=parallelism)
     assets = "./assets/hf/Qwen3.5-0.8B-Base"
     return _decision_config(
         model_config=model_config,
         parallelism=parallelism,
         hf_assets_path=assets,
-        batch_contexts=8,
-        # Keep per-step tokens fixed while limiting total training to 10% of Jev.
+        # Keep the reported runs' context shape and total budget reproducible.
+        batch_contexts=2,
         warmup_steps=0,
         steps=120,
     )
