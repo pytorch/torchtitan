@@ -20,9 +20,11 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+import numpy as np
 import torch
 import torch.distributed as dist
 import triton
+from sglang.srt.layers.sampler import SGLANG_RETURN_ORIGINAL_LOGPROB
 from sglang.srt.managers.io_struct import (
     AbortReq,
     BatchTokenIDOutput,
@@ -234,8 +236,12 @@ class SGLangEngine(GenerationEngine):
                 "SGLangEngine serves text prompts only; image prompts "
                 "(Controller.Config.vision_processor) need VLLMEngine."
             )
-        if parallelism.enable_sequence_parallel:
-            raise ValueError("SGLangEngine does not support sequence parallelism")
+        if SGLANG_RETURN_ORIGINAL_LOGPROB:
+            raise ValueError(
+                "SGLANG_RETURN_ORIGINAL_LOGPROB makes SGLang return logprobs before "
+                "temperature, but the trainer's importance ratio needs the logprobs of the "
+                "distribution SGLang samples from: unset it."
+            )
         # Reset mode clears KV at each weight load instead of salting requests by
         # policy version, but SGLang's KV reset (flush_cache) clears GPU and host
         # memory, not the storage backend: unsalted requests would read KV that
@@ -434,7 +440,7 @@ class SGLangEngine(GenerationEngine):
             # SGLang's default for this backend (its 128-token pages are for its own
             # FA4 backend). 128-token pages would put batch-invariant decode on FA4's
             # SwapAB kernel, which does not match prefill bitwise (see vLLM's
-            # _FA4PageSize).
+            # _FlashAttentionPageSize).
             page_size=1,
             # Smaller `priority` runs first and is preempted last; EngineRequest.group_id
             # (-1 for all validation) puts older groups first (see its docstring).
@@ -597,7 +603,7 @@ class SGLangEngine(GenerationEngine):
                 return_logprob=True,
                 # Only the sampled tokens' logprobs, none of the prompt's.
                 logprob_start_len=-1,
-                top_logprobs_num=0,
+                top_logprobs_num=request.sampling.num_topk_logprobs,
                 token_ids_logprob=None,
                 stream=False,
                 priority=max(request.group_id, -1),
@@ -801,7 +807,7 @@ class _OutputCollector:
 
     def __init__(self) -> None:
         # Tokens and logprobs received so far, per unfinished request.
-        self._partial: dict[str, tuple[list[int], list[float]]] = {}
+        self._partial_requests: dict[str, _PartialRequest] = {}
         self._finished: list[tuple[FinishedRequest, str | None]] = []
         # SGLang's request object, the arrival time and the first wait queue entry
         # time of each admitted request. SGLang restamps its wait queue entry time
@@ -821,15 +827,15 @@ class _OutputCollector:
         if isinstance(output, BatchTokenIDOutput):
             self._receive_tokens(output)
         elif isinstance(output, AbortReq):
-            token_ids, token_logprobs = self._partial.pop(output.rid, ([], []))
+            partial_request = self._partial_requests.pop(output.rid, _PartialRequest())
             self._admitted.pop(output.rid, None)
             reason = output.finished_reason or {}
             self._finished.append(
                 (
                     FinishedRequest(
                         request_id=output.rid,
-                        token_ids=token_ids,
-                        token_logprobs=token_logprobs,
+                        token_ids=partial_request.token_ids,
+                        token_logprobs=partial_request.token_logprobs,
                         finish_reason="abort",
                         metrics_inputs=RequestMetricsInputs(
                             num_cached_tokens=None, has_stats=False
@@ -852,16 +858,36 @@ class _OutputCollector:
         for i, (request_id, reason) in enumerate(
             zip(output.rids, output.finished_reasons, strict=True)
         ):
-            token_ids, token_logprobs = self._partial.setdefault(request_id, ([], []))
-            token_ids.extend(output.output_ids_flat[offsets[i] : offsets[i + 1]])
-            token_logprobs.extend(output.output_token_logprobs_val[i])
+            partial_request = self._partial_requests.setdefault(
+                request_id, _PartialRequest()
+            )
+            partial_request.token_ids.extend(
+                output.output_ids_flat[offsets[i] : offsets[i + 1]]
+            )
+            partial_request.token_logprobs.extend(output.output_token_logprobs_val[i])
+            # Requests that ask for no top-k logprobs (top_logprobs_num=0) get no rows.
+            if output.output_top_logprobs_val is not None:
+                partial_request.topk_logprobs.extend(output.output_top_logprobs_val[i])
+                partial_request.topk_token_ids.extend(output.output_top_logprobs_idx[i])
             if reason is None:
                 continue
-            del self._partial[request_id]
+            del self._partial_requests[request_id]
+            token_ids = partial_request.token_ids
+            token_logprobs = partial_request.token_logprobs
             if len(token_logprobs) != len(token_ids):
                 raise ValueError(
                     f"{request_id}: {len(token_ids)} tokens but "
                     f"{len(token_logprobs)} logprobs"
+                )
+            topk_token_ids, topk_logprobs = None, None
+            if partial_request.topk_logprobs:
+                # One list of k values per token. np.asarray raises on ragged rows, and the
+                # batcher checks one row per loss token.
+                topk_token_ids = np.asarray(
+                    partial_request.topk_token_ids, dtype=np.int32
+                )
+                topk_logprobs = np.asarray(
+                    partial_request.topk_logprobs, dtype=np.float32
                 )
             stats = output.request_stats[i] if output.request_stats else None
             num_cached_tokens = None if stats is None else stats.cached_tokens
@@ -886,6 +912,8 @@ class _OutputCollector:
                 token_logprobs=token_logprobs,
                 finish_reason=reason["type"],
                 metrics_inputs=metrics_inputs,
+                topk_token_ids=topk_token_ids,
+                topk_logprobs=topk_logprobs,
             )
             abort_message = (
                 reason.get("message", "aborted by SGLang")
@@ -893,6 +921,17 @@ class _OutputCollector:
                 else None
             )
             self._finished.append((finished, abort_message))
+
+
+@dataclass(slots=True)
+class _PartialRequest:
+    """One unfinished request's tokens and logprobs received so far."""
+
+    token_ids: list[int] = field(default_factory=list)
+    token_logprobs: list[float] = field(default_factory=list)
+    # One row of SGLang's top-k per token (a list of k values), when the request asked for them.
+    topk_token_ids: list[list[int]] = field(default_factory=list)
+    topk_logprobs: list[list[float]] = field(default_factory=list)
 
 
 def _metrics_inputs(

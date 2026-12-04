@@ -78,6 +78,18 @@ class GatedResidual(Module):
 
     @staticmethod
     @local_compile("gated_residual", batch_invariant=True)
+    def mix_activation(down_TR: torch.Tensor, num_streams: int) -> torch.Tensor:
+        """SiLU of the down projection scaled by ``1 / num_streams``."""
+        return F.silu(down_TR / num_streams)
+
+    @staticmethod
+    @local_compile("gated_residual", batch_invariant=True)
+    def write_gates(inject_TS: torch.Tensor, num_streams: int) -> torch.Tensor:
+        """Per-stream write gates in (0, 2)."""
+        return 2 * (inject_TS / num_streams).sigmoid()
+
+    @staticmethod
+    @local_compile("gated_residual", batch_invariant=True)
     def read_streams(
         read_logits_TC: torch.Tensor, x_norm_TC: torch.Tensor, num_streams: int
     ) -> torch.Tensor:
@@ -94,7 +106,7 @@ class GatedResidual(Module):
         # their outputs.
         down_TR = self.input_mix_weight_down(x_norm_TC)
         remat.recompute_needs_tensor(down_TR)
-        mix_TR = F.silu(down_TR / self.num_streams)
+        mix_TR = self.mix_activation(down_TR, self.num_streams)
         remat.recompute_needs_tensor(mix_TR)
         up_TC = self.input_mix_weight_up(mix_TR)
         remat.recompute_needs_tensor(up_TC)
@@ -103,7 +115,7 @@ class GatedResidual(Module):
             return mixed_TD
         inject_TS = self.block_inject_weight(x_norm_TC)
         remat.recompute_needs_tensor(inject_TS)
-        write_TS = 2 * (inject_TS / self.num_streams).sigmoid()
+        write_TS = self.write_gates(inject_TS, self.num_streams)
         return mixed_TD, x_TC, write_TS
 
 
@@ -213,6 +225,8 @@ class Qwen38FlashNextModel(Qwen35Model):
                     "partial_rope",
                     "shared_expert_gate",
                     "fp32_to_bf16_split",
+                    "attn_output_gate",
+                    "gdn_gate",
                     "gated_residual",
                     "indexer_scores",
                 ]
@@ -334,14 +348,24 @@ class Qwen38FlashNextModel(Qwen35Model):
         self,
         tokens: torch.Tensor,
         *,
-        document_positions: torch.Tensor,
-        ple_input_ids: torch.Tensor,
+        document_positions: torch.Tensor | None = None,
+        ple_input_ids: torch.Tensor | None = None,
         ple_routing: RowShardedEmbeddingMetadata | None = None,
         positions: torch.Tensor | None = None,
         attention_metadata: AttentionMetadataMap | None = None,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if document_positions is None or ple_input_ids is None:
+            if self.tok_embeddings is None or positions is None:
+                raise ValueError(
+                    "Flash-Next needs document_positions and ple_input_ids unless it "
+                    "embeds the token IDs itself and gets text positions"
+                )
+            document_positions = (
+                positions if document_positions is None else document_positions
+            )
+            ple_input_ids = tokens if ple_input_ids is None else ple_input_ids
         if self.tok_embeddings is None:
             x_TC = tokens
         else:

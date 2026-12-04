@@ -135,6 +135,34 @@ def _target_mask(target_lane: torch.Tensor, local_vocab_size: int) -> torch.Tens
     return lanes == target_lane.unsqueeze(-1)
 
 
+def _local_vocab_shard(
+    logits: torch.Tensor, tp_group: dist.ProcessGroup, global_vocab_size: int
+) -> tuple[int, int]:
+    """`(vocab_start, local_vocab_size)` of this rank's vocab shard.
+
+    Raises if `logits.shape[-1]` is not `local_vocab_size`, or if this rank's shard is empty.
+    Example: global_vocab_size=10, TP=4 -> chunks of 3, and rank 3 holds ids [9, 10): (9, 1).
+    """
+    tp_world_size = dist.get_world_size(tp_group)
+    tp_rank = dist.get_rank(tp_group)
+    chunk_size = (global_vocab_size + tp_world_size - 1) // tp_world_size
+    vocab_start = min(global_vocab_size, chunk_size * tp_rank)
+    vocab_end = min(global_vocab_size, vocab_start + chunk_size)
+    local_vocab_size = max(0, vocab_end - vocab_start)
+    if logits.shape[-1] != local_vocab_size:
+        raise ValueError(
+            f"Expected local vocab size {local_vocab_size} for global vocab size "
+            f"{global_vocab_size}, got {logits.shape[-1]}."
+        )
+    if local_vocab_size == 0:
+        raise ValueError(
+            f"Global vocab size {global_vocab_size} over TP {tp_world_size} leaves rank "
+            f"{tp_rank} an empty vocab shard; vocab-parallel cross-entropy and logprobs need "
+            "every rank to hold one."
+        )
+    return vocab_start, local_vocab_size
+
+
 class _LossParallelCrossEntropy(torch.autograd.Function):
     """
     Vocab-parallel cross-entropy on local ``[T, V_local]`` logits.
@@ -204,23 +232,9 @@ class _LossParallelCrossEntropy(torch.autograd.Function):
         """
         logits_dtype = logits.dtype
 
-        # Compute this rank's vocab shard bounds for the local logits.
-        tp_world_size = dist.get_world_size(tp_group)
-        tp_rank = dist.get_rank(tp_group)
-        chunk_size = (global_vocab_size + tp_world_size - 1) // tp_world_size
-        vocab_start = min(global_vocab_size, chunk_size * tp_rank)
-        vocab_end = min(global_vocab_size, vocab_start + chunk_size)
-        local_vocab_size = max(0, vocab_end - vocab_start)
-        if logits.shape[-1] != local_vocab_size:
-            raise ValueError(
-                "_LossParallelCrossEntropy expected local vocab size "
-                f"{local_vocab_size} for global vocab size {global_vocab_size}, "
-                f"got {logits.shape[-1]}."
-            )
-        if local_vocab_size == 0:
-            raise ValueError(
-                "_LossParallelCrossEntropy does not support empty vocab shards."
-            )
+        vocab_start, local_vocab_size = _local_vocab_shard(
+            logits, tp_group, global_vocab_size
+        )
 
         torch._assert_async(
             torch.all(
@@ -581,6 +595,134 @@ def compute_logprobs(
         entropy = log_normalizer - weighted_logits.sum(dim=-1)
         entropy.masked_fill_(~torch.isfinite(log_normalizer), torch.nan)
     return logprobs, entropy
+
+
+def compute_topk_logprobs(
+    logits: torch.Tensor,
+    token_ids: torch.Tensor,
+    *,
+    labels: torch.Tensor,
+    label_logprobs: torch.Tensor,
+    vocab_parallel_group: dist.ProcessGroup | None,
+    global_vocab_size: int | None,
+    temperature: torch.Tensor,
+) -> torch.Tensor:
+    """Logprobs of ``token_ids`` under ``softmax(logits / temperature)``, computed from the
+    label's logprob instead of a second log-softmax.
+
+    Shapes: ``logits`` [T, V] (or this rank's [T, V_local] vocab shard), ``token_ids`` [T, k],
+    ``labels`` [T], ``label_logprobs`` [T] (what ``compute_logprobs`` returned for
+    ``labels``), ``temperature`` [T]. Returns [T, k].
+
+    Tokens at the same position share the softmax normalizer, so their logprobs differ by
+    their scaled logit difference:
+
+        log p_v = log p_y + (logits_v - logits_y) / T
+
+    This gathers only k + 1 logits per position and keeps no [T, V] tensor for backward;
+    the gradient through the normalizer flows through ``label_logprobs``.
+
+    Example (V = 3, k = 2, T = 2):
+
+        logits         = [[4.0, 2.0, 0.0]]       # / T = [2.0, 1.0, 0.0]
+        labels         = [1]
+        label_logprobs = [1.0 - 2.41] = [-1.41]  # 2.41 = logsumexp([2.0, 1.0, 0.0])
+        token_ids      = [[0, 2]]
+        result         = -1.41 + ([2.0, 0.0] - 1.0) = [[-0.41, -2.41]]
+
+    With ``vocab_parallel_group``, one TP all-reduce of the gathered logits (the owner shard
+    contributes each logit, the others 0) makes the result exact and identical on every rank.
+
+    In batch-invariant mode the generators' logprob hooks call this function too, with
+    their sampled tokens and logprobs. Those equal the trainer's bitwise, so the top-k
+    logprobs match bitwise as well.
+    """
+    if vocab_parallel_group is not None and global_vocab_size is None:
+        raise ValueError(
+            "global_vocab_size is required for vocab-parallel top-k logprobs"
+        )
+    # Ignored labels (loss-masked positions) gather a placeholder column; callers mask
+    # those rows.
+    token_ids = torch.cat([labels.clamp_min(0).unsqueeze(-1), token_ids], dim=-1).long()
+    if vocab_parallel_group is not None:
+        gathered = _VocabParallelGather.apply(
+            logits, token_ids, vocab_parallel_group, global_vocab_size
+        )
+    else:
+        gathered = logits.gather(-1, token_ids)
+    # compute_logprobs' division, after the gather: elementwise, so the values are the same.
+    scaled = (gathered / temperature.unsqueeze(-1)).float()
+    return label_logprobs.unsqueeze(-1) + (scaled[:, 1:] - scaled[:, :1])
+
+
+class _VocabParallelGather(torch.autograd.Function):
+    """``logits.gather(-1, token_ids)`` of global ``token_ids`` from local ``[T, V_local]``
+    logits shards, with one TP all-reduce.
+
+    Each id lives on exactly one shard, which contributes its logit; the others contribute
+    0, so ``x + 0`` is exact in any order and accumulation dtype (up to the sign of a zero
+    logit). The output is identical on every rank, so backward needs no collective: each rank
+    scatters the gradient into its own shard.
+    """
+
+    @staticmethod
+    def spmd_typecheck(
+        result: torch.Tensor,
+        *,
+        logits: torch.Tensor,
+        token_ids: torch.Tensor,
+        tp_group: dist.ProcessGroup,
+    ) -> None:
+        """SPMD type: logits S(-1)@TP, token_ids I@TP -> gathered logits I@TP."""
+        spmd.assert_type(logits, {tp_group: spmd.S(logits.dim() - 1)})
+        spmd.assert_type(token_ids, {tp_group: spmd.I})
+        spmd.assert_local_type_like(
+            result,
+            logits,
+            {tp_group: spmd.I},  # pyrefly: ignore [bad-argument-type]
+        )
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
+    def forward(
+        ctx,
+        logits: torch.Tensor,
+        token_ids: torch.Tensor,
+        tp_group: dist.ProcessGroup,
+        global_vocab_size: int,
+    ) -> torch.Tensor:
+        vocab_start, local_vocab_size = _local_vocab_shard(
+            logits, tp_group, global_vocab_size
+        )
+        torch._assert_async(
+            torch.all((token_ids >= 0) & (token_ids < global_vocab_size)),
+            f"top-k token ids must be in [0, {global_vocab_size})",
+        )
+        local_token_ids = token_ids - vocab_start
+        in_shard = (local_token_ids >= 0) & (local_token_ids < local_vocab_size)
+        local_token_ids = local_token_ids.clamp(0, local_vocab_size - 1)
+        gathered = funcol.all_reduce(
+            torch.where(in_shard, logits.gather(-1, local_token_ids), 0.0),
+            reduceOp=dist.ReduceOp.SUM.name,
+            group=tp_group,
+        )
+        ctx.save_for_backward(local_token_ids, in_shard)
+        ctx.logits_shape, ctx.logits_dtype = logits.shape, logits.dtype
+        return gathered
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
+    def backward(
+        ctx, grad_output: torch.Tensor
+    ) -> tuple[torch.Tensor, None, None, None]:
+        local_token_ids, in_shard = ctx.saved_tensors
+        grad_logits = torch.zeros(
+            ctx.logits_shape, dtype=grad_output.dtype, device=grad_output.device
+        )
+        grad_logits.scatter_add_(
+            -1, local_token_ids, torch.where(in_shard, grad_output, 0.0)
+        )
+        return grad_logits.to(ctx.logits_dtype), None, None, None
 
 
 class _DecoderOutputGradientBackProp(torch.autograd.Function):

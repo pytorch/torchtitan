@@ -37,14 +37,14 @@ from torchtitan.rl.actors.monarch.trainer import TrainerActor
 from torchtitan.rl.actors.system import ActorSystem, ServiceHandle, TrainerHandle
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
-from torchtitan.rl.model_state_dict_transport import (
-    ModelStateDictTransport,
-    shared_rank_layouts,
-)
 from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 from torchtitan.rl.trainer.batcher import Batcher
 from torchtitan.rl.trainer.trainer import Trainer
+from torchtitan.rl.transport.model_state_dict import (
+    ModelStateDictTransport,
+    shared_rank_layouts,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -188,14 +188,12 @@ class MonarchActorSystem(ActorSystem):
         *,
         num_workers: int,
         num_threads: int,
-        **kwargs: Any,
     ) -> Any:
         self._rollout_worker_mesh = spawn_cpu_procs(num_workers)
         return self._rollout_worker_mesh.spawn(
             "rollout_worker",
             RolloutWorkerActor,
             worker_config=config,
-            worker_kwargs=kwargs,
             num_threads=num_threads,
             structured_logger_init_fn=sl.get_structured_logger_subprocess_init_fn(),
         )

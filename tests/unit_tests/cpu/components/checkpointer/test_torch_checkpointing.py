@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import queue
+import shutil
 import tempfile
 import unittest
 import uuid
@@ -19,11 +20,15 @@ from unittest import mock
 
 import fsspec
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 
 import torchtitan.components.checkpointer.torch_checkpointing as manager_module
 from safetensors.torch import save_file
 from torch.distributed.checkpoint.stateful import Stateful
+from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
+from torch.distributed.tensor import DTensor, Shard
+from torch.testing._internal.distributed.fake_pg import FakeStore
 from torch_checkpointing.barriers import DefaultStoreBarrierConfig
 from torch_checkpointing.checkpoint_layout import SafetensorsSerialization
 from torch_checkpointing.checkpoint_manager import (
@@ -39,7 +44,12 @@ from torch_checkpointing.hf.metadata import (
     HuggingFaceSafetensorsDistributedMetadataFormat,
 )
 from torch_checkpointing.logging_utils import checkpoint_logging_context
+from torch_checkpointing.metadata_serialization import (
+    load_distributed_metadata,
+    TorchDistributedMetadataFormat,
+)
 from torch_checkpointing.schema import ItemSpec
+from torch_checkpointing.staging import CheckpointStagerConfig
 from torch_checkpointing.storage.filesystem import LocalFileSystemStorageConfig
 from torch_checkpointing.storage.fsspec_storage import FsspecStorageConfig
 from torchtitan.components.checkpointer import (
@@ -54,11 +64,14 @@ from torchtitan.components.checkpointer.base import FilesystemCheckpointStorage
 from torchtitan.components.checkpointer.torch_checkpointing import (
     _async_save_config,
     _default_backend_config,
+    _sync_save_config,
     TorchCheckpointingManager,
 )
 from torchtitan.config import CallableFunction
+from torchtitan.config.transform import LoRATransform
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.nn_modules import RMSNorm
+from torchtitan.quantization._fsdp_tensor import _ShardedFSDPTensor
 
 
 class _BackendManager:
@@ -720,7 +733,7 @@ class TorchCheckpointingManagerTest(unittest.TestCase):
 
     @mock.patch("torch.distributed.get_rank", return_value=0)
     def test_purge_treats_metadata_less_directories_as_abandoned(self, _rank) -> None:
-        # A step-N other than the current save with no metadata is the residue
+        # A step-N before saving_step with no metadata is the residue
         # of a save that died. It is removed instead of occupying a retained slot.
         manager = self._purge_manager(2, ["step-1", "step-2", "step-3"])
         manager._storage.isfile.return_value = False
@@ -751,8 +764,14 @@ class TorchCheckpointingManagerTest(unittest.TestCase):
         manager._storage.remove.assert_not_called()
 
     @mock.patch("torch.distributed.get_rank", return_value=0)
-    def test_purge_preserves_the_current_staging_directory(self, _rank) -> None:
-        manager = self._purge_manager(2, ["tmp_step-2", "tmp_step-3"])
+    def test_purge_preserves_staging_directories_at_or_past_saving_step(
+        self, _rank
+    ) -> None:
+        # Staging directories at or past saving_step may be rewritten by this
+        # save or a later one; non-canonical names like tmp_step-02 are ignored.
+        manager = self._purge_manager(
+            2, ["tmp_step-02", "tmp_step-2", "tmp_step-3", "tmp_step-6"]
+        )
 
         self.assertEqual(
             {"/checkpoint/tmp_step-2"}, self._purge(manager, saving_step=3)
@@ -1208,6 +1227,158 @@ class TorchCheckpointingManagerTest(unittest.TestCase):
 
             torch.testing.assert_close(model.weight.detach(), expected_weight)
 
+    def test_quantized_fsdp_weights_round_trip_through_a_real_backend(self) -> None:
+        """Each storage-free quantized FSDP weight loads and saves its own value,
+        bare and as the local tensor of a DTensor."""
+
+        class _Model(nn.Module):
+            def __init__(self, mesh: DeviceMesh | None) -> None:
+                super().__init__()
+                for name in ("w0", "w1"):
+                    weight = _ShardedFSDPTensor(torch.zeros(2, 2))
+                    if mesh is not None:
+                        weight = DTensor.from_local(
+                            weight, mesh, [Shard(0)], run_check=False
+                        )
+                    self.register_parameter(
+                        name, nn.Parameter(weight, requires_grad=False)
+                    )
+
+        def loaded_value(model: nn.Module, name: str) -> torch.Tensor:
+            weight = getattr(model, name)
+            if isinstance(weight, DTensor):
+                weight = weight._local_tensor
+            return weight._tensor
+
+        class _IdentityAdapter:
+            fqn_to_index_mapping = None
+
+            def __init__(self, hf_assets_path: str) -> None:
+                self.hf_assets_path = hf_assets_path
+
+            def to_hf(self, state_dict):
+                return dict(state_dict)
+
+            def from_hf(self, state_dict):
+                return dict(state_dict)
+
+        def build_manager(model: nn.Module, base_folder: str, hf_checkpoint_id: str):
+            config = TorchCheckpointingManager.Config(
+                interval=1,
+                keep_latest_k=0,
+                initial_load_model_only=True,
+                initial_load_in_hf=True,
+            )
+            return config.build(
+                model_parts=[model],
+                optimizers=_Stateful("optimizer"),
+                lr_schedulers=_Stateful("scheduler"),
+                ema=None,
+                extra_states={"train_state": _Stateful("train")},
+                sd_adapter=_IdentityAdapter(hf_assets_path=hf_checkpoint_id),
+                base_folder=base_folder,
+            )
+
+        expected = {
+            "w0": torch.arange(4, dtype=torch.float32).reshape(2, 2),
+            "w1": torch.arange(4, 8, dtype=torch.float32).reshape(2, 2),
+        }
+        # Keep the async save that training uses, but drop the barrier and
+        # pinned memory so it needs no process group or GPU.
+        async_save_config = AsyncCheckpointSaverConfig(
+            writer_config=manager_module._writer_config(use_barrier=False),
+            staging_config=CheckpointStagerConfig(use_pinned_memory=False),
+        )
+
+        def round_trip(mesh: DeviceMesh | None) -> None:
+            with tempfile.TemporaryDirectory() as base_folder, mock.patch.object(
+                manager_module, "_async_save_config", lambda: async_save_config
+            ):
+                hf_checkpoint_id = os.path.join(base_folder, "hf_checkpoint")
+                os.makedirs(hf_checkpoint_id)
+                shard = "model-00001-of-00001.safetensors"
+                save_file(expected, os.path.join(hf_checkpoint_id, shard))
+                with open(
+                    os.path.join(hf_checkpoint_id, "model.safetensors.index.json"), "w"
+                ) as f:
+                    json.dump({"weight_map": {key: shard for key in expected}}, f)
+
+                # No native checkpoint yet: load from the HF export, then save step 1.
+                model = _Model(mesh)
+                manager = build_manager(model, base_folder, hf_checkpoint_id)
+                try:
+                    self.assertTrue(manager.load())
+                    for name, value in expected.items():
+                        torch.testing.assert_close(loaded_value(model, name), value)
+                    self.assertTrue(manager.save(curr_step=1))
+                finally:
+                    manager.close()
+
+                # Resume from the native step-1 checkpoint into a fresh model.
+                model = _Model(mesh)
+                manager = build_manager(model, base_folder, hf_checkpoint_id)
+                try:
+                    self.assertTrue(manager.load())
+                finally:
+                    manager.close()
+                for name, value in expected.items():
+                    torch.testing.assert_close(loaded_value(model, name), value)
+
+        round_trip(None)
+        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+        try:
+            round_trip(init_device_mesh("cpu", (1,)))
+        finally:
+            dist.destroy_process_group()
+
+    def test_fake_process_group_round_trip_through_a_real_backend(self) -> None:
+        def build_manager(model: nn.Module, base_folder: str, **config: Any):
+            return TorchCheckpointingManager.Config(
+                interval=1, keep_latest_k=2, **config
+            ).build(
+                model_parts=[model],
+                optimizers=_Stateful("optimizer"),
+                lr_schedulers=_Stateful("scheduler"),
+                ema=None,
+                extra_states={"train_state": _Stateful("train")},
+                sd_adapter=None,
+                base_folder=base_folder,
+            )
+
+        expected = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+        dist.init_process_group("fake", store=FakeStore(), rank=2, world_size=4)
+        try:
+            with tempfile.TemporaryDirectory() as base_folder:
+                model = nn.Linear(2, 2, bias=False)
+                model.weight.data.copy_(expected)
+                manager = build_manager(model, base_folder)
+                try:
+                    for step in (1, 2, 3):
+                        self.assertTrue(manager.save(curr_step=step))
+                finally:
+                    manager.close()
+                # Rank 2 runs its own retention, so keep_latest_k=2 drops step 1.
+                rank_folder = os.path.join(base_folder, "checkpoint", "rank_2")
+                self.assertEqual(sorted(os.listdir(rank_folder)), ["step-2", "step-3"])
+
+                model = nn.Linear(2, 2, bias=False)
+                manager = build_manager(model, base_folder)
+                try:
+                    self.assertTrue(manager.load())
+                finally:
+                    manager.close()
+                torch.testing.assert_close(model.weight.detach(), expected)
+
+                # A native initial load would read rank 0's shards.
+                with self.assertRaisesRegex(ValueError, "fake process group"):
+                    build_manager(
+                        model,
+                        base_folder,
+                        initial_load_path=os.path.join(base_folder, "checkpoint"),
+                    )
+        finally:
+            dist.destroy_process_group()
+
     def test_hf_load_leaves_parameters_the_export_does_not_carry(self) -> None:
         """A LoRA model loads its base weights from an HF export of the base model."""
 
@@ -1576,3 +1747,128 @@ class TorchCheckpointingManagerTest(unittest.TestCase):
                 backend_manager.load_calls[0][0],
             )
             manager.close()
+
+
+class _TinyLoRA(nn.Module):
+    """A frozen projection, a trained pretrained projection, an optional
+    adapter, and a buffer."""
+
+    def __init__(self, *, lora: bool = True) -> None:
+        super().__init__()
+        self.proj = nn.Linear(2, 2)
+        self.proj.requires_grad_(False)
+        self.vision = nn.Linear(2, 2)
+        if lora:
+            self.lora_a = nn.Linear(2, 2, bias=False)
+        self.register_buffer("count", torch.rand(1))
+
+
+class TorchCheckpointingParamCheckpointTypeMapTest(unittest.TestCase):
+    """Real backend save/load with model_param_checkpoint_type_map on a
+    world-size-1 group."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._owns_pg = not dist.is_initialized()
+        if cls._owns_pg:
+            dist.init_process_group(
+                backend="gloo", store=dist.HashStore(), rank=0, world_size=1
+            )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._owns_pg:
+            dist.destroy_process_group()
+
+    def setUp(self) -> None:
+        self.base_folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.base_folder)
+        patcher = mock.patch.object(
+            manager_module, "_async_save_config", _sync_save_config
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _build_manager(
+        self,
+        folder: str,
+        model: nn.Module,
+        *,
+        param_checkpoint_type=None,
+        initial_load_path: str | None = None,
+    ) -> TorchCheckpointingManager:
+        config = TorchCheckpointingManager.Config(
+            folder=folder,
+            interval=1,
+            keep_latest_k=0,
+            last_save_model_only=False,
+            initial_load_path=initial_load_path,
+        )
+        if param_checkpoint_type is not None:
+            config.model_param_checkpoint_type_map = CallableFunction.Config(
+                fn=param_checkpoint_type
+            )
+        return config.build(
+            model_parts=[model],
+            optimizers=_Stateful(torch.zeros(1)),
+            lr_schedulers=_Stateful(torch.zeros(1)),
+            ema=None,
+            extra_states={},
+            sd_adapter=None,
+            base_folder=self.base_folder,
+        )
+
+    def _saved_model_keys(self, checkpoint_id: str) -> set[str]:
+        metadata = load_distributed_metadata(
+            checkpoint_id,
+            LocalFileSystemStorageConfig().create_storage(),
+            formats=[TorchDistributedMetadataFormat],
+        )
+        assert metadata is not None
+        paths = metadata.metadata[MODEL].nested_path_to_metadata
+        return {".".join(map(str, path)) for path in paths}
+
+    def test_resume_reads_base_then_checkpoint(self) -> None:
+        # A native base without LoRA keys.
+        base_model = _TinyLoRA(lora=False)
+        manager = self._build_manager("base", base_model)
+        manager.save(curr_step=0, last_step=True)
+        manager.close()
+        base = os.path.join(self.base_folder, "base", "step-0")
+
+        location = LoRATransform(trainable_modules=["vision"]).param_checkpoint_type
+        model = _TinyLoRA()
+        lora_init = model.lora_a.weight.clone()
+        manager = self._build_manager(
+            "run", model, param_checkpoint_type=location, initial_load_path=base
+        )
+        # A fresh start reads the "base" and "checkpoint" params and buffers
+        # from the base; the "new" adapter keeps its initial value.
+        self.assertTrue(manager.load())
+        self.assertTrue(torch.equal(model.proj.weight, base_model.proj.weight))
+        self.assertTrue(torch.equal(model.vision.weight, base_model.vision.weight))
+        self.assertTrue(torch.equal(model.count, base_model.count))
+        self.assertTrue(torch.equal(model.lora_a.weight, lora_init))
+        with torch.no_grad():
+            model.vision.weight.add_(1.0)
+            model.lora_a.weight.add_(1.0)
+            model.count.add_(1.0)
+        manager.save(curr_step=1)
+        manager.close()
+        step_1 = os.path.join(self.base_folder, "run", "step-1")
+        self.assertEqual(
+            {"vision.weight", "vision.bias", "lora_a.weight", "count"},
+            self._saved_model_keys(step_1),
+        )
+
+        resumed = _TinyLoRA()
+        manager = self._build_manager(
+            "run", resumed, param_checkpoint_type=location, initial_load_path=base
+        )
+        self.assertTrue(manager.load())
+        self.assertTrue(torch.equal(resumed.proj.weight, base_model.proj.weight))
+        self.assertTrue(torch.equal(resumed.proj.bias, base_model.proj.bias))
+        self.assertTrue(torch.equal(resumed.vision.weight, model.vision.weight))
+        self.assertTrue(torch.equal(resumed.lora_a.weight, model.lora_a.weight))
+        self.assertTrue(torch.equal(resumed.count, model.count))
+        manager.close()

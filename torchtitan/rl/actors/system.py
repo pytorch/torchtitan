@@ -18,11 +18,11 @@ if TYPE_CHECKING:
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.rl.generator.generator import Generator
     from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
-    from torchtitan.rl.model_state_dict_transport import ModelStateDictTransport
     from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
     from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
     from torchtitan.rl.trainer.batcher import Batcher
     from torchtitan.rl.trainer.trainer import Trainer
+    from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,11 +122,9 @@ class ActorSystem(Configurable, abc.ABC):
         *,
         num_workers: int,
         num_threads: int,
-        **kwargs: Any,
     ) -> Any:
         """Spawn a pool of ``num_workers`` rollout worker processes on the
-        controller host, each running ``num_threads`` rollout threads.
-        ``kwargs`` go to each worker's constructor."""
+        controller host, each running ``num_threads`` rollout threads."""
 
     @abc.abstractmethod
     async def stop_rollout_workers(self) -> None:

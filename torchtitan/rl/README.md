@@ -29,7 +29,7 @@ for the H100/B200 standalone checks and daily GRPO suites.
 Supported entries completed a two-step end-to-end RL run with a representative
 debug model, including rollout generation, training, and the model state dict transfer to the generators.
 Generator DP and TP were tested together at degree 2; EP was tested at degree 4
-for MoE models. Generator sequence parallelism was disabled. DeepSeek V3 and
+for MoE models. DeepSeek V3 and
 Kimi K3 were tested on H100 with two generators at TP=1 and no EP; their MLA decode
 and KDA kernels need SM90+. Image prompts were run end to end with Qwen3.5-0.8B on
 Geometry3K (`rl_grpo_qwen3_5_0_8b_geometry3k`) and Muse Spark 816B-A42B on SLAKE
@@ -59,7 +59,7 @@ The pipeline has three layers.
 
 **2. Controller and dataflow.** Independent loops load data, produce rollouts, pack batches, and update the policy. `RolloutGroupWorkBuffer` connects them: `target_offpolicy_steps` sets its depth and so the mean policy age, `windowed_fifo_batches` bounds how far one slow group may exceed it (`None`, the default, leaves it unbounded; `1` is FIFO by batch; see [controller/WINDOWED_FIFO.md](controller/WINDOWED_FIFO.md)). Set `target_offpolicy_steps=0` for synchronous execution.
 
-**3. Distributed execution.** A router picks one of the vLLM generator replicas for each request, and the caller sends the request to it directly. `Trainer` runs on a separately configured TorchTitan mesh, and `ModelStateDictTransport` (see [MODEL_STATE_DICT_TRANSPORT.md](MODEL_STATE_DICT_TRANSPORT.md)) publishes new weights back to the generators. Training and generation can be scaled independently for the workload.
+**3. Distributed execution.** A router picks one of the vLLM generator replicas for each request, and the caller sends the request to it directly. `Trainer` runs on a separately configured TorchTitan mesh, and `ModelStateDictTransport` (see [MODEL_STATE_DICT_TRANSPORT.md](transport/MODEL_STATE_DICT_TRANSPORT.md)) publishes new weights back to the generators. Training and generation can be scaled independently for the workload.
 
 Core and RL each expose a workflow-specific `Trainer`. Both compose the shared
 `torchtitan.training_engine.TrainingEngine`, which owns distributed model execution,
@@ -68,7 +68,7 @@ optimization, checkpointing, profiling, GC, SDC replay, and CUDA graphs.
 The distributed layer builds on two core components:
 
 - **[Monarch](https://github.com/meta-pytorch/monarch) as the controller:** orchestrates trainers and generators on separate GPU meshes with asynchronous communication.
-- **[`ModelStateDictTransport`](MODEL_STATE_DICT_TRANSPORT.md) for model state dict transfer:** generators read the trainer's model state dict with one-sided RDMA reads over `torch.distributed._transport` (NIXL or Mooncake). `model_state_dict_load_mode="gpu_fetch"` requires `model_state_dict_transport=None`, which uses [TorchStore](https://github.com/meta-pytorch/torchstore) instead.
+- **[`ModelStateDictTransport`](transport/MODEL_STATE_DICT_TRANSPORT.md) for model state dict transfer:** generators read the trainer's model state dict with one-sided RDMA reads over `torch.distributed._transport` (NIXL or Mooncake). `model_state_dict_load_mode="gpu_fetch"` requires `model_state_dict_transport=None`, which uses [TorchStore](https://github.com/meta-pytorch/torchstore) instead.
 
 ### Package organization
 
@@ -98,6 +98,10 @@ The package is organized by responsibility and dependency boundary:
   `Completion`). Renderers are shared with SFT and live in core
   `torchtitan/components/renderer.py`.
 - `routing/` contains request routing across and within generators.
+- `transport/` contains data movement between actors: `ModelStateDictTransport`
+  (`model_state_dict.py`), which moves the trainer's model state dict to the
+  generators, and `RDMAMicrobatch` (`rdma_microbatch.py`), the interface the
+  batcher and trainer use to move microbatches over RDMA.
 - `actors/` contains the `ActorSystem` interface (`system.py`), which places
   the services on processes and is selected by `Controller.Config.actor_system`,
   and its implementations; `actors/monarch/` holds the Monarch actor system and
@@ -140,9 +144,8 @@ rollouter = Rollouter.Config(
 Subclass `MessageEnvRolloutWorker` or `Rollouter` only when an experiment changes their
 behavior; a worker whose env isn't a `MessageEnv` subclasses `BaseRolloutWorker`.
 For example, the Verifiers integration keeps a custom
-`VerifiersRollouter` because it owns an external environment server, and a
 `VerifiersRolloutWorker` (no `MessageEnv` or `TokenEnv`)
-because Verifiers runs a different rollout protocol.
+because Verifiers runs the env and its agent loop.
 
 The default path handles rollout, scoring, batching, training, and model state dict transfer.
 
@@ -224,7 +227,7 @@ scripts/install_rl_env.sh
 ```
 
 The script installs the core and RL requirements (Monarch, OpenTelemetry, ...),
-matching PyTorch, torchvision and vLLM CUDA nightlies, TorchStore and
+PyTorch and torchvision CUDA nightlies, a vLLM release, TorchStore and
 batch-invariant ops (git main, without dependencies so they cannot replace the
 nightly torch), Mooncake and NIXL for `ModelStateDictTransport`, and the Flash
 Attention build for the local GPU: FA4 on Blackwell (SM100+), FA3 on Hopper
@@ -237,9 +240,9 @@ Gated DeltaNet (Qwen3.5) runs Attention Gym's warpdrive chunk kernels on Blackwe
 (SM100/SM103) and its fused kernels elsewhere. TorchTitan's pinned
 `attn-gym[linear]` dependency installs them.
 
-**NOTE:** The pre-built vLLM wheels are built for CUDA 13.2, though they should
-work with most older CUDA versions. A vLLM nightly must match the PyTorch
-nightly build date, which installing both from the same index ensures.
+**NOTE:** The pinned vLLM release (`vllm_version` in `scripts/install_rl_env.sh`)
+is a CUDA 13 wheel. It pins an older PyTorch, but its compiled kernels use only
+torch's stable ABI, so they load on the PyTorch nightly.
 
 2. From the TorchTitan repository root, add the checkout to `PYTHONPATH`. Monarch-spawned RL worker processes inherit this environment variable, so they can import the local `torchtitan` package:
 ```bash

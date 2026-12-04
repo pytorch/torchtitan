@@ -28,6 +28,7 @@ from torchtitan.components.loss import (
     _LossParallelCrossEntropy,
     ChunkedLossWrapper,
     compute_logprobs,
+    compute_topk_logprobs,
     cross_entropy_and_logsumexp,
     cross_entropy_loss,
     CrossEntropyLoss,
@@ -951,6 +952,118 @@ class TestLossParallelCrossEntropy(DTensorTestBase):
                     (logprobs * local_weights).sum().backward()
                     torch.testing.assert_close(local_logits.grad, expected_grad)
 
+    @with_comms
+    def test_vocab_parallel_topk_logprobs_parity(self):
+        """Vocab-sharded logprobs and gradients match the full-vocab ones, with SPMD types."""
+        num_tokens, num_topk = 16, 5
+        mesh_configs = (
+            ((4,), ("tp",), (Shard(1),), (Replicate(),)),
+            ((2, 2), ("dp", "tp"), (Shard(0), Shard(1)), (Shard(0), Replicate())),
+        )
+        for mesh_shape, axis_names, logits_placements, row_placements in mesh_configs:
+            mesh = init_device_mesh(
+                self.device_type, mesh_shape, mesh_dim_names=axis_names
+            )
+            tp_group = mesh.get_group("tp")
+            for vocab_size, dtype in ((128, torch.float32), (131, torch.bfloat16)):
+                with self.subTest(
+                    mesh_shape=mesh_shape, vocab_size=vocab_size, dtype=dtype
+                ):
+                    generator = torch.Generator().manual_seed(vocab_size)
+                    global_logits = torch.randn(
+                        num_tokens, vocab_size, dtype=dtype, generator=generator
+                    ).to(self.device_type)
+                    # Ids spread over every shard, including the last (uneven) one.
+                    global_token_ids = torch.randint(
+                        0, vocab_size, (num_tokens, num_topk), generator=generator
+                    ).to(self.device_type)
+                    global_labels = torch.randint(
+                        0, vocab_size, (num_tokens,), generator=generator
+                    ).to(self.device_type)
+                    global_weights = torch.randn(
+                        num_tokens, num_topk, generator=generator
+                    ).to(self.device_type)
+
+                    global_temperature = torch.linspace(
+                        0.5, 1.5, num_tokens, device=self.device_type
+                    )
+                    reference_logits = global_logits.clone().requires_grad_(True)
+                    reference_logprobs = torch.log_softmax(
+                        reference_logits.float() / global_temperature.unsqueeze(-1),
+                        dim=-1,
+                    ).gather(-1, global_token_ids)
+                    (reference_logprobs * global_weights).sum().backward()
+
+                    local_logits = (
+                        distribute_tensor(global_logits, mesh, logits_placements)
+                        .to_local()
+                        .detach()
+                        .requires_grad_(True)
+                    )
+                    local_token_ids = distribute_tensor(
+                        global_token_ids, mesh, row_placements
+                    ).to_local()
+                    local_labels = distribute_tensor(
+                        global_labels, mesh, row_placements
+                    ).to_local()
+                    local_weights = distribute_tensor(
+                        global_weights, mesh, row_placements
+                    ).to_local()
+                    local_temperature = distribute_tensor(
+                        global_temperature, mesh, row_placements
+                    ).to_local()
+                    expected_logprobs = distribute_tensor(
+                        reference_logprobs.detach(), mesh, row_placements
+                    ).to_local()
+                    expected_grad = distribute_tensor(
+                        reference_logits.grad, mesh, logits_placements
+                    ).to_local()
+
+                    logits_type = {tp_group: spmd.S(1)}
+                    token_ids_type = {tp_group: spmd.I}
+                    if "dp" in axis_names:
+                        dp_group = mesh.get_group("dp")
+                        logits_type[dp_group] = spmd.S(0)
+                        token_ids_type[dp_group] = spmd.S(0)
+                    spmd.assert_type(local_logits, logits_type)
+                    spmd.assert_type(local_token_ids, token_ids_type)
+                    spmd.assert_type(local_labels, token_ids_type)
+                    spmd.assert_type(local_temperature, token_ids_type)
+
+                    with set_current_spmd_mesh(mesh):
+                        with typecheck(strict_mode="strict"):
+                            label_logprobs = compute_logprobs(
+                                local_logits,
+                                local_labels,
+                                vocab_parallel_group=tp_group,
+                                global_vocab_size=vocab_size,
+                                temperature=local_temperature,
+                            )
+                            logprobs = compute_topk_logprobs(
+                                local_logits,
+                                local_token_ids,
+                                labels=local_labels,
+                                label_logprobs=label_logprobs,
+                                vocab_parallel_group=tp_group,
+                                global_vocab_size=vocab_size,
+                                temperature=local_temperature,
+                            )
+
+                    self.assertIs(spmd.get_axis_local_type(logprobs, tp_group), spmd.I)
+                    torch.testing.assert_close(logprobs, expected_logprobs)
+
+                    (logprobs * local_weights).sum().backward()
+                    # The gradient arrives in two parts, the label logprob's dense softmax
+                    # term and the gathered logits' sparse term, each rounded to the logits'
+                    # dtype before they add up; the reference rounds once. In bf16 an element
+                    # where the parts cancel is off by up to one bf16 step of either part.
+                    tolerance = (
+                        {"atol": 2e-2, "rtol": 0} if dtype == torch.bfloat16 else {}
+                    )
+                    torch.testing.assert_close(
+                        local_logits.grad, expected_grad, **tolerance
+                    )
+
 
 class _FakeDecoder(nn.Module):
     """Minimal Decoder-like model for testing ChunkedLossWrapper."""
@@ -1008,7 +1121,8 @@ class _AddMTPBlock(nn.Module):
         aux_loss_denominator=None,
     ):
         del attention_metadata, positions, padding_mask, aux_loss_denominator
-        return mtp_input_embed + prev_embed * mtp_input_valid_mask.unsqueeze(-1)
+        h = mtp_input_embed + prev_embed * mtp_input_valid_mask.unsqueeze(-1)
+        return h, h
 
 
 class _FakeMTPDecoder(DeepSeekV3Model):
@@ -1191,7 +1305,6 @@ class TestChunkedLossWrapper(unittest.TestCase):
         )
         model = model_config.build()
         model.init_states()
-        model._skip_lm_head = True
         # A nonzero B matrix exercises gradients for both adapter matrices.
         with torch.no_grad():
             model.lm_head.lora_b.weight.normal_(std=0.02)
@@ -1212,14 +1325,9 @@ class TestChunkedLossWrapper(unittest.TestCase):
                 )
                 chunked_loss.set_lm_head(model.lm_head)
                 for _ in range(2):
-                    tokens = torch.randint(0, model_config.vocab_size, (8,))
-                    positions = torch.arange(8)
-                    hidden_TD = model(
-                        tokens,
-                        positions=positions,
-                        attention_metadata=model._get_attention_metadata(positions),
-                    )
-                    self.assertFalse(hidden_TD.requires_grad)
+                    # The decoder output: the head is all this test exercises, and the frozen
+                    # decoder passes it no gradient.
+                    hidden_TD = torch.randn(8, model.lm_head.lora_a.weight.shape[1])
                     labels = torch.randint(0, model_config.vocab_size, (8,))
                     labels[0] = IGNORE_INDEX
                     token_count = (labels != IGNORE_INDEX).sum()
