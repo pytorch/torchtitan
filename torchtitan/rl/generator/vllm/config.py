@@ -205,14 +205,6 @@ class SimpleCPUKVOffloadConfig:
     cpu_bytes_per_rank: int
     """CPU DRAM for KV per GPU process (TP=2 uses twice this)."""
 
-    lazy_offload: bool = True
-    """Save a block only when it nears eviction from the GPU cache, so CPU holds blocks
-    the GPU is dropping instead of copies of blocks still on GPU, with fewer copies.
-    False (vLLM's default) saves every full block as it is computed; this only helps
-    when the GPU prefix cache is dropped without eviction (e.g. ``reset_prefix_cache``),
-    which RL with KV offload never does (it rejects
-    ``reset_kv_cache_on_model_state_dict_load=True``)."""
-
     def __post_init__(self) -> None:
         if self.cpu_bytes_per_rank <= 0:
             raise ValueError(
@@ -230,7 +222,12 @@ class SimpleCPUKVOffloadConfig:
             ),
             kv_connector_extra_config={
                 "cpu_bytes_to_use_per_rank": self.cpu_bytes_per_rank,
-                "lazy_offload": self.lazy_offload,
+                # Save a block only when it nears eviction from the GPU cache, so CPU
+                # holds blocks the GPU is dropping instead of copies of blocks still
+                # on GPU. vLLM's eager mode (False) saves every full block as it is
+                # computed, which only helps when the GPU prefix cache is dropped
+                # without eviction; RL with KV offload never does that.
+                "lazy_offload": True,
             },
         )
 
