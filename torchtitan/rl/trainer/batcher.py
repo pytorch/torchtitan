@@ -1291,25 +1291,30 @@ class Batcher(Configurable):
 
 
 def _check_kept_sets(training_sample: TrainingSample) -> None:
-    """Raise unless each scored loss token's row is its whole kept set: the label once among its
-    kept entries, and logprobs that hold all of the generator's probability. A row that lost
-    kept tokens (e.g. an engine keeping ties past top_k) would bias every ratio the loss
-    replays, without any other error. Rows of tokens the loss drops (a non-finite generator
-    logprob) are not checked."""
+    """Raise unless each scored loss token's row is its whole kept set; a row that lost a kept
+    token (e.g. an engine keeping ties past top_k) would bias the replayed ratios silently.
+
+        label 3, ids [3, 4, 0], logprobs [log .75, log .25, -inf]   OK
+        label 3, ids [3, 4, 0], logprobs [log .75, -inf, -inf]      raises: mass .75
+        label 3, ids [5, 4, 0], logprobs [log .75, log .25, -inf]   raises: no label
+        generator logprob NaN (the loss drops the token)            not checked
+    """
     if training_sample.topk_token_ids is None:  # no loss tokens
         return
+
     loss_mask = training_sample.loss_mask[1:]
     labels = training_sample.token_ids[1:][loss_mask]
     scored = np.isfinite(training_sample.logprobs[1:][loss_mask])
     kept = training_sample.topk_logprobs != -np.inf
-    holds_label = (training_sample.topk_token_ids == labels[:, None]) & kept
-    with np.errstate(divide="ignore"):
-        log_mass = np.logaddexp.reduce(training_sample.topk_logprobs, axis=-1)
+    label_counts = ((training_sample.topk_token_ids == labels[:, None]) & kept).sum(-1)
+    log_mass = np.logaddexp.reduce(training_sample.topk_logprobs, axis=-1)
+
     # Rows are fp32 logprobs renormalized over the kept set: 1e-3 leaves room for rounding.
-    if (holds_label.sum(-1)[scored] != 1).any() or (
-        np.abs(log_mass[scored]) > 1e-3
-    ).any():
+    is_bad = scored & ((label_counts != 1) | (np.abs(log_mass) > 1e-3))
+    if is_bad.any():
+        row = int(np.flatnonzero(is_bad)[0])
         raise ValueError(
-            f"{training_sample.rollout_id.to_string()}: a top-k row is not its token's "
-            "whole kept set (the label once, logprobs summing to 1)"
+            f"{training_sample.rollout_id.to_string()}: a top-k row is not its token's whole "
+            f"kept set ({int(is_bad.sum())} rows). First, loss token {row}: label {labels[row]} "
+            f"kept {label_counts[row]} times (needs 1), mass {np.exp(log_mass[row]):.6f} (needs 1)"
         )

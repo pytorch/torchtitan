@@ -637,10 +637,6 @@ def compute_topk_logprobs(
     their sampled tokens and logprobs. Those equal the trainer's bitwise, so the top-k
     logprobs match bitwise as well.
     """
-    if vocab_parallel_group is not None and global_vocab_size is None:
-        raise ValueError(
-            "global_vocab_size is required for vocab-parallel top-k logprobs"
-        )
     scaled = _gather_scaled_logits(
         logits,
         token_ids,
@@ -663,6 +659,11 @@ def _gather_scaled_logits(
 ) -> torch.Tensor:
     """``[T, 1 + k]`` fp32 ``logits / temperature`` of each label (column 0) and its
     ``token_ids[T, k]``, gathered from a vocab shard under TP (`_VocabParallelGather`)."""
+    if vocab_parallel_group is not None and global_vocab_size is None:
+        raise ValueError(
+            "global_vocab_size is required to gather logits from a vocab shard"
+        )
+
     # Ignored labels (loss-masked positions) gather a placeholder column; callers mask
     # those rows.
     token_ids = torch.cat([labels.clamp_min(0).unsqueeze(-1), token_ids], dim=-1).long()
@@ -696,8 +697,9 @@ def compute_kept_set_logprobs(
         logits: [T, V] logits (a vocab shard under TP).
         kept_token_ids: [T, k] each token's kept set, padded to ``k`` (padding ids must be valid
             ids, e.g. 0).
-        kept_mask: [T, k] True on the kept tokens; a row without any (off the loss mask) gets
-            meaningless values, which callers mask.
+        kept_mask: [T, k] True on the kept tokens; a row with none (e.g. a token the loss drops
+            for a non-finite generator logprob) gets a finite placeholder label logprob, which
+            callers mask.
         labels: [T] sampled tokens; each must be in its kept set where the loss uses it.
         vocab_parallel_group: TP group when ``logits`` hold a vocab shard, else None.
         global_vocab_size: full vocabulary size; required under TP.
@@ -712,8 +714,6 @@ def compute_kept_set_logprobs(
         kept_token_ids = [[0, 1, 0]];  kept_mask = [[True, True, False]]
         ->  (log([0.375]), log([[0.625, 0.375, 0]]))
     """
-    if vocab_parallel_group is not None and global_vocab_size is None:
-        raise ValueError("global_vocab_size is required for vocab-parallel logprobs")
     scaled = _gather_scaled_logits(
         logits,
         kept_token_ids,
@@ -722,8 +722,8 @@ def compute_kept_set_logprobs(
         global_vocab_size=global_vocab_size,
         temperature=temperature,
     )
-    # A row without kept tokens normalizes over its (finite) placeholders instead of
-    # logsumexp([-inf, ...]) = -inf, whose gradient is NaN.
+    # A row without kept tokens normalizes over its placeholders: logsumexp([-inf, ...]) = -inf
+    # would make its label logprob +inf, and a loss that multiplies by its mask NaN.
     has_kept = kept_mask.any(-1, keepdim=True)
     kept_scaled = torch.where(kept_mask | ~has_kept, scaled[:, 1:], -torch.inf)
     log_normalizer = torch.logsumexp(kept_scaled, dim=-1, keepdim=True)

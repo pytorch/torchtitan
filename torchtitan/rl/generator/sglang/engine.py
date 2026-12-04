@@ -490,11 +490,11 @@ class SGLangEngine(GenerationEngine):
             server_kwargs["chunked_prefill_size"] = (
                 max_num_batched_tokens * parallelism.data_parallel_degree
             )
-        # Top-k sampling keeps at most top_k tokens, as vLLM's does: the kept set fits the
-        # top-k rows the trainer replays. FlashInfer's sampler keeps every token tied at the
-        # cutoff, which bf16 logits often produce. Sampling from the full vocabulary takes
-        # neither backend's path (SGLang's Sampler._sample_from_probs samples its
-        # simple_sampling_case with sampling_from_probs_torch on any backend).
+        # SGLang's PyTorch sampler keeps at most top_k tokens, so each kept set fits its row.
+        # FlashInfer's keeps every token tied at the cutoff, common with bf16 logits.
+        # Full-vocabulary batches skip both (`Sampler._sample_from_probs`), but a batch that
+        # mixes a greedy request (SGLang samples it as top_k=1) with sampled ones sorts the
+        # vocabulary.
         # TODO(https://github.com/sgl-project/sglang/issues/54904): SGLang's PyTorch sampler
         # sorts the whole vocabulary when it captures the sampling mask (~4x FlashInfer);
         # its torch.topk(max_top_k) shortcut would do.
@@ -906,7 +906,7 @@ class _OutputCollector:
             if output.output_top_logprobs_val is not None:
                 partial_request.topk_logprobs.extend(output.output_top_logprobs_val[i])
                 partial_request.topk_token_ids.extend(output.output_top_logprobs_idx[i])
-            # Requests that sample from the full vocabulary get no kept sets.
+            # Requests that didn't ask for kept sets (e.g. validation) get None.
             kept_set_chunks = output.output_token_sampling_mask
             if kept_set_chunks is not None and kept_set_chunks[i] is not None:
                 partial_request.kept_set_chunks.append(kept_set_chunks[i])
@@ -930,6 +930,8 @@ class _OutputCollector:
                 topk_logprobs = np.asarray(
                     partial_request.topk_logprobs, dtype=np.float32
                 )
+            # An aborted response is never trained (TokenEnv marks it ERROR_INFRA, the
+            # Verifiers generation server answers 502), so its kept sets aren't checked.
             if partial_request.kept_set_chunks and reason["type"] != "abort":
                 # The loss's generator logprob is the sampled token's in its kept set: the
                 # distribution it was sampled from.
@@ -996,26 +998,32 @@ class _PartialRequest:
         [-0.4, -1.1] and [0.0] -> ids [[5, 7, 0], [2, 0, 0]],
         logprobs [[-0.4, -1.1, -inf], [0.0, -inf, -inf]], sampled logprobs [-1.1, 0.0].
         """
-        lengths = np.concatenate([c.lengths for c in self.kept_set_chunks])
-        kept_token_ids = np.concatenate([c.token_ids for c in self.kept_set_chunks])
-        kept_logprobs = np.concatenate([c.logprobs for c in self.kept_set_chunks])
+        chunks = self.kept_set_chunks
+        lengths = np.concatenate([chunk.lengths for chunk in chunks])
+        kept_token_ids = np.concatenate([chunk.token_ids for chunk in chunks])
+        kept_logprobs = np.concatenate([chunk.logprobs for chunk in chunks])
         num_tokens = len(self.token_ids)
+
         if (
             len(lengths) != num_tokens
             or int(lengths.sum()) != len(kept_token_ids)
             or len(kept_logprobs) != len(kept_token_ids)
             or (lengths < 1).any()
         ):
+            min_length = int(lengths.min()) if len(lengths) else None
             raise ValueError(
-                f"{request_id}: {len(lengths)} kept sets of {len(kept_token_ids)} tokens "
-                f"for {num_tokens} tokens"
+                f"{request_id}: {len(lengths)} kept sets (sizes sum to {int(lengths.sum())}, "
+                f"min {min_length}) with {len(kept_token_ids)} ids and "
+                f"{len(kept_logprobs)} logprobs, for {num_tokens} tokens"
             )
+
         if (lengths > self.kept_set_width).any():
             raise ValueError(
                 f"{request_id}: a kept set of {lengths.max()} tokens, wider than its "
                 f"top-k rows ({self.kept_set_width}); SGLang's PyTorch sampling backend "
                 "keeps at most top_k"
             )
+
         row = np.repeat(np.arange(num_tokens), lengths)
         column = np.arange(len(kept_token_ids)) - np.repeat(
             np.cumsum(lengths) - lengths, lengths
@@ -1026,6 +1034,7 @@ class _PartialRequest:
             (num_tokens, self.kept_set_width), -np.inf, dtype=np.float32
         )
         topk_logprobs[row, column] = kept_logprobs
+
         is_sampled = kept_token_ids == np.asarray(self.token_ids)[row]
         if (np.bincount(row[is_sampled], minlength=num_tokens) != 1).any():
             raise ValueError(

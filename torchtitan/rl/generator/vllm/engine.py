@@ -770,10 +770,8 @@ def _build_sampling_params(sampling: SamplingConfig) -> SamplingParams:
         # stop_token_ids even with skip_tokenizer_init.
         ignore_eos=True,
         seed=sampling.seed,
-        # The sampled token's logprob (for the GRPO ratio), plus the top-k if requested. With
-        # processed_logprobs (set on the engine), vLLM takes both from the logits after its
-        # top-k/top-p masks, renormalized over the kept set: the top-k (>= top_k) is the kept
-        # set padded with -inf.
+        # The sampled token's logprob (for the GRPO ratio), plus num_topk_logprobs more per token:
+        # with top-k/top-p sampling, each token's kept set (`FinishedRequest.topk_logprobs`).
         logprobs=sampling.num_topk_logprobs,
         # Token ids in, token ids and logprob floats out: stops are token ids and nothing reads
         # text, so skip vLLM's per-token detokenization and per-token logprob dicts.

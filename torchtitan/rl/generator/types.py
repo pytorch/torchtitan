@@ -28,13 +28,13 @@ class SamplingConfig:
     probability. Below 1.0 it needs ``top_k``, which bounds the kept set."""
 
     top_k: int | None = None
-    """Sample from the ``top_k`` most likely tokens (with ``top_p``, from those of them that hold
-    ``top_p`` of their probability); None keeps every token.
+    """Sample from at most the ``top_k`` most likely tokens, fewer with ``top_p``; None keeps
+    every token. The tokens kept form the set S, and each token is sampled from S renormalized:
 
-    When ``top_k`` or ``top_p`` filters the vocabulary, a token is sampled from its kept set S,
-    renormalized: ``q_S``. Its logprob is then ``log q_S`` of the sampled token, and its top-k
-    logprobs (``num_topk_logprobs`` >= ``top_k``) are S with ``log q_S``, padded with -inf: the
-    trainer replays them, renormalizing its logprobs over the same tokens."""
+        p = [A .50, B .30, C .15, D .05], top_k 3, top_p 0.7  ->  S = {A, B}, q_S = [.625, .375]
+
+    vLLM applies ``top_p`` within the top-k, SGLang over the full vocabulary. On training
+    requests each token's top-k row is S (`FinishedRequest.topk_logprobs`)."""
 
     max_tokens: int = 100
     """Maximum number of tokens to generate per completion."""

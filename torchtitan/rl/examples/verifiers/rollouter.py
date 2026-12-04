@@ -532,8 +532,8 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         A node shared by several branches is emitted once. Every turn gets the rollout-wide
         min/max policy version from the generation server; generator metrics go on turn 0 only.
 
-        With ``num_topk_logprobs`` > 0 (score centering), each turn also gets its completion
-        tokens' top-k logprobs from the trace (`_padded_topk_logprobs`).
+        With ``num_topk_logprobs`` > 0 (score centering or top-k/top-p sampling), each turn also
+        gets its completion tokens' top-k logprobs from the trace (`_padded_topk_logprobs`).
         """
         if generation_metadata is None:
             if any(any(node.mask) for node in trace.nodes):
@@ -559,7 +559,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
             # int32 and float32 arrays; the turns below keep views of them.
             token_ids = branch.token_ids
             logprobs = branch.logprobs
-            # [num_tokens, k] each, or None without score centering.
+            # [num_tokens, k] each, or None without top-k rows.
             topk_token_ids = topk_logprobs = None
             if num_topk_logprobs > 0:
                 topk_token_ids, topk_logprobs = _padded_topk_logprobs(
@@ -649,7 +649,7 @@ def _padded_topk_logprobs(
     heads: vf.TopLogprobs | None, *, num_tokens: int, k: int
 ) -> tuple[np.ndarray, np.ndarray]:
     """A branch's top-k logprobs as ``[num_tokens, k]`` id and logprob arrays, padded with
-    id 0 and logprob -inf, which score centering ignores.
+    id 0 and logprob -inf, which the loss reads as outside the head.
 
     `renderers` stores each token's top-k flat: token i owns the next ``counts[i]`` entries
     (0 for tokens that weren't sampled).
@@ -671,7 +671,8 @@ def _padded_topk_logprobs(
     # (PrimeIntellect-ai/verifiers#3123); read `branch.sampler_support` once a release has it.
     if heads is None or len(heads.counts) != num_tokens:
         raise ValueError(
-            "score centering needs top-k logprobs for every token of a Verifiers trace, "
+            "score centering or top-k/top-p sampling needs top-k logprobs for every token of a "
+            "Verifiers trace, "
             f"got {'none' if heads is None else len(heads.counts)} for {num_tokens} tokens"
         )
     counts = heads.counts[:, None]

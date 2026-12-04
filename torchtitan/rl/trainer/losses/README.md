@@ -117,9 +117,9 @@ generator                    batcher                         PolicyGradientLoss
   `renderers`, which makes each token's trace head its kept set.
 
 With score centering, the head is the kept set: it holds all of the generator's probability,
-so no tail model is needed and the centering is exact. `score_centering/generator_topk_mass`
-and `trainer_topk_mass` then read 1 by construction; `coefficient_l1` is the informative
-metric. Set `ScoreCentering.Config(num_topk_logprobs=None)`: the rows are `top_k` wide (the
+so no tail model is needed and the centering is exact.
+`score_centering/generator_topk_mass/mean` and `trainer_topk_mass/mean` then read 1 by
+construction; `coefficient_l1/mean` is the informative metric. Set `ScoreCentering.Config(num_topk_logprobs=None)`: the rows are `top_k` wide (the
 controller requires None with top-k/top-p sampling, and an int with full-vocabulary sampling).
 
 Requirements and limits:

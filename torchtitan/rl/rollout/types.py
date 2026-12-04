@@ -337,7 +337,7 @@ class RolloutTurn:
 
     completion_topk_logprobs: np.ndarray | None = None  # [num_completion_tokens, k]
     """The generator's float32 logprobs of `completion_topk_token_ids`; -inf pads a row shorter
-    than k (a kept set with top-k/top-p sampling, or a Verifiers head a tie shortened)."""
+    than k (a kept set with top-k/top-p sampling, or a Verifiers head shortened by a tie)."""
 
     # Filtering
     min_policy_version: int | None = None

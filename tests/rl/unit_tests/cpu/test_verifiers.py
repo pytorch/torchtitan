@@ -942,7 +942,7 @@ def test_generation_server_sends_kept_sets_as_heads_with_top_k_sampling() -> Non
         server.start_session(
             session_id="group=1/rollout=2",
             group_id=1,
-            sampling=SamplingConfig(top_k=2, top_p=0.9),
+            sampling=SamplingConfig(temperature=1.0, top_k=2, top_p=0.9),
         )
         await server.start()
         try:
@@ -1031,7 +1031,7 @@ def test_generation_server_rejects_aborted_generation() -> None:
 
 
 # The run sampling the rollouter opens each session with: no top-k, top_p 1.
-_RUN_SAMPLING = SamplingConfig()
+_RUN_SAMPLING = SamplingConfig(temperature=1.0)
 
 _SAMPLING_PARAMS = {
     "temperature": 1.0,

@@ -76,7 +76,7 @@ scripts/install_rl_env.sh --sglang
 | CPU KV offload (SGLang HiCache) | Supported through `extra_server_args`; see below |
 | KV shared across generators (Mooncake Store) | Supported through `extra_server_args`; see below |
 | Batch-invariant mode | Supported; see below |
-| Top-k / top-p sampling | Supported: each token's kept set returns with SGLang's sampling mask (`return_sampling_mask`, "support" logprobs) as its top-k row, and the loss replays it (`trainer/losses/README.md`); in batch-invariant mode its logprobs come from the trainer's `compute_kept_set_logprobs` |
+| Top-k / top-p sampling | Supported (`top_p < 1` needs `top_k`; `top_k` <= 4096, SGLang's `sampling_mask_max_tokens`); the loss replays each token's kept set (`torchtitan/rl/trainer/losses/README.md`). Every run samples with SGLang's PyTorch backend, so `extra_server_args` can't set `sampling_backend`; capturing the kept sets takes ~4x FlashInfer's sampling time (TODO in the engine) |
 | Per-request metrics (queue time, TTFT, prefill, decode, preemptions, cached tokens) | Supported |
 | Data parallelism within a generator | Supported with expert parallelism, as SGLang's attention DP; see below |
 | Sliding-window attention (e.g. Muse Glimmer) | Supported; KV of every token stays cached (no sliding-window KV pool) |

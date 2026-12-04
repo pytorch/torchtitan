@@ -572,6 +572,16 @@ class Controller(Configurable):
                         "PolicyGradientLoss, which replays each token's kept set; got "
                         f"{type(loss).__qualname__}."
                     )
+
+            top_k = self.generator.sampling.top_k
+            vocab_size = self.generator.model.vocab_size
+            if top_k is not None and top_k >= vocab_size:
+                raise ValueError(
+                    f"generator.sampling.top_k ({top_k}) must be below the vocabulary size "
+                    f"({vocab_size}): at the size it filters nothing, and above it vLLM rejects "
+                    "every training request."
+                )
+
             score_centering = self._score_centering
             if score_centering is not None:
                 filters_vocab = self.generator.sampling.filters_vocab
@@ -619,10 +629,12 @@ class Controller(Configurable):
 
         @property
         def num_topk_logprobs(self) -> int:
-            """Generator top-k logprobs per generated training token. With top-k/top-p sampling,
-            ``top_k``: the rows hold each token's kept set, which the policy loss replays (and
-            score centering takes as its head). Otherwise what the policy loss's score centering
-            needs, else 0."""
+            """Generator top-k logprobs per generated training token:
+
+            top-k/top-p sampling               top_k (each row is the token's kept set)
+            full vocabulary, score centering   ScoreCentering.Config.num_topk_logprobs
+            full vocabulary, no centering      0
+            """
             if self.generator.sampling.filters_vocab:
                 assert self.generator.sampling.top_k is not None
                 return self.generator.sampling.top_k

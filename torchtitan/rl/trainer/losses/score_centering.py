@@ -84,13 +84,14 @@ class ScoreCentering(Configurable):
         log_token_weight: Callable[
             [torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor
         ],
+        has_tail: bool,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Per-token correction with the gradient of ``sum_H sg(c_v) * log p_v`` (its value is
         0) and per-token metric values.
 
-        With top-k/top-p sampling the head is each token's kept set, which holds all of the
-        generator's probability: the tail is empty (``rho`` -> 0 / 0, floored to 1), and
-        ``alpha * p`` only adds a multiple of ``sum_H p_v * grad(log p_v) = 0``.
+        With top-k/top-p sampling the head is each token's kept set and the tail is empty
+        (``has_tail=False``): ``alpha`` = 1, and ``alpha * p`` only adds a multiple of
+        ``sum_H p_v * grad(log p_v) = 0``.
 
         Args:
             trainer_head_logprobs: [T, k] the trainer's logprobs of the head tokens (with
@@ -101,6 +102,7 @@ class ScoreCentering(Configurable):
             loss_mask: [T] loss tokens with a finite generator logprob.
             log_token_weight: the loss's ``log w(log_ratio, advantages, trainer_logprobs)``;
                 -inf where w = 0.
+            has_tail: False when the head is the whole kept set, so there is no tail to model.
 
         Returns:
             ([T] correction, the caller adds ``advantages * correction`` to the token loss;
@@ -109,16 +111,14 @@ class ScoreCentering(Configurable):
         # Off the loss mask the generator's heads are zero placeholders or NaN, and NaN * 0
         # is NaN, so mask the inputs, not only the coefficients.
         head_mask = loss_mask.unsqueeze(-1) & (generator_head_logprobs != -torch.inf)
+        # Off the head the trainer's logprobs may be -inf (kept-set padding).
+        trainer_logprobs = torch.where(head_mask, trainer_head_logprobs, 0.0)
         with torch.no_grad():
-            trainer_logprobs = torch.where(head_mask, trainer_head_logprobs, 0.0)
             generator_logprobs = torch.where(head_mask, generator_head_logprobs, 0.0)
             trainer_probs = torch.where(head_mask, torch.exp(trainer_logprobs), 0.0)
             generator_probs = torch.where(head_mask, torch.exp(generator_logprobs), 0.0)
             trainer_topk_mass = trainer_probs.sum(-1)
             generator_topk_mass = generator_probs.sum(-1)
-            log_rho = torch.log(
-                (1 - generator_topk_mass).clamp_min(_MIN_TAIL_MASS)
-            ) - torch.log((1 - trainer_topk_mass).clamp_min(_MIN_TAIL_MASS))
             # q * w(p / q) in log space: inside a ratio band q * (p / q) is p, exactly and
             # without overflow when q underflows.
             weighted_generator_probs = torch.exp(
@@ -129,14 +129,21 @@ class ScoreCentering(Configurable):
                     trainer_logprobs,
                 )
             )
-            # A weight that reads p (DPPO) is evaluated at p = 0, where no tail token passes
-            # its trust region (see the docstring for when that is exact).
-            alpha = torch.exp(
-                log_rho
-                + log_token_weight(
-                    -log_rho, advantages, torch.full_like(log_rho, -torch.inf)
+            if has_tail:
+                log_rho = torch.log(
+                    (1 - generator_topk_mass).clamp_min(_MIN_TAIL_MASS)
+                ) - torch.log((1 - trainer_topk_mass).clamp_min(_MIN_TAIL_MASS))
+                # A weight that reads p (DPPO) is evaluated at p = 0, where no tail token
+                # passes its trust region (see the docstring for when that is exact).
+                alpha = torch.exp(
+                    log_rho
+                    + log_token_weight(
+                        -log_rho, advantages, torch.full_like(log_rho, -torch.inf)
+                    )
                 )
-            )
+            else:
+                # rho would divide two tail masses that are 0 up to rounding (0 / 0).
+                alpha = torch.ones_like(generator_topk_mass)
             coefficients = torch.where(
                 head_mask,
                 weighted_generator_probs - alpha.unsqueeze(-1) * trainer_probs,
@@ -151,10 +158,7 @@ class ScoreCentering(Configurable):
             }
         # log p - sg(log p): the gradient of sum_H c_v * log p_v with a forward value of 0, so
         # loss/mean stays comparable with runs without score centering.
-        # Off the head the trainer's logprobs may be -inf (kept-set padding), so take the
-        # difference only on head entries.
-        trainer_head_logprobs = torch.where(head_mask, trainer_head_logprobs, 0.0)
         correction = (
-            coefficients * (trainer_head_logprobs - trainer_head_logprobs.detach())
+            coefficients * (trainer_logprobs - trainer_logprobs.detach())
         ).sum(-1)
         return correction, metrics

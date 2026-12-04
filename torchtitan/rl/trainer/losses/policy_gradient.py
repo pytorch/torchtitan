@@ -68,10 +68,11 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
     ``log_token_weight``: the weight ``w`` that loss puts on the token's score, so that the
     gradient of ``token_loss`` is ``-A * w * grad(log p)``. ``score_centering`` uses
     ``w`` to cancel the drift a trainer/generator mismatch adds to the gradient. This class scores
-    the tokens under the distribution the generator sampled from (``softmax(logits / T)``),
-    drops tokens whose generator logprob is non-finite (vLLM under CUDA graph) rather than
-    training them as if on-policy, and divides the summed loss by
-    ``global_loss_token_counts``, so gradient accumulation matches a single large batch.
+    the tokens under the distribution the generator sampled from (``softmax(logits / T)``,
+    renormalized over each token's kept set with top-k/top-p sampling), drops tokens whose
+    generator logprob is non-finite (vLLM under CUDA graph) rather than training them as if
+    on-policy, and divides the summed loss by ``global_loss_token_counts``, so gradient
+    accumulation matches a single large batch.
 
     Example (DAPOLoss with ratio_clip_high=0.2):
 
@@ -169,7 +170,7 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
             scalar tensors pre-normalized for SUM reduction across DP ranks.
         """
         vocab_parallel_group = spmd_mesh_group("tp")
-        kept_trainer_logprobs = kept_mask = None
+        trainer_kept_logprobs = None
         if generator_kept_token_ids is not None:
             assert generator_kept_logprobs is not None
             kept_mask = generator_kept_logprobs != -torch.inf
@@ -177,7 +178,7 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
             # over each token's kept set.
             # TODO: the gradient reaches only the kept tokens' logits, so the LM-head backward
             # could gather/scatter over them instead of a dense matmul over the vocabulary.
-            trainer_logprobs, kept_trainer_logprobs = compute_kept_set_logprobs(
+            trainer_logprobs, trainer_kept_logprobs = compute_kept_set_logprobs(
                 logits,
                 generator_kept_token_ids,
                 kept_mask,
@@ -189,7 +190,7 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
             with torch.no_grad():
                 # The entropy of p_S, the policy the loss trains; padding holds -inf.
                 token_entropy = -torch.where(
-                    kept_mask, kept_trainer_logprobs.exp() * kept_trainer_logprobs, 0.0
+                    kept_mask, trainer_kept_logprobs.exp() * trainer_kept_logprobs, 0.0
                 ).sum(-1)
         else:
             # Score tokens under the distribution the generator sampled from.
@@ -223,16 +224,16 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
         token_loss = self.token_loss(tokens)
         score_centering_metrics = {}
         if self.score_centering is not None:
-            if kept_trainer_logprobs is not None:
+            if trainer_kept_logprobs is not None:
                 # The head is the kept set.
-                head_trainer_logprobs = kept_trainer_logprobs
-                head_generator_logprobs = generator_kept_logprobs
+                trainer_head_logprobs = trainer_kept_logprobs
+                generator_head_logprobs = generator_kept_logprobs
             else:
                 assert (
                     generator_topk_token_ids is not None
                     and generator_topk_logprobs is not None
                 ), "score centering needs the generator's top-k logprobs"
-                head_trainer_logprobs = compute_topk_logprobs(
+                trainer_head_logprobs = compute_topk_logprobs(
                     logits,
                     generator_topk_token_ids,
                     labels=labels,
@@ -241,13 +242,15 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
                     global_vocab_size=self.global_vocab_size,
                     temperature=temperature,
                 )
-                head_generator_logprobs = generator_topk_logprobs
+                generator_head_logprobs = generator_topk_logprobs
+
             correction, score_centering_metrics = self.score_centering(
-                trainer_head_logprobs=head_trainer_logprobs,
-                generator_head_logprobs=head_generator_logprobs,
+                trainer_head_logprobs=trainer_head_logprobs,
+                generator_head_logprobs=generator_head_logprobs,
                 advantages=advantages,
                 loss_mask=effective_loss_mask,
                 log_token_weight=self.log_token_weight,
+                has_tail=trainer_kept_logprobs is None,
             )
             token_loss = token_loss + advantages * correction
 
