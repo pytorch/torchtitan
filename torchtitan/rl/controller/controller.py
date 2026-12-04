@@ -50,8 +50,8 @@ _training_batch_builder_loop
                         v  |                           v
 TrainingBatchBuilder (own process)                   training_batch_queue
 +-------------------------------------------------+   +----------------------------------------------+
-| build_from_group -> add_training_samples        |   | size 1; holds TrainingBatch | None        |
-| pack at num_prompts_per_train_step               |   +---------------------+------------------------+
+| plan_training_samples per group, from lengths   |   | size 1; holds TrainingBatch | None        |
+| at P groups: plan -> build samples -> pack      |   +---------------------+------------------------+
 +-------------------------------------------------+                         |
                                                                          | packed = training_batch_queue.get()
                                                                          v
