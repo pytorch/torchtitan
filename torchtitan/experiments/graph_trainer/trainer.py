@@ -441,8 +441,8 @@ class GraphTrainer(Trainer):
                 or self.activation_remat.quantizes_activations
             ):
                 raise ValueError(
-                    "Activation offloading and FP8 activation storage rely on "
-                    "eager saved-tensor hooks, "
+                    "Activation offloading and quantization rely on eager "
+                    "saved-tensor hooks, "
                     "which GraphTrainer's traced step does not run; use its "
                     "CPU-offload graph pass instead."
                 )

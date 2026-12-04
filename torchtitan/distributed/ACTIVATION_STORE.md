@@ -1,9 +1,10 @@
 # Activation store
 
 `ActivationStore` (`activation_store.py`) keeps the activations remat retains
-for backward: on GPU or CPU, in their dtype or in FP8. Activation offloading
-lowers peak memory by copying activations from GPU HBM to CPU DRAM during
-forward and back during backward; FP8 storage halves their bytes. This doc
+for backward: on GPU or CPU, in their dtype or quantized. Activation
+offloading lowers peak memory by copying activations from GPU HBM to CPU DRAM
+during forward and back during backward; quantizing them to FP8 halves their
+bytes. This doc
 covers how TorchTitan implements both, how they compose with remat
 ([ACTIVATION_REMAT.md](ACTIVATION_REMAT.md)), FSDP2, pipeline parallelism and
 CUDA graphs, and what they cost.
@@ -41,8 +42,8 @@ no region retains (`recompute_needs_tensor`) stay on GPU; the first-forward
 summary lists them as "outside any region", and a large amount there points
 at a missing region.
 
-When the policy offloads anything or stores anything in FP8
-([FP8 storage](#fp8-storage)), `ActivationRematConfig.apply` checkpoints
+When the policy offloads or quantizes anything
+([Quantized storage](#quantized-storage)), `ActivationRematConfig.apply` checkpoints
 the blocks and installs an `ActivationStore` on the model part; its
 forward hooks keep it alive, so nothing holds a handle to it. Offloading
 requires CUDA: `apply` raises on other accelerators. Every block `apply`
@@ -112,59 +113,66 @@ instead of producing wrong gradients. Autograd skips this check when
 saved-tensor hooks pack the tensor, so the store records the version at
 `pack` and runs the same check at `unpack`.
 
-## FP8 storage
+## Quantized storage
 
-`float8_regions` stores what matching save regions retain in block-wise FP8:
-`float8_e4m3fn` with one float32 scale per 128 elements, about half the bytes
-of bf16. Kimi K2 stores the inputs of its MoE up-projections and SwiGLU this
-way. It takes glob patterns like `offload_regions`, can differ per block
-through `block_overrides`, and is independent of where the tensor goes:
+`quantization` stores what its `regions` retain in a quantized format, picked
+by the config's type. The one format so far, `Float8Blockwise1x128Quantizer`,
+stores `float8_e4m3fn` with one float32 scale per 128 elements, about half
+the bytes of bf16. Kimi K2 stores the inputs of its MoE up-projections and
+SwiGLU this way. `regions` takes glob patterns like `offload_regions`,
+`block_overrides` can replace the config per block, and it is independent of
+where the tensor goes:
 
 | Region matches | Stored |
 |---|---|
 | neither | original dtype, on GPU |
 | `offload_regions` only | original dtype, on CPU |
-| `float8_regions` only | FP8, on GPU |
-| both | FP8, on CPU: the copy and the pinned buffer are half the size |
+| `quantization.regions` only | quantized, on GPU |
+| both | quantized, on CPU: the copy and the pinned buffer are half the size |
 
-Block inputs are never stored in FP8: the backward replay starts from them.
+Block inputs are never quantized: the backward replay starts from them.
 
 ```python
+fp8 = Float8Blockwise1x128Quantizer.Config
+
 # dense: the SwiGLU input
-DefaultActivationRematConfig(float8_regions=["feed_forward.w13.*"])
+DefaultActivationRematConfig(quantization=fp8(regions=["feed_forward.w13.*"]))
 
 # MoE: everything the preset retains; it recomputes the routed experts' w13
-DefaultActivationRematConfig(float8_regions=["*"])
+DefaultActivationRematConfig(quantization=fp8(regions=["*"]))
 ```
 
 `pack` quantizes a whole storage once, like offloading copies a whole
-storage:
+storage. The quantizer returns the payload as flat tensors, which the store
+keeps on GPU or copies into one pinned buffer without knowing the format:
 
 ```
 storage, n elements  ->  e4m3 data: ceil(n/128)*128 B  +  float32 scales: ceil(n/128)*4 B
 ```
 
-Offloading copies both into one pinned buffer.
+The bf16 storage is freed once nothing else holds it. The first `unpack` of
+a storage dequantizes it, and its other views share the result. Unlike
+offloading, quantized storage on GPU needs no extra streams or pinned memory,
+so only the format limits the hardware. The FP8 kernels are plain torch ops
+compiled with `local_compile.compile`, so an out-of-tree backend compiles them
+with its own compiler. `Float8Blockwise1x128Quantizer` raises unless the GPU
+is an NVIDIA GPU with SM89 or newer (Triton has no `float8_e4m3fn` conversion
+before that); ROCm (MI300's native FP8 is `float8_e4m3fnuz`) and other
+accelerators are not verified yet. Only bf16 and fp16 tensors are stored in
+FP8; others are kept as they are: fp32 tensors such as the attention
+log-sum-exp (in FP8 it made a Llama 3 run diverge), integer routing data, and
+the MXFP8 inputs `MXFP8Linear` already saves. The first-forward summary lists
+the quantized bytes per region.
 
-The bf16 storage is freed once nothing else holds it. The first
-`unpack` of a storage dequantizes it, and its other views share the result.
-FP8 on GPU needs no extra streams or pinned memory, so unlike offloading it
-is not limited to CUDA: the quantize and dequantize kernels are
-`torch.compile`d and need `float8_e4m3fn` support. On CUDA that means SM89 or
-newer (Triton has no `float8_e4m3fn` conversion before that); `apply` raises
-on older GPUs and on ROCm, which is not verified (MI300's native FP8 is
-`float8_e4m3fnuz`). Only bf16 and fp16 tensors are stored in FP8; others are
-kept as they are: fp32 tensors such as the attention log-sum-exp (in FP8 it
-made a Llama 3 run diverge), integer routing data, and the MXFP8 inputs
-`MXFP8Linear` already saves. The first-forward summary lists the FP8 bytes
-per region.
+TODO: if a consumer reads the FP8 payload directly, such as an FP8 backward
+GEMM that skips dequantizing, the layout has to match that kernel's.
 
-FP8 storage changes numerics, so a region not in `float8_regions` never
-reads FP8 data. A storage is stored in FP8 only if its first save covers all
-of it: a slice of a fused buffer stays in its dtype, since quantizing would
-also read bytes no save covers. A later save of an FP8 storage by a region
-not in `float8_regions`, or with another dtype, raises a `ValueError` naming
-both regions. For example, `attention.wo.linear` saves the attention output
+Quantized storage changes numerics, so a region not in `quantization.regions`
+never reads quantized data. A storage is quantized only if its first save
+covers all of it: a slice of a fused buffer stays in its dtype, since
+quantizing would also read bytes no save covers. A later save of a quantized
+storage by a region not in `quantization.regions`, or with another dtype,
+raises a `ValueError` naming both regions. For example, `attention.wo.linear` saves the attention output
 that `attention.inner_attention` also saves: select both or neither.
 
 ## How it works
@@ -422,6 +430,6 @@ only with CUDA graphs points here. Not enforced yet (TODO in
   autograd saves, so offload cannot reach them (28.95 GiB per rank at Muse
   Spark 816B). The region's output and routing metadata are ordinary saves
   and are offloaded.
-- **GraphTrainer** rejects a remat policy that offloads or stores in FP8: the
+- **GraphTrainer** rejects a remat policy that offloads or quantizes: the
   eager hooks do not run in a traced step, which has its own CPU-offload graph
   pass.
