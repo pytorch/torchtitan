@@ -9,6 +9,7 @@ import dataclasses
 import math
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -27,6 +28,10 @@ from torchtitan.models.qwen3_5 import (
     build_model_config,
     QWEN3_5_VISION_PROCESSOR_KWARGS,
 )
+from torchtitan.models.qwen3_8_flash_next import (
+    build_model_config as build_flash_next_model_config,
+    Qwen38FlashNextMultimodalModel,
+)
 from torchtitan.rl.generator.vllm.multimodal_wrapper import (
     _ImageMultiModalProcessor,
     _ImageProcessingInfo,
@@ -37,6 +42,7 @@ from torchtitan.rl.generator.vllm.multimodal_wrapper import (
 from torchtitan.rl.generator.vllm.registry import model_config_to_hf_config_dict
 from torchtitan.rl.rollout.types import Prompt, PromptImage
 from transformers import PretrainedConfig
+from vllm.model_executor.models.interfaces import requires_raw_input_tokens
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.transformers_utils.config import uses_mrope
 
@@ -103,11 +109,72 @@ def test_forward_pads_the_step_for_expert_sequence_parallel() -> None:
     )
     object.__setattr__(wrapper, "_expert_sequence_parallel_size", 4)
     object.__setattr__(wrapper, "_dist_moe_runtime", None)
+    object.__setattr__(wrapper, "_model_reads_token_ids", False)
 
     hidden_states = wrapper.forward(
         positions=torch.zeros(3, 3, dtype=torch.long), inputs_embeds=torch.ones(3, 8)
     )
     assert layer_input_shapes == [((4, 8), (4, 3))]
+    assert torch.equal(hidden_states, torch.ones(3, 8))
+
+
+def test_flash_next_forward_passes_token_ids() -> None:
+    """Flash-Next's PLE reads the token IDs, image placeholders included. It reads each
+    token's position in its request from vLLM's step metadata itself."""
+    assert requires_raw_input_tokens(VLLMMultimodalModelWrapper)
+    wrapper = object.__new__(VLLMMultimodalModelWrapper)
+    model = mock.create_autospec(Qwen38FlashNextMultimodalModel, instance=True)
+    object.__setattr__(wrapper, "model", model)
+    object.__setattr__(
+        wrapper,
+        "parallelism_context",
+        SimpleNamespace(activate_spmd=contextlib.nullcontext),
+    )
+    object.__setattr__(wrapper, "_expert_sequence_parallel_size", 1)
+    object.__setattr__(wrapper, "_dist_moe_runtime", None)
+    object.__setattr__(wrapper, "_model_reads_token_ids", True)
+    # Two requests: 2 tokens of a decode, then a prompt's first 3 tokens, the last 2
+    # image placeholders (7), then a padding row.
+    input_ids = torch.tensor([4, 5, 1, 7, 7, 0])
+    positions = torch.tensor(
+        [[9, 10, 0, 1, 1, 0], [9, 10, 0, 1, 2, 0], [9, 10, 0, 1, 1, 0]]
+    )
+    inputs_embeds = torch.randn(6, 4)
+
+    wrapper.forward(input_ids, positions, inputs_embeds)
+
+    ((embeds, rope_positions), kwargs) = model.forward_embeddings.call_args
+    assert embeds is inputs_embeds
+    assert torch.equal(rope_positions, positions.T)
+    assert kwargs.keys() == {"ple_input_ids"}
+    assert kwargs["ple_input_ids"] is input_ids
+
+
+def test_flash_next_forward_pads_ple_inputs_for_expert_sequence_parallel() -> None:
+    # EP over TP 4: PLE's token IDs get the same extra row as the embeddings, so both
+    # reach the layers with 4 rows.
+    wrapper = object.__new__(VLLMMultimodalModelWrapper)
+    model = mock.create_autospec(Qwen38FlashNextMultimodalModel, instance=True)
+    model.forward_embeddings.side_effect = lambda h, positions, **kwargs: h
+    object.__setattr__(wrapper, "model", model)
+    object.__setattr__(
+        wrapper,
+        "parallelism_context",
+        SimpleNamespace(activate_spmd=contextlib.nullcontext),
+    )
+    object.__setattr__(wrapper, "_expert_sequence_parallel_size", 4)
+    object.__setattr__(wrapper, "_dist_moe_runtime", None)
+    object.__setattr__(wrapper, "_model_reads_token_ids", True)
+
+    hidden_states = wrapper.forward(
+        torch.tensor([4, 7, 7]),
+        torch.zeros(3, 3, dtype=torch.long),
+        torch.ones(3, 8),
+    )
+
+    ((embeds, rope_positions), kwargs) = model.forward_embeddings.call_args
+    assert embeds.shape == (4, 8) and rope_positions.shape == (4, 3)
+    assert torch.equal(kwargs["ple_input_ids"], torch.tensor([4, 7, 7, 0]))
     assert torch.equal(hidden_states, torch.ones(3, 8))
 
 
@@ -256,10 +323,19 @@ def test_profiling_uses_the_vision_processors_largest_grid():
     assert dummy["mm_hashes"]["image"][0] != dummy["mm_hashes"]["image"][1]
 
 
-def test_hf_config_declares_mrope_only_for_image_prompts():
-    config = build_model_config(
-        "0.8B_mm", seq_len=256, attn_backend="varlen", parallelism=ParallelismConfig()
-    )
+@pytest.mark.parametrize("model", ["qwen3_5", "qwen3_8_flash_next"])
+def test_hf_config_declares_mrope_only_for_image_prompts(model):
+    if model == "qwen3_5":
+        config = build_model_config(
+            "0.8B_mm",
+            seq_len=256,
+            attn_backend="varlen",
+            parallelism=ParallelismConfig(),
+        )
+    else:
+        config = build_flash_next_model_config(
+            "debugmodel_mm", seq_len=256, parallelism=ParallelismConfig()
+        )
 
     text = PretrainedConfig.from_dict(model_config_to_hf_config_dict(config))
     image = PretrainedConfig.from_dict(

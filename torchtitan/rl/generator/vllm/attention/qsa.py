@@ -10,6 +10,7 @@ attention modules that read them."""
 from dataclasses import dataclass
 
 import torch
+import torch.nn.functional as F
 from vllm._custom_ops import reshape_and_cache_flash
 from vllm.config import get_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
@@ -117,7 +118,7 @@ class QSAPagedBackend(AttentionBackend):
         return QSAPagedMetadataBuilder
 
     @staticmethod
-    def get_supported_kernel_block_sizes():
+    def get_supported_kernel_block_sizes(kv_cache_spec=None):
         return [MultipleOf(16)]
 
 
@@ -231,16 +232,60 @@ class _QSACandidateCache(PagedCache):
 
 
 class _QSARawKeyRing(PagedCache):
-    """One key-only state ring per request, with at least 16 slots, managed by vLLM."""
+    """One state ring per request, with at least 16 slots, managed by vLLM: the raw
+    indexer key of each token of the request's unfinished block and, with
+    ``num_position_coordinates=3`` (M-RoPE), the token's position.
+
+    A position's int32 coordinates are stored bit for bit after the key, two 16-bit
+    lanes each (``PagedCache`` requires a 16-bit cache dtype), in a value as wide as
+    the key. vLLM grows a ring's block size to fill its shared page size when a slot
+    divides it, as for the key-only ring; a 2 x head_dim slot does, a head_dim + 6
+    one does not, and vLLM would pad each page instead. The key view would then be
+    non-contiguous, and under deterministic algorithms `index_put_` copies a
+    non-contiguous tensor whole to write one row.
+    """
+
+    def __init__(self, *, num_position_coordinates: int, **kwargs):
+        super().__init__(**kwargs)
+        self.num_position_coordinates = num_position_coordinates
 
     def get_kv_cache_spec(self, vllm_config):
         return CircularBufferSpec(
             block_size=16,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_dim,
-            head_size_v=0,
+            head_size_v=self.head_dim if self.num_position_coordinates else 0,
             dtype=self.dtype,
         )
+
+    def views(self):
+        """Return the raw keys ``(P, N, 1, K)`` and the int32 positions ``(P, N, 3)``,
+        None without M-RoPE."""
+        states_PNHC = self.kv_cache.transpose(1, 2)
+        keys_PNHK = states_PNHC[..., : self.head_dim]
+        if not self.num_position_coordinates:
+            return keys_PNHK, None
+        position_lanes = slice(
+            self.head_dim, self.head_dim + 2 * self.num_position_coordinates
+        )
+        return keys_PNHK, states_PNHC[..., 0, position_lanes].view(torch.int32)
+
+    def write_slots(self, pages_T, offsets_T, key_TK, positions):
+        """Store each row's raw key and, with M-RoPE, its ``(T, 3)`` position, as one
+        whole slot so the write goes to the dense slot view."""
+        slots_PNC = self.kv_cache.transpose(1, 2)[:, :, 0]
+        slot_TC = key_TK
+        if self.num_position_coordinates:
+            position_lanes_TC = (
+                positions.to(torch.int32).contiguous().view(key_TK.dtype)
+            )
+            padding = (
+                slots_PNC.shape[-1] - key_TK.shape[-1] - position_lanes_TC.shape[-1]
+            )
+            slot_TC = torch.cat(
+                (key_TK, F.pad(position_lanes_TC, (0, padding))), dim=-1
+            )
+        slots_PNC[pages_T, offsets_T] = slot_TC
 
 
 class VLLMQSAIndexer(QSAIndexer):
@@ -257,10 +302,15 @@ class VLLMQSAIndexer(QSAIndexer):
             head_dim=config.head_dim,
             compress_ratio=self.compress_ratio,
         )
+        # A completed block's key rotates at its first token's position. Under M-RoPE
+        # (image prompts) that position does not follow from the token's index in the
+        # request, and the token can come from an earlier step, so the ring keeps it.
+        uses_mrope = get_current_vllm_config().model_config.uses_mrope
         self.raw_cache = _QSARawKeyRing(
             prefix=f"model.layers.{config.layer_idx}.attention.indexer.raw_cache",
             num_kv_heads=1,
             head_dim=config.head_dim,
+            num_position_coordinates=3 if uses_mrope else 0,
         )
 
     @inference_local_compile(batch_invariant=False)
@@ -276,6 +326,7 @@ class VLLMQSAIndexer(QSAIndexer):
         candidate_table,
         raw_table,
         raw_cache_PNHK,
+        raw_positions_PN3,
         candidate_page_size: int,
     ):
         num_tokens = qk_TC.shape[0]
@@ -308,12 +359,28 @@ class VLLMQSAIndexer(QSAIndexer):
             .mean(1)
             .to(raw_key_TK.dtype)
         )
-        pooled_TK = self._rotate(
-            self.k_layernorm(pooled_TK)[:, None],
-            (position_T - self.compress_ratio + 1).clamp_min(0),
-        )[:, 0]
         candidate_T = position_T // self.compress_ratio
         skip_candidate_T = ~valid_T | ((position_T + 1) % self.compress_ratio != 0)
+        # The trainer rotates a block's key at the block's first token's position.
+        first_position_T = position_T - self.compress_ratio + 1
+        if raw_positions_PN3 is None:
+            # 1D positions are the tokens' positions in their requests.
+            key_positions = first_position_T.clamp_min(0)
+        else:
+            # M-RoPE (T, 3) positions: the first token's, from this step or, if it
+            # arrived in an earlier one, from the ring. Only the rows that complete a
+            # block read the ring; the other rows' slots can hold stale bytes, so they
+            # take an in-step position and their keys are discarded below.
+            first_row_T = rows_T - self.compress_ratio + 1
+            key_positions = torch.where(
+                ((first_row_T < starts_T) & ~skip_candidate_T)[:, None],
+                raw_positions_PN3[ring_pages_T, first_position_T % ring_capacity].to(
+                    positions.dtype
+                ),
+                positions[first_row_T.clamp_min(0)],
+            )
+        normed_T1K = self.k_layernorm(pooled_TK)[:, None]
+        pooled_TK = self._rotate(normed_T1K, key_positions)[:, 0]
         candidate_pages_T = (
             candidate_table[request_T, candidate_T // candidate_page_size]
             .long()
@@ -351,7 +418,7 @@ class VLLMQSAIndexer(QSAIndexer):
         num_tokens = x_TD.shape[0]
         qk_TC = self.index_qk_proj(x_TD)
         raw_metadata = self.raw_cache.metadata()
-        (raw_cache_PNHK,) = self.raw_cache.views()
+        raw_cache_PNHK, raw_positions_PN3 = self.raw_cache.views()
         (pooled_cache_PNHK,) = self.cache.views()
         request_T, position_T, valid_T = step_metadata.query_positions(num_tokens)
         (
@@ -373,10 +440,11 @@ class VLLMQSAIndexer(QSAIndexer):
             step_metadata.block_table,
             raw_metadata.block_table,
             raw_cache_PNHK,
+            raw_positions_PN3,
             pooled_cache_PNHK.shape[1],
         )
         pooled_cache_PNHK[candidate_pages_T, candidate_offsets_T] = pooled_TK[:, None]
-        raw_cache_PNHK[ring_pages_T, ring_offsets_T] = raw_key_TK[:, None]
+        self.raw_cache.write_slots(ring_pages_T, ring_offsets_T, raw_key_TK, positions)
         blocks_TB = paged_lightning_indexer(
             query_THK,
             pooled_cache_PNHK[:, :, 0],

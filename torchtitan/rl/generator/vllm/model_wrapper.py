@@ -219,12 +219,29 @@ def _replace_vllm_layer_configs(model_config):
                     "on the same layer's GDN state slots, so the layer needs GDN "
                     "attention"
                 )
+            qsa_layer_idx = next(
+                (
+                    idx
+                    for idx, cfg in enumerate(model_config.layers)
+                    if isinstance(getattr(cfg, "attention", None), QSAAttention.Config)
+                ),
+                None,
+            )
+            if qsa_layer_idx is None:
+                raise ValueError(
+                    "Flash-Next PLE generation reads each token's position in its "
+                    "request from a QSA layer's cache metadata, so the model needs a "
+                    "QSA layer"
+                )
             ple_cfg = VLLMPLELayer.Config(
                 **{
                     field.name: getattr(ple_cfg, field.name)
                     for field in dataclasses.fields(ple_cfg)
                 },
                 state_metadata_prefix=f"model.layers.{layer_idx}.linear_attn",
+                position_metadata_prefix=(
+                    f"model.layers.{qsa_layer_idx}.attention.inner_attention.cache"
+                ),
             )
             new_layer_cfg = dataclasses.replace(new_layer_cfg, ple=ple_cfg)
 
