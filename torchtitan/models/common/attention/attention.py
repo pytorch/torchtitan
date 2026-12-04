@@ -45,7 +45,11 @@ from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.rope import RoPE
 from torchtitan.ops.varlen_attn import deterministic_varlen_attn
-from torchtitan.tools.utils import activate_cuda_flash_attention_impl, round_up
+from torchtitan.tools.utils import (
+    activate_cuda_flash_attention_impl,
+    device_type,
+    round_up,
+)
 
 if TYPE_CHECKING:
     from . import AttentionMetadata
@@ -498,8 +502,10 @@ class VarlenInnerAttention(InnerAttention, Generic[_VarlenMetadataT]):
         # ROCm's _flash_attention_forward rejects num_splits entirely.
         fa_impl = current_flash_attention_impl()
         if (
-            fa_impl in (None, "FA2") or is_in_batch_invariant_mode()
-        ) and torch.version.hip is None:
+            (fa_impl in (None, "FA2") or is_in_batch_invariant_mode())
+            and device_type == "cuda"
+            and torch.version.hip is None
+        ):
             varlen_kwargs["num_splits"] = 1
 
         # Forward enable_gqa from GQAttention when Q and KV head counts differ
@@ -650,7 +656,11 @@ class DeterministicVarlenInnerAttention(InnerAttention):
         value_THV = v_THV.to(attn_dtype)
         # ROCm's _flash_attention_forward rejects num_splits entirely.
         num_splits = (
-            1 if is_in_batch_invariant_mode() and torch.version.hip is None else None
+            1
+            if is_in_batch_invariant_mode()
+            and device_type == "cuda"
+            and torch.version.hip is None
+            else None
         )
         with spmd.no_typecheck():
             out_THV = deterministic_varlen_attn(

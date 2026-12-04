@@ -423,7 +423,9 @@ def _init_real_pp_fake_spmd(
         group_size=physical_world_size,
         group_rank=physical_rank,
         global_ranks_in_group=logical_pp_ranks,
-        backend="nccl",
+        backend=torch.distributed.Backend.default_device_backend_map.get(
+            device_type, "nccl"
+        ),
         store=store,
         group_name=group_name,
         timeout=timeout,
