@@ -96,7 +96,7 @@ import math
 import os
 import time
 import warnings
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 # Allocator defaults are applied by apply_env_defaults() (torchtitan/rl/_env.py),
@@ -700,8 +700,8 @@ class Controller(Configurable):
         # Each request carries the base seed, renderer stop tokens and the loss's top-k
         # logprobs, so the generator reads them off the request; the rollouter offsets the
         # seed per sample. Avoids the generator depending on request_id format.
-        self._sampling = RequestSampling.from_sampling(
-            config.generator.sampling,
+        self._sampling = RequestSampling(
+            **asdict(config.generator.sampling),
             stop_token_ids=list(self.renderer.get_stop_token_ids()),
             num_topk_logprobs=config.num_topk_logprobs,
             seed=config.generator.debug.seed,

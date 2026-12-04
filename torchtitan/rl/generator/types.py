@@ -9,7 +9,7 @@ loop, request dispatcher and inference engine."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -63,11 +63,11 @@ class RequestSampling(SamplingConfig):
     """One generation request's sampling: the run's `SamplingConfig` plus what the controller
     fills in per request, so recipes never set these fields.
 
-        RequestSampling.from_sampling(
-            SamplingConfig(temperature=1.0),   # the recipe's
-            stop_token_ids=[151645],           # the renderer's
-            num_topk_logprobs=32,              # 0 on validation requests
-            seed=7,                            # the rollouter adds each sample's index
+        RequestSampling(
+            **asdict(SamplingConfig(temperature=1.0)),   # the recipe's
+            stop_token_ids=[151645],                     # the renderer's
+            num_topk_logprobs=32,                        # 0 on validation requests
+            seed=7,                                      # the rollouter adds each sample's index
         )
     """
 
@@ -93,23 +93,6 @@ class RequestSampling(SamplingConfig):
                 f"num_topk_logprobs ({self.num_topk_logprobs}) must be 0 or >= top_k "
                 f"({self.top_k}): with top-k sampling the top-k logprobs hold the kept set."
             )
-
-    @classmethod
-    def from_sampling(
-        cls,
-        sampling: SamplingConfig,
-        *,
-        stop_token_ids: list[int],
-        num_topk_logprobs: int,
-        seed: int | None,
-    ) -> RequestSampling:
-        """``sampling`` with the per-request fields filled in."""
-        return cls(
-            **{f.name: getattr(sampling, f.name) for f in fields(SamplingConfig)},
-            stop_token_ids=stop_token_ids,
-            num_topk_logprobs=num_topk_logprobs,
-            seed=seed,
-        )
 
 
 @dataclass(kw_only=True, slots=True)
