@@ -414,13 +414,15 @@ class SparseIndexerLoss(AuxLoss):
             topk_indices_TK, attention_metadata, self.compress_ratio
         )
 
-        # bf16/fp16 GEMM that sums in fp32: ~2.5x faster than the fp32 einsum below (GB300),
-        # and the gathered keys stay half the size. aten::bmm.dtype has no CPU kernel, and
-        # batch-invariant mode overrides only aten::bmm.
+        # bf16/fp16 GEMM that sums in fp32: ~2.5x faster than the fp32 einsum below
+        # (GB300), and the gathered keys stay half the size. aten::bmm.dtype has no CPU
+        # kernel. The keys share q's dtype: gather_attn, which ran first, requires it.
         use_fp32_output_bmm = (
             q_THD.is_cuda
-            and q_THD.dtype == cmp_k_SD.dtype
             and q_THD.dtype in (torch.bfloat16, torch.float16)
+            # TODO: batch-invariant mode overrides only aten::bmm (cuBLAS's out_dtype
+            # GEMM isn't batch-invariant), so it takes the fp32 einsum. A bf16-input,
+            # fp32-output bmm in batch_invariant_ops would let it take this path.
             and not is_in_batch_invariant_mode()
         )
         targets = []
