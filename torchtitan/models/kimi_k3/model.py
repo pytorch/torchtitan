@@ -66,7 +66,14 @@ class AttentionResidual(Function[torch.Tensor]):
         pass
 
     # N grows across attention-residual blocks, so keep one shape-polymorphic graph.
-    @local_compile("attention_residual", batch_invariant=True, dynamic=True)
+    @local_compile(
+        "attention_residual",
+        batch_invariant=True,
+        dynamic=True,
+        # Tunes the Triton reduction kernels (~25% faster prefill and fwd+bwd on GB300,
+        # +20s cold compile). Off in deterministic and batch-invariant modes below.
+        options={"coordinate_descent_tuning": True},
+    )
     def __call__(
         self,
         partial_block_TD: torch.Tensor | None,
