@@ -341,8 +341,8 @@ class InnerIndexer(Module):
         # 3, 2, 1. One 4096-token document with K = 2048 puts ~2.1M on row 0. After the
         # spread, no row gets more than 2047.
         # F.embedding's backward sums the repeats in fp32. idx_k[gather_indices_TK]
-        # rounds to bf16 after each add. Gather fwd+bwd at that size (GB300): idx_k[...]
-        # 3.3 s, F.embedding alone 21 ms, F.embedding with the spread 2 ms.
+        # rounds to bf16 after each add. Both parts matter: at that size, F.embedding
+        # without the spread is still ~10x slower.
         # max(S, 1) avoids % 0 when the pool is empty.
         row_ids_T1 = (
             torch.arange(topk_indices.size(0), device=topk_indices.device)

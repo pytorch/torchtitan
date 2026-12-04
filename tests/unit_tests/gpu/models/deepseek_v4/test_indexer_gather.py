@@ -80,7 +80,6 @@ class TestInnerIndexerGather(unittest.TestCase):
         assert k_bf.grad is not None and k64.grad is not None
         k_rel = ((k_bf.grad.double() - k64.grad).norm() / k64.grad.norm()).item()
         self.assertLess(k_rel, 5e-3)
-        self.assertTrue(torch.isfinite(k_bf.grad).all())
 
 
 if __name__ == "__main__":
