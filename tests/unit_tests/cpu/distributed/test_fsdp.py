@@ -212,3 +212,92 @@ def test_maybe_store_frozen_params_in_param_dtype() -> None:
     assert model.trainable.weight.dtype == torch.float32
     assert model.trainable.bias.dtype == torch.float32
     assert model.preserved.dtype == torch.float32
+
+
+@pytest.mark.parametrize("dev_type", ["tpu", "cuda"])
+@pytest.mark.parametrize("enable_weight_tying", [True, False])
+def test_apply_fsdp_to_decoder_keeps_final_norm_in_root_on_tpu(
+    dev_type: str, enable_weight_tying: bool
+) -> None:
+    model = Module()
+    model.enable_weight_tying = enable_weight_tying
+    model.tok_embeddings = nn.Embedding(16, 8)
+    model.layers = nn.ModuleDict({"0": nn.Linear(8, 8, bias=False)})
+    model.norm = nn.LayerNorm(8)
+    model.lm_head = nn.Linear(8, 16, bias=False)
+    if enable_weight_tying:
+        model.lm_head.weight = model.tok_embeddings.weight
+
+    dp_mesh = mock.MagicMock(device_type=dev_type, mesh_dim_names=("dp_shard",))
+    sharded_units: list[list[nn.Module]] = []
+    sharded_modules: set[nn.Module] = set()
+    forward_prefetches: dict[nn.Module, list[nn.Module]] = {}
+    backward_prefetches: dict[nn.Module, list[nn.Module]] = {}
+
+    def _fake_fully_shard(target, **_kwargs):
+        modules = list(target) if isinstance(target, list) else [target]
+        sharded_units.append(modules)
+        for mod in modules:
+            sharded_modules.add(mod)
+            mod.set_modules_to_forward_prefetch = (
+                lambda pref, _m=mod: forward_prefetches.__setitem__(_m, list(pref))
+            )
+            mod.set_modules_to_backward_prefetch = (
+                lambda pref, _m=mod: backward_prefetches.__setitem__(_m, list(pref))
+            )
+            mod.set_unshard_in_backward = mock.MagicMock()
+            mod.set_unshard_in_current_stream = mock.MagicMock()
+            mod.set_gradient_divide_factor = mock.MagicMock()
+        return target
+
+    class _FakeFSDPMeta(type):
+        def __instancecheck__(cls, instance: object) -> bool:
+            return instance in sharded_modules
+
+    class _FakeFSDPModule(metaclass=_FakeFSDPMeta):
+        pass
+
+    with (
+        mock.patch(
+            "torchtitan.distributed.fsdp.fully_shard", side_effect=_fake_fully_shard
+        ),
+        mock.patch(
+            "torchtitan.distributed.fsdp._fsdp_unit_holds_only_embedding_weights",
+            return_value=True,
+        ),
+        mock.patch("torchtitan.distributed.fsdp.FSDPModule", _FakeFSDPModule),
+    ):
+        apply_fsdp_to_decoder(
+            model,
+            dp_mesh,
+            param_dtype=torch.bfloat16,
+            reduce_dtype=torch.float32,
+            pp_enabled=False,
+            unshard_in_current_stream=True,
+        )
+
+    block = model.layers["0"]
+    if dev_type == "tpu":
+        assert model.norm not in sharded_modules
+        expected_head_unit = (
+            [model.tok_embeddings, model.lm_head]
+            if enable_weight_tying
+            else [model.lm_head]
+        )
+        assert expected_head_unit in sharded_units
+        assert forward_prefetches[block] == [model.lm_head]
+    else:
+        assert model.norm in sharded_modules
+        expected_head_unit = (
+            [model.tok_embeddings, model.norm, model.lm_head]
+            if enable_weight_tying
+            else [model.norm, model.lm_head]
+        )
+        assert expected_head_unit in sharded_units
+        assert forward_prefetches[block] == [model.norm, model.lm_head]
+
+    # Every module passed to forward/backward prefetch must itself be an FSDP unit.
+    for prefetched in forward_prefetches.values():
+        assert all(m in sharded_modules for m in prefetched)
+    assert backward_prefetches[model.lm_head] == [block]
+    assert [model] == sharded_units[-1]
