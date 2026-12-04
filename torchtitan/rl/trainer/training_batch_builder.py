@@ -4,17 +4,17 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Collects trainable `TrainingSample`s until a group-count training batch is ready, then packs it.
-`TrainingBatchBuilder` packs a `TrainingBatch` of `[num_microbatches][dp_degree]`
-`TrainingMicrobatch`es;
+"""Plans training steps from rollout group metadata (`TrainingBatchBuilder`), and packs the planned
+training samples into microbatches (`MicrobatchPacker`, on each trainer DP replica's leader).
+
+    TrainingBatchBuilder:  metadata -> plan_training_samples -> plan the batch -> `TrainingBatchPlan`
+    replica leader:        plan column + its rollouts -> build_training_samples
+                           -> `MicrobatchPacker.pack_planned`
 """
 
-import asyncio
 import heapq
-import itertools
 import logging
 import math
-from collections import deque
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -35,16 +35,12 @@ from torchtitan.models.common.mtp import get_mtp_token_counts
 from torchtitan.config import Configurable
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.observability import metrics as m
-from torchtitan.rl.rollout.types import PromptImage, RolloutGroup, RolloutTurnID
+from torchtitan.rl.rollout.types import PromptImage, RolloutGroupMetadata
 from torchtitan.rl.trainer.training_sample_builder import (
     TrainingSample,
     TrainingSampleBuilder,
     TrainingSampleSpec,
     TrainingSampleSpecGroup,
-)
-from torchtitan.rl.transport.rdma_microbatch import (
-    RDMAMicrobatch,
-    RegisterRDMAMicrobatch,
 )
 from torchtitan.tools.utils import round_up
 
@@ -60,9 +56,9 @@ class TrainingMicrobatch(TokenizedTrainingMicrobatch):
     N-1), matching the pre-training dataloader convention.
 
     With images, ``model_kwargs`` holds each distinct image of the microbatch once
-    (`TrainingBatchBuilder._pack_image_inputs`, whose example draws the dedup):
+    (`MicrobatchPacker._pack_image_inputs`, whose example draws the dedup):
 
-        from the builder         image_files, image_file_sizes   the files, concatenated
+        from the packer          image_files, image_file_sizes   the files, concatenated
                                  grid_thw                        one row per distinct image
                                  image_vision_bank_indices_T     each token's row in the image
                                                                  embeddings, -1 for text
@@ -89,11 +85,12 @@ class TrainingMicrobatch(TokenizedTrainingMicrobatch):
         """This microbatch with its image files turned into pixel values, as the generator's
         `_preprocess_images` does for a request; unchanged without images.
 
-        The training batch builder ships each distinct image file once, concatenated into one uint8
-        tensor (``image_files``, split by ``image_file_sizes``): a Geometry3K file is ~15 KB, its
-        float32 pixel values ~2.4 MB. The trainer calls this on each microbatch it receives (on the
-        read-ahead thread with RDMA), and each file becomes pixel values on the CPU, as in the SFT
-        dataloader (`VisionProcessor.resize_and_normalize`, then `patchify_all`).
+        The packer ships each distinct image file once, concatenated into one uint8 tensor
+        (``image_files``, split by ``image_file_sizes``): a Geometry3K file is ~15 KB, its
+        float32 pixel values ~2.4 MB. Each trainer rank calls this on each microbatch it
+        receives, on its prefetch thread (`MicrobatchGroupPrefetcher`), and each file becomes pixel
+        values on the CPU, as in the SFT dataloader (`VisionProcessor.resize_and_normalize`,
+        then `patchify_all`).
         """
         if "image_files" not in self.model_kwargs:
             return self
@@ -181,33 +178,40 @@ class TrainingMicrobatch(TokenizedTrainingMicrobatch):
 
 
 @dataclass(frozen=True, slots=True)
-class TrainingBatch:
-    """Packed microbatches for one optimizer step.
+class TrainingBatchPlan:
+    """One optimizer step, decided from specs alone: which training samples each microbatch
+    packs, the step's global token counts, and the step's groups and metrics.
 
     Example:
-        # 5 training samples, effective length 5 each; 2 rows/rank, dp_degree=1
-        # next-fit rows -> [[s5, s5], [s5, s5], [s5]] = 3 rows; rows_per_microbatch = 2 * 1 = 2
-        # -> 2 microbatches (3 rows padded to 4 with one pad-only row), one per
-        #    group without pipeline parallelism:
-        #    microbatch_groups = [[[TrainingMicrobatch(input=[20])]],
-        #                         [[TrainingMicrobatch(input=[20])]]]
-        # The second microbatch contains one real row and one pad row.
-        # global_loss_token_counts = per-objective loss-token counts
-        # global_routing_token_counts = per-depth non-padding token counts
+        # 2 DP ranks, one microbatch per group, 3 samples from groups 7 and 9
+        TrainingBatchPlan(
+            microbatch_groups=[[[[spec_a, spec_c], [spec_b]]]],
+            global_loss_token_counts=tensor(41),
+            global_routing_token_counts=tensor([60]),
+            metrics=[...],
+            group_ids=[7, 8, 9],          # group 8 had no training sample
+            trainable_group_ids=[7, 9],
+            min_policy_versions=[3, 3, 4],
+        )
     """
 
-    # [num_groups][num_microbatches_per_group][dp_degree]; under PP, each group runs as one
-    # pipeline step. RDMAMicrobatches unless `rdma_min_tensor_bytes` is None.
-    microbatch_groups: (
-        list[list[list[TrainingMicrobatch]]] | list[list[list[RDMAMicrobatch]]]
-    )
+    microbatch_groups: list[list[list[list[TrainingSampleSpec]]]]
+    """[num_groups][num_microbatches_per_group][dp_degree] -> the microbatch's specs, in packing
+    order. Under PP, each group runs as one pipeline step; DP rank d trains column d."""
     global_loss_token_counts: torch.Tensor
+    """int64: the specs' loss-token counts summed, a scalar without MTP layers, else
+    [1 + num_mtp_layers] (as `get_mtp_token_counts` makes them). Packing checks each
+    microbatch's counts against its specs, so this equals the packed counts summed."""
     global_routing_token_counts: torch.Tensor
+    """int64 [1 + num_mtp_layers]: the specs' routing-token counts summed."""
     metrics: list[m.Metric]
+    """The taken groups' metrics plus the step's packing metrics."""
     group_ids: list[int]
-    """Every consumed rollout group, including metric-only groups."""
-    # one per packed training_sample; trainer computes policy_age at consume time
+    """Every taken rollout group, including metric-only groups."""
+    trainable_group_ids: list[int]
+    """The groups in `group_ids` with training samples."""
     min_policy_versions: list[int]
+    """One per planned sample: the oldest policy version it was sampled under."""
 
 
 _MAX_CONSECUTIVE_UNTRAINABLE_BATCHES = 10
@@ -280,16 +284,17 @@ def assign_sorted_bins_to_dp_ranks(
 
 
 class TrainingBatchBuilder(Configurable):
-    """Accumulate `num_prompts_per_train_step` groups and packs
-    `[num_microbatches][dp_degree]` flat `TrainingMicrobatch`es.
+    """Accumulate `num_prompts_per_train_step` trainable groups and plan one step of
+    `[num_microbatches][dp_degree]` microbatches from their metadata.
 
-    The metadata half plans each group's samples from its lengths
-    (`TrainingSampleBuilder.plan_training_samples`), then the step from their specs; the bytes
-    half builds the planned samples from the groups' arrays and packs them:
+    It reads only group metadata (`RolloutGroupMetadata`: lengths, rewards, no bytes). It
+    plans each group's samples (`TrainingSampleBuilder.plan_training_samples`), then the step
+    from their specs (`TrainingBatchPlan`); each trainer DP replica's leader builds and packs its
+    column's samples (`MicrobatchPacker`):
 
-        add_group:  plan_training_samples (lengths) -> accumulate (specs, group)
+        add_group:  plan_training_samples (rollout_group_metadata) -> accumulate specs
         when num_prompts_per_train_step trainable groups:
-                    plan (specs) -> build_training_samples (specs, group) -> pack -> TrainingBatch
+                    plan (specs) -> TrainingBatchPlan
 
     Example:
         # num_prompts_per_train_step=2, dp_degree=2, 256 tokens/rank
@@ -299,69 +304,40 @@ class TrainingBatchBuilder(Configurable):
             max_context_length=128,
             num_prompts_per_train_step=2,
             dp_degree=2,
-            pad_id=0,
-            temperature=1.0,
-            num_topk_logprobs=0,
-            replays_kept_sets=False,
-            register_rdma_microbatch=MonarchRDMAMicrobatch.register,
         )
-        pending, _ = training_batch_builder.add_group(rollout_group=group0)
-        batch, _ = training_batch_builder.add_group(rollout_group=group1)
-        # pending is None; batch.microbatch_groups: [num_groups][1][2 ranks];
-        # each RDMAMicrobatch reads back a TrainingMicrobatch with input: [256 tokens]
+        pending, _ = training_batch_builder.add_group(
+            rollout_group_metadata=rollout_group_metadata_0
+        )
+        batch, _ = training_batch_builder.add_group(
+            rollout_group_metadata=rollout_group_metadata_1
+        )
+        # pending is None; batch.microbatch_groups: [num_groups][1][2 ranks] -> specs
 
-    Unless `rdma_min_tensor_bytes` is None, it returns `RDMAMicrobatch`es registered with
-    `register_rdma_microbatch`, the actor system's RDMA registration (e.g.
-    `MonarchRDMAMicrobatch.register`), which is then required.
-
-    With `vision_processor` (`Controller.Config.vision_processor`, the one the renderer and
-    the generator use), it packs the samples' images as model inputs: each image token's row
-    in the image embeddings, and with `build_mrope_positions` M-RoPE positions.
+    With `vision_processor` (`Controller.Config.vision_processor`), it logs how many images
+    the planned microbatches encode.
     """
 
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
-        num_mtp_layers: int = 0
-        """Model-derived MTP depth used while preparing token counts."""
-        per_sample_pad_multiple: int = 1
-        """Pad each sample to this multiple after shifting labels, before packing.
-        1 leaves lengths unchanged. Used by flex attention in batch-invariant mode
-        so that block boundaries align regardless of batch composition."""
         max_num_documents: int | None = None
         """Maximum non-padding document segments per local trainer microbatch.
 
         When unset, the trainer uses the microbatch token capacity as the
         CUDA-graph-safe metadata bound without imposing a tighter packing cap.
         """
-        rdma_min_tensor_bytes: int | None = 1024
-        """Send microbatch tensors of at least this many bytes as RDMA buffers (the actor system's
-        `RDMAMicrobatch`), not in the RPC message:
-            None: every tensor in the message.
-            1024 (default): tensors >= 1 KiB stay in the builder actor and are read over RDMA;
-            token counts (8 B) and empty tensors go in the message.
-        1 KiB because registering a buffer costs far more than sending a few bytes.
-        Monarch uses ibverbs where the host has it, else TCP. With neither, spawning the builder
-        actor raises. A host that lists ibverbs devices it can't use fails at the first batch: set
-        None, or MONARCH_RDMA_DISABLE_IBVERBS=1 (TCP in every process, weight sync included)."""
         training_sample_builder: TrainingSampleBuilder.Config = field(
             default_factory=TrainingSampleBuilder.Config
         )
+        # Defined below this class.
+        microbatch_packer: "MicrobatchPacker.Config" = field(
+            default_factory=lambda: MicrobatchPacker.Config()
+        )
+        """How each planned microbatch is packed. The training batch builder plans with the same
+        padding and MTP depth; the trainer's DP replica leaders build and run the packer."""
 
         def __post_init__(self) -> None:
-            if self.num_mtp_layers < 0:
-                raise ValueError("num_mtp_layers must be non-negative")
-            if self.per_sample_pad_multiple < 1:
-                raise ValueError("per_sample_pad_multiple must be positive")
             if self.max_num_documents is not None and self.max_num_documents <= 0:
                 raise ValueError("max_num_documents must be positive")
-            if (
-                self.rdma_min_tensor_bytes is not None
-                and self.rdma_min_tensor_bytes < 1
-            ):
-                raise ValueError(
-                    "rdma_min_tensor_bytes must be None or >= 1 (RDMABuffer rejects empty tensors), "
-                    f"got {self.rdma_min_tensor_bytes}"
-                )
 
     def __init__(
         self,
@@ -372,26 +348,8 @@ class TrainingBatchBuilder(Configurable):
         num_prompts_per_train_step: int,
         dp_degree: int,
         num_pp_microbatches: int = 1,
-        pad_id: int,
-        temperature: float,
-        num_topk_logprobs: int,
-        replays_kept_sets: bool,
-        register_rdma_microbatch: RegisterRDMAMicrobatch | None = None,
         vision_processor: VisionProcessor.Config | None = None,
-        build_mrope_positions: bool = False,
     ) -> None:
-        """``build_mrope_positions``: give microbatches with images 3D M-RoPE positions
-        (``mrope_positions``), for a trainer model whose image tokens take them
-        (`MultimodalModel.Config.uses_mrope_positions`); the controller sets it."""
-        if (
-            config.rdma_min_tensor_bytes is not None
-            and register_rdma_microbatch is None
-        ):
-            raise ValueError(
-                f"rdma_min_tensor_bytes={config.rdma_min_tensor_bytes} needs register_rdma_microbatch, "
-                "which only an actor system provides. Set rdma_min_tensor_bytes=None for an "
-                "in-process training batch builder."
-            )
         self._training_sample_builder = config.training_sample_builder.build()
         self.seq_len = max_context_length
         if num_tokens_per_microbatch_per_dp_rank < max_context_length:
@@ -401,32 +359,16 @@ class TrainingBatchBuilder(Configurable):
                 f"max_context_length ({max_context_length})."
             )
         self._num_tokens_per_microbatch = num_tokens_per_microbatch_per_dp_rank
-        self.pad_id = pad_id
-        self._temperature = temperature
-        self._num_topk_logprobs = num_topk_logprobs
-        self._replays_kept_sets = replays_kept_sets
-        self._per_sample_pad_multiple = config.per_sample_pad_multiple
+        self._per_sample_pad_multiple = config.microbatch_packer.per_sample_pad_multiple
         self._max_num_documents = config.max_num_documents
-        self._num_mtp_layers = config.num_mtp_layers
-        self._build_mrope_positions = build_mrope_positions
+        self._num_mtp_layers = config.microbatch_packer.num_mtp_layers
         self._num_prompts_per_train_step = num_prompts_per_train_step
         self._dp_degree = dp_degree
         # Trainer PP runs this many consecutive microbatches per pipeline step.
         self._num_pp_microbatches = num_pp_microbatches
-        # Each accumulated group's specs, and the group itself if it has specs: its step
-        # builds the samples from it.
-        self._groups_for_next_batch: list[
-            tuple[TrainingSampleSpecGroup, RolloutGroup | None]
-        ] = []
+        self._groups_for_next_batch: list[TrainingSampleSpecGroup] = []
         self._num_consecutive_zero_output_groups = 0
-        self._rdma_min_tensor_bytes = config.rdma_min_tensor_bytes
-        self._register_rdma_microbatch = register_rdma_microbatch
-        # Batches that trainer ranks may still read, oldest first; each buffer keeps its tensor alive until drop().
-        self._batches_being_read: deque[list[list[list[RDMAMicrobatch]]]] = deque()
-        self._num_batches_registered = 0
-        self._vision_processor = (
-            None if vision_processor is None else vision_processor.build()
-        )
+        self._logs_image_metrics = vision_processor is not None
 
     def _record_untrainable_groups(self, *, group_is_trainable: bool) -> None:
         """Fail when consecutive groups cannot contribute one training sample.
@@ -467,12 +409,13 @@ class TrainingBatchBuilder(Configurable):
         )
 
     def add_group(
-        self, *, rollout_group: RolloutGroup
-    ) -> tuple[TrainingBatch | None, bool]:
-        """Add one group and report whether any samples survive training batch builder filtering.
+        self, *, rollout_group_metadata: RolloutGroupMetadata
+    ) -> tuple[TrainingBatchPlan | None, bool]:
+        """Add one group's metadata and report whether any of its samples survive filtering.
 
         Args:
-            rollout_group: One scored rollout group plus its rollout metrics.
+            rollout_group_metadata: One scored rollout group without its bytes, plus its rollout
+                metrics.
 
         Example:
             training_batch_builder = TrainingBatchBuilder.Config().build(
@@ -480,19 +423,19 @@ class TrainingBatchBuilder(Configurable):
                 max_context_length=2048,
                 num_prompts_per_train_step=2,
                 dp_degree=1,
-                pad_id=0,
-                temperature=1.0,
-                num_topk_logprobs=0,
-                replays_kept_sets=False,
-                register_rdma_microbatch=MonarchRDMAMicrobatch.register,
             )
-            training_batch_builder.add_group(rollout_group=group0)  # -> (None, True)
-            training_batch_builder.add_group(rollout_group=group1)  # -> (TrainingBatch, True)
+            training_batch_builder.add_group(
+                rollout_group_metadata=rollout_group_metadata_0
+            )  # -> (None, True)
+            training_batch_builder.add_group(
+                rollout_group_metadata=rollout_group_metadata_1
+            )  # -> (TrainingBatchPlan, True)
         """
         with sl.log_trace_span("training_sample_builder"):
             training_sample_spec_group = (
                 self._training_sample_builder.plan_training_samples(
-                    rollout_group=rollout_group,
+                    rollout_group=rollout_group_metadata.group,
+                    turn_lengths=rollout_group_metadata.turn_lengths,
                     num_mtp_layers=self._num_mtp_layers,
                 )
             )
@@ -527,162 +470,81 @@ class TrainingBatchBuilder(Configurable):
         # covers every terminal input. The controller commits those IDs only
         # at the optimizer/checkpoint boundary; dropping an empty group here would
         # leave its dataloader entry pending forever.
-        self._groups_for_next_batch.append(
-            (training_sample_spec_group, rollout_group if group_is_trainable else None)
-        )
+        self._groups_for_next_batch.append(training_sample_spec_group)
         self._record_untrainable_groups(group_is_trainable=group_is_trainable)
         num_trainable_groups = sum(
-            bool(group.training_sample_specs)
-            for group, _ in self._groups_for_next_batch
+            bool(group.training_sample_specs) for group in self._groups_for_next_batch
         )
         if num_trainable_groups < self._num_prompts_per_train_step:
             return None, group_is_trainable  # accumulate until one full batch is ready
-        batch = self._pack_one_training_batch()
-        if self._rdma_min_tensor_bytes is None:
-            return batch, group_is_trainable
-        assert self._register_rdma_microbatch is not None
-
-        # Trainer ranks read these tensors from this process. Microbatch indices
-        # count rows across groups, in training order.
-        microbatch_indices = itertools.count()
-        rdma_microbatch_groups = [
-            [
-                [
-                    self._register_rdma_microbatch(
-                        microbatch,
-                        min_bytes=self._rdma_min_tensor_bytes,
-                        batch_index=self._num_batches_registered,
-                        dp_rank=dp_rank,
-                        microbatch_index=microbatch_index,
-                    )
-                    for dp_rank, microbatch in enumerate(row)
-                ]
-                for row, microbatch_index in zip(group, microbatch_indices)
-            ]
-            for group in batch.microbatch_groups
-        ]
-        self._num_batches_registered += 1
-        self._batches_being_read.append(rdma_microbatch_groups)
-        return (
-            replace(batch, microbatch_groups=rdma_microbatch_groups),
-            group_is_trainable,
-        )
-
-    async def maybe_release_oldest_batch(self) -> None:
-        """Free the oldest batch's RDMA buffers; a no-op when `rdma_min_tensor_bytes` is None.
-
-        Call once per trained batch, in training order, after `forward_backward` returns or raises.
-        """
-        if self._rdma_min_tensor_bytes is None:
-            return
-        rdma_microbatch_groups = self._batches_being_read.popleft()
-        await asyncio.gather(
-            *(
-                rdma_microbatch.drop()
-                for group in rdma_microbatch_groups
-                for row in group
-                for rdma_microbatch in row
-            )
-        )
-
-    def _pack_one_training_batch(self) -> TrainingBatch:
-        """Plan the oldest accumulated groups (up to `num_prompts_per_train_step` trainable groups)
-        into one batch from their specs, then build and pack its samples."""
         with sl.log_trace_span("training_batch_builder_plan"):
-            (
-                training_sample_specs,
-                metrics,
-                num_rollout_groups,
-                num_metric_only_groups,
-                group_ids,
-                rollout_groups,
-            ) = self._take_groups()
-            assignments = self._assign_training_samples_to_microbatches(
-                training_sample_specs, num_pp_microbatches=self._num_pp_microbatches
-            )
-            # Integer sums, so equal to the packed microbatches' counts summed in any order.
-            num_depths = self._num_mtp_layers + 1
-            loss_token_counts = [
-                sum(spec.loss_token_counts[depth] for spec in training_sample_specs)
+            return self._plan_one_training_batch(), group_is_trainable
+
+    def _plan_one_training_batch(self) -> TrainingBatchPlan:
+        """Plan the oldest accumulated groups (up to `num_prompts_per_train_step` trainable groups)
+        into one step from their specs alone."""
+        (
+            training_sample_specs,
+            metrics,
+            num_metric_only_groups,
+            group_ids,
+            trainable_group_ids,
+        ) = self._take_groups()
+        num_rollout_groups = len(trainable_group_ids)
+        assignments = self._assign_training_samples_to_microbatches(
+            training_sample_specs, num_pp_microbatches=self._num_pp_microbatches
+        )
+        # Integer sums, so equal to the packed microbatches' counts summed in any order.
+        num_depths = self._num_mtp_layers + 1
+        loss_token_counts = [
+            sum(spec.loss_token_counts[depth] for spec in training_sample_specs)
+            for depth in range(num_depths)
+        ]
+        # A scalar without MTP layers, as `get_mtp_token_counts` makes it.
+        global_loss_token_counts = torch.tensor(
+            loss_token_counts if self._num_mtp_layers else loss_token_counts[0],
+            dtype=torch.int64,
+        )
+        global_routing_token_counts = torch.tensor(
+            [
+                sum(spec.routing_token_counts[depth] for spec in training_sample_specs)
                 for depth in range(num_depths)
-            ]
-            # A scalar without MTP layers, as `get_mtp_token_counts` makes it.
-            global_loss_token_counts = torch.tensor(
-                loss_token_counts if self._num_mtp_layers else loss_token_counts[0],
-                dtype=torch.int64,
-            )
-            global_routing_token_counts = torch.tensor(
-                [
-                    sum(
-                        spec.routing_token_counts[depth]
-                        for spec in training_sample_specs
-                    )
-                    for depth in range(num_depths)
-                ],
-                dtype=torch.int64,
-            )
-        with sl.log_trace_span("training_batch_builder_build_training_samples"):
-            # One group at a time, freeing its arrays once its samples exist, so the step's
-            # arrays and its samples (copies) are never all alive together.
-            specs_by_group_id: dict[int, list[TrainingSampleSpec]] = {}
-            for rank_assignments in assignments:
-                for specs in rank_assignments:
-                    for spec in specs:
-                        specs_by_group_id.setdefault(
-                            spec.rollout_id.group_id, []
-                        ).append(spec)
-            samples_by_id: dict[RolloutTurnID, TrainingSample] = {}
-            rollout_groups.reverse()
-            while rollout_groups:
-                rollout_group = rollout_groups.pop()
-                group_specs = specs_by_group_id[rollout_group.group_id]
-                samples = self._training_sample_builder.build_training_samples(
-                    training_sample_specs=group_specs, rollout_group=rollout_group
-                )
-                del rollout_group
-                for spec, sample in zip(group_specs, samples, strict=True):
-                    samples_by_id[spec.rollout_id] = sample
-        with sl.log_trace_span("training_batch_builder_pack"):
-            microbatches = [
-                [
-                    self._pack_planned(
-                        specs, [samples_by_id.pop(spec.rollout_id) for spec in specs]
-                    )
-                    for specs in rank_assignments
-                ]
-                for rank_assignments in assignments
-            ]
+            ],
+            dtype=torch.int64,
+        )
         num_global_loss_tokens = int(global_loss_token_counts.reshape(-1)[0])
         num_response_tokens = sum(
             spec.num_response_tokens for spec in training_sample_specs
         )
         num_pp_microbatches = self._num_pp_microbatches
-        return TrainingBatch(
+        metrics = [
+            *metrics,
+            # Keep this response-level metric exact without adding a second
+            # token-count field to TrainingBatchPlan.
+            m.Metric(
+                "loss/generator_logprob_nan_frac",
+                m.NoReduce(
+                    (num_response_tokens - num_global_loss_tokens)
+                    / max(num_response_tokens, 1)
+                ),
+            ),
+            *self._packing_metrics(
+                assignments,
+                training_sample_specs,
+                num_rollout_groups,
+                num_metric_only_groups,
+            ),
+        ]
+        return TrainingBatchPlan(
             microbatch_groups=[
-                microbatches[start : start + num_pp_microbatches]
-                for start in range(0, len(microbatches), num_pp_microbatches)
+                assignments[start : start + num_pp_microbatches]
+                for start in range(0, len(assignments), num_pp_microbatches)
             ],
             global_loss_token_counts=global_loss_token_counts,
             global_routing_token_counts=global_routing_token_counts,
-            metrics=[
-                *metrics,
-                # Keep this response-level metric exact without adding a second
-                # token-count field to TrainingBatch.
-                m.Metric(
-                    "loss/generator_logprob_nan_frac",
-                    m.NoReduce(
-                        (num_response_tokens - num_global_loss_tokens)
-                        / max(num_response_tokens, 1)
-                    ),
-                ),
-                *self._packing_metrics(
-                    assignments,
-                    training_sample_specs,
-                    num_rollout_groups,
-                    num_metric_only_groups,
-                ),
-            ],
+            metrics=metrics,
             group_ids=group_ids,
+            trainable_group_ids=trainable_group_ids,
             # Trainer computes policy_age from these at consume time (faithful to what it trains on).
             # min_policy_version is the oldest version this sample was sampled under.
             min_policy_versions=[
@@ -692,20 +554,13 @@ class TrainingBatchBuilder(Configurable):
 
     def _take_groups(
         self,
-    ) -> tuple[
-        list[TrainingSampleSpec],
-        list[m.Metric],
-        int,
-        int,
-        list[int],
-        list[RolloutGroup],
-    ]:
+    ) -> tuple[list[TrainingSampleSpec], list[m.Metric], int, list[int], list[int]]:
         """Pop accumulated groups oldest-first until `num_prompts_per_train_step` are taken."""
         taken_training_sample_specs: list[TrainingSampleSpec] = []
         taken_metrics: list[m.Metric] = []
         num_trainable_groups = 0
         cut = 0
-        for group, _ in self._groups_for_next_batch:
+        for group in self._groups_for_next_batch:
             if num_trainable_groups >= self._num_prompts_per_train_step:
                 break
             cut += 1
@@ -714,10 +569,10 @@ class TrainingBatchBuilder(Configurable):
                 num_trainable_groups += 1
 
         # Pack in group-id order so on-policy runs stay reproducible whatever the finish order.
-        taken = sorted(
-            self._groups_for_next_batch[:cut], key=lambda taken: taken[0].group_id
+        taken_groups = sorted(
+            self._groups_for_next_batch[:cut], key=lambda taken: taken.group_id
         )
-        for group, _ in taken:
+        for group in taken_groups:
             taken_training_sample_specs.extend(group.training_sample_specs)
 
         # surplus carried over
@@ -727,10 +582,9 @@ class TrainingBatchBuilder(Configurable):
         return (
             taken_training_sample_specs,
             taken_metrics,
-            num_trainable_groups,
             num_metric_only_groups,
-            [group.group_id for group, _ in taken],
-            [rollout_group for _, rollout_group in taken if rollout_group is not None],
+            [group.group_id for group in taken_groups],
+            [group.group_id for group in taken_groups if group.training_sample_specs],
         )
 
     def _assign_training_samples_to_microbatches(
@@ -1006,13 +860,146 @@ class TrainingBatchBuilder(Configurable):
         num_tokens = spec.num_tokens - 1
         return round_up(num_tokens, self._per_sample_pad_multiple)
 
-    def _pack_planned(
+    def _padding_fraction(
+        self,
+        *,
+        num_microbatches: int,
+        specs: list[TrainingSampleSpec],
+    ) -> float:
+        num_tokens_per_rank = self._num_tokens_per_microbatch
+        total_slots = num_microbatches * self._dp_degree * num_tokens_per_rank
+        num_real_tokens = sum(spec.num_tokens - 1 for spec in specs)
+        return (total_slots - num_real_tokens) / total_slots
+
+    def _packing_metrics(
+        self,
+        assignments: list[list[list[TrainingSampleSpec]]],
+        specs: list[TrainingSampleSpec],
+        num_rollout_groups: int,
+        num_metric_only_groups: int,
+    ) -> list[m.Metric]:
+        """Per-training-batch packing + count metrics. (policy age is logged at trainer consume time.)"""
+        padding_frac = self._padding_fraction(
+            num_microbatches=len(assignments),
+            specs=specs,
+        )
+        image_metrics = []
+        if self._logs_image_metrics:
+            # Images the trainer encodes (once per microbatch) vs images the samples show.
+            num_encoded_images = sum(
+                len({image.hash_value for spec in bin_ for image in spec.images})
+                for row in assignments
+                for bin_ in row
+            )
+            image_metrics = [
+                m.Metric(
+                    "train_batch/num_sample_images",
+                    m.NoReduce(float(sum(len(spec.images) for spec in specs))),
+                ),
+                m.Metric(
+                    "train_batch/num_encoded_images",
+                    m.NoReduce(float(num_encoded_images)),
+                ),
+            ]
+        return [
+            *image_metrics,
+            m.Metric(
+                "train_batch/padding_frac",
+                m.NoReduce(padding_frac),
+            ),
+            m.Metric(
+                "train_batch/num_microbatches",
+                m.NoReduce(float(len(assignments))),
+            ),
+            m.Metric(
+                "train_batch/num_rollout_groups", m.NoReduce(float(num_rollout_groups))
+            ),
+            m.Metric(
+                "train_batch/num_metric_only_groups",
+                m.NoReduce(float(num_metric_only_groups)),
+            ),
+            m.Metric(
+                "train_batch/num_training_samples",
+                m.NoReduce(float(len(specs))),
+            ),
+        ]
+
+
+# TODO(async-rl): move the image path (`_pack_image_inputs`, the `images` branches) into a
+#   `MicrobatchPacker` subclass for images, which `TrainingBatchBuilder.Config.microbatch_packer`
+#   selects.
+class MicrobatchPacker(Configurable):
+    """Pack training samples into one DP rank's fixed-size `TrainingMicrobatch`.
+
+    The bytes half of batching: the training batch builder plans which samples share a microbatch
+    from their specs (`TrainingBatchPlan`), and each trainer DP replica's leader packs each
+    microbatch of its column here from the built samples (`MicrobatchGroupPrefetcher`).
+
+    Example:
+        packer = MicrobatchPacker.Config().build(
+            num_tokens_per_microbatch_per_dp_rank=8,
+            max_context_length=8,
+            pad_id=0,
+            temperature=1.0,
+            num_topk_logprobs=0,
+            replays_kept_sets=False,
+            vision_processor=None,
+        )
+        packer.pack([sample_a, sample_b]).input  # [8]: both samples, then padding
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Configurable.Config):
+        per_sample_pad_multiple: int = 1
+        """Pad each sample to this multiple after shifting labels, before packing.
+        1 leaves lengths unchanged. Used by flex attention in batch-invariant mode
+        so that block boundaries align regardless of batch composition."""
+        num_mtp_layers: int = 0
+        """Model-derived MTP depth used while preparing token counts."""
+
+
+        def __post_init__(self) -> None:
+            if self.num_mtp_layers < 0:
+                raise ValueError("num_mtp_layers must be non-negative")
+            if self.per_sample_pad_multiple < 1:
+                raise ValueError("per_sample_pad_multiple must be positive")
+
+    def __init__(
+        self,
+        config: Config,
+        *,
+        num_tokens_per_microbatch_per_dp_rank: int,
+        max_context_length: int,
+        pad_id: int,
+        temperature: float,
+        num_topk_logprobs: int,
+        replays_kept_sets: bool,
+        vision_processor: VisionProcessor.Config | None,
+        build_mrope_positions: bool = False,
+    ) -> None:
+        """``build_mrope_positions``: give microbatches with images 3D M-RoPE positions
+        (``mrope_positions``), for a trainer model whose image tokens take them
+        (`MultimodalModel.Config.uses_mrope_positions`); the trainer sets it."""
+        self._num_tokens_per_microbatch = num_tokens_per_microbatch_per_dp_rank
+        self._max_context_length = max_context_length
+        self._pad_id = pad_id
+        self._temperature = temperature
+        self._per_sample_pad_multiple = config.per_sample_pad_multiple
+        self._num_mtp_layers = config.num_mtp_layers
+        self._num_topk_logprobs = num_topk_logprobs
+        self._replays_kept_sets = replays_kept_sets
+        self._build_mrope_positions = build_mrope_positions
+        self._vision_processor = (
+            None if vision_processor is None else vision_processor.build()
+        )
+
+    def pack_planned(
         self,
         specs: list[TrainingSampleSpec],
         training_samples: list[TrainingSample],
     ) -> TrainingMicrobatch:
-        """`_pack_training_samples(training_samples)` for a microbatch planned from `specs` (the
-        samples' specs, in the same order), checking the samples against them.
+        """`pack(training_samples)` for a microbatch the training batch builder planned from
+        `specs` (the samples' specs, in the same order), checking the samples against them.
 
         The step's global token counts are the specs' counts summed, and the loss is divided by
         them, so a sample that disagrees with its spec would silently rescale the loss.
@@ -1031,7 +1018,7 @@ class TrainingBatchBuilder(Configurable):
                     f"Sample {spec.rollout_id} has {len(training_sample.token_ids)} tokens, but "
                     f"its spec has {spec.num_tokens}: {disagreement}"
                 )
-        microbatch = self._pack_training_samples(training_samples)
+        microbatch = self.pack(training_samples)
         num_depths = self._num_mtp_layers + 1
         expected_loss_token_counts = [
             sum(spec.loss_token_counts[depth] for spec in specs)
@@ -1055,12 +1042,7 @@ class TrainingBatchBuilder(Configurable):
             )
         return microbatch
 
-    # TODO(async-rl): make packing pluggable -- a `Packer` protocol on `TrainingBatchBuilder.Config` (e.g. `TextPacker`)
-    #   so callers swap logic per modality, and move the image path (`_pack_image_inputs`, the
-    #   `images` branches) into an image packer.
-    def _pack_training_samples(
-        self, training_samples: list[TrainingSample]
-    ) -> TrainingMicrobatch:
+    def pack(self, training_samples: list[TrainingSample]) -> TrainingMicrobatch:
         """Concatenate samples into one fixed-size local microbatch.
 
         - Labels and logits are shifted
@@ -1073,7 +1055,7 @@ class TrainingBatchBuilder(Configurable):
             labels    = [11, 12, 21, 22, 0, 0, 0, 0]
             positions = [ 0,  1,  0,  1, 0, 1, 2, 3]
         """
-        pad_values = {**_PAD_VALUES, "input_ids": self.pad_id, "labels": self.pad_id}
+        pad_values = {**_PAD_VALUES, "input_ids": self._pad_id, "labels": self._pad_id}
         packed_fields: dict[str, list[np.ndarray]] = {
             key: [] for key in (*pad_values, "positions", "padding_mask")
         }
@@ -1100,7 +1082,7 @@ class TrainingBatchBuilder(Configurable):
         packed = pack_microbatch_fields(
             packed_fields,
             num_tokens=self._num_tokens_per_microbatch,
-            max_context_length=self.seq_len,
+            max_context_length=self._max_context_length,
             fill_values=pad_values,
             dtypes=_DTYPES,
             pin_memory=False,
@@ -1121,7 +1103,7 @@ class TrainingBatchBuilder(Configurable):
                 )
                 if num_rows != num_loss_tokens:
                     # TODO: drop only this rollout (a TrainingSampleBuilder drop reason) instead: this
-                    # raise escapes `add_group` and ends the run. Not done yet: a mismatch means a
+                    # raise escapes `pack_planned` and ends the run. Not done yet: a mismatch means a
                     # generator or Verifiers bug, and none is known.
                     raise ValueError(
                         f"{training_sample.rollout_id.to_string()} has {num_rows} top-k rows "
@@ -1156,7 +1138,7 @@ class TrainingBatchBuilder(Configurable):
         model_kwargs = {}
         vision_processor = None
         if any(sample.images for sample in training_samples):
-            # The controller gives the training batch builder the renderer's vision processor.
+            # The controller gives the packer the renderer's vision processor.
             assert self._vision_processor is not None
             model_kwargs = self._pack_image_inputs(
                 training_samples,
@@ -1197,11 +1179,11 @@ class TrainingBatchBuilder(Configurable):
         grid, each placeholder token's row in the image embeddings (-1 for text), and with
         `build_mrope_positions` 3D M-RoPE positions.
 
-        The samples of a GRPO group show the same images. The training batch builder dedups them in
-        two steps: it packs a group's samples into the same microbatch (step 1), then ships and
-        encodes each distinct image of a microbatch once (step 2, here). Example: one step of 2
-        groups x 2 samples on 2 DP ranks, image k in group g0 and image m in group g1, each
-        placeholder token drawn as its image's letter:
+        The samples of a GRPO group show the same images. They are deduped in two steps: the
+        training batch builder plans a group's samples into the same microbatch (step 1), then the
+        packer ships and the trainer encodes each distinct image of a microbatch once (step 2,
+        here). Example: one step of 2 groups x 2 samples on 2 DP ranks, image k in group g0 and
+        image m in group g1, each placeholder token drawn as its image's letter:
 
             samples       a0: t k k k t t     a1: t k k k t t t      (group g0)
                           b0: t m m t t       b1: t m m t t t        (group g1)
@@ -1306,70 +1288,6 @@ class TrainingBatchBuilder(Configurable):
         if mrope_positions is not None:
             image_inputs["mrope_positions"] = mrope_positions
         return image_inputs
-
-    def _padding_fraction(
-        self,
-        *,
-        num_microbatches: int,
-        specs: list[TrainingSampleSpec],
-    ) -> float:
-        num_tokens_per_rank = self._num_tokens_per_microbatch
-        total_slots = num_microbatches * self._dp_degree * num_tokens_per_rank
-        num_real_tokens = sum(spec.num_tokens - 1 for spec in specs)
-        return (total_slots - num_real_tokens) / total_slots
-
-    def _packing_metrics(
-        self,
-        assignments: list[list[list[TrainingSampleSpec]]],
-        specs: list[TrainingSampleSpec],
-        num_rollout_groups: int,
-        num_metric_only_groups: int,
-    ) -> list[m.Metric]:
-        """Per-training-batch packing + count metrics. (policy age is logged at trainer consume time.)"""
-        padding_frac = self._padding_fraction(
-            num_microbatches=len(assignments),
-            specs=specs,
-        )
-        image_metrics = []
-        if self._vision_processor is not None:
-            # Images the trainer encodes (once per microbatch) vs images the samples show.
-            num_encoded_images = sum(
-                len({image.hash_value for spec in bin_ for image in spec.images})
-                for row in assignments
-                for bin_ in row
-            )
-            image_metrics = [
-                m.Metric(
-                    "train_batch/num_sample_images",
-                    m.NoReduce(float(sum(len(spec.images) for spec in specs))),
-                ),
-                m.Metric(
-                    "train_batch/num_encoded_images",
-                    m.NoReduce(float(num_encoded_images)),
-                ),
-            ]
-        return [
-            *image_metrics,
-            m.Metric(
-                "train_batch/padding_frac",
-                m.NoReduce(padding_frac),
-            ),
-            m.Metric(
-                "train_batch/num_microbatches",
-                m.NoReduce(float(len(assignments))),
-            ),
-            m.Metric(
-                "train_batch/num_rollout_groups", m.NoReduce(float(num_rollout_groups))
-            ),
-            m.Metric(
-                "train_batch/num_metric_only_groups",
-                m.NoReduce(float(num_metric_only_groups)),
-            ),
-            m.Metric(
-                "train_batch/num_training_samples",
-                m.NoReduce(float(len(specs))),
-            ),
-        ]
 
 
 def _check_kept_sets(training_sample: TrainingSample) -> None:
