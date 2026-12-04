@@ -72,13 +72,16 @@ class VLLMCudaGraphConfig:
         max_model_len: int,
         expert_sequence_parallel_size: int,
         max_num_batched_tokens: int | None = None,
+        num_speculative_tokens: int,
     ) -> CompilationConfig:
         """Build a vLLM ``CompilationConfig`` for the generator.
 
         When ``capture_sizes`` is set, those exact sizes are captured. Otherwise
         sizes come from ``_default_capture_sizes``, whose largest size is the cap.
-        The cap is ``max_num_seqs`` for ``FULL_DECODE_ONLY`` (decode batch ==
-        num_seqs). ``FULL`` also graphs prefill, whose per-step token count is
+        The cap is the largest decode step for ``FULL_DECODE_ONLY``: ``max_num_seqs``
+        tokens, or ``max_num_seqs * (1 + k)`` when each sequence verifies
+        k = ``num_speculative_tokens`` drafts. vLLM captures a decode graph of n requests
+        only if its n * (1 + k) tokens fit the largest size. ``FULL`` also graphs prefill, whose per-step token count is
         bounded by ``max_num_batched_tokens`` (the configured value, else
         ``_DEFAULT_MAX_NUM_BATCHED_TOKENS``), so the cap extends to it -- otherwise
         prefill chunks larger than the cap fall back to eager. A step holds at most
@@ -118,7 +121,8 @@ class VLLMCudaGraphConfig:
             _max_cuda_graph_capture_size = max_num_batched_tokens
         else:
             _max_cuda_graph_capture_size = _DEFAULT_MAX_NUM_BATCHED_TOKENS
-        cap = max_num_seqs
+        # Tokens in a full decode step: one per sequence, 1 + k when verifying k drafts.
+        cap = max_num_seqs * (1 + num_speculative_tokens)
         max_step_tokens = max_num_seqs * max_model_len
         if self.mode == "FULL":
             cap = min(max(cap, _max_cuda_graph_capture_size), max_step_tokens)

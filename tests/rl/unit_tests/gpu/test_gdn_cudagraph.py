@@ -46,9 +46,13 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires 
 
 
 @pytest.mark.parametrize(
-    "batch_invariant", [False, True], ids=["regular", "batch-invariant"]
+    "batch_invariant, num_speculative_tokens",
+    [(False, 0), (True, 0), (False, 3)],
+    ids=["regular", "batch-invariant", "drafts"],
 )
-def test_gdn_full_runner_matches_eager(tmp_path: Path, batch_invariant: bool) -> None:
+def test_gdn_full_runner_matches_eager(
+    tmp_path: Path, batch_invariant: bool, num_speculative_tokens: int
+) -> None:
     model = os.environ.get(MODEL_ENV)
     if not model:
         pytest.skip(f"set {MODEL_ENV} to a local Qwen3.5-0.8B checkpoint")
@@ -76,6 +80,7 @@ def test_gdn_full_runner_matches_eager(tmp_path: Path, batch_invariant: bool) ->
             mode,
             str(output),
             str(int(batch_invariant)),
+            str(num_speculative_tokens),
         ]
         log_path = output.with_suffix(".log")
         with log_path.open("w") as log:
@@ -99,6 +104,8 @@ def test_gdn_full_runner_matches_eager(tmp_path: Path, batch_invariant: bool) ->
     assert [False, "PACKED"] in eager["recurrent_calls"]
     assert [True, "PACKED"] in full["recurrent_calls"]
     assert eager["outputs"].keys() == full["outputs"].keys()
+    # Bitwise, drafts included: M-invariant GEMMs (run_engine) keep FULL's padding from changing
+    # real rows, so the target and the drafter match eager, and so do the accepted drafts.
     mismatches = {}
     for request_id, eager_output in eager["outputs"].items():
         full_output = full["outputs"][request_id]
@@ -135,8 +142,9 @@ def test_gdn_full_runner_matches_eager(tmp_path: Path, batch_invariant: bool) ->
         step for step in decode_only["dispatch"] if step["mode"] == "FULL"
     ]
     assert decode_replays
+    decode_path = "VERIFY" if num_speculative_tokens else "SINGLE_TOKEN"
     assert all(
-        step["uniform"] and step["path"] == "SINGLE_TOKEN" for step in decode_replays
+        step["uniform"] and step["path"] == decode_path for step in decode_replays
     )
     assert any(
         step["kind"] == "mixed" and step["mode"] == "NONE"
@@ -144,13 +152,22 @@ def test_gdn_full_runner_matches_eager(tmp_path: Path, batch_invariant: bool) ->
     )
     assert all(step["mode"] == "NONE" for step in eager["dispatch"])
     replayed = [step for step in full["dispatch"] if step["mode"] == "FULL"]
-    # The builder follows the replayed graph: packed for a mixed graph wider than 1 token.
-    assert all(
-        (step["path"] == "PACKED") == (not step["uniform"] and step["num_tokens"] > 1)
-        for step in replayed
-    )
+    if num_speculative_tokens:
+        # With drafts the path follows the rows: any step with a prefill row is packed.
+        assert all(
+            (step["path"] == "PACKED") == (step["kind"] != "verify")
+            for step in replayed
+        )
+        assert all(step["path"] == "VERIFY" for step in replayed if step["uniform"])
+    else:
+        # The builder follows the replayed graph: packed for a mixed graph wider than 1 token.
+        assert all(
+            (step["path"] == "PACKED")
+            == (not step["uniform"] and step["num_tokens"] > 1)
+            for step in replayed
+        )
     kinds = {step["kind"] for step in replayed}
-    if kinds != {"prefill", "mixed", "decode"}:
+    if kinds != {"prefill", "mixed", "verify" if num_speculative_tokens else "decode"}:
         dispatch_summary = [
             (step["kind"], step["mode"], step["actual"], step["num_tokens"])
             for step in full["dispatch"]
@@ -165,6 +182,14 @@ def test_gdn_full_runner_matches_eager(tmp_path: Path, batch_invariant: bool) ->
         step["mode"] == "NONE" and step["actual"] > 128 for step in full["dispatch"]
     )
     assert len({tuple(step["slots"]) for step in replayed}) > 1
+    if num_speculative_tokens:
+        # A verify row resumed after accepting drafts, so it read its state past slot 0.
+        assert any(
+            max(step["accepted"]) > 1 for step in replayed if step["path"] == "VERIFY"
+        )
+        # Start-up captured the drafter's graphs, so draft steps replay them.
+        assert full["num_drafter_graphs"] > 0
+        return
     single_token = [step for step in replayed if step["path"] == "SINGLE_TOKEN"]
     # A fresh 1-token prompt alone replays the 1-token mixed graph.
     assert any(step["initial"] == [False] for step in single_token)
@@ -299,7 +324,9 @@ def test_single_token_reused_state_capture(monkeypatch, batch_invariant: bool) -
                 assert torch.equal(actual[:, -128:], untouched[:, -128:])
 
 
-def run_engine(mode: str, output: Path, batch_invariant: bool) -> None:
+def run_engine(
+    mode: str, output: Path, batch_invariant: bool, num_speculative_tokens: int
+) -> None:
     assert int(os.environ["WORLD_SIZE"]) == 1
     # Eager runs the real token count, while FULL replay pads it up to a capture
     # size (e.g. 88 -> 128). cuBLAS may choose a different GEMM kernel for the
@@ -315,6 +342,7 @@ def run_engine(mode: str, output: Path, batch_invariant: bool) -> None:
         torch.backends.cudnn.benchmark = False
         os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
     torch.manual_seed(42)
+    drafts = num_speculative_tokens > 0
     recurrent_calls = []
     kernel_name = "recurrent_gdn" if batch_invariant else "paged_chunk_gdn"
     original_recurrent = getattr(paged_gdn, kernel_name)
@@ -355,6 +383,16 @@ def run_engine(mode: str, output: Path, batch_invariant: bool) -> None:
             tensor_parallel_size=1,
             enforce_eager=mode == "eager",
             attention_config={"backend": "CUSTOM"},
+            # Qwen3.5-0.8B's checkpoint has one MTP layer.
+            speculative_config=(
+                {
+                    "method": registry.TORCHTITAN_MTP_METHOD,
+                    "num_speculative_tokens": num_speculative_tokens,
+                    "attention_backend": "CUSTOM",
+                }
+                if drafts
+                else None
+            ),
             compilation_config={
                 "mode": 0,
                 "cudagraph_mode": {
@@ -370,9 +408,11 @@ def run_engine(mode: str, output: Path, batch_invariant: bool) -> None:
             max_num_seqs=4,
             max_num_batched_tokens=256,
             # PyTorch's FA2 paged-KV kernel on A10G requires 256-token pages.
-            # Preserve 32 blocks so all four sequences can run concurrently.
+            # Room for all four sequences at once. Without drafts: 1 KV block + 1 state block in each
+            # of the 3 GDN groups, 4 x 4 = 16 of 32. With 3 drafts, 1 + 3 state blocks per group:
+            # 4 x 13 = 52, plus the null block, of 64.
             block_size=256,
-            num_gpu_blocks_override=32,
+            num_gpu_blocks_override=64 if drafts else 32,
             gpu_memory_utilization=0.25,
             enable_chunked_prefill=True,
             enable_prefix_caching=False,
@@ -386,6 +426,7 @@ def run_engine(mode: str, output: Path, batch_invariant: bool) -> None:
         "states": [],
         "dispatch": [],
         "recurrent_calls": recurrent_calls,
+        "num_drafter_graphs": 0,
     }
 
     def instrument(worker):
@@ -401,6 +442,16 @@ def run_engine(mode: str, output: Path, batch_invariant: bool) -> None:
             for layer in layers.values():
                 for state in layer.kv_cache:
                     state.zero_()
+        if drafts:
+            result["num_drafter_graphs"] = len(
+                runner.speculator.decode_cudagraph_manager.graphs
+            )
+            draft, target = runner.speculator.model, runner.model.model
+            assert (
+                draft.model.embed_tokens.weight.data_ptr()
+                == target.tok_embeddings.weight.data_ptr()
+            )
+            assert draft.lm_head.weight.data_ptr() == target.lm_head.weight.data_ptr()
         # A step calls prepare_attn, then runs eagerly or replays one FULL graph.
         step = {}
         prepare_attn = runner.model_state.prepare_attn
@@ -408,6 +459,7 @@ def run_engine(mode: str, output: Path, batch_invariant: bool) -> None:
         def record_prepare_attn(input_batch, cudagraph_mode, *args, **kwargs):
             metadata = prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
             step.update(
+                offsets=input_batch.query_start_loc_np.tolist(),
                 requests=list(input_batch.req_ids),
                 mode=cudagraph_mode.name,
                 metadata=metadata,
@@ -433,9 +485,12 @@ def run_engine(mode: str, output: Path, batch_invariant: bool) -> None:
                 return value
             requests, metadata = step["requests"], step["metadata"]
             first = metadata[next(iter(layers))]
-            offsets = first.non_spec_query_start_loc.cpu().tolist()[: len(requests) + 1]
-            prefills = [end - start > 1 for start, end in zip(offsets, offsets[1:])]
-            kind = "prefill" if all(prefills) else "decode"
+            offsets = step["offsets"][: len(requests) + 1]
+            if drafts:
+                prefills = (first.prefill_state_indices[: len(requests)] > 0).tolist()
+            else:
+                prefills = [end - start > 1 for start, end in zip(offsets, offsets[1:])]
+            kind = "prefill" if all(prefills) else ("verify" if drafts else "decode")
             if any(prefills) and not all(prefills):
                 kind = "mixed"
             assert step["mode"] in ("NONE", "FULL")
@@ -447,12 +502,24 @@ def run_engine(mode: str, output: Path, batch_invariant: bool) -> None:
                 num_tokens = graph.num_tokens
             hashes = {}
             for name, layer in layers.items():
-                slots = (
-                    metadata[name]
-                    .non_spec_state_indices_tensor.cpu()
-                    .tolist()[: len(requests)]
-                )
-                assert all(slot > 0 for slot in slots)
+                if drafts:
+                    # Verify-kernel rows hold 1 + k slots, prefill-kernel rows one.
+                    row_slots = torch.cat(
+                        [
+                            metadata[name].spec_state_indices_tensor[: len(requests)],
+                            metadata[name].prefill_state_indices[: len(requests), None],
+                        ],
+                        dim=1,
+                    ).cpu()
+                    assert (row_slots > 0).any(dim=1).all()
+                    slots = row_slots[row_slots > 0].tolist()
+                else:
+                    slots = (
+                        metadata[name]
+                        .non_spec_state_indices_tensor.cpu()
+                        .tolist()[: len(requests)]
+                    )
+                    assert all(slot > 0 for slot in slots)
                 hashes[name] = []
                 for state in layer.kv_cache:
                     raw = state[slots].view(torch.uint8).cpu().numpy().tobytes()
@@ -468,6 +535,11 @@ def run_engine(mode: str, output: Path, batch_invariant: bool) -> None:
                     actual=offsets[-1],
                     path=first.execution_path.name,
                     initial=first.has_initial_state.cpu().tolist()[: len(requests)],
+                    accepted=(
+                        first.num_accepted_tokens.cpu().tolist()[: len(requests)]
+                        if drafts
+                        else []
+                    ),
                 )
             )
             return value
@@ -481,9 +553,13 @@ def run_engine(mode: str, output: Path, batch_invariant: bool) -> None:
     base = engine.renderer.tokenizer.encode(
         "Explain physics.", add_special_tokens=False
     )
-    for wave, (lengths, initial_count) in enumerate(
-        (([11, 17, 23, 37], 4), ([129], 1), ([9, 13, 29, 41], 3), ([1], 1), ([1, 1], 1))
-    ):
+    # Then fresh 1-token prompts: one alone, then one that arrives while another runs. With drafts,
+    # vLLM pads that second one with placeholder drafts, which GDN can't run (VLLMEngine.add_requests
+    # rejects 1-token prompts with drafts; this test drives vLLM's LLMEngine directly).
+    waves = [([11, 17, 23, 37], 4), ([129], 1), ([9, 13, 29, 41], 3), ([1], 1)]
+    if not drafts:
+        waves.append(([1, 1], 1))
+    for wave, (lengths, initial_count) in enumerate(waves):
         prompts = engine.renderer.render_cmpl(
             [{"prompt_token_ids": (base * length)[:length]} for length in lengths]
         )
@@ -501,11 +577,11 @@ def run_engine(mode: str, output: Path, batch_invariant: bool) -> None:
                     assert completion.logprobs is not None
                     result["outputs"][request.request_id] = asdict(completion)
             step += 1
-    assert len(result["outputs"]) == 12
+    assert len(result["outputs"]) == sum(len(lengths) for lengths, _ in waves)
     output.write_text(json.dumps(result, allow_nan=False))
     engine.model_executor.shutdown()
     torch.distributed.destroy_process_group()
 
 
 if __name__ == "__main__":
-    run_engine(sys.argv[1], Path(sys.argv[2]), bool(int(sys.argv[3])))
+    run_engine(sys.argv[1], Path(sys.argv[2]), bool(int(sys.argv[3])), int(sys.argv[4]))
