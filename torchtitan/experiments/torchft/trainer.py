@@ -88,7 +88,7 @@ class FaultTolerantTrainingEngine(TrainingEngine):
         )
         topology = dist_utils.init_distributed(
             config.comm,
-            enable_cpu_backend=config.parallelism.fsdp_enable_cpu_offloading,
+            enable_cpu_backend=config.parallelism.storage_sharding.enable_cpu_offloading,
             base_folder=self.output_dir,
             ranks=global_ranks,
             pipeline_parallel_degree=config.parallelism.pipeline_parallel_degree,
