@@ -54,7 +54,8 @@ class TestSparseIndexerTeacherBmm(unittest.TestCase):
         )
         lse = torch.randn(seq_len, num_heads, device="cuda", dtype=torch.float32) + 4.0
 
-        for dtype in (torch.bfloat16, torch.float16, torch.float32):
+        # The dtypes that take the bmm path.
+        for dtype in (torch.bfloat16, torch.float16):
             with self.subTest(dtype=dtype):
                 q = torch.randn(seq_len, num_heads, dim, device="cuda", dtype=dtype)
                 k = torch.randn(seq_len, dim, device="cuda", dtype=dtype)
