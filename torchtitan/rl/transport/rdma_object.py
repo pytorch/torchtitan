@@ -10,13 +10,15 @@ getting it in the message.
 
     rollout worker --Prompt--> generator rank 0  ==RDMA read==> rollout worker
                    (PromptImage.data: an RDMAObject per large image file)
+    rollout worker --RDMARolloutGroupRef--> trainer DP replica leader
+                                            ==RDMA read==> rollout worker (rollouts, image files)
 
 A service registers bytes as an `RDMAObject`, sends the object in a message, and the receiver
 reads it. It moves bytes with torch transport (`torch.distributed._transport`) and its "nixl"
 backend, so every owner and reader needs the `nixl` package (`scripts/install_rl_env.sh`).
 
-    keep_image_files, read_image_files (below)
-      -> RDMAObject: register, read, drop; per process, an owner transport with a pool of
+    keep_image_files, read_image_files (below), rollout groups (`rdma_rollout_group.py`)
+      -> RDMAObject: register / allocate, read, drop; per process, an owner transport with a pool of
          registered chunks and a reader transport
         -> torch transport: register_memory, to_remote_buffer, read_async
           -> backend: "nixl"
@@ -176,7 +178,8 @@ def _new_transport(**kwargs: Any) -> Transport:
         raise RDMAError(
             f"torch transport backend {_BACKEND!r} is unavailable on "
             f"{socket.gethostname()}: {type(error).__name__}: {error}. Install it "
-            "(scripts/install_rl_env.sh), or turn RDMA off (rdma_min_image_bytes None)."
+            "(scripts/install_rl_env.sh), or turn RDMA off (rdma_min_image_bytes and "
+            "rdma_min_group_bytes None)."
         ) from error
 
 
@@ -223,7 +226,7 @@ class RDMAObject:
 
     Example:
         rdma_file = RDMAObject.register(image.data)  # owner (a rollout worker)
-        data = await rdma_file.read()  # reader (generator rank 0): the bytes
+        data = await rdma_file.read()  # reader (generator rank 0): a memoryview it owns
         await rdma_file.drop()         # owner, after every reader has read it
     """
 
@@ -251,26 +254,32 @@ class RDMAObject:
         )
 
     @classmethod
-    def register(cls, data: bytes | bytearray) -> RDMAObject:
-        """`data`, copied into the owner pool."""
-        num_bytes = len(data)
+    def allocate(cls, num_bytes: int) -> tuple[np.ndarray, RDMAObject]:
+        """A writable uint8 array of `num_bytes` in the owner pool, and the object that reads it
+        once the caller has written it. For a value built in place, without `register`'s copy."""
         with _transports_lock:
             _, url, pool = _get_owner()
             chunk, offset = pool.allocate(num_bytes)
-        chunk.buffer.numpy()[offset : offset + num_bytes] = np.frombuffer(
-            data, dtype=np.uint8
-        )
-        return cls(
+        rdma_object = cls(
             url,
             socket.gethostname(),
             chunk.remote_buffer.slice(offset, num_bytes),
             num_bytes,
             registered=[(chunk, offset, num_bytes)],
         )
+        return chunk.buffer.numpy()[offset : offset + num_bytes], rdma_object
 
-    async def read(self) -> bytes:
+    @classmethod
+    def register(cls, data: bytes | bytearray) -> RDMAObject:
+        """`data`, copied into the owner pool."""
+        destination, rdma_object = cls.allocate(len(data))
+        destination[:] = np.frombuffer(data, dtype=np.uint8)
+        return rdma_object
+
+    async def read(self) -> memoryview:
         """Read the value from its owner into a buffer registered for this read alone, and return
-        a copy."""
+        that buffer, not a copy: copying cost more than reading (256 values of 1.1 MB on one host:
+        ~260 ms to read, ~190 ms more to copy)."""
         transport = _connected_reader(self)
         buffer = torch.empty(self.num_bytes, dtype=torch.uint8)
         memory = transport.register_memory(buffer)
@@ -283,7 +292,7 @@ class RDMAObject:
         except Exception as error:
             raise _read_error(self, error) from error
         transport.unregister_memory(memory)
-        return buffer.numpy().tobytes()
+        return memoryview(buffer.numpy())
 
     async def drop(self) -> None:
         """On the owner, after every reader has read it: its range goes back to the pool, still
@@ -349,7 +358,7 @@ async def read_image_files(prompt: Prompt) -> Prompt:
     return replace(
         prompt,
         images=tuple(
-            replace(image, data=next(files))
+            replace(image, data=bytes(next(files)))
             if isinstance(image.data, RDMAObject)
             else image
             for image in prompt.images

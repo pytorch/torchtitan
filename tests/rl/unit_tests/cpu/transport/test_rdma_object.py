@@ -17,6 +17,7 @@ import dataclasses
 import re
 import socket
 
+import numpy as np
 import pytest
 
 from monarch.actor import Actor, ActorError, endpoint, this_host
@@ -45,11 +46,20 @@ def test_a_value_reads_back_from_its_object_alone(monkeypatch) -> None:
     rdma_file = RDMAObject.register(data)
     read = asyncio.run(rdma_file.read())
 
-    assert read == data
+    assert bytes(read) == data and not read.readonly
     # Only the value's bytes are read, from the owner the object names.
     [remote] = transport.reads
     assert (remote.offset, remote.length) == (0, len(data))
     assert transport.connected_urls == [b"loopback"]
+
+
+def test_allocate_builds_a_value_in_place(monkeypatch) -> None:
+    use_loopback_rdma(monkeypatch)
+
+    destination, rdma_file = RDMAObject.allocate(5)
+    destination[:] = np.frombuffer(b"hello", dtype=np.uint8)
+
+    assert bytes(asyncio.run(rdma_file.read())) == b"hello"
 
 
 def test_a_dropped_value_returns_its_range_to_the_pool(monkeypatch) -> None:
@@ -63,7 +73,7 @@ def test_a_dropped_value_returns_its_range_to_the_pool(monkeypatch) -> None:
     second = RDMAObject.register(b"b" * 6000)
 
     assert second.registered[0][:2] == (chunk, offset)
-    assert asyncio.run(second.read()) == b"b" * 6000
+    assert bytes(asyncio.run(second.read())) == b"b" * 6000
     # Only the pool's chunk stays registered: the read registered a buffer for itself alone.
     assert list(transport.registered.values()) == [chunk.buffer]
 
@@ -77,7 +87,7 @@ def test_a_failed_read_keeps_its_buffer_registered(monkeypatch) -> None:
         asyncio.run(rdma_file.read())
     transport.fail_reads = False
 
-    assert asyncio.run(rdma_file.read()) == b"x" * 100
+    assert bytes(asyncio.run(rdma_file.read())) == b"x" * 100
     # The pool's chunk and the failed read's buffer; the good read unregistered its own.
     assert len(transport.registered) == 2
 

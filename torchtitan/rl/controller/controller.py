@@ -957,6 +957,13 @@ class Controller(Configurable):
                 )
             )
 
+        if config.rollouter.worker.rdma_min_group_bytes is not None:
+            logger.info(
+                "Rollout groups of >= %d bytes stay in the rollout workers as RDMA objects; "
+                "trainer DP replica leaders read them by RDMA",
+                config.rollouter.worker.rdma_min_group_bytes,
+            )
+
         if config.model_state_dict_transport is not None:
             with sl.log_trace_span("model_state_dict_transport_init"):
                 await actor_system.initialize_model_state_dict_transport(

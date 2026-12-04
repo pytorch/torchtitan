@@ -71,6 +71,7 @@ class _FixedGroupWorker(BaseRolloutWorker):
                 advantage=SimpleNamespace(build=lambda: None),
                 recorder=RolloutSampleRecorder.Config(),
                 rdma_min_image_bytes=None,
+                rdma_min_group_bytes=None,
             )
         )
         self._groups = iter(groups)
