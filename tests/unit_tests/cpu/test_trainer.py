@@ -23,11 +23,12 @@ from torchtitan.components.data.types import (
 )
 from torchtitan.components.optim import GradientClipper, Optim
 from torchtitan.distributed.accelerator_graph import wrap_with_accelerator_graph
-from torchtitan.distributed.storage import FullyShardConfig
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainingEngine
 from torchtitan.models.common.aux_loss import AuxLoss
+from torchtitan.observability.kernel_spans import KernelSpanRecorder
 from torchtitan.observability.metrics import compute_training_performance_metrics
-from torchtitan.observability.profiler import CuspyProfilerConfig, Profiler
+from torchtitan.observability.profiler import CuspyTraceProfiler, Profiler
 from torchtitan.observability.sdc_replayer import SDCReplayMismatch
 from torchtitan.trainer import Trainer
 from torchtitan.training_engine import (
@@ -446,8 +447,10 @@ def test_forward_backward_runs_whole_accumulation(
     )
     engine.config = SimpleNamespace(
         parallelism=SimpleNamespace(
-            fsdp_defer_gradient_reduction=False,
-            fsdp_reshard_after_forward="default",
+            storage_sharding=SimpleNamespace(
+                defer_gradient_reduction=False,
+                reshard_after_forward="default",
+            ),
         ),
         training=SimpleNamespace(
             disable_accelerator_graphs=True,
@@ -626,22 +629,19 @@ def test_accelerator_graph_wrapper_preserves_structured_args_and_kwargs():
     [
         (Profiler.Config(), None),
         (
-            Profiler.Config(enable_profiling=True, cuspy=CuspyProfilerConfig()),
+            Profiler.Config(trace=CuspyTraceProfiler.Config()),
             {"backend": "cupti", "key_by": "auto"},
         ),
         (
-            Profiler.Config(
-                enable_profiling=True,
-                cuspy=CuspyProfilerConfig(enable_event_node_ids=True),
-            ),
-            {"backend": "cupti", "key_by": "exec"},
+            Profiler.Config(trace=CuspyTraceProfiler.Config(record_py_stacks=True)),
+            {"backend": "cupti", "key_by": "auto", "record_py_stacks": True},
         ),
         (
             Profiler.Config(
-                enable_profiling=True,
-                cuspy=CuspyProfilerConfig(record_py_stacks=True),
+                trace=CuspyTraceProfiler.Config(record_py_stacks=True),
+                kernel_spans=KernelSpanRecorder.Config(),
             ),
-            {"backend": "cupti", "key_by": "auto", "record_py_stacks": True},
+            {"backend": "cupti", "key_by": "exec", "record_py_stacks": True},
         ),
     ],
 )
@@ -665,8 +665,10 @@ def test_training_engine_configures_gradient_accumulation_accelerator_graph(
                 ),
                 parallelism=SimpleNamespace(
                     enable_sequence_parallel=False,
-                    fsdp_defer_gradient_reduction=True,
-                    fsdp_reshard_after_forward="never",
+                    storage_sharding=SimpleNamespace(
+                        defer_gradient_reduction=True,
+                        reshard_after_forward="never",
+                    ),
                 ),
             ),
             parallelism_context=SimpleNamespace(pp_enabled=False),
@@ -725,7 +727,7 @@ def test_training_engine_replays_one_accelerator_graph_per_microbatch_group() ->
                     disable_accelerator_graphs=False,
                 ),
                 parallelism=SimpleNamespace(
-                    fsdp_defer_gradient_reduction=False,
+                    storage_sharding=SimpleNamespace(defer_gradient_reduction=False),
                 ),
             ),
             parallelism_context=SimpleNamespace(pp_enabled=False),
@@ -784,7 +786,7 @@ def test_training_engine_skips_gradient_accumulation_graph_when_unsupported() ->
                 ),
                 parallelism=SimpleNamespace(
                     enable_sequence_parallel=False,
-                    fsdp_defer_gradient_reduction=False,
+                    storage_sharding=SimpleNamespace(defer_gradient_reduction=False),
                 ),
             ),
             parallelism_context=SimpleNamespace(pp_enabled=False),
@@ -856,7 +858,7 @@ def test_optim_update_clips_before_parameter_update() -> None:
         pp_enabled=False,
         ep_enabled=False,
         get_optional_mesh=lambda name: None,
-        storage=FullyShardConfig(),
+        storage_sharding=FullyShardConfig(),
     )
     optim.parameters = []
     optim.optimizers = optimizers
@@ -867,7 +869,7 @@ def test_optim_update_clips_before_parameter_update() -> None:
         return torch.tensor(2.0)
 
     with patch(
-        "torchtitan.distributed.storage.FullyShardConfig.clip_grad_norm_",
+        "torchtitan.distributed.storage_sharding.fsdp.FullyShardConfig.clip_grad_norm_",
         side_effect=clip_grad_norm,
     ):
         grad_norm = optim._update(torch.tensor(1.0))
@@ -956,7 +958,10 @@ def no_registered_aux_losses():
 
 @pytest.mark.parametrize("failure_kind", ["none", "oom", "wrapped_oom"])
 def test_train_passes_failure_to_profiler_close(failure_kind: str) -> None:
-    """An OOM ending train() writes the exit memory snapshot; a normal exit does not."""
+    """train() passes the failure that ended it, or None, to the memory snapshot.
+
+    ``MemorySnapshotProfiler.close`` writes the exit snapshot only on an OOM.
+    """
     oom = torch.OutOfMemoryError("test OOM")
     failure = None
     if failure_kind == "oom":
@@ -966,8 +971,8 @@ def test_train_passes_failure_to_profiler_close(failure_kind: str) -> None:
         failure = RuntimeError("pipeline failure")
         failure.__cause__ = oom
     profiler = Profiler(Profiler.Config())
-    memory_profiler = MagicMock()
-    profiler.memory_profiler = memory_profiler
+    memory_snapshot = MagicMock()
+    profiler.memory_snapshot = memory_snapshot
     engine = SimpleNamespace(
         num_completed_steps=0,
         load_checkpoint=MagicMock(),
@@ -989,13 +994,13 @@ def test_train_passes_failure_to_profiler_close(failure_kind: str) -> None:
 
     if failure is None:
         with patch("torchtitan.trainer.torch.distributed.get_rank", return_value=1):
-            Trainer.train.__wrapped__(trainer)
-        memory_profiler.step.assert_not_called()
+            Trainer.train(trainer)
+        memory_snapshot.close.assert_called_once_with(None)
     else:
         with pytest.raises(type(failure)) as excinfo:
-            Trainer.train.__wrapped__(trainer)
+            Trainer.train(trainer)
         assert excinfo.value is failure
-        memory_profiler.step.assert_called_once_with(exit_ctx=True)
+        memory_snapshot.close.assert_called_once_with(failure)
 
 
 @pytest.fixture
@@ -1130,7 +1135,9 @@ def test_engine_prepares_pp_metadata_before_accelerator_graph(
             accelerator_graph_per_microbatch_group=per_group,
             preprocess_microbatch_groups_lazily=False,
         ),
-        parallelism=SimpleNamespace(fsdp_defer_gradient_reduction=False),
+        parallelism=SimpleNamespace(
+            storage_sharding=SimpleNamespace(defer_gradient_reduction=False)
+        ),
         debug=SimpleNamespace(spmd_typechecking=False),
     )
     engine.parallelism_context = SimpleNamespace(
@@ -1188,8 +1195,10 @@ def test_engine_replay_checks_whole_accumulation() -> None:
             num_tokens_per_microbatch_per_dp_rank=1,
         ),
         parallelism=SimpleNamespace(
-            fsdp_defer_gradient_reduction=False,
-            fsdp_reshard_after_forward="default",
+            storage_sharding=SimpleNamespace(
+                defer_gradient_reduction=False,
+                reshard_after_forward="default",
+            ),
         ),
     )
     engine.parallelism_context = SimpleNamespace(
@@ -1256,8 +1265,10 @@ def test_replay_failure_propagates_from_engine():
             disable_accelerator_graphs=True, preprocess_microbatch_groups_lazily=False
         ),
         parallelism=SimpleNamespace(
-            fsdp_defer_gradient_reduction=False,
-            fsdp_reshard_after_forward="default",
+            storage_sharding=SimpleNamespace(
+                defer_gradient_reduction=False,
+                reshard_after_forward="default",
+            ),
         ),
     )
     engine.parallelism_context = SimpleNamespace(dp_enabled=False, pp_enabled=False)
@@ -1429,8 +1440,10 @@ def test_accelerator_graph_accumulation_supports_eager_gradient_reduction() -> N
                 ),
                 sdc_replayer=None,
                 parallelism=SimpleNamespace(
-                    fsdp_defer_gradient_reduction=False,
-                    fsdp_reshard_after_forward="never",
+                    storage_sharding=SimpleNamespace(
+                        defer_gradient_reduction=False,
+                        reshard_after_forward="never",
+                    ),
                 ),
             ),
             model_parts=[],
@@ -1475,8 +1488,10 @@ def test_initialize_forward_backward_uses_eager_fsdp_reduction_config(
                     preprocess_microbatch_groups_lazily=lazily,
                 ),
                 parallelism=SimpleNamespace(
-                    fsdp_defer_gradient_reduction=configured_defer,
-                    fsdp_reshard_after_forward="default",
+                    storage_sharding=SimpleNamespace(
+                        defer_gradient_reduction=configured_defer,
+                        reshard_after_forward="default",
+                    ),
                 ),
                 sdc_replayer=None,
             ),

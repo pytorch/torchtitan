@@ -13,7 +13,6 @@ from datetime import timedelta
 from typing import Any
 
 import torch
-from torch.distributed.elastic.multiprocessing.errors import record
 
 from torchtitan.components.checkpointer import DATALOADER
 from torchtitan.components.data.loader import DataloaderExhaustedError
@@ -89,7 +88,7 @@ class FaultTolerantTrainingEngine(TrainingEngine):
         )
         topology = dist_utils.init_distributed(
             config.comm,
-            enable_cpu_backend=config.parallelism.fsdp_enable_cpu_offloading,
+            enable_cpu_backend=config.parallelism.storage_sharding.enable_cpu_offloading,
             base_folder=self.output_dir,
             ranks=global_ranks,
             pipeline_parallel_degree=config.parallelism.pipeline_parallel_degree,
@@ -168,7 +167,6 @@ class FaultTolerantTrainer(Configurable):
 
     engine: FaultTolerantTrainingEngine
 
-    @record
     def __init__(self, config: Config):
         self.config = config
         config.model = copy.deepcopy(config.model)
@@ -507,7 +505,6 @@ class FaultTolerantTrainer(Configurable):
             num_flops=mean_num_flops,
         )
 
-    @record
     def train(self):
         config = self.config
         engine = self.engine
