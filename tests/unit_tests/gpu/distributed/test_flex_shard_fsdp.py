@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""``parallelism.storage=FlexShardConfig()`` against FSDP2, bit for bit."""
+"""``parallelism.storage_sharding=FlexShardConfig()`` against FSDP2, bit for bit."""
 
 import os
 from itertools import product
@@ -34,10 +34,13 @@ from torchtitan.config import PrecisionConfig
 from torchtitan.config.configs import DebugConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import utils as dist_utils
-from torchtitan.distributed.flex_shard_backend import FlexShardConfig
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
-from torchtitan.distributed.storage import FullyShardConfig, StorageConfig
+from torchtitan.distributed.storage_sharding import (
+    FlexShardConfig,
+    FullyShardConfig,
+    StorageShardingConfig,
+)
 from torchtitan.models.common.param_init import skip_param_init
 from torchtitan.models.llama3 import build_model_config as build_llama3_config
 from torchtitan.models.qwen3 import build_model_config as build_qwen3_config
@@ -49,14 +52,14 @@ pytestmark = pytest.mark.multi_gpu
 _SEQ_LEN = 128
 
 
-def _use_storage(
+def _use_storage_sharding(
     parallelism: ParallelismConfig, parallelism_context: ParallelismContext
 ) -> None:
     # Both backends shard over one context's meshes: a second context would
     # build new ones, which FSDP2's mesh check rejects. So before each model
-    # shards or trains, the context takes its storage config, as from_config
-    # does.
-    parallelism_context.storage = parallelism.storage
+    # shards or trains, the context takes its storage sharding config, as
+    # from_config does.
+    parallelism_context.storage_sharding = parallelism.storage_sharding
 
 
 def _build_tied_llama3_config(flavor: str, **kwargs):
@@ -82,15 +85,13 @@ class TestFlexShardDecoder(DTensorTestBase):
         self,
         build_config,
         flavor: str,
-        storage: StorageConfig,
-        reshard_after_forward: str,
+        storage_sharding: StorageShardingConfig,
         parallelism_context: ParallelismContext,
     ):
         parallelism = ParallelismConfig(
             data_parallel_shard_degree=self.world_size,
             expert_parallel_degree=parallelism_context.ep,
-            storage=storage,
-            fsdp_reshard_after_forward=reshard_after_forward,
+            storage_sharding=storage_sharding,
         )
         model_config = build_config(
             flavor,
@@ -98,7 +99,7 @@ class TestFlexShardDecoder(DTensorTestBase):
             seq_len=_SEQ_LEN,
             attn_backend="flex",
         )
-        _use_storage(parallelism, parallelism_context)
+        _use_storage_sharding(parallelism, parallelism_context)
         with parallelism_context.activate_spmd(), torch.device("meta"):
             model = model_config.build()
         model = model.parallelize(
@@ -165,7 +166,7 @@ class TestFlexShardDecoder(DTensorTestBase):
         *,
         optim=None,
     ):
-        _use_storage(parallelism, parallelism_context)
+        _use_storage_sharding(parallelism, parallelism_context)
         gradient_clipper = GradientClipper.Config().build()
         if optim is None:
             optim = torch.optim.AdamW(model.parameters(), lr=1e-3, foreach=True)
@@ -174,7 +175,7 @@ class TestFlexShardDecoder(DTensorTestBase):
             loss_fn = ChunkedLossWrapper.Config().build()
             loss_fn.set_lm_head(
                 model.lm_head,
-                partial_backwards=parallelism_context.storage.partial_backwards(
+                partial_backwards=parallelism_context.storage_sharding.partial_backwards(
                     model, "lm_head"
                 ),
             )
@@ -266,15 +267,13 @@ class TestFlexShardDecoder(DTensorTestBase):
             fsdp2, *fsdp2_setup = self._build(
                 build_config,
                 flavor,
-                FullyShardConfig(),
-                reshard_after_forward,
+                FullyShardConfig(reshard_after_forward=reshard_after_forward),
                 parallelism_context,
             )
             flex, *flex_setup = self._build(
                 build_config,
                 flavor,
-                FlexShardConfig(),
-                reshard_after_forward,
+                FlexShardConfig(reshard_after_forward=reshard_after_forward),
                 parallelism_context,
             )
             for fqn, param in flex.named_parameters():
@@ -386,12 +385,11 @@ class TestFlexShardDecoder(DTensorTestBase):
             enable_sequence_parallel=False,
         )
 
-        def build(storage, folder, **config):
+        def build(storage_sharding, folder, **config):
             model, *setup = self._build(
                 build_qwen3_config,
                 "debugmodel_moe",
-                storage,
-                "default",
+                storage_sharding,
                 parallelism_context,
             )
             optimizers = OptimizersContainer(

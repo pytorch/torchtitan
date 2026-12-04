@@ -5,9 +5,6 @@
 # LICENSE file in the root directory of this source tree.
 
 import unittest
-from types import SimpleNamespace
-from typing import cast
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -23,7 +20,7 @@ from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import LoRATransform
 from torchtitan.distributed.fsdp import resolve_sparse_fsdp_mesh
 from torchtitan.distributed.parallelism_context import ParallelismContext
-from torchtitan.distributed.storage import FullyShardConfig
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.models.base.sharding import ShardingConfig
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE
@@ -130,29 +127,19 @@ def _fully_shard(
     model: torch.nn.Module,
     *,
     dp_mesh: DeviceMesh,
-    ep_degree: int = 1,
     edp_mesh: DeviceMesh | None = None,
 ) -> None:
-    """Shard ``model`` as ``FullyShardConfig`` does, over these meshes rather
-    than ones resolved from a ``ParallelismContext``."""
-    with (
-        patch(
-            "torchtitan.distributed.fsdp.resolve_fsdp_mesh",
-            return_value=(dp_mesh, None),
-        ),
-        patch(
-            "torchtitan.distributed.fsdp.resolve_sparse_fsdp_mesh",
-            return_value=(edp_mesh, None),
-        ),
-    ):
-        FullyShardConfig().apply_to_decoder(
-            model,  # pyrefly: ignore [bad-argument-type]
-            parallelism_context=cast(
-                ParallelismContext, SimpleNamespace(pp_enabled=False, ep=ep_degree)
-            ),
-            precision=PrecisionConfig(),
-            parallelism=ParallelismConfig(),
-        )
+    """Shard ``model`` with ``FullyShardConfig`` over these meshes, rather than
+    ones resolved from a ``ParallelismContext``."""
+    FullyShardConfig().apply_to_decoder(
+        model,  # pyrefly: ignore [bad-argument-type]
+        dp_mesh=dp_mesh,
+        dp_mesh_dims=None,
+        edp_mesh=edp_mesh,
+        edp_mesh_dims=None,
+        pp_enabled=False,
+        precision=PrecisionConfig(),
+    )
 
 
 class TestApplyFsdpMoESharding(DTensorTestBase):
@@ -198,7 +185,7 @@ class TestApplyFsdpMoESharding(DTensorTestBase):
         )
         model = _build_qwen3_moe_model(num_experts=4).to(self.device_type)
 
-        _fully_shard(model, dp_mesh=dp_mesh, ep_degree=2, edp_mesh=edp_mesh)
+        _fully_shard(model, dp_mesh=dp_mesh, edp_mesh=edp_mesh)
 
         self.assertEqual(_get_expert_shard_dims(model), (2, 1))
 
@@ -224,7 +211,7 @@ class TestApplyFsdpMoESharding(DTensorTestBase):
             self.device_type, (self.world_size,), mesh_dim_names=("dp_shard",)
         )
 
-        _fully_shard(model, dp_mesh=dp_mesh, ep_degree=2, edp_mesh=edp_mesh)
+        _fully_shard(model, dp_mesh=dp_mesh, edp_mesh=edp_mesh)
 
         for layer in model.layers.values():
             routed_experts = layer.feed_forward.routed_experts
@@ -272,8 +259,7 @@ class TestApplyFsdpMoESharding(DTensorTestBase):
                 model.init_states()
                 model._parallelize(parallelism_context)
 
-                FullyShardConfig().apply_to_decoder(
-                    model,
+                model._apply_fsdp(
                     parallelism_context=parallelism_context,
                     precision=PrecisionConfig(),
                     parallelism=ParallelismConfig(),
@@ -322,7 +308,8 @@ class TestApplyFsdpMoESharding(DTensorTestBase):
                     list(model.parameters()),
                     1.0,
                     foreach=None,
-                    parallelism_context=parallelism_context,
+                    edp_mesh=None,
+                    pp_mesh=None,
                 )
                 optimizer.step()
                 for layer in model.layers.values():
@@ -398,8 +385,7 @@ class TestSharedOuterLoRAExpertParallel(DTensorTestBase):
         model = config.build().to(self.device_type)
         model.init_states()
         model._parallelize(parallelism_context)
-        FullyShardConfig().apply_to_decoder(
-            model,
+        model._apply_fsdp(
             parallelism_context=parallelism_context,
             precision=PrecisionConfig(),
             parallelism=ParallelismConfig(),
@@ -443,7 +429,8 @@ class TestSharedOuterLoRAExpertParallel(DTensorTestBase):
             list(model.parameters()),
             1.0,
             foreach=None,
-            parallelism_context=parallelism_context,
+            edp_mesh=None,
+            pp_mesh=None,
         )
         optimizer.step()
 
@@ -542,8 +529,7 @@ class TestLinearStackingDistributed(DTensorTestBase):
         with torch.device("meta"):
             sharded = sharded_config.build()
         sharded._parallelize(parallelism_context)
-        FullyShardConfig().apply_to_decoder(
-            sharded,
+        sharded._apply_fsdp(
             parallelism_context=parallelism_context,
             precision=PrecisionConfig(),
             parallelism=ParallelismConfig(),

@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import contextlib
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -155,6 +156,15 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
 
         def __post_init__(self) -> None:
             if (
+                self.profiler.kernel_spans is not None
+                and self.training.disable_accelerator_graphs
+            ):
+                raise ValueError(
+                    "profiler.kernel_spans requires accelerator graphs: kernels "
+                    "are named from their CUDA graph nodes. Set "
+                    "training.disable_accelerator_graphs=False."
+                )
+            if (
                 self.debug.spmd_typechecking
                 and self.parallelism.pipeline_parallel_degree > 1
             ):
@@ -166,13 +176,28 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 )
 
             if (
-                self.parallelism.fsdp_enable_cpu_offloading
+                self.parallelism.storage_sharding.enable_cpu_offloading
                 and "dp_shard" not in self.debug.distinct_seed_mesh_axes
             ):
                 raise ValueError(
-                    "parallelism.fsdp_enable_cpu_offloading requires 'dp_shard' in "
-                    "debug.distinct_seed_mesh_axes; otherwise every FSDP shard "
-                    "is initialized with the same CPU RNG stream."
+                    "parallelism.storage_sharding.enable_cpu_offloading requires "
+                    "'dp_shard' in debug.distinct_seed_mesh_axes; otherwise every "
+                    "FSDP shard is initialized with the same CPU RNG stream."
+                )
+
+            if self.parallelism.storage_sharding.enable_cpu_offloading and (
+                self.parallelism.tensor_parallel_degree > 1
+                or self.parallelism.context_parallel_degree > 1
+            ):
+                # Init draws from per-rank CPU seeds, which differ only along
+                # distinct_seed_mesh_axes. TP and CP each hold both sharded and
+                # replicated params (MoE router gate is Replicate(tp); multimodal
+                # encoders are FSDP-sharded over dp_shard only, so Replicate(cp)),
+                # so no choice of distinct axes initializes both correctly.
+                raise ValueError(
+                    "parallelism.storage_sharding.enable_cpu_offloading does not "
+                    "support tensor_parallel_degree > 1 or context_parallel_degree > 1: "
+                    "TP and CP ranks would initialize identical parameter shards."
                 )
 
             if self.parallelism.num_pp_microbatches <= 0:
@@ -195,10 +220,10 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                     raise ValueError(
                         "Per-group accelerator graphs do not support SDC replay."
                     )
-                if self.parallelism.fsdp_defer_gradient_reduction:
+                if self.parallelism.storage_sharding.defer_gradient_reduction:
                     raise ValueError(
                         "Per-group accelerator graphs require "
-                        "parallelism.fsdp_defer_gradient_reduction=False."
+                        "parallelism.storage_sharding.defer_gradient_reduction=False."
                     )
             if self.training.preprocess_microbatch_groups_lazily:
                 if not self.training.disable_accelerator_graphs:
@@ -249,7 +274,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             # validate_model_training_config (config/validation.py), which
             # doesn't receive the checkpointer or optimizers, so its trainer
             # checks run here.
-            self.parallelism.storage.validate_trainer(
+            self.parallelism.storage_sharding.validate_trainer(
                 checkpointer=self.checkpointer,
                 optim=self.optim,
                 trainer=type(self)._owner,
@@ -337,7 +362,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         with sl.log_trace_span("torch_distributed_init"):
             topology = dist_utils.init_distributed(
                 config.comm,
-                enable_cpu_backend=config.parallelism.fsdp_enable_cpu_offloading,
+                enable_cpu_backend=config.parallelism.storage_sharding.enable_cpu_offloading,
                 base_folder=self.output_dir,
                 pipeline_parallel_degree=config.parallelism.pipeline_parallel_degree,
             )
@@ -393,7 +418,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         if create_seed_checkpoint:
             init_device = "cpu"
             buffer_device = None
-        elif self.config.parallelism.fsdp_enable_cpu_offloading:
+        elif self.config.parallelism.storage_sharding.enable_cpu_offloading:
             init_device = "cpu"
             buffer_device = torch.device(self.device.type)
         else:
@@ -460,10 +485,21 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             self.pp_has_first_stage = True
             self.pp_has_last_stage = True
 
+        # Under create_seed_checkpoint the params are plain tensors, not DTensors.
+        init_dtensor_params_on_cpu = (
+            self.config.parallelism.storage_sharding.enable_cpu_offloading
+            and not create_seed_checkpoint
+        )
         with self.parallelism_context.activate_spmd():
             for model_part in self.model_parts:
                 model_part.to_empty(device=init_device)
-                with torch.no_grad():
+                with torch.no_grad(), (
+                    dist_utils.dtensor_rng_tracker_off(
+                        self.parallelism_context.spmd_dense_mesh()
+                    )
+                    if init_dtensor_params_on_cpu
+                    else contextlib.nullcontext()
+                ):
                     model_part.init_weights(buffer_device=buffer_device)
                 model_part.train()
 
@@ -487,7 +523,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 partial_backwards=(
                     None
                     if create_seed_checkpoint
-                    else self.parallelism_context.storage.partial_backwards(
+                    else self.parallelism_context.storage_sharding.partial_backwards(
                         model, "lm_head"
                     )
                 ),
@@ -571,7 +607,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         eager_forward_backward_fn = partial(
             self._forward_backward_body,
             defer_fsdp_gradient_reduction=(
-                self.config.parallelism.fsdp_defer_gradient_reduction
+                self.config.parallelism.storage_sharding.defer_gradient_reduction
             ),
         )
         self._run_forward_backward = eager_forward_backward_fn

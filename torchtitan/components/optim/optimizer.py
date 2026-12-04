@@ -27,7 +27,9 @@ from torchtitan.distributed.flex_shard import (
     ComputeLayout,
     DistMuon as FlexShardDistMuon,
 )
-from torchtitan.distributed.flex_shard_backend import declare_optimizer_state_layouts
+from torchtitan.distributed.storage_sharding.flex_shard import (
+    declare_optimizer_state_layouts,
+)
 from torchtitan.distributed.utils import build_alternative_fsdp_mesh
 
 from .offloading import init_cpu_offloaded_moments

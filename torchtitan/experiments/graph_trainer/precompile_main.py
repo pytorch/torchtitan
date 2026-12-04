@@ -43,7 +43,7 @@ from torchtitan.experiments.graph_trainer.precompile import (
 from torchtitan.experiments.graph_trainer.storage import DiskStorageAdapter
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.decoder import Decoder
-from torchtitan.models.deepseek_v3.mtp import get_mtp_token_counts
+from torchtitan.models.common.mtp import get_mtp_token_counts
 from torchtitan.observability.logging import init_logger
 from torchtitan.tools import utils
 
@@ -114,6 +114,7 @@ def _common_setup(config):
         ep=parallelism.expert_parallel_degree,
         world_size=world_size,
         enable_sequence_parallel=parallelism.enable_sequence_parallel,
+        storage_sharding=parallelism.storage_sharding,
     )
     parallelism_context.build_mesh()
 
