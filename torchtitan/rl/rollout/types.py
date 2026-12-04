@@ -19,6 +19,7 @@ from torchtitan.rl.observability import metrics as m
 if TYPE_CHECKING:
     # Type-only: importing the generator module here would pull in vLLM at import time.
     from torchtitan.rl.generator.types import SamplingConfig
+    from torchtitan.rl.transport.rdma_object import RDMAObject
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -53,8 +54,19 @@ class PromptImage:
     grid_thw: tuple[int, int, int]
     """Raw patch grid ``(T, H, W)`` before spatial merging."""
 
-    data: bytes = field(repr=False, compare=False)
-    """The image file's bytes (JPEG, PNG, ...). Not compared: ``hash_value`` is their hash."""
+    data: bytes | RDMAObject = field(repr=False, compare=False)
+    """The image file's bytes (JPEG, PNG, ...). Not compared: ``hash_value`` is their hash.
+    From a rollout worker to generator rank 0, a file of at least
+    `BaseRolloutWorker.Config.rdma_min_image_bytes` is instead an `RDMAObject` that stays in
+    the rollout worker (`keep_image_files`); generator rank 0 reads it before generating
+    (`read_image_files`)."""
+
+    def file_bytes(self) -> bytes:
+        """`data` as bytes: every image past generator rank 0's read holds them."""
+        assert isinstance(
+            self.data, bytes
+        ), f"image {self.hash_value}: its file is still in the rollout worker"
+        return self.data
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -177,7 +189,8 @@ class GenerateFn(Protocol):
         """Run one generation.
 
         Args:
-            prompt: The prompt to generate from: its tokens and images.
+            prompt: The prompt to generate from: its tokens and images. Its large image files
+                may stay in the rollout worker (`PromptImage.data`); the generator reads them.
             request_id: Unique per call; identifies the exact turn (e.g. ".../turn=2") in logs.
             group_id: Rollout group this call belongs to. Calls of one group share a prefix
                 cache namespace, so siblings and later turns can reuse the group's KV.

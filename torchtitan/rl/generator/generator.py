@@ -42,6 +42,7 @@ from torchtitan.rl.transport.model_state_dict import (
     TensorShard,
     TrainerSource,
 )
+from torchtitan.rl.transport.rdma_object import read_image_files
 
 logger = logging.getLogger(__name__)
 
@@ -406,7 +407,8 @@ class Generator(Configurable):
 
         Args:
             prompt: One prompt: its tokens and images, with their files' bytes (the engine
-                preprocesses the images).
+                preprocesses the images). Files the rollout worker kept (`PromptImage.data`)
+                are read from it first.
             request_id: Unique id for this request, echoed on the `Completion`.
             group_id: Rollout group id. Requests of one group share a prefix cache
                 salt; `release_groups` drops it. Also sets the vLLM priority; see
@@ -430,14 +432,20 @@ class Generator(Configurable):
         assert (
             sampling.stop_token_ids is not None
         ), f"{request_id}: stop_token_ids must be set from the renderer"
+        # Before reading the kept image files, so the request's latency includes the read.
+        arrival_time = time.time()
         return await self._engine_loop.generate(
             EngineRequest(
                 request_id=request_id,
-                prompt=prompt,
+                # TODO: this reads every file the rollout worker kept, even when the engine's pixel
+                # cache already has the image (`VLLMEngine._preprocess_images` looks up
+                # `hash_value` first), and the engine loop still broadcasts the bytes to the
+                # other generator ranks. Read only on a cache miss.
+                prompt=await read_image_files(prompt),
                 sampling=sampling,
                 group_id=group_id,
                 routing_session_id=routing_session_id,
-                arrival_time=time.time(),
+                arrival_time=arrival_time,
             )
         )
 

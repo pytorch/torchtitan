@@ -1191,11 +1191,12 @@ class TrainingBatchBuilder(Configurable):
             # The image files, concatenated; `TrainingMicrobatch.preprocess_images` turns
             # them into pixel values on the trainer.
             "image_files": torch.frombuffer(
-                bytearray(b"".join(image.data for image in distinct_images)),
+                bytearray(b"".join(image.file_bytes() for image in distinct_images)),
                 dtype=torch.uint8,
             ),
             "image_file_sizes": torch.tensor(
-                [len(image.data) for image in distinct_images], dtype=torch.int64
+                [len(image.file_bytes()) for image in distinct_images],
+                dtype=torch.int64,
             ),
             "grid_thw": torch.tensor(
                 [image.grid_thw for image in distinct_images], dtype=torch.int64

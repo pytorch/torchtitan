@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from monarch.actor import ActorError
 from renderers import (
     ParsedResponse,
     PlaceholderRange,
@@ -34,6 +35,10 @@ from torchtitan.rl.rollout.rubric import RewardFn, Rubric, RubricOutput
 from torchtitan.rl.rollout.token_env import TokenEnv, TokenEnvOutput
 from torchtitan.rl.rollout.types import Completion
 from torchtitan.rl.trainer.training_sample_builder import TrainingSampleBuilder
+from torchtitan.rl.transport import rdma_object
+from torchtitan.rl.transport.rdma_object import rdma_error, RDMAError, read_image_files
+
+from tests.rl.unit_tests.cpu.transport.rdma_loopback import use_loopback_rdma
 
 
 class _Config:
@@ -142,6 +147,7 @@ def test_worker_executes_group_without_actor_mesh() -> None:
             message_env=_MessageEnvConfig(),
             token_env=token_env_config,
             advantage=_Config(_AdvantageEstimator()),
+            rdma_min_image_bytes=None,
         )
         worker = _CustomWorker(worker_config)
         released = []
@@ -302,6 +308,7 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
                 message_env=_MessageEnvConfig(),
                 token_env=_TokenEnvConfig(),
                 advantage=AdvantageEstimator.Config(),
+                rdma_min_image_bytes=None,
             )
         )
         await worker.setup_async(
@@ -330,6 +337,48 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
     assert [rollout.advantage for rollout in scored] == [-0.5, 0.5]
 
 
+def test_a_failed_rdma_read_ends_the_group_instead_of_one_rollout() -> None:
+    """Generator rank 0 failing to read a prompt's image files (an `RDMAError` inside the actor
+    error) would fail every later read too: `run_group` raises it, in its task group's
+    `ExceptionGroup`, with no rollout kept as `ERROR_INFRA`."""
+    error = RDMAError("could not read an RDMA object")
+
+    class _GenerateFnFailingRDMARead(_GenerateFn):
+        async def __call__(self, prompt, **kwargs) -> Completion:
+            raise ActorError(error)
+
+    async def release_session_fn(**kwargs) -> None:
+        pass
+
+    async def run() -> RolloutGroup:
+        worker = MessageEnvRolloutWorker(
+            SimpleNamespace(
+                rubric=Rubric.Config(reward_fns=[_RewardRolloutId.Config()]),
+                message_env=_MessageEnvConfig(),
+                token_env=_TokenEnvConfig(),
+                advantage=AdvantageEstimator.Config(),
+                rdma_min_image_bytes=None,
+            )
+        )
+        await worker.setup_async(
+            tokenizer_config=HuggingFaceTokenizer.Config(),
+            renderer_config=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
+            hf_assets_path="tests/assets/tokenizer",
+        )
+        return await worker.run_group(
+            generate_fn=_GenerateFnFailingRDMARead(),
+            release_session_fn=release_session_fn,
+            sample="sample",
+            group_id=7,
+            group_size=3,
+            sampling=SamplingConfig(),
+        )
+
+    with pytest.raises(ExceptionGroup) as raised:
+        asyncio.run(run())
+    assert rdma_error(raised.value) is error
+
+
 def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
     # TokenEnv returns each prompt as a delta. Delta prompts must pack into the same samples as full
     # prompts: a turn joins the last sample iff its prompt extends the previous turn's prompt + completion.
@@ -340,6 +389,7 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
             message_env=None,
             token_env=None,
             advantage=_Config(None),
+            rdma_min_image_bytes=None,
         )
     )
     builder = TrainingSampleBuilder.Config().build()
@@ -369,6 +419,7 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
                 generate_fn=generate_fn,
                 release_session_fn=release_session_fn,
                 env=env,
+                image_files={},
                 sampling=SamplingConfig(),
                 group_id=0,
                 rollout_id=rollout_id,
@@ -418,6 +469,7 @@ def test_rollout_sends_and_records_prompt_images() -> None:
             message_env=None,
             token_env=None,
             advantage=_Config(None),
+            rdma_min_image_bytes=None,
         )
     )
     generate_fn = _GenerateFn()
@@ -430,6 +482,7 @@ def test_rollout_sends_and_records_prompt_images() -> None:
             generate_fn=generate_fn,
             release_session_fn=release_session_fn,
             env=_ImageTokenEnv(),
+            image_files={},
             sampling=SamplingConfig(),
             group_id=0,
             rollout_id=0,
@@ -438,3 +491,97 @@ def test_rollout_sends_and_records_prompt_images() -> None:
     assert generate_fn.calls[0][0].images == (image,)
     assert rollout.turns[0].prompt_delta_images == (image,)
     assert rollout.turns[0].prompt_delta_image_placeholders == (placeholder,)
+
+
+def test_group_keeps_each_image_file_once_until_its_last_generate_call(
+    monkeypatch,
+) -> None:
+    image = PromptImage(
+        hash_value="img-a", source_path="a.png", grid_thw=(1, 4, 4), data=b"x" * 64
+    )
+    image_prompt = Prompt(
+        token_ids=[1, 9, 2],
+        images=(image,),
+        image_placeholders=(PlaceholderRange(offset=1, length=1),),
+    )
+
+    class _TwoTurnImageTokenEnv(_TokenEnv):
+        """Each sibling sends the image in two turns: init, then one ongoing step."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.num_steps = 0
+
+        async def init(self) -> TokenEnvOutput:
+            return TokenEnvOutput(
+                next_prompt=image_prompt, status=RolloutStatus.ONGOING
+            )
+
+        async def step(self, completion: Completion) -> TokenEnvOutput:
+            self.num_steps += 1
+            if self.num_steps == 2:
+                return await super().step(completion)
+            return TokenEnvOutput(
+                next_prompt=image_prompt, status=RolloutStatus.ONGOING
+            )
+
+    transport = use_loopback_rdma(monkeypatch)
+    token_env_config = SimpleNamespace(build=lambda **kwargs: _TwoTurnImageTokenEnv())
+    worker = MessageEnvRolloutWorker(
+        SimpleNamespace(
+            rubric=_Config(_Rubric()),
+            message_env=_MessageEnvConfig(),
+            token_env=token_env_config,
+            advantage=_Config(_AdvantageEstimator()),
+            rdma_min_image_bytes=64,
+        )
+    )
+    worker._renderer = None
+    read_prompts = []
+
+    async def generate_fn(prompt, **kwargs) -> Completion:
+        # The generator reads the file while the group runs.
+        read_prompts.append(await read_image_files(prompt))
+        return await _GenerateFn()(prompt, **kwargs)
+
+    async def release_session_fn(**kwargs) -> None:
+        pass
+
+    async def failing_generate_fn(prompt, **kwargs) -> Completion:
+        raise RDMAError("could not read an RDMA object")
+
+    async def run() -> RolloutGroup:
+        # setup_async is skipped (no renderer); it would start the process metrics.
+        worker.start_process_metrics()
+        group = await worker.run_group(
+            generate_fn=generate_fn,
+            release_session_fn=release_session_fn,
+            sample="sample",
+            group_id=0,
+            group_size=2,
+            sampling=SamplingConfig(),
+        )
+        # A failed read ends the run and keeps the group's file: generator rank 0 may still be
+        # reading it for a sibling the task group cancelled.
+        with pytest.raises(ExceptionGroup):
+            await worker.run_group(
+                generate_fn=failing_generate_fn,
+                release_session_fn=release_session_fn,
+                sample="sample",
+                group_id=1,
+                group_size=2,
+                sampling=SamplingConfig(),
+            )
+        return group
+
+    group = asyncio.run(run())
+
+    assert all(r.status == RolloutStatus.COMPLETED for r in group.rollouts)
+    # 2 siblings x 2 turns read one registered file, dropped after the group: its range is free
+    # again, and each read unregistered its own buffer.
+    assert [p.images[0].data for p in read_prompts] == [image.data] * 4
+    assert len({remote.key for remote in transport.reads}) == 1
+    [chunk] = rdma_object._owner[2]._chunks
+    assert list(transport.registered.values()) == [chunk.buffer]
+    # The first group's range was free again, and the failed group's file reuses it and stays.
+    assert chunk.free == [(64, chunk.buffer.numel() - 64)]

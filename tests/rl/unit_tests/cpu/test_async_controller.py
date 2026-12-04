@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import numpy as np
 import pytest
 import torch
+from monarch.actor import ActorError
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.controller.controller import Controller, ValidationConfig
 from torchtitan.rl.controller.metrics import (
@@ -45,6 +46,7 @@ from torchtitan.rl.trainer.training_sample_builder import (
     TrainingSample,
     TrainingSampleGroup,
 )
+from torchtitan.rl.transport.rdma_object import RDMAError
 
 
 def test_controller_config_maybe_log(tmp_path, caplog) -> None:
@@ -150,6 +152,43 @@ def test_rollout_loop_keeps_the_metrics_a_worker_sent_with_its_group() -> None:
 
     keys = m.MetricsProcessor._aggregate_metrics(finalized[0].metrics)
     assert keys["rollout_worker/event_loop_lag_ms/max"] == 5.0
+
+
+def test_rollout_loop_ends_the_run_on_a_failed_rdma_read() -> None:
+    """A failed RDMA read of a group's image files fails every later read too: the rollout loop
+    raises it instead of dropping the group as one failed group."""
+    work = SimpleNamespace(sample="prompt", group_id=7)
+    finalized: list[RolloutGroup] = []
+
+    async def run_group_rollouts(*, group_id: int, **kwargs) -> RolloutGroup:
+        # As the rollout worker actor's failure reaches the controller: Monarch's ActorError
+        # around run_group's task group around the rollout's RDMAError.
+        raise ActorError(ExceptionGroup("rollouts", [RDMAError("could not read")]))
+
+    async def claim_next():
+        return work
+
+    async def finalize_work(group: RolloutGroup) -> None:
+        finalized.append(group)
+
+    controller = object.__new__(Controller)
+    controller.config = SimpleNamespace(
+        async_loop=SimpleNamespace(num_samples_per_prompt=1)
+    )
+    controller._sampling = SamplingConfig()
+    controller._rollouter = SimpleNamespace(run_group_rollouts=run_group_rollouts)
+    controller.generator_router = SimpleNamespace(
+        release_groups=SimpleNamespace(call_one=AsyncMock())
+    )
+    group_buffer = SimpleNamespace(claim_next=claim_next, finalize_work=finalize_work)
+
+    with pytest.raises(RDMAError, match="could not read"):
+        asyncio.run(
+            controller._rollout_loop(
+                group_buffer=group_buffer, generate_fn=None, release_session_fn=None
+            )
+        )
+    assert finalized == []
 
 
 def _training_sample(*, group_id: int, rollout_id: int) -> TrainingSample:
