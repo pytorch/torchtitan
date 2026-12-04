@@ -47,6 +47,7 @@ def deepseek_v3_debugmodel_hybridep_fsdp4_ep2() -> Trainer.Config:
     config.activation_remat = DefaultActivationRematConfig(
         quantization=Float8Blockwise1x128Quantizer.Config(regions=["*"])
     )
+    _set_spmd_typechecking(config, typechecking=True)
     return config
 
 
@@ -223,7 +224,8 @@ def build_h100_tests_list() -> list[IntegrationTestDefinition]:
                 muse_spark_debugmodel_hybridep_fsdp2_tp2_ep2,
             ],
             test_descr="FSDP+HybridEP: DeepSeek V3 (FSDP4, EP2, FP8 activation "
-            "storage) and Muse Spark (FSDP2, TP2 with SP, EP2)",
+            "quantization, SPMD type checking) and Muse Spark (FSDP2, TP2 with "
+            "SP, EP2)",
             test_name="fsdp+hybridep",
             ngpu=4,
         ),
