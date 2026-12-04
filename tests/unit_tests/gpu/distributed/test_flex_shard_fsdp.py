@@ -177,7 +177,7 @@ class TestFlexShardDecoder(DTensorTestBase):
             loss_fn.set_lm_head(
                 model.lm_head,
                 partial_backwards=parallelism_context.storage_sharding.partial_backwards(
-                    model, "lm_head"
+                    model, module_fqn="lm_head"
                 ),
             )
             model._skip_lm_head = True
@@ -399,6 +399,10 @@ class TestFlexShardDecoder(DTensorTestBase):
                 ),
                 model_parts=[model],
             )
+            # As Optim does.
+            storage_sharding.declare_optimizer_state_layouts(
+                optimizers.optimizers, model_parts=[model]
+            )
             checkpointer = CheckpointManager(
                 CheckpointManager.Config(
                     folder=folder,
@@ -514,7 +518,7 @@ class TestFlexShardDecoder(DTensorTestBase):
             )
             with (
                 patch(
-                    "torchtitan.distributed.storage_sharding.flex_shard._HF_LOAD_GROUP_BYTES",
+                    "torchtitan.components.checkpointer.local_shards._HF_LOAD_GROUP_BYTES",
                     group_bytes,
                 )
                 if group_bytes is not None

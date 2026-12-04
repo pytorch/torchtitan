@@ -32,8 +32,8 @@ from torch.distributed.checkpoint.state_dict_saver import (
     AsyncCheckpointerType,
     AsyncSaveResponse,
 )
+from torchtitan.components.checkpointer.local_shards import load_hf_into_local_shards
 from torchtitan.config import TORCH_DTYPE_MAP
-from torchtitan.distributed.storage_sharding.flex_shard import load_hf_into_local_shards
 from torchtitan.observability import structured_logger as sl
 from torchtitan.tools import filesystem
 from torchtitan.tools.garbage_collector import GarbageCollector
@@ -389,13 +389,13 @@ class CheckpointManager(BaseCheckpointManager):
                 "trying to load checkpoint in HF safetensors format, "
                 "but sd_adapter is not provided."
             )
-            # FlexShard's local shards declare their layouts, and the adapters
-            # would take each for the whole tensor.
+            # Local shards that declare their layouts, e.g. FlexShard's: the
+            # adapters would take each for the whole tensor.
             if any(isinstance(v, CheckpointableTensor) for v in state_dict.values()):
                 load_hf_into_local_shards(
-                    self.sd_adapter,
                     state_dict,
-                    self.sd_adapter.get_hf_storage_reader(checkpoint_id),
+                    sd_adapter=self.sd_adapter,
+                    storage_reader=self.sd_adapter.get_hf_storage_reader(checkpoint_id),
                 )
                 states[MODEL].load_state_dict(state_dict)
                 return
