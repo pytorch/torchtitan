@@ -375,9 +375,8 @@ def _narrow_backward(
     return grad_input_TD, grad_weight_OD
 
 
-# dynamic=True: one graph per (number of pieces, dim, whether cols is a multiple of 16)
-# whatever the token count, plus one each for 0 and 1 tokens. When each (pieces, dim) sees one
-# alignment, that stays under Dynamo's recompile limit of 8 (fullgraph=True raises past it).
+# dynamic=True keeps graph count small: one graph per (num_pieces, dim, cols % 16 == 0)
+# across all token counts, plus 0- and 1-token shapes (stays under Dynamo's limit of 8).
 @local_compile("fp32_to_bf16_split", batch_invariant=True, dynamic=True)
 def _split_into_bf16_pieces(
     tensor: torch.Tensor, num_pieces: int, dim: int
@@ -401,12 +400,10 @@ def _split_into_bf16_pieces(
     bit for bit for |x| >= 2^-110. Rounding instead of truncating takes LM-head grad_weight error
     from 1.6e-5 to 8.4e-6 (GB300).
     """
-    # dynamic=True hides the column count from Inductor. This empty branch makes Dynamo guard on
-    # "cols is a multiple of 16", so Inductor keeps vector stores for the stacked pieces: 1.45x faster
-    # on an LM head (GB300). Other widths get a second graph at the old speed. The graph-count test
-    # fails if the branch is deleted.
-    # TODO: drop it once Inductor proves the alignment itself; pytorch/pytorch#203678 may do that.
-    # mark_dynamic(..., specialize_on=...) doesn't help: on torch 2.17.0.dev20261203 it keeps the slow kernel.
+    # Not dead code: with dynamic=True, Inductor cannot see that the last dim is a multiple of 16
+    # and falls back to slower scalar stores. Checking it here adds a Dynamo guard that restores
+    # vectorized stores (~1.45x faster; other widths compile a separate graph).
+    # TODO: remove once pytorch/pytorch#203678 lands.
     if tensor.shape[-1] % 16 == 0:
         pass
 
