@@ -30,6 +30,7 @@ from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.rollout import Prompt, PromptImage, RolloutGroup, RolloutStatus
 from torchtitan.rl.rollout.advantage import AdvantageEstimator
 from torchtitan.rl.rollout.message_env import MessageEnvInitOutput, MessageEnvStepOutput
+from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
 from torchtitan.rl.rollout.rollouter import MessageEnvRolloutWorker
 from torchtitan.rl.rollout.rubric import RewardFn, Rubric, RubricOutput
 from torchtitan.rl.rollout.token_env import TokenEnv, TokenEnvOutput
@@ -135,7 +136,7 @@ class _GenerateFn:
         )
 
 
-def test_worker_executes_group_without_actor_mesh() -> None:
+def test_worker_executes_group_without_actor_mesh(tmp_path) -> None:
     async def run() -> None:
         generate_fn = _GenerateFn()
         token_env_config = _TokenEnvConfig()
@@ -147,6 +148,7 @@ def test_worker_executes_group_without_actor_mesh() -> None:
             message_env=_MessageEnvConfig(),
             token_env=token_env_config,
             advantage=_Config(_AdvantageEstimator()),
+            recorder=RolloutSampleRecorder.Config(),
             rdma_min_image_bytes=None,
         )
         worker = _CustomWorker(worker_config)
@@ -159,6 +161,8 @@ def test_worker_executes_group_without_actor_mesh() -> None:
             tokenizer_config=HuggingFaceTokenizer.Config(),
             renderer_config=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
             hf_assets_path="tests/assets/tokenizer",
+            dump_dir=str(tmp_path),
+            worker_rank=0,
         )
         group = await worker.run_group(
             generate_fn=generate_fn,
@@ -285,7 +289,7 @@ class _RewardRolloutId(RewardFn):
     ],
 )
 def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
-    fails_in: str, errors: list[tuple[str, str]], caplog
+    fails_in: str, errors: list[tuple[str, str]], caplog, tmp_path
 ) -> None:
     class _GenerateFnFailingRolloutZero(_GenerateFn):
         async def __call__(self, prompt, **kwargs) -> Completion:
@@ -308,6 +312,7 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
                 message_env=_MessageEnvConfig(),
                 token_env=_TokenEnvConfig(),
                 advantage=AdvantageEstimator.Config(),
+                recorder=RolloutSampleRecorder.Config(),
                 rdma_min_image_bytes=None,
             )
         )
@@ -315,6 +320,8 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
             tokenizer_config=HuggingFaceTokenizer.Config(),
             renderer_config=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
             hf_assets_path="tests/assets/tokenizer",
+            dump_dir=str(tmp_path),
+            worker_rank=0,
         )
         return await worker.run_group(
             generate_fn=_GenerateFnFailingRolloutZero(),
@@ -337,7 +344,7 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
     assert [rollout.advantage for rollout in scored] == [-0.5, 0.5]
 
 
-def test_a_failed_rdma_read_ends_the_group_instead_of_one_rollout() -> None:
+def test_a_failed_rdma_read_ends_the_group_instead_of_one_rollout(tmp_path) -> None:
     """Generator rank 0 failing to read a prompt's image files (an `RDMAError` inside the actor
     error) would fail every later read too: `run_group` raises it, in its task group's
     `ExceptionGroup`, with no rollout kept as `ERROR_INFRA`."""
@@ -357,6 +364,7 @@ def test_a_failed_rdma_read_ends_the_group_instead_of_one_rollout() -> None:
                 message_env=_MessageEnvConfig(),
                 token_env=_TokenEnvConfig(),
                 advantage=AdvantageEstimator.Config(),
+                recorder=RolloutSampleRecorder.Config(),
                 rdma_min_image_bytes=None,
             )
         )
@@ -364,6 +372,8 @@ def test_a_failed_rdma_read_ends_the_group_instead_of_one_rollout() -> None:
             tokenizer_config=HuggingFaceTokenizer.Config(),
             renderer_config=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
             hf_assets_path="tests/assets/tokenizer",
+            dump_dir=str(tmp_path),
+            worker_rank=0,
         )
         return await worker.run_group(
             generate_fn=_GenerateFnFailingRDMARead(),
@@ -389,6 +399,7 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
             message_env=None,
             token_env=None,
             advantage=_Config(None),
+            recorder=RolloutSampleRecorder.Config(),
             rdma_min_image_bytes=None,
         )
     )
@@ -469,6 +480,7 @@ def test_rollout_sends_and_records_prompt_images() -> None:
             message_env=None,
             token_env=None,
             advantage=_Config(None),
+            recorder=RolloutSampleRecorder.Config(),
             rdma_min_image_bytes=None,
         )
     )
@@ -533,6 +545,7 @@ def test_group_keeps_each_image_file_once_until_its_last_generate_call(
             message_env=_MessageEnvConfig(),
             token_env=token_env_config,
             advantage=_Config(_AdvantageEstimator()),
+            recorder=RolloutSampleRecorder.Config(),
             rdma_min_image_bytes=64,
         )
     )

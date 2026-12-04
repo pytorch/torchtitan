@@ -118,6 +118,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
             return {
                 "rubric": self.rubric.to_dict(),
                 "advantage": self.advantage.to_dict(),
+                "recorder": self.recorder.to_dict(),
                 "environment": self.environment.model_dump(mode="json"),
                 "generation_server": self.generation_server.to_dict(),
                 "run_id": self.run_id,
@@ -155,6 +156,8 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         tokenizer_config: HuggingFaceTokenizer.Config,
         renderer_config: RendererConfig,
         hf_assets_path: str,
+        dump_dir: str,
+        worker_rank: int,
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
         """Start the local servers this worker's episodes use:
@@ -208,14 +211,16 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         )
 
         # The end of `BaseRolloutWorker.setup_async`, which this worker skips: Verifiers builds its own renderer.
+        self.start_recorder(dump_dir=dump_dir, worker_rank=worker_rank)
         GarbageCollector.freeze(
             "Full GC before freezing the rollout worker's setup objects"
         )
         self.start_process_metrics()
 
     async def close(self) -> None:
-        """Cancel the rollouts still running, then stop serving the env and the generation server.
-        Each cancelled `run_slot` stops its own sandbox, e.g. removes its Docker container.
+        """Cancel the rollouts still running, stop serving the env and the generation server, then
+        close the recorder. Each cancelled `run_slot` stops its own sandbox, e.g. removes its Docker
+        container.
         """
         # TODO: a killed worker never runs `close`, so its running sandboxes (e.g. Docker
         # containers) stay up. Removing them needs a cleanup that runs outside the worker.
@@ -223,9 +228,13 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         running_rollouts = list(self._running_rollouts)
         for rollout_task in running_rollouts:
             rollout_task.cancel()
-        await asyncio.gather(*running_rollouts, return_exceptions=True)
-        await self._serving.aclose()
-        await self._generation_server.close()
+        try:
+            await asyncio.gather(*running_rollouts, return_exceptions=True)
+            await self._serving.aclose()
+            await self._generation_server.close()
+        finally:
+            # Drains the recorder's queued lines even if a server failed to stop.
+            await super().close()
 
     async def run_group(
         self,

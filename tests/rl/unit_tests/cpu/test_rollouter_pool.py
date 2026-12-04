@@ -25,6 +25,7 @@ from torchtitan.rl.actors.monarch.system import MonarchActorSystem
 from torchtitan.rl.observability import metrics as m
 
 from torchtitan.rl.rollout import RolloutGroup
+from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
 from torchtitan.rl.rollout.rollouter import (
     BaseRolloutWorker,
     MessageEnvRolloutWorker,
@@ -57,7 +58,7 @@ class _ChooseRunGroupEndpoint:
 
 
 def test_rollout_worker_actor_inits_its_logger_and_builds_its_worker_at_setup(
-    monkeypatch,
+    monkeypatch, tmp_path
 ) -> None:
     async def run() -> None:
         worker = _LoopBlockingWorker()
@@ -87,6 +88,7 @@ def test_rollout_worker_actor_inits_its_logger_and_builds_its_worker_at_setup(
             tokenizer_config=_NO_OP_CONFIG,
             renderer_config=_NO_OP_CONFIG,
             hf_assets_path="",
+            dump_dir=str(tmp_path),
         )
         assert actor._worker is worker
         worker._event_loop_lag.close()
@@ -110,7 +112,8 @@ class _LoopBlockingWorker(BaseRolloutWorker):
 
     def __init__(self) -> None:
         # No rubric or advantage estimator: this worker never scores.
-        pass
+        self._recorder_config = RolloutSampleRecorder.Config()
+        self._recorder = None
 
     async def setup_async(self, **kwargs) -> None:
         # Yield first: a lag tracker started before setup would run now, then record the 0.3 s hold.
@@ -130,7 +133,7 @@ class _LoopBlockingWorker(BaseRolloutWorker):
         return group
 
 
-def test_rollout_worker_reports_its_metrics() -> None:
+def test_rollout_worker_reports_its_metrics(tmp_path) -> None:
     """A training group gets the worker's metrics since its previous training group. A validation
     group gets none:
         setup holds the loop for 0.3 s                    not counted
@@ -151,6 +154,8 @@ def test_rollout_worker_reports_its_metrics() -> None:
             tokenizer_config=_NO_OP_CONFIG,
             renderer_config=_NO_OP_CONFIG,
             hf_assets_path="",
+            dump_dir=str(tmp_path),
+            worker_rank=0,
         )
         # Setup moved the objects built so far out of garbage collection.
         assert gc.get_freeze_count() > freeze_count_before_setup
@@ -274,6 +279,7 @@ async def _setup(
         tokenizer_config="tokenizer_config",
         renderer_config="renderer_config",
         hf_assets_path="hf_assets_path",
+        dump_dir="dump_dir",
     )
     return worker_mesh
 
@@ -296,6 +302,7 @@ def test_setup_spawns_worker_pool_on_controller_host(monkeypatch) -> None:
             tokenizer_config="tokenizer_config",
             renderer_config="renderer_config",
             hf_assets_path="hf_assets_path",
+            dump_dir="dump_dir",
         )
 
         assert host.spawn_kwargs == {"per_host": {"cpus": 3}}
@@ -313,6 +320,7 @@ def test_setup_spawns_worker_pool_on_controller_host(monkeypatch) -> None:
                 "tokenizer_config": "tokenizer_config",
                 "renderer_config": "renderer_config",
                 "hf_assets_path": "hf_assets_path",
+                "dump_dir": "dump_dir",
                 "vision_processor_config": None,
             }
         ]
@@ -338,6 +346,7 @@ def test_rollout_group_dispatch_uses_choose(monkeypatch) -> None:
                 group_id=1,
                 group_size=2,
                 sampling="sampling",
+                is_validation=False,
             )
         )
         await actor_mesh.run_group.started.wait()
@@ -349,6 +358,7 @@ def test_rollout_group_dispatch_uses_choose(monkeypatch) -> None:
                 "group_id": 1,
                 "group_size": 2,
                 "sampling": "sampling",
+                "is_validation": False,
             }
         ]
 
@@ -372,6 +382,7 @@ async def _dispatch_then_cancel_caller(
             group_id=1,
             group_size=2,
             sampling="sampling",
+            is_validation=False,
         )
     )
     await actor_mesh.run_group.started.wait()
