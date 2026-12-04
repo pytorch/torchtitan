@@ -36,8 +36,9 @@ class GroupedOffsetRMSNorm(OffsetRMSNorm):
     @local_compile("offset_rmsnorm", batch_invariant=False, recompile_limit=16)
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         x_TC = input
-        # Unflatten before casting to fp32: with the cast first, Inductor merges
-        # backward into one 2D reduction (~1.5x slower static, ~4.8x slower dynamic).
+        # Unflatten before casting to fp32: with the cast first, Inductor fuses the
+        # backward into one 2D reduction over S * D (1.5x slower static T, 4.8x
+        # slower dynamic T at group_size=2560 on GB300).
         x_TSD = x_TC.unflatten(-1, (-1, self.group_size)).float()
         normed_TSD = F.rms_norm(x_TSD, (self.group_size,), None, self.eps)
         return (normed_TSD.flatten(-2) * (1 + self.weight.float())).to(x_TC.dtype)
