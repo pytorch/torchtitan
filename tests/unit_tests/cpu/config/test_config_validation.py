@@ -18,7 +18,7 @@ from torchtitan.components.validator import Validator
 from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.validation import validate_model_training_config
-from torchtitan.distributed.flex_shard_backend import FlexShardConfig
+from torchtitan.distributed.storage_sharding import FlexShardConfig, FullyShardConfig
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe.token_dispatcher import HybridEPTokenDispatcher
@@ -68,10 +68,14 @@ def test_per_group_accelerator_graph_config_restrictions() -> None:
                 disable_accelerator_graphs=True,
             )
         )
-    with pytest.raises(ValueError, match="fsdp_defer_gradient_reduction=False"):
+    with pytest.raises(
+        ValueError, match="storage_sharding.defer_gradient_reduction=False"
+    ):
         TrainingEngine.Config(
             training=TrainingConfig(accelerator_graph_per_microbatch_group=True),
-            parallelism=ParallelismConfig(fsdp_defer_gradient_reduction=True),
+            parallelism=ParallelismConfig(
+                storage_sharding=FullyShardConfig(defer_gradient_reduction=True)
+            ),
         )
     with pytest.raises(ValueError, match="do not support SDC replay"):
         TrainingEngine.Config(
@@ -212,6 +216,28 @@ def test_ep_off_built_moe_rejects_ep_gt1() -> None:
         )
 
 
+def test_hf_moe_config_accepts_ep_gt1(tmp_path) -> None:
+    """HFTransformerModel builds its MoE and layouts at parallelize time, so its
+    config declares no layouts at validation time."""
+    from torchtitan.experiments.transformers_modeling_backend.flavors import (
+        build_model_config as build_hf_model_config,
+    )
+    from transformers import Qwen3MoeConfig
+
+    Qwen3MoeConfig(architectures=["Qwen3MoeForCausalLM"]).save_pretrained(tmp_path)
+    model_config = build_hf_model_config(
+        "debugmodel_moe", seq_len=2048, hf_model=str(tmp_path)
+    )
+    validate_model_training_config(
+        model_config,
+        parallelism=ParallelismConfig(expert_parallel_degree=2),
+        training=TrainingConfig(),
+        debug=DebugConfig(),
+        activation_remat=None,
+        max_num_documents=None,
+    )
+
+
 def test_ep_off_routed_experts_checked_as_dense() -> None:
     # When EP is off, routed-expert weights live on the dense mesh, so a
     # layout under <moe>.routed_experts. that omits an active dense axis
@@ -294,12 +320,12 @@ def test_microbatch_tokens_match_activation_sharding() -> None:
 
 # CPU CI doesn't install flex_shard, which FlexShardConfig.validate_model requires
 # last.
-@mock.patch("torchtitan.distributed.flex_shard_backend.find_spec", mock.Mock())
+@mock.patch("torchtitan.distributed.storage_sharding.flex_shard.find_spec", mock.Mock())
 def test_flex_shard_rejects_models_it_cannot_shard_or_initialize() -> None:
     # Overriding _apply_fsdp bypasses the FlexShard path, so it must raise rather
     # than silently shard with FSDP2.
     def validate(config):
-        config.parallelism.storage = FlexShardConfig()
+        config.parallelism.storage_sharding = FlexShardConfig()
         config.training.disable_accelerator_graphs = True
         validate_model_training_config(
             config.model,
@@ -352,14 +378,14 @@ def test_flex_shard_rejects_models_it_cannot_shard_or_initialize() -> None:
         ),
     ],
 )
-@mock.patch("torchtitan.distributed.flex_shard_backend.find_spec", mock.Mock())
+@mock.patch("torchtitan.distributed.storage_sharding.flex_shard.find_spec", mock.Mock())
 def test_flex_shard_rejects_checkpointers_that_drop_shard_layouts(
     checkpointer, unsupported: str | None
 ) -> None:
     # Each rejected checkpointer would save every rank's local shard as the
     # whole tensor, without an error.
     config = llama3_debugmodel()
-    config.parallelism.storage = FlexShardConfig()
+    config.parallelism.storage_sharding = FlexShardConfig()
     config.training.disable_accelerator_graphs = True
     config.checkpointer = checkpointer
     if unsupported is None:
@@ -395,10 +421,27 @@ def test_varlen_accelerator_graphs_require_document_bound() -> None:
 def test_cpu_offload_requires_distinct_dp_shard_seeds() -> None:
     with pytest.raises(ValueError, match="distinct_seed_mesh_axes"):
         TrainingEngine.Config(
-            parallelism=ParallelismConfig(fsdp_enable_cpu_offloading=True),
+            parallelism=ParallelismConfig(
+                storage_sharding=FullyShardConfig(enable_cpu_offloading=True)
+            ),
         )
 
     TrainingEngine.Config(
-        parallelism=ParallelismConfig(fsdp_enable_cpu_offloading=True),
+        parallelism=ParallelismConfig(
+            storage_sharding=FullyShardConfig(enable_cpu_offloading=True)
+        ),
         debug=DebugConfig(distinct_seed_mesh_axes=["pp", "dp_shard"]),
     )
+
+
+@pytest.mark.parametrize(
+    "degrees", [{"tensor_parallel_degree": 2}, {"context_parallel_degree": 2}]
+)
+def test_cpu_offload_rejects_tp_and_cp(degrees: dict[str, int]) -> None:
+    with pytest.raises(ValueError, match="identical parameter shards"):
+        TrainingEngine.Config(
+            parallelism=ParallelismConfig(
+                storage_sharding=FullyShardConfig(enable_cpu_offloading=True), **degrees
+            ),
+            debug=DebugConfig(distinct_seed_mesh_axes=["pp", "dp_shard"]),
+        )

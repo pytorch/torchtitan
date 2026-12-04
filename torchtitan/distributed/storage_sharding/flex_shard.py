@@ -4,10 +4,10 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""FlexShard (meta-pytorch/flex_shard) as a ``StorageConfig``, in place of
+"""FlexShard (meta-pytorch/flex_shard) as a ``StorageShardingConfig``, in place of
 FSDP2's ``fully_shard``.
 
-With ``parallelism.storage=FlexShardConfig()``, ``apply_to_decoder``
+With ``parallelism.storage_sharding=FlexShardConfig()``, ``apply_to_decoder``
 gives FlexShard one ``fsdp2_compatible`` bucket for each unit FSDP2 would pass to
 ``fully_shard``, with the same placements, mixed precision and reshard policy.
 The buckets' collectives then match FSDP2's byte for byte, so training from the
@@ -22,8 +22,8 @@ FlexShard parameters and grads are plain local shards, with no DTensor.
 ``apply_to_decoder`` wraps each FlexShard parameter's ``param_init`` function
 with flex_shard's ``init_from_full``: it fills the full parameter and the shard
 keeps its part, as one device would initialize it, while each of FSDP2's DTensor
-shards draws its own random values. ``_grad_norm`` reduces a bucket's
-grad norm as DTensor does. Two more differences change only memory and
+shards draws its own random values. ``_grad_norm`` reduces a bucket's grad norm
+as DTensor does. Two more differences change only memory and
 communication. FSDP2 skips the embedding's backward all-gather
 (``set_unshard_in_backward``), which FlexShard can't yet, so it gathers the
 embedding again in backward, with the same values. And an MoE block's expert
@@ -57,16 +57,17 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
 
-from torchtitan.distributed.storage import StorageConfig
+from torchtitan.distributed.storage_sharding.protocol import StorageShardingConfig
 
 if TYPE_CHECKING:
+    from torch.distributed.fsdp import DataParallelMeshDims
+
     from torchtitan.components.checkpointer import CheckpointManager
     from torchtitan.components.optim import Optim
     from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.distributed.fsdp_lifecycle import _PartialBackwardHooks
-    from torchtitan.distributed.parallelism_context import ParallelismContext
-    from torchtitan.distributed.storage import PartialBackwards
+    from torchtitan.distributed.storage_sharding.protocol import PartialBackwards
     from torchtitan.models.base.model import BaseModel
     from torchtitan.models.common.decoder import Decoder
 
@@ -136,7 +137,7 @@ def declare_optimizer_state_layouts(
 
 
 @dataclass(kw_only=True, slots=True)
-class FlexShardConfig(StorageConfig):
+class FlexShardConfig(StorageShardingConfig):
     """FlexShard, bitwise identical to FSDP2's ``fully_shard`` for what it
     supports. ``validate_model`` and ``validate_trainer`` reject the rest. Each
     rejection is temporary: it goes once FlexShard supports the feature."""
@@ -174,21 +175,28 @@ class FlexShardConfig(StorageConfig):
             )
             if degree != 1
         ]
-        if parallelism.fsdp_symm_mem_scope is not None:
+        if self.symm_mem_scope is not None:
             unsupported.append(
-                f"parallelism.fsdp_symm_mem_scope={parallelism.fsdp_symm_mem_scope!r}"
+                f"parallelism.storage_sharding.symm_mem_scope={self.symm_mem_scope!r}"
             )
-        if parallelism.fsdp_enable_cpu_offloading:
-            unsupported.append("parallelism.fsdp_enable_cpu_offloading=True")
-        if parallelism.fsdp_unshard_in_current_stream:
-            unsupported.append("parallelism.fsdp_unshard_in_current_stream=True")
-        if parallelism.fsdp_defer_gradient_reduction:
+        if self.enable_cpu_offloading:
+            unsupported.append(
+                "parallelism.storage_sharding.enable_cpu_offloading=True"
+            )
+        if self.unshard_in_current_stream:
+            unsupported.append(
+                "parallelism.storage_sharding.unshard_in_current_stream=True"
+            )
+        if self.defer_gradient_reduction:
             # FlexShard has no equivalent of FSDP2's set_is_last_backward.
             # TODO: When allowing it, change _partial_backwards, which
             # sets lm_head's bucket's gradient sync to True instead of restoring it.
-            unsupported.append("parallelism.fsdp_defer_gradient_reduction=True")
-        # Decoder._apply_fsdp is the only path that applies storage, so a
-        # model that overrides it would shard with FSDP2.
+            unsupported.append(
+                "parallelism.storage_sharding.defer_gradient_reduction=True"
+            )
+
+        # Decoder._apply_fsdp is the only path that applies storage sharding, so
+        # a model that overrides it would shard with FSDP2.
         model_cls = model_config._owner
         if getattr(model_cls, "_apply_fsdp", None) is not Decoder._apply_fsdp:
             name = (
@@ -256,7 +264,7 @@ class FlexShardConfig(StorageConfig):
         # sharded, after distributed init and the model build.
         if find_spec("flex_shard") is None:
             raise ImportError(
-                "parallelism.storage=FlexShardConfig() needs flex_shard "
+                "parallelism.storage_sharding=FlexShardConfig() needs flex_shard "
                 "(github.com/meta-pytorch/flex_shard), which isn't installed. "
                 ".github/workflows/unit_test_gpu.yaml installs the commit torchtitan "
                 "is tested with."
@@ -302,7 +310,8 @@ class FlexShardConfig(StorageConfig):
         if any(isinstance(o, DistMuon.Config) for o in optim.optimizer.optimizers):
             # DistMuon needs DTensor parameters.
             unsupported.append("DistMuon")
-        # Only GradientClipper is known to clip through the storage config.
+        # Only GradientClipper is known to clip through the storage sharding
+        # config.
         # Another clipper might clip FlexShard's plain local shards by each rank's
         # own norm, with no error.
         if type(optim.gradient_clipper) is not GradientClipper.Config:
@@ -329,9 +338,12 @@ class FlexShardConfig(StorageConfig):
         self,
         model: "Decoder",
         *,
-        parallelism_context: "ParallelismContext",
+        dp_mesh: DeviceMesh,
+        dp_mesh_dims: "DataParallelMeshDims | None",
+        edp_mesh: DeviceMesh | None,
+        edp_mesh_dims: "DataParallelMeshDims | None",
+        pp_enabled: bool,
         precision: "PrecisionConfig",
-        parallelism: "ParallelismConfig",
     ) -> None:
         """Shard ``model`` with FlexShard (meta-pytorch/flex_shard), one
         ``fsdp2_compatible`` bucket per sharding unit.
@@ -368,21 +380,19 @@ class FlexShardConfig(StorageConfig):
         from torchtitan.config import TORCH_DTYPE_MAP
         from torchtitan.distributed.fsdp import (
             decoder_prefetch_order,
-            decoder_sharding_units,
-            resolve_fsdp_mesh,
-            resolve_sparse_fsdp_mesh,
+            decoder_storage_sharding_units,
         )
         from torchtitan.models.base.module import Module
         from torchtitan.models.common.param_init import skip_param_init
 
-        dp_mesh, _ = resolve_fsdp_mesh(parallelism_context)
-        edp_mesh, _ = resolve_sparse_fsdp_mesh(parallelism_context)
-        embedding, norm_and_lm_head, blocks = decoder_sharding_units(
+        # FlexShard's buckets are 1D: validate_model allows only dp_shard and ep.
+        del dp_mesh_dims, edp_mesh_dims
+        embedding, norm_and_lm_head, blocks = decoder_storage_sharding_units(
             model,
             dp_mesh=dp_mesh,
-            reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
-            pp_enabled=parallelism_context.pp_enabled,
-            ep_degree=parallelism_context.ep,
+            reshard_after_forward_policy=self.reshard_after_forward,
+            pp_enabled=pp_enabled,
+            ep_degree=1 if edp_mesh is None else edp_mesh["ep"].size(),
             edp_mesh=edp_mesh,
         )
         units = [unit for unit in (embedding, norm_and_lm_head) if unit is not None]
@@ -395,8 +405,7 @@ class FlexShardConfig(StorageConfig):
                 "edp_shard",
                 "ep",
             ), edp_mesh.mesh_dim_names
-            # _reduce_meshes gives the mesh to reduce these buckets' grad
-            # norm over.
+            # clip_grad_norm_ reduces these buckets' grad norm over ep too.
             expert_mesh = edp_mesh["edp_shard"]
             # EP has split each routed-expert parameter's dim 0, the experts, over
             # ep. Declaring this rank's part makes the layouts that the wrapped
@@ -438,7 +447,9 @@ class FlexShardConfig(StorageConfig):
             }
 
         def bucket(
-            patterns: list[str], reshard_after_forward: bool, mesh: DeviceMesh = dp_mesh
+            patterns: list[str],
+            reshard_after_forward: bool,
+            mesh: DeviceMesh = dp_mesh,
         ) -> BucketSpec:
             return BucketSpec(
                 patterns,
@@ -552,7 +563,8 @@ class FlexShardConfig(StorageConfig):
         norm_type: float = 2.0,
         error_if_nonfinite: bool = False,
         foreach: bool | None,
-        parallelism_context: "ParallelismContext",
+        edp_mesh: DeviceMesh | None,
+        pp_mesh: DeviceMesh | None,
     ) -> torch.Tensor:
         # validate_model has checked that flex_shard is installed.
         # pyrefly: ignore [missing-import]
@@ -566,7 +578,16 @@ class FlexShardConfig(StorageConfig):
                 # The root bucket holds every parameter that no other bucket does.
                 assert mesh is not None, tuple(p.shape)
                 params_by_mesh[mesh].append(p)
-        reduce_meshes = self._reduce_meshes(parallelism_context)
+        # Under EP, the expert buckets on edp_shard hold parameters that EP split
+        # over ep, so their norm reduces over both. FSDP2's DTensor norm reduces
+        # routed-expert grads over edp_shard and ep in one all-reduce, on
+        # torchtitan's loss mesh, which spans the same ranks and which DTensor finds
+        # by layout. _flatten returns that mesh, and raises if its layout differs.
+        reduce_meshes = (
+            {}
+            if edp_mesh is None
+            else {edp_mesh["edp_shard"]: edp_mesh._flatten("loss_mesh")}
+        )
         norms = [
             self._grad_norm(
                 params,
@@ -586,7 +607,7 @@ class FlexShardConfig(StorageConfig):
             max_norm=max_norm,
             norm_type=norm_type,
             foreach=foreach,
-            pp_mesh=parallelism_context.get_optional_mesh("pp"),
+            pp_mesh=pp_mesh,
         )
 
     def partial_backwards(
@@ -605,34 +626,9 @@ class FlexShardConfig(StorageConfig):
     def _raise_if_unsupported(unsupported: list[str]) -> None:
         if unsupported:
             raise ValueError(
-                "parallelism.storage=FlexShardConfig() does not support "
+                "parallelism.storage_sharding=FlexShardConfig() does not support "
                 f"{', '.join(unsupported)} yet."
             )
-
-    @staticmethod
-    def _reduce_meshes(
-        parallelism_context: "ParallelismContext",
-    ) -> dict[DeviceMesh, DeviceMesh]:
-        """For each mesh of FlexShard buckets whose parameters another parallelism
-        split before FlexShard sharded them, the 1D mesh to reduce their grad norm
-        over (``_grad_norm``), as FSDP2's DTensor grad norm does. The
-        grad norms of other buckets reduce over the buckets' own mesh.
-
-        FlexShard knows only each bucket's mesh, so the meshes come from
-        ``parallelism_context``, resolved as ``FlexShardConfig.apply_to_decoder``
-        resolves the meshes it shards over. Under expert parallelism, EP has split
-        the routed experts over ``ep``, and their buckets are on ``edp_shard``.
-        """
-        from torchtitan.distributed.fsdp import resolve_sparse_fsdp_mesh
-
-        edp_mesh, _ = resolve_sparse_fsdp_mesh(parallelism_context)
-        if edp_mesh is None:
-            return {}
-        # FSDP2's DTensor grad norm reduces routed-expert grads over edp_shard and
-        # ep in one all-reduce, on torchtitan's loss mesh, which spans the same
-        # ranks and which DTensor finds by layout. _flatten returns that mesh, and
-        # raises if its layout differs.
-        return {edp_mesh["edp_shard"]: edp_mesh._flatten("loss_mesh")}
 
     @staticmethod
     def _grad_norm(
@@ -643,9 +639,9 @@ class FlexShardConfig(StorageConfig):
         error_if_nonfinite: bool,
         foreach: bool | None,
     ) -> torch.Tensor:
-        """The norm of the grads of FlexShard parameters ``params``, reduced over the 1D
-        ``mesh``: their buckets' mesh (``flex_shard.get_mesh``), or the mesh
-        ``_reduce_meshes`` gives for it.
+        """The norm of the grads of FlexShard parameters ``params``, reduced over
+        the 1D ``mesh``: their buckets' mesh (``flex_shard.get_mesh``), or the
+        mesh ``clip_grad_norm_`` maps it to under expert parallelism.
 
         The grads are plain local shards. This reduces them in the order
         ``get_total_norm`` does for DTensor grads sharded over ``mesh``, so the
@@ -728,7 +724,7 @@ class FlexShardConfig(StorageConfig):
             # Calls whose inputs don't require grad have no trigger that finishes
             # the bucket. FSDP2 completes each call's grouped forward instead.
             raise ValueError(
-                "parallelism.storage=FlexShardConfig() does not support "
+                "parallelism.storage_sharding=FlexShardConfig() does not support "
                 "ChunkedLossWrapper with a frozen decoder yet."
             )
         reshard_after_backward = bucket.reshard_after_backward
