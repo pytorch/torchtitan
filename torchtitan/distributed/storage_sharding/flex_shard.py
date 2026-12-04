@@ -37,7 +37,6 @@ group. FlexShard is imported only when it is selected.
 
 import logging
 import math
-import sys
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -60,28 +59,16 @@ if TYPE_CHECKING:
     from torchtitan.components.optim import Optim
     from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
     from torchtitan.config.parallelism import ParallelismConfig
-    from torchtitan.distributed.fsdp_lifecycle import _PartialBackwardHooks
-    from torchtitan.distributed.storage_sharding.protocol import PartialBackwards
+    from torchtitan.distributed.storage_sharding.protocol import (
+        PartialBackwardHooks,
+        PartialBackwards,
+    )
     from torchtitan.models.base.model import BaseModel
     from torchtitan.models.common.decoder import Decoder
 
 logger = logging.getLogger(__name__)
 
-__all__ = [
-    "FlexShardConfig",
-    "holds_flex_shard_params",
-]
-
-
-def holds_flex_shard_params(module: nn.Module) -> bool:
-    """Whether FlexShard sharded ``module``'s parameters. Outside forward and
-    backward only: the gathered parameters of a bucket aren't FlexShard's."""
-    # flex_shard is imported only when it is selected, so without it no
-    # parameter is FlexShard's.
-    flex_shard = sys.modules.get("flex_shard")
-    return flex_shard is not None and any(
-        flex_shard.is_flex_shard_param(param) for param in module.parameters()
-    )
+__all__ = ["FlexShardConfig"]
 
 
 @dataclass(kw_only=True, slots=True)
@@ -539,9 +526,11 @@ class FlexShardConfig(StorageShardingConfig):
         )
 
     def partial_backwards(
-        self, model: nn.Module, module_fqn: str
+        self, model: nn.Module, *, module_fqn: str
     ) -> "PartialBackwards":
-        return partial(self._partial_backwards, self._bucket(model, module_fqn))
+        return partial(
+            self._partial_backwards, self._bucket(model, module_fqn=module_fqn)
+        )
 
     def reshard_after_eval(self, model_parts: list[nn.Module]) -> None:
         # Closes the forward of norm and lm_head's bucket, which ChunkedLossWrapper
@@ -599,7 +588,7 @@ class FlexShardConfig(StorageShardingConfig):
         return total_norm
 
     @staticmethod
-    def _bucket(model: nn.Module, module_fqn: str) -> Any:
+    def _bucket(model: nn.Module, *, module_fqn: str) -> Any:
         """The FlexShard bucket that holds the parameters of ``model``'s submodule
         ``module_fqn``, e.g. ``lm_head``'s, which also holds the final norm's, for
         ``_partial_backwards``. FlexShard must have sharded ``model``, and the buckets
@@ -629,7 +618,7 @@ class FlexShardConfig(StorageShardingConfig):
     @contextmanager
     def _partial_backwards(
         bucket: Any, *, run_backward: bool, outer_backward_follows: bool
-    ) -> Iterator["_PartialBackwardHooks"]:
+    ) -> Iterator["PartialBackwardHooks"]:
         """``fsdp_partial_backwards`` for a module whose FSDP2 group is the FlexShard
         ``bucket`` (``_bucket``), with the collectives FSDP2 issues for its group.
 
@@ -646,7 +635,9 @@ class FlexShardConfig(StorageShardingConfig):
         Without backward, the bucket's forward stays open, as FSDP2 leaves its
         group's; ``reshard_after_eval`` closes both.
         """
-        from torchtitan.distributed.fsdp_lifecycle import _PartialBackwardHooks
+        from torchtitan.distributed.storage_sharding.protocol import (
+            PartialBackwardHooks,
+        )
 
         if run_backward and not outer_backward_follows:
             # Calls whose inputs don't require grad have no trigger that finishes
@@ -666,7 +657,7 @@ class FlexShardConfig(StorageShardingConfig):
             bucket.set_requires_gradient_sync(False)
             bucket.set_reshard_after_backward(False)
             # The bucket's forward stays open, so outputs need no hooks.
-            yield _PartialBackwardHooks(
+            yield PartialBackwardHooks(
                 lambda: bucket.set_requires_gradient_sync(True), lambda output: output
             )
         finally:
