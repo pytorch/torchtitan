@@ -12,6 +12,7 @@ saved and dequantizes it when backward first reads it; it keeps the payload on
 GPU or moves it to CPU without knowing the format. See ACTIVATION_STORE.md.
 """
 
+import functools
 from dataclasses import dataclass
 
 import torch
@@ -68,7 +69,8 @@ _FLOAT8_POS_INF_CODE = 0x7F
 _FLOAT8_NEG_INF_CODE = 0xFF
 
 
-def _quantize_float8_reference(
+@functools.partial(local_compile.compile, dynamic=True)
+def _quantize_float8(
     rows: torch.Tensor, data: torch.Tensor, scales: torch.Tensor
 ) -> None:
     """Block-wise FP8 of ``rows``, each padded to whole 128-element blocks:
@@ -95,7 +97,8 @@ def _quantize_float8_reference(
     scales.copy_(block_scales.view(num_rows, num_blocks))
 
 
-def _dequantize_float8_reference(
+@functools.partial(local_compile.compile, dynamic=True)
+def _dequantize_float8(
     data: torch.Tensor, scales: torch.Tensor, out: torch.Tensor
 ) -> None:
     """Inverse of _quantize_float8, into the rows of ``out``."""
@@ -110,10 +113,6 @@ def _dequantize_float8_reference(
         keeps_inf & (codes == _FLOAT8_NEG_INF_CODE), -torch.inf, blocks
     )
     out.copy_(blocks.view(num_rows, -1)[:, : out.shape[1]].to(out.dtype))
-
-
-_quantize_float8 = local_compile.compile(_quantize_float8_reference, dynamic=True)
-_dequantize_float8 = local_compile.compile(_dequantize_float8_reference, dynamic=True)
 
 
 @dataclass(frozen=True)
