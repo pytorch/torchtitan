@@ -229,6 +229,7 @@ class Qwen38FlashNextModel(Qwen35Model):
                     "gdn_gate",
                     "gated_residual",
                     "indexer_scores",
+                    "dist_moe_padded_route_mask",
                 ]
             )
         )
