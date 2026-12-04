@@ -200,9 +200,11 @@ def _run_rank(
     layout: dict[str, int],
     num_pp_microbatches: int,
     break_leader_column: bool,
+    start_early: bool,
 ) -> None:
     """One trainer rank: join its DP replica's gloo group, take its microbatch groups, and save
-    them (or the error it raised) to `result_dir`."""
+    them (or the error it raised) to `result_dir`. With `start_early`, every rank starts its
+    prefetcher before taking them, as read-ahead does."""
     dist.init_process_group(
         "gloo",
         init_method=f"file://{init_file}",
@@ -244,6 +246,8 @@ def _run_rank(
             rollout_workers=rollout_workers if is_leader else None,
         )
         try:
+            if start_early:
+                prefetcher.start()
             microbatch_groups = list(prefetcher)
         except Exception as error:
             Path(result_dir, f"{rank}.error").write_text(
@@ -264,6 +268,7 @@ def _spawn_ranks(
     layout: dict[str, int],
     num_pp_microbatches: int = 1,
     break_leader_column: bool = False,
+    start_early: bool = False,
 ) -> int:
     world_size = (
         layout["pp_degree"]
@@ -280,6 +285,7 @@ def _spawn_ranks(
             layout,
             num_pp_microbatches,
             break_leader_column,
+            start_early,
         ),
         nprocs=world_size,
         join=True,
@@ -288,24 +294,45 @@ def _spawn_ranks(
 
 
 @pytest.mark.parametrize(
-    ("layout", "num_pp_microbatches", "ranks_by_dp_rank"),
+    ("layout", "num_pp_microbatches", "ranks_by_dp_rank", "start_early"),
     [
-        (dict(pp_degree=1, dp_degree=2, cp_degree=1, tp_degree=2), 1, [[0, 1], [2, 3]]),
-        (dict(pp_degree=2, dp_degree=1, cp_degree=1, tp_degree=2), 2, [[0, 1, 2, 3]]),
+        (
+            dict(pp_degree=1, dp_degree=2, cp_degree=1, tp_degree=2),
+            1,
+            [[0, 1], [2, 3]],
+            False,
+        ),
+        (
+            dict(pp_degree=2, dp_degree=1, cp_degree=1, tp_degree=2),
+            2,
+            [[0, 1, 2, 3]],
+            False,
+        ),
+        # Read-ahead: every rank starts its prefetcher before the engine takes the groups.
+        (
+            dict(pp_degree=2, dp_degree=1, cp_degree=1, tp_degree=2),
+            2,
+            [[0, 1, 2, 3]],
+            True,
+        ),
     ],
-    ids=["dp2_tp2", "pp2_tp2"],
+    ids=["dp2_tp2", "pp2_tp2", "pp2_tp2_started"],
 )
 def test_every_rank_trains_on_its_column_packed_in_plan_order(
     tmp_path: Path,
     layout: dict[str, int],
     num_pp_microbatches: int,
     ranks_by_dp_rank: list[list[int]],
+    start_early: bool,
 ) -> None:
     """Every rank of a DP replica (the trainer's (pp, dp, cp, tp) layout) trains on its
     column packed in plan order from the full groups, and reports its leader's read and packing
     times."""
     world_size = _spawn_ranks(
-        tmp_path, layout=layout, num_pp_microbatches=num_pp_microbatches
+        tmp_path,
+        layout=layout,
+        num_pp_microbatches=num_pp_microbatches,
+        start_early=start_early,
     )
 
     columns, _ = _plan_columns(
@@ -330,13 +357,15 @@ def test_every_rank_trains_on_its_column_packed_in_plan_order(
     )
 
 
+@pytest.mark.parametrize("start_early", [False, True], ids=["", "started"])
 def test_a_leader_that_fails_to_pack_fails_every_rank_of_its_replica(
-    tmp_path: Path,
+    tmp_path: Path, start_early: bool
 ) -> None:
     _spawn_ranks(
         tmp_path,
         layout=dict(pp_degree=1, dp_degree=2, cp_degree=1, tp_degree=2),
         break_leader_column=True,
+        start_early=start_early,
     )
 
     for rank in range(4):
@@ -456,6 +485,51 @@ def test_prefetcher_yields_in_order_and_packs_two_groups_ahead() -> None:
         time.sleep(0.02)
         assert max(packed) == expected
     assert packed == list(range(6))
+
+
+def test_a_started_prefetcher_makes_the_groups_ahead_before_the_first_pass() -> None:
+    packed: list[int] = []
+    prefetcher = _counting_prefetcher(5, packed)
+
+    prefetcher.start()
+    deadline = time.monotonic() + 10
+    while (
+        len(packed) < _NUM_MICROBATCH_GROUPS_PREFETCHED and time.monotonic() < deadline
+    ):
+        time.sleep(0.01)
+    time.sleep(0.05)
+
+    # Only the groups the pass would have made ahead of the first wait; the pass continues them.
+    assert packed == list(range(_NUM_MICROBATCH_GROUPS_PREFETCHED))
+    assert list(prefetcher) == [[0], [1], [2], [3], [4]]
+    assert packed == [0, 1, 2, 3, 4]
+
+
+def test_closing_a_started_prefetcher_cancels_its_queued_reads() -> None:
+    packed: list[int] = []
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def pack(samples: list[int]) -> SimpleNamespace:
+        [index] = samples
+        started.set()
+        release.wait(timeout=10)
+        packed.append(index)
+        finished.set()
+        return SimpleNamespace(preprocess_images=lambda: index)
+
+    prefetcher = _counting_prefetcher(5, [], pack=pack)
+    prefetcher.start()
+    # Group 0 is running before the close, so only group 1 is still queued.
+    assert started.wait(timeout=10)
+    prefetcher.close()
+    release.set()
+    assert finished.wait(timeout=10)
+    time.sleep(0.05)  # A still-queued group 1 would run now.
+
+    # Group 0 was running and finishes; group 1 was queued and never runs.
+    assert packed == [0]
 
 
 def test_prefetch_thread_sees_the_callers_context() -> None:
