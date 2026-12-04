@@ -24,6 +24,7 @@ from torchtitan.models.common.attn_gym import (
     ContextParallelRouting,
     is_missing_kernel,
 )
+from torchtitan.ops.permute import inverse_permutation
 
 from .linear_attention import LinearAttentionMetadata
 
@@ -72,7 +73,7 @@ def prepare_ulysses_linear_attention_metadata(
         varlen=attention_metadata.varlen,
         num_conv_history_tokens=attention_metadata.num_conv_history_tokens,
         permutation=permutation_T,
-        inverse_permutation=permutation_T.argsort(),
+        inverse_permutation=inverse_permutation(permutation_T),
     )
 
 

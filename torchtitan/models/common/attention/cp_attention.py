@@ -23,7 +23,7 @@ from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.distributed.context_parallel import cp_all_gather_tensors
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_mesh_group
-from torchtitan.ops.permute import permute_rows
+from torchtitan.ops.permute import inverse_permutation, permute_rows
 
 from .attention import (
     create_attention_mask,
@@ -302,28 +302,22 @@ class AllGatherKVVarlen(
             raise ValueError("K/V all-gather varlen CP requires a causal window.")
         if attention_metadata.cu_seq_k is not attention_metadata.cu_seq_q:
             raise ValueError("Varlen K/V all-gather CP supports only self-attention.")
-        inverse_permutation = None
         permutation_T = None
+        inverse_permutation_T = None
         if permutation is not None:
             # A permutation must come from global head-tail load balancing.
             if permutation.ndim != 2 or permutation.shape[0] != 1:
                 raise ValueError(
                     "Head-tail varlen CP requires a permutation with shape (1, seq_len)."
                 )
-            seq_len = permutation.shape[1]
             permutation_T = permutation[0]
-            inverse_permutation = torch.empty_like(permutation_T)
-            inverse_permutation[permutation_T] = torch.arange(
-                seq_len,
-                device=permutation.device,
-                dtype=permutation.dtype,
-            )
+            inverse_permutation_T = inverse_permutation(permutation_T)
         return AllGatherKVVarlenAttentionMetadata(
             **{
                 field.name: getattr(attention_metadata, field.name)
                 for field in fields(VarlenAttentionMetadata)
             },
-            inverse_permutation=inverse_permutation,
+            inverse_permutation=inverse_permutation_T,
             permutation=permutation_T,
         )
 
