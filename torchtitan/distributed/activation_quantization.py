@@ -69,20 +69,21 @@ _FLOAT8_NEG_INF_CODE = 0xFF
 
 
 def _quantize_float8_reference(
-    flat: torch.Tensor, data: torch.Tensor, scales: torch.Tensor
+    rows: torch.Tensor, data: torch.Tensor, scales: torch.Tensor
 ) -> None:
-    """Block-wise FP8 of ``flat``: e4m3 values into ``data``, one float32 scale
-    per block into ``scales``."""
-    num_blocks = scales.numel()
-    blocks = F.pad(
-        flat.float(), (0, num_blocks * _FLOAT8_BLOCK_SIZE - flat.numel())
-    ).view(num_blocks, _FLOAT8_BLOCK_SIZE)
+    """Block-wise FP8 of ``rows``, each padded to whole 128-element blocks:
+    e4m3 values into ``data``, one float32 scale per block into ``scales``."""
+    num_rows, row_len = rows.shape
+    num_blocks = scales.shape[1]
+    blocks = F.pad(rows.float(), (0, num_blocks * _FLOAT8_BLOCK_SIZE - row_len)).view(
+        num_rows, num_blocks, _FLOAT8_BLOCK_SIZE
+    )
     block_scales = (
-        torch.where(blocks.isinf(), 0.0, blocks.abs()).amax(dim=1, keepdim=True)
+        torch.where(blocks.isinf(), 0.0, blocks.abs()).amax(dim=-1, keepdim=True)
         / torch.finfo(_FLOAT8_DTYPE).max
     ).clamp_min(torch.finfo(torch.float32).tiny)
     block_scales = torch.where(
-        blocks.isnan().any(dim=1, keepdim=True), torch.nan, block_scales
+        blocks.isnan().any(dim=-1, keepdim=True), torch.nan, block_scales
     )
     codes = (blocks / block_scales).to(_FLOAT8_DTYPE).view(torch.uint8)
     codes = torch.where(
@@ -90,25 +91,25 @@ def _quantize_float8_reference(
         torch.where(blocks > 0, _FLOAT8_POS_INF_CODE, _FLOAT8_NEG_INF_CODE),
         codes,
     )
-    data.view(torch.uint8).copy_(codes.view(-1))
-    scales.copy_(block_scales.view(-1))
+    data.view(torch.uint8).copy_(codes.view(num_rows, -1))
+    scales.copy_(block_scales.view(num_rows, num_blocks))
 
 
 def _dequantize_float8_reference(
     data: torch.Tensor, scales: torch.Tensor, out: torch.Tensor
 ) -> None:
-    """Inverse of _quantize_float8, into the ``out.numel()`` elements of ``out``."""
-    num_blocks = scales.numel()
-    data = data.view(num_blocks, _FLOAT8_BLOCK_SIZE)
+    """Inverse of _quantize_float8, into the rows of ``out``."""
+    num_rows, num_blocks = scales.shape
+    data = data.view(num_rows, num_blocks, _FLOAT8_BLOCK_SIZE)
     codes = data.view(torch.uint8)
-    scales = scales.view(num_blocks, 1)
+    scales = scales.view(num_rows, num_blocks, 1)
     blocks = data.float() * scales
     keeps_inf = ~scales.isnan()
     blocks = torch.where(keeps_inf & (codes == _FLOAT8_POS_INF_CODE), torch.inf, blocks)
     blocks = torch.where(
         keeps_inf & (codes == _FLOAT8_NEG_INF_CODE), -torch.inf, blocks
     )
-    out.copy_(blocks.view(-1)[: out.numel()].to(out.dtype))
+    out.copy_(blocks.view(num_rows, -1)[:, : out.shape[1]].to(out.dtype))
 
 
 _quantize_float8 = local_compile.compile(_quantize_float8_reference, dynamic=True)
@@ -117,19 +118,27 @@ _dequantize_float8 = local_compile.compile(_dequantize_float8_reference, dynamic
 
 @dataclass(frozen=True)
 class _Float8Blockwise1x128Storage(QuantizedStorage):
-    numel: int
+    num_rows: int
+    row_len: int
 
     def dequantize(self, parts: list[torch.Tensor]) -> torch.Tensor:
         data, scales = parts
-        out = torch.empty(self.numel, dtype=self.dtype, device=data.device)
-        _dequantize_float8(data.view(_FLOAT8_DTYPE), scales.view(torch.float32), out)
-        return out
+        out = torch.empty(
+            self.num_rows, self.row_len, dtype=self.dtype, device=data.device
+        )
+        _dequantize_float8(
+            data.view(_FLOAT8_DTYPE).view(self.num_rows, -1),
+            scales.view(torch.float32).view(self.num_rows, -1),
+            out,
+        )
+        return out.view(-1)
 
 
 class Float8Blockwise1x128Quantizer(ActivationQuantizer):
-    """``float8_e4m3fn`` with one float32 scale per block of 128 elements,
-    about half the bytes of bf16. Kimi K2 stores the inputs of its MoE
-    up-projections and SwiGLU this way. Infinities and NaNs round-trip."""
+    """``float8_e4m3fn`` with one float32 scale per 1x128 block, about half
+    the bytes of bf16. Kimi K2 stores the inputs of its MoE up-projections and
+    SwiGLU this way. Blocks run along the saved tensor's stride-1 dimension,
+    and each row is padded to whole blocks. Infinities and NaNs round-trip."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(ActivationQuantizer.Config):
@@ -153,13 +162,29 @@ class Float8Blockwise1x128Quantizer(ActivationQuantizer):
     ) -> tuple[QuantizedStorage, list[torch.Tensor]]:
         storage = tensor.untyped_storage()
         flat = torch.empty(0, dtype=tensor.dtype, device=tensor.device).set_(storage)
-        num_blocks = (flat.numel() + _FLOAT8_BLOCK_SIZE - 1) // _FLOAT8_BLOCK_SIZE
-        data = torch.empty(
-            num_blocks * _FLOAT8_BLOCK_SIZE, dtype=_FLOAT8_DTYPE, device=flat.device
+        row_len = next(
+            (
+                size
+                for size, stride in zip(tensor.shape, tensor.stride())
+                if stride == 1 and size > 1
+            ),
+            flat.numel(),
         )
-        scales = torch.empty(num_blocks, dtype=torch.float32, device=flat.device)
-        _quantize_float8(flat, data, scales)
+        num_rows = flat.numel() // row_len
+        num_blocks = (row_len + _FLOAT8_BLOCK_SIZE - 1) // _FLOAT8_BLOCK_SIZE
+        data = torch.empty(
+            num_rows,
+            num_blocks * _FLOAT8_BLOCK_SIZE,
+            dtype=_FLOAT8_DTYPE,
+            device=flat.device,
+        )
+        scales = torch.empty(
+            num_rows, num_blocks, dtype=torch.float32, device=flat.device
+        )
+        _quantize_float8(flat.view(num_rows, row_len), data, scales)
         return (
-            _Float8Blockwise1x128Storage(dtype=tensor.dtype, numel=flat.numel()),
-            [data.view(torch.uint8), scales.view(torch.uint8)],
+            _Float8Blockwise1x128Storage(
+                dtype=tensor.dtype, num_rows=num_rows, row_len=row_len
+            ),
+            [data.view(torch.uint8).view(-1), scales.view(torch.uint8).view(-1)],
         )
