@@ -258,7 +258,7 @@ class VLLMEngine(GenerationEngine):
         self._uses_kv_offload = config.kv_offload is not None
         # Multi-rank offload: TP ranks' schedulers must agree (KVOffloadScheduler,
         # a no-op for TP=1), and all ranks keep stepping while any rank has KV work
-        # (has_unfinished_requests, DP dummy forwards in step).
+        # (has_unfinished_requests).
         self._coordinate_kv_offload = self._uses_kv_offload and (
             parallelism.tensor_parallel_degree * parallelism.data_parallel_degree > 1
         )
@@ -428,8 +428,9 @@ class VLLMEngine(GenerationEngine):
             skip_tokenizer_init=True,
         )
         engine_kwargs["max_model_len"] = model.max_context_length
-        # Return logprobs of the distribution vLLM samples from (after temperature). vLLM's default
-        # returns the raw model's logprobs, before temperature.
+        # Return logprobs of the distribution vLLM samples from (after temperature, and over the
+        # kept set with top-k/top-p). vLLM's default returns the raw model's logprobs, before
+        # temperature. On the V2 model runner this also turns off the FlashInfer sampler.
         engine_kwargs["logprobs_mode"] = "processed_logprobs"
         # vLLM only checks each request's logprobs=k against this cap (default 20; -1 would block
         # batch-invariant mode). The controller owns k (SamplingConfig.num_topk_logprobs).
@@ -665,10 +666,8 @@ class VLLMEngine(GenerationEngine):
         ``external_launcher`` uses does not, so the engine loop would otherwise sleep
         with pinned blocks and unsent hints until the next request.
         """
-        # TODO(acisseJZhong): LLMEngine exposes neither pending KV work nor DP dummy
-        # forwards, so this and step() use the private engine_core.engine_core
-        # (scheduler, batch_queue), has_unfinished_requests_dp,
-        # should_execute_dummy_batch and execute_dummy_batch:
+        # TODO(acisseJZhong): LLMEngine does not expose pending KV work, so this uses
+        # the private engine_core.engine_core (scheduler, batch_queue):
         # https://github.com/vllm-project/vllm/issues/69786
         core = self._engine.engine_core.engine_core
         return (
@@ -683,16 +682,9 @@ class VLLMEngine(GenerationEngine):
 
     def step(self) -> list[FinishedRequest]:
         """Run one engine step, a TP collective, and return the requests it finished."""
-        if self._coordinate_kv_offload and self._engine.dp_group is not None:
-            core = self._engine.engine_core.engine_core
-            # Idle DP replicas must still join the EP forward. Include KV-only
-            # steps, which upstream executes as dummy forwards under DP.
-            self._engine.has_unfinished_requests_dp(core.scheduler.has_requests())
-            if self._engine.should_execute_dummy_batch:
-                self._engine.should_execute_dummy_batch = False
-                self._engine.engine_core.execute_dummy_batch()
-            # Continue into step even after a dummy forward: this DP replica may
-            # still have queued async outputs and KV completions to drain.
+        # With DP, a step that runs no forward (an idle replica, or KV-only work)
+        # joins the other replicas' forward with a dummy batch inside
+        # LLMEngine.step().
         with torch.no_grad():
             request_outputs = self._engine.step()
         if self._session_kv_holder is not None:
@@ -769,6 +761,8 @@ def _build_sampling_params(sampling: SamplingConfig) -> SamplingParams:
     return SamplingParams(
         temperature=sampling.temperature,
         top_p=sampling.top_p,
+        # 0 disables top-k in vLLM.
+        top_k=0 if sampling.top_k is None else sampling.top_k,
         max_tokens=sampling.max_tokens,
         n=1,  # always expects a single sample per request. Caller can call N times.
         stop_token_ids=sampling.stop_token_ids,
@@ -776,7 +770,8 @@ def _build_sampling_params(sampling: SamplingConfig) -> SamplingParams:
         # stop_token_ids even with skip_tokenizer_init.
         ignore_eos=True,
         seed=sampling.seed,
-        # The sampled token's logprob (for the GRPO ratio), plus the top-k if requested.
+        # The sampled token's logprob (for the GRPO ratio), plus num_topk_logprobs more per token:
+        # with top-k/top-p sampling, each token's kept set (`FinishedRequest.topk_logprobs`).
         logprobs=sampling.num_topk_logprobs,
         # Token ids in, token ids and logprob floats out: stops are token ids and nothing reads
         # text, so skip vLLM's per-token detokenization and per-token logprob dicts.
