@@ -153,9 +153,15 @@ def _request_output(
     )
 
 
-def _vllm_engine(*, reset_kv_cache_on_model_state_dict_load=False, model=None):
+def _vllm_engine(
+    *,
+    reset_kv_cache_on_model_state_dict_load=False,
+    model=None,
+    num_speculative_tokens=0,
+):
     """A `VLLMEngine` around a fake `LLMEngine` (no engine build)."""
     engine = VLLMEngine.__new__(VLLMEngine)
+    engine.config = SimpleNamespace(num_speculative_tokens=num_speculative_tokens)
     engine._engine = _FakeLLMEngine()
     engine._uses_kv_offload = False
     engine._coordinate_kv_offload = False
@@ -571,6 +577,23 @@ def test_admission_rejects_only_the_request_whose_image_does_not_decode():
     assert [kwargs["request_id"] for _, kwargs in llm_engine.add_requests] == ["text"]
 
 
+def test_admission_rejects_one_token_prompts_with_drafts():
+    # vLLM pads a 1-token prompt with placeholder drafts, which GDN's verify kernels can't run.
+    engine = _vllm_engine(num_speculative_tokens=3)
+    one_token = _engine_request("one_token", min_policy_version=6)
+    one_token.prompt = Prompt(token_ids=[1])
+
+    [(request_id, error)] = engine.add_requests(
+        [one_token, _engine_request("two_tokens", min_policy_version=6)]
+    )
+
+    assert request_id == "one_token" and isinstance(error, ValueError)
+    llm_engine = cast(_FakeLLMEngine, engine._engine)
+    assert [kwargs["request_id"] for _, kwargs in llm_engine.add_requests] == [
+        "two_tokens"
+    ]
+
+
 def test_admission_rejects_only_the_invalid_request():
     engine = _vllm_engine()
     invalid = _engine_request("invalid", min_policy_version=6)
@@ -817,6 +840,14 @@ def test_generator_dp_can_supply_expert_parallelism():
             VLLMEngine.Config(cuda_graph=VLLMCudaGraphConfig(mode="NONE")),
             True,
             "batch_invariant",
+        ),
+        (
+            _FLEX_MODEL_CONFIG,
+            VLLMEngine.Config(
+                cuda_graph=VLLMCudaGraphConfig(mode="NONE"), num_speculative_tokens=3
+            ),
+            False,
+            "num_speculative_tokens=3 needs CUDA",
         ),
         (
             _GDN_MODEL_CONFIG,
