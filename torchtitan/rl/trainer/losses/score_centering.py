@@ -103,7 +103,8 @@ class ScoreCentering(Configurable):
             advantages: [T] per-token advantages.
             loss_mask: [T] loss tokens with a finite generator logprob.
             generator_topk_token_ids: [T, k] the generator's top-k token ids (0 off the mask).
-            generator_topk_logprobs: [T, k] the generator's logprobs of those ids.
+            generator_topk_logprobs: [T, k] the generator's logprobs of those ids; -inf pads a
+                head shorter than k, and the padding is outside the head.
             log_token_weight: the loss's ``log w(log_ratio, advantages, trainer_logprobs)``;
                 -inf where w = 0.
             vocab_parallel_group: TP group when ``logits`` hold a vocab shard, else None.
@@ -122,14 +123,14 @@ class ScoreCentering(Configurable):
             global_vocab_size=global_vocab_size,
             temperature=temperature,
         )
-        # Off the loss mask the generator rows are zero placeholders or NaN, and NaN * 0 is
-        # NaN, so mask the inputs, not only the coefficients.
-        row_mask = loss_mask.unsqueeze(-1)
+        # Off the loss mask the generator's heads are zero placeholders or NaN, and NaN * 0
+        # is NaN, so mask the inputs, not only the coefficients.
+        head_mask = loss_mask.unsqueeze(-1) & (generator_topk_logprobs != -torch.inf)
         with torch.no_grad():
-            trainer_logprobs = torch.where(row_mask, trainer_topk_logprobs, 0.0)
-            generator_logprobs = torch.where(row_mask, generator_topk_logprobs, 0.0)
-            trainer_probs = torch.exp(trainer_logprobs)
-            generator_probs = torch.exp(generator_logprobs)
+            trainer_logprobs = torch.where(head_mask, trainer_topk_logprobs, 0.0)
+            generator_logprobs = torch.where(head_mask, generator_topk_logprobs, 0.0)
+            trainer_probs = torch.where(head_mask, torch.exp(trainer_logprobs), 0.0)
+            generator_probs = torch.where(head_mask, torch.exp(generator_logprobs), 0.0)
             trainer_topk_mass = trainer_probs.sum(-1)
             generator_topk_mass = generator_probs.sum(-1)
             log_rho = torch.log(
@@ -154,7 +155,7 @@ class ScoreCentering(Configurable):
                 )
             )
             coefficients = torch.where(
-                row_mask,
+                head_mask,
                 weighted_generator_probs - alpha.unsqueeze(-1) * trainer_probs,
                 0.0,
             )

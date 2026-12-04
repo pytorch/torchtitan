@@ -173,11 +173,14 @@ def test_a_group_runs_end_to_end_in_a_rollout_worker(
     tokenizer = Tokenizer.from_file("tests/assets/tokenizer/tokenizer.json")
     end_of_turn = tokenizer.token_to_id("<|im_end|>")
     answers = [r"The answer is \boxed{2}.", r"I think \boxed{3}."]
-    # (group id, temperature) of each model call.
+    # (group id, temperature, top-k logprobs asked for) of each model call.
     generate_calls = []
 
     async def generate_fn(prompt, *, request_id, group_id, **kwargs):
-        generate_calls.append((group_id, kwargs["sampling_config"].temperature))
+        sampling = kwargs["sampling_config"]
+        generate_calls.append(
+            (group_id, sampling.temperature, sampling.num_topk_logprobs)
+        )
         # run_group gives rollout i the seed 100 + i.
         answer = answers[kwargs["sampling_config"].seed - 100]
         token_ids = tokenizer.encode(answer, add_special_tokens=False).ids
@@ -238,8 +241,9 @@ def test_a_group_runs_end_to_end_in_a_rollout_worker(
         RolloutStatus.COMPLETED
     ] * group_size
     assert [rollout.reward for rollout in group.rollouts] == [1.0, 0.0][:group_size]
-    # The generation server found each call's group from its session.
-    assert set(generate_calls) == {(group_id, temperature)}
+    # The generation server found each call's group from its session. Without score centering
+    # the rollouter sends logprobs=0, which renderers treats as no top-k.
+    assert set(generate_calls) == {(group_id, temperature, 0)}
     right = group.rollouts[0]
     [turn] = right.turns
     # Verifiers' named reward rides on turn 0, once per rollout.
