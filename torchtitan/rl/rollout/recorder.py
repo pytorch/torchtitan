@@ -98,15 +98,18 @@ class KeepExtremeRewardsFilter(Configurable):
 class RolloutSampleRecorder(Configurable):
     """Append rollouts to a JSONL file for debugging and inspection.
 
-    The filter selects which rollouts to record each step (default: highest + lowest reward per group);
+    The filter selects which rollouts to record (default: highest + lowest reward per group);
     raw token / logprob arrays are recorded only when `Config.log_tensors` / `log_logprobs` opt in.
+    Each rollout worker records the training and validation groups it runs to its own file, so
+    rollouts never pass through the controller.
 
     Example:
 
-        recorder = RolloutSampleRecorder.Config().build(dump_dir="outputs/rl")
-        recorder.record(is_validation=False, rollout_groups=groups)
+        recorder = RolloutSampleRecorder.Config().build(dump_dir="outputs/rl", worker_rank=3)
+        recorder.record(is_validation=False, rollout_groups=[group])
         recorder.close()
-        # -> outputs/rl/rollout_samples.jsonl, one JSON line per recorded rollout
+        # -> outputs/rl/rollout_samples.rank_3.jsonl, one JSON line per recorded rollout
+        # Read every worker's rollouts with `cat outputs/rl/rollout_samples.rank_*.jsonl`.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -114,9 +117,12 @@ class RolloutSampleRecorder(Configurable):
         filter: KeepExtremeRewardsFilter.Config = field(
             default_factory=KeepExtremeRewardsFilter.Config
         )
-        """Selects which rollouts to record each step."""
+        """Selects which rollouts to record. Each rollout worker builds its own and calls it with
+        one group at a time, so a filter that keeps state across calls sees only its worker's
+        groups."""
         filename: str = "rollout_samples.jsonl"
-        """JSONL filename written under `dump_dir`."""
+        """JSONL filename under `dump_dir`; each worker inserts its rank before the suffix, e.g.
+        `rollout_samples.rank_3.jsonl`."""
         log_tensors: bool = False
         """Also record each turn's `prompt_prefix_len`, `prompt_delta_token_ids` and `completion_token_ids`;
         `RolloutTurn` shows how to rebuild the full prompt."""
@@ -125,13 +131,16 @@ class RolloutSampleRecorder(Configurable):
         generator's top-k when `RequestSampling.num_topk_logprobs` > 0. The top-k adds 2 * k
         numbers per completion token next to its one logprob (65x the logprob dump at k = 32)."""
 
-    def __init__(self, config: Config, *, dump_dir: str) -> None:
+    def __init__(self, config: Config, *, dump_dir: str, worker_rank: int) -> None:
         self._filter = config.filter.build()
         self._log_tensors = config.log_tensors
         self._log_logprobs = config.log_logprobs
-        self._path = Path(dump_dir) / config.filename
+        filename = Path(config.filename)
+        self._path = (
+            Path(dump_dir) / f"{filename.stem}.rank_{worker_rank}{filename.suffix}"
+        )
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        # `record` runs on the controller's event loop, so a writer thread does the file
+        # `record` runs on the rollout worker's event loop, so a writer thread does the file
         # I/O; one thread keeps the lines in call order. The file stays open: reopening
         # it per call is slow on a network filesystem (FUSE/NFS).
         self._file = self._path.open("a", encoding="utf-8")

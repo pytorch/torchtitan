@@ -136,6 +136,9 @@ def _terminal_bench_rollouter_config(
             generation_server=GenerationServer.Config(
                 max_rollout_tokens=max_context_length
             ),
+            recorder=RolloutSampleRecorder.Config(
+                filter=KeepExtremeRewardsFilter.Config(keep_errors=True)
+            ),
         ),
     )
 
@@ -176,9 +179,6 @@ def rl_grpo_qwen35_9b_terminal_bench() -> Controller.Config:
     return Controller.Config(
         hf_assets_path="./assets/hf/Qwen3.5-9B",
         dump_folder="outputs/rl/qwen35_9b_terminal_bench",
-        rollout_recorder=RolloutSampleRecorder.Config(
-            filter=KeepExtremeRewardsFilter.Config(keep_errors=True)
-        ),
         async_loop=async_loop,
         rollouter=_terminal_bench_rollouter_config(
             train_dataset="local/tmax@v1",
@@ -318,9 +318,6 @@ def rl_grpo_qwen35_35b_a3b_terminal_bench() -> Controller.Config:
     return Controller.Config(
         hf_assets_path="./assets/hf/Qwen3.5-35B-A3B",
         dump_folder="outputs/rl/qwen35_35b_a3b_terminal_bench",
-        rollout_recorder=RolloutSampleRecorder.Config(
-            filter=KeepExtremeRewardsFilter.Config(keep_errors=True)
-        ),
         async_loop=async_loop,
         rollouter=_terminal_bench_rollouter_config(
             train_dataset="local/tmax@v1",
@@ -437,9 +434,6 @@ def rl_grpo_muse_glimmer_30b_terminal_bench() -> Controller.Config:
     return Controller.Config(
         hf_assets_path="./assets/hf/Muse-Glimmer-30B",
         dump_folder="outputs/rl/muse_glimmer_30b_terminal_bench",
-        rollout_recorder=RolloutSampleRecorder.Config(
-            filter=KeepExtremeRewardsFilter.Config(keep_errors=True)
-        ),
         async_loop=async_loop,
         rollouter=_terminal_bench_rollouter_config(
             train_dataset="local/tmax@v1",
