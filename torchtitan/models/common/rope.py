@@ -499,7 +499,8 @@ class CosSinRoPE(RoPE):
     class Config(RoPE.Config):
         pass
 
-    # combo_kernels rotates q and k in one launch (Inductor skips it for tensors over 51.2M elements).
+    # combo_kernels rotates q and k in one launch. Tensors over 51.2M elements stay out of it, judged by
+    # the compile-time size hint, so a dynamic-T graph compiled at a small T combines them at every T.
     @local_compile("rope", batch_invariant=True, options={"combo_kernels": True})
     def forward(
         self,
