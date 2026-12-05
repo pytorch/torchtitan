@@ -116,6 +116,10 @@ class FakeParallelismContext:
     def get_optional_mesh(self, name):
         return self.loss_mesh if name == "loss" else None
 
+    def get_activated_mesh(self, axes):
+        # One rank, which resolve_fsdp_mesh returns without data-parallel dims.
+        return MagicMock(size=MagicMock(return_value=1))
+
 
 # Default AdamW configuration for catch-all
 _DEFAULT_ADAMW = AdamW.Config(
