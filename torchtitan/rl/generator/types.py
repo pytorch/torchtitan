@@ -18,7 +18,8 @@ from torchtitan.rl.rollout.types import Prompt
 
 @dataclass(kw_only=True, slots=True)
 class SamplingConfig:
-    """Sampling parameters for one generation request."""
+    """A run's sampling parameters, set in recipes. The controller extends them into each
+    request's `RequestSampling`."""
 
     temperature: float = 0.8
     """Sampling temperature. 0.0 = greedy, higher = more random."""
@@ -39,21 +40,6 @@ class SamplingConfig:
     max_tokens: int = 100
     """Maximum number of tokens to generate per completion."""
 
-    num_topk_logprobs: int = 0
-    """Top-k logprobs per generated token (the k most likely token ids and their logprobs), on
-    top of the sampled token's logprob, which is always returned; 0 for none. Filled by the
-    controller on training requests, from the policy loss's ``ScoreCentering.Config``, or as
-    ``top_k`` when sampling filters the vocabulary; leave 0 in recipes."""
-
-    seed: int | None = None
-    """Per-request RNG seed. The rollouter offsets this per sample so a group's
-    n=1 requests stay diverse while remaining reproducible (None = nondeterministic)."""
-
-    stop_token_ids: list[int] | None = None
-    """Renderer role-boundary stop tokens; filled by the controller. Required at
-    generation time: these are the only ids that end a request (the engine's EOS stops
-    are off)."""
-
     def __post_init__(self) -> None:
         if self.top_k is not None and self.top_k < 1:
             raise ValueError(f"top_k must be None or >= 1, got {self.top_k}")
@@ -65,16 +51,48 @@ class SamplingConfig:
                 "value: the trainer replays each sampled token's kept set, and top_k bounds its "
                 "size (top-p alone can keep most of the vocabulary)."
             )
-        if self.top_k is not None and 0 < self.num_topk_logprobs < self.top_k:
-            raise ValueError(
-                f"num_topk_logprobs ({self.num_topk_logprobs}) must be 0 or >= top_k "
-                f"({self.top_k}): with top-k sampling the top-k logprobs hold the kept set."
-            )
 
     @property
     def filters_vocab(self) -> bool:
         """Whether ``top_k`` or ``top_p`` samples from fewer tokens than the full vocabulary."""
         return self.top_k is not None or self.top_p < 1.0
+
+
+@dataclass(kw_only=True, slots=True)
+class RequestSampling(SamplingConfig):
+    """One generation request's sampling: the run's `SamplingConfig` plus what the controller
+    fills in per request, so recipes never set these fields.
+
+        RequestSampling(
+            **asdict(SamplingConfig(temperature=1.0)),   # the recipe's
+            stop_token_ids=[151645],                     # the renderer's
+            num_topk_logprobs=32,                        # 0 on validation requests
+            seed=7,                                      # the rollouter adds each sample's index
+        )
+    """
+
+    stop_token_ids: list[int]
+    """Renderer role-boundary stop tokens: the only ids that end a request (the engine's EOS
+    stops are off)."""
+
+    num_topk_logprobs: int
+    """Top-k logprobs per generated token (the k most likely token ids and their logprobs), on
+    top of the sampled token's logprob, which is always returned; 0 for none. On training
+    requests, the policy loss's ``ScoreCentering.Config`` sets it, or ``top_k`` when sampling
+    filters the vocabulary."""
+
+    seed: int | None
+    """RNG seed (None: nondeterministic). The rollouter offsets it per sample so a group's
+    n=1 requests stay diverse while remaining reproducible."""
+
+    def __post_init__(self) -> None:
+        # Explicit base call: zero-argument super() fails in slots dataclasses.
+        SamplingConfig.__post_init__(self)
+        if self.top_k is not None and 0 < self.num_topk_logprobs < self.top_k:
+            raise ValueError(
+                f"num_topk_logprobs ({self.num_topk_logprobs}) must be 0 or >= top_k "
+                f"({self.top_k}): with top-k sampling the top-k logprobs hold the kept set."
+            )
 
 
 @dataclass(kw_only=True, slots=True)
@@ -84,7 +102,7 @@ class EngineRequest:
     request_id: str
     prompt: Prompt
     """The prompt's tokens and images, with the image files' bytes (not pixels)."""
-    sampling: SamplingConfig
+    sampling: RequestSampling
     group_id: int
     """Rollout group id. Sets the vLLM priority: lower is admitted first and preempted last.
     Training ids grow as groups start. Validation ids count down (-1, -2, ...),
@@ -132,7 +150,7 @@ class FinishedRequest:
     finish_reason: str | None
     metrics_inputs: RequestMetricsInputs
     topk_token_ids: np.ndarray | None = None
-    """[generated_tokens, k] int32; None unless `SamplingConfig.num_topk_logprobs` > 0."""
+    """[generated_tokens, k] int32; None unless `RequestSampling.num_topk_logprobs` > 0."""
     topk_logprobs: np.ndarray | None = None
     """[generated_tokens, k] float32 logprobs of `topk_token_ids`. With vocabulary filtering
     (`SamplingConfig.filters_vocab`), each row is the token's kept set, renormalized over it,

@@ -57,7 +57,7 @@ def _generator_worker(
         else:
             from torchtitan.models.qwen3_5 import build_model_config
         from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
-        from torchtitan.rl.generator.types import EngineRequest, SamplingConfig
+        from torchtitan.rl.generator.types import EngineRequest, RequestSampling
         from torchtitan.rl.generator.vllm.config import (
             SimpleCPUKVOffloadConfig,
             VLLMCudaGraphConfig,
@@ -203,8 +203,12 @@ def _generator_worker(
                 prompt=Prompt(token_ids=prompt),
                 # Leave room for the uncomputed final token and async scheduling
                 # lag beyond a complete block, so reuse proves decode offloading.
-                sampling=SamplingConfig(
-                    temperature=0.0, max_tokens=max_tokens, seed=42
+                sampling=RequestSampling(
+                    temperature=0.0,
+                    max_tokens=max_tokens,
+                    stop_token_ids=[],
+                    num_topk_logprobs=0,
+                    seed=42,
                 ),
                 group_id=0,
                 routing_session_id="session-0",
