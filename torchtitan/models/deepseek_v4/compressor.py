@@ -60,16 +60,22 @@ def compressed_gather_indices(
     ratio: int,
 ) -> torch.Tensor:
     """Translate document-local selections into safe compressed-pool indices."""
-    gather_TK = topk_indices_TK.clamp_min(0).long()
     doc_T = torch.searchsorted(
         attention_metadata.cu_seq_q[1:],
-        torch.arange(topk_indices_TK.size(0), device=topk_indices_TK.device),
+        torch.arange(
+            topk_indices_TK.size(0),
+            device=topk_indices_TK.device,
+            dtype=attention_metadata.cu_seq_q.dtype,
+        ),
         right=True,
         out_int32=True,
     )
-    gather_TK = gather_TK + attention_metadata.cu_seq_compressed[doc_T, None]
+
+    # Stay in topk_indices_TK's dtype (int32): half the [T, K] memory of int64.
+    gather_TK = topk_indices_TK + attention_metadata.cu_seq_compressed[doc_T, None]
+
     # Empty documents can start at the end of the pool; invalid slots read row 0.
-    return gather_TK.masked_fill(topk_indices_TK < 0, 0)
+    return gather_TK.masked_fill_(topk_indices_TK < 0, 0)
 
 
 class Compressor(Module):
@@ -344,7 +350,11 @@ class InnerIndexer(Module):
         # so the backward scatter-add has no single hot row. F.embedding's backward sums
         # repeated rows in fp32. max(S, 1) avoids % 0 when the pool is empty.
         row_ids_T1 = (
-            torch.arange(topk_indices.size(0), device=topk_indices.device)
+            torch.arange(
+                topk_indices.size(0),
+                device=topk_indices.device,
+                dtype=gather_indices_TK.dtype,
+            )
             % max(idx_k.size(0), 1)
         ).unsqueeze(-1)
         gather_indices_TK = torch.where(valid_TK, gather_indices_TK, row_ids_T1)
