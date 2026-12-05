@@ -327,10 +327,10 @@ class InnerIndexer(Module):
         gather_indices_TK = compressed_gather_indices(
             topk_indices, attention_metadata, self.ratio
         )
-        # Equivalent to idx_k[gather_indices_TK], but backward is faster and sums in fp32.
-        # compressed_gather_indices points every invalid (-1) slot at row 0, and backward
-        # slows down when many slots read one row. Invalid slots score -inf below, so token t's
-        # invalid slots can read row t % S. max(S, 1) avoids % 0 when the pool is empty.
+        # Padding (-1) slots score -inf below, so their gradient is 0 and the row they
+        # read only needs to be in range. Each token's padding reads its own row t % S,
+        # so the backward scatter-add has no single hot row. F.embedding's backward sums
+        # repeated rows in fp32. max(S, 1) avoids % 0 when the pool is empty.
         row_ids_T1 = (
             torch.arange(topk_indices.size(0), device=topk_indices.device)
             % max(idx_k.size(0), 1)
