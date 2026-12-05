@@ -260,6 +260,12 @@ def build_model_config(
         indexer_loss_coeff=indexer_loss_coeff,
         parallelism=parallelism,
     )
+
+    # deepseek_v4/compressor.py registers these regions when imported, and local_compile
+    # raises on unknown names. Plain Kimi K3 never imports it, so KimiK3Model's defaults
+    # can't list them.
+    model_config.local_compile.regions.extend(["indexer_teacher"])
+
     num_heads = cast(KimiDSAAttention.Config, model_config.first_full_attention).n_heads
     num_heads_per_rank = num_heads // parallelism.tensor_parallel_degree
     if not 16 <= num_heads_per_rank <= 128:
