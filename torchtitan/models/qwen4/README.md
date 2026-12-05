@@ -1,0 +1,44 @@
+# Qwen4-MoE
+
+This is a lightweight version-specific package for Qwen4-MoE (`qwen4_moe`)
+checkpoints. The model architecture, modules, state dict adapter, PLE and
+optimizer policy remain in [Qwen3.8-Flash-Next](../qwen3_8_flash_next/README.md);
+this directory owns only the Qwen4 flavors and documentation.
+
+## Prerequisites
+
+Same as Qwen3.8-Flash-Next. For multimodal recipes install
+`pip install -r .ci/docker/requirements-vlm.txt`.
+
+## Model Variants
+
+| Variant | Decoder width | Layers | QSA heads / KV heads | Experts / top-k | Vision |
+| --- | ---: | ---: | --- | --- | --- |
+| `35B-A3B` | 2,048 | 40 | 16 / 2 | 256 / 8 | no |
+| `35B-A3B_mm` | 2,048 | 40 | 16 / 2 | 256 / 8 | yes |
+
+`35B-A3B` is the text-only decoder and `35B-A3B_mm` is the released
+multimodal model: the plain name is the text variant and `_mm` adds the vision
+encoder, following the Qwen3.5 and Kimi K3.1 flavor naming. Relative to `125B-A6B` it halves the width and the expert count
+(2,560 -> 2,048, 48 -> 40 layers, 512 -> 256 experts top-8, 48 -> 32 GDN value
+heads, 24 -> 16 QSA heads, hyper-connection rank 320 -> 256), uses a 10M-base
+PLE table padded to 512 rows (from 20M / 128), and raises the positional limit
+to 1,048,576 tokens. The 248,320-entry vocabulary is unchanged. The released
+checkpoint is about 57B BF16 parameters, including the ~20B PLE table and one
+MTP draft layer that this model does not build.
+
+## Supported Parallelisms
+
+Parallelism support is inherited from Qwen3.8-Flash-Next; the features listed
+here are the same as in
+[`torchtitan/models/qwen3_8_flash_next/README.md`](../qwen3_8_flash_next/README.md).
+
+| Feature | Notes |
+| --- | --- |
+| FSDP | Per-layer backbone sharding; persistent row ownership for PLE |
+| TP / SP | QSA heads and PLE feature columns; degree must divide the 2 QSA KV heads |
+| EP | Existing routed-expert placements; the recipes run EP8, 32 experts per rank |
+
+## TODO
+
+- Verify accuracy parity against Hugging Face `qwen4_moe`.
