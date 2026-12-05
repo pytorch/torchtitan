@@ -64,6 +64,51 @@ def initial_load_skip_logs(mock_log_method) -> list[str]:
     return [msg for msg in rendered if INITIAL_LOAD_SKIP_MARKER in msg]
 
 
+class TestLoadMetadataBackend(unittest.TestCase):
+    def test_default_preserves_world_group(self):
+        from torchtitan.components.checkpointer.load_metadata import load_metadata_group
+
+        with mock.patch.object(dist, "new_group") as new_group:
+            with load_metadata_group(
+                CheckpointManager.Config().load_metadata_backend
+            ) as group:
+                self.assertIsNone(group)
+            new_group.assert_not_called()
+
+    def test_invalid_backend(self):
+        with self.assertRaisesRegex(ValueError, "load_metadata_backend"):
+            CheckpointManager.Config(
+                load_metadata_backend="invalid"
+            )  # pyrefly: ignore[bad-argument-type]
+
+    def test_rma_requires_window_support(self):
+        from torchtitan.components.checkpointer.load_metadata import _rma_mode
+
+        with mock.patch.object(
+            dist, "_supports_window", return_value=False, create=True
+        ):
+            with self.assertRaisesRegex(RuntimeError, "one-sided window support"):
+                with _rma_mode(mock.Mock(), torch.device("cuda")):
+                    self.fail("unsupported RMA backend yielded a group")
+
+    def test_gloo_group_destroyed_on_load_failure(self):
+        from torchtitan.components.checkpointer.load_metadata import load_metadata_group
+
+        with (
+            mock.patch.object(dist, "is_initialized", return_value=True),
+            mock.patch.object(dist, "get_world_size", return_value=2),
+            mock.patch.object(dist, "get_backend_config", return_value="cuda:nccl"),
+            mock.patch.object(dist, "is_gloo_available", return_value=True),
+            mock.patch.object(dist, "new_group") as new_group,
+            mock.patch.object(dist, "destroy_process_group") as destroy_group,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "bad checkpoint"):
+                with load_metadata_group("gloo") as group:
+                    self.assertIs(group, new_group.return_value)
+                    raise RuntimeError("bad checkpoint")
+            destroy_group.assert_called_once_with(new_group.return_value)
+
+
 class FakeOptimizersContainer:
     """A fake OptimizersContainer that returns fake state dicts."""
 
@@ -249,6 +294,7 @@ class TestCheckpointManager(unittest.TestCase):
         mock_load.assert_called_once_with(
             sd_adapter.to_hf.return_value,
             storage_reader=sd_adapter.get_hf_storage_reader.return_value,
+            process_group=None,
         )
         manager.close()
 
@@ -337,7 +383,7 @@ class TestCheckpointManager(unittest.TestCase):
         with open(os.path.join(checkpoint_id, ".metadata"), "wb"):
             pass
 
-    def fake_load(self, states: dict, checkpoint_id=None):
+    def fake_load(self, states: dict, checkpoint_id=None, process_group=None):
         path = os.path.join(checkpoint_id, "state_dict.pt")
         loaded = torch.load(path, weights_only="False")
         for key, val in loaded.items():
@@ -1256,7 +1302,7 @@ class TestCheckpointManager(unittest.TestCase):
                 self.assertNotIn("optimizer", state_dict)
             return
 
-        def fake_load(state_dict: dict, checkpoint_id=None):
+        def fake_load(state_dict: dict, checkpoint_id=None, process_group=None):
             self.assertIn("bias", state_dict)
             self.assertIn("weight", state_dict)
             # No model prefix
