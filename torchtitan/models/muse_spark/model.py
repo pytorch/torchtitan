@@ -512,6 +512,7 @@ class MuseSparkModel(Decoder):
                     "fused_binary_activation",
                     "fp32_to_bf16_split",
                     "moe_masked_output_postprocess",
+                    "score_scale",
                     "rope",
                     "muse_spark_attention_output",
                     "muse_spark_attention_qk",
