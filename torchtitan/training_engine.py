@@ -52,6 +52,7 @@ from torchtitan.distributed.pipeline_parallel import (
 )
 from torchtitan.models.base import BaseModel
 from torchtitan.models.base.model import FlopsEstimator
+from torchtitan.models.base.shard_invariant_init import shard_invariant_init
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.metrics import (
     build_device_memory_monitor,
@@ -175,8 +176,11 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                     "(parallelism.pipeline_parallel_degree=1)."
                 )
 
+            # Shard-invariant init doesn't draw from per-rank seeds, so the CPU
+            # offload seeding constraints below don't apply to it.
             if (
                 self.parallelism.fsdp_enable_cpu_offloading
+                and not self.debug.shard_invariant_init
                 and "dp_shard" not in self.debug.distinct_seed_mesh_axes
             ):
                 raise ValueError(
@@ -185,9 +189,13 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                     "is initialized with the same CPU RNG stream."
                 )
 
-            if self.parallelism.fsdp_enable_cpu_offloading and (
-                self.parallelism.tensor_parallel_degree > 1
-                or self.parallelism.context_parallel_degree > 1
+            if (
+                self.parallelism.fsdp_enable_cpu_offloading
+                and not self.debug.shard_invariant_init
+                and (
+                    self.parallelism.tensor_parallel_degree > 1
+                    or self.parallelism.context_parallel_degree > 1
+                )
             ):
                 # Init draws from per-rank CPU seeds, which differ only along
                 # distinct_seed_mesh_axes. TP and CP each hold both sharded and
@@ -366,7 +374,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             parallelism_context=self.parallelism_context,
         )
         self.garbage_collector = config.garbage_collector.build()
-        dist_utils.set_determinism(
+        self.base_seed = dist_utils.set_determinism(
             self.parallelism_context,
             self.device,
             config.debug,
@@ -489,6 +497,10 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                         self.parallelism_context.spmd_dense_mesh()
                     )
                     if init_dtensor_params_on_cpu
+                    else contextlib.nullcontext()
+                ), (
+                    shard_invariant_init(model_part, self.base_seed)
+                    if self.config.debug.shard_invariant_init
                     else contextlib.nullcontext()
                 ):
                     model_part.init_weights(buffer_device=buffer_device)
