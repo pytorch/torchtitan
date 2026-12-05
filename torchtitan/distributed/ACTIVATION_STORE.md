@@ -116,7 +116,7 @@ saved-tensor hooks pack the tensor, so the store records the version at
 ## Quantized storage
 
 `quantization` stores what its `regions` retain in a quantized format, picked
-by the config's type. The one format so far, `Float8Blockwise1x128Quantizer`,
+by the config's type. The one format so far, `Float8Blockwise128Quantizer`,
 stores `float8_e4m3fn` with one float32 scale per 128 consecutive elements,
 about half the bytes of bf16. Kimi K2 stores the inputs of its MoE
 up-projections and SwiGLU in FP8 with 1x128 tiles, which is the same layout
@@ -134,7 +134,7 @@ where the tensor goes:
 Block inputs are never quantized: the backward replay starts from them.
 
 ```python
-fp8 = Float8Blockwise1x128Quantizer.Config
+fp8 = Float8Blockwise128Quantizer.Config
 
 # dense: the SwiGLU input
 DefaultActivationRematConfig(quantization=fp8(regions=["feed_forward.w13.*"]))
@@ -166,7 +166,7 @@ a storage dequantizes it, and its other views share the result. Unlike
 offloading, quantized storage on GPU needs no extra streams or pinned memory,
 so only the format limits the hardware. The FP8 kernels are plain torch ops
 compiled with `local_compile.compile`, so an out-of-tree backend compiles them
-with its own compiler. `Float8Blockwise1x128Quantizer` raises only on NVIDIA
+with its own compiler. `Float8Blockwise128Quantizer` raises only on NVIDIA
 GPUs older than SM89, where Triton has no `float8_e4m3fn` conversion. It is
 verified on NVIDIA GPUs from SM89; ROCm and other accelerators are not
 verified yet. Only bf16 and fp16 tensors are stored in
@@ -181,7 +181,7 @@ GEMM that skips dequantizing, the layout has to match that kernel's.
 Quantized storage changes numerics, and it quantizes a tensor's whole
 storage. The quantizer decides which saves it can quantize; any other save in
 a selected region raises a `ValueError` with the quantizer's reason.
-`Float8Blockwise1x128Quantizer` takes a save that is the whole storage (in
+`Float8Blockwise128Quantizer` takes a save that is the whole storage (in
 any dim order) or whole 128-element blocks of it, like the `q`, `k` and `v`
 slices of the fused buffer that Kimi K3's KDA attention splits. A slice that
 shares a block with the rest of the buffer raises, since the rest may hold
