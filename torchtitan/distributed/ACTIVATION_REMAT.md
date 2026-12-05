@@ -25,11 +25,13 @@ applied to every transformer block with `config.apply(model)`:
   recomputes every block operation except the regions model code always
   retains with `recompute=False`, such as routing decisions and trailing adds.
 - `DefaultActivationRematConfig` is the trainer's default policy:
-  `save_regions=["*"]` and `recompute_regions=["*routed_experts.w13.*"]`.
+  `save_regions=["*"]` and
+  `recompute_regions=["*routed_experts.w13.*", "*.tp_gather"]`.
   Its regions may change as measurements improve; use `ActivationRematConfig`
   with explicit regions for a fixed policy. It retains every
-  model-declared region except the routed-expert `w13` grouped projection, and
-  recomputes operations outside those regions. Routed-expert grouped matmul
+  model-declared region except the routed-expert `w13` grouped projection and
+  the TP input gathers (`*.tp_gather`), and recomputes
+  operations outside those regions. Routed-expert grouped matmul
   activations scale with top-k and dominate MoE activation memory. `w2` stays
   saved: its saved input is the activation output, which replay rebuilds
   anyway, so recomputing it would cost time without freeing memory. EP
@@ -152,11 +154,9 @@ attention.qkv_linear.wqkv.tp_gather: recompute
 attention.qkv_linear.wqkv.linear: save
 attention.inner_attention: recompute
 attention.wo.linear: save
-attention.wo.tp_reduce: save
 feed_forward.w13.tp_gather: recompute
 feed_forward.w13.linear: recompute
 feed_forward.w2.linear: save
-feed_forward.w2.tp_reduce: save
 ```
 
 The trace lists the regions actually exercised, in execution order, and
@@ -193,12 +193,14 @@ Every `Linear` declares its own regions, so model code calls it directly:
   same way, e.g. `moe.routed_experts.w13.grouped_mm`.
 - `ColumnParallelLinear` adds `<fqn>.tp_gather` before the projection: an
   input all-gather under sequence parallelism, and otherwise a forward no-op
-  whose backward all-reduces. Saving the projection while recomputing the
-  gather keeps only the sequence shard: backward replays the all-gather for
-  the weight gradient instead of retaining the gathered input.
-- `RowParallelLinear` adds `<fqn>.tp_reduce` after the projection, controlled
-  separately. Saving `linear` while recomputing `tp_reduce` keeps the TP-times
-  larger partial output for the replayed reduction; saving both avoids it.
+  whose backward all-reduces. Recomputing it while saving the projection
+  (the default policy) keeps only the sequence shard of its input: backward
+  replays the all-gather for the weight gradient instead of retaining the
+  TP-times larger gathered input. A policy with spare memory can save it
+  (e.g. `ActivationRematConfig(save_regions=["*"])`) and skip that all-gather.
+- `RowParallelLinear` runs its TP reduction inside `<fqn>.linear`. Saving the
+  projection while recomputing the reduction would keep the TP-times larger
+  partial output only to reduce it again in backward.
 
 For example, the fused attention projection is
 `attention.qkv_linear.wqkv.linear`. Do not wrap a `Linear` call in another
@@ -207,8 +209,8 @@ region: a saved outer region cannot contain a recomputed inner region.
 When several plain `Linear` projections share one TP input, the module gathers
 it once at their common boundary with `maybe_gather_tp_input(self, x)`, which
 declares `<module fqn>.tp_gather` with the same semantics as the
-`ColumnParallelLinear` gather. Every attention module wraps its kernel in
-`<module fqn>.inner_attention`.
+`ColumnParallelLinear` gather. Every
+attention module wraps its kernel in `<module fqn>.inner_attention`.
 
 ## Declaring recomputation dependencies
 
@@ -311,9 +313,8 @@ communication regions:
   every dispatch. HybridEP derives token positions from prefix scans. See
   [router-score absorption](../models/common/moe/ROUTER_SCORE_ABSORPTION.md)
   for W2 replay conditions.
-- Shared-expert linear regions. The shared `w2.tp_reduce` region is the
-  `Partial -> Shard(0)` reduce-scatter when sequence parallelism is enabled;
-  save it together with `w2.linear`.
+- Shared-expert linear regions. The shared `w2.linear` region includes the
+  `Partial -> Shard(0)` reduce-scatter when sequence parallelism is enabled.
 - `tp_output_reduction`, which controls the final TP all-reduce when sequence
   parallelism is disabled. In batch-invariant mode with shared experts, the routed
   output has its own TP all-reduce, `tp_routed_reduction`.

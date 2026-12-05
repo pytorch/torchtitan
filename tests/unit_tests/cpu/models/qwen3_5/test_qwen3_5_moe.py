@@ -35,7 +35,7 @@ class TestSigmoidGatedFeedForward(unittest.TestCase):
             ),
             (
                 True,
-                ["linear", "linear", "linear", "tp_reduce"],
+                ["linear", "linear", "linear"],
                 [
                     call(
                         x_TD,
