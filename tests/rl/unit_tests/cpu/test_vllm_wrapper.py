@@ -363,3 +363,39 @@ def test_vllm_native_mla_rejects_copied_decode_weights() -> None:
         VLLMNativeMLAAttention, "process_weights_after_loading", copy_decode_weights
     ), pytest.raises(AssertionError, match="must be a view of wkv_b.weight"):
         attention.process_weights_after_loading()
+
+
+def test_router_hook_sends_expert_ids_to_vllm():
+    from torchtitan.models.common.activation import Sigmoid
+    from torchtitan.models.common.config_utils import make_router_config
+    from torchtitan.rl.generator.vllm.model_wrapper import VLLMModelWrapper
+    from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
+        RoutedExpertsCaptureSource,
+    )
+
+    router = make_router_config(
+        dim=4,
+        num_experts=4,
+        score_func=Sigmoid.Config(),
+        gate_param_init={"weight": nn.init.normal_},
+        top_k=2,
+    ).build()
+    router.init_states()
+    wrapper = VLLMModelWrapper.__new__(VLLMModelWrapper)
+    nn.Module.__init__(wrapper)
+    wrapper.model = nn.Module()
+    block = nn.Module()
+    block.router = router
+    wrapper.model.layers = nn.ModuleDict({"0": nn.Linear(4, 4), "1": block})
+    captured = []
+
+    wrapper._expose_routed_experts_to_vllm()
+    # vLLM binds capture_fn on every RoutedExpertsCaptureSource; the router's layer is its block's.
+    assert isinstance(router, RoutedExpertsCaptureSource)
+    assert router.layer_id == 1 and router.capture_fn is None
+    router(torch.randn(3, 4))  # vLLM has not bound capture_fn yet: no-op
+    router.capture_fn = captured.append
+    _, topk_expert_ids_TK, _ = router(torch.randn(3, 4))
+
+    assert len(captured) == 1
+    assert captured[0] is topk_expert_ids_TK

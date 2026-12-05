@@ -122,7 +122,7 @@ class _FakeLLMEngine:
         self.reset_encoder_cache_calls += 1
 
 
-def _sample(*, token_ids=(10, 11), finish_reason="stop"):
+def _sample(*, token_ids=(10, 11), finish_reason="stop", routed_experts=None):
     # What vLLM returns with flat_logprobs=True and logprobs=0: one logprob (-0.1) per generated token.
     logprobs = FlatLogprobs()
     for tok in token_ids:
@@ -131,6 +131,7 @@ def _sample(*, token_ids=(10, 11), finish_reason="stop"):
         token_ids=list(token_ids),
         logprobs=logprobs,
         finish_reason=finish_reason,
+        routed_experts=routed_experts,
     )
 
 
@@ -312,7 +313,10 @@ def test_process_finished_requests_splits_topk_logprobs():
             [11, 4, 11], [-0.7, -0.5, -0.7], iter([2, 1, 2]), [None] * 3
         )
         sample = SimpleNamespace(
-            token_ids=[10, 11], logprobs=logprobs, finish_reason="stop"
+            token_ids=[10, 11],
+            logprobs=logprobs,
+            finish_reason="stop",
+            routed_experts=None,
         )
 
         dispatcher.process_finished_requests(
@@ -868,6 +872,7 @@ def test_session_kv_holder_rejects_kv_cache_reset_on_model_state_dict_load(tmp_p
             precision=PrecisionConfig(),
             gpu_memory_limit=0.9,
             max_num_batched_tokens=None,
+            return_routed_experts=False,
             checkpointer=None,
             dist_moe_runtime=None,
             debug=DebugConfig(),
@@ -924,6 +929,7 @@ def _build_engine_kwargs(
         precision=PrecisionConfig(),
         gpu_memory_limit=config.gpu_memory_limit,
         max_num_batched_tokens=config.max_num_batched_tokens,
+        return_routed_experts=config.return_routed_experts,
         checkpointer=None,
         dist_moe_runtime=None,
         debug=config.debug,
@@ -953,6 +959,60 @@ def test_engine_config_reaches_engine_args(monkeypatch, tmp_path):
     assert engine_kwargs["watermark"] == 0.03
     assert engine_kwargs["long_prefill_token_threshold"] == 4096
     assert engine_kwargs["scheduling_policy"] == "priority"
+
+
+def test_routed_experts_config(monkeypatch, tmp_path):
+    engine_kwargs = _build_engine_kwargs(
+        monkeypatch,
+        tmp_path,
+        Generator.Config(model=_MODEL_CONFIG, return_routed_experts=True),
+    )
+    assert engine_kwargs["enable_return_routed_experts"] is True
+    assert vllm_engine_module.register_to_vllm.call_args.kwargs["return_routed_experts"]
+    assert "enable_return_routed_experts" not in _build_engine_kwargs(
+        monkeypatch, tmp_path, Generator.Config(model=_MODEL_CONFIG)
+    )
+    with pytest.raises(
+        ValueError, match="does not support VLLMEngine.Config.kv_offload"
+    ):
+        _build_engine_kwargs(
+            monkeypatch,
+            tmp_path,
+            Generator.Config(
+                model=_MODEL_CONFIG,
+                engine=VLLMEngine.Config(
+                    kv_offload=SimpleCPUKVOffloadConfig(cpu_bytes_per_rank=1 << 30)
+                ),
+                return_routed_experts=True,
+            ),
+        )
+    with pytest.raises(ValueError, match="tensor_parallel_degree=1, got 2"):
+        _build_engine_kwargs(
+            monkeypatch,
+            tmp_path,
+            Generator.Config(
+                model=_MODEL_CONFIG,
+                parallelism=InferenceParallelismConfig(tensor_parallel_degree=2),
+                return_routed_experts=True,
+            ),
+        )
+
+    params = _build_sampling_params(
+        RequestSampling(
+            stop_token_ids=[99],
+            num_topk_logprobs=0,
+            seed=None,
+            routed_experts_prompt_start=9,
+        )
+    )
+    assert params.routed_experts_prompt_start == 9
+
+    # The engine hands vLLM's rows on unchanged.
+    rows = np.zeros((3, 2, 4), dtype=np.uint8)
+    finished = _finished_request(
+        _request_output(outputs=[_sample(token_ids=(10, 11), routed_experts=rows)])
+    )
+    assert finished.routed_expert_ids is rows
 
 
 def test_mooncake_engine_args(monkeypatch, tmp_path):
@@ -1073,6 +1133,10 @@ def test_kv_offload_without_prefix_caching_rejected_before_engine_creation():
         ("seed", r"use Generator\.Config\.debug\.seed"),
         ("watermark", r"use VLLMEngine\.Config\.watermark"),
         ("kv_transfer_config", r"use VLLMEngine\.Config\.kv_offload"),
+        (
+            "enable_return_routed_experts",
+            r"use Generator\.Config\.return_routed_experts",
+        ),
     ],
 )
 def test_extra_engine_args_rejects_torchtitan_owned_keys(key, match):

@@ -176,9 +176,8 @@ def model_config_to_hf_config_dict(
         "max_position_embeddings": cfg.max_context_length,  # caps max_model_len
         # Presence required
         "model_type": TORCHTITAN_MODEL_TYPE,  # selects the arch config converter
-        "num_hidden_layers": len(
-            cfg.layers
-        ),  # positive int; only PP/KV-transfer read magnitude
+        # Value used: PP, KV transfer and the routed-experts capture (its layer axis).
+        "num_hidden_layers": len(cfg.layers),
         # Unused
         "rope_theta": rope_theta,  # only used for non-default rope_type; wrapper builds RoPE
         "rms_norm_eps": (
@@ -209,10 +208,12 @@ def model_config_to_hf_config_dict(
         hf["intermediate_size"] = ffn.w13.out_features
 
     if moe is not None:
-        # Presence required: >0 toggles MoE/EP branches.
+        # Value used: >0 toggles MoE/EP branches; the routed-experts capture picks
+        # uint8 or uint16 rows from it.
         hf["num_experts"] = moe.router.num_experts
-        # Unused: only per-model loaders (qwen3_moe, deepseek_v2, ...) and v1/metrics/perf.py (off) read these.
+        # Value used: the routed-experts capture's row width.
         hf["num_experts_per_tok"] = moe.router.top_k
+        # Unused: only per-model loaders (qwen3_moe, deepseek_v2, ...) and v1/metrics/perf.py (off) read these.
         hf["moe_intermediate_size"] = moe.routed_experts.w2.in_features
         hf["decoder_sparse_step"] = 1
         hf.setdefault("norm_topk_prob", True)
@@ -249,6 +250,7 @@ def register_to_vllm(
     dist_moe_runtime: DistMoeRuntime.Config | None = None,
     model_state_dict_load_mode: ModelStateDictLoadMode,
     vision_processor: VisionProcessor.Config | None = None,
+    return_routed_experts: bool = False,
 ) -> None:
     """Register the TorchTitan model class and the TorchTitan config parser with vLLM.
 
@@ -296,6 +298,8 @@ def register_to_vllm(
             ``VLLMMultimodalModelWrapper`` (keeps the vision encoder), an image
             processor for vLLM's startup, and M-RoPE in the HF config. ``None``: text
             only.
+        return_routed_experts: Hook every MoE router into vLLM's routed-experts capture;
+            pair it with ``EngineArgs.enable_return_routed_experts``.
     """
     has_gdn = any(
         isinstance(layer.attention, GDN.Config) for layer in model_config.layers
@@ -348,6 +352,7 @@ def register_to_vllm(
                 prefix=prefix,
                 dist_moe_runtime=dist_moe_runtime,
                 model_state_dict_load_mode=model_state_dict_load_mode,
+                return_routed_experts=return_routed_experts,
                 **wrapper_kwargs,
             )
 
