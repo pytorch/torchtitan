@@ -146,6 +146,10 @@ Pinned-host Adam moments work best with NUMA binding, for example
 
 Dist-MoE requires Blackwell GPUs and the optional
 `dist_moe` package. Dist-MoE owns dispatch, expert computation, and combine.
+These recipes replace the post-expert norm with `DistMoeInputScaledRMSNorm`, so
+Dist-MoE runs it fused with the router-score weighting and top-k sum. The LoRA
+SFT recipes (`apply_gb300_lora_dist_moe`) and the RL recipes apply
+`DistMoeTransform` directly and keep the eager norm.
 
 On Hopper, where Dist-MoE is not available, HybridEP is the EP path that
 supports CUDA graphs. With capacity factor `1.0`, it uses about 2x the memory of
