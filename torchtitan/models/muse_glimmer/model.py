@@ -162,7 +162,7 @@ class Attention(GQAttention):
             scale=self.scaling,
             enable_gqa=self.enable_gqa,
         )
-        # The copy below reads the inner_attention output with bare ops.
+        # _flatten_attention_output below reads the inner_attention output with bare ops.
         remat.recompute_needs_tensor(output)
         gate = None
         if self.o_gate is not None:
@@ -172,11 +172,8 @@ class Attention(GQAttention):
         return self.wo(_flatten_attention_output(output, gate))
 
 
-# Compiled, each residual site of the block runs as one kernel: the gain-center weight adds,
-# the norms and the residual add. Eager runs 5 and 3 kernels. emulate_precision_casts
-# rounds the post-norm output to bf16 before the add, as eager does. Outside deterministic
-# mode Inductor may time a few reduction configs at the first call; another pick moves under
-# 1e-4 of the outputs by one bf16 ulp. Like the other norm regions, this does not pin one.
+# Each residual site runs as one kernel. emulate_precision_casts rounds the post-norm
+# output to bf16 before the add, as eager does.
 _compile_residual_norm = local_compile(
     "muse_glimmer_residual_norm",
     batch_invariant=False,
@@ -233,7 +230,6 @@ class MuseGlimmerTransformerBlock(TransformerBlock):
 
     @_compile_residual_norm
     def _ffn_residual(self, h: torch.Tensor, ffn_out: torch.Tensor) -> torch.Tensor:
-        """Return `h + post_ffn_norm(ffn_out)`."""
         return h + self.post_ffn_norm(ffn_out)
 
 
