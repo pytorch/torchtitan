@@ -480,6 +480,7 @@ class QSAIndexerLoss(AuxLoss):
         pass
 
     @staticmethod
+    @local_compile("indexer_loss", batch_invariant=False)
     def block_kl(scores_QB: torch.Tensor, teacher_QB: torch.Tensor) -> torch.Tensor:
         # -inf marks unused slots; a NaN score propagates instead of dropping out.
         valid_QB = scores_QB != -torch.inf
