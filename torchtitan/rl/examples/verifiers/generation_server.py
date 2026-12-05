@@ -322,8 +322,8 @@ class GenerationServer(Configurable):
             )
 
         # The session may have ended or restarted during `generate_fn`: Verifiers stopped waiting
-        # for this call, so its tokens are not in the rollout. Skip its metadata (see the TODO in
-        # `VerifiersRolloutWorker._run_single_rollout`).
+        # for this call, so its tokens are not in the rollout. Skip its metadata (see the KV cache
+        # TODO in `VerifiersRolloutWorker._run_single_rollout`).
         if self.session_start_counts.get(session_id) == session_start_count:
             previous = self.generation_metadata.get(session_id)
             self.generation_metadata[session_id] = VerifiersGenerationMetadata(
