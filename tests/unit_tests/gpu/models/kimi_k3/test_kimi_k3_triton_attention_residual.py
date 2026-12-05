@@ -9,7 +9,7 @@ import unittest
 
 import torch
 
-from torchtitan_recipes.overrides.kimi_attention_residual import (
+from torchtitan.models.kimi_k3.attention_residual import (
     _attention_residual_forward_op,
     attention_residual_op,
 )
@@ -51,7 +51,7 @@ def _attention_residual_reference(
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
-class TestKimiAttentionResidualOverride(unittest.TestCase):
+class TestKimiK3TritonAttentionResidual(unittest.TestCase):
     def _assert_numerics(
         self,
         golden: torch.Tensor,
