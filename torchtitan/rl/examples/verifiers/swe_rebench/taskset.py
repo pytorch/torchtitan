@@ -56,6 +56,9 @@ BASE_COMMIT_KEY = "swe_rebench_base_commit"
 REPORT_PATH = "/logs/verifier/report.json"
 """Where V2.1's `tests/test.sh` writes its grader's report: one pass/fail per expected test."""
 
+TEST_LOG_PATH = "/logs/verifier/test_output.log"
+"""Where V2.1's `tests/test.sh` writes the test command's output, once the test patch applies."""
+
 MAX_REPORT_BYTES = 64 * 1024 * 1024
 """Size limit of the report read from the sandbox. V2.1's longest list of expected tests is
 19 MB."""
@@ -69,6 +72,8 @@ barely check the fix."""
 
 
 class SWERebenchV21TasksetConfig(HarborConfig):
+    """Config for one partition of SWE-rebench V2.1."""
+
     dataset: str = DATASET
     """Harbor Hub id of the task directories, downloaded into `~/.cache/harbor` on first use."""
 
@@ -108,9 +113,10 @@ class SWERebenchV21Task(HarborTask):
 
     async def setup(
         self,
-        trace: vf.Trace,
         runtime: vf.Runtime,
         deployment: vf.Deployment | None = None,
+        *,
+        trace: vf.Trace,
     ) -> None:
         await super().setup(runtime, deployment)
 
@@ -147,10 +153,11 @@ class SWERebenchV21Task(HarborTask):
 
         `test.sh` stops before grading when the test patch doesn't apply. A report already in
         /logs/verifier, e.g. one the agent wrote, would then be read as this rollout's grade.
+        `wipe` is ignored: /logs/verifier is always deleted.
         """
         cleared = await runtime.run(["rm", "-rf", "/tests", "/logs/verifier"], {})
         if cleared.exit_code != 0:
-            raise vf.TaskError(
+            raise RuntimeError(
                 f"{self.data.name}: cannot clear /tests and /logs/verifier: "
                 f"{(cleared.stderr or cleared.stdout)[-500:]}"
             )
@@ -171,7 +178,9 @@ class SWERebenchV21Task(HarborTask):
             1.0   0.5   0.75    fixed, but half of the tests that passed before now fail
             0.5   1.0   0.5     half fixed
             0.0   any   0.0     nothing fixed
-            no report   0.0     `test.sh` stopped before grading, e.g. the test patch didn't apply
+            no report   0.0     the test patch didn't apply, so `test.sh` ran no test
+            no report   raises  the tests ran, but grading failed: no Python >= 3.8, or
+                                `grade.py` crashed
 
         A task without PASS_TO_PASS tests has p2p = 1.0. The trace also gets `resolved`, both
         shares and `graded` (whether there is a report) as metrics.
@@ -182,7 +191,7 @@ class SWERebenchV21Task(HarborTask):
         base_commit = trace.info[BASE_COMMIT_KEY]
         reset = await runtime.run(["git", "reset", "-q", base_commit], {})
         if reset.exit_code != 0:
-            raise vf.TaskError(
+            raise RuntimeError(
                 f"{self.data.name}: cannot reset git to {base_commit}: "
                 f"{(reset.stderr or reset.stdout)[-500:]}"
             )
@@ -191,6 +200,15 @@ class SWERebenchV21Task(HarborTask):
         await super().run_verifier(runtime, trace)
 
         if (await runtime.run(["test", "-f", REPORT_PATH], {})).exit_code != 0:
+            # A test log without a report: the test patch applied and the tests ran.
+            if (await runtime.run(["test", "-f", TEST_LOG_PATH], {})).exit_code == 0:
+                harbor = trace.info["scoring_diagnostics"]["harbor"]
+                raise RuntimeError(
+                    f"{self.data.name}: the tests ran, but grading wrote no {REPORT_PATH}. "
+                    f"test.sh stdout: {harbor['stdout'][-300:]!r} "
+                    f"stderr: {harbor['stderr'][-300:]!r}"
+                )
+
             trace.record_metrics({"graded": 0.0, "resolved": 0.0})
             return {self.config.reward_key: 0.0}
 
@@ -218,7 +236,7 @@ class SWERebenchV21Task(HarborTask):
             * (0.5 + 0.5 * pass_to_pass_fraction)
         }
 
-    async def validate(self, trace: vf.Trace, runtime: vf.Runtime) -> bool:
+    async def validate(self, runtime: vf.Runtime, *, trace: vf.Trace) -> bool:
         """Gold check for `vf-validate --only-gold`: apply V2.1's own solution, then grade it."""
         for path in sorted((Path(self.data.task_dir) / "solution").iterdir()):
             await runtime.write(f"/solution/{path.name}", path.read_bytes())
@@ -245,6 +263,7 @@ class SWERebenchV21Taskset(vf.Taskset[SWERebenchV21Task, SWERebenchV21TasksetCon
         if not toml_paths:
             raise ValueError(f"no SWE-rebench V2.1 tasks found in {root}")
 
+        loaded_names: set[str] = set()
         for toml_path in toml_paths:
             task_dir = toml_path.parent
             if config.tasks is not None and task_dir.name not in config.tasks:
@@ -270,7 +289,18 @@ class SWERebenchV21Taskset(vf.Taskset[SWERebenchV21Task, SWERebenchV21TasksetCon
             update: dict = {"system_prompt": SYSTEM_PROMPT}
             if config.resources is not None:
                 update["resources"] = config.resources
+            loaded_names.add(task_dir.name)
             yield SWERebenchV21Task(data.model_copy(update=update), config.task)
+
+        # A gold check of named tasks must not skip one quietly, e.g. one of the other partition.
+        if config.tasks is not None and (
+            not_loaded := sorted(set(config.tasks) - loaded_names)
+        ):
+            raise ValueError(
+                f"tasks not loaded: {not_loaded}. They are not in {root}, or "
+                f"partition={config.partition!r}, languages={config.languages} or their "
+                f"quality flags exclude them."
+            )
 
 
 def is_validation_project(repo: str) -> bool:
