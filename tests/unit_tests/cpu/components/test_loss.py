@@ -50,6 +50,12 @@ from torchtitan.models.llama3 import build_model_config
 
 
 class TestLoss(unittest.TestCase):
+    def setUp(self):
+        # torch.compile(fn) on a @local_compile function compiles the shared
+        # decorator wrapper, which shares one 8-graph Dynamo cache. Start empty.
+        torch._dynamo.reset()
+        self.addCleanup(torch._dynamo.reset)
+
     def test_compute_logprobs_token_major(self):
         torch.manual_seed(42)
         logits = torch.randn(8, 16)
@@ -412,19 +418,54 @@ class TestLoss(unittest.TestCase):
         )
 
     def test_cross_entropy_and_logsumexp_matches_cross_entropy_loss(self):
-        """CE matches ``cross_entropy_loss``; lse is the per-token logsumexp, 0 when ignored."""
+        """CE matches ``cross_entropy_loss``; lse and gradients match fp64 (eager & compiled)."""
         torch.manual_seed(0)
         num_tokens, vocab_size = 32, 100
-        pred = torch.randn(num_tokens, vocab_size) * 4
+        base_pred = torch.randn(num_tokens, vocab_size) * 4
         labels = torch.randint(0, vocab_size, (num_tokens,))
         labels[::3] = IGNORE_INDEX
+        ref_pred = base_pred.double().requires_grad_(True)
         expected_lse = torch.where(
-            labels != IGNORE_INDEX, torch.logsumexp(pred.double(), dim=-1), 0
+            labels != IGNORE_INDEX, torch.logsumexp(ref_pred, dim=-1), 0
         )
+        expected_ce = F.cross_entropy(
+            ref_pred, labels, reduction="sum", ignore_index=IGNORE_INDEX
+        )
+        (expected_ce + 1e-4 * expected_lse.square().sum()).backward()
+        assert ref_pred.grad is not None
 
-        ce, lse = cross_entropy_and_logsumexp(pred, labels)
-        torch.testing.assert_close(ce, cross_entropy_loss(pred, labels))
-        torch.testing.assert_close(lse, expected_lse.float())
+        compiled_fn = torch.compile(
+            cross_entropy_and_logsumexp, fullgraph=True, backend="aot_eager"
+        )
+        for dtype in (torch.float32, torch.bfloat16):
+            tol = 2e-2 if dtype == torch.bfloat16 else 1e-5
+            for fn in (cross_entropy_and_logsumexp, compiled_fn):
+                pred = base_pred.to(dtype, copy=True).requires_grad_(True)
+                ce, lse = fn(pred, labels)
+                torch.testing.assert_close(
+                    ce, cross_entropy_loss(pred.detach(), labels)
+                )
+                torch.testing.assert_close(
+                    lse, expected_lse.detach().float(), rtol=tol, atol=tol
+                )
+
+                (ce + 1e-4 * lse.square().sum()).backward()
+                assert pred.grad is not None
+                torch.testing.assert_close(
+                    pred.grad, ref_pred.grad.to(dtype), rtol=tol, atol=tol
+                )
+
+        # Ignored rows with non-finite logits must still receive exact 0 gradient.
+        for fn in (cross_entropy_and_logsumexp, compiled_fn):
+            pred_inf = base_pred.clone()
+            pred_inf[0, :] = float("-inf")
+            pred_inf.requires_grad_(True)
+            labels_inf = labels.clone()
+            labels_inf[0] = IGNORE_INDEX
+            ce_inf, lse_inf = fn(pred_inf, labels_inf)
+            (ce_inf + 1e-4 * lse_inf.square().sum()).backward()
+            assert pred_inf.grad is not None
+            self.assertTrue(torch.equal(pred_inf.grad[0], torch.zeros(vocab_size)))
 
 
 class TestGradAccumulator(unittest.TestCase):
