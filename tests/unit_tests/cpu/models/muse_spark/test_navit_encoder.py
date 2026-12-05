@@ -79,7 +79,7 @@ def test_position_sampling_and_permutation_spmd_types(grid_order):
 
 
 def test_sparse_perm_matches_padded_window_order():
-    """On-device window permutation matches padded-grid raster window order."""
+    """Window permutation matches raster order inside each window, window by window."""
     config = muse_spark_navit_encoder_config(
         latent_dim=32,
         num_heads=2,

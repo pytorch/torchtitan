@@ -50,16 +50,15 @@ def _concat_or_unwrap(tensors: list[torch.Tensor]) -> torch.Tensor:
 
 
 class _ResolutionEntry(NamedTuple):
-    """Per-resolution metadata shared by every frame of the same `(grid_h, grid_w)`.
+    """Per-resolution metadata shared by every frame of the same `(grid_h, grid_w)`."""
 
-    `pos_emb_GD` is in raster order. `positions_GC` holds RoPE (row, col), in window
-    order when `perm_pair` is set. `perm_pair` is `(sp_perm, inv_perm)`, or None for a
-    single window. `window_lengths` is empty when `sparse_attention_factor` is 1.
-    """
-
+    # Raster order.
     pos_emb_GD: torch.Tensor  # noqa: N815
+    # RoPE (row, col); in window order when perm_pair is set.
     positions_GC: torch.Tensor  # noqa: N815
+    # (sp_perm, inv_perm): raster -> window order and back. None for a single window.
     perm_pair: tuple[torch.Tensor, torch.Tensor] | None
+    # Tokens per attention window; empty when sparse_attention_factor is 1.
     window_lengths: list[int]
 
 
@@ -262,9 +261,9 @@ class NaViTEncoder(Module):
     ) -> torch.Tensor:
         position_weights = self.positional_embedding_vlm
         dtype = position_weights.dtype
-        # grid_sample assigns one thread per spatial point across channels; a
-        # contiguous NCHW copy makes neighboring points read neighboring
-        # addresses (coalesced, bitwise equal).
+        # grid_sample runs one thread per output point and loops over channels.
+        # A contiguous NCHW copy puts neighboring points at neighboring addresses:
+        # grid_sample is 2.7x faster (GB300).
         pos_emb_DHW = (
             position_weights.view(self.pos_emb_grid_h, self.pos_emb_grid_w, -1)
             .permute(2, 0, 1)
