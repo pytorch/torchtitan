@@ -433,7 +433,10 @@ def _config(
                 enable_ep=parallelism.expert_parallel_degree > 1,
             ),
             shared_experts=_shared_experts_config(
-                dim=dim, hidden_dim=moe_hidden_dim, layer_id=layer_id, enable_sp=enable_sp
+                dim=dim,
+                hidden_dim=moe_hidden_dim,
+                layer_id=layer_id,
+                enable_sp=enable_sp,
             ),
             aux_loss_coeff=1e-3,
             aux_loss_type="batch_wise",
@@ -646,17 +649,12 @@ MODEL_FLAVORS = {
 }
 
 
-def build_model_config(
-    flavor: str,
-    *,
-    parallelism: ParallelismConfig,
-    seq_len: int | None = None,
-    indexer_loss: QSAIndexerLoss.Config | None = None,
-) -> Qwen38FlashNextModel.Config:
-    """Build Flash-Next; choose an optional indexer-training loss explicitly.
+def validate_parallelism(
+    config: Qwen38FlashNextModel.Config, parallelism: ParallelismConfig
+) -> None:
+    """Raise on parallelism the Flash-Next architecture does not support.
 
-    The checkpoint reference defines selection but supplies no KL coefficient.
-    Training recipes select that objective independently of the architecture.
+    Every builder of a Flash-Next config calls this after building it.
     """
     if parallelism.pipeline_parallel_degree > 1:
         raise ValueError("Flash-Next does not support pipeline parallelism")
@@ -670,13 +668,6 @@ def build_model_config(
         raise ValueError(
             "Row-owned PLE does not support deferred FSDP gradient reduction"
         )
-    factory, max_context = MODEL_FLAVORS[flavor]
-    context = max_context if seq_len is None else seq_len
-    if not 0 < context <= max_context:
-        raise ValueError(f"seq_len must be between 1 and {max_context} for {flavor}")
-    config = factory(
-        seq_len=context, parallelism=parallelism, indexer_loss=indexer_loss
-    )
     for layer in config.layers:
         attention = layer.attention
         if (
@@ -687,4 +678,26 @@ def build_model_config(
                 f"Flash-Next tensor parallel degree ({parallelism.tensor_parallel_degree}) "
                 f"must divide QSA KV heads ({attention.n_kv_heads})"
             )
+
+
+def build_model_config(
+    flavor: str,
+    *,
+    parallelism: ParallelismConfig,
+    seq_len: int | None = None,
+    indexer_loss: QSAIndexerLoss.Config | None = None,
+) -> Qwen38FlashNextModel.Config:
+    """Build Flash-Next; choose an optional indexer-training loss explicitly.
+
+    The checkpoint reference defines selection but supplies no KL coefficient.
+    Training recipes select that objective independently of the architecture.
+    """
+    factory, max_context = MODEL_FLAVORS[flavor]
+    context = max_context if seq_len is None else seq_len
+    if not 0 < context <= max_context:
+        raise ValueError(f"seq_len must be between 1 and {max_context} for {flavor}")
+    config = factory(
+        seq_len=context, parallelism=parallelism, indexer_loss=indexer_loss
+    )
+    validate_parallelism(config, parallelism)
     return config
