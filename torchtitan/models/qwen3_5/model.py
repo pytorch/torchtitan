@@ -206,12 +206,9 @@ class Qwen35Attention(Attention):
         return (out_THV * torch.sigmoid(gate_THV)).reshape(out_THV.shape[0], -1)
 
     # TODO: consider moving this to rope directly.
-    # combo_kernels rotates q and k in one launch; see CosSinRoPE.forward for its size limit.
-    @local_compile(
-        "partial_rope",
-        batch_invariant=True,
-        options={"combo_kernels": True},
-    )
+    # TODO: enable combo_kernels once Inductor checks its 51.2M-element limit at
+    # runtime instead of the compile-time size hint (dynamic T regresses prefill).
+    @local_compile("partial_rope", batch_invariant=True)
     def _partial_rope(
         self,
         xq_THK: torch.Tensor,
