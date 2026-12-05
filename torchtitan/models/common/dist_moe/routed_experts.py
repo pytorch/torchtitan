@@ -13,7 +13,6 @@ for model dimension.
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -24,6 +23,7 @@ import torch_remat as remat
 from torchtitan.models.base.module import Module
 
 from torchtitan.models.common.linear import GroupedLinear
+from torchtitan.models.common.nn_modules import RMSNorm
 
 from . import _dist_moe as dist_moe
 from .runtime import DistMoeRuntime
@@ -35,6 +35,42 @@ _ACTIVATION_PARAMETERS: dict[str, frozenset[str]] = {
     "swiglu_clamped": frozenset({"swiglu_alpha", "swiglu_limit"}),
     "situ_glu": frozenset({"situ_glu_gate_beta", "situ_glu_up_beta"}),
 }
+
+
+class DistMoeInputScaledRMSNorm(RMSNorm):
+    """Expert output postprocess ``rmsnorm(x * (weight + gain_center))``.
+
+    As ``DistMoeRoutedExperts.output_postprocess``, Dist-MoE runs it fused
+    with the router-score weighting and top-k reduction, and eagerly for
+    shapes its kernels don't cover. ``weight`` is an ordinary parameter with
+    the same name and layout as ``RMSNorm.weight``.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(RMSNorm.Config):
+        gain_center: float
+
+        def __post_init__(self) -> None:
+            RMSNorm.Config.__post_init__(self)
+            if not self.elementwise_affine:
+                raise ValueError("DistMoeInputScaledRMSNorm requires a gain weight")
+
+    def __init__(self, config: Config):
+        super().__init__(config)
+        self.gain_center = config.gain_center
+
+    def _postprocess_policy(self) -> dist_moe.InputScaledRMSNormPostprocess:
+        """Return the Dist-MoE policy that reads the live gain at each call."""
+        return dist_moe.InputScaledRMSNormPostprocess(
+            # FSDP unshards the gain with its transformer block, so read the
+            # parameter when Dist-MoE runs, not when the policy is built.
+            weight_getter=lambda: self.weight,
+            eps=self.eps,
+            gain_center=self.gain_center,
+        )
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        return self._postprocess_policy()(input)
 
 
 class DistMoeRoutedExperts(Module):
@@ -55,8 +91,9 @@ class DistMoeRoutedExperts(Module):
             w13: Grouped gate/up projection with stored shape ``(E, 2, F, D)``.
             w2: Grouped down projection with stored shape ``(E, D, F)``.
             top_k: Number of experts selected for each local input token.
-            output_postprocess: Optional module translated into the annex's
-                typed or eager post-expert processing policy.
+            output_postprocess: Optional module that Dist-MoE calls on each
+                route's expert output, before score weighting and top-k
+                reduction.
             inplace_wgrad_accum: Whether Dist-MoE writes W13/W2 gradients
                 directly into existing standard ``parameter.grad`` buffers.
                 This is enabled by default and remains visible to graph tracing.
@@ -113,15 +150,6 @@ class DistMoeRoutedExperts(Module):
                     f"activation={self.activation!r} requires exactly "
                     f"{sorted(required)}; got {sorted(given)}"
                 )
-            postprocess_config = self.output_postprocess
-            owner = None if postprocess_config is None else postprocess_config._owner
-            if postprocess_config is not None and not callable(
-                getattr(owner, "to_dist_moe_postprocess", None)
-            ):
-                raise TypeError(
-                    f"{type(postprocess_config).__qualname__} cannot execute "
-                    "inside Dist-MoE"
-                )
 
     def __init__(self, config: Config):
         Module.__init__(self)
@@ -161,29 +189,6 @@ class DistMoeRoutedExperts(Module):
         w2_EDF = self.w2.weight
         w13_EFD = w13_E2FD.flatten(1, 2)
         return w13_EFD, w2_EDF
-
-    def _output_postprocess(
-        self,
-    ) -> dist_moe.RMSNormPostprocess | Callable[[torch.Tensor], torch.Tensor] | None:
-        """Bind the current TorchTitan postprocess parameters to the annex."""
-        module = self.output_postprocess
-        if module is None:
-            return None
-        factory = getattr(module, "to_dist_moe_postprocess", None)
-        if not callable(factory):
-            raise TypeError(
-                f"{type(module).__qualname__} cannot execute inside Dist-MoE"
-            )
-        postprocess = factory()
-        if not (
-            isinstance(postprocess, dist_moe.RMSNormPostprocess)
-            or callable(postprocess)
-        ):
-            raise TypeError(
-                "to_dist_moe_postprocess() must return an RMSNormPostprocess "
-                "or callable"
-            )
-        return postprocess
 
     def forward(
         self,
@@ -235,7 +240,9 @@ class DistMoeRoutedExperts(Module):
                 topk_expert_ids_TK, (0, 0, 0, num_padded_tokens), value=-1
             )
         w13_operand, w2_operand = self._weight_operands()
-        postprocess = self._output_postprocess()
+        postprocess = self.output_postprocess
+        if isinstance(postprocess, DistMoeInputScaledRMSNorm):
+            postprocess = postprocess._postprocess_policy()
         execution_options = dist_moe.ExecutionOptions(
             inplace_wgrad_accum=self.inplace_wgrad_accum,
             experts_output_postprocess=postprocess,
@@ -244,7 +251,7 @@ class DistMoeRoutedExperts(Module):
             # callback otherwise reads unspecified storage in those rows, and
             # their stale values can reach its gradients.
             zero_out_padded_callback_inputs=(
-                callable(postprocess)
+                self.output_postprocess is not None
                 and (padding_mask_T is not None or num_padded_tokens > 0)
             ),
         )
