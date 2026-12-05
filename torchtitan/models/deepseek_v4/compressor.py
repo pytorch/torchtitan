@@ -269,7 +269,6 @@ def _weighted_relu_scores(
     idx_w_TH: torch.Tensor,
     valid_TK: torch.Tensor,
 ) -> torch.Tensor:
-    """Aggregate weighted ReLU logits across heads and mask invalid slots."""
     topk_scores_TK = (logits_THK.relu() * idx_w_TH.unsqueeze(-1)).sum(dim=1)
     return topk_scores_TK.masked_fill(~valid_TK, -torch.inf)
 
