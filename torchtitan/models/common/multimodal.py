@@ -263,19 +263,16 @@ def gather_vision_embeds(
     # where omits DP from the token PartitionSpec. Validate locally, then
     # restore the exact token layout at the fusion boundary.
     with spmd.local():
-        # Indexing's backward adds each repeat of a row serially in bf16, which is slow
-        # when all text tokens (index -1) read row 0. F.embedding sums repeats in fp32,
-        # in parallel, and text token t reads row t % V instead (its value is dropped by
-        # the where below, so the choice of row only affects backward speed).
-        spread_rows_T = (
+        # Equivalent to vision_bank_VD[vision_bank_indices_T.clamp(min=0)], but backward
+        # is faster and sums in fp32. Text tokens (index -1) read row t % V, so no one
+        # row collects all of them; the where below drops their values.
+        row_ids_T = (
             torch.arange(
                 vision_bank_indices_T.shape[0], device=vision_bank_indices_T.device
             )
             % vision_bank_VD.shape[0]
         )
-        gather_indices_T = torch.where(
-            is_vision_T, vision_bank_indices_T, spread_rows_T
-        )
+        gather_indices_T = torch.where(is_vision_T, vision_bank_indices_T, row_ids_T)
         gathered_TD = F.embedding(gather_indices_T, vision_bank_VD)
         fused_TD = torch.where(is_vision_T.unsqueeze(-1), gathered_TD, inputs_TD)
     if spmd.is_type_checking():
