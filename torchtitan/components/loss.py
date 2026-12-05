@@ -16,6 +16,7 @@ import torch.distributed._functional_collectives as funcol
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.fsdp import FSDPModule
 
 from torchtitan.config import Function
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
@@ -990,16 +991,15 @@ class ChunkedLossWrapper(Loss[LossInput]):
     7. Backward through the decoder once with all accumulated gradients
 
     FSDP2 composability:
-        The lm_head's FSDP reshard-after-forward and reshard-after-backward are
-        temporarily disabled during the chunked loop so that the weight stays
-        unsharded across all outputs and chunks (avoiding repeated all-gathers).
-        Pipeline schedules own head reduction and parameter residency. Outside
-        pipeline schedules, the final chunk uses the caller's synchronization
-        policy. With pending microbatch gradients, the decoder's group hooks or
-        root callback reduce the head instead, keeping each group's gradients
-        together. Inner backwards preserve the decoder's prefetch and
-        finalization state. Frozen decoders finish through the head backward
-        or the caller's manual finalization.
+        During the chunked loop, ``set_manual_reshard(True)``,
+        ``set_defer_gradient_reduction(True)``, and ``set_partial_backward(True)``
+        keep the lm_head weights unsharded, accumulate lm_head gradients across
+        chunks without disturbing the decoder's prefetch or finalization state,
+        and let outer backward (or the caller's manual finalization) reduce and
+        reshard the head. Frozen decoders release all three overrides before the
+        final chunk's backward so autograd's post-backward callback finishes the
+        step cleanly. Eval (``no_grad``) uses ``set_manual_reshard(True)`` across
+        chunks and calls ``reshard()`` once at the end.
 
     TP / SP composability:
         The root decoder norm emits hidden states that are replicated on the
@@ -1028,6 +1028,12 @@ class ChunkedLossWrapper(Loss[LossInput]):
         self.loss_fn: Callable[..., LossResult] = config.loss_fn.build()
         self.lm_head: nn.Module | None = None
 
+    # Subclasses that consume lm_head sharded grads before outer backward
+    # (e.g. to plumb them through an autograd.Function) can set this to True
+    # so FSDP2 reduces lm_head during the final chunk's backward while keeping
+    # set_partial_backward(True) to preserve decoder FSDP state.
+    _reduce_head_in_chunk_loop: bool = False
+
     def set_lm_head(self, lm_head: nn.Module) -> None:
         """Set the lm_head module. Must be called before the first __call__."""
         self.lm_head = lm_head
@@ -1055,8 +1061,6 @@ class ChunkedLossWrapper(Loss[LossInput]):
         head gradients are already accumulated. The returned loss is a leaf
         whose backward accumulates only its own gradient.
         """
-        from torchtitan.distributed.fsdp_lifecycle import fsdp_partial_backwards
-
         num_chunks = self.num_chunks
         lm_head = self.lm_head
         assert lm_head is not None, "Set lm_head before calling ChunkedLossWrapper"
@@ -1140,15 +1144,46 @@ class ChunkedLossWrapper(Loss[LossInput]):
                 )
             chunk_metrics_list: list[dict[str, torch.Tensor]] = []
 
-            with fsdp_partial_backwards(
-                lm_head,
-                run_backward=run_backward,
-                outer_backward_follows=decoder_requires_grad,
-            ) as fsdp:
-                for chunk_index in range(num_chunks):
-                    if chunk_index == num_chunks - 1:
-                        fsdp.before_last_forward()
+            # FSDP keeps lm_head unsharded across chunks and accumulates its
+            # gradients without disturbing the decoder's FSDP state.
+            fsdp_lm_head = lm_head if isinstance(lm_head, FSDPModule) else None
+            if fsdp_lm_head is None and any(
+                isinstance(m, FSDPModule) for m in lm_head.modules()
+            ):
+                raise ValueError(
+                    "ChunkedLossWrapper requires lm_head itself to be an "
+                    "FSDPModule when any submodule of lm_head is FSDP-wrapped"
+                )
 
+            acquired_manual_reshard = False
+            acquired_defer = False
+            acquired_partial = False
+
+            def _release_head() -> None:
+                nonlocal acquired_manual_reshard, acquired_defer, acquired_partial
+                if fsdp_lm_head is not None:
+                    if acquired_partial:
+                        fsdp_lm_head.set_partial_backward(False)
+                        acquired_partial = False
+                    if acquired_defer:
+                        fsdp_lm_head.set_defer_gradient_reduction(False)
+                        acquired_defer = False
+                    if acquired_manual_reshard:
+                        fsdp_lm_head.set_manual_reshard(False)
+                        acquired_manual_reshard = False
+
+            try:
+                if fsdp_lm_head is not None:
+                    fsdp_lm_head.set_manual_reshard(True)
+                    acquired_manual_reshard = True
+                    if run_backward:
+                        fsdp_lm_head.set_defer_gradient_reduction(True)
+                        acquired_defer = True
+                        fsdp_lm_head.set_partial_backward(True)
+                        acquired_partial = True
+                    with spmd.no_typecheck():
+                        fsdp_lm_head.unshard()
+                for chunk_index in range(num_chunks):
                     h_chunks = tuple(
                         chunks[chunk_index] for chunks in hidden_state_chunks_per_output
                     )
@@ -1167,7 +1202,6 @@ class ChunkedLossWrapper(Loss[LossInput]):
                     # (https://github.com/pytorch/pytorch/pull/197381). With FSDP2, fullgraph also
                     # fails at lm_head's hooks, which can't be traced.
                     logits: LossInput = tuple(lm_head(h_chunk) for h_chunk in h_chunks)
-                    logits = fsdp.after_forward(logits)
                     if not is_multi_output:
                         logits = logits[0]
                         label_chunks = label_chunks[0]
@@ -1183,6 +1217,25 @@ class ChunkedLossWrapper(Loss[LossInput]):
                     total_loss = total_loss + chunk_loss.detach()
 
                     if run_backward:
+                        if chunk_index == num_chunks - 1:
+                            if not decoder_requires_grad:
+                                # Frozen decoder: release all overrides before the
+                                # final chunk's backward so autograd's post-backward
+                                # callback finishes per the caller's FSDP policy.
+                                _release_head()
+                            elif (
+                                self._reduce_head_in_chunk_loop
+                                and fsdp_lm_head is not None
+                            ):
+                                # Reduce lm_head during the final chunk's backward
+                                # while keeping set_partial_backward(True) so decoder
+                                # FSDP state stays intact for outer backward.
+                                if acquired_defer:
+                                    fsdp_lm_head.set_defer_gradient_reduction(False)
+                                    acquired_defer = False
+                                if acquired_manual_reshard:
+                                    fsdp_lm_head.set_manual_reshard(False)
+                                    acquired_manual_reshard = False
                         with spmd.no_typecheck():
                             chunk_loss.backward()
                             if decoder_requires_grad:
@@ -1192,6 +1245,11 @@ class ChunkedLossWrapper(Loss[LossInput]):
                                     assert h_chunk.grad is not None
                                     grad_accumulator.add(h_chunk.grad)
                                     h_chunk.grad = None
+            finally:
+                _release_head()
+
+            if fsdp_lm_head is not None and not run_backward:
+                fsdp_lm_head.reshard()
 
             metrics = combine_loss_metrics(chunk_metrics_list)
             if not decoder_requires_grad:
