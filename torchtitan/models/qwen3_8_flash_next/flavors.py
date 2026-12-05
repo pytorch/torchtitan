@@ -7,7 +7,7 @@
 """Released architecture and reduced text/multimodal feature configurations."""
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from functools import partial
 from typing import Any
 
@@ -162,7 +162,7 @@ def _ple_config(
     heads_per_ngram,
     vocab_base,
     split_parts,
-    table_divisible_by=128,
+    table_divisible_by,
 ):
     layout = replicated_activation_placement()
     sizes = _ngram_vocab_sizes(vocab_base, heads_per_ngram * 2)
@@ -269,7 +269,7 @@ def _qsa_config(
     index_head_dim,
     rope,
     layer_id,
-    debug,
+    token_budget,
     enable_sp,
     indexer_loss,
 ):
@@ -350,7 +350,7 @@ def _qsa_config(
             num_heads=4,
             head_dim=index_head_dim,
             rotary_dim=rotary_dim,
-            token_budget=16 if debug else 2048,
+            token_budget=token_budget,
             compress_ratio=4,
             index_qk_proj=Linear.Config(
                 in_features=dim,
@@ -367,59 +367,48 @@ def _qsa_config(
     )
 
 
-@dataclass(frozen=True, slots=True)
-class Scale:
-    """Decoder geometry for non-debug flavors; defaults match 125B-A6B."""
-
-    dim: int = 2560
-    num_layers: int = 48
-    num_experts: int = 512
-    top_k: int = 10
-    moe_hidden: int = 640
-    ple_vocab_base: int = 20_000_000
-    ple_table_divisible_by: int = 128
-    qsa_heads: int = 24
-    n_key_heads: int = 16
-    n_value_heads: int = 48
-    hc_rank: int = 320
-
-
-_DEBUG_SCALE = Scale(
-    dim=256,
-    num_layers=8,
-    num_experts=8,
-    top_k=2,
-    moe_hidden=128,
-    ple_vocab_base=257,
-    qsa_heads=4,
-    n_key_heads=2,
-    n_value_heads=4,
-    hc_rank=32,
-)
-
-
-def _config(*, debug, multimodal, seq_len, parallelism, indexer_loss, scale=None):
-    scale = _DEBUG_SCALE if debug else (scale or Scale())
-    dim = scale.dim
-    head_dim = 64 if debug else 256
-    rotary_dim = 16 if debug else 64
-    index_head_dim = 64 if debug else 128
-    num_streams = 4
-    rank = scale.hc_rank
-    vocab_size = 2048 if debug else 248320
-    eos_token_id = 2003 if debug else 248044
-    num_experts = scale.num_experts
-    top_k = scale.top_k
-    hidden_dim = scale.moe_hidden
+def _config(
+    *,
+    dim,
+    num_layers,
+    num_experts,
+    top_k,
+    moe_hidden_dim,
+    hc_rank,
+    num_qsa_heads,
+    n_key_heads,
+    n_value_heads,
+    head_dim,
+    rotary_dim,
+    index_head_dim,
+    vocab_size,
+    eos_token_id,
+    mrope_section,
+    heads_per_ngram,
+    split_parts,
+    ple_vocab_base,
+    ple_table_divisible_by,
+    qsa_token_budget,
+    vision_dim,
+    vision_ffn_dim,
+    vision_layers,
+    vision_heads,
+    vision_position_embeddings,
+    multimodal,
+    seq_len,
+    parallelism,
+    indexer_loss,
+):
     enable_sp = parallelism.enable_sequence_parallel
     rope = MRoPE.Config(
         dim=rotary_dim,
         max_context_length=seq_len,
         theta=10_000_000,
-        mrope_section=[3, 3, 2] if debug else [11, 11, 10],
+        mrope_section=mrope_section,
     )
+    num_streams = 4
     layers = []
-    for layer_id in range(scale.num_layers):
+    for layer_id in range(num_layers):
         router = make_router_config(
             dim=dim,
             num_experts=num_experts,
@@ -433,7 +422,7 @@ def _config(*, debug, multimodal, seq_len, parallelism, indexer_loss, scale=None
             router=router,
             routed_experts=make_routed_experts_config(
                 dim=dim,
-                hidden_dim=hidden_dim,
+                hidden_dim=moe_hidden_dim,
                 num_experts=num_experts,
                 top_k=top_k,
                 param_init={
@@ -444,7 +433,7 @@ def _config(*, debug, multimodal, seq_len, parallelism, indexer_loss, scale=None
                 enable_ep=parallelism.expert_parallel_degree > 1,
             ),
             shared_experts=_shared_experts_config(
-                dim=dim, hidden_dim=hidden_dim, layer_id=layer_id, enable_sp=enable_sp
+                dim=dim, hidden_dim=moe_hidden_dim, layer_id=layer_id, enable_sp=enable_sp
             ),
             aux_loss_coeff=1e-3,
             aux_loss_type="batch_wise",
@@ -453,21 +442,21 @@ def _config(*, debug, multimodal, seq_len, parallelism, indexer_loss, scale=None
         if (layer_id + 1) % 4 == 0:
             attention = _qsa_config(
                 dim=dim,
-                num_heads=scale.qsa_heads,
+                num_heads=num_qsa_heads,
                 head_dim=head_dim,
                 rotary_dim=rotary_dim,
                 index_head_dim=index_head_dim,
                 rope=rope,
                 layer_id=layer_id,
-                debug=debug,
+                token_budget=qsa_token_budget,
                 enable_sp=enable_sp,
                 indexer_loss=indexer_loss,
             )
         else:
             attention = make_qwen35_deltanet_config(
                 dim=dim,
-                n_key_heads=scale.n_key_heads,
-                n_value_heads=scale.n_value_heads,
+                n_key_heads=n_key_heads,
+                n_value_heads=n_value_heads,
                 key_head_dim=128,
                 value_head_dim=128,
                 layer_id=layer_id,
@@ -502,10 +491,10 @@ def _config(*, debug, multimodal, seq_len, parallelism, indexer_loss, scale=None
                 attention_norm=Identity.Config(),
                 ffn_norm=Identity.Config(),
                 attn_hyper_connection=_gated_residual(
-                    dim=dim, num_streams=num_streams, rank=rank, enable_sp=enable_sp
+                    dim=dim, num_streams=num_streams, rank=hc_rank, enable_sp=enable_sp
                 ),
                 mlp_hyper_connection=_gated_residual(
-                    dim=dim, num_streams=num_streams, rank=rank, enable_sp=enable_sp
+                    dim=dim, num_streams=num_streams, rank=hc_rank, enable_sp=enable_sp
                 ),
                 ple=_ple_config(
                     dim=dim,
@@ -513,16 +502,17 @@ def _config(*, debug, multimodal, seq_len, parallelism, indexer_loss, scale=None
                     vocab_size=vocab_size,
                     eos_token_id=eos_token_id,
                     embed_dim=dim,
-                    heads_per_ngram=2 if debug else 8,
-                    vocab_base=scale.ple_vocab_base,
-                    split_parts=4 if debug else 128,
-                    table_divisible_by=scale.ple_table_divisible_by,
+                    heads_per_ngram=heads_per_ngram,
+                    vocab_base=ple_vocab_base,
+                    split_parts=split_parts,
+                    table_divisible_by=ple_table_divisible_by,
                 )
                 if layer_id == 1
                 else None,
                 sharding_config=block_sharding(enable_sp=enable_sp),
             )
         )
+
     output_std = dim**-0.5
     decoder_fields: dict[str, Any] = dict(
         dim=dim,
@@ -533,7 +523,7 @@ def _config(*, debug, multimodal, seq_len, parallelism, indexer_loss, scale=None
         hyper_connection_mixer=_gated_residual(
             dim=dim,
             num_streams=num_streams,
-            rank=rank,
+            rank=hc_rank,
             enable_sp=enable_sp,
             use_combine=False,
         ),
@@ -558,90 +548,102 @@ def _config(*, debug, multimodal, seq_len, parallelism, indexer_loss, scale=None
             sharding_config=lm_head_sharding_config(),
         ),
     )
+
     if not multimodal:
         return Qwen38FlashNextModel.Config(**decoder_fields)
     vision_encoder = make_qwen35_vision_encoder_config(
-        dim=128 if debug else 1152,
-        ffn_dim=256 if debug else 4304,
-        num_layers=2 if debug else 27,
-        num_heads=4 if debug else 16,
+        dim=vision_dim,
+        ffn_dim=vision_ffn_dim,
+        num_layers=vision_layers,
+        num_heads=vision_heads,
         patch_size=16,
         temporal_patch_size=2,
         spatial_merge_size=2,
         out_hidden_size=dim,
-        num_position_embeddings=1024 if debug else 2304,
+        num_position_embeddings=vision_position_embeddings,
     )
     vision_encoder.merger.act_fn = GELU.Config(approximate="none")
+
     return Qwen38FlashNextMultimodalModel.Config(
         vision_encoder=vision_encoder, **decoder_fields
     )
 
 
-MODEL_FLAVORS = {
-    "debugmodel": (partial(_config, debug=True, multimodal=False), 4096),
-    "debugmodel_mm": (partial(_config, debug=True, multimodal=True), 4096),
-    "125B-A6B": (partial(_config, debug=False, multimodal=True), 262144),
-    # The released decoder without the vision encoder, for text-only training.
-    "125B-A6B-text": (partial(_config, debug=False, multimodal=False), 262144),
-}
-
-
-def _validate_parallelism(parallelism: ParallelismConfig) -> None:
-    if parallelism.pipeline_parallel_degree > 1:
-        raise ValueError("Flash-Next does not support pipeline parallelism")
-    if parallelism.context_parallel_degree > 1:
-        raise ValueError("Flash-Next QSA and PLE do not support context parallelism")
-    if parallelism.fsdp_enable_cpu_offloading:
-        raise ValueError(
-            "Row-owned PLE requires device-resident parameters; CPU offload is unsupported"
-        )
-    if parallelism.fsdp_defer_gradient_reduction:
-        raise ValueError(
-            "Row-owned PLE does not support deferred FSDP gradient reduction"
-        )
-
-
-def _validate_tensor_parallel(
-    config: Qwen38FlashNextModel.Config, parallelism: ParallelismConfig
-) -> None:
-    for layer in config.layers:
-        attention = layer.attention
-        if (
-            isinstance(attention, QSAAttention.Config)
-            and attention.n_kv_heads % parallelism.tensor_parallel_degree != 0
-        ):
-            raise ValueError(
-                f"Flash-Next tensor parallel degree ({parallelism.tensor_parallel_degree}) "
-                f"must divide QSA KV heads ({attention.n_kv_heads})"
-            )
-
-
-def build_scaled_model_config(
-    *,
-    scale: Scale,
-    multimodal: bool,
-    seq_len: int,
-    parallelism: ParallelismConfig,
-    indexer_loss: QSAIndexerLoss.Config | None = None,
-) -> Qwen38FlashNextModel.Config:
-    """Build the non-debug decoder at an explicit geometry.
-
-    Model families that reuse this implementation at another scale, such as
-    Qwen4-MoE, call this instead of registering a flavor in this package.
-    """
-    if seq_len <= 0:
-        raise ValueError("seq_len must be positive")
-    _validate_parallelism(parallelism)
-    config = _config(
-        debug=False,
+def _debugmodel(*, multimodal, seq_len, parallelism, indexer_loss):
+    return _config(
+        dim=256,
+        num_layers=8,
+        num_experts=8,
+        top_k=2,
+        moe_hidden_dim=128,
+        hc_rank=32,
+        num_qsa_heads=4,
+        n_key_heads=2,
+        n_value_heads=4,
+        head_dim=64,
+        rotary_dim=16,
+        index_head_dim=64,
+        vocab_size=2048,
+        eos_token_id=2003,
+        mrope_section=[3, 3, 2],
+        heads_per_ngram=2,
+        split_parts=4,
+        ple_vocab_base=257,
+        ple_table_divisible_by=128,
+        qsa_token_budget=16,
+        vision_dim=128,
+        vision_ffn_dim=256,
+        vision_layers=2,
+        vision_heads=4,
+        vision_position_embeddings=1024,
         multimodal=multimodal,
         seq_len=seq_len,
         parallelism=parallelism,
         indexer_loss=indexer_loss,
-        scale=scale,
     )
-    _validate_tensor_parallel(config, parallelism)
-    return config
+
+
+def _125b_a6b(*, multimodal, seq_len, parallelism, indexer_loss):
+    return _config(
+        dim=2560,
+        num_layers=48,
+        num_experts=512,
+        top_k=10,
+        moe_hidden_dim=640,
+        hc_rank=320,
+        num_qsa_heads=24,
+        n_key_heads=16,
+        n_value_heads=48,
+        head_dim=256,
+        rotary_dim=64,
+        index_head_dim=128,
+        vocab_size=248320,
+        eos_token_id=248044,
+        mrope_section=[11, 11, 10],
+        heads_per_ngram=8,
+        split_parts=128,
+        ple_vocab_base=20_000_000,
+        ple_table_divisible_by=128,
+        qsa_token_budget=2048,
+        vision_dim=1152,
+        vision_ffn_dim=4304,
+        vision_layers=27,
+        vision_heads=16,
+        vision_position_embeddings=2304,
+        multimodal=multimodal,
+        seq_len=seq_len,
+        parallelism=parallelism,
+        indexer_loss=indexer_loss,
+    )
+
+
+MODEL_FLAVORS = {
+    "debugmodel": (partial(_debugmodel, multimodal=False), 4096),
+    "debugmodel_mm": (partial(_debugmodel, multimodal=True), 4096),
+    "125B-A6B": (partial(_125b_a6b, multimodal=True), 262144),
+    # The released decoder without the vision encoder, for text-only training.
+    "125B-A6B-text": (partial(_125b_a6b, multimodal=False), 262144),
+}
 
 
 def build_model_config(
@@ -656,7 +658,18 @@ def build_model_config(
     The checkpoint reference defines selection but supplies no KL coefficient.
     Training recipes select that objective independently of the architecture.
     """
-    _validate_parallelism(parallelism)
+    if parallelism.pipeline_parallel_degree > 1:
+        raise ValueError("Flash-Next does not support pipeline parallelism")
+    if parallelism.context_parallel_degree > 1:
+        raise ValueError("Flash-Next QSA and PLE do not support context parallelism")
+    if parallelism.fsdp_enable_cpu_offloading:
+        raise ValueError(
+            "Row-owned PLE requires device-resident parameters; CPU offload is unsupported"
+        )
+    if parallelism.fsdp_defer_gradient_reduction:
+        raise ValueError(
+            "Row-owned PLE does not support deferred FSDP gradient reduction"
+        )
     factory, max_context = MODEL_FLAVORS[flavor]
     context = max_context if seq_len is None else seq_len
     if not 0 < context <= max_context:
@@ -664,5 +677,14 @@ def build_model_config(
     config = factory(
         seq_len=context, parallelism=parallelism, indexer_loss=indexer_loss
     )
-    _validate_tensor_parallel(config, parallelism)
+    for layer in config.layers:
+        attention = layer.attention
+        if (
+            isinstance(attention, QSAAttention.Config)
+            and attention.n_kv_heads % parallelism.tensor_parallel_degree != 0
+        ):
+            raise ValueError(
+                f"Flash-Next tensor parallel degree ({parallelism.tensor_parallel_degree}) "
+                f"must divide QSA KV heads ({attention.n_kv_heads})"
+            )
     return config
