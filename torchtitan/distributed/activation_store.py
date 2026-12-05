@@ -4,10 +4,12 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Eager CPU offloading of the activations remat retains for backward.
+"""The activation store: CPU offloading and quantized storage of the
+activations remat retains for backward.
 
 The remat policy picks what to offload (``ActivationRematConfig.offload_block_input``
-and ``offload_regions``); this module moves it. Each call of a transformer block
+and ``offload_regions``) and what to quantize (``quantization``); this module
+moves and packs it. Each call of a transformer block
 is one offload group: forward hooks on the block install torch_remat
 saved-tensor hooks around its remat checkpoint, so ``pack`` sees exactly what
 the checkpoint keeps for backward, with its kind and save region.
@@ -24,7 +26,7 @@ waits across streams (no ``record_stream``), as in FSDP2. Pinned host buffers
 come from a pool reused in stream order (see _PinnedBufferPool), which keeps
 the code CUDA-graph capturable. Groups live on the autograd graph, not on the
 module, so several microbatches can be in flight (gradient accumulation,
-pipeline parallelism). See torchtitan/distributed/ACTIVATION_OFFLOAD.md for the
+pipeline parallelism). See torchtitan/distributed/ACTIVATION_STORE.md for the
 design and torchtitan/distributed/ACTIVATION_REMAT.md for the saved-tensor hook
 contract.
 """
@@ -47,6 +49,10 @@ from torch.multiprocessing.reductions import StorageWeakRef
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 from torch.utils._pytree import tree_flatten
 
+from torchtitan.distributed.activation_quantization import (
+    ActivationQuantizer,
+    QuantizedStorage,
+)
 from torchtitan.models.base.module import Module
 
 if TYPE_CHECKING:
@@ -65,6 +71,7 @@ _MIN_OFFLOAD_BYTES = 1 << 20
 
 
 class _State(enum.Enum):
+    ON_DEVICE = enum.auto()
     # Original GPU tensor held; D2H copy queued.
     OFFLOADING = enum.auto()
     # GPU copy freed; only the pinned CPU copy remains.
@@ -76,71 +83,102 @@ class _State(enum.Enum):
 
 
 @dataclass(eq=False)
-class _OffloadedStorage:
-    """One offloaded storage: the state that ties the offloader's hooks
-    together.
+class _PackedStorage:
+    """One packed storage: the state that ties the store's hooks together.
 
     The pack hook, the free point, the reload trigger and the unpack hook are
     separate callbacks, run by autograd and module hooks at different times,
     and none of them calls another; this object is how they hand off. Who
-    holds it, and what each hook does to it, for group i (block i's call):
+    holds it, and what each hook does to it, for group i (block i's call),
+    when the storage is offloaded:
 
         autograd's saved variable:          group i (_OffloadGroup):
-        _OffloadedView (dtype, size,        storages[storage pointer]
+        _PackedView (dtype, size,           storages[storage]
         stride, storage_offset)                       |
                    | .storage                         |
                    v                                  v
         +-----------------------------------------------------+
-        | _OffloadedStorage                                   |
-        | state, device_tensor, host_buffer, reload_event     |
+        | _PackedStorage                                      |
+        | state, device_parts, host_buffer, reload_event      |
         +-----------------------------------------------------+
            |   |   |   |
            |   |   |   +-- fwd i: _pack -> OFFLOADING
-           |   |   |       creates it holding the GPU storage, queues the
-           |   |   |       D2H copy on the offload stream, returns an
-           |   |   |       _OffloadedView pointing to it
+           |   |   |       creates it holding the GPU storage (or its
+           |   |   |       quantized payload), queues the D2H copy on the
+           |   |   |       offload stream, returns a _PackedView pointing to it
            |   |   |
            |   |   +------ end of fwd i+1: _free_gpu_copies -> OFFLOADED
            |   |           once the compute stream waits on the group's
-           |   |           copy_done_event, drops device_tensor
+           |   |           copy_done_event, drops device_parts
            |   |
            |   +---------- before bwd i+1: reload trigger -> _reload
-           |               -> RELOADING: allocates a new device_tensor,
+           |               -> RELOADING: allocates new device_parts,
            |               queues the H2D copy on the reload stream and
            |               records reload_event; the host buffer goes back
            |               to the pool
            |
            +-------------- bwd i: _unpack(view)
                            the compute stream waits on reload_event, then
-                           the tensor is rebuilt as a view of
-                           device_tensor
+                           the tensor is rebuilt as a view of device_parts
+                           (dequantized first if quantized)
+
+    A quantized storage that is not offloaded stays ON_DEVICE until the
+    unpack.
 
     Several saves of the same storage, whole or partial views with any shape,
     stride or dtype, share one transfer of the whole storage; each save's
-    ``_OffloadedView`` points here.
+    ``_PackedView`` points here.
 
     Autograd frees it, and with it the reloaded GPU copy, when it frees the
     last saved variable viewing it.
     """
 
-    # A flat uint8 tensor over the whole storage: the original storage while
-    # OFFLOADING, None once OFFLOADED, and the reloaded copy once RELOADING.
-    device_tensor: torch.Tensor | None
-    # A view of a pinned host buffer (flat uint8) holding the storage's bytes.
-    # Returned to the pool, and set to None, once the reload is queued.
-    host_buffer: torch.Tensor | None
-    # Why remat retained the tensor that first packed this storage.
+    # Flat uint8 tensors holding the storage: one over the original storage,
+    # or a quantized payload. The originals until OFFLOADED, then None, and
+    # the reloaded copies once RELOADING.
+    device_parts: list[torch.Tensor] | None
+    # Why remat retained the tensor that first packed this storage, and the
+    # save region of that tensor.
     kind: remat.SavedTensorKind
-    state: _State = _State.OFFLOADING
+    region: str
+    nbytes: int
+    state: _State = _State.ON_DEVICE
+    # A view of a pinned host buffer (flat uint8) holding device_parts back to
+    # back. Returned to the pool, and set to None, once the reload is queued.
+    host_buffer: torch.Tensor | None = None
     # Recorded on the reload stream right after this storage's H2D copy. It
     # syncs the reload with its consumers on the GPU: _unpack makes the compute
     # stream wait on it before backward reads the tensor, and the next D2H copy
     # into the same pinned buffer waits on it before overwriting the buffer.
     reload_event: torch.Event | None = None
+    quantized: QuantizedStorage | None = None
+    dequantized: torch.Tensor | None = None
+    source: StorageWeakRef | None = None
+    part_nbytes: tuple[int, ...] = field(init=False)
+
+    def __post_init__(self) -> None:
+        assert self.device_parts is not None
+        self.part_nbytes = tuple(part.numel() for part in self.device_parts)
+
+    def load(self) -> torch.Tensor:
+        """The storage's bytes on GPU, as a flat uint8 tensor."""
+        if self.state is _State.RELOADING:
+            assert self.reload_event is not None
+            torch.cuda.current_stream().wait_event(self.reload_event)
+        if self.quantized is None:
+            assert self.device_parts is not None
+            return self.device_parts[0]
+        if self.dequantized is None:
+            assert self.device_parts is not None
+            dequantized = self.quantized.dequantize(self.device_parts)
+            self.dequantized = dequantized.view(torch.uint8)
+            if self.state is not _State.OFFLOADING:
+                self.device_parts = None
+        return self.dequantized
 
 
 @dataclass
-class OffloadStats:
+class ActivationStoreStats:
     """Byte counts for one forward of one model part."""
 
     offloaded_bytes: int = 0
@@ -153,15 +191,20 @@ class OffloadStats:
     skipped_bytes: dict[str, int] = field(default_factory=dict)
     # Offloaded bytes by save region, or "block input".
     offloaded_bytes_by_region: dict[str, int] = field(default_factory=dict)
+    quantized_bytes_by_region: dict[str, int] = field(default_factory=dict)
+    quantized_payload_bytes: int = 0
+    # Saves of selected regions in a dtype the format does not take, by dtype.
+    unquantized_bytes: dict[str, int] = field(default_factory=dict)
     _skipped_storages: set[int] = field(default_factory=set)
+    _unquantized_storages: set[int] = field(default_factory=set)
 
 
 @dataclass(frozen=True, eq=False)
-class _OffloadedView:
+class _PackedView:
     """The payload autograd holds in place of one offloaded tensor: where the
     tensor sits in its offloaded storage."""
 
-    storage: _OffloadedStorage
+    storage: _PackedStorage
     dtype: torch.dtype
     size: torch.Size
     stride: tuple[int, ...]
@@ -193,18 +236,19 @@ class _OffloadGroup:
     # _pack). Collected when the group opens, after FSDP2's pre-forward hook
     # has unsharded them.
     parameter_storages: set[int]
-    # Keyed by storage pointer so repeated saves share one transfer.
-    storages: dict[int, _OffloadedStorage] = field(default_factory=dict)
+    # Keyed by storage so repeated saves share one transfer.
+    storages: dict[StorageWeakRef, _PackedStorage] = field(default_factory=dict)
     # Storages a save of this call kept on GPU because its region was not
-    # selected. Offloading another save of them would free nothing.
-    kept_storages: set[int] = field(default_factory=set)
+    # selected, and that region. Offloading another save of them would free
+    # nothing.
+    kept_storages: dict[int, str] = field(default_factory=dict)
     # Recorded on the offload stream when the block's forward returns, after
     # every D2H copy of this group was queued, and only those before it.
     copy_done_event: torch.Event | None = None
 
 
 class _PinnedBufferPool:
-    """Pinned host buffers owned by one offloader, reused in GPU stream order.
+    """Pinned host buffers owned by one store, reused in GPU stream order.
 
     How the caching host allocator recycles pinned memory, in eager mode:
     pinned memory belongs to the CPU, not to a CUDA stream. Each copy to or
@@ -213,7 +257,7 @@ class _PinnedBufferPool:
     event on every stream that used the block and parks the block. A later
     request of a similar size finds the parked block and queries its events:
     once all have completed, no stream needs the block any more and it is
-    handed out again. For an offloader running SPMD gradient accumulation,
+    handed out again. For a store running SPMD gradient accumulation,
     one set of buffers would serve every microbatch: freeing microbatch 1's
     buffers after its reload records events on the offload and reload
     streams, and those events have completed by the time microbatch 2 asks
@@ -244,7 +288,7 @@ class _PinnedBufferPool:
     forward_backward step and one microbatch group (with PP, a whole schedule
     step), meet this. Separate forward and backward graphs with several
     microbatches in flight would not: the next microbatch's forward replay
-    would overwrite buffers not yet reloaded (see ACTIVATION_OFFLOAD.md).
+    would overwrite buffers not yet reloaded (see ACTIVATION_STORE.md).
 
     Buffers are keyed by power-of-two capacity, and a request gets a view of
     its first ``nbytes``, so saved tensors whose size varies from step to
@@ -294,15 +338,16 @@ class _PinnedBufferPool:
         )
 
 
-class ActivationOffloader:
-    """Offload runtime for the transformer blocks of one model part.
+class ActivationStore:
+    """Activation store for the transformer blocks of one model part.
 
-    Installed by ``ActivationRematConfig.apply`` when the policy offloads
-    anything; the forward hooks it registers keep it alive. Registers forward hooks on the model part and, at its
-    first forward, on every transformer block under it that ``apply``
-    checkpointed: the decoder blocks, and those of any encoder within it.
-    Each block's forward runs under this offloader's saved-tensor hooks, and
-    the block's remat policy chooses what goes to CPU.
+    Installed by ``ActivationRematConfig.apply`` when the policy offloads or
+    quantizes anything; the forward hooks it registers keep it alive.
+    Registers forward hooks on the model part and, at its first forward, on
+    every transformer block under it that ``apply`` checkpointed: the decoder
+    blocks, and those of any encoder within it. Each block's forward runs
+    under this store's saved-tensor hooks, and the block's remat policy
+    chooses where and in what format each retained tensor is kept.
 
     Groups chain in the order blocks run, not by FQN: each block's forward
     frees the previous block's group and installs its reload trigger. An
@@ -316,13 +361,17 @@ class ActivationOffloader:
     def __init__(self, model_part: nn.Module, *, remat_config: "ActivationRematConfig"):
         # One stream per copy direction: one microbatch's offload and
         # another's reload can run at once (sharing host bandwidth, see
-        # ACTIVATION_OFFLOAD.md), and a reload never queues behind an offload.
-        self._offload_stream = torch.cuda.Stream()
-        self._reload_stream = torch.cuda.Stream()
-        self._host_buffers = _PinnedBufferPool()
+        # ACTIVATION_STORE.md), and a reload never queues behind an offload.
+        accelerator = torch.accelerator.current_accelerator()
+        assert accelerator is not None
+        self._device_type = accelerator.type
+        offloads = remat_config.offloads_activations
+        self._offload_stream = torch.cuda.Stream() if offloads else None
+        self._reload_stream = torch.cuda.Stream() if offloads else None
+        self._host_buffers = _PinnedBufferPool() if offloads else None
         # FSDP2's all-gather copy-in stream, which reloads also wait on (see
         # _reload). Set at each model-part forward: fully_shard runs after
-        # this offloader is installed.
+        # this store is installed.
         self._fsdp_copy_in_stream: torch.Stream | None = None
         # The group whose block forward is running, and its saved-tensor
         # hooks: the block's pre-hook enters them and its post-hook exits
@@ -343,12 +392,13 @@ class ActivationOffloader:
         # pipeline stage) retains them, so offloading them would free nothing.
         self._model_part_input_storages: set[int] = set()
         # Stats of the latest (or in-progress) forward of this model part.
-        self.forward_stats = OffloadStats()
+        self.forward_stats = ActivationStoreStats()
         self._logged_summary = False
         self._remat_config = remat_config
         # Which retained tensors each hooked block sends to CPU; empty until
         # the first forward hooks the blocks.
         self._block_policies: dict[str, "BlockRematPolicy"] = {}
+        self._block_quantizers: dict[str, ActivationQuantizer | None] = {}
         model_part.register_forward_pre_hook(
             self._model_part_pre_forward, with_kwargs=True
         )
@@ -368,12 +418,16 @@ class ActivationOffloader:
             if isinstance(module, Module) and module._remat_block_fqn
         ]
         logger.info(
-            "Activation offloading hooked %d transformer blocks: %s",
+            "Activation store hooked %d transformer blocks: %s",
             len(blocks),
             ", ".join(fqn for fqn, _ in blocks),
         )
         for fqn, block in blocks:
-            self._block_policies[fqn] = self._remat_config.block_policy(fqn)
+            policy = self._remat_config.block_policy(fqn)
+            self._block_policies[fqn] = policy
+            self._block_quantizers[fqn] = (
+                policy.quantization.build() if policy.quantization else None
+            )
             block.register_forward_pre_hook(
                 functools.partial(self._group_pre_forward, fqn)
             )
@@ -415,10 +469,11 @@ class ActivationOffloader:
             return
         self._current_hooks.close()
         self._current_group = None
-        if group.storages:
+        if any(o.state is _State.OFFLOADING for o in group.storages.values()):
             # Queued after this group's D2H copies, so the event completes
             # once they all finish. The free point makes the compute stream
             # wait on it before dropping the group's GPU copies.
+            assert self._offload_stream is not None
             group.copy_done_event = self._offload_stream.record_event()
         previous, self._previous_group = self._previous_group, group
         if previous is not None:
@@ -455,7 +510,7 @@ class ActivationOffloader:
             for t in tree_flatten((args, kwargs))[0]
             if isinstance(t, torch.Tensor)
         }
-        self.forward_stats = OffloadStats()
+        self.forward_stats = ActivationStoreStats()
 
     def _model_part_post_forward(
         self, module: nn.Module, args: Any, output: Any
@@ -480,7 +535,7 @@ class ActivationOffloader:
     def _log_first_forward_summary(self) -> None:
         stats = self.forward_stats
         logger.info(
-            "Activation offloading, first forward of this model part: "
+            "Activation store, first forward of this model part: "
             "offloaded %.1f MiB %s, kept on GPU %s",
             stats.offloaded_bytes / 2**20,
             {
@@ -489,12 +544,24 @@ class ActivationOffloader:
             },
             {k: f"{v / 2**20:.1f} MiB" for k, v in stats.skipped_bytes.items()},
         )
+        if stats.quantized_bytes_by_region or stats.unquantized_bytes:
+            logger.info(
+                "Activation quantization, first forward of this model part: "
+                "%.1f MiB stored as %.1f MiB %s, kept in their dtype %s",
+                sum(stats.quantized_bytes_by_region.values()) / 2**20,
+                stats.quantized_payload_bytes / 2**20,
+                {
+                    k: f"{v / 2**20:.1f} MiB"
+                    for k, v in stats.quantized_bytes_by_region.items()
+                },
+                {k: f"{v / 2**20:.1f} MiB" for k, v in stats.unquantized_bytes.items()},
+            )
         if stats.still_resident_bytes:
             logger.warning(
-                "Activation offloading copied %.1f MiB to CPU that stayed "
-                "resident on GPU because another reference held its storage "
-                "(e.g. a saved partial view kept on GPU). These copies cost "
-                "bandwidth without saving memory: %s",
+                "%.1f MiB that activation offloading or quantization replaced "
+                "stayed resident on GPU because another reference held its "
+                "storage (e.g. a saved partial view kept on GPU). These cost "
+                "copies or quantization without saving memory: %s",
                 sum(stats.still_resident_bytes.values()) / 2**20,
                 {
                     k: f"{v / 2**20:.1f} MiB"
@@ -509,8 +576,8 @@ class ActivationOffloader:
         return packed
 
     def _offload_or_keep(self, tensor: torch.Tensor) -> Any:
-        """Return an ``_OffloadedView`` for a tensor to offload, or the tensor
-        itself to keep it on GPU."""
+        """Return a ``_PackedView`` for a tensor to offload or quantize, or
+        the tensor itself to keep it on GPU as it is."""
         info = remat.current_saved_tensor_info()
         group = self._current_group
         if group is None:
@@ -538,20 +605,23 @@ class ActivationOffloader:
             "across transformer blocks"
         )
         kind = info.kind
-        if type(tensor) is not torch.Tensor or tensor.device.type != "cuda":
+        if type(tensor) is not torch.Tensor or tensor.device.type != self._device_type:
             # A subclass parameter (FSDP2's unsharded MXFP8 weight) is a weight,
             # not a retained activation: all its storages are parameter storages.
             if _storages(tensor).issubset(group.parameter_storages):
                 return tensor
             return self._skip(tensor, "not a plain CUDA tensor")
         policy = self._block_policies[group.module_fqn]
+        quantizer = self._block_quantizers[group.module_fqn]
         storage_ptr = tensor.untyped_storage().data_ptr()
+        storage_key = StorageWeakRef(tensor.untyped_storage())
         # An already-offloaded storage is offloaded for every save of it.
-        selected = storage_ptr in group.storages
+        selected = storage_key in group.storages
+        offload = quantize = False
         if kind is remat.SavedTensorKind.CHECKPOINT_INPUT:
             if not tensor.requires_grad:
                 return tensor
-            selected = selected or policy.offload_block_input
+            offload = policy.offload_block_input
             region = "block input"
         elif info.region is None:
             # Retained for recomputation (recompute_needs_tensor), not by a
@@ -559,13 +629,33 @@ class ActivationOffloader:
             region = "outside any region"
         else:
             region = info.region
-            selected = selected or any(
+            offload = any(
                 fnmatch(region, pattern) for pattern in policy.offload_regions
             )
-        if not selected:
-            group.kept_storages.add(storage_ptr)
+            quantize = quantizer is not None and any(
+                fnmatch(region, pattern) for pattern in quantizer.config.regions
+            )
+        if (
+            quantizer is not None
+            and quantize
+            and tensor.dtype not in quantizer.source_dtypes
+        ):
+            quantize = False
+            stats = self.forward_stats
+            if storage_ptr not in stats._unquantized_storages:
+                stats._unquantized_storages.add(storage_ptr)
+                key = str(tensor.dtype)
+                stats.unquantized_bytes[key] = (
+                    stats.unquantized_bytes.get(key, 0)
+                    + tensor.untyped_storage().nbytes()
+                )
+            if not offload and not selected:
+                group.kept_storages.setdefault(storage_ptr, region)
+                return self._skip(tensor, f"{tensor.dtype} not quantizable")
+        if not (selected or offload or quantize):
+            group.kept_storages.setdefault(storage_ptr, region)
             return self._skip(tensor, f"{region} not selected")
-        if storage_ptr in group.kept_storages:
+        if storage_ptr in group.kept_storages and not quantize:
             return self._skip(tensor, "storage kept on GPU by another save")
         if storage_ptr in self._model_part_input_storages:
             return self._skip(tensor, "model-part input")
@@ -584,14 +674,60 @@ class ActivationOffloader:
         # Offload the whole storage, even for a partial view: other saves
         # often view the rest (e.g. q, k and v slices of a fused QKV output),
         # and only once all are offloaded does dropping the GPU copy free it.
-        offloaded = group.storages.get(storage.data_ptr())
-        if offloaded is None:
-            offloaded = self._offload(storage, kind)
-            group.storages[storage.data_ptr()] = offloaded
-            by_region = self.forward_stats.offloaded_bytes_by_region
-            by_region[region] = by_region.get(region, 0) + storage.nbytes()
-        return _OffloadedView(
-            offloaded,
+        packed = group.storages.get(storage_key)
+        if quantize and storage_ptr in group.kept_storages:
+            raise _quantization_conflict(
+                group.module_fqn, region, group.kept_storages[storage_ptr]
+            )
+        if packed is not None and packed.quantized is None and quantize:
+            raise _quantization_conflict(group.module_fqn, region, packed.region)
+        if packed is not None and packed.quantized is not None:
+            if tensor.dtype != packed.quantized.dtype:
+                raise ValueError(
+                    f"{group.module_fqn}: {packed.region} quantizes a "
+                    f"{packed.quantized.dtype} tensor that {region} also saves as "
+                    f"{tensor.dtype}, and the quantized copy can only be read back "
+                    f"as {packed.quantized.dtype}. Remove {packed.region} from "
+                    "quantization.regions."
+                )
+            if not quantize:
+                raise _quantization_conflict(group.module_fqn, packed.region, region)
+        if quantize:
+            assert quantizer is not None
+            quantizer.validate_save(tensor, module_fqn=group.module_fqn, region=region)
+        if packed is None:
+            if quantize:
+                assert quantizer is not None
+                quantized, parts = quantizer.quantize(tensor)
+                packed = _PackedStorage(
+                    device_parts=parts,
+                    kind=kind,
+                    region=region,
+                    nbytes=storage.nbytes(),
+                    quantized=quantized,
+                    source=StorageWeakRef(storage),
+                )
+                stats = self.forward_stats
+                by_region = stats.quantized_bytes_by_region
+                by_region[region] = by_region.get(region, 0) + storage.nbytes()
+                stats.quantized_payload_bytes += sum(packed.part_nbytes)
+            else:
+                device_tensor = torch.empty(
+                    0, dtype=torch.uint8, device=storage.device
+                ).set_(storage)
+                packed = _PackedStorage(
+                    device_parts=[device_tensor],
+                    kind=kind,
+                    region=region,
+                    nbytes=storage.nbytes(),
+                )
+            if offload:
+                nbytes = self._offload(packed)
+                by_region = self.forward_stats.offloaded_bytes_by_region
+                by_region[region] = by_region.get(region, 0) + nbytes
+            group.storages[storage_key] = packed
+        return _PackedView(
+            packed,
             tensor.dtype,
             tensor.size(),
             tensor.stride(),
@@ -613,56 +749,76 @@ class ActivationOffloader:
         stats.skipped_bytes[reason] = stats.skipped_bytes.get(reason, 0) + nbytes
         return tensor
 
-    def _offload(
-        self, storage: torch.UntypedStorage, kind: remat.SavedTensorKind
-    ) -> _OffloadedStorage:
-        device_tensor = torch.empty(0, dtype=torch.uint8, device=storage.device)
-        device_tensor.set_(storage)
-        host_buffer = self._host_buffers.acquire(storage.nbytes(), self._offload_stream)
+    def _offload(self, packed: _PackedStorage) -> int:
+        assert self._offload_stream is not None and self._host_buffers is not None
+        parts = packed.device_parts
+        assert parts is not None
+        nbytes = sum(packed.part_nbytes)
+        host_buffer = self._host_buffers.acquire(nbytes, self._offload_stream)
         # Start the copy only after the compute stream has produced the tensor.
         self._offload_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self._offload_stream):
-            host_buffer.copy_(device_tensor, non_blocking=True)
-        self.forward_stats.offloaded_bytes += storage.nbytes()
-        return _OffloadedStorage(
-            device_tensor=device_tensor, host_buffer=host_buffer, kind=kind
-        )
+            offset = 0
+            for part in parts:
+                host_buffer[offset : offset + part.numel()].copy_(
+                    part, non_blocking=True
+                )
+                offset += part.numel()
+        self.forward_stats.offloaded_bytes += nbytes
+        packed.host_buffer = host_buffer
+        packed.state = _State.OFFLOADING
+        return nbytes
 
     def _free_gpu_copies(self, group: _OffloadGroup) -> None:
-        if not group.storages:
+        for packed in group.storages.values():
+            source, packed.source = packed.source, None
+            if source is not None and not source.expired():
+                resident = self.forward_stats.still_resident_bytes
+                key = f"{group.module_fqn} {packed.kind.name} (quantized source)"
+                resident[key] = resident.get(key, 0) + packed.nbytes
+        if group.copy_done_event is None:
             return
-        assert group.copy_done_event is not None
         # The compute stream owns the GPU memory: without this wait the
         # allocator could hand it to later compute while the copy reads it.
         # This group's event, not the whole offload stream, so later groups'
         # copies do not delay compute.
         torch.cuda.current_stream().wait_event(group.copy_done_event)
-        for offloaded in group.storages.values():
-            if offloaded.state is _State.OFFLOADING:
-                assert offloaded.device_tensor is not None
-                nbytes = offloaded.device_tensor.untyped_storage().nbytes()
-                # device_tensor still has the storage's size at pack.
-                if nbytes < offloaded.device_tensor.numel():
+        for packed in group.storages.values():
+            if packed.state is _State.OFFLOADING:
+                assert packed.device_parts is not None
+                # Each part still has its storage's size at pack.
+                if any(
+                    part.untyped_storage().nbytes() < part.numel()
+                    for part in packed.device_parts
+                ):
                     raise RuntimeError(
                         "Activation offloading: a storage saved in "
-                        f"{group.module_fqn} ({offloaded.kind.name}) was freed "
+                        f"{group.module_fqn} ({packed.kind.name}) was freed "
                         "(resized) by something other than autograd before "
                         "its copy to CPU was known to finish, so the copy may "
                         "have read reused memory. Storages managed elsewhere, "
                         "e.g. FSDP2's unsharded parameter data, cannot be "
                         "offloaded."
                     )
-                storage = StorageWeakRef(offloaded.device_tensor.untyped_storage())
-                # The free: pack replaced each saved tensor with an
-                # _OffloadedView, so this is the only reference to the GPU
+                storages = [
+                    StorageWeakRef(part.untyped_storage())
+                    for part in packed.device_parts
+                ]
+                # The free: pack replaced each saved tensor with a
+                # _PackedView, so this is the only reference to the GPU
                 # storage, and dropping it returns the memory to the caching
                 # allocator on the compute stream, unless something else
                 # still holds the storage.
-                offloaded.device_tensor = None
-                offloaded.state = _State.OFFLOADED
-                if not storage.expired():
+                packed.device_parts = None
+                packed.state = _State.OFFLOADED
+                nbytes = sum(
+                    part_nbytes
+                    for storage, part_nbytes in zip(storages, packed.part_nbytes)
+                    if not storage.expired()
+                )
+                if nbytes:
                     resident = self.forward_stats.still_resident_bytes
-                    source = f"{group.module_fqn} {offloaded.kind.name}"
+                    source = f"{group.module_fqn} {packed.kind.name}"
                     resident[source] = resident.get(source, 0) + nbytes
 
     # ----------------------------------------------------------- backward
@@ -744,22 +900,26 @@ class ActivationOffloader:
         # BACKWARD tensors last and in reverse, since only the gradient pass
         # after the replay reads them; matters only when reloads barely
         # finish in time.
-        for offloaded in group.storages.values():
-            if offloaded.state is _State.OFFLOADED:
-                self._reload(offloaded)
+        for packed in group.storages.values():
+            if packed.state is _State.OFFLOADED:
+                self._reload(packed)
         # Autograd keeps the trigger, and so this group, alive while the
         # graph is referenced (e.g. by a loss kept for logging). Dropping the
         # group's references leaves autograd's payloads as the only owners,
         # so each reloaded copy is freed with its saved tensor.
         group.storages.clear()
 
-    def _reload(self, offloaded: _OffloadedStorage) -> None:
-        host_buffer = offloaded.host_buffer
+    def _reload(self, packed: _PackedStorage) -> None:
+        assert self._reload_stream is not None and self._host_buffers is not None
+        host_buffer = packed.host_buffer
         assert host_buffer is not None
         # Allocated on the compute stream, so freed in its order. The reload
         # stream waits on the compute stream, which orders the copy after this
         # allocation and after FSDP2's copy-out (see _prefetch_on_grad).
-        device_tensor = torch.empty_like(host_buffer, device="cuda")
+        device_parts = [
+            torch.empty(nbytes, dtype=torch.uint8, device=self._device_type)
+            for nbytes in packed.part_nbytes
+        ]
         self._reload_stream.wait_stream(torch.cuda.current_stream())
         if self._fsdp_copy_in_stream is not None:
             # Parameters first: FSDP2's pre-backward queued the previous
@@ -769,44 +929,57 @@ class ActivationOffloader:
             # FSDP2 unshards on the current stream.
             self._reload_stream.wait_stream(self._fsdp_copy_in_stream)
         with torch.cuda.stream(self._reload_stream):
-            device_tensor.copy_(host_buffer, non_blocking=True)
-            offloaded.reload_event = self._reload_stream.record_event()
+            offset = 0
+            for part in device_parts:
+                part.copy_(
+                    host_buffer[offset : offset + part.numel()], non_blocking=True
+                )
+                offset += part.numel()
+            packed.reload_event = self._reload_stream.record_event()
         # The next D2H copy into this buffer waits on the reload event.
-        self._host_buffers.release(host_buffer, offloaded.reload_event)
-        offloaded.host_buffer = None
-        offloaded.device_tensor = device_tensor
-        offloaded.state = _State.RELOADING
+        self._host_buffers.release(host_buffer, packed.reload_event)
+        packed.host_buffer = None
+        packed.device_parts = device_parts
+        packed.state = _State.RELOADING
 
     def _unpack(self, packed: Any) -> torch.Tensor:
         if isinstance(packed, _KeptTensor):
             _check_version(packed.tensor, packed.version)
             return packed.tensor
-        assert isinstance(packed, _OffloadedView)
+        assert isinstance(packed, _PackedView)
         tensor = packed.tensor_ref()
         if tensor is not None:
             _check_version(tensor, packed.version)
-        offloaded = packed.storage
-        if offloaded.state is _State.OFFLOADED:
+        storage = packed.storage
+        if storage.state is _State.OFFLOADED:
             # The trigger on the next block's output (or the model part's)
             # fires when that output receives a gradient, before this block's
             # backward can start.
             raise RuntimeError(
                 "Activation offloading: backward read an offloaded "
-                f"{offloaded.kind.name} tensor that no reload trigger reloaded. "
+                f"{storage.kind.name} tensor that no reload trigger reloaded. "
                 "The trigger fires when the next block's output receives a "
                 "gradient; an output that gets no gradient leaves the previous "
                 "block's activations on CPU."
             )
-        if offloaded.state is _State.RELOADING:
-            assert offloaded.reload_event is not None
-            torch.cuda.current_stream().wait_event(offloaded.reload_event)
-        # Otherwise still OFFLOADING: the GPU copy has not been freed yet.
-        assert offloaded.device_tensor is not None
         # The reloaded copy holds the whole storage, so the saved tensor is the
         # same view of it as of the original.
-        return offloaded.device_tensor.view(packed.dtype).as_strided(
-            packed.size, packed.stride, packed.storage_offset
+        return (
+            storage.load()
+            .view(packed.dtype)
+            .as_strided(packed.size, packed.stride, packed.storage_offset)
         )
+
+
+def _quantization_conflict(
+    module_fqn: str, quantized_region: str, other_region: str
+) -> ValueError:
+    return ValueError(
+        f"{module_fqn}: {quantized_region} and {other_region} save the same "
+        "tensor (or views of one buffer), which is stored once for both, but "
+        f"only {quantized_region} quantizes it. Add {other_region} to "
+        f"quantization.regions, or remove {quantized_region} from it."
+    )
 
 
 def _check_version(tensor: torch.Tensor, saved_version: int) -> None:

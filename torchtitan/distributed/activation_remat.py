@@ -16,7 +16,8 @@ from typing import TypeVar
 import torch
 import torch_remat as remat
 
-from torchtitan.distributed.activation_offload import ActivationOffloader
+from torchtitan.distributed.activation_quantization import ActivationQuantizer
+from torchtitan.distributed.activation_store import ActivationStore
 from torchtitan.models.base.module import Module
 
 
@@ -65,6 +66,10 @@ class BlockRematOverride:
     """Replaces the base ``offload_regions`` for these blocks; ``None``
     inherits it."""
 
+    quantization: ActivationQuantizer.Config | None = None
+    """Replaces the base ``quantization`` for these blocks; ``None``
+    inherits it."""
+
     def __post_init__(self) -> None:
         if not self.blocks:
             raise ValueError("BlockRematOverride.blocks must not be empty.")
@@ -73,6 +78,7 @@ class BlockRematOverride:
             and self.recompute_regions is None
             and self.offload_block_input is None
             and self.offload_regions is None
+            and self.quantization is None
         ):
             raise ValueError(f"BlockRematOverride for {self.blocks} sets no field.")
 
@@ -85,6 +91,7 @@ class BlockRematPolicy:
     recompute_regions: list[str]
     offload_block_input: bool
     offload_regions: list[str]
+    quantization: ActivationQuantizer.Config | None
 
     @property
     def offloads_activations(self) -> bool:
@@ -129,7 +136,7 @@ class ActivationRematConfig:
     not require grad (positions, masks) stay on GPU, as does one sharing
     storage with the model part's own input (e.g. a pipeline stage's input,
     which the stage retains). Setting any offload field makes ``apply``
-    install the CPU offloader; see torchtitan/distributed/ACTIVATION_OFFLOAD.md.
+    install the activation store; see torchtitan/distributed/ACTIVATION_STORE.md.
     """
 
     offload_regions: list[str] = field(default_factory=list)
@@ -141,6 +148,15 @@ class ActivationRematConfig:
     Offloading is per storage: a save of an already-offloaded storage is
     offloaded whatever its region, and one of a storage another save keeps
     on GPU stays there, since offloading it would free nothing.
+    """
+
+    quantization: ActivationQuantizer.Config | None = None
+    """
+    Stores what the config's ``regions`` retain in the format its type
+    selects, e.g. ``Float8Blockwise128Quantizer.Config``; ``None`` keeps
+    every retained tensor in its dtype. Changes numerics. Raises if the
+    format cannot quantize a save of a selected region, or if one storage is
+    saved both by a selected region and by a save outside them.
     """
 
     block_overrides: list[BlockRematOverride] = field(default_factory=list)
@@ -195,6 +211,7 @@ class ActivationRematConfig:
             recompute_regions=self.recompute_regions,
             offload_block_input=self.offload_block_input,
             offload_regions=self.offload_regions,
+            quantization=self.quantization,
         )
         for override in self.block_overrides:
             if block_fqn in override.blocks:
@@ -209,6 +226,7 @@ class ActivationRematConfig:
                     offload_regions=_override(
                         override.offload_regions, policy.offload_regions
                     ),
+                    quantization=_override(override.quantization, policy.quantization),
                 )
         return policy
 
@@ -223,6 +241,13 @@ class ActivationRematConfig:
                 override.offload_block_input or override.offload_regions
                 for override in self.block_overrides
             )
+        )
+
+    @property
+    def quantizes_activations(self) -> bool:
+        """Whether this policy stores any retained tensor quantized."""
+        return self.quantization is not None or any(
+            override.quantization is not None for override in self.block_overrides
         )
 
     def _check_fixed_regions(
@@ -240,8 +265,9 @@ class ActivationRematConfig:
             raise ValueError(
                 f"{type(self).__name__} is a fixed policy. Use "
                 "ActivationRematConfig with explicit save_regions and "
-                "recompute_regions to customize it (offload_block_input and "
-                "offload_regions can be set on any policy, also per block)."
+                "recompute_regions to customize it (offload_block_input, "
+                "offload_regions and quantization can be set on any policy, "
+                "also per block)."
             )
 
     def apply(
@@ -251,13 +277,13 @@ class ActivationRematConfig:
         block_container_fqns: Sequence[str] = ("layers",),
     ) -> None:
         """Checkpoint every transformer block of ``model_part`` with
-        ``torch_remat``, and install the CPU offloader on ``model_part`` if the
-        policy offloads anything. Offloading needs no step after
+        ``torch_remat``, and install the activation store on ``model_part`` if the
+        policy offloads or quantizes anything. Offloading needs no step after
         ``fully_shard``: FSDP2 prepends its pre-forward hook, so it runs before
-        the offloader's.
+        the store's.
 
         Call once per model part (each pipeline stage is one), naming every
-        block container in it, so that the model part gets one offloader.
+        block container in it, so that the model part gets one store.
 
         Args:
             model_part: Root module of the model part.
@@ -267,7 +293,7 @@ class ActivationRematConfig:
                 block's FQN, which ``block_overrides`` match against, is
                 ``<container fqn>.<child name>``.
 
-        The offloader needs no handle: the forward hooks it registers on the
+        The store needs no handle: the forward hooks it registers on the
         model part keep it alive, and it logs its first forward's stats.
         """
         transformer_blocks = [
@@ -292,7 +318,6 @@ class ActivationRematConfig:
                 "Activation offload requires CUDA, but the accelerator is "
                 f"{accelerator}. Keep offload_block_input and offload_regions off."
             )
-
         # TODO: Validate unmatched patterns and block_overrides names once
         # validation can account for all pipeline stages instead of only this
         # model part.
@@ -321,10 +346,10 @@ class ActivationRematConfig:
         )
         if overridden:
             logger.info("Block overrides apply to: %s", ", ".join(overridden))
-        if self.offloads_activations:
-            # At its first forward, the offloader hooks each block marked
+        if self.offloads_activations or self.quantizes_activations:
+            # At its first forward, the store hooks each block marked
             # with _remat_block_fqn above and chains them in run order.
-            ActivationOffloader(model_part, remat_config=self)
+            ActivationStore(model_part, remat_config=self)
 
 
 @dataclass(kw_only=True, slots=True)

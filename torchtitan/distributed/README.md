@@ -24,7 +24,7 @@ is applied during model parallelization.
 | Module | Purpose |
 | --- | --- |
 | `activation_remat.py` | Activation remat (activation checkpointing) configs on `torch_remat`. See [ACTIVATION_REMAT.md](ACTIVATION_REMAT.md). |
-| `activation_offload.py` | CPU offloading of the activations remat retains for backward. See [ACTIVATION_OFFLOAD.md](ACTIVATION_OFFLOAD.md). |
+| `activation_store.py` | CPU offloading and FP8 storage of the activations remat retains for backward. See [ACTIVATION_STORE.md](ACTIVATION_STORE.md). |
 | `accelerator_graph.py` | Accelerator graph capture and replay of the training step. |
 | `local_compile.py` | `torch.compile` of named model regions. |
 | `batch_invariant.py` | Batch-invariant (bitwise-reproducible) kernels. |
