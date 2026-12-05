@@ -4,187 +4,60 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""How parameters are stored across ranks: sharded at rest, gathered for compute.
-
-FSDP does this. Tensor and expert parallelism also store parameters sharded, but
-they compute on the shards; ``ShardingConfig`` (``torchtitan/models/base/sharding.py``)
-declares their SPMD placements. ``parallelism.storage`` selects the implementation
-by config type: ``FullyShardConfig``, the default, applies FSDP2's
-``fully_shard``; ``FlexShardConfig``
-(``torchtitan/distributed/flex_shard_backend.py``) applies FlexShard. Each config
-owns the operations that depend on how the parameters are stored, so callers
-don't check which one is in use. The configs hold no state, and
-``ParallelismContext.from_config`` keeps the config object itself, so the model
-is sharded and its grads are clipped through the same object.
-"""
+"""PyTorch's FSDP2 ``fully_shard`` as a ``StorageShardingConfig``."""
 
 from __future__ import annotations
 
 import logging
-import math
-from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Callable
-from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, cast, TYPE_CHECKING, TypeAlias
+from typing import Any, cast, TYPE_CHECKING
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule, fully_shard
 from torch.distributed.tensor import DTensor, Shard
 
+from torchtitan.distributed.storage_sharding.protocol import (
+    PartialBackwards,
+    StorageShardingConfig,
+)
+
 if TYPE_CHECKING:
-    from torchtitan.components.checkpointer import CheckpointManager
-    from torchtitan.components.optim import Optim
-    from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
-    from torchtitan.config.parallelism import ParallelismConfig
-    from torchtitan.distributed.parallelism_context import ParallelismContext
-    from torchtitan.models.base.model import BaseModel
+    from torch.distributed.fsdp import DataParallelMeshDims
+
+    from torchtitan.config import PrecisionConfig
     from torchtitan.models.common.decoder import Decoder
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["FullyShardConfig", "PartialBackwards", "StorageConfig"]
-
-# Called with ``run_backward`` and ``outer_backward_follows``, as
-# ``fsdp_partial_backwards`` (torchtitan/distributed/fsdp_lifecycle.py) is, and
-# yields the same hooks.
-PartialBackwards: TypeAlias = Callable[..., AbstractContextManager[Any]]
+__all__ = ["FullyShardConfig"]
 
 
 @dataclass(kw_only=True, slots=True)
-class StorageConfig(ABC):
-    """How parameters are stored sharded, and the operations that depend on it.
-
-    It holds no state: its methods read only their arguments, so callers use the
-    config itself, with no ``build()``."""
-
-    def validate_model(
-        self,
-        model_config: BaseModel.Config,
-        *,
-        parallelism: ParallelismConfig,
-        training: TrainingConfig,
-        debug: DebugConfig,
-    ) -> None:
-        """Reject the model, parallelism and training settings it
-        doesn't support. ``validate_model_training_config`` calls this."""
-
-    def validate_trainer(
-        self,
-        *,
-        checkpointer: CheckpointManager.Config | None,
-        optim: Optim.Config,
-        trainer: type | None,
-    ) -> None:
-        """Reject the trainer components it doesn't support.
-        ``TrainingEngine.Config.__post_init__`` calls this for every trainer,
-        with ``trainer`` the class that owns its config."""
-
-    @abstractmethod
-    def apply_to_decoder(
-        self,
-        model: Decoder,
-        *,
-        parallelism_context: ParallelismContext,
-        precision: PrecisionConfig,
-        parallelism: ParallelismConfig,
-    ) -> None:
-        """Shard a decoder's parameters over its data-parallel mesh."""
-
-    @abstractmethod
-    def clip_grad_norm_(
-        self,
-        parameters: list[torch.nn.Parameter],
-        max_norm: float,
-        *,
-        norm_type: float = 2.0,
-        error_if_nonfinite: bool = False,
-        foreach: bool | None,
-        parallelism_context: ParallelismContext,
-    ) -> torch.Tensor:
-        """Clip the grads of ``parameters`` by their total ``norm_type`` norm
-        (L2 by default, ``inf`` for the infinity norm), reduced over every rank
-        that holds part of them and over the PP mesh of ``parallelism_context``,
-        and return that norm. With ``error_if_nonfinite``, raise if the norm is
-        ``nan`` or infinite."""
-
-    @abstractmethod
-    def partial_backwards(self, model: nn.Module, module_fqn: str) -> PartialBackwards:
-        """The context that keeps ``model``'s submodule ``module_fqn``
-        unsharded while it runs on its own, in several forwards and backwards,
-        as ``ChunkedLossWrapper`` runs ``lm_head``. Call after sharding."""
-
-    @abstractmethod
-    def reshard_after_eval(self, model_parts: list[nn.Module]) -> None:
-        """Finish the forwards an eval step leaves open, e.g. ``lm_head``'s
-        under ``ChunkedLossWrapper``, and reshard the parameters. Eval has no
-        backward to do it."""
-
-    @staticmethod
-    def _clip_grads_with_mesh_norms_(
-        param_groups: list[list[torch.Tensor]],
-        norms: list[torch.Tensor],
-        *,
-        max_norm: float,
-        norm_type: float,
-        foreach: bool | None,
-        pp_mesh: DeviceMesh | None,
-    ) -> torch.Tensor:
-        """Combine the grad norms of parameter groups whose meshes differ into one
-        total norm, reduce it across PP stages, clip every group's grads by it, and
-        return it.
-
-        ``norms`` holds each group's norm, already reduced over its own mesh, or a
-        single norm of nothing (``tensor(0.)``) when there are no groups.
-        """
-        if len(norms) == 1:
-            total_norm = norms[0]
-        elif math.isinf(norm_type):
-            total_norm = torch.stack(norms).amax()
-        else:
-            total_norm = sum(norm**norm_type for norm in norms) ** (1.0 / norm_type)
-
-        if pp_mesh is not None:
-            if math.isinf(norm_type):
-                dist.all_reduce(
-                    total_norm, op=dist.ReduceOp.MAX, group=pp_mesh.get_group()
-                )
-            else:
-                total_norm **= norm_type
-                dist.all_reduce(
-                    total_norm, op=dist.ReduceOp.SUM, group=pp_mesh.get_group()
-                )
-                total_norm **= 1.0 / norm_type
-
-        for params in param_groups:
-            torch.nn.utils.clip_grads_with_norm_(params, max_norm, total_norm, foreach)
-        return total_norm
-
-
-@dataclass(kw_only=True, slots=True)
-class FullyShardConfig(StorageConfig):
-    """PyTorch's FSDP2 ``fully_shard``, configured by the ``fsdp_*`` fields of
-    ``ParallelismConfig``."""
+class FullyShardConfig(StorageShardingConfig):
+    """PyTorch's FSDP2 ``fully_shard``, configured by the fields of
+    ``StorageShardingConfig``."""
 
     def apply_to_decoder(
         self,
         model: Decoder,
         *,
-        parallelism_context: ParallelismContext,
+        dp_mesh: DeviceMesh,
+        dp_mesh_dims: DataParallelMeshDims | None,
+        edp_mesh: DeviceMesh | None,
+        edp_mesh_dims: DataParallelMeshDims | None,
+        pp_enabled: bool,
         precision: PrecisionConfig,
-        parallelism: ParallelismConfig,
     ) -> None:
         """``fully_shard`` each of the decoder's units, then the root for any
         leftover parameters. Every dense and MoE decoder (llama3, qwen3,
         deepseek_v3, gpt_oss, qwen3_vl, ...) uses this: a dense model has no
         routed experts and ``ep == 1``, so each transformer block is one FSDP
         unit and the explicit prefetching is skipped unless
-        ``fsdp_unshard_in_current_stream`` is set.
+        ``unshard_in_current_stream`` is set.
 
         Under spmd_types, ``fully_shard`` flattens ``dp_shard`` and ``cp`` into
         one shard dim, so it's told which axes of the SPMD mesh are data-parallel
@@ -195,24 +68,22 @@ class FullyShardConfig(StorageConfig):
         from torchtitan.config import TORCH_DTYPE_MAP
         from torchtitan.distributed.fsdp import (
             decoder_prefetch_order,
-            decoder_sharding_units,
+            decoder_storage_sharding_units,
             disable_fsdp_gradient_division,
             enable_fsdp_symm_mem,
             mixed_precision_policy,
-            resolve_fsdp_mesh,
-            resolve_sparse_fsdp_mesh,
         )
 
-        dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
-        edp_mesh, edp_mesh_dims = resolve_sparse_fsdp_mesh(parallelism_context)
-        ep_degree = parallelism_context.ep
-        cpu_offload = parallelism.fsdp_enable_cpu_offloading
-        unshard_in_current_stream = parallelism.fsdp_unshard_in_current_stream
-        embedding, norm_and_lm_head, blocks = decoder_sharding_units(
+        # resolve_sparse_fsdp_mesh gives an expert mesh only under expert
+        # parallelism, with ep in it.
+        ep_degree = 1 if edp_mesh is None else edp_mesh["ep"].size()
+        cpu_offload = self.enable_cpu_offloading
+        unshard_in_current_stream = self.unshard_in_current_stream
+        embedding, norm_and_lm_head, blocks = decoder_storage_sharding_units(
             model,
             dp_mesh=dp_mesh,
-            reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
-            pp_enabled=parallelism_context.pp_enabled,
+            reshard_after_forward_policy=self.reshard_after_forward,
+            pp_enabled=pp_enabled,
             ep_degree=ep_degree,
             edp_mesh=edp_mesh,
         )
@@ -311,7 +182,7 @@ class FullyShardConfig(StorageConfig):
 
         fully_shard(model, **fsdp_config)
 
-        enable_fsdp_symm_mem(model, parallelism.fsdp_symm_mem_scope)
+        enable_fsdp_symm_mem(model, self.symm_mem_scope)
 
         # Disable FSDP's automatic gradient division for all FSDP modules
         disable_fsdp_gradient_division(model)
@@ -349,8 +220,11 @@ class FullyShardConfig(StorageConfig):
         norm_type: float = 2.0,
         error_if_nonfinite: bool = False,
         foreach: bool | None,
-        parallelism_context: ParallelismContext,
+        edp_mesh: DeviceMesh | None,
+        pp_mesh: DeviceMesh | None,
     ) -> torch.Tensor:
+        # FSDP2's grads are DTensors, which carry their meshes, edp_mesh included.
+        del edp_mesh
         # torch.nn.utils.clip_grad_norm_ reduces the norm only over the meshes
         # of the DTensor grads, so this also reduces it across PP stages; see
         # https://github.com/pytorch/torchtitan/issues/596. And grads aren't
@@ -399,13 +273,24 @@ class FullyShardConfig(StorageConfig):
             max_norm=max_norm,
             norm_type=norm_type,
             foreach=foreach,
-            pp_mesh=parallelism_context.get_optional_mesh("pp"),
+            pp_mesh=pp_mesh,
         )
 
-    def partial_backwards(self, model: nn.Module, module_fqn: str) -> PartialBackwards:
+    def partial_backwards(
+        self, model: nn.Module, *, module_fqn: str
+    ) -> PartialBackwards:
         from torchtitan.distributed.fsdp_lifecycle import fsdp_partial_backwards
 
         return partial(fsdp_partial_backwards, model.get_submodule(module_fqn))
+
+    def declare_optimizer_state_layouts(
+        self,
+        optimizers: list[torch.optim.Optimizer],
+        *,
+        model_parts: list[nn.Module],
+    ) -> None:
+        # FSDP2's optimizer states are DTensors, which carry their layouts.
+        del optimizers, model_parts
 
     def reshard_after_eval(self, model_parts: list[nn.Module]) -> None:
         from torchtitan.distributed.fsdp import post_validate_fsdp_for_accelerator_graph
