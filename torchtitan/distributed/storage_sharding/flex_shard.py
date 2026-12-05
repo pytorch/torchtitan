@@ -38,7 +38,9 @@ FlexShard's state dicts hold plain local shards too, so each declares where its
 shards sit in the full tensors (DCP's ``CheckpointableTensor``): the model's,
 from ``apply_to_decoder``, and the optimizers', through
 ``declare_optimizer_state_layouts``. DCP then saves the same checkpoints as for
-FSDP2's DTensors, and either backend loads the other's.
+FSDP2's DTensors, and either backend loads the other's. The checkpointer loads
+Hugging Face checkpoints into such shards from their layouts alone
+(``components/checkpointer/local_shards.py``).
 """
 
 import logging
@@ -241,9 +243,10 @@ class FlexShardConfig(StorageShardingConfig):
                 # layouts, which torch.multiprocessing drops on the way to the save
                 # process.
                 unsupported.append("checkpointer.async_mode='async_with_pinned_mem'")
+            # load_hf_into_local_shards doesn't load quantized checkpoints.
+            if checkpointer.initial_load_in_hf_quantized:
+                unsupported.append("checkpointer.initial_load_in_hf_quantized=True")
             # The state dict adapters need DTensor parameters.
-            if checkpointer.initial_load_in_hf:
-                unsupported.append("checkpointer.initial_load_in_hf=True")
             if checkpointer.last_save_in_hf:
                 unsupported.append("checkpointer.last_save_in_hf=True")
         if optim.ema is not None:
