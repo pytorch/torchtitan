@@ -310,15 +310,14 @@ def scatter_vision_embeds(
             f"the packed vision output contains {num_vision}."
         )
 
-    # The loop pays one slice copy per span, and in backward one [T, D] gradient copy per span.
-    # One scatter has a fixed cost. It is faster from 3 spans with grad, and from 8 spans
-    # without grad and without torch.use_deterministic_algorithms (GB300).
+    # Each slice copy also costs a [T, D] gradient copy in backward; one scatter has a fixed
+    # cost, so scatter is faster from 3 spans with grad and 8 without (GB300).
     needs_grad = torch.is_grad_enabled() and (
         inputs_embeds.requires_grad or vision_embeds.requires_grad
     )
     min_spans = 3 if needs_grad else 8
     if len(vision_positions) >= min_spans:
-        # numpy builds the row index in 0.11 ms of CPU time, a Python list in 0.26 ms (128 spans).
+        # numpy builds the row index ~2.4x faster than a Python list (CPU, 128 spans).
         row_indices_V = torch.tensor(
             np.concatenate(
                 [
