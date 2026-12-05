@@ -153,9 +153,15 @@ def _request_output(
     )
 
 
-def _vllm_engine(*, reset_kv_cache_on_model_state_dict_load=False, model=None):
+def _vllm_engine(
+    *,
+    reset_kv_cache_on_model_state_dict_load=False,
+    model=None,
+    num_speculative_tokens=0,
+):
     """A `VLLMEngine` around a fake `LLMEngine` (no engine build)."""
     engine = VLLMEngine.__new__(VLLMEngine)
+    engine.config = SimpleNamespace(num_speculative_tokens=num_speculative_tokens)
     engine._engine = _FakeLLMEngine()
     engine._uses_kv_offload = False
     engine._coordinate_kv_offload = False
@@ -578,6 +584,23 @@ def test_admission_rejects_only_the_request_whose_image_does_not_decode():
     assert [kwargs["request_id"] for _, kwargs in llm_engine.add_requests] == ["text"]
 
 
+def test_admission_rejects_one_token_prompts_with_drafts():
+    # vLLM pads a 1-token prompt with placeholder drafts, which GDN's verify kernels can't run.
+    engine = _vllm_engine(num_speculative_tokens=3)
+    one_token = _engine_request("one_token", min_policy_version=6)
+    one_token.prompt = Prompt(token_ids=[1])
+
+    [(request_id, error)] = engine.add_requests(
+        [one_token, _engine_request("two_tokens", min_policy_version=6)]
+    )
+
+    assert request_id == "one_token" and isinstance(error, ValueError)
+    llm_engine = cast(_FakeLLMEngine, engine._engine)
+    assert [kwargs["request_id"] for _, kwargs in llm_engine.add_requests] == [
+        "two_tokens"
+    ]
+
+
 def test_admission_rejects_only_the_invalid_request():
     engine = _vllm_engine()
     invalid = _engine_request("invalid", min_policy_version=6)
@@ -830,6 +853,14 @@ def test_generator_dp_can_supply_expert_parallelism():
             VLLMEngine.Config(cuda_graph=VLLMCudaGraphConfig(mode="NONE")),
             True,
             "batch_invariant",
+        ),
+        (
+            _FLEX_MODEL_CONFIG,
+            VLLMEngine.Config(
+                cuda_graph=VLLMCudaGraphConfig(mode="NONE"), num_speculative_tokens=3
+            ),
+            False,
+            "num_speculative_tokens=3 needs CUDA",
         ),
         (
             _GDN_MODEL_CONFIG,
@@ -1096,6 +1127,7 @@ def test_expert_sequence_parallel_padding_filters_cuda_graph_sizes():
         max_num_seqs=8,
         max_model_len=4096,
         expert_sequence_parallel_size=parallelism.expert_sequence_parallel_size,
+        num_speculative_tokens=0,
     )
 
     assert cfg.prefill_cudagraph_capture_token_sizes == [4, 8]
@@ -1107,6 +1139,7 @@ def test_expert_sequence_parallel_padding_keeps_small_cuda_graph_batches():
         max_num_seqs=1,
         max_model_len=4096,
         expert_sequence_parallel_size=8,
+        num_speculative_tokens=0,
     )
 
     assert cfg.prefill_cudagraph_capture_token_sizes[0] == 8
@@ -1123,6 +1156,7 @@ def test_expert_sequence_parallel_padding_rejects_no_valid_cuda_graph_sizes():
             max_num_seqs=3,
             max_model_len=4096,
             expert_sequence_parallel_size=4,
+            num_speculative_tokens=0,
         )
 
 
@@ -1254,6 +1288,7 @@ def test_cuda_graph_default_mode_is_full():
         max_num_seqs=256,
         max_model_len=4096,
         expert_sequence_parallel_size=1,
+        num_speculative_tokens=0,
     )
     assert cfg.cudagraph_mode.name == "FULL"
     assert int(cfg.mode) == 0
@@ -1265,6 +1300,7 @@ def test_cuda_graph_full_mode_no_compile():
         max_num_seqs=256,
         max_model_len=4096,
         expert_sequence_parallel_size=1,
+        num_speculative_tokens=0,
     )
     assert cfg.cudagraph_mode.name == "FULL"
     assert int(cfg.mode) == 0
@@ -1276,10 +1312,24 @@ def test_cuda_graph_decode_only_capture_sizes_cover_max_num_seqs():
         max_num_seqs=500,
         max_model_len=4096,
         expert_sequence_parallel_size=1,
+        num_speculative_tokens=0,
     )
     sizes = cfg.decode_cudagraph_capture_request_sizes
     assert 40 in sizes  # 34 sequences pad to 40, not 64
     assert sizes[-1] == 500  # a full decode batch has its own graph
+
+
+def test_cuda_graph_decode_only_capture_sizes_cover_steps_with_drafts():
+    # With 3 drafts a decode graph of n requests holds 4n tokens, which vLLM captures only
+    # within the largest capture size.
+    cfg = VLLMCudaGraphConfig(mode="FULL_DECODE_ONLY").get_vllm_compilation_config(
+        max_num_seqs=64,
+        max_model_len=4096,
+        expert_sequence_parallel_size=1,
+        num_speculative_tokens=3,
+    )
+    assert cfg.prefill_cudagraph_capture_token_sizes[-1] == 256
+    assert cfg.decode_cudagraph_capture_request_sizes[-1] == 64
 
 
 def test_cuda_graph_full_mode_extends_capture_sizes_to_chunk():
@@ -1289,6 +1339,7 @@ def test_cuda_graph_full_mode_extends_capture_sizes_to_chunk():
         max_num_seqs=500,
         max_model_len=16384,
         expert_sequence_parallel_size=1,
+        num_speculative_tokens=0,
         max_num_batched_tokens=16384,
     )
     sizes = cfg.prefill_cudagraph_capture_token_sizes
@@ -1304,6 +1355,7 @@ def test_cuda_graph_full_mode_caps_sizes_at_the_largest_step():
         max_num_seqs=8,
         max_model_len=1000,
         expert_sequence_parallel_size=1,
+        num_speculative_tokens=0,
     )
     # Packed prefills reach the 2048-token budget, so it is graphed.
     cfg = VLLMCudaGraphConfig(mode="FULL").get_vllm_compilation_config(**kwargs)
@@ -1327,4 +1379,5 @@ def test_cuda_graph_rejects_nonpositive_max_num_seqs():
             max_num_seqs=0,
             max_model_len=4096,
             expert_sequence_parallel_size=1,
+            num_speculative_tokens=0,
         )
