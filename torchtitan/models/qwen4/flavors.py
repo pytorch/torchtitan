@@ -15,24 +15,14 @@ holds flavors and documentation while the modules stay in
 from functools import partial
 
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.models.qwen3_8 import (
-    QWEN3_8_SPECIAL_TOKENS,
-    QWEN3_8_VISION_PROCESSOR_KWARGS,
-)
 from torchtitan.models.qwen3_8_flash_next.attention import QSAIndexerLoss
 from torchtitan.models.qwen3_8_flash_next.flavors import _config, validate_parallelism
 from torchtitan.models.qwen3_8_flash_next.model import Qwen38FlashNextModel
 
 __all__ = [
     "MODEL_FLAVORS",
-    "QWEN4_SPECIAL_TOKENS",
-    "QWEN4_VISION_PROCESSOR_KWARGS",
     "build_model_config",
 ]
-
-# Qwen4-MoE reuses the Qwen3.8 tokenizer and vision preprocessing.
-QWEN4_SPECIAL_TOKENS = dict(QWEN3_8_SPECIAL_TOKENS)
-QWEN4_VISION_PROCESSOR_KWARGS = dict(QWEN3_8_VISION_PROCESSOR_KWARGS)
 
 _MAX_CONTEXT = 1_048_576
 

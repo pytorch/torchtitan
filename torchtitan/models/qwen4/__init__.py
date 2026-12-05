@@ -9,17 +9,10 @@ from torchtitan.models.qwen3_8_flash_next.model import (
     Qwen38FlashNextMultimodalModel,
 )
 
-from .flavors import (
-    build_model_config,
-    MODEL_FLAVORS,
-    QWEN4_SPECIAL_TOKENS,
-    QWEN4_VISION_PROCESSOR_KWARGS,
-)
+from .flavors import build_model_config, MODEL_FLAVORS
 
 __all__ = [
     "MODEL_FLAVORS",
-    "QWEN4_SPECIAL_TOKENS",
-    "QWEN4_VISION_PROCESSOR_KWARGS",
     "build_model_config",
     "Qwen38FlashNextModel",
     "Qwen38FlashNextMultimodalModel",
