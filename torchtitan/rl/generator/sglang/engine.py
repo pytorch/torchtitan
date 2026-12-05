@@ -488,8 +488,8 @@ class SGLangEngine(GenerationEngine):
             server_kwargs["disable_prefill_cuda_graph"] = True
 
         # TODO: when unset, SGLang splits its default over the DP ranks (16384 -> 4096 per rank at DP 4
-        # on a GB300); undivided was 1.23x prefill on Qwen3.5-35B-A3B, DP 4. Ask SGLang upstream to
-        # skip the split: undoing it here needs a second ServerArgs build.
+        # on a GB300); undivided was 1.23x prefill on Qwen3.5-35B-A3B, DP 4. Undoing the split here
+        # needs a second ServerArgs build, only to read SGLang's default back.
         if max_num_batched_tokens is not None:
             server_kwargs["chunked_prefill_size"] = (
                 max_num_batched_tokens * parallelism.data_parallel_degree
