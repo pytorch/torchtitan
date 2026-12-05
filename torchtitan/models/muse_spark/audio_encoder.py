@@ -278,14 +278,15 @@ class MuseSparkAudioEncoder(Module):
         *,
         waveform_padded_lengths_N: torch.Tensor,
     ) -> torch.Tensor:
-        """Encode patch-aligned waveform segments in one packed pass.
+        """Encode packed, patch-aligned waveforms; return their tokens in waveform order.
 
-        ``waveform_padded_lengths_N`` gives each segment's padded sample count;
-        each length must be patch-aligned and sum to ``waveforms_SC.shape[0]``.
-        When multiple waveforms are packed, each depthwise causal conv inserts
-        ``kernel_size - 1`` zero rows before each segment so convolutions cannot
-        cross waveform boundaries, while peak activation memory scales with the
-        total packed length.
+        Example (2 stages with patch_size 2, so 4 samples per token)::
+
+            waveform_padded_lengths_N = [8, 12]   # 2 waveforms, 20 packed samples
+            -> [5, output_size]                   # 2 + 3 tokens
+
+        Each causal conv pads every waveform with its own ``kernel_size - 1`` zero
+        rows (``_PackedConvIndices``), so no conv reads across two waveforms.
         """
         if waveform_padded_lengths_N.shape[0] == 1:
             return self._encode(waveforms_SC)
