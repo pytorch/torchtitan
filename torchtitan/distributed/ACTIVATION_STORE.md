@@ -179,16 +179,19 @@ TODO: if a consumer reads the FP8 payload directly, such as an FP8 backward
 GEMM that skips dequantizing, the layout has to match that kernel's.
 
 Quantized storage changes numerics, and it quantizes a tensor's whole
-storage, so it applies only when the first save of a storage covers the whole
-storage (in any dim order). A first save that is a slice of a larger buffer,
-like `q` of a fused QKV output, raises a `ValueError`: quantizing the buffer
-would also round the other slices, which a region outside
-`quantization.regions` may read, and which may hold uninitialized bytes that
-corrupt a block's scale. A storage saved both by a region in
-`quantization.regions` and by one outside it also raises, in either order,
-naming both regions. For example, `attention.wo.linear` saves the attention
-output that `attention.inner_attention` also saves: select both or neither.
-Offloading keeps its first-save rule, since it copies bytes exactly.
+storage. The quantizer decides which saves it can quantize; any other save in
+a selected region raises a `ValueError` with the quantizer's reason.
+`Float8Blockwise1x128Quantizer` takes a save that is the whole storage (in
+any dim order) or whole 128-element blocks of it, like the `q`, `k` and `v`
+slices of the fused buffer that Kimi K3's KDA attention splits. A slice that
+shares a block with the rest of the buffer raises, since the rest may hold
+uninitialized bytes that would corrupt the block's scale. The rest of the
+buffer is rounded too, which matters only if a save outside
+`quantization.regions` reads it, and that raises: a storage saved both by a
+region in `quantization.regions` and by one outside it raises, in either
+order, naming both regions. For example, `attention.wo.linear` saves the
+attention output that `attention.inner_attention` also saves: select both or
+neither. Offloading takes any save, since it copies bytes exactly.
 
 ## How it works
 
