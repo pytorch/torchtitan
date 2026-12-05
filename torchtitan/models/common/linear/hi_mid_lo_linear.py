@@ -375,8 +375,8 @@ def _narrow_backward(
     return grad_input_TD, grad_weight_OD
 
 
-# dynamic=True keeps graph count small: one graph per (num_pieces, dim, cols % 16 == 0)
-# across all token counts, plus 0- and 1-token shapes (stays under Dynamo's limit of 8).
+# dynamic=True compiles one graph per (num_pieces, dim, cols % 16 == 0) regardless
+# of token count (plus 0- and 1-token shapes), keeping fullgraph=True within Dynamo's limit.
 @local_compile("fp32_to_bf16_split", batch_invariant=True, dynamic=True)
 def _split_into_bf16_pieces(
     tensor: torch.Tensor, num_pieces: int, dim: int
@@ -400,9 +400,8 @@ def _split_into_bf16_pieces(
     bit for bit for |x| >= 2^-110. Rounding instead of truncating takes LM-head grad_weight error
     from 1.6e-5 to 8.4e-6 (GB300).
     """
-    # Not dead code: with dynamic=True, Inductor cannot see that the last dim is a multiple of 16
-    # and falls back to slower scalar stores. Checking it here adds a Dynamo guard that restores
-    # vectorized stores (~1.45x faster; other widths compile a separate graph).
+    # Adds a Dynamo guard on cols % 16 == 0: with dynamic=True, Inductor emits vectorized
+    # stores only behind that guard (~1.45x faster than scalar stores).
     # TODO: remove once pytorch/pytorch#203678 lands.
     if tensor.shape[-1] % 16 == 0:
         pass
