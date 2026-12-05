@@ -414,9 +414,9 @@ class SparseIndexerLoss(AuxLoss):
             topk_indices_TK, attention_metadata, self.compress_ratio
         )
 
-        # bf16/fp16 GEMM that sums in fp32: ~2.5x faster than the fp32 einsum below
-        # (GB300), and the gathered keys stay half the size. aten::bmm.dtype has no CPU
-        # kernel. The keys share q's dtype: gather_attn, which ran first, requires it.
+        # One bf16/fp16 GEMM that sums in fp32: ~2.5x faster than the fp32 einsum below
+        # (GB300), and the keys are gathered at half the size. aten::bmm.dtype has no CPU
+        # kernel. cmp_k_SD already has q's dtype: gather_attn requires it.
         use_fp32_output_bmm = (
             q_THD.is_cuda
             and q_THD.dtype in (torch.bfloat16, torch.float16)
