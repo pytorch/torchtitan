@@ -687,12 +687,25 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
                 )
 
                 # generator call
+                # Router replay: ask only for the rows the sample lacks. The previous
+                # completion's last token runs forward only now, hence the - 1.
+                # TODO: after a KV reset, ask for all rows again (start 0), so the sample's
+                # rows match the KV its later turns used. Not done: the sample's logprobs have
+                # the same gap.
+                # TODO: siblings of a group share turn 0's prompt rows; send them once per
+                # group if long single-turn prompts make the rows' bytes show up.
+                routed_experts_prompt_start = max(
+                    env_step.next_prompt_prefix_len - 1, 0
+                )
                 completion = await generate_fn(
                     prompt=env_step.next_prompt,
                     request_id=turn_rollout_id.to_string(),
                     group_id=group_id,
                     routing_session_id=routing_session_id,
-                    sampling_config=sampling,
+                    sampling_config=replace(
+                        sampling,
+                        routed_experts_prompt_start=routed_experts_prompt_start,
+                    ),
                 )
 
                 # env call
@@ -717,6 +730,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
                         ),
                         completion_topk_token_ids=completion.topk_token_ids,
                         completion_topk_logprobs=completion.topk_logprobs,
+                        routed_expert_ids=completion.routed_expert_ids,
                         completion_message=next_env_step.completion_message,
                         env_messages=next_env_step.env_messages,
                         env_rewards=next_env_step.env_rewards,

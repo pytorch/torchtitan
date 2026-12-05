@@ -82,8 +82,8 @@ def _tokens_per_expert_placement() -> SpmdType:
 def router_sharding_config() -> ShardingConfig:
     """Router input contracts and expert-count buffer placement.
 
-    The padding mask follows ``x_TD`` at the MoE and Router boundaries. Under
-    EP, the enclosing MoE sequence-shards both inputs before calling the Router.
+    The padding mask and the replayed expert ids follow ``x_TD`` at the MoE and Router
+    boundaries. Under EP, the enclosing MoE sequence-shards them before calling the Router.
 
     Under EP, input is Shard(0) on tokens, the gate computes on the local shard,
     and output remains Shard(0). Without EP, model validation requires TP to
@@ -96,6 +96,7 @@ def router_sharding_config() -> ShardingConfig:
         input_shardings={
             "x_TD": dense_sequence_parallel_placement(),
             "padding_mask_T": token_id_placement(enable_sp=True),
+            "routed_expert_ids_TK": token_id_placement(enable_sp=True, ndim=2),
         },
     )
 
@@ -194,6 +195,7 @@ def moe_sharding_config(*, enable_sp: bool) -> ShardingConfig:
         input_shardings={
             "x_TD": layout,
             "padding_mask_T": token_id_placement(),
+            "routed_expert_ids_TK": token_id_placement(ndim=2),
         },
         output_shardings=layout,
     )

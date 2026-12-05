@@ -150,6 +150,11 @@ class Completion:
     topk_logprobs: np.ndarray | None = None
     """[num_tokens, k] float32 generator logprobs of `topk_token_ids`; -inf pads a row shorter
     than k (a kept set, with top-k/top-p sampling)."""
+    routed_expert_ids: np.ndarray | None = None
+    """[num_rows, num_layers, top_k] uint8 or uint16: the experts the generator routed the
+    prompt + completion tokens to, from position `RequestSampling.routed_experts_prompt_start`
+    on (see `FinishedRequest.routed_expert_ids`). None unless
+    `Generator.Config.return_routed_experts`."""
     finish_reason: str | None = None
     """vLLM `CompletionOutput.finish_reason` ("stop" | "length" | "abort" | "error")"""
 
@@ -338,6 +343,12 @@ class RolloutTurn:
     completion_topk_logprobs: np.ndarray | None = None  # [num_completion_tokens, k]
     """The generator's float32 logprobs of `completion_topk_token_ids`; -inf pads a row shorter
     than k (a kept set with top-k/top-p sampling, or a Verifiers head shortened by a tie)."""
+
+    routed_expert_ids: np.ndarray | None = None  # [num_new_rows, num_layers, top_k]
+    """Router replay: the experts of the tokens the previous turn didn't run forward. They
+    start at position `max(prompt_prefix_len - 1, 0)`: the previous completion's last token runs
+    forward only in this turn. Example: prefix 10, delta 3, completion 5 -> positions 9..16,
+    8 rows (the last completion token has no row). None without replay."""
 
     # Filtering
     min_policy_version: int | None = None

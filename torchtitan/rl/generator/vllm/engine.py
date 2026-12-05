@@ -90,6 +90,7 @@ def add_extra_vllm_engine_args(
         "kv_transfer_config": "VLLMEngine.Config.kv_offload",
         "seed": "Generator.Config.debug.seed",
         "watermark": "VLLMEngine.Config.watermark",
+        "enable_return_routed_experts": "Generator.Config.return_routed_experts",
     }
     owned_keys = sorted(
         extra_engine_args.keys()
@@ -242,6 +243,7 @@ class VLLMEngine(GenerationEngine):
         precision: PrecisionConfig,
         gpu_memory_limit: float,
         max_num_batched_tokens: int | None,
+        return_routed_experts: bool,
         checkpointer: CheckpointManager.Config | None,
         dist_moe_runtime: DistMoeRuntime.Config | None,
         debug: DebugConfig,
@@ -268,6 +270,23 @@ class VLLMEngine(GenerationEngine):
                     "KV offload requires reset_kv_cache_on_model_state_dict_load=False: "
                     "asynchronous saves can still hold GPU blocks after requests finish."
                 )
+            # TODO: allow kv_offload once a test shows routed-expert rows survive an offload
+            # round trip. Not done: no recipe on main sets kv_offload.
+            if return_routed_experts:
+                raise ValueError(
+                    "Generator.Config.return_routed_experts does not support "
+                    "VLLMEngine.Config.kv_offload yet."
+                )
+        # TODO: allow TP > 1 (most MoE recipes run generator TP 2 or 4). vLLM keeps the rows on
+        # TP rank 0 only, yet with external_launcher every TP rank's scheduler asserts that its
+        # worker sent rows (`AuxOutputSchedulerConnector.take_output`). Drop this raise once vLLM
+        # skips that assert on TP ranks that keep no rows.
+        if return_routed_experts and parallelism.tensor_parallel_degree > 1:
+            raise ValueError(
+                "Generator.Config.return_routed_experts needs generator "
+                "tensor_parallel_degree=1, got "
+                f"{parallelism.tensor_parallel_degree}."
+            )
         if (
             config.session_kv_holder is not None
             and reset_kv_cache_on_model_state_dict_load
@@ -296,6 +315,7 @@ class VLLMEngine(GenerationEngine):
             batch_invariant=debug.batch_invariant,
             model_state_dict_load_mode=model_state_dict_load_mode,
             vision_processor=vision_processor,
+            return_routed_experts=return_routed_experts,
         )
         self._vision_processor: VisionProcessor | None = (
             vision_processor.build() if vision_processor is not None else None
@@ -314,6 +334,7 @@ class VLLMEngine(GenerationEngine):
             param_dtype=precision.param_dtype,
             gpu_memory_limit=gpu_memory_limit,
             max_num_batched_tokens=max_num_batched_tokens,
+            return_routed_experts=return_routed_experts,
             seed=debug.seed,
             serves_images=vision_processor is not None,
             generator_name=generator_name,
@@ -357,6 +378,7 @@ class VLLMEngine(GenerationEngine):
         batch_invariant: bool,
         model_state_dict_load_mode: ModelStateDictLoadMode,
         vision_processor: VisionProcessor.Config | None,
+        return_routed_experts: bool,
     ) -> None:
         """Process-wide vLLM setup before the engine build: register the TorchTitan model
         and config parser with vLLM, and in batch-invariant mode swap vLLM's sampler
@@ -369,6 +391,7 @@ class VLLMEngine(GenerationEngine):
             dist_moe_runtime=dist_moe_runtime,
             model_state_dict_load_mode=model_state_dict_load_mode,
             vision_processor=vision_processor,
+            return_routed_experts=return_routed_experts,
         )
         if batch_invariant:
             force_trainer_logprobs_for_batch_invariance()
@@ -383,6 +406,7 @@ class VLLMEngine(GenerationEngine):
         param_dtype: str,
         gpu_memory_limit: float,
         max_num_batched_tokens: int | None,
+        return_routed_experts: bool,
         seed: int | None,
         serves_images: bool,
         generator_name: str,
@@ -438,6 +462,8 @@ class VLLMEngine(GenerationEngine):
         engine_kwargs["max_num_seqs"] = max_num_seqs
         if max_num_batched_tokens is not None:
             engine_kwargs["max_num_batched_tokens"] = max_num_batched_tokens
+        if return_routed_experts:
+            engine_kwargs["enable_return_routed_experts"] = True
         engine_kwargs["watermark"] = self.config.watermark
         # Smaller `priority` runs first and is preempted last; we pass `EngineRequest.group_id`
         # (-1 for all validation), so older groups have higher priority (see its docstring).
@@ -770,6 +796,7 @@ def _build_sampling_params(sampling: RequestSampling) -> SamplingParams:
         # stop_token_ids even with skip_tokenizer_init.
         ignore_eos=True,
         seed=sampling.seed,
+        routed_experts_prompt_start=sampling.routed_experts_prompt_start,
         # The sampled token's logprob (for the GRPO ratio), plus num_topk_logprobs more per token:
         # with top-k/top-p sampling, each token's kept set (`FinishedRequest.topk_logprobs`).
         logprobs=sampling.num_topk_logprobs,
@@ -837,6 +864,10 @@ def _finished_request(request_output: RequestOutput) -> FinishedRequest:
         metrics_inputs=_extract_request_metrics_inputs(request_output),
         topk_token_ids=topk_token_ids,
         topk_logprobs=topk_logprobs,
+        # TODO: compress the rows here (e.g. sorted ids + zstd) if their bytes show up in a
+        # profile. The trainer's replay does not depend on the order inside a row. Not done:
+        # no profile shows them yet.
+        routed_expert_ids=completion_output.routed_experts,
     )
 
 

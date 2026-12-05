@@ -924,6 +924,7 @@ class Controller(Configurable):
                 temperature=self._sampling.temperature,
                 num_topk_logprobs=config.num_topk_logprobs,
                 replays_kept_sets=config.generator.sampling.filters_vocab,
+                replay_routed_experts=config.generator.return_routed_experts,
                 build_mrope_positions=(
                     isinstance(config.trainer.model, MultimodalModel.Config)
                     and config.trainer.model.uses_mrope_positions

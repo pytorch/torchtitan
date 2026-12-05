@@ -17,7 +17,7 @@ from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.models.base.model import FlopsEstimator
 from torchtitan.models.base.module import Module, ModuleList
 from torchtitan.models.common.attention import AttentionMetadataMap
-from torchtitan.models.common.decoder import TransformerBlock
+from torchtitan.models.common.decoder import routed_expert_ids_kwargs, TransformerBlock
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.mtp import MTPDecoder
 
@@ -64,6 +64,7 @@ class DeepSeekV4TransformerBlock(TransformerBlock):
         *,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominator: torch.Tensor | None = None,
+        routed_expert_ids_TK: torch.Tensor | None = None,
     ):
         """Run one DeepSeek V4 decoder block.
 
@@ -99,6 +100,7 @@ class DeepSeekV4TransformerBlock(TransformerBlock):
                     ffn_input,
                     padding_mask_T=padding_mask,
                     aux_loss_denominator=aux_loss_denominator,
+                    **routed_expert_ids_kwargs(routed_expert_ids_TK),
                     input_ids_T=input_ids_T,
                 )
             else:
@@ -106,6 +108,7 @@ class DeepSeekV4TransformerBlock(TransformerBlock):
                     ffn_input,
                     padding_mask_T=padding_mask,
                     aux_loss_denominator=aux_loss_denominator,
+                    **routed_expert_ids_kwargs(routed_expert_ids_TK),
                 )
         else:
             x = self.feed_forward(self.ffn_norm(x))
@@ -250,6 +253,7 @@ class DeepSeekV4Model(MTPDecoder):
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
         *,
+        routed_expert_ids: torch.Tensor | None = None,
         input_ids_T: torch.Tensor | None = None,
         mtp_input_valid_masks: tuple[torch.Tensor, ...] | None = None,
     ):
@@ -298,7 +302,7 @@ class DeepSeekV4Model(MTPDecoder):
             main_aux_loss_denominator = (
                 None if aux_loss_denominators is None else aux_loss_denominators[0]
             )
-        for layer in self.layers.values():
+        for layer_name, layer in self.layers.items():
             layer_attention_metadata = (
                 None
                 if attention_metadata is None
@@ -311,6 +315,7 @@ class DeepSeekV4Model(MTPDecoder):
                 positions,
                 padding_mask=padding_mask,
                 aux_loss_denominator=main_aux_loss_denominator,
+                **routed_expert_ids_kwargs(routed_expert_ids, layer_id=int(layer_name)),
             )
 
         # Only the last PP stage owns hc_head and norm.

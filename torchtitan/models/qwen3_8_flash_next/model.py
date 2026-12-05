@@ -26,7 +26,7 @@ from torchtitan.distributed.spmd_types import (
 )
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import AttentionMetadata, AttentionMetadataMap
-from torchtitan.models.common.decoder import TransformerBlock
+from torchtitan.models.common.decoder import routed_expert_ids_kwargs, TransformerBlock
 from torchtitan.models.common.decoder_sharding import (
     residual_activation_placement,
     token_id_placement,
@@ -158,6 +158,7 @@ class Qwen38FlashNextBlock(TransformerBlock):
         ple_routing: RowShardedEmbeddingMetadata | None = None,
         padding_mask_T: torch.Tensor | None = None,
         aux_loss_denominator: torch.Tensor | None = None,
+        routed_expert_ids_TK: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.ple is not None:
             # PLE runs TP-replicated: gather the residual stream in and restore
@@ -190,6 +191,7 @@ class Qwen38FlashNextBlock(TransformerBlock):
                 mixed_TD,
                 padding_mask_T=padding_mask_T,
                 aux_loss_denominator=aux_loss_denominator,
+                **routed_expert_ids_kwargs(routed_expert_ids_TK),
             )
         else:
             update_TD = self.feed_forward(mixed_TD)
@@ -355,6 +357,7 @@ class Qwen38FlashNextModel(Qwen35Model):
         attention_metadata: AttentionMetadataMap | None = None,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
+        routed_expert_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if document_positions is None or ple_input_ids is None:
             if self.tok_embeddings is None or positions is None:
@@ -380,6 +383,7 @@ class Qwen38FlashNextModel(Qwen35Model):
             ple_routing=ple_routing,
             padding_mask=padding_mask,
             aux_loss_denominators=aux_loss_denominators,
+            routed_expert_ids=routed_expert_ids,
         )
 
     def _forward_streams(
@@ -393,6 +397,7 @@ class Qwen38FlashNextModel(Qwen35Model):
         ple_routing: RowShardedEmbeddingMetadata | None,
         padding_mask: torch.Tensor | None,
         aux_loss_denominators: torch.Tensor | None,
+        routed_expert_ids: torch.Tensor | None,
     ) -> torch.Tensor:
         """Run the layers, the final mixer and the LM head on the residual streams."""
         if spmd.is_type_checking():
@@ -404,7 +409,7 @@ class Qwen38FlashNextModel(Qwen35Model):
             denominator = (
                 None if aux_loss_denominators is None else aux_loss_denominators[0]
             )
-        for module in self.layers.values():
+        for layer_name, module in self.layers.items():
             layer = cast(Qwen38FlashNextBlock, module)
             x_TC = layer(
                 x_TC,
@@ -417,6 +422,7 @@ class Qwen38FlashNextModel(Qwen35Model):
                 ple_routing=ple_routing,
                 padding_mask_T=padding_mask,
                 aux_loss_denominator=denominator,
+                **routed_expert_ids_kwargs(routed_expert_ids, layer_id=int(layer_name)),
             )
         # The vocab-sharded lm_head, or the chunked loss, needs TP-Replicate input.
         x_TD = maybe_gather_tp_input(
@@ -458,6 +464,7 @@ class Qwen38FlashNextMultimodalModel(Qwen38FlashNextModel, Qwen35MultimodalModel
         image_vision_bank_indices_T: torch.Tensor | None = None,
         video_vision_bank_indices_T: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
+        routed_expert_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.tok_embeddings is None:
             x_TC = tokens
@@ -491,4 +498,5 @@ class Qwen38FlashNextMultimodalModel(Qwen38FlashNextModel, Qwen35MultimodalModel
             ple_routing=ple_routing,
             padding_mask=padding_mask,
             aux_loss_denominators=aux_loss_denominators,
+            routed_expert_ids=routed_expert_ids,
         )

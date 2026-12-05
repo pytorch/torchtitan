@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
@@ -81,7 +82,11 @@ def _forward_with_routed_mask(
     """Run ``moe_cls.forward`` on stubs; return the mask the routed branch sees."""
     routed_mask_T = padding_mask_T.clone()  # stands for the TP-sharded mask
     moe = SimpleNamespace(
-        _maybe_shard_routed_branch_inputs_across_tp=lambda x, mask: (x, routed_mask_T),
+        _maybe_shard_routed_branch_inputs_across_tp=lambda x, mask, ids: (
+            x,
+            routed_mask_T,
+            ids,
+        ),
         router=lambda x, bias, padding_mask_T=None, **kwargs: (
             torch.zeros(x.shape[0], 2),
             torch.zeros(x.shape[0], 2, dtype=torch.int64),
@@ -468,6 +473,128 @@ class TestMoE(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "routing-map token axis"):
             router(x_TD, padding_mask_T=torch.zeros(3, dtype=torch.bool))
 
+    def _build_replay_router(self, *, num_experts: int, top_k: int):
+        router = make_router_config(
+            dim=8,
+            num_experts=num_experts,
+            gate_param_init={"weight": nn.init.zeros_},
+            score_func=Softmax.Config(),
+            top_k=top_k,
+            route_norm=True,
+        ).build()
+        with torch.no_grad():
+            router.gate.weight.copy_(torch.randn(num_experts, 8))
+        return router
+
+    def test_router_routes_real_tokens_to_replayed_experts(self):
+        torch.manual_seed(0)
+        router = self._build_replay_router(num_experts=8, top_k=2)
+        x_TD = torch.randn(4, 8)
+        padding_mask_T = torch.tensor([False, False, False, True])
+        _, own_expert_ids_TK, _ = router(x_TD, padding_mask_T=padding_mask_T)
+
+        # Every real token gets a set its router didn't pick, out of id order.
+        replayed_expert_ids_TK = ((own_expert_ids_TK + 1) % 8).sort(dim=-1).values
+        expected_expert_ids_TK = torch.cat(
+            [replayed_expert_ids_TK[:3], own_expert_ids_TK[3:]]
+        )
+        scores_TE = router.score_func(router.gate(x_TD))
+        expected_scores_TK = scores_TE.gather(-1, expected_expert_ids_TK)
+        expected_scores_TK = expected_scores_TK / (
+            expected_scores_TK.sum(dim=-1, keepdim=True) + router.route_norm_epsilon
+        )
+
+        for dtype in (torch.uint8, torch.int16):
+            with self.subTest(dtype=dtype):
+                routed_expert_ids_TK = replayed_expert_ids_TK.flip(-1).to(dtype)
+                # Padding rows arrive as zeros.
+                routed_expert_ids_TK[3] = 0
+                scores_TK, expert_ids_TK, routing_map_TE = router(
+                    x_TD,
+                    padding_mask_T=padding_mask_T,
+                    routed_expert_ids_TK=routed_expert_ids_TK,
+                )
+
+                torch.testing.assert_close(expert_ids_TK, expected_expert_ids_TK)
+                torch.testing.assert_close(scores_TK, expected_scores_TK)
+                self.assertTrue(routing_map_TE.gather(-1, expected_expert_ids_TK).all())
+                self.assertEqual(routing_map_TE.sum().item(), 4 * 2)
+
+    def test_replaying_own_experts_in_any_order_changes_nothing(self):
+        torch.manual_seed(0)
+        router = self._build_replay_router(num_experts=16, top_k=4)
+        x_TD = torch.randn(64, 8)
+        expected = router(x_TD)
+        own_expert_ids_TK = expected[1]
+        shuffled_expert_ids_TK = own_expert_ids_TK.gather(
+            -1, torch.rand(own_expert_ids_TK.shape).argsort(dim=-1)
+        )
+        sorted_expert_ids_TK = own_expert_ids_TK.sort(dim=-1).values
+
+        for name, routed_expert_ids_TK in (
+            ("shuffled", shuffled_expert_ids_TK),
+            ("sorted", sorted_expert_ids_TK),
+        ):
+            with self.subTest(order=name):
+                actual = router(x_TD, routed_expert_ids_TK=routed_expert_ids_TK)
+                for actual_tensor, expected_tensor in zip(
+                    actual, expected, strict=True
+                ):
+                    self.assertTrue(torch.equal(actual_tensor, expected_tensor))
+
+    def test_moe_replay_equals_a_router_that_chose_those_experts(self):
+        torch.manual_seed(0)
+        num_experts, dim, top_k = 4, 8, 2
+        expert_init = {
+            "w1_EFD": nn.init.normal_,
+            "w2_EDF": nn.init.normal_,
+            "w3_EFD": nn.init.normal_,
+        }
+        replay_moe = make_moe_config(
+            num_experts=num_experts,
+            router=make_router_config(
+                dim=dim,
+                num_experts=num_experts,
+                gate_param_init={"weight": nn.init.normal_},
+                score_func=Softmax.Config(),
+                top_k=top_k,
+                route_norm=True,
+            ),
+            routed_experts=make_routed_experts_config(
+                dim=dim,
+                hidden_dim=16,
+                num_experts=num_experts,
+                top_k=top_k,
+                param_init=expert_init,
+                enable_ep=False,
+            ),
+            enable_sp=False,
+        ).build()
+        replay_moe.init_states()
+        chosen_moe = copy.deepcopy(replay_moe)
+        x_TD = torch.randn(6, dim)
+
+        with torch.no_grad():
+            own_expert_ids_TK = replay_moe.router(x_TD)[1]
+        replayed_expert_ids_TK = (
+            ((own_expert_ids_TK + 1) % num_experts).sort(dim=-1).values
+        )
+        chosen_moe.router._select_experts = (
+            lambda *args, **kwargs: replayed_expert_ids_TK
+        )
+
+        replay_output_TD = replay_moe(x_TD, routed_expert_ids_TK=replayed_expert_ids_TK)
+        chosen_output_TD = chosen_moe(x_TD)
+        replay_output_TD.sum().backward()
+        chosen_output_TD.sum().backward()
+
+        self.assertTrue(torch.equal(replay_output_TD, chosen_output_TD))
+        self.assertTrue(
+            torch.equal(
+                replay_moe.router.gate.weight.grad, chosen_moe.router.gate.weight.grad
+            )
+        )
+
     def test_padding_mask_enters_moe_replicated_and_router_sharded(self):
         for enable_sp in (False, True):
             with self.subTest(enable_sp=enable_sp):
@@ -476,6 +603,10 @@ class TestMoE(unittest.TestCase):
                 self.assertEqual(
                     _per_axis_types(moe_config.input_shardings["padding_mask_T"]),
                     _per_axis_types(token_id_placement()),
+                )
+                self.assertEqual(
+                    _per_axis_types(moe_config.input_shardings["routed_expert_ids_TK"]),
+                    _per_axis_types(token_id_placement(ndim=2)),
                 )
 
                 router_config = moe_sharding.router_sharding_config()
@@ -488,6 +619,10 @@ class TestMoE(unittest.TestCase):
                 self.assertEqual(
                     _per_axis_types(router_inputs["padding_mask_T"]),
                     _per_axis_types(token_id_placement(enable_sp=True)),
+                )
+                self.assertEqual(
+                    _per_axis_types(router_inputs["routed_expert_ids_TK"]),
+                    _per_axis_types(token_id_placement(enable_sp=True, ndim=2)),
                 )
 
     def test_shared_expert_uses_runtime_sp_aware_output_projection(self):
@@ -557,7 +692,7 @@ class TestMoE(unittest.TestCase):
                 "torchtitan.models.common.moe.moe.remat.recompute_needs_tensor"
             ) as recompute_needs_tensor,
         ):
-            moe._maybe_shard_routed_branch_inputs_across_tp(x_TD, padding_mask_T)
+            moe._maybe_shard_routed_branch_inputs_across_tp(x_TD, padding_mask_T, None)
             moe._maybe_zero_fill_routed_output_to_tp_partial(x_TD)
             moe._maybe_all_reduce_moe_output_across_tp(x_TD)
             self.assertEqual(
@@ -620,7 +755,7 @@ class TestMoE(unittest.TestCase):
                 "requires expert parallelism",
             ),
         ):
-            moe._maybe_shard_routed_branch_inputs_across_tp(x_TD, None)
+            moe._maybe_shard_routed_branch_inputs_across_tp(x_TD, None, None)
 
     def test_expert_branch_layouts_before_moe_boundary(self):
         for enable_sp, expected in (
@@ -670,10 +805,11 @@ class TestMoE(unittest.TestCase):
                     spmd.S(0),
                 )
 
-    def test_explicit_padding_mask_sharding_with_sp(self):
+    def test_explicit_padding_mask_and_routed_ids_sharding_with_sp(self):
         moe = MoE.__new__(MoE)
         x_TD = torch.randn(4, 8)
         padding_mask_T = torch.zeros(4, dtype=torch.bool)
+        routed_expert_ids_TK = torch.zeros(4, 2, dtype=torch.int32)
         tp_group = object()
 
         with (
@@ -697,16 +833,26 @@ class TestMoE(unittest.TestCase):
             (
                 actual_x_TD,
                 actual_padding_mask_T,
-            ) = moe._maybe_shard_routed_branch_inputs_across_tp(x_TD, padding_mask_T)
+                actual_routed_expert_ids_TK,
+            ) = moe._maybe_shard_routed_branch_inputs_across_tp(
+                x_TD, padding_mask_T, routed_expert_ids_TK
+            )
 
         self.assertIs(actual_x_TD, x_TD)
         self.assertIs(actual_padding_mask_T, padding_mask_T)
-        redistribute.assert_called_once_with(
-            padding_mask_T,
-            tp_group,
-            src=spmd.R,
-            dst=spmd.S(0),
-            backward_options={"op_dtype": padding_mask_T.dtype},
+        self.assertIs(actual_routed_expert_ids_TK, routed_expert_ids_TK)
+        self.assertEqual(
+            redistribute.call_args_list,
+            [
+                call(
+                    tensor,
+                    tp_group,
+                    src=spmd.R,
+                    dst=spmd.S(0),
+                    backward_options={"op_dtype": tensor.dtype},
+                )
+                for tensor in (padding_mask_T, routed_expert_ids_TK)
+            ],
         )
 
     def test_moe_without_ep_leaves_routed_weights_unsharded(self):

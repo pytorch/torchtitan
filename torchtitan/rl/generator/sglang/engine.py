@@ -221,6 +221,7 @@ class SGLangEngine(GenerationEngine):
         precision: PrecisionConfig,
         gpu_memory_limit: float,
         max_num_batched_tokens: int | None,
+        return_routed_experts: bool,
         checkpointer: CheckpointManager.Config | None,
         dist_moe_runtime: DistMoeRuntime.Config | None,
         debug: DebugConfig,
@@ -237,6 +238,14 @@ class SGLangEngine(GenerationEngine):
             raise ValueError(
                 "SGLangEngine serves text prompts only; image prompts "
                 "(Controller.Config.vision_processor) need VLLMEngine."
+            )
+        # TODO: return routed experts from SGLang too (a capture hook in its model wrapper,
+        # then fill `FinishedRequest.routed_expert_ids`). Not done: no SGLang recipe on main
+        # runs an MoE with replay.
+        if return_routed_experts:
+            raise ValueError(
+                "SGLangEngine does not return routed experts "
+                "(Generator.Config.return_routed_experts): use VLLMEngine."
             )
         if SGLANG_RETURN_ORIGINAL_LOGPROB:
             raise ValueError(

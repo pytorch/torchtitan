@@ -74,6 +74,9 @@ class TrainingSample:
     unless `RequestSampling.num_topk_logprobs` > 0."""
     topk_logprobs: np.ndarray | None = None  # float32
     """[num_loss_tokens, k] generator logprobs of `topk_token_ids`."""
+    routed_expert_ids: np.ndarray | None = None  # uint8 or uint16
+    """[L - 1, num_layers, top_k] the generator's experts for `token_ids[:-1]` (the last token
+    never ran forward in the generator). None without router replay."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,7 +94,7 @@ class TrainingSampleGroup:
 
 
 def _select_rollouts_to_train(
-    rollouts: list[Rollout],
+    rollouts: list[Rollout], *, replay_routed_experts: bool
 ) -> tuple[list[Rollout], list[m.Metric]]:
     """Keep the rollouts that can train, and count the dropped ones by reason.
 
@@ -99,6 +102,10 @@ def _select_rollouts_to_train(
     - untrainable: a status that never trains, e.g. ERROR_INFRA
     - empty_turn: no turn, or a turn with no completion tokens (a rollouter bug)
     - no_advantage: a trainable rollout with no advantage (a rollouter bug)
+    - no_routed_expert_ids: with router replay, a turn has no expert rows
+    - routed_expert_ids_count_mismatch: with router replay, a turn's row count isn't one per
+      token from `max(prompt_prefix_len - 1, 0)` to its last completion token, that one
+      excluded. E.g. prefix 10, delta 3, completion 5: 10 + 3 + 5 - 1 - 9 = 8 rows.
     """
     rollouts_to_train: list[Rollout] = []
     num_rollouts_dropped: Counter[str] = Counter()
@@ -129,6 +136,34 @@ def _select_rollouts_to_train(
             )
             num_rollouts_dropped["no_advantage"] += 1
             continue
+
+        # Router replay: every turn needs one row per token it ran forward that the sample lacks.
+        if replay_routed_experts:
+            if any(turn.routed_expert_ids is None for turn in rollout.turns):
+                logger.warning(
+                    "rollout %s/rollout=%d has a turn without routed expert ids; dropping it",
+                    rollout.group_id,
+                    rollout.rollout_id,
+                )
+                num_rollouts_dropped["no_routed_expert_ids"] += 1
+                continue
+
+            if any(
+                len(turn.routed_expert_ids)
+                != turn.num_prompt_tokens
+                + len(turn.completion_token_ids)
+                - 1
+                - max(turn.prompt_prefix_len - 1, 0)
+                for turn in rollout.turns
+            ):
+                logger.warning(
+                    "rollout %s/rollout=%d has a turn whose routed expert ids don't match its "
+                    "tokens; dropping it",
+                    rollout.group_id,
+                    rollout.rollout_id,
+                )
+                num_rollouts_dropped["routed_expert_ids_count_mismatch"] += 1
+                continue
 
         rollouts_to_train.append(rollout)
 
@@ -165,6 +200,7 @@ class _SampleInProgress:
     image_placeholders: tuple[PlaceholderRange, ...] = ()
     topk_token_ids: list[np.ndarray] = field(default_factory=list)
     topk_logprobs: list[np.ndarray] = field(default_factory=list)
+    routed_expert_ids: list[np.ndarray] = field(default_factory=list)
 
     def to_training_sample(self) -> TrainingSample:
         return TrainingSample(
@@ -182,6 +218,11 @@ class _SampleInProgress:
             ),
             topk_logprobs=(
                 np.concatenate(self.topk_logprobs) if self.topk_logprobs else None
+            ),
+            routed_expert_ids=(
+                np.concatenate(self.routed_expert_ids)
+                if self.routed_expert_ids
+                else None
             ),
         )
 
@@ -201,8 +242,15 @@ class TrainingSampleBuilder(Configurable):
         drop_zero_std_reward_groups: bool = True
         """Drop zero-reward-variance groups;"""
 
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, *, replay_routed_experts: bool = False) -> None:
+        """Filter by `config`; with `replay_routed_experts`, also check and carry expert rows.
+
+        Args:
+            replay_routed_experts: Router replay is on: drop rollouts whose expert rows are
+                missing or miscounted, and carry the rows into the training samples.
+        """
         self.config = config
+        self.replay_routed_experts = replay_routed_experts
 
     def build_from_group(self, *, rollout_group: RolloutGroup) -> TrainingSampleGroup:
         """Apply data-validity filters and convert surviving rollouts to training_samples.
@@ -224,7 +272,7 @@ class TrainingSampleBuilder(Configurable):
 
         # ======== Pick the rollouts to train ========
         rollouts_to_train, dropped_metrics = _select_rollouts_to_train(
-            rollout_group.rollouts
+            rollout_group.rollouts, replay_routed_experts=self.replay_routed_experts
         )
         metrics += dropped_metrics
 
@@ -464,6 +512,11 @@ class TrainingSampleBuilder(Configurable):
                         prompt_delta_token_ids,
                     ]
                 )
+                # Same for the expert rows: the turn's start at max(prompt_prefix_len - 1, 0).
+                if self.replay_routed_experts and prompt_prefix_len > 1:
+                    sample_in_progress.routed_expert_ids.append(
+                        training_samples[-1].routed_expert_ids[: prompt_prefix_len - 1]
+                    )
             else:
                 prompt_delta = prompt_delta_token_ids
 
@@ -501,6 +554,10 @@ class TrainingSampleBuilder(Configurable):
                 )
                 sample_in_progress.topk_logprobs.append(
                     rollout_turn.completion_topk_logprobs
+                )
+            if self.replay_routed_experts:
+                sample_in_progress.routed_expert_ids.append(
+                    rollout_turn.routed_expert_ids
                 )
 
             prev_len = rollout_turn.num_prompt_tokens + num_completion

@@ -86,6 +86,7 @@ scripts/install_rl_env.sh --sglang
 | Flex attention, attention sinks (GPT-OSS) | Not supported |
 | MoE with expert parallelism over the DP and TP ranks, Dist-MoE | Supported; see below |
 | Sequence parallelism | Not supported |
+| Router replay (`Generator.Config.return_routed_experts`) | Not supported |
 
 Unsupported configurations raise at engine build.
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import inspect
-from collections.abc import Callable, Iterator, Sequence, ValuesView
+from collections.abc import Callable, ItemsView, Iterator, Sequence, ValuesView
 from dataclasses import dataclass
 from fnmatch import fnmatch
 from typing import Any, Generic, TYPE_CHECKING, TypeVar
@@ -630,6 +630,9 @@ class ModuleDict(nn.ModuleDict, Module, Generic[_ModuleT]):
             ...
 
         def values(self) -> ValuesView[_ModuleT]:
+            ...
+
+        def items(self) -> ItemsView[str, _ModuleT]:
             ...
 
 
