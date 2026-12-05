@@ -38,7 +38,3 @@ here are the same as in
 | FSDP | Per-layer backbone sharding; persistent row ownership for PLE |
 | TP / SP | QSA heads and PLE feature columns; degree must divide the 2 QSA KV heads |
 | EP | Existing routed-expert placements; the recipes run EP8, 32 experts per rank |
-
-## TODO
-
-- Verify accuracy parity against Hugging Face `qwen4_moe`.
