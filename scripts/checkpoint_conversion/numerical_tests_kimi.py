@@ -47,6 +47,7 @@ from torchtitan.components.data.multimodal.vision_processor import (
 )
 
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.config.transform import FullPrecisionLinearTransform
 from torchtitan.models.common.attention import InnerAttention
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.kimi_k2_7 import (
@@ -195,6 +196,9 @@ def run_tt(model_flavor, checkpoint_path, ref, dtype, vision_dtype, force_hf_rou
     device = torch.device("cuda")
     print(f"Loading torchtitan Kimi-VL ({model_flavor}) on {device} ...")
     model_config = build_model_config(model_flavor, parallelism=ParallelismConfig())
+    # HiMidLoLinear (the router gates) computes with bf16 weights; match HF's fp32 gates.
+    if dtype == torch.float32:
+        model_config = FullPrecisionLinearTransform().transform(model_config)
     with torch.device("meta"):
         model = model_config.build()
     # Set both precisions before materializing and initializing buffers.
@@ -300,9 +304,8 @@ def main():
     p.add_argument(
         "--hf_dtype", default="float32", choices=["float32", "bfloat16", "float16"]
     )
-    p.add_argument(
-        "--dtype", default="float32", choices=["float32", "bfloat16", "float16"]
-    )
+    # The router gates run bf16 (HiMidLoLinear) or fp32 (FullPrecisionLinear) weights.
+    p.add_argument("--dtype", default="float32", choices=["float32", "bfloat16"])
     # Mixed precision: bf16 is poor for the ViT's high-dynamic-range activations,
     # so fp16 is the usual choice. Defaults to --dtype. (titan side only.)
     p.add_argument(
