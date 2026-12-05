@@ -45,7 +45,7 @@ class GradientClipper(Configurable):
         *,
         parallelism_context: ParallelismContext,
     ) -> torch.Tensor:
-        """Clip gradients with ``parallelism_context.storage``, which
+        """Clip gradients with ``parallelism_context.storage_sharding``, which
         knows how the parameters are sharded.
 
         Use ``foreach=True``.
@@ -53,11 +53,23 @@ class GradientClipper(Configurable):
         with an equivalent value on every rank. Preserve non-finite values and
         do not reuse the returned norm as the clip coefficient or scratch.
         """
-        return parallelism_context.storage.clip_grad_norm_(
+        from torchtitan.distributed.fsdp import (
+            resolve_fsdp_mesh,
+            resolve_sparse_fsdp_mesh,
+        )
+
+        # The meshes the parameters were sharded over, as Decoder._apply_fsdp
+        # resolves them for apply_to_decoder.
+        dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
+        edp_mesh, _ = resolve_sparse_fsdp_mesh(parallelism_context)
+        return parallelism_context.storage_sharding.clip_grad_norm_(
             parameters,
             max_norm,
             foreach=True,
-            parallelism_context=parallelism_context,
+            dp_mesh=dp_mesh,
+            dp_mesh_dims=dp_mesh_dims,
+            edp_mesh=edp_mesh,
+            pp_mesh=parallelism_context.get_optional_mesh("pp"),
         )
 
 
@@ -126,6 +138,9 @@ class Optim(Configurable):
         self.optimizers = config.optimizer.build(
             model_parts=model_parts,
             enable_accelerator_graph=enable_accelerator_graph,
+        )
+        parallelism_context.storage_sharding.declare_optimizer_state_layouts(
+            self.optimizers.optimizers, model_parts=model_parts
         )
         self.lr_schedulers = config.lr_scheduler.build(
             optimizers=self.optimizers,

@@ -11,8 +11,6 @@ import socket
 import tempfile
 import unittest
 from dataclasses import dataclass
-from types import SimpleNamespace
-from typing import cast
 from unittest.mock import patch
 
 import spmd_types as spmd
@@ -34,7 +32,7 @@ from torchtitan.distributed.parallelism_context import (
     unfold_dp_axes,
 )
 from torchtitan.distributed.spmd_types import _per_axis_types, spmd_distribute_tensor
-from torchtitan.distributed.storage import FullyShardConfig
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.models.base.sharding import resolve_placements
 from torchtitan.models.common.attention import InnerAttention
 from torchtitan.models.common.decoder_sharding import (
@@ -974,24 +972,15 @@ class TestSingleGPUMixedPrecisionFSDP(DTensorTestBase):
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-4)
 
         dp_mesh = init_device_mesh(self.device_type, (1,))
-        with (
-            patch(
-                "torchtitan.distributed.fsdp.resolve_fsdp_mesh",
-                return_value=(dp_mesh, None),
-            ),
-            patch(
-                "torchtitan.distributed.fsdp.resolve_sparse_fsdp_mesh",
-                return_value=(None, None),
-            ),
-        ):
-            FullyShardConfig().apply_to_decoder(
-                model,
-                parallelism_context=cast(
-                    ParallelismContext, SimpleNamespace(pp_enabled=False, ep=1)
-                ),
-                precision=PrecisionConfig(),
-                parallelism=ParallelismConfig(),
-            )
+        FullyShardConfig().apply_to_decoder(
+            model,
+            dp_mesh=dp_mesh,
+            dp_mesh_dims=None,
+            edp_mesh=None,
+            edp_mesh_dims=None,
+            pp_enabled=False,
+            precision=PrecisionConfig(),
+        )
         optim = torch.optim.Adam(model.parameters(), lr=1e-4)
 
         # Cast only parameters to bf16, matching MixedPrecisionPolicy behavior

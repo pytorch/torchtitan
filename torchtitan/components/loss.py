@@ -20,10 +20,9 @@ from torch.distributed.device_mesh import DeviceMesh
 
 from torchtitan.config import Function
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
-from torchtitan.distributed.flex_shard_backend import holds_flex_shard_params
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.spmd_types import current_spmd_mesh, spmd_mesh_size
-from torchtitan.distributed.storage import PartialBackwards
+from torchtitan.distributed.storage_sharding.protocol import PartialBackwards
 
 # PyTorch's default ignore index for cross-entropy loss
 IGNORE_INDEX = -100
@@ -820,17 +819,10 @@ class ChunkedLossWrapper(Loss[LossInput]):
         """Set the lm_head module. Must be called before the first __call__.
 
         ``partial_backwards`` keeps ``lm_head`` unsharded across the chunks: the
-        sharding backend's ``partial_backwards(model, "lm_head")``. The default,
-        ``fsdp_partial_backwards`` on ``lm_head``, does it for FSDP2.
+        storage sharding config's ``partial_backwards(model, module_fqn="lm_head")``,
+        which the training engine passes. The default, ``fsdp_partial_backwards``
+        on ``lm_head``, does it for FSDP2.
         """
-        # The parameters are sharded until the first forward, so the check sees
-        # FlexShard's.
-        if partial_backwards is None and holds_flex_shard_params(lm_head):
-            raise ValueError(
-                "FlexShard sharded lm_head, so set_lm_head needs "
-                "FlexShardConfig.partial_backwards(model, 'lm_head') as "
-                "partial_backwards."
-            )
         self.lm_head = lm_head
         self.lm_head_partial_backwards = partial_backwards
 

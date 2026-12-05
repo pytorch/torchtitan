@@ -33,7 +33,7 @@ from torchtitan.models.common.attention import (
 )
 from torchtitan.models.common.flops import (
     get_parameter_counts,
-    quadratic_attention_flops_per_token,
+    quadratic_attention_flops,
 )
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.flux.autoencoder import AutoEncoder
@@ -187,27 +187,26 @@ class FluxModel(BaseModel):
             )
             num_flops_per_token -= 6 * nparams_mod_per_sample * (seq_len - 1) // seq_len
 
-            # Add non-parameterized self-attention FLOPs (QK^T and attn*V)
-            # on the same convention as the other models: the factor of 6
-            # covers forward + backward and multiply-adds, and the two
-            # contractions are carried by (qk_head_dim + v_head_dim).
+            # Add non-parameterized self-attention FLOPs (QK^T and attn*V) on
+            # the same convention as the other models. Attention is
+            # bidirectional, so each token attends to seq_len keys.
             db_heads = self.double_blocks[0].num_heads
             sb_heads = self.single_blocks[0].num_heads
             db_head_dim = db_h // db_heads
             sb_head_dim = sb_h // sb_heads
             num_flops_per_token += (
-                quadratic_attention_flops_per_token(
+                quadratic_attention_flops(
                     num_heads=sb_heads,
                     qk_head_dim=sb_head_dim,
                     v_head_dim=sb_head_dim,
-                    seq_len=seq_len,
+                    num_keys=torch.tensor(seq_len),
                 )
                 * self.depth_single_blocks
-                + quadratic_attention_flops_per_token(
+                + quadratic_attention_flops(
                     num_heads=db_heads,
                     qk_head_dim=db_head_dim,
                     v_head_dim=db_head_dim,
-                    seq_len=seq_len,
+                    num_keys=torch.tensor(seq_len),
                 )
                 * self.depth
             )
@@ -294,9 +293,10 @@ class FluxModel(BaseModel):
         precision: PrecisionConfig,
         parallelism: ParallelismConfig,
     ) -> None:
-        if parallelism.fsdp_unshard_in_current_stream:
+        if parallelism.storage_sharding.unshard_in_current_stream:
             raise ValueError(
-                "parallelism.fsdp_unshard_in_current_stream is not supported for Flux."
+                "parallelism.storage_sharding.unshard_in_current_stream is not "
+                "supported for Flux."
             )
 
         from torch.distributed.fsdp import CPUOffloadPolicy, fully_shard
@@ -319,7 +319,7 @@ class FluxModel(BaseModel):
         }
         if dp_mesh_dims is not None:
             fsdp_config["dp_mesh_dims"] = dp_mesh_dims
-        if parallelism.fsdp_enable_cpu_offloading:
+        if parallelism.storage_sharding.enable_cpu_offloading:
             fsdp_config["offload_policy"] = CPUOffloadPolicy()
 
         for module in (self.img_in, self.time_in, self.vector_in, self.txt_in):
@@ -328,7 +328,7 @@ class FluxModel(BaseModel):
             fully_shard(block, **fsdp_config)
         fully_shard(self.final_layer, **fsdp_config, reshard_after_forward=False)
         fully_shard(self, **fsdp_config)
-        enable_fsdp_symm_mem(self, parallelism.fsdp_symm_mem_scope)
+        enable_fsdp_symm_mem(self, parallelism.storage_sharding.symm_mem_scope)
         disable_fsdp_gradient_division(self)
 
     def preprocess_inputs(
