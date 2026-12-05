@@ -50,62 +50,145 @@ from torchtitan.models.llama3 import build_model_config
 
 
 class TestLoss(unittest.TestCase):
+    def setUp(self):
+        # torch.compile(fn) on a @local_compile function compiles the shared
+        # decorator wrapper, which shares one 8-graph Dynamo cache. Start empty.
+        torch._dynamo.reset()
+        self.addCleanup(torch._dynamo.reset)
+
     def test_compute_logprobs_token_major(self):
         torch.manual_seed(42)
-        logits = torch.randn(8, 16)
+        raw_logits = torch.randn(8, 16)
         labels = torch.randint(0, 16, (8,))
+        labels[2] = IGNORE_INDEX
+        grad_out = torch.randn(8)
+        compiled_fn = torch.compile(
+            compute_logprobs, fullgraph=True, backend="aot_eager"
+        )
 
-        logprobs, entropy = compute_logprobs(
-            logits,
+        for dtype in (torch.float32, torch.bfloat16):
+            # A large offset checks that logits are shifted by the row max before exp.
+            # bf16 keeps 8 significant bits: at 1e4 every logit would round to 9984.
+            offset = 1e4 if dtype == torch.float32 else 30.0
+            base_logits = raw_logits + offset
+            tol = 2e-2 if dtype == torch.bfloat16 else 1e-5
+            for temperature in (None, torch.full((8,), 0.8)):
+                scaled_in = (
+                    (base_logits.to(dtype) / temperature.unsqueeze(-1)).float()
+                    if temperature is not None
+                    else base_logits.to(dtype).float()
+                )
+                ref_scaled = scaled_in.double().requires_grad_(True)
+                expected_logprobs = -F.cross_entropy(
+                    ref_scaled, labels, reduction="none", ignore_index=IGNORE_INDEX
+                )
+                shifted = ref_scaled - torch.amax(ref_scaled, dim=-1, keepdim=True)
+                expected_entropy = torch.logsumexp(shifted, dim=-1) - (
+                    torch.softmax(shifted, dim=-1) * shifted
+                ).sum(dim=-1)
+                (expected_logprobs * grad_out.double()).sum().backward()
+                assert ref_scaled.grad is not None
+                ref_grad = (
+                    ref_scaled.grad / temperature.double().unsqueeze(-1)
+                    if temperature is not None
+                    else ref_scaled.grad
+                )
+
+                for fn in (compute_logprobs, compiled_fn):
+                    logits = base_logits.to(dtype, copy=True).requires_grad_(True)
+                    logprobs, entropy = fn(
+                        logits,
+                        labels,
+                        vocab_parallel_group=None,
+                        return_entropy=True,
+                        global_vocab_size=logits.shape[-1],
+                        temperature=temperature,
+                    )
+                    torch.testing.assert_close(
+                        logprobs,
+                        expected_logprobs.detach().float(),
+                        rtol=tol,
+                        atol=tol,
+                    )
+                    # Eager unshifted entropy loses fp32 precision at offset 1e4.
+                    ent_tol = (
+                        5e-3
+                        if (fn is compute_logprobs and dtype == torch.float32)
+                        else tol
+                    )
+                    torch.testing.assert_close(
+                        entropy,
+                        expected_entropy.detach().float(),
+                        rtol=ent_tol,
+                        atol=ent_tol,
+                    )
+
+                    (logprobs * grad_out).sum().backward()
+                    assert logits.grad is not None
+                    torch.testing.assert_close(
+                        logits.grad, ref_grad.to(dtype), rtol=tol, atol=tol
+                    )
+
+        # Ignored rows with non-finite logits receive exact 0 gradient when compiled.
+        logits_inf = raw_logits.clone()
+        logits_inf[2, :] = float("-inf")
+        logits_inf.requires_grad_(True)
+        lp_inf, _ = compiled_fn(
+            logits_inf,
             labels,
             vocab_parallel_group=None,
             return_entropy=True,
-            global_vocab_size=logits.shape[-1],
+            global_vocab_size=logits_inf.shape[-1],
+            temperature=None,
         )
-        expected_logprobs = -F.cross_entropy(logits, labels, reduction="none")
-        expected_entropy = torch.logsumexp(logits, dim=-1) - (
-            torch.softmax(logits, dim=-1) * logits
-        ).sum(dim=-1)
-
-        torch.testing.assert_close(logprobs, expected_logprobs)
-        torch.testing.assert_close(entropy, expected_entropy)
+        (lp_inf * grad_out).sum().backward()
+        assert logits_inf.grad is not None
+        self.assertTrue(torch.equal(logits_inf.grad[2], torch.zeros(16)))
 
     def test_compute_logprobs_entropy_with_masked_logits(self):
+        compiled_fn = torch.compile(
+            compute_logprobs, fullgraph=True, backend="aot_eager"
+        )
         for dtype in (torch.float32, torch.float16, torch.bfloat16):
-            with self.subTest(dtype=dtype):
-                logits = torch.tensor(
-                    [[0.0, 1.0, -torch.inf], [0.0, -torch.inf, -torch.inf]],
-                    dtype=dtype,
-                    requires_grad=True,
-                )
-                labels = torch.tensor([0, IGNORE_INDEX])
-                logprobs, entropy = compute_logprobs(
-                    logits, labels, vocab_parallel_group=None, return_entropy=True
-                )
-                expected_entropy = torch.distributions.Categorical(
-                    logits=logits.detach().double()
-                ).entropy()
+            for fn in (compute_logprobs, compiled_fn):
+                with self.subTest(dtype=dtype, compiled=fn is compiled_fn):
+                    logits = torch.tensor(
+                        [[0.0, 1.0, -torch.inf], [0.0, -torch.inf, -torch.inf]],
+                        dtype=dtype,
+                        requires_grad=True,
+                    )
+                    labels = torch.tensor([0, IGNORE_INDEX])
+                    logprobs, entropy = fn(
+                        logits, labels, vocab_parallel_group=None, return_entropy=True
+                    )
+                    expected_entropy = torch.distributions.Categorical(
+                        logits=logits.detach().double()
+                    ).entropy()
 
-                torch.testing.assert_close(
-                    entropy.double(), expected_entropy, rtol=1e-6, atol=1e-7
-                )
-                torch.testing.assert_close(
-                    logprobs, -F.cross_entropy(logits.float(), labels, reduction="none")
-                )
-                self.assertFalse(entropy.requires_grad)
+                    torch.testing.assert_close(
+                        entropy.double(), expected_entropy, rtol=1e-6, atol=1e-7
+                    )
+                    torch.testing.assert_close(
+                        logprobs,
+                        -F.cross_entropy(logits.float(), labels, reduction="none"),
+                    )
+                    self.assertFalse(entropy.requires_grad)
 
     def test_compute_logprobs_entropy_preserves_invalid_distributions(self):
+        compiled_fn = torch.compile(
+            compute_logprobs, fullgraph=True, backend="aot_eager"
+        )
         logits = torch.tensor(
             [[-torch.inf, -torch.inf], [torch.inf, 0.0], [torch.nan, 0.0]]
         )
-        _, entropy = compute_logprobs(
-            logits,
-            torch.zeros(3, dtype=torch.long),
-            vocab_parallel_group=None,
-            return_entropy=True,
-        )
-
-        self.assertTrue(torch.isnan(entropy).all())
+        for fn in (compute_logprobs, compiled_fn):
+            _, entropy = fn(
+                logits,
+                torch.zeros(3, dtype=torch.long),
+                vocab_parallel_group=None,
+                return_entropy=True,
+            )
+            self.assertTrue(torch.isnan(entropy).all())
 
     def test_roll_mtp_sequence_respects_packed_document_boundaries(self):
         tokens = torch.tensor([10, 11, 12, 20, 21, 22, 23, 24])

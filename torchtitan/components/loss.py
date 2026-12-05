@@ -15,6 +15,7 @@ import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.autograd.function import once_differentiable
 from torch.distributed.device_mesh import DeviceMesh
 
 from torchtitan.config import Function
@@ -505,6 +506,96 @@ class _VocabParallelEntropy(torch.autograd.Function):
         return torch.log(sumexp) - weighted_sum / sumexp
 
 
+def _divide_by_temperature(
+    logits: torch.Tensor,
+    temperature: torch.Tensor,
+) -> torch.Tensor:
+    """Return ``logits[T, V] / temperature[T]``: each row divided by its own temperature."""
+    # Divide, never multiply by the reciprocal: batch-invariant runs need logprobs bitwise
+    # equal to vLLM's, which divides.
+    # expand_as skips Inductor's div-softmax rewrite, whose isfinite guard writes two fp32
+    # [T, V] buffers for a [T, 1] divisor: 1529 us with a [T, 1] divisor vs 806 us expanded,
+    # per [1280, 151936] chunk, fwd+bwd, GB300.
+    # TODO: drop expand_as once Inductor's div-softmax rewrite stops writing its isfinite
+    # buffers for a broadcast tensor divisor (guard added in pytorch/pytorch#184046).
+    return logits / temperature.unsqueeze(-1).expand_as(logits)
+
+
+@spmd.register_local_autograd_function
+class _LogprobsAndEntropy(torch.autograd.Function):
+    """Per-token logprobs and entropy of full-vocab logits, sharing one ``exp(scaled - max)``.
+
+    saved:    ``logits``, ``labels``, ``max_logit``, ``sum_exp``, ``temperature`` (no ``[T, V]`` fp32 tensor)
+    backward: recomputes softmax from ``logits``, ``max_logit``, and ``sum_exp``
+    entropy:  a metric; marked non-differentiable
+    """
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
+    def forward(
+        ctx,
+        logits: torch.Tensor,
+        labels: torch.Tensor,
+        temperature: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        scaled = (
+            _divide_by_temperature(logits, temperature).float()
+            if temperature is not None
+            else logits.float()
+        )
+        valid = labels != IGNORE_INDEX
+        safe_labels = torch.where(valid, labels, 0)
+
+        max_logit = torch.amax(scaled, dim=-1, keepdim=True)
+        shifted = scaled - max_logit
+        exp_shifted = torch.exp(shifted)
+        sum_exp = exp_shifted.sum(dim=-1)
+        log_sum_exp = torch.log(sum_exp)
+
+        target_shifted = shifted.gather(-1, safe_labels.unsqueeze(-1)).squeeze(-1)
+        logprobs = torch.where(valid, target_shifted - log_sum_exp, 0.0)
+
+        # Match _VocabParallelEntropy: zero masked (-inf) contributions while keeping NaNs.
+        weighted = torch.where(torch.isneginf(shifted), 0.0, exp_shifted * shifted).sum(
+            dim=-1
+        )
+        entropy = log_sum_exp - weighted / sum_exp
+
+        ctx.save_for_backward(logits, labels, max_logit, sum_exp, temperature)
+        ctx.mark_non_differentiable(entropy)
+        return logprobs, entropy
+
+    @staticmethod
+    # Raise on double backward (create_graph=True): saved stats are detached.
+    @once_differentiable
+    # pyrefly: ignore [bad-override]
+    def backward(
+        ctx,
+        grad_logprobs: torch.Tensor,
+        grad_entropy: torch.Tensor,
+    ) -> tuple[torch.Tensor, None, None]:
+        logits, labels, max_logit, sum_exp, temperature = ctx.saved_tensors
+        scaled = (
+            _divide_by_temperature(logits, temperature).float()
+            if temperature is not None
+            else logits.float()
+        )
+        valid = labels != IGNORE_INDEX
+        grad_row = torch.where(valid, grad_logprobs, 0.0)
+        if temperature is not None:
+            grad_row = grad_row / temperature.float()
+
+        probs = torch.exp(scaled - max_logit) / sum_exp.unsqueeze(-1)
+        is_target = _target_mask(torch.where(valid, labels, -1), scaled.shape[-1])
+        # 0 * NaN is NaN: zero ignored rows explicitly so non-finite logits get 0 gradient.
+        grad_logits = torch.where(
+            valid.unsqueeze(-1),
+            grad_row.unsqueeze(-1) * (torch.where(is_target, 1.0, 0.0) - probs),
+            0.0,
+        )
+        return grad_logits.to(logits.dtype), None, None
+
+
 @local_compile("loss", batch_invariant=False)
 def compute_logprobs(
     logits: torch.Tensor,
@@ -533,15 +624,20 @@ def compute_logprobs(
     Returns ``logprobs`` when ``return_entropy`` is False, else
     ``(logprobs, entropy)``.
     """
+    # Compiled non-batch-invariant path fuses logprobs and entropy into one pass.
+    # Eager and batch-invariant mode keep F.cross_entropy so logprobs match vLLM bitwise.
+    if (
+        vocab_parallel_group is None
+        and return_entropy
+        and torch.compiler.is_compiling()
+        and not is_in_batch_invariant_mode()
+        # The fused backward returns no temperature gradient.
+        and (temperature is None or not temperature.requires_grad)
+    ):
+        return _LogprobsAndEntropy.apply(logits, labels, temperature)
+
     if temperature is not None:
-        # Divide, never multiply by the reciprocal: batch-invariant runs need logprobs bitwise
-        # equal to vLLM's, which divides.
-        # expand_as skips Inductor's div-softmax rewrite, whose isfinite guard writes two fp32
-        # [T, V] buffers for a [T, 1] divisor: 1529 us with a [T, 1] divisor vs 806 us expanded,
-        # per [1280, 151936] chunk, fwd+bwd, GB300.
-        # TODO: drop expand_as once Inductor's div-softmax rewrite stops writing its isfinite
-        # buffers for a broadcast tensor divisor (guard added in pytorch/pytorch#184046).
-        logits = logits / temperature.unsqueeze(-1).expand_as(logits)
+        logits = _divide_by_temperature(logits, temperature)
     if vocab_parallel_group is not None:
         if global_vocab_size is None:
             raise ValueError(
