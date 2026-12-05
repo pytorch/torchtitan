@@ -155,5 +155,4 @@ class KimiMLAAttention(Attention):
     def _apply_output_gate(
         out_THV: torch.Tensor, gate_TD: torch.Tensor
     ) -> torch.Tensor:
-        """Flatten attention heads and gate the output with ``sigmoid(gate_TD)``."""
         return out_THV.flatten(-2) * torch.sigmoid(gate_TD)
