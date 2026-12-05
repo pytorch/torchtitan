@@ -327,23 +327,10 @@ class InnerIndexer(Module):
         gather_indices_TK = compressed_gather_indices(
             topk_indices, attention_metadata, self.ratio
         )
-        # Send token t's invalid (-1) slots to row t % S, then gather with F.embedding.
-        # Invalid slots score -inf below, so their gradient is 0. But backward still
-        # adds every slot into the row it reads, and the adds into one row run one at
-        # a time. Example: one document, 4 tokens, S = 4 keys, K = 4 slots, ratio 1
-        # (token t can pick keys 0..t):
-        #     token  topk_indices      gather_indices_TK  after the spread
-        #     t = 0  [0, -1, -1, -1]   [0, 0, 0, 0]       [0, 0, 0, 0]
-        #     t = 1  [0,  1, -1, -1]   [0, 1, 0, 0]       [0, 1, 1, 1]
-        #     t = 2  [0,  1,  2, -1]   [0, 1, 2, 0]       [0, 1, 2, 2]
-        #     t = 3  [0,  1,  2,  3]   [0, 1, 2, 3]       [0, 1, 2, 3]
-        # Before the spread, all 6 invalid slots read row 0. After it, rows 0, 1, 2 get
-        # 3, 2, 1. One 4096-token document with K = 2048 puts ~2.1M on row 0. After the
-        # spread, no row gets more than 2047.
-        # F.embedding's backward sums the repeats in fp32. idx_k[gather_indices_TK]
-        # rounds to bf16 after each add. Both parts matter: at that size, F.embedding
-        # without the spread is still ~10x slower.
-        # max(S, 1) avoids % 0 when the pool is empty.
+        # Equivalent to idx_k[gather_indices_TK], but backward is faster and sums in fp32.
+        # compressed_gather_indices points every invalid (-1) slot at row 0, and backward
+        # slows down when many slots read one row. Invalid slots score -inf below, so token t's
+        # invalid slots can read row t % S. max(S, 1) avoids % 0 when the pool is empty.
         row_ids_T1 = (
             torch.arange(topk_indices.size(0), device=topk_indices.device)
             % max(idx_k.size(0), 1)
