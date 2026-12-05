@@ -20,11 +20,7 @@ from torchtitan.models.qwen3_8 import (
     QWEN3_8_VISION_PROCESSOR_KWARGS,
 )
 from torchtitan.models.qwen3_8_flash_next.attention import QSAIndexerLoss
-from torchtitan.models.qwen3_8_flash_next.flavors import (
-    Scale,
-    build_model_config as _build_flash_next_model_config,
-    build_scaled_model_config,
-)
+from torchtitan.models.qwen3_8_flash_next.flavors import _config
 from torchtitan.models.qwen3_8_flash_next.model import Qwen38FlashNextModel
 
 __all__ = [
@@ -38,35 +34,36 @@ __all__ = [
 QWEN4_SPECIAL_TOKENS = dict(QWEN3_8_SPECIAL_TOKENS)
 QWEN4_VISION_PROCESSOR_KWARGS = dict(QWEN3_8_VISION_PROCESSOR_KWARGS)
 
-# Qwen4-35B-A3B: 40 layers, 256 experts top-8, width 2048, a 10M-base PLE
-# table padded to 512 rows and a 1,048,576-token positional limit.
-QWEN4_35B_A3B = Scale(
-    dim=2048,
-    num_layers=40,
-    num_experts=256,
-    top_k=8,
-    moe_hidden=512,
-    ple_vocab_base=10_000_000,
-    ple_table_divisible_by=512,
-    qsa_heads=16,
-    n_key_heads=16,
-    n_value_heads=32,
-    hc_rank=256,
-)
-
 _MAX_CONTEXT = 1_048_576
 
 
-def _config(*, flavor, multimodal, seq_len, parallelism, indexer_loss=None):
-    if flavor == "debug":
-        return _build_flash_next_model_config(
-            "debugmodel_mm" if multimodal else "debugmodel",
-            seq_len=seq_len,
-            parallelism=parallelism,
-            indexer_loss=indexer_loss,
-        )
-    return build_scaled_model_config(
-        scale=QWEN4_35B_A3B,
+def _35b_a3b(*, multimodal, seq_len, parallelism, indexer_loss):
+    return _config(
+        dim=2048,
+        num_layers=40,
+        num_experts=256,
+        top_k=8,
+        moe_hidden_dim=512,
+        hc_rank=256,
+        num_qsa_heads=16,
+        n_key_heads=16,
+        n_value_heads=32,
+        head_dim=256,
+        rotary_dim=64,
+        index_head_dim=128,
+        vocab_size=248320,
+        eos_token_id=248044,
+        mrope_section=[11, 11, 10],
+        heads_per_ngram=8,
+        split_parts=128,
+        ple_vocab_base=10_000_000,
+        ple_table_divisible_by=512,
+        qsa_token_budget=2048,
+        vision_dim=1152,
+        vision_ffn_dim=4304,
+        vision_layers=27,
+        vision_heads=16,
+        vision_position_embeddings=2304,
         multimodal=multimodal,
         seq_len=seq_len,
         parallelism=parallelism,
@@ -75,10 +72,8 @@ def _config(*, flavor, multimodal, seq_len, parallelism, indexer_loss=None):
 
 
 MODEL_FLAVORS = {
-    "debugmodel": (partial(_config, flavor="debug", multimodal=False), 4096),
-    "debugmodel_mm": (partial(_config, flavor="debug", multimodal=True), 4096),
-    "35B-A3B": (partial(_config, flavor="qwen4", multimodal=True), _MAX_CONTEXT),
-    "35B-A3B-text": (partial(_config, flavor="qwen4", multimodal=False), _MAX_CONTEXT),
+    "35B-A3B": (partial(_35b_a3b, multimodal=False), _MAX_CONTEXT),
+    "35B-A3B_mm": (partial(_35b_a3b, multimodal=True), _MAX_CONTEXT),
 }
 
 

@@ -16,14 +16,11 @@ from .flavors import (
     QWEN4_VISION_PROCESSOR_KWARGS,
 )
 
-Qwen4MoeModel = Qwen38FlashNextModel
-Qwen4MoeMultimodalModel = Qwen38FlashNextMultimodalModel
-
 __all__ = [
     "MODEL_FLAVORS",
     "QWEN4_SPECIAL_TOKENS",
     "QWEN4_VISION_PROCESSOR_KWARGS",
     "build_model_config",
-    "Qwen4MoeModel",
-    "Qwen4MoeMultimodalModel",
+    "Qwen38FlashNextModel",
+    "Qwen38FlashNextMultimodalModel",
 ]

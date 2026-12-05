@@ -47,7 +47,7 @@ def _qwen4_35b_a3b(*, multimodal: bool) -> Trainer.Config:
         data_parallel_shard_degree=8, expert_parallel_degree=8
     )
     model_config = build_model_config(
-        "35B-A3B" if multimodal else "35B-A3B-text",
+        "35B-A3B_mm" if multimodal else "35B-A3B",
         seq_len=seq_len,
         parallelism=parallelism,
         # The reference gives no KL coefficient. The KL only updates the
@@ -105,7 +105,7 @@ def _qwen4_35b_a3b(*, multimodal: bool) -> Trainer.Config:
     )
 
 
-def qwen4_35b_a3b_text() -> Trainer.Config:
+def qwen4_35b_a3b() -> Trainer.Config:
     """Text-only run; the decoder loads from the multimodal checkpoint."""
     return _qwen4_35b_a3b(multimodal=False)
 
