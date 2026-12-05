@@ -510,7 +510,7 @@ def test_trace_to_rollout_turns_pads_each_tokens_top_k_head_from_the_trace() -> 
             "assistant",
             [7, 6],
             [-0.3, -0.7],
-            # Token 6 has none: renderers dropped the tokens tied with the k-th.
+            # Token 6 has no entries: its row pads to all -inf.
             top_logprobs=([[8, 7], []], [[-1.2, -0.3], []]),
         ),
     ]
@@ -731,7 +731,7 @@ _LONG_PROMPT = [151644] * 160_000
 
 def test_generation_server_forwards_token_request() -> None:
     """Two calls of one session; the second prompt is over 1 MiB of JSON."""
-    # Private to renderers, pinned at 0.3.0: the decoder Verifiers' train client uses.
+    # Private to renderers (its version is pinned): the decoder Verifiers' train client uses.
     from renderers.client import _parse_completion_logprobs
 
     async def run_test() -> None:
@@ -848,7 +848,7 @@ def test_generation_server_forwards_token_request() -> None:
 def test_generation_server_answers_a_top_k_head_request_in_renderers_compact_format() -> None:
     """With score centering (k = 2), Verifiers' train client asks for k + 2 top logprobs in
     `renderers`' compact format and picks each token's head from them."""
-    # Private to renderers, pinned at 0.3.0: the decoder Verifiers' train client uses.
+    # Private to renderers (its version is pinned): the decoder Verifiers' train client uses.
     from renderers.client import _parse_compact_logprobs
 
     async def run_test() -> tuple[dict, RequestSampling]:
@@ -917,7 +917,7 @@ def test_generation_server_answers_a_top_k_head_request_in_renderers_compact_for
 def test_generation_server_sends_kept_sets_with_top_k_sampling() -> None:
     """With top-k/top-p sampling the engine's top-k rows are kept sets padded with -inf; the
     reply carries them as `renderers`' sampling mask, with each kept token's logprob."""
-    # Private to renderers, pinned at 0.3.0: the decoder Verifiers' train client uses.
+    # Private to renderers (its version is pinned): the decoder Verifiers' train client uses.
     from renderers.client import _parse_replayed_support
 
     async def run_test() -> tuple[dict, RequestSampling]:
@@ -1128,6 +1128,22 @@ def test_a_call_that_ends_after_end_session_leaves_nothing_behind() -> None:
             await server.close()
 
     assert asyncio.run(run_test()) == ({}, {})
+
+
+def test_restarting_a_session_starts_its_generation_metadata_over() -> None:
+    """A retried agent that starts over restarts its session. Its failed attempt's policy versions
+    and metrics are dropped, and the request count goes on, so request ids stay unique."""
+    server = GenerationServer.Config(max_rollout_tokens=40960).build()
+    server.start_session(session_id="a71b", group_id=1, sampling=_RUN_SAMPLING)
+    # As after the first attempt's one model call.
+    server.request_counts["a71b"] = 1
+    server.generation_metadata["a71b"] = VerifiersGenerationMetadata(
+        min_policy_version=3, max_policy_version=3, metrics=[]
+    )
+
+    server.start_session(session_id="a71b", group_id=1, sampling=_RUN_SAMPLING)
+
+    assert (server.generation_metadata, server.request_counts) == ({}, {"a71b": 1})
 
 
 def test_concurrent_verifiers_groups_keep_their_session_groups() -> None:
@@ -1884,8 +1900,8 @@ def test_a_dropped_verifiers_trace_is_never_scored(with_turn: bool) -> None:
 
 
 def test_rollout_releases_every_session_verifiers_minted() -> None:
-    """A retried episode and another agent each made their own session; all are released. A
-    retried agent run keeps its trace id, so its two attempts share one session."""
+    """A retried episode and another agent each made their own session; all are released once. A
+    retried agent run keeps its trace id: its second attempt restarts the same session."""
     retried_episode, opponent, first_attempt, policy = (
         _trace(trace_id="9f3c"),
         _trace(trace_id="opponent", trainable=False),
@@ -1923,6 +1939,7 @@ def test_rollout_releases_every_session_verifiers_minted() -> None:
     assert events == [
         "start 9f3c group 1",
         "start opponent group 1",
+        "start a71b group 1",
         "start a71b group 1",
         "end 9f3c",
         "end opponent",

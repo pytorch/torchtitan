@@ -316,12 +316,12 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
             session_ids: list[str] = []
 
             def start_session(trace: vf.Trace) -> None:
-                # Verifiers calls this before each attempt's first model call. A retried agent
-                # run keeps its trace id, so its attempts share one session.
-                if trace.id in session_ids:
-                    return
+                # Verifiers calls this for each new trace. A retried agent that starts over gets a
+                # new trace under the same id: it keeps its session, and the session's policy
+                # versions and metrics start over.
+                if trace.id not in session_ids:
+                    session_ids.append(trace.id)
 
-                session_ids.append(trace.id)
                 self._generation_server.start_session(
                     session_id=trace.id, group_id=group_id, sampling=sampling
                 )
@@ -498,8 +498,11 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                 return RolloutStatus.ERROR
             return RolloutStatus.ERROR_INFRA
 
-        # The harness rejected the policy's response, and Verifiers doesn't grade such a trace:
-        # its reward of 0 is not a grade.
+        # The harness rejected the policy's response, and Verifiers doesn't grade such a trace.
+        # TODO: pass through the fixed reward an env sets for this stop, or for a timeout, in
+        #   Verifiers' `scoring.skip`. Today an error status carries no Verifiers reward, so that
+        #   value never trains and `Rubric.error_reward` is the only penalty. Needs a rule for
+        #   which of the two wins.
         if trace.is_format_violation:
             return RolloutStatus.ERROR_PARSE
 
@@ -665,8 +668,9 @@ def _padded_topk_logprobs(
     """A branch's top-k logprobs as ``[num_tokens, k]`` id and logprob arrays, padded with
     id 0 and logprob -inf, which the loss reads as outside the head.
 
-    Verifiers stores each token's sampler support flat: token i owns the next ``counts[i]``
-    entries (0 for tokens that weren't sampled).
+    Verifiers stores each token's sampler support flat (its top-k head, or its kept set with
+    top-k/top-p sampling): token i owns the next ``counts[i]`` entries (0 for tokens that
+    weren't sampled).
 
     Example (k = 3):
 
@@ -676,10 +680,9 @@ def _padded_topk_logprobs(
         -> ids      [[0, 0, 0],          [5, 8, 0],          [2, 4, 1]]
            logprobs [[-inf, -inf, -inf], [-0.1, -2.5, -inf], [-0.3, -0.9, -1.2]]
 
-    A sampled token can have fewer than k entries, even none: `renderers` drops every token
-    tied with the k-th, so the result doesn't depend on how the engine broke the tie. With
-    bf16 logits such ties are common. With top-k/top-p sampling, a token's entries are its
-    kept set instead (`support.replayed`).
+    A head can have fewer than k entries: `renderers` drops every token tied with the k-th, so
+    the result doesn't depend on how the engine broke the tie. With bf16 logits such ties are
+    common.
     """
     # `logprobs` is None when the engine returned the ids without their logprobs.
     num_rows = (

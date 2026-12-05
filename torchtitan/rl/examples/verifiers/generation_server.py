@@ -156,9 +156,11 @@ class GenerationServer(Configurable):
         self, *, session_id: str, group_id: int, sampling: SamplingConfig
     ) -> None:
         """Accept model calls for `session_id`, as calls of rollout group `group_id`. A call
-        whose temperature, top-k or top-p differ from `sampling` (an env's own) answers 422."""
+        whose temperature, top-k or top-p differ from `sampling` (an env's own) answers 422.
+        A repeat call for an open session starts its generation metadata over."""
         self.group_ids[session_id] = group_id
         self.sampling_by_session[session_id] = sampling
+        self.generation_metadata.pop(session_id, None)
 
     def end_session(self, *, session_id: str) -> VerifiersGenerationMetadata | None:
         """Refuse further calls for `session_id`, and return its generation metadata."""
@@ -346,8 +348,8 @@ class GenerationServer(Configurable):
                 )
             }
             if sampling.filters_vocab:
-                # The top-k rows are the kept sets (padded with -inf): `renderers` returns each
-                # token's kept set as its sampler support and checks that its logprobs sum to 1.
+                # The top-k rows are the kept sets (padded with -inf). The mask marks them as
+                # kept sets for `renderers` (`renderers.client._parse_replayed_support`).
                 logprobs_field["sampling_mask"] = _packed_sampling_mask(completion)
         else:
             logprobs = np.asarray(completion.token_logprobs, dtype=np.float32)
