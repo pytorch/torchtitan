@@ -23,7 +23,7 @@ from torch.distributed.elastic.utils.distributed import get_free_port
 from torch.distributed.fsdp import CPUOffloadPolicy, fully_shard
 from torch.testing._internal.two_tensor import TwoTensor
 
-from torchtitan.distributed.activation_quantization import Float8Blockwise1x128Quantizer
+from torchtitan.distributed.activation_quantization import Float8Blockwise128Quantizer
 from torchtitan.distributed.activation_remat import (
     ActivationRematConfig,
     BlockRematOverride,
@@ -41,7 +41,7 @@ from torchtitan.tools.utils import has_cuda_capability
 _DIM = 1024
 _NUM_TOKENS = 4096
 _NUM_LAYERS = 6
-_FP8_ALL = Float8Blockwise1x128Quantizer.Config(regions=["*"])
+_FP8_ALL = Float8Blockwise128Quantizer.Config(regions=["*"])
 
 
 class _Block(Module):

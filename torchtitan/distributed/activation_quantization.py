@@ -121,7 +121,7 @@ _compiled_dequantize_float8 = compile(_dequantize_float8, dynamic=True)
 
 
 @dataclass(frozen=True)
-class _Float8Blockwise1x128Storage(QuantizedStorage):
+class _Float8Blockwise128Storage(QuantizedStorage):
     numel: int
 
     def dequantize(self, parts: list[torch.Tensor]) -> torch.Tensor:
@@ -135,7 +135,7 @@ class _Float8Blockwise1x128Storage(QuantizedStorage):
         return out
 
 
-class Float8Blockwise1x128Quantizer(ActivationQuantizer):
+class Float8Blockwise128Quantizer(ActivationQuantizer):
     """``float8_e4m3fn`` with one float32 scale per 128 consecutive elements
     of a storage, about half the bytes of bf16. Kimi K2 stores the inputs of
     its MoE up-projections and SwiGLU in FP8 with one scale per 1x128 tile,
@@ -157,7 +157,7 @@ class Float8Blockwise1x128Quantizer(ActivationQuantizer):
             and not has_cuda_capability(8, 9)
         ):
             raise ValueError(
-                "Float8Blockwise1x128Quantizer needs SM89 or newer on NVIDIA "
+                "Float8Blockwise128Quantizer needs SM89 or newer on NVIDIA "
                 "GPUs: Triton has no float8_e4m3fn conversion before SM89."
             )
         super().__init__(config)
@@ -202,6 +202,6 @@ class Float8Blockwise1x128Quantizer(ActivationQuantizer):
         scales = torch.empty(num_blocks, dtype=torch.float32, device=flat.device)
         _compiled_quantize_float8(flat, data, scales)
         return (
-            _Float8Blockwise1x128Storage(dtype=tensor.dtype, numel=flat.numel()),
+            _Float8Blockwise128Storage(dtype=tensor.dtype, numel=flat.numel()),
             [data.view(torch.uint8).view(-1), scales.view(torch.uint8)],
         )
