@@ -391,6 +391,89 @@ class TestPackedVision(unittest.TestCase):
         self.assertEqual(spmd.get_local_type(result_TD), token_type)
         self.assertEqual(spmd.get_partition_spec(result_TD), token_spec)
 
+    def test_scatter_vision_embeds_many_spans_matches_loop(self) -> None:
+        torch.manual_seed(0)
+        seq_len, num_spans, span_len, dim = 128, 12, 4, 16
+        num_vision = num_spans * span_len
+        positions = [(0, i * 10 + 1, span_len) for i in range(num_spans)]
+        grad_out = torch.randn(seq_len, dim, dtype=torch.bfloat16)
+
+        inputs = torch.randn(seq_len, dim, dtype=torch.bfloat16, requires_grad=True)
+        vision = torch.randn(num_vision, dim, dtype=torch.float32, requires_grad=True)
+        actual = scatter_vision_embeds(
+            inputs, vision_embeds=vision, vision_positions=positions
+        )
+        actual.backward(grad_out)
+        actual_in_grad = inputs.grad
+        actual_vis_grad = vision.grad
+        assert actual_in_grad is not None and actual_vis_grad is not None
+
+        ref_in = inputs.detach().clone().requires_grad_(True)
+        ref_vis = vision.detach().clone().requires_grad_(True)
+        expected = ref_in.clone()
+        offset = 0
+        for _, start, length in positions:
+            expected[start : start + length] = ref_vis[offset : offset + length].to(
+                ref_in.dtype
+            )
+            offset += length
+        expected.backward(grad_out)
+        assert ref_in.grad is not None and ref_vis.grad is not None
+
+        self.assertTrue(torch.equal(actual, expected))
+        self.assertTrue(torch.equal(actual_in_grad, ref_in.grad))
+        self.assertTrue(torch.equal(actual_vis_grad, ref_vis.grad))
+
+        with self.assertRaises(ValueError):
+            scatter_vision_embeds(
+                inputs.detach(),
+                vision_embeds=torch.randn(num_vision - 1, dim, dtype=torch.bfloat16),
+                vision_positions=positions,
+            )
+
+    def test_scatter_vision_embeds_preserves_spmd_without_stamping_bank(self) -> None:
+        dp_axis = spmd.MeshAxis.of(2, 2)
+        tp_axis = spmd.MeshAxis.of(2, 1)
+        token_type = {dp_axis: spmd.V, tp_axis: spmd.R}
+        token_spec = spmd.PartitionSpec(dp_axis, None)
+        bank_type = {dp_axis: spmd.V, tp_axis: spmd.R}
+
+        with spmd.set_current_mesh(
+            {"dp": dp_axis, "tp": tp_axis}, local_axes=(dp_axis,)
+        ):
+            for positions in (
+                [(0, 0, 2), (0, 4, 2)],
+                [(0, 0, 2), (0, 4, 2), (0, 8, 2), (0, 12, 2)],
+            ):
+                num_vision = sum(length for _, _, length in positions)
+                inputs_TD = torch.zeros(16, 4, requires_grad=True)
+                vision_VD = torch.arange(num_vision * 4, dtype=torch.float32).view(
+                    num_vision, 4
+                )
+                spmd.assert_type(inputs_TD, token_type, token_spec)
+                spmd.assert_type(vision_VD, bank_type)
+
+                with typecheck(strict_mode="strict", local=False):
+                    result_TD = scatter_vision_embeds(
+                        inputs_TD, vision_embeds=vision_VD, vision_positions=positions
+                    )
+
+                self.assertEqual(spmd.get_local_type(result_TD), token_type)
+                self.assertEqual(spmd.get_partition_spec(result_TD), token_spec)
+                self.assertIsNone(spmd.get_partition_spec(vision_VD))
+
+            bad_inputs_TD = torch.zeros(16, 4, requires_grad=True)
+            bad_vision_VD = torch.arange(32, dtype=torch.float32).view(8, 4)
+            spmd.assert_type(bad_inputs_TD, token_type, token_spec)
+            spmd.assert_type(bad_vision_VD, {dp_axis: spmd.V, tp_axis: spmd.V})
+            with self.assertRaises(spmd.SpmdTypeError):
+                with typecheck(strict_mode="strict", local=False):
+                    scatter_vision_embeds(
+                        bad_inputs_TD,
+                        vision_embeds=bad_vision_VD,
+                        vision_positions=[(0, 0, 2), (0, 4, 2), (0, 8, 2), (0, 12, 2)],
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
