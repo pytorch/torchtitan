@@ -319,7 +319,7 @@ class QSAIndexer(Module):
 
     def _rotate(self, x_THK: torch.Tensor, positions_T: torch.Tensor) -> torch.Tensor:
         rotary_THR = x_THK[..., : self.rotary_dim]
-        rotary_THR, _ = self.rope(rotary_THR, rotary_THR, positions_T)
+        rotary_THR = cast(torch.Tensor, self.rope(rotary_THR, None, positions_T))
         return torch.cat((rotary_THR, x_THK[..., self.rotary_dim :]), -1)
 
     def forward(
@@ -344,7 +344,16 @@ class QSAIndexer(Module):
             metadata.tail_indices_TR,
         )
         num_blocks = block_indices_GR.shape[0]
-        pooled_GK = raw_key_TK[block_indices_GR].float().mean(1).to(raw_key_TK.dtype)
+
+        # Equivalent to raw_key_TK[block_indices_GR], but backward is faster.
+        # Inactive block slots all repeat one token; F.embedding's backward sums
+        # those repeats in parallel (~35x faster at 80% padding, T=16k, GB300).
+        pooled_GK = (
+            F.embedding(block_indices_GR, raw_key_TK)
+            .float()
+            .mean(1)
+            .to(raw_key_TK.dtype)
+        )
         key_GK = self._rotate(
             self.k_layernorm(pooled_GK).unsqueeze(1), positions[block_indices_GR[:, 0]]
         ).squeeze(1)
