@@ -43,7 +43,7 @@ from torchtitan.rl.generator.dispatcher import (
 )
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
-from torchtitan.rl.generator.types import EngineRequest, SamplingConfig
+from torchtitan.rl.generator.types import EngineRequest, RequestSampling, SamplingConfig
 from torchtitan.rl.generator.vllm.config import (
     MooncakeStoreKVOffloadConfig,
     SimpleCPUKVOffloadConfig,
@@ -370,17 +370,19 @@ def test_process_finished_requests_releases_dp_router_load():
 
 
 def test_build_sampling_params_matches_contract():
-    # seed and stop_token_ids are carried on the SamplingConfig (the rollouter
+    # seed and stop_token_ids are carried on the RequestSampling (the rollouter
     # offsets the seed per sample); _build_sampling_params just reads them.
     params = _build_sampling_params(
-        SamplingConfig(
+        RequestSampling(
             temperature=0.3,
             max_tokens=64,
-            seed=44,
             stop_token_ids=[99],
+            num_topk_logprobs=0,
+            seed=44,
         )
     )
     assert params.temperature == 0.3 and params.top_p == 1.0
+    assert params.top_k == 0  # vLLM's "no top-k"
     assert params.max_tokens == 64
     assert params.n == 1
     assert params.logprobs == 0
@@ -393,7 +395,13 @@ def test_build_sampling_params_matches_contract():
 
 def test_build_sampling_params_seed_defaults_to_none():
     params = _build_sampling_params(
-        SamplingConfig(temperature=0.8, max_tokens=8, stop_token_ids=[99])
+        RequestSampling(
+            temperature=0.8,
+            max_tokens=8,
+            stop_token_ids=[99],
+            num_topk_logprobs=0,
+            seed=None,
+        )
     )
     assert params.seed is None
 
@@ -402,7 +410,7 @@ def _engine_request(request_id: str, *, min_policy_version: int, group_id: int =
     request = EngineRequest(
         request_id=request_id,
         prompt=Prompt(token_ids=[1, 2]),
-        sampling=SamplingConfig(),
+        sampling=RequestSampling(stop_token_ids=[], num_topk_logprobs=0, seed=None),
         group_id=group_id,
         routing_session_id="group=3/rollout=0",
         arrival_time=1.5,
@@ -573,7 +581,9 @@ def test_admission_rejects_only_the_request_whose_image_does_not_decode():
 def test_admission_rejects_only_the_invalid_request():
     engine = _vllm_engine()
     invalid = _engine_request("invalid", min_policy_version=6)
-    invalid.sampling = SamplingConfig(max_tokens=0)
+    invalid.sampling = RequestSampling(
+        max_tokens=0, stop_token_ids=[], num_topk_logprobs=0, seed=None
+    )
     valid = _engine_request("valid", min_policy_version=6)
 
     rejected_requests = engine.add_requests([invalid, valid])
@@ -708,9 +718,18 @@ def test_reset_kv_cache_on_model_state_dict_load_controls_cache_reset(
     assert fake.reset_encoder_cache_calls == int(reset_kv_cache and serves_images)
 
 
-def test_sampling_config_rejects_top_p_below_one():
-    with pytest.raises(ValueError, match="top_p must be 1.0, got 0.95"):
+def test_sampling_config_needs_top_k_with_top_p_below_one():
+    # The trainer replays each token's kept set, which top_k bounds and the top-k rows hold.
+    with pytest.raises(ValueError, match="needs top_k"):
         SamplingConfig(top_p=0.95)
+    with pytest.raises(ValueError, match="must be 0 or >= top_k"):
+        RequestSampling(
+            top_p=0.95, top_k=64, stop_token_ids=[], num_topk_logprobs=32, seed=None
+        )
+    assert RequestSampling(
+        top_p=0.95, top_k=64, stop_token_ids=[], num_topk_logprobs=64, seed=None
+    ).filters_vocab
+    assert not SamplingConfig().filters_vocab
 
 
 # --- vLLM metric timing math (the `_prepare_generation_request_metrics` helper) ---

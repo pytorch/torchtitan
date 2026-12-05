@@ -172,7 +172,10 @@ def _initialize_dist_muon(
     optimizer._validate_plan_across_ranks()
     optimizer._redistribution_runtime = _BucketedRedistributionRuntime[
         _ParameterComputeLayout
-    ](tensor_device)
+    ](
+        tensor_device,
+        compute_device=optimizer._ns_device if tensor_device.type == "cpu" else None,
+    )
     optimizer._redistribution_runtime.reserve_buffers(
         optimizer._bucket_plans,
         local_tensor_spec=optimizer._local_tensor_spec,
@@ -218,6 +221,15 @@ class DistMuon(Optimizer):
     back.
     Momentum, parameters, gradients and redistribution buffers stay where they
     are, so this only changes anything when the parameters live on the host.
+
+    Host redistribution requires ProcessGroup support for asynchronous
+    all_to_all_single with up to two buckets in flight. Communication lookahead
+    can cross local-only buckets, independently of ``ns_device``.
+    With host storage and accelerator NS, two staging slots pipeline H2D -> NS
+    -> D2H. NS and accelerator scratch use the call-time compute stream. Pinned
+    host capacity persists for the optimizer lifetime; each slot reuses one
+    host buffer for input and output. Construction and checkpoint loading
+    reserve capacities, and each step releases accelerator scratch after use.
     """
 
     _specs: tuple[_BucketSpec, ...]
