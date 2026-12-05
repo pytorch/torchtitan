@@ -95,6 +95,7 @@ def test_ft_applies_ffn_lora_override_before_model_build(monkeypatch):
             config.parallelism,
             DistributedTopology(world_size=1),
             dump_folder=config.dump_folder,
+            process_group_options={},
         )
         engine.ft_manager = config.fault_tolerance.build()
         engine.garbage_collector = None
