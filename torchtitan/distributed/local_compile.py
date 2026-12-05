@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import torch
+import torch._inductor.config as inductor_config
 from torch.distributed._functional_collectives import AsyncCollectiveTensor
 
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
@@ -134,8 +135,24 @@ def local_compile(
                     "batch-invariant mode; remove it from local_compile.regions."
                 )
             if enabled:
+                region_kwargs = dict(compile_kwargs)
+                options = region_kwargs.get("options") or {}
+                if options.get("coordinate_descent_tuning") and (
+                    torch.are_deterministic_algorithms_enabled()
+                    # TORCHINDUCTOR_DETERMINISTIC=1 sets only Inductor's flag.
+                    or inductor_config.deterministic
+                    or batch_invariant_mode
+                ):
+                    # Deterministic mode would still apply the option's slow size-1 matmul
+                    # rewrite, and batch-invariant mode can't use configs picked by timing.
+                    # TODO: drop the deterministic case once Inductor's size-1 bmm/mm
+                    # rewrite (torch/_inductor/decomposition.py) respects that mode.
+                    region_kwargs["options"] = {
+                        **options,
+                        "coordinate_descent_tuning": False,
+                    }
                 fn = _wait_async_collective_inputs(
-                    config._compile(reference, fullgraph=True, **compile_kwargs)
+                    config._compile(reference, fullgraph=True, **region_kwargs)
                 )
             else:
                 fn = reference
