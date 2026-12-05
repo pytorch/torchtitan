@@ -56,9 +56,8 @@ class SplitLinear(Linear):
 
         projection [p0 | p1]    gates [g0 | g1]    forward [p0 g0 | p1 g1]
 
-    The interleave is a ``torch.cat`` copy. Callers that use the two parts
-    separately read ``projection`` and ``gates`` instead, as ``SplitInProjGDN``
-    and ``QSAAttention`` do.
+    The interleave is a ``torch.cat`` copy. A caller that uses the parts
+    separately calls ``projection`` and ``gates`` directly.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -774,8 +773,6 @@ class QSAAttention(Qwen35Attention):
                 positions=positions,
                 metadata=attention_metadata,
             )
-        # Read query and gate straight from SplitLinear's two GEMMs to skip
-        # the interleaved cat copy and immediate chunk split.
         wq = cast(SplitLinear, self.wq)
         query_THK = local_head_split(wq.projection(x_TD), self.head_dim, cp_shard_dim=0)
         gate_THV = local_head_split(wq.gates(x_TD), self.head_dim, cp_shard_dim=0)
