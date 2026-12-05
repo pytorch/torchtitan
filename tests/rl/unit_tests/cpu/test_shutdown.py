@@ -151,11 +151,15 @@ def _make_stub_rl_trainer(tmp_path):
                 get_stop_token_ids=lambda: []
             )
         )
-        # __init__ reads generator.sampling (a dataclass, for asdict) and
-        # generator.debug.seed; resolve_overrides is stubbed below.
+        # __init__ reads generator.sampling (a dataclass, for asdict),
+        # generator.debug.seed and generator.return_routed_experts; resolve_overrides
+        # is stubbed below.
         trainer = SimpleNamespace(model=None)
         generator = SimpleNamespace(
-            model=None, sampling=SamplingConfig(), debug=SimpleNamespace(seed=None)
+            model=None,
+            sampling=SamplingConfig(),
+            debug=SimpleNamespace(seed=None),
+            return_routed_experts=False,
         )
         override = OverrideConfig()
         rollouter = SimpleNamespace(build=_StubRollouter)
