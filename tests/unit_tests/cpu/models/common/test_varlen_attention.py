@@ -12,8 +12,6 @@ import importlib
 import unittest
 from contextlib import nullcontext
 from dataclasses import replace
-from types import SimpleNamespace
-from typing import cast
 from unittest.mock import patch
 
 import pytest
@@ -39,7 +37,6 @@ from torchtitan.models.common.attention.cp_attention import (
     UlyssesSlidingWindowVarlenInnerAttention,
     UlyssesVarlenInnerAttention,
 )
-from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.rope import ComplexRoPE
 
@@ -112,9 +109,9 @@ def test_decoder_shares_metadata_by_backend():
         "create_varlen_metadata_for_document",
         wraps=create_varlen_metadata_for_document,
     ) as build_metadata:
-        metadata = Decoder._get_attention_metadata(
-            cast(Decoder, SimpleNamespace(config=config)), torch.arange(8)
-        )
+        with torch.device("meta"):
+            model = config.build()
+        metadata = model._get_attention_metadata(torch.arange(8))
     assert build_metadata.call_count == 2
     assert set(metadata) == {VarlenInnerAttention, SlidingWindowVarlenInnerAttention}
     for backend, window_size in (
