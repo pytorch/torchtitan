@@ -17,6 +17,7 @@ from typing import cast
 
 import spmd_types as spmd
 import torch
+import torch.nn.functional as F
 
 from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.config.parallelism import ParallelismConfig
@@ -257,13 +258,23 @@ def gather_vision_embeds(
     if vision_bank_VD.shape[0] == 0:
         return inputs_TD
     vision_bank_VD = vision_bank_VD.to(inputs_TD.dtype)
-    is_vision_T1 = (vision_bank_indices_T >= 0).unsqueeze(-1)
-    gathered_TD = vision_bank_VD[vision_bank_indices_T.clamp(min=0)]
-    # The vision bank is DP-local, so global propagation through where omits
-    # DP from the token PartitionSpec. Validate locally, then restore the exact
-    # token layout at the fusion boundary.
+    is_vision_T = vision_bank_indices_T >= 0
+    # The vision bank is DP-local, so global propagation through F.embedding and
+    # where omits DP from the token PartitionSpec. Validate locally, then
+    # restore the exact token layout at the fusion boundary.
     with spmd.local():
-        fused_TD = torch.where(is_vision_T1, gathered_TD, inputs_TD)
+        # Equivalent to vision_bank_VD[vision_bank_indices_T.clamp(min=0)], but backward
+        # is faster and sums in fp32. Text tokens (index -1) read row t % V, so no one
+        # row collects all of them; the where below drops their values.
+        row_ids_T = (
+            torch.arange(
+                vision_bank_indices_T.shape[0], device=vision_bank_indices_T.device
+            )
+            % vision_bank_VD.shape[0]
+        )
+        gather_indices_T = torch.where(is_vision_T, vision_bank_indices_T, row_ids_T)
+        gathered_TD = F.embedding(gather_indices_T, vision_bank_VD)
+        fused_TD = torch.where(is_vision_T.unsqueeze(-1), gathered_TD, inputs_TD)
     if spmd.is_type_checking():
         spmd.assert_type_like(fused_TD, inputs_TD)
     return fused_TD
