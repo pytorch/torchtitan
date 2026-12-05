@@ -100,7 +100,7 @@ class GenerationServer(Configurable):
         # Each session's run sampling, which its calls must keep: see `start_session`.
         self.sampling_by_session: dict[str, SamplingConfig] = {}
         # How many times each open session started: a retried agent starts it again.
-        self.session_starts: dict[str, int] = {}
+        self.session_start_counts: dict[str, int] = {}
 
     @property
     def port(self) -> int:
@@ -153,7 +153,7 @@ class GenerationServer(Configurable):
         self.generation_metadata.clear()
         self.group_ids.clear()
         self.sampling_by_session.clear()
-        self.session_starts.clear()
+        self.session_start_counts.clear()
 
     def start_session(
         self, *, session_id: str, group_id: int, sampling: SamplingConfig
@@ -163,14 +163,16 @@ class GenerationServer(Configurable):
         A repeat call for an open session starts its generation metadata over."""
         self.group_ids[session_id] = group_id
         self.sampling_by_session[session_id] = sampling
-        self.session_starts[session_id] = self.session_starts.get(session_id, 0) + 1
+        self.session_start_counts[session_id] = (
+            self.session_start_counts.get(session_id, 0) + 1
+        )
         self.generation_metadata.pop(session_id, None)
 
     def end_session(self, *, session_id: str) -> VerifiersGenerationMetadata | None:
         """Refuse further calls for `session_id`, and return its generation metadata."""
         self.group_ids.pop(session_id, None)
         self.sampling_by_session.pop(session_id, None)
-        self.session_starts.pop(session_id, None)
+        self.session_start_counts.pop(session_id, None)
         self.request_counts.pop(session_id, None)
         return self.generation_metadata.pop(session_id, None)
 
@@ -273,7 +275,7 @@ class GenerationServer(Configurable):
             )
 
         # ======== Generate ========
-        session_start = self.session_starts[session_id]
+        session_start_count = self.session_start_counts[session_id]
         request_index = self.request_counts.get(session_id, 0)
         self.request_counts[session_id] = request_index + 1
         request_id = f"{session_id}/request={request_index}"
@@ -322,7 +324,7 @@ class GenerationServer(Configurable):
         # The session may have ended or restarted during `generate_fn`: Verifiers stopped waiting
         # for this call, so its tokens are not in the rollout. Skip its metadata (see the TODO in
         # `VerifiersRolloutWorker._run_single_rollout`).
-        if self.session_starts.get(session_id) == session_start:
+        if self.session_start_counts.get(session_id) == session_start_count:
             previous = self.generation_metadata.get(session_id)
             self.generation_metadata[session_id] = VerifiersGenerationMetadata(
                 min_policy_version=(

@@ -1086,6 +1086,7 @@ def test_generation_server_refuses_a_session_with_no_group() -> None:
 @pytest.mark.parametrize(
     "stop_session, expected_request_counts",
     [("end", {}), ("restart", {"s1": 1})],
+    ids=["end", "restart"],
 )
 def test_a_call_that_ends_after_its_session_stopped_leaves_no_metadata(
     stop_session: str, expected_request_counts: dict[str, int]
