@@ -341,12 +341,13 @@ class _PinnedBufferPool:
 class ActivationStore:
     """Activation store for the transformer blocks of one model part.
 
-    Installed by ``ActivationRematConfig.apply`` when the policy offloads
-    anything; the forward hooks it registers keep it alive. Registers forward hooks on the model part and, at its
-    first forward, on every transformer block under it that ``apply``
-    checkpointed: the decoder blocks, and those of any encoder within it.
-    Each block's forward runs under this store's saved-tensor hooks, and
-    the block's remat policy chooses what goes to CPU.
+    Installed by ``ActivationRematConfig.apply`` when the policy offloads or
+    quantizes anything; the forward hooks it registers keep it alive.
+    Registers forward hooks on the model part and, at its first forward, on
+    every transformer block under it that ``apply`` checkpointed: the decoder
+    blocks, and those of any encoder within it. Each block's forward runs
+    under this store's saved-tensor hooks, and the block's remat policy
+    chooses where and in what format each retained tensor is kept.
 
     Groups chain in the order blocks run, not by FQN: each block's forward
     frees the previous block's group and installs its reload trigger. An
