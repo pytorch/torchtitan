@@ -4,6 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
+
 import pytest
 import torch
 
@@ -58,6 +60,36 @@ def test_dapo_loss_matches_vllm_tempered_logprobs_bitwise() -> None:
     )
 
     assert metrics["bit_wise/logprob_diff/max"] == 0
+
+
+def test_policy_gradient_logprob_gap_metrics() -> None:
+    # Two equal logits: every trainer logprob is log(0.5).
+    logits = torch.zeros(5, 2)
+    trainer_logprob = torch.log(torch.tensor(0.5))
+    # log p - log q per token. The last token is outside the loss mask.
+    log_ratios = torch.tensor([0.0, 0.5, -1.0, 2.0, 5.0])
+
+    _, metrics = GRPOLoss.Config().build()(
+        logits=logits,
+        labels=torch.zeros(5, dtype=torch.long),
+        global_loss_token_counts=torch.tensor(4),
+        generator_logprobs=trainer_logprob - log_ratios,
+        temperature=torch.ones(5),
+        advantages=torch.ones(5),
+        loss_mask=torch.tensor([True, True, True, True, False]),
+    )
+
+    kl_k3 = [math.exp(r) - 1 - r for r in (0.0, 0.5, -1.0, 2.0)]
+    torch.testing.assert_close(
+        metrics["bit_wise/logprob_diff_abs/mean"], torch.tensor(3.5 / 4)
+    )
+    torch.testing.assert_close(
+        metrics["bit_wise/kl_k3/mean"], torch.tensor(sum(kl_k3) / 4)
+    )
+    # |-1.0| and |2.0| exceed log(2).
+    torch.testing.assert_close(
+        metrics["bit_wise/ratio_beyond_2x/mean"], torch.tensor(2 / 4)
+    )
 
 
 def _weight_on_score(loss, *, trainer_logprobs, generator_logprobs, advantages):
