@@ -4,413 +4,287 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""SWE-rebench V2.1 tasks, built on prime-envs' SWE-rebench V2 task.
+"""SWE-rebench V2.1 tasks: Verifiers' Harbor task, plus partial credit and a project split.
 
-Each task directory of the V2.1 Harbor dataset holds one GitHub issue: the
-task's Docker image, the issue text, the test command, a held-out test patch,
-the FAIL_TO_PASS and PASS_TO_PASS test names, the gold patch and the task's
-grader (``tests/grade.py``, V2.1's log parser and test-name matching for the
-task's test framework). This module turns each directory into a
-``SWERebenchV21Task``, a subclass of prime-envs' ``SWERebenchV2Task``. At
-scoring time prime-envs restores the files the test patch touches to the base
-commit and applies the test patch; the task runs the test command the way
-V2.1's ``tests/test.sh`` does; the env-server worker then runs the task's
-grader on the log outside the container, so the agent cannot alter it.
+V2.1 is a Harbor dataset with one directory per GitHub issue:
 
-Verifiers' env-server workers are spawned processes that import the taskset by
-module name, and the bridge keeps torch out of them, so the taskset lives in
-this torch-free module rather than in the recipe.
+    task directory                                  used for
+    task.toml       image, workdir, language,       the sandbox; `load` filters on the
+                    repo, quality flags               language, flags and project
+    instruction.md  the issue                       the prompt
+    tests/          test.sh, test.patch,            grading: copied to /tests after the agent
+                    config.json, grade.py             stops, then `bash /tests/test.sh`
+    solution/       solve.sh, gold.patch            `validate` only (the gold check)
+
+Each rollout worker imports this module through its taskset alias
+(`register_local_taskset_alias`).
 """
 
-import asyncio
 import hashlib
 import json
-import re
-import shlex
-import sys
-import tempfile
 import tomllib
 from collections.abc import Iterator
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 import verifiers.v1 as vf
-from pydantic import Field
-from swerebench_v2.taskset import (
-    ENV,
-    SOLVER_SYSTEM_PROMPT,
-    SWERebenchV2Data,
-    SWERebenchV2Task,
-)
-from verifiers.v1 import capture_patch
-from verifiers.v1.tasksets.harbor import HarborConfig
-from verifiers.v1.tasksets.harbor.taskset import dataset_dir as harbor_dataset_dir
-from verifiers.v1.utils.git import resolve_head
+from verifiers.v1.tasksets.harbor import HarborConfig, HarborTask
+from verifiers.v1.tasksets.harbor.taskset import dataset_dir, parse_task
 
+# TODO: move to v1.1.0 (revision 4), which adds 7,935 Python tasks from the first SWE-rebench.
+#   Gold-check the new tasks first (`vf-validate --only-gold`, see the README).
 DATASET = (
     "ibragim-badertdinov/swe-rebench-v2.1-rl"
     "@sha256:0dcba0d99e8c2bc7f1a8aefdd2e3cf8f5aae2387659d6390a06446ed5f3612b3"
 )
-"""The SWE-rebench V2.1 RL Harbor dataset, pinned to its revision 3: 13,337 tasks
-in 20 languages, 3,990 of them Python.
-TODO: move to v1.1.0 (revision 4, which adds 7,935 Python tasks from the first
-SWE-rebench) after gold-checking it."""
+"""The SWE-rebench V2.1 RL Harbor dataset, pinned to revision 3: 13,337 tasks in 20 languages."""
+
+SYSTEM_PROMPT = """\
+Fix the issue in the repository checked out in your working directory.
+Do not look for the issue's real fix: not in the upstream repository, its forks, pull requests,
+commits or release notes, and not in other branches, tags or remotes of this repository.
+"""
+"""The PR this task came from is public, so the prompt asks the agent not to look it up. It is
+only a request: the sandbox may still reach the internet."""
 
 ANSWER_KEY_DIR = "/swebench_matterhorn"
-"""Some task images ship the reference solution here; setup deletes it."""
+"""Some task images ship the task's reference solution here; setup deletes it."""
 
 BASE_COMMIT_KEY = "swe_rebench_base_commit"
-"""`trace.info` key for the repository commit the agent started from."""
+"""`trace.info` key of the commit the agent started from. V2.1 tasks don't record it."""
+
+REPORT_PATH = "/logs/verifier/report.json"
+"""Where V2.1's `tests/test.sh` writes its grader's report: one pass/fail per expected test."""
+
+MAX_REPORT_BYTES = 64 * 1024 * 1024
+"""Size limit of the report read from the sandbox. V2.1's longest list of expected tests is
+19 MB."""
 
 _VALIDATION_PROJECT_FRACTION = 0.1
-"""Fraction of the projects held out for `partition="validation"`, rounded, at
-least one."""
+"""Share of the projects held out for `partition="validation"`."""
 
 _EXCLUDED_QUALITY_FLAGS = frozenset({"weak_f2p"})
-"""Tasks with any of these V2.1 `quality_flags` are skipped. `weak_f2p` marks tasks
-whose FAIL_TO_PASS tests barely check the fix."""
-
-# V2.1's tests/test.sh exports the task's test environment variables, if any,
-# then reads the test command from this heredoc.
-_TEST_COMMAND = re.compile(
-    r"^((?:export \w+=[^\n]*\n)*)IFS= read -r -d '' HARBOR_TEST_CMD "
-    r"<<'HARBOR_TEST_CMD_EOF'\n(.*?)\nHARBOR_TEST_CMD_EOF\n",
-    re.DOTALL | re.MULTILINE,
-)
-
-# How V2.1's tests/test.sh runs the test command: in a login shell, whose PATH
-# is the image's own rather than prime-envs' fixed one, with an 1800 s limit.
-_RUN_TEST_COMMAND = "bash -lc 'timeout -k 10 1800 bash -lc \"$HARBOR_TEST_CMD\"'"
-
-# prime-envs' test script prints these around the test command's output.
-_TEST_OUTPUT_START = "SWEREBENCH_V2_TEST_OUTPUT_START"
-_TEST_OUTPUT_END = "SWEREBENCH_V2_TEST_OUTPUT_END"
+"""Tasks with any of these V2.1 `quality_flags` are skipped. `weak_f2p`: the FAIL_TO_PASS tests
+barely check the fix."""
 
 
-class SWERebenchV21Data(SWERebenchV2Data):
-    grader_source: str
-    """The task's tests/grade.py."""
+class SWERebenchV21TasksetConfig(HarborConfig):
+    dataset: str = DATASET
+    """Harbor Hub id of the task directories, downloaded into `~/.cache/harbor` on first use."""
 
-    container_env: dict[str, str] = Field(default_factory=dict)
-    """task.toml's environment variables for the task container, e.g. Java options."""
+    dataset_dir: Path | None = None
+    """A local copy of the task directories; when set, `dataset` is not downloaded. Each rollout
+    worker reads a task's `tests/` from here, so workers on other hosts need the same path."""
 
+    partition: Literal["train", "validation"] = "train"
+    """Which side of the project split to load (`is_validation_project`)."""
 
-def strip_script_markers(test_output: str) -> str:
-    """The test command's output, without the lines prime-envs' script adds around
-    it; the same log V2.1's tests/test.sh grades."""
-    region = test_output.split(_TEST_OUTPUT_START + "\n", 1)[-1]
-    return region.rsplit(_TEST_OUTPUT_END + "\n", 1)[0]
+    languages: list[str] | None = None
+    """Keep only tasks in these languages (task.toml's `language`, e.g. "python", "go", "ts").
+    None keeps all 20."""
 
-
-async def run_grader(
-    grader_source: str,
-    *,
-    fail_to_pass: list[str],
-    pass_to_pass: list[str],
-    test_log: str,
-) -> dict:
-    """Run a task's grader on a test log, as V2.1's tests/test.sh does, and return
-    its report: `resolved`, `parsed_counts`, and `fail_to_pass` and `pass_to_pass`
-    mapping each expected test name to whether it passed.
-
-    What is specific to SWE-rebench V2.1: each task ships tests/grade.py, a
-    standalone script that SWE-rebench-V2's lib/harbor_tasks generates for the
-    task's log parser (there are 32 parsers). Its command line is
-    ``grade.py CONFIG LOG REPORT``: CONFIG is a JSON file with the FAIL_TO_PASS and
-    PASS_TO_PASS lists, LOG the test command's output, and REPORT where it writes
-    the report above. It exits 0 when the task is resolved, else 1. It imports only
-    the standard library, so V2.1 runs it with ``-I -S`` (no environment variables,
-    user or site packages), and so does this function. The script takes file
-    paths, so the inputs go to a temporary directory, one per call.
-    """
-    with tempfile.TemporaryDirectory() as directory:
-        root = Path(directory)
-        (root / "grade.py").write_text(grader_source)
-        (root / "config.json").write_text(
-            json.dumps({"FAIL_TO_PASS": fail_to_pass, "PASS_TO_PASS": pass_to_pass})
-        )
-        (root / "test_output.log").write_bytes(test_log.encode(errors="replace"))
-        report_path = root / "report.json"
-        # Its own process: the grader is code from the dataset, and the scoring
-        # timeout must be able to stop a parser stuck on a large log.
-        process = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-I",
-            "-S",
-            str(root / "grade.py"),
-            str(root / "config.json"),
-            str(root / "test_output.log"),
-            str(report_path),
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            _, stderr = await process.communicate()
-        finally:
-            # Scoring timed out or was cancelled: stop the grader with it.
-            if process.returncode is None:
-                process.kill()
-                await process.wait()
-        # The grader exits 1 both for an unresolved task and on a crash; only a
-        # finished grade writes the report.
-        if not report_path.exists():
-            raise RuntimeError(
-                f"the task's grader failed (exit {process.returncode}): "
-                f"{stderr.decode(errors='replace')[-500:]}"
-            )
-        return json.loads(report_path.read_text())
+    resources: vf.TaskResources | None = None
+    """CPU cores and GB of memory and disk per sandbox, the same for every task. None keeps
+    task.toml's request: 6 CPUs, 24 GB of memory and 32 GB of disk on every V2.1 task."""
 
 
-def pass_fraction(passed: dict[str, bool]) -> float:
-    """Fraction of a grader report's tests that passed; 1.0 when there are none,
-    which only happens for PASS_TO_PASS: `read_task_directory` rejects a task
-    without FAIL_TO_PASS tests."""
-    return sum(passed.values()) / len(passed) if passed else 1.0
+class SWERebenchV21Task(HarborTask):
+    """Verifiers' Harbor task, with V2.1's partial-credit reward.
 
+        setup     delete the reference solution some images ship; record the repository's commit
+        agent     edits the repository in the sandbox
+        scoring   copy the task's `tests/` to an empty /tests, point git back at the recorded
+                  commit, run V2.1's own `test.sh` (Harbor), read its report
 
-class SWERebenchV21Task(SWERebenchV2Task, vf.Task[SWERebenchV21Data]):
-    """prime-envs' SWE-rebench V2 task, adapted to V2.1 task directories.
-
-    V2.1 tasks carry no base commit, which prime-envs needs to restore the test
-    patch's files before applying it and to diff the agent's changes. The image's
-    HEAD is that commit, so setup records it before the agent can move HEAD.
-    Setup also deletes the answer key some images ship. Scoring grades with the
-    task's own V2.1 grader instead of prime-envs' parsers, gives partial credit
-    instead of prime-envs' binary reward, and records the FAIL_TO_PASS and
-    PASS_TO_PASS pass fractions as metrics. The second base binds the data type;
-    prime-envs' base binds its own.
+    `test.sh` restores the test files, applies the held-out test patch, runs the test command
+    and grades its log with the task's `grade.py`: the same script `harbor run` grades with.
     """
 
     @property
     def key(self) -> str:
-        # Identify the task by its V2.1 name (e.g. aio-libs__aiohttp-7889) on traces
-        # and in rollout logs. The default hashes all task data, so it would change
-        # with the task's position after filtering (idx) or with `resources`.
-        return self.data.name
+        # The V2.1 task name, e.g. ibragim-badertdinov/aio-libs__aiohttp-7889, on traces and in
+        # rollout logs. The default is a hash of the task data, which changes with `resources`.
+        return str(self.data.name)
 
-    def runtime_env(self) -> dict[str, str]:
-        # Verifiers adds these to every process in the task container, the agent's
-        # included, as Harbor does with task.toml's environment variables.
-        return dict(self.data.container_env)
+    async def setup(
+        self,
+        trace: vf.Trace,
+        runtime: vf.Runtime,
+        deployment: vf.Deployment | None = None,
+    ) -> None:
+        await super().setup(runtime, deployment)
 
-    async def setup(self, trace: vf.Trace, runtime: vf.Runtime) -> None:
         removed = await runtime.run(
             [
                 "sh",
                 "-c",
                 f"if [ -e {ANSWER_KEY_DIR} ]; then rm -rf {ANSWER_KEY_DIR} && echo removed; fi",
             ],
-            ENV,
+            {},
         )
         if removed.exit_code != 0:
             raise RuntimeError(
-                f"cannot remove {ANSWER_KEY_DIR}: {(removed.stderr or removed.stdout)[-500:]}"
+                f"{self.data.name}: cannot remove {ANSWER_KEY_DIR}: "
+                f"{(removed.stderr or removed.stdout)[-500:]}"
             )
         trace.record_metrics({"answer_key_present": float("removed" in removed.stdout)})
-        trace.info[BASE_COMMIT_KEY] = await self._read_head(runtime)
-        await super().setup(runtime)
 
-    async def finalize(self, trace: vf.Trace, runtime: vf.Runtime) -> None:
-        # prime-envs diffs against the task data's base commit, which V2.1 tasks
-        # lack; without it Verifiers diffs against HEAD and misses commits the agent
-        # made. Runs before scoring restores the test files, so the patch keeps the
-        # agent's test edits.
-        await capture_patch(
-            trace, runtime, base_commit=trace.info[BASE_COMMIT_KEY], env=ENV
-        )
+        base_commit = await vf.resolve_head(runtime)
+        if not base_commit:
+            raise RuntimeError(
+                f"{self.data.name}: no git commit in {self.data.workdir}"
+            )
 
-    # Same name as prime-envs' reward, so it replaces that reward instead of adding a
-    # second one.
-    @vf.reward(weight=1.0)
-    async def solved(self, runtime: vf.Runtime, trace: vf.Trace) -> float:
-        """f2p * (0.5 + 0.5 * p2p), where f2p and p2p are the pass fractions of the
-        FAIL_TO_PASS and PASS_TO_PASS tests: a partial fix earns partial credit, and
-        each broken PASS_TO_PASS test lowers the reward; breaking all of them halves
-        it. Validation scores the same way, so its reward is not V2.1's resolve rate
-        (every test passes); `resolved` on the trace records that."""
-        metrics = await self._grade(runtime, base_commit=trace.info[BASE_COMMIT_KEY])
-        trace.record_metrics(metrics)
-        return metrics["fail_to_pass_fraction"] * (
-            0.5 + 0.5 * metrics["pass_to_pass_fraction"]
-        )
+        # Kept on the host, where the agent can't change it.
+        trace.info[BASE_COMMIT_KEY] = base_commit
 
-    async def validate(self, runtime: vf.Runtime) -> bool:
-        # Verifiers calls this with the runtime only, right after setup, so HEAD is
-        # still the base commit.
-        base_commit = await self._read_head(runtime)
-        await self.apply_gold_patch(runtime)
-        metrics = await self._grade(runtime, base_commit=base_commit)
-        return metrics["resolved"] == 1.0
+    # TODO: delete this override once Verifiers extracts its archive of `tests/` with
+    #   `tar --no-same-owner`, as it does for `environment/`. The archive keeps the host's file
+    #   owners, so extracting it fails in a rootless container that doesn't map them ("Cannot
+    #   change ownership"). `run_verifier` must then delete REPORT_PATH itself.
+    async def stage_tests(self, runtime: vf.Runtime, wipe: bool = False) -> None:
+        """Copy the task's `tests/` to an empty /tests, and delete /logs/verifier.
 
-    async def _read_head(self, runtime: vf.Runtime) -> str:
-        head = await resolve_head(runtime, ENV)
-        # An empty base makes prime-envs skip restoring the test files, so the
-        # agent's edits to them would survive grading.
-        if not head:
-            raise RuntimeError(f"cannot read the base commit of {self.data.name}")
-        return head
+        `test.sh` stops before grading when the test patch doesn't apply. A report already in
+        /logs/verifier, e.g. one the agent wrote, would then be read as this rollout's grade.
+        """
+        cleared = await runtime.run(["rm", "-rf", "/tests", "/logs/verifier"], {})
+        if cleared.exit_code != 0:
+            raise vf.TaskError(
+                f"{self.data.name}: cannot clear /tests and /logs/verifier: "
+                f"{(cleared.stderr or cleared.stdout)[-500:]}"
+            )
 
-    async def _grade(
-        self, runtime: vf.Runtime, *, base_commit: str
+        for path in sorted((Path(self.data.task_dir) / "tests").iterdir()):
+            await runtime.write(f"/tests/{path.name}", path.read_bytes())
+
+    async def run_verifier(
+        self, runtime: vf.Runtime, trace: vf.Trace
     ) -> dict[str, float]:
-        """Grade the current tree: restore the test patch's files to `base_commit`,
-        apply the test patch, run the tests, and return `resolved`, the FAIL_TO_PASS
-        and PASS_TO_PASS pass fractions and the number of parsed tests."""
-        # prime-envs reads the base commit from the task data. It returns an empty
-        # log when the test patch does not apply, which grades as unresolved.
-        test_output = await self.with_data(base_commit=base_commit).run_tests(runtime)
-        report = await run_grader(
-            self.data.grader_source,
-            fail_to_pass=self.data.fail_to_pass,
-            pass_to_pass=self.data.pass_to_pass,
-            test_log=strip_script_markers(test_output),
+        """Run V2.1's `tests/test.sh` and turn its report into a partial-credit reward.
+
+            reward = f2p * (0.5 + 0.5 * p2p)
+            f2p, p2p: share of the FAIL_TO_PASS, PASS_TO_PASS tests that pass
+
+            f2p   p2p   reward
+            1.0   1.0   1.0     resolved, as V2.1 defines it
+            1.0   0.5   0.75    fixed, but half of the tests that passed before now fail
+            0.5   1.0   0.5     half fixed
+            0.0   any   0.0     nothing fixed
+            no report   0.0     `test.sh` stopped before grading, e.g. the test patch didn't apply
+
+        A task without PASS_TO_PASS tests has p2p = 1.0. The trace also gets `resolved`, both
+        shares and `graded` (whether there is a report) as metrics.
+        """
+        # `test.sh` restores the test files from git's index, which follows the agent's `git add`
+        # and commits. Point git back at the commit the agent started from, so the test files
+        # come from that commit. The agent's other edits stay in the working tree.
+        base_commit = trace.info[BASE_COMMIT_KEY]
+        reset = await runtime.run(["git", "reset", "-q", base_commit], {})
+        if reset.exit_code != 0:
+            raise vf.TaskError(
+                f"{self.data.name}: cannot reset git to {base_commit}: "
+                f"{(reset.stderr or reset.stdout)[-500:]}"
+            )
+
+        # Harbor's 0/1 reward is the report's `resolved`. The call raises if `test.sh` never ran.
+        await super().run_verifier(runtime, trace)
+
+        if (await runtime.run(["test", "-f", REPORT_PATH], {})).exit_code != 0:
+            trace.record_metrics({"graded": 0.0, "resolved": 0.0})
+            return {self.config.reward_key: 0.0}
+
+        report = json.loads(await runtime.read(REPORT_PATH, max_bytes=MAX_REPORT_BYTES))
+        # One entry per expected test: whether it passed.
+        fail_to_pass: dict[str, bool] = report["fail_to_pass"]
+        pass_to_pass: dict[str, bool] = report["pass_to_pass"]
+        fail_to_pass_fraction = (
+            sum(fail_to_pass.values()) / len(fail_to_pass) if fail_to_pass else 0.0
+        )
+        pass_to_pass_fraction = (
+            sum(pass_to_pass.values()) / len(pass_to_pass) if pass_to_pass else 1.0
+        )
+
+        trace.record_metrics(
+            {
+                "graded": 1.0,
+                "resolved": float(report["resolved"]),
+                "fail_to_pass_fraction": fail_to_pass_fraction,
+                "pass_to_pass_fraction": pass_to_pass_fraction,
+            }
         )
         return {
-            "resolved": float(report["resolved"]),
-            "fail_to_pass_fraction": pass_fraction(report["fail_to_pass"]),
-            "pass_to_pass_fraction": pass_fraction(report["pass_to_pass"]),
-            "parsed_tests": float(sum(report["parsed_counts"].values())),
+            self.config.reward_key: fail_to_pass_fraction
+            * (0.5 + 0.5 * pass_to_pass_fraction)
         }
 
+    async def validate(self, trace: vf.Trace, runtime: vf.Runtime) -> bool:
+        """Gold check for `vf-validate --only-gold`: apply V2.1's own solution, then grade it."""
+        for path in sorted((Path(self.data.task_dir) / "solution").iterdir()):
+            await runtime.write(f"/solution/{path.name}", path.read_bytes())
 
-@dataclass(frozen=True, slots=True)
-class TaskDirectory:
-    """One V2.1 task directory: the task data plus the repository, language and
-    quality flags the taskset filters on."""
+        applied = await runtime.run(["bash", "/solution/solve.sh"], {})
+        if applied.exit_code != 0:
+            raise RuntimeError(
+                f"{self.data.name}: solution/solve.sh failed (exit {applied.exit_code}): "
+                f"{(applied.stderr or applied.stdout)[-500:]}"
+            )
 
-    repo: str
-    language: str
-    quality_flags: list[str]
-    data: SWERebenchV21Data
-
-
-def read_task_directory(
-    task_dir: Path, *, resources: vf.TaskResources
-) -> TaskDirectory:
-    """Read one V2.1 Harbor task directory."""
-    task_toml = tomllib.loads((task_dir / "task.toml").read_text())
-    metadata = task_toml["metadata"]
-    environment = task_toml["environment"]
-    match = _TEST_COMMAND.search((task_dir / "tests" / "test.sh").read_text())
-    if match is None:
-        raise ValueError(
-            f"{task_dir.name}: tests/test.sh has no HARBOR_TEST_CMD heredoc"
-        )
-    test_env_exports, test_command = match.group(1).splitlines(), match.group(2)
-    tests = json.loads((task_dir / "tests" / "config.json").read_text())
-    # Every rollout would pass an empty FAIL_TO_PASS list, so the reward would not
-    # check the fix. No task of V2.1's revisions 3 and 4 has one.
-    if not tests["FAIL_TO_PASS"]:
-        raise ValueError(
-            f"{task_dir.name}: tests/config.json has no FAIL_TO_PASS tests"
-        )
-    return TaskDirectory(
-        repo=metadata["repo"],
-        language=metadata["language"],
-        quality_flags=list(metadata.get("quality_flags", [])),
-        data=SWERebenchV21Data(
-            name=task_dir.name,
-            prompt=(task_dir / "instruction.md").read_text(),
-            system_prompt=SOLVER_SYSTEM_PROMPT,
-            image=environment["docker_image"],
-            workdir=environment["workdir"],
-            resources=resources,
-            # prime-envs runs each line of test_cmd in its test script.
-            install_config={
-                "test_cmd": [
-                    *test_env_exports,
-                    f"export HARBOR_TEST_CMD={shlex.quote(test_command)}",
-                    _RUN_TEST_COMMAND,
-                ],
-                "log_parser": metadata["log_parser"],
-            },
-            # Read the patches as bytes: read_text() turns "\r\n" into "\n", and a
-            # patch to a file with CRLF line endings then no longer applies.
-            test_patch=(task_dir / "tests" / "test.patch").read_bytes().decode(),
-            gold_patch=(task_dir / "solution" / "gold.patch").read_bytes().decode(),
-            fail_to_pass=tests["FAIL_TO_PASS"],
-            pass_to_pass=tests["PASS_TO_PASS"],
-            grader_source=(task_dir / "tests" / "grade.py").read_text(),
-            container_env=dict(environment.get("env", {})),
-        ),
-    )
-
-
-def project_name(repo: str) -> str:
-    """The repository name without its owner, lowercased. Some V2.1 projects appear
-    under two owners after a rename (e.g. pypa/pipx and pipxproject/pipx); the
-    train/validation split keys on this name so both land on the same side.
-    Unrelated projects that share a name land together too."""
-    return repo.split("/", 1)[1].lower()
-
-
-def validation_projects(projects: set[str], *, fraction: float) -> set[str]:
-    """Pick about `fraction` of the projects, at least one, ranked by the hash of
-    their names so every run picks the same ones."""
-    ranked = sorted(
-        projects, key=lambda project: hashlib.sha256(project.encode()).digest()
-    )
-    return set(ranked[: max(1, round(fraction * len(ranked)))])
-
-
-class SWERebenchV21TasksetConfig(vf.TasksetConfig):
-    dataset: str = DATASET
-    """Harbor Hub id of the task directories; Verifiers downloads it into
-    ``~/.cache/harbor`` on first use."""
-
-    dataset_dir: Path | None = None
-    """A local copy of the task directories, e.g. on a shared filesystem; when set,
-    `dataset` is not downloaded."""
-
-    partition: Literal["train", "validation"] = "train"
-    """V2.1 has no split, so this taskset splits the projects: no project is in both
-    partitions, even under a renamed owner."""
-
-    languages: list[str] | None = None
-    """Keep only tasks in these languages (task.toml's `language`, e.g. "python",
-    "go", "rust"); None keeps every language."""
-
-    resources: vf.TaskResources = vf.TaskResources(cpu=4, memory=7, disk=10)
-    """CPU cores and GB of memory and disk per sandbox, below the 6 CPUs, 24 GB
-    memory and 32 GB disk in every V2.1 task.toml. Docker applies CPU and memory as
-    per-container caps, not reservations, and ignores disk; a runtime that reserves
-    resources fits more sandboxes per host with these values. Raise memory if tests
-    run out of it."""
+        await self.stage_tests(runtime)
+        await self.run_verifier(runtime, trace)
+        return trace.metrics["resolved"] == 1.0
 
 
 class SWERebenchV21Taskset(vf.Taskset[SWERebenchV21Task, SWERebenchV21TasksetConfig]):
-    """SWE-rebench V2.1's task directories as prime-envs SWE-rebench V2 tasks."""
+    """One partition of SWE-rebench V2.1, as Harbor tasks."""
 
     def load(self) -> Iterator[SWERebenchV21Task]:
         config = self.config
-        root = config.dataset_dir or harbor_dataset_dir(
-            HarborConfig(dataset=config.dataset)
-        )
-        task_dirs = [
-            read_task_directory(toml_path.parent, resources=config.resources)
-            for toml_path in sorted(root.rglob("task.toml"))
-        ]
-        if not task_dirs:
+        root = config.dataset_dir or dataset_dir(config)
+        toml_paths = sorted(root.rglob("task.toml"))
+        if not toml_paths:
             raise ValueError(f"no SWE-rebench V2.1 tasks found in {root}")
-        # Split all projects before filtering, so changing `languages` does not
-        # move a project between partitions.
-        validation = validation_projects(
-            {project_name(task_dir.repo) for task_dir in task_dirs},
-            fraction=_VALIDATION_PROJECT_FRACTION,
-        )
-        for task_dir in task_dirs:
+
+        for toml_path in toml_paths:
+            task_dir = toml_path.parent
+            if config.tasks is not None and task_dir.name not in config.tasks:
+                continue
+
+            # Filter on task.toml alone: `parse_task` takes about 3 ms a task, 40 s for all 13,337.
+            metadata = tomllib.loads(toml_path.read_text())["metadata"]
             if (
                 config.languages is not None
-                and task_dir.language not in config.languages
+                and metadata["language"] not in config.languages
             ):
                 continue
-            if _EXCLUDED_QUALITY_FLAGS & set(task_dir.quality_flags):
+
+            if _EXCLUDED_QUALITY_FLAGS & set(metadata["quality_flags"]):
                 continue
-            in_validation = project_name(task_dir.repo) in validation
+
+            in_validation = is_validation_project(metadata["repo"])
             if in_validation != (config.partition == "validation"):
                 continue
-            yield SWERebenchV21Task(task_dir.data, config.task)
+
+            # `Taskset.__iter__` sets each task's `idx`.
+            data = parse_task(task_dir, 0, config)
+            update: dict = {"system_prompt": SYSTEM_PROMPT}
+            if config.resources is not None:
+                update["resources"] = config.resources
+            yield SWERebenchV21Task(data.model_copy(update=update), config.task)
+
+
+def is_validation_project(repo: str) -> bool:
+    """Whether `repo`'s project is held out for validation: about 1 project in 10.
+
+    Only the project's name decides, so no project changes side when the dataset is filtered:
+
+        "pypa/pipx", "pipxproject/pipx"   same side: V2.1 lists a renamed project under both owners
+        "mvdan/sh", "amoffat/sh"          same side too: unrelated projects that share a name
+        `languages=["python"]`            the Python projects stay on their side
+    """
+    project = repo.split("/", 1)[1].lower()
+    digest = hashlib.sha256(project.encode()).digest()
+    return int.from_bytes(digest[:8], "big") < _VALIDATION_PROJECT_FRACTION * 2**64
 
 
 # Verifiers loads the one Taskset subclass this module exports.

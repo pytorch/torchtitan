@@ -11,7 +11,6 @@ into ``~/.cache/harbor`` on first use. Training and validation take disjoint
 projects. See ``torchtitan/rl/examples/verifiers/swe_rebench/README.md``.
 """
 
-import math
 from typing import Literal
 
 import verifiers.v1 as vf
@@ -38,11 +37,9 @@ from torchtitan.rl.controller.controller import (
     ValidationConfig,
 )
 from torchtitan.rl.examples.verifiers.data import VerifiersTaskDataset
-from torchtitan.rl.examples.verifiers.env_server import VerifiersEnvServer
 from torchtitan.rl.examples.verifiers.generation_server import GenerationServer
 from torchtitan.rl.examples.verifiers.rollouter import (
     RewardFromVerifiers,
-    VerifiersRollouter,
     VerifiersRolloutWorker,
 )
 from torchtitan.rl.examples.verifiers.swe_rebench.taskset import (
@@ -60,6 +57,7 @@ from torchtitan.rl.rollout.recorder import (
     KeepExtremeRewardsFilter,
     RolloutSampleRecorder,
 )
+from torchtitan.rl.rollout.rollouter import Rollouter
 from torchtitan.rl.rollout.rubric import Rubric
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 from torchtitan.rl.routing.strategies import (
@@ -69,42 +67,41 @@ from torchtitan.rl.routing.strategies import (
 from torchtitan.rl.trainer.losses import GRPOLoss
 from torchtitan.rl.trainer.trainer import Trainer
 from verifiers.v1.configs.agent import TimeoutConfig as AgentTimeoutConfig
-from verifiers.v1.configs.env import TimeoutConfig as EnvTimeoutConfig
 from verifiers.v1.harnesses import BashHarnessConfig
 
 from torchtitan_recipes.rl.model_configs import build_rl_model_configs
-
-_ENV_SERVER_WORKERS = 16
 
 
 def _swe_rebench_rollouter_config(
     *,
     max_context_length: int,
     max_turns: int,
-    max_concurrent_rollouts: int,
-) -> VerifiersRollouter.Config:
-    """Train and validate on SWE-rebench V2.1 with Verifiers' bash harness in Docker.
+) -> Rollouter.Config:
+    """Train and validate on SWE-rebench V2.1's Python tasks with Verifiers' bash harness.
 
     `max_context_length` is the generator's sequence length; the generation
-    server caps each rollout at it. `max_turns` is the agent turn limit, which
-    Verifiers enforces. `max_concurrent_rollouts` sizes the env server; set it to
-    the number of rollouts the controller keeps in flight, or the excess queues in
-    the env server and the generators idle.
+    server caps each rollout at it. `max_turns` is the agent turn limit,
+    which Verifiers enforces.
     """
     taskset_id = register_local_taskset_alias(SWERebenchV21TasksetConfig.__module__)
 
     def taskset(
         partition: Literal["train", "validation"]
     ) -> SWERebenchV21TasksetConfig:
-        # Python only: the language of the gold-checked tasks (README).
+        # Python only: the language the tasks were gold-checked in. task.toml asks for 6 CPUs,
+        # 24 GB and 32 GB; less fits more sandboxes on a host (raise memory if tests run out).
         return SWERebenchV21TasksetConfig(
-            id=taskset_id, partition=partition, languages=["python"]
+            id=taskset_id,
+            partition=partition,
+            languages=["python"],
+            resources=vf.TaskResources(cpu=4, memory=8, disk=10),
         )
 
-    return VerifiersRollouter.Config(
+    training_taskset = taskset("train")
+    return Rollouter.Config(
         training_dataloader=IterableRolloutDataLoader.Config(
             dataset=VerifiersTaskDataset.Config(
-                verifiers_taskset=taskset("train"), seed=42, shuffle=True
+                verifiers_taskset=training_taskset, seed=42, shuffle=True
             ),
         ),
         # Validation runs the first `ValidationConfig.steps` tasks of this order. The
@@ -113,41 +110,25 @@ def _swe_rebench_rollouter_config(
         validation_dataset=VerifiersTaskDataset.Config(
             verifiers_taskset=taskset("validation"), seed=99, shuffle=True
         ),
-        verifiers_env_server=VerifiersEnvServer.Config(
-            # The rollouter fills in the training taskset.
-            environment=vf.SingleAgentEnvConfig(
-                # Seconds. Bounds the whole rollout, including pulling the task image,
-                # which no agent stage timeout covers: the stages below plus 3000 s.
-                timeout=EnvTimeoutConfig(episode=21600),
-                agent=vf.AgentConfig(
-                    # Verifiers 0.4.0's bash harness summarizes the history by default
-                    # when the context nears its limit. Off, so an episode ends at the
-                    # context limit instead.
-                    # TODO: enable compaction after testing that TitanRL trains on
-                    #   summarized histories.
-                    harness=BashHarnessConfig(compaction=None),
-                    runtime=vf.DockerConfig(),
-                    max_turns=max_turns,
-                    # Seconds. rollout is generous because the agent's model calls
-                    # share the generators with every rollout in flight; V2.1's own
-                    # agent limit is 3000 s. scoring covers restoring and applying
-                    # the test patch and running the tests; V2.1's own verifier
-                    # allows 2400 s, its test command 1800 s.
-                    timeout=AgentTimeoutConfig(
-                        setup=1500, rollout=14400, finalize=300, scoring=2400
-                    ),
-                ),
-            ),
-            serve=vf.ServeConfig(
-                pool=vf.StaticPoolConfig(num_workers=_ENV_SERVER_WORKERS),
-                max_concurrent=math.ceil(max_concurrent_rollouts / _ENV_SERVER_WORKERS),
-                address="tcp://127.0.0.1:0",
-            ),
-        ),
         worker=VerifiersRolloutWorker.Config(
             rubric=Rubric.Config(
                 reward_fns=[RewardFromVerifiers.Config(weight=1.0)],
                 error_reward=0.0,
+            ),
+            environment=vf.SingleAgentEnvConfig(
+                taskset=training_taskset,
+                agent=vf.AgentConfig(
+                    # Summarizes the history when the context nears its limit.
+                    harness=BashHarnessConfig(),
+                    runtime=vf.DockerConfig(),
+                    max_turns=max_turns,
+                    # Seconds. setup includes pulling the task image (1-3.5 GB). rollout is
+                    # generous because the agent's model calls share the generators with every
+                    # rollout in flight. scoring matches V2.1's own verifier timeout.
+                    timeout=AgentTimeoutConfig(
+                        setup=1500, rollout=14400, finalize=300, scoring=2400
+                    ),
+                ),
             ),
             generation_server=GenerationServer.Config(
                 max_rollout_tokens=max_context_length
@@ -162,9 +143,6 @@ def rl_grpo_qwen35_9b_swe_rebench() -> Controller.Config:
 
     8 GPUs: 4 trainer (FSDP=4) and 4 one-GPU generators. Batches of 8 tasks x
     8 rollouts, up to 100 agent turns at 64K context.
-
-    Run for 5 steps with a remote-sandbox runtime in place of local Docker, not yet
-    with local Docker (README).
     """
     max_context_length = 65536
     async_loop = AsyncLoopConfig(
@@ -201,8 +179,6 @@ def rl_grpo_qwen35_9b_swe_rebench() -> Controller.Config:
         rollouter=_swe_rebench_rollouter_config(
             max_context_length=max_context_length,
             max_turns=100,
-            max_concurrent_rollouts=async_loop.max_active_rollout_groups
-            * async_loop.num_samples_per_prompt,
         ),
         renderer=from_renderers(
             Qwen35RendererConfig(enable_thinking=True, thinking_retention="all")
@@ -216,6 +192,7 @@ def rl_grpo_qwen35_9b_swe_rebench() -> Controller.Config:
         metrics=MetricsProcessor.Config(
             console_log_keys_validation=[
                 "validation_reward/_mean",
+                "validation_verifiers/metric/resolved",
                 "timing/validate",
             ],
         ),
