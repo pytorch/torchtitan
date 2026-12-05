@@ -1083,8 +1083,15 @@ def test_generation_server_refuses_a_session_with_no_group() -> None:
     assert asyncio.run(run_test()) == [422, 422]
 
 
-def test_a_call_that_ends_after_end_session_leaves_nothing_behind() -> None:
-    """Verifiers gives up on a call, and the worker ends its session while it still generates."""
+@pytest.mark.parametrize(
+    "stop_session, expected_request_counts",
+    [("end", {}), ("restart", {"s1": 1})],
+)
+def test_a_call_that_ends_after_its_session_stopped_leaves_no_metadata(
+    stop_session: str, expected_request_counts: dict[str, int]
+) -> None:
+    """Verifiers gives up on a call while it still generates. The worker ends its session, or a
+    retried agent restarts it: the call's policy versions and metrics are dropped."""
 
     async def run_test() -> tuple[dict, dict]:
         generating = asyncio.Event()
@@ -1119,7 +1126,12 @@ def test_a_call_that_ends_after_end_session_leaves_nothing_behind() -> None:
                     )
                 )
                 await generating.wait()
-                server.end_session(session_id="s1")
+                if stop_session == "end":
+                    server.end_session(session_id="s1")
+                else:
+                    server.start_session(
+                        session_id="s1", group_id=7, sampling=_RUN_SAMPLING
+                    )
                 finish.set()
                 await post
             # Read before `close`, which clears both.
@@ -1127,7 +1139,7 @@ def test_a_call_that_ends_after_end_session_leaves_nothing_behind() -> None:
         finally:
             await server.close()
 
-    assert asyncio.run(run_test()) == ({}, {})
+    assert asyncio.run(run_test()) == ({}, expected_request_counts)
 
 
 def test_restarting_a_session_starts_its_generation_metadata_over() -> None:
