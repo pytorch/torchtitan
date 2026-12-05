@@ -143,9 +143,8 @@ def local_compile(
                     or inductor_config.deterministic
                     or batch_invariant_mode
                 ):
-                    # Deterministic mode skips reduction tuning but keeps the option's
-                    # rewrite of size-1 matmuls: Kimi K3's attention_residual ran 5.7x
-                    # slower. Batch-invariant mode can't use configs picked by timing.
+                    # Deterministic mode would still apply the option's slow size-1 matmul
+                    # rewrite, and batch-invariant mode can't use configs picked by timing.
                     # TODO: drop the deterministic case once Inductor's size-1 bmm/mm
                     # rewrite (torch/_inductor/decomposition.py) respects that mode.
                     region_kwargs["options"] = {

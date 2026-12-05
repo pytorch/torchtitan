@@ -70,8 +70,9 @@ class AttentionResidual(Function[torch.Tensor]):
         "attention_residual",
         batch_invariant=True,
         dynamic=True,
-        # Tunes the Triton reduction kernels (~25% faster prefill and fwd+bwd on GB300,
-        # +20s cold compile). Off in deterministic and batch-invariant modes below.
+        # Tunes the Triton reduction kernels: ~25% faster prefill and fwd+bwd (GB300),
+        # +20 s cold compile. local_compile turns it off in deterministic and
+        # batch-invariant modes.
         options={"coordinate_descent_tuning": True},
     )
     def __call__(
