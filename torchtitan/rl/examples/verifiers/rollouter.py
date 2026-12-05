@@ -48,7 +48,7 @@ from torchtitan.rl.rollout.types import (
 from torchtitan.tools.garbage_collector import GarbageCollector
 
 if TYPE_CHECKING:
-    from torchtitan.rl.generator.types import SamplingConfig
+    from torchtitan.rl.generator.types import RequestSampling
 
 
 logger = logging.getLogger(__name__)
@@ -230,7 +230,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         sample: object,
         group_id: int,
         group_size: int,
-        sampling: SamplingConfig,
+        sampling: RequestSampling,
     ) -> RolloutGroup:
         """Run one task `group_size` times in Verifiers, then compute rewards and advantages."""
         # Each group sets it again. That's safe: every group's `generate_fn` routes the same way.
@@ -288,7 +288,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         *,
         release_session_fn: ReleaseSessionFn,
         slot: RunSlot,
-        sampling: SamplingConfig,
+        sampling: RequestSampling,
         group_id: int,
         rollout_id: int,
     ) -> Rollout:

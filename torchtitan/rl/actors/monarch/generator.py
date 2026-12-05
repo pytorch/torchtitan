@@ -15,7 +15,7 @@ from torchtitan.config import PrecisionConfig
 from torchtitan.rl.actors.monarch.actor import Actor
 from torchtitan.rl.generator.generator import Generator
 
-from torchtitan.rl.generator.types import SamplingConfig
+from torchtitan.rl.generator.types import RequestSampling
 from torchtitan.rl.rollout.types import Completion, Prompt
 from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
@@ -89,7 +89,7 @@ class _GeneratorActorEndpoints:
         request_id: str,
         group_id: int,
         routing_session_id: str,
-        sampling_config: SamplingConfig | None = None,
+        sampling_config: RequestSampling,
     ) -> Completion:
         return await super().generate(
             prompt,

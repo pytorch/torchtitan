@@ -32,7 +32,7 @@ from torchtitan.rl.examples.verifiers.data import (
     VerifiersTaskSample,
 )
 from torchtitan.rl.examples.verifiers.rollouter import VerifiersRolloutWorker
-from torchtitan.rl.generator.types import SamplingConfig
+from torchtitan.rl.generator.types import RequestSampling
 from torchtitan.rl.rollout.rollouter import Rollouter
 from torchtitan.rl.rollout.types import Completion, RolloutStatus
 from torchtitan_recipes.rl.verifiers_dapo_math import _verifiers_math_rollouter_config
@@ -229,8 +229,13 @@ def test_a_group_runs_end_to_end_in_a_rollout_worker(
                 ),
                 group_id=group_id,
                 group_size=group_size,
-                sampling=SamplingConfig(
-                    temperature=temperature, top_p=1.0, max_tokens=64, seed=100
+                sampling=RequestSampling(
+                    temperature=temperature,
+                    top_p=1.0,
+                    max_tokens=64,
+                    stop_token_ids=[],
+                    num_topk_logprobs=0,
+                    seed=100,
                 ),
             )
         finally:

@@ -71,7 +71,7 @@ from torchtitan.rl.generator.types import (
     EngineRequest,
     FinishedRequest,
     RequestMetricsInputs,
-    SamplingConfig,
+    RequestSampling,
 )
 
 logger = logging.getLogger(__name__)
@@ -687,9 +687,9 @@ class SGLangEngine(GenerationEngine):
         return rejected
 
     def _build_sampling_params(
-        self, sampling: SamplingConfig, *, prompt_length: int
+        self, sampling: RequestSampling, *, prompt_length: int
     ) -> SamplingParams:
-        """Translate a ``SamplingConfig`` into SGLang ``SamplingParams`` (n=1).
+        """Translate a ``RequestSampling`` into SGLang ``SamplingParams`` (n=1).
 
         As in vLLM, prompt and output together take at most the model's
         ``max_context_length`` tokens; SGLang's own cap is above it (see

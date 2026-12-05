@@ -44,7 +44,7 @@ from torchtitan.rl.generator.types import (
     EngineRequest,
     FinishedRequest,
     RequestMetricsInputs,
-    SamplingConfig,
+    RequestSampling,
 )
 from torchtitan.rl.generator.vllm.batch_invariance import (
     force_trainer_logprobs_for_batch_invariance,
@@ -433,7 +433,7 @@ class VLLMEngine(GenerationEngine):
         # temperature. On the V2 model runner this also turns off the FlashInfer sampler.
         engine_kwargs["logprobs_mode"] = "processed_logprobs"
         # vLLM only checks each request's logprobs=k against this cap (default 20; -1 would block
-        # batch-invariant mode). The controller owns k (SamplingConfig.num_topk_logprobs).
+        # batch-invariant mode). The controller owns k (RequestSampling.num_topk_logprobs).
         engine_kwargs["max_logprobs"] = model.vocab_size
         engine_kwargs["max_num_seqs"] = max_num_seqs
         if max_num_batched_tokens is not None:
@@ -744,10 +744,10 @@ class VLLMEngine(GenerationEngine):
         return self._engine.model_executor.driver_worker.get_model()
 
 
-def _build_sampling_params(sampling: SamplingConfig) -> SamplingParams:
-    """Translate a `SamplingConfig` into vLLM `SamplingParams` (n=1).
+def _build_sampling_params(sampling: RequestSampling) -> SamplingParams:
+    """Translate a `RequestSampling` into vLLM `SamplingParams` (n=1).
 
-    ``seed`` and ``stop_token_ids`` are carried on the ``SamplingConfig``
+    ``seed`` and ``stop_token_ids`` are carried on the ``RequestSampling``
     (the controller fills ``stop_token_ids`` and the rollouter offsets
     ``seed`` per sample), so each sample in a group is a distinct ``n=1``
     request that stays diverse and bitwise-reproducible.

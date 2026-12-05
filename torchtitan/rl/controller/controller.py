@@ -96,7 +96,7 @@ import math
 import os
 import time
 import warnings
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 # Allocator defaults are applied by apply_env_defaults() (torchtitan/rl/_env.py),
@@ -129,7 +129,7 @@ from torchtitan.rl.controller.work_buffer import (
 )
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.mooncake_master import start_master
-from torchtitan.rl.generator.types import SamplingConfig
+from torchtitan.rl.generator.types import RequestSampling
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import RolloutGroup
 from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
@@ -549,14 +549,6 @@ class Controller(Configurable):
             # e.g. rollout max length cannot be larger than the model max_seq_len
             # or the packing len, etc.
 
-            if self.generator.sampling.num_topk_logprobs != 0:
-                raise ValueError(
-                    "generator.sampling.num_topk_logprobs is filled by the controller (from "
-                    "generator.sampling.top_k with top-k/top-p sampling, else from the policy "
-                    "loss's ScoreCentering.Config); leave it 0, got "
-                    f"{self.generator.sampling.num_topk_logprobs}."
-                )
-
             if self.generator.sampling.filters_vocab:
                 loss = self.trainer.loss
                 if isinstance(loss, ChunkedLossWrapper.Config):
@@ -705,14 +697,14 @@ class Controller(Configurable):
             tokenizer=self.tokenizer, vision_processor=vision_processor
         )
 
-        # Carry the base seed, renderer stop tokens and the loss's top-k logprobs on the sampling
-        # config so the generator reads them off each request; the rollouter offsets the
+        # Each request carries the base seed, renderer stop tokens and the loss's top-k
+        # logprobs, so the generator reads them off the request; the rollouter offsets the
         # seed per sample. Avoids the generator depending on request_id format.
-        self._sampling = replace(
-            config.generator.sampling,
-            seed=config.generator.debug.seed,
+        self._sampling = RequestSampling(
+            **asdict(config.generator.sampling),
             stop_token_ids=list(self.renderer.get_stop_token_ids()),
             num_topk_logprobs=config.num_topk_logprobs,
+            seed=config.generator.debug.seed,
         )
         self._rollouter: Rollouter = config.rollouter.build(
             max_rollouts_in_flight=config.async_loop.max_rollouts_in_flight
@@ -809,7 +801,7 @@ class Controller(Configurable):
             request_id: str,
             group_id: int,
             routing_session_id: str | None = None,
-            sampling_config: SamplingConfig | None = None,
+            sampling_config: RequestSampling,
         ) -> Completion | None:
             # TODO: a cancelled caller releases while the generator still runs its call,
             #   and a caller that dies never releases. Moot today: nothing cancels a
@@ -998,7 +990,7 @@ class Controller(Configurable):
         self,
         *,
         samples: list[object],
-        sampling: SamplingConfig,
+        sampling: RequestSampling,
         num_samples_per_prompt: int,
         step: int,
     ) -> tuple[list[RolloutGroup], list[m.Metric]]:

@@ -885,14 +885,14 @@ class TestBitwiseParityVarlen(BitwiseParityTestBase):
         """Top-k/top-p sampling: vLLM's sampled logprobs and top-k rows (each token's kept set,
         padded with -inf) equal the trainer's ``compute_kept_set_logprobs`` over the same
         ids, bitwise, so the loss's replayed ratios are exactly 1."""
-        from torchtitan.rl.generator.types import SamplingConfig
+        from torchtitan.rl.generator.types import RequestSampling
         from torchtitan.rl.generator.vllm.engine import (
             _build_sampling_params,
             _finished_request,
         )
 
         top_k, temperature = 4, 0.8
-        sampling = SamplingConfig(
+        sampling = RequestSampling(
             temperature=temperature,
             top_k=top_k,
             top_p=0.9,

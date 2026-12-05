@@ -119,8 +119,8 @@ generator                    TrainingBatchBuilder            PolicyGradientLoss
 With score centering, the head is the kept set: it holds all of the generator's probability,
 so no tail model is needed and the centering is exact.
 `score_centering/generator_topk_mass/mean` and `trainer_topk_mass/mean` then read 1 by
-construction; `coefficient_l1/mean` is the informative metric. Set `ScoreCentering.Config(num_topk_logprobs=None)`: the rows are `top_k` wide (the
-controller requires None with top-k/top-p sampling, and an int with full-vocabulary sampling).
+construction; `coefficient_l1/mean` is the informative metric. The rows are `top_k` wide, so
+`ScoreCentering.Config.num_topk_logprobs` is None (see the table below).
 
 Requirements and limits:
 
@@ -137,3 +137,15 @@ Requirements and limits:
   vocabulary.
 - The gradient reaches only the kept tokens' logits; the LM-head backward is still a dense
   matmul over the vocabulary (TODO in `PolicyGradientLoss`).
+
+What to set in each mode (the controller's `__post_init__` raises on any other combination):
+
+| Sampling | Score centering | `generator.sampling` | `ScoreCentering.Config.num_topk_logprobs` | Top-k logprobs per training token |
+| --- | --- | --- | --- | --- |
+| Full vocabulary | off | `top_k=None`, `top_p=1.0` | - (no `ScoreCentering`) | 0 |
+| Full vocabulary | on | `top_k=None`, `top_p=1.0` | int (default 32) | that int |
+| Top-k / top-p | off | `top_k=...`, optionally `top_p < 1` | - (no `ScoreCentering`) | `top_k` |
+| Top-k / top-p | on | `top_k=...`, optionally `top_p < 1` | `None` | `top_k` |
+
+Leave `generator.sampling.num_topk_logprobs` at 0 in recipes: the controller sets it on each
+training request to the last column's value, and validation requests ask for 0.
