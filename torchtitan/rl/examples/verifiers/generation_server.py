@@ -316,6 +316,8 @@ class GenerationServer(Configurable):
         # The session may have ended during `generate_fn`: Verifiers stopped waiting for this call,
         # so its tokens are not in the rollout. Skip its metadata (see the TODO in
         # `VerifiersRolloutWorker._run_single_rollout`).
+        # TODO: skip a failed attempt's call that ends after its session restarted too. Today it
+        #   folds in here. Needs a per-session restart count, read before `generate_fn`.
         if session_id in self.group_ids:
             previous = self.generation_metadata.get(session_id)
             self.generation_metadata[session_id] = VerifiersGenerationMetadata(
