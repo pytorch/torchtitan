@@ -16,7 +16,10 @@ from functools import partial
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.qwen3_8_flash_next.attention import QSAIndexerLoss
-from torchtitan.models.qwen3_8_flash_next.flavors import _config, validate_parallelism
+from torchtitan.models.qwen3_8_flash_next.flavors import (
+    make_flash_next_config,
+    validate_parallelism,
+)
 from torchtitan.models.qwen3_8_flash_next.model import Qwen38FlashNextModel
 
 __all__ = [
@@ -28,7 +31,7 @@ _MAX_CONTEXT = 1_048_576
 
 
 def _35b_a3b(*, multimodal, seq_len, parallelism, indexer_loss):
-    return _config(
+    return make_flash_next_config(
         dim=2048,
         num_layers=40,
         num_experts=256,

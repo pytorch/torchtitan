@@ -367,7 +367,7 @@ def _qsa_config(
     )
 
 
-def _config(
+def make_flash_next_config(
     *,
     dim,
     num_layers,
@@ -399,6 +399,11 @@ def _config(
     parallelism,
     indexer_loss,
 ):
+    """Build a Flash-Next architecture config from its sizes.
+
+    Flavors of this architecture (Flash-Next's and Qwen4's) bind the sizes;
+    builders call ``validate_parallelism`` on the result.
+    """
     enable_sp = parallelism.enable_sequence_parallel
     rope = MRoPE.Config(
         dim=rotary_dim,
@@ -573,7 +578,7 @@ def _config(
 
 
 def _debugmodel(*, multimodal, seq_len, parallelism, indexer_loss):
-    return _config(
+    return make_flash_next_config(
         dim=256,
         num_layers=8,
         num_experts=8,
@@ -607,7 +612,7 @@ def _debugmodel(*, multimodal, seq_len, parallelism, indexer_loss):
 
 
 def _125b_a6b(*, multimodal, seq_len, parallelism, indexer_loss):
-    return _config(
+    return make_flash_next_config(
         dim=2560,
         num_layers=48,
         num_experts=512,
