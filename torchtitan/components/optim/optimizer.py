@@ -28,6 +28,7 @@ from torchtitan.distributed.flex_shard import (
     ComputeLayout,
     DistMuon as FlexShardDistMuon,
 )
+from torchtitan.distributed.process_group_options import ProcessGroupOptions
 
 from .offloading import init_cpu_offloaded_moments
 from .utils import (
@@ -239,15 +240,16 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
     the same calls whichever pipeline stage it owns:
 
     - ``(dp_shard, tp)``, or ``(dp_shard, cp, tp)`` under CP, when TP > 1;
-    - with the CTA cap, also ``(dp_shard,)`` or ``(dp_shard, cp)``, and
-      ``(edp_shard,)`` when EP > 1, so single-axis transports get capped
-      communicators too.
+    - with ``redistribution_process_group_options``, also ``(dp_shard,)`` or
+      ``(dp_shard, cp)``, and ``(edp_shard,)`` when EP > 1, so single-axis
+      transports get their own communicators with those options too.
 
     Note:
-        The CTA cap is disabled by default because it is a workload-dependent
-        memory/performance tradeoff. Each capped communicator adds fixed
-        memory and may reduce throughput; the cap benefits workloads only when
-        the reduction in all-peer connection state outweighs that overhead.
+        Dedicated communicators are off by default because they are a
+        workload-dependent memory/performance tradeoff. Each one adds fixed
+        memory and, with a CTA cap, may reduce throughput; they benefit
+        workloads only when the reduction in all-peer connection state
+        outweighs that overhead.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -273,8 +275,10 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
         Newton-Schulz there and copies the result back. Momentum, parameters,
         gradients and the exchange between ranks stay where they are, so this only
         changes anything when the parameters live on the host."""
-        max_nccl_ctas_for_comms: int = -1  # Cap NCCL CTAs to save memory; <=0 disables.
-        """Limit NCCL CTAs for DistMuon redistribution only; ``<= 0`` disables.
+        redistribution_process_group_options: ProcessGroupOptions | None = None
+        """Options for DistMuon's dedicated transport communicators, e.g.
+        ``NCCLProcessGroupOptions(max_ctas=8, split_share=False)``; None: no
+        dedicated communicators for single-axis transports.
 
         All-to-all opens connection buffers for every peer and channel. A lower
         CTA cap reduces this connection state on dedicated transport communicators,
@@ -282,8 +286,8 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
         communicators. Each capped communicator adds fixed workspace memory, and
         fewer CTAs may reduce all-to-all bandwidth.
 
-        A positive value requires NCCL. Other backends raise ``ValueError``;
-        fake warns and builds the transport meshes without the cap.
+        The options' backend must be the default process group's; others raise
+        ``ValueError``. Fake warns and builds the transport meshes without them.
 
         TODO: Replace this temporary all-to-all connection-memory workaround
         with lower-memory redistribution, such as a pull-based symmetric-memory
@@ -297,24 +301,21 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
         params: Iterable[dict[str, Any]] | Iterable[Tensor],
         parallelism_context: ParallelismContext | None = None,
     ) -> None:
-        max_ctas = (
-            config.max_nccl_ctas_for_comms
-            if config.max_nccl_ctas_for_comms > 0
-            else None
-        )
+        options = config.redistribution_process_group_options
         default_backend = dist.get_backend() if dist.is_initialized() else None
-        if max_ctas is not None and default_backend == "fake":
+        if options is not None and default_backend == "fake":
             warnings.warn(
-                "Redistribution max_ctas is not modeled by the fake process "
-                "group; building transport meshes without the cap",
+                "Redistribution process-group options are not modeled by the "
+                "fake process group; building transport meshes without them",
                 stacklevel=2,
             )
-            max_ctas = None
+            options = None
         transport_meshes: tuple[DeviceMesh, ...] = ()
         if parallelism_context is None:
-            if max_ctas is not None:
+            if options is not None:
                 raise ValueError(
-                    "max_nccl_ctas_for_comms requires a parallelism_context"
+                    "redistribution_process_group_options requires a "
+                    "parallelism_context"
                 )
         else:
             dense_shard_axes: tuple[str, ...] = (
@@ -323,24 +324,22 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
             axes_list: list[tuple[str, ...]] = []
             if parallelism_context.tp > 1:
                 axes_list.append((*dense_shard_axes, "tp"))
-            backend = pg_options = None
-            if max_ctas is not None:
-                if default_backend is None or dist.Backend.NCCL not in default_backend:
+            if options is not None:
+                override = options.backend_override
+                backend = override[0] if isinstance(override, tuple) else override
+                if default_backend is None or backend not in default_backend:
                     raise ValueError(
-                        f"max_nccl_ctas_for_comms requires NCCL, got {default_backend!r}"
+                        f"redistribution_process_group_options are for {backend!r}, "
+                        f"but the default process group uses {default_backend!r}"
                     )
                 axes_list.append(dense_shard_axes)
                 if parallelism_context.ep > 1:
                     axes_list.append(("edp_shard",))
-                backend = dist.Backend.NCCL
-                pg_options = dist.ProcessGroupNCCL.Options()
-                pg_options.config.max_ctas = max_ctas
-                pg_options.config.split_share = 0  # pyrefly: ignore [missing-attribute]
             # One mesh per distinct rank set: axes that cover the same ranks
             # (e.g. dp_shard and edp_shard) share a mesh, since FlexShard
             # matches transport meshes by ranks.
             transport_meshes = parallelism_context.build_optimizer_meshes(
-                axes_list, backend=backend, pg_options=pg_options
+                axes_list, process_group_options=options
             )
         super().__init__(
             cast(Iterable[dict[str, Any]], params),

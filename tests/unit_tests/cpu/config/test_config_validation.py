@@ -11,9 +11,10 @@ import pytest
 
 from torchtitan.components.checkpointer.dcp import CheckpointManager
 from torchtitan.components.validator import Validator
-from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
+from torchtitan.config import CommConfig, DebugConfig, PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.validation import validate_model_training_config
+from torchtitan.distributed.process_group_options import ProcessGroupOptions
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
 from torchtitan.models.common.moe.token_dispatcher import HybridEPTokenDispatcher
 from torchtitan.observability.sdc_replayer import SDCReplayer
@@ -80,6 +81,18 @@ def test_per_group_accelerator_graph_config_restrictions() -> None:
         training=TrainingConfig(accelerator_graph_per_microbatch_group=True),
         parallelism=ParallelismConfig(pipeline_parallel_degree=2),
     )
+
+
+def test_comm_config_restrictions() -> None:
+    # The fake backend builds no real process groups, so the options would be
+    # dropped silently.
+    with pytest.raises(ValueError, match="comm.backend='default'"):
+        CommConfig(
+            process_group_options={"dp_shard": ProcessGroupOptions()}, backend="fake"
+        )
+    with mock.patch("torch.version.cuda", None):
+        with pytest.raises(ValueError, match="requires a CUDA build"):
+            CommConfig(sm_carveout=16)
 
 
 def test_lazy_preprocessing_config_restrictions() -> None:

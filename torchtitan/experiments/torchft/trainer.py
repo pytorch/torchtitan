@@ -105,7 +105,10 @@ class FaultTolerantTrainingEngine(TrainingEngine):
                     "a slow process group reconfiguration can otherwise abort the replica."
                 )
         self.parallelism_context = ParallelismContext.from_config(
-            config.parallelism, topology, dump_folder=self.output_dir
+            config.parallelism,
+            topology,
+            dump_folder=self.output_dir,
+            process_group_options=config.comm.process_group_options,
         )
         dist_utils.set_pg_timeouts(
             timeout=timedelta(seconds=config.comm.init_timeout_seconds),

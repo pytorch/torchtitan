@@ -436,6 +436,10 @@ class GraphTrainer(Trainer):
                     "training.preprocess_microbatch_groups_lazily is not supported "
                     "with GraphTrainer."
                 )
+            if self.comm.process_group_options:
+                raise ValueError(
+                    "comm.process_group_options is not supported with GraphTrainer."
+                )
             if (
                 self.activation_remat is not None
                 and self.activation_remat.offloads_activations
