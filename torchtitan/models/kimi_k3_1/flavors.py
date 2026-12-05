@@ -261,8 +261,9 @@ def build_model_config(
         parallelism=parallelism,
     )
 
-    # Enable the sparse-indexer regions here: deepseek_v4/compressor.py registers
-    # them, and only Kimi K3.1 imports it.
+    # deepseek_v4/compressor.py registers these regions when imported, and local_compile
+    # raises on unknown names. Plain Kimi K3 never imports it, so KimiK3Model's defaults
+    # can't list them.
     model_config.local_compile.regions.extend(["indexer_teacher"])
 
     num_heads = cast(KimiDSAAttention.Config, model_config.first_full_attention).n_heads
