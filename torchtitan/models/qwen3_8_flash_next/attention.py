@@ -345,9 +345,9 @@ class QSAIndexer(Module):
         )
         num_blocks = block_indices_GR.shape[0]
 
-        # Inactive block slots all repeat one token. Plain indexing's backward
-        # adds a row's duplicates one by one (~15 ms at 80% padding, T=16k,
-        # GB300); F.embedding's backward sums them in parallel.
+        # Equivalent to raw_key_TK[block_indices_GR], but backward is faster.
+        # Inactive block slots all repeat one token; F.embedding's backward sums
+        # those repeats in parallel (~35x faster at 80% padding, T=16k, GB300).
         pooled_GK = (
             F.embedding(block_indices_GR, raw_key_TK)
             .float()
