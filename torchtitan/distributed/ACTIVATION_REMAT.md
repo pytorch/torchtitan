@@ -209,8 +209,11 @@ region: a saved outer region cannot contain a recomputed inner region.
 When several plain `Linear` projections share one TP input, the module gathers
 it once at their common boundary with `maybe_gather_tp_input(self, x)`, which
 declares `<module fqn>.tp_gather` with the same semantics as the
-`ColumnParallelLinear` gather. Every
-attention module wraps its kernel in `<module fqn>.inner_attention`.
+`ColumnParallelLinear` gather. Under async TP, a module that applies those
+projections with `gather_and_project` uses one region
+`<module fqn>.input_projections` instead, whose fused all-gather matmul saves
+only the sequence shard. Every attention module wraps its kernel in
+`<module fqn>.inner_attention`.
 
 ## Declaring recomputation dependencies
 

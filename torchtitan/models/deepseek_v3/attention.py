@@ -19,7 +19,7 @@ from torchtitan.models.common.attention import (
     MLAAttention,
     VarlenAttentionMetadata,
 )
-from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
+from torchtitan.models.common.linear import gather_and_project, Linear
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.rope import _RotatePairs, ComplexRoPE, RoPE
 
@@ -112,16 +112,16 @@ class DeepSeekMLAAttention(Attention):
         attention_metadata: FlexAttentionMetadata | VarlenAttentionMetadata,
         positions: torch.Tensor | None = None,
     ):
-        # The MLA projection branches all consume x. Gather once here.
-        x = maybe_gather_tp_input(self, x)
-
-        num_tokens = x.shape[0]
+        # The MLA projection branches all consume x, so gather it once for them.
+        q, kv = gather_and_project(
+            x,
+            owner=self,
+            projections=(self.wq if self.q_lora_rank == 0 else self.wq_a, self.wkv_a),
+        )
+        num_tokens = kv.shape[0]
 
         # Query projection
-        if self.q_lora_rank == 0:
-            q = self.wq(x)
-        else:
-            q = self.wq_a(x)
+        if self.q_lora_rank != 0:
             # q_norm reads the wq_a projection output with bare ops.
             remat.recompute_needs_tensor(q)
             q = self.wq_b(self.q_norm(q))
@@ -137,7 +137,6 @@ class DeepSeekMLAAttention(Attention):
                 )
 
         # Key-value projection
-        kv = self.wkv_a(x)
         kv, k_pe = torch.split(kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
 
         # rope, the query concat, and kv_norm read the query and wkv_a projection

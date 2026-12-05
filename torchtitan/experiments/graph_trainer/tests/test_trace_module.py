@@ -1900,7 +1900,7 @@ class TestTraceModels(unittest.TestCase):
             get_document_mask_mod,
             MLAAttention,
         )
-        from torchtitan.models.common.linear import Linear
+        from torchtitan.models.common.linear import Linear, SharedInputLinear
         from torchtitan.models.common.nn_modules import RMSNorm
         from torchtitan.models.common.rope import ComplexRoPE
         from torchtitan.models.deepseek_v3.attention import DeepSeekMLAAttention
@@ -1931,11 +1931,11 @@ class TestTraceModels(unittest.TestCase):
                     rope=ComplexRoPE.Config(dim=rope_dim, max_context_length=seq_len),
                     q_norm=RMSNorm.Config(normalized_shape=1),
                     kv_norm=RMSNorm.Config(normalized_shape=kv_lora_rank),
-                    wq=Linear.Config(
+                    wq=SharedInputLinear.Config(
                         in_features=dim,
                         out_features=n_heads * qk_head_dim,
                     ),
-                    wkv_a=Linear.Config(
+                    wkv_a=SharedInputLinear.Config(
                         in_features=dim,
                         out_features=kv_lora_rank + rope_dim,
                     ),

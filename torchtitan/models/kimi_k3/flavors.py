@@ -26,6 +26,7 @@ from torchtitan.models.common import (
     HiMidLoLinear,
     Linear,
     RowParallelLinear,
+    SharedInputLinear,
     Sigmoid,
     SiTUGLU,
     VocabParallelEmbedding,
@@ -187,8 +188,9 @@ def linear(
     bias: bool = False,
     param_init: dict[str, Callable] | None = None,
     sharding_config: ShardingConfig,
+    config_cls: type[Linear.Config] = Linear.Config,
 ) -> Linear.Config:
-    return Linear.Config(
+    return config_cls(
         in_features=in_features,
         out_features=out_features,
         bias=bias,
@@ -318,8 +320,12 @@ def mla_attention_config(
         qk_nope_head_dim=qk_nope_head_dim,
         qk_rope_head_dim=qk_rope_head_dim,
         v_head_dim=v_head_dim,
+        # wq_a, wkv_a and gate share the gathered attention input.
         wq_a=linear(
-            dim, q_lora_rank, sharding_config=replicated_state_sharding_config("weight")
+            dim,
+            q_lora_rank,
+            sharding_config=replicated_state_sharding_config("weight"),
+            config_cls=SharedInputLinear.Config,
         ),
         q_norm=_norm(
             q_lora_rank, sharding_config=replicated_state_sharding_config("weight")
@@ -333,6 +339,7 @@ def mla_attention_config(
             dim,
             kv_lora_rank + qk_rope_head_dim,
             sharding_config=replicated_state_sharding_config("weight"),
+            config_cls=SharedInputLinear.Config,
         ),
         kv_norm=_norm(
             kv_lora_rank, sharding_config=replicated_state_sharding_config("weight")
@@ -341,6 +348,7 @@ def mla_attention_config(
             dim,
             num_heads * v_head_dim,
             sharding_config=replicated_input_colwise_sharding_config(),
+            config_cls=SharedInputLinear.Config,
         ),
         wo=RowParallelLinear.Config(
             in_features=num_heads * v_head_dim,
@@ -376,11 +384,17 @@ def _kda_config(
             sharding_config=kda_conv_sharding_config(),
         )
 
-    def colwise_linear(in_features: int, out_features: int) -> Linear.Config:
+    def colwise_linear(
+        in_features: int,
+        out_features: int,
+        config_cls: type[Linear.Config] = SharedInputLinear.Config,
+    ) -> Linear.Config:
+        # The input projections share the gathered KDA input.
         return linear(
             in_features,
             out_features,
             sharding_config=replicated_input_colwise_sharding_config(),
+            config_cls=config_cls,
         )
 
     return KDA.Config(
@@ -394,9 +408,13 @@ def _kda_config(
         k_conv=conv(),
         v_conv=conv(),
         forget_a=linear(
-            dim, head_dim, sharding_config=replicated_state_sharding_config("weight")
+            dim,
+            head_dim,
+            sharding_config=replicated_state_sharding_config("weight"),
+            config_cls=SharedInputLinear.Config,
         ),
-        forget_b=colwise_linear(head_dim, projection_dim),
+        # forget_b reads forget_a's output, not the gathered input.
+        forget_b=colwise_linear(head_dim, projection_dim, Linear.Config),
         beta=colwise_linear(dim, num_heads),
         output_gate=colwise_linear(dim, projection_dim),
         inner_attention=InnerKDA.Config(

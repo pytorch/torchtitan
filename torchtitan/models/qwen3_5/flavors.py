@@ -25,6 +25,7 @@ from torchtitan.models.common import (  # noqa: F401
     GatedRMSNorm,
     Linear,
     RowParallelLinear,
+    SharedInputLinear,
     SiLU,
     Softmax,
     VocabParallelEmbedding,
@@ -226,7 +227,7 @@ def _shared_experts_config(
     return SigmoidGatedFeedForward.Config(
         # The shared expert gathers once because w13 and the sigmoid gate
         # consume the same input.
-        w13=Linear.Config(
+        w13=SharedInputLinear.Config(
             in_features=dim,
             out_features=hidden_dim,
             num_linears=2,
@@ -239,7 +240,7 @@ def _shared_experts_config(
             param_init=depth_init,
             enable_sp=enable_sp,
         ),
-        gate=Linear.Config(
+        gate=SharedInputLinear.Config(
             in_features=dim,
             out_features=1,
             param_init=_LINEAR_INIT,
@@ -366,19 +367,20 @@ def _qwen35_attention_config(
         rotary_dim=rotary_dim,
         # The per-layer rope ``cache`` buffer is replicated on TP.
         rope=dataclasses.replace(rope, sharding_config=rope_cache_sharding_config()),
-        wq=Linear.Config(
+        # wq, wk and wv share the gathered attention input.
+        wq=SharedInputLinear.Config(
             in_features=dim,
             out_features=n_heads * head_dim * 2,
             param_init=_LINEAR_INIT,
             sharding_config=replicated_input_colwise_sharding_config(),
         ),
-        wk=Linear.Config(
+        wk=SharedInputLinear.Config(
             in_features=dim,
             out_features=n_kv_heads * head_dim,
             param_init=_LINEAR_INIT,
             sharding_config=replicated_input_colwise_sharding_config(),
         ),
-        wv=Linear.Config(
+        wv=SharedInputLinear.Config(
             in_features=dim,
             out_features=n_kv_heads * head_dim,
             param_init=_LINEAR_INIT,
@@ -423,7 +425,8 @@ def make_qwen35_deltanet_config(
     in_proj_dim = 2 * key_dim + 2 * value_dim + 2 * n_value_heads
 
     def _proj(in_f: int, out_f: int, init: dict) -> Linear.Config:
-        return Linear.Config(
+        # The input projection consumes the gathered GDN input.
+        return SharedInputLinear.Config(
             in_features=in_f,
             out_features=out_f,
             bias=False,

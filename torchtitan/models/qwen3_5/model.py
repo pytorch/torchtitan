@@ -40,7 +40,7 @@ from torchtitan.models.common.decoder_sharding import (
     loss_kwarg_sharding,
     token_id_placement,
 )
-from torchtitan.models.common.linear import maybe_gather_tp_input
+from torchtitan.models.common.linear import gather_and_project, maybe_gather_tp_input
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.multimodal import (
     add_zero_vision_dependency,
@@ -157,15 +157,17 @@ class Qwen35Attention(Attention):
         attention_metadata: FlexAttentionMetadata | VarlenAttentionMetadata | None,
         positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        # The query, key, and value projections all consume x. Gather once
-        # at their common attention boundary.
-        x_TD = maybe_gather_tp_input(self, x_TD)
+        # The query, key, and value projections all consume x, so gather it
+        # once for them.
+        xq_gate_TC, xk_TC, xv_TC = gather_and_project(
+            x_TD, owner=self, projections=(self.wq, self.wk, self.wv)
+        )
 
         # wq is 2x wider: produces query + gate
-        xq_gate_THC = local_head_split(self.wq(x_TD), self.head_dim * 2, cp_shard_dim=0)
+        xq_gate_THC = local_head_split(xq_gate_TC, self.head_dim * 2, cp_shard_dim=0)
         xq_THK, gate_THV = xq_gate_THC.chunk(2, dim=-1)
-        xk_THK = local_head_split(self.wk(x_TD), self.head_dim, cp_shard_dim=0)
-        xv_THV = local_head_split(self.wv(x_TD), self.head_dim, cp_shard_dim=0)
+        xk_THK = local_head_split(xk_TC, self.head_dim, cp_shard_dim=0)
+        xv_THV = local_head_split(xv_TC, self.head_dim, cp_shard_dim=0)
 
         # QK norm (before RoPE). The norms read the wq and wk projection outputs
         # with bare ops.
