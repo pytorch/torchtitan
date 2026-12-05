@@ -154,7 +154,7 @@ class Completion:
     """[num_rows, num_layers, top_k] uint8 or uint16: the experts the generator routed the
     prompt + completion tokens to, from position `RequestSampling.routed_experts_prompt_start`
     on (see `FinishedRequest.routed_expert_ids`). None unless
-    `Generator.Config.return_routed_experts`."""
+    `Generator.Config.return_routed_experts`, and None for validation (negative group ids)."""
     finish_reason: str | None = None
     """vLLM `CompletionOutput.finish_reason` ("stop" | "length" | "abort" | "error")"""
 
@@ -510,7 +510,8 @@ class RolloutGroup:
     """Prompt-group ID; siblings share it for advantage centering."""
 
     rollouts: list[Rollout]  # [group_size]
-    """Sibling rollouts sampled from the group's shared prompt. Empty on a failed generation."""
+    """Sibling rollouts sampled from the group's shared prompt. Empty on a failed generation, or
+    when `Controller._rollout_loop` drops the group."""
 
     metrics: list[m.Metric] = field(default_factory=list)
     """Rollout-origin metrics that ride with this group to the trainer (a failed group carries its failure metric)."""

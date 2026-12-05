@@ -13,9 +13,10 @@ from dataclasses import replace
 import numpy as np
 import pytest
 from renderers import PlaceholderRange
+
+from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import Rollout, RolloutGroup, RolloutStatus, RolloutTurn
 from torchtitan.rl.rollout.types import Prompt, PromptImage, RolloutTurnID, split_prompt
-
 from torchtitan.rl.trainer.training_sample_builder import TrainingSampleBuilder
 
 _GROUP_ID = "step=1/group=0"
@@ -743,3 +744,50 @@ def test_rollout_with_bad_routed_expert_ids_is_dropped(rewards: list[float]) -> 
         assert metrics["training_sample_builder/num_groups_dropped_zero_std"] == 1
     else:
         assert [s.rollout_id.rollout_id for s in group.training_samples] == [2, 3]
+
+
+def test_filter_group() -> None:
+    builder = TrainingSampleBuilder.Config().build(replay_routed_experts=True)
+
+    # A failed group: nothing to filter, so its failure metric stays alone.
+    assert builder.filter_group(RolloutGroup(group_id=_GROUP_ID, rollouts=[])) == (
+        [],
+        [],
+    )
+
+    # Zero std: no rollouts, with main's zero-std metrics.
+    zero_std = [_rollout_with_rows(rollout_id, 1.0) for rollout_id in range(2)]
+    rollouts, metrics = builder.filter_group(
+        RolloutGroup(group_id=_GROUP_ID, rollouts=zero_std)
+    )
+    assert rollouts == []
+    assert m.MetricsProcessor._aggregate_metrics(metrics) == {
+        "rollout_reward/group_zero_std_frac/mean": 1.0,
+        "training_sample_builder/num_groups_dropped_zero_std/sum": 1.0,
+    }
+
+    # Every rollout dropped, and the zero-std drop doesn't take it: no samples, the filter's
+    # metrics, and no group metrics of zero rollouts (NaN).
+    without_rows = [_rollout_with_rows(rollout_id, 1.0) for rollout_id in range(2)]
+    for rollout in without_rows:
+        rollout.turns[0].routed_expert_ids = None
+    for drop_zero_std_reward_groups, group_rollouts in (
+        (False, without_rows),
+        (True, without_rows[:1]),
+    ):
+        group = (
+            TrainingSampleBuilder.Config(
+                drop_zero_std_reward_groups=drop_zero_std_reward_groups
+            )
+            .build(replay_routed_experts=True)
+            .build_from_group(
+                rollout_group=RolloutGroup(group_id=_GROUP_ID, rollouts=group_rollouts)
+            )
+        )
+        assert group.training_samples == []
+        assert m.MetricsProcessor._aggregate_metrics(group.metrics) == {
+            "training_sample_builder/num_rollouts_dropped/no_routed_expert_ids/sum": float(
+                len(group_rollouts)
+            ),
+            "rollout_reward/group_zero_std_frac/mean": float(len(group_rollouts) > 1),
+        }

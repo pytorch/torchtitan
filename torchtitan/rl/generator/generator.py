@@ -435,7 +435,7 @@ class Generator(Configurable):
                 sampling_config=request_sampling,
             )
         """
-        return await self._engine_loop.generate(
+        completion = await self._engine_loop.generate(
             EngineRequest(
                 request_id=request_id,
                 prompt=prompt,
@@ -445,6 +445,12 @@ class Generator(Configurable):
                 arrival_time=time.time(),
             )
         )
+        # Validation (negative group ids) trains on nothing: don't send its expert rows back.
+        # TODO: drop validation rows on the DP rank that finished the request; peers still send
+        # them to rank 0.
+        if group_id < 0:
+            completion.routed_expert_ids = None
+        return completion
 
     async def release_groups(self, group_ids: list[int]) -> None:
         """Drop the pinned cache salts and the held KV of finished rollout groups.
