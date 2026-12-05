@@ -91,9 +91,9 @@ def _compute_learned_pos_embeds(
     pos: dict[int, torch.Tensor] = {}
 
     # (1, dim, height, width) channels_last view for F.interpolate; fp32 for bicubic.
-    # Bilinear then runs ATen's NHWC kernel, one thread per element. Other layouts run
-    # one thread per output pixel that loops over all channels: 4 images take 6.9 ms
-    # instead of 0.20 ms (GB300). Bicubic has no NHWC kernel and reads the view as is.
+    # Unsqueeze before the permute: ATen picks its NHWC bilinear kernel only when the
+    # batch stride is the largest, ~35x faster here (4 images, GB300). Bicubic has no
+    # NHWC kernel.
     grid_table = pos_embed.unsqueeze(0).permute(0, 3, 1, 2).float()
 
     hw_to_indices: dict[tuple[int, int], list[int]] = {}

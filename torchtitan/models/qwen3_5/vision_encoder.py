@@ -75,10 +75,9 @@ def _compute_learned_pos_embeds(
         hw_to_indices[key].append(i)
 
     # Reshape pos_embed to a 2D grid for F.interpolate:
-    # (num_position_embeddings, dim) -> (1, dim, grid_side, grid_side), as a channels_last
-    # view. ATen then runs its NHWC bilinear kernel, one thread per element. Other layouts
-    # run one thread per output pixel that loops over all channels: 4 images take 7.7 ms
-    # instead of 0.26 ms (GB300).
+    # (num_position_embeddings, dim) -> (1, dim, grid_side, grid_side), a channels_last view.
+    # Keep the 1 in the reshape: ATen picks its NHWC bilinear kernel only when the batch
+    # stride is the largest, ~30x faster here (4 images, GB300).
     pos_grid = (
         learned_pos_embed.reshape(1, num_grid_per_side, num_grid_per_side, -1)
         .permute(0, 3, 1, 2)
