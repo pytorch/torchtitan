@@ -60,7 +60,8 @@ class GenerationServer(Configurable):
                                 <---- token ids + logprobs ----------  <-- Completion --
 
     Verifiers keeps each completion's tokens and logprobs in its trace, and, when its train client
-    asks for top logprobs (score centering or top-k/top-p sampling), each token's top-k head.
+    asks for top logprobs (score centering or top-k/top-p sampling), each token's sampler support:
+    its top-k head, or its kept set.
     This server keeps what a trace has no field for: each session's policy versions and
     generator metrics.
     """
@@ -345,8 +346,8 @@ class GenerationServer(Configurable):
                 )
             }
             if sampling.filters_vocab:
-                # The top-k rows are the kept sets (padded with -inf): `renderers` takes each
-                # token's head as its kept set and checks that its logprobs sum to 1.
+                # The top-k rows are the kept sets (padded with -inf): `renderers` returns each
+                # token's kept set as its sampler support and checks that its logprobs sum to 1.
                 logprobs_field["sampling_mask"] = _packed_sampling_mask(completion)
         else:
             logprobs = np.asarray(completion.token_logprobs, dtype=np.float32)
