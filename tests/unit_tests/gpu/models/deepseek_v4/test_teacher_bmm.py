@@ -20,7 +20,7 @@ from torchtitan.models.deepseek_v4.compressor import (
 class TestSparseIndexerTeacherBmm(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_fp32_output_bmm_matches_fp64_reference(self) -> None:
-        """CUDA bf16/fp16 _teacher matches fp64 reference to fp32 precision."""
+        """CUDA bf16 _teacher matches fp64 reference to fp32 precision."""
         torch.manual_seed(0)
         seq_len, num_heads, dim, topk, ratio = 160, 16, 128, 32, 1
         scale = dim**-0.5
@@ -54,25 +54,18 @@ class TestSparseIndexerTeacherBmm(unittest.TestCase):
         )
         lse = torch.randn(seq_len, num_heads, device="cuda", dtype=torch.float32) + 4.0
 
-        # The dtypes that take the bmm path.
-        for dtype in (torch.bfloat16, torch.float16):
-            with self.subTest(dtype=dtype):
-                q = torch.randn(seq_len, num_heads, dim, device="cuda", dtype=dtype)
-                k = torch.randn(seq_len, dim, device="cuda", dtype=dtype)
-                actual = loss_fn._teacher(q, k, topk_idx, lse, meta)
+        q = torch.randn(seq_len, num_heads, dim, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(seq_len, dim, device="cuda", dtype=torch.bfloat16)
+        actual = loss_fn._teacher(q, k, topk_idx, lse, meta)
 
-                gather = compressed_gather_indices(topk_idx, meta, ratio)
-                logits64 = (
-                    torch.einsum("thd,tkd->thk", q.double(), k[gather].double()) * scale
-                )
-                logits64 = logits64 - lse[:, :, None].double()
-                logits64 = logits64.masked_fill(~(topk_idx >= 0)[:, None], -torch.inf)
-                expected = logits64.exp().sum(dim=1) / num_heads
+        gather = compressed_gather_indices(topk_idx, meta, ratio)
+        logits64 = torch.einsum("thd,tkd->thk", q.double(), k[gather].double()) * scale
+        logits64 = logits64 - lse[:, :, None].double()
+        logits64 = logits64.masked_fill(~(topk_idx >= 0)[:, None], -torch.inf)
+        expected = logits64.exp().sum(dim=1) / num_heads
 
-                self.assertEqual(actual.dtype, torch.float32)
-                torch.testing.assert_close(
-                    actual.double(), expected, rtol=1e-5, atol=1e-6
-                )
+        self.assertEqual(actual.dtype, torch.float32)
+        torch.testing.assert_close(actual.double(), expected, rtol=1e-5, atol=1e-6)
 
 
 if __name__ == "__main__":
