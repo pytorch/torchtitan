@@ -201,6 +201,10 @@ class SWERebenchV21Task(HarborTask):
 
         if (await runtime.run(["test", "-f", REPORT_PATH], {})).exit_code != 0:
             # A test log without a report: the test patch applied and the tests ran.
+            # TODO: an agent can cause this by deleting Python. Today the rollout still trains, at the
+            #   recipe's `error_reward`. If error rollouts stop training (pytorch/torchtitan#5986),
+            #   return 0.0 here in a rollout and raise only in `validate`, or the agent dodges a
+            #   low reward.
             if (await runtime.run(["test", "-f", TEST_LOG_PATH], {})).exit_code == 0:
                 harbor = trace.info["scoring_diagnostics"]["harbor"]
                 raise RuntimeError(
