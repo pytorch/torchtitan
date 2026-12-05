@@ -218,9 +218,9 @@ class RoutedExperts(Module):
                         and self.token_dispatcher.non_blocking_capacity_factor
                         is not None
                     )
-                    # A nonlinear postprocess must run before score multiplication.
                     # The postprocess region reads scores_R, a dispatch output.
                     remat.recompute_needs_tensor(metadata.scores_R)
+                    # A nonlinear postprocess must run before score multiplication.
                     routed_output_RD = _ep_output_postprocess(
                         self.output_postprocess,
                         routed_output_RD,
