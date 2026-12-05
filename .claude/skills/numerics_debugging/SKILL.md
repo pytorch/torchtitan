@@ -47,8 +47,13 @@ package name, `activation_tracer` is imported by putting `scripts/` on
        config.debug.deterministic = True
        config.precision.dtype = "float32"
        config.precision.param_dtype = "float32"
-       return config
+       # HiMidLoLinear (router gates, an fp32 lm_head) computes with bf16
+       # weights and raises on fp32 ones; swap it for FullPrecisionLinear.
+       return apply_transforms(config, [FullPrecisionLinearTransform()])
    ```
+   `apply_transforms` and `FullPrecisionLinearTransform` come from
+   `torchtitan.config.transform`. If the divergence may be in `HiMidLoLinear`
+   itself, compare in bf16 instead: the fp32 runs no longer use it.
    Then capture once per recipe:
    ```bash
    MODULE=my_numerics_configs CONFIG=numerics_run_a ./run_train.sh \

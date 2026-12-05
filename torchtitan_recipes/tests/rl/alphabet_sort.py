@@ -14,6 +14,7 @@ in ``torchtitan_recipes.rl.alphabet_sort``.
 
 import dataclasses
 import os
+from collections.abc import Sequence
 
 from renderers import Qwen3RendererConfig
 
@@ -30,6 +31,8 @@ from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import (
     apply_transforms,
     ContextParallelTransform,
+    FullPrecisionLinearTransform,
+    ModelConfigTransform,
     TokenDispatcherTransform,
 )
 from torchtitan.models.common.attention import VarlenInnerAttention
@@ -71,8 +74,8 @@ from torchtitan_recipes.rl.alphabet_sort import (
     _alphabet_sort_rollouter_config,
     _BATCH_INVARIANT_DEBUG,
     _qwen3_5_rl_model_configs,
+    rl_grpo_qwen3_0_6b_untied_varlen_batch_invariant,
     rl_grpo_qwen3_0_6b_varlen,
-    rl_grpo_qwen3_0_6b_varlen_batch_invariant,
     rl_grpo_qwen3_0_6b_varlen_no_compile,
 )
 
@@ -299,6 +302,8 @@ def rl_grpo_gpt_oss_debug_varlen_batch_invariant() -> Controller.Config:
         attn_backend="varlen",
         trainer_parallelism=trainer_parallelism,
         generator_parallelism=generator_parallelism,
+        # HiMidLoLinear (router gates, the fp32 lm_head) does not run in batch-invariant mode.
+        transforms=[FullPrecisionLinearTransform()],
     )
     # Local compile regions do not support batch-invariant mode.
     for model_config in (trainer_model, generator_model):
@@ -547,6 +552,8 @@ def rl_grpo_qwen3_moe_debug_varlen_batch_invariant(
         attn_backend="varlen",
         trainer_parallelism=trainer_parallelism,
         generator_parallelism=generator_parallelism,
+        # HiMidLoLinear (router gates, the fp32 lm_head) does not run in batch-invariant mode.
+        transforms=[FullPrecisionLinearTransform()],
     )
     # Local compile regions do not support batch-invariant mode.
     for model_config in (trainer_model, generator_model):
@@ -713,6 +720,8 @@ def rl_grpo_qwen3_5_debug_varlen_batch_invariant(
         seq_len=seq_len,
         trainer_parallelism=config.trainer.parallelism,
         generator_parallelism=config.generator.parallelism,
+        # HiMidLoLinear (router gates, the fp32 lm_head) does not run in batch-invariant mode.
+        transforms=[FullPrecisionLinearTransform()],
     )
     # Local compile regions do not support batch-invariant mode.
     for model_config in (config.trainer.model, config.generator.model):
@@ -727,6 +736,7 @@ def _kimi_k3_rl_model_configs(
     attn_backend: str = "varlen",
     trainer_parallelism: ParallelismConfig,
     generator_parallelism: InferenceParallelismConfig,
+    transforms: Sequence[ModelConfigTransform] = (),
 ) -> tuple[Decoder.Config, Decoder.Config]:
     """Kimi K3 ``(trainer, generator)`` model configs for RL, with the lm_head
     fp32 cast always on and no local compile regions."""
@@ -735,6 +745,7 @@ def _kimi_k3_rl_model_configs(
         flavor,
         trainer_parallelism=trainer_parallelism,
         generator_parallelism=generator_parallelism,
+        transforms=transforms,
         seq_len=seq_len,
         attn_backend=attn_backend,
     )
@@ -844,6 +855,8 @@ def _set_kimi_k3_batch_invariant(config: Controller.Config) -> Controller.Config
         seq_len=config.trainer.model.max_context_length,
         trainer_parallelism=config.trainer.parallelism,
         generator_parallelism=config.generator.parallelism,
+        # HiMidLoLinear (router gates, the fp32 lm_head) does not run in batch-invariant mode.
+        transforms=[FullPrecisionLinearTransform()],
     )
     return config
 
@@ -1106,7 +1119,7 @@ def rl_grpo_checkpoint_resume() -> Controller.Config:
 
 
 def rl_grpo_0_6b_tp4_batch_invariant() -> Controller.Config:
-    config = rl_grpo_qwen3_0_6b_varlen_batch_invariant(seq_len=1024)
+    config = rl_grpo_qwen3_0_6b_untied_varlen_batch_invariant(seq_len=1024)
     config.num_generators = 1
     config.trainer.parallelism.tensor_parallel_degree = 4
     config.generator.parallelism.tensor_parallel_degree = 4

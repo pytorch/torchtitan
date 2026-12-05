@@ -261,8 +261,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--config",
-        default="rl_grpo_qwen3_0_6b_varlen_batch_invariant",
-        help="RL config name (default: rl_grpo_qwen3_0_6b_varlen_batch_invariant).",
+        default="rl_grpo_qwen3_0_6b_untied_varlen_batch_invariant",
+        help="RL config name (default: rl_grpo_qwen3_0_6b_untied_varlen_batch_invariant).",
     )
     parser.add_argument(
         "--export-result",
