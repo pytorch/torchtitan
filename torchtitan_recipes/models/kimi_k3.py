@@ -206,12 +206,12 @@ def dist_muon_optimizer(
             [fqn for fqn, layout in layer_shardings.items() if layout is not per_expert]
         )
 
-    # Layer 0 has a much larger dense MLP, so keep it separate while amortizing
-    # collective launch overhead across pairs of MoE layers.
+    # Group the dense first layer with the first MoE pair so DistMuon can
+    # balance their work. Routed experts still use separate buckets.
     num_layers = len(model_config.layers)
-    bucket_layer_ids = [[0]] + [
+    bucket_layer_ids = [list(range(min(3, num_layers)))] + [
         list(range(first, min(first + 2, num_layers)))
-        for first in range(1, num_layers, 2)
+        for first in range(3, num_layers, 2)
     ]
     bucket_configs = []
     for layer_ids in bucket_layer_ids:
