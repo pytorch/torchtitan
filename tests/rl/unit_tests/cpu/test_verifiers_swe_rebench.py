@@ -23,6 +23,7 @@ from torchtitan.rl.examples.verifiers.swe_rebench.taskset import (
     REPORT_PATH,
     SWERebenchV21Taskset,
     SWERebenchV21TasksetConfig,
+    TEST_LOG_PATH,
 )
 from verifiers.v1.runtimes import ProgramResult
 from verifiers.v1.state import state_cls
@@ -78,15 +79,25 @@ def test_the_split_keys_on_the_project_name_alone(tmp_path) -> None:
     python_validation = _names(tmp_path, partition="validation", languages=["python"])
     assert python_validation == {name for name in validation if "/go-" not in name}
 
+    # A named task that the filters drop is an error, not a quiet skip.
+    training_task = sorted(training)[0].split("/")[1]
+    with pytest.raises(ValueError, match=training_task):
+        _names(tmp_path, partition="validation", tasks=[training_task])
+
 
 class _ScriptedSandbox:
-    """A sandbox with a dict as its filesystem. `bash /tests/test.sh` writes `report`, or no
-    report when `report` is None (the test patch didn't apply)."""
+    """A sandbox with a dict as its filesystem. `bash /tests/test.sh` writes the test log if
+    `tests_ran` (the test patch applied), then `report` if it is not None."""
 
     def __init__(
-        self, report: dict | None, files: dict[str, bytes] | None = None
+        self,
+        report: dict | None,
+        *,
+        tests_ran: bool,
+        files: dict[str, bytes] | None = None,
     ) -> None:
         self.report = report
+        self.tests_ran = tests_ran
         self.files = dict(files or {})
         self.commands: list[list[str]] = []
         self.env: dict[str, str] = {}
@@ -101,6 +112,8 @@ class _ScriptedSandbox:
             }
         elif argv == ["bash", "/tests/test.sh"]:
             self.files["/logs/verifier/reward.txt"] = b"0"
+            if self.tests_ran:
+                self.files[TEST_LOG_PATH] = b"1 passed"
             if self.report is not None:
                 self.files[REPORT_PATH] = json.dumps(self.report).encode()
         elif argv[0] == "test":
@@ -131,28 +144,8 @@ _PARTIAL_FIX = {
 }
 
 
-@pytest.mark.parametrize(
-    "report, planted, reward, metrics",
-    [
-        # The fix passes, but breaks one of the two tests that passed before.
-        (
-            _PARTIAL_FIX,
-            False,
-            0.75,
-            {
-                "graded": 1.0,
-                "resolved": 0.0,
-                "fail_to_pass_fraction": 1.0,
-                "pass_to_pass_fraction": 0.5,
-            },
-        ),
-        # The test patch didn't apply, and the agent left a "resolved" report: staging deletes it.
-        (None, True, 0.0, {"graded": 0.0, "resolved": 0.0}),
-    ],
-)
-def test_grading_resets_git_then_scores_the_report(
-    tmp_path, report, planted, reward, metrics
-) -> None:
+def _task_and_trace(tmp_path: Path) -> tuple[vf.Task, Trace]:
+    """One loaded stand-in task, and a trace whose agent started from commit `start-commit`."""
     _write_task(tmp_path, "t-1", repo="owner/app")
     partition = "validation" if is_validation_project("owner/app") else "train"
     config = SWERebenchV21TasksetConfig(dataset_dir=tmp_path, partition=partition)
@@ -163,10 +156,39 @@ def test_grading_resets_git_then_scores_the_report(
         agent=vf.AgentInfo(config=vf.AgentConfig(), name="test", trainable=False),
     )
     trace.info[BASE_COMMIT_KEY] = "start-commit"
+    return task, trace
+
+
+@pytest.mark.parametrize(
+    "report, tests_ran, planted, reward, metrics",
+    [
+        # The fix passes, but breaks one of the two tests that passed before.
+        (
+            _PARTIAL_FIX,
+            True,
+            False,
+            0.75,
+            {
+                "graded": 1.0,
+                "resolved": 0.0,
+                "fail_to_pass_fraction": 1.0,
+                "pass_to_pass_fraction": 0.5,
+            },
+        ),
+        # The test patch didn't apply, and the agent left a "resolved" report: staging deletes it.
+        (None, False, True, 0.0, {"graded": 0.0, "resolved": 0.0}),
+    ],
+)
+def test_grading_resets_git_then_scores_the_report(
+    tmp_path, report, tests_ran, planted, reward, metrics
+) -> None:
+    task, trace = _task_and_trace(tmp_path)
     planted_report = {
         REPORT_PATH: json.dumps({**_PARTIAL_FIX, "resolved": True}).encode()
     }
-    sandbox = _ScriptedSandbox(report, files=planted_report if planted else None)
+    sandbox = _ScriptedSandbox(
+        report, tests_ran=tests_ran, files=planted_report if planted else None
+    )
 
     asyncio.run(task.score(trace, sandbox))
 
@@ -180,3 +202,11 @@ def test_grading_resets_git_then_scores_the_report(
         < reset
         < commands.index("bash /tests/test.sh")
     )
+
+
+def test_grading_fails_when_the_tests_ran_but_wrote_no_report(tmp_path) -> None:
+    # E.g. `grade.py` crashed, or the image has no Python >= 3.8.
+    task, trace = _task_and_trace(tmp_path)
+
+    with pytest.raises(vf.TaskError, match="grading wrote no"):
+        asyncio.run(task.score(trace, _ScriptedSandbox(None, tests_ran=True)))

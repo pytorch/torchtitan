@@ -38,7 +38,8 @@ grading safeguards, and a train/validation split. One rollout:
   and PASS_TO_PASS tests that pass. A partial fix earns partial credit, and breaking every
   PASS_TO_PASS test halves the reward. Validation scores the same way, so
   `validation_reward` is not V2.1's resolve rate. That rate is
-  `validation_verifiers/metric/resolved` (every listed test passes).
+  `validation_verifiers/metric/resolved/mean`: the share of graded validation rollouts
+  with every listed test passing. A rollout that failed before grading is not in it.
 - **Safeguards.** `test.sh` restores the test files from git's index, so without the reset a
   test file the agent committed would be graded. `test.sh` writes no report when the test
   patch fails to apply, so a report the agent left in `/logs/verifier` would be read as the
@@ -106,6 +107,9 @@ task's `tests/` from that directory, so every host that runs them needs it at th
   ' --only-gold --runtime.type docker --taskset.languages '["python"]' \
     --taskset.tasks '["aio-libs__aiohttp-7889"]'
   ```
+
+  The command checks one side of the split, `train` by default. A named task on the other
+  side is an error that lists it: check those with `--taskset.partition validation`.
 - **The run fails after 10 untrainable batches.** A group whose samples all get the same
   reward is dropped (`TrainingSampleBuilder.drop_zero_std_reward_groups`). The training batch
   builder raises "consecutive untrainable batches" after 10 in a row. Gold-check the tasks, and
