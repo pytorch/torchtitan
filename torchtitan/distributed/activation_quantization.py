@@ -51,10 +51,17 @@ class ActivationQuantizer(Configurable):
     def __init__(self, config: Config) -> None:
         self.config = config
 
+    def validate_save(
+        self, tensor: torch.Tensor, *, module_fqn: str, region: str
+    ) -> None:
+        """Raise a ValueError if the save ``tensor`` cannot be quantized."""
+        raise NotImplementedError
+
     def quantize(
         self, tensor: torch.Tensor
     ) -> tuple[QuantizedStorage, list[torch.Tensor]]:
-        """Quantize the whole storage of ``tensor``, a save that covers it.
+        """Quantize the whole storage of ``tensor``, a save that
+        ``validate_save`` accepted.
 
         Returns how to rebuild the storage and the payload: flat uint8 tensors
         on the storage's device.
@@ -154,6 +161,34 @@ class Float8Blockwise1x128Quantizer(ActivationQuantizer):
                 "GPUs: Triton has no float8_e4m3fn conversion before SM89."
             )
         super().__init__(config)
+
+    def validate_save(
+        self, tensor: torch.Tensor, *, module_fqn: str, region: str
+    ) -> None:
+        numel = tensor.untyped_storage().nbytes() // tensor.element_size()
+        dims = sorted(
+            (stride, size)
+            for size, stride in zip(tensor.shape, tensor.stride())
+            if size > 1 and stride != 0
+        )
+        run, outer_strides = 1, []
+        for stride, size in dims:
+            if stride == run and not outer_strides:
+                run *= size
+            else:
+                outer_strides.append(stride)
+        offset = tensor.storage_offset()
+        if (offset == 0 and run == numel) or all(
+            x % _FLOAT8_BLOCK_SIZE == 0 for x in (offset, run, *outer_strides)
+        ):
+            return
+        raise ValueError(
+            f"{module_fqn}: cannot quantize what {region} saves: a "
+            f"{list(tensor.shape)} view of a {numel}-element buffer shares "
+            f"{_FLOAT8_BLOCK_SIZE}-element blocks with the rest of the buffer, "
+            "which may hold uninitialized bytes that would corrupt a block's "
+            f"scale. Remove {region} from quantization.regions."
+        )
 
     def quantize(
         self, tensor: torch.Tensor

@@ -70,15 +70,6 @@ logger = logging.getLogger(__name__)
 _MIN_OFFLOAD_BYTES = 1 << 20
 
 
-def _covers_storage(tensor: torch.Tensor) -> bool:
-    order = sorted(range(tensor.dim()), key=tensor.stride, reverse=True)
-    return bool(
-        tensor.storage_offset() == 0
-        and tensor.nbytes == tensor.untyped_storage().nbytes()
-        and tensor.permute(order).is_contiguous()
-    )
-
-
 class _State(enum.Enum):
     ON_DEVICE = enum.auto()
     # Original GPU tensor held; D2H copy queued.
@@ -700,15 +691,10 @@ class ActivationStore:
                 )
             if not quantize:
                 raise _quantization_conflict(group.module_fqn, packed.region, region)
+        if quantize:
+            assert quantizer is not None
+            quantizer.validate_save(tensor, module_fqn=group.module_fqn, region=region)
         if packed is None:
-            if quantize and not _covers_storage(tensor):
-                raise ValueError(
-                    f"{group.module_fqn}: the first save of a buffer comes from "
-                    f"{region} and covers only part of it (a {list(tensor.shape)} "
-                    f"view of a {storage.nbytes() // tensor.element_size()}-element "
-                    "buffer). Quantizing would also round the rest of the buffer, "
-                    f"so remove {region} from quantization.regions."
-                )
             if quantize:
                 assert quantizer is not None
                 quantized, parts = quantizer.quantize(tensor)
