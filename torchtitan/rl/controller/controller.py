@@ -144,6 +144,7 @@ from torchtitan.rl.trainer.training_batch_builder import (
 )
 from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
 from torchtitan.tools.garbage_collector import GarbageCollector
+from torchtitan.tools.utils import flash_attention_accepts_num_splits
 
 logger = logging.getLogger(__name__)
 
@@ -587,11 +588,12 @@ class Controller(Configurable):
                     )
 
             if self.trainer.debug.batch_invariant:
-                if torch.version.hip is not None:
+                if not flash_attention_accepts_num_splits():
                     raise ValueError(
-                        "batch_invariant mode is not supported on ROCm: the varlen "
-                        "attention path cannot force num_splits=1 (rejected by ROCm), "
-                        "so split-k reductions are non-deterministic."
+                        "batch_invariant mode is not supported on ROCm/XPU: the "
+                        "varlen attention path cannot force num_splits=1 (rejected "
+                        "by ROCm, unavailable on XPU), so split-k reductions are "
+                        "non-deterministic."
                     )
                 if not self.trainer.debug.deterministic:
                     raise ValueError("batch_invariant requires deterministic=True")
@@ -903,6 +905,11 @@ class Controller(Configurable):
                 precision=config.precision,
                 model_path=config.hf_assets_path,
                 max_num_seqs=max_num_seqs,
+                # Clients such as Verifiers' renderers ask for k + 2 top logprobs and keep at
+                # most k per token, dropping candidates tied at the k-th logprob.
+                max_num_topk_logprobs=(
+                    config.num_topk_logprobs + 2 if config.num_topk_logprobs > 0 else 0
+                ),
                 output_dir=config.dump_folder,
                 vision_processor=config.vision_processor,
                 mooncake_master_address=mooncake_master_address,

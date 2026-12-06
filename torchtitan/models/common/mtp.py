@@ -12,7 +12,12 @@ from typing import Any, cast
 import spmd_types as spmd
 import torch
 
-from torchtitan.components.loss import CrossEntropyLoss, IGNORE_INDEX, Loss
+from torchtitan.components.loss import (
+    CrossEntropyLoss,
+    IGNORE_INDEX,
+    Loss,
+    LossFunction,
+)
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
@@ -289,21 +294,22 @@ class MTPDecoder(Decoder):
         return input_tokens, loss_labels, input_dict, loss_kwargs
 
 
-class MTPCrossEntropyLoss(Loss[tuple[torch.Tensor, ...]]):
-    """Weighted cross-entropy over the main prediction and each MTP depth.
+class MTPLossWrapper(Loss[tuple[torch.Tensor, ...]]):
+    """Weighted ``loss_fn`` over the main prediction and each MTP depth.
 
     The main term has weight 1; the MTP terms share ``mtp_scale`` equally.
+    Each prediction's unweighted loss and its ``loss_fn`` metrics are returned
+    as metrics under ``mtp/main/`` and ``mtp/depth-<k>/``, e.g. ``mtp/depth-1/loss/mean``.
     """
 
     @dataclass(kw_only=True, slots=True)
     class Config(Loss.Config):
         mtp_scale: float = 0.3
-        global_vocab_size: int | None = None
+        loss_fn: Loss.Config = field(default_factory=CrossEntropyLoss.Config)
+        """Loss applied to the main prediction and every MTP depth."""
 
     def __init__(self, config: Config):
-        self.cross_entropy_loss = CrossEntropyLoss(
-            CrossEntropyLoss.Config(global_vocab_size=config.global_vocab_size)
-        )
+        self.loss_fn: LossFunction = config.loss_fn.build()
         self.mtp_scale = config.mtp_scale
 
     def __call__(
@@ -316,24 +322,22 @@ class MTPCrossEntropyLoss(Loss[tuple[torch.Tensor, ...]]):
         """Compute the weighted objective from aligned prediction/label pairs."""
         del loss_inputs
         if not isinstance(pred, tuple) or not isinstance(labels, tuple):
-            raise ValueError(
-                "MTPCrossEntropyLoss expects prediction and labels tuples."
-            )
+            raise ValueError("MTPLossWrapper expects prediction and labels tuples.")
         if len(pred) != len(labels):
             raise ValueError(
-                "MTPCrossEntropyLoss requires one labels tensor per prediction, "
+                "MTPLossWrapper requires one labels tensor per prediction, "
                 f"got {len(pred)} predictions and {len(labels)} labels."
             )
         num_mtp_layers = len(pred) - 1
         if num_mtp_layers <= 0:
             raise ValueError(
-                "MTPCrossEntropyLoss expects a main prediction and at least one auxiliary "
+                "MTPLossWrapper expects a main prediction and at least one auxiliary "
                 "prediction."
             )
         mtp_weight = self.mtp_scale / num_mtp_layers
         if global_loss_token_counts is not None and global_loss_token_counts.ndim != 1:
             raise ValueError(
-                "MTPCrossEntropyLoss requires a per-objective "
+                "MTPLossWrapper requires a per-objective "
                 "global_loss_token_counts vector."
             )
         if (
@@ -341,7 +345,7 @@ class MTPCrossEntropyLoss(Loss[tuple[torch.Tensor, ...]]):
             and global_loss_token_counts.numel() != len(pred)
         ):
             raise ValueError(
-                "MTPCrossEntropyLoss requires one denominator per prediction, "
+                "MTPLossWrapper requires one denominator per prediction, "
                 f"got {global_loss_token_counts.numel()} for {len(pred)} predictions."
             )
         if global_loss_token_counts is None:
@@ -351,7 +355,11 @@ class MTPCrossEntropyLoss(Loss[tuple[torch.Tensor, ...]]):
                 loss_token_counts = tuple(
                     count.clamp_min(1) for count in global_loss_token_counts.unbind()
                 )
-        main_loss, _ = self.cross_entropy_loss(pred[0], labels[0], loss_token_counts[0])
+        main_loss, main_metrics = self.loss_fn(pred[0], labels[0], loss_token_counts[0])
+        metrics = {"mtp/main/loss/mean": main_loss.detach()}
+        metrics.update(
+            {f"mtp/main/{key}": value for key, value in main_metrics.items()}
+        )
         mtp_loss = pred[0].new_zeros((), dtype=torch.float32)
         if spmd.is_type_checking():
             mtp_loss = spmd.mutate_type(
@@ -362,11 +370,18 @@ class MTPCrossEntropyLoss(Loss[tuple[torch.Tensor, ...]]):
         for depth, (mtp_pred, mtp_labels) in enumerate(
             zip(pred[1:], labels[1:], strict=True), 1
         ):
-            depth_loss, _ = self.cross_entropy_loss(
+            depth_loss, depth_metrics = self.loss_fn(
                 mtp_pred,
                 mtp_labels,
                 loss_token_counts[depth],
             )
             mtp_loss = mtp_loss + depth_loss * mtp_weight
+            metrics[f"mtp/depth-{depth}/loss/mean"] = depth_loss.detach()
+            metrics.update(
+                {
+                    f"mtp/depth-{depth}/{key}": value
+                    for key, value in depth_metrics.items()
+                }
+            )
         loss = main_loss + mtp_loss
-        return loss, {}
+        return loss, metrics
