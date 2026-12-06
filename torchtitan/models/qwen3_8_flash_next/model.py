@@ -213,7 +213,7 @@ class Qwen38FlashNextModel(Qwen35Model):
         # feeds the LM head. Decoder.Config requires a norm slot, so it holds
         # Identity.
         norm: Identity.Config  # pyrefly: ignore [bad-override]
-        # Qwen3.5's regions plus the gated residual stream read and write.
+        # Qwen3.5's regions plus the gated residual, QSA indexer, and PLE regions.
         local_compile: LocalCompileConfig = field(
             default_factory=lambda: LocalCompileConfig(
                 regions=[
@@ -229,6 +229,10 @@ class Qwen38FlashNextModel(Qwen35Model):
                     "gdn_gate",
                     "gated_residual",
                     "indexer_scores",
+                    "indexer_loss",
+                    "ple_hash_ids",
+                    "ple_gate",
+                    "ple_conv",
                 ]
             )
         )
