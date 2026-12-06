@@ -340,8 +340,9 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                     session_id=trace.id, group_id=group_id, sampling=sampling
                 )
 
-            # TODO: free each session's KV cache once its agent stops. Today the release waits for
-            #   grading. Needs a Verifiers agent-end hook.
+            # TODO(https://github.com/felipemello1/verifiers/issues/5): free each session's KV cache
+            #   once its agent stops. Today the release waits for grading. Needs a Verifiers agent-end
+            #   hook.
             async def end_and_release_sessions() -> (
                 dict[str, VerifiersGenerationMetadata | None]
             ):
