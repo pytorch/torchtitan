@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
+import json
 import logging
 from dataclasses import dataclass
 
@@ -28,6 +30,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _SESSION_ID_HEADER = "X-Session-ID"
+
+# Compact JSON: renderers' client finds the routed-experts base64 by the exact bytes
+# `"routed_experts":{"data":"` (`renderers.client.ROUTED_EXPERTS_DATA_PREFIX`), and
+# json.dumps' default separators would write `": "` instead.
+_compact_json_dumps = functools.partial(json.dumps, separators=(",", ":"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,6 +215,12 @@ class GenerationServer(Configurable):
         (`_requested_num_topk_logprobs`), and the reply carries ``"compact_logprobs"``
         (`_compact_logprobs`) instead of ``"completion_logprobs"``. With top-k/top-p sampling it
         also carries each token's kept set as ``"sampling_mask"`` (`_packed_sampling_mask`).
+
+        With router replay, the choice also holds the experts of the tokens from
+        ``sampling_params.routed_experts_prompt_start`` on (12 prompt tokens, start 10):
+
+            "routed_experts": {"data": "<base64 uint8>", "shape": [3, 48, 8], "start": 10,
+                               "dtype": "uint8"}
         """
         # ======== Check the request ========
         if self.generate_fn is None:
@@ -226,7 +239,9 @@ class GenerationServer(Configurable):
             prompt_token_ids = _validate_token_ids(
                 body.get("token_ids"), field_name="token_ids"
             )
-            sampling = _parse_sampling_config(body.get("sampling_params"))
+            sampling = _parse_sampling_config(
+                body.get("sampling_params"), num_prompt_tokens=len(prompt_token_ids)
+            )
             if body.get("features") is not None:
                 raise ValueError("multimodal features are not supported")
         except (TypeError, ValueError) as error:
@@ -357,6 +372,22 @@ class GenerationServer(Configurable):
                     "dtype": "float32",
                 }
             }
+        routed_experts_field: dict[str, object] = {}
+        if completion.routed_expert_ids is not None:
+            # TODO: if worker memory runs out on long agent rollouts, keep the rows per session
+            # on the generator and send 4-byte row handles through Verifiers; fetch rows for
+            # trained rollouts only.
+            # TODO: splice the base64 into the body instead of passing it through json.dumps
+            # (112 -> 27 ms per reply at 65k rows). Not done: with new rows per turn a bridged
+            # turn is ~2k rows, 3.5 -> 1.4 ms.
+            rows = completion.routed_expert_ids
+            # "data" first: see `_compact_json_dumps`.
+            routed_experts_field["routed_experts"] = {
+                "data": base64.b64encode(rows.tobytes()).decode(),
+                "shape": list(rows.shape),
+                "start": sampling.routed_experts_prompt_start,
+                "dtype": str(rows.dtype),
+            }
         return web.json_response(
             {
                 "request_id": completion.request_id,
@@ -365,12 +396,14 @@ class GenerationServer(Configurable):
                         "index": 0,
                         "token_ids": completion.token_ids,
                         **logprobs_field,
+                        **routed_experts_field,
                         "finish_reason": completion.finish_reason,
                     }
                 ],
                 "prompt_logprobs": None,
                 "kv_transfer_params": None,
-            }
+            },
+            dumps=_compact_json_dumps,
         )
 
 
@@ -407,7 +440,7 @@ def _validate_token_ids(value: object, *, field_name: str) -> list[int]:
     return value
 
 
-def _parse_sampling_config(value: object):
+def _parse_sampling_config(value: object, *, num_prompt_tokens: int):
     """Convert Verifiers' vLLM sampling payload to TorchTitan config."""
     from torchtitan.rl.generator.types import RequestSampling
 
@@ -421,12 +454,12 @@ def _parse_sampling_config(value: object):
         "max_tokens",
         "seed",
         "stop_token_ids",
+        "routed_experts_prompt_start",
     }
     protocol_fields = {
         "logprobs",
         "extra_args",
         "skip_special_tokens",
-        "routed_experts_prompt_start",
     }
     unsupported = set(value) - supported - protocol_fields
     if unsupported:
@@ -451,6 +484,19 @@ def _parse_sampling_config(value: object):
     missing = {"temperature", "top_p", "max_tokens"} - set(value)
     if missing:
         raise ValueError(f"sampling_params must include {sorted(missing)}")
+
+    # Verifiers sets it on a bridged turn, so the reply holds only the rows its trace lacks.
+    # vLLM's own bound, checked here: an HTTP value outside it would fail the generator call.
+    routed_experts_prompt_start = value.get("routed_experts_prompt_start", 0)
+    if (
+        type(routed_experts_prompt_start) is not int
+        or not 0 <= routed_experts_prompt_start <= num_prompt_tokens
+    ):
+        raise ValueError(
+            "sampling_params.routed_experts_prompt_start must be an integer in "
+            f"[0, {num_prompt_tokens}], got {routed_experts_prompt_start!r}"
+        )
+
     return RequestSampling(
         temperature=float(value["temperature"]),
         top_p=float(value["top_p"]),
@@ -459,6 +505,7 @@ def _parse_sampling_config(value: object):
         seed=value.get("seed"),
         stop_token_ids=stop_token_ids,
         num_topk_logprobs=num_topk_logprobs,
+        routed_experts_prompt_start=routed_experts_prompt_start,
     )
 
 

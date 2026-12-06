@@ -565,6 +565,9 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                 topk_token_ids, topk_logprobs = _padded_topk_logprobs(
                     branch.top_logprobs, num_tokens=len(token_ids), k=num_topk_logprobs
                 )
+            # Router replay: one row per token, or None. A property that concatenates the
+            # nodes' rows, so read it once.
+            routed_expert_ids = branch.routed_experts
             branch_offset = 0
             reply_to: RolloutTurn | None = None
 
@@ -626,6 +629,15 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                                 None
                                 if topk_logprobs is None
                                 else topk_logprobs[absolute_start:absolute_end]
+                            ),
+                            # The rows of the tokens the previous turn didn't run forward
+                            # (see `RolloutTurn.routed_expert_ids`).
+                            routed_expert_ids=(
+                                None
+                                if routed_expert_ids is None
+                                else routed_expert_ids[
+                                    max(prompt_prefix_len - 1, 0) : absolute_end - 1
+                                ]
                             ),
                             min_policy_version=generation_metadata.min_policy_version,
                             max_policy_version=generation_metadata.max_policy_version,
