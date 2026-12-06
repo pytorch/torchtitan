@@ -6,8 +6,9 @@
 
 from __future__ import annotations
 
+import functools
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 from enum import StrEnum
 from typing import Any, Protocol, TYPE_CHECKING
 
@@ -286,7 +287,7 @@ class RolloutStatus(StrEnum):
 class RolloutTurn:
     """One turn: the prompt fed to the generator + the sampled completion +
     the env's reply, in both token and message space. Rubrics score it and
-    `rollout_to_training_samples` packs the rollout into training tokens.
+    `TrainingSampleBuilder` turns the rollout into training samples.
 
     A turn doesn't store its full prompt. It stores how many leading tokens it copies from the previous
     turn's prompt + completion, then its new tokens and the images among them (`prompt_messages` stay
@@ -503,3 +504,117 @@ class RolloutGroup:
 
     metrics: list[m.Metric] = field(default_factory=list)
     """Rollout-origin metrics that ride with this group to the trainer (a failed group carries its failure metric)."""
+
+
+@dataclass(frozen=True, slots=True)
+class RolloutTurnLengths:
+    """A turn's array lengths, which the training batch builder plans from instead of the arrays
+    (`RolloutGroupMetadata.turn_lengths`)."""
+
+    num_prompt_delta_tokens: int
+    """`len(prompt_delta_token_ids)`."""
+
+    num_completion_tokens: int
+    """`len(completion_token_ids)`."""
+
+    completion_nonfinite_logprob_offsets: tuple[int, ...]
+    """Positions in the completion whose generator logprob is not finite (no loss there);
+    usually empty. Positions, not a count: an MTP depth's loss-token count skips a sample's
+    first positions, so it depends on where they are."""
+
+
+@dataclass(frozen=True, slots=True)
+class RolloutGroupMetadata:
+    """A rollout group without its bytes: what the training batch builder plans from. The rollout worker makes
+    it (`from_group`) and keeps the group itself for the trainer.
+
+    `group` keeps every field except the bytes: each `np.ndarray` field of each turn is cut to 0
+    rows (same dtype and trailing shape, e.g. int32 [0, 32] for top-k ids) and each image's
+    `data` is b"". The turns keep their class.
+
+    So any value derived from a turn's arrays is 0 on a metadata turn, with no error (e.g.
+    `len(turn.completion_token_ids)` and the delta part of `turn.num_prompt_tokens`): read
+    lengths from `turn_lengths`.
+    """
+
+    group: RolloutGroup
+
+    turn_lengths: tuple[tuple[RolloutTurnLengths, ...], ...]
+    """[rollout][turn], in `group.rollouts` and `Rollout.turns` order."""
+
+    @classmethod
+    def from_group(cls, group: RolloutGroup) -> RolloutGroupMetadata:
+        """`group`'s metadata. Every `np.ndarray` field of a turn counts as an array, so a
+        per-token field a feature adds (e.g. top-k logprobs) is cut without code here.
+
+        Example:
+            rollout_group_metadata = RolloutGroupMetadata.from_group(group)
+            rollout_group_metadata.group.rollouts[0].turns[0].completion_token_ids  # array([], dtype=int32)
+            rollout_group_metadata.turn_lengths[0][0].num_completion_tokens          # 221
+        """
+        # TODO: drop the logging fields (each turn's `prompt_messages` and `env_messages`, each
+        # rollout's `logs` and `reward_breakdown`) here and from the group the rollout worker
+        # stores (`BaseRolloutWorker.store_group`), which a leader fetches. Training reads none of them
+        # after the rollout worker, which already computed the metrics and recorded the group.
+        return cls(
+            group=replace(
+                group,
+                rollouts=[
+                    replace(
+                        rollout,
+                        turns=[_turn_without_bytes(turn) for turn in rollout.turns],
+                    )
+                    for rollout in group.rollouts
+                ],
+            ),
+            turn_lengths=tuple(
+                rollout_turn_lengths(rollout) for rollout in group.rollouts
+            ),
+        )
+
+
+@functools.cache
+def _field_names(turn_type: type) -> tuple[str, ...]:
+    return tuple(turn_field.name for turn_field in fields(turn_type))
+
+
+def turn_arrays(turn: RolloutTurn) -> dict[str, np.ndarray]:
+    """Each `np.ndarray` field of `turn`, by name: its per-token arrays, including any a
+    `RolloutTurn` subclass adds (e.g. top-k logprobs)."""
+    return {
+        name: value
+        for name in _field_names(type(turn))
+        if isinstance(value := getattr(turn, name), np.ndarray)
+    }
+
+
+def _turn_without_bytes(turn: RolloutTurn) -> RolloutTurn:
+    """`turn` with each array cut to 0 rows (same dtype and trailing shape) and each image's file
+    empty."""
+    return replace(
+        turn,
+        **{
+            name: np.empty((0, *array.shape[1:]), dtype=array.dtype)
+            for name, array in turn_arrays(turn).items()
+        },
+        prompt_delta_images=tuple(
+            replace(image, data=b"") for image in turn.prompt_delta_images
+        ),
+    )
+
+
+def rollout_turn_lengths(rollout: Rollout) -> tuple[RolloutTurnLengths, ...]:
+    """The lengths of each of `rollout`'s turns' arrays, in turn order."""
+    turn_lengths = []
+    for turn in rollout.turns:
+        finite = np.isfinite(turn.completion_logprobs)
+        turn_lengths.append(
+            RolloutTurnLengths(
+                num_prompt_delta_tokens=len(turn.prompt_delta_token_ids),
+                num_completion_tokens=len(turn.completion_token_ids),
+                completion_nonfinite_logprob_offsets=(
+                    () if finite.all() else tuple(np.flatnonzero(~finite).tolist())
+                ),
+            )
+        )
+    return tuple(turn_lengths)

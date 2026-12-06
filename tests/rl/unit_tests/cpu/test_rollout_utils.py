@@ -4,7 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Unit tests for `TrainingSampleBuilder.rollout_to_training_samples` and `split_prompt`."""
+"""Unit tests for `TrainingSampleBuilder` (`plan_training_samples`, `build_training_samples`,
+`rollout_to_training_samples`) and `split_prompt`."""
 
 from __future__ import annotations
 
@@ -14,16 +15,47 @@ import numpy as np
 import pytest
 from renderers import PlaceholderRange
 from torchtitan.rl.rollout import Rollout, RolloutGroup, RolloutStatus, RolloutTurn
-from torchtitan.rl.rollout.types import Prompt, PromptImage, RolloutTurnID, split_prompt
+from torchtitan.rl.rollout.types import (
+    Prompt,
+    PromptImage,
+    rollout_turn_lengths,
+    RolloutTurnID,
+    split_prompt,
+)
 
-from torchtitan.rl.trainer.training_sample_builder import TrainingSampleBuilder
+from torchtitan.rl.trainer.training_sample_builder import (
+    TrainingSample,
+    TrainingSampleBuilder,
+    TrainingSampleSpecGroup,
+)
 
 _GROUP_ID = "step=1/group=0"
 
-# rollout_to_training_samples is the TrainingSampleBuilder override hook; the transform is config-independent.
-rollout_to_training_samples = (
-    TrainingSampleBuilder.Config().build().rollout_to_training_samples
-)
+
+def rollout_to_training_samples(rollout: Rollout) -> list[TrainingSample]:
+    """Every training sample of a full rollout, as the training batch builder makes them: plan its specs from
+    its lengths, then build them from its arrays (which checks its prompt prefixes). The
+    builder's config only filters groups, so a default builder builds the same samples."""
+    builder = TrainingSampleBuilder.Config().build()
+    specs = builder.rollout_to_training_sample_specs(
+        rollout, rollout_turn_lengths(rollout), num_mtp_layers=0
+    )
+    return builder.rollout_to_training_samples(rollout, training_sample_specs=specs)
+
+
+def _plan_and_build_training_samples(
+    builder: TrainingSampleBuilder, group: RolloutGroup
+) -> tuple[TrainingSampleSpecGroup, list[TrainingSample]]:
+    """The training batch builder's path: plan from the group's lengths, then build from its arrays."""
+    spec_group = builder.plan_training_samples(
+        rollout_group=group,
+        turn_lengths=tuple(map(rollout_turn_lengths, group.rollouts)),
+        num_mtp_layers=0,
+    )
+    samples = builder.build_training_samples(
+        training_sample_specs=spec_group.training_sample_specs, rollout_group=group
+    )
+    return spec_group, samples
 
 
 def _turn(
@@ -416,7 +448,7 @@ def test_split_prompt_ends_the_prefix_at_a_changed_image(
         [],  # no turn at all
     ],
 )
-def test_build_from_group_drops_a_rollout_with_an_empty_completion(
+def test_plan_training_samples_drops_a_rollout_with_an_empty_completion(
     completions: list[list[int]],
 ) -> None:
     # A rollout with an empty turn, or no turn, is a rollouter bug: drop that rollout and count it;
@@ -440,15 +472,15 @@ def test_build_from_group_drops_a_rollout_with_an_empty_completion(
         rollout.rollout_id = rollout_id
         kept.append(rollout)
 
-    group = (
-        TrainingSampleBuilder.Config()
-        .build()
-        .build_from_group(
-            rollout_group=RolloutGroup(group_id=_GROUP_ID, rollouts=[empty, *kept])
-        )
+    group, _ = _plan_and_build_training_samples(
+        TrainingSampleBuilder.Config().build(),
+        RolloutGroup(group_id=_GROUP_ID, rollouts=[empty, *kept]),
     )
 
-    assert [sample.rollout_id.rollout_id for sample in group.training_samples] == [1, 2]
+    assert [spec.rollout_id.rollout_id for spec in group.training_sample_specs] == [
+        1,
+        2,
+    ]
     [dropped] = [
         metric
         for metric in group.metrics
@@ -457,7 +489,7 @@ def test_build_from_group_drops_a_rollout_with_an_empty_completion(
     assert dropped.value.value == 1.0
 
 
-def test_build_from_group_trains_a_zero_advantage_rollout_and_counts_it() -> None:
+def test_plan_training_samples_trains_a_zero_advantage_rollout_and_counts_it() -> None:
     # Rewards [1, 0, 0.5]: the 0.5 rollout sits at the group's mean reward, so its advantage is 0.
     rollouts = []
     for rollout_id, (reward, advantage) in enumerate(
@@ -471,15 +503,12 @@ def test_build_from_group_trains_a_zero_advantage_rollout_and_counts_it() -> Non
         rollout.rollout_id = rollout_id
         rollouts.append(rollout)
 
-    group = (
-        TrainingSampleBuilder.Config()
-        .build()
-        .build_from_group(
-            rollout_group=RolloutGroup(group_id=_GROUP_ID, rollouts=rollouts)
-        )
+    group, _ = _plan_and_build_training_samples(
+        TrainingSampleBuilder.Config().build(),
+        RolloutGroup(group_id=_GROUP_ID, rollouts=rollouts),
     )
 
-    trained = [sample.rollout_id.rollout_id for sample in group.training_samples]
+    trained = [spec.rollout_id.rollout_id for spec in group.training_sample_specs]
     assert trained == [0, 1, 2]
     [zero_advantage_frac] = [
         metric
@@ -502,7 +531,7 @@ def test_build_from_group_trains_a_zero_advantage_rollout_and_counts_it() -> Non
         (RolloutStatus.COMPLETED, [[5]], "no_advantage"),
     ],
 )
-def test_build_from_group_skips_an_unscored_rollout_but_trains_its_siblings(
+def test_plan_training_samples_skips_an_unscored_rollout_but_trains_its_siblings(
     status: RolloutStatus, completions: list[list[int]], reason: str
 ) -> None:
     # A rollout with no advantage isn't trained, and is counted by reason. Its siblings still train.
@@ -525,15 +554,15 @@ def test_build_from_group_skips_an_unscored_rollout_but_trains_its_siblings(
         sibling.rollout_id = rollout_id
         siblings.append(sibling)
 
-    group = (
-        TrainingSampleBuilder.Config()
-        .build()
-        .build_from_group(
-            rollout_group=RolloutGroup(group_id=_GROUP_ID, rollouts=[failed, *siblings])
-        )
+    group, _ = _plan_and_build_training_samples(
+        TrainingSampleBuilder.Config().build(),
+        RolloutGroup(group_id=_GROUP_ID, rollouts=[failed, *siblings]),
     )
 
-    assert [sample.rollout_id.rollout_id for sample in group.training_samples] == [1, 2]
+    assert [spec.rollout_id.rollout_id for spec in group.training_sample_specs] == [
+        1,
+        2,
+    ]
     [dropped] = [
         metric
         for metric in group.metrics
@@ -542,7 +571,7 @@ def test_build_from_group_skips_an_unscored_rollout_but_trains_its_siblings(
     assert dropped.value.value == 1.0
 
 
-def test_build_from_group_drops_a_group_left_with_one_scored_rollout() -> None:
+def test_plan_training_samples_drops_a_group_left_with_one_scored_rollout() -> None:
     # 1 of 2 siblings raised: the one left has advantage 0, so the group teaches nothing.
     failed = Rollout(group_id=_GROUP_ID, rollout_id=0, status=RolloutStatus.ERROR_INFRA)
     left = _scored_rollout(
@@ -552,15 +581,12 @@ def test_build_from_group_drops_a_group_left_with_one_scored_rollout() -> None:
     )
     left.rollout_id = 1
 
-    group = (
-        TrainingSampleBuilder.Config()
-        .build()
-        .build_from_group(
-            rollout_group=RolloutGroup(group_id=_GROUP_ID, rollouts=[failed, left])
-        )
+    group, _ = _plan_and_build_training_samples(
+        TrainingSampleBuilder.Config().build(),
+        RolloutGroup(group_id=_GROUP_ID, rollouts=[failed, left]),
     )
 
-    assert group.training_samples == []
+    assert group.training_sample_specs == []
     assert "training_sample_builder/num_groups_dropped_zero_std" in [
         metric.key for metric in group.metrics
     ]
@@ -569,9 +595,14 @@ def test_build_from_group_drops_a_group_left_with_one_scored_rollout() -> None:
 def test_group_filters_preserve_group_id_for_commit() -> None:
     builder = TrainingSampleBuilder.Config().build()
 
-    failed = builder.build_from_group(
-        rollout_group=RolloutGroup(group_id=7, rollouts=[])
-    )
+    def plan_training_samples(group: RolloutGroup) -> TrainingSampleSpecGroup:
+        return builder.plan_training_samples(
+            rollout_group=group,
+            turn_lengths=tuple(map(rollout_turn_lengths, group.rollouts)),
+            num_mtp_layers=0,
+        )
+
+    failed = plan_training_samples(RolloutGroup(group_id=7, rollouts=[]))
 
     empty_completion = _scored_rollout(
         [_turn(prompt_token_ids=[1], completion_token_ids=[], version=1)],
@@ -579,8 +610,8 @@ def test_group_filters_preserve_group_id_for_commit() -> None:
         advantage=0.0,
     )
     empty_completion.group_id = 8
-    untrainable = builder.build_from_group(
-        rollout_group=RolloutGroup(group_id=8, rollouts=[empty_completion])
+    untrainable = plan_training_samples(
+        RolloutGroup(group_id=8, rollouts=[empty_completion])
     )
 
     first = _scored_rollout(
@@ -594,9 +625,7 @@ def test_group_filters_preserve_group_id_for_commit() -> None:
         advantage=0.0,
     )
     first.group_id = second.group_id = 9
-    zero_std = builder.build_from_group(
-        rollout_group=RolloutGroup(group_id=9, rollouts=[first, second])
-    )
+    zero_std = plan_training_samples(RolloutGroup(group_id=9, rollouts=[first, second]))
 
     invalid_logprob = _scored_rollout(
         [_turn(prompt_token_ids=[1], completion_token_ids=[2], version=1)],
@@ -605,13 +634,13 @@ def test_group_filters_preserve_group_id_for_commit() -> None:
     )
     invalid_logprob.group_id = 10
     invalid_logprob.turns[0].completion_logprobs = np.array([np.nan], dtype=np.float32)
-    no_valid_tokens = builder.build_from_group(
-        rollout_group=RolloutGroup(group_id=10, rollouts=[invalid_logprob])
+    no_valid_tokens = plan_training_samples(
+        RolloutGroup(group_id=10, rollouts=[invalid_logprob])
     )
 
     filtered_groups = [failed, untrainable, zero_std, no_valid_tokens]
     assert [group.group_id for group in filtered_groups] == [7, 8, 9, 10]
-    assert all(not group.training_samples for group in filtered_groups)
+    assert all(not group.training_sample_specs for group in filtered_groups)
 
 
 def test_topk_rows_follow_loss_tokens_across_turns() -> None:

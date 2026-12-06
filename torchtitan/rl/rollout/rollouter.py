@@ -28,6 +28,7 @@ from torchtitan.rl.rollout.data import RLDataset, RolloutDataLoader
 from torchtitan.rl.rollout.message_env import MessageEnv
 from torchtitan.rl.rollout.metrics import compute_rollout_metrics
 from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
+from torchtitan.rl.rollout.rollout_group_ref import RolloutGroupRef
 from torchtitan.rl.rollout.rubric import Rubric, RubricOutput
 from torchtitan.rl.rollout.token_env import TokenEnv
 from torchtitan.rl.rollout.types import (
@@ -36,6 +37,7 @@ from torchtitan.rl.rollout.types import (
     ReleaseSessionFn,
     Rollout,
     RolloutGroup,
+    RolloutGroupMetadata,
     RolloutStatus,
     RolloutTurn,
     RolloutTurnID,
@@ -67,7 +69,7 @@ class Rollouter(Configurable):
     batch.
 
         index, sample = rollouter.get_training_sample()
-        group = await rollouter.run_group_rollouts(     # one worker runs and scores the group
+        rollout_group_metadata, ref = await rollouter.run_group_rollouts(  # one worker runs, scores, keeps
             generate_fn=generate_fn, release_session_fn=release_session_fn,
             sample=sample, group_id=index,
             group_size=N, sampling=sampling, is_validation=False)
@@ -91,10 +93,12 @@ class Rollouter(Configurable):
         Rollouter supports customization at several levels:
           - Sample source: provide source configs for training and validation.
           - Group execution, coarse: override `run_group_rollouts` for your own
-            orchestration. It must return the group with its rollout metrics, and record the
-            group itself, as `BaseRolloutWorker.run_and_record_group` does. The worker then
-            becomes optional -- but override `setup_async` too, or the worker pool is still
-            spawned unused.
+            orchestration. Take `group = await worker.run_and_record_group(...)` on a
+            `BaseRolloutWorker`, which adds the rollout metrics and records the group. Return
+            `(RolloutGroupMetadata.from_group(group), None)` for a validation group. A
+            training group must come from a pool worker's `run_group` endpoint, which stores it
+            (`BaseRolloutWorker.store_group`) where the trainer DP replica leaders fetch it: return
+            that endpoint's result unchanged.
           - Group execution, fine: keep the stock orchestration and point `worker`
             at a `MessageEnvRolloutWorker.Config` subclass, overriding only what you need
             (`make_env_group`, `score_group`, `run_group`). A worker whose env isn't a
@@ -157,9 +161,14 @@ class Rollouter(Configurable):
 
         # The worker pool's actor handle and the actor system that spawned it.
         self._worker_actors: Any | None = None
+        # Each worker's own handle, for the trainer DP replica leaders that fetch the groups
+        # it keeps (`worker_handles_by_rank`).
+        self._worker_handles_by_rank: list[Any] | None = None
         self._actor_system: ActorSystem | None = None
         # `run_group` calls still running on a worker, including those whose caller was cancelled.
-        self._inflight_run_group_calls: set[asyncio.Future[RolloutGroup]] = set()
+        self._inflight_run_group_calls: set[
+            asyncio.Future[tuple[RolloutGroupMetadata, RolloutGroupRef | None]]
+        ] = set()
 
     def get_training_sample(self) -> tuple[int, object]:
         """Return the next globally identified input from the training loader."""
@@ -210,20 +219,37 @@ class Rollouter(Configurable):
         )
 
         self._actor_system = actor_system
-        self._worker_actors = await actor_system.spawn_rollout_workers(
+        pool = await actor_system.spawn_rollout_workers(
             self._config.worker,
             num_workers=num_workers,
             num_threads=math.ceil(
                 self._config.rollouts_per_worker / self._config.rollouts_per_thread
             ),
         )
-        await self._worker_actors.setup_async.call(
-            tokenizer_config=tokenizer_config,
-            renderer_config=renderer_config,
-            hf_assets_path=hf_assets_path,
-            dump_dir=dump_dir,
-            vision_processor_config=vision_processor_config,
+        self._worker_actors = pool.all_workers
+        self._worker_handles_by_rank = pool.by_rank
+        # Each worker gets its rank, which the refs to the groups it keeps and its recorder
+        # file carry.
+        await asyncio.gather(
+            *(
+                worker.setup_async.call_one(
+                    tokenizer_config=tokenizer_config,
+                    renderer_config=renderer_config,
+                    hf_assets_path=hf_assets_path,
+                    dump_dir=dump_dir,
+                    worker_rank=worker_rank,
+                    vision_processor_config=vision_processor_config,
+                )
+                for worker_rank, worker in enumerate(pool.by_rank)
+            )
         )
+
+    @property
+    def worker_handles_by_rank(self) -> list[Any]:
+        """Each rollout worker's own handle, by rank (`RolloutWorkerPoolHandle.by_rank`): what a
+        trainer DP replica leader fetches a `RolloutGroupRef`'s rollouts from."""
+        assert self._worker_handles_by_rank is not None
+        return self._worker_handles_by_rank
 
     async def close(self) -> None:
         """Wait for in-flight `run_group` calls, close each worker (what it still runs, then its
@@ -241,6 +267,7 @@ class Rollouter(Configurable):
         actor_system = self._actor_system
         workers = self._worker_actors
         self._worker_actors = None
+        self._worker_handles_by_rank = None
         self._actor_system = None
 
         # ======== Drain the groups ========
@@ -284,6 +311,12 @@ class Rollouter(Configurable):
         if self._worker_actors is not None:
             await self._worker_actors.sync_log_step.call(step)
 
+    def release_groups(self, group_ids: list[int]) -> None:
+        """Tell every rollout worker that these groups are released: the worker that keeps each
+        one drops it. One-way, not awaited."""
+        assert self._worker_actors is not None
+        self._worker_actors.release_groups.broadcast(group_ids)
+
     async def run_group_rollouts(
         self,
         *,
@@ -294,8 +327,9 @@ class Rollouter(Configurable):
         group_size: int,
         sampling: SamplingConfig,
         is_validation: bool,
-    ) -> RolloutGroup:
-        """Send one prompt group to a rollout worker and return its scored group.
+    ) -> tuple[RolloutGroupMetadata, RolloutGroupRef | None]:
+        """Send one prompt group to a rollout worker and return its scored group's metadata and
+        where the group stays.
 
         Args:
             generate_fn: Async callable that returns a Completion given a prompt.
@@ -309,7 +343,9 @@ class Rollouter(Configurable):
                 recorded rollouts carry `is_validation` (see `BaseRolloutWorker.run_and_record_group`).
 
         Returns:
-            One scored `RolloutGroup`, with its rollout metrics. The worker has recorded it.
+            The scored group's metadata, with its rollout metrics, and for a training group a
+            ref to the group, which stays in its worker until `release_groups` (None for a
+            validation group). The worker has recorded the group.
         """
         if self._worker_actors is None:
             raise RuntimeError("rollout worker pool is not initialized")
@@ -332,7 +368,10 @@ class Rollouter(Configurable):
         # Shield `call` from the controller's end-of-training cancel, so `close` can still wait for it.
         return await asyncio.shield(call)
 
-    def _on_run_group_call_done(self, call: asyncio.Future[RolloutGroup]) -> None:
+    def _on_run_group_call_done(
+        self,
+        call: asyncio.Future[tuple[RolloutGroupMetadata, RolloutGroupRef | None]],
+    ) -> None:
         self._inflight_run_group_calls.discard(call)
         # A cancelled caller never reads the error; read it so asyncio does not log it.
         if not call.cancelled():
@@ -379,7 +418,9 @@ def log_failed_rollout(rollout: Rollout) -> None:
 
 class BaseRolloutWorker(Configurable, ABC):
     """Runs one rollout group in a rollout worker process, then scores it and computes its
-    advantages. Subclasses implement `run_group`."""
+    advantages. Subclasses implement `run_group`. Each training group stays in this worker
+    until the controller releases it (`store_group`), and the trainer DP replica leaders read it
+    from here (`get_rollouts`)."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
@@ -399,6 +440,9 @@ class BaseRolloutWorker(Configurable, ABC):
         inspection and debugging; each worker writes its own file (`start_recorder`)."""
 
     def __init__(self, config: Config) -> None:
+        # Set in start_storing_groups, which gets this worker's rank.
+        self._worker_rank: int
+        self._training_groups: dict[int, RolloutGroup]
         self.rubric: Rubric = config.rubric.build()
         self.advantage_estimator: AdvantageEstimator = config.advantage.build()
         self._recorder_config = config.recorder
@@ -419,16 +463,20 @@ class BaseRolloutWorker(Configurable, ABC):
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
         """Called once in the worker process after it is spawned:
-        1. build the renderer,
-        2. start the rollout recorder,
-        3. freeze the setup objects,
-        4. start this process's metrics.
-        A subclass that overrides it calls `super().setup_async(...)` last, or ends with steps 2-4 itself.
+        1. start storing training groups (`start_storing_groups`),
+        2. build the renderer,
+        3. start the rollout recorder (`start_recorder`),
+        4. freeze the setup objects,
+        5. start this process's metrics.
+        A subclass that overrides it calls `super().setup_async(...)` last, or does steps 1 and
+        3-5 itself.
 
-        ``dump_dir``, ``worker_rank``: see `start_recorder`.
+        ``dump_dir``: see `start_recorder`.
+        ``worker_rank``: this worker's rank in its pool (`RolloutWorkerPoolHandle.by_rank`).
         ``vision_processor_config``: `Controller.Config.vision_processor`, for a renderer that
         reads image files; None for text prompts.
         """
+        self.start_storing_groups(worker_rank)
         tokenizer = tokenizer_config.build(tokenizer_path=hf_assets_path)
         vision_processor = (
             vision_processor_config.build()
@@ -455,6 +503,52 @@ class BaseRolloutWorker(Configurable, ABC):
         self._recorder = self._recorder_config.build(
             dump_dir=dump_dir, worker_rank=worker_rank
         )
+
+    def start_storing_groups(self, worker_rank: int) -> None:
+        """Start storing the training groups this worker runs (`store_group`). `worker_rank`
+        (this worker's rank in its pool) goes into each group's ref, so a trainer DP replica
+        leader knows which worker to read the group from."""
+        self._worker_rank = worker_rank
+        self._training_groups = {}
+
+    def store_group(
+        self, group: RolloutGroup, *, is_validation: bool
+    ) -> tuple[RolloutGroupMetadata, RolloutGroupRef | None]:
+        """The finished group's metadata, for the training batch builder. A training group stays here until
+        the controller releases it (`release_groups`), and its ref comes back too; a validation
+        group is not stored (None)."""
+        metadata = RolloutGroupMetadata.from_group(group)
+        if is_validation:
+            return metadata, None
+        self._training_groups[group.group_id] = group
+        return metadata, RolloutGroupRef(
+            worker_rank=self._worker_rank,
+            group_id=group.group_id,
+            rollout_ids=tuple(rollout.rollout_id for rollout in group.rollouts),
+        )
+
+    def get_rollouts(
+        self, groups: list[tuple[int, tuple[int, ...]]]
+    ) -> list[RolloutGroup]:
+        """For each `(group_id, rollout_ids)` in `groups`, those rollouts of a training group
+        stored here, for a trainer DP replica leader (`read_rollout_groups`)."""
+        selected = []
+        for group_id, rollout_ids in groups:
+            wanted = set(rollout_ids)
+            rollouts = self._training_groups[group_id].rollouts
+            selected.append(
+                RolloutGroup(
+                    group_id=group_id,
+                    rollouts=[r for r in rollouts if r.rollout_id in wanted],
+                )
+            )
+        return selected
+
+    def release_groups(self, group_ids: list[int]) -> None:
+        """Drop the released groups kept here; the controller sends every worker the same ids,
+        so the others are ignored."""
+        for group_id in group_ids:
+            self._training_groups.pop(group_id, None)
 
     def start_process_metrics(self) -> None:
         """Start measuring this process's event-loop lag and thread-pool lag."""
