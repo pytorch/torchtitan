@@ -12,6 +12,10 @@ from unittest.mock import Mock, patch
 import pytest
 import spmd_types as spmd
 import torch
+from torch.testing._internal.distributed._tensor.common_dtensor import (
+    DTensorTestBase,
+    with_comms,
+)
 
 dist_moe = pytest.importorskip(
     "dist_moe",
@@ -33,6 +37,7 @@ from torchtitan.config.transform import (
     TokenDispatcherTransform,
 )
 from torchtitan.config.transform.dist_moe import DistMoeTransform
+from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.base.module import Module
 from torchtitan.models.base.sharding import ShardingConfig
 from torchtitan.models.common.activation import ClampedSwiGLU, SiTUGLU
@@ -43,6 +48,9 @@ from torchtitan.models.common.dist_moe import (
     DistMoeRoutedExperts,
     DistMoeRuntime,
     MXFP8DistMoeRoutedExperts,
+)
+from torchtitan.models.common.dist_moe.block_major import (
+    _DistMoeBlockMajorShardedTensor,
 )
 from torchtitan.models.common.dist_moe.runtime import _DistMoeForwardContext
 from torchtitan.models.common.linear import Linear
@@ -540,15 +548,24 @@ def test_dist_moe_lora_rejects_inplace_wgrad() -> None:
         )
 
 
-def test_dist_moe_lora_rejects_mxfp8_before_build() -> None:
-    """Prepared MXFP8 operands are rejected at config transformation time."""
-    with pytest.raises(ValueError, match="MXFP8DistMoeRoutedExperts"):
+@pytest.mark.parametrize(
+    "dist_moe_transform, experts_class_name",
+    [
+        (DistMoeTransform(expert_precision="mxfp8"), "MXFP8DistMoeRoutedExperts"),
+        (
+            DistMoeTransform(bf16_block_major_inference=True),
+            "BlockMajorDistMoeRoutedExperts",
+        ),
+    ],
+)
+def test_dist_moe_lora_rejects_inference_weight_experts_before_build(
+    dist_moe_transform: DistMoeTransform, experts_class_name: str
+) -> None:
+    """LoRA on experts whose FSDP unshard builds inference operands raises at config time."""
+    with pytest.raises(ValueError, match=experts_class_name):
         transform_api.transform_model_config_(
-            _stock_config(),
-            [
-                DistMoeTransform(expert_precision="mxfp8"),
-                LoRATransform(target_modules=["w13"]),
-            ],
+            _stock_config(dim=64),
+            [dist_moe_transform, LoRATransform(target_modules=["w13"])],
         )
 
 
@@ -700,6 +717,76 @@ def test_mxfp8_mega_fused_inference_requires_mxfp8_mega() -> None:
         match="mxfp8_mega_fused_inference requires block_scaled_config",
     ):
         DistMoeTransform(expert_precision="mxfp8", mxfp8_mega_fused_inference=True)
+
+
+@pytest.mark.parametrize(
+    ("transform", "dim", "message"),
+    [
+        (
+            lambda: DistMoeTransform(
+                expert_precision="mxfp8", bf16_block_major_inference=True
+            ),
+            64,
+            "requires expert_precision='bf16', got 'mxfp8'",
+        ),
+        (
+            lambda: DistMoeTransform(bf16_block_major_inference=True),
+            96,
+            r"multiples of 64; got D=96, F=64",
+        ),
+    ],
+    ids=["mxfp8", "hidden_dim_96"],
+)
+def test_bf16_block_major_inference_rejects_unsupported_experts(
+    transform, dim: int, message: str
+) -> None:
+    """Block-major weights need BF16 experts with D and F multiples of 64."""
+    with pytest.raises(ValueError, match=message):
+        transform().transform(_stock_config(dim=dim))
+
+
+class TestBlockMajorExpertParallel(DTensorTestBase):
+    device_type = "cpu"
+
+    @property
+    def world_size(self) -> int:
+        return 2
+
+    @with_comms
+    def test_ep_sharded_weights_keep_the_block_major_wrapper(self) -> None:
+        """EP gives each rank a plain slice of W13/W2; `_parallelize` wraps it again for FSDP."""
+        parallelism_context = ParallelismContext(
+            dp_replicate=1,
+            dp_shard=2,
+            cp=1,
+            tp=1,
+            pp=1,
+            ep=2,
+            world_size=self.world_size,
+            enable_sequence_parallel=False,
+        )
+        with patch(
+            "torchtitan.distributed.parallelism_context.device_type", self.device_type
+        ):
+            parallelism_context.build_mesh()
+        stock = make_routed_experts_config(
+            dim=64,
+            hidden_dim=64,
+            num_experts=4,
+            top_k=2,
+            param_init=_parameter_initializers(),
+            enable_ep=True,
+        )
+        experts = (
+            DistMoeTransform(bf16_block_major_inference=True).transform(stock).build()
+        )
+
+        experts._parallelize(parallelism_context)
+
+        for weight in (experts.w13.weight, experts.w2.weight):
+            # 4 experts over EP 2
+            assert weight.shape[0] == 2
+            assert isinstance(weight, _DistMoeBlockMajorShardedTensor)
 
 
 @pytest.mark.parametrize(

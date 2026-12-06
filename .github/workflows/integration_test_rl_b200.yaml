@@ -72,9 +72,11 @@ jobs:
 
           mkdir -p "$RUNNER_TEMP/artifacts-to-be-uploaded/rl"
 
-      # The RL Dist-MoE recipe test needs dist_moe, which the CPU unit-test
-      # workflows do not install, so it runs here. The Dist-MoE unit tests run in
-      # the B200 Integration workflow, which also installs torchao.
+      # The RL Dist-MoE recipe and generator weight-load tests need dist_moe, which
+      # the CPU unit-test workflows do not install, so they run here. The
+      # weight-load tests go first: they start their own process group, and the
+      # GPU tests keep theirs until the process exits. The Dist-MoE unit tests
+      # run in the B200 Integration workflow, which also installs torchao.
       - name: Unit tests
         run: |
           set -eux
@@ -83,8 +85,9 @@ jobs:
 
           RL_TEST_DUMP_FOLDER="$RUNNER_TEMP/artifacts-to-be-uploaded/rl" \
             torchrun --nproc-per-node=1 -m pytest \
+            tests/rl/unit_tests/cpu/test_generator_dist_moe_weights.py \
             tests/rl/unit_tests/gpu/test_bitwise_parity.py::TestBitwiseParityKimiK3DebugVarlen \
-            tests/rl/unit_tests/gpu/test_generator_dist_moe_mxfp8.py \
+            tests/rl/unit_tests/gpu/test_generator_dist_moe_inference_weights.py \
             tests/rl/unit_tests/gpu/test_vllm_mla_backends.py \
             tests/rl/unit_tests/cpu/test_rl_dist_moe_recipe.py \
             -v
