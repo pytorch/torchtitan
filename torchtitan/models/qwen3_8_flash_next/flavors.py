@@ -114,6 +114,11 @@ def _grouped_norm(dim, *, group_size, layout):
     )
 
 
+# Pad the fused [down | inject] rows (e.g. 320 + 4 = 324 -> 352) to a multiple of 32
+# so cuBLAS picks a fast TensorCore GEMM kernel and weights stay MXFP8-eligible.
+_GATED_RESIDUAL_PROJ_ALIGN = 32
+
+
 def _gated_residual(*, dim, num_streams, rank, enable_sp, use_combine=True):
     layout = residual_activation_placement(enable_sp=enable_sp)
     channels = dim * num_streams
@@ -126,13 +131,22 @@ def _gated_residual(*, dim, num_streams, rank, enable_sp, use_combine=True):
             sharding_config=unsharded_linear_sharding(layout),
         )
 
+    if use_combine:
+        down_out_features = (
+            (rank + num_streams + _GATED_RESIDUAL_PROJ_ALIGN - 1)
+            // _GATED_RESIDUAL_PROJ_ALIGN
+            * _GATED_RESIDUAL_PROJ_ALIGN
+        )
+    else:
+        down_out_features = rank
+
     return GatedResidual.Config(
         dim=dim,
         num_streams=num_streams,
+        use_combine=use_combine,
         hc_norm=_grouped_norm(channels, group_size=dim, layout=layout),
-        input_mix_weight_down=linear(channels, rank),
+        input_mix_weight_down=linear(channels, down_out_features),
         input_mix_weight_up=linear(rank, channels),
-        block_inject_weight=linear(channels, num_streams) if use_combine else None,
         sharding_config=residual_mixer_sharding(
             enable_sp=enable_sp, use_combine=use_combine
         ),

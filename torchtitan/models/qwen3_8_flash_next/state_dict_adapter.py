@@ -34,6 +34,7 @@ class Qwen38FlashNextStateDictAdapter(Qwen35StateDictAdapter):
         self.flash_config = model_config
         self._ngram_weight_layouts: dict[int, DTensor] = {}
         self._split_projection_layouts: dict[str, tuple[int, int, int]] = {}
+        self._gated_residual_layouts: dict[str, tuple[int, int, int]] = {}
         for layer_id, layer in enumerate(model_config.layers):
             if isinstance(layer.attention, GDN.Config):
                 field = "in_proj"
@@ -48,6 +49,14 @@ class Qwen38FlashNextStateDictAdapter(Qwen35StateDictAdapter):
                 linear.projection.out_features // linear.num_groups,
                 linear.gates.out_features // linear.num_groups,
             )
+            for connection in ("attn_hyper_connection", "mlp_hyper_connection"):
+                hc = getattr(layer, connection)
+                if hc.use_combine:
+                    self._gated_residual_layouts[f"layers.{layer_id}.{connection}"] = (
+                        hc.input_mix_weight_up.in_features,
+                        hc.num_streams,
+                        hc.input_mix_weight_down.out_features,
+                    )
         prefix = self.hf_language_model_prefix
         for norm in ("input_layernorm", "post_attention_layernorm"):
             self.from_hf_map.pop(f"{prefix}.layers.{{}}.{norm}.weight")
@@ -118,6 +127,24 @@ class Qwen38FlashNextStateDictAdapter(Qwen35StateDictAdapter):
             state_dict[f"{prefix}.weight"] = torch.cat(
                 (projection_HCD, gates_HCD), 1
             ).flatten(0, 1)
+
+        for prefix, (rank, num_streams, _) in self._gated_residual_layouts.items():
+            fused_key = f"{prefix}.input_mix_weight_down.weight"
+            if fused_key not in state_dict:
+                continue
+            weight_PD = state_dict.pop(fused_key)
+            if isinstance(weight_PD, DTensor):
+                self._qkv_linear_sharding[fused_key] = (
+                    weight_PD.device_mesh,
+                    weight_PD.placements,
+                )
+                weight_PD = weight_PD.redistribute(
+                    weight_PD.device_mesh, [Shard(1)] * weight_PD.device_mesh.ndim
+                )
+            state_dict[fused_key] = weight_PD[:rank]
+            state_dict[f"{prefix}.block_inject_weight.weight"] = weight_PD[
+                rank : rank + num_streams
+            ]
         result = super().to_hf(state_dict, to_quantized_layout=to_quantized_layout)
         for layer_id, layer in enumerate(self.flash_config.layers):
             if layer.ple is None:
@@ -271,4 +298,53 @@ class Qwen38FlashNextStateDictAdapter(Qwen35StateDictAdapter):
                     mesh, placements = self._qkv_linear_sharding[key]
                     weight_CD = weight_CD.redistribute(mesh, placements)
                 result[key] = weight_CD
+
+        for prefix, (
+            rank,
+            num_streams,
+            out_features,
+        ) in self._gated_residual_layouts.items():
+            down_key = f"{prefix}.input_mix_weight_down.weight"
+            inject_key = f"{prefix}.block_inject_weight.weight"
+            has_down = down_key in result
+            has_inject = inject_key in result
+            if not has_down and not has_inject:
+                continue
+            if has_down != has_inject:
+                raise ValueError(
+                    f"Partial gated-residual weights for {prefix}: "
+                    f"down present={has_down}, inject present={has_inject}"
+                )
+            down_RD = result.pop(down_key)
+            inject_SD = result.pop(inject_key)
+            if down_RD.shape[0] != rank or inject_SD.shape[0] != num_streams:
+                raise ValueError(
+                    f"Unexpected gated-residual shapes for {prefix}: "
+                    f"down={tuple(down_RD.shape)} (expected rows={rank}), "
+                    f"inject={tuple(inject_SD.shape)} (expected rows={num_streams})"
+                )
+            original_layout = (
+                (down_RD.device_mesh, down_RD.placements)
+                if isinstance(down_RD, DTensor)
+                else None
+            )
+            if isinstance(down_RD, DTensor):
+                down_RD = down_RD.redistribute(
+                    down_RD.device_mesh, [Shard(1)] * down_RD.device_mesh.ndim
+                )
+            if isinstance(inject_SD, DTensor):
+                inject_SD = inject_SD.redistribute(
+                    inject_SD.device_mesh, [Shard(1)] * inject_SD.device_mesh.ndim
+                )
+            parts = [down_RD, inject_SD]
+            pad_rows = out_features - (rank + num_streams)
+            if pad_rows > 0:
+                parts.append(down_RD.new_zeros((pad_rows, down_RD.shape[1])))
+            fused_PD = torch.cat(parts, dim=0)
+            if isinstance(fused_PD, DTensor):
+                target_layout = self._qkv_linear_sharding.get(down_key, original_layout)
+                if target_layout is not None:
+                    mesh, placements = target_layout
+                    fused_PD = fused_PD.redistribute(mesh, placements)
+            result[down_key] = fused_PD
         return result
