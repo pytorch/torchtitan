@@ -376,6 +376,8 @@ def _init_real_pp_fake_spmd(
     logical_world_size: int,
     pp_degree: int,
     timeout: timedelta,
+    *,
+    backend: str,
 ) -> DistributedTopology:
     """Initialize real PP communication inside a fake logical SPMD world."""
     physical_world_size = _env_int("WORLD_SIZE")
@@ -423,7 +425,7 @@ def _init_real_pp_fake_spmd(
         group_size=physical_world_size,
         group_rank=physical_rank,
         global_ranks_in_group=logical_pp_ranks,
-        backend="nccl",
+        backend=backend,
         store=store,
         group_name=group_name,
         timeout=timeout,
@@ -519,10 +521,15 @@ def init_distributed(
     if comm_config.backend in {"fake", "real_pp_fake_spmd"}:
         logical_world_size = _env_int("NGPU")
         if comm_config.backend == "real_pp_fake_spmd":
+            if backend is None:
+                raise ValueError(
+                    f"No default communication backend for device type {device_type!r}"
+                )
             return _init_real_pp_fake_spmd(
                 logical_world_size,
                 pipeline_parallel_degree,
                 timedelta(seconds=comm_config.init_timeout_seconds),
+                backend=backend,
             )
         rank = _fake_logical_rank(logical_world_size, pipeline_parallel_degree)
         if not 0 <= rank < logical_world_size:
