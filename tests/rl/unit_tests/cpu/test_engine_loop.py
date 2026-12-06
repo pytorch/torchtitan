@@ -918,6 +918,27 @@ def test_load_runs_on_the_engine_thread(engine_thread, monkeypatch) -> None:
     asyncio.run(run())
 
 
+def test_load_model_state_dict_runs_no_gc_collect(
+    engine_thread,
+    monkeypatch,
+) -> None:
+    """A full collection here stalls decoding while walking in-flight requests."""
+    collect = Mock()
+    monkeypatch.setattr(gc, "collect", collect)
+
+    async def run() -> None:
+        engine_loop = engine_thread(_FakeEngine())
+        engine_loop.start()
+        await asyncio.wait_for(
+            engine_loop.load_model_state_dict(8, drain=False), _TIMEOUT_S
+        )
+        assert engine_loop.policy_version == 8
+        await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
+
+    asyncio.run(run())
+    collect.assert_not_called()
+
+
 def test_generate_endpoint_queues_the_request_with_its_sampling(
     engine_thread,
 ) -> None:

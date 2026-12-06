@@ -397,8 +397,8 @@ class SGLangEngine(GenerationEngine):
             raise ValueError("SGLangEngine needs SGLang's overlap scheduler")
         self._init_event_loop()
         # Exclude the ~1.5M objects SGLang's modules and the build created from garbage
-        # collection, as SGLang's freeze_gc does: each full collection (e.g. the engine
-        # loop's after a model state dict load) otherwise traverses them for ~1s.
+        # collection, as SGLang's freeze_gc does: otherwise any later full collection
+        # traverses them for ~1s.
         gc.collect()
         gc.freeze()
 
