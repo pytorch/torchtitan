@@ -299,8 +299,8 @@ class InterGeneratorRouter(Configurable):
         # TODO(perf): stagger the per-generator fetches when num_generators is large so they don't
         #   all read the trainer's CPU-staged weights at once -- bounds trainer host RAM. Matters for
         #   big models / many generators, not at small scale.
-        # No timeout: transport reads have a deadline, a recorded failure ends that generator's wait, and the load waits
-        # on the engine loop. A failed generator may still read into its own buffers during the next push.
+        # No timeout: transport reads have a deadline and a recorded failure ends that generator's wait. The load waits
+        # on the engine loop, and the loop's stall check bounds it with fault tolerance on.
         await self._fanout(pull)
 
     async def start_engine_loop(self) -> None:

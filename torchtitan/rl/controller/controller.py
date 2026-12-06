@@ -149,6 +149,10 @@ from torchtitan.tools.utils import flash_attention_accepts_num_splits
 
 logger = logging.getLogger(__name__)
 
+# With fault tolerance, rank 0's busy engine loop fails its generator after this long with no decision, finished step
+# or finished load. A step is capped in tokens and context, and a load copies one GPU's weights from pinned host memory.
+_GENERATOR_STALL_TIMEOUT_S = 60.0
+
 
 @dataclass(kw_only=True, slots=True)
 class ValidationConfig:
@@ -490,7 +494,8 @@ class Controller(Configurable):
                 if self.generator.model_state_dict_load_mode != "cpu_prefetch":
                     raise ValueError(
                         "generator_scheduler.min_healthy_generators requires "
-                        'generator.model_state_dict_load_mode="cpu_prefetch".'
+                        'generator.model_state_dict_load_mode="cpu_prefetch", since rank '
+                        f"0's {_GENERATOR_STALL_TIMEOUT_S:g}s load stall check assumes a load reads no network."
                     )
             # The loss scores rollouts under softmax(logits / temperature), which is NaN at
             # 0, and a greedy group repeats one rollout, so all its advantages are 0.
@@ -933,6 +938,12 @@ class Controller(Configurable):
                 output_dir=config.dump_folder,
                 vision_processor=config.vision_processor,
                 mooncake_master_address=mooncake_master_address,
+                # The stall check fails a generator, which only fault tolerance survives.
+                stall_timeout_s=(
+                    None
+                    if config.generator_scheduler.min_healthy_generators is None
+                    else _GENERATOR_STALL_TIMEOUT_S
+                ),
             )
             self.training_batch_builder = await actor_system.spawn_training_batch_builder(
                 async_loop.training_batch_builder,
