@@ -117,12 +117,10 @@ saved-tensor hooks pack the tensor, so the store records the version at
 
 `quantization` stores what its `regions` retain in a quantized format, picked
 by the config's type. The one format so far, `Float8Blockwise128Quantizer`,
-stores `float8_e4m3fn` with one float32 scale per 128 consecutive elements,
-about half the bytes of bf16. Kimi K2 stores the inputs of its MoE
-up-projections and SwiGLU in FP8 with 1x128 tiles, which is the same layout
-since their rows are multiples of 128 elements. `regions` takes glob patterns like `offload_regions`,
-`block_overrides` can replace the config per block, and it is independent of
-where the tensor goes:
+stores `float8_e4m3fn` with one float32 scale per 128 consecutive elements of
+a storage, about half the bytes of bf16. `regions` takes glob patterns like
+`offload_regions`, `block_overrides` can replace it per block, and it is
+independent of where the tensor goes:
 
 | Region matches | Stored |
 |---|---|
@@ -130,8 +128,6 @@ where the tensor goes:
 | `offload_regions` only | original dtype, on CPU |
 | `quantization.regions` only | quantized, on GPU |
 | both | quantized, on CPU: the copy and the pinned buffer are half the size |
-
-Block inputs are never quantized: the backward replay starts from them.
 
 ```python
 fp8 = Float8Blockwise128Quantizer.Config
@@ -143,46 +139,10 @@ DefaultActivationRematConfig(quantization=fp8(regions=["feed_forward.w13.*"]))
 DefaultActivationRematConfig(quantization=fp8(regions=["feed_forward.*"]))
 ```
 
-Keep attention out of `regions`. On a DeepSeek V3-shaped MoE (264M
-parameters, C4, 1000 steps), `feed_forward.*` in FP8 stayed within
-run-to-run noise (loss +0.01 over the last 500 steps, against 0.04 between
-two bf16 seeds), but `attention.*` in FP8 raised the loss by 0.09, and every
-region in FP8 also spiked grad_norm above 1000.
-
-`pack` quantizes a whole storage once, like offloading copies a whole
-storage. The quantizer returns the payload as flat tensors, which the store
-keeps on GPU or copies into one pinned buffer without knowing the format:
-
-```
-storage of N elements  ->  e4m3 data: ceil(N/128)*128 B  +  float32 scales: ceil(N/128)*4 B
-```
-
-Blocks run over the storage's memory, not along a dimension of a saved
-view: one storage is often saved through views of different shapes (the
-attention output as `[1, heads, tokens, head_dim]`, `[tokens, heads,
-head_dim]` and `[tokens, heads * head_dim]`), so no single dimension is "the
-row". Where a token's elements are contiguous and a multiple of 128, as in
-every save of Llama 3 8B and Qwen3 8B, each block holds 128 elements of one
-token, the same as 1x128 tiles. Elsewhere a block can span two tokens: at
-DeepSeek V3's `wkv_a` output width of 576, one block in nine does, 0.15% of
-the bytes a DeepSeek V3 16B layer quantizes.
-
-The bf16 storage is freed once nothing else holds it. The first `unpack` of
-a storage dequantizes it, and its other views share the result. Unlike
-offloading, quantized storage on GPU needs no extra streams or pinned memory,
-so only the format limits the hardware. The FP8 kernels are plain torch ops
-compiled with `local_compile.compile`, so an out-of-tree backend compiles them
-with its own compiler. `Float8Blockwise128Quantizer` raises only on NVIDIA
-GPUs older than SM89, where Triton has no `float8_e4m3fn` conversion. It is
-verified on NVIDIA GPUs from SM89; ROCm and other accelerators are not
-verified yet. Only bf16 and fp16 tensors are stored in
-FP8; others are kept as they are: fp32 tensors such as the attention
+Tensors other than bf16 and fp16 keep their dtype: the fp32 attention
 log-sum-exp (in FP8 it made a Llama 3 run diverge), integer routing data, and
 the MXFP8 inputs `MXFP8Linear` already saves. The first-forward summary lists
-the quantized bytes per region and the bytes kept in their dtype.
-
-TODO: if a consumer reads the FP8 payload directly, such as an FP8 backward
-GEMM that skips dequantizing, the layout has to match that kernel's.
+the bytes quantized per region.
 
 Quantized storage changes numerics. A storage is quantized once, at its
 first save, and every later save of it reads that copy. Two rules follow:
@@ -199,9 +159,11 @@ first save, and every later save of it reads that copy. Two rules follow:
    convolution output: the save of `q` quantizes the whole output, and the
    saves of `k` and `v` read that copy.
 
-This relies on the first save seeing the final values. A model that writes a
-storage after saving it already fails without quantization, since autograd
-raises in backward, so quantization does not check for it.
+`Float8Blockwise128Quantizer` is only verified on NVIDIA GPUs from SM89, and
+raises on other hardware.
+
+TODO: if a consumer reads the FP8 payload directly, such as an FP8 backward
+GEMM that skips dequantizing, the layout has to match that kernel's.
 
 ## How it works
 
