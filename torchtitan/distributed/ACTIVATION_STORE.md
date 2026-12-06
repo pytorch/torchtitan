@@ -157,7 +157,11 @@ first save, and every later save of it reads that copy. Two rules follow:
 2. The whole storage is quantized, even when its first save is only a slice
    of it. Kimi K3's KDA attention saves `q`, `k` and `v` as slices of one
    convolution output: the save of `q` quantizes the whole output, and the
-   saves of `k` and `v` read that copy.
+   saves of `k` and `v` read that copy. Bytes that nothing writes are
+   quantized too: non-blocking HybridEP never writes the rows of its output
+   past the routed tokens, so config validation requires its `pad_multiple`
+   times each expert row width to be a multiple of 128, which starts those
+   rows on a block boundary.
 
 `Float8Blockwise128Quantizer` is only verified on NVIDIA GPUs from SM89, and
 raises on other hardware.

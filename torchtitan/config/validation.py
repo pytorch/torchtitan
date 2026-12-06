@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 from torchtitan.models.common.attention import Attention, LinearAttention
@@ -168,9 +169,12 @@ def validate_model_training_config(
 ) -> None:
     """Validate compatibility between a model and its training configuration."""
     from torchtitan.distributed.accelerator_graph import accelerator_graphs_supported
+    from torchtitan.distributed.activation_quantization import (
+        Float8Blockwise128Quantizer,
+    )
     from torchtitan.models.common.attention import VarlenInnerAttention
     from torchtitan.models.common.decoder import Decoder
-    from torchtitan.models.common.moe import MoE
+    from torchtitan.models.common.moe import MoE, RoutedExperts
     from torchtitan.models.common.moe.token_dispatcher import (
         DeepEPTokenDispatcher,
         HybridEPTokenDispatcher,
@@ -229,6 +233,26 @@ def validate_model_training_config(
         mtp_layers = getattr(model, "mtp_layers", None)
         if mtp_layers and parallelism.pipeline_parallel_degree > 1:
             raise NotImplementedError("MTP does not support pipeline parallelism yet.")
+
+    quantization = activation_remat.quantization if activation_remat else None
+    if isinstance(quantization, Float8Blockwise128Quantizer.Config):
+        for fqn, experts, _, _ in model.traverse(RoutedExperts.Config):
+            dispatcher = experts.token_dispatcher
+            if not (
+                isinstance(dispatcher, HybridEPTokenDispatcher.Config)
+                and dispatcher.non_blocking_capacity_factor is not None
+            ):
+                continue
+            widths = (experts.w13.in_features, experts.w2.in_features)
+            required = math.lcm(*(128 // math.gcd(width, 128) for width in widths))
+            if (dispatcher.pad_multiple or 1) % required:
+                raise ValueError(
+                    "Float8Blockwise128Quantizer with non-blocking HybridEP "
+                    f"requires pad_multiple to be a multiple of {required} for "
+                    f"{fqn} (rows of {widths[0]} and {widths[1]} elements); got "
+                    f"{dispatcher.pad_multiple}. Set pad_multiple on the HybridEP "
+                    "dispatcher, or remove activation_remat.quantization."
+                )
 
     if not training.disable_accelerator_graphs and accelerator_graphs_supported():
         if max_num_documents is None:
