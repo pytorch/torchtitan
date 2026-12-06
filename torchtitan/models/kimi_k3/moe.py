@@ -74,6 +74,8 @@ class KimiLatentMoE(MoE):
             **router_kwargs,
         )
 
+        overlapped_shared = self._maybe_launch_shared_experts_on_side_stream(x_TD)
+
         routed_down_TD = self.routed_down(routed_x_TD)
         # The token dispatcher reads the routed_down projection output with bare ops.
         remat.recompute_needs_tensor(routed_down_TD)
@@ -90,4 +92,6 @@ class KimiLatentMoE(MoE):
         # The TP zero-fill and the shared-expert add read the routed_up projection
         # output with bare ops.
         remat.recompute_needs_tensor(out_TD)
-        return self._add_shared_experts_and_reduce_across_tp(out_TD, x_TD)
+        return self._add_shared_experts_and_reduce_across_tp(
+            out_TD, x_TD, overlapped_shared=overlapped_shared
+        )
