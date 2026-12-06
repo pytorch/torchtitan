@@ -31,12 +31,13 @@ def test_kimi_k3_enables_attention_residual_local_compile() -> None:
         "attention_residual",
         "attn_output_gate",
         "mla_kv",
+        "indexer_teacher",
     ]
 
 
 def test_kimi_k3_registers_its_default_local_compile_regions() -> None:
-    """Plain Kimi K3, without the DSA modules, registers every region its config enables."""
-    # A fresh interpreter: another test may import deepseek_v4, which registers more regions.
+    """Importing Kimi K3 registers every region its default config enables."""
+    # A fresh interpreter catches a region that only happens to be registered by another test.
     script = (
         "from torchtitan_recipes.tests.models.kimi_k3 import kimi_k3_debugmodel\n"
         "kimi_k3_debugmodel().model.local_compile.apply()\n"
