@@ -15,6 +15,7 @@ packed-bank row for every placeholder token.
 from dataclasses import dataclass
 from typing import cast
 
+import numpy as np
 import spmd_types as spmd
 import torch
 import torch.nn.functional as F
@@ -296,22 +297,54 @@ def scatter_vision_embeds(
     Args:
         inputs_embeds: ``(T, D)`` text embeddings.
         vision_embeds: Packed vision features ``(total_tokens, dim)``.
-        vision_positions: from ``get_vision_positions``.
+        vision_positions: sorted, disjoint runs, as returned by
+            ``get_vision_positions``.
     """
-    inputs_embeds = inputs_embeds.clone()
-    vision_offset = 0
-    for _, vision_start, num_tokens in vision_positions:
-        inputs_embeds[vision_start : vision_start + num_tokens] = vision_embeds[
-            vision_offset : vision_offset + num_tokens
-        ].to(inputs_embeds.dtype)
-        vision_offset += num_tokens
-
-    if vision_offset != vision_embeds.shape[0]:
+    num_vision = vision_embeds.shape[0]
+    total_tokens = sum(num_tokens for _, _, num_tokens in vision_positions)
+    if total_tokens != num_vision:
         raise ValueError(
-            f"Vision placeholder runs consume {vision_offset} embeddings but "
-            f"the packed vision output contains {vision_embeds.shape[0]}."
+            f"Vision placeholder runs consume {total_tokens} embeddings but "
+            f"the packed vision output contains {num_vision}."
         )
-    return inputs_embeds
+
+    # Each slice copy also costs a [T, D] gradient copy in backward; one scatter has a fixed
+    # cost, so scatter is faster from 3 spans with grad and 8 without (GB300).
+    needs_grad = torch.is_grad_enabled() and (
+        inputs_embeds.requires_grad or vision_embeds.requires_grad
+    )
+    min_spans = 3 if needs_grad else 8
+    if len(vision_positions) >= min_spans:
+        # numpy builds the row index ~2.4x faster than a Python list (CPU, 128 spans).
+        row_indices_V = torch.tensor(
+            np.concatenate(
+                [
+                    np.arange(vision_start, vision_start + num_tokens, dtype=np.int64)
+                    for _, vision_start, num_tokens in vision_positions
+                ]
+            ),
+            device=inputs_embeds.device,
+        )
+        index_VD = row_indices_V.unsqueeze(1).expand(-1, inputs_embeds.shape[1])
+
+        # The vision rows are DP-local: check the scatter per rank, then restore
+        # the exact token layout below.
+        with spmd.local():
+            result_TD = inputs_embeds.scatter(
+                0, index_VD, vision_embeds.to(inputs_embeds.dtype)
+            )
+    else:
+        result_TD = inputs_embeds.clone()
+        vision_offset = 0
+        for _, vision_start, num_tokens in vision_positions:
+            result_TD[vision_start : vision_start + num_tokens] = vision_embeds[
+                vision_offset : vision_offset + num_tokens
+            ].to(inputs_embeds.dtype)
+            vision_offset += num_tokens
+
+    if spmd.is_type_checking():
+        spmd.assert_type_like(result_TD, inputs_embeds)
+    return result_TD
 
 
 def replicate_to_residual(x_TD: torch.Tensor) -> torch.Tensor:
