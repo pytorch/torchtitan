@@ -13,6 +13,7 @@ import spmd_types as spmd
 import torch
 import torch.nn.functional as F
 import torch_remat as remat
+from torch.distributed.tensor import DTensor, Replicate
 
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
@@ -48,7 +49,8 @@ from .row_sharded_embedding import (
 from .state_dict_adapter import Qwen38FlashNextStateDictAdapter
 
 # T = packed tokens, D = model dimension, S = residual streams, C = S * D.
-# E = experts, K = selected experts, R = gated residual mixing rank.
+# E = experts, K = selected experts, R = gated residual mixing rank,
+# P = aligned fused [down | inject] projection width.
 
 
 class GatedResidual(Module):
@@ -59,22 +61,53 @@ class GatedResidual(Module):
         dim: int
         num_streams: int
         hc_norm: GroupedOffsetRMSNorm.Config
+        # Holds [down (R)] when use_combine=False, or [down | inject | optional zero pad]
+        # when use_combine=True so both projections run as one aligned GEMM.
         input_mix_weight_down: Linear.Config
         input_mix_weight_up: Linear.Config
-        block_inject_weight: Linear.Config | None = None
+        # Whether to emit per-stream write gates (block residual mixers vs final reader).
+        use_combine: bool = True
+
+        def __post_init__(self) -> None:
+            mix_rank = self.input_mix_weight_up.in_features
+            required_rows = mix_rank + (self.num_streams if self.use_combine else 0)
+            if self.input_mix_weight_down.out_features < required_rows:
+                raise ValueError(
+                    "input_mix_weight_down.out_features "
+                    f"({self.input_mix_weight_down.out_features}) must be >= "
+                    f"{required_rows} (mix_rank={mix_rank}, "
+                    f"num_streams={self.num_streams}, "
+                    f"use_combine={self.use_combine})"
+                )
 
     def __init__(self, config: Config):
         super().__init__()
         self.dim = config.dim
         self.num_streams = config.num_streams
+        self.mix_rank = config.input_mix_weight_up.in_features
+        self.use_combine = config.use_combine
+        self._num_proj = self.mix_rank + (self.num_streams if self.use_combine else 0)
         self.hc_norm = config.hc_norm.build()
         self.input_mix_weight_down = config.input_mix_weight_down.build()
         self.input_mix_weight_up = config.input_mix_weight_up.build()
-        self.block_inject_weight = (
-            config.block_inject_weight.build()
-            if config.block_inject_weight is not None
-            else None
-        )
+
+    def _init_self_parameters(self) -> None:
+        super()._init_self_parameters()
+        weight = self.input_mix_weight_down.weight
+        if self._num_proj < weight.shape[0]:
+            with torch.no_grad():
+                # In-place mask works on FSDP Shard(0) DTensors where slicing
+                # along dim 0 creates a redistributed copy instead of a view.
+                active_mask = (
+                    torch.arange(weight.shape[0], device=weight.device) < self._num_proj
+                ).unsqueeze(1)
+                if isinstance(weight, DTensor):
+                    active_mask = DTensor.from_local(
+                        active_mask,
+                        weight.device_mesh,
+                        [Replicate()] * weight.device_mesh.ndim,
+                    )
+                weight.copy_(torch.where(active_mask, weight, 0.0))
 
     @staticmethod
     @local_compile("gated_residual", batch_invariant=True)
@@ -97,26 +130,34 @@ class GatedResidual(Module):
         read_TSD = read_logits_TC.sigmoid().unflatten(-1, (num_streams, -1))
         return (read_TSD * x_norm_TC.unflatten(-1, (num_streams, -1))).mean(-2)
 
-    def forward(
-        self, x_TC: torch.Tensor
+    def _forward_from_norm(
+        self, x_TC: torch.Tensor, x_norm_TC: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        x_norm_TC = self.hc_norm(x_TC)
+        """Run the fused down/inject projection, stream read, and optional write gates."""
         remat.recompute_needs_tensor(x_norm_TC)
+
         # Bare ops read the projections below, so selective remat must keep
         # their outputs.
-        down_TR = self.input_mix_weight_down(x_norm_TC)
-        remat.recompute_needs_tensor(down_TR)
+        proj_TP = self.input_mix_weight_down(x_norm_TC)
+        remat.recompute_needs_tensor(proj_TP)
+        down_TR = proj_TP[..., : self.mix_rank]
         mix_TR = self.mix_activation(down_TR, self.num_streams)
         remat.recompute_needs_tensor(mix_TR)
         up_TC = self.input_mix_weight_up(mix_TR)
         remat.recompute_needs_tensor(up_TC)
         mixed_TD = self.read_streams(up_TC, x_norm_TC, self.num_streams)
-        if self.block_inject_weight is None:
+
+        if not self.use_combine:
             return mixed_TD
-        inject_TS = self.block_inject_weight(x_norm_TC)
-        remat.recompute_needs_tensor(inject_TS)
+
+        inject_TS = proj_TP[..., self.mix_rank : self._num_proj]
         write_TS = self.write_gates(inject_TS, self.num_streams)
         return mixed_TD, x_TC, write_TS
+
+    def forward(
+        self, x_TC: torch.Tensor
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self._forward_from_norm(x_TC, self.hc_norm(x_TC))
 
 
 class Qwen38FlashNextBlock(TransformerBlock):
