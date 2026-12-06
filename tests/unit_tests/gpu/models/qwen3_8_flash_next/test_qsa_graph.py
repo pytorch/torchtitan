@@ -14,11 +14,14 @@ from torch.testing._internal.common_utils import DeterministicGuard
 from torch.utils._pytree import tree_leaves, tree_map
 
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.activation_remat import FullActivationRematConfig
 from torchtitan.distributed.local_compile import LocalCompileConfig
+from torchtitan.models.base.module import Module, ModuleList
 from torchtitan.models.qwen3_8_flash_next import build_model_config
 from torchtitan.models.qwen3_8_flash_next.attention import (
     _expand_selected_tokens,
     _selected_block_scores,
+    QSAAttention,
     QSAIndexerLoss,
     QSAIndexMetadata,
 )
@@ -215,3 +218,47 @@ def test_expand_selected_tokens_matches_int64_reference(indexer_scores_compiled)
     empty_tail = tail_indices_TR[:3]
     empty_tokens = _expand_selected_tokens(empty_grid, empty_tail, empty_blocks)
     torch.testing.assert_close(empty_tokens, empty_tail.int(), rtol=0, atol=0)
+
+
+def test_indexer_select_blocks_not_recomputed_under_remat():
+    """Under full activation remat, backward does not call `_select_blocks` again."""
+    torch.manual_seed(0)
+    num_tokens = 512
+    config = build_model_config(
+        "debugmodel",
+        seq_len=num_tokens,
+        parallelism=ParallelismConfig(),
+        indexer_loss=QSAIndexerLoss.Config(coeff=1.0),
+    )
+    attention_cfg = config.layers[3].attention
+    assert isinstance(attention_cfg, QSAAttention.Config)
+    indexer = attention_cfg.indexer.build().cuda()
+    indexer.init_states()
+    for parameter in indexer.parameters():
+        parameter.data = parameter.data.bfloat16()
+
+    class _RematContainer(Module):
+        def __init__(self, module: Module):
+            super().__init__()
+            self.layers = ModuleList([module])
+
+    FullActivationRematConfig().apply(_RematContainer(indexer))
+
+    positions = torch.arange(num_tokens, device="cuda")
+    metadata = QSAIndexMetadata.from_inputs(
+        positions,
+        padding_mask_T=torch.zeros(num_tokens, dtype=torch.bool, device="cuda"),
+        compress_ratio=4,
+    )
+    input_TD = torch.randn(
+        num_tokens, config.dim, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+
+    with mock.patch.object(
+        indexer, "_select_blocks", wraps=indexer._select_blocks
+    ) as spy_select:
+        _, scores = indexer(input_TD, positions=positions, metadata=metadata)
+        scores.nan_to_num(0.0).sum().backward()
+
+    assert spy_select.call_count == 1
+    assert input_TD.grad is not None

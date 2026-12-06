@@ -398,10 +398,14 @@ class QSAIndexer(Module):
         ).squeeze(1)
         num_selected = min(self.block_topk, num_blocks)
         if num_selected:
-            with torch.no_grad():
-                blocks_TB = self._select_blocks(
-                    query_THK, key_GK, metadata, num_selected=num_selected
-                )
+            # Keep selected block ids ([T, B] int32) across activation remat.
+            # lightning_indexer breaks ties differently from run to run, so a
+            # recomputed selection can disagree with the KL target, and the
+            # attention output if saved, that forward kept.
+            blocks_TB = remat.region(
+                self._select_blocks, "indexer_select", recompute=False
+            )(query_THK, key_GK, metadata, num_selected=num_selected)
+            remat.recompute_needs_tensor(blocks_TB)
         else:
             blocks_TB = torch.full(
                 (num_tokens, 0), -1, dtype=torch.int32, device=x_TD.device
@@ -474,6 +478,7 @@ class QSAIndexer(Module):
             )
         return selected_indices_TJ, torch.cat(selected_scores)
 
+    @torch.no_grad()
     def _select_blocks(self, query_THK, key_GK, metadata, *, num_selected):
         """Top-k complete blocks per valid query with Attention Gym's lightning_indexer.
 
