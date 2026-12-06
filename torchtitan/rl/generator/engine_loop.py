@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import enum
-import gc
 import logging
 import threading
 from collections.abc import Callable, Iterable
@@ -566,7 +565,6 @@ class EngineLoop:
         if failed.item():
             raise RuntimeError("model state dict load failed on another generator rank")
         self.policy_version = version
-        gc.collect()
 
     async def _release_resources(self) -> None:
         """Stop the dispatcher, fail the replies it left unresolved, and drop the engine. No-op
