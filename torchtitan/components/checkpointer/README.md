@@ -82,6 +82,14 @@ checkpointer=CheckpointManager.Config(
 
 A more exhaustive and up-to-date list of checkpoint config options can be found in `torchtitan/components/checkpointer/base.py` (`BaseCheckpointManager.Config`). That includes `async_mode`: the DCP manager supports all three modes, and `TorchCheckpointingManager` supports `disabled` and `async_with_pinned_mem`.
 
+## DCP load metadata
+
+`CheckpointManager.Config(load_metadata_backend="gloo")` exchanges load metadata on a temporary CPU Gloo group. Use this for host-side plans when ordinary NCCL gather/scatter reserves too much GPU memory on the checkpoint coordinator. The default, `"default"`, keeps DCP's normal process group.
+
+`load_metadata_backend="nccl_rma"` is experimental and keeps metadata on NCCL. It requires a PyTorch NCCL2 build with one-sided windows, NCCL 2.29 or newer, and a CUDA fabric that supports symmetric window registration across all ranks. A dedicated group and one symmetric GPU buffer serve the load; longer plans transfer in chunks. The group and buffer are released before training resumes. The 4 MiB limit applies to staging; DCP still serializes and pads its own metadata tensors.
+
+The temporary groups use PyTorch's default timeout for their backend. Set the same option on every rank. It applies to native and Hugging Face DCP loads, including resume. Checkpoint storage, training collectives and the save path use their usual configuration. Single-process loads need no metadata exchange.
+
 ## Remote storage with `TorchCheckpointingManager`
 
 `TorchCheckpointingManager` can keep checkpoints on a remote store through fsspec.
