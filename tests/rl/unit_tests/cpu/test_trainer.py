@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import asyncio
+import collections
 import threading
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
@@ -278,6 +279,7 @@ def test_close_stops_training_engine() -> None:
         )
         trainer.engine = engine
         trainer._resume_state = MirroredState()
+        trainer._started_prefetcher = None
 
         await Trainer.close(trainer)
 
@@ -316,8 +318,9 @@ def _leader(
     """Make `trainer` its replica's only rank, whose column packs to `packed`, in order."""
     trainer._replica_group = None
     trainer._is_replica_leader = True
-    trainer._replica_column = None
+    trainer._replica_columns = collections.deque()
     trainer._rollout_workers = fake_rollout_workers
+    trainer._started_prefetcher = None
     trainer._num_microbatches_per_group = num_microbatches_per_group
     trainer._training_sample_builder = fake_training_sample_builder
     microbatches = iter(packed)
@@ -336,6 +339,25 @@ def _column(num_groups: int, num_microbatches_per_group: int = 1) -> ReplicaColu
             for group in range(num_groups)
         ]
     )
+
+
+def test_a_column_that_arrives_early_waits_for_the_one_before_it() -> None:
+    # Read-ahead's column N+1 can reach the leader before `forward_backward` N takes column N.
+    async def run() -> None:
+        trainer = object.__new__(Trainer)
+        _leader(trainer, [])
+        step_n, step_n_plus_1 = _column(2), _column(3)
+        await trainer.receive_replica_column(step_n)
+        await trainer.receive_replica_column(step_n_plus_1)
+
+        prefetchers = [trainer._new_prefetcher(2), trainer._new_prefetcher(3)]
+
+        assert [p._microbatch_groups for p in prefetchers] == [
+            step_n.microbatch_groups,
+            step_n_plus_1.microbatch_groups,
+        ]
+
+    asyncio.run(run())
 
 
 def test_forward_backward_accumulates_microbatch_metrics() -> None:
@@ -407,7 +429,7 @@ def test_forward_backward_accumulates_microbatch_metrics() -> None:
         groups = engine.forward_backward.call_args.kwargs["microbatch_groups"]
         assert isinstance(groups, MicrobatchGroupPrefetcher)
         assert trained == [[batch_0], [batch_1]]
-        assert trainer._replica_column is None
+        assert not trainer._replica_columns
         assert trainer._step_num_tokens_per_dp_rank == (
             2 * trainer.config.training.num_tokens_per_microbatch_per_dp_rank
         )
@@ -513,6 +535,61 @@ def test_forward_backward_without_last_pipeline_stage_returns_no_metrics() -> No
         )
         trainer._reduce_forward_backward_metrics.assert_not_called()
         assert result is None
+
+    asyncio.run(run())
+
+
+def test_start_prefetching_packs_before_forward_backward_trains_on_it() -> None:
+    """`start_prefetching` returns at once and the leader packs the next step's first groups on the
+    prefetch thread before `forward_backward` is called; `forward_backward` then trains on that
+    prefetcher, in order."""
+
+    async def run() -> None:
+        trainer = object.__new__(Trainer)
+        engine = SimpleNamespace(num_completed_steps=0, pp_has_last_stage=False)
+        trained = []
+        engine.forward_backward = MagicMock(
+            side_effect=lambda *, microbatch_groups, **kwargs: (
+                trained.extend(microbatch_groups)
+                or ForwardBackwardResult(
+                    loss=torch.tensor(-1.0),
+                    loss_metrics=[[{}], [{}], [{}]],
+                    num_flops=0,
+                )
+            )
+        )
+        trainer.engine = engine
+        trainer.config = Trainer.Config(model=MagicMock())
+        trainer.dp_rank = 0
+        microbatches = [_rl_microbatch(token) for token in range(3)]
+        _leader(trainer, [])
+        packed = []
+        first_two_packed = threading.Event()
+
+        def pack_planned(specs, samples):
+            packed.append(threading.current_thread())
+            if len(packed) == 2:
+                first_two_packed.set()
+            return microbatches[len(packed) - 1]
+
+        trainer._microbatch_packer = SimpleNamespace(pack_planned=pack_planned)
+        await trainer.receive_replica_column(_column(3))
+
+        await trainer.start_prefetching(num_microbatch_groups=3)
+
+        assert not trainer._replica_columns
+        # The groups made ahead of the first one training waits on, and no more.
+        assert first_two_packed.wait(timeout=10)
+        assert len(packed) == 2
+        await Trainer.forward_backward(
+            trainer,
+            num_microbatch_groups=3,
+            global_loss_token_counts=torch.tensor([1]),
+            global_routing_token_counts=torch.tensor([1]),
+        )
+        assert trained == [[microbatch] for microbatch in microbatches]
+        assert all(thread is not threading.main_thread() for thread in packed)
+        assert trainer._started_prefetcher is None
 
     asyncio.run(run())
 
