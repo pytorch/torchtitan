@@ -278,7 +278,9 @@ def _service(actor) -> ServiceHandle:
 
 def _trainer(actor) -> TrainerHandle:
     """A single-rank trainer: every handle is the same actor."""
-    return TrainerHandle(all_ranks=actor, rank0=actor, by_dp_rank=[actor])
+    return TrainerHandle(
+        all_ranks=actor, rank0=actor, by_dp_rank=[actor], leader_by_dp_rank=[actor]
+    )
 
 
 def _actor_system(
@@ -585,21 +587,27 @@ def test_the_close_endpoint_reaches_each_worker_process(tmp_path):
         # The worker processes can't import this test module, so ship the fakes by value.
         cloudpickle.register_pickle_by_value(sys.modules[__name__])
         try:
-            workers = await system.spawn_rollout_workers(
+            pool = await system.spawn_rollout_workers(
                 _MarkerWorkerConfig(str(tmp_path)),
                 num_workers=2,
                 num_threads=1,
             )
-            await workers.close.call()
+            await pool.all_workers.close.call()
             assert list(tmp_path.glob("closed-*")) == []
 
-            await workers.setup_async.call(
-                tokenizer_config=None,
-                renderer_config=None,
-                hf_assets_path="",
-                dump_dir=str(tmp_path),
+            await asyncio.gather(
+                *(
+                    worker.setup_async.call_one(
+                        tokenizer_config=None,
+                        renderer_config=None,
+                        hf_assets_path="",
+                        dump_dir=str(tmp_path),
+                        worker_rank=worker_rank,
+                    )
+                    for worker_rank, worker in enumerate(pool.by_rank)
+                )
             )
-            await workers.close.call()
+            await pool.all_workers.close.call()
             await system.stop_rollout_workers()
         finally:
             cloudpickle.unregister_pickle_by_value(sys.modules[__name__])
@@ -674,11 +682,14 @@ class _FakeTrainerRanks:
         self.dp_degree = dp
         return self
 
-    def slice(self, *, rank=None, dp=None):
+    def slice(self, *, rank=None, pp=None, dp=None, cp_tp=None):
         if rank is not None:
             return _FakeTrainerRanks(self.reported_dp_ranks, [self.ranks[rank]])
         num_ranks_per_stage = len(self.ranks) // self.pp_degree
         num_ranks_per_dp_rank = num_ranks_per_stage // self.dp_degree
+        if pp is not None:
+            index = pp * num_ranks_per_stage + dp * num_ranks_per_dp_rank + cp_tp
+            return _FakeTrainerRanks(self.reported_dp_ranks, [self.ranks[index]])
         ranks_at_dp_rank = []
         for stage in range(self.pp_degree):
             start = stage * num_ranks_per_stage + dp * num_ranks_per_dp_rank
@@ -704,6 +715,7 @@ def test_monarch_actor_system_groups_trainer_ranks_by_dp_rank():
     trainer = _spawn_trainer(_FakeTrainerRanks([0, 0, 1, 1]), dp_degree=2)
 
     assert [handle.ranks for handle in trainer.by_dp_rank] == [[0, 1], [2, 3]]
+    assert [handle.ranks for handle in trainer.leader_by_dp_rank] == [[0], [2]]
     assert trainer.rank0.ranks == [0]
 
 
@@ -713,6 +725,8 @@ def test_monarch_actor_system_spans_pipeline_stages_per_dp_rank():
     trainer = _spawn_trainer(_FakeTrainerRanks([0, 1, 0, 1]), dp_degree=2, pp_degree=2)
 
     assert [handle.ranks for handle in trainer.by_dp_rank] == [[0, 2], [1, 3]]
+    # Each DP rank's leader is in pipeline stage 0.
+    assert [handle.ranks for handle in trainer.leader_by_dp_rank] == [[0], [1]]
 
 
 def test_monarch_actor_system_rejects_a_trainer_not_laid_out_as_dp_cp_tp():
