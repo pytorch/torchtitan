@@ -119,7 +119,7 @@ def _swe_rebench_rollouter_config(
                 taskset=training_taskset,
                 agent=vf.AgentConfig(
                     # Summarizes the history when the context nears its limit.
-                    # TODO: no run has trained on summarized histories yet. In the first one, check that
+                    # TODO: this recipe hasn't trained with compaction on yet. In its first run, check that
                     #   `bit_wise/logprob_diff/mean` is no higher than in a run with `compaction=None`, and
                     #   that `rollout/status_rate/error_parse` (no usable summary) is below that run's
                     #   `rollout/status_rate/truncated_prompt_too_long`. If not, set `compaction=None` here.
