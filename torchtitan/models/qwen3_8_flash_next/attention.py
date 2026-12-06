@@ -32,6 +32,7 @@ from torchtitan.models.common.aux_loss import AuxLoss
 
 from torchtitan.models.common.decoder_sharding import token_id_placement
 from torchtitan.models.common.linear import maybe_gather_tp_input
+from torchtitan.models.common.linear.hi_mid_lo_linear import _HiMidLoLinearFunction
 from torchtitan.models.qwen3_5.model import OffsetRMSNorm, Qwen35Attention
 from torchtitan.models.qwen3_5.rope import MRoPE as Qwen35MRoPE
 
@@ -141,17 +142,50 @@ class MRoPE(Qwen35MRoPE):
 
 
 @local_compile("indexer_scores", batch_invariant=True)
+def _expand_selected_tokens(
+    block_indices_GR: torch.Tensor,
+    tail_indices_TR: torch.Tensor,
+    blocks_TB: torch.Tensor,
+) -> torch.Tensor:
+    """Gather each token's selected block rows in int32 and append its tail.
+
+    Example (``R=2, B=2``)::
+
+        block_indices_GR = [[0, 1], [2, 3]]
+        blocks_TB        = [[1, -1]]
+        tail_indices_TR  = [[4]]
+        -> [[2, 3, -1, -1, 4]] (int32)
+    """
+    tokens_TBR = block_indices_GR.int()[blocks_TB.clamp_min(0)].masked_fill(
+        (blocks_TB < 0).unsqueeze(-1), -1
+    )
+    return torch.cat((tokens_TBR.flatten(-2), tail_indices_TR.int()), -1)
+
+
+@local_compile("indexer_scores", batch_invariant=True)
 def _selected_block_scores(query_QHK, key_GK, blocks_QB, *, scale):
     """Indexer logits of the selected blocks; -inf marks unused slots.
 
     One dense Q x G GEMM, then a gather. Gathering Q x B keys instead turns the
     backward into a scatter-add into key_GK, about 30x slower at T=4096.
     Compiled, the fp32 Q x H x G scores are not written back for the ReLU,
-    head sum and gather.
+    head sum and gather. When queries are BF16, uses ``_HiMidLoLinearFunction``
+    (2-piece BF16 TensorCore GEMMs with FP32 output and accumulation) while
+    keeping ``key_GK`` in FP32 outside so per-chunk key gradients sum in FP32.
     """
-    scores_QHG = torch.einsum("qhk,gk->qhg", query_QHK, key_GK)
+    if query_QHK.dtype == torch.bfloat16 and key_GK.shape[0] > 0:
+        # _HiMidLoLinearFunction handles CUDA/CPU, batch-invariant fallback,
+        # and SPMD registration; 2 pieces preserve FP32-grade backward accuracy.
+        scores_QHG = _HiMidLoLinearFunction.apply(
+            query_QHK.reshape(-1, query_QHK.shape[-1]),
+            key_GK.to(torch.bfloat16),
+            2,
+            False,
+        ).unflatten(0, query_QHK.shape[:2])
+    else:
+        scores_QHG = torch.einsum("qhk,gk->qhg", query_QHK.float(), key_GK.float())
     scores_QG = scores_QHG.relu().sum(1) * scale
-    return scores_QG.gather(-1, blocks_QB.clamp_min(0)).masked_fill(
+    return scores_QG.gather(-1, blocks_QB.clamp_min(0).long()).masked_fill(
         blocks_QB < 0, -torch.inf
     )
 
@@ -374,16 +408,14 @@ class QSAIndexer(Module):
                 )
         else:
             blocks_TB = torch.full(
-                (num_tokens, 0), -1, dtype=torch.long, device=x_TD.device
+                (num_tokens, 0), -1, dtype=torch.int32, device=x_TD.device
             )
-        tokens_TBR = block_indices_GR[blocks_TB.clamp_min(0)].masked_fill(
-            (blocks_TB < 0).unsqueeze(-1), -1
+        selected_indices_TJ = _expand_selected_tokens(
+            block_indices_GR, tail_indices_TR, blocks_TB
         )
-        selected_indices_TJ = torch.cat(
-            (tokens_TBR.flatten(-2), tail_indices_TR), -1
-        ).int()
         selected_scores = []
-        query_THK, key_GK = query_THK.float(), key_GK.float()
+        # Keep key_GK in FP32 across chunks so per-chunk key gradients sum in FP32.
+        key_GK = key_GK.float()
         # A query selects causal blocks of its own document only (_select_blocks),
         # blocks are numbered in token order, and the data pipeline caps a
         # document at max_context_length tokens. So a chunk's selections fall in
@@ -487,7 +519,7 @@ class QSAIndexer(Module):
             .sort(-1)
             .values
         )
-        return blocks_TB.masked_fill(blocks_TB == num_blocks, -1).long()
+        return blocks_TB.masked_fill(blocks_TB == num_blocks, -1).int()
 
 
 class QSAIndexerLoss(AuxLoss):
