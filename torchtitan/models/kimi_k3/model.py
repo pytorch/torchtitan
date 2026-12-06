@@ -66,7 +66,9 @@ class AttentionResidual(Function[torch.Tensor]):
         pass
 
     # N grows across attention-residual blocks, so keep one shape-polymorphic graph.
-    @local_compile("attention_residual", batch_invariant=True, dynamic=True)
+    # Compiled at model width D=7168, dynamic vs static diverges (3.9e-3) and
+    # requires_grad vs no_grad diverges (7.8e-3); eager matches exactly (0.0).
+    @local_compile("attention_residual", batch_invariant=False, dynamic=True)
     def __call__(
         self,
         partial_block_TD: torch.Tensor | None,

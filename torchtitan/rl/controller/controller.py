@@ -615,6 +615,26 @@ class Controller(Configurable):
                         "SP uses reduce-scatter which only supports Ring in NCCL "
                         "and has not been validated for determinism."
                     )
+                # Compiled regions can round differently from eager in BF16, so
+                # both sides must compile the same shared model regions.
+                from torchtitan.rl.generator.local_compile import (
+                    INFERENCE_BATCH_INVARIANT_REGION,
+                )
+
+                trainer_regions = set(self.trainer.model.local_compile.regions) - {
+                    "loss"
+                }
+                generator_regions = set(self.generator.model.local_compile.regions) - {
+                    "loss",
+                    INFERENCE_BATCH_INVARIANT_REGION,
+                }
+                if trainer_regions != generator_regions:
+                    raise ValueError(
+                        "batch_invariant requires the trainer and generator to "
+                        "enable the same model local_compile.regions; got "
+                        f"trainer={sorted(trainer_regions)} vs "
+                        f"generator={sorted(generator_regions)}."
+                    )
 
         @property
         def num_topk_logprobs(self) -> int:

@@ -157,6 +157,8 @@ class TestKimiK3AttentionResidualLocalCompile(unittest.TestCase):
                     torch.testing.assert_close(compiled_grad, reference_grad)
 
     def test_forward_and_backward_are_batch_invariant(self):
+        # D=128 passes here, while compiled D=7168 diverges between dynamic/static
+        # and grad/no_grad graphs, so attention_residual stays batch_invariant=False.
         torch.manual_seed(42)
         projection, norm = _build_modules(128)
         partial_block_TD = torch.randn(
