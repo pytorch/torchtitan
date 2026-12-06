@@ -629,7 +629,9 @@ def _run_grouped_eval(rank, port):
         for module in (model, reference):
             fully_shard([module.norm, module.lm_head], mesh=mesh)
             fully_shard(module, mesh=mesh)
-            loss = ChunkedLossWrapper.Config(num_chunks=2).build()
+            loss = ChunkedLossWrapper.Config(
+                num_chunks=2, skip_non_loss_tokens=False
+            ).build()
             loss.set_lm_head(module.lm_head)
             losses.append(loss)
             optimizers.append(
