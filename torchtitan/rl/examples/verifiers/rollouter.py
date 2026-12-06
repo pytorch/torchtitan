@@ -205,7 +205,9 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
             renderer_model_name=hf_assets_path,
         )
 
-        # The end of `BaseRolloutWorker.setup_async`, which this worker skips: Verifiers builds its own renderer.
+        # Steps 1 and 3-5 of `BaseRolloutWorker.setup_async`, which this worker skips: Verifiers
+        # builds its own renderer.
+        self.start_storing_groups(worker_rank)
         self.start_recorder(dump_dir=dump_dir, worker_rank=worker_rank)
         GarbageCollector.freeze(
             "Full GC before freezing the rollout worker's setup objects"

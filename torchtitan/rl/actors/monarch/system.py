@@ -15,7 +15,6 @@ from typing import Any
 
 import torchstore as ts
 from monarch.actor import ProcMesh
-from monarch.rdma import get_rdma_backend
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.observability import structured_logger as sl
@@ -36,7 +35,12 @@ from torchtitan.rl.actors.monarch.trainer import TrainerActor
 from torchtitan.rl.actors.monarch.training_batch_builder import (
     TrainingBatchBuilderActor,
 )
-from torchtitan.rl.actors.system import ActorSystem, ServiceHandle, TrainerHandle
+from torchtitan.rl.actors.system import (
+    ActorSystem,
+    RolloutWorkerPoolHandle,
+    ServiceHandle,
+    TrainerHandle,
+)
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
@@ -104,8 +108,7 @@ class MonarchActorSystem(ActorSystem):
         # controller's process so routing does not contend with the training
         # loop for the controller's GIL.
         self._router_mesh = spawn_cpu_procs(1)
-        # Same for the training batch builder: build + pack would contend for the controller's GIL.
-        # It drops its own buffers (maybe_release_oldest_batch): Monarch's drop must run on the owner's host.
+        # Same for the training batch builder: planning would contend for the controller's GIL.
         self._training_batch_builder_mesh = spawn_cpu_procs(1)
 
         await setup_torch_elastic_env(self._trainer_mesh)
@@ -144,6 +147,11 @@ class MonarchActorSystem(ActorSystem):
             all_ranks=trainer,
             rank0=trainer.flatten("rank").slice(rank=0),
             by_dp_rank=trainer_by_dp_rank,
+            # The first rank of each DP replica: pipeline stage 0, CP and TP rank 0.
+            leader_by_dp_rank=[
+                trainer_pp_dp_cp_tp.slice(pp=0, dp=dp_rank, cp_tp=0)
+                for dp_rank in range(dp_degree)
+            ],
         )
 
     async def spawn_generator_router(
@@ -175,13 +183,6 @@ class MonarchActorSystem(ActorSystem):
     async def spawn_training_batch_builder(
         self, config: TrainingBatchBuilder.Config, **kwargs: Any
     ) -> Any:
-        if config.rdma_min_tensor_bytes is not None and get_rdma_backend() == "none":
-            raise ValueError(
-                f"async_loop.training_batch_builder.rdma_min_tensor_bytes={config.rdma_min_tensor_bytes}, but "
-                "Monarch has no RDMA backend (no RDMA bindings, or no ibverbs with TCP fallback "
-                "off). Set it to None, or set MONARCH_RDMA_ALLOW_TCP_FALLBACK=1."
-            )
-
         assert (
             self._training_batch_builder_mesh is not None
         ), "provision before spawning"
@@ -195,14 +196,18 @@ class MonarchActorSystem(ActorSystem):
         *,
         num_workers: int,
         num_threads: int,
-    ) -> Any:
+    ) -> RolloutWorkerPoolHandle:
         self._rollout_worker_mesh = spawn_cpu_procs(num_workers)
-        return self._rollout_worker_mesh.spawn(
+        workers = self._rollout_worker_mesh.spawn(
             "rollout_worker",
             RolloutWorkerActor,
             worker_config=config,
             num_threads=num_threads,
             structured_logger_init_fn=sl.get_structured_logger_subprocess_init_fn(),
+        )
+        return RolloutWorkerPoolHandle(
+            all_workers=workers,
+            by_rank=[workers.slice(cpus=rank) for rank in range(num_workers)],
         )
 
     async def stop_rollout_workers(self) -> None:
