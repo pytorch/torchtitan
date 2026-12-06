@@ -2083,6 +2083,10 @@ def test_a_rollout_cancelled_during_its_release_wait_still_releases_its_session(
             ending.set()
             await calls_done.wait()
 
+        async def close_generation_server() -> None:
+            # The real `close` cancels the calls that `end_session` waits for.
+            calls_done.set()
+
         worker = _worker_with_env(
             run_slot=run_slot,
             generation_server=SimpleNamespace(
@@ -2090,7 +2094,7 @@ def test_a_rollout_cancelled_during_its_release_wait_still_releases_its_session(
                 start_session=lambda *, session_id, group_id, sampling: None,
                 end_session=end_session,
                 set_generate_fn=lambda generate_fn: None,
-                close=AsyncMock(),
+                close=close_generation_server,
             ),
         )
         worker._serving = contextlib.AsyncExitStack()
@@ -2108,19 +2112,16 @@ def test_a_rollout_cancelled_during_its_release_wait_still_releases_its_session(
         )
         await asyncio.wait_for(ending.wait(), timeout=5)
 
-        closing = asyncio.create_task(worker.close())
-        await asyncio.sleep(0)
-        calls_done.set()
-
-        await asyncio.wait_for(closing, timeout=5)
+        await asyncio.wait_for(worker.close(), timeout=5)
+        # `close` returned only after the release it left running.
+        assert events == ["episode ended", "released session"]
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(group, timeout=5)
 
     asyncio.run(run())
-    assert events == ["episode ended", "released session"]
 
 
-def test_close_cancels_running_rollouts_then_stops_serving() -> None:
+def test_close_cancels_rollouts_closes_the_generation_server_then_stops_serving() -> None:
     events = []
 
     async def run_slot(*, slot, ctx, on_trace):
@@ -2173,9 +2174,9 @@ def test_close_cancels_running_rollouts_then_stops_serving() -> None:
     asyncio.run(run())
     assert events == [
         "episode started",
+        "generation server stopped",
         "released session",
         "serving stopped",
-        "generation server stopped",
     ]
 
 
