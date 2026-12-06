@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import asyncio
+import collections
 import logging
 import os
 import pickle
@@ -278,10 +279,14 @@ class Trainer(Configurable):
                 and config.model.uses_mrope_positions
             ),
         )
-        # Set on the leader by `receive_replica_column` before each `forward_backward`.
-        self._replica_column: ReplicaColumn | None = None
+        # Added to on the leader by `receive_replica_column`; the next step's prefetcher
+        # (`start_prefetching` or `forward_backward`) takes the oldest column.
+        self._replica_columns: collections.deque[ReplicaColumn] = collections.deque()
         # Set on the leader at setup (`receive_rollout_workers`).
         self._rollout_workers: list[Any] | None = None
+        # Set by `start_prefetching` (during the previous step's optimizer step); the next
+        # `forward_backward` trains on it.
+        self._started_prefetcher: MicrobatchGroupPrefetcher | None = None
 
     @property
     def policy_version(self) -> int:
@@ -313,6 +318,10 @@ class Trainer(Configurable):
         the final teardown. Destroying it from this endpoint can race with mesh
         shutdown and hang at process exit.
         """
+        if self._started_prefetcher is not None:
+            # A read-ahead whose step never ran (e.g. the run stopped after `start_prefetching`).
+            self._started_prefetcher.close()
+            self._started_prefetcher = None
         self.engine.close()
         logger.debug("Trainer close requested; ProcMesh.stop owns PG teardown.")
 
@@ -362,9 +371,38 @@ class Trainer(Configurable):
 
     async def receive_replica_column(self, column: ReplicaColumn) -> None:
         """On a DP replica's leader: keep the replica's column of the next step's plan and refs to
-        the rollouts it names, for the next `forward_backward` to read and pack."""
-        assert self._is_replica_leader and self._replica_column is None
-        self._replica_column = column
+        the rollouts it names, for that step's prefetcher to read and pack. With read-ahead, step
+        N+1's column is sent during step N's `forward_backward`, through another endpoint, so it
+        may arrive before `forward_backward` N takes column N; each prefetcher takes the oldest."""
+        assert self._is_replica_leader
+        self._replica_columns.append(column)
+
+    async def start_prefetching(self, *, num_microbatch_groups: int) -> None:
+        """Start this rank's prefetcher for the next `forward_backward` now, so its first
+        microbatch groups (on the leader: the reads, sample building and packing of its column)
+        overlap this step's optimizer step. Called on every rank of every replica, after the
+        leaders' `receive_replica_column`; returns at once."""
+        assert self._started_prefetcher is None
+        prefetcher = self._new_prefetcher(num_microbatch_groups)
+        prefetcher.start()
+        self._started_prefetcher = prefetcher
+
+    def _new_prefetcher(self, num_microbatch_groups: int) -> MicrobatchGroupPrefetcher:
+        """A prefetcher for the next step, holding the leader's column from
+        `receive_replica_column`."""
+        column = self._replica_columns.popleft() if self._replica_columns else None
+        # The controller sends each leader its column before it starts the step's prefetchers.
+        assert (column is not None) == self._is_replica_leader
+        # The prefetcher frees each rollout group once its samples exist, so it keeps the only
+        # reference to the column.
+        return MicrobatchGroupPrefetcher(
+            num_microbatch_groups=num_microbatch_groups,
+            replica_group=self._replica_group,
+            column=column,
+            training_sample_builder=self._training_sample_builder,
+            microbatch_packer=self._microbatch_packer,
+            rollout_workers=self._rollout_workers,
+        )
 
     @sl.log_trace_span("forward_backward")
     async def forward_backward(
@@ -379,7 +417,8 @@ class Trainer(Configurable):
         The replica's leader reads the rollouts its column (from `receive_replica_column`)
         names, packs it one microbatch group at a time and broadcasts each group to the
         replica's other ranks (`MicrobatchGroupPrefetcher`, which says how much of that
-        training hides).
+        training hides). After `start_prefetching` (read-ahead), that began during the previous
+        step's optimizer step.
 
         Args:
             num_microbatch_groups: Groups in this replica's column. Under PP, each group runs
@@ -405,19 +444,12 @@ class Trainer(Configurable):
         )
         engine = self.engine
         self._step_compute_start = time.perf_counter()
-        column, self._replica_column = self._replica_column, None
-        # The controller sends each leader its column before every forward_backward.
-        assert (column is not None) == self._is_replica_leader
-        prefetcher = MicrobatchGroupPrefetcher(
-            num_microbatch_groups=num_microbatch_groups,
-            replica_group=self._replica_group,
-            column=column,
-            training_sample_builder=self._training_sample_builder,
-            microbatch_packer=self._microbatch_packer,
-            rollout_workers=self._rollout_workers,
-        )
-        # The prefetcher frees each rollout group once its samples exist.
-        del column
+        # A started prefetcher (read-ahead) already holds this step's column; else take the
+        # oldest one, which is this step's even if the next step's column came in first.
+        prefetcher, self._started_prefetcher = self._started_prefetcher, None
+        if prefetcher is None:
+            prefetcher = self._new_prefetcher(num_microbatch_groups)
+        assert len(prefetcher) == num_microbatch_groups
         # The packer pads every microbatch to the same token count.
         self._step_num_tokens_per_dp_rank = (
             num_microbatch_groups
