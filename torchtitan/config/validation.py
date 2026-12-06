@@ -234,8 +234,16 @@ def validate_model_training_config(
         if mtp_layers and parallelism.pipeline_parallel_degree > 1:
             raise NotImplementedError("MTP does not support pipeline parallelism yet.")
 
-    quantization = activation_remat.quantization if activation_remat else None
-    if isinstance(quantization, Float8Blockwise128Quantizer.Config):
+    quantizations = (
+        [activation_remat.quantization]
+        + [override.quantization for override in activation_remat.block_overrides]
+        if activation_remat
+        else []
+    )
+    if any(
+        isinstance(quantization, Float8Blockwise128Quantizer.Config)
+        for quantization in quantizations
+    ):
         for fqn, experts, _, _ in model.traverse(RoutedExperts.Config):
             dispatcher = experts.token_dispatcher
             if not (
@@ -251,7 +259,8 @@ def validate_model_training_config(
                     f"requires pad_multiple to be a multiple of {required} for "
                     f"{fqn} (rows of {widths[0]} and {widths[1]} elements); got "
                     f"{dispatcher.pad_multiple}. Set pad_multiple on the HybridEP "
-                    "dispatcher, or remove activation_remat.quantization."
+                    "dispatcher, or remove Float8Blockwise128Quantizer from "
+                    "activation_remat."
                 )
 
     if not training.disable_accelerator_graphs and accelerator_graphs_supported():
