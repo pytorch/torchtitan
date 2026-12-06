@@ -56,6 +56,7 @@ class RolloutWorkerActor(Actor):
         tokenizer_config: HuggingFaceTokenizer.Config,
         renderer_config: RendererConfig,
         hf_assets_path: str,
+        dump_dir: str,
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
         self._worker = self._worker_config.build()
@@ -63,6 +64,8 @@ class RolloutWorkerActor(Actor):
             tokenizer_config=tokenizer_config,
             renderer_config=renderer_config,
             hf_assets_path=hf_assets_path,
+            dump_dir=dump_dir,
+            worker_rank=current_rank().rank,
             vision_processor_config=vision_processor_config,
         )
 
@@ -76,14 +79,16 @@ class RolloutWorkerActor(Actor):
         group_id: int,
         group_size: int,
         sampling: Any,
+        is_validation: bool,
     ) -> RolloutGroup:
-        return await self._worker.run_group(
+        return await self._worker.run_and_record_group(
             generate_fn=generate_fn,
             release_session_fn=release_session_fn,
             sample=sample,
             group_id=group_id,
             group_size=group_size,
             sampling=sampling,
+            is_validation=is_validation,
         )
 
     @concurrent_endpoint

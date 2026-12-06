@@ -38,6 +38,7 @@ from torchtitan.rl.examples.verifiers.rollouter import (
 )
 from torchtitan.rl.generator.types import RequestSampling, SamplingConfig
 from torchtitan.rl.observability import metrics as m
+from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
 from torchtitan.rl.rollout.rollouter import log_failed_rollout
 from torchtitan.rl.rollout.types import Completion, Rollout, RolloutStatus
 from verifiers.v1.trace import Error as VerifiersError
@@ -218,7 +219,7 @@ def test_muse_glimmer_renderer_survives_verifiers_worker_config() -> None:
 
 
 def test_setup_async_builds_the_train_client_and_bypasses_the_proxy(
-    monkeypatch,
+    monkeypatch, tmp_path
 ) -> None:
     from renderers import CustomRendererConfig
     from torchtitan.components.renderer import from_renderers
@@ -236,6 +237,7 @@ def test_setup_async_builds_the_train_client_and_bypasses_the_proxy(
 
     worker = object.__new__(VerifiersRolloutWorker)
     worker._config = SimpleNamespace(renderer_multiplex=8)
+    worker._recorder_config = RolloutSampleRecorder.Config()
     worker._generation_server = SimpleNamespace(
         start=AsyncMock(), base_url="http://127.0.0.1:2/v1"
     )
@@ -252,6 +254,8 @@ def test_setup_async_builds_the_train_client_and_bypasses_the_proxy(
             tokenizer_config=cast(HuggingFaceTokenizer.Config, None),
             renderer_config=config,
             hf_assets_path="muse-checkpoint",
+            dump_dir=str(tmp_path),
+            worker_rank=0,
         )
     )
 
@@ -1360,6 +1364,8 @@ class _FakeTask:
 def _worker_with_env(*, run_slot, generation_server=None) -> VerifiersRolloutWorker:
     """A worker whose Verifiers env runs each episode with `run_slot`."""
     worker = object.__new__(VerifiersRolloutWorker)
+    # Not set up, so no recorder: `close` has none to close.
+    worker._recorder = None
     worker._verifiers_env = SimpleNamespace(
         taskset=SimpleNamespace(task_type=lambda: _FakeTask),
         config=SimpleNamespace(taskset=SimpleNamespace(task=None)),
