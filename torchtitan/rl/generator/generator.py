@@ -86,7 +86,7 @@ class Generator(Configurable):
         max_num_seqs: The engine's upper bound on concurrently scheduled sequences (it may admit
             fewer if KV is tight).
         max_num_topk_logprobs: The engine's upper bound on a request's
-            ``SamplingConfig.num_topk_logprobs``.
+            ``RequestSampling.num_topk_logprobs``.
         output_dir: Structured-logger output directory.
         open_result_channel: Opens the asynchronous channel used to fan in
             completions from nonzero data-parallel replicas to rank 0. It must

@@ -110,11 +110,6 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
             if self.renderer_multiplex <= 0:
                 raise ValueError("renderer_multiplex must be positive")
 
-        def max_num_topk_logprobs(self, num_topk_logprobs: int) -> int:
-            # Verifiers' train client (`renderers`) asks the generator for k + 2 top logprobs
-            # for a k > 0 and keeps at most k per token.
-            return num_topk_logprobs + 2 if num_topk_logprobs > 0 else 0
-
         def to_dict(self) -> dict[str, Any]:
             return {
                 "rubric": self.rubric.to_dict(),
