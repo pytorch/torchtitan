@@ -139,9 +139,15 @@ fp8 = Float8Blockwise128Quantizer.Config
 # dense: the SwiGLU input
 DefaultActivationRematConfig(quantization=fp8(regions=["feed_forward.w13.*"]))
 
-# MoE: everything the preset retains; it recomputes the routed experts' w13
-DefaultActivationRematConfig(quantization=fp8(regions=["*"]))
+# MoE: what the feed-forward retains; the preset recomputes the routed experts' w13
+DefaultActivationRematConfig(quantization=fp8(regions=["feed_forward.*"]))
 ```
+
+Keep attention out of `regions`. On a DeepSeek V3-shaped MoE (264M
+parameters, C4, 1000 steps), `feed_forward.*` in FP8 stayed within
+run-to-run noise (loss +0.01 over the last 500 steps, against 0.04 between
+two bf16 seeds), but `attention.*` in FP8 raised the loss by 0.09, and every
+region in FP8 also spiked grad_norm above 1000.
 
 `pack` quantizes a whole storage once, like offloading copies a whole
 storage. The quantizer returns the payload as flat tensors, which the store
