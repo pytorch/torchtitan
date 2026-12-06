@@ -17,7 +17,7 @@ from torch import nn
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.activation_remat import ActivationRematConfig
-from torchtitan.distributed.local_compile import LocalCompileConfig
+from torchtitan.distributed.local_compile import local_compile, LocalCompileConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.common.attention import (
     Attention,
@@ -36,6 +36,13 @@ from torchtitan.models.common.rope import RoPE
 from .state_dict_adapter import GptOssStateDictAdapter
 
 
+# autotune_pointwise=False keeps one kernel config rather than picking by timing,
+# so numerics do not vary across runs (same as ComplexRoPE.forward).
+@local_compile(
+    "gpt_oss_attention_sink",
+    batch_invariant=True,
+    options={"triton.autotune_pointwise": False},
+)
 def apply_attention_sink_rescale(
     out: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor
 ) -> torch.Tensor:
@@ -233,6 +240,7 @@ class GptOssModel(Decoder):
                 regions=[
                     "loss",
                     "fused_binary_activation",
+                    "gpt_oss_attention_sink",
                     "rope",
                     "fp32_to_bf16_split",
                 ]
