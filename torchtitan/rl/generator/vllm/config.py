@@ -18,15 +18,6 @@ from vllm.config.compilation import CompilationMode, CUDAGraphMode
 logger = logging.getLogger(__name__)
 
 
-# vLLM's default max_num_batched_tokens (vllm's per-step budget:
-# prefill + decode tokens summed over the batch). Used as the CUDA graph capture
-# cap for "FULL" (which graphs prefill / mixed batches, so capture sizes must
-# reach the per-step budget or those batches fall back to eager) when
-# ``Config.max_num_batched_tokens`` is unset; when that field is set, its value
-# is used instead (and also drives the vLLM engine).
-_DEFAULT_MAX_NUM_BATCHED_TOKENS = 2048
-
-
 @dataclass(kw_only=True, slots=True)
 class VLLMCudaGraphConfig:
     """CUDA graph capture settings for the vLLM inference engine.
@@ -71,7 +62,7 @@ class VLLMCudaGraphConfig:
         max_num_seqs: int,
         max_model_len: int,
         expert_sequence_parallel_size: int,
-        max_num_batched_tokens: int | None = None,
+        max_num_batched_tokens: int,
     ) -> CompilationConfig:
         """Build a vLLM ``CompilationConfig`` for the generator.
 
@@ -79,12 +70,12 @@ class VLLMCudaGraphConfig:
         sizes come from ``_default_capture_sizes``, whose largest size is the cap.
         The cap is ``max_num_seqs`` for ``FULL_DECODE_ONLY`` (decode batch ==
         num_seqs). ``FULL`` also graphs prefill, whose per-step token count is
-        bounded by ``max_num_batched_tokens`` (the configured value, else
-        ``_DEFAULT_MAX_NUM_BATCHED_TOKENS``), so the cap extends to it -- otherwise
+        bounded by ``max_num_batched_tokens``, so the cap extends to it -- otherwise
         prefill chunks larger than the cap fall back to eager. A step holds at most
         ``max_num_seqs`` requests of at most ``max_model_len`` tokens, so ``FULL`` also
         stops at ``max_num_seqs * max_model_len``. vLLM's capture splits a graph's
         tokens evenly over its requests, so each request stays within ``max_model_len``.
+        With ``max_num_batched_tokens=2048``:
 
             FULL, max_num_seqs=8, max_model_len=1000, auto sizes          -> [1, 2, ..., 1536, 2048]
             FULL, max_num_seqs=1, max_model_len=1000, auto sizes          -> [1, 2, ..., 992, 1000]
@@ -114,14 +105,10 @@ class VLLMCudaGraphConfig:
                 "expert_sequence_parallel_size must be positive, got "
                 f"{expert_sequence_parallel_size}"
             )
-        if max_num_batched_tokens is not None:
-            _max_cuda_graph_capture_size = max_num_batched_tokens
-        else:
-            _max_cuda_graph_capture_size = _DEFAULT_MAX_NUM_BATCHED_TOKENS
         cap = max_num_seqs
         max_step_tokens = max_num_seqs * max_model_len
         if self.mode == "FULL":
-            cap = min(max(cap, _max_cuda_graph_capture_size), max_step_tokens)
+            cap = min(max(cap, max_num_batched_tokens), max_step_tokens)
         if self.capture_sizes is not None:
             if not self.capture_sizes or any(s <= 0 for s in self.capture_sizes):
                 raise ValueError(
