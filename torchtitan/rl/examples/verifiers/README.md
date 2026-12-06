@@ -12,8 +12,9 @@ The ownership boundary is:
 - The adapter converts samples and traces between the two systems.
 
 Reusable bridge code lives alongside this README. Each experiment has its own
-package and dependencies: [`dapo_math/`](./dapo_math) (single-turn math) and
-[`terminal_bench/`](./terminal_bench) (multi-turn terminal agent on Harbor tasks).
+package and dependencies: [`dapo_math/`](./dapo_math) (single-turn math),
+[`terminal_bench/`](./terminal_bench) (multi-turn terminal agent on Harbor tasks) and
+[`swe_rebench/`](./swe_rebench) (coding agent on SWE-rebench V2.1 GitHub issues).
 
 ## Integration flow
 
@@ -61,8 +62,8 @@ One group, top to bottom. Each column is a process, or the agent in its runtime.
    keeps the call's policy version and generator metrics: the trace has no field for them. The
    agent gets its reply. Steps 3 to 5 repeat every turn.
 6. When the agent stops, Verifiers grades the rollout, e.g. by running the task's tests.
-7. The worker releases the routing session of each trace Verifiers made, a retried attempt's
-   included.
+7. The worker releases the routing session of each trace Verifiers made. A retried agent keeps
+   its trace id, so all its attempts share one session.
 8. The worker turns the rollout's trainable trace into TitanRL rollout turns
    ([`rollouter.py`](./rollouter.py)), turns Verifiers' grades into rewards, computes the group's
    advantages, and returns it.
@@ -114,4 +115,4 @@ python -m torchtitan.rl.train \
 
 See [DAPO Math](./dapo_math) for a complete single-turn example and
 [Terminal-Bench](./terminal_bench) for a multi-turn agent example. This
-integration pins Verifiers 0.4.1 and uses its `verifiers.v1` API.
+integration pins Verifiers 0.5.0 and uses its `verifiers.v1` API.

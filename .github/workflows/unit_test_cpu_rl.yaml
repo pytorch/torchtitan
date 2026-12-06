@@ -86,5 +86,6 @@ jobs:
         ' > "${RUNNER_TEMP}/rl-constraints.txt"
         uv pip install -r torchtitan/rl/examples/verifiers/dapo_math/requirements.txt \
           -r torchtitan/rl/examples/verifiers/terminal_bench/requirements.txt \
+          -r torchtitan/rl/examples/verifiers/swe_rebench/requirements.txt \
           --constraint "${RUNNER_TEMP}/rl-constraints.txt"
         pytest tests/rl/unit_tests/cpu --strict-markers --durations=20 -vv

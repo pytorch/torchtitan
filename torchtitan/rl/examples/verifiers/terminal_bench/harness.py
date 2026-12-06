@@ -16,10 +16,9 @@ and defaults. To grade as ``harbor run`` does, it also stops tmux only after
 scoring, passes the prompts in a file instead of argv, and nests the agent's shell
 (in ``terminus_harness.py``).
 
-TODO: once a Verifiers release includes
-https://github.com/PrimeIntellect-ai/verifiers/pull/2458 and the Harbor-parity
-changes listed here, delete this file and ``terminus_harness.py`` and use
-Verifiers' ``Terminus2HarnessConfig`` in the recipe.
+Verifiers removed its Terminus-2 harness in 0.5.0
+(https://github.com/PrimeIntellect-ai/verifiers/pull/3262), so TorchTitan keeps
+this copy.
 """
 
 import asyncio

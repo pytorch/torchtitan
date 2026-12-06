@@ -510,7 +510,7 @@ def test_trace_to_rollout_turns_pads_each_tokens_top_k_head_from_the_trace() -> 
             "assistant",
             [7, 6],
             [-0.3, -0.7],
-            # Token 6 has none: renderers dropped the tokens tied with the k-th.
+            # Token 6 has no entries: its row pads to all -inf.
             top_logprobs=([[8, 7], []], [[-1.2, -0.3], []]),
         ),
     ]
@@ -539,7 +539,7 @@ def test_trace_to_rollout_turns_pads_each_tokens_top_k_head_from_the_trace() -> 
     assert turns[0].completion_topk_token_ids.dtype == np.int32
 
     # A trace without top-k logprobs can't feed score centering.
-    nodes[1].top_logprobs = nodes[3].top_logprobs = None
+    nodes[1].sampler_support = nodes[3].sampler_support = None
     with pytest.raises(ValueError, match="needs top-k logprobs for every token"):
         VerifiersRolloutWorker.trace_to_rollout_turns(
             trace=trace,
@@ -690,6 +690,8 @@ def test_verifiers_rollout_logs_keep_the_failure_reason(caplog) -> None:
             "message": "agent timeout",
             "status_code": None,
             "traceback": "Traceback\n  ...\nTimeoutError",
+            "attempt": 0,
+            "stage": None,
         }
     ]
     assert (logs["agent_sec"], logs["model_sec"], logs["harness_sec"]) == (
@@ -729,7 +731,7 @@ _LONG_PROMPT = [151644] * 160_000
 
 def test_generation_server_forwards_token_request() -> None:
     """Two calls of one session; the second prompt is over 1 MiB of JSON."""
-    # Private to renderers, pinned at 0.2.0: the decoder Verifiers' train client uses.
+    # Private to renderers (its version is pinned): the decoder Verifiers' train client uses.
     from renderers.client import _parse_completion_logprobs
 
     async def run_test() -> None:
@@ -846,7 +848,7 @@ def test_generation_server_forwards_token_request() -> None:
 def test_generation_server_answers_a_top_k_head_request_in_renderers_compact_format() -> None:
     """With score centering (k = 2), Verifiers' train client asks for k + 2 top logprobs in
     `renderers`' compact format and picks each token's head from them."""
-    # Private to renderers, pinned at 0.2.0: the decoder Verifiers' train client uses.
+    # Private to renderers (its version is pinned): the decoder Verifiers' train client uses.
     from renderers.client import _parse_compact_logprobs
 
     async def run_test() -> tuple[dict, RequestSampling]:
@@ -912,10 +914,11 @@ def test_generation_server_answers_a_top_k_head_request_in_renderers_compact_for
     ]
 
 
-def test_generation_server_sends_kept_sets_as_heads_with_top_k_sampling() -> None:
+def test_generation_server_sends_kept_sets_with_top_k_sampling() -> None:
     """With top-k/top-p sampling the engine's top-k rows are kept sets padded with -inf; the
-    reply carries them as `renderers`' sampling mask, which makes each head its kept set."""
-    from renderers.client import _parse_compact_logprobs
+    reply carries them as `renderers`' sampling mask, with each kept token's logprob."""
+    # Private to renderers (its version is pinned): the decoder Verifiers' train client uses.
+    from renderers.client import _parse_replayed_support
 
     async def run_test() -> tuple[dict, RequestSampling]:
         received = []
@@ -971,9 +974,15 @@ def test_generation_server_sends_kept_sets_as_heads_with_top_k_sampling() -> Non
     with np.errstate(divide="ignore"):
         choice, sampling_config = asyncio.run(run_test())
     assert (sampling_config.top_k, sampling_config.top_p) == (2, 0.9)
-    _, head_ids, head_logprobs = _parse_compact_logprobs(choice, [31, 32], 2)
-    assert head_ids == [[31, 5], [32]]
-    assert head_logprobs == [np.log(np.float32([0.8, 0.2])).tolist(), [0.0]]
+    sampled_logprobs, support = _parse_replayed_support(choice, [31, 32])
+    assert sampled_logprobs.tolist() == np.log(np.float32([0.8, 1.0])).tolist()
+    # Token 0's kept set is {31, 5}, token 1's is {32}.
+    assert (support["ids"].tolist(), support["counts"].tolist()) == (
+        [31, 5, 32],
+        [2, 1],
+    )
+    assert support["logprobs"].tolist() == np.log(np.float32([0.8, 0.2, 1.0])).tolist()
+    assert support["replayed"]
 
 
 def test_generation_server_rejects_aborted_generation() -> None:
@@ -1074,16 +1083,30 @@ def test_generation_server_refuses_a_session_with_no_group() -> None:
     assert asyncio.run(run_test()) == [422, 422]
 
 
-def test_a_call_that_ends_after_end_session_leaves_nothing_behind() -> None:
-    """Verifiers gives up on a call, and the worker ends its session while it still generates."""
+@pytest.mark.parametrize(
+    "stop_session, expected_request_counts",
+    [("end", {}), ("restart", {"s1": 2})],
+    ids=["end", "restart"],
+)
+def test_a_call_that_ends_after_its_session_stopped_leaves_no_metadata(
+    stop_session: str, expected_request_counts: dict[str, int]
+) -> None:
+    """One call finishes, then Verifiers gives up on a second while it still generates. The worker
+    ends the session, or a retried agent restarts it: both calls' policy versions and metrics are
+    dropped. A restart keeps the request count, so request ids stay unique."""
 
     async def run_test() -> tuple[dict, dict]:
         generating = asyncio.Event()
         finish = asyncio.Event()
+        num_calls = 0
 
         async def generate_fn(prompt, *, request_id, group_id, **kwargs):
-            generating.set()
-            await finish.wait()
+            nonlocal num_calls
+            num_calls += 1
+            # The second call generates until the session has stopped.
+            if num_calls == 2:
+                generating.set()
+                await finish.wait()
             return Completion(
                 min_policy_version=0,
                 max_policy_version=0,
@@ -1099,8 +1122,9 @@ def test_a_call_that_ends_after_end_session_leaves_nothing_behind() -> None:
         await server.start()
         try:
             async with ClientSession() as session:
-                post = asyncio.create_task(
-                    session.post(
+
+                def post():
+                    return session.post(
                         f"http://{server.host}:{server.port}/inference/v1/generate",
                         headers={"X-Session-ID": "s1"},
                         json={
@@ -1108,17 +1132,27 @@ def test_a_call_that_ends_after_end_session_leaves_nothing_behind() -> None:
                             "sampling_params": _SAMPLING_PARAMS,
                         },
                     )
-                )
+
+                first_response = await post()
+                assert first_response.status == 200
+                assert "s1" in server.generation_metadata
+
+                late_call = asyncio.create_task(post())
                 await generating.wait()
-                server.end_session(session_id="s1")
+                if stop_session == "end":
+                    server.end_session(session_id="s1")
+                else:
+                    server.start_session(
+                        session_id="s1", group_id=7, sampling=_RUN_SAMPLING
+                    )
                 finish.set()
-                await post
+                await late_call
             # Read before `close`, which clears both.
             return dict(server.generation_metadata), dict(server.request_counts)
         finally:
             await server.close()
 
-    assert asyncio.run(run_test()) == ({}, {})
+    assert asyncio.run(run_test()) == ({}, expected_request_counts)
 
 
 def test_concurrent_verifiers_groups_keep_their_session_groups() -> None:
@@ -1387,10 +1421,12 @@ def _trace(*, trace_id="trace", trainable=True, calls=(), **fields) -> SimpleNam
         agent=SimpleNamespace(trainable=trainable),
         ok=True,
         is_truncated=False,
+        is_format_violation=False,
         is_timeout=False,
         stop_condition="agent_completed",
         reward=0.0,
         rewards={},
+        info={},
         metrics={},
         errors=[],
         last_error=None,
@@ -1424,20 +1460,28 @@ def _message_node(
     """A real Verifiers node. With `logprobs` it is sampled, and all its tokens train unless `mask`
     says otherwise. `top_logprobs` is each sampled token's top-k head: (ids, logprobs) rows."""
     from verifiers.v1.graph import MessageNode
-    from verifiers.v1.types import TopLogprobs
+    from verifiers.v1.types import SamplerSupport
 
     sampled = logprobs is not None
+    sampler_support = None
+    if top_logprobs is not None:
+        id_rows, logprob_rows = top_logprobs
+        # The renderer client's `sampler_support`: each token's row, flattened.
+        sampler_support = SamplerSupport.from_response(
+            {
+                "ids": [token_id for row in id_rows for token_id in row],
+                "logprobs": [logprob for row in logprob_rows for logprob in row],
+                "counts": [len(row) for row in id_rows],
+                "replayed": False,
+            }
+        )
     return MessageNode(
         message={"role": role, "content": role},
         token_ids=np.array(token_ids, np.int32),
         mask=np.array([sampled] * len(token_ids) if mask is None else mask),
         sampled=sampled,
         **({"logprobs": np.array(logprobs, np.float32)} if sampled else {}),
-        top_logprobs=(
-            None
-            if top_logprobs is None
-            else TopLogprobs.from_top_logprobs(*top_logprobs)
-        ),
+        sampler_support=sampler_support,
     )
 
 
@@ -1736,6 +1780,13 @@ _REFUSED_CALL = SimpleNamespace(error=_error("ProviderError", 400))
             RolloutStatus.ERROR_UNKNOWN,
             id="unmapped_truncation",
         ),
+        # Every compaction summary was unusable. Verifiers keeps ok=True and doesn't grade it.
+        pytest.param(
+            {"is_format_violation": True, "stop_condition": "format_violation"},
+            {},
+            RolloutStatus.ERROR_PARSE,
+            id="format_violation",
+        ),
         # A retried attempt's error stays in the history; the final attempt finished.
         pytest.param(
             {"last_error": _error("SandboxError")},
@@ -1768,10 +1819,51 @@ def test_rollout_status_says_who_failed(
     assert status is expected
 
 
-def test_timed_out_rollout_is_logged_and_keeps_no_reward(caplog) -> None:
+@pytest.mark.parametrize(
+    "fields, scoring_skip, expected_status, expected_reward",
+    [
+        # The agent stage timed out, but Verifiers kept ok=True and still graded the reply.
+        (
+            {"is_timeout": True, "stop_condition": "agent_timeout", "reward": 1.0},
+            None,
+            RolloutStatus.ERROR_TIMEOUT,
+            None,
+        ),
+        (
+            {"is_timeout": True, "stop_condition": "agent_timeout"},
+            ("timeout", -1.0),
+            RolloutStatus.ERROR_TIMEOUT,
+            -1.0,
+        ),
+        # Verifiers skips grading a format violation even when the env fixed no reward for it.
+        (
+            {"is_format_violation": True, "stop_condition": "format_violation"},
+            ("format_violation", None),
+            RolloutStatus.ERROR_PARSE,
+            None,
+        ),
+        # A status that never trains keeps no reward.
+        (
+            {"is_truncated": True, "stop_condition": "compaction_failed"},
+            ("compaction_failed", -1.0),
+            RolloutStatus.ERROR_UNKNOWN,
+            None,
+        ),
+    ],
+    ids=["graded", "fixed_reward", "skipped_no_reward", "untrainable"],
+)
+def test_errored_rollout_is_logged_and_keeps_only_a_fixed_reward(
+    caplog,
+    fields: dict[str, object],
+    scoring_skip: tuple[str, float | None] | None,
+    expected_status: RolloutStatus,
+    expected_reward: float | None,
+) -> None:
+    """An errored rollout drops Verifiers' grade, but a trainable one keeps the reward the env's
+    `scoring.skip` fixed for its stop."""
+    from verifiers.v1.trace import Reward
     from verifiers.v1.types import AssistantMessage as VerifiersAssistantMessage
 
-    # The agent stage timed out, but Verifiers kept ok=True and still graded the reply.
     node = SimpleNamespace(
         token_ids=[10, 11],
         mask=[False, True],
@@ -1779,10 +1871,17 @@ def test_timed_out_rollout_is_logged_and_keeps_no_reward(caplog) -> None:
         sampled=True,
         message=VerifiersAssistantMessage(content="answer"),
     )
+
+    skip_fields = {}
+    if scoring_skip is not None:
+        reason, value = scoring_skip
+        skip_fields["info"] = {"scoring_skipped": reason}
+        if value is not None:
+            # As `Trace.record_reward`: the trace's reward is the one fixed reward.
+            skip_fields["rewards"] = {reason: Reward(score=value)}
+            skip_fields["reward"] = value
+
     trace = _trace(
-        is_timeout=True,
-        stop_condition="agent_timeout",
-        reward=1.0,
         num_turns=1,
         nodes=[node],
         branches=[
@@ -1793,6 +1892,8 @@ def test_timed_out_rollout_is_logged_and_keeps_no_reward(caplog) -> None:
                 trainable=True,
             )
         ],
+        **fields,
+        **skip_fields,
     )
     generation_server = SimpleNamespace(
         model_id="model",
@@ -1809,9 +1910,9 @@ def test_timed_out_rollout_is_logged_and_keeps_no_reward(caplog) -> None:
     with caplog.at_level(logging.WARNING):
         rollout = _run_single_rollout(worker)
 
-    assert rollout.status is RolloutStatus.ERROR_TIMEOUT
-    assert "rollout group=1/rollout=2 failed: ERROR_TIMEOUT" in caplog.text
-    assert VERIFIERS_REWARD_KEY not in rollout.turns[-1].env_rewards
+    assert rollout.status is expected_status
+    assert f"rollout group=1/rollout=2 failed: {expected_status.name}" in caplog.text
+    assert rollout.turns[-1].env_rewards.get(VERIFIERS_REWARD_KEY) == expected_reward
 
 
 @pytest.mark.parametrize("with_turn", [True, False])
@@ -1859,15 +1960,17 @@ def test_a_dropped_verifiers_trace_is_never_scored(with_turn: bool) -> None:
 
 
 def test_rollout_releases_every_session_verifiers_minted() -> None:
-    """A retried attempt and another agent each made their own session; all are released."""
-    retried, opponent, policy = (
+    """A retried episode and another agent each made their own session; all are released once. A
+    retried agent run keeps its trace id: its second attempt restarts the same session."""
+    retried_episode, opponent, first_attempt, policy = (
         _trace(trace_id="9f3c"),
         _trace(trace_id="opponent", trainable=False),
+        _trace(trace_id="a71b"),
         _trace(trace_id="a71b"),
     )
 
     async def run_slot(*, slot, ctx, on_trace):
-        for trace in (retried, opponent, policy):
+        for trace in (retried_episode, opponent, first_attempt, policy):
             on_trace(trace)
         # The final episode keeps only the last attempt's traces.
         return _episode(opponent, policy)
@@ -1896,6 +1999,7 @@ def test_rollout_releases_every_session_verifiers_minted() -> None:
     assert events == [
         "start 9f3c group 1",
         "start opponent group 1",
+        "start a71b group 1",
         "start a71b group 1",
         "end 9f3c",
         "end opponent",
@@ -2018,7 +2122,7 @@ def test_parse_sampling_config_requires_temperature_top_p_max_tokens() -> None:
     "update, error",
     [
         ({}, None),
-        # What Verifiers 0.4.1 sends on every call: values that filter nothing.
+        # What Verifiers' train client sends on every call: values that filter nothing.
         ({"top_k": -1, "min_p": 0.0}, None),
         ({"top_k": 0}, None),
         # Top-k sampling: the generators return each token's kept set.

@@ -57,7 +57,7 @@ VERIFIERS_REWARD_KEY = "verifiers_reward"
 
 
 class RewardFromVerifiers(RewardFn):
-    """Pass through the reward that Verifiers computed during the rollout."""
+    """Pass through the reward Verifiers computed for the rollout, or 0.0 if it has none."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(RewardFn.Config):
@@ -311,12 +311,20 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                 ),
             )
 
-            # Session ids (= Verifiers trace ids) opened by this rollout; retries add more.
+            # Session ids (= Verifiers trace ids) opened by this rollout; a retried episode
+            # adds more.
             session_ids: list[str] = []
 
             def start_session(trace: vf.Trace) -> None:
-                # Verifiers calls this before the trace's first model call.
-                session_ids.append(trace.id)
+                # Verifiers calls this for each new trace. A retried agent that starts over gets a
+                # new trace under the same id: it keeps its session, and the session's policy
+                # versions and metrics start over.
+                # TODO: a retry that restores a checkpoint rewinds its trace without calling this, so
+                #   the session keeps the rewound calls' versions and metrics. Needs a Verifiers hook
+                #   on restore.
+                if trace.id not in session_ids:
+                    session_ids.append(trace.id)
+
                 self._generation_server.start_session(
                     session_id=trace.id, group_id=group_id, sampling=sampling
                 )
@@ -399,6 +407,13 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                     if value is not None
                 )
 
+            # An errored trace keeps a reward only if the env fixed one for its stop in Verifiers'
+            # `scoring.skip` (e.g. `format_violation`, a timeout). `Rubric.error_reward`, when set,
+            # replaces it.
+            skip_reason = trace.info.get("scoring_skipped")
+            scoring_skipped_with_reward = (
+                skip_reason is not None and trace.rewards.get(skip_reason) is not None
+            )
             if status is RolloutStatus.DROPPED:
                 # Log the grader's drop reason here (`log_failed_rollout` skips non-errors).
                 logger.info(
@@ -407,7 +422,11 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                     rollout_id,
                     trace.dropped,
                 )
-            elif turns and not status.is_error():
+            elif (
+                turns
+                and status.is_trainable()
+                and (not status.is_error() or scoring_skipped_with_reward)
+            ):
                 # Verifiers' reward goes on the last turn, where `RewardFromVerifiers` reads it.
                 # TODO: provide better support to carry rewards per trace
                 turns[-1].env_rewards[VERIFIERS_REWARD_KEY] = trace.reward
@@ -446,8 +465,11 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         ERROR_INFRA                ended before the policy's first answer, failed on any other error
                                    (e.g. SandboxError, a 502), or finished in an episode that failed
                                    (e.g. a judge)
+        ERROR_PARSE                ended on a response its harness rejected (Verifiers' `format_violation`),
+                                   e.g. no usable compaction summary
         ERROR_TIMEOUT              missed a deadline after the policy's first answer (agent, finalize, scoring)
-        ERROR_UNKNOWN              was truncated for a reason not mapped here, e.g. Verifiers' `compaction_failed`
+        ERROR_UNKNOWN              was truncated for a reason not mapped here, e.g. the RLM harness's
+                                   `compaction_failed`
         FIRST_PROMPT_TOO_LONG      got a 400 on its first model call (the prompt reached `max_rollout_tokens`)
         TRUNCATED_LENGTH           ended after a completion hit `max_tokens`, or used up a Verifiers token
                                    budget (`max_input_tokens`, `max_output_tokens`, `max_total_tokens`,
@@ -490,6 +512,10 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
             if trace.last_error.type in ("HarnessError", "TaskError"):
                 return RolloutStatus.ERROR
             return RolloutStatus.ERROR_INFRA
+
+        # The harness rejected the policy's response, and Verifiers doesn't grade such a trace.
+        if trace.is_format_violation:
+            return RolloutStatus.ERROR_PARSE
 
         if not trace.is_truncated:
             return RolloutStatus.COMPLETED
@@ -563,7 +589,9 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
             topk_token_ids = topk_logprobs = None
             if num_topk_logprobs > 0:
                 topk_token_ids, topk_logprobs = _padded_topk_logprobs(
-                    branch.top_logprobs, num_tokens=len(token_ids), k=num_topk_logprobs
+                    branch.sampler_support,
+                    num_tokens=len(token_ids),
+                    k=num_topk_logprobs,
                 )
             branch_offset = 0
             reply_to: RolloutTurn | None = None
@@ -646,46 +674,50 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
 
 
 def _padded_topk_logprobs(
-    heads: vf.TopLogprobs | None, *, num_tokens: int, k: int
+    support: vf.SamplerSupport | None, *, num_tokens: int, k: int
 ) -> tuple[np.ndarray, np.ndarray]:
     """A branch's top-k logprobs as ``[num_tokens, k]`` id and logprob arrays, padded with
     id 0 and logprob -inf, which the loss reads as outside the head.
 
-    `renderers` stores each token's top-k flat: token i owns the next ``counts[i]`` entries
-    (0 for tokens that weren't sampled).
+    Verifiers stores each token's sampler support flat (its top-k head, or its kept set with
+    top-k/top-p sampling): token i owns the next ``counts[i]`` entries (0 for tokens that
+    weren't sampled).
 
     Example (k = 3):
 
-        heads.ids      = [5,    8,    2,    4,    1]
-        heads.logprobs = [-0.1, -2.5, -0.3, -0.9, -1.2]
-        heads.counts   = [0, 2, 3]
+        support.ids      = [5,    8,    2,    4,    1]
+        support.logprobs = [-0.1, -2.5, -0.3, -0.9, -1.2]
+        support.counts   = [0, 2, 3]
         -> ids      [[0, 0, 0],          [5, 8, 0],          [2, 4, 1]]
            logprobs [[-inf, -inf, -inf], [-0.1, -2.5, -inf], [-0.3, -0.9, -1.2]]
 
-    A sampled token can have fewer than k entries, even none: `renderers` drops every token
-    tied with the k-th, so the result doesn't depend on how the engine broke the tie. With
-    bf16 logits such ties are common. With top-k/top-p sampling, a token's entries are its
-    kept set instead.
+    A head can have fewer than k entries: `renderers` drops every token tied with the k-th, so
+    the result doesn't depend on how the engine broke the tie. With bf16 logits such ties are
+    common.
     """
-    # TODO(#6388): Verifiers main replaces TopLogprobs with SamplerSupport
-    # (PrimeIntellect-ai/verifiers#3123); read `branch.sampler_support` once a release has it.
-    if heads is None or len(heads.counts) != num_tokens:
+    # `logprobs` is None when the engine returned the ids without their logprobs.
+    num_rows = (
+        None if support is None or support.logprobs is None else len(support.counts)
+    )
+    if num_rows != num_tokens:
         raise ValueError(
             "score centering or top-k/top-p sampling needs top-k logprobs for every token of a "
             "Verifiers trace, "
-            f"got {'none' if heads is None else len(heads.counts)} for {num_tokens} tokens"
+            f"got {'none' if num_rows is None else num_rows} for {num_tokens} tokens"
         )
-    counts = heads.counts[:, None]
+
+    counts = support.counts[:, None]
     if (counts > k).any():
         raise ValueError(
             f"top-k logprobs with {counts.max()} entries, more than k = {k}"
         )
-    starts = (np.cumsum(heads.counts) - heads.counts)[:, None]
+
+    starts = (np.cumsum(support.counts) - support.counts)[:, None]
     columns = np.arange(k)
     # Columns past a token's entries point at one padding entry appended at the end.
-    flat = np.where(columns < counts, starts + columns, len(heads.ids))
-    ids = np.append(heads.ids, 0).astype(np.int32)[flat]
-    logprobs = np.append(heads.logprobs, -np.inf).astype(np.float32)[flat]
+    flat = np.where(columns < counts, starts + columns, len(support.ids))
+    ids = np.append(support.ids, 0).astype(np.int32)[flat]
+    logprobs = np.append(support.logprobs, -np.inf).astype(np.float32)[flat]
     return ids, logprobs
 
 
@@ -714,10 +746,9 @@ def verifiers_rollout_logs(
 ) -> dict[str, Any]:
     """Summarize how a Verifiers rollout ended, for ``Rollout.logs``.
 
-    Verifiers' own "rollout done" line prints only the error type or stop
-    condition. This keeps the error messages and tracebacks (a failed
-    harness's message ends with its stderr), per-phase wall time and model-call
-    latency. For example, ``agent_sec=7200 model_sec=6900
+    Keeps the error messages and tracebacks (a failed harness's message ends
+    with its stderr), per-phase wall time and model-call latency. For example,
+    ``agent_sec=7200 model_sec=6900
     slowest_model_call_sec=1801`` on an agent timeout points at slow generation,
     not the task.
     """
