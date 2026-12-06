@@ -9,9 +9,9 @@ import json
 import logging
 import os
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import Any, cast, ClassVar
 
 from tokenizers import AddedToken, Tokenizer
 from torchtitan.config import Configurable
@@ -45,12 +45,28 @@ class BaseTokenizer(ABC, Configurable):
         ...
 
     def set_chat_template(self, template: str) -> None:
-        """Compile and store a Jinja chat template."""
+        """Compile and store a Jinja chat template without tracking generation spans."""
         import json
 
         import jinja2
         import jinja2.ext
         import jinja2.sandbox
+
+        class GenerationExtension(jinja2.ext.Extension):
+            tags = {"generation"}
+
+            def parse(self, parser: Any) -> jinja2.nodes.CallBlock:
+                lineno = next(parser.stream).lineno
+                body = parser.parse_statements(["name:endgeneration"], drop_needle=True)
+                return jinja2.nodes.CallBlock(
+                    cast(Any, self).call_method("_render_generation"),
+                    [],
+                    [],
+                    body,
+                ).set_lineno(lineno)
+
+            def _render_generation(self, caller: Callable[[], str]) -> str:
+                return caller()
 
         def raise_exception(msg):
             raise jinja2.exceptions.TemplateError(msg)
@@ -74,7 +90,7 @@ class BaseTokenizer(ABC, Configurable):
         env = jinja2.sandbox.ImmutableSandboxedEnvironment(
             trim_blocks=True,
             lstrip_blocks=True,
-            extensions=[jinja2.ext.loopcontrols],
+            extensions=[GenerationExtension, jinja2.ext.loopcontrols],
         )
         env.globals["raise_exception"] = raise_exception
         env.globals["strftime_now"] = strftime_now

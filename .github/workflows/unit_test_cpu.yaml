@@ -44,4 +44,28 @@ jobs:
         # Write coverage data/report to /tmp (world-writable): the mounted workspace and
         # RUNNER_TEMP are owned by the host uid, which the container user (ci-user) can't write.
         export COVERAGE_FILE=/tmp/.coverage
-        pytest tests/unit_tests/cpu --cov=. --cov-report=xml:/tmp/coverage.xml --durations=20 -vv
+        INKLING_TESTS=tests/unit_tests/cpu/models/inkling
+        pytest tests/unit_tests/cpu --ignore="$INKLING_TESTS" --cov=. \
+          --cov-report=xml:/tmp/coverage.xml --durations=20 -vv
+
+        # Inkling's HF oracle needs newer Transformers than the shared CI image.
+        # Reuse the CPU PyTorch and test dependencies without changing that image's pin.
+        INKLING_TMP=$(mktemp -d /tmp/inkling-cpu.XXXXXX)
+        trap 'rm -rf "$INKLING_TMP"' EXIT
+        python -m venv --system-site-packages "$INKLING_TMP/venv"
+        INKLING_PYTHON="$INKLING_TMP/venv/bin/python"
+        "$INKLING_PYTHON" -m pip install 'transformers==5.25.0'
+        HF_HUB_OFFLINE=1 "$INKLING_PYTHON" -m pytest "$INKLING_TESTS" \
+          --cov=. --cov-append --cov-report=xml:/tmp/coverage.xml \
+          --junitxml="$INKLING_TMP/results.xml" --durations=20 -vv
+
+        # An unavailable HF reference is an optional skip locally, but a failure here.
+        "$INKLING_PYTHON" - "$INKLING_TMP/results.xml" <<'PY'
+        import sys
+        from xml.etree import ElementTree
+
+        skipped = ElementTree.parse(sys.argv[1]).findall(".//testcase[skipped]")
+        if skipped:
+            names = ", ".join(case.attrib["name"] for case in skipped)
+            raise SystemExit(f"Required Inkling CPU tests skipped: {names}")
+        PY
