@@ -319,10 +319,11 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                 # Verifiers calls this for each new trace. A retried agent that starts over gets a
                 # new trace under the same id: it keeps its session, and the session's policy
                 # versions and metrics start over.
-                # TODO: a retry that restores a checkpoint rewinds its trace without calling this, so
-                #   the session keeps the rewound calls' versions and metrics. Fix: join calls by a request
-                #   id (Verifiers' `ModelCall` keeps none). For versions alone: return `weight_versions`
-                #   (needs one per token span; `Completion` has one min/max per call).
+                # TODO(https://github.com/felipemello1/verifiers/issues/4): a retry that restores a
+                #   checkpoint rewinds its trace without calling this, so the session keeps the rewound
+                #   calls' versions and metrics. Fix: join calls by a request id (Verifiers' `ModelCall`
+                #   keeps none). For versions alone: return `weight_versions` (needs one per token span;
+                #   `Completion` has one min/max per call).
                 if trace.id not in session_ids:
                     session_ids.append(trace.id)
 
