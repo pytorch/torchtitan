@@ -178,6 +178,7 @@ def test_rollout_keeps_each_image_on_its_placeholders(
             token_env=None,
             advantage=_Config(None),
             recorder=RolloutSampleRecorder.Config(),
+            rdma_min_group_bytes=None,
         )
     )
     env = TokenEnv.Config(max_rollout_tokens=1024).build(

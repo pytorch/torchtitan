@@ -70,6 +70,7 @@ class _FixedGroupWorker(BaseRolloutWorker):
                 rubric=SimpleNamespace(build=lambda: None),
                 advantage=SimpleNamespace(build=lambda: None),
                 recorder=RolloutSampleRecorder.Config(),
+                rdma_min_group_bytes=None,
             )
         )
         self._groups = iter(groups)

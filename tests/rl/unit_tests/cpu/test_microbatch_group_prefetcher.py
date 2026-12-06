@@ -53,7 +53,7 @@ from torchtitan.rl.trainer.training_sample_builder import (
 
 from tests.rl.unit_tests.cpu.test_rollout_group_ref import LocalRolloutWorker
 from tests.rl.unit_tests.cpu.test_training_sample_spec import _NAN, _rollout
-
+from tests.rl.unit_tests.cpu.transport.rdma_loopback import use_loopback_rdma
 
 _SEQ_LEN = 16
 _NUM_TOKENS_PER_MICROBATCH = 32
@@ -377,20 +377,27 @@ def test_a_leader_that_fails_to_pack_fails_every_rank_of_its_replica(
             assert "KeyError" in error
 
 
-def test_a_leader_reads_only_its_rollouts_from_the_workers() -> None:
-    """With the groups kept in two rollout workers, each leader reads the rollouts its column
-    names (all reads together, before its first group) and packs exactly what it packs from the
-    full groups."""
-    rollout_workers = [LocalRolloutWorker(rank=0), LocalRolloutWorker(rank=1)]
+def test_a_leader_reads_only_its_rollouts_from_the_workers(monkeypatch) -> None:
+    """With some groups kept as RDMA objects and the others as Python objects, each leader reads
+    the rollouts its column names (all reads together, before its first group) and packs exactly
+    what it packs from the full groups."""
+    transport = use_loopback_rdma(monkeypatch)
+    rollout_workers = [
+        LocalRolloutWorker(rank=0, rdma_min_group_bytes=1),
+        LocalRolloutWorker(rank=1),
+    ]
     plan = _plan(dp_degree=2, num_pp_microbatches=1)
-    # Even group ids in worker 0, odd ones in worker 1.
+    # Even group ids stay in worker 0 as RDMA objects, odd ones as Python objects in worker 1.
     refs_by_id = {
         group.group_id: rollout_workers[group.group_id % 2].store_group(group)
         for group in _groups()
     }
 
     for column in _columns(plan, refs_by_id, dp_degree=2):
+        rdma_refs = [ref for ref in column.rollout_group_refs if ref.group_id % 2 == 0]
+        assert rdma_refs and len(rdma_refs) < len(column.rollout_group_refs)
         expected = _reference_packed_column(column)
+        transport.reads.clear()
         for worker in rollout_workers:
             worker.get_calls.clear()
         prefetcher = MicrobatchGroupPrefetcher(
@@ -403,15 +410,40 @@ def test_a_leader_reads_only_its_rollouts_from_the_workers() -> None:
         )
 
         _assert_microbatches_equal(list(prefetcher), expected)
+        assert prefetcher.read_bytes == sum(ref.num_bytes for ref in rdma_refs)
         assert prefetcher.read_s > 0
-        # One call per worker, naming only the column's rollouts.
-        for rank, worker in enumerate(rollout_workers):
-            [groups] = worker.get_calls
-            assert groups == [
-                (ref.group_id, ref.rollout_ids)
-                for ref in column.rollout_group_refs
-                if ref.worker_rank == rank
-            ]
+        # One read per selected rollout and image file, one call to the other worker.
+        assert len(transport.reads) == sum(len(ref.rdma_objects()) for ref in rdma_refs)
+        assert rollout_workers[0].get_calls == []
+        [groups] = rollout_workers[1].get_calls
+        assert groups == [
+            (ref.group_id, ref.rollout_ids)
+            for ref in column.rollout_group_refs
+            if ref.group_id % 2 == 1
+        ]
+
+
+def test_a_leader_whose_read_fails_raises_from_the_prefetcher(monkeypatch) -> None:
+    transport = use_loopback_rdma(monkeypatch)
+    worker = LocalRolloutWorker(rdma_min_group_bytes=1)
+    plan = _plan(dp_degree=1, num_pp_microbatches=1)
+    [column] = _columns(
+        plan,
+        {group.group_id: worker.store_group(group) for group in _groups()},
+        dp_degree=1,
+    )
+    transport.fail_reads = True
+    prefetcher = MicrobatchGroupPrefetcher(
+        num_microbatch_groups=len(column.microbatch_groups),
+        replica_group=None,
+        column=column,
+        training_sample_builder=TrainingSampleBuilder.Config().build(),
+        microbatch_packer=_packer(),
+        rollout_workers=[worker],
+    )
+
+    with pytest.raises(RuntimeError, match="peer unreachable"):
+        list(prefetcher)
 
 
 # The rollout worker `fake_column`'s ref names: pass it as the prefetcher's `rollout_workers`.

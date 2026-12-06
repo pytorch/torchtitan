@@ -119,6 +119,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                 "generation_server": self.generation_server.to_dict(),
                 "run_id": self.run_id,
                 "renderer_multiplex": self.renderer_multiplex,
+                "rdma_min_group_bytes": self.rdma_min_group_bytes,
             }
 
     def __init__(self, config: Config) -> None:
