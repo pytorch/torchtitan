@@ -439,6 +439,9 @@ class VLLMEngine(GenerationEngine):
         # cache sizing reserves memory for max_logprobs prompt logprobs on each token of a
         # full-length prompt (10 GiB of KV cache at Qwen3's vocab size and 8192 tokens): cap it
         # at the top-k the requests ask for.
+        # TODO: with k > 0 this still reserves prompt logprobs that no request asks for. Drop the
+        # reserve once vLLM caps prompt logprobs separately:
+        # https://github.com/vllm-project/vllm/issues/72138
         engine_kwargs["max_logprobs"] = max_num_topk_logprobs
         engine_kwargs["max_num_seqs"] = max_num_seqs
         if max_num_batched_tokens is not None:

@@ -138,6 +138,15 @@ def test_verifiers_config_keeps_dapo_training_recipe() -> None:
     assert config.renderer.renderers_config.enable_thinking
 
 
+def test_verifiers_worker_caps_generator_top_k_at_what_renderers_asks_for() -> None:
+    """For a top-k of k > 0, Verifiers' train client asks the generator for k + 2 top
+    logprobs. vLLM rejects a request over the engine's cap, so the cap must cover k + 2."""
+    worker = _verifiers_math_rollouter_config(max_rollout_tokens=2048).worker
+    assert worker.max_num_topk_logprobs(32) == 34
+    # Without top-k logprobs, renderers asks for logprobs=1, which the server maps to 0.
+    assert worker.max_num_topk_logprobs(0) == 0
+
+
 @pytest.mark.parametrize(
     "group_id, group_size, temperature",
     [
