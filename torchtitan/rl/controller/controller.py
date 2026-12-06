@@ -966,9 +966,7 @@ class Controller(Configurable):
         )
         if resume_state is not None:
             self._rollouter.load_state_dict(resume_state)
-            logger.info("Restored RL dataloader state")
-            # TODO: Replay cached finished rollouts instead of regenerating all
-            # pending prompts after resume.
+            logger.info("Restored RL rollouter state")
         elif self.start_step > 0:
             logger.warning(
                 "Resumed at step %d without RL data state; the prompt stream "
@@ -1359,6 +1357,11 @@ class Controller(Configurable):
                 index, sample = await asyncio.to_thread(
                     self._rollouter.get_training_sample
                 )
+            # A replayed id whose group was scored before the restart skips generation.
+            restored_group = self._rollouter.pop_restored_group(index)
+            if restored_group is not None:
+                await group_buffer.add_finalized(restored_group)
+                continue
             await group_buffer.add_work(
                 RolloutGroupWork(
                     group_id=index,
@@ -1419,6 +1422,7 @@ class Controller(Configurable):
                 )
             # The group makes no more generation calls, so its cache salts can go.
             await self.generator_router.release_groups.call_one([work.group_id])
+            self._rollouter.record_finalized_group(group)
             await group_buffer.finalize_work(group)
 
             # Drop both refs (work.rollout_group is the group too): held groups made every full GC slow.
@@ -1591,10 +1595,22 @@ class Controller(Configurable):
                     # training batch builder includes every consumed group ID here, including
                     # metric-only zero-std groups excluded from model inputs.
                     self._rollouter.commit_training_sample_ids(packed.group_ids)
+                    last_step = step == num_training_steps
+                    # The resume state carries every scored, uncommitted group; send it
+                    # only on steps the trainer checkpoints, so other steps don't pay for it.
+                    checkpointer_config = self.config.trainer.checkpointer
+                    is_checkpoint_step = (
+                        checkpointer_config is not None
+                        and checkpointer_config.should_save(step, last_step=last_step)
+                    )
                     optimizer_result = self._get_rank_0_value(
                         await self.trainer.all_ranks.optim_step.call(
-                            resume_state=self._rollouter.state_dict(),
-                            last_step=(step == num_training_steps),
+                            resume_state=(
+                                self._rollouter.state_dict()
+                                if is_checkpoint_step
+                                else None
+                            ),
+                            last_step=last_step,
                         )
                     )
                 self._trainer_policy_version = optimizer_result.policy_version

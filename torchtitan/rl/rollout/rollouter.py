@@ -10,6 +10,7 @@ import asyncio
 import itertools
 import logging
 import math
+import pickle
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
@@ -97,6 +98,9 @@ class Rollouter(Configurable):
             `MessageEnv` subclasses `BaseRolloutWorker` and implements `run_group`.
     """
 
+    _STATE_VERSION = 2
+    """Increment when the serialized fields or their interpretation changes."""
+
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
         training_dataloader: RolloutDataLoader.Config
@@ -156,6 +160,13 @@ class Rollouter(Configurable):
         self._actor_system: ActorSystem | None = None
         # `run_group` calls still running on a worker, including those whose caller was cancelled.
         self._inflight_run_group_calls: set[asyncio.Future[RolloutGroup]] = set()
+        # Scored groups whose ids are not committed yet, wherever they are in the pipeline
+        # (work buffer, training batch builder, training batch queue), keyed by group id. Held pickled: a
+        # bytes object is not tracked by the cyclic GC, while live groups made every full GC
+        # slow (see `del group, work` in `Controller._rollout_loop`).
+        self._finalized_groups: dict[int, bytes] = {}
+        # Ids of groups loaded from a checkpoint and not yet returned by `pop_restored_group`.
+        self._restored_group_ids: set[int] = set()
 
     def get_training_sample(self) -> tuple[int, object]:
         """Return the next globally identified input from the training loader."""
@@ -163,7 +174,25 @@ class Rollouter(Configurable):
 
     def commit_training_sample_ids(self, sample_ids: Iterable[int]) -> None:
         """Mark training samples as safe to omit from the next checkpoint."""
+        sample_ids = list(sample_ids)
         self._training_dataloader.commit(sample_ids)
+        for sample_id in sample_ids:
+            self._finalized_groups.pop(sample_id, None)
+
+    def record_finalized_group(self, group: RolloutGroup) -> None:
+        """Keep a scored group until its id is committed, so a restart doesn't regenerate it."""
+        self._finalized_groups[group.group_id] = pickle.dumps(group)
+
+    def pop_restored_group(self, group_id: int) -> RolloutGroup | None:
+        """Return the checkpointed group for a replayed training sample id, if there is one.
+
+        Each restored group is returned at most once; it stays in the checkpoint until its
+        id is committed.
+        """
+        if group_id not in self._restored_group_ids:
+            return None
+        self._restored_group_ids.remove(group_id)
+        return pickle.loads(self._finalized_groups[group_id])
 
     def get_validation_samples(self, steps: int) -> list[object]:
         """Materialize one fresh validation pass, optionally bounded by steps."""
@@ -322,13 +351,25 @@ class Rollouter(Configurable):
         if not call.cancelled():
             call.exception()
 
-    def state_dict(self) -> dict[str, object]:
-        """Return the checkpoint state of the training input iterator."""
-        return self._training_dataloader.state_dict()
+    def state_dict(self) -> dict[str, Any]:
+        """Return the checkpoint state of the training input iterator and the scored,
+        uncommitted groups."""
+        return {
+            "version": self._STATE_VERSION,
+            "dataloader": self._training_dataloader.state_dict(),
+            "finalized_groups": dict(self._finalized_groups),
+        }
 
-    def load_state_dict(self, state_dict: dict[str, object]) -> None:
-        """Restore the training iterator, including uncommitted inputs."""
-        self._training_dataloader.load_state_dict(state_dict)
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        """Restore the training iterator and every scored, uncommitted group."""
+        if state_dict.get("version") != self._STATE_VERSION:
+            raise ValueError(
+                f"unsupported rollouter state version {state_dict.get('version')!r}"
+            )
+        self._training_dataloader.load_state_dict(state_dict["dataloader"])
+        self._finalized_groups = dict(state_dict["finalized_groups"])
+        self._restored_group_ids = set(self._finalized_groups)
+        logger.info(f"Restored {len(self._restored_group_ids)} scored rollout groups.")
 
 
 def log_failed_rollout(rollout: Rollout) -> None:

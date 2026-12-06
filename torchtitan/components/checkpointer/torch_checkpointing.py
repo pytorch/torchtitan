@@ -347,7 +347,7 @@ class TorchCheckpointingManager(BaseCheckpointManager):
                 "glob characters '*', '?' or '['."
             )
         self._storage = FilesystemCheckpointStorage()
-        self.interval = config.interval
+        self.config = config
         self._validate_extra_state_keys(extra_states)
         (
             model,
@@ -371,7 +371,6 @@ class TorchCheckpointingManager(BaseCheckpointManager):
         self.initial_load_model_only = config.initial_load_model_only
         self.initial_load_in_hf = config.initial_load_in_hf
         self.initial_load_in_hf_quantized = config.initial_load_in_hf_quantized
-        self.enable_first_step_checkpoint = config.enable_first_step_checkpoint
         self.last_save_model_only = config.last_save_model_only
         self.last_save_in_hf = config.last_save_in_hf
         self.export_dtype = TORCH_DTYPE_MAP[config.export_dtype]
@@ -515,7 +514,7 @@ class TorchCheckpointingManager(BaseCheckpointManager):
                     )
 
     def _save(self, curr_step: int, last_step: bool = False) -> bool:
-        should_save = self._should_save(curr_step, last_step)
+        should_save = self.config.should_save(curr_step, last_step=last_step)
         # Prewarm on a step we are not saving, so the first real save does not
         # pay for pinned-buffer allocation.
         if not should_save and self._should_prewarm():

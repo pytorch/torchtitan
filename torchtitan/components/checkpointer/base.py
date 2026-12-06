@@ -284,9 +284,8 @@ class BaseCheckpointManager(Configurable, ABC):
     inherited ``Config`` unchanged would build this abstract base instead.
     """
 
+    config: "BaseCheckpointManager.Config"
     load_only: bool
-    interval: int
-    enable_first_step_checkpoint: bool
     staging_future: Future | None
     save_future: Future | None
     folder: str
@@ -585,14 +584,6 @@ class BaseCheckpointManager(Configurable, ABC):
     # Policies shared by every manager. These depend only on config fields that
     # BaseCheckpointManager.Config declares, not on how a backend reads or
     # writes bytes, so they live here rather than once per backend.
-
-    def _should_save(self, curr_step: int, last_step: bool = False) -> bool:
-        """Whether ``curr_step`` is a checkpointing step."""
-        if self.load_only:
-            return False
-        if curr_step == 1 and self.enable_first_step_checkpoint:
-            return True
-        return last_step or curr_step % self.interval == 0
 
     def _create_checkpoint_id(self, step: int, folder: str = "") -> str:
         """Standardized checkpoint path, e.g. ``checkpoints/step-100``."""
@@ -902,3 +893,15 @@ class BaseCheckpointManager(Configurable, ABC):
                     "checkpointer.load_only is True; enable_first_step_checkpoint "
                     "will be ignored."
                 )
+
+        def should_save(self, step: int, *, last_step: bool) -> bool:
+            """Whether training step ``step`` writes a checkpoint.
+
+            Callers outside the manager (e.g. the RL controller deciding which
+            steps carry resume state) use this to agree with the manager.
+            """
+            if self.load_only:
+                return False
+            if step == 1 and self.enable_first_step_checkpoint:
+                return True
+            return last_step or step % self.interval == 0

@@ -13,6 +13,7 @@ import pytest
 
 import torch
 from torchstore import RankRole
+from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.config import PrecisionConfig, TrainingConfig
 from torchtitan.config.transform import LoRATransform
 from torchtitan.models.base.module import Module
@@ -555,6 +556,9 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             torch.tensor(2.0),
         )[1]
         trainer.engine = engine
+        trainer.config = SimpleNamespace(
+            checkpointer=CheckpointManager.Config(interval=5)
+        )
         trainer._resume_state = MirroredState()
         trainer.gpu_peak_flops = 1000
         trainer._step_compute_start = 0.0
@@ -621,5 +625,35 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
         )
         device_memory_monitor.get_peak_stats.assert_called_once_with()
         device_memory_monitor.reset_peak_stats.assert_called_once_with()
+
+    asyncio.run(run())
+
+
+def test_optim_step_rejects_a_checkpoint_step_without_resume_state() -> None:
+    """A checkpoint written without the current resume state would replay trained prompts."""
+
+    async def run() -> None:
+        trainer = object.__new__(Trainer)
+        engine = SimpleNamespace(
+            optim=SimpleNamespace(
+                lr_schedulers=SimpleNamespace(get_metrics=MagicMock(return_value={}))
+            ),
+            num_completed_steps=4,
+            optim_step=MagicMock(),
+            save_checkpoint=MagicMock(),
+        )
+        engine.optim_step.side_effect = lambda: setattr(
+            engine, "num_completed_steps", 5
+        )
+        trainer.engine = engine
+        trainer.config = SimpleNamespace(
+            checkpointer=CheckpointManager.Config(interval=5)
+        )
+        trainer._resume_state = MirroredState()
+        trainer._mark_model_state_dict_ready_for_push = MagicMock()
+
+        with pytest.raises(AssertionError, match="checkpoint step 5"):
+            await Trainer.optim_step(trainer, resume_state=None)
+        engine.save_checkpoint.assert_not_called()
 
     asyncio.run(run())
