@@ -43,6 +43,7 @@ from torchtitan.rl.rollout.types import (
 from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
 from torchtitan.rl.trainer.training_sample_builder import (
     TrainingSample,
+    TrainingSampleBuilder,
     TrainingSampleGroup,
 )
 
@@ -139,6 +140,7 @@ def test_rollout_loop_keeps_the_metrics_a_worker_sent_with_its_group() -> None:
     )
     controller._rollouter = SimpleNamespace(run_group_rollouts=run_group_rollouts)
     controller.rollout_recorder = SimpleNamespace(record=lambda **kwargs: None)
+    controller._training_sample_builder = TrainingSampleBuilder.Config().build()
     controller.generator_router = SimpleNamespace(
         release_groups=SimpleNamespace(call_one=AsyncMock())
     )
@@ -152,6 +154,121 @@ def test_rollout_loop_keeps_the_metrics_a_worker_sent_with_its_group() -> None:
 
     keys = m.MetricsProcessor._aggregate_metrics(finalized[0].metrics)
     assert keys["rollout_worker/event_loop_lag_ms/max"] == 5.0
+
+
+def _rollout_with_rows(
+    group_id: int, rollout_id: int, reward: float, *, num_rows: int | None = 3
+) -> Rollout:
+    """Prompt [1, 2], completion [5, 6]: 3 expert rows, one per token but the last."""
+    turn = RolloutTurn(
+        rollout_id=RolloutTurnID(group_id=group_id, rollout_id=rollout_id, turn_id=0),
+        prompt_prefix_len=0,
+        prompt_delta_token_ids=np.array([1, 2], dtype=np.int32),
+        completion_token_ids=np.array([5, 6], dtype=np.int32),
+        completion_logprobs=np.full(2, -0.1, dtype=np.float32),
+        min_policy_version=0,
+        max_policy_version=0,
+        routed_expert_ids=(
+            None if num_rows is None else np.zeros((num_rows, 1, 1), dtype=np.uint8)
+        ),
+    )
+    return Rollout(
+        group_id=group_id,
+        rollout_id=rollout_id,
+        status=RolloutStatus.COMPLETED,
+        turns=[turn],
+        reward=reward,
+        advantage=reward - 0.5,
+    )
+
+
+def test_rollout_loop_sends_dropped_groups_without_rollouts() -> None:
+    """A group the training batch builder would drop reaches it with no rollouts, and the
+    sample builder's output stays the same."""
+    kept = [
+        Rollout(group_id=0, rollout_id=0, status=RolloutStatus.ERROR_INFRA),
+        _rollout_with_rows(0, 1, 0.0, num_rows=None),
+        _rollout_with_rows(0, 2, 1.0, num_rows=2),
+        _rollout_with_rows(0, 3, 0.0),
+        _rollout_with_rows(0, 4, 1.0),
+    ]
+    zero_std = [_rollout_with_rows(1, rollout_id, 1.0) for rollout_id in range(2)]
+    all_dropped = [
+        _rollout_with_rows(2, rollout_id, float(rollout_id), num_rows=None)
+        for rollout_id in range(2)
+    ]
+    generated = {
+        group_id: RolloutGroup(group_id=group_id, rollouts=rollouts)
+        for group_id, rollouts in enumerate([kept, zero_std, all_dropped])
+    }
+    claims = [
+        SimpleNamespace(sample="prompt", group_id=group_id) for group_id in range(4)
+    ]
+    claims.append(None)
+    finalized: list[RolloutGroup] = []
+
+    async def run_group_rollouts(*, group_id: int, **kwargs) -> RolloutGroup:
+        if group_id == 3:
+            raise RuntimeError("generation failed")
+        return generated[group_id]
+
+    async def claim_next():
+        return claims.pop(0)
+
+    async def finalize_work(group: RolloutGroup) -> None:
+        finalized.append(group)
+
+    builder = TrainingSampleBuilder.Config().build(replay_routed_experts=True)
+    controller = object.__new__(Controller)
+    controller.config = SimpleNamespace(
+        async_loop=SimpleNamespace(num_samples_per_prompt=5)
+    )
+    controller._sampling = RequestSampling(
+        stop_token_ids=[], num_topk_logprobs=0, seed=None
+    )
+    controller._rollouter = SimpleNamespace(run_group_rollouts=run_group_rollouts)
+    controller.rollout_recorder = SimpleNamespace(record=lambda **kwargs: None)
+    controller._training_sample_builder = builder
+    controller.generator_router = SimpleNamespace(
+        release_groups=SimpleNamespace(call_one=AsyncMock())
+    )
+    group_buffer = SimpleNamespace(claim_next=claim_next, finalize_work=finalize_work)
+
+    asyncio.run(
+        controller._rollout_loop(
+            group_buffer=group_buffer, generate_fn=None, release_session_fn=None
+        )
+    )
+
+    def builder_output(group: RolloutGroup):
+        training_sample_group = builder.build_from_group(rollout_group=group)
+        return (
+            [sample.rollout_id for sample in training_sample_group.training_samples],
+            m.MetricsProcessor._aggregate_metrics(training_sample_group.metrics),
+        )
+
+    # The kept group goes on whole: its left-out rollouts keep their rows.
+    assert finalized[0] is generated[0]
+    assert kept[1].turns[0].routed_expert_ids is None
+    assert len(kept[2].turns[0].routed_expert_ids) == 2
+    rollout_turn_ids, metrics = builder_output(finalized[0])
+    assert [turn_id.rollout_id for turn_id in rollout_turn_ids] == [3, 4]
+    dropped = "training_sample_builder/num_rollouts_dropped"
+    assert metrics[f"{dropped}/no_routed_expert_ids/sum"] == 1.0
+    assert metrics[f"{dropped}/routed_expert_ids_count_mismatch/sum"] == 1.0
+
+    # Dropped groups lose their rollouts; the sample builder's samples and metrics don't change.
+    for group_id in (1, 2):
+        assert finalized[group_id].rollouts == []
+        assert builder_output(finalized[group_id]) == builder_output(
+            generated[group_id]
+        )
+
+    # A failed group keeps its failure metric alone.
+    assert finalized[3].rollouts == []
+    assert m.MetricsProcessor._aggregate_metrics(finalized[3].metrics) == {
+        "rollout/group_failures/sum": 1.0
+    }
 
 
 def _training_sample(*, group_id: int, rollout_id: int) -> TrainingSample:
