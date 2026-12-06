@@ -295,6 +295,20 @@ class Decoder(BaseModel):
 
         super().__init__()
         self.config = config
+        # preprocess_inputs runs once per microbatch, and walking the config
+        # tree costs ~14 ms of Python per call for 93-layer Kimi K3. Walk it
+        # once here, keeping each inner attention class's configs in layer order.
+        self._attention_metadata_configs: dict[
+            type[InnerAttention], list[InnerAttention.Config]
+        ] = {}
+        for layer_config in config.layers:
+            for _, attention, _, _ in layer_config.traverse(Attention.Config):
+                backend = attention.inner_attention._owner
+                assert backend is not None and issubclass(backend, InnerAttention)
+                self._attention_metadata_configs.setdefault(backend, []).append(
+                    attention.inner_attention
+                )
+        self._uses_aux_loss = next(config.traverse(AuxLoss.Config), None) is not None
 
         self.tok_embeddings = config.tok_embeddings.build()
 
@@ -499,7 +513,7 @@ class Decoder(BaseModel):
         loss_kwargs = {name: input_dict.pop(name) for name in loss_kwargs}
         inputs = input_dict.pop("input")
         labels = input_dict.pop("labels")
-        if next(self.config.traverse(AuxLoss.Config), None) is not None:
+        if self._uses_aux_loss:
             input_dict["aux_loss_denominators"] = global_routing_token_counts
         return inputs, labels, input_dict, loss_kwargs
 
@@ -571,13 +585,11 @@ class Decoder(BaseModel):
         max_num_documents: int | None = None,
     ) -> AttentionMetadataMap:
         attention_metadata: dict[type[InnerAttention], AttentionMetadata] = {}
-        for layer_config in self.config.layers:
-            for _, attention, _, _ in layer_config.traverse(Attention.Config):
-                config = attention.inner_attention
-                backend = config._owner
-                assert backend is not None and issubclass(backend, InnerAttention)
-                if backend in attention_metadata:
-                    continue
+        for backend, configs in self._attention_metadata_configs.items():
+            # All layers of a class share the first non-None metadata. A
+            # delegating config (e.g. MLAAttention) returns None only when its
+            # inner attention needs no metadata.
+            for config in configs:
                 metadata = config.build_attention_metadata(
                     positions,
                     padding_mask=padding_mask,
@@ -586,4 +598,5 @@ class Decoder(BaseModel):
                 )
                 if metadata is not None:
                     attention_metadata[backend] = metadata
+                    break
         return attention_metadata

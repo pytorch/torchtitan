@@ -334,9 +334,9 @@ class TestCpMlaMetadata(unittest.TestCase):
 
     @staticmethod
     def _get_attention_metadata(config):
-        attention = Attention.Config(n_heads=4, inner_attention=config)
         decoder = SimpleNamespace(
-            config=SimpleNamespace(layers=[attention], max_context_length=8)
+            config=SimpleNamespace(max_context_length=8),
+            _attention_metadata_configs={config._owner: [config]},
         )
         return Decoder._get_attention_metadata(cast(Decoder, decoder), torch.arange(8))
 
