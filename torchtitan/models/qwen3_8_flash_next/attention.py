@@ -49,7 +49,16 @@ from .embedding import document_starts
 
 
 class SplitLinear(Linear):
-    """Keep projection and gate parameters separate, with grouped output order."""
+    """Keep projection and gate parameters separate, with grouped output order.
+
+    ``forward`` returns one fused ``Linear``'s layout, interleaved per group.
+    With 2 groups::
+
+        projection [p0 | p1]    gates [g0 | g1]    forward [p0 g0 | p1 g1]
+
+    The interleave is a ``torch.cat`` copy. A caller that uses the parts
+    separately calls ``projection`` and ``gates`` directly.
+    """
 
     @dataclass(kw_only=True, slots=True)
     class Config(Linear.Config):
@@ -698,6 +707,17 @@ class QSAAttention(Qwen35Attention):
             ):
                 raise ValueError("Flash-Next QSA requires compress_ratio=4")
 
+            if not (
+                isinstance(self.wq, SplitLinear.Config)
+                and self.wq.num_groups == self.n_heads
+                and self.wq.projection.out_features == self.n_heads * self.head_dim
+                and self.wq.gates.out_features == self.n_heads * self.head_dim
+            ):
+                raise ValueError(
+                    "Flash-Next QSA requires a SplitLinear wq with one [query | gate] "
+                    f"group per head, got {self.wq}"
+                )
+
         def flops(self, positions: torch.Tensor) -> int:
             from torchtitan.models.common.flops import quadratic_attention_flops
 
@@ -753,10 +773,9 @@ class QSAAttention(Qwen35Attention):
                 positions=positions,
                 metadata=attention_metadata,
             )
-        query_gate_THC = local_head_split(
-            self.wq(x_TD), self.head_dim * 2, cp_shard_dim=0
-        )
-        query_THK, gate_THV = query_gate_THC.chunk(2, -1)
+        wq = cast(SplitLinear, self.wq)
+        query_THK = local_head_split(wq.projection(x_TD), self.head_dim, cp_shard_dim=0)
+        gate_THV = local_head_split(wq.gates(x_TD), self.head_dim, cp_shard_dim=0)
         key_THK = local_head_split(self.wk(x_TD), self.head_dim, cp_shard_dim=0)
         value_THV = local_head_split(self.wv(x_TD), self.head_dim, cp_shard_dim=0)
         remat.recompute_needs_tensor(query_THK, key_THK)
