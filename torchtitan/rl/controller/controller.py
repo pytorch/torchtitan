@@ -905,6 +905,11 @@ class Controller(Configurable):
                 precision=config.precision,
                 model_path=config.hf_assets_path,
                 max_num_seqs=max_num_seqs,
+                # Clients such as Verifiers' renderers ask for k + 2 top logprobs and keep at
+                # most k per token, dropping candidates tied at the k-th logprob.
+                max_num_topk_logprobs=(
+                    config.num_topk_logprobs + 2 if config.num_topk_logprobs > 0 else 0
+                ),
                 output_dir=config.dump_folder,
                 vision_processor=config.vision_processor,
                 mooncake_master_address=mooncake_master_address,
