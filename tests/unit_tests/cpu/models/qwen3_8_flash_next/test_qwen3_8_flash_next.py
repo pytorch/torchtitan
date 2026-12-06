@@ -584,3 +584,75 @@ def test_qsa_teacher_sums_tp_head_shards_and_scales_indexer_gradient():
     (gradient,) = torch.autograd.grad(captured[0], scores)
     (expected_gradient,) = torch.autograd.grad(expected_raw_sum / 2, oracle_scores)
     torch.testing.assert_close(gradient, expected_gradient, atol=0, rtol=0)
+
+
+def test_gated_residual_padded_rows_stay_zero_and_match_split_projections(config):
+    """Fused [down | inject] zero-pads 32-aligned tail rows and matches split GEMMs."""
+    torch.manual_seed(0)
+    hc_cfg = config.layers[0].attn_hyper_connection
+    hc = hc_cfg.build()
+    hc.init_states()
+    active_rows = hc.mix_rank + hc.num_streams
+    assert hc.input_mix_weight_down.weight.shape[0] % 32 == 0
+    assert hc.input_mix_weight_down.weight.shape[0] > active_rows
+    assert torch.count_nonzero(hc.input_mix_weight_down.weight[active_rows:]) == 0
+
+    # Check both 2D [T, C] and 3D [B, T, C] inputs for forward and backward parity.
+    for shape in ((7, hc.dim * hc.num_streams), (2, 5, hc.dim * hc.num_streams)):
+        hc.zero_grad(set_to_none=True)
+        x_fused = torch.randn(shape, requires_grad=True)
+        mixed_TD, _, write_TS = hc(x_fused)
+        grad_mixed = torch.randn_like(mixed_TD)
+        grad_write = torch.randn_like(write_TS)
+        torch.autograd.backward((mixed_TD, write_TS), (grad_mixed, grad_write))
+        grad_w_fused = hc.input_mix_weight_down.weight.grad
+        assert grad_w_fused is not None
+        assert torch.count_nonzero(grad_w_fused[active_rows:]) == 0
+
+        # Reference using separate down and inject linear projections.
+        x_ref = x_fused.detach().clone().requires_grad_(True)
+        w_down = (
+            hc.input_mix_weight_down.weight[: hc.mix_rank]
+            .detach()
+            .clone()
+            .requires_grad_(True)
+        )
+        w_inject = (
+            hc.input_mix_weight_down.weight[hc.mix_rank : active_rows]
+            .detach()
+            .clone()
+            .requires_grad_(True)
+        )
+        x_norm = hc.hc_norm(x_ref)
+        ref_mix = hc.mix_activation(
+            torch.nn.functional.linear(x_norm, w_down), hc.num_streams
+        )
+        ref_mixed = hc.read_streams(
+            hc.input_mix_weight_up(ref_mix), x_norm, hc.num_streams
+        )
+        ref_write = hc.write_gates(
+            torch.nn.functional.linear(x_norm, w_inject), hc.num_streams
+        )
+        torch.testing.assert_close(mixed_TD, ref_mixed)
+        torch.testing.assert_close(write_TS, ref_write)
+
+        dx_ref, dw_down_ref, dw_inject_ref = torch.autograd.grad(
+            (ref_mixed, ref_write), (x_ref, w_down, w_inject), (grad_mixed, grad_write)
+        )
+        torch.testing.assert_close(x_fused.grad, dx_ref)
+        torch.testing.assert_close(grad_w_fused[: hc.mix_rank], dw_down_ref)
+        torch.testing.assert_close(
+            grad_w_fused[hc.mix_rank : active_rows], dw_inject_ref
+        )
+
+    # Partial gated-residual keys in from_hf must raise instead of silently corrupting.
+    model = config.build()
+    model.init_states()
+    adapter = Qwen38FlashNextStateDictAdapter(config, None)
+    hf = adapter.to_hf(model.state_dict())
+    partial_hf = dict(hf)
+    del partial_hf[
+        f"{adapter.hf_language_model_prefix}.layers.0.attn_hyper_connection.block_inject_weight.weight"
+    ]
+    with pytest.raises(ValueError, match="Partial gated-residual weights"):
+        adapter.from_hf(partial_hf)
