@@ -401,8 +401,8 @@ def make_flash_next_config(
 ):
     """Build a Flash-Next architecture config from its sizes.
 
-    Flavors of this architecture (Flash-Next's and Qwen4's) bind the sizes;
-    builders call ``validate_parallelism`` on the result.
+    Flavors of this architecture (Flash-Next's and Qwen4's) bind the sizes.
+    Raises ``ValueError`` on parallelism the architecture does not support.
     """
     enable_sp = parallelism.enable_sequence_parallel
     rope = MRoPE.Config(
@@ -558,7 +558,9 @@ def make_flash_next_config(
     )
 
     if not multimodal:
-        return Qwen38FlashNextModel.Config(**decoder_fields)
+        config = Qwen38FlashNextModel.Config(**decoder_fields)
+        _validate_parallelism(config, parallelism)
+        return config
     vision_encoder = make_qwen35_vision_encoder_config(
         dim=vision_dim,
         ffn_dim=vision_ffn_dim,
@@ -572,9 +574,11 @@ def make_flash_next_config(
     )
     vision_encoder.merger.act_fn = GELU.Config(approximate="none")
 
-    return Qwen38FlashNextMultimodalModel.Config(
+    config = Qwen38FlashNextMultimodalModel.Config(
         vision_encoder=vision_encoder, **decoder_fields
     )
+    _validate_parallelism(config, parallelism)
+    return config
 
 
 def _debugmodel(*, multimodal, seq_len, parallelism, indexer_loss):
@@ -654,13 +658,10 @@ MODEL_FLAVORS = {
 }
 
 
-def validate_parallelism(
+def _validate_parallelism(
     config: Qwen38FlashNextModel.Config, parallelism: ParallelismConfig
 ) -> None:
-    """Raise on parallelism the Flash-Next architecture does not support.
-
-    Every builder of a Flash-Next config calls this after building it.
-    """
+    """Raise on parallelism the Flash-Next architecture does not support."""
     if parallelism.pipeline_parallel_degree > 1:
         raise ValueError("Flash-Next does not support pipeline parallelism")
     if parallelism.context_parallel_degree > 1:
@@ -701,8 +702,4 @@ def build_model_config(
     context = max_context if seq_len is None else seq_len
     if not 0 < context <= max_context:
         raise ValueError(f"seq_len must be between 1 and {max_context} for {flavor}")
-    config = factory(
-        seq_len=context, parallelism=parallelism, indexer_loss=indexer_loss
-    )
-    validate_parallelism(config, parallelism)
-    return config
+    return factory(seq_len=context, parallelism=parallelism, indexer_loss=indexer_loss)

@@ -16,10 +16,7 @@ from functools import partial
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.qwen3_8_flash_next.attention import QSAIndexerLoss
-from torchtitan.models.qwen3_8_flash_next.flavors import (
-    make_flash_next_config,
-    validate_parallelism,
-)
+from torchtitan.models.qwen3_8_flash_next.flavors import make_flash_next_config
 from torchtitan.models.qwen3_8_flash_next.model import Qwen38FlashNextModel
 
 __all__ = [
@@ -82,8 +79,4 @@ def build_model_config(
     context = max_context if seq_len is None else seq_len
     if not 0 < context <= max_context:
         raise ValueError(f"seq_len must be between 1 and {max_context} for {flavor}")
-    config = factory(
-        seq_len=context, parallelism=parallelism, indexer_loss=indexer_loss
-    )
-    validate_parallelism(config, parallelism)
-    return config
+    return factory(seq_len=context, parallelism=parallelism, indexer_loss=indexer_loss)
