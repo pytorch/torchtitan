@@ -169,6 +169,76 @@ class TestChunkedLossWrapperWithParamGrads(TestCase):
             self.assertEqual(hidden_grad_b, hidden_grad_a)
         self.assertEqual(grads_b[-1], model_a.output.weight.grad)
 
+    def test_fsdp2_lm_head_reduces_in_chunk_loop(self):
+        import copy
+        from unittest import mock
+
+        import torch.distributed as dist
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.fsdp import fully_shard
+        from torch.distributed.tensor import DTensor
+        from torch.testing._internal.distributed.fake_pg import FakeStore
+
+        was_init = dist.is_initialized()
+        if not was_init:
+            dist.init_process_group(
+                backend="gloo",
+                store=FakeStore(),
+                rank=0,
+                world_size=1,
+            )
+        try:
+            torch.manual_seed(7)
+            num_tokens, dim, vocab_size, num_chunks = 16, 16, 32, 4
+            labels = torch.randint(0, vocab_size, (num_tokens,))
+            hidden_base = torch.randn(num_tokens, dim)
+
+            model = _FakeDecoder(dim, vocab_size)
+            ref = copy.deepcopy(model)
+            mesh = init_device_mesh("cpu", (1,))
+            fully_shard(model.output, mesh=mesh, reshard_after_forward=True)
+            fully_shard(model, mesh=mesh)
+            # Run root forward once to initialize FSDP lazy state.
+            with torch.no_grad():
+                model(torch.zeros(num_tokens, dim), skip_lm_head=True)
+
+            loss_fn = ChunkedLossWrapperWithParamGrads(
+                ChunkedLossWrapperWithParamGrads.Config(num_chunks=num_chunks)
+            )
+            loss_fn.set_lm_head(model.output)
+
+            # autograd.grad consumer gets sharded DTensor grad matching reference.
+            h = hidden_base.detach().clone().requires_grad_(True)
+            loss, _ = loss_fn(h, labels)
+            h_grad, w_grad = torch.autograd.grad(loss, [h, model.output.weight])
+            self.assertIsInstance(w_grad, DTensor)
+            self.assertIsNone(model.output.weight.grad)
+
+            h_ref = hidden_base.detach().clone().requires_grad_(True)
+            ref_loss = cross_entropy_loss(ref.output(h_ref), labels)
+            ref_loss.backward()
+            self.assertEqual(loss, ref_loss)
+            self.assertEqual(h_grad, h_ref.grad)
+            self.assertEqual(w_grad.full_tensor(), ref.output.weight.grad)
+
+            # Outer loss.backward() consumer also works cleanly without double-sync.
+            h2 = hidden_base.detach().clone().requires_grad_(True)
+            loss2, _ = loss_fn(h2, labels)
+            with mock.patch.object(
+                model.output,
+                "set_requires_gradient_sync",
+                wraps=model.output.set_requires_gradient_sync,
+            ) as mock_sync:
+                loss2.backward()
+            self.assertIsInstance(model.output.weight.grad, DTensor)
+            self.assertEqual(
+                model.output.weight.grad.full_tensor(), ref.output.weight.grad
+            )
+            self.assertEqual(mock_sync.call_count, 1)
+        finally:
+            if not was_init and dist.is_initialized():
+                dist.destroy_process_group()
+
 
 if __name__ == "__main__":
     unittest.main()

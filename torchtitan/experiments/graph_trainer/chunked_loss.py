@@ -24,6 +24,8 @@ class ChunkedLossWrapperWithParamGrads(ChunkedLossWrapper):
     outer ``loss.backward()`` and ``torch.autograd.grad`` consumers.
     """
 
+    _reduce_head_in_chunk_loop: bool = True
+
     @dataclass(kw_only=True, slots=True)
     class Config(ChunkedLossWrapper.Config):
         pass

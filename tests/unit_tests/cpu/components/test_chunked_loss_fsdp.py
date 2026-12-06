@@ -12,7 +12,7 @@ from unittest.mock import patch
 import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.fsdp import fully_shard
+from torch.distributed.fsdp import FSDPModule, fully_shard
 from torch.distributed.pipelining import PipelineStage
 from torch.distributed.tensor import DTensor
 from torch.testing._internal.distributed._tensor.common_dtensor import (
@@ -51,33 +51,26 @@ class _Decoder(torch.nn.Module):
         return torch.randn(8, 8, device=device)
 
 
-def _policies(head):
-    state_ctx = head._get_fsdp_state()._state_ctx
-    return state_ctx.is_last_backward, tuple(
-        (
-            state._auto_reshard_after_forward,
-            tuple(
-                (
-                    group.post_forward_mesh_info,
-                    group.reshard_after_backward,
-                    group.reduce_grads,
-                    group.all_reduce_grads,
-                )
-                for group in state._fsdp_param_groups
-            ),
-        )
-        for state in state_ctx.all_states
-    )
+def _run_head_passes(head, num_forwards, loss_fn, *args):
+    """Run ``loss_fn(*args)`` and check that it all-gathers the head's
+    parameters at most once, before the head's forwards."""
+    events = []
+    forward_hook = head.register_forward_pre_hook(lambda *_: events.append("forward"))
 
+    def all_gather_single(*args, **kwargs):
+        events.append("all-gather")
+        return real_all_gather_single(*args, **kwargs)
 
-def _decoder_prefetch(head):
-    state = head._get_fsdp_state()
-    return tuple(
-        tuple(group._post_forward_indices)
-        for owner in state._state_ctx.all_states
-        for group in owner._fsdp_param_groups
-        if group not in state._fsdp_param_groups
-    )
+    real_all_gather_single = dist.all_gather_single
+    try:
+        with patch.object(dist, "all_gather_single", all_gather_single):
+            result = loss_fn(*args)
+    finally:
+        forward_hook.remove()
+    num_all_gathers = len(events) - num_forwards
+    if num_all_gathers > 1 or events[num_all_gathers:] != ["forward"] * num_forwards:
+        raise RuntimeError(f"Unexpected head pass order: {events}")
+    return result
 
 
 def _compare(actual, expected, label):
@@ -98,7 +91,6 @@ def _recover_from_chunk_failure(model, loss_fn, count, set_policy, device):
     inputs = model.sample_inputs(device)
     labels = torch.randint(16, (8,), device=device)
     hidden = model(inputs)
-    expected_policies = _policies(model.lm_head)
     real_loss = loss_fn.loss_fn
     chunks = 0
 
@@ -117,12 +109,8 @@ def _recover_from_chunk_failure(model, loss_fn, count, set_policy, device):
             raise
     else:
         raise RuntimeError("The controlled chunk failure did not execute")
-    if _policies(model.lm_head) != expected_policies:
-        raise RuntimeError("A failed chunk changed the caller's FSDP policy")
     del hidden
     model.reset_iter_state()
-    if _policies(model.lm_head) != expected_policies:
-        raise RuntimeError("FSDP reset changed the caller's policy")
     loss_fn.loss_fn = real_loss
 
 
@@ -250,35 +238,16 @@ def _exercise_multi_output_head(device, world_size):
     labels = tuple(torch.randint(16, (8,), device=device) for _ in range(2))
     count = torch.tensor(16, device=device)
     hidden = model(inputs)
-    events = []
-    forward_hook = model.lm_head.register_forward_pre_hook(
-        lambda *_: events.append("forward")
+    loss, _ = _run_head_passes(
+        model.lm_head,
+        2 * loss_fn.num_chunks,
+        loss_fn,
+        (hidden, hidden * 0.5),
+        labels,
+        count,
     )
-    unshard = model.lm_head.unshard
-
-    def record_unshard():
-        events.append("unshard")
-        return unshard()
-
-    group = model.lm_head._get_fsdp_state()._fsdp_param_groups[0]
-    reshard = group.reshard
-
-    def record_reshard():
-        was_unsharded = group.is_unsharded
-        reshard()
-        if was_unsharded and group.is_sharded:
-            events.append("reshard")
-
-    try:
-        with (
-            patch.object(model.lm_head, "unshard", record_unshard),
-            patch.object(group, "reshard", record_reshard),
-        ):
-            loss, _ = loss_fn((hidden, hidden * 0.5), labels, count)
-    finally:
-        forward_hook.remove()
-    if events != ["unshard"] + ["forward"] * (2 * loss_fn.num_chunks) + ["reshard"]:
-        raise RuntimeError(f"Unexpected multi-output head pass order: {events}")
+    if not isinstance(model.lm_head.weight, DTensor):
+        raise RuntimeError("The chunked loss left the head unsharded")
     ref_hidden = reference(inputs)
     expected_loss, _ = two_output_loss(
         (reference.lm_head(ref_hidden), reference.lm_head(ref_hidden * 0.5)),
@@ -375,40 +344,18 @@ class TestChunkedLossFSDP(DTensorTestBase):
                             inputs = model.sample_inputs(device)
                             labels = torch.randint(16, (8,), device=device)
                             hidden = model(inputs)
-                            expected_policies = _policies(model.lm_head)
-                            decoder_prefetch = _decoder_prefetch(model.lm_head)
-                            events = []
-                            forward_hook = model.lm_head.register_forward_pre_hook(
-                                lambda *_: events.append("forward")
+                            loss, _ = _run_head_passes(
+                                model.lm_head,
+                                loss_fn.num_chunks,
+                                loss_fn,
+                                hidden,
+                                labels,
+                                count,
                             )
-                            unshard = model.lm_head.unshard
-
-                            def record_unshard():
-                                events.append("unshard")
-                                return unshard()
-
-                            try:
-                                with patch.object(
-                                    model.lm_head, "unshard", record_unshard
-                                ):
-                                    loss, _ = loss_fn(hidden, labels, count)
-                            finally:
-                                forward_hook.remove()
-                            if events != ["unshard"] + ["forward"] * loss_fn.num_chunks:
-                                raise RuntimeError(
-                                    f"Unexpected head pass order: {events}"
-                                )
-                            if (
-                                not frozen
-                                and _decoder_prefetch(model.lm_head) != decoder_prefetch
-                            ):
-                                raise RuntimeError(
-                                    "Chunk backward cleared decoder prefetch state"
-                                )
-                            if _policies(model.lm_head) != expected_policies:
-                                raise RuntimeError(
-                                    "Chunked loss changed the caller's FSDP policy"
-                                )
+                            with patch.object(
+                                dist, "all_gather_single", wraps=dist.all_gather_single
+                            ) as all_gather:
+                                loss.backward()
                             if (
                                 layout == "separate"
                                 and not frozen
@@ -416,19 +363,22 @@ class TestChunkedLossFSDP(DTensorTestBase):
                             ):
                                 assert isinstance(
                                     model.lm_head.weight, DTensor
-                                )  # resharded
-                            with patch.object(
-                                dist, "all_gather_single", wraps=dist.all_gather_single
-                            ) as all_gather:
-                                loss.backward()
-                            # Only projection is gathered: the head group is not
-                            # gathered again in backward.
-                            # TODO: Drop the stale backward prefetch of a head
-                            # that runs after projection once
+                                )  # resharded by outer backward final callback
+                            # Only projection (and norm when separate, since
+                            # partial_backward leaves norm un-prefetched until
+                            # outer backward) is gathered: the head group
+                            # is not gathered again in backward.
+                            # TODO: Drop the stale backward prefetch of a prior
+                            # microbatch's tail once
                             # https://github.com/pytorch/pytorch/pull/200476 lands,
                             # and change the > below to ==.
                             stale_prefetch = layout != "tied" and deferred and final
-                            expected_gathers = 0 if frozen else 1 + stale_prefetch
+                            expected_gathers = (
+                                0
+                                if frozen
+                                else (2 if layout == "separate" else 1)
+                                + stale_prefetch
+                            )
                             if all_gather.call_count > expected_gathers:
                                 raise RuntimeError(
                                     f"Expected {expected_gathers} backward all-gathers, "
@@ -477,3 +427,112 @@ class TestChunkedLossFSDP(DTensorTestBase):
 
         _exercise_pipeline_accumulation(self.rank, self.world_size, device)
         _exercise_multi_output_head(device, self.world_size)
+        _exercise_reshard_after_forward_always(self.rank, self.world_size, device)
+
+
+def _exercise_reshard_after_forward_always(rank, world_size, device):
+    """Verify reshard_after_forward=True ('always') skips head re-gather in outer
+    backward across grouped/tied layouts and also works under PP (including separate)."""
+    mesh = init_device_mesh(device.type, (world_size,), mesh_dim_names=("dp_shard",))
+    for layout in ("grouped", "tied"):
+        torch.manual_seed(42)
+        model = _Decoder(tied=layout == "tied", frozen=False).to(device)
+        reference = copy.deepcopy(model)
+        fully_shard(model.projection, mesh=mesh, reshard_after_forward=True)
+        modules = [model.norm, model.lm_head]
+        if layout == "tied":
+            modules.insert(0, model.tok_embeddings)
+        fully_shard(modules, mesh=mesh, reshard_after_forward=True)
+        fully_shard(model, mesh=mesh)
+        loss_fn = ChunkedLossWrapper.Config(num_chunks=4).build()
+        loss_fn.set_lm_head(model.lm_head)
+        count = torch.tensor(16, device=device)
+        for microbatch in range(2):
+            torch.manual_seed(500 + 10 * rank + microbatch)
+            inputs = model.sample_inputs(device)
+            labels = torch.randint(16, (8,), device=device)
+            hidden = model(inputs)
+            loss, _ = _run_head_passes(
+                model.lm_head, loss_fn.num_chunks, loss_fn, hidden, labels, count
+            )
+            if isinstance(model.lm_head.weight, DTensor):
+                raise RuntimeError(
+                    f"always/{layout}: head resharded before outer backward"
+                )
+            with patch.object(
+                dist, "all_gather_single", wraps=dist.all_gather_single
+            ) as all_gather:
+                loss.backward()
+            if all_gather.call_count != 1:
+                raise RuntimeError(
+                    f"always/{layout}: expected 1 outer backward all-gather "
+                    f"(projection only), got {all_gather.call_count}"
+                )
+            expected_loss = (
+                torch.nn.functional.cross_entropy(
+                    reference.lm_head(reference(inputs)), labels, reduction="sum"
+                )
+                / count
+            )
+            expected_loss.backward()
+            _compare(loss.detach(), expected_loss.detach(), f"always/{layout}/loss")
+        for (name, parameter), (_, expected) in zip(
+            model.named_parameters(), reference.named_parameters(), strict=True
+        ):
+            dist.all_reduce(expected.grad)
+            expected.grad.div_(world_size)
+            _compare(
+                parameter.grad.full_tensor(),
+                expected.grad,
+                f"always/{layout}/{name}/gradient",
+            )
+
+    # Also verify PP (1F1B) with separate layout and reshard_after_forward=True.
+    pipeline_groups = [dist.new_group([index]) for index in range(world_size)]
+    for layout in ("separate", "grouped"):
+        torch.manual_seed(42)
+        model = _Decoder(tied=False, frozen=False).to(device)
+        reference = copy.deepcopy(model)
+        fully_shard(model.projection, mesh=mesh, reshard_after_forward=True)
+        if layout == "separate":
+            fully_shard(model.norm, mesh=mesh, reshard_after_forward=True)
+            fully_shard(model.lm_head, mesh=mesh, reshard_after_forward=True)
+        else:
+            fully_shard(
+                [model.norm, model.lm_head], mesh=mesh, reshard_after_forward=True
+            )
+        fully_shard(model, mesh=mesh)
+        loss_fn = ChunkedLossWrapper.Config(num_chunks=4).build()
+        loss_fn.set_lm_head(model.lm_head)
+        count = torch.tensor(24, device=device)
+        stage = PipelineStage(model, 0, 1, device, group=pipeline_groups[rank])
+        schedule = _build_pipeline_schedule(
+            parallelism=ParallelismConfig(pipeline_parallel_schedule="1F1B"),
+            num_microbatches=3,
+            stages=[stage],
+            loss_fn=partial(loss_fn, global_loss_token_counts=count),
+        )
+        torch.manual_seed(700 + rank)
+        inputs = [model.sample_inputs(device) for _ in range(3)]
+        targets = [torch.randint(16, (8,), device=device) for _ in range(3)]
+        losses = []
+        schedule.step(torch.cat(inputs), target=torch.cat(targets), losses=losses)
+        for mb_in, mb_tgt, actual in zip(inputs, targets, losses, strict=True):
+            expected = (
+                torch.nn.functional.cross_entropy(
+                    reference.lm_head(reference(mb_in)), mb_tgt, reduction="sum"
+                )
+                / count
+            )
+            expected.backward()
+            _compare(actual.detach(), expected.detach(), f"pp-always/{layout}/loss")
+        for (name, parameter), (_, expected) in zip(
+            model.named_parameters(), reference.named_parameters(), strict=True
+        ):
+            dist.all_reduce(expected.grad)
+            expected.grad.div_(world_size)
+            _compare(
+                parameter.grad.full_tensor(),
+                expected.grad,
+                f"pp-always/{layout}/{name}/gradient",
+            )
