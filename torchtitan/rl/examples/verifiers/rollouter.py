@@ -214,19 +214,23 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         self.start_process_metrics()
 
     async def close(self) -> None:
-        """Cancel the rollouts still running, then stop serving the env and the generation server.
-        Each cancelled `run_slot` stops its own sandbox, e.g. removes its Docker container.
+        """Cancel the rollouts still running, stop serving the env and the generation server, then
+        wait for the session releases left running. Each cancelled `run_slot` stops its own sandbox,
+        e.g. removes its Docker container.
         """
         # TODO: a killed worker never runs `close`, so its running sandboxes (e.g. Docker
         # containers) stay up. Removing them needs a cleanup that runs outside the worker.
 
+        # Rollouts unwind before the server's close: the generators close first, so calls end at once.
+        # With a live generator, a late call takes one generation, capped by `worker_close_timeout_s`.
         running_rollouts = list(self._running_rollouts)
         for rollout_task in running_rollouts:
             rollout_task.cancel()
         await asyncio.gather(*running_rollouts, return_exceptions=True)
         await self._serving.aclose()
         await self._generation_server.close()
-        # A rollout cancelled twice left its release running; the server's close ended its calls.
+        # A rollout cancelled during its release wait left the release running. The server's close
+        # cancelled its calls.
         await asyncio.gather(*self._session_releases, return_exceptions=True)
 
     async def run_group(
@@ -343,8 +347,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
             async def end_and_release_sessions() -> (
                 dict[str, VerifiersGenerationMetadata | None]
             ):
-                # `end_session` waits for the session's calls in flight, which use its routing
-                # session until they return.
+                # End before release: a call in flight uses its routing session until it returns.
                 generation_metadata = await asyncio.gather(
                     *(
                         self._generation_server.end_session(session_id=session_id)
@@ -364,7 +367,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                     slot=slot, ctx=model_context, on_trace=start_session
                 )
             finally:
-                # Shielded: cancelling the rollout again must not skip the release.
+                # Shielded: cancelling the rollout during this wait must not skip the release.
                 session_release = asyncio.create_task(end_and_release_sessions())
                 self._session_releases.add(session_release)
                 session_release.add_done_callback(self._session_releases.discard)

@@ -1089,15 +1089,15 @@ def test_generation_server_refuses_a_session_with_no_group() -> None:
 
 @pytest.mark.parametrize(
     "stop_session, expected_request_counts",
-    [("end", {}), ("restart", {"s1": 2}), ("close", {})],
-    ids=["end", "restart", "close"],
+    [("end", {}), ("restart", {"s1": 2})],
+    ids=["end", "restart"],
 )
 def test_a_call_that_ends_after_its_session_stopped_leaves_no_metadata(
     stop_session: str, expected_request_counts: dict[str, int]
 ) -> None:
     """One call finishes, then Verifiers gives up on a second while it still generates. The worker
-    ends the session, a retried agent restarts it, or the server closes: both calls' policy versions
-    and metrics are dropped. A restart keeps the request count, so request ids stay unique."""
+    ends the session, or a retried agent restarts it: both calls' policy versions and metrics are
+    dropped. A restart keeps the request count, so request ids stay unique."""
 
     async def run_test() -> tuple[dict, dict]:
         generating = asyncio.Event()
@@ -1148,18 +1148,12 @@ def test_a_call_that_ends_after_its_session_stopped_leaves_no_metadata(
                     await asyncio.sleep(0)
                     # The routing session stays held until the late call returns.
                     assert not ending.done()
-                elif stop_session == "restart":
+                else:
                     server.start_session(
                         session_id="s1", group_id=7, sampling=_RUN_SAMPLING
                     )
-                else:
-                    # Closing cancels the late call; waiting for it would hang here.
-                    await asyncio.wait_for(server.close(), timeout=5)
                 finish.set()
-                if stop_session == "close":
-                    await asyncio.gather(late_call, return_exceptions=True)
-                else:
-                    await late_call
+                await late_call
                 if stop_session == "end":
                     await ending
             # Read before `close`, which clears both.
@@ -1168,6 +1162,41 @@ def test_a_call_that_ends_after_its_session_stopped_leaves_no_metadata(
             await server.close()
 
     assert asyncio.run(run_test()) == ({}, expected_request_counts)
+
+
+def test_close_cancels_a_call_that_end_session_waits_for() -> None:
+    """Verifiers gave up on a call that still generates, and `end_session` waits for it. `close`
+    cancels the call, so `end_session` returns."""
+
+    async def run_test() -> None:
+        generating = asyncio.Event()
+
+        async def generate_fn(prompt, *, request_id, group_id, **kwargs):
+            generating.set()
+            await asyncio.Event().wait()
+
+        server = GenerationServer.Config(max_rollout_tokens=40960).build()
+        server.set_generate_fn(generate_fn)
+        server.start_session(session_id="s1", group_id=7, sampling=_RUN_SAMPLING)
+        await server.start()
+        async with ClientSession() as session:
+            late_call = asyncio.create_task(
+                session.post(
+                    f"http://{server.host}:{server.port}/inference/v1/generate",
+                    headers={"X-Session-ID": "s1"},
+                    json={"token_ids": [10, 11], "sampling_params": _SAMPLING_PARAMS},
+                )
+            )
+            await generating.wait()
+            ending = asyncio.create_task(server.end_session(session_id="s1"))
+            await asyncio.sleep(0)
+            assert not ending.done()
+
+            await asyncio.wait_for(server.close(), timeout=5)
+            await asyncio.wait_for(ending, timeout=5)
+            await asyncio.gather(late_call, return_exceptions=True)
+
+    asyncio.run(run_test())
 
 
 def test_concurrent_verifiers_groups_keep_their_session_groups() -> None:
@@ -2033,15 +2062,16 @@ def test_rollout_releases_every_session_verifiers_minted() -> None:
     assert rollout.rollout_id == 2
 
 
-def test_a_rollout_cancelled_twice_still_releases_its_session() -> None:
-    """`close` cancels a rollout, which then waits for its session's calls in flight. A second
-    cancellation during that wait still lets the release run."""
+def test_a_rollout_cancelled_during_its_release_wait_still_releases_its_session() -> None:
+    """The episode ended, and the rollout waits for its session's calls in flight before the
+    release. `close` cancels the rollout during that wait; the release still runs."""
     events = []
 
     async def run_slot(*, slot, ctx, on_trace):
-        on_trace(_trace(trace_id="session"))
-        events.append("episode started")
-        await asyncio.Event().wait()
+        trace = _trace(trace_id="session")
+        on_trace(trace)
+        events.append("episode ended")
+        return _episode(trace)
 
     async def release_session_fn(*, routing_session_id: str) -> None:
         events.append(f"released {routing_session_id}")
@@ -2076,13 +2106,10 @@ def test_a_rollout_cancelled_twice_still_releases_its_session() -> None:
                 ),
             )
         )
-        while not events:
-            await asyncio.sleep(0)
-        closing = asyncio.create_task(worker.close())
-        await ending.wait()
+        await asyncio.wait_for(ending.wait(), timeout=5)
 
-        for rollout_task in list(worker._running_rollouts):
-            rollout_task.cancel()
+        closing = asyncio.create_task(worker.close())
+        await asyncio.sleep(0)
         calls_done.set()
 
         await asyncio.wait_for(closing, timeout=5)
@@ -2090,7 +2117,7 @@ def test_a_rollout_cancelled_twice_still_releases_its_session() -> None:
             await asyncio.wait_for(group, timeout=5)
 
     asyncio.run(run())
-    assert events == ["episode started", "released session"]
+    assert events == ["episode ended", "released session"]
 
 
 def test_close_cancels_running_rollouts_then_stops_serving() -> None:
