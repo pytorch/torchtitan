@@ -14,6 +14,7 @@ GPU or moves it to CPU without knowing the format. See ACTIVATION_STORE.md.
 
 from dataclasses import dataclass
 
+import spmd_types as spmd
 import torch
 import torch.nn.functional as F
 
@@ -200,7 +201,8 @@ class Float8Blockwise128Quantizer(ActivationQuantizer):
             num_blocks, _FLOAT8_BLOCK_SIZE, dtype=_FLOAT8_DTYPE, device=flat.device
         )
         scales = torch.empty(num_blocks, dtype=torch.float32, device=flat.device)
-        _compiled_quantize_float8(flat, data, scales)
+        with spmd.no_typecheck():
+            _compiled_quantize_float8(flat, data, scales)
         return (
             _Float8Blockwise128Storage(dtype=tensor.dtype, numel=flat.numel()),
             [data.view(torch.uint8).view(-1), scales.view(torch.uint8)],
