@@ -214,24 +214,22 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         self.start_process_metrics()
 
     async def close(self) -> None:
-        """Cancel the rollouts still running, stop serving the env and the generation server, then
-        wait for the session releases left running. Each cancelled `run_slot` stops its own sandbox,
-        e.g. removes its Docker container.
+        """Cancel the rollouts still running, close the generation server, wait for the rollouts and
+        the session releases left running, then stop serving the env. Each cancelled `run_slot`
+        stops its own sandbox, e.g. removes its Docker container.
         """
         # TODO: a killed worker never runs `close`, so its running sandboxes (e.g. Docker
         # containers) stay up. Removing them needs a cleanup that runs outside the worker.
 
-        # Rollouts unwind before the server's close: the generators close first, so calls end at once.
-        # With a live generator, a late call takes one generation, capped by `worker_close_timeout_s`.
         running_rollouts = list(self._running_rollouts)
         for rollout_task in running_rollouts:
             rollout_task.cancel()
-        await asyncio.gather(*running_rollouts, return_exceptions=True)
-        await self._serving.aclose()
+        # The server closes first: it cancels the calls the cancelled rollouts would wait for.
         await self._generation_server.close()
-        # A rollout cancelled during its release wait left the release running. The server's close
-        # cancelled its calls.
+        await asyncio.gather(*running_rollouts, return_exceptions=True)
+        # A rollout cancelled during its release wait left its release running.
         await asyncio.gather(*self._session_releases, return_exceptions=True)
+        await self._serving.aclose()
 
     async def run_group(
         self,
