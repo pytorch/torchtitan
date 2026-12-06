@@ -102,3 +102,8 @@ leaves routing, so a single staging buffer is enough. A generator that left
 routing may still read it during a later push, which tears only its own
 prefetch buffer, and the router starts a generator's load only after all its
 reads succeeded.
+
+A restarted generator connects to the trainer's saved sources as in step 1. Its
+first prefetch and load are part of the next pull: each rank's prefetch has the
+read deadline above, but a native dispatch that never returns can still hold it
+when no other call records a failure.

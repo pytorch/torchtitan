@@ -70,7 +70,7 @@ class ActorSystem(Configurable, abc.ABC):
     drives it: ``provision`` once, then a ``spawn_*`` call per service, and
     ``stop`` on close. The rollouter spawns and stops its worker pool through it.
     With fault tolerance on, ``GeneratorScheduler`` also stops failed generators
-    mid-run.
+    mid-run and restarts them while restarts are left.
 
     The name follows Akka/Pekko, where an actor system is the container that
     creates actors, places them and stops them
