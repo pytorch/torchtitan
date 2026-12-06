@@ -298,18 +298,19 @@ communication regions:
 
 - Routed-expert `w13` and `w2` grouped projections (`w13.grouped_mm`,
   `w2.grouped_mm`).
-- Token-dispatcher `dispatch` and `combine`. With the all-to-all dispatcher
-  (EP > 1), each is one region: `dispatch` covers expert sorting, the
-  token-count exchange and its device-to-host sync, the dispatch all-to-all
-  and the expert-major permute; `combine` covers the unpermute, the combine
-  all-to-all and the score-weighted scatter-add. The DeepEP and HybridEP
-  dispatchers instead declare `ep_communication.dispatch` and
-  `ep_communication.combine`. `ep_communication` controls dispatch replay only.
-  The combine region, including local unpermutation, is always saved; its
-  backward needs only the dispatch handle. A replay must receive tokens in the
-  forward's order, so DeepEP uses a deterministic buffer, which adds a sort to
-  every dispatch. HybridEP derives token positions from prefix scans. See
-  [router-score absorption](../models/common/moe/ROUTER_SCORE_ABSORPTION.md)
+- With the all-to-all dispatcher (EP > 1), `dispatch` and `combine` are
+  separate regions. `dispatch` sorts tokens by expert, exchanges counts,
+  copies the splits to the host, exchanges tokens and groups the received
+  rows by expert. `combine` reverses the grouping and returns the rows to
+  their source ranks. It then gathers each token's rows in router order
+  and sums the score-weighted outputs in FP32 before casting to the input dtype.
+- For DeepEP and HybridEP, `ep_communication` controls replay of
+  `ep_communication.dispatch` only. Both dispatchers always save
+  `ep_communication.combine`, including local unpermutation. Backward
+  reuses the forward dispatch handle. To preserve token order during replay,
+  DeepEP uses a deterministic buffer that sorts each dispatch. HybridEP
+  derives token positions from prefix scans. See
+  [router-score absorption](../models/common/moe/ROUTER_SCORE_ABSORPTION.md#checkpoint-dependencies)
   for W2 replay conditions.
 - Shared-expert linear regions. The shared `w2.tp_reduce` region is the
   `Partial -> Shard(0)` reduce-scatter when sequence parallelism is enabled;
@@ -334,8 +335,6 @@ ActivationRematConfig(
 )
 ```
 
-Without EP there is no communication to save, so the local expert ordering
-and the score-weighted scatter-add are ordinary operations. Operations outside
-these regions, including token-shard zero-fill and branch addition, are
-recomputed. Routing decisions are retained separately to keep expert selection
-identical during replay.
+Without EP, local dispatch and the same FP32 weighted sum run outside
+the saved regions. Checkpoint replay recomputes them. Routing decisions
+are retained separately to keep expert selection identical during replay.
