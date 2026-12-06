@@ -60,7 +60,7 @@ def muse_spark_debugmodel_hybridep_fsdp2_tp2_ep2() -> Trainer.Config:
         ),
     )
     # SPMD type checking turns off local compile, and this run covers the
-    # compiled moe_masked_output_postprocess region.
+    # compiled moe_ep_output_postprocess region.
     return config
 
 
