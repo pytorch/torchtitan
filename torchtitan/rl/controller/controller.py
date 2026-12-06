@@ -806,8 +806,8 @@ class Controller(Configurable):
             sampling_config: RequestSampling,
         ) -> Completion | None:
             # TODO: a cancelled caller releases while the generator still runs its call,
-            #   and a caller that dies never releases. Moot today: a generate call is
-            #   cancelled only at shutdown, and a dead rollout worker fails the run.
+            #   and a caller that dies never releases. Moot today: nothing cancels a
+            #   generate call, and a dead rollout worker fails the run.
             generator = await generator_router.reserve.call_one(
                 request_id, routing_session_id=routing_session_id
             )

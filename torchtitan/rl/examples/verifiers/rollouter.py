@@ -142,11 +142,6 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
 
         # In-flight rollout tasks, so `close` can cancel them.
         self._running_rollouts: set[asyncio.Task[Rollout]] = set()
-        # Shielded session releases: a strong reference keeps each running if its rollout is
-        # cancelled, and `close` waits for them.
-        self._session_releases: set[
-            asyncio.Task[dict[str, VerifiersGenerationMetadata | None]]
-        ] = set()
         self._train_client_config: vf.TrainClientConfig
 
     async def setup_async(
@@ -214,9 +209,8 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         self.start_process_metrics()
 
     async def close(self) -> None:
-        """Cancel the rollouts still running, close the generation server, wait for the rollouts and
-        the session releases left running, then stop serving the env. Each cancelled `run_slot`
-        stops its own sandbox, e.g. removes its Docker container.
+        """Cancel the rollouts still running, then stop serving the env and the generation server.
+        Each cancelled `run_slot` stops its own sandbox, e.g. removes its Docker container.
         """
         # TODO: a killed worker never runs `close`, so its running sandboxes (e.g. Docker
         # containers) stay up. Removing them needs a cleanup that runs outside the worker.
@@ -224,12 +218,9 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         running_rollouts = list(self._running_rollouts)
         for rollout_task in running_rollouts:
             rollout_task.cancel()
-        # The server closes first: it cancels the calls the cancelled rollouts would wait for.
-        await self._generation_server.close()
         await asyncio.gather(*running_rollouts, return_exceptions=True)
-        # A rollout cancelled during its release wait left its release running.
-        await asyncio.gather(*self._session_releases, return_exceptions=True)
         await self._serving.aclose()
+        await self._generation_server.close()
 
     async def run_group(
         self,
@@ -343,9 +334,11 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
             # TODO(https://github.com/felipemello1/verifiers/issues/5): free each session's KV cache
             #   once its agent stops. Today the release waits for grading. Needs a Verifiers agent-end
             #   hook.
-            async def end_and_release_sessions() -> (
-                dict[str, VerifiersGenerationMetadata | None]
-            ):
+            try:
+                verifiers_episode = await self._verifiers_env.run_slot(
+                    slot=slot, ctx=model_context, on_trace=start_session
+                )
+            finally:
                 # End before release: a call in flight uses its routing session until it returns.
                 generation_metadata = await asyncio.gather(
                     *(
@@ -353,24 +346,15 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                         for session_id in session_ids
                     )
                 )
+                generation_metadata_by_session = dict(
+                    zip(session_ids, generation_metadata, strict=True)
+                )
                 await asyncio.gather(
                     *(
                         release_session_fn(routing_session_id=session_id)
                         for session_id in session_ids
                     )
                 )
-                return dict(zip(session_ids, generation_metadata, strict=True))
-
-            try:
-                verifiers_episode = await self._verifiers_env.run_slot(
-                    slot=slot, ctx=model_context, on_trace=start_session
-                )
-            finally:
-                # Shielded: cancelling the rollout during this wait must not skip the release.
-                session_release = asyncio.create_task(end_and_release_sessions())
-                self._session_releases.add(session_release)
-                session_release.add_done_callback(self._session_releases.discard)
-                generation_metadata_by_session = await asyncio.shield(session_release)
 
             # ======== Pick the policy's trace ========
             # Traces of the last attempt only, one per agent; only the policy's trains.
