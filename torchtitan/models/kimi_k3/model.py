@@ -242,6 +242,8 @@ class KimiK3Model(Decoder):
                     "attn_output_gate",
                     "mla_kv",
                     "indexer_teacher",
+                    "sparse_indexer_scores",
+                    "indexer_loss",
                 ]
             )
         )
