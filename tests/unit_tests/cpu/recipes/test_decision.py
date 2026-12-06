@@ -19,6 +19,7 @@ from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.common.attention.cp_attention import UlyssesVarlenInnerAttention
 from torchtitan.models.qwen3.model import Qwen3Model
+from torchtitan_recipes.decision.chaosnli import compare_calibration
 from torchtitan_recipes.decision.prepare_data import LETTERS, render
 from torchtitan_recipes.decision.qwen3 import (
     AnswerTokenLoss,
@@ -164,3 +165,22 @@ def test_context_parallel_recipe_uses_ulysses_varlen_attention() -> None:
         type(layer.attention.inner_attention) for layer in config.model.layers
     }
     assert attention_types == {UlyssesVarlenInnerAttention.Config}
+
+
+def test_vote_calibration_scores_individual_annotators() -> None:
+    # Three agreeing annotators and one dissenter. Fitting to the majority
+    # alone sharpens the distribution even when the model matches the votes.
+    logits = torch.tensor([[0.75, 0.25]] * 2).log()
+    votes = torch.tensor([[3, 1], [3, 1]])
+    result = compare_calibration(
+        logits, votes, torch.tensor([0, 0]), torch.tensor([True, False])
+    )
+    labels = torch.tensor([0, 0, 0, 1])
+    p = logits[1].softmax(-1)
+    expected_brier = (p - F.one_hot(labels, 2)).square().sum(-1).mean()
+    assert result["votes"]["temperature"] == 1
+    assert result["votes"]["annotator_nll"] == pytest.approx(
+        -logits[1, labels].mean().item()
+    )
+    assert result["votes"]["expected_brier"] == pytest.approx(expected_brier.item())
+    assert result["majority"]["annotator_nll"] > result["votes"]["annotator_nll"]
