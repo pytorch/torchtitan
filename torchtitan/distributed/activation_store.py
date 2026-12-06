@@ -974,11 +974,13 @@ class ActivationStore:
 def _quantization_conflict(
     module_fqn: str, quantized_region: str, other_region: str
 ) -> ValueError:
+    fix = f"remove {quantized_region} from quantization.regions"
+    if other_region not in ("block input", "outside any region"):
+        fix = f"add {other_region} to quantization.regions, or {fix}"
     return ValueError(
         f"{module_fqn}: {quantized_region} and {other_region} save the same "
         "tensor (or views of one buffer), which is stored once for both, but "
-        f"only {quantized_region} quantizes it. Add {other_region} to "
-        f"quantization.regions, or remove {quantized_region} from it."
+        f"only {quantized_region} quantizes it. To fix, {fix}."
     )
 
 
