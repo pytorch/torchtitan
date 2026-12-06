@@ -90,8 +90,11 @@ def _compute_learned_pos_embeds(
     height, width, dim = pos_embed.shape
     pos: dict[int, torch.Tensor] = {}
 
-    # (dim, height, width) for F.interpolate; .float() for bicubic.
-    grid_table = pos_embed.permute(2, 0, 1).unsqueeze(0).float()
+    # (1, dim, height, width) channels_last view for F.interpolate; fp32 for bicubic.
+    # Unsqueeze before the permute: ATen picks its NHWC bilinear kernel only when the
+    # batch stride is the largest, ~35x faster here (4 images, GB300). Bicubic has no
+    # NHWC kernel.
+    grid_table = pos_embed.unsqueeze(0).permute(0, 3, 1, 2).float()
 
     hw_to_indices: dict[tuple[int, int], list[int]] = {}
     for i, (_, h, w) in enumerate(grids):
