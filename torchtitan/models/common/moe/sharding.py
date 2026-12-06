@@ -62,7 +62,8 @@ def expert_param_placement_sparse() -> SpmdType:
 
 
 def _tokens_per_expert_placement() -> SpmdType:
-    """Placement for the ``tokens_per_expert_E`` buffer.
+    """Placement for the router's count buffers (``tokens_per_expert_E``,
+    ``routing_mismatch_counts``).
 
     Each DP/CP rank processes different data and accumulates partial token
     counts, so DP/CP axes are ``Partial``. MoE reuses the mesh axis named TP
@@ -92,6 +93,7 @@ def router_sharding_config() -> ShardingConfig:
     return ShardingConfig(
         state_shardings={
             "tokens_per_expert_E": _tokens_per_expert_placement(),
+            "routing_mismatch_counts": _tokens_per_expert_placement(),
         },
         input_shardings={
             "x_TD": dense_sequence_parallel_placement(),

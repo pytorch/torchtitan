@@ -37,6 +37,7 @@ from torchtitan.models.common.linear import (
 )
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
 from torchtitan.models.common.moe import (
+    collect_routing_mismatch_metrics,
     MoE,
     RoundRobinTokenChoiceTopKRouter,
     sharding as moe_sharding,
@@ -594,6 +595,147 @@ class TestMoE(unittest.TestCase):
                 replay_moe.router.gate.weight.grad, chosen_moe.router.gate.weight.grad
             )
         )
+
+    def test_routing_mismatch_counts(self):
+        torch.manual_seed(0)
+        router = self._build_replay_router(num_experts=8, top_k=2)
+        router.train()
+        x_TD = torch.randn(4, 8)
+        padding_mask_T = torch.tensor([False, False, False, True])
+        _, own_expert_ids_TK, _ = router(x_TD, padding_mask_T=padding_mask_T)
+        # Token 0: its own set, reversed. Token 1: one expert differs. Token 2: both differ.
+        # Token 3: padding, not counted.
+        replayed_expert_ids_TK = torch.stack(
+            [
+                own_expert_ids_TK[0].flip(0),
+                torch.stack(
+                    [own_expert_ids_TK[1, 0], (own_expert_ids_TK[1, 1] + 1) % 8]
+                ),
+                (own_expert_ids_TK[2] + 1) % 8,
+                torch.zeros(2, dtype=torch.long),
+            ]
+        )
+        # (own_ids[1, 1] + 1) % 8 may be own_ids[1, 0]: then both of token 1's experts differ.
+        num_differing_experts = 3 + int(
+            (own_expert_ids_TK[1, 1] + 1) % 8 == own_expert_ids_TK[1, 0]
+        )
+
+        router(
+            x_TD,
+            padding_mask_T=padding_mask_T,
+            routed_expert_ids_TK=replayed_expert_ids_TK,
+        )
+        expected = [3.0, 2.0, float(num_differing_experts), 6.0]
+        self.assertEqual(router.routing_mismatch_counts.tolist(), expected)
+
+        # A recompute and an eval forward add nothing.
+        with patch(
+            "torchtitan.models.common.moe.moe.remat.is_recomputing", return_value=True
+        ):
+            router(
+                x_TD,
+                padding_mask_T=padding_mask_T,
+                routed_expert_ids_TK=replayed_expert_ids_TK,
+            )
+        router.eval()
+        router(
+            x_TD,
+            padding_mask_T=padding_mask_T,
+            routed_expert_ids_TK=replayed_expert_ids_TK,
+        )
+        self.assertEqual(router.routing_mismatch_counts.tolist(), expected)
+
+    def _collect_routing_mismatch_metrics(
+        self, counts_by_layer, *, num_layers=3, other_stage_counts_LC=None, **kwargs
+    ):
+        """Run `collect_routing_mismatch_metrics` on one stage whose routers hold `counts_by_layer`.
+
+        A pipeline-stage reduce adds `other_stage_counts_LC`, another stage's counts.
+        """
+        layers = nn.ModuleDict()
+        for layer_id, counts in counts_by_layer.items():
+            block = nn.Module()
+            block.router = self._build_replay_router(num_experts=8, top_k=2)
+            block.router.routing_mismatch_counts.copy_(torch.tensor(counts))
+            layers[str(layer_id)] = block
+        model_part = nn.Module()
+        model_part.layers = layers
+        pp_mesh = SimpleNamespace(get_group=lambda: "pp")
+        parallelism_context = SimpleNamespace(
+            ep_enabled=False,
+            tp=1,
+            get_optional_mesh=lambda name: pp_mesh if name == "pp" else None,
+        )
+
+        def all_reduce(counts_LC, group):
+            if other_stage_counts_LC is not None:
+                counts_LC += other_stage_counts_LC
+
+        # The routers are on CPU; keep the counts there too, also on a GPU box.
+        with (
+            patch("torchtitan.models.common.moe.moe.device_type", "cpu"),
+            patch("torch.distributed.all_reduce", side_effect=all_reduce) as reduce,
+        ):
+            metrics = collect_routing_mismatch_metrics(
+                SimpleNamespace(first_moe=object(), layers=[None] * num_layers),
+                [model_part],
+                parallelism_context,
+                **kwargs,
+            )
+        return metrics, layers, reduce
+
+    def test_collect_routing_mismatch_metrics(self):
+        # Layer 0 is dense; layers 1 and 2 count [tokens, differing sets, differing experts, slots].
+        metrics, layers, _ = self._collect_routing_mismatch_metrics(
+            {1: [100.0, 10.0, 15.0, 200.0], 2: [100.0, 30.0, 40.0, 200.0]},
+            per_layer=True,
+        )
+        self.assertEqual(
+            metrics,
+            {
+                "moe_routing/set_mismatch_frac": 40 / 200,
+                "moe_routing/expert_mismatch_frac": 55 / 400,
+                "moe_routing/set_mismatch_frac/layer_1": 0.1,
+                "moe_routing/set_mismatch_frac/layer_2": 0.3,
+            },
+        )
+        # The counts restart from zero for the next optimizer step.
+        for block in layers.values():
+            self.assertFalse(block.router.routing_mismatch_counts.any())
+
+        # No router replayed: no keys.
+        self.assertEqual(
+            self._collect_routing_mismatch_metrics({1: [0.0] * 4, 2: [0.0] * 4})[0],
+            {},
+        )
+
+        # Layer 2 replayed, layer 1 got no ids: its block dropped them.
+        with self.assertRaisesRegex(RuntimeError, r"MoE layers \[1\]"):
+            self._collect_routing_mismatch_metrics(
+                {1: [0.0] * 4, 2: [100.0, 30.0, 40.0, 200.0]}
+            )
+
+        # A stage with no MoE layer joins the reduction and logs the other stage's counts.
+        other_stage_counts_LC = torch.tensor(
+            [[0.0] * 4, [0.0] * 4, [100.0, 30.0, 40.0, 200.0]]
+        )
+        metrics, _, reduce = self._collect_routing_mismatch_metrics(
+            {}, other_stage_counts_LC=other_stage_counts_LC
+        )
+        reduce.assert_called_once()
+        self.assertEqual(metrics["moe_routing/set_mismatch_frac"], 0.3)
+
+        # A model without MoE layers returns before any collective.
+        with patch("torch.distributed.all_reduce") as reduce:
+            self.assertEqual(
+                collect_routing_mismatch_metrics(
+                    SimpleNamespace(first_moe=None, layers=[None]),
+                    [],
+                    SimpleNamespace(),
+                ),
+                {},
+            )
+        reduce.assert_not_called()
 
     def test_padding_mask_enters_moe_replicated_and_router_sharded(self):
         for enable_sp in (False, True):
