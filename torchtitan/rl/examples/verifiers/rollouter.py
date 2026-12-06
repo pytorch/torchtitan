@@ -320,8 +320,9 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                 # new trace under the same id: it keeps its session, and the session's policy
                 # versions and metrics start over.
                 # TODO: a retry that restores a checkpoint rewinds its trace without calling this, so
-                #   the session keeps the rewound calls' versions and metrics. Needs a Verifiers hook
-                #   on restore.
+                #   the session keeps the rewound calls' versions and metrics. Fix: join calls by a request
+                #   id (Verifiers' `ModelCall` keeps none). For versions alone: return `weight_versions`
+                #   (needs one per token span; `Completion` has one min/max per call).
                 if trace.id not in session_ids:
                     session_ids.append(trace.id)
 
@@ -407,9 +408,9 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                     if value is not None
                 )
 
-            # An errored trace keeps a reward only if the env fixed one for its stop in Verifiers'
-            # `scoring.skip` (e.g. `format_violation`, a timeout). `Rubric.error_reward`, when set,
-            # replaces it.
+            # A trainable errored trace keeps a reward only if the env fixed one for its stop in
+            # Verifiers' `scoring.skip` (e.g. `format_violation`, a timeout). `Rubric.error_reward`,
+            # when set, replaces it.
             skip_reason = trace.info.get("scoring_skipped")
             scoring_skipped_with_reward = (
                 skip_reason is not None and trace.rewards.get(skip_reason) is not None

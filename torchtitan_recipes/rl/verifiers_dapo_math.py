@@ -80,6 +80,8 @@ def _verifiers_math_rollouter_config(*, max_rollout_tokens: int) -> Rollouter.Co
         worker=VerifiersRolloutWorker.Config(
             rubric=Rubric.Config(
                 reward_fns=[RewardFromVerifiers.Config(weight=1.0)],
+                # No `error_reward`: it would replace the fixed reward an env sets for an errored
+                # rollout in Verifiers' `scoring.skip`.
             ),
             environment=vf.SingleAgentEnvConfig(
                 taskset=training_taskset,
