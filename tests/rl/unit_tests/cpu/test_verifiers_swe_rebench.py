@@ -147,6 +147,9 @@ _PARTIAL_FIX = {
 def _task_and_trace(tmp_path: Path) -> tuple[vf.Task, Trace]:
     """One loaded stand-in task, and a trace whose agent started from commit `start-commit`."""
     _write_task(tmp_path, "t-1", repo="owner/app")
+    # Staging copies subdirectories of `tests/` too, e.g. a `__pycache__` from a local grader run.
+    (tmp_path / "t-1" / "tests" / "helpers").mkdir()
+    (tmp_path / "t-1" / "tests" / "helpers" / "data.txt").write_text("data")
     partition = "validation" if is_validation_project("owner/app") else "train"
     config = SWERebenchV21TasksetConfig(dataset_dir=tmp_path, partition=partition)
     (task,) = list(SWERebenchV21Taskset(config))
@@ -194,6 +197,7 @@ def test_grading_resets_git_then_scores_the_report(
 
     assert trace.reward == reward
     assert trace.metrics == metrics
+    assert sandbox.files["/tests/helpers/data.txt"] == b"data"
     # The test files come from the start commit: git is reset after staging, before test.sh.
     commands = [" ".join(argv) for argv in sandbox.commands]
     reset = commands.index("git reset -q start-commit")
