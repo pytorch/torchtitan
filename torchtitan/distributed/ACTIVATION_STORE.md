@@ -178,20 +178,29 @@ the quantized bytes per region and the bytes kept in their dtype.
 TODO: if a consumer reads the FP8 payload directly, such as an FP8 backward
 GEMM that skips dequantizing, the layout has to match that kernel's.
 
-Quantized storage changes numerics, and it quantizes a tensor's whole
-storage. The quantizer decides which saves it can quantize; any other save in
-a selected region raises a `ValueError` with the quantizer's reason.
-`Float8Blockwise128Quantizer` takes a save that is the whole storage (in
-any dim order) or whole 128-element blocks of it, like the `q`, `k` and `v`
-slices of the fused buffer that Kimi K3's KDA attention splits. A slice that
-shares a block with the rest of the buffer raises, since the rest may hold
-uninitialized bytes that would corrupt the block's scale. The rest of the
-buffer is rounded too, which matters only if a save outside
-`quantization.regions` reads it, and that raises: a storage saved both by a
-region in `quantization.regions` and by one outside it raises, in either
-order, naming both regions. For example, `attention.wo.linear` saves the
-attention output that `attention.inner_attention` also saves: select both or
-neither. Offloading takes any save, since it copies bytes exactly.
+Quantized storage changes numerics. A storage is quantized once, at its
+first save, and every later save of it reads that copy. Two rules follow:
+
+1. One storage has one format. If two regions save it, select both or
+   neither, or `pack` raises naming both, in either order. For example,
+   `attention.wo.linear` saves the attention output that
+   `attention.inner_attention` also saves, and MLA's `wkv_b` output is saved
+   whole by `attention.inner_attention.wkv_b.linear` and in part (`v`) by
+   `attention.inner_attention`. So a storage is never kept in both bf16 and
+   FP8.
+2. The whole storage is quantized, including parts no save views. Kimi K3's
+   KDA attention saves `q`, `k` and `v` as slices of one convolution output,
+   and the save of `q` stores all three in FP8. The quantizer decides which
+   saves of part of a storage it can take, and raises a `ValueError` for the
+   others. `Float8Blockwise128Quantizer` takes a slice that covers whole
+   128-element blocks, like those `q`, `k` and `v` slices or the `v` half of
+   each head in MLA's `wkv_b` output. A slice that shares a block with bytes
+   outside it raises, since the block's scale would depend on bytes the store
+   cannot vouch for: they may never have been written.
+
+The first save already sees the final values: autograd raises in backward if
+a storage is written after a save of it (see In-place updates). Offloading
+takes any save, since it copies bytes exactly.
 
 ## How it works
 
