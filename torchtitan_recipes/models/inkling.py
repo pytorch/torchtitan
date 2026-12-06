@@ -89,3 +89,20 @@ def inkling_2_small(
         seq_len=seq_len,
         parallelism=parallelism,
     )
+
+
+def inkling_2_mini(
+    *,
+    hf_assets_path: str = "./assets/hf/Inkling-2-Mini",
+    initial_load_path: str | None = None,
+    seq_len: int = 1024,
+    parallelism: ParallelismConfig | None = None,
+) -> Trainer.Config:
+    """Pretrain the recurrent Mini on C4, or fine-tune from canonical HF text weights."""
+    return inkling_recipe(
+        "2-mini",
+        hf_assets_path=hf_assets_path,
+        initial_load_path=initial_load_path,
+        seq_len=seq_len,
+        parallelism=parallelism,
+    )
