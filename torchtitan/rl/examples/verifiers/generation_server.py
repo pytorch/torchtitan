@@ -146,24 +146,30 @@ class GenerationServer(Configurable):
         )
 
     async def close(self) -> None:
+        # Refuse new calls first, so none joins while the calls in flight are cancelled.
+        self.request_counts.clear()
+        self.generation_metadata.clear()
+        self.group_ids.clear()
+        self.sampling_by_session.clear()
+        self.session_start_counts.clear()
+
         # Cancel the calls in flight: `runner.cleanup()` would wait for their handlers, then leave
         # the calls running.
-        calls = [call for calls in self.calls_in_flight.values() for call in calls]
+        calls = [
+            call
+            for session_calls in self.calls_in_flight.values()
+            for call in session_calls
+        ]
         for call in calls:
             call.cancel()
         await asyncio.gather(*calls, return_exceptions=True)
+        self.calls_in_flight.clear()
 
         runner = self.runner
         if runner is not None:
             await runner.cleanup()
         self.runner = None
         self.bound_port = None
-        self.request_counts.clear()
-        self.generation_metadata.clear()
-        self.group_ids.clear()
-        self.sampling_by_session.clear()
-        self.session_start_counts.clear()
-        self.calls_in_flight.clear()
 
     def start_session(
         self, *, session_id: str, group_id: int, sampling: SamplingConfig
@@ -184,9 +190,11 @@ class GenerationServer(Configurable):
         """Refuse further calls for `session_id`, wait for its calls in flight, and return its
         generation metadata.
 
-        Why wait: aiohttp doesn't cancel a handler when Verifiers stops waiting for its call (e.g.
-        an agent past its deadline). The call still generates, and its routing session must
-        outlive it. Each call ends when the generator finishes or fails it.
+        Why wait: a call can outlive its client, and it uses its routing session until it returns:
+
+            an agent passes its deadline                      -> Verifiers stops waiting for the call
+            aiohttp keeps the handler                         -> the call still generates
+            the call returns or fails, or `close` cancels it  -> `end_session` returns
         """
         self.group_ids.pop(session_id, None)
         self.sampling_by_session.pop(session_id, None)
@@ -194,9 +202,13 @@ class GenerationServer(Configurable):
         self.request_counts.pop(session_id, None)
         generation_metadata = self.generation_metadata.pop(session_id, None)
 
-        calls = self.calls_in_flight.pop(session_id, set())
+        # TODO: abort these calls instead of waiting: the rollout ends up to one generation
+        #   sooner. Needs an abort in `GenerateFn`.
+        # The calls stay listed while they run, so `close` can still cancel them.
+        calls = self.calls_in_flight.get(session_id)
         if calls:
             await asyncio.wait(calls)
+        self.calls_in_flight.pop(session_id, None)
         return generation_metadata
 
     async def _handle_health_request(self, request: web.Request) -> web.Response:
