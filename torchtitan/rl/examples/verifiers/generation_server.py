@@ -146,6 +146,13 @@ class GenerationServer(Configurable):
         )
 
     async def close(self) -> None:
+        # Cancel the calls in flight: `runner.cleanup()` would wait for their handlers, then leave
+        # the calls running.
+        calls = [call for calls in self.calls_in_flight.values() for call in calls]
+        for call in calls:
+            call.cancel()
+        await asyncio.gather(*calls, return_exceptions=True)
+
         runner = self.runner
         if runner is not None:
             await runner.cleanup()
