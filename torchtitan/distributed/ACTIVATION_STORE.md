@@ -199,8 +199,9 @@ first save, and every later save of it reads that copy. Two rules follow:
    convolution output: the save of `q` quantizes the whole output, and the
    saves of `k` and `v` read that copy.
 
-The first save already sees the final values: autograd raises in backward if
-a storage is written after a save of it (see In-place updates).
+This relies on the first save seeing the final values. A model that writes a
+storage after saving it already fails without quantization, since autograd
+raises in backward, so quantization does not check for it.
 
 ## How it works
 
