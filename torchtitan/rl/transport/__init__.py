@@ -5,4 +5,4 @@
 # LICENSE file in the root directory of this source tree.
 
 """RL data movement between actors: the trainer's model state dict to the
-generators."""
+generators, and large bytes values over RDMA (`RDMAObject`)."""
