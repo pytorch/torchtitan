@@ -144,11 +144,11 @@ class SWERebenchV21Task(HarborTask):
         # Kept on the host, where the agent can't change it.
         trace.info[BASE_COMMIT_KEY] = base_commit
 
-    # TODO: delete this override once Verifiers extracts its archive of `tests/` with
-    #   `tar --no-same-owner`, as it does for `environment/`
-    #   (https://github.com/felipemello1/verifiers/pull/3). The archive keeps the host's file
-    #   owners, so extracting it fails in a rootless container that doesn't map them ("Cannot
-    #   change ownership"). `run_verifier` must then delete REPORT_PATH itself.
+    # TODO(https://github.com/PrimeIntellect-ai/verifiers/pull/3373): delete this override once
+    #   Verifiers extracts its archive of `tests/` with `tar --no-same-owner`, as it does for
+    #   `environment/`. The archive keeps the host's file owners, so extracting it fails in a
+    #   rootless container that doesn't map them ("Cannot change ownership"). `run_verifier`
+    #   must then delete REPORT_PATH itself.
     async def stage_tests(self, runtime: vf.Runtime, wipe: bool = False) -> None:
         """Copy the task's `tests/` to an empty /tests, and delete /logs/verifier.
 
