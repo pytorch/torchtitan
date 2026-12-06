@@ -124,7 +124,9 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
     def token_metrics(self, tokens: ScoredTokens) -> dict[str, torch.Tensor]:
         """[T] per-token metric values, averaged over the loss tokens; none by default.
 
-        Keys end in ``_frac`` or ``_mean``: ``combine_microbatch_metrics`` averages only those
+        Every loss term and metric reads only ``loss_mask`` tokens, as
+        ``ChunkedLossWrapper.Config.skip_non_loss_tokens`` requires. Keys end in
+        ``_frac`` or ``_mean``: ``combine_microbatch_metrics`` averages only those
         across microbatches.
         """
         return {}
