@@ -7,30 +7,95 @@
 """Generator scheduling."""
 
 import asyncio
+import logging
+from dataclasses import dataclass
 from typing import Any
+
+from torchtitan.config import Configurable
+from torchtitan.rl.actors.system import ActorSystem
+
+logger = logging.getLogger(__name__)
 
 # A scan of the router's record is one cheap call. Each periodic scan starts 1s after the last one returns, and the
 # controller also scans when training ends and when the validation after training ends.
 _GENERATOR_POLL_INTERVAL_S = 1.0
 
+# In CPU freeze probes Monarch failed calls to a frozen process in about 11s on torchmonarch 0.8.0 and 21s on 0.8.1.
+# A reservation still recorded after this grace can be a turn that has not finished, which ends the run.
+_TURN_GRACE_S = 30.0
 
-class GeneratorScheduler:
-    """Polls the router's record of failed generators and ends the run at the first failure."""
 
-    def __init__(self, *, generator_router: Any):
+class GeneratorScheduler(Configurable):
+    """Ends the run at the first generator failure, or with a minimum set stops each failed generator off the training
+    path and ends the run once fewer than the minimum are healthy."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Configurable.Config):
+        min_healthy_generators: int | None = None
+        """Fewest healthy generators (in routing) the run trains with,
+        below ``num_generators``. Unset (the default), no generator may fail, so the first failure ends the run."""
+
+    def __init__(
+        self,
+        config: Config,
+        *,
+        generator_router: Any,
+        actor_system: ActorSystem,
+    ):
+        self._config = config
         self._generator_router = generator_router
+        self._actor_system = actor_system
+        # The scan lists a failure on every poll, so this keeps the one stop each failed generator gets.
+        self._stops: dict[int, asyncio.Task[None]] = {}
 
     async def run(self) -> None:
-        """Raise at the first generator failure the router records, with 1s between scans of its record."""
-        while True:
-            await self.check()
-            await asyncio.sleep(_GENERATOR_POLL_INTERVAL_S)
+        """Run ``check`` with 1s between scans of the router's record, and cancel the stops still running when the
+        loop ends."""
+        try:
+            while True:
+                await self.check()
+                await asyncio.sleep(_GENERATOR_POLL_INTERVAL_S)
+        finally:
+            for stop in self._stops.values():
+                stop.cancel()
+            await asyncio.gather(*self._stops.values(), return_exceptions=True)
 
     async def check(self) -> None:
-        """Raise if the router recorded a generator failure, chained from the lowest-numbered one."""
+        """Scan the router's record and raise if a failure there or a finished stop's error ends the run, else stop
+        each newly failed generator in a task of its own."""
         health = await self._generator_router.generator_health.call_one()
         failures = {g.index: g.failure for g in health if g.failure is not None}
-        if failures:
-            raise RuntimeError(f"Generators {sorted(failures)} failed") from failures[
-                min(failures)
-            ]
+        minimum = (
+            len(health)
+            if self._config.min_healthy_generators is None
+            else self._config.min_healthy_generators
+        )
+        num_healthy = len(health) - len(failures)
+        if num_healthy < minimum:
+            raise RuntimeError(
+                f"Generators {sorted(failures)} failed, leaving {num_healthy} of "
+                f"{len(health)} healthy where {minimum} are required"
+            ) from failures[min(failures)]
+        for stop in self._stops.values():
+            if stop.done() and not stop.cancelled():
+                if (error := stop.exception()) is not None:
+                    raise error
+        for g in health:
+            if g.failure is not None and g.index not in self._stops:
+                self._stops[g.index] = asyncio.create_task(
+                    self._stop_generator(g.index)
+                )
+
+    async def _stop_generator(self, index: int) -> None:
+        """Stop generator ``index``, which left routing. A stop that fails or times out raises, which ends the run,
+        if a reservation on it is still recorded ``_TURN_GRACE_S`` later, as that could be an unfinished turn."""
+        logger.info(f"Stopping generator {index}, which left routing")
+        try:
+            await self._actor_system.stop_generator(index)
+        except Exception as error:
+            logger.exception(f"Stopping generator {index} failed")
+            await asyncio.sleep(_TURN_GRACE_S)
+            if await self._generator_router.has_reservations.call_one(index):
+                raise RuntimeError(
+                    f"Stopping generator {index} failed while a reservation on it is still recorded"
+                ) from error

@@ -43,6 +43,7 @@ from torchtitan.rl.rollout.types import (
 )
 from torchtitan.rl.routing.inter_generator import GeneratorHealth, InterGeneratorRouter
 from torchtitan.rl.scheduling import generator_scheduler as generator_scheduler_module
+from torchtitan.rl.scheduling.generator_scheduler import GeneratorScheduler
 
 from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
 from torchtitan.rl.trainer.training_sample_builder import (
@@ -993,6 +994,8 @@ def _run_with_generator_scan(
     validate=None,
     validation=None,
     on_close=None,
+    generator_scheduler=None,
+    actor_system=None,
 ) -> Controller:
     """Run Controller.run with stub loops: `scan` returns the router's scan, `trainer_loop` trains, the rest block."""
     controller = object.__new__(Controller)
@@ -1015,6 +1018,7 @@ def _run_with_generator_scan(
         trainer=SimpleNamespace(
             training=SimpleNamespace(num_tokens_per_microbatch_per_dp_rank=8)
         ),
+        generator_scheduler=generator_scheduler or GeneratorScheduler.Config(),
     )
     controller.start_step = 0
     controller._validation_tasks = []
@@ -1025,6 +1029,7 @@ def _run_with_generator_scan(
     controller.trainer_dp_degree = 1
     controller.tokenizer = SimpleNamespace(eos_id=0)
     controller._sampling = SimpleNamespace(temperature=1.0)
+    controller.actor_system = actor_system
     controller.generator_router = SimpleNamespace(
         generator_health=SimpleNamespace(call_one=scan)
     )
@@ -1505,3 +1510,87 @@ def test_a_generator_lost_after_training_fails_the_run(lost_in, monkeypatch) -> 
     hanging = lost_in == "hanging_validation_after_training"
     assert events == (["validation cancelled"] if hanging else []) + ["run ended"]
     assert (1 in validated_steps) == (lost_in != "last_pull")
+
+
+# The recipe runs one generator.
+def test_min_healthy_generators_out_of_range_raises() -> None:
+    config = _controller_config_with_groups(num_groups=16, group_size=8)
+    with pytest.raises(
+        ValueError,
+        match=r"min_healthy_generators \(1\) must be below num_generators \(1\)",
+    ):
+        dataclasses.replace(
+            config,
+            generator_scheduler=GeneratorScheduler.Config(min_healthy_generators=1),
+        )
+
+
+def test_a_minimum_below_one_set_in_place_raises_when_the_root_checks_rerun() -> None:
+    """The loader reruns only the root config's checks, so they catch a minimum of 0 set in place."""
+    config = dataclasses.replace(
+        _controller_config_with_groups(num_groups=16, group_size=8), num_generators=2
+    )
+    config.generator_scheduler.min_healthy_generators = 0
+    with pytest.raises(
+        ValueError, match="min_healthy_generators must be at least 1, got 0"
+    ):
+        config.__post_init__()
+
+
+def test_generator_fault_tolerance_without_the_transport_raises() -> None:
+    config = _controller_config_with_groups(num_groups=16, group_size=8)
+    with pytest.raises(ValueError, match="requires model_state_dict_transport"):
+        dataclasses.replace(
+            config,
+            num_generators=2,
+            model_state_dict_transport=None,
+            generator_scheduler=GeneratorScheduler.Config(min_healthy_generators=1),
+        )
+
+
+def test_generator_fault_tolerance_with_gpu_fetch_raises() -> None:
+    config = _controller_config_with_groups(num_groups=16, group_size=8)
+    with pytest.raises(
+        ValueError,
+        match="min_healthy_generators requires generator.model_state_dict_load_mode",
+    ):
+        dataclasses.replace(
+            config,
+            num_generators=2,
+            generator=dataclasses.replace(
+                config.generator, model_state_dict_load_mode="gpu_fetch"
+            ),
+            generator_scheduler=GeneratorScheduler.Config(min_healthy_generators=1),
+        )
+
+
+def test_run_with_fault_tolerance_stops_a_failed_generator_and_keeps_training(
+    monkeypatch,
+) -> None:
+    """Generator 0 of 2 fails in training, and the run stops it and finishes."""
+    monkeypatch.setattr(generator_scheduler_module, "_GENERATOR_POLL_INTERVAL_S", 0.01)
+    lost = False
+    stops: list[int] = []
+    stopped = asyncio.Event()
+
+    async def scan() -> list[GeneratorHealth]:
+        return _scan(RuntimeError("generator 0 lost") if lost else None, None)
+
+    async def stop_generator(index: int) -> None:
+        stops.append(index)
+        stopped.set()
+
+    async def trainer_loop(self, *args, **kwargs) -> None:
+        nonlocal lost
+        lost = True
+        await stopped.wait()
+
+    _run_with_generator_scan(
+        scan,
+        trainer_loop=trainer_loop,
+        validation=ValidationConfig(validate_after_training=True),
+        generator_scheduler=GeneratorScheduler.Config(min_healthy_generators=1),
+        actor_system=SimpleNamespace(stop_generator=stop_generator),
+    )
+
+    assert stops == [0]

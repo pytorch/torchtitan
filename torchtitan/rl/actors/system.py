@@ -53,6 +53,8 @@ class ActorSystem(Configurable, abc.ABC):
     ``Controller.Config.actor_system`` (or takes one its launcher built) and
     drives it: ``provision`` once, then a ``spawn_*`` call per service, and
     ``stop`` on close. The rollouter spawns and stops its worker pool through it.
+    With fault tolerance on, ``GeneratorScheduler`` also stops failed generators
+    mid-run.
 
     The name follows Akka/Pekko, where an actor system is the container that
     creates actors, places them and stops them
@@ -146,6 +148,11 @@ class ActorSystem(Configurable, abc.ABC):
         """Connect every generator rank to every trainer rank's
         ``ModelStateDictTransport`` staging buffer, laid out for the generators'
         shards."""
+
+    @abc.abstractmethod
+    async def stop_generator(self, index: int) -> None:
+        """Stop generator ``index``'s processes, raising ``TimeoutError`` after about 3x the slowest stop
+        measured on 8 GPUs. A repeat call shares the first stop's outcome, waiting for it if it still runs."""
 
     @abc.abstractmethod
     async def stop(self) -> None:
