@@ -175,6 +175,7 @@ class SGLangBitwiseParityTestBase(unittest.TestCase):
             parallelism=config.generator.parallelism,
             model_path=config.hf_assets_path,
             max_num_seqs=cls.BATCH_SIZE,
+            max_num_topk_logprobs=cls.NUM_TOPK_LOGPROBS,
             precision=config.precision,
             # Leave room for the trainer model in this process.
             gpu_memory_limit=0.5,
@@ -697,9 +698,9 @@ class TestSGLangBitwiseParityGDNHiCache(TestSGLangBitwiseParityGDN):
         admitted = []
         admit = self.engine._output_collector.admit
 
-        def record_admit(req, arrival_time):
+        def record_admit(req, arrival_time, **kwargs):
             admitted.append(req)
-            admit(req, arrival_time)
+            admit(req, arrival_time, **kwargs)
 
         self.engine._output_collector.admit = record_admit
         try:

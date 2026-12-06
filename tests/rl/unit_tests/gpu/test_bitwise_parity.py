@@ -258,7 +258,7 @@ def build_inference_engine(config: Controller.Config) -> LLMEngine:
         attention_config=AttentionConfig(backend=backend_enum),
         disable_log_stats=True,
         # As VLLMEngine: logprobs of the distribution vLLM samples from (after temperature
-        # and top-k/top-p), and any number of them per request.
+        # and top-k/top-p). Unlike VLLMEngine, allow any number of them per request.
         logprobs_mode="processed_logprobs",
         max_logprobs=gen_config.model.vocab_size,
     )
