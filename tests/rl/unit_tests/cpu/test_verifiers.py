@@ -1085,22 +1085,28 @@ def test_generation_server_refuses_a_session_with_no_group() -> None:
 
 @pytest.mark.parametrize(
     "stop_session, expected_request_counts",
-    [("end", {}), ("restart", {"s1": 1})],
+    [("end", {}), ("restart", {"s1": 2})],
     ids=["end", "restart"],
 )
 def test_a_call_that_ends_after_its_session_stopped_leaves_no_metadata(
     stop_session: str, expected_request_counts: dict[str, int]
 ) -> None:
-    """Verifiers gives up on a call while it still generates. The worker ends its session, or a
-    retried agent restarts it: the call's policy versions and metrics are dropped."""
+    """One call finishes, then Verifiers gives up on a second while it still generates. The worker
+    ends the session, or a retried agent restarts it: both calls' policy versions and metrics are
+    dropped. A restart keeps the request count, so request ids stay unique."""
 
     async def run_test() -> tuple[dict, dict]:
         generating = asyncio.Event()
         finish = asyncio.Event()
+        num_calls = 0
 
         async def generate_fn(prompt, *, request_id, group_id, **kwargs):
-            generating.set()
-            await finish.wait()
+            nonlocal num_calls
+            num_calls += 1
+            # The second call generates until the session has stopped.
+            if num_calls == 2:
+                generating.set()
+                await finish.wait()
             return Completion(
                 min_policy_version=0,
                 max_policy_version=0,
@@ -1116,8 +1122,9 @@ def test_a_call_that_ends_after_its_session_stopped_leaves_no_metadata(
         await server.start()
         try:
             async with ClientSession() as session:
-                post = asyncio.create_task(
-                    session.post(
+
+                def post():
+                    return session.post(
                         f"http://{server.host}:{server.port}/inference/v1/generate",
                         headers={"X-Session-ID": "s1"},
                         json={
@@ -1125,7 +1132,12 @@ def test_a_call_that_ends_after_its_session_stopped_leaves_no_metadata(
                             "sampling_params": _SAMPLING_PARAMS,
                         },
                     )
-                )
+
+                first_response = await post()
+                assert first_response.status == 200
+                assert "s1" in server.generation_metadata
+
+                late_call = asyncio.create_task(post())
                 await generating.wait()
                 if stop_session == "end":
                     server.end_session(session_id="s1")
@@ -1134,29 +1146,13 @@ def test_a_call_that_ends_after_its_session_stopped_leaves_no_metadata(
                         session_id="s1", group_id=7, sampling=_RUN_SAMPLING
                     )
                 finish.set()
-                await post
+                await late_call
             # Read before `close`, which clears both.
             return dict(server.generation_metadata), dict(server.request_counts)
         finally:
             await server.close()
 
     assert asyncio.run(run_test()) == ({}, expected_request_counts)
-
-
-def test_restarting_a_session_starts_its_generation_metadata_over() -> None:
-    """A retried agent that starts over restarts its session. Its failed attempt's policy versions
-    and metrics are dropped, and the request count goes on, so request ids stay unique."""
-    server = GenerationServer.Config(max_rollout_tokens=40960).build()
-    server.start_session(session_id="a71b", group_id=1, sampling=_RUN_SAMPLING)
-    # As after the first attempt's one model call.
-    server.request_counts["a71b"] = 1
-    server.generation_metadata["a71b"] = VerifiersGenerationMetadata(
-        min_policy_version=3, max_policy_version=3, metrics=[]
-    )
-
-    server.start_session(session_id="a71b", group_id=1, sampling=_RUN_SAMPLING)
-
-    assert (server.generation_metadata, server.request_counts) == ({}, {"a71b": 1})
 
 
 def test_concurrent_verifiers_groups_keep_their_session_groups() -> None:

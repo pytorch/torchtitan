@@ -457,7 +457,8 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         ERROR_PARSE                ended on a response its harness rejected (Verifiers' `format_violation`),
                                    e.g. no usable compaction summary
         ERROR_TIMEOUT              missed a deadline after the policy's first answer (agent, finalize, scoring)
-        ERROR_UNKNOWN              was truncated for a reason not mapped here, e.g. Verifiers' `compaction_failed`
+        ERROR_UNKNOWN              was truncated for a reason not mapped here, e.g. the RLM harness's
+                                   `compaction_failed`
         FIRST_PROMPT_TOO_LONG      got a 400 on its first model call (the prompt reached `max_rollout_tokens`)
         TRUNCATED_LENGTH           ended after a completion hit `max_tokens`, or used up a Verifiers token
                                    budget (`max_input_tokens`, `max_output_tokens`, `max_total_tokens`,
