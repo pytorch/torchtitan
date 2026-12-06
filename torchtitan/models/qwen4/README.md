@@ -37,6 +37,12 @@ PLE rows sharded over the same 4 ranks and one accelerator graph for
 forward/backward. Throughput is measured with expert routing forced to
 round-robin (perfect load balance).
 
+## Numerical Parity
+
+The modules are Flash-Next's, whose HF parity is checked there. On the released
+weights, the full 35B-A3B text decoder's next-token loss on 4,096 C4 tokens is
+2.3241 in torchtitan vs. 2.3264 in HF FP32.
+
 ## Supported Parallelisms
 
 Parallelism support is inherited from Qwen3.8-Flash-Next; the features listed
@@ -46,5 +52,5 @@ here are the same as in
 | Feature | Notes |
 | --- | --- |
 | FSDP | Per-layer backbone sharding; persistent row ownership for PLE |
-| EP | Existing routed-expert placements; the recipes run EP4, 64 experts per rank, with Dist-MoE |
+| EP | Existing routed-expert placements; the recipe runs EP4, 64 experts per rank, with Dist-MoE |
 | TP / SP | Inherited from Flash-Next; degree must divide the 2 QSA KV heads; not run at 35B-A3B |
