@@ -563,6 +563,46 @@ class TestMXFP8InferenceWeights(unittest.TestCase):
             )
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+class TestDistMoePaddingMaskCompile(unittest.TestCase):
+    def test_mask_padded_routes_compiled_matches_eager(self) -> None:
+        from torchtitan.distributed.local_compile import LocalCompileConfig
+        from torchtitan.models.common.dist_moe.routed_experts import _mask_padded_routes
+
+        torch.manual_seed(0)
+        token_counts = (64, 37, 1)
+        LocalCompileConfig(regions=["dist_moe_mask_padded_routes"]).apply()
+        try:
+            for num_tokens in token_counts:
+                expert_ids = torch.randint(
+                    0, 32, (num_tokens, 8), device="cuda", dtype=torch.int64
+                )
+                base_scores = torch.randn(
+                    num_tokens, 8, device="cuda", dtype=torch.float32
+                )
+                padding_mask = torch.rand(num_tokens, device="cuda") < 0.3
+                grad_out = torch.randn_like(base_scores)
+
+                eager_scores = base_scores.detach().requires_grad_(True)
+                mask_2d = padding_mask.unsqueeze(-1)
+                expected_ids = expert_ids.masked_fill(mask_2d, -1)
+                expected_scores = eager_scores.masked_fill(mask_2d, 0.0)
+                expected_scores.backward(grad_out)
+
+                compiled_scores = base_scores.detach().requires_grad_(True)
+                actual_ids, actual_scores = _mask_padded_routes(
+                    expert_ids, compiled_scores, padding_mask
+                )
+                actual_scores.backward(grad_out)
+
+                self.assertTrue(torch.equal(actual_ids, expected_ids))
+                self.assertTrue(torch.equal(actual_scores, expected_scores))
+                self.assertTrue(torch.equal(compiled_scores.grad, eager_scores.grad))
+        finally:
+            LocalCompileConfig().apply()
+            torch._dynamo.reset()
+
+
 if __name__ == "__main__":
     from torch.testing._internal.common_utils import run_tests
 

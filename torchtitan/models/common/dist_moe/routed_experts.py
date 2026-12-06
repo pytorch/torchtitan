@@ -21,6 +21,7 @@ import torch
 import torch.nn.functional as F
 import torch_remat as remat
 
+from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.base.module import Module
 
 from torchtitan.models.common.linear import GroupedLinear
@@ -35,6 +36,21 @@ _ACTIVATION_PARAMETERS: dict[str, frozenset[str]] = {
     "swiglu_clamped": frozenset({"swiglu_alpha", "swiglu_limit"}),
     "situ_glu": frozenset({"situ_glu_gate_beta", "situ_glu_up_beta"}),
 }
+
+
+# dynamic=True: one graph for T >= 2, plus one each for T = 0 and T = 1.
+@local_compile("dist_moe_mask_padded_routes", batch_invariant=True, dynamic=True)
+def _mask_padded_routes(
+    topk_expert_ids_TK: torch.Tensor,
+    topk_scores_TK: torch.Tensor,
+    padding_mask_T: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Route padded rows to expert ``-1`` with score ``0``; one kernel when compiled."""
+    padding_mask_TK = padding_mask_T.unsqueeze(-1)
+    return (
+        topk_expert_ids_TK.masked_fill(padding_mask_TK, -1),
+        topk_scores_TK.masked_fill(padding_mask_TK, 0.0),
+    )
 
 
 class DistMoeRoutedExperts(Module):
@@ -213,9 +229,9 @@ class DistMoeRoutedExperts(Module):
         if runtime is None:
             raise RuntimeError("Dist-MoE context is not initialized")
         if padding_mask_T is not None:
-            padding_mask_TK = padding_mask_T.unsqueeze(-1)
-            topk_expert_ids_TK = topk_expert_ids_TK.masked_fill(padding_mask_TK, -1)
-            topk_scores_TK = topk_scores_TK.masked_fill(padding_mask_TK, 0.0)
+            topk_expert_ids_TK, topk_scores_TK = _mask_padded_routes(
+                topk_expert_ids_TK, topk_scores_TK, padding_mask_T
+            )
         # Every EP rank must pass the annex the same row count, and local batches
         # can differ across ranks. Pad to the call's count with rows routed to
         # expert -1, then slice the output.

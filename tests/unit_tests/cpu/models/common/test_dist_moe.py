@@ -1100,6 +1100,7 @@ def test_dist_moe_bf16_recipes_use_varlen_and_replace_all_experts(
         for layer in model_config.layers
     )
     assert config.dataloader.max_num_documents == max_documents
+    assert "dist_moe_mask_padded_routes" in model_config.local_compile.regions
 
 
 def test_eager_dist_moe_recipe_supports_accelerator_graphs_with_pipeline_parallelism():
