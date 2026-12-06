@@ -18,6 +18,7 @@ import torch_remat as remat
 from torch.distributed._functional_collectives import all_reduce, wait_tensor
 from torch.utils.checkpoint import checkpoint
 
+from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.spmd_types import spmd_mesh_group, spmd_mesh_size
 from torchtitan.models.base.module import Module
@@ -537,11 +538,13 @@ class QSAInnerAttention(InnerAttention):
 
         Query head h reads KV head h // R. Per chunk, one gather of the selected
         keys feeds one batched GEMM per KV head over strided views, without
-        replicating or transposing the gathered keys. On CUDA the GEMMs read bf16
-        and accumulate and write fp32, exact up to summation order. They
-        apply the scale and the mask: the fp32 minimum absorbs any finite
-        logit, so masked slots equal it exactly. Under TP each rank holds a
-        slice of the heads; their probability sums are all-reduced before max
+        replicating or transposing the gathered keys. On CUDA outside
+        batch-invariant mode, the GEMMs read bf16 and accumulate and write fp32
+        (exact up to summation order), applying the scale and mask directly. On
+        CPU and in batch-invariant mode, inputs are cast to ``logits_dtype`` and
+        multiplied via ``torch.bmm``. In both paths the fp32 minimum absorbs any
+        finite logit, so masked slots equal it exactly. Under TP each rank holds
+        a slice of the heads; their probability sums are all-reduced before max
         pooling, since pooling each shard first changes the target.
         """
         # Pad J to a multiple of 8 with masked slots: an odd J (k * R + R - 1)
@@ -553,9 +556,16 @@ class QSAInnerAttention(InnerAttention):
         num_kv_heads, num_selected = key_THK.shape[1], selected_indices_TJ.shape[1]
         group_size = num_heads // num_kv_heads
         logits_dtype = torch.promote_types(query_THK.dtype, torch.float32)
-        if not query_THK.is_cuda:
-            # CPU has no mixed-dtype baddbmm; the reference path casts first.
+
+        # baddbmm(out_dtype=) has no CPU kernel and no batch-invariant override:
+        # both cases cast to logits_dtype and run aten::bmm.
+        # TODO: once batch-invariant mode overrides aten::baddbmm.dtype_out, drop
+        # `not is_in_batch_invariant_mode()` below (keeps gathered keys in bf16,
+        # saving ~1 GiB/chunk at 125B).
+        use_mixed_baddbmm = query_THK.is_cuda and not is_in_batch_invariant_mode()
+        if not use_mixed_baddbmm:
             query_THK, key_THK = query_THK.to(logits_dtype), key_THK.to(logits_dtype)
+
         query_TGRK = query_THK.unflatten(1, (num_kv_heads, group_size))
         valid_TJ = selected_indices_TJ >= 0
         mask_T1J = (
@@ -574,20 +584,25 @@ class QSAInnerAttention(InnerAttention):
                 num_kv_heads, stop - start, group_size, num_selected
             )
             for g in range(num_kv_heads):
-                gemm_args = (
-                    mask_T1J[start:stop],
-                    query_TGRK[start:stop, g],
-                    keys_QJGK[:, :, g].transpose(1, 2),
-                )
-                if query_THK.is_cuda:
+                query_QRK = query_TGRK[start:stop, g]
+                key_QKJ = keys_QJGK[:, :, g].transpose(1, 2)
+                if use_mixed_baddbmm:
                     torch.baddbmm(
-                        *gemm_args,
+                        mask_T1J[start:stop],
+                        query_QRK,
+                        key_QKJ,
                         out_dtype=logits_dtype,
                         alpha=scale,
                         out=logits_GQRJ[g],
                     )
                 else:
-                    torch.baddbmm(*gemm_args, alpha=scale, out=logits_GQRJ[g])
+                    # No out=: batch-invariant mode overrides aten::bmm, while
+                    # aten::bmm.out still dispatches to cuBLAS.
+                    logits_GQRJ[g] = (
+                        torch.bmm(query_QRK, key_QKJ)
+                        .mul_(scale)
+                        .add_(mask_T1J[start:stop])
+                    )
             teacher_QJ = (
                 logits_GQRJ.softmax(-1).sum((0, 2))
                 / num_global_heads
