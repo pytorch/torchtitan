@@ -145,7 +145,8 @@ class SWERebenchV21Task(HarborTask):
         trace.info[BASE_COMMIT_KEY] = base_commit
 
     # TODO: delete this override once Verifiers extracts its archive of `tests/` with
-    #   `tar --no-same-owner`, as it does for `environment/`. The archive keeps the host's file
+    #   `tar --no-same-owner`, as it does for `environment/`
+    #   (https://github.com/felipemello1/verifiers/pull/3). The archive keeps the host's file
     #   owners, so extracting it fails in a rootless container that doesn't map them ("Cannot
     #   change ownership"). `run_verifier` must then delete REPORT_PATH itself.
     async def stage_tests(self, runtime: vf.Runtime, wipe: bool = False) -> None:
@@ -162,8 +163,12 @@ class SWERebenchV21Task(HarborTask):
                 f"{(cleared.stderr or cleared.stdout)[-500:]}"
             )
 
-        for path in sorted((Path(self.data.task_dir) / "tests").iterdir()):
-            await runtime.write(f"/tests/{path.name}", path.read_bytes())
+        tests_dir = Path(self.data.task_dir) / "tests"
+        for path in sorted(tests_dir.rglob("*")):
+            if path.is_file():
+                await runtime.write(
+                    f"/tests/{path.relative_to(tests_dir)}", path.read_bytes()
+                )
 
     async def run_verifier(
         self, runtime: vf.Runtime, trace: vf.Trace
@@ -201,8 +206,8 @@ class SWERebenchV21Task(HarborTask):
 
         if (await runtime.run(["test", "-f", REPORT_PATH], {})).exit_code != 0:
             # A test log without a report: the test patch applied and the tests ran.
-            # TODO: an agent can cause this by deleting Python. Today the rollout still trains, at the
-            #   recipe's `error_reward`. If error rollouts stop training (pytorch/torchtitan#5986),
+            # TODO: an agent can cause this by deleting Python. Today the errored rollout still
+            #   trains, with reward 0.0. If error rollouts stop training (pytorch/torchtitan#5986),
             #   return 0.0 here in a rollout and raise only in `validate`, or the agent dodges a
             #   low reward.
             if (await runtime.run(["test", "-f", TEST_LOG_PATH], {})).exit_code == 0:
