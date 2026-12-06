@@ -808,7 +808,9 @@ def test_generation_server_forwards_token_request() -> None:
                     )
                     assert response.status == 200
                     payload = await response.json()
-            generation_metadata = server.end_session(session_id="group=1/rollout=2")
+            generation_metadata = await server.end_session(
+                session_id="group=1/rollout=2"
+            )
         finally:
             await server.close()
 
@@ -1027,7 +1029,9 @@ def test_generation_server_rejects_aborted_generation() -> None:
                 )
                 assert response.status == 502
                 payload = await response.json()
-            generation_metadata = server.end_session(session_id="group=1/rollout=2")
+            generation_metadata = await server.end_session(
+                session_id="group=1/rollout=2"
+            )
         finally:
             await server.close()
 
@@ -1060,7 +1064,7 @@ def test_generation_server_refuses_a_session_with_no_group() -> None:
         server = GenerationServer.Config(max_rollout_tokens=40960).build()
         server.set_generate_fn(generate_fn)
         server.start_session(session_id="ended", group_id=1, sampling=_RUN_SAMPLING)
-        server.end_session(session_id="ended")
+        await server.end_session(session_id="ended")
         await server.start()
         statuses = []
         try:
@@ -1140,13 +1144,18 @@ def test_a_call_that_ends_after_its_session_stopped_leaves_no_metadata(
                 late_call = asyncio.create_task(post())
                 await generating.wait()
                 if stop_session == "end":
-                    server.end_session(session_id="s1")
+                    ending = asyncio.create_task(server.end_session(session_id="s1"))
+                    await asyncio.sleep(0)
+                    # The routing session stays held until the late call returns.
+                    assert not ending.done()
                 else:
                     server.start_session(
                         session_id="s1", group_id=7, sampling=_RUN_SAMPLING
                     )
                 finish.set()
                 await late_call
+                if stop_session == "end":
+                    await ending
             # Read before `close`, which clears both.
             return dict(server.generation_metadata), dict(server.request_counts)
         finally:
@@ -1403,8 +1412,10 @@ def _worker_with_env(*, run_slot, generation_server=None) -> VerifiersRolloutWor
     worker._generation_server = generation_server or SimpleNamespace(
         model_id="model",
         start_session=lambda *, session_id, group_id, sampling: None,
-        end_session=lambda *, session_id: VerifiersGenerationMetadata(
-            min_policy_version=0, max_policy_version=0, metrics=[]
+        end_session=AsyncMock(
+            return_value=VerifiersGenerationMetadata(
+                min_policy_version=0, max_policy_version=0, metrics=[]
+            )
         ),
     )
     worker._train_client_config = object()
@@ -1898,8 +1909,10 @@ def test_errored_rollout_is_logged_and_keeps_only_a_fixed_reward(
     generation_server = SimpleNamespace(
         model_id="model",
         start_session=lambda *, session_id, group_id, sampling: None,
-        end_session=lambda *, session_id: VerifiersGenerationMetadata(
-            min_policy_version=0, max_policy_version=0, metrics=[]
+        end_session=AsyncMock(
+            return_value=VerifiersGenerationMetadata(
+                min_policy_version=0, max_policy_version=0, metrics=[]
+            )
         ),
     )
     worker = _worker_with_env(
@@ -1947,7 +1960,7 @@ def test_a_dropped_verifiers_trace_is_never_scored(with_turn: bool) -> None:
         generation_server=SimpleNamespace(
             model_id="model",
             start_session=lambda *, session_id, group_id, sampling: None,
-            end_session=lambda *, session_id: metadata if with_turn else None,
+            end_session=AsyncMock(return_value=metadata if with_turn else None),
         ),
     )
 
@@ -1976,6 +1989,10 @@ def test_rollout_releases_every_session_verifiers_minted() -> None:
         return _episode(opponent, policy)
 
     events = []
+
+    async def end_session(*, session_id):
+        events.append(f"end {session_id}")
+
     worker = _worker_with_env(
         run_slot=run_slot,
         generation_server=SimpleNamespace(
@@ -1983,19 +2000,17 @@ def test_rollout_releases_every_session_verifiers_minted() -> None:
             start_session=lambda *, session_id, group_id, sampling: events.append(
                 f"start {session_id} group {group_id}"
             ),
-            end_session=lambda *, session_id: events.append(f"end {session_id}"),
+            end_session=end_session,
         ),
     )
-    release_session_fn = AsyncMock()
+
+    async def release_session_fn(*, routing_session_id):
+        events.append(f"release {routing_session_id}")
 
     rollout = _run_single_rollout(worker, release_session_fn=release_session_fn)
 
-    assert [call.kwargs for call in release_session_fn.call_args_list] == [
-        {"routing_session_id": "9f3c"},
-        {"routing_session_id": "opponent"},
-        {"routing_session_id": "a71b"},
-    ]
-    # Each session opens on the group as Verifiers mints its trace, before any model call.
+    # Each session opens on the group as Verifiers mints its trace, before any model call, and is
+    # released only after `end_session` returns (it waits for the session's calls in flight).
     assert events == [
         "start 9f3c group 1",
         "start opponent group 1",
@@ -2004,6 +2019,9 @@ def test_rollout_releases_every_session_verifiers_minted() -> None:
         "end 9f3c",
         "end opponent",
         "end a71b",
+        "release 9f3c",
+        "release opponent",
+        "release a71b",
     ]
     assert rollout.rollout_id == 2
 
@@ -2033,7 +2051,7 @@ def test_close_cancels_running_rollouts_then_stops_serving() -> None:
             generation_server=SimpleNamespace(
                 model_id="model",
                 start_session=lambda *, session_id, group_id, sampling: None,
-                end_session=lambda *, session_id: None,
+                end_session=AsyncMock(return_value=None),
                 set_generate_fn=lambda generate_fn: None,
                 close=close_generation_server,
             ),

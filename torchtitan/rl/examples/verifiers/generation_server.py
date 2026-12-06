@@ -101,6 +101,8 @@ class GenerationServer(Configurable):
         self.sampling_by_session: dict[str, SamplingConfig] = {}
         # How many times each open session started: a retried agent starts it again.
         self.session_start_counts: dict[str, int] = {}
+        # Each session's `generate_fn` calls still running, which `end_session` waits for.
+        self.calls_in_flight: dict[str, set[asyncio.Task[Completion | None]]] = {}
 
     @property
     def port(self) -> int:
@@ -154,6 +156,7 @@ class GenerationServer(Configurable):
         self.group_ids.clear()
         self.sampling_by_session.clear()
         self.session_start_counts.clear()
+        self.calls_in_flight.clear()
 
     def start_session(
         self, *, session_id: str, group_id: int, sampling: SamplingConfig
@@ -168,13 +171,26 @@ class GenerationServer(Configurable):
         )
         self.generation_metadata.pop(session_id, None)
 
-    def end_session(self, *, session_id: str) -> VerifiersGenerationMetadata | None:
-        """Refuse further calls for `session_id`, and return its generation metadata."""
+    async def end_session(
+        self, *, session_id: str
+    ) -> VerifiersGenerationMetadata | None:
+        """Refuse further calls for `session_id`, wait for its calls in flight, and return its
+        generation metadata.
+
+        Why wait: aiohttp doesn't cancel a handler when Verifiers stops waiting for its call (e.g.
+        an agent past its deadline). The call still generates, and its routing session must
+        outlive it. Each call ends when the generator finishes or fails it.
+        """
         self.group_ids.pop(session_id, None)
         self.sampling_by_session.pop(session_id, None)
         self.session_start_counts.pop(session_id, None)
         self.request_counts.pop(session_id, None)
-        return self.generation_metadata.pop(session_id, None)
+        generation_metadata = self.generation_metadata.pop(session_id, None)
+
+        calls = self.calls_in_flight.pop(session_id, set())
+        if calls:
+            await asyncio.wait(calls)
+        return generation_metadata
 
     async def _handle_health_request(self, request: web.Request) -> web.Response:
         del request
@@ -279,14 +295,21 @@ class GenerationServer(Configurable):
         request_index = self.request_counts.get(session_id, 0)
         self.request_counts[session_id] = request_index + 1
         request_id = f"{session_id}/request={request_index}"
-        try:
-            completion = await self.generate_fn(
+        # Joins the session's calls in flight before any await, so `end_session` waits for it.
+        call = asyncio.create_task(
+            self.generate_fn(
                 Prompt(token_ids=prompt_token_ids),
                 request_id=request_id,
                 group_id=group_id,
                 routing_session_id=session_id,
                 sampling_config=sampling,
             )
+        )
+        session_calls = self.calls_in_flight.setdefault(session_id, set())
+        session_calls.add(call)
+        call.add_done_callback(session_calls.discard)
+        try:
+            completion = await call
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -322,8 +345,7 @@ class GenerationServer(Configurable):
             )
 
         # The session may have ended or restarted during `generate_fn`: Verifiers stopped waiting
-        # for this call, so its tokens are not in the rollout. Skip its metadata (see the KV cache
-        # TODO in `VerifiersRolloutWorker._run_single_rollout`).
+        # for this call, so its tokens are not in the rollout. Skip its metadata.
         if self.session_start_counts.get(session_id) == session_start_count:
             previous = self.generation_metadata.get(session_id)
             self.generation_metadata[session_id] = VerifiersGenerationMetadata(
