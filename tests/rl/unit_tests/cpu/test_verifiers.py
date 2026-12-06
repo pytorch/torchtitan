@@ -1426,6 +1426,7 @@ def _trace(*, trace_id="trace", trainable=True, calls=(), **fields) -> SimpleNam
         stop_condition="agent_completed",
         reward=0.0,
         rewards={},
+        info={},
         metrics={},
         errors=[],
         last_error=None,
@@ -1818,10 +1819,51 @@ def test_rollout_status_says_who_failed(
     assert status is expected
 
 
-def test_timed_out_rollout_is_logged_and_keeps_no_reward(caplog) -> None:
+@pytest.mark.parametrize(
+    "fields, scoring_skip, expected_status, expected_reward",
+    [
+        # The agent stage timed out, but Verifiers kept ok=True and still graded the reply.
+        (
+            {"is_timeout": True, "stop_condition": "agent_timeout", "reward": 1.0},
+            None,
+            RolloutStatus.ERROR_TIMEOUT,
+            None,
+        ),
+        (
+            {"is_timeout": True, "stop_condition": "agent_timeout"},
+            ("timeout", -1.0),
+            RolloutStatus.ERROR_TIMEOUT,
+            -1.0,
+        ),
+        # Verifiers skips grading a format violation even when the env fixed no reward for it.
+        (
+            {"is_format_violation": True, "stop_condition": "format_violation"},
+            ("format_violation", None),
+            RolloutStatus.ERROR_PARSE,
+            None,
+        ),
+        # A status that never trains keeps no reward.
+        (
+            {"is_truncated": True, "stop_condition": "compaction_failed"},
+            ("compaction_failed", -1.0),
+            RolloutStatus.ERROR_UNKNOWN,
+            None,
+        ),
+    ],
+    ids=["graded", "fixed_reward", "skipped_no_reward", "untrainable"],
+)
+def test_errored_rollout_is_logged_and_keeps_only_a_fixed_reward(
+    caplog,
+    fields: dict[str, object],
+    scoring_skip: tuple[str, float | None] | None,
+    expected_status: RolloutStatus,
+    expected_reward: float | None,
+) -> None:
+    """An errored rollout drops Verifiers' grade, but a trainable one keeps the reward the env's
+    `scoring.skip` fixed for its stop."""
+    from verifiers.v1.trace import Reward
     from verifiers.v1.types import AssistantMessage as VerifiersAssistantMessage
 
-    # The agent stage timed out, but Verifiers kept ok=True and still graded the reply.
     node = SimpleNamespace(
         token_ids=[10, 11],
         mask=[False, True],
@@ -1829,10 +1871,17 @@ def test_timed_out_rollout_is_logged_and_keeps_no_reward(caplog) -> None:
         sampled=True,
         message=VerifiersAssistantMessage(content="answer"),
     )
+
+    skip_fields = {}
+    if scoring_skip is not None:
+        reason, value = scoring_skip
+        skip_fields["info"] = {"scoring_skipped": reason}
+        if value is not None:
+            # As `Trace.record_reward`: the trace's reward is the one fixed reward.
+            skip_fields["rewards"] = {reason: Reward(score=value)}
+            skip_fields["reward"] = value
+
     trace = _trace(
-        is_timeout=True,
-        stop_condition="agent_timeout",
-        reward=1.0,
         num_turns=1,
         nodes=[node],
         branches=[
@@ -1843,6 +1892,8 @@ def test_timed_out_rollout_is_logged_and_keeps_no_reward(caplog) -> None:
                 trainable=True,
             )
         ],
+        **fields,
+        **skip_fields,
     )
     generation_server = SimpleNamespace(
         model_id="model",
@@ -1859,9 +1910,9 @@ def test_timed_out_rollout_is_logged_and_keeps_no_reward(caplog) -> None:
     with caplog.at_level(logging.WARNING):
         rollout = _run_single_rollout(worker)
 
-    assert rollout.status is RolloutStatus.ERROR_TIMEOUT
-    assert "rollout group=1/rollout=2 failed: ERROR_TIMEOUT" in caplog.text
-    assert VERIFIERS_REWARD_KEY not in rollout.turns[-1].env_rewards
+    assert rollout.status is expected_status
+    assert f"rollout group=1/rollout=2 failed: {expected_status.name}" in caplog.text
+    assert rollout.turns[-1].env_rewards.get(VERIFIERS_REWARD_KEY) == expected_reward
 
 
 @pytest.mark.parametrize("with_turn", [True, False])

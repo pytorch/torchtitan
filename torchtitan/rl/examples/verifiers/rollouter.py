@@ -57,7 +57,7 @@ VERIFIERS_REWARD_KEY = "verifiers_reward"
 
 
 class RewardFromVerifiers(RewardFn):
-    """Pass through the reward that Verifiers computed during the rollout."""
+    """Pass through the reward Verifiers computed for the rollout, or 0.0 if it has none."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(RewardFn.Config):
@@ -407,6 +407,13 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                     if value is not None
                 )
 
+            # An errored trace keeps a reward only if the env fixed one for its stop in Verifiers'
+            # `scoring.skip` (e.g. `format_violation`, a timeout). `Rubric.error_reward`, when set,
+            # replaces it.
+            skip_reason = trace.info.get("scoring_skipped")
+            scoring_skipped_with_reward = (
+                skip_reason is not None and trace.rewards.get(skip_reason) is not None
+            )
             if status is RolloutStatus.DROPPED:
                 # Log the grader's drop reason here (`log_failed_rollout` skips non-errors).
                 logger.info(
@@ -415,7 +422,11 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                     rollout_id,
                     trace.dropped,
                 )
-            elif turns and not status.is_error():
+            elif (
+                turns
+                and status.is_trainable()
+                and (not status.is_error() or scoring_skipped_with_reward)
+            ):
                 # Verifiers' reward goes on the last turn, where `RewardFromVerifiers` reads it.
                 # TODO: provide better support to carry rewards per trace
                 turns[-1].env_rewards[VERIFIERS_REWARD_KEY] = trace.reward
@@ -503,10 +514,6 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
             return RolloutStatus.ERROR_INFRA
 
         # The harness rejected the policy's response, and Verifiers doesn't grade such a trace.
-        # TODO: pass through the fixed reward an env sets for this stop, or for a timeout, in
-        #   Verifiers' `scoring.skip`. Today an error status carries no Verifiers reward, so that
-        #   value never trains and `Rubric.error_reward` is the only penalty. Needs a rule for
-        #   which of the two wins.
         if trace.is_format_violation:
             return RolloutStatus.ERROR_PARSE
 
