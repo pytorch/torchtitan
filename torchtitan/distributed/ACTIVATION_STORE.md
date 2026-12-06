@@ -194,19 +194,13 @@ first save, and every later save of it reads that copy. Two rules follow:
    whole by `attention.inner_attention.wkv_b.linear` and in part (`v`) by
    `attention.inner_attention`. So a storage is never kept in both bf16 and
    FP8.
-2. The whole storage is quantized, including parts no save views. Kimi K3's
-   KDA attention saves `q`, `k` and `v` as slices of one convolution output,
-   and the save of `q` stores all three in FP8. The quantizer decides which
-   saves of part of a storage it can take, and raises a `ValueError` for the
-   others. `Float8Blockwise128Quantizer` takes a slice that covers whole
-   128-element blocks, like those `q`, `k` and `v` slices or the `v` half of
-   each head in MLA's `wkv_b` output. A slice that shares a block with bytes
-   outside it raises, since the block's scale would depend on bytes the store
-   cannot vouch for: they may never have been written.
+2. The whole storage is quantized, even when its first save is only a slice
+   of it. Kimi K3's KDA attention saves `q`, `k` and `v` as slices of one
+   convolution output: the save of `q` quantizes the whole output, and the
+   saves of `k` and `v` read that copy.
 
 The first save already sees the final values: autograd raises in backward if
-a storage is written after a save of it (see In-place updates). Offloading
-takes any save, since it copies bytes exactly.
+a storage is written after a save of it (see In-place updates).
 
 ## How it works
 

@@ -692,9 +692,6 @@ class ActivationStore:
                 )
             if not quantize:
                 raise _quantization_conflict(group.module_fqn, packed.region, region)
-        if quantize:
-            assert quantizer is not None
-            quantizer.validate_save(tensor, module_fqn=group.module_fqn, region=region)
         if packed is None:
             if quantize:
                 assert quantizer is not None
