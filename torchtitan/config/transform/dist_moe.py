@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
+from torchtitan.models.base.model import BaseModel
 from torchtitan.models.base.module import Module
 
 from torchtitan.models.common.activation import ClampedSwiGLU, SiTUGLU, SwiGLU
@@ -175,20 +176,34 @@ class DistMoeTransform(ModelConfigTransform):
             )
 
     def transform(self, model: Module.Config) -> Module.Config:
-        """Replace each stock routed-expert config with the selected precision."""
+        """Replace each stock routed-expert config with the selected precision.
+
+        Also appends ``dist_moe_mask_padded_routes`` to ``local_compile.regions`` on
+        ``BaseModel.Config`` roots (clear regions after this transform, not before).
+        """
         if self.expert_precision == "bf16":
-            return _replace_routed_experts(
+            transformed = _replace_routed_experts(
                 model,
                 DistMoeRoutedExperts,
                 inplace_wgrad_accum=self.inplace_wgrad_accum,
                 bf16_grouped_gemm_preset=self.bf16_grouped_gemm_preset,
             )
-        return _replace_routed_experts(
-            model,
-            MXFP8DistMoeRoutedExperts,
-            inplace_wgrad_accum=self.inplace_wgrad_accum,
-            block_scaled_config=(
-                self.block_scaled_config or dist_moe.BlockScaledConfig()
-            ),
-            mega_fused_inference=self.mxfp8_mega_fused_inference,
-        )
+        else:
+            transformed = _replace_routed_experts(
+                model,
+                MXFP8DistMoeRoutedExperts,
+                inplace_wgrad_accum=self.inplace_wgrad_accum,
+                block_scaled_config=(
+                    self.block_scaled_config or dist_moe.BlockScaledConfig()
+                ),
+                mega_fused_inference=self.mxfp8_mega_fused_inference,
+            )
+
+        # Any Module.Config can be the root; only a whole model has compile regions.
+        if (
+            isinstance(transformed, BaseModel.Config)
+            and "dist_moe_mask_padded_routes" not in transformed.local_compile.regions
+        ):
+            transformed.local_compile.regions.append("dist_moe_mask_padded_routes")
+
+        return transformed
