@@ -33,7 +33,10 @@ from torchtitan.rl.rollout.rollouter import MessageEnvRolloutWorker
 from torchtitan.rl.rollout.rubric import RewardFn, Rubric, RubricOutput
 from torchtitan.rl.rollout.token_env import TokenEnv, TokenEnvOutput
 from torchtitan.rl.rollout.types import Completion
-from torchtitan.rl.trainer.training_sample_builder import TrainingSampleBuilder
+from torchtitan.rl.trainer.training_sample_builder import (
+    _select_rollouts_to_train,
+    TrainingSampleBuilder,
+)
 
 
 class _Config:
@@ -393,6 +396,68 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
             assert [
                 (s.rollout_id.turn_id, s.token_ids.tolist()) for s in samples
             ] == expected
+
+    asyncio.run(run())
+
+
+def test_each_turn_requests_only_the_rows_its_sample_lacks() -> None:
+    # Each fake row holds its token's id, so a sample's joined rows must equal its token_ids[:-1]:
+    # a turn that asks for one row too many or too few shifts every later row.
+    rng = random.Random(0)
+    worker = MessageEnvRolloutWorker(
+        SimpleNamespace(
+            rubric=_Config(None),
+            message_env=None,
+            token_env=None,
+            advantage=_Config(None),
+        )
+    )
+    builder = TrainingSampleBuilder.Config().build(replay_routed_experts=True)
+
+    async def generate_fn(prompt, *, sampling_config, **kwargs) -> Completion:
+        token_ids = [rng.randrange(100) for _ in range(rng.randint(1, 3))]
+        start = sampling_config.routed_experts_prompt_start
+        # vLLM's rows: positions start .. len(prompt + completion) - 2.
+        rows = np.array((prompt.token_ids + token_ids)[start:-1], dtype=np.uint8)
+        return Completion(
+            min_policy_version=1,
+            max_policy_version=1,
+            request_id=kwargs["request_id"],
+            token_ids=token_ids,
+            token_logprobs=[-0.5] * len(token_ids),
+            routed_expert_ids=rows.reshape(-1, 1, 1),
+            finish_reason="stop",
+        )
+
+    async def release_session_fn(**kwargs) -> None:
+        pass
+
+    async def run() -> None:
+        for rollout_id in range(20):
+            env = TokenEnv.Config(max_rollout_tokens=32768).build(
+                message_env=_CountingMessageEnv(num_turns=rng.randint(1, 6)),
+                renderer=_RewritingRenderer(rng),
+            )
+            rollout = await worker._run_single_rollout(
+                generate_fn=generate_fn,
+                release_session_fn=release_session_fn,
+                env=env,
+                sampling=RequestSampling(
+                    stop_token_ids=[], num_topk_logprobs=0, seed=None
+                ),
+                group_id=0,
+                rollout_id=rollout_id,
+            )
+            rollout.advantage = 1.0
+            # Continue, edit and reset turns; every turn's row count is right.
+            assert _select_rollouts_to_train([rollout], replay_routed_experts=True)[
+                0
+            ] == [rollout]
+            for sample in builder.rollout_to_training_samples(rollout):
+                assert (
+                    sample.routed_expert_ids[:, 0, 0].tolist()
+                    == sample.token_ids[:-1].tolist()
+                )
 
     asyncio.run(run())
 

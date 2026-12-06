@@ -322,10 +322,11 @@ class MuseGlimmerModel(Decoder):
         *,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
+        routed_expert_ids: torch.Tensor | None = None,
     ):
-        """`Decoder.forward_embeddings` for Muse Glimmer's blocks, which take neither
-        a padding mask nor an aux-loss denominator."""
-        del aux_loss_denominators, padding_mask
+        """`Decoder.forward_embeddings` for Muse Glimmer's dense blocks, which take no
+        padding mask, aux-loss denominator or routed expert ids."""
+        del aux_loss_denominators, padding_mask, routed_expert_ids
         h_TD = h
         for layer in self.layers.values():
             layer_attention_metadata = (
@@ -606,6 +607,7 @@ class MuseGlimmerMultimodalModel(MuseGlimmerModel, MultimodalModel):
         *,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
+        routed_expert_ids: torch.Tensor | None = None,
         pixel_values: torch.Tensor | None = None,
         grid_thw: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
@@ -636,4 +638,5 @@ class MuseGlimmerMultimodalModel(MuseGlimmerModel, MultimodalModel):
             attention_metadata,
             padding_mask=padding_mask,
             aux_loss_denominators=aux_loss_denominators,
+            routed_expert_ids=routed_expert_ids,
         )

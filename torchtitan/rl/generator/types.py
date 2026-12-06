@@ -61,7 +61,7 @@ class SamplingConfig:
 @dataclass(kw_only=True, slots=True)
 class RequestSampling(SamplingConfig):
     """One generation request's sampling: the run's `SamplingConfig` plus what the controller
-    fills in per request, so recipes never set these fields.
+    and the rollout worker fill in per request, so recipes never set these fields.
 
         RequestSampling(
             **asdict(SamplingConfig(temperature=1.0)),   # the recipe's
@@ -84,6 +84,11 @@ class RequestSampling(SamplingConfig):
     seed: int | None
     """RNG seed (None: nondeterministic). The rollouter offsets it per sample so a group's
     n=1 requests stay diverse while remaining reproducible."""
+
+    routed_experts_prompt_start: int = 0
+    """With ``Generator.Config.return_routed_experts``: the first token position whose
+    experts the engine returns. The rollout worker sets it per turn, so a turn gets only
+    the rows its sample doesn't have yet; 0 returns them all."""
 
     def __post_init__(self) -> None:
         # Explicit base call: zero-argument super() fails in slots dataclasses.
@@ -155,3 +160,8 @@ class FinishedRequest:
     """[generated_tokens, k] float32 logprobs of `topk_token_ids`. With vocabulary filtering
     (`SamplingConfig.filters_vocab`), each row is the token's kept set, renormalized over it,
     padded with -inf (the padding ids are arbitrary valid ids, e.g. 0 on SGLang)."""
+    routed_expert_ids: np.ndarray | None = None
+    """[prompt_tokens + generated_tokens - 1 - start, num_layers, top_k] uint8 or uint16:
+    the experts each token from position ``start`` on was routed to, with ``start =
+    RequestSampling.routed_experts_prompt_start``. The last generated token never runs
+    forward, so it has no row. None unless ``Generator.Config.return_routed_experts``."""

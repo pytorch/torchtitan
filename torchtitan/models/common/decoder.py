@@ -44,7 +44,7 @@ from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.rope import RoPE
 from torchtitan.observability.logging import warn_once
 
-__all__ = ["Decoder", "TransformerBlock"]
+__all__ = ["Decoder", "TransformerBlock", "routed_expert_ids_kwargs"]
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +60,9 @@ class TransformerBlock(Module):
     - Two normalization modules (``attention_norm``, ``ffn_norm``)
 
     Forward accepts ``aux_loss_denominator``. Dense blocks ignore it; MoE
-    blocks pass it to routers configured with an auxiliary loss.
+    blocks pass it to routers configured with an auxiliary loss. Blocks of MoE
+    models also accept ``routed_expert_ids_TK`` and pass it to their MoE
+    (router replay); the decoder passes it only when it is set.
 
     Children implement ``__init__``, ``forward``, and residual connections.
     """
@@ -381,7 +383,14 @@ class Decoder(BaseModel):
         *,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
+        routed_expert_ids: torch.Tensor | None = None,
     ):
+        """Embed ``tokens``, then run ``forward_embeddings``.
+
+        Args:
+            routed_expert_ids: Optional ``[T, num_layers, top_k]`` experts to route each token
+                to, e.g. the RL generator's (router replay). Layer ``i`` gets ``[:, i]``.
+        """
         # positions is listed before attention_metadata so AutoParallel's input_fn,
         # which returns (tokens, positions) and binds them positionally, maps
         # positions to the right parameter (it would otherwise land in the
@@ -394,6 +403,7 @@ class Decoder(BaseModel):
             attention_metadata,
             padding_mask=padding_mask,
             aux_loss_denominators=aux_loss_denominators,
+            routed_expert_ids=routed_expert_ids,
         )
 
     def forward_embeddings(
@@ -404,6 +414,7 @@ class Decoder(BaseModel):
         *,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
+        routed_expert_ids: torch.Tensor | None = None,
     ):
         """`forward` after the token embedding: the layers, the final norm and the LM head
         (unless ``_skip_lm_head``). For callers that build the input embeddings
@@ -412,7 +423,7 @@ class Decoder(BaseModel):
             aux_loss_denominator = (
                 None if aux_loss_denominators is None else aux_loss_denominators[0]
             )
-        for layer in self.layers.values():
+        for layer_name, layer in self.layers.items():
             layer_attention_metadata = (
                 None
                 if attention_metadata is None
@@ -424,6 +435,7 @@ class Decoder(BaseModel):
                 positions,
                 padding_mask=padding_mask,
                 aux_loss_denominator=aux_loss_denominator,
+                **routed_expert_ids_kwargs(routed_expert_ids, layer_id=int(layer_name)),
             )
 
         h = self._pre_lm_head_norm_and_gather(h)
@@ -587,3 +599,26 @@ class Decoder(BaseModel):
                 if metadata is not None:
                     attention_metadata[backend] = metadata
         return attention_metadata
+
+
+def routed_expert_ids_kwargs(
+    routed_expert_ids: torch.Tensor | None, *, layer_id: int | None = None
+) -> dict[str, torch.Tensor]:
+    """The ``routed_expert_ids_TK`` kwarg of a block or MoE call, or ``{}`` without router replay.
+
+    So the kwarg reaches a module only when it is set, and calls without replay stay as they are.
+
+    Example:
+
+        routed_expert_ids_kwargs(ids_TLK, layer_id=3)   # decoder -> layer 3, ids_TLK: [T, 48, 8]
+        # -> {"routed_expert_ids_TK": ids_TLK[:, 3]}    # [T, 8]
+        routed_expert_ids_kwargs(ids_TK)                # block -> its MoE
+        # -> {"routed_expert_ids_TK": ids_TK}
+        routed_expert_ids_kwargs(None, layer_id=3)
+        # -> {}
+    """
+    if routed_expert_ids is None:
+        return {}
+    if layer_id is not None:
+        routed_expert_ids = routed_expert_ids[:, layer_id]
+    return {"routed_expert_ids_TK": routed_expert_ids}
