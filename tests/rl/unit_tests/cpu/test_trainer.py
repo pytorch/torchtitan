@@ -437,6 +437,8 @@ def test_forward_backward_accumulates_microbatch_metrics() -> None:
         assert result.pop("timing/trainer/pack_microbatches/max") > 0
         # No other rank in the replica: nothing to broadcast.
         assert result.pop("timing/trainer/broadcast_microbatches/max") == 0
+        # No groups in registered memory (`rdma_min_group_bytes=None`): no bytes read by RDMA.
+        assert result.pop("trainer/rdma_read_bytes/max") == 0
         # One reduction per microbatch, then one for the timings.
         assert trainer._reduce_forward_backward_metrics.call_count == 3
         assert result == {"loss/mean": 3.0, "loss/max": 4.0}

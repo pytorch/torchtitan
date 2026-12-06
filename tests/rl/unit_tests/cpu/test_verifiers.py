@@ -238,6 +238,7 @@ def test_setup_async_builds_the_train_client_and_bypasses_the_proxy(
     worker = object.__new__(VerifiersRolloutWorker)
     worker._config = SimpleNamespace(renderer_multiplex=8)
     worker._recorder_config = RolloutSampleRecorder.Config()
+    worker._rdma_min_group_bytes = None
     worker._generation_server = SimpleNamespace(
         start=AsyncMock(), base_url="http://127.0.0.1:2/v1"
     )

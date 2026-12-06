@@ -145,6 +145,7 @@ def test_worker_executes_group_without_actor_mesh(tmp_path) -> None:
             token_env=token_env_config,
             advantage=_Config(_AdvantageEstimator()),
             recorder=RolloutSampleRecorder.Config(),
+            rdma_min_group_bytes=None,
         )
         worker = _CustomWorker(worker_config)
         released = []
@@ -308,6 +309,7 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
                 token_env=_TokenEnvConfig(),
                 advantage=AdvantageEstimator.Config(),
                 recorder=RolloutSampleRecorder.Config(),
+                rdma_min_group_bytes=None,
             )
         )
         await worker.setup_async(
@@ -349,6 +351,7 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
             token_env=None,
             advantage=_Config(None),
             recorder=RolloutSampleRecorder.Config(),
+            rdma_min_group_bytes=None,
         )
     )
 
@@ -429,6 +432,7 @@ def test_rollout_sends_and_records_prompt_images() -> None:
             token_env=None,
             advantage=_Config(None),
             recorder=RolloutSampleRecorder.Config(),
+            rdma_min_group_bytes=None,
         )
     )
     generate_fn = _GenerateFn()

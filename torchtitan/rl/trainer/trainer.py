@@ -496,6 +496,10 @@ class Trainer(Configurable):
             "timing/trainer/broadcast_microbatches/max": torch.tensor(
                 prefetcher.broadcast_s, device=engine.device
             ),
+            # Bytes read by RDMA; 0 when every group is fetched by endpoint call.
+            "trainer/rdma_read_bytes/max": torch.tensor(
+                float(prefetcher.read_bytes), device=engine.device
+            ),
         }
         metrics.update(
             self._reduce_forward_backward_metrics(
