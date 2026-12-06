@@ -30,11 +30,20 @@ class BinaryActivationFn(Function[torch.Tensor], ABC):
     # recompile_limit=16: ~3 graphs per static F; DeepSeek-V3 at TP8 needs 10 (default 8).
     # Backward stacks the gate and up gradients into [..., 2, F]. Both limits at 0 make Inductor write
     # each gradient into its half, not one kernel that picks a half per element. Both are needed.
+    # prefer_nd_tiling indexes by (row, col) instead of dividing a flat index by F on every load
+    # (1.1-1.3x faster activation fwd+bwd with dynamic T; no-grad T=16384 is 1.3-1.7x faster for
+    # F <= 4096 and ~5% slower for F >= 12288 on GB300).
+    # autotune_pointwise=False picks the block config by rule, not timing, as in ComplexRoPE.forward.
     @local_compile(
         "fused_binary_activation",
         batch_invariant=True,
         recompile_limit=16,
-        options={"max_pointwise_cat_inputs": 0, "max_complex_pointwise_cat_inputs": 0},
+        options={
+            "max_pointwise_cat_inputs": 0,
+            "max_complex_pointwise_cat_inputs": 0,
+            "triton.prefer_nd_tiling": True,
+            "triton.autotune_pointwise": False,
+        },
     )
     def __call__(
         self, gate_up: torch.Tensor, *, offsets: torch.Tensor | None = None
