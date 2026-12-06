@@ -331,20 +331,24 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                     session_id=trace.id, group_id=group_id, sampling=sampling
                 )
 
-            # TODO: free each session's KV cache once its agent stops and its last model call ends.
-            #   Today the release waits for grading, and a call Verifiers gave up on can still reach
-            #   a generator after it. Needs a Verifiers agent-end hook and per-session call counts.
+            # TODO: free each session's KV cache once its agent stops. Today the release waits for
+            #   grading. Needs a Verifiers agent-end hook.
             try:
                 verifiers_episode = await self._verifiers_env.run_slot(
                     slot=slot, ctx=model_context, on_trace=start_session
                 )
             finally:
-                generation_metadata_by_session = {
-                    session_id: self._generation_server.end_session(
-                        session_id=session_id
+                # `end_session` waits for the session's calls in flight, which use its routing
+                # session until they return.
+                generation_metadata = await asyncio.gather(
+                    *(
+                        self._generation_server.end_session(session_id=session_id)
+                        for session_id in session_ids
                     )
-                    for session_id in session_ids
-                }
+                )
+                generation_metadata_by_session = dict(
+                    zip(session_ids, generation_metadata, strict=True)
+                )
                 await asyncio.gather(
                     *(
                         release_session_fn(routing_session_id=session_id)
