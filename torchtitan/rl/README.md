@@ -299,6 +299,7 @@ config.generator_scheduler = GeneratorScheduler.Config(min_healthy_generators=2)
 ```
 
 - A crashed engine loop, one busy for 60s without progress (checked only with fault tolerance on), or a failed pull, load, or other router call takes that generator out of routing, and `GeneratorScheduler` stops it off the training path.
+- A turn whose generator is gone gets one more attempt with the same inputs, as a new sample, if another generator is healthy. A request's own error fails its turn without taking the generator out.
 - The run ends once fewer than `min_healthy_generators` generators are healthy, at Monarch's report of a failed generator process (not every death brings one), or, while it trains or validates, when a generator's stop fails or times out and a reservation on it is still recorded 30s later.
 - Fault tolerance requires `model_state_dict_transport` and `cpu_prefetch` loads.
 

@@ -42,6 +42,7 @@ from torchtitan.rl.generator.engine_loop import (
     EngineLoopQueue,
     EngineLoopThread,
     GenerationMessage,
+    GeneratorUnavailableError,
     LoopAction,
     LoopDecision,
     ModelStateDictLoadMessage,
@@ -164,7 +165,7 @@ async def _put(
     `GenerationMessage` as `generate` does."""
     for message in messages:
         if isinstance(message, CloseMessage):
-            engine_loop._queue.close(message, reason="generator is closed")
+            engine_loop._queue.close(message, error=RuntimeError("generator is closed"))
             continue
         if isinstance(message, EngineRequest):
             message = _message(message)
@@ -238,11 +239,14 @@ def test_queue_close_lands_behind_earlier_puts_and_rejects_later_ones(runner) ->
     message, close_message = _message(_request()), CloseMessage()
     queue.put(message)
     assert not queue.closed
-    queue.close(close_message, reason="closed for the test")
+    error = RuntimeError("closed for the test")
+    queue.close(close_message, error=error)
     assert queue.closed
-    queue.close(CloseMessage(), reason="closed again")  # a no-op
-    with pytest.raises(RuntimeError, match="closed for the test"):
+    queue.close(CloseMessage(), error=RuntimeError("closed again"))  # a no-op
+    with pytest.raises(RuntimeError, match="closed for the test") as raised:
         queue.put(_message(_request("r1")))
+    # A new error each time: every raise of one instance would add to its traceback.
+    assert raised.value is not error
 
     async def take_two() -> list[EngineLoopMessage]:
         return [await queue.get(), await queue.get()]
@@ -267,7 +271,9 @@ def test_queue_close_lands_behind_a_put_from_another_thread_in_progress(runner) 
     putting.start()
     assert put_paused.wait(_TIMEOUT_S)
     closing = threading.Thread(
-        target=queue.close, args=(close_message, "closed for the test")
+        target=queue.close,
+        args=(close_message,),
+        kwargs={"error": RuntimeError("closed for the test")},
     )
     closing.start()
     # Time for `close` to overtake the paused put, were it not ordered behind it.
@@ -1250,11 +1256,11 @@ def test_crash_fails_outstanding_and_queued_calls_and_later_calls(
         await _on_engine_loop(engine_loop, lambda: None)
         released.set()
 
-        for call in (failing_load, *queued):
-            with pytest.raises(RuntimeError, match="TorchStore is down"):
+        with pytest.raises(RuntimeError, match="TorchStore is down"):
+            await asyncio.wait_for(failing_load, _TIMEOUT_S)
+        for call in (*queued, _generate(engine_loop, "r1")):
+            with pytest.raises(GeneratorUnavailableError, match="TorchStore is down"):
                 await asyncio.wait_for(call, _TIMEOUT_S)
-        with pytest.raises(RuntimeError, match="generator is closed"):
-            await asyncio.wait_for(_generate(engine_loop, "r1"), _TIMEOUT_S)
         # `close` only logs the loop's error, so check that failing the queue didn't replace it.
         exc = engine_loop._future.exception(timeout=_TIMEOUT_S)
         assert isinstance(exc, RuntimeError) and str(exc) == "TorchStore is down"
@@ -1389,14 +1395,14 @@ def test_close_fails_outstanding_requests_and_later_calls(engine_thread) -> None
                 await request
         with pytest.raises(RuntimeError, match="closed before the load was applied"):
             await asyncio.wait_for(queued_load, _TIMEOUT_S)
-        with pytest.raises(
-            RuntimeError, match="generator is closed; cannot call generate"
-        ):
+        with pytest.raises(RuntimeError, match="generator is closed"):
             await during_close
 
         # Later calls fail instead of hanging, and a second `close` still returns.
-        with pytest.raises(RuntimeError, match="generator is closed"):
+        with pytest.raises(RuntimeError, match="generator is closed") as raised:
             await asyncio.wait_for(_generate(engine_loop, "r3"), _TIMEOUT_S)
+        # Not `GeneratorUnavailableError`: a turn cut off by close does not rerun.
+        assert type(raised.value) is RuntimeError
         with pytest.raises(RuntimeError, match="generator is closed"):
             await asyncio.wait_for(
                 engine_loop.load_model_state_dict(4, drain=False), _TIMEOUT_S
@@ -1529,7 +1535,9 @@ def test_drain_task_handles_peer_results_on_the_engine_thread(
                 await asyncio.wait_for(_generate(engine_loop, "r0"), _TIMEOUT_S)
         elif peer_result == "unknown":
             generation = _generate(engine_loop, "r0")
-            with pytest.raises(KeyError, match="unknown"):
+            with pytest.raises(
+                GeneratorUnavailableError, match="KeyError\\('unknown'\\)"
+            ):
                 await asyncio.wait_for(generation, _TIMEOUT_S)
             with pytest.raises(KeyError, match="unknown"):
                 await asyncio.wait_for(engine_loop.wait(), _TIMEOUT_S)
@@ -1539,9 +1547,7 @@ def test_drain_task_handles_peer_results_on_the_engine_thread(
                 and record.levelno == logging.ERROR
                 for record in caplog.records
             )
-            with pytest.raises(
-                RuntimeError, match="generator is closed; cannot call generate"
-            ):
+            with pytest.raises(GeneratorUnavailableError, match="result drain failed"):
                 await engine_loop.generate(_request("r1"))
         else:
             completion = await asyncio.wait_for(
