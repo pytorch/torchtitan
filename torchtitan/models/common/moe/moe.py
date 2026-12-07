@@ -949,6 +949,7 @@ class MoE(FeedForward):
         side_stream.wait_stream(torch.accelerator.current_stream(x_TD.device))
         with side_stream:
             shared_TD = self.shared_experts(x_TD)
+
         return side_stream, shared_TD
 
     def _add_shared_experts_and_reduce_across_tp(
@@ -956,7 +957,7 @@ class MoE(FeedForward):
         routed_out_TD: torch.Tensor,
         x_TD: torch.Tensor,
         *,
-        overlapped_shared: tuple[torch.Stream, torch.Tensor] | None = None,
+        overlapped_shared: tuple[torch.Stream, torch.Tensor] | None,
     ) -> torch.Tensor:
         """Add the shared experts' output of ``x_TD`` to the routed output and
         materialize the MoE output across TP.
@@ -964,26 +965,23 @@ class MoE(FeedForward):
         Args:
             routed_out_TD: The routed branch's output, of the routed tokens.
             x_TD: The MoE input.
-            overlapped_shared: Optional ``(side_stream, shared_TD)`` returned by
-                ``_maybe_launch_shared_experts_on_side_stream``.
+            overlapped_shared: ``(side_stream, shared_TD)`` from
+                ``_maybe_launch_shared_experts_on_side_stream``, or None to run the
+                shared experts here.
         """
-        shared_experts = self.shared_experts
-        if shared_experts is None:
-            return self._maybe_all_reduce_moe_output_across_tp(
-                self._maybe_zero_fill_routed_output_to_tp_partial(routed_out_TD)
-            )
 
         def _shared_output(shared: FeedForward) -> torch.Tensor:
-            if overlapped_shared is not None:
-                side_stream, shared_TD = overlapped_shared
-                # No record_stream: events never complete during capture, so record_stream
-                # would pin one shared_TD per layer. Safe because _SIDE_STREAMS is private
-                # to this module and every reuse starts with side_stream.wait_stream(main).
-                torch.accelerator.current_stream(x_TD.device).wait_stream(side_stream)
-                return shared_TD
-            return shared(x_TD)
+            if overlapped_shared is None:
+                return shared(x_TD)
 
-        if is_in_batch_invariant_mode():
+            side_stream, shared_TD = overlapped_shared
+            # No record_stream on shared_TD: under capture it would keep one
+            # shared_TD per layer alive. Reuse is safe: each launch waits for
+            # the main stream first.
+            torch.accelerator.current_stream(x_TD.device).wait_stream(side_stream)
+            return shared_TD
+
+        if self.shared_experts is not None and is_in_batch_invariant_mode():
             # Adding a token's routed output to its TP rank's shared-expert partial
             # sum (below) makes the reduced sum depend on which rank owns the token,
             # which moves with the token count. Reduce the routed output (exact: the
@@ -994,20 +992,20 @@ class MoE(FeedForward):
                 region_name="tp_routed_reduction",
             )
             shared_TD = self._maybe_all_reduce_moe_output_across_tp(
-                _shared_output(shared_experts)
+                _shared_output(self.shared_experts)
             )
             return remat.region(
                 torch.add, self.remat_region_name("shared_add"), recompute=False
             )(routed_out_TD, shared_TD)
 
         out_TD = self._maybe_zero_fill_routed_output_to_tp_partial(routed_out_TD)
-        shared_TD = _shared_output(shared_experts)
-
-        # Trailing add, always saved: it saves nothing for backward, so replay skips
-        # it and its inputs need no persisting, matching checkpoint early stop.
-        out_TD = remat.region(
-            torch.add, self.remat_region_name("shared_add"), recompute=False
-        )(out_TD, shared_TD)
+        if self.shared_experts is not None:
+            shared_TD = _shared_output(self.shared_experts)
+            # Trailing add, always saved: it saves nothing for backward, so replay skips
+            # it and its inputs need no persisting, matching checkpoint early stop.
+            out_TD = remat.region(
+                torch.add, self.remat_region_name("shared_add"), recompute=False
+            )(out_TD, shared_TD)
         return self._maybe_all_reduce_moe_output_across_tp(out_TD)
 
     def _maybe_shard_routed_branch_inputs_across_tp(
