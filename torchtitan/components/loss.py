@@ -15,7 +15,6 @@ import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.autograd.function import once_differentiable
 from torch.distributed.device_mesh import DeviceMesh
 
 from torchtitan.config import Function
@@ -90,74 +89,6 @@ def cross_entropy_loss(
     )
 
 
-@spmd.register_local_autograd_function
-class _CrossEntropyAndLogsumexp(torch.autograd.Function):
-    """Per-token NLL and logsumexp of full-vocabulary ``pred[T, V]``, with a hand-written backward.
-
-    saved:    ``pred``, ``labels``, ``lse[T]`` (no ``[T, V]`` fp32 tensor)
-    backward: one ``[T, V]`` gradient, ``softmax * (grad_nll + grad_lse) - onehot * grad_nll``
-    returns:  ``nll[T]`` and ``lse[T]``, 0 on ``IGNORE_INDEX`` rows. The caller sums ``nll``:
-              a summed ``nll`` next to a per-token ``lse`` fails strict SPMD typechecking when
-              tokens are sharded over dp or cp.
-    """
-
-    @staticmethod
-    # pyrefly: ignore [bad-override]
-    def forward(
-        ctx,
-        pred: torch.Tensor,
-        labels: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        logits = pred.float()
-        valid = labels != IGNORE_INDEX
-        lse = torch.logsumexp(logits, dim=-1)
-        safe_labels = torch.where(valid, labels, 0)
-        target = logits.gather(-1, safe_labels.unsqueeze(-1)).squeeze(-1)
-
-        nll = torch.where(valid, lse - target, 0.0)
-        ctx.save_for_backward(pred, labels, lse)
-        return nll, torch.where(valid, lse, 0.0)
-
-    @staticmethod
-    # Raise on double backward (create_graph=True): saved lse is detached from
-    # forward and the eager path mutates its buffer in place.
-    @once_differentiable
-    # pyrefly: ignore [bad-override]
-    def backward(
-        ctx,
-        grad_nll: torch.Tensor,
-        grad_lse: torch.Tensor,
-    ) -> tuple[torch.Tensor, None]:
-        pred, labels, lse = ctx.saved_tensors
-        logits = pred.float()
-        valid = labels != IGNORE_INDEX
-        scale = torch.where(valid, grad_nll + grad_lse, 0.0).unsqueeze(-1)
-
-        if torch.compiler.is_compiling():
-            # Compiled: masks only, so the whole gradient fuses into one pass.
-            probs = torch.exp(logits - lse.unsqueeze(-1))
-            is_target = _target_mask(torch.where(valid, labels, -1), logits.shape[-1])
-            # 0 * NaN is NaN: zero ignored rows explicitly so non-finite logits
-            # there receive exact 0 gradient.
-            grad_logits = torch.where(
-                valid.unsqueeze(-1),
-                probs * scale - torch.where(is_target, grad_nll.unsqueeze(-1), 0.0),
-                0.0,
-            )
-            return grad_logits.to(pred.dtype), None
-
-        # Eager: build the gradient in place in the exp(logits - lse) buffer:
-        # one [T, V] fp32 tensor.
-        grad_logits = (logits - lse.unsqueeze(-1)).exp_()
-        grad_logits.mul_(scale)
-        # 0 * NaN is NaN: zero ignored rows explicitly.
-        grad_logits.masked_fill_(~valid.unsqueeze(-1), 0.0)
-        safe_labels = torch.where(valid, labels, 0).unsqueeze(-1)
-        neg_grad_nll = torch.where(valid, -grad_nll, 0.0).unsqueeze(-1)
-        grad_logits.scatter_add_(-1, safe_labels, neg_grad_nll)
-        return grad_logits.to(pred.dtype), None
-
-
 @local_compile("loss", batch_invariant=False)
 def cross_entropy_and_logsumexp(
     pred: torch.Tensor,
@@ -185,8 +116,15 @@ def cross_entropy_and_logsumexp(
             "sum",
             True,  # return_lse; apply() is positional-only under spmd typechecking
         )
-    nll, lse = _CrossEntropyAndLogsumexp.apply(pred, labels)
-    return nll.sum(), lse
+    logits = pred.float()
+    valid = labels != IGNORE_INDEX
+    lse = torch.logsumexp(logits, dim=-1)
+
+    # A masked sum reads the target logit: gather's backward allocates a zero
+    # [T, V] fp32 tensor (4.6 GiB at T = 8192, V = 151936).
+    is_target = _target_mask(torch.where(valid, labels, -1), logits.shape[-1])
+    target = torch.where(is_target, logits, 0.0).sum(-1)
+    return torch.where(valid, lse - target, 0).sum(), torch.where(valid, lse, 0)
 
 
 # Target probability at and above which the target gradient is -p_non_target.

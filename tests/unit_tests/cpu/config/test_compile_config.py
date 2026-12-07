@@ -12,12 +12,7 @@ import torch
 from torch.distributed._functional_collectives import AsyncCollectiveTensor
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
-from torchtitan.components.loss import (
-    compute_logprobs,
-    cross_entropy_and_logsumexp,
-    cross_entropy_loss,
-    mse_loss,
-)
+from torchtitan.components.loss import compute_logprobs, cross_entropy_loss, mse_loss
 from torchtitan.distributed.local_compile import local_compile, LocalCompileConfig
 from torchtitan.models.common.attention import FlexInnerAttention
 from torchtitan.models.common.attention.attention import _compiled_create_block_mask
@@ -176,13 +171,11 @@ def test_loss_functions_use_local_compile(monkeypatch) -> None:
         if name
         in {
             cross_entropy_loss.__name__,
-            cross_entropy_and_logsumexp.__name__,
             mse_loss.__name__,
             compute_logprobs.__name__,
         }
     ] == [
         cross_entropy_loss.__name__,
-        cross_entropy_and_logsumexp.__name__,
         mse_loss.__name__,
         compute_logprobs.__name__,
     ]
