@@ -87,8 +87,8 @@ _MOE_DISPATCH_COMBINE_COMPILE = local_compile(
 def _sort_routes(
     topk_expert_ids_TK: torch.Tensor,
     expert_ids_sort_dtype: torch.dtype,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Stable-sort flat routes by expert and return both the sort and its inverse.
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Stable-sort flat routes by expert and return token indices, inverse sort, and sort.
 
     Pairwise rank (compiled, ``N <= 2048``) assigns each route a unique key
     ``expert_id * N + route``. Counting strictly smaller keys gives each route's
@@ -101,29 +101,39 @@ def _sort_routes(
         route_indices_experts_sorted_N  [1, 2, 3, 0]   route at each row
     """
     expert_ids_N = topk_expert_ids_TK.reshape(-1)
+    top_k = topk_expert_ids_TK.shape[1]
+
     if not torch.compiler.is_compiling():
         route_indices_experts_sorted_N = torch.argsort(
             expert_ids_N.to(expert_ids_sort_dtype), stable=True
         )
-        return route_indices_experts_sorted_N, _inverse_permutation(
-            route_indices_experts_sorted_N
+        return (
+            route_indices_experts_sorted_N // top_k,
+            _inverse_permutation(route_indices_experts_sorted_N),
+            # Empty in eager: dispatch and combine then take their eager paths.
+            route_indices_experts_sorted_N.new_empty(0),
         )
 
     num_routes = expert_ids_N.numel()
     routes_N = torch.arange(num_routes, device=expert_ids_N.device)
+
     if num_routes <= _MAX_PAIRWISE_RANK_ROUTES:
         key_N = expert_ids_N.to(routes_N.dtype) * num_routes + routes_N
         row_of_route_N = (key_N[None, :] < key_N[:, None]).sum(dim=1)
         route_indices_experts_sorted_N = torch.empty_like(row_of_route_N)
         route_indices_experts_sorted_N[row_of_route_N] = routes_N
-        return route_indices_experts_sorted_N, row_of_route_N
+    else:
+        route_indices_experts_sorted_N = torch.argsort(
+            expert_ids_N.to(expert_ids_sort_dtype), stable=True
+        )
+        row_of_route_N = torch.empty_like(route_indices_experts_sorted_N)
+        row_of_route_N[route_indices_experts_sorted_N] = routes_N
 
-    route_indices_experts_sorted_N = torch.argsort(
-        expert_ids_N.to(expert_ids_sort_dtype), stable=True
+    return (
+        route_indices_experts_sorted_N // top_k,
+        row_of_route_N,
+        route_indices_experts_sorted_N,
     )
-    row_of_route_N = torch.empty_like(route_indices_experts_sorted_N)
-    row_of_route_N[route_indices_experts_sorted_N] = routes_N
-    return route_indices_experts_sorted_N, row_of_route_N
 
 
 @_MOE_DISPATCH_COMBINE_COMPILE
@@ -132,23 +142,13 @@ def _sort_routes_and_gather(
     topk_expert_ids_TK: torch.Tensor,
     expert_ids_sort_dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Sort flat routes by expert and gather the corresponding token rows (no grad).
-
-    Returns an empty ``route_indices_experts_sorted_N`` tensor in eager mode so
-    region-off callers follow the eager combine path unchanged.
-    """
-    # Keep hidden width D static so Inductor generates vectorized 128-bit loads/stores.
+    """Sort flat routes by expert and gather the corresponding token rows (no grad)."""
+    # Keep hidden width D static for vectorized loads/stores across dynamic token counts.
     torch._dynamo.mark_static(x_TD, -1)
-    route_indices_experts_sorted_N, row_of_route_N = _sort_routes(
+    token_indices_N, row_of_route_N, route_indices_experts_sorted_N = _sort_routes(
         topk_expert_ids_TK, expert_ids_sort_dtype
     )
-    token_indices_N = route_indices_experts_sorted_N // topk_expert_ids_TK.shape[1]
-    compiled_routes_N = (
-        route_indices_experts_sorted_N
-        if torch.compiler.is_compiling()
-        else route_indices_experts_sorted_N.new_empty(0)
-    )
-    return x_TD[token_indices_N], row_of_route_N, compiled_routes_N
+    return x_TD[token_indices_N], row_of_route_N, route_indices_experts_sorted_N
 
 
 @_MOE_DISPATCH_COMBINE_COMPILE
@@ -156,21 +156,8 @@ def _sort_routes_for_autograd(
     topk_expert_ids_TK: torch.Tensor,
     expert_ids_sort_dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Sort flat routes by expert when autograd is enabled, keeping token gather outside.
-
-    Returns an empty ``route_indices_experts_sorted_N`` tensor when the region is not
-    compiled so eager dispatch and combine remain identical to uncompiled behavior.
-    """
-    route_indices_experts_sorted_N, row_of_route_N = _sort_routes(
-        topk_expert_ids_TK, expert_ids_sort_dtype
-    )
-    token_indices_N = route_indices_experts_sorted_N // topk_expert_ids_TK.shape[1]
-    compiled_routes_N = (
-        route_indices_experts_sorted_N
-        if torch.compiler.is_compiling()
-        else route_indices_experts_sorted_N.new_empty(0)
-    )
-    return token_indices_N, row_of_route_N, compiled_routes_N
+    """Sort flat routes by expert when autograd is enabled, keeping token gather outside."""
+    return _sort_routes(topk_expert_ids_TK, expert_ids_sort_dtype)
 
 
 @_MOE_DISPATCH_COMBINE_COMPILE
@@ -187,10 +174,8 @@ def _sum_routes_per_token(
         num_tokens, top_k, grad_routed_ND.shape[-1]
     )
     sum_dtype = torch.promote_types(grad_routed_ND.dtype, torch.float32)
-    # Eager uses one sum kernel; compiled unrolls over K to avoid a [T, K, D] HBM copy.
-    if not torch.compiler.is_compiling():
-        return rows_TKD.sum(dim=1, dtype=sum_dtype).to(grad_routed_ND.dtype)
 
+    # Unrolled over K: sum(dim=1) would make the kernel write a [T, K, D] copy to GPU memory.
     out_TD = rows_TKD[:, 0].to(sum_dtype)
     for k in range(1, top_k):
         out_TD = out_TD + rows_TKD[:, k].to(sum_dtype)
@@ -198,7 +183,7 @@ def _sum_routes_per_token(
 
 
 @_MOE_DISPATCH_COMBINE_COMPILE
-def _gather_weighted_sum(
+def _combine_gather_sum_forward(
     routed_output_ND: torch.Tensor,
     row_of_route_N: torch.Tensor,
     topk_scores_TK: torch.Tensor,
@@ -216,15 +201,10 @@ def _gather_weighted_sum(
     rows_TKD = routed_output_ND[row_of_route_N].view(
         num_tokens, top_k, routed_output_ND.shape[-1]
     )
-    sum_dtype = torch.promote_types(
-        torch.promote_types(routed_output_ND.dtype, topk_scores_TK.dtype),
-        torch.float32,
-    )
+    sum_dtype = torch.promote_types(routed_output_ND.dtype, torch.float32)
     scores_TK = topk_scores_TK.to(sum_dtype)
-    # Eager uses one sum kernel; compiled unrolls over K to avoid a [T, K, D] HBM copy.
-    if not torch.compiler.is_compiling():
-        return (rows_TKD * scores_TK.unsqueeze(-1)).sum(dim=1).to(output_dtype)
 
+    # Unrolled over K: sum(dim=1) would make the kernel write a [T, K, D] copy to GPU memory.
     out_TD = rows_TKD[:, 0].to(sum_dtype) * scores_TK[:, 0:1]
     for k in range(1, top_k):
         out_TD = out_TD + rows_TKD[:, k].to(sum_dtype) * scores_TK[:, k : k + 1]
@@ -232,14 +212,14 @@ def _gather_weighted_sum(
 
 
 @_MOE_DISPATCH_COMBINE_COMPILE
-def _gather_weighted_sum_backward(
+def _combine_gather_sum_backward(
     grad_out_TD: torch.Tensor,
     routed_output_ND: torch.Tensor,
     topk_scores_TK: torch.Tensor,
     row_of_route_N: torch.Tensor,
     route_indices_experts_sorted_N: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute gradients of ``_gather_weighted_sum`` w.r.t. expert outputs and scores.
+    """Compute gradients of ``_combine_gather_sum_forward`` w.r.t. expert outputs and scores.
 
     grad_routed[n] = grad_out[token[n]] * score_sorted[n]
     grad_score_sorted[n] = <routed_output[n], grad_out[token[n]]> in FP32, then unsorted.
@@ -248,16 +228,16 @@ def _gather_weighted_sum_backward(
     torch._dynamo.mark_static(grad_out_TD, -1)
     torch._dynamo.mark_static(routed_output_ND, -1)
     top_k = topk_scores_TK.shape[1]
-    sum_dtype = torch.promote_types(
-        torch.promote_types(routed_output_ND.dtype, topk_scores_TK.dtype),
-        torch.promote_types(grad_out_TD.dtype, torch.float32),
-    )
+    sum_dtype = torch.promote_types(routed_output_ND.dtype, torch.float32)
+
     token_indices_N = route_indices_experts_sorted_N // top_k
     scores_sorted_N = topk_scores_TK.reshape(-1)[route_indices_experts_sorted_N].to(
         sum_dtype
     )
     grad_out_ND = grad_out_TD[token_indices_N].to(sum_dtype)
+
     grad_routed_ND = (grad_out_ND * scores_sorted_N[:, None]).to(routed_output_ND.dtype)
+
     grad_scores_sorted_N = (routed_output_ND.to(sum_dtype) * grad_out_ND).sum(-1)
     grad_scores_TK = grad_scores_sorted_N[row_of_route_N].view(topk_scores_TK.shape)
     return grad_routed_ND, grad_scores_TK.to(topk_scores_TK.dtype)
@@ -280,7 +260,7 @@ class _DispatchGather(torch.autograd.Function):
         ctx.top_k = top_k
         return x_TD[token_indices_N]
 
-    # First-order grads have requires_grad=False; double backward raises.
+    # Raise on double backward (create_graph=True), which training never uses.
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_routed_ND: torch.Tensor):  # pyrefly: ignore[bad-override]
@@ -296,7 +276,7 @@ class _DispatchGather(torch.autograd.Function):
 
 @spmd.register_local_autograd_function
 class _CombineGatherSum(torch.autograd.Function):
-    """``_gather_weighted_sum`` with a gather-based backward avoiding ``[T, K, D]`` HBM copies."""
+    """``_combine_gather_sum_forward`` with a gather-based backward avoiding ``[T, K, D]`` GPU-memory copies."""
 
     @staticmethod
     def forward(  # pyrefly: ignore[bad-override]
@@ -313,14 +293,14 @@ class _CombineGatherSum(torch.autograd.Function):
             row_of_route_N,
             route_indices_experts_sorted_N,
         )
-        return _gather_weighted_sum(
+        return _combine_gather_sum_forward(
             routed_output_ND=routed_output_ND,
             row_of_route_N=row_of_route_N,
             topk_scores_TK=topk_scores_TK,
             output_dtype=output_dtype,
         )
 
-    # First-order grads have requires_grad=False; double backward raises.
+    # Raise on double backward (create_graph=True), which training never uses.
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out_TD: torch.Tensor):  # pyrefly: ignore[bad-override]
@@ -330,7 +310,7 @@ class _CombineGatherSum(torch.autograd.Function):
             row_of_route_N,
             route_indices_experts_sorted_N,
         ) = ctx.saved_tensors
-        grad_routed_ND, grad_scores_TK = _gather_weighted_sum_backward(
+        grad_routed_ND, grad_scores_TK = _combine_gather_sum_backward(
             grad_out_TD=grad_out_TD.contiguous(),
             routed_output_ND=routed_output_ND,
             topk_scores_TK=topk_scores_TK,
@@ -359,13 +339,15 @@ def _weighted_gather_sum(
             .sum(dim=1)
             .to(output_dtype)
         )
+
     if not torch.is_grad_enabled():
-        return _gather_weighted_sum(
+        return _combine_gather_sum_forward(
             routed_output_ND=routed_output_ND,
             row_of_route_N=row_of_route_N,
             topk_scores_TK=topk_scores_TK,
             output_dtype=output_dtype,
         )
+
     return _CombineGatherSum.apply(
         routed_output_ND,
         topk_scores_TK,
@@ -382,9 +364,8 @@ class LocalDispatchMetadata:
     topk_scores_TK: torch.Tensor  # noqa: N815
     # row_of_route_N[r] is the expert-sorted row for route r.
     row_of_route_N: torch.Tensor  # noqa: N815
-    # route_indices_experts_sorted_N[n] is the flat route at expert-sorted row n
-    # when the moe_dispatch_combine region is compiled, or an empty tensor when
-    # running eager (which routes dispatch/combine through the eager path).
+    # route_indices_experts_sorted_N[n] is the flat route at expert-sorted row n.
+    # Empty in eager: dispatch and combine then take their eager paths.
     route_indices_experts_sorted_N: torch.Tensor  # noqa: N815
 
 
@@ -432,7 +413,7 @@ class LocalTokenDispatcher(Module):
         x_TD: torch.Tensor,
         topk_expert_ids_TK: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Group tokens by expert and return the inverse sort (plus sort when compiled)."""
+        """Return x_TD's rows in expert order, with the two index tensors of `LocalDispatchMetadata`."""
         if not torch.is_grad_enabled():
             return _sort_routes_and_gather(
                 x_TD,
@@ -448,6 +429,7 @@ class LocalTokenDispatcher(Module):
             topk_expert_ids_TK,
             self._expert_ids_sort_dtype,
         )
+
         if route_indices_experts_sorted_N.numel() == 0:
             routed_input_ND = x_TD[token_indices_N]
         else:
@@ -457,6 +439,7 @@ class LocalTokenDispatcher(Module):
                 row_of_route_N,
                 self.top_k,
             )
+
         return routed_input_ND, row_of_route_N, route_indices_experts_sorted_N
 
     def dispatch(

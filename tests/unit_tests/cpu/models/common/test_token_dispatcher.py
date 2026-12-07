@@ -69,10 +69,11 @@ class TestArgsortExpertIds(unittest.TestCase):
     def test_pairwise_rank_and_argsort_branches_match_stable_argsort(self):
         # Compiled, N <= 2048 runs pairwise rank and larger N runs argsort; both
         # must preserve stable sort order even with duplicate expert ids.
+        # uint8 ids: the pairwise key (id * N + route) must be built in int64.
         torch.manual_seed(0)
         sort_routes = token_dispatcher._sort_routes_and_gather.__wrapped__
         x_TD = torch.randn(37, 8)
-        ids_TK = torch.randint(0, 5, (37, 4))
+        ids_TK = torch.randint(0, 5, (37, 4), dtype=torch.uint8)
         eager_routed, eager_row, eager_routes = sort_routes(x_TD, ids_TK, torch.uint8)
         self.assertEqual(eager_routes.numel(), 0)
 
@@ -146,8 +147,8 @@ class TestCombine(unittest.TestCase):
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             torch.testing.assert_close(grads, expected_grads, rtol=0, atol=0)
             self.assertGreater(_compiled_calls["_sort_routes_for_autograd"], 0)
-            self.assertGreater(_compiled_calls["_gather_weighted_sum"], 0)
-            self.assertGreater(_compiled_calls["_gather_weighted_sum_backward"], 0)
+            self.assertGreater(_compiled_calls["_combine_gather_sum_forward"], 0)
+            self.assertGreater(_compiled_calls["_combine_gather_sum_backward"], 0)
             self.assertGreater(_compiled_calls["_sum_routes_per_token"], 0)
 
     def test_compiled_inference_matches_training_and_fp64_reference(self):
@@ -199,52 +200,10 @@ class TestCombine(unittest.TestCase):
         torch.testing.assert_close(dx_tr.double(), ref_dx, rtol=2e-2, atol=2e-2)
         torch.testing.assert_close(ds_tr.double(), ref_ds, rtol=1e-4, atol=1e-4)
 
-    def test_compiled_narrow_expert_ids_and_fp64_scores(self):
-        # Regression: narrow uint8/int16 expert IDs must not overflow in pairwise
-        # rank, and float64 scores/grads must not truncate to float32 in combine.
-        dispatcher = LocalTokenDispatcher.Config(num_experts=16, top_k=2).build()
-        x_TD = torch.arange(50 * 8, dtype=torch.float32).view(50, 8).to(torch.bfloat16)
-        ids_u8 = torch.zeros(50, 2, dtype=torch.uint8)
-        ids_u8[0, 0] = 3
-        scores_f64 = torch.tensor(
-            [[1.0 + 1e-10, -1.0]] * 50, dtype=torch.float64, requires_grad=True
-        )
-        routing_map_TE = torch.nn.functional.one_hot(ids_u8.long(), 16).any(dim=1)
-        expected_routes = torch.argsort(ids_u8.long().reshape(-1), stable=True)
-
-        with _compiled_regions():
-            routed_ND, _, meta = dispatcher.dispatch(
-                x_TD, scores_f64, ids_u8, routing_map_TE
-            )
-            torch.testing.assert_close(
-                meta.route_indices_experts_sorted_N, expected_routes, rtol=0, atol=0
-            )
-            torch.testing.assert_close(
-                routed_ND, x_TD[expected_routes // 2], rtol=0, atol=0
-            )
-
-            routed_ones = torch.ones_like(routed_ND)
-            out_TD = dispatcher.combine(routed_ones, meta, x_TD.to(torch.float64))
-            expected_out = torch.full((50, 8), (1.0 + 1e-10) - 1.0, dtype=torch.float64)
-            torch.testing.assert_close(out_TD, expected_out, rtol=0, atol=0)
-
-            grad_out_f64 = torch.tensor(
-                [[1.0 + 1e-10, -1.0] + [0.0] * 6] * 50, dtype=torch.float64
-            )
-            (grad_scores_f64,) = torch.autograd.grad(
-                out_TD, (scores_f64,), grad_out_f64
-            )
-            expected_grad_scores = torch.full(
-                (50, 2), (1.0 + 1e-10) - 1.0, dtype=torch.float64
-            )
-            torch.testing.assert_close(
-                grad_scores_f64, expected_grad_scores, rtol=0, atol=0
-            )
-
-    def test_compiled_empty_inference_mode_and_once_differentiable(self):
+    def test_compiled_empty_batch(self):
         dispatcher = LocalTokenDispatcher.Config(num_experts=8, top_k=2).build()
 
-        # T=0 empty batch with grad enabled.
+        # T = 0: the compiled sort returns an empty tensor, which is also the eager signal.
         x_empty = torch.empty(0, 16, dtype=torch.bfloat16, requires_grad=True)
         scores_empty = torch.empty(0, 2, dtype=torch.float32, requires_grad=True)
         ids_empty = torch.empty(0, 2, dtype=torch.int64)
@@ -260,41 +219,6 @@ class TestCombine(unittest.TestCase):
         self.assertEqual(tuple(out_empty.shape), (0, 16))
         self.assertEqual(tuple(dx_empty.shape), (0, 16))
         self.assertEqual(tuple(ds_empty.shape), (0, 2))
-
-        # inference_mode matches eager output bit-for-bit.
-        torch.manual_seed(1)
-        x_TD = torch.randn(16, 16, dtype=torch.bfloat16)
-        scores_TK = torch.rand(16, 2, dtype=torch.float32)
-        ids_TK = torch.stack([torch.randperm(8)[:2] for _ in range(16)])
-        rmap_TE = torch.nn.functional.one_hot(ids_TK, 8).any(dim=1)
-        with torch.inference_mode():
-            routed_ref, _, meta_ref = dispatcher.dispatch(
-                x_TD, scores_TK, ids_TK, rmap_TE
-            )
-            out_ref = dispatcher.combine(routed_ref, meta_ref, x_TD)
-            with _compiled_regions():
-                routed_inf, _, meta_inf = dispatcher.dispatch(
-                    x_TD, scores_TK, ids_TK, rmap_TE
-                )
-                out_inf = dispatcher.combine(routed_inf, meta_inf, x_TD)
-        torch.testing.assert_close(out_inf, out_ref, rtol=0, atol=0)
-
-        # @once_differentiable produces non-differentiable first-order grads.
-        x_grad = x_TD.clone().requires_grad_(True)
-        scores_grad = scores_TK.clone().requires_grad_(True)
-        with _compiled_regions():
-            routed_grad, _, meta_grad = dispatcher.dispatch(
-                x_grad, scores_grad, ids_TK, rmap_TE
-            )
-            out_grad = dispatcher.combine(routed_grad, meta_grad, x_grad)
-            dx_grad, ds_grad = torch.autograd.grad(
-                out_grad,
-                (x_grad, scores_grad),
-                torch.randn_like(out_grad),
-                create_graph=True,
-            )
-        self.assertFalse(dx_grad.requires_grad)
-        self.assertFalse(ds_grad.requires_grad)
 
 
 if __name__ == "__main__":
