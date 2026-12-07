@@ -73,15 +73,11 @@ class DeepSeekV3Router(TokenChoiceTopKRouter):
         expert_bias_E: torch.Tensor | None = None,
         **router_kwargs,
     ) -> torch.Tensor:
-        if self.num_expert_groups is None:
+        if self.num_expert_groups is None or self.num_limited_groups is None:
             return super()._select_experts(
                 scores_TE,
                 expert_bias_E,
                 **router_kwargs,
-            )
-        if self.num_limited_groups is None:
-            raise ValueError(
-                "num_limited_groups must be set when num_expert_groups is set"
             )
         num_experts_per_group = self.num_experts // self.num_expert_groups
         scores_for_choice_TE = (
