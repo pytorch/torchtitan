@@ -142,9 +142,7 @@ def _connected_reader(url: bytes) -> Any:
     global _reader
     with _transports_lock:
         if _reader is None:
-            # A reader progresses its reads by polling them in wait_all; an idle NIXL progress
-            # thread would spin a core per trainer rank.
-            _reader = (new_transport("nixl", enable_prog_thread=False), set())
+            _reader = (new_transport("nixl"), set())
         transport, urls = _reader
         # Reads require a connected peer; connect() also reloads the owner's metadata, so once per owner.
         if url not in urls:
