@@ -177,6 +177,7 @@ def _chunk_gdn_gradients(
             cu_seqlens=cu_seqlens,
             scale=inputs[0].shape[-1] ** -0.5,
             impl="fused",
+            kernel_options=chunk_kernel_options(normalized_q_BTHK),
         )
         grad_q, grad_k, grad_v, grad_g, grad_beta = torch.autograd.grad(
             output_BTHV, inputs, grad_output
@@ -481,8 +482,7 @@ class InnerGDN(InnerAttention):
             cu_seqlens=convolution_offsets,
             routing=routing,
         ).reshape(num_tokens, -1, value_head_dim)
-        g_TH = -torch.exp(A_log_H.float()) * F.softplus(a_TH.float() + dt_bias_H)
-        beta_TH = torch.sigmoid(b_TH)
+        g_TH, beta_TH = self._compute_gdn_gates(a_TH, b_TH, A_log_H, dt_bias_H)
         return self.gdn_core(
             xq_THK,
             xk_THK,
@@ -492,6 +492,24 @@ class InnerGDN(InnerAttention):
             cu_seqlens=cu_seqlens if use_varlen_kernels else None,
             routing=routing,
         )
+
+    # combo_kernels packs the independent decay-gate and beta-sigmoid kernels into one launch.
+    @staticmethod
+    @local_compile(
+        "gdn_gate",
+        batch_invariant=True,
+        options={"combo_kernels": True},
+    )
+    def _compute_gdn_gates(
+        a_TH: torch.Tensor,
+        b_TH: torch.Tensor,
+        A_log_H: torch.Tensor,
+        dt_bias_H: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fuse the decay ``g_TH`` and the update gate ``beta_TH``."""
+        g_TH = -torch.exp(A_log_H.float()) * F.softplus(a_TH.float() + dt_bias_H)
+        beta_TH = torch.sigmoid(b_TH)
+        return g_TH, beta_TH
 
     def short_convolution(
         self,

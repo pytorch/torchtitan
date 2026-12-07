@@ -49,7 +49,16 @@ from .embedding import document_starts
 
 
 class SplitLinear(Linear):
-    """Keep projection and gate parameters separate, with grouped output order."""
+    """Keep projection and gate parameters separate, with grouped output order.
+
+    ``forward`` returns one fused ``Linear``'s layout, interleaved per group.
+    With 2 groups::
+
+        projection [p0 | p1]    gates [g0 | g1]    forward [p0 g0 | p1 g1]
+
+    The interleave is a ``torch.cat`` copy. A caller that uses the parts
+    separately calls ``projection`` and ``gates`` directly.
+    """
 
     @dataclass(kw_only=True, slots=True)
     class Config(Linear.Config):
@@ -319,7 +328,7 @@ class QSAIndexer(Module):
 
     def _rotate(self, x_THK: torch.Tensor, positions_T: torch.Tensor) -> torch.Tensor:
         rotary_THR = x_THK[..., : self.rotary_dim]
-        rotary_THR, _ = self.rope(rotary_THR, rotary_THR, positions_T)
+        rotary_THR = cast(torch.Tensor, self.rope(rotary_THR, None, positions_T))
         return torch.cat((rotary_THR, x_THK[..., self.rotary_dim :]), -1)
 
     def forward(
@@ -344,7 +353,16 @@ class QSAIndexer(Module):
             metadata.tail_indices_TR,
         )
         num_blocks = block_indices_GR.shape[0]
-        pooled_GK = raw_key_TK[block_indices_GR].float().mean(1).to(raw_key_TK.dtype)
+
+        # Equivalent to raw_key_TK[block_indices_GR], but backward is faster.
+        # Inactive block slots all repeat one token; F.embedding's backward sums
+        # those repeats in parallel (~35x faster at 80% padding, T=16k, GB300).
+        pooled_GK = (
+            F.embedding(block_indices_GR, raw_key_TK)
+            .float()
+            .mean(1)
+            .to(raw_key_TK.dtype)
+        )
         key_GK = self._rotate(
             self.k_layernorm(pooled_GK).unsqueeze(1), positions[block_indices_GR[:, 0]]
         ).squeeze(1)
@@ -480,6 +498,7 @@ class QSAIndexerLoss(AuxLoss):
         pass
 
     @staticmethod
+    @local_compile("indexer_loss", batch_invariant=False)
     def block_kl(scores_QB: torch.Tensor, teacher_QB: torch.Tensor) -> torch.Tensor:
         # -inf marks unused slots; a NaN score propagates instead of dropping out.
         valid_QB = scores_QB != -torch.inf
@@ -688,22 +707,43 @@ class QSAAttention(Qwen35Attention):
             ):
                 raise ValueError("Flash-Next QSA requires compress_ratio=4")
 
+            if not (
+                isinstance(self.wq, SplitLinear.Config)
+                and self.wq.num_groups == self.n_heads
+                and self.wq.projection.out_features == self.n_heads * self.head_dim
+                and self.wq.gates.out_features == self.n_heads * self.head_dim
+            ):
+                raise ValueError(
+                    "Flash-Next QSA requires a SplitLinear wq with one [query | gate] "
+                    f"group per head, got {self.wq}"
+                )
+
         def flops(self, positions: torch.Tensor) -> int:
             from torchtitan.models.common.flops import quadratic_attention_flops
 
             # A causal query at document position p can see p + 1 keys.
             num_keys = positions + 1
             num_compressed_keys = num_keys // self.indexer.compress_ratio
-            return quadratic_attention_flops(
+            attention_flops = quadratic_attention_flops(
                 num_heads=self.n_heads,
                 qk_head_dim=self.head_dim,
                 v_head_dim=self.head_dim,
                 num_keys=num_keys.clamp(
                     max=self.indexer.token_budget + self.indexer.compress_ratio - 1
                 ),
-            ) + 6 * self.indexer.num_heads * self.indexer.head_dim * int(
-                num_compressed_keys.sum()
             )
+
+            # Scoring every compressed key runs without grad: forward only.
+            index_dim = self.indexer.num_heads * self.indexer.head_dim
+            indexer_flops = 2 * index_dim * int(num_compressed_keys.sum())
+            # The indexer loss recomputes the selected scores with grad. The
+            # forward repeats the scoring pass, so only the backward is new work.
+            if self.inner_attention.indexer_loss is not None:
+                num_selected_keys = num_compressed_keys.clamp(
+                    max=self.indexer.token_budget // self.indexer.compress_ratio
+                )
+                indexer_flops += 4 * index_dim * int(num_selected_keys.sum())
+            return attention_flops + indexer_flops
 
     def __init__(self, config: Config):
         super().__init__(config)
@@ -733,10 +773,9 @@ class QSAAttention(Qwen35Attention):
                 positions=positions,
                 metadata=attention_metadata,
             )
-        query_gate_THC = local_head_split(
-            self.wq(x_TD), self.head_dim * 2, cp_shard_dim=0
-        )
-        query_THK, gate_THV = query_gate_THC.chunk(2, -1)
+        wq = cast(SplitLinear, self.wq)
+        query_THK = local_head_split(wq.projection(x_TD), self.head_dim, cp_shard_dim=0)
+        gate_THV = local_head_split(wq.gates(x_TD), self.head_dim, cp_shard_dim=0)
         key_THK = local_head_split(self.wk(x_TD), self.head_dim, cp_shard_dim=0)
         value_THV = local_head_split(self.wv(x_TD), self.head_dim, cp_shard_dim=0)
         remat.recompute_needs_tensor(query_THK, key_THK)
@@ -757,5 +796,5 @@ class QSAAttention(Qwen35Attention):
             aux_loss_denominator=aux_loss_denominator,
         )
         remat.recompute_needs_tensor(output_THV, gate_THV)
-        output_TD = (output_THV * gate_THV.sigmoid()).flatten(-2)
+        output_TD = self._apply_output_gate(output_THV, gate_THV)
         return self.wo(output_TD)

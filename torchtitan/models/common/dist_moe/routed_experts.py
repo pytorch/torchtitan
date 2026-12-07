@@ -13,7 +13,6 @@ for model dimension.
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -29,13 +28,22 @@ from . import _dist_moe as dist_moe
 from .runtime import DistMoeRuntime
 
 
+# Parameters each Dist-MoE activation requires; every other one must be None.
+_ACTIVATION_PARAMETERS: dict[str, frozenset[str]] = {
+    "swiglu": frozenset(),
+    "swiglu_clamped": frozenset({"swiglu_alpha", "swiglu_limit"}),
+    "situ_glu": frozenset({"situ_glu_gate_beta", "situ_glu_up_beta"}),
+}
+
+
 class DistMoeRoutedExperts(Module):
     """BF16 routed experts executed by the standalone Dist-MoE backend.
 
     W13 and W2 remain ordinary TorchTitan modules so parameter, FSDP,
     optimizer, and checkpoint ownership does not change. Their module
     ``forward`` methods are not called: Dist-MoE consumes the weights directly
-    and owns dispatch, SwiGLU, expert GEMMs, and combine.
+    and owns dispatch, the configured gated activation, expert GEMMs, and
+    combine.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -46,8 +54,9 @@ class DistMoeRoutedExperts(Module):
             w13: Grouped gate/up projection with stored shape ``(E, 2, F, D)``.
             w2: Grouped down projection with stored shape ``(E, D, F)``.
             top_k: Number of experts selected for each local input token.
-            output_postprocess: Optional module translated into the annex's
-                typed or eager post-expert processing policy.
+            output_postprocess: Optional module that Dist-MoE calls on each
+                route's expert output, before score weighting and top-k
+                reduction.
             inplace_wgrad_accum: Whether Dist-MoE writes W13/W2 gradients
                 directly into existing standard ``parameter.grad`` buffers.
                 This is enabled by default and remains visible to graph tracing.
@@ -59,6 +68,10 @@ class DistMoeRoutedExperts(Module):
                 SwiGLU; otherwise ``None``.
             swiglu_limit: Gate and up-projection bound when ``activation`` is
                 clamped SwiGLU; otherwise ``None``.
+            situ_glu_gate_beta: Tanh bound for the gate input when
+                ``activation`` is SiTU-GLU; otherwise ``None``.
+            situ_glu_up_beta: Tanh bound for the up input when ``activation``
+                is SiTU-GLU; otherwise ``None``.
         """
 
         w13: GroupedLinear.Config
@@ -67,9 +80,11 @@ class DistMoeRoutedExperts(Module):
         output_postprocess: Module.Config | None = None
         inplace_wgrad_accum: bool = True
         bf16_grouped_gemm_preset: dist_moe.Bf16GroupedGemmPreset | None = None
-        activation: Literal["swiglu", "swiglu_clamped"] = "swiglu"
+        activation: Literal["swiglu", "swiglu_clamped", "situ_glu"] = "swiglu"
         swiglu_alpha: float | None = None
         swiglu_limit: float | None = None
+        situ_glu_gate_beta: float | None = None
+        situ_glu_up_beta: float | None = None
 
         def __post_init__(self) -> None:
             """Validate expert dimensions consumed by the annex kernels."""
@@ -85,22 +100,18 @@ class DistMoeRoutedExperts(Module):
                 raise ValueError("w2 must contain one down projection")
             if self.top_k <= 0:
                 raise ValueError("top_k must be positive")
-            if self.activation == "swiglu":
-                if self.swiglu_alpha is not None or self.swiglu_limit is not None:
-                    raise ValueError("plain SwiGLU must not define clamp parameters")
-            elif self.activation == "swiglu_clamped":
-                if self.swiglu_alpha is None or self.swiglu_limit is None:
-                    raise ValueError("clamped SwiGLU requires alpha and limit")
-            else:
-                raise ValueError(f"unsupported activation {self.activation!r}")
-            postprocess_config = self.output_postprocess
-            owner = None if postprocess_config is None else postprocess_config._owner
-            if postprocess_config is not None and not callable(
-                getattr(owner, "to_dist_moe_postprocess", None)
-            ):
-                raise TypeError(
-                    f"{type(postprocess_config).__qualname__} cannot execute "
-                    "inside Dist-MoE"
+            required = _ACTIVATION_PARAMETERS.get(self.activation)
+            if required is None:
+                raise ValueError(f"unsupported Dist-MoE activation {self.activation!r}")
+            given = {
+                name
+                for name in frozenset().union(*_ACTIVATION_PARAMETERS.values())
+                if getattr(self, name) is not None
+            }
+            if given != required:
+                raise ValueError(
+                    f"activation={self.activation!r} requires exactly "
+                    f"{sorted(required)}; got {sorted(given)}"
                 )
 
     def __init__(self, config: Config):
@@ -122,6 +133,8 @@ class DistMoeRoutedExperts(Module):
         self.activation = config.activation
         self.swiglu_alpha = config.swiglu_alpha
         self.swiglu_limit = config.swiglu_limit
+        self.situ_glu_gate_beta = config.situ_glu_gate_beta
+        self.situ_glu_up_beta = config.situ_glu_up_beta
         self._runtime: DistMoeRuntime | None = None
 
     def _init_self_buffers(self, *, buffer_device: torch.device | None = None) -> None:
@@ -139,29 +152,6 @@ class DistMoeRoutedExperts(Module):
         w2_EDF = self.w2.weight
         w13_EFD = w13_E2FD.flatten(1, 2)
         return w13_EFD, w2_EDF
-
-    def _output_postprocess(
-        self,
-    ) -> dist_moe.RMSNormPostprocess | Callable[[torch.Tensor], torch.Tensor] | None:
-        """Bind the current TorchTitan postprocess parameters to the annex."""
-        module = self.output_postprocess
-        if module is None:
-            return None
-        factory = getattr(module, "to_dist_moe_postprocess", None)
-        if not callable(factory):
-            raise TypeError(
-                f"{type(module).__qualname__} cannot execute inside Dist-MoE"
-            )
-        postprocess = factory()
-        if not (
-            isinstance(postprocess, dist_moe.RMSNormPostprocess)
-            or callable(postprocess)
-        ):
-            raise TypeError(
-                "to_dist_moe_postprocess() must return an RMSNormPostprocess "
-                "or callable"
-            )
-        return postprocess
 
     def forward(
         self,
@@ -213,16 +203,15 @@ class DistMoeRoutedExperts(Module):
                 topk_expert_ids_TK, (0, 0, 0, num_padded_tokens), value=-1
             )
         w13_operand, w2_operand = self._weight_operands()
-        postprocess = self._output_postprocess()
         execution_options = dist_moe.ExecutionOptions(
             inplace_wgrad_accum=self.inplace_wgrad_accum,
-            experts_output_postprocess=postprocess,
+            experts_output_postprocess=self.output_postprocess,
             # -1 routes come from the padding mask (rows inside the call) and
             # from the pad above (rows appended up to the call size). A Python
             # callback otherwise reads unspecified storage in those rows, and
             # their stale values can reach its gradients.
             zero_out_padded_callback_inputs=(
-                callable(postprocess)
+                self.output_postprocess is not None
                 and (padding_mask_T is not None or num_padded_tokens > 0)
             ),
         )

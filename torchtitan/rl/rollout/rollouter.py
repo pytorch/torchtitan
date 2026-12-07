@@ -22,6 +22,7 @@ from torchtitan.components.renderer import RendererConfig
 
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.config import Configurable
+from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.advantage import AdvantageEstimator
 from torchtitan.rl.rollout.data import RLDataset, RolloutDataLoader
 from torchtitan.rl.rollout.message_env import MessageEnv
@@ -37,6 +38,7 @@ from torchtitan.rl.rollout.types import (
     RolloutTurn,
     RolloutTurnID,
 )
+from torchtitan.tools.garbage_collector import GarbageCollector
 
 if TYPE_CHECKING:
     from renderers import Renderer
@@ -44,14 +46,10 @@ if TYPE_CHECKING:
     from torchtitan.rl.actors.system import ActorSystem
 
     # Type-only: importing the generator module here would pull in vLLM at import time.
-    from torchtitan.rl.generator.types import SamplingConfig
+    from torchtitan.rl.generator.types import RequestSampling
 
 
 logger = logging.getLogger(__name__)
-
-# How long `Rollouter.close` waits for in-flight `run_group` calls before stopping their workers anyway.
-# Drains took under 0.3 s once the generators closed; 30 s only covers a group stuck in a slow env step.
-_RUN_GROUP_DRAIN_TIMEOUT_S = 30.0
 
 
 class Rollouter(Configurable):
@@ -116,17 +114,31 @@ class Rollouter(Configurable):
         rounded up: 300 training rollouts in flight / 128 per worker -> 3 workers. Not a cap: validation
         rollouts come on top, and groups can land unevenly."""
 
-        # TODO: at 128 rollouts per worker, renders and parses (`TokenEnv`) may queue on these threads.
-        #   Measure that wait, then size the pool from it.
-        num_threads_per_worker: int = 4
-        """Size of each worker process's default thread pool executor, i.e. the pool
-        behind every `asyncio.to_thread` call in that process."""
+        rollouts_per_thread: int = 4
+        """Rollouts per thread in each worker's `asyncio.to_thread` pool. Threads = rollouts_per_worker /
+        rollouts_per_thread, rounded up: 128 / 4 -> 32, 7 / 4 -> 2, 2 / 4 -> 1. Lower it when rollouts
+        block threads, e.g. 1 for one blocking call per rollout."""
+
+        run_group_drain_timeout_s: float = 30.0
+        """How long `close` waits for in-flight `run_group` calls before it closes their workers
+        anyway. The generators close first, so a group waiting on a model call ends at once. The
+        limit is for a group stuck in a slow env step. Not tuned."""
+
+        worker_close_timeout_s: float = 60.0
+        """How long `close` waits for the workers' own `close`, all workers together. A worker's
+        `close` stops what it still runs, e.g. its episodes' sandboxes. Past the limit, the workers
+        stop anyway, and what they still ran is left behind. Not tuned."""
 
         def __post_init__(self) -> None:
-            if self.num_threads_per_worker < 1:
+            if self.rollouts_per_thread < 1:
                 raise ValueError(
-                    "num_threads_per_worker must be at least 1, got "
-                    f"{self.num_threads_per_worker}"
+                    f"rollouts_per_thread must be at least 1, got {self.rollouts_per_thread}"
+                )
+
+            if self.run_group_drain_timeout_s <= 0 or self.worker_close_timeout_s <= 0:
+                raise ValueError(
+                    "run_group_drain_timeout_s and worker_close_timeout_s must be positive, got "
+                    f"{self.run_group_drain_timeout_s} and {self.worker_close_timeout_s}"
                 )
 
     def __init__(self, config: Config, *, max_rollouts_in_flight: int) -> None:
@@ -172,10 +184,6 @@ class Rollouter(Configurable):
         renderer_config: RendererConfig,
         hf_assets_path: str,
         vision_processor_config: VisionProcessor.Config | None = None,
-        # Constructor args of each rollout worker known only at setup, e.g. a server address.
-        # TODO: VerifiersRollouter is the only user. Once its env runs in the rollout worker, remove
-        # this, `spawn_rollout_workers(**kwargs)` and `RolloutWorkerActor(worker_kwargs=...)`.
-        worker_kwargs: dict[str, Any] | None = None,
     ) -> None:
         """Spawn one rollout worker per `rollouts_per_worker` training rollouts in flight, rounded up,
         and initialize them."""
@@ -196,8 +204,9 @@ class Rollouter(Configurable):
         self._worker_actors = await actor_system.spawn_rollout_workers(
             self._config.worker,
             num_workers=num_workers,
-            num_threads=self._config.num_threads_per_worker,
-            **(worker_kwargs or {}),
+            num_threads=math.ceil(
+                self._config.rollouts_per_worker / self._config.rollouts_per_thread
+            ),
         )
         await self._worker_actors.setup_async.call(
             tokenizer_config=tokenizer_config,
@@ -207,22 +216,28 @@ class Rollouter(Configurable):
         )
 
     async def close(self) -> None:
-        """Wait for in-flight `run_group` calls, then stop the rollout worker pool.
+        """Wait for in-flight `run_group` calls, close each worker, then stop the worker pool.
 
         Close the generators first, so pending `generate_fn` calls fail fast:
 
-            generators closed -> generate_fn raises -> run_group returns -> stop_rollout_workers()
-            run_group still running after _RUN_GROUP_DRAIN_TIMEOUT_S       -> stop_rollout_workers()
+            generators closed -> generate_fn raises -> run_group returns -> workers' close -> stop_rollout_workers()
+            run_group still running after run_group_drain_timeout_s        -> workers' close -> stop_rollout_workers()
+            workers' close still running after worker_close_timeout_s                         -> stop_rollout_workers()
 
         Why wait: so each in-flight `run_group` ends on its own (closing its envs and releasing its
         sessions) instead of being cut off when its worker stops.
         """
         actor_system = self._actor_system
+        workers = self._worker_actors
         self._worker_actors = None
         self._actor_system = None
+
+        # ======== Drain the groups ========
         calls = tuple(self._inflight_run_group_calls)
         if calls:
-            _, pending = await asyncio.wait(calls, timeout=_RUN_GROUP_DRAIN_TIMEOUT_S)
+            _, pending = await asyncio.wait(
+                calls, timeout=self._config.run_group_drain_timeout_s
+            )
             if pending:
                 logger.warning(
                     "Stopping rollout workers with %d run_group calls still running",
@@ -231,7 +246,25 @@ class Rollouter(Configurable):
                 for call in pending:
                     call.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
-        if actor_system is not None:
+
+        if actor_system is None:
+            return
+
+        # ======== Close the workers, then stop them ========
+        try:
+            # `workers` is None if spawning failed: there is nothing to `close`. The `finally`
+            # below still stops the pool.
+            if workers is not None:
+                # Each worker stops what it still runs, e.g. its episodes' sandboxes.
+                await asyncio.wait_for(
+                    workers.close.call(), timeout=self._config.worker_close_timeout_s
+                )
+        except TimeoutError:
+            logger.warning(
+                "Rollout workers still closing after %.0f s; stopping them anyway",
+                self._config.worker_close_timeout_s,
+            )
+        finally:
             await actor_system.stop_rollout_workers()
 
     async def sync_log_step(self, step: int) -> None:
@@ -247,14 +280,14 @@ class Rollouter(Configurable):
         sample: object,
         group_id: int,
         group_size: int,
-        sampling: SamplingConfig,
+        sampling: RequestSampling,
     ) -> RolloutGroup:
         """Send one prompt group to a rollout worker and return its scored group.
 
         Args:
             generate_fn: Async callable that returns a Completion given a prompt.
-            release_session_fn: Async callable each rollout calls after its last turn, to
-                release resources associated to that session. E.g. generator's kv-cache.
+            release_session_fn: Async callable called once per routing session, after its last
+                call, to release resources associated to that session. E.g. generator's kv-cache.
             sample: Dataset sample shared by the group.
             group_id: Stable group id; siblings share it for advantage centering.
             group_size: Number of sibling rollouts.
@@ -346,6 +379,9 @@ class BaseRolloutWorker(Configurable, ABC):
     def __init__(self, config: Config) -> None:
         self.rubric: Rubric = config.rubric.build()
         self.advantage_estimator: AdvantageEstimator = config.advantage.build()
+        # Created in start_process_metrics, so setup isn't counted as lag.
+        self._event_loop_lag: m.EventLoopLag
+        self._thread_pool_lag: m.ThreadPoolLag
 
     async def setup_async(
         self,
@@ -355,7 +391,65 @@ class BaseRolloutWorker(Configurable, ABC):
         hf_assets_path: str,
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
-        """Called once in the worker process after it is spawned."""
+        """Called once in the worker process after it is spawned:
+        1. build the renderer,
+        2. freeze the setup objects,
+        3. start this process's metrics.
+        A subclass that overrides it calls `super().setup_async(...)` last, or ends with steps 2 and 3 itself.
+
+        ``vision_processor_config``: `Controller.Config.vision_processor`, for a renderer that
+        reads image files; None for text prompts.
+        """
+        tokenizer = tokenizer_config.build(tokenizer_path=hf_assets_path)
+        vision_processor = (
+            vision_processor_config.build()
+            if vision_processor_config is not None
+            else None
+        )
+        self._renderer: Renderer = renderer_config.build(
+            tokenizer=tokenizer, vision_processor=vision_processor
+        )
+
+        # Setup objects live until exit: freeze them, so later full GCs skip them.
+        GarbageCollector.freeze(
+            "Full GC before freezing the rollout worker's setup objects"
+        )
+
+        # Start measuring after setup and the freeze: both hold the loop.
+        self.start_process_metrics()
+
+    def start_process_metrics(self) -> None:
+        """Start measuring this process's event-loop lag and thread-pool lag."""
+        self._event_loop_lag = m.EventLoopLag("rollout_worker")
+        self._thread_pool_lag = m.ThreadPoolLag("rollout_worker")
+
+    def flush_process_metrics(self, group_id: int) -> list[m.Metric]:
+        """Return this process's lag since the previous training group and its RAM (now and peak),
+        then reset the lag trackers.
+
+            training group (group_id >= 0)    gets the metrics
+            validation group (group_id < 0)   gets none: the controller never reads its metrics.
+                                              Its lag counts in the next training group.
+        """
+        if group_id < 0:
+            return []
+
+        # RAM this worker uses now (VmRSS) and the most it has used (VmHWM), shared libraries counted
+        # in full. Each line reads e.g. "VmRSS:  1745628 kB".
+        with open("/proc/self/status") as status:
+            kib = {
+                line.split(":")[0]: int(line.split()[1])
+                for line in status
+                if line.startswith(("VmRSS:", "VmHWM:"))
+            }
+        return [
+            # The event loop's longest delay, and how many ms late it ran per second
+            *self._event_loop_lag.flush(),
+            # How late the thread pool starts a call: the longest delay, and ms late per second
+            *self._thread_pool_lag.flush(),
+            m.Metric("rollout_worker/ram_gib", m.Max(kib["VmRSS"] / 2**20)),
+            m.Metric("rollout_worker/peak_ram_gib", m.Max(kib["VmHWM"] / 2**20)),
+        ]
 
     async def score_group(
         self,
@@ -382,14 +476,18 @@ class BaseRolloutWorker(Configurable, ABC):
         sample: object,
         group_id: int,
         group_size: int,
-        sampling: SamplingConfig,
+        sampling: RequestSampling,
     ) -> RolloutGroup:
-        """Roll out one prompt group.
+        """Roll out one prompt group. A worker ends it by adding this process's metrics:
+
+            group = await self.make_scored_group(...)
+            group.metrics += self.flush_process_metrics(group_id)
+            return group
 
         Args:
             generate_fn: Async callable that returns a Completion given a prompt.
-            release_session_fn: Async callable each rollout calls after its last turn, to
-                release resources associated to that session. E.g. generator's kv-cache.
+            release_session_fn: Async callable called once per routing session, after its last
+                call, to release resources associated to that session. E.g. generator's kv-cache.
             sample: Dataset sample shared by the group.
             group_id: Stable group id; siblings share it for advantage centering.
             group_size: Number of sibling rollouts.
@@ -398,6 +496,11 @@ class BaseRolloutWorker(Configurable, ABC):
         Returns:
             One scored `RolloutGroup`.
         """
+
+    async def close(self) -> None:
+        """Stop what this worker still runs. `Rollouter.close` calls it once, after it stops waiting
+        for the groups, so some may still run. It also calls it after a failed `setup_async`. The
+        default stops nothing: its lag trackers end with the process."""
 
     async def make_scored_group(
         self,
@@ -429,6 +532,8 @@ class BaseRolloutWorker(Configurable, ABC):
         if not rollouts_to_score:
             return RolloutGroup(group_id=group_id, rollouts=rollouts)
 
+        # TODO: score each rollout as it ends, so fast rollouts don't wait for the slowest sibling.
+        #   Keep group scoring for rewards that compare siblings, e.g. a ranking.
         # TODO: a reward fn that raises (e.g. a judge that is down) fails the whole group. Catch it
         #   per rollout instead, so its siblings still train.
         rubric_outputs = await self.score_group(rollouts_to_score, sample)
@@ -466,30 +571,6 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
         super().__init__(config)
         self._message_env_config = config.message_env
         self._token_env_config = config.token_env
-        self._renderer: Renderer
-
-    async def setup_async(
-        self,
-        *,
-        tokenizer_config: HuggingFaceTokenizer.Config,
-        renderer_config: RendererConfig,
-        hf_assets_path: str,
-        vision_processor_config: VisionProcessor.Config | None = None,
-    ) -> None:
-        """Build the renderer that each rollout's `TokenEnv` uses.
-
-        ``vision_processor_config``: `Controller.Config.vision_processor`, for a renderer that
-        reads image files; None for text prompts.
-        """
-        tokenizer = tokenizer_config.build(tokenizer_path=hf_assets_path)
-        vision_processor = (
-            vision_processor_config.build()
-            if vision_processor_config is not None
-            else None
-        )
-        self._renderer = renderer_config.build(
-            tokenizer=tokenizer, vision_processor=vision_processor
-        )
 
     def make_env_group(
         self,
@@ -522,7 +603,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
         sample: object,
         group_id: int,
         group_size: int,
-        sampling: SamplingConfig,
+        sampling: RequestSampling,
     ) -> RolloutGroup:
         """Build `group_size` envs from `sample`, run them concurrently, then score them and fill their advantages."""
         # One prompt becomes [env] * group_size.
@@ -555,9 +636,11 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
         finally:
             # close the envs
             await asyncio.gather(*(env.close() for env in envs), return_exceptions=True)
-        return await self.make_scored_group(
+        group = await self.make_scored_group(
             rollouts=[task.result() for task in tasks], sample=sample, group_id=group_id
         )
+        group.metrics += self.flush_process_metrics(group_id)
+        return group
 
     async def _run_single_rollout(
         self,
@@ -565,7 +648,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
         generate_fn: GenerateFn,
         release_session_fn: ReleaseSessionFn,
         env: TokenEnv,
-        sampling: SamplingConfig,
+        sampling: RequestSampling,
         group_id: int,
         rollout_id: int,
     ) -> Rollout:
@@ -632,6 +715,8 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
                         completion_logprobs=np.asarray(
                             completion.token_logprobs, dtype=np.float32
                         ),
+                        completion_topk_token_ids=completion.topk_token_ids,
+                        completion_topk_logprobs=completion.topk_logprobs,
                         completion_message=next_env_step.completion_message,
                         env_messages=next_env_step.env_messages,
                         env_rewards=next_env_step.env_rewards,
@@ -653,11 +738,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
             status = RolloutStatus.ERROR_INFRA
             errors = [error_entry(error)]
 
-        try:
-            await release_session_fn(routing_session_id=routing_session_id)
-        except Exception:
-            # Not fatal: `max_sessions` evicts an unreleased session.
-            logger.exception("releasing routing session %s failed", routing_session_id)
+        await release_session_fn(routing_session_id=routing_session_id)
         rollout = Rollout(
             group_id=group_id,
             rollout_id=rollout_id,

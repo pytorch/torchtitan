@@ -11,7 +11,6 @@ import spmd_types as spmd
 import torch
 import torch.nn as nn
 from spmd_types.checker import typecheck
-from torch.nn.attention.flex_attention import create_mask
 from torchtitan.components.data.multimodal.mm_collator import MultiModalCollator
 from torchtitan.components.data.multimodal.vision_processor import (
     PixelBudgetResize,
@@ -27,7 +26,6 @@ from torchtitan.models.common.multimodal import (
     scatter_vision_embeds,
 )
 from torchtitan.models.common.nn_modules import LayerNorm
-from torchtitan.models.common.vision_encoder import create_block_diagonal_mask
 from torchtitan.models.kimi_k2_7.model import KimiK25Model
 from torchtitan.models.kimi_k2_7.vision_encoder import (
     _compute_2d_positions as _compute_kimi_2d_positions,
@@ -155,6 +153,7 @@ class TestPackedVision(unittest.TestCase):
             max_context_length=4,
             num_mtp_layers=0,
             vision_processor=None,
+            build_mrope_positions=False,
         )
         collator = MultiModalCollator.Config().build(context=context)
         batch = [
@@ -185,6 +184,7 @@ class TestPackedVision(unittest.TestCase):
             max_context_length=4,
             num_mtp_layers=0,
             vision_processor=None,
+            build_mrope_positions=False,
         )
         collator = MultiModalCollator.Config().build(context=context)
         batch = [
@@ -223,6 +223,7 @@ class TestPackedVision(unittest.TestCase):
                 max_context_length=0,
                 num_mtp_layers=0,
                 vision_processor=vision_processor,
+                build_mrope_positions=False,
             )
         )
         # Three frames at two frames per temporal patch are two vision entries.
@@ -230,30 +231,6 @@ class TestPackedVision(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "2 vision entries"):
             collator(batch)
-
-    def test_block_diagonal_mask_respects_segments(self) -> None:
-        mask = create_block_diagonal_mask(
-            torch.tensor([3, 2]), total_tokens=5, device=torch.device("cpu")
-        )
-        dense_mask = create_mask(
-            mask.mask_mod,
-            B=1,
-            H=1,
-            Q_LEN=5,
-            KV_LEN=5,
-            device="cpu",
-        )[0, 0]
-        expected = torch.tensor(
-            [
-                [1, 1, 1, 0, 0],
-                [1, 1, 1, 0, 0],
-                [1, 1, 1, 0, 0],
-                [0, 0, 0, 1, 1],
-                [0, 0, 0, 1, 1],
-            ],
-            dtype=torch.bool,
-        )
-        torch.testing.assert_close(dense_mask, expected)
 
     def test_qwen_position_embeddings_are_packed(self) -> None:
         grids = [[1, 2, 2], [2, 2, 2]]

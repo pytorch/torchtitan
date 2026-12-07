@@ -37,6 +37,7 @@ from torchtitan.models.common.attention.gdn import GDN
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
 from torchtitan.models.common.decoder_sharding import (
     decoder_input_sharding,
+    loss_kwarg_sharding,
     token_id_placement,
 )
 from torchtitan.models.common.linear import maybe_gather_tp_input
@@ -160,8 +161,6 @@ class Qwen35Attention(Attention):
         # at their common attention boundary.
         x_TD = maybe_gather_tp_input(self, x_TD)
 
-        num_tokens = x_TD.shape[0]
-
         # wq is 2x wider: produces query + gate
         xq_gate_THC = local_head_split(self.wq(x_TD), self.head_dim * 2, cp_shard_dim=0)
         xq_THK, gate_THV = xq_gate_THC.chunk(2, dim=-1)
@@ -191,14 +190,24 @@ class Qwen35Attention(Attention):
         # The output gating reads the inner_attention and wq gate outputs with bare
         # ops.
         remat.recompute_needs_tensor(out_THV, gate_THV)
-        out_THV = out_THV.contiguous()
-
-        # Output gating
-        out_THV = out_THV * torch.sigmoid(gate_THV)
-        out_TD = out_THV.view(num_tokens, -1)
+        out_TD = self._apply_output_gate(out_THV, gate_THV)
         return self.wo(out_TD)
 
+    @staticmethod
+    @local_compile("attn_output_gate", batch_invariant=True)
+    def _apply_output_gate(
+        out_THV: torch.Tensor, gate_THV: torch.Tensor
+    ) -> torch.Tensor:
+        """Gate the attention output and flatten heads into the feature dim.
+
+        ``reshape`` replaces the explicit ``contiguous()`` that ``view`` needed:
+        the inner attention output is not always contiguous.
+        """
+        return (out_THV * torch.sigmoid(gate_THV)).reshape(out_THV.shape[0], -1)
+
     # TODO: consider moving this to rope directly.
+    # TODO: enable combo_kernels once Inductor checks its 51.2M-element limit at
+    # runtime instead of the compile-time size hint (dynamic T regresses prefill).
     @local_compile("partial_rope", batch_invariant=True)
     def _partial_rope(
         self,
@@ -318,6 +327,8 @@ class Qwen35Model(Decoder):
                     "partial_rope",
                     "shared_expert_gate",
                     "fp32_to_bf16_split",
+                    "attn_output_gate",
+                    "gdn_gate",
                 ]
             )
         )
@@ -382,6 +393,7 @@ class Qwen35MultimodalModel(Qwen35Model, MultimodalModel):
 
     multimodal_encoder_fqns = ("vision_encoder",)
     pipeline_first_stage_module_fqns = ("vision_encoder",)
+    uses_mrope_positions = True
 
     @dataclass(kw_only=True, slots=True)
     class Config(Qwen35Model.Config, MultimodalModel.Config):
@@ -420,8 +432,9 @@ class Qwen35MultimodalModel(Qwen35Model, MultimodalModel):
             pixel_values = input_dict.get("pixel_values")
             # Under CP, give each token its row in the image embeddings by counting the
             # placeholder tokens (a block of rows per placeholder run, in order), unless the
-            # batch provides the rows: the RL batcher encodes each distinct image once and
-            # points every run that shows it at the same rows, which counting would not.
+            # batch provides the rows: the RL training batch builder encodes each distinct
+            # image once and points every run that shows it at the same rows, which counting
+            # would not.
             if (
                 pixel_values is not None
                 and "image_vision_bank_indices_T" not in input_dict
@@ -481,7 +494,9 @@ class Qwen35MultimodalModel(Qwen35Model, MultimodalModel):
             "'positions' or 'mrope_positions'."
         )
         input_dict["positions"] = rope_positions
-        input_shardings.update(dict.fromkeys(loss_kwargs, input_shardings["labels"]))
+        input_shardings.update(
+            loss_kwarg_sharding(loss_kwargs, input_shardings["labels"])
+        )
         input_dict.update(loss_kwargs)
         if parallelism_context.cp_enabled:
             input_dict = self._cp_shard(

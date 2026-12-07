@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import torch
 import torch_remat as remat
 
+from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.common.attention import (
     Attention,
     FlexAttentionMetadata,
@@ -113,8 +114,11 @@ class KimiMLAAttention(Attention):
         | VarlenAttentionMetadata
         | None = None,
         positions: torch.Tensor | None = None,
+        *,
+        padding_mask: torch.Tensor | None = None,
+        aux_loss_denominator: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        del positions
+        del positions, padding_mask, aux_loss_denominator
 
         # The MLA and gate projections all consume x. Gather once at their
         # common attention boundary.
@@ -143,6 +147,12 @@ class KimiMLAAttention(Attention):
         )
         gate_TD = self.gate(x_TD)
         remat.recompute_needs_tensor(out_THV, gate_TD)
-        out_TD = out_THV.flatten(-2)
-        out_TD = out_TD * torch.sigmoid(gate_TD)
+        out_TD = self._apply_output_gate(out_THV, gate_TD)
         return self.wo(out_TD)
+
+    @staticmethod
+    @local_compile("attn_output_gate", batch_invariant=True)
+    def _apply_output_gate(
+        out_THV: torch.Tensor, gate_TD: torch.Tensor
+    ) -> torch.Tensor:
+        return out_THV.flatten(-2) * torch.sigmoid(gate_TD)

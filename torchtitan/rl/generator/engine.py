@@ -39,6 +39,7 @@ class GenerationEngine(Configurable, abc.ABC):
         model_path: Path to the HF model checkpoint (tokenizer assets and, with a
             ``checkpointer``, initial weights).
         max_num_seqs: Upper bound on concurrently scheduled sequences.
+        max_num_topk_logprobs: Upper bound on a request's ``RequestSampling.num_topk_logprobs``.
         precision: The trainer's parameter and compute dtypes, which the engine's model
             mirrors: it computes in ``param_dtype`` and receives the trainer's weights
             in the dtypes the trainer sends them.
@@ -59,7 +60,8 @@ class GenerationEngine(Configurable, abc.ABC):
         mooncake_master_address: ``host:port`` of the Mooncake Store master the
             controller started when ``config.uses_mooncake_store``, else None.
         rank: Global rank of this process.
-        generator_name: Name of the generator, for engine metrics.
+        generator_name: Name of the generator, unique within a run and shared by its
+            ranks; names engine metrics and per-generator connector resources.
         output_dir: Output directory, for engine metrics.
     """
 
@@ -97,7 +99,11 @@ class GenerationEngine(Configurable, abc.ABC):
 
     @abc.abstractmethod
     def has_unfinished_requests(self) -> bool:
-        """Whether any admitted request is still running."""
+        """Whether requests or their remaining engine work need more steps.
+
+        All ranks must call this together before stepping: implementations may
+        synchronize local work so every rank makes the same continue/idle decision.
+        """
 
     @abc.abstractmethod
     def step(self) -> list[FinishedRequest]:

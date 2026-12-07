@@ -31,6 +31,7 @@ from torchtitan.config.transform import (
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import (
     Attention,
+    DeterministicVarlenInnerAttention,
     FlexInnerAttention,
     MLAAttention,
     SlidingWindowFlexInnerAttention,
@@ -571,7 +572,7 @@ class TestTransformModel(unittest.TestCase):
         assert isinstance(model, KimiK3MultimodalModel.Config)
         self.assertIsInstance(
             model.vision_encoder.block.attn.inner_attention,
-            FlexInnerAttention.Config,
+            DeterministicVarlenInnerAttention.Config,
         )
         for layer in model.layers:
             if not isinstance(layer.attention, KDA.Config):
@@ -637,7 +638,7 @@ class TestTransformModel(unittest.TestCase):
                 )
 
     def test_transforms_mtp_layers(self):
-        from torchtitan.models.deepseek_v3.mtp import MTPDecoder
+        from torchtitan.models.common.mtp import MTPDecoder
         from torchtitan_recipes.tests.models.deepseek_v3 import (
             deepseek_v3_debugmodel_mtp,
         )
