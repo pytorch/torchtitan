@@ -71,7 +71,8 @@ cd "$(dirname "$0")/.."
 set -x
 
 if [[ "$skip_base" == "0" ]]; then
-  uv pip install -r requirements.txt -r torchtitan/rl/requirements.txt
+  uv pip install -r requirements.txt -r torchtitan/rl/requirements.txt \
+    --constraint "$nvcc_constraint"
 fi
 
 # torchvision nightlies use torch's stable ABI and need only torch>=2.14, so
@@ -139,12 +140,12 @@ fi
 IFS=, read -r -a flash_attn_versions <<< "$flash_attn"
 for version in "${flash_attn_versions[@]}"; do
   case "$version" in
-    4) uv pip install "flash-attn-4[cu13]>=4.0.0b38" ;;
+    4) uv pip install "flash-attn-4[cu13]>=4.0.0b38" --constraint "$nvcc_constraint" ;;
     # FA3 ships one CUDA 13.0 wheel on the torch stable ABI; every CUDA 13
     # PyTorch index, including the nightly one used above, serves it.
     3) uv pip install flash-attn-3 \
          --extra-index-url "https://download.pytorch.org/whl/nightly/${cuda}" \
-         --index-strategy unsafe-best-match ;;
+         --index-strategy unsafe-best-match --constraint "$nvcc_constraint" ;;
     none) ;;
     *) echo "Unknown --flash-attn value: $version" >&2; exit 1 ;;
   esac
