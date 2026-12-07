@@ -738,10 +738,9 @@ class BatchWiseLoadBalanceLoss(AuxLoss):
         remat.recompute_needs_tensor(cumulative_counts_E)
         f_E = F.normalize(cumulative_counts_E, p=1, dim=0) * E
 
-        # CP and TP-under-EP partition one DP coordinate's token stream, so
-        # reduce those axes to Invariant. DP stays Partial on prob_sums_E and
-        # the loss (f_E is Invariant on DP): parameter-gradient reduction
-        # combines the additive score-sum contributions across DP coordinates.
+        # CP and TP (under EP) split one DP rank's tokens, so sum prob_sums_E over them.
+        # It stays un-summed over DP: each DP rank adds its term when parameter gradients
+        # are reduced across DP.
         prob_sums_E = self._reduce_token_partials(prob_sums_E)
         loss = (f_E * prob_sums_E).sum()
         return self.inject(loss, carrier=carrier, denominator=denominator)
