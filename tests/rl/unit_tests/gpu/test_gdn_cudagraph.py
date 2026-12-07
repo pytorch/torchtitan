@@ -46,9 +46,25 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires 
 
 
 @pytest.mark.parametrize(
-    "batch_invariant", [False, True], ids=["regular", "batch-invariant"]
+    "batch_invariant, kv_cache_dtype",
+    [
+        (False, "auto"),
+        (True, "auto"),
+        pytest.param(
+            False,
+            "fp8",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available()
+                or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+                reason="an fp8 KV cache runs FA4's fp8 forward, which needs SM100/SM103",
+            ),
+        ),
+    ],
+    ids=["regular", "batch-invariant", "fp8-kv"],
 )
-def test_gdn_full_runner_matches_eager(tmp_path: Path, batch_invariant: bool) -> None:
+def test_gdn_full_runner_matches_eager(
+    tmp_path: Path, batch_invariant: bool, kv_cache_dtype: str
+) -> None:
     model = os.environ.get(MODEL_ENV)
     if not model:
         pytest.skip(f"set {MODEL_ENV} to a local Qwen3.5-0.8B checkpoint")
@@ -76,6 +92,7 @@ def test_gdn_full_runner_matches_eager(tmp_path: Path, batch_invariant: bool) ->
             mode,
             str(output),
             str(int(batch_invariant)),
+            kv_cache_dtype,
         ]
         log_path = output.with_suffix(".log")
         with log_path.open("w") as log:
@@ -298,7 +315,9 @@ def test_single_token_reused_state_capture(monkeypatch, batch_invariant: bool) -
                 assert torch.equal(actual[:, -128:], untouched[:, -128:])
 
 
-def run_engine(mode: str, output: Path, batch_invariant: bool) -> None:
+def run_engine(
+    mode: str, output: Path, batch_invariant: bool, kv_cache_dtype: str
+) -> None:
     assert int(os.environ["WORLD_SIZE"]) == 1
     # Eager runs the real token count, while FULL replay pads it up to a capture
     # size (e.g. 88 -> 128). cuBLAS may choose a different GEMM kernel for the
@@ -349,6 +368,7 @@ def run_engine(mode: str, output: Path, batch_invariant: bool) -> None:
             model=model,
             config_format=registry.TORCHTITAN_CONFIG_FORMAT,
             dtype="bfloat16",
+            kv_cache_dtype=kv_cache_dtype,
             worker_cls=registry.TORCHTITAN_WORKER_CLS,
             distributed_executor_backend="external_launcher",
             tensor_parallel_size=1,
@@ -507,4 +527,4 @@ def run_engine(mode: str, output: Path, batch_invariant: bool) -> None:
 
 
 if __name__ == "__main__":
-    run_engine(sys.argv[1], Path(sys.argv[2]), bool(int(sys.argv[3])))
+    run_engine(sys.argv[1], Path(sys.argv[2]), bool(int(sys.argv[3])), sys.argv[4])
