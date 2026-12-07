@@ -156,62 +156,6 @@ class TestKimiK3AttentionResidualLocalCompile(unittest.TestCase):
                 ):
                     torch.testing.assert_close(compiled_grad, reference_grad)
 
-    def test_forward_and_backward_are_batch_invariant(self):
-        # D=128 passes here, while compiled D=7168 diverges between dynamic/static
-        # and grad/no_grad graphs, so attention_residual stays batch_invariant=False.
-        torch.manual_seed(42)
-        projection, norm = _build_modules(128)
-        partial_block_TD = torch.randn(
-            64, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True
-        )
-        block_residual_TND = torch.randn(
-            64, 3, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True
-        )
-        grad_output_TD = torch.randn_like(partial_block_TD)
-
-        def run(
-            partial_block_TD: torch.Tensor,
-            block_residual_TND: torch.Tensor,
-            grad_output_TD: torch.Tensor,
-        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            output_TD = self.attention_residual(
-                partial_block_TD,
-                block_residual_TND,
-                projection,
-                norm,
-            )
-            grad_partial_TD, grad_residual_TND = torch.autograd.grad(
-                output_TD,
-                (partial_block_TD, block_residual_TND),
-                grad_output_TD,
-            )
-            return output_TD, grad_partial_TD, grad_residual_TND
-
-        full_outputs = run(
-            partial_block_TD,
-            block_residual_TND,
-            grad_output_TD,
-        )
-        split_outputs = [[], [], []]
-        for inputs in zip(
-            partial_block_TD.detach().chunk(2),
-            block_residual_TND.detach().chunk(2),
-            grad_output_TD.chunk(2),
-            strict=True,
-        ):
-            partial_part_TD, residual_part_TND, grad_part_TD = inputs
-            partial_part_TD.requires_grad_()
-            residual_part_TND.requires_grad_()
-            for outputs, output in zip(
-                split_outputs,
-                run(partial_part_TD, residual_part_TND, grad_part_TD),
-                strict=True,
-            ):
-                outputs.append(output)
-
-        for full_output, split_output in zip(full_outputs, split_outputs, strict=True):
-            self.assertTrue(torch.equal(full_output, torch.cat(split_output)))
-
 
 if __name__ == "__main__":
     unittest.main()

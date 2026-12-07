@@ -139,23 +139,15 @@ def set_batch_invariance(enable: bool) -> None:
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
 
-    # Pin TorchInductor Triton kernels to deterministic, batch-size-invariant
-    # reduction schedules where supported.
+    # Compiled (TorchInductor) kernels use one reduction order for every batch size.
     inductor_config.deterministic = True
-    has_batch_invariant = hasattr(inductor_config, "batch_invariant")
-    if has_batch_invariant:
-        inductor_config.batch_invariant = True
+    inductor_config.batch_invariant = True
 
     _batch_invariant_enabled = True
 
-    inductor_msg = (
-        "TorchInductor deterministic and batch_invariant enabled"
-        if has_batch_invariant
-        else "TorchInductor deterministic enabled"
-    )
     logger.info(
         "Batch-invariant mode enabled: mm, addmm, bmm, sum.dim_IntList, "
         "_log_softmax, mean.dim overridden with fixed-schedule kernels; "
-        "reduced-precision reductions and TF32 disabled; %s",
-        inductor_msg,
+        "reduced-precision reductions and TF32 disabled; TorchInductor "
+        "deterministic and batch_invariant enabled"
     )

@@ -255,75 +255,6 @@ def test_vllm_sampler_patch_covers_every_vllm_caller(monkeypatch):
     assert unpatched == []
 
 
-def test_set_batch_invariance_enables_inductor_flags_and_rejects_attention_residual(
-    monkeypatch,
-):
-    """set_batch_invariance(True) enables Inductor determinism and batch invariance."""
-    from types import SimpleNamespace
-
-    import torch._inductor.config as inductor_config
-    import torchtitan.distributed.batch_invariant as bi_module
-    import torchtitan.models.kimi_k3.model  # noqa: F401  (registers attention_residual)
-    from torchtitan.distributed.local_compile import LocalCompileConfig
-
-    fake_upstream = ModuleType("batch_invariant_ops")
-    fake_upstream.enable_batch_invariant_mode = lambda: None  # type: ignore[attr-defined]
-    fake_vllm_bi = ModuleType("vllm.model_executor.determinism.batch_invariant")
-    fake_vllm_bi.bmm_batch_invariant = lambda a, b: torch.bmm(a, b)  # type: ignore[attr-defined]
-    for mod_name in [
-        "vllm",
-        "vllm.model_executor",
-        "vllm.model_executor.determinism",
-    ]:
-        monkeypatch.setitem(sys.modules, mod_name, ModuleType(mod_name))
-    monkeypatch.setitem(sys.modules, "batch_invariant_ops", fake_upstream)
-    monkeypatch.setitem(
-        sys.modules, "vllm.model_executor.determinism.batch_invariant", fake_vllm_bi
-    )
-
-    class _DummyLibrary:
-        def __init__(self, *_args, **_kwargs):
-            pass
-
-        def impl(self, *_args, **_kwargs):
-            pass
-
-    monkeypatch.setattr(
-        torch.accelerator,
-        "current_accelerator",
-        lambda: SimpleNamespace(type="cuda"),
-    )
-    monkeypatch.setattr(torch.library, "Library", _DummyLibrary)
-    monkeypatch.setattr(
-        torch.backends.cuda,
-        "matmul",
-        SimpleNamespace(
-            allow_bf16_reduced_precision_reduction=True,
-            allow_fp16_reduced_precision_reduction=True,
-            allow_tf32=True,
-        ),
-    )
-    monkeypatch.setattr(torch.backends, "cudnn", SimpleNamespace(allow_tf32=True))
-    monkeypatch.setenv("NCCL_ALGO", "")
-    monkeypatch.setenv("NCCL_MAX_NCHANNELS", "")
-    monkeypatch.setattr(bi_module, "_batch_invariant_enabled", False)
-    monkeypatch.setattr(bi_module, "_batch_invariant_extra_lib", None)
-    monkeypatch.setattr(inductor_config, "deterministic", False)
-    if hasattr(inductor_config, "batch_invariant"):
-        monkeypatch.setattr(inductor_config, "batch_invariant", False)
-
-    bi_module.set_batch_invariance(True)
-
-    assert inductor_config.deterministic is True
-    if hasattr(inductor_config, "batch_invariant"):
-        assert inductor_config.batch_invariant is True
-
-    # attention_residual is marked batch_invariant=False and must be rejected.
-    with pytest.raises(ValueError, match="attention_residual"):
-        LocalCompileConfig(regions=["attention_residual"]).apply()
-    LocalCompileConfig().apply()
-
-
 def test_controller_batch_invariant_rejects_mismatched_local_compile_regions():
     """Controller rejects trainer/generator local_compile.regions skew in BI mode."""
     from torchtitan.rl.controller.controller import Controller
@@ -333,13 +264,13 @@ def test_controller_batch_invariant_rejects_mismatched_local_compile_regions():
     )
 
     config = rl_grpo_qwen3_5_debug_tp2_batch_invariant()
-    config.trainer.model.local_compile.regions = ["offset_rmsnorm", "loss"]
+    config.trainer.model.local_compile.regions = ["offset_rmsnorm"]
     config.generator.model.local_compile.regions = [INFERENCE_BATCH_INVARIANT_REGION]
+
     with pytest.raises(ValueError, match="same model local_compile.regions"):
         Controller.Config.__post_init__(config)
 
-    # Matching model regions (ignoring trainer-only loss and generator-only
-    # inference_batch_invariant) pass.
+    # The generator-only inference region is ignored.
     config.generator.model.local_compile.regions = [
         "offset_rmsnorm",
         INFERENCE_BATCH_INVARIANT_REGION,

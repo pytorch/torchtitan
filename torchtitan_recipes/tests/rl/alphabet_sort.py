@@ -300,7 +300,7 @@ def rl_grpo_gpt_oss_debug_varlen_batch_invariant() -> Controller.Config:
         trainer_parallelism=trainer_parallelism,
         generator_parallelism=generator_parallelism,
     )
-    # Local compile regions do not support batch-invariant mode.
+    # Compile no regions: not validated end to end in batch-invariant mode for this model.
     for model_config in (trainer_model, generator_model):
         model_config.local_compile.regions = []
     return Controller.Config(
@@ -548,7 +548,7 @@ def rl_grpo_qwen3_moe_debug_varlen_batch_invariant(
         trainer_parallelism=trainer_parallelism,
         generator_parallelism=generator_parallelism,
     )
-    # Local compile regions do not support batch-invariant mode.
+    # Compile no regions: not validated end to end in batch-invariant mode for this model.
     for model_config in (trainer_model, generator_model):
         model_config.local_compile.regions = []
     return Controller.Config(
@@ -714,9 +714,15 @@ def rl_grpo_qwen3_5_debug_varlen_batch_invariant(
         trainer_parallelism=config.trainer.parallelism,
         generator_parallelism=config.generator.parallelism,
     )
-    # Local compile regions do not support batch-invariant mode.
+    # Compile the same batch-invariant regions on both sides.
     for model_config in (config.trainer.model, config.generator.model):
-        model_config.local_compile.regions = []
+        model_config.local_compile.regions = [
+            "offset_rmsnorm",
+            "gated_rmsnorm",
+            "partial_rope",
+            "attn_output_gate",
+            "shared_expert_gate",
+        ]
     return config
 
 

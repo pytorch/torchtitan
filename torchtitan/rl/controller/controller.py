@@ -128,6 +128,7 @@ from torchtitan.rl.controller.work_buffer import (
     RolloutGroupWorkBuffer,
 )
 from torchtitan.rl.generator.generator import Generator
+from torchtitan.rl.generator.local_compile import INFERENCE_BATCH_INVARIANT_REGION
 from torchtitan.rl.generator.mooncake_master import start_master
 from torchtitan.rl.generator.types import RequestSampling
 from torchtitan.rl.observability import metrics as m
@@ -615,19 +616,14 @@ class Controller(Configurable):
                         "SP uses reduce-scatter which only supports Ring in NCCL "
                         "and has not been validated for determinism."
                     )
-                # Compiled regions can round differently from eager in BF16, so
-                # both sides must compile the same shared model regions.
-                from torchtitan.rl.generator.local_compile import (
-                    INFERENCE_BATCH_INVARIANT_REGION,
-                )
 
-                trainer_regions = set(self.trainer.model.local_compile.regions) - {
-                    "loss"
-                }
+                # Compiled regions can round differently from eager in bf16, so
+                # both sides compile the same shared model regions.
+                trainer_regions = set(self.trainer.model.local_compile.regions)
                 generator_regions = set(self.generator.model.local_compile.regions) - {
-                    "loss",
-                    INFERENCE_BATCH_INVARIANT_REGION,
+                    INFERENCE_BATCH_INVARIANT_REGION
                 }
+
                 if trainer_regions != generator_regions:
                     raise ValueError(
                         "batch_invariant requires the trainer and generator to "
