@@ -225,15 +225,11 @@ def _unsupported_reason() -> str | None:
             return "ROCm is not supported"
         return None
     if utils.device_type == "xpu":
-        # Some oneCCL algorithms/versions reject SYCL graph recording for a
-        # collective (e.g. "sched" allgather, send/recv on PVC), and
-        # torch-xpu-ops currently drops that error instead of raising, so
-        # capture under XCCL silently corrupts the loss instead of failing
-        # loudly: https://github.com/intel/torch-xpu-ops/issues/6510.
-        # TODO: revisit once that's fixed upstream; also tracked for a
-        # cross-backend opt-in default at
-        # https://github.com/pytorch/torchtitan/issues/6207.
-        return "oneCCL does not yet support SYCL graph recording on XPU"
+        # TODO: remove once XCCL raises on oneCCL graph-recording failures.
+        return (
+            "XCCL silently drops oneCCL graph-recording failures "
+            "(https://github.com/intel/torch-xpu-ops/issues/6510)"
+        )
     try:
         torch.accelerator.Graph()
     except RuntimeError as e:
