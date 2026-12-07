@@ -117,7 +117,7 @@ class QSAPagedBackend(AttentionBackend):
         return QSAPagedMetadataBuilder
 
     @staticmethod
-    def get_supported_kernel_block_sizes():
+    def get_supported_kernel_block_sizes(kv_cache_spec=None):
         return [MultipleOf(16)]
 
 
