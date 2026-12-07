@@ -242,6 +242,43 @@ class DeepSeekV4Model(MTPDecoder):
         model_kwargs["input_ids_T"] = inputs[0] if isinstance(inputs, tuple) else inputs
         return inputs, labels, model_kwargs, loss_kwargs
 
+    def _forward_layers(
+        self,
+        tokens: torch.Tensor,
+        input_ids_T: torch.Tensor | None,
+        positions: torch.Tensor | None,
+        attention_metadata: AttentionMetadataMap,
+        *,
+        padding_mask: torch.Tensor | None,
+        aux_loss_denominators: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Embed ``tokens`` and run the main decoder layers.
+
+        Returns the ``[T, M, D]`` hidden state before ``hc_head``. On a later
+        PP stage, ``tokens`` is already the previous stage's hidden state.
+        """
+        if self.tok_embeddings is not None:
+            if input_ids_T is None:
+                input_ids_T = tokens.detach().long()
+            h_TMD = self.tok_embeddings(tokens).unsqueeze(1).repeat(1, self.hc_mult, 1)
+        else:
+            h_TMD = tokens
+
+        with spmd.no_typecheck():
+            main_aux_loss_denominator = (
+                None if aux_loss_denominators is None else aux_loss_denominators[0]
+            )
+        for layer in self.layers.values():
+            h_TMD = layer(
+                h_TMD,
+                input_ids_T,
+                attention_metadata.get(type(layer.attention.inner_attention)),
+                positions,
+                padding_mask=padding_mask,
+                aux_loss_denominator=main_aux_loss_denominator,
+            )
+        return h_TMD
+
     def forward(
         self,
         tokens: torch.Tensor | tuple[torch.Tensor, ...],
@@ -263,62 +300,51 @@ class DeepSeekV4Model(MTPDecoder):
         """
         if attention_metadata is None:
             raise ValueError("DeepSeek V4 requires attention metadata.")
-        mtp_input_tokens: tuple[torch.Tensor, ...] = ()
-        if len(self.mtp_layers) > 0:
-            if self.tok_embeddings is None:
-                raise ValueError("DeepSeek V4 MTP forward requires token embeddings.")
-            if (
-                not isinstance(tokens, tuple)
-                or len(tokens) != len(self.mtp_layers) + 1
-                or mtp_input_valid_masks is None
-                or len(mtp_input_valid_masks) != len(self.mtp_layers)
-            ):
-                raise ValueError(
-                    "DeepSeek V4 MTP forward requires the main tokens plus one "
-                    "prepared token tensor and one validity mask per MTP layer."
-                )
-            tokens, *rest = tokens
-            mtp_input_tokens = tuple(rest)
-        else:
-            tokens = cast(torch.Tensor, tokens)
-
-        if self.tok_embeddings is not None:
-            if input_ids_T is None:
-                input_ids_T = tokens.detach().long()
-            h_TMD = self.tok_embeddings(tokens).unsqueeze(1).repeat(1, self.hc_mult, 1)
-        else:
-            h_TMD = tokens
-
-        with spmd.no_typecheck():
-            main_aux_loss_denominator = (
-                None if aux_loss_denominators is None else aux_loss_denominators[0]
-            )
-        for layer in self.layers.values():
-            layer_attention_metadata = (
-                None
-                if attention_metadata is None
-                else attention_metadata.get(type(layer.attention.inner_attention))
-            )
-            h_TMD = layer(
-                h_TMD,
+        if not self.mtp_layers:
+            h_TMD = self._forward_layers(
+                cast(torch.Tensor, tokens),
                 input_ids_T,
-                layer_attention_metadata,
                 positions,
+                attention_metadata,
                 padding_mask=padding_mask,
-                aux_loss_denominator=main_aux_loss_denominator,
+                aux_loss_denominators=aux_loss_denominators,
             )
-
-        # Only the last PP stage owns hc_head and norm.
-        if self.norm is None:
-            return h_TMD
-
-        if len(self.mtp_layers) == 0:
+            # Only the last PP stage owns hc_head and norm.
+            if self.norm is None:
+                return h_TMD
             h_TD = self._pre_lm_head_norm_and_gather(self.hc_head(h_TMD))
             if self._skip_lm_head or self.lm_head is None:
                 return h_TD
             return self.lm_head(h_TD)
+        if self.tok_embeddings is None:
+            raise ValueError("MTP decoder forward requires token embeddings.")
+        if not isinstance(tokens, tuple) or len(tokens) != len(self.mtp_layers) + 1:
+            raise ValueError(
+                "MTP decoder requires one main token tensor and one prepared "
+                "token tensor per MTP layer."
+            )
+        if mtp_input_valid_masks is None or len(mtp_input_valid_masks) != len(
+            self.mtp_layers
+        ):
+            raise ValueError("MTP decoder requires one validity mask per MTP layer.")
+        if (
+            aux_loss_denominators is not None
+            and aux_loss_denominators.numel() != len(self.mtp_layers) + 1
+        ):
+            raise ValueError("Expected one aux-loss denominator per MTP objective.")
 
-        assert self.tok_embeddings is not None and mtp_input_valid_masks is not None
+        main_tokens, *mtp_input_tokens = tokens
+
+        # MTP consumes the last decoder-layer output, before hc_head and norm.
+        h_TMD = self._forward_layers(
+            main_tokens,
+            input_ids_T,
+            positions,
+            attention_metadata,
+            padding_mask=padding_mask,
+            aux_loss_denominators=aux_loss_denominators,
+        )
+
         prev_depth_hidden = h_TMD
 
         mtp_outputs = []
