@@ -58,7 +58,7 @@
     - .ci/docker/requirements.txt
     - .github/workflows/set-matrix.yaml
     - pyproject.toml
-    - scripts/{install_rl_env.sh,loss_compare.py,_checkpoint_test_config.py}
+    - scripts/{loss_compare.py,_checkpoint_test_config.py}
     - tests/__init__.py
     - tests/assets/losses/rl_grpo_cuda.txt
     - tests/integration_tests/{__init__.py,rl.py,run_tests.py}
