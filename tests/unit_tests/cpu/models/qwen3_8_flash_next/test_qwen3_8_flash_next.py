@@ -480,37 +480,21 @@ def test_adapter_roundtrip_and_numeric_shard_order(config):
     config.layers[1].ple.ple_embedding.split_ngram_parts = 16
     model = config.build()
     model.init_states()
+
+    # HF checkpoints drop the fused [down | inject] weight's pad rows, and from_hf
+    # restores them as zeros. Zero them first so the round trip is exact.
+    with torch.no_grad():
+        for layer in model.layers.values():
+            for hc in (layer.attn_hyper_connection, layer.mlp_hyper_connection):
+                hc.input_mix_weight_down.weight[hc.mix_rank + hc.num_streams :] = 0
+
     adapter = Qwen38FlashNextStateDictAdapter(config, None)
     state = model.state_dict()
     hf = adapter.to_hf(state)
     restored = adapter.from_hf(dict(reversed(list(hf.items()))))
     assert restored.keys() == state.keys()
-    # Alignment pad rows on fused [down | inject] weights are stripped in HF
-    # checkpoints and restored as zeros; compare active rows bit-for-bit.
-    active_rows_by_key = {
-        f"layers.{layer_id}.{conn}.input_mix_weight_down.weight": (
-            getattr(layer, conn).input_mix_weight_up.in_features
-            + getattr(layer, conn).num_streams
-        )
-        for layer_id, layer in enumerate(config.layers)
-        for conn in ("attn_hyper_connection", "mlp_hyper_connection")
-        if getattr(layer, conn).use_combine
-    }
     for key in state:
-        active_rows = active_rows_by_key.get(key)
-        if active_rows is not None:
-            torch.testing.assert_close(
-                restored[key][:active_rows],
-                state[key][:active_rows],
-                rtol=0,
-                atol=0,
-                msg=key,
-            )
-            assert torch.count_nonzero(restored[key][active_rows:]) == 0
-        else:
-            torch.testing.assert_close(
-                restored[key], state[key], rtol=0, atol=0, msg=key
-            )
+        torch.testing.assert_close(restored[key], state[key], rtol=0, atol=0, msg=key)
     config.build().load_state_dict(restored, strict=True)
     shard = next(key for key in hf if ".shard_0." in key)
     with_mtp = {**hf, "mtp.draft_head.weight": torch.empty(1)}

@@ -34,7 +34,7 @@ __all__ = ["TritonGroupedOffsetRMSNorm", "fused_gated_residual"]
 
 
 class TritonGroupedOffsetRMSNorm(GroupedOffsetRMSNorm):
-    """``GroupedOffsetRMSNorm`` that runs as Triton kernels with a hand-written backward."""
+    """`GroupedOffsetRMSNorm` that runs as Triton kernels with a hand-written backward."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(GroupedOffsetRMSNorm.Config):
