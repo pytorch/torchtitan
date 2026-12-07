@@ -339,7 +339,7 @@ class MuseSparkRMSNormWithInputScale(MuseSparkRMSNorm):
         if effective_weight_D is not None:
             input = effective_weight_D * input
         output_TD = F.rms_norm(input, self.normalized_shape, None, self.eps)
-        return output_TD.to(input_dtype)
+        return output_TD.to(self.output_dtype or input_dtype)
 
     def to_dist_moe_postprocess(
         self,
