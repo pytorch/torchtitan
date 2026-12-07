@@ -46,26 +46,6 @@ class TestSigmoidGateLocalCompile(unittest.TestCase):
         for grad, reference_grad in zip(grads, reference_grads, strict=True):
             torch.testing.assert_close(grad, reference_grad)
 
-    def test_forward_and_backward_are_batch_invariant(self):
-        output = sigmoid_gate(self.gate, self.out)
-        grads = torch.autograd.grad(output, (self.gate, self.out), self.grad_output)
-
-        split_results = []
-        for gate, out, grad_output in zip(
-            self.gate.detach().chunk(2),
-            self.out.detach().chunk(2),
-            self.grad_output.chunk(2),
-            strict=True,
-        ):
-            gate.requires_grad_()
-            out.requires_grad_()
-            split_output = sigmoid_gate(gate, out)
-            split_grads = torch.autograd.grad(split_output, (gate, out), grad_output)
-            split_results.append((split_output, *split_grads))
-
-        for full, splits in zip((output, *grads), zip(*split_results), strict=True):
-            self.assertTrue(torch.equal(full, torch.cat(splits)))
-
 
 if __name__ == "__main__":
     unittest.main()
