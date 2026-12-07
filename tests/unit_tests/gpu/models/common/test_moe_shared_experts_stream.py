@@ -27,52 +27,44 @@ from torchtitan.models.common.config_utils import (
 )
 
 
-def _build_moe(*, dim: int, enable_ep: bool, enable_sp: bool) -> nn.Module:
+def _build_bf16_moe(
+    *, dim: int, enable_ep: bool, enable_sp: bool, device: str
+) -> nn.Module:
     hidden_dim, num_experts, top_k = 512, 8, 2
-    return make_moe_config(
-        num_experts=num_experts,
-        router=make_router_config(
-            dim=dim,
+    moe = (
+        make_moe_config(
             num_experts=num_experts,
-            gate_param_init={},
-            score_func=Sigmoid.Config(),
-            top_k=top_k,
-        ),
-        routed_experts=make_routed_experts_config(
-            dim=dim,
-            hidden_dim=hidden_dim,
-            num_experts=num_experts,
-            top_k=top_k,
-            param_init={},
-            enable_ep=enable_ep,
-        ),
-        shared_experts=make_shared_expert_ffn_config(
-            dim=dim,
-            hidden_dim=hidden_dim,
-            w13_param_init={},
-            w2_param_init={},
+            router=make_router_config(
+                dim=dim,
+                num_experts=num_experts,
+                gate_param_init={},
+                score_func=Sigmoid.Config(),
+                top_k=top_k,
+            ),
+            routed_experts=make_routed_experts_config(
+                dim=dim,
+                hidden_dim=hidden_dim,
+                num_experts=num_experts,
+                top_k=top_k,
+                param_init={},
+                enable_ep=enable_ep,
+            ),
+            shared_experts=make_shared_expert_ffn_config(
+                dim=dim,
+                hidden_dim=hidden_dim,
+                w13_param_init={},
+                w2_param_init={},
+                enable_sp=enable_sp,
+            ),
             enable_sp=enable_sp,
-        ),
-        enable_sp=enable_sp,
-    ).build()
-
-
-def _fill_parameters(moe: nn.Module) -> None:
+        )
+        .build()
+        .to(device=device)
+    )
     torch.manual_seed(0)
     with torch.no_grad():
         for param in moe.parameters():
             param.normal_(std=0.02)
-
-
-def _build_bf16_moe(
-    *, dim: int, enable_ep: bool, enable_sp: bool, device: str
-) -> nn.Module:
-    moe = _build_moe(dim=dim, enable_ep=enable_ep, enable_sp=enable_sp).to(
-        device=device
-    )
-    _fill_parameters(moe)
-    with torch.no_grad():
-        for param in moe.parameters():
             param.data = param.data.to(torch.bfloat16)
     return moe
 
@@ -167,6 +159,7 @@ class TestSharedExpertsSideStreamTP(DTensorTestBase):
                 )
                 if enable_sp:
                     x_TD = x_TD.chunk(self.world_size)[self.rank].contiguous()
+
                 streams = {}  # the MoE's and the shared experts' stream, last forward
                 moe.register_forward_pre_hook(
                     lambda *_: streams.__setitem__("moe", torch.cuda.current_stream())
@@ -176,6 +169,7 @@ class TestSharedExpertsSideStreamTP(DTensorTestBase):
                         "shared", torch.cuda.current_stream()
                     )
                 )
+
                 # Every redistribute on the side stream except the no-op I -> R.
                 side_stream_collectives = []
                 redistribute = spmd.redistribute
