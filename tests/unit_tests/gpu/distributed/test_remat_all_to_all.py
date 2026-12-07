@@ -24,6 +24,7 @@ from torchtitan.distributed.activation_remat import (
     ActivationRematConfig,
     DefaultActivationRematConfig,
 )
+from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.distributed.spmd_types import set_current_spmd_mesh, set_spmd_meshes
 from torchtitan.models.base.module import Module, ModuleDict
 from torchtitan.models.common.activation import SwiGLU
@@ -80,15 +81,13 @@ class _AllToAllBlock(Module):
 
     def forward(self, x_TD: torch.Tensor) -> torch.Tensor:
         num_tokens = x_TD.shape[0]
+        top_k = self.routed_experts.token_dispatcher.top_k
+        # Stride 3: with top_k > 1, routes span ranks and come out of expert order,
+        # so the sort permutation is not its own inverse.
         expert_ids_TK = (
-            torch.arange(num_tokens, device=x_TD.device) % self.num_experts
-        ).unsqueeze(-1)
-        routing_scores_TK = torch.ones(
-            num_tokens,
-            1,
-            device=x_TD.device,
-            dtype=x_TD.dtype,
-        )
+            torch.arange(num_tokens * top_k, device=x_TD.device) * 3 % self.num_experts
+        ).view(num_tokens, top_k)
+        routing_scores_TK = torch.sigmoid(x_TD[:, :top_k])
         routing_map_TE = torch.zeros(
             num_tokens, self.num_experts, dtype=torch.bool, device=x_TD.device
         ).scatter_(1, expert_ids_TK, True)
@@ -332,6 +331,64 @@ class TestAllToAllRematRegions(DTensorTestBase):
                         build(padded_config, save_regions), x_TD
                     )
                     self._assert_results_equal(padded, actual)
+
+    @with_comms
+    def test_compiled_moe_dispatch_combine_matches_eager_ep(self):
+        mesh = init_device_mesh(
+            self.device_type,
+            (self.world_size,),
+            mesh_dim_names=("ep",),
+        )
+        set_spmd_meshes(
+            dense_mesh=mesh,
+            sparse_mesh=mesh,
+            dense_sp_enabled=False,
+        )
+        dispatcher_config = AllToAllTokenDispatcher.Config(
+            num_experts=self.world_size * 2,
+            top_k=2,
+        )
+        with (
+            torch.autograd.set_multithreading_enabled(False),
+            set_current_spmd_mesh(mesh),
+        ):
+            torch.manual_seed(42)
+            x_TD = torch.randn(
+                16, _MODEL_DIM, device=self.device_type, dtype=torch.bfloat16
+            )
+            eager_model = _Model(
+                _AllToAllBlock(self.world_size * 2, dispatcher_config)
+            ).to(self.device_type, dtype=torch.bfloat16)
+            expected = _run_forward_backward(eager_model, x_TD)
+
+            try:
+                LocalCompileConfig(regions=["moe_dispatch_combine"]).apply()
+                for save_regions in (None, [], ["routed_experts.*"]):
+                    with self.subTest(save_regions=save_regions):
+                        compiled_model = _Model(
+                            _AllToAllBlock(self.world_size * 2, dispatcher_config)
+                        ).to(self.device_type, dtype=torch.bfloat16)
+                        compiled_model.load_state_dict(eager_model.state_dict())
+                        if save_regions is not None:
+                            ActivationRematConfig(save_regions=save_regions).apply(
+                                compiled_model
+                            )
+                        actual = _run_forward_backward(compiled_model, x_TD)
+                        torch.testing.assert_close(
+                            actual[0], expected[0], rtol=0, atol=0
+                        )
+                        torch.testing.assert_close(
+                            actual[1], expected[1], rtol=1e-3, atol=1e-3
+                        )
+                        for actual_grad, expected_grad in zip(
+                            actual[2], expected[2], strict=True
+                        ):
+                            torch.testing.assert_close(
+                                actual_grad, expected_grad, rtol=1e-3, atol=1e-3
+                            )
+            finally:
+                LocalCompileConfig().apply()
+                torch._dynamo.reset()
 
 
 if __name__ == "__main__":
