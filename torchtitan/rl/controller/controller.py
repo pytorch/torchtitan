@@ -714,6 +714,13 @@ class Controller(Configurable):
         self.rollout_recorder = config.rollout_recorder.build(
             dump_dir=config.dump_folder
         )
+        # The training batch builder's group filters, so `_rollout_loop` sends a group they drop
+        # without its rollouts.
+        self._training_sample_builder = (
+            config.async_loop.training_batch_builder.training_sample_builder.build(
+                replay_routed_experts=config.generator.return_routed_experts
+            )
+        )
         # TODO: move validation (its schedule, tasks and logging) into a Validator class, like
         # pretraining's (torchtitan/components/validator.py).
         # One task per validation that runs beside training (all its prompts), from its start until
@@ -1377,6 +1384,8 @@ class Controller(Configurable):
     ) -> None:
         """Generate + score one group at a time; a failed group becomes an empty group + a failure metric.
 
+        A group the training batch builder's filters would drop goes on with no rollouts, and the
+        filters' metrics.
         Staleness is bounded by the buffer's active-slot budget. Raw rollouts are recorded before any drop,
         so dropped groups stay inspectable on disk.
 
@@ -1418,6 +1427,25 @@ class Controller(Configurable):
                     rollouts=[],
                     metrics=[m.Metric("rollout/group_failures", m.Sum(1.0))],
                 )
+
+            # A dropped group's token arrays and expert rows don't need the trip to the training
+            # batch builder.
+            # TODO: also clear the rows of single rollouts `TrainingSampleBuilder` leaves out of a
+            # kept group. Not done: its drop metrics need each rollout's drop reason, and whole
+            # dropped groups are most of the waste.
+            # TODO: run this filter in the rollout worker to also save the worker -> controller hop.
+            # Not done: the workers don't have `TrainingSampleBuilder`'s config.
+            (
+                rollouts_to_train,
+                filter_metrics,
+            ) = self._training_sample_builder.filter_group(group)
+            if not rollouts_to_train:
+                group = RolloutGroup(
+                    group_id=group.group_id,
+                    rollouts=[],
+                    metrics=[*group.metrics, *filter_metrics],
+                )
+
             # The group makes no more generation calls, so its cache salts can go.
             await self.generator_router.release_groups.call_one([work.group_id])
             await group_buffer.finalize_work(group)

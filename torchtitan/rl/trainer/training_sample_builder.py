@@ -252,29 +252,27 @@ class TrainingSampleBuilder(Configurable):
         self.config = config
         self.replay_routed_experts = replay_routed_experts
 
-    def build_from_group(self, *, rollout_group: RolloutGroup) -> TrainingSampleGroup:
-        """Apply data-validity filters and convert surviving rollouts to training_samples.
+    def filter_group(
+        self, rollout_group: RolloutGroup
+    ) -> tuple[list[Rollout], list[m.Metric]]:
+        """Return the group's rollouts to train and the filters' metrics; no rollouts for a dropped group.
 
-        Example:
-            # rollouts=[] from a failed generation
-            build_from_group(rollout_group=failed_group)
-            # -> TrainingSampleGroup(group_id=..., training_samples=[], metrics=[failure_metric])
+        Example (drop_zero_std_reward_groups=True):
+
+            rewards [1, 0, 1, 0]                                -> all 4 rollouts
+            rewards [1, 0, 1, 0], rollouts 2 and 3 ERROR_INFRA  -> rollouts 0 and 1
+            rewards [1, 1, 1, 1]                                -> [] (zero std)
+            rollouts=[] (a failed or already filtered group)    -> [], no metrics
         """
-        metrics: list[m.Metric] = list(rollout_group.metrics)
+        # Nothing to filter: a failed generation, or a group the controller already filtered.
+        if not rollout_group.rollouts:
+            return [], []
 
         # TODO(async-rl): generalize these group-level filters into an ordered, user-pluggable filter
         # list (e.g. drop groups with all-0 / all-1 advantage), run in sequence on each RolloutGroup.
-        # Failed generation: empty group carrying its failure metric.
-        if not rollout_group.rollouts:
-            return TrainingSampleGroup(
-                group_id=rollout_group.group_id, training_samples=[], metrics=metrics
-            )
-
-        # ======== Pick the rollouts to train ========
-        rollouts_to_train, dropped_metrics = _select_rollouts_to_train(
+        rollouts_to_train, metrics = _select_rollouts_to_train(
             rollout_group.rollouts, replay_routed_experts=self.replay_routed_experts
         )
-        metrics += dropped_metrics
 
         # Zero-std reward: no learning signal across siblings. A group of 2 or more with fewer than 2
         # scored rollouts counts too: e.g. 3 of 4 are ERROR_INFRA, and the one left has advantage 0.
@@ -296,6 +294,21 @@ class TrainingSampleBuilder(Configurable):
                     "training_sample_builder/num_groups_dropped_zero_std", m.Sum(1.0)
                 )
             )
+            return [], metrics
+        return rollouts_to_train, metrics
+
+    def build_from_group(self, *, rollout_group: RolloutGroup) -> TrainingSampleGroup:
+        """Apply data-validity filters and convert surviving rollouts to training_samples.
+
+        Example:
+            # rollouts=[] from a failed generation
+            build_from_group(rollout_group=failed_group)
+            # -> TrainingSampleGroup(group_id=..., training_samples=[], metrics=[failure_metric])
+        """
+        rollouts_to_train, filter_metrics = self.filter_group(rollout_group)
+        metrics: list[m.Metric] = [*rollout_group.metrics, *filter_metrics]
+        # Failed, dropped, or every rollout left out: no samples, and no group metrics.
+        if not rollouts_to_train:
             return TrainingSampleGroup(
                 group_id=rollout_group.group_id, training_samples=[], metrics=metrics
             )
