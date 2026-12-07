@@ -6,7 +6,7 @@
 
 """
 TLDR:
-_data_input_loop -> _rollout_loop -> _batcher_loop -> training_batch_queue -> _trainer_loop
+_data_input_loop -> _rollout_loop -> _training_batch_builder_loop -> training_batch_queue -> _trainer_loop
            |               ^                    ^
            v               |                    |
            +-------RolloutGroupWorkBuffer-------+
@@ -24,32 +24,33 @@ _data_input_loop                                      _rollout_loop[N] (group wo
                         | adds work entry                                     | | updates same entry
                         v                                                     | v
 RolloutGroupWorkBuffer
-+---------------------------------------------------------------------------------------------------------------------+
-| active slots = (target_offpolicy_steps + 1) * num_prompts_per_train_step                                                |
-|                                                                                                                     |
-| caller            group_buffer call                                            state / active slot                  |
-| _data_input_loop  add_work(RolloutGroupWork)                                   WAITING; slot acquired               |
-| _rollout_loop[N]  claim_next()                                                 WAITING -> CLAIMED                   |
-| _rollout_loop[N]  finalize_work(RolloutGroup)                                  CLAIMED -> FINALIZED                 |
-| _batcher_loop     RolloutGroup = take_finalized()                              FINALIZED -> taken (slot still held) |
-| _batcher_loop     release_active_groups(1, "untrainable_group")                slot released                        |
-| _trainer_loop     release_active_groups(num_prompts_per_train_step, "trained")  slots released after state dict pull |
-+---------------------------------------------------------------------------------------------------------------------+
++-------------------------------------------------------------------------------------------------------------------+
+| active slots = (target_offpolicy_steps + 1) * num_prompts_per_train_step                                          |
+| n = num_prompts_per_train_step                                                                                    |
+|                                                                                                                   |
+| caller                        group_buffer call                              state / active slot                  |
+| _data_input_loop              add_work(RolloutGroupWork)                     WAITING; slot acquired               |
+| _rollout_loop[N]              claim_next()                                   WAITING -> CLAIMED                   |
+| _rollout_loop[N]              finalize_work(RolloutGroup)                    CLAIMED -> FINALIZED                 |
+| _training_batch_builder_loop  RolloutGroup = take_finalized()                FINALIZED -> taken (slot still held) |
+| _training_batch_builder_loop  release_active_groups(1, "untrainable_group")  slot released                        |
+| _trainer_loop                 release_active_groups(n, "trained")            slots released after state dict pull |
++-------------------------------------------------------------------------------------------------------------------+
                                                   |
                                                   | group = group_buffer.take_finalized()
                                                   v
-_batcher_loop
+_training_batch_builder_loop
 +----------------------------------------------------------------------------------------+
-| batch, trainable = batcher.add_group.call_one(group)                                   |
+| batch, trainable = training_batch_builder.add_group.call_one(group)                    |
 | if no trainable samples: group_buffer.release_active_groups(1, "untrainable_group")    |
-| training_batch_queue.put(TrainerStepBatch)                                             |
+| training_batch_queue.put(TrainingBatch)                                             |
 +-----------------------+------------------------------+---------------------------------+
                         |  ^                           |
           add group     |  | maybe_training_batch      | put batch
                         v  |                           v
-Batcher (own process)                                training_batch_queue
+TrainingBatchBuilder (own process)                   training_batch_queue
 +-------------------------------------------------+   +----------------------------------------------+
-| build_from_group -> add_training_samples        |   | size 1; holds TrainerStepBatch | None        |
+| build_from_group -> add_training_samples        |   | size 1; holds TrainingBatch | None        |
 | pack at num_prompts_per_train_step               |   +---------------------+------------------------+
 +-------------------------------------------------+                         |
                                                                          | packed = training_batch_queue.get()
@@ -64,7 +65,7 @@ _data_input_loop
   produces: RolloutGroupWork into group_buffer
     waits for:    a free active slot (group_buffer.wait_for_slot)
     unblocked by: _trainer_loop release_active_groups(num_prompts_per_train_step, "trained") after the pull
-                  (and _batcher_loop release_active_groups(1,"untrainable_group"))
+                  (and _training_batch_builder_loop release_active_groups(1,"untrainable_group"))
 _rollout_loop[N]
   consumes: a WAITING RolloutGroupWork (group_buffer.claim_next)
     waits for:    a claimable WAITING entry
@@ -73,17 +74,17 @@ _rollout_loop[N]
     waits for:    nothing (admits its own claimed slot)
     unblocked by: n/a
 
-_batcher_loop
+_training_batch_builder_loop
   consumes: the oldest FINALIZED group inside the window (group_buffer.take_finalized)
     waits for:    a group inside the window becoming FINALIZED (any group when windowed_fifo_batches is None)
     unblocked by: _rollout_loop[N] group_buffer.finalize_work()
-  produces: TrainerStepBatch (training_batch_queue.put)
+  produces: TrainingBatch (training_batch_queue.put)
     waits for:    a free training_batch_queue slot (maxsize=1)
     unblocked by: _trainer_loop training_batch_queue.get()
 _trainer_loop
-  consumes: a TrainerStepBatch (training_batch_queue.get)
-    waits for:    a TrainerStepBatch in the queue
-    unblocked by: _batcher_loop training_batch_queue.put()
+  consumes: a TrainingBatch (training_batch_queue.get)
+    waits for:    a TrainingBatch in the queue
+    unblocked by: _training_batch_builder_loop training_batch_queue.put()
 """
 
 import asyncio
@@ -95,7 +96,7 @@ import math
 import os
 import time
 import warnings
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 # Allocator defaults are applied by apply_env_defaults() (torchtitan/rl/_env.py),
@@ -103,6 +104,7 @@ from typing import Any
 import torch  # noqa: F401
 
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
+from torchtitan.components.loss import ChunkedLossWrapper
 from torchtitan.components.renderer import RendererConfig
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.config import (
@@ -113,7 +115,6 @@ from torchtitan.config import (
 )
 from torchtitan.config.format import format_config
 from torchtitan.models.common.multimodal import MultimodalModel
-from torchtitan.models.qwen3_5.rope import get_mrope_config
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.actors.system import ActorSystem, TrainerHandle
 from torchtitan.rl.controller.metrics import (
@@ -128,17 +129,22 @@ from torchtitan.rl.controller.work_buffer import (
 )
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.mooncake_master import start_master
-from torchtitan.rl.generator.types import SamplingConfig
+from torchtitan.rl.generator.types import RequestSampling
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import RolloutGroup
 from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
 from torchtitan.rl.rollout.rollouter import Rollouter
 from torchtitan.rl.rollout.types import Completion, GenerateFn, Prompt, ReleaseSessionFn
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
-from torchtitan.rl.trainer.batcher import Batcher, TrainerStepBatch
+from torchtitan.rl.trainer.losses import PolicyGradientLoss, ScoreCentering
 from torchtitan.rl.trainer.trainer import Trainer
+from torchtitan.rl.trainer.training_batch_builder import (
+    TrainingBatch,
+    TrainingBatchBuilder,
+)
 from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
 from torchtitan.tools.garbage_collector import GarbageCollector
+from torchtitan.tools.utils import flash_attention_accepts_num_splits
 
 logger = logging.getLogger(__name__)
 
@@ -235,7 +241,7 @@ class AsyncLoopConfig(Configurable.Config):
     windowed_fifo_batches: int | None = None
     """FIFO look-ahead window in train batches.
 
-    None (the default) is greedy: the batcher takes the oldest finished group
+    None (the default) is greedy: the training batch builder takes the oldest finished group
     anywhere in the buffer. An unfinished older group does not block a younger
     finished group. Maximum policy age is unbounded.
 
@@ -247,7 +253,9 @@ class AsyncLoopConfig(Configurable.Config):
     group_buffer: RolloutGroupWorkBuffer.Config = field(
         default_factory=RolloutGroupWorkBuffer.Config
     )
-    batcher: Batcher.Config = field(default_factory=Batcher.Config)
+    training_batch_builder: TrainingBatchBuilder.Config = field(
+        default_factory=TrainingBatchBuilder.Config
+    )
     validation: ValidationConfig = field(default_factory=ValidationConfig)
 
     def __post_init__(self) -> None:
@@ -497,11 +505,11 @@ class Controller(Configurable):
                     stacklevel=2,
                 )
             if (
-                self.async_loop.batcher.rdma_min_tensor_bytes is not None
+                self.async_loop.training_batch_builder.rdma_min_tensor_bytes is not None
                 and not self.trainer.training.preprocess_microbatch_groups_lazily
             ):
                 warnings.warn(
-                    "async_loop.batcher.rdma_min_tensor_bytes is set without "
+                    "async_loop.training_batch_builder.rdma_min_tensor_bytes is set without "
                     "trainer.training.preprocess_microbatch_groups_lazily=True, so trainer ranks "
                     "read every microbatch before forward/backward. Set it to True (it needs "
                     "disable_accelerator_graphs=True) to read them during training.",
@@ -509,11 +517,11 @@ class Controller(Configurable):
                 )
             # TODO: read RDMA microbatches in pipeline-step groups.
             if (
-                self.async_loop.batcher.rdma_min_tensor_bytes is not None
+                self.async_loop.training_batch_builder.rdma_min_tensor_bytes is not None
                 and self.trainer.parallelism.pipeline_parallel_degree > 1
             ):
                 raise ValueError(
-                    "async_loop.batcher.rdma_min_tensor_bytes does not support "
+                    "async_loop.training_batch_builder.rdma_min_tensor_bytes does not support "
                     "trainer pipeline parallelism yet; set it to None."
                 )
             generator_model = self.generator.model
@@ -537,27 +545,55 @@ class Controller(Configurable):
                         f"({type(generator_model).__qualname__}) is not a multimodal "
                         "model with a vision encoder."
                     )
-                # The generator gives image tokens M-RoPE positions exactly when the model
-                # uses M-RoPE; the batcher must give the trainer the same.
-                uses_mrope = get_mrope_config(self.trainer.model) is not None
-                if self.async_loop.batcher.build_mrope_positions != uses_mrope:
-                    raise ValueError(
-                        "async_loop.batcher.build_mrope_positions="
-                        f"{self.async_loop.batcher.build_mrope_positions}, but the trainer "
-                        f"model's image tokens take {'M-RoPE' if uses_mrope else '1D'} "
-                        f"positions; set it to {uses_mrope}."
-                    )
 
             # TODO: add a check so that all seq_len related variables make sense
             # e.g. rollout max length cannot be larger than the model max_seq_len
             # or the packing len, etc.
 
-            if self.trainer.debug.batch_invariant:
-                if torch.version.hip is not None:
+            if self.generator.sampling.filters_vocab:
+                loss = self.trainer.loss
+                if isinstance(loss, ChunkedLossWrapper.Config):
+                    loss = loss.loss_fn
+                if not isinstance(loss, PolicyGradientLoss.Config):
                     raise ValueError(
-                        "batch_invariant mode is not supported on ROCm: the varlen "
-                        "attention path cannot force num_splits=1 (rejected by ROCm), "
-                        "so split-k reductions are non-deterministic."
+                        "top-k/top-p sampling (generator.sampling.top_k or top_p < 1) needs a "
+                        "PolicyGradientLoss, which replays each token's kept set; got "
+                        f"{type(loss).__qualname__}."
+                    )
+
+            top_k = self.generator.sampling.top_k
+            vocab_size = self.generator.model.vocab_size
+            if top_k is not None and top_k >= vocab_size:
+                raise ValueError(
+                    f"generator.sampling.top_k ({top_k}) must be below the vocabulary size "
+                    f"({vocab_size}): at the size it filters nothing, and above it vLLM rejects "
+                    "every training request."
+                )
+
+            score_centering = self._score_centering
+            if score_centering is not None:
+                filters_vocab = self.generator.sampling.filters_vocab
+                if filters_vocab and score_centering.num_topk_logprobs is not None:
+                    raise ValueError(
+                        "With top-k/top-p sampling, score centering's head is each token's "
+                        "kept set (generator.sampling.top_k logprobs): set "
+                        "ScoreCentering.Config.num_topk_logprobs=None, got "
+                        f"{score_centering.num_topk_logprobs}."
+                    )
+                if not filters_vocab and score_centering.num_topk_logprobs is None:
+                    raise ValueError(
+                        "Sampling from the full vocabulary, score centering needs "
+                        "ScoreCentering.Config.num_topk_logprobs: the generator's top-k "
+                        "logprobs per token (e.g. 32)."
+                    )
+
+            if self.trainer.debug.batch_invariant:
+                if not flash_attention_accepts_num_splits():
+                    raise ValueError(
+                        "batch_invariant mode is not supported on ROCm/XPU: the "
+                        "varlen attention path cannot force num_splits=1 (rejected "
+                        "by ROCm, unavailable on XPU), so split-k reductions are "
+                        "non-deterministic."
                     )
                 if not self.trainer.debug.deterministic:
                     raise ValueError("batch_invariant requires deterministic=True")
@@ -579,6 +615,34 @@ class Controller(Configurable):
                         "SP uses reduce-scatter which only supports Ring in NCCL "
                         "and has not been validated for determinism."
                     )
+
+        @property
+        def num_topk_logprobs(self) -> int:
+            """Generator top-k logprobs per generated training token:
+
+            top-k/top-p sampling               top_k (each row is the token's kept set)
+            full vocabulary, score centering   ScoreCentering.Config.num_topk_logprobs
+            full vocabulary, no centering      0
+            """
+            if self.generator.sampling.filters_vocab:
+                assert self.generator.sampling.top_k is not None
+                return self.generator.sampling.top_k
+            score_centering = self._score_centering
+            if score_centering is None:
+                return 0
+            # An int with full-vocabulary sampling (checked in __post_init__).
+            assert score_centering.num_topk_logprobs is not None
+            return score_centering.num_topk_logprobs
+
+        @property
+        def _score_centering(self) -> ScoreCentering.Config | None:
+            """The policy loss's score centering, if any."""
+            loss = self.trainer.loss
+            if isinstance(loss, ChunkedLossWrapper.Config):
+                loss = loss.loss_fn
+            if isinstance(loss, PolicyGradientLoss.Config):
+                return loss.score_centering
+            return None
 
         @property
         def max_num_seqs_per_generator_dp_rank(self) -> int:
@@ -617,8 +681,8 @@ class Controller(Configurable):
         self.actor_system: ActorSystem | None = None
         self.trainer: TrainerHandle | None = None
         self.generator_router: InterGeneratorRouter | None = None
-        # The batcher's single-actor handle.
-        self.batcher: Any | None = None
+        # The training batch builder's single-actor handle.
+        self.training_batch_builder: Any | None = None
         # Resume step (0 = fresh); set in setup_async from the loaded checkpoint.
         self.start_step = 0
         self.metrics_processor: m.MetricsProcessor = config.metrics.build(
@@ -635,13 +699,14 @@ class Controller(Configurable):
             tokenizer=self.tokenizer, vision_processor=vision_processor
         )
 
-        # Carry the base seed and renderer stop tokens on the sampling config so
-        # the generator reads them off each request; the rollouter offsets the
+        # Each request carries the base seed, renderer stop tokens and the loss's top-k
+        # logprobs, so the generator reads them off the request; the rollouter offsets the
         # seed per sample. Avoids the generator depending on request_id format.
-        self._sampling = replace(
-            config.generator.sampling,
-            seed=config.generator.debug.seed,
+        self._sampling = RequestSampling(
+            **asdict(config.generator.sampling),
             stop_token_ids=list(self.renderer.get_stop_token_ids()),
+            num_topk_logprobs=config.num_topk_logprobs,
+            seed=config.generator.debug.seed,
         )
         self._rollouter: Rollouter = config.rollouter.build(
             max_rollouts_in_flight=config.async_loop.max_rollouts_in_flight
@@ -738,7 +803,7 @@ class Controller(Configurable):
             request_id: str,
             group_id: int,
             routing_session_id: str | None = None,
-            sampling_config: SamplingConfig | None = None,
+            sampling_config: RequestSampling,
         ) -> Completion | None:
             # TODO: a cancelled caller releases while the generator still runs its call,
             #   and a caller that dies never releases. Moot today: nothing cancels a
@@ -760,13 +825,21 @@ class Controller(Configurable):
         return generate
 
     def _make_release_session_fn(self) -> ReleaseSessionFn:
-        """Build the rollouter's `ReleaseSessionFn`: tell the generator router a rollout ended."""
+        """Build the rollouter's `ReleaseSessionFn`: tell the generator router a routing session
+        makes no more model calls."""
         generator_router = self.generator_router
 
         async def release_session(*, routing_session_id: str) -> None:
-            await generator_router.release_session.call_one(
-                routing_session_id=routing_session_id
-            )
+            try:
+                await generator_router.release_session.call_one(
+                    routing_session_id=routing_session_id
+                )
+            except Exception:
+                # A failed release shouldn't fail the rollout. It may slow multi-turn rollouts.
+                logger.exception(
+                    "releasing routing session %s failed", routing_session_id
+                )
+                sl.log_trace_instant("release_session_failed")
 
         return release_session
 
@@ -787,7 +860,7 @@ class Controller(Configurable):
         state dict push/pull are all ``await``-based runtime side effects that
         cannot run in a synchronous constructor.
 
-        Provisions and spawns the trainer, generators, router, batcher and rollout
+        Provisions and spawns the trainer, generators, router, training batch builder and rollout
         workers through the actor system, and synchronizes initial weights from
         trainer to generator. Must be called before :meth:`run`.
         """
@@ -822,7 +895,7 @@ class Controller(Configurable):
                 dp_degree=self.trainer_dp_degree,
                 precision=config.precision,
                 hf_assets_path=config.hf_assets_path,
-                max_num_documents=config.async_loop.batcher.max_num_documents,
+                max_num_documents=config.async_loop.training_batch_builder.max_num_documents,
                 output_dir=config.dump_folder,
             )
             # TODO: torch.compile with aot_eager backend (inductor crashes the vLLM engine on the shared model path).
@@ -832,12 +905,17 @@ class Controller(Configurable):
                 precision=config.precision,
                 model_path=config.hf_assets_path,
                 max_num_seqs=max_num_seqs,
+                # Clients such as Verifiers' renderers ask for k + 2 top logprobs and keep at
+                # most k per token, dropping candidates tied at the k-th logprob.
+                max_num_topk_logprobs=(
+                    config.num_topk_logprobs + 2 if config.num_topk_logprobs > 0 else 0
+                ),
                 output_dir=config.dump_folder,
                 vision_processor=config.vision_processor,
                 mooncake_master_address=mooncake_master_address,
             )
-            self.batcher = await actor_system.spawn_batcher(
-                async_loop.batcher,
+            self.training_batch_builder = await actor_system.spawn_training_batch_builder(
+                async_loop.training_batch_builder,
                 num_tokens_per_microbatch_per_dp_rank=(
                     config.trainer.training.num_tokens_per_microbatch_per_dp_rank
                 ),
@@ -851,6 +929,12 @@ class Controller(Configurable):
                 ),
                 pad_id=self.tokenizer.eos_id,
                 temperature=self._sampling.temperature,
+                num_topk_logprobs=config.num_topk_logprobs,
+                replays_kept_sets=config.generator.sampling.filters_vocab,
+                build_mrope_positions=(
+                    isinstance(config.trainer.model, MultimodalModel.Config)
+                    and config.trainer.model.uses_mrope_positions
+                ),
                 output_dir=config.dump_folder,
                 enable_structured_logging=config.trainer.debug.enable_structured_logging,
                 vision_processor=config.vision_processor,
@@ -913,7 +997,7 @@ class Controller(Configurable):
         self,
         *,
         samples: list[object],
-        sampling: SamplingConfig,
+        sampling: RequestSampling,
         num_samples_per_prompt: int,
         step: int,
     ) -> tuple[list[RolloutGroup], list[m.Metric]]:
@@ -1016,7 +1100,10 @@ class Controller(Configurable):
         # in a rollouter's own limit. Do it when validation moves out of the controller.
         # Off the event loop: training runs meanwhile, and building the dataset can take seconds.
         samples = await asyncio.to_thread(self._rollouter.get_validation_samples, steps)
-        sampling = replace(self._sampling, temperature=validation.temperature)
+        # Validation rollouts are never trained, so skip the top-k transport.
+        sampling = replace(
+            self._sampling, temperature=validation.temperature, num_topk_logprobs=0
+        )
 
         rollout_groups, validation_metrics = await self._collect_validation_rollouts(
             samples=samples,
@@ -1037,14 +1124,14 @@ class Controller(Configurable):
     async def run(self) -> None:
         """Start every async loop and run until training completes or a stage crashes.
 
-        Producers (_data_input_loop, _rollout_loop[N], _batcher_loop) loop forever, and
-        _generator_loop waits for the generators' engine loops, which run until close; _trainer_loop is
-        the only finite loop -- it runs num_training_steps, then returns, which drives shutdown.
-        _generator_loop watches the training loop only: an engine loop that dies during the validation
-        after training shows up as failed validation rollouts.
+        Producers (_data_input_loop, _rollout_loop[N], _training_batch_builder_loop) loop forever,
+        and _generator_loop waits for the generators' engine loops, which run until close;
+        _trainer_loop is the only finite loop -- it runs num_training_steps, then returns, which
+        drives shutdown. _generator_loop watches the training loop only: an engine loop that dies
+        during the validation after training shows up as failed validation rollouts.
 
         Shutdown (healthy):  _trainer_loop finishes N steps -> run() finally ->
-          group_buffer.close()  (wakes _data_input_loop / _rollout_loop / _batcher_loop blocked on the buffer)
+          group_buffer.close()  (wakes _data_input_loop / _rollout_loop / _training_batch_builder_loop blocked on the buffer)
           -> task.cancel()      (wakes anything blocked on training_batch_queue.put/get; close does NOT wake these)
           -> gather(..., return_exceptions=True)
           -> _maybe_validate_after_training()  (logs ended validations; runs the one after training)
@@ -1084,7 +1171,7 @@ class Controller(Configurable):
 
         # training_batch_queue
         training_batch_queue: asyncio.Queue[
-            TrainerStepBatch | Exception | None
+            TrainingBatch | Exception | None
         ] = asyncio.Queue(maxsize=1)
 
         # rollout_loop
@@ -1111,10 +1198,12 @@ class Controller(Configurable):
             self._data_input_loop(self._group_buffer), name="data_input"
         )
 
-        # training_sample_batcher_loop
-        batcher_task = asyncio.create_task(
-            self._batcher_loop(training_batch_queue=training_batch_queue),
-            name="batcher",
+        # training_batch_builder_loop
+        training_batch_builder_task = asyncio.create_task(
+            self._training_batch_builder_loop(
+                training_batch_queue=training_batch_queue
+            ),
+            name="training_batch_builder",
         )
 
         # trainer_loop
@@ -1136,7 +1225,7 @@ class Controller(Configurable):
         background_tasks = [
             data_input_task,
             *rollout_tasks,
-            batcher_task,
+            training_batch_builder_task,
             generator_task,
         ]
         try:
@@ -1242,7 +1331,8 @@ class Controller(Configurable):
 
     async def _maybe_validate_after_training(self, *, step: int) -> None:
         """Log the validations that ended, then run one more on the final policy if
-        `validate_after_training`, and log it. run() calls it after cancelling the running ones."""
+        `validate_after_training`, and log it. run() calls it after cancelling the running ones.
+        """
         self._log_ended_validations(step=step)
         if self.config.async_loop.validation.validate_after_training:
             metrics = await self.validate(step=step)
@@ -1252,15 +1342,17 @@ class Controller(Configurable):
         """produces a RolloutGroupWork into group_buffer.
         waits for:    a free active slot (group_buffer.wait_for_slot)
         unblocked by: _trainer_loop release_active_groups(num_prompts_per_train_step, "trained")
-            after the pull (and _batcher_loop release_active_groups(1,"untrainable_group"))
+            after the pull (and _training_batch_builder_loop
+            release_active_groups(1,"untrainable_group"))
 
         Separate from `_rollout_loop`, so slow data prep (e.g. on-the-fly question generation) overlaps
         generation instead of serializing in front of it.
         """
         # TODO(perf): Slots are current released in batches, while this loop is a single producer.
-        # we could a) increase the number of threads; b) revisit how we release slots and see if
-        # we can release them on the batcher while still preserving max offpolicy steps.
-        # finally, c) we need to check how will this data input loop truly overlaps with the rollout loop.
+        # we could a) increase the number of threads; b) revisit how we release slots and see if we
+        # can release them in _training_batch_builder_loop while still preserving max offpolicy
+        # steps. finally, c) we need to check how will this data input loop truly overlaps with the
+        # rollout loop.
         while await group_buffer.wait_for_slot():
             with sl.log_trace_span("get_training_sample"):
                 # to_thread: Dont block on dataset reads
@@ -1332,12 +1424,12 @@ class Controller(Configurable):
             # Drop both refs (work.rollout_group is the group too): held groups made every full GC slow.
             del group, work
 
-    async def _batcher_loop(
+    async def _training_batch_builder_loop(
         self,
         *,
-        training_batch_queue: "asyncio.Queue[TrainerStepBatch | Exception | None]",
+        training_batch_queue: "asyncio.Queue[TrainingBatch | Exception | None]",
     ) -> None:
-        """Send finalized groups to the batcher actor and queue each training batch it returns.
+        """Send finalized groups to the builder actor and queue each training batch it returns.
 
         On a clean close/shutdown the group_buffer drains and returns None; we forward a `None` sentinel
         so the trainer stops.
@@ -1345,22 +1437,24 @@ class Controller(Configurable):
         consumes: the oldest FINALIZED group inside the window (group_buffer.take_finalized)
             waits for:    a group inside the window becoming FINALIZED (any group when windowed_fifo_batches is None)
             unblocked by: _rollout_loop[N] group_buffer.finalize_work()
-        produces: TrainerStepBatch (training_batch_queue.put)
+        produces: TrainingBatch (training_batch_queue.put)
             waits for:    a free training_batch_queue slot (maxsize=1)
             unblocked by: _trainer_loop training_batch_queue.get()
         """
         while True:
             rollout_group = await self._group_buffer.take_finalized()
             if rollout_group is None:  # closed and drained
-                logger.info("Buffer drained; batcher loop stopping")
+                logger.info("Buffer drained; training batch builder loop stopping")
                 break
             # We put a group in. We may get a batch back
             # if there are enough accumulated trainable groups to return one.
-            with sl.log_trace_span("batcher_add_group"):
+            with sl.log_trace_span("training_batch_builder_add_group"):
                 (
                     maybe_training_batch,
                     group_is_trainable,
-                ) = await self.batcher.add_group.call_one(rollout_group=rollout_group)
+                ) = await self.training_batch_builder.add_group.call_one(
+                    rollout_group=rollout_group
+                )
             if not group_is_trainable:
                 await self._group_buffer.release_active_groups(
                     1, reason="untrainable_group"
@@ -1372,7 +1466,7 @@ class Controller(Configurable):
 
     async def _trainer_loop(
         self,
-        training_batch_queue: "asyncio.Queue[TrainerStepBatch | Exception | None]",
+        training_batch_queue: "asyncio.Queue[TrainingBatch | Exception | None]",
         *,
         num_training_steps: int,
     ) -> None:
@@ -1398,9 +1492,9 @@ class Controller(Configurable):
         its next wait for a batch instead of waiting forever. If that batch is already queued, the
         error is raised where this loop awaits the pull instead.
 
-        consumes: a TrainerStepBatch (training_batch_queue.get)
-            waits for:    a TrainerStepBatch in the queue
-            unblocked by: _batcher_loop training_batch_queue.put()
+        consumes: a TrainingBatch (training_batch_queue.get)
+            waits for:    a TrainingBatch in the queue
+            unblocked by: _training_batch_builder_loop training_batch_queue.put()
         """
         # The previous step's pull, returning its wall time; None before the first.
         pull_task: asyncio.Task[float] | None = None
@@ -1410,7 +1504,7 @@ class Controller(Configurable):
                 await self.trainer.all_ranks.sync_log_step.call(step)
                 await self.generator_router.sync_log_step.call_one(step)
                 # Not awaited: it would wait behind an in-flight add_group.
-                self.batcher.sync_log_step.broadcast(step)
+                self.training_batch_builder.sync_log_step.broadcast(step)
                 await self._rollouter.sync_log_step(step)
             step_timer = MetricsTimer()
 
@@ -1418,7 +1512,7 @@ class Controller(Configurable):
                 sl.log_trace_span("train_step"),
                 step_timer.record("timing/step/total"),
             ):
-                # Waits for a TrainerStepBatch to be ready (or None on shutdown).
+                # Waits for a TrainingBatch to be ready (or None on shutdown).
                 with (
                     sl.log_trace_span("wait_for_training_batch"),
                     step_timer.record("timing/step/wait_for_training_batch"),
@@ -1429,7 +1523,9 @@ class Controller(Configurable):
                 if isinstance(packed, Exception):
                     raise packed
                 if packed is None:
-                    logger.info("Batcher closed and drained; stopping training")
+                    logger.info(
+                        "Training batch builder closed and drained; stopping training"
+                    )
                     break
 
                 # Policy age is computed HERE, at consumption time, against the live trainer version, so it is
@@ -1479,7 +1575,7 @@ class Controller(Configurable):
                     finally:
                         # With RDMA, every rank has read its column (or the step failed).
                         # Not awaited: it would wait behind an in-flight add_group.
-                        self.batcher.maybe_release_oldest_batch.broadcast()
+                        self.training_batch_builder.maybe_release_oldest_batch.broadcast()
 
                     if not math.isfinite(fwd_bwd_metrics["loss/mean"]):
                         logger.error("Loss is NaN/Inf; training diverged")
@@ -1492,7 +1588,7 @@ class Controller(Configurable):
                     # Commit only at the checkpoint transaction boundary:
                     # doing it earlier could lose prompts if the process exits
                     # before the corresponding optimizer step is durable. The
-                    # batcher includes every consumed group ID here, including
+                    # training batch builder includes every consumed group ID here, including
                     # metric-only zero-std groups excluded from model inputs.
                     self._rollouter.commit_training_sample_ids(packed.group_ids)
                     optimizer_result = self._get_rank_0_value(
@@ -1570,7 +1666,7 @@ class Controller(Configurable):
                         ),
                         *compute_perf_ratio_metrics(
                             num_global_valid_tokens=int(
-                                packed.global_loss_token_counts[0]
+                                packed.global_loss_token_counts.reshape(-1)[0]
                             ),
                             time_metrics=time_metrics,
                         ),
@@ -1588,7 +1684,7 @@ class Controller(Configurable):
         self,
         version: int,
         *,
-        training_batch_queue: "asyncio.Queue[TrainerStepBatch | Exception | None]",
+        training_batch_queue: "asyncio.Queue[TrainingBatch | Exception | None]",
     ) -> float:
         """Load policy ``version`` into every generator, then admit the next rollout groups; returns
         the pull's wall time in seconds."""

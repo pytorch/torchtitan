@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 """Collects trainable `TrainingSample`s until a group-count training batch is ready, then packs it.
-`Batcher` packs a `TrainerStepBatch` of `[num_microbatches][dp_degree]`
+`TrainingBatchBuilder` packs a `TrainingBatch` of `[num_microbatches][dp_degree]`
 `TrainingMicrobatch`es;
 """
 
@@ -25,11 +25,14 @@ from torchtitan.components.data.balancing import packed_attention_cost
 from torchtitan.components.data.multimodal.mrope import get_mrope_positions
 
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
-from torchtitan.components.data.padding import append_padded_segment
+from torchtitan.components.data.padding import (
+    append_padded_segment,
+    pack_microbatch_fields,
+)
 from torchtitan.components.data.types import TokenizedTrainingMicrobatch
+from torchtitan.models.common.mtp import get_mtp_token_counts
 
 from torchtitan.config import Configurable
-from torchtitan.models.common.mtp import get_mtp_token_counts
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.types import PromptImage, RolloutGroup
@@ -56,9 +59,9 @@ class TrainingMicrobatch(TokenizedTrainingMicrobatch):
     N-1), matching the pre-training dataloader convention.
 
     With images, ``model_kwargs`` holds each distinct image of the microbatch once
-    (`Batcher._pack_image_inputs`, whose example draws the dedup):
+    (`TrainingBatchBuilder._pack_image_inputs`, whose example draws the dedup):
 
-        from the batcher         image_files, image_file_sizes   the files, concatenated
+        from the builder         image_files, image_file_sizes   the files, concatenated
                                  grid_thw                        one row per distinct image
                                  image_vision_bank_indices_T     each token's row in the image
                                                                  embeddings, -1 for text
@@ -70,6 +73,13 @@ class TrainingMicrobatch(TokenizedTrainingMicrobatch):
     temperature: torch.Tensor  # [T]
     loss_mask: torch.Tensor  # [T]
     advantages: torch.Tensor  # [T]
+    generator_topk_token_ids: torch.Tensor | None = None  # [num_loss_tokens, k]
+    """One row per True in loss_mask; `to_input_dict` expands them to [T, k] for the loss."""
+    generator_topk_logprobs: torch.Tensor | None = None  # [num_loss_tokens, k]
+    replays_kept_sets: bool = False
+    """Whether the top-k rows are kept sets (top-k/top-p sampling), padded with -inf, which the
+    loss replays: it receives them as ``generator_kept_token_ids`` and
+    ``generator_kept_logprobs``."""
     vision_processor: VisionProcessor.Config | None = None
     """How `preprocess_images` turns ``model_kwargs["image_files"]`` into
     ``pixel_values``. None without images."""
@@ -78,12 +88,11 @@ class TrainingMicrobatch(TokenizedTrainingMicrobatch):
         """This microbatch with its image files turned into pixel values, as the generator's
         `_preprocess_images` does for a request; unchanged without images.
 
-        The batcher ships each distinct image file once, concatenated into one uint8 tensor
-        (``image_files``, split by ``image_file_sizes``): a Geometry3K file is ~15 KB, its
-        float32 pixel values ~2.4 MB. The trainer calls this on each microbatch it receives
-        (on the read-ahead thread with RDMA), and each file becomes pixel values on the CPU,
-        as in the SFT dataloader (`VisionProcessor.resize_and_normalize`, then
-        `patchify_all`).
+        The training batch builder ships each distinct image file once, concatenated into one uint8
+        tensor (``image_files``, split by ``image_file_sizes``): a Geometry3K file is ~15 KB, its
+        float32 pixel values ~2.4 MB. The trainer calls this on each microbatch it receives (on the
+        read-ahead thread with RDMA), and each file becomes pixel values on the CPU, as in the SFT
+        dataloader (`VisionProcessor.resize_and_normalize`, then `patchify_all`).
         """
         if "image_files" not in self.model_kwargs:
             return self
@@ -115,22 +124,63 @@ class TrainingMicrobatch(TokenizedTrainingMicrobatch):
         """Return the model inputs plus the per-token RL loss arguments.
 
         ``preprocess_inputs`` shards ``loss_kwargs`` like the labels and
-        returns them separately for the loss.
+        returns them separately for the loss. Top-k rows stay one per loss
+        token until ``to_input_dict``.
         """
+        loss_kwargs = {
+            "generator_logprobs": self.generator_logprobs,
+            "temperature": self.temperature,
+            "loss_mask": self.loss_mask,
+            "advantages": self.advantages,
+        }
+        if self.generator_topk_token_ids is not None:
+            token_ids_key, logprobs_key = self._row_keys()
+            loss_kwargs[token_ids_key] = self.generator_topk_token_ids
+            loss_kwargs[logprobs_key] = self.generator_topk_logprobs
         # Explicit base call: zero-argument super() fails in slots=True dataclasses.
         return {
             **TokenizedTrainingMicrobatch.as_input_dict(self),
-            "loss_kwargs": {
-                "generator_logprobs": self.generator_logprobs,
-                "temperature": self.temperature,
-                "loss_mask": self.loss_mask,
-                "advantages": self.advantages,
-            },
+            "loss_kwargs": loss_kwargs,
         }
+
+    def to_input_dict(
+        self, device: torch.device | str, *, non_blocking: bool = False
+    ) -> dict[str, Any]:
+        """Move the inputs to ``device``, then expand the top-k to one row per token.
+
+        Expanding after the move copies only the loss-token rows to ``device``.
+
+        Example:
+
+            loss_mask                = [False, True, True, False]
+            generator_topk_token_ids = [[5, 6], [7, 8]]
+            # -> generator_topk_token_ids = [[0, 0], [5, 6], [7, 8], [0, 0]]
+        """
+        if self.generator_topk_token_ids is not None:
+            # masked_scatter_ ignores surplus rows; check while the mask is on the host (no sync).
+            assert self.generator_topk_token_ids.shape[0] == int(self.loss_mask.sum())
+        input_dict = TokenizedTrainingMicrobatch.to_input_dict(
+            self, device, non_blocking=non_blocking
+        )
+        if self.generator_topk_token_ids is not None:
+            loss_kwargs = input_dict["loss_kwargs"]
+            loss_mask = loss_kwargs["loss_mask"].unsqueeze(-1)
+            for key in self._row_keys():
+                loss_rows = loss_kwargs[key]
+                rows = loss_rows.new_zeros(loss_mask.shape[0], loss_rows.shape[1])
+                # masked_scatter_, unlike indexing with the mask, needs no host sync on CUDA.
+                loss_kwargs[key] = rows.masked_scatter_(loss_mask, loss_rows)
+        return input_dict
+
+    def _row_keys(self) -> tuple[str, str]:
+        """The loss's keyword arguments for the top-k rows."""
+        if self.replays_kept_sets:
+            return "generator_kept_token_ids", "generator_kept_logprobs"
+        return "generator_topk_token_ids", "generator_topk_logprobs"
 
 
 @dataclass(frozen=True, slots=True)
-class TrainerStepBatch:
+class TrainingBatch:
     """Packed microbatches for one optimizer step.
 
     Example:
@@ -169,12 +219,12 @@ _PAD_VALUES: dict[str, int | float | bool] = {
     "loss_mask": False,
     "advantages": 0.0,
 }
-_DTYPES: dict[str, type[np.generic]] = {
-    "input_ids": np.int64,
-    "labels": np.int64,
-    "generator_logprobs": np.float32,
-    "loss_mask": np.bool_,
-    "advantages": np.float32,
+_DTYPES: dict[str, torch.dtype] = {
+    "input_ids": torch.int64,
+    "labels": torch.int64,
+    "generator_logprobs": torch.float32,
+    "loss_mask": torch.bool,
+    "advantages": torch.float32,
 }
 
 
@@ -228,24 +278,26 @@ def assign_sorted_bins_to_dp_ranks(
     return assignments
 
 
-class Batcher(Configurable):
+class TrainingBatchBuilder(Configurable):
     """Accumulate `num_prompts_per_train_step` groups and packs
     `[num_microbatches][dp_degree]` flat `TrainingMicrobatch`es.
 
     Example:
         # num_prompts_per_train_step=2, dp_degree=2, 256 tokens/rank
         # The trigger is 2 trainable GROUPS, regardless of how many samples/tokens each contains.
-        batcher = Batcher.Config().build(
+        training_batch_builder = TrainingBatchBuilder.Config().build(
             num_tokens_per_microbatch_per_dp_rank=256,
             max_context_length=128,
             num_prompts_per_train_step=2,
             dp_degree=2,
             pad_id=0,
             temperature=1.0,
+            num_topk_logprobs=0,
+            replays_kept_sets=False,
             register_rdma_microbatch=MonarchRDMAMicrobatch.register,
         )
-        pending, _ = batcher.add_training_samples(training_sample_group=group0)
-        batch, _ = batcher.add_training_samples(training_sample_group=group1)
+        pending, _ = training_batch_builder.add_training_samples(training_sample_group=group0)
+        batch, _ = training_batch_builder.add_training_samples(training_sample_group=group1)
         # pending is None; batch.microbatch_groups: [num_groups][1][2 ranks];
         # each RDMAMicrobatch reads back a TrainingMicrobatch with input: [256 tokens]
 
@@ -276,18 +328,12 @@ class Batcher(Configurable):
         """Send microbatch tensors of at least this many bytes as RDMA buffers (the actor system's
         `RDMAMicrobatch`), not in the RPC message:
             None: every tensor in the message.
-            1024 (default): tensors >= 1 KiB stay in the batcher; token counts (8 B) and empty
-            tensors go in the message.
+            1024 (default): tensors >= 1 KiB stay in the builder actor and are read over RDMA;
+            token counts (8 B) and empty tensors go in the message.
         1 KiB because registering a buffer costs far more than sending a few bytes.
-        Monarch uses ibverbs where the host has it, else TCP. With neither, spawning the batcher raises.
-        A host that lists ibverbs devices it can't use fails at the first batch: set None, or
-        MONARCH_RDMA_DISABLE_IBVERBS=1 (TCP in every process, weight sync included)."""
-        build_mrope_positions: bool = False
-        """Give microbatches with images 3D M-RoPE positions (``mrope_positions``), as SFT's
-        ``MultiModalCollator.Config.build_mrope_positions`` does: True for models whose image
-        tokens take M-RoPE positions (``MRoPE.Config`` attention, e.g. Qwen3.5); other models'
-        image tokens take the 1D ``positions``. `Controller.Config` checks it against the
-        trainer model."""
+        Monarch uses ibverbs where the host has it, else TCP. With neither, spawning the builder
+        actor raises. A host that lists ibverbs devices it can't use fails at the first batch: set
+        None, or MONARCH_RDMA_DISABLE_IBVERBS=1 (TCP in every process, weight sync included)."""
         training_sample_builder: TrainingSampleBuilder.Config = field(
             default_factory=TrainingSampleBuilder.Config
         )
@@ -319,9 +365,15 @@ class Batcher(Configurable):
         num_pp_microbatches: int = 1,
         pad_id: int,
         temperature: float,
+        num_topk_logprobs: int,
+        replays_kept_sets: bool,
         register_rdma_microbatch: RegisterRDMAMicrobatch | None = None,
         vision_processor: VisionProcessor.Config | None = None,
+        build_mrope_positions: bool = False,
     ) -> None:
+        """``build_mrope_positions``: give microbatches with images 3D M-RoPE positions
+        (``mrope_positions``), for a trainer model whose image tokens take them
+        (`MultimodalModel.Config.uses_mrope_positions`); the controller sets it."""
         if (
             config.rdma_min_tensor_bytes is not None
             and register_rdma_microbatch is None
@@ -329,7 +381,7 @@ class Batcher(Configurable):
             raise ValueError(
                 f"rdma_min_tensor_bytes={config.rdma_min_tensor_bytes} needs register_rdma_microbatch, "
                 "which only an actor system provides. Set rdma_min_tensor_bytes=None for an "
-                "in-process batcher."
+                "in-process training batch builder."
             )
         self._training_sample_builder = config.training_sample_builder.build()
         self.seq_len = max_context_length
@@ -342,10 +394,12 @@ class Batcher(Configurable):
         self._num_tokens_per_microbatch = num_tokens_per_microbatch_per_dp_rank
         self.pad_id = pad_id
         self._temperature = temperature
+        self._num_topk_logprobs = num_topk_logprobs
+        self._replays_kept_sets = replays_kept_sets
         self._per_sample_pad_multiple = config.per_sample_pad_multiple
         self._max_num_documents = config.max_num_documents
         self._num_mtp_layers = config.num_mtp_layers
-        self._build_mrope_positions = config.build_mrope_positions
+        self._build_mrope_positions = build_mrope_positions
         self._num_prompts_per_train_step = num_prompts_per_train_step
         self._dp_degree = dp_degree
         # Trainer PP runs this many consecutive microbatches per pipeline step.
@@ -401,37 +455,39 @@ class Batcher(Configurable):
 
     def add_group(
         self, *, rollout_group: RolloutGroup
-    ) -> tuple[TrainerStepBatch | None, bool]:
+    ) -> tuple[TrainingBatch | None, bool]:
         """Build one rollout group's training samples and add them; see `add_training_samples`."""
         with sl.log_trace_span("training_sample_builder"):
             training_sample_group = self._training_sample_builder.build_from_group(
                 rollout_group=rollout_group
             )
-        with sl.log_trace_span("batcher_pack"):
+        with sl.log_trace_span("training_batch_builder_pack"):
             return self.add_training_samples(
                 training_sample_group=training_sample_group
             )
 
     def add_training_samples(
         self, *, training_sample_group: TrainingSampleGroup
-    ) -> tuple[TrainerStepBatch | None, bool]:
-        """Add one group and report whether any samples survive batcher filtering.
+    ) -> tuple[TrainingBatch | None, bool]:
+        """Add one group and report whether any samples survive training batch builder filtering.
 
         Args:
             training_sample_group: One rollout group's trainable samples plus rollout metrics.
 
         Example:
-            batcher = Batcher.Config().build(
+            training_batch_builder = TrainingBatchBuilder.Config().build(
                 num_tokens_per_microbatch_per_dp_rank=16384,
                 max_context_length=2048,
                 num_prompts_per_train_step=2,
                 dp_degree=1,
                 pad_id=0,
                 temperature=1.0,
+                num_topk_logprobs=0,
+                replays_kept_sets=False,
                 register_rdma_microbatch=MonarchRDMAMicrobatch.register,
             )
-            batcher.add_training_samples(training_sample_group=group0)  # -> (None, True)
-            batcher.add_training_samples(training_sample_group=group1)  # -> (TrainerStepBatch, True)
+            training_batch_builder.add_training_samples(training_sample_group=group0)  # -> (None, True)
+            training_batch_builder.add_training_samples(training_sample_group=group1)  # -> (TrainingBatch, True)
         """
         # Drop samples longer than seq_len, the model's context length
         samples = training_sample_group.training_samples
@@ -439,7 +495,7 @@ class Batcher(Configurable):
         num_dropped = len(samples) - len(kept)
         if num_dropped:
             logger.warning(
-                "Batcher dropped %d/%d sample(s) exceeding seq_len=%d.",
+                "TrainingBatchBuilder dropped %d/%d sample(s) exceeding seq_len=%d.",
                 num_dropped,
                 len(samples),
                 self.seq_len,
@@ -450,7 +506,7 @@ class Batcher(Configurable):
                 metrics=[
                     *training_sample_group.metrics,
                     m.Metric(
-                        "batcher/num_samples_dropped_oversized",
+                        "training_batch_builder/num_samples_dropped_oversized",
                         m.Sum(float(num_dropped)),
                     ),
                 ],
@@ -458,7 +514,7 @@ class Batcher(Configurable):
 
         group_is_trainable = bool(training_sample_group.training_samples)
         # Keep every group, including groups made empty by rollout, builder, or
-        # batcher filtering. Empty groups do not count toward the trainable-group
+        # training batch builder filtering. Empty groups do not count toward the trainable-group
         # target, but they ride with the next training batch so its `group_ids`
         # covers every terminal input. The controller commits those IDs only
         # at the optimizer/checkpoint boundary; dropping an empty group here would
@@ -518,7 +574,7 @@ class Batcher(Configurable):
             )
         )
 
-    def _pack_one_training_batch(self) -> TrainerStepBatch:
+    def _pack_one_training_batch(self) -> TrainingBatch:
         """Pack the oldest accumulated groups (up to `num_prompts_per_train_step` trainable groups) into one batch."""
         (
             training_samples,
@@ -557,7 +613,7 @@ class Batcher(Configurable):
             for microbatch in rank_microbatches
         )
         num_pp_microbatches = self._num_pp_microbatches
-        return TrainerStepBatch(
+        return TrainingBatch(
             microbatch_groups=[
                 microbatches[start : start + num_pp_microbatches]
                 for start in range(0, len(microbatches), num_pp_microbatches)
@@ -567,7 +623,7 @@ class Batcher(Configurable):
             metrics=[
                 *metrics,
                 # Keep this response-level metric exact without adding a second
-                # token-count field to TrainerStepBatch.
+                # token-count field to TrainingBatch.
                 m.Metric(
                     "loss/generator_logprob_nan_frac",
                     m.NoReduce(
@@ -899,7 +955,7 @@ class Batcher(Configurable):
         num_tokens = len(training_sample.token_ids) - 1
         return round_up(num_tokens, self._per_sample_pad_multiple)
 
-    # TODO(async-rl): make packing pluggable -- a `Packer` protocol on `Batcher.Config` (e.g. `TextPacker`)
+    # TODO(async-rl): make packing pluggable -- a `Packer` protocol on `TrainingBatchBuilder.Config` (e.g. `TextPacker`)
     #   so callers swap logic per modality, and move the image path (`_pack_image_inputs`, the
     #   `images` branches) into an image packer.
     def _pack_training_samples(
@@ -918,14 +974,10 @@ class Batcher(Configurable):
             positions = [ 0,  1,  0,  1, 0, 1, 2, 3]
         """
         pad_values = {**_PAD_VALUES, "input_ids": self.pad_id, "labels": self.pad_id}
-        keys = list(pad_values)
         packed_fields: dict[str, list[np.ndarray]] = {
-            key: [] for key in (*keys, "positions", "padding_mask")
+            key: [] for key in (*pad_values, "positions", "padding_mask")
         }
         sample_lens: list[int] = []
-
-        def pad(key: str, num_tokens: int) -> np.ndarray:
-            return np.full(num_tokens, pad_values[key], dtype=_DTYPES[key])
 
         # Shift labels/logits and pad to per_sample_pad_multiple.
         for training_sample in training_samples:
@@ -945,33 +997,58 @@ class Batcher(Configurable):
             )
             sample_lens.append(sample_len)
 
-        num_tokens_per_rank = self._num_tokens_per_microbatch
-        pad_len = num_tokens_per_rank - sum(sample_lens)
-        assert pad_len >= 0
-        if pad_len > 0:
-            for key in keys:
-                packed_fields[key].append(pad(key, pad_len))
-            packed_fields["positions"].append(
-                np.arange(pad_len, dtype=np.int64) % self.seq_len
-            )
-            packed_fields["padding_mask"].append(np.ones(pad_len, dtype=bool))
-
-        # Concatenate into the packed dtype (e.g. float64 logprobs -> float32); torch.from_numpy doesn't copy
-        packed = {
-            key: torch.from_numpy(
-                np.concatenate(packed_fields[key], dtype=_DTYPES[key])
-            )
-            for key in keys
-        }
+        packed = pack_microbatch_fields(
+            packed_fields,
+            num_tokens=self._num_tokens_per_microbatch,
+            max_context_length=self.seq_len,
+            fill_values=pad_values,
+            dtypes=_DTYPES,
+            pin_memory=False,
+        )
         generator_logprobs = packed["generator_logprobs"]
         loss_mask = packed["loss_mask"]
-        target_mask = loss_mask & torch.isfinite(generator_logprobs)
-        positions_tensor = torch.from_numpy(np.concatenate(packed_fields["positions"]))
-        padding_mask_tensor = torch.from_numpy(
-            np.concatenate(packed_fields["padding_mask"])
-        )
+        topk_token_ids = topk_logprobs = None
+        if self._num_topk_logprobs > 0:
+            for training_sample in training_samples:
+                # to_input_dict scatters one row per True in loss_mask; a wrong count shifts later rows.
+                # The rows need no [1:] shift like the fields above: a sample's first token is a
+                # prompt token, which has no row.
+                num_loss_tokens = int(training_sample.loss_mask[1:].sum())
+                num_rows = (
+                    0
+                    if training_sample.topk_token_ids is None
+                    else len(training_sample.topk_token_ids)
+                )
+                if num_rows != num_loss_tokens:
+                    # TODO: drop only this rollout (a TrainingSampleBuilder drop reason) instead: this
+                    # raise escapes `add_group` and ends the run. Not done yet: a mismatch means a
+                    # generator or Verifiers bug, and none is known.
+                    raise ValueError(
+                        f"{training_sample.rollout_id.to_string()} has {num_rows} top-k rows "
+                        f"for {num_loss_tokens} loss tokens"
+                    )
+                if self._replays_kept_sets:
+                    _check_kept_sets(training_sample)
+            # The [0, k] seed gives an empty microbatch [0, k] rows; np.concatenate rejects an empty list.
+            k = self._num_topk_logprobs
+            topk_token_ids = torch.from_numpy(
+                np.concatenate(
+                    [np.zeros((0, k), dtype=np.int32)]
+                    + [sample.topk_token_ids for sample in training_samples],
+                    dtype=np.int32,
+                )
+            )
+            topk_logprobs = torch.from_numpy(
+                np.concatenate(
+                    [np.zeros((0, k), dtype=np.float32)]
+                    + [sample.topk_logprobs for sample in training_samples],
+                    dtype=np.float32,
+                )
+            )
+        positions_tensor = packed["positions"]
+        padding_mask_tensor = packed["padding_mask"]
         loss_token_counts, routing_token_counts = get_mtp_token_counts(
-            target_mask=target_mask,
+            target_mask=loss_mask & torch.isfinite(generator_logprobs),
             positions=positions_tensor,
             padding_mask=padding_mask_tensor,
             num_mtp_layers=self._num_mtp_layers,
@@ -979,7 +1056,7 @@ class Batcher(Configurable):
         model_kwargs = {}
         vision_processor = None
         if any(sample.images for sample in training_samples):
-            # The controller gives the batcher the renderer's vision processor.
+            # The controller gives the training batch builder the renderer's vision processor.
             assert self._vision_processor is not None
             model_kwargs = self._pack_image_inputs(
                 training_samples,
@@ -1003,6 +1080,9 @@ class Batcher(Configurable):
             routing_token_counts=routing_token_counts,
             model_kwargs=model_kwargs,
             vision_processor=vision_processor,
+            generator_topk_token_ids=topk_token_ids,
+            generator_topk_logprobs=topk_logprobs,
+            replays_kept_sets=self._replays_kept_sets,
         )
 
     def _pack_image_inputs(
@@ -1017,10 +1097,10 @@ class Batcher(Configurable):
         grid, each placeholder token's row in the image embeddings (-1 for text), and with
         `build_mrope_positions` 3D M-RoPE positions.
 
-        The samples of a GRPO group show the same images. The batcher dedups them in two
-        steps: it packs a group's samples into the same microbatch (step 1), then ships and
-        encodes each distinct image of a microbatch once (step 2, here). Example: one step of
-        2 groups x 2 samples on 2 DP ranks, image k in group g0 and image m in group g1, each
+        The samples of a GRPO group show the same images. The training batch builder dedups them in
+        two steps: it packs a group's samples into the same microbatch (step 1), then ships and
+        encodes each distinct image of a microbatch once (step 2, here). Example: one step of 2
+        groups x 2 samples on 2 DP ranks, image k in group g0 and image m in group g1, each
         placeholder token drawn as its image's letter:
 
             samples       a0: t k k k t t     a1: t k k k t t t      (group g0)
@@ -1191,3 +1271,33 @@ class Batcher(Configurable):
                 m.NoReduce(float(len(training_samples))),
             ),
         ]
+
+
+def _check_kept_sets(training_sample: TrainingSample) -> None:
+    """Raise unless each scored loss token's row is its whole kept set; a row that lost a kept
+    token (e.g. an engine keeping ties past top_k) would bias the replayed ratios silently.
+
+        label 3, ids [3, 4, 0], logprobs [log .75, log .25, -inf]   OK
+        label 3, ids [3, 4, 0], logprobs [log .75, -inf, -inf]      raises: mass .75
+        label 3, ids [5, 4, 0], logprobs [log .75, log .25, -inf]   raises: no label
+        generator logprob NaN (the loss drops the token)            not checked
+    """
+    if training_sample.topk_token_ids is None:  # no loss tokens
+        return
+
+    loss_mask = training_sample.loss_mask[1:]
+    labels = training_sample.token_ids[1:][loss_mask]
+    scored = np.isfinite(training_sample.logprobs[1:][loss_mask])
+    kept = training_sample.topk_logprobs != -np.inf
+    label_counts = ((training_sample.topk_token_ids == labels[:, None]) & kept).sum(-1)
+    log_mass = np.logaddexp.reduce(training_sample.topk_logprobs, axis=-1)
+
+    # Rows are fp32 logprobs renormalized over the kept set: 1e-3 leaves room for rounding.
+    is_bad = scored & ((label_counts != 1) | (np.abs(log_mass) > 1e-3))
+    if is_bad.any():
+        row = int(np.flatnonzero(is_bad)[0])
+        raise ValueError(
+            f"{training_sample.rollout_id.to_string()}: a top-k row is not its token's whole "
+            f"kept set ({int(is_bad.sum())} rows). First, loss token {row}: label {labels[row]} "
+            f"kept {label_counts[row]} times (needs 1), mass {np.exp(log_mass[row]):.6f} (needs 1)"
+        )
