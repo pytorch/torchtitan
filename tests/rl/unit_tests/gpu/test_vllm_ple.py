@@ -37,6 +37,7 @@ from torchtitan.rl.generator.vllm.attention.linear_attention import (
     LinearAttentionExecutionPath,
     TorchTitanLinearAttentionMetadata,
 )
+from torchtitan.rl.generator.vllm.attention.qsa import QSAPagedMetadata
 from torchtitan.rl.generator.vllm.model import ple
 
 pytestmark = pytest.mark.skipif(
@@ -58,8 +59,9 @@ _PLE_REGIONS = ["offset_rmsnorm", "ple_hash_ids", "ple_gate", "ple_conv"]
 def test_ple_chunked_history_reordering_eos_and_page_reuse(monkeypatch, regions):
     """Split PLE execution must match full requests even after reordering and slot reuse.
 
-    Requests and chunks run with different token counts, so the projections use
-    M-invariant GEMMs to keep the comparison bitwise on every GPU.
+    PLE gets no positions: it reads each token's position in its request from the QSA
+    cache metadata. Requests and chunks run with different token counts, so the
+    projections use M-invariant GEMMs to keep the comparison bitwise on every GPU.
     """
     LocalCompileConfig(regions=regions).apply()
     try:
@@ -104,6 +106,7 @@ def _check_chunked_history(monkeypatch):
                 for field in fields(ple_config)
             },
             state_metadata_prefix="model.layers.1.linear_attn",
+            position_metadata_prefix="model.layers.3.attention.inner_attention.cache",
         )
         .build()
         .cuda()
@@ -147,18 +150,26 @@ def _check_chunked_history(monkeypatch):
         [(2, 26)],
     ):
         offsets = [0]
-        positions, tokens, x = [], [], []
+        tokens, x = [], []
         for request, count in step:
             start = completed[request]
-            positions.append(torch.arange(start, start + count, device="cuda"))
             tokens.append(ids[request][start : start + count])
             x.append(inputs[request][start : start + count])
             offsets.append(offsets[-1] + count)
+        context[cached.position_metadata_prefix] = QSAPagedMetadata(
+            block_table=torch.zeros(len(step), 1, device="cuda", dtype=torch.int32),
+            slot_mapping=torch.zeros(offsets[-1], device="cuda", dtype=torch.long),
+            query_start_loc=torch.tensor(offsets, device="cuda", dtype=torch.int32),
+            seq_lens=torch.tensor(
+                [completed[request] + count for request, count in step],
+                device="cuda",
+                dtype=torch.int32,
+            ),
+        )
         states = [slots[request] for request, _ in step]
         single_token = all(count == 1 for _, count in step)
         if single_token:
             padding = 4 - len(step)
-            positions.append(torch.zeros(padding, device="cuda", dtype=torch.long))
             tokens.append(torch.randint(0, 248320, (padding,), device="cuda"))
             x.append(
                 torch.randn(padding, channels, device="cuda", dtype=torch.bfloat16)
@@ -187,11 +198,7 @@ def _check_chunked_history(monkeypatch):
             state_block_column=torch.zeros(len(step), 1, device="cuda").long(),
         )
         with torch.inference_mode():
-            actual = cached(
-                torch.cat(x),
-                input_ids_T=torch.cat(tokens),
-                document_positions_T=torch.cat(positions),
-            )
+            actual = cached(torch.cat(x), input_ids_T=torch.cat(tokens))
         for row, (request, count) in enumerate(step):
             start = completed[request]
             torch.testing.assert_close(

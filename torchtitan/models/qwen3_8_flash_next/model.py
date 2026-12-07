@@ -154,7 +154,7 @@ class Qwen38FlashNextBlock(TransformerBlock):
         positions: torch.Tensor | None,
         *,
         ple_input_ids_T: torch.Tensor,
-        document_positions_T: torch.Tensor,
+        document_positions_T: torch.Tensor | None,
         ple_routing: RowShardedEmbeddingMetadata | None = None,
         padding_mask_T: torch.Tensor | None = None,
         aux_loss_denominator: torch.Tensor | None = None,
@@ -386,19 +386,51 @@ class Qwen38FlashNextModel(Qwen35Model):
             aux_loss_denominators=aux_loss_denominators,
         )
 
+    def forward_embeddings(  # pyrefly: ignore [bad-override]
+        self,
+        h: torch.Tensor,
+        positions: torch.Tensor | None = None,
+        attention_metadata: AttentionMetadataMap | None = None,
+        *,
+        ple_input_ids: torch.Tensor,
+        padding_mask: torch.Tensor | None = None,
+        aux_loss_denominators: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """`forward` from the ``(T, D)`` input embeddings, which every residual stream
+        starts from. For the RL generator, which merges image embeddings into the token
+        embeddings itself.
+
+        PLE still hashes the token IDs, image placeholders included (``ple_input_ids``).
+        It takes no document positions: the generator's PLE layer reads each token's
+        position in its request from vLLM's step metadata.
+        """
+        return self._forward_streams(
+            h.repeat(1, self.num_streams),
+            positions,
+            attention_metadata,
+            document_positions=None,
+            ple_input_ids=ple_input_ids,
+            ple_routing=None,
+            padding_mask=padding_mask,
+            aux_loss_denominators=aux_loss_denominators,
+        )
+
     def _forward_streams(
         self,
         x_TC: torch.Tensor,
         positions: torch.Tensor | None,
         attention_metadata: AttentionMetadataMap | None,
         *,
-        document_positions: torch.Tensor,
+        document_positions: torch.Tensor | None,
         ple_input_ids: torch.Tensor,
         ple_routing: RowShardedEmbeddingMetadata | None,
         padding_mask: torch.Tensor | None,
         aux_loss_denominators: torch.Tensor | None,
     ) -> torch.Tensor:
-        """Run the layers, the final mixer and the LM head on the residual streams."""
+        """Run the layers, the final mixer and the LM head on the residual streams.
+
+        ``document_positions`` is None only from `forward_embeddings` (RL generation).
+        """
         if spmd.is_type_checking():
             spmd.assert_type(
                 x_TC,
