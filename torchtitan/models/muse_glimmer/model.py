@@ -155,13 +155,13 @@ class Attention(GQAttention):
         )
         # _flatten_attention_output below reads the inner_attention output with bare ops.
         remat.recompute_needs_tensor(output)
+
         gate = None
         if self.o_gate is not None:
             gate = self.o_gate(x_TD)
             # The gating reads the o_gate projection output with bare ops.
             remat.recompute_needs_tensor(gate)
         return self.wo(_flatten_attention_output(output, gate))
-
 
     # Same options as GQAttention._prepare_query_key_value, which this overrides.
     @local_compile(
@@ -210,12 +210,14 @@ class Attention(GQAttention):
 
 
 # Each residual site runs as one kernel. emulate_precision_casts rounds the post-norm
-# output to bf16 before the add, as eager does.
+# output to bf16 before the add, as eager does. Not batch-invariant: Inductor picks the
+# norm's reduction config per kernel, so a row's sum order can change with the batch.
 _compile_residual_norm = local_compile(
     "muse_glimmer_residual_norm",
     batch_invariant=False,
     options={"emulate_precision_casts": True},
 )
+
 
 class MuseGlimmerTransformerBlock(TransformerBlock):
     """Muse Glimmer transformer block with post-norm residuals.
