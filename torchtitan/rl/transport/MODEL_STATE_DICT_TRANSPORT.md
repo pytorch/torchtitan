@@ -91,9 +91,8 @@ does not cover every element of a generator shard, or on `Partial` and uneven
 3. Pull: each generator rank submits its planned reads in one
    `read_batch_async` call. NIXL groups ranges by trainer, local memory type
    and remote memory type. The deadline is 60s plus the time this rank's bytes
-   take at `min_read_bytes_per_s`. If the wait times out or is cancelled,
-   issued reads may still be in flight. Keep both buffers registered until
-   those reads finish. Restart the job before reusing the buffers.
+   take at `min_read_bytes_per_s`. A timeout or cancellation can leave reads
+   in flight. Restart the job.
 4. Load: the generator copies its weights from the prefetch buffers, unpacking
    packed keys (`copy_prefetched_`).
 
