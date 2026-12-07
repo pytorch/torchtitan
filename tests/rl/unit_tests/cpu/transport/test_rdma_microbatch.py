@@ -24,7 +24,10 @@ from torch.utils import _pytree as pytree
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
 from torchtitan.models.qwen3_5 import QWEN3_5_VISION_PROCESSOR_KWARGS
 from torchtitan.rl.rollout.types import RolloutTurnID
-from torchtitan.rl.trainer.batcher import Batcher, TrainingMicrobatch
+from torchtitan.rl.trainer.training_batch_builder import (
+    TrainingBatchBuilder,
+    TrainingMicrobatch,
+)
 from torchtitan.rl.trainer.training_sample_builder import (
     TrainingSample,
     TrainingSampleGroup,
@@ -158,6 +161,11 @@ def _microbatch(num_tokens: int) -> TrainingMicrobatch:
         temperature=torch.ones(num_tokens),
         loss_mask=tokens % 2 == 0,
         advantages=tokens.float() / num_tokens,
+        # One top-k row per loss token (every other token).
+        generator_topk_token_ids=torch.arange(
+            (num_tokens // 2) * 4, dtype=torch.int32
+        ).view(num_tokens // 2, 4),
+        generator_topk_logprobs=-torch.ones(num_tokens // 2, 4),
         model_kwargs={
             "routed_expert_ids": torch.arange(num_tokens * 4, dtype=torch.uint8).view(
                 num_tokens, 2, 2
@@ -215,16 +223,22 @@ def test_rdma_microbatch_round_trips_every_field_and_drops_its_buffers(
     assert chunk.free == [(0, chunk.buffer.numel())]
 
 
-def _build_batcher(rdma_min_tensor_bytes: int | None) -> Batcher:
+def _build_training_batch_builder(
+    rdma_min_tensor_bytes: int | None,
+) -> TrainingBatchBuilder:
     # One group per batch, one 256-token microbatch: the int64 (2 KiB) and float32 (1 KiB) fields
     # reach 1 KiB; the bool masks and token counts stay in the message.
-    return Batcher.Config(rdma_min_tensor_bytes=rdma_min_tensor_bytes).build(
+    return TrainingBatchBuilder.Config(
+        rdma_min_tensor_bytes=rdma_min_tensor_bytes
+    ).build(
         num_tokens_per_microbatch_per_dp_rank=256,
         max_context_length=256,
         num_prompts_per_train_step=1,
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
 
 
@@ -247,23 +261,25 @@ def _training_sample_group(group_id: int, num_samples: int = 1) -> TrainingSampl
     return TrainingSampleGroup(group_id=group_id, training_samples=samples, metrics=[])
 
 
-def test_batcher_without_rdma_min_tensor_bytes_never_registers(fake_transport) -> None:
-    batcher = _build_batcher(rdma_min_tensor_bytes=None)
+def test_training_batch_builder_without_rdma_min_tensor_bytes_never_registers(
+    fake_transport,
+) -> None:
+    training_batch_builder = _build_training_batch_builder(rdma_min_tensor_bytes=None)
 
-    batch, _ = batcher.add_training_samples(
+    batch, _ = training_batch_builder.add_training_samples(
         training_sample_group=_training_sample_group(0)
     )
-    asyncio.run(batcher.maybe_release_oldest_batch())
+    asyncio.run(training_batch_builder.maybe_release_oldest_batch())
 
     assert isinstance(batch.microbatch_groups[0][0][0], TrainingMicrobatch)
     assert not fake_transport.memories
 
 
-def test_batcher_reuses_released_pool_ranges(fake_transport) -> None:
-    batcher = _build_batcher(rdma_min_tensor_bytes=1024)
+def test_training_batch_builder_reuses_released_pool_ranges(fake_transport) -> None:
+    training_batch_builder = _build_training_batch_builder(rdma_min_tensor_bytes=1024)
 
     def add_batch(group_id: int):
-        return batcher.add_training_samples(
+        return training_batch_builder.add_training_samples(
             training_sample_group=_training_sample_group(group_id)
         )[0]
 
@@ -276,7 +292,7 @@ def test_batcher_reuses_released_pool_ranges(fake_transport) -> None:
         ]
 
     batches = [add_batch(0), add_batch(1)]
-    asyncio.run(batcher.maybe_release_oldest_batch())
+    asyncio.run(training_batch_builder.maybe_release_oldest_batch())
     batches.append(add_batch(2))
 
     ranges = [pool_ranges(batch) for batch in batches]
@@ -459,18 +475,22 @@ def test_reads_stay_correct_when_owner_memory_is_reused(monkeypatch, real_nixl) 
 @pytest.mark.usefixtures("real_nixl")
 def test_four_ranks_read_their_columns_exactly_across_released_batches() -> None:
     # Real NIXL: UCX uses TCP or shared memory on hosts without RDMA devices.
-    batcher_kwargs = dict(
+    training_batch_builder_kwargs = dict(
         num_tokens_per_microbatch_per_dp_rank=64,
         max_context_length=16,
         num_prompts_per_train_step=1,
         dp_degree=4,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
-    rdma_batcher = Batcher.Config(rdma_min_tensor_bytes=256).build(**batcher_kwargs)
-    by_value_batcher = Batcher.Config(rdma_min_tensor_bytes=None).build(
-        **batcher_kwargs
-    )
+    rdma_training_batch_builder = TrainingBatchBuilder.Config(
+        rdma_min_tensor_bytes=256
+    ).build(**training_batch_builder_kwargs)
+    by_value_training_batch_builder = TrainingBatchBuilder.Config(
+        rdma_min_tensor_bytes=None
+    ).build(**training_batch_builder_kwargs)
 
     async def run() -> None:
         mesh = this_host().spawn_procs(per_host={"procs": 4})
@@ -478,10 +498,10 @@ def test_four_ranks_read_their_columns_exactly_across_released_batches() -> None
             ranks = mesh.spawn("rank", _TrainerRank)
             for batch_index in range(3):
                 group = _training_sample_group(batch_index, num_samples=8)
-                batch, _ = rdma_batcher.add_training_samples(
+                batch, _ = rdma_training_batch_builder.add_training_samples(
                     training_sample_group=group
                 )
-                expected, _ = by_value_batcher.add_training_samples(
+                expected, _ = by_value_training_batch_builder.add_training_samples(
                     training_sample_group=group
                 )
                 # All 4 ranks read at once, while the previous batch is still registered.
@@ -500,8 +520,8 @@ def test_four_ranks_read_their_columns_exactly_across_released_batches() -> None
                     )
                 if batch_index > 0:
                     # Free the previous batch; the next one reuses its pool ranges.
-                    await rdma_batcher.maybe_release_oldest_batch()
-            await rdma_batcher.maybe_release_oldest_batch()
+                    await rdma_training_batch_builder.maybe_release_oldest_batch()
+            await rdma_training_batch_builder.maybe_release_oldest_batch()
         finally:
             await mesh.stop()
 

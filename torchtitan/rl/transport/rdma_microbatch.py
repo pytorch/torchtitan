@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Default RDMA path for trainer microbatches (`Batcher.Config.rdma_min_tensor_bytes=None` turns it off): the
+"""Default RDMA path for trainer microbatches (`TrainingBatchBuilder.Config.rdma_min_tensor_bytes=None` turns it off): the
 process that registers them keeps the large tensors, and each trainer rank reads its own column over NIXL
 (`torch.distributed._transport`).
 """
@@ -33,7 +33,7 @@ from torchtitan.observability import structured_logger as sl
 from torchtitan.tools.utils import round_up
 
 if TYPE_CHECKING:
-    from torchtitan.rl.trainer.batcher import TrainingMicrobatch
+    from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
 
 # Byte alignment of each tensor in a reader's buffer, so it can be viewed as any dtype.
 _ALIGNMENT = 16
@@ -264,8 +264,8 @@ class RDMAMicrobatch:
         )
 
     async def read(self) -> TrainingMicrobatch:
-        # Imported here: the batcher imports this module.
-        from torchtitan.rl.trainer.batcher import TrainingMicrobatch
+        # Imported here: the training batch builder imports this module.
+        from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
 
         if self.remote is None:
             return TrainingMicrobatch(**self.fields)
@@ -366,7 +366,7 @@ class RDMAMicrobatchPrefetcher:
                 yield [wait_for_microbatch(reads.popleft())]
         finally:
             # The pass ended, or the generator was closed or collected (e.g. a failed step). Cancel the queued
-            # reads: with the batcher gone, each would wait out `_READ_TIMEOUT_S`. The running read finishes.
+            # reads: with the training batch builder gone, each would wait out `_READ_TIMEOUT_S`. The running read finishes.
             pool.shutdown(cancel_futures=True)
 
     def _read(self, rdma_microbatch: RDMAMicrobatch) -> TrainingMicrobatch:
