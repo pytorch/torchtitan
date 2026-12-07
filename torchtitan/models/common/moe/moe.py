@@ -218,26 +218,6 @@ class RoutedExperts(Module):
         return out_TD
 
 
-def _topk_ids_by_argmax(scores: torch.Tensor, k: int) -> torch.Tensor:
-    """Return the ids of the ``k`` largest entries on the last dim; ties go to the lower id.
-
-    Compiled replacement for ``torch.topk(...).indices``: Inductor lowers ``topk``
-    to an ATen fallback (a radix-select kernel), while ``k`` masked argmax rounds
-    fuse with the surrounding pointwise code into one kernel.
-
-    Example:
-        >>> _topk_ids_by_argmax(torch.tensor([[0.1, 0.9, 0.5, 0.9]]), 2)
-        tensor([[1, 3]])
-    """
-    ids = torch.arange(scores.size(-1), device=scores.device)
-    topk_ids = []
-    for _ in range(k):
-        top_id = scores.argmax(dim=-1, keepdim=True)
-        topk_ids.append(top_id)
-        scores = scores.masked_fill(ids == top_id, float("-inf"))
-    return torch.cat(topk_ids, dim=-1)
-
-
 class _RoutingOutputs(NamedTuple):
     """Outputs of ``TokenChoiceTopKRouter._score_and_select_experts``."""
 
@@ -312,9 +292,6 @@ class TokenChoiceTopKRouter(Module):
         scores_for_choice_TE = (
             scores_TE if expert_bias_E is None else scores_TE + expert_bias_E
         )
-        # Argmax rounds only pay off fused: in eager they are 2-23x slower than topk (GB300).
-        if torch.compiler.is_compiling():
-            return _topk_ids_by_argmax(scores_for_choice_TE, self.top_k)
         return torch.topk(
             scores_for_choice_TE, k=self.top_k, dim=-1, sorted=False
         ).indices
@@ -384,9 +361,9 @@ class TokenChoiceTopKRouter(Module):
 
     @local_compile(
         "moe_router_topk",
-        # Disabled under set_batch_invariance(True): Inductor's batch_invariant=True
-        # currently breaks bitwise parity on T=1 specialization and train vs eval
-        # forward fusion, so batch-invariant runs fall back to eager here.
+        # Not batch-invariant: Inductor's batch_invariant=True currently breaks
+        # bitwise parity on T=1 specialization and train vs eval forward fusion, so
+        # set_batch_invariance(True) rejects this region unless stripped from regions.
         batch_invariant=False,
         # Graphs this function may compile in one process (Dynamo's default is 8). Past the
         # limit, fullgraph=True raises. DeepSeek-V4 needs the most: its 2 layer kinds (hash, top-k)
