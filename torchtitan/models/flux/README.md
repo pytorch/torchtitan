@@ -40,7 +40,7 @@ MODULE=torchtitan_recipes.tests.models.flux CONFIG=flux_debugmodel_inference \
 ## Supported Features
 - Parallelism: The model supports FSDP, HSDP, CP for training on multiple GPUs.
 - Activation checkpointing: The model uses activation checkpointing to reduce memory usage during training.
-- `torch.compile`: Regional compilation via `local_compile` (`loss`, `flux_rope`, `flux_adaln`, `flux_single_cat_gelu`). See [torch.compile](#torchcompile) below.
+- `torch.compile`: Regional compilation via `local_compile`. See [torch.compile](#torchcompile) below.
 - MXFP8 quantization: Dynamic MXFP8 quantization for linear layers on SM100+ (Blackwell) hardware. See [MXFP8 Quantization](#mxfp8-quantization) below.
 - Distributed checkpointing and loading.
     - Notes on the current checkpointing implementation: To keep the model weights are sharded the same way as checkpointing, we need to shard the model weights before saving the checkpoint. This is done by checking each module at the end of evaluation, and sharding the weights of the module if it is a FSDPModule.
@@ -48,7 +48,7 @@ MODULE=torchtitan_recipes.tests.models.flux CONFIG=flux_debugmodel_inference \
 
 ## torch.compile
 
-By default Flux compiles `loss`, `flux_rope`, `flux_adaln`, and `flux_single_cat_gelu`. Setting `regions` overrides the defaults — for example, to compile only the loss:
+Flux compiles the regions in `FluxModel.Config.local_compile` by default. Set `regions` to override them, for example to compile only the loss:
 
 ```python
 config.model.local_compile.regions = ["loss"]

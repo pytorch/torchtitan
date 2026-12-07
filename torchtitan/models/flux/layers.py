@@ -126,9 +126,8 @@ _NORM_EPS = 1e-6
 _GELU_APPROXIMATE = "tanh"
 
 
-# Disable Triton FP fusion so compiled forward/backward stay bitwise with eager;
-# combo_kernels packs independent q and k rotations on CUDA (disabled on ROCm
-# where combo_kernels is non-deterministic).
+# FP fusion off: the compiled rotation is bitwise equal to eager, forward and backward.
+# combo_kernels rotates q and k in one launch. Off on ROCm: not deterministic there.
 @local_compile(
     "flux_rope",
     batch_invariant=True,
@@ -145,32 +144,24 @@ def apply_rope(xq: Tensor, xk: Tensor, freqs_cis: Tensor) -> tuple[Tensor, Tenso
     return xq_out.reshape(*xq.shape).type_as(xq), xk_out.reshape(*xk.shape).type_as(xk)
 
 
-# Takes scalar eps so every block shares one compiled graph instead of
-# specializing per layer. recompile_limit=16 accommodates train, remat, and
-# validation call patterns across DoubleStreamBlock, SingleStreamBlock, and
-# LastLayer (10 distinct stride/shape signatures exceed the default limit of 8).
+# Limit 16: train, remat, and validation calls from DoubleStreamBlock, SingleStreamBlock,
+# and LastLayer compile 10 graphs (distinct input shapes and strides).
 @local_compile("flux_adaln", batch_invariant=False, recompile_limit=16)
-def _modulate_norm(
-    x: Tensor,
-    *,
-    scale: Tensor,
-    shift: Tensor,
-    eps: float,
-) -> Tensor:
-    """Apply affine-free AdaLN modulation ``(1 + scale) * layer_norm(x) + shift``."""
-    return (1 + scale) * F.layer_norm(x, (x.shape[-1],), None, None, eps) + shift
+def _modulate_norm(x: Tensor, *, scale: Tensor, shift: Tensor) -> Tensor:
+    """AdaLN: `(1 + scale) * layer_norm(x) + shift`. The norm has no learned weight or bias."""
+    return (1 + scale) * F.layer_norm(x, (x.shape[-1],), eps=_NORM_EPS) + shift
 
 
-# Takes scalar approximate so every SingleStreamBlock shares one compiled graph;
-# disabling pointwise autotuning keeps tanh-GELU FMA choices invariant to batch size.
+# No pointwise autotuning: kernel configs can round tanh-GELU differently, so picking
+# one by timing could change numerics from run to run.
 @local_compile(
     "flux_single_cat_gelu",
     batch_invariant=True,
     options={"triton.autotune_pointwise": False},
 )
-def _cat_attn_and_gelu(attn: Tensor, mlp: Tensor, *, approximate: str) -> Tensor:
-    """Apply GELU to ``mlp`` and concatenate with ``attn`` along the feature dim."""
-    return torch.cat((attn, F.gelu(mlp, approximate=approximate)), dim=2)
+def _cat_attn_and_gelu(attn: Tensor, mlp: Tensor) -> Tensor:
+    """Concatenate `attn` with `gelu(mlp)` along the feature dim."""
+    return torch.cat((attn, F.gelu(mlp, approximate=_GELU_APPROXIMATE)), dim=2)
 
 
 class EmbedND(Module):
@@ -401,9 +392,7 @@ class DoubleStreamBlock(Module):
         assert img_mod2 is not None
 
         # prepare image for attention
-        img_modulated = _modulate_norm(
-            img, scale=img_mod1.scale, shift=img_mod1.shift, eps=_NORM_EPS
-        )
+        img_modulated = _modulate_norm(img, scale=img_mod1.scale, shift=img_mod1.shift)
         img_qkv = self.img_attn.qkv(img_modulated)
         img_q, img_k, img_v = rearrange(
             img_qkv, "B L (K H D) -> K B L H D", K=3, H=self.num_heads
@@ -411,9 +400,7 @@ class DoubleStreamBlock(Module):
         img_q, img_k = self.img_attn.norm(img_q, img_k, img_v)
 
         # prepare txt for attention
-        txt_modulated = _modulate_norm(
-            txt, scale=txt_mod1.scale, shift=txt_mod1.shift, eps=_NORM_EPS
-        )
+        txt_modulated = _modulate_norm(txt, scale=txt_mod1.scale, shift=txt_mod1.shift)
         txt_qkv = self.txt_attn.qkv(txt_modulated)
         txt_q, txt_k, txt_v = rearrange(
             txt_qkv, "B L (K H D) -> K B L H D", K=3, H=self.num_heads
@@ -436,17 +423,13 @@ class DoubleStreamBlock(Module):
         # calculate the img blocks
         img = img + img_mod1.gate * self.img_attn.proj(img_attn)
         img = img + img_mod2.gate * self.img_mlp(
-            _modulate_norm(
-                img, scale=img_mod2.scale, shift=img_mod2.shift, eps=_NORM_EPS
-            )
+            _modulate_norm(img, scale=img_mod2.scale, shift=img_mod2.shift)
         )
 
         # calculate the txt blocks
         txt = txt + txt_mod1.gate * self.txt_attn.proj(txt_attn)
         txt = txt + txt_mod2.gate * self.txt_mlp(
-            _modulate_norm(
-                txt, scale=txt_mod2.scale, shift=txt_mod2.shift, eps=_NORM_EPS
-            )
+            _modulate_norm(txt, scale=txt_mod2.scale, shift=txt_mod2.shift)
         )
         return img, txt
 
@@ -499,7 +482,7 @@ class SingleStreamBlock(Module):
         attention_metadata: VarlenAttentionMetadata,
     ) -> Tensor:
         mod, _ = self.modulation(vec)
-        x_mod = _modulate_norm(x, scale=mod.scale, shift=mod.shift, eps=_NORM_EPS)
+        x_mod = _modulate_norm(x, scale=mod.scale, shift=mod.shift)
         qkv, mlp = torch.split(
             self.linear1(x_mod), [3 * self.hidden_size, self.mlp_hidden_dim], dim=-1
         )
@@ -515,9 +498,7 @@ class SingleStreamBlock(Module):
         attn = rearrange(attn, "B L H D -> B L (H D)")
 
         # compute activation in mlp stream, cat again and run second linear layer
-        output = self.linear2(
-            _cat_attn_and_gelu(attn, mlp, approximate=_GELU_APPROXIMATE)
-        )
+        output = self.linear2(_cat_attn_and_gelu(attn, mlp))
         return x + mod.gate * output
 
 
@@ -540,6 +521,6 @@ class LastLayer(Module):
 
     def forward(self, x: Tensor, vec: Tensor) -> Tensor:
         shift, scale = self.adaLN_modulation(vec)[:, None, :].chunk(2, dim=-1)
-        x = _modulate_norm(x, scale=scale, shift=shift, eps=_NORM_EPS)
+        x = _modulate_norm(x, scale=scale, shift=shift)
         x = self.linear(x)
         return x
