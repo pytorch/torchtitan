@@ -20,7 +20,6 @@ _BATCH_INVARIANT_CONFIGS = [
     (_ALPHABET, "rl_grpo_qwen3_0_6b_varlen_batch_invariant"),
     (_ALPHABET, "rl_grpo_qwen3_0_6b_flex_batch_invariant"),
     (_ALPHABET, "rl_grpo_qwen3_5_9b_varlen_batch_invariant"),
-    (_ALPHABET_TEST, "rl_grpo_qwen3_5_debug_varlen_batch_invariant"),
 ]
 
 

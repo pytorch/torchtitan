@@ -233,7 +233,6 @@ class TestLocalCompileBatchInvariance(unittest.TestCase):
 
         env = os.environ.copy()
         env["PYTHONPATH"] = f"{repo_root}:{env.get('PYTHONPATH', '')}"
-        env["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 
         completed = subprocess.run(
             [sys.executable, __file__, "--worker"],
