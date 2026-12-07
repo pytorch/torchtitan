@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import logging
 import os
@@ -296,6 +297,7 @@ def test_verifiers_trace_preserves_generation_metadata() -> None:
                 token_ids=np.array([10, 11, 12, 13]),
                 logprobs=np.array([0.0, 0.0, -0.2, -0.3]),
                 trainable=True,
+                routed_experts=None,
             )
         ],
     )
@@ -349,6 +351,7 @@ def test_verifiers_multiturn_trace_matches_titanrl_rollout_structure() -> None:
                 token_ids=np.array([10, 11, 12, 13]),
                 logprobs=np.array([0.0, -0.1, 0.0, -0.2]),
                 trainable=True,
+                routed_experts=None,
             )
         ],
     )
@@ -402,12 +405,14 @@ def test_verifiers_second_branch_stores_its_prompt_as_a_delta_on_the_first() -> 
                 token_ids=np.array([10, 11, 12, 13]),
                 logprobs=np.array([0.0, -0.1, 0.0, -0.2]),
                 trainable=True,
+                routed_experts=None,
             ),
             SimpleNamespace(
                 nodes=[shared, second_leaf],
                 token_ids=np.array([10, 11, 14, 15]),
                 logprobs=np.array([0.0, -0.1, 0.0, -0.3]),
                 trainable=True,
+                routed_experts=None,
             ),
         ],
     )
@@ -618,6 +623,7 @@ def test_verifiers_trace_attaches_env_replies_to_the_preceding_turn() -> None:
                 token_ids=np.zeros(len(branch_nodes), dtype=np.int64),
                 logprobs=np.zeros(len(branch_nodes)),
                 trainable=True,
+                routed_experts=None,
             )
             for branch_nodes in (
                 [task, first, out, second],
@@ -1791,6 +1797,7 @@ def test_timed_out_rollout_is_logged_and_keeps_no_reward(caplog) -> None:
                 token_ids=np.array([10, 11]),
                 logprobs=np.array([0.0, -0.1]),
                 trainable=True,
+                routed_experts=None,
             )
         ],
     )
@@ -1831,6 +1838,7 @@ def test_a_dropped_verifiers_trace_is_never_scored(with_turn: bool) -> None:
         token_ids=np.array([10, 11], np.int32),
         logprobs=np.array([0.0, -0.1], np.float32),
         trainable=True,
+        routed_experts=None,
     )
     trace = _trace(
         dropped="the reference answer is wrong",
@@ -2010,7 +2018,8 @@ def test_parse_sampling_config_requires_temperature_top_p_max_tokens() -> None:
     for name in ("temperature", "top_p", "max_tokens"):
         with pytest.raises(ValueError, match=rf"must include \['{name}'\]"):
             _parse_sampling_config(
-                {key: value for key, value in sampling_params.items() if key != name}
+                {key: value for key, value in sampling_params.items() if key != name},
+                num_prompt_tokens=8,
             )
 
 
@@ -2036,10 +2045,12 @@ def test_parse_sampling_config_accepts_top_k_but_not_min_p(update, error) -> Non
     }
     if error is not None:
         with pytest.raises(ValueError, match=error):
-            _parse_sampling_config(sampling_params)
+            _parse_sampling_config(sampling_params, num_prompt_tokens=8)
         return
     top_k = update.get("top_k", -1)
-    assert _parse_sampling_config(sampling_params) == RequestSampling(
+    assert _parse_sampling_config(
+        sampling_params, num_prompt_tokens=8
+    ) == RequestSampling(
         temperature=1.0,
         top_p=1.0,
         top_k=top_k if top_k > 0 else None,
@@ -2052,4 +2063,122 @@ def test_parse_sampling_config_accepts_top_k_but_not_min_p(update, error) -> Non
 
 def test_parse_sampling_config_requires_stop_token_ids() -> None:
     with pytest.raises(ValueError, match="stop_token_ids"):
-        _parse_sampling_config({"temperature": 1.0})
+        _parse_sampling_config({"temperature": 1.0}, num_prompt_tokens=8)
+
+
+def test_generation_server_returns_routed_experts_from_the_prompt_start() -> None:
+    from renderers.client import parse_generate_response, ROUTED_EXPERTS_DATA_PREFIX
+
+    prompt_token_ids = list(range(10, 22))  # 12 tokens
+
+    async def run_test() -> tuple[list, bytes, list[int]]:
+        received = []
+
+        async def generate_fn(prompt, *, request_id, sampling_config, **kwargs):
+            received.append(sampling_config)
+            start = sampling_config.routed_experts_prompt_start
+            # The generator's rows of positions start .. 12 + 2 - 2: 3 rows for start 10.
+            num_rows = len(prompt.token_ids) + 2 - 1 - start
+            return Completion(
+                min_policy_version=1,
+                max_policy_version=1,
+                request_id=request_id,
+                token_ids=[31, 32],
+                token_logprobs=[-0.1, -0.2],
+                routed_expert_ids=np.arange(num_rows * 8, dtype=np.uint8).reshape(
+                    num_rows, 2, 4
+                ),
+                finish_reason="stop",
+            )
+
+        server = GenerationServer.Config(max_rollout_tokens=64).build()
+        server.set_generate_fn(generate_fn)
+        server.start_session(session_id="s", group_id=1, sampling=_RUN_SAMPLING)
+        await server.start()
+        statuses = []
+        try:
+            async with ClientSession() as session:
+                for start in (10, 13, -1):
+                    response = await session.post(
+                        f"http://{server.host}:{server.port}/inference/v1/generate",
+                        headers={"X-Session-ID": "s"},
+                        json={
+                            "token_ids": prompt_token_ids,
+                            "sampling_params": {
+                                "temperature": 1.0,
+                                "top_p": 1.0,
+                                "max_tokens": 2,
+                                "stop_token_ids": [99],
+                                "routed_experts_prompt_start": start,
+                            },
+                        },
+                    )
+                    statuses.append(response.status)
+                    if start == 10:
+                        raw = await response.read()
+        finally:
+            await server.close()
+        return received, raw, statuses
+
+    received, raw, statuses = asyncio.run(run_test())
+
+    # Outside vLLM's bound [0, 12]: refused before the generator sees it.
+    assert statuses == [200, 422, 422]
+    assert [sampling.routed_experts_prompt_start for sampling in received] == [10]
+    # Compact JSON, so renderers' client finds the base64 without JSON-decoding it.
+    assert ROUTED_EXPERTS_DATA_PREFIX in raw
+    (choice,) = parse_generate_response(raw)["choices"]
+    routed_experts = choice["routed_experts"]
+    assert isinstance(routed_experts["data"], memoryview)
+    rows = np.frombuffer(
+        base64.b64decode(bytes(routed_experts["data"])),
+        dtype=routed_experts["dtype"],
+    ).reshape(routed_experts["shape"])
+    assert (routed_experts["start"], routed_experts["shape"]) == (10, [3, 2, 4])
+    assert rows.tolist() == np.arange(24, dtype=np.uint8).reshape(3, 2, 4).tolist()
+
+
+def test_trace_turns_carry_routed_expert_rows() -> None:
+    """A bridged 2-turn branch through Verifiers' own row attribution.
+
+    Positions: user 0..2, assistant 3..4, user 5..6, assistant 7..8. Each generator row holds
+    its position, so the turns' rows must be positions 0..3, then 4..7.
+    """
+    from verifiers.v1.graph import _attribute_routed_experts
+    from verifiers.v1.trace import Branch
+
+    def payload(num_positions: int, start: int) -> dict:
+        # The server's reply: the generator's rows from `start` on.
+        rows = np.repeat(np.arange(start, num_positions, dtype=np.uint8), 4)
+        return {
+            "data": base64.b64encode(rows.tobytes()).decode(),
+            "shape": [num_positions - start, 2, 2],
+            "start": start,
+            "dtype": "uint8",
+        }
+
+    nodes = [
+        _message_node("user", [0, 1, 2]),
+        _message_node("assistant", [3, 4], [-0.1, -0.2]),
+        _message_node("user", [5, 6]),
+        _message_node("assistant", [7, 8], [-0.3, -0.4]),
+    ]
+    trace = SimpleNamespace(nodes=nodes, branches=[Branch(index=0, nodes=nodes)])
+    _attribute_routed_experts(trace, [], [0, 1], 0, payload(4, start=0))
+    # Verifiers' start on a bridged turn: max(path_len - 1, 0).
+    _attribute_routed_experts(trace, [0, 1], [2, 3], 5, payload(8, start=4))
+
+    turns = VerifiersRolloutWorker.trace_to_rollout_turns(
+        trace=trace,
+        generation_metadata=VerifiersGenerationMetadata(
+            min_policy_version=1, max_policy_version=1, metrics=[]
+        ),
+        group_id=0,
+        rollout_id=0,
+        num_topk_logprobs=0,
+    )
+
+    assert [turn.routed_expert_ids[:, 0, 0].tolist() for turn in turns] == [
+        [0, 1, 2, 3],
+        [4, 5, 6, 7],
+    ]
