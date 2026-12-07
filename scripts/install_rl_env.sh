@@ -40,6 +40,16 @@ flash_attn="auto"
 install_nvcc=0
 install_sglang=0
 constraints=(--constraint requirements.txt)
+# nvidia-cuda-nvcc 13.5.79 adds an nvcc console script to the venv's bin/, which
+# the activated venv puts ahead of the CUDA toolkit's nvcc. FlashInfer's JIT then
+# compiles with nvcc 13.5 against the CUDA 13.2 headers ("CUDA compiler and CUDA
+# toolkit headers are incompatible"), and SGLang's JIT takes the venv as its CUDA
+# home and fails to link -lcudart.
+# TODO: lift the cap once FlashInfer and SGLang JIT work with the pip nvcc.
+nvcc_constraint="$(mktemp)"
+trap 'rm -f "$nvcc_constraint"' EXIT
+echo "nvidia-cuda-nvcc<13.5.79" > "$nvcc_constraint"
+constraints+=(--constraint "$nvcc_constraint")
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -145,7 +155,7 @@ done
 uv pip uninstall tilelang || true
 
 if [[ "$install_nvcc" == "1" ]]; then
-  uv pip install nvidia-cuda-nvcc
+  uv pip install nvidia-cuda-nvcc --constraint "$nvcc_constraint"
 fi
 
 if [[ "$install_sglang" == "1" ]]; then
@@ -163,6 +173,6 @@ if [[ "$install_sglang" == "1" ]]; then
   # to its Python implementation.
   SGLANG_BUILD_RUST_EXTS=none uv pip install \
     "sglang @ git+https://github.com/sgl-project/sglang.git@${sglang_commit}#subdirectory=python" \
-    --override "$overrides" --prerelease allow
+    --override "$overrides" --constraint "$nvcc_constraint" --prerelease allow
   rm "$overrides"
 fi
