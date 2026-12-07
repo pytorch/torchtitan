@@ -161,16 +161,18 @@ class Float8Blockwise128Quantizer(ActivationQuantizer):
     def quantize(
         self, tensor: torch.Tensor
     ) -> tuple[QuantizedStorage, list[torch.Tensor]]:
-        storage = tensor.untyped_storage()
-        flat = torch.empty(0, dtype=tensor.dtype, device=tensor.device).set_(storage)
-        num_blocks = (flat.numel() + _FLOAT8_BLOCK_SIZE - 1) // _FLOAT8_BLOCK_SIZE
-        data = torch.empty(
-            num_blocks, _FLOAT8_BLOCK_SIZE, dtype=_FLOAT8_DTYPE, device=flat.device
-        )
-        scales = torch.empty(num_blocks, dtype=torch.float32, device=flat.device)
         with spmd.no_typecheck():
+            storage = tensor.untyped_storage()
+            flat = torch.empty(0, dtype=tensor.dtype, device=tensor.device).set_(
+                storage
+            )
+            num_blocks = (flat.numel() + _FLOAT8_BLOCK_SIZE - 1) // _FLOAT8_BLOCK_SIZE
+            data = torch.empty(
+                num_blocks, _FLOAT8_BLOCK_SIZE, dtype=_FLOAT8_DTYPE, device=flat.device
+            )
+            scales = torch.empty(num_blocks, dtype=torch.float32, device=flat.device)
             _compiled_quantize_float8(flat, data, scales)
-        return (
-            _Float8Blockwise128Storage(dtype=tensor.dtype, numel=flat.numel()),
-            [data.view(torch.uint8).view(-1), scales.view(torch.uint8)],
-        )
+            return (
+                _Float8Blockwise128Storage(dtype=tensor.dtype, numel=flat.numel()),
+                [data.view(torch.uint8).view(-1), scales.view(torch.uint8)],
+            )
