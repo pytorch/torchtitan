@@ -62,7 +62,7 @@ class HiMidLoLinear(Linear):
         # takes the parameter itself and flattens a stacked [num_linears, O, D] weight inside, so
         # its gradient reaches weight.grad in the parameter's shape and dtype. Only the LM-head
         # layout adds into weight.grad in place (see _wide_backward).
-        output = _HiMidLoLinearFunction.apply(
+        output = HiMidLoLinearFunction.apply(
             input.reshape(-1, input.shape[-1]),
             weight,
             self.num_pieces,
@@ -73,7 +73,7 @@ class HiMidLoLinear(Linear):
 
 
 @spmd.register_local_autograd_function
-class _HiMidLoLinearFunction(torch.autograd.Function):
+class HiMidLoLinearFunction(torch.autograd.Function):
     """``output = input @ weight.T`` in fp32, with bf16 GEMMs. See ``HiMidLoLinear``."""
 
     @staticmethod
@@ -421,4 +421,4 @@ def _upcast_to_fp32_by_shift(tensor_bf16: torch.Tensor) -> torch.Tensor:
     return (tensor_bf16.view(torch.int16).to(torch.int32) << 16).view(torch.float32)
 
 
-__all__ = ["HiMidLoLinear"]
+__all__ = ["HiMidLoLinear", "HiMidLoLinearFunction"]

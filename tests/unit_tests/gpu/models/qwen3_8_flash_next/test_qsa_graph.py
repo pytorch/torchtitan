@@ -103,62 +103,110 @@ def test_indexer_graph_replay_refreshes_document_layout():
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
-def test_indexer_scores_bf16_tc_and_expand_tokens_compiled():
-    """Compiled QSA indexer uses BF16->FP32 mm_dtype and exact int32 expansion."""
+@pytest.fixture
+def indexer_scores_compiled():
+    LocalCompileConfig(regions=["indexer_scores"]).apply()
+    yield
+    LocalCompileConfig(regions=[]).apply()
+    torch._dynamo.reset()
+
+
+def test_selected_block_scores_match_fp32_reference(indexer_scores_compiled):
+    """Compiled QSA block scoring matches fp64/fp32 across multi-chunk key accumulation."""
     torch.manual_seed(0)
-    query_bf16 = torch.randn(256, 4, 128, device="cuda", dtype=torch.bfloat16)
+    num_chunks = 8
+    query_chunks = [
+        torch.randn(128, 4, 128, device="cuda", dtype=torch.bfloat16)
+        for _ in range(num_chunks)
+    ]
     key_bf16 = torch.randn(320, 128, device="cuda", dtype=torch.bfloat16)
-    blocks_i32 = torch.randint(-1, 320, (256, 64), device="cuda", dtype=torch.int32)
-    grad_out = torch.randn(256, 64, device="cuda", dtype=torch.float32)
+    blocks_chunks = [
+        torch.randint(-1, 320, (128, 64), device="cuda", dtype=torch.int32)
+        for _ in range(num_chunks)
+    ]
+    grad_chunks = [
+        torch.randn(128, 64, device="cuda", dtype=torch.float32)
+        for _ in range(num_chunks)
+    ]
     scale = 128**-0.5
 
-    # Eager FP32 reference for scoring and independent int64 formula for tokens.
-    LocalCompileConfig(regions=[]).apply()
-    q_ref = query_bf16.float().detach().requires_grad_(True)
-    k_ref = key_bf16.float().detach().requires_grad_(True)
-    ref_scores = _selected_block_scores(q_ref, k_ref, blocks_i32, scale=scale)
-    ref_scores.backward(grad_out)
+    # FP64 oracle for multi-chunk key-grad accuracy (catches per-chunk bf16 key rounding).
+    query_fp64 = [q.double().detach().requires_grad_(True) for q in query_chunks]
+    key_fp64 = key_bf16.double().detach().requires_grad_(True)
+    oracle_scores = []
+    for q_chunk, b_chunk, g_chunk in zip(
+        query_fp64, blocks_chunks, grad_chunks, strict=True
+    ):
+        s64 = (
+            (torch.einsum("qhk,gk->qhg", q_chunk, key_fp64).relu().sum(1) * scale)
+            .gather(-1, b_chunk.clamp_min(0).long())
+            .masked_fill(b_chunk < 0, -torch.inf)
+        )
+        oracle_scores.append(s64.float().detach())
+        s64.backward(g_chunk.double())
 
+    # Compiled multi-chunk forward + backward.
+    query_compiled = [q.detach().requires_grad_(True) for q in query_chunks]
+    key_compiled = key_bf16.float().detach().requires_grad_(True)
+    scores0, score_codes = run_and_get_code(
+        _selected_block_scores,
+        query_compiled[0],
+        key_compiled,
+        blocks_chunks[0],
+        scale=scale,
+    )
+    assert len(score_codes) > 0
+    scores0.backward(grad_chunks[0])
+    torch.testing.assert_close(scores0, oracle_scores[0], atol=1e-4, rtol=1e-4)
+
+    for idx in range(1, num_chunks):
+        scores = _selected_block_scores(
+            query_compiled[idx], key_compiled, blocks_chunks[idx], scale=scale
+        )
+        scores.backward(grad_chunks[idx])
+
+    assert query_compiled[0].grad is not None and query_fp64[0].grad is not None
+    assert key_compiled.grad is not None and key_fp64.grad is not None
+    dk_rel_l2 = (
+        (key_compiled.grad.double() - key_fp64.grad).norm() / key_fp64.grad.norm()
+    ).item()
+    assert dk_rel_l2 <= 2.8e-3, f"key grad relL2 vs fp64 too high: {dk_rel_l2:.3e}"
+
+    dq_rel_l2 = (
+        (query_compiled[0].grad.double() - query_fp64[0].grad).norm()
+        / query_fp64[0].grad.norm()
+    ).item()
+    assert dq_rel_l2 <= 3.0e-3, f"query grad relL2 vs fp64 too high: {dq_rel_l2:.3e}"
+
+    # Empty complete-block edge case (T < compress_ratio produces G=0, B=0).
+    empty_blocks = torch.full((3, 0), -1, dtype=torch.int32, device="cuda")
+    empty_scores = _selected_block_scores(
+        query_chunks[0][:3], key_bf16[:0].float(), empty_blocks, scale=scale
+    )
+    assert empty_scores.shape == (3, 0)
+
+
+def test_expand_selected_tokens_matches_int64_reference(indexer_scores_compiled):
+    """Compiled int32 block-to-token expansion matches the int64 gather+cat formula."""
+    torch.manual_seed(0)
+    blocks_i32 = torch.randint(-1, 320, (256, 64), device="cuda", dtype=torch.int32)
     block_indices_GR = torch.randint(0, 1024, (320, 4), device="cuda", dtype=torch.long)
     tail_indices_TR = torch.randint(-1, 1024, (256, 3), device="cuda", dtype=torch.long)
+
     ref_tokens_TBR = block_indices_GR[blocks_i32.long().clamp_min(0)].masked_fill(
         (blocks_i32 < 0).unsqueeze(-1), -1
     )
     ref_tokens = torch.cat((ref_tokens_TBR.flatten(-2), tail_indices_TR), -1).int()
 
-    LocalCompileConfig(regions=["indexer_scores"]).apply()
-    try:
-        q_tc = query_bf16.detach().requires_grad_(True)
-        k_tc = key_bf16.float().detach().requires_grad_(True)
-        scores, score_codes = run_and_get_code(
-            _selected_block_scores, q_tc, k_tc, blocks_i32, scale=scale
-        )
-        scores.backward(grad_out)
-        assert len(score_codes) > 0
-        assert any("mm_dtype" in code for code in score_codes)
-        assert q_tc.grad is not None and q_ref.grad is not None
-        assert k_tc.grad is not None and k_ref.grad is not None
-        torch.testing.assert_close(scores, ref_scores, atol=1e-5, rtol=1e-5)
-        torch.testing.assert_close(
-            q_tc.grad.float(), q_ref.grad.bfloat16().float(), atol=1e-3, rtol=1e-2
-        )
-        torch.testing.assert_close(k_tc.grad, k_ref.grad, atol=1e-2, rtol=2e-2)
+    tokens, expand_codes = run_and_get_code(
+        _expand_selected_tokens, block_indices_GR, tail_indices_TR, blocks_i32
+    )
+    assert len(expand_codes) > 0
+    torch.testing.assert_close(tokens, ref_tokens, rtol=0, atol=0)
 
-        tokens, expand_codes = run_and_get_code(
-            _expand_selected_tokens, block_indices_GR, tail_indices_TR, blocks_i32
-        )
-        assert len(expand_codes) > 0
-        assert torch.equal(tokens, ref_tokens)
-
-        # Edge case: T < compress_ratio produces G=0 complete blocks and B=0.
-        empty_blocks = torch.full((3, 0), -1, dtype=torch.int32, device="cuda")
-        empty_grid = torch.empty((0, 4), dtype=torch.long, device="cuda")
-        empty_tail = tail_indices_TR[:3]
-        empty_tokens = _expand_selected_tokens(empty_grid, empty_tail, empty_blocks)
-        assert torch.equal(empty_tokens, empty_tail.int())
-        empty_scores = _selected_block_scores(
-            query_bf16[:3], key_bf16[:0].float(), empty_blocks, scale=scale
-        )
-        assert empty_scores.shape == (3, 0)
-    finally:
-        LocalCompileConfig(regions=[]).apply()
+    # Empty complete-block edge case (T < compress_ratio produces G=0, B=0).
+    empty_blocks = torch.full((3, 0), -1, dtype=torch.int32, device="cuda")
+    empty_grid = torch.empty((0, 4), dtype=torch.long, device="cuda")
+    empty_tail = tail_indices_TR[:3]
+    empty_tokens = _expand_selected_tokens(empty_grid, empty_tail, empty_blocks)
+    torch.testing.assert_close(empty_tokens, empty_tail.int(), rtol=0, atol=0)

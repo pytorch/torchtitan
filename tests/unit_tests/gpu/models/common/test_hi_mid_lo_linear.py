@@ -122,7 +122,7 @@ def test_backward_error_stays_at_bf16_rounding_floor(
     num_tokens, in_features, out_features, num_pieces
 ):
     ratios = _backward_errors_vs_bf16_floor(
-        lambda input, weight: hi_mid_lo_linear._HiMidLoLinearFunction.apply(
+        lambda input, weight: hi_mid_lo_linear.HiMidLoLinearFunction.apply(
             input, weight, num_pieces, False
         ),
         num_tokens,
@@ -138,7 +138,7 @@ def test_compiled_backward_keeps_mid():
     # Compile a wrapper: compiling any ``Function.apply`` directly breaks later compiles of other
     # autograd Functions in the same process (test_qwen3_5_deltanet fails after it).
     def linear(input, weight):
-        return hi_mid_lo_linear._HiMidLoLinearFunction.apply(input, weight, 2, False)
+        return hi_mid_lo_linear.HiMidLoLinearFunction.apply(input, weight, 2, False)
 
     # fullgraph=True: the LM-head backward must trace without a break.
     ratios = _backward_errors_vs_bf16_floor(
@@ -164,7 +164,7 @@ def test_third_piece_keeps_what_two_pieces_drop(num_pieces, num_tokens, compile)
     )
 
     def linear(input, weight):
-        return hi_mid_lo_linear._HiMidLoLinearFunction.apply(
+        return hi_mid_lo_linear.HiMidLoLinearFunction.apply(
             input, weight, num_pieces, False
         )
 
@@ -227,7 +227,7 @@ def test_backward_compiles_the_split_once_per_pieces_layout_and_alignment():
                 dtype=torch.bfloat16,
                 requires_grad=True,
             )
-            output = hi_mid_lo_linear._HiMidLoLinearFunction.apply(
+            output = hi_mid_lo_linear.HiMidLoLinearFunction.apply(
                 x, weight, num_pieces, False
             )
             torch.autograd.grad(output, (x, weight), torch.randn_like(output))
@@ -236,7 +236,7 @@ def test_backward_compiles_the_split_once_per_pieces_layout_and_alignment():
 
 
 def _forward_backward(x, weight, grad_output):
-    output = hi_mid_lo_linear._HiMidLoLinearFunction.apply(x, weight, 2, False)
+    output = hi_mid_lo_linear.HiMidLoLinearFunction.apply(x, weight, 2, False)
     return torch.autograd.grad(output, (x, weight), grad_output)
 
 
@@ -278,9 +278,9 @@ def test_weight_grad_stays_fp32_when_grad_dtype_is_fp32(
     weight.grad_dtype = torch.float32
     grad_output = torch.randn(num_tokens, out_features, device="cuda")
 
-    hi_mid_lo_linear._HiMidLoLinearFunction.apply(
-        x, weight, num_pieces, False
-    ).backward(grad_output)
+    hi_mid_lo_linear.HiMidLoLinearFunction.apply(x, weight, num_pieces, False).backward(
+        grad_output
+    )
 
     exact = grad_output.double().T @ x.double()
     assert weight.grad.dtype == torch.float32
@@ -294,7 +294,7 @@ def test_backward_handles_zero_tokens():
         16, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True
     )
 
-    hi_mid_lo_linear._HiMidLoLinearFunction.apply(x, weight, 3, False).sum().backward()
+    hi_mid_lo_linear.HiMidLoLinearFunction.apply(x, weight, 3, False).sum().backward()
 
     assert x.grad.shape == x.shape
     assert torch.equal(weight.grad, torch.zeros_like(weight.grad))
