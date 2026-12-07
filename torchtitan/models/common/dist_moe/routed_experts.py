@@ -23,6 +23,7 @@ import torch_remat as remat
 from torchtitan.models.base.module import Module
 
 from torchtitan.models.common.linear import GroupedLinear
+from torchtitan.models.common.nn_modules import RMSNorm
 
 from . import _dist_moe as dist_moe
 from .runtime import DistMoeRuntime
@@ -34,6 +35,42 @@ _ACTIVATION_PARAMETERS: dict[str, frozenset[str]] = {
     "swiglu_clamped": frozenset({"swiglu_alpha", "swiglu_limit"}),
     "situ_glu": frozenset({"situ_glu_gate_beta", "situ_glu_up_beta"}),
 }
+
+
+class DistMoeInputScaledRMSNorm(RMSNorm):
+    """Expert output postprocess ``rmsnorm(x * (weight + gain_center))``.
+
+    As ``DistMoeRoutedExperts.output_postprocess``, Dist-MoE runs it fused
+    with the router-score weighting and top-k reduction, and eagerly for
+    shapes its kernels don't cover. ``weight`` is an ordinary parameter with
+    the same name and layout as ``RMSNorm.weight``.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(RMSNorm.Config):
+        gain_center: float
+
+        def __post_init__(self) -> None:
+            RMSNorm.Config.__post_init__(self)
+            if not self.elementwise_affine:
+                raise ValueError("DistMoeInputScaledRMSNorm requires a gain weight")
+
+    def __init__(self, config: Config):
+        super().__init__(config)
+        self.gain_center = config.gain_center
+
+    def _postprocess_policy(self) -> dist_moe.InputScaledRMSNormPostprocess:
+        """Return the Dist-MoE policy that reads the live gain at each call."""
+        return dist_moe.InputScaledRMSNormPostprocess(
+            # FSDP unshards the gain with its transformer block, so read the
+            # parameter when Dist-MoE runs, not when the policy is built.
+            weight_getter=lambda: self.weight,
+            eps=self.eps,
+            gain_center=self.gain_center,
+        )
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        return self._postprocess_policy()(input)
 
 
 class DistMoeRoutedExperts(Module):
@@ -203,9 +240,12 @@ class DistMoeRoutedExperts(Module):
                 topk_expert_ids_TK, (0, 0, 0, num_padded_tokens), value=-1
             )
         w13_operand, w2_operand = self._weight_operands()
+        postprocess = self.output_postprocess
+        if isinstance(postprocess, DistMoeInputScaledRMSNorm):
+            postprocess = postprocess._postprocess_policy()
         execution_options = dist_moe.ExecutionOptions(
             inplace_wgrad_accum=self.inplace_wgrad_accum,
-            experts_output_postprocess=self.output_postprocess,
+            experts_output_postprocess=postprocess,
             # -1 routes come from the padding mask (rows inside the call) and
             # from the pad above (rows appended up to the call size). A Python
             # callback otherwise reads unspecified storage in those rows, and
