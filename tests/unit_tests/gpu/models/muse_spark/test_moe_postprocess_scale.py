@@ -96,8 +96,9 @@ class TestEPOutputPostprocess(unittest.TestCase):
             grad_out[:valid_rows],
         )
 
-        # Compiled rounds to bf16 once, eager twice: compiled is at least as close to fp64
-        # (small slack allows Triton reduction rounding, slightly larger on reduced weight grad).
+        # Compiled rounds to bf16 once, eager twice, so its error vs fp64 should not be
+        # larger. The slack covers a different summation order in the compiled kernels;
+        # the weight grad sums over all rows, so it gets twice as much.
         results = zip(
             (out_compiled, *grads_compiled),
             (out_eager, *grads_eager),
