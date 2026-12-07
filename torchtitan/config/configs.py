@@ -29,8 +29,6 @@ Configuration is provided by Python recipe functions. See
 from dataclasses import dataclass, field
 from typing import Literal
 
-from torchtitan.tools.utils import device_type
-
 
 CommBackend = Literal["default", "fake", "real_pp_fake_spmd"]
 
@@ -62,9 +60,7 @@ class TrainingConfig:
     steps: int = 10000
     """How many train steps to run"""
 
-    disable_accelerator_graphs: bool = field(
-        default_factory=lambda: device_type == "xpu"
-    )
+    disable_accelerator_graphs: bool = False
     """
     Disable accelerator graph capture and replay for the forward and backward
     pass. Accelerator graphs require fixed-shape inputs and no CPU<->GPU synchronization during
@@ -74,8 +70,7 @@ class TrainingConfig:
     configures the schedule-derived directed-edge process groups required by
     looped and split-backward schedule replay. Accelerator graphs are
     independent of ``torch.compile(mode="reduce-overhead")``, which performs its
-    own CUDA graph capture. Defaults to ``True`` on XPU, where accelerator
-    graph capture is not yet supported.
+    own CUDA graph capture.
     """
 
     accelerator_graph_per_microbatch_group: bool = False
