@@ -307,6 +307,9 @@ class InnerIndexer(Module):
             and has_cuda_capability(9, 0)
         )
         k = min(self.topk, attention_metadata.max_k // self.ratio)
+        # TODO: keep these block ids across activation remat (`remat.region(..., recompute=False)`),
+        # as QSAIndexer does. A replay can break ties differently, so a saved attention output can
+        # disagree with the replayed selection. Not done yet: needs a DeepSeek-V4 remat run to verify.
         with torch.no_grad():
             topk_indices = lightning_indexer(
                 idx_q.unsqueeze(0),
