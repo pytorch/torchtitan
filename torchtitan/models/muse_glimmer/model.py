@@ -29,7 +29,6 @@ from torchtitan.models.base.model import FlopsEstimator
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import (
     AttentionMetadataMap,
-    compile_qkv_norm_rope,
     FlexAttentionMetadata,
     GQAttention,
     split_qkv,
@@ -150,7 +149,15 @@ class Attention(GQAttention):
 
         return self.wo(output)
 
-    @compile_qkv_norm_rope
+    # Same options as GQAttention._prepare_query_key_value, which this overrides.
+    @local_compile(
+        "qkv_norm_rope",
+        batch_invariant=False,
+        options={
+            "emulate_precision_casts": True,
+            "triton.autotune_pointwise": False,
+        },
+    )
     def _prepare_query_key_value(
         self, qkv: torch.Tensor, positions: torch.Tensor | None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -169,17 +176,16 @@ class Attention(GQAttention):
         )
 
         if self.q_norm is not None or self.k_norm is not None:
-            if self.q_norm is None or self.k_norm is None:
-                raise ValueError("Attention needs both q_norm and k_norm.")
+            assert self.q_norm is not None and self.k_norm is not None
             xq = self.q_norm(xq)
             if torch.compiler.is_compiling():
-                # emulate_precision_casts rounds a Python float to bf16 before a bf16 multiply,
-                # while eager multiplies in fp32.
-                # TODO: use the plain multiply once emulate_precision_casts keeps Python floats in fp32.
+                # emulate_precision_casts rounds scale_query_by to bf16 before the multiply;
+                # eager keeps it in fp32. Multiply in fp32 here so both give the same q.
                 xq = (xq.float() * self.scale_query_by).to(xq.dtype)
             else:
                 # Eager keeps the plain multiply: 1 kernel; the fp32 form launches 3.
                 xq = xq * self.scale_query_by
+
             xk = self.k_norm(xk)
 
         # iRoPE: RoPE is skipped on NoPE layers (config-driven per layer).
