@@ -42,6 +42,7 @@ from torchtitan.models.common.linear import (
 )
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
 from torchtitan.models.common.moe import (
+    BatchWiseLoadBalanceLoss,
     MoE,
     QuantileBalancedTopKRouter,
     RoundRobinTokenChoiceTopKRouter,
@@ -1096,18 +1097,16 @@ class TestRematRegions(unittest.TestCase):
         self.assertIsNotNone(x_TD.grad)
 
     def test_quantile_router_statistics_are_recorded_once_with_topk_region(self):
-        # Remat replays the compiled region. The router updates the histogram in eager after
-        # it, behind its own is_recomputing() guard, so it records once (12).
+        """Quantile histogram records once per forward when moe_router_topk is compiled."""
         LocalCompileConfig(regions=["moe_router_topk"]).apply()
         try:
             self.test_quantile_router_statistics_are_recorded_once()
         finally:
             LocalCompileConfig(regions=[]).apply()
+            torch._dynamo.reset()
 
     def test_router_grads_match_without_remat_with_topk_region(self):
-        # With the region on, remat recomputes the expert ids in backward instead of
-        # keeping them, so the grads are right only if the recompute picks the same
-        # experts. Many tokens, close scores: a non-bitwise recompute would flip a tie.
+        """Compiled remat replay picks the same experts and matches uncheckpointed grads."""
         LocalCompileConfig(regions=["moe_router_topk"]).apply()
         try:
             grads = []
@@ -1119,10 +1118,12 @@ class TestRematRegions(unittest.TestCase):
                     top_k=8,
                 ).build()
                 router = router.to("cuda")
+
                 torch.manual_seed(0)
                 with torch.no_grad():
                     for parameter in router.parameters():
                         parameter.normal_(std=0.02)
+
                 x_TD = torch.randn(4096, 256, device="cuda", requires_grad=True)
                 weights_K = torch.arange(1, 9, device="cuda")
 
@@ -1134,12 +1135,78 @@ class TestRematRegions(unittest.TestCase):
                     forward = remat.checkpoint(
                         region_name="transformer_block", preserve_rng_state=False
                     )(forward)
+
                 forward(x_TD).backward()
-                grads.append([x_TD.grad, *(p.grad for p in router.parameters())])
-            for with_remat, without_remat in zip(*reversed(grads), strict=True):
-                torch.testing.assert_close(with_remat, without_remat, rtol=0, atol=0)
+                grads.append(
+                    [x_TD.grad, *(parameter.grad for parameter in router.parameters())]
+                )
+
+            without_remat, with_remat = grads
+            for actual, expected in zip(with_remat, without_remat, strict=True):
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         finally:
             LocalCompileConfig(regions=[]).apply()
+            torch._dynamo.reset()
+
+    def test_router_batchwise_aux_loss_matches_without_remat_with_topk_region(self):
+        """Compiled router + BatchWiseLoadBalanceLoss under pipeline-order remat."""
+        LocalCompileConfig(regions=["moe_router_topk"]).apply()
+        try:
+            runs = []
+            for use_remat in (False, True):
+                router = TokenChoiceTopKRouter.Config(
+                    num_experts=16,
+                    gate=HiMidLoLinear.Config(in_features=64, out_features=16),
+                    score_func=Sigmoid.Config(),
+                    top_k=4,
+                    aux_loss=BatchWiseLoadBalanceLoss.Config(
+                        coeff=0.05, num_experts=16
+                    ),
+                ).build()
+                router = router.to("cuda")
+                router.init_states(buffer_device=torch.device("cuda"))
+
+                torch.manual_seed(0)
+                with torch.no_grad():
+                    for parameter in router.parameters():
+                        parameter.normal_(std=0.02)
+
+                inputs = [
+                    torch.randn(128, 64, device="cuda", requires_grad=True)
+                    for _ in range(2)
+                ]
+                denom = torch.tensor(256.0, device="cuda")
+
+                def forward(x_TD: torch.Tensor) -> torch.Tensor:
+                    topk_scores_TK, _, _ = router(x_TD, aux_loss_denominator=denom)
+                    return topk_scores_TK.sum()
+
+                if use_remat:
+                    forward = remat.checkpoint(
+                        region_name="transformer_block", preserve_rng_state=False
+                    )(forward)
+
+                # Pipeline-style: both forwards before either backward.
+                losses = [forward(x_TD) for x_TD in inputs]
+                for loss in losses:
+                    loss.backward()
+
+                assert router.aux_loss is not None
+                runs.append(
+                    [
+                        *(x_TD.grad for x_TD in inputs),
+                        *(parameter.grad for parameter in router.parameters()),
+                        router.tokens_per_expert_E.clone(),
+                        *(buffer.clone() for buffer in router.aux_loss.buffers()),
+                    ]
+                )
+
+            without_remat, with_remat = runs
+            for actual, expected in zip(with_remat, without_remat, strict=True):
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        finally:
+            LocalCompileConfig(regions=[]).apply()
+            torch._dynamo.reset()
 
     def test_forced_router_statistics_are_recorded_once(self):
         router = RoundRobinTokenChoiceTopKRouter.Config(

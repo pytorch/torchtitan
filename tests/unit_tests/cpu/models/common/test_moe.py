@@ -435,7 +435,7 @@ class TestMoE(unittest.TestCase):
             aux_loss_denominator=torch.tensor(2),
         )
 
-        # Padding is routed (and dispatched), but left out of the statistics.
+        # Padding rows stay in routing_map_TE, not in load-balancing stats.
         self.assertTrue(routing_map_TE[padding_mask_T].any())
         torch.testing.assert_close(
             aux_loss.local_counts_E,

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import cast, NamedTuple, Protocol
+from typing import cast, ClassVar, NamedTuple, Protocol
 
 import spmd_types as spmd
 
@@ -221,24 +221,38 @@ class RoutedExperts(Module):
 class _RoutingOutputs(NamedTuple):
     """Outputs of ``TokenChoiceTopKRouter._score_and_select_experts``."""
 
-    # FP32 scores.
-    scores_TE: torch.Tensor  # noqa: N815
-    topk_scores_TK: torch.Tensor  # noqa: N815
-    topk_expert_ids_TK: torch.Tensor  # noqa: N815
-    # Padding rows included: they are still dispatched.
-    routing_map_TE: torch.Tensor  # noqa: N815
-    # Training only (None in eval). Padding tokens left out.
-    # int64 counts to add to the tokens_per_expert_E buffer.
-    tokens_per_expert_E: torch.Tensor | None  # noqa: N815
-    # This DP rank's fp32 sums for the aux loss. Training only, and None without an aux loss.
-    local_counts_E: torch.Tensor | None  # noqa: N815
-    local_prob_sums_E: torch.Tensor | None  # noqa: N815
+    scores: torch.Tensor | None
+    """Router scores ``(T, E)`` after ``score_func``. ``None`` unless ``_needs_scores`` and training."""
+
+    topk_scores: torch.Tensor
+    """Selected expert scores ``(T, K)`` after optional norm and scaling."""
+
+    topk_expert_ids: torch.Tensor
+    """Selected expert indices ``(T, K)``."""
+
+    routing_map: torch.Tensor
+    """One-hot bool map ``(T, E)`` over all tokens, including padding."""
+
+    tokens_per_expert: torch.Tensor | None
+    """Int64 counts ``(E,)`` for ``tokens_per_expert_E``, excluding padding.
+    ``None`` in eval."""
+
+    local_counts: torch.Tensor | None
+    """DP-local counts ``(E,)`` for ``aux_loss``, excluding padding. ``None``
+    in eval or without ``aux_loss``."""
+
+    local_prob_sums: torch.Tensor | None
+    """DP-local L1-normalized score sums ``(E,)`` for ``aux_loss``, excluding
+    padding. ``None`` in eval or without ``aux_loss``."""
 
 
 class TokenChoiceTopKRouter(Module):
     """This class implements token-choice routing. In token-choice top-K routing, each token is
     routed to top K experts based on the router scores.
     """
+
+    # Return scores_TE from the compiled region in training. Off by default: avoids a (T, E) output.
+    _needs_scores: ClassVar[bool] = False
 
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
@@ -316,6 +330,10 @@ class TokenChoiceTopKRouter(Module):
             topk_expert_ids_TK: Expert indices ``(T, K)``.
             routing_map_TE: One-hot boolean routing map ``(T, E)``.
         """
+        # TODO: try moving self.gate into _score_and_select_experts (inplace_wgrad_accum=False)
+        # to fuse scoring with the gate output, once https://github.com/pytorch/pytorch/pull/197381
+        # fixes fp32 weight-grad rounding for bf16 weights under FSDP2.
+
         # HiMidLoLinear returns FP32, so configured scoring runs in FP32.
         gate_TE = self.gate(x_TD)
         # The scoring function reads the router gate projection output with bare ops.
@@ -340,36 +358,34 @@ class TokenChoiceTopKRouter(Module):
             padding_mask_T=padding_mask_T,
             **router_kwargs,
         )
-        topk_scores_TK = routing.topk_scores_TK
-        # Buffer updates and the aux loss read the region's per-expert statistics. The
-        # auxiliary-loss gradient is injected into topk_scores_TK on backward; see
-        # ``AuxLoss.inject``.
+        topk_scores_TK = routing.topk_scores
+
         if self.training:
             if not remat.is_recomputing():
                 with torch.no_grad():
-                    self.tokens_per_expert_E.add_(routing.tokens_per_expert_E)
+                    self.tokens_per_expert_E.add_(routing.tokens_per_expert)
+
             if self.aux_loss is not None:
                 if aux_loss_denominator is None:
                     raise ValueError("An auxiliary-loss denominator is required.")
+
+                # Injects the aux-loss gradient into topk_scores_TK on backward; see AuxLoss.inject.
                 topk_scores_TK = self.aux_loss(
-                    routing.local_counts_E,
-                    routing.local_prob_sums_E,
+                    routing.local_counts,
+                    routing.local_prob_sums,
                     carrier=topk_scores_TK,
                     denominator=aux_loss_denominator,
                 )
-        return topk_scores_TK, routing.topk_expert_ids_TK, routing.routing_map_TE
 
+        return topk_scores_TK, routing.topk_expert_ids, routing.routing_map
+
+    # batch_invariant=False: Inductor's batch-invariant mode is not verified bitwise across T
+    # and train-vs-eval fusion for this region.
+    # recompile_limit=16: DeepSeek-V4 compiles up to 6 graphs (2 router kinds x 3 T shapes);
+    # 16 leaves headroom for one more two-valued guard (12 > Dynamo's default 8).
     @local_compile(
         "moe_router_topk",
-        # Not batch-invariant: Inductor's batch_invariant=True currently breaks
-        # bitwise parity on T=1 specialization and train vs eval forward fusion, so
-        # set_batch_invariance(True) rejects this region unless stripped from regions.
         batch_invariant=False,
-        # Graphs this function may compile in one process (Dynamo's default is 8). Past the
-        # limit, fullgraph=True raises. DeepSeek-V4 needs the most: its 2 layer kinds (hash, top-k)
-        # x 3 token-count graphs (the first count, one shared by all other counts, 1 token) = 6 in
-        # a vLLM generator, and 2 x 2 (grad on, grad off) = 4 in a trainer with its validator
-        # (test_router_compile_regions.py). 16 still fits one more two-valued guard: 6 x 2 = 12.
         recompile_limit=16,
     )
     def _score_and_select_experts(
@@ -380,24 +396,34 @@ class TokenChoiceTopKRouter(Module):
         padding_mask_T: torch.Tensor | None,
         **router_kwargs,
     ) -> _RoutingOutputs:
-        """Score the gate output, pick each token's experts, and sum the load-balancing statistics.
+        """Score ``gate_TE``, select top-k experts, and reduce load-balancing stats.
 
-            gate -> [score, top-k, gather, normalize, routing map, counts, prob sums] -> buffer updates, aux loss
-            eager    this region: all (T, E) work except the buffer updates             eager
+            eager             compiled region (moe_router_topk)             eager
+            gate  ->  score -> top-k -> gather/norm -> routing_map -> sums -> buffers, aux_loss
 
-        Outside the region:
-        - gate: traced, its default ``inplace_wgrad_accum=True`` raises. With it off, a compiled
-          region rounds the fp32 weight grad of a bf16 weight to bf16 when ``grad_dtype`` is fp32
-          or None, as FSDP2 sets with an fp32 reduce dtype.
-          TODO: try the gate in this region (``inplace_wgrad_accum=False``) once
-          https://github.com/pytorch/pytorch/pull/197381 lands.
-        - buffer updates: ``tokens_per_expert_E``, the aux loss's accumulators and
-          ``QuantileBalancedTopKRouter``'s histogram. Remat's eager replay re-runs this region,
-          so an update here would need a ``remat.is_recomputing()`` guard, and that guard makes
-          Dynamo compile a second graph for the replay. ``_select_experts`` runs here, so it
-          must not update state.
+        Why boundaries sit outside this region:
+        - ``gate``: ``inplace_wgrad_accum=True`` cannot be traced; disabling it rounds
+          fp32 weight grads of bf16 weights to bf16 under FSDP2.
+        - buffer updates: remat replays this region, so guarding mutations with
+          ``remat.is_recomputing()`` inside Dynamo would compile a second graph.
+          Subclasses overriding ``_select_experts`` must therefore not mutate state.
+
+        Outputs by mode (``scores`` is set only in training when ``_needs_scores`` is True):
+            eval                      tokens_per_expert=None, local_counts=None, local_prob_sums=None
+            train, aux_loss is None   tokens_per_expert set;  local_counts=None, local_prob_sums=None
+            train, aux_loss set       all three set (padding excluded; routing_map keeps padding)
+
+        Example (train, ``E=2``, ``K=1``, ``aux_loss`` set, token 1 is padding):
+
+            # internal scores_TE = [[0.8, 0.2], [0.1, 0.9]], padding_mask_T = [False, True]
+            scores            = None                       # base router (_needs_scores=False)
+            routing_map       = [[True, False], [False, True]]
+            tokens_per_expert = [1, 0]                     # int64, Partial over DP/CP/TP
+            local_counts      = [1.0, 0.0]                 # float, DP-local
+            local_prob_sums   = [0.8, 0.2]                 # float, DP-local (all experts on valid tokens)
         """
         scores_TE = self.score_func(gate_TE)
+
         topk_expert_ids_TK = remat.region(
             self._select_experts,
             "routing_decision",
@@ -409,8 +435,8 @@ class TokenChoiceTopKRouter(Module):
             **router_kwargs,
         )
         remat.recompute_needs_tensor(topk_expert_ids_TK)
-        # The expert bias is only used for routing. The gating value is
-        # still derived from the original scores.
+
+        # Expert bias only affects selection; gating weights use the unbiased scores.
         topk_scores_TK = scores_TE.gather(dim=-1, index=topk_expert_ids_TK)
 
         if self.route_norm:
@@ -418,50 +444,53 @@ class TokenChoiceTopKRouter(Module):
                 topk_scores_TK.sum(dim=-1, keepdim=True) + self.route_norm_epsilon
             )
             topk_scores_TK = topk_scores_TK / denominator_T1
+
         topk_scores_TK = topk_scores_TK * self.route_scale
 
-        # Build a one-hot boolean routing map (T, E) marking the experts each
-        # token is routed to. Under TP/SP the router outputs are sharded on the
-        # token dimension; scatter_ writes along the replicated expert
-        # dimension and therefore needs no redistribution.
+        # One-hot bool map (T, E). Under TP/SP tokens are sharded on dim 0;
+        # scatter_ writes along replicated dim -1 and needs no redistribution.
         routing_map_TE = torch.zeros_like(scores_TE, dtype=torch.bool).scatter_(
             -1,
             topk_expert_ids_TK,
             True,
         )
-        tokens_per_expert_E = local_counts_E = local_prob_sums_E = None
+
+        tokens_per_expert_E = None
+        local_counts_E = None
+        local_prob_sums_E = None
+
         if self.training:
-            # Statistics skip padding tokens; dispatch keeps the full map.
-            valid_map_TE = routing_map_TE
-            if padding_mask_T is not None:
-                valid_map_TE = routing_map_TE & ~padding_mask_T.unsqueeze(-1)
-            # Int sum: the tokens_per_expert_E buffer needs exact counts. In batch-invariant mode,
-            # eager float sums run as mean * T (batch_invariant.py) and round when T isn't a power
-            # of two. The compiled region sums exactly. The fp32 aux-loss counts below only feed
-            # the loss, where that rounding is fine. Summed outside the DP-local context below, so
-            # they are Partial over DP, as the buffer is.
+            # Exclude padding tokens from load-balancing statistics.
+            valid_map_TE = (
+                routing_map_TE
+                if padding_mask_T is None
+                else routing_map_TE & ~padding_mask_T.unsqueeze(-1)
+            )
+
+            # Sum as int64 for exact counts (eager batch-invariant float sums round; see batch_invariant.py).
+            # Summed outside spmd_local_context("dp") so counts stay Partial over DP like the buffer.
             tokens_per_expert_E = valid_map_TE.sum(dim=0)
+
             if self.aux_loss is not None:
-                # DP-local: each loss picks its own DP reduction. MicrobatchWise keeps DP ranks
-                # apart; BatchWise sums the counts over DP.
+                # Sum DP-locally; each aux loss chooses its own DP reduction.
                 with spmd_local_context("dp"):
-                    # Cast before summing: casting a Partial tensor is non-linear and
-                    # rejected by spmd_types.
+                    # Cast before sum: casting a Partial tensor is rejected by spmd_types.
                     local_counts_E = valid_map_TE.to(scores_TE.dtype).sum(dim=0)
-                    # F.normalize's eps clamp only guards an all-zero score row: the scores
-                    # are non-negative, so the norm is a plain sum.
+
+                    # Scores are non-negative, so L1 norm is row sum (eps guards all-zero rows).
                     probs_TE = F.normalize(scores_TE, p=1, dim=-1)
                     if padding_mask_T is not None:
                         probs_TE = probs_TE * ~padding_mask_T.unsqueeze(-1)
                     local_prob_sums_E = probs_TE.sum(dim=0)
+
         return _RoutingOutputs(
-            scores_TE,
-            topk_scores_TK,
-            topk_expert_ids_TK,
-            routing_map_TE,
-            tokens_per_expert_E,
-            local_counts_E,
-            local_prob_sums_E,
+            scores=scores_TE if self._needs_scores and self.training else None,
+            topk_scores=topk_scores_TK,
+            topk_expert_ids=topk_expert_ids_TK,
+            routing_map=routing_map_TE,
+            tokens_per_expert=tokens_per_expert_E,
+            local_counts=local_counts_E,
+            local_prob_sums=local_prob_sums_E,
         )
 
 
@@ -493,6 +522,8 @@ class RoundRobinTokenChoiceTopKRouter(TokenChoiceTopKRouter):
 class QuantileBalancedTopKRouter(TokenChoiceTopKRouter):
     """Top-k router that uses a biased Top-(k+1) cutoff during training."""
 
+    _needs_scores: ClassVar[bool] = True
+
     @dataclass(kw_only=True, slots=True)
     class Config(TokenChoiceTopKRouter.Config):
         num_bins: int
@@ -515,23 +546,29 @@ class QuantileBalancedTopKRouter(TokenChoiceTopKRouter):
         padding_mask_T: torch.Tensor | None,
         **router_kwargs,
     ) -> _RoutingOutputs:
-        """Run the base method (compiled when ``moe_router_topk`` is on), then update the
-        histogram in eager, as ``forward`` does for its counts."""
+        """Select experts via the base region, then update the quantile histogram in eager."""
         if expert_bias_E is None:
             raise ValueError("Quantile balancing requires an expert bias.")
+
         routing = super()._score_and_select_experts(
-            gate_TE,
-            expert_bias_E,
+            gate_TE=gate_TE,
+            expert_bias_E=expert_bias_E,
             padding_mask_T=padding_mask_T,
             **router_kwargs,
         )
+
         if self.training and not remat.is_recomputing():
+            if routing.scores is None:
+                raise RuntimeError(
+                    "Quantile balancing requires _needs_scores = True during training."
+                )
             self.quantile_balancer.observe(
-                routing.scores_TE,
-                routing.routing_map_TE,
-                expert_bias_E,
-                padding_mask_T,
+                scores_TE=routing.scores,
+                routing_map_TE=routing.routing_map,
+                expert_bias_E=expert_bias_E,
+                padding_mask_T=padding_mask_T,
             )
+
         return routing
 
 
@@ -580,6 +617,7 @@ class QuantileBalancer(Module):
                 .masked_fill(routing_map_TE, float("-inf"))
                 .amax(dim=-1, keepdim=True)
             )
+
             lower_bound = expert_bias_E.min() - 1.0
             bin_width = (
                 expert_bias_E.max() - expert_bias_E.min() + 2.0
@@ -696,34 +734,27 @@ class MicrobatchWiseLoadBalanceLoss(AuxLoss):
         """Compute the per-forward balance loss and inject its gradient.
 
         Args:
-            local_counts_E: This DP rank's routed-token count per expert ``(E,)``,
+            local_counts_E: This DP rank's routed-token counts ``(E,)``,
                 padding excluded.
-            local_prob_sums_E: This DP rank's per-expert sums of the L1-normalized
+            local_prob_sums_E: This DP rank's per-expert sums of L1-normalized
                 router scores ``(E,)``, padding excluded.
-            carrier: Tensor whose backward path carries the injected
-                gradient (the router's top-k scores).
+            carrier: Tensor whose backward path carries the injected gradient.
+            denominator: Step-global routed-token count.
 
         Returns:
             ``carrier`` unchanged (identity forward).
         """
-        # Mark DP local for the counts arithmetic: each DP rank owns an
-        # independent token stream, so DP must not be reduced; only the
-        # global axes that shard the stream (CP, TP under EP) are.
+        # Keep DP local: each DP rank owns an independent token stream.
         with spmd_local_context("dp"):
-            # Eq. 18: per-expert routing frequency counts_i over the forward's
-            # tokens, then f_i = E * counts_i / sum_j counts_j (so
-            # sum_i f_i = E).  The latter is the (E / (K T)) form with
-            # T = sum_j counts_j / K, so it needs no token count, shape or mesh
-            # degree and follows any masking the router applies to the map.
+            # Eq. 18: f_i = E * counts_i / sum_j counts_j (= (E / (K * T)) * counts_i).
             counts_E = self._reduce_token_partials(local_counts_E)
             f_E = F.normalize(counts_E, p=1, dim=0) * counts_E.size(-1)
 
-            # Eq. 19: p_i = (1/T) sum_t s'_t,i, the per-token L1-normalized
-            # scores, summed by the router (``_score_and_select_experts``).
-            p_E = self._reduce_token_partials(local_prob_sums_E)
+            # Eq. 19 in token-mode (unnormalized by T): T * p_i = sum_t s'_t,i.
+            prob_sums_E = self._reduce_token_partials(local_prob_sums_E)
 
-            # Eq. 17: L_bal = sum_i f_i * p_i
-            loss = (f_E * p_E).sum()
+            # Eq. 17 in token-mode: T * L_bal = sum_i f_i * (T * p_i).
+            loss = (f_E * prob_sums_E).sum()
             return self.inject(loss, carrier=carrier, denominator=denominator)
 
 
@@ -789,27 +820,33 @@ class BatchWiseLoadBalanceLoss(AuxLoss):
     ) -> torch.Tensor:
         """Compute batch-wise balance and inject its router gradient.
 
-        ``local_counts_E`` and ``local_prob_sums_E`` are DP-local, as for
-        ``MicrobatchWiseLoadBalanceLoss``.
+        Args:
+            local_counts_E: This DP rank's routed-token counts ``(E,)``,
+                padding excluded.
+            local_prob_sums_E: This DP rank's per-expert sums of L1-normalized
+                router scores ``(E,)``, padding excluded.
+            carrier: Tensor whose backward path carries the injected gradient.
+            denominator: Step-global routed-token count.
+
+        Returns:
+            ``carrier`` unchanged (identity forward).
         """
         counts_E = local_counts_E
         if spmd_mesh_size("dp") > 1:
-            # local_counts_E covers this DP rank's tokens. Restate it as a share of the sum over
-            # DP; the data doesn't change. spmd_types accepts this only while DP is a local axis.
+            # Re-tag this DP rank's counts from local (V) to Partial (P) for the global sum
+            # below (no data movement; spmd_types requires DP to be local for V -> P).
             with spmd_local_context("dp"):
                 counts_E = spmd.reinterpret(counts_E, "dp", src=spmd.V, dst=spmd.P)
-        # The rolling-count update is a forward side effect, and the snapshot
-        # must match the original forward even if later microbatches' forwards
-        # run before this one's checkpoint replay (pipeline schedules). A
-        # retained torch_remat region skips the update, the count all-reduce,
-        # and the snapshot read during recompute and reuses the
-        # original snapshot.
+
+        # Rolling-count update is a forward side effect; retain the snapshot so
+        # pipeline-schedule replays reuse this microbatch's original counts.
         cumulative_counts_E = remat.region(
             self._accumulate_expert_counts,
             self.remat_region_name("expert_counts"),
             recompute=False,
         )(counts_E)
         remat.recompute_needs_tensor(cumulative_counts_E)
+
         f_E = F.normalize(cumulative_counts_E, p=1, dim=0) * counts_E.size(-1)
         if spmd_mesh_size("dp") > 1:
             # f_E is identical on every DP coordinate after the count

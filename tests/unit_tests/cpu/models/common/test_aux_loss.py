@@ -115,9 +115,11 @@ def _stats(
     with spmd_local_context("dp"):
         if padding_mask_T is not None:
             routing_map_TE = routing_map_TE & ~padding_mask_T.unsqueeze(-1)
+
         probs_TE = F.normalize(scores_TE, p=1, dim=-1)
         if padding_mask_T is not None:
             probs_TE = probs_TE * ~padding_mask_T.unsqueeze(-1)
+
         return routing_map_TE.to(scores_TE.dtype).sum(dim=0), probs_TE.sum(dim=0)
 
 
@@ -133,6 +135,7 @@ def _identity_score_router(
         top_k=top_k,
     )
     config.aux_loss = aux_loss
+
     router = config.build()
     router.score_func = nn.Identity()
     return router.train()
@@ -231,6 +234,63 @@ class TestMicrobatchWiseLoadBalanceLoss(_AuxLossTestCase):
             places=3,
         )
         self.assertEqual(loss.instance_acc.item(), 0.0)
+
+    def test_masked_routing_rows_do_not_affect_aux_loss(self):
+        """Padding tokens stay in routing_map but do not affect aux-loss metric or grads."""
+        scores_TE = torch.rand(self.T, self.E, dtype=torch.float64, requires_grad=True)
+        padding_mask_T = torch.zeros(self.T, dtype=torch.bool)
+        padding_mask_T[self.T // 2 :] = True
+
+        router = _identity_score_router(
+            self.E,
+            self.K,
+            MicrobatchWiseLoadBalanceLoss.Config(coeff=self.coeff),
+        )
+        loss = router.aux_loss
+        assert loss is not None
+        denominator = torch.tensor(float(self.denominator), dtype=torch.float64)
+
+        routing = router._score_and_select_experts(
+            gate_TE=scores_TE,
+            expert_bias_E=None,
+            padding_mask_T=padding_mask_T,
+        )
+        out_TK = loss(
+            routing.local_counts,
+            routing.local_prob_sums,
+            carrier=routing.topk_scores,
+            denominator=denominator,
+        )
+        out_TK.sum().backward()
+        _zero_aux_losses([loss])
+
+        full_routing_map_TE = routing.routing_map.detach()
+        valid_routing_map_TE = full_routing_map_TE & ~padding_mask_T.unsqueeze(-1)
+        ref_scores_TE = scores_TE.detach().clone().requires_grad_(True)
+        ref_aux = _reference_loss(
+            ref_scores_TE,
+            valid_routing_map_TE,
+            self.K,
+            coeff=self.coeff / self.denominator,
+            padding_mask_T=padding_mask_T,
+        )
+        (ref_aux + (ref_scores_TE * full_routing_map_TE).sum()).backward()
+
+        ref_metric = _reference_loss(
+            scores_TE.detach(),
+            valid_routing_map_TE,
+            self.K,
+            padding_mask_T=padding_mask_T,
+        )
+        self.assertAlmostEqual(
+            AuxLoss.group_acc[_METRIC_KEY].item(),
+            ref_metric.item() / self.denominator,
+            places=4,
+        )
+        self.assertLess(
+            (scores_TE.grad - ref_scores_TE.grad).abs().max().item(),
+            1e-10,
+        )
 
     def test_no_double_count_with_remat_checkpointing(self):
         """inject() keeps the accumulation in its own retained remat region, so
@@ -590,12 +650,14 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
 
             local_scores.requires_grad_(True)
             routing = router._score_and_select_experts(
-                local_scores, None, padding_mask_T=None
+                gate_TE=local_scores,
+                expert_bias_E=None,
+                padding_mask_T=None,
             )
-            carrier_TK = routing.topk_scores_TK
+            carrier_TK = routing.topk_scores
             out_TK = loss(
-                routing.local_counts_E,
-                routing.local_prob_sums_E,
+                routing.local_counts,
+                routing.local_prob_sums,
                 carrier=carrier_TK,
                 denominator=denominator,
             )
@@ -686,12 +748,14 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
 
             local_scores.requires_grad_(True)
             routing = router._score_and_select_experts(
-                local_scores, None, padding_mask_T=local_padding_mask_T
+                gate_TE=local_scores,
+                expert_bias_E=None,
+                padding_mask_T=local_padding_mask_T,
             )
-            carrier_TK = routing.topk_scores_TK
+            carrier_TK = routing.topk_scores
             out_TK = loss(
-                routing.local_counts_E,
-                routing.local_prob_sums_E,
+                routing.local_counts,
+                routing.local_prob_sums,
                 carrier=carrier_TK,
                 denominator=torch.tensor(float(denominator), dtype=torch.float64),
             )
