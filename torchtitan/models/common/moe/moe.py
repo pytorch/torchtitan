@@ -218,7 +218,8 @@ class RoutedExperts(Module):
         return out_TD
 
 
-# Limit 16: each function compiles up to 6 graphs (grad or no_grad, T = 0, 1, or dynamic).
+# Limit 16 (default 8): each function compiles up to 6 graphs per router config
+# (grad or no_grad; T = 0, 1 or dynamic). 16 leaves room for a second config in one model.
 # No pointwise autotuning: it benchmarks block sizes for every new shape.
 _MOE_ROUTER_COMPILE = local_compile(
     "moe_router",
