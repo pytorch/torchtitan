@@ -218,9 +218,8 @@ class RoutedExperts(Module):
         return out_TD
 
 
-# Pointwise autotuning is disabled to avoid per-shape compile-time search.
-# Limit 16 covers dynamic-T decode/prefill/train graphs plus bias/norm specializations
-# (10 graphs measured across T=0..64, inference/grad, softmax/sigmoid, and bias/norm combos).
+# Limit 16: each function compiles up to 6 graphs (grad or no_grad, T = 0, 1, or dynamic).
+# No pointwise autotuning: it benchmarks block sizes for every new shape.
 _MOE_ROUTER_COMPILE = local_compile(
     "moe_router",
     batch_invariant=False,
@@ -290,11 +289,18 @@ class TokenChoiceTopKRouter(Module):
             scores_for_choice_TE, k=self.top_k, dim=-1, sorted=False
         ).indices
 
-    def _gather_and_scatter_impl(
+    @_MOE_ROUTER_COMPILE
+    def _score_logits(self, gate_TE: torch.Tensor) -> torch.Tensor:
+        """Router scores from the gate logits, as its own compile region."""
+        return self.score_func(gate_TE)
+
+    @_MOE_ROUTER_COMPILE
+    def _topk_scores_and_routing_map(
         self,
         scores_TE: torch.Tensor,
         topk_expert_ids_TK: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return each token's top-k gating scores `[T, K]` and boolean routing map `[T, E]`."""
         # The expert bias is only used for routing. The gating value is
         # still derived from the original scores.
         topk_scores_TK = scores_TE.gather(dim=-1, index=topk_expert_ids_TK)
@@ -316,43 +322,6 @@ class TokenChoiceTopKRouter(Module):
             True,
         )
         return topk_scores_TK, routing_map_TE
-
-    @_MOE_ROUTER_COMPILE
-    def _score_logits(self, gate_TE: torch.Tensor) -> torch.Tensor:
-        """Apply the configured router scoring function with static expert width."""
-        # Keep expert count E static so Inductor vectorizes softmax/sigmoid reductions.
-        torch._dynamo.mark_static(gate_TE, -1)
-        return self.score_func(gate_TE)
-
-    @_MOE_ROUTER_COMPILE
-    def _gather_and_scatter(
-        self,
-        scores_TE: torch.Tensor,
-        topk_expert_ids_TK: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Gather top-k scores, normalize/scale, and build the boolean routing map."""
-        torch._dynamo.mark_static(scores_TE, -1)
-        return self._gather_and_scatter_impl(scores_TE, topk_expert_ids_TK)
-
-    @_MOE_ROUTER_COMPILE
-    def _route_topk_inference(
-        self,
-        gate_TE: torch.Tensor,
-        expert_bias_E: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Fuse scoring, top-k selection, normalization, and routing map (no grad)."""
-        torch._dynamo.mark_static(gate_TE, -1)
-        scores_TE = self.score_func(gate_TE)
-        scores_for_choice_TE = (
-            scores_TE if expert_bias_E is None else scores_TE + expert_bias_E
-        )
-        topk_expert_ids_TK = torch.topk(
-            scores_for_choice_TE, k=self.top_k, dim=-1, sorted=False
-        ).indices
-        topk_scores_TK, routing_map_TE = self._gather_and_scatter_impl(
-            scores_TE, topk_expert_ids_TK
-        )
-        return topk_scores_TK, topk_expert_ids_TK, routing_map_TE
 
     def forward(
         self,
@@ -378,6 +347,7 @@ class TokenChoiceTopKRouter(Module):
         gate_TE = self.gate(x_TD)
         # The scoring function reads the router gate projection output with bare ops.
         remat.recompute_needs_tensor(gate_TE)
+        scores_TE = self._score_logits(gate_TE)
 
         if padding_mask_T is not None:
             if padding_mask_T.dtype != torch.bool:
@@ -385,26 +355,13 @@ class TokenChoiceTopKRouter(Module):
                     "padding_mask_T must have dtype bool, "
                     f"got {padding_mask_T.dtype}."
                 )
-            if padding_mask_T.shape != gate_TE.shape[:-1]:
+            if padding_mask_T.shape != scores_TE.shape[:-1]:
                 raise ValueError(
                     "padding_mask_T must have shape matching the routing-map "
-                    f"token axis, got {tuple(padding_mask_T.shape)} for gate logits "
-                    f"{tuple(gate_TE.shape)}."
+                    f"token axis, got {tuple(padding_mask_T.shape)} for scores "
+                    f"{tuple(scores_TE.shape)}."
                 )
 
-        # Inference has no remat or aux-loss score output, so fuse the whole router
-        # into one region when using the base top-k selector (subclasses like
-        # QuantileBalancedTopKRouter / DeepSeekV4Router have stateful or collective
-        # selection logic in _select_experts).
-        if (
-            not torch.is_grad_enabled()
-            and not self.training
-            and type(self)._select_experts is TokenChoiceTopKRouter._select_experts
-            and not router_kwargs
-        ):
-            return self._route_topk_inference(gate_TE, expert_bias_E)
-
-        scores_TE = self._score_logits(gate_TE)
         topk_expert_ids_TK = remat.region(
             self._select_experts,
             "routing_decision",
@@ -416,7 +373,8 @@ class TokenChoiceTopKRouter(Module):
             **router_kwargs,
         )
         remat.recompute_needs_tensor(topk_expert_ids_TK)
-        topk_scores_TK, routing_map_TE = self._gather_and_scatter(
+
+        topk_scores_TK, routing_map_TE = self._topk_scores_and_routing_map(
             scores_TE, topk_expert_ids_TK
         )
 

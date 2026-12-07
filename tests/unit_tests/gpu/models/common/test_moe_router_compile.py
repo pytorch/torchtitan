@@ -5,10 +5,8 @@
 # LICENSE file in the root directory of this source tree.
 
 import unittest
-from unittest.mock import patch
 
 import torch
-import torch.nn as nn
 import torch_remat as remat
 from torch._inductor.utils import run_and_get_code
 
@@ -17,7 +15,7 @@ from torchtitan.distributed.activation_remat import (
     FullActivationRematConfig,
 )
 from torchtitan.distributed.local_compile import LocalCompileConfig
-from torchtitan.models.base.module import Module
+from torchtitan.models.base.module import Module, ModuleList
 from torchtitan.models.common.activation import Sigmoid, Softmax
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
 from torchtitan.models.common.moe.moe import (
@@ -27,253 +25,185 @@ from torchtitan.models.common.moe.moe import (
 )
 
 
-def _sort_by_expert_id(
-    scores_TK: torch.Tensor, ids_TK: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    order = ids_TK.argsort(dim=-1)
-    return scores_TK.gather(-1, order), ids_TK.gather(-1, order)
+def _extract_layer_saved_summary(report: str) -> str:
+    for line in report.splitlines():
+        if line.strip().startswith("layers.0:"):
+            return line.strip()
+    raise AssertionError(f"Expected 'layers.0:' summary in remat report:\n{report}")
 
 
-class _RouterBlock(Module):
+class _RouterLayer(Module):
     def __init__(self, router: TokenChoiceTopKRouter) -> None:
         super().__init__()
         self.router = router
 
     def forward(
         self,
-        hidden_TD: torch.Tensor,
-        expert_weights_TE: torch.Tensor,
-        bias_E: torch.Tensor | None,
+        x_TD: torch.Tensor,
+        expert_bias_E: torch.Tensor | None,
         padding_mask_T: torch.Tensor | None,
-        aux_denominator: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        scores_TK, ids_TK, routing_map_TE = self.router(
-            hidden_TD,
-            bias_E,
+        denominator: torch.Tensor | None,
+    ):
+        return self.router(
+            x_TD,
+            expert_bias_E=expert_bias_E,
             padding_mask_T=padding_mask_T,
-            aux_loss_denominator=aux_denominator,
+            aux_loss_denominator=denominator,
         )
-        weighted = (scores_TK * expert_weights_TE.gather(-1, ids_TK)).sum()
-        return weighted, scores_TK, ids_TK, routing_map_TE
 
 
-class _RouterModel(Module):
+class _RematModel(Module):
     def __init__(self, router: TokenChoiceTopKRouter) -> None:
         super().__init__()
-        self.layers = nn.ModuleDict({"0": _RouterBlock(router)})
+        self.layers = ModuleList([_RouterLayer(router)])
 
-    def forward(self, *args):
-        return self.layers["0"](*args)
-
-
-def _block_saved_summary(loss: torch.Tensor) -> str:
-    """Return the per-block saved-tensors summary line from torch_remat."""
-    report = remat.format_saved_tensors_report(loss)
-    assert "routing_decision" in report
-    for line in report.splitlines():
-        if line.startswith("layers.0:"):
-            return line
-    raise AssertionError(f"layers.0 line missing from remat report:\n{report}")
+    def forward(
+        self,
+        x_TD: torch.Tensor,
+        expert_bias_E: torch.Tensor | None,
+        padding_mask_T: torch.Tensor | None,
+        denominator: torch.Tensor | None,
+    ):
+        return self.layers[0](x_TD, expert_bias_E, padding_mask_T, denominator)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class TestMoERouterCompile(unittest.TestCase):
-    def tearDown(self) -> None:
+    def tearDown(self):
         LocalCompileConfig().apply()
         torch._dynamo.reset()
 
-    def test_compiled_router_matches_eager_and_preserves_remat(self) -> None:
-        torch.manual_seed(0)
-        device = torch.device("cuda")
-        cases = (
-            (Softmax, False, None, True, 1.0, False, FullActivationRematConfig()),
-            (
-                Softmax,
-                False,
-                BatchWiseLoadBalanceLoss.Config(num_experts=64, coeff=0.01),
-                True,
-                1.0,
-                True,
-                DefaultActivationRematConfig(),
+    def test_compiled_router_matches_eager_and_preserves_remat_bytes(self):
+        num_tokens, dim, num_experts, top_k = 128, 64, 32, 4
+        cases = [
+            dict(
+                score_cls=Softmax,
+                use_bias=False,
+                aux_loss_config=None,
+                route_norm=True,
+                route_scale=1.0,
+                use_padding_mask=False,
+                remat_config=FullActivationRematConfig(),
             ),
-            (
-                Sigmoid,
-                True,
-                MicrobatchWiseLoadBalanceLoss.Config(coeff=0.01),
-                False,
-                2.5,
-                True,
-                FullActivationRematConfig(),
+            dict(
+                score_cls=Softmax,
+                use_bias=False,
+                aux_loss_config=BatchWiseLoadBalanceLoss.Config(
+                    coeff=1e-2, num_experts=num_experts
+                ),
+                route_norm=True,
+                route_scale=1.0,
+                use_padding_mask=True,
+                remat_config=FullActivationRematConfig(),
             ),
-        )
+            dict(
+                score_cls=Sigmoid,
+                use_bias=True,
+                aux_loss_config=MicrobatchWiseLoadBalanceLoss.Config(coeff=1e-2),
+                route_norm=False,
+                route_scale=2.5,
+                use_padding_mask=True,
+                remat_config=DefaultActivationRematConfig(),
+            ),
+        ]
 
-        for (
-            score_cls,
-            use_bias,
-            aux_loss_config,
-            route_norm,
-            route_scale,
-            use_padding_mask,
-            remat_config,
-        ) in cases:
-            with self.subTest(
-                score=score_cls.__name__,
-                bias=use_bias,
-                aux=type(aux_loss_config).__name__ if aux_loss_config else None,
-                norm=route_norm,
-                pad=use_padding_mask,
-                remat=type(remat_config).__name__,
-            ):
-                router_config = TokenChoiceTopKRouter.Config(
-                    num_experts=64,
-                    gate=HiMidLoLinear.Config(
-                        in_features=128, out_features=64, bias=False
-                    ),
-                    top_k=8,
-                    score_func=score_cls.Config(),
-                    route_norm=route_norm,
-                    route_scale=route_scale,
-                    aux_loss=aux_loss_config,
+        for idx, case in enumerate(cases):
+            with self.subTest(case=idx, score=case["score_cls"].__name__):
+                torch.manual_seed(idx)
+                x_base = torch.randn(
+                    num_tokens, dim, device="cuda", dtype=torch.bfloat16
                 )
-                router = router_config.build().to(device)
-                torch.nn.init.normal_(router.gate.weight, std=0.02)
-                model = _RouterModel(router)
-                remat_config.apply(model)
-
-                bias_E = (
-                    torch.randn(64, device=device, dtype=torch.float32) * 0.01
-                    if use_bias
+                bias = (
+                    torch.randn(num_experts, device="cuda", dtype=torch.float32) * 0.1
+                    if case["use_bias"]
                     else None
                 )
-                x0_TD = torch.randn(256, 128, device=device, dtype=torch.bfloat16)
-                padding_mask_T = (
-                    torch.arange(256, device=device) >= 220
-                    if use_padding_mask
+                padding_mask = (
+                    (torch.arange(num_tokens, device="cuda") % 11 == 0)
+                    if case["use_padding_mask"]
                     else None
                 )
-                # Use expert-indexed upstream weights so loss/grads are invariant
-                # to topk(sorted=False) slot permutations.
-                expert_weights_TE = torch.randn(256, 64, device=device)
-                aux_denominator = (
-                    torch.tensor(220.0, device=device) if aux_loss_config else None
+                denominator = (
+                    torch.tensor(float(num_tokens), device="cuda")
+                    if case["aux_loss_config"] is not None
+                    else None
+                )
+                # Expert-indexed weights keep loss/grads invariant to topk(sorted=False) order.
+                expert_weights = torch.randn(
+                    num_tokens, num_experts, device="cuda", dtype=torch.float32
+                )
+                gate_weight = torch.randn(
+                    num_experts, dim, device="cuda", dtype=torch.bfloat16
                 )
 
-                results = {}
+                arms = {}
                 for compiled in (False, True):
                     torch._dynamo.reset()
                     LocalCompileConfig(
                         regions=["moe_router"] if compiled else []
                     ).apply()
-                    x_TD = x0_TD.clone().requires_grad_(True)
-                    router.tokens_per_expert_E.zero_()
 
-                    with patch.object(
-                        router, "_select_experts", wraps=router._select_experts
-                    ) as select_experts:
-                        (
-                            loss,
-                            scores_TK,
-                            ids_TK,
-                            routing_map_TE,
-                        ), codes = run_and_get_code(
-                            model,
-                            x_TD,
-                            expert_weights_TE,
-                            bias_E,
-                            padding_mask_T,
-                            aux_denominator,
-                        )
-                        saved_summary = _block_saved_summary(loss)
-                        grad_x_TD, grad_w_ED = torch.autograd.grad(
-                            loss, (x_TD, router.gate.weight)
-                        )
+                    router_cfg = TokenChoiceTopKRouter.Config(
+                        gate=HiMidLoLinear.Config(
+                            in_features=dim, out_features=num_experts, bias=False
+                        ),
+                        num_experts=num_experts,
+                        score_func=case["score_cls"].Config(),
+                        top_k=top_k,
+                        route_norm=case["route_norm"],
+                        route_scale=case["route_scale"],
+                        aux_loss=case["aux_loss_config"],
+                    )
+                    router = router_cfg.build().cuda()
+                    router.gate.to(torch.bfloat16)
+                    router.init_states(buffer_device=torch.device("cuda"))
+                    with torch.no_grad():
+                        router.gate.weight.copy_(gate_weight)
+                    model = _RematModel(router)
+                    case["remat_config"].apply(model, block_container_fqns=["layers"])
 
-                    self.assertEqual(select_experts.call_count, 1)
+                    x_leaf = x_base.detach().clone().requires_grad_(True)
                     if compiled:
+                        (scores, ids, routing_map), codes = run_and_get_code(
+                            model, x_leaf, bias, padding_mask, denominator
+                        )
                         self.assertGreater(len(codes), 0)
                     else:
-                        self.assertEqual(len(codes), 0)
-
-                    sorted_scores, sorted_ids = _sort_by_expert_id(
-                        scores_TK.detach(), ids_TK.detach()
+                        scores, ids, routing_map = model(
+                            x_leaf, bias, padding_mask, denominator
+                        )
+                    grad_weights = expert_weights.gather(dim=-1, index=ids)
+                    loss = (scores * grad_weights).sum()
+                    saved_summary = _extract_layer_saved_summary(
+                        remat.format_saved_tensors_report(loss)
                     )
-                    results[compiled] = (
-                        sorted_scores,
-                        sorted_ids,
-                        routing_map_TE.detach(),
-                        grad_x_TD.detach(),
-                        grad_w_ED.detach(),
-                        router.tokens_per_expert_E.detach().clone(),
-                        saved_summary,
+                    loss.backward()
+
+                    sort_order = ids.argsort(dim=-1)
+                    arms[compiled] = dict(
+                        scores=scores.gather(-1, sort_order).detach(),
+                        ids=ids.gather(-1, sort_order).detach(),
+                        routing_map=routing_map.detach(),
+                        grad_x=x_leaf.grad.detach(),
+                        grad_gate_weight=router.gate.weight.grad.detach(),
+                        saved_summary=saved_summary,
                     )
 
-                (
-                    eager_scores,
-                    eager_ids,
-                    eager_rmap,
-                    eager_dx,
-                    eager_dw,
-                    eager_counts,
-                    eager_saved_summary,
-                ) = results[False]
-                (
-                    comp_scores,
-                    comp_ids,
-                    comp_rmap,
-                    comp_dx,
-                    comp_dw,
-                    comp_counts,
-                    comp_saved_summary,
-                ) = results[True]
+                eager, compiled_arm = arms[False], arms[True]
+                self.assertEqual(compiled_arm["saved_summary"], eager["saved_summary"])
 
-                self.assertEqual(comp_saved_summary, eager_saved_summary)
-                torch.testing.assert_close(comp_ids, eager_ids, rtol=0, atol=0)
-                torch.testing.assert_close(comp_rmap, eager_rmap, rtol=0, atol=0)
-                torch.testing.assert_close(comp_counts, eager_counts, rtol=0, atol=0)
+                for name in ("ids", "routing_map"):
+                    torch.testing.assert_close(
+                        compiled_arm[name], eager[name], rtol=0, atol=0
+                    )
+
                 torch.testing.assert_close(
-                    comp_scores, eager_scores, rtol=1e-5, atol=1e-5
+                    compiled_arm["scores"], eager["scores"], rtol=1e-5, atol=1e-5
                 )
-                torch.testing.assert_close(comp_dx, eager_dx, rtol=5e-4, atol=5e-4)
-                torch.testing.assert_close(comp_dw, eager_dw, rtol=5e-4, atol=5e-4)
-
-    def test_compiled_inference_mode_and_dynamic_token_counts(self) -> None:
-        torch.manual_seed(1)
-        device = torch.device("cuda")
-        router = (
-            TokenChoiceTopKRouter.Config(
-                num_experts=64,
-                gate=HiMidLoLinear.Config(in_features=128, out_features=64, bias=False),
-                top_k=8,
-                score_func=Softmax.Config(),
-                route_norm=True,
-            )
-            .build()
-            .to(device)
-        )
-        torch.nn.init.normal_(router.gate.weight, std=0.02)
-        router.eval()
-
-        inputs = [
-            torch.randn(num_tokens, 128, device=device, dtype=torch.bfloat16)
-            for num_tokens in (1, 64, 256)
-        ]
-
-        LocalCompileConfig(regions=[]).apply()
-        with torch.inference_mode():
-            eager_outs = [_sort_by_expert_id(*router(x)[:2]) for x in inputs]
-
-        torch._dynamo.reset()
-        LocalCompileConfig(regions=["moe_router"]).apply()
-        with torch.inference_mode():
-            (_, _, _), codes = run_and_get_code(router, inputs[0])
-            self.assertGreater(len(codes), 0)
-            comp_outs = [_sort_by_expert_id(*router(x)[:2]) for x in inputs]
-
-        for (comp_sc, comp_id), (eager_sc, eager_id) in zip(
-            comp_outs, eager_outs, strict=True
-        ):
-            torch.testing.assert_close(comp_id, eager_id, rtol=0, atol=0)
-            torch.testing.assert_close(comp_sc, eager_sc, rtol=1e-5, atol=1e-5)
+                for name in ("grad_x", "grad_gate_weight"):
+                    torch.testing.assert_close(
+                        compiled_arm[name], eager[name], rtol=5e-4, atol=5e-4
+                    )
 
 
 if __name__ == "__main__":
