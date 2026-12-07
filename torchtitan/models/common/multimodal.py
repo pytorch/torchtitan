@@ -311,7 +311,8 @@ def scatter_vision_embeds(
         )
 
     # Each slice copy also costs a [T, D] gradient copy in backward; one scatter has a fixed
-    # cost, so scatter is faster from 3 spans with grad and 8 without (GB300).
+    # cost, so scatter is faster from 3 spans with grad and 8 without (GB300; without grad,
+    # deterministic mode breaks even around 16).
     needs_grad = torch.is_grad_enabled() and (
         inputs_embeds.requires_grad or vision_embeds.requires_grad
     )
