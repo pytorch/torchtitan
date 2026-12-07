@@ -36,27 +36,41 @@ class TestMhcLocalCompile(unittest.TestCase):
 
     def _run(self, module, inputs):
         out = module(*inputs)
-        out = out if isinstance(out, tuple) else (out,)
+        outputs = out if isinstance(out, tuple) else (out,)
+
         generator = torch.Generator(device="cuda").manual_seed(1)
         grad_out = [
-            torch.randn(o.shape, dtype=o.dtype, device="cuda", generator=generator)
-            for o in out
+            torch.randn(
+                tensor.shape, dtype=tensor.dtype, device="cuda", generator=generator
+            )
+            for tensor in outputs
         ]
-        torch.autograd.backward(out, grad_out)
-        grads = [x.grad for x in inputs] + [p.grad for p in module.parameters()]
-        values = [o.detach().clone() for o in out] + [g.clone() for g in grads]
-        for x in inputs:
-            x.grad = None
+        torch.autograd.backward(outputs, grad_out)
+
+        grads = [tensor.grad for tensor in inputs] + [
+            param.grad for param in module.parameters()
+        ]
+        values = [tensor.detach().clone() for tensor in outputs] + [
+            grad.clone() for grad in grads
+        ]
+
+        for tensor in inputs:
+            tensor.grad = None
         module.zero_grad(set_to_none=True)
         return values
 
     def _assert_compiled_matches_eager(self, module, inputs):
         LocalCompileConfig().apply()
         eager = self._run(module, inputs)
+
         LocalCompileConfig(regions=["mhc"]).apply()
         compiled = self._run(module, inputs)
+
         for actual, expected in zip(compiled, eager, strict=True):
-            torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+            if actual.dtype == torch.float32:
+                torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
+            else:
+                torch.testing.assert_close(actual, expected)
 
     def test_hc_pre_matches_eager(self):
         torch.manual_seed(0)
