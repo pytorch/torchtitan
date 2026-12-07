@@ -111,8 +111,8 @@ def indexer_scores_compiled():
     torch._dynamo.reset()
 
 
-def test_selected_block_scores_match_fp32_reference(indexer_scores_compiled):
-    """Compiled QSA block scoring matches fp64/fp32 across multi-chunk key accumulation."""
+def test_selected_block_scores_match_fp64_reference(indexer_scores_compiled):
+    """Compiled block scores and their key and query gradients match an fp64 reference over 8 chunks."""
     torch.manual_seed(0)
     num_chunks = 8
     query_chunks = [
@@ -130,23 +130,25 @@ def test_selected_block_scores_match_fp32_reference(indexer_scores_compiled):
     ]
     scale = 128**-0.5
 
-    # FP64 oracle for multi-chunk key-grad accuracy (catches per-chunk bf16 key rounding).
-    query_fp64 = [q.double().detach().requires_grad_(True) for q in query_chunks]
+    # fp64 reference, accumulated over all chunks.
+    query_fp64 = [
+        query.double().detach().requires_grad_(True) for query in query_chunks
+    ]
     key_fp64 = key_bf16.double().detach().requires_grad_(True)
     oracle_scores = []
-    for q_chunk, b_chunk, g_chunk in zip(
+    for query_chunk, blocks_chunk, grad_chunk in zip(
         query_fp64, blocks_chunks, grad_chunks, strict=True
     ):
-        s64 = (
-            (torch.einsum("qhk,gk->qhg", q_chunk, key_fp64).relu().sum(1) * scale)
-            .gather(-1, b_chunk.clamp_min(0).long())
-            .masked_fill(b_chunk < 0, -torch.inf)
+        scores_fp64 = (
+            (torch.einsum("qhk,gk->qhg", query_chunk, key_fp64).relu().sum(1) * scale)
+            .gather(-1, blocks_chunk.clamp_min(0).long())
+            .masked_fill(blocks_chunk < 0, -torch.inf)
         )
-        oracle_scores.append(s64.float().detach())
-        s64.backward(g_chunk.double())
+        oracle_scores.append(scores_fp64.float().detach())
+        scores_fp64.backward(grad_chunk.double())
 
     # Compiled multi-chunk forward + backward.
-    query_compiled = [q.detach().requires_grad_(True) for q in query_chunks]
+    query_compiled = [query.detach().requires_grad_(True) for query in query_chunks]
     key_compiled = key_bf16.float().detach().requires_grad_(True)
     scores0, score_codes = run_and_get_code(
         _selected_block_scores,
@@ -170,6 +172,9 @@ def test_selected_block_scores_match_fp32_reference(indexer_scores_compiled):
     dk_rel_l2 = (
         (key_compiled.grad.double() - key_fp64.grad).norm() / key_fp64.grad.norm()
     ).item()
+    # Key-gradient relative L2 error vs fp64, at these shapes: compiled 2.46e-6,
+    # eager 1.66e-3 (each chunk's gradient rounded to bf16), a bf16 key 4.02e-3.
+    # The bound sits between eager and bf16.
     assert dk_rel_l2 <= 2.8e-3, f"key grad relL2 vs fp64 too high: {dk_rel_l2:.3e}"
 
     dq_rel_l2 = (

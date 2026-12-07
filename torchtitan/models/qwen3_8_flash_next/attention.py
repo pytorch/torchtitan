@@ -416,6 +416,7 @@ class QSAIndexer(Module):
         # Eager first rounds each chunk's gradient to bf16 (autograd casts to key.to(bf16)'s
         # dtype), while Inductor elides that round trip when compiled.
         key_GK = key_GK.float()
+
         # A query selects causal blocks of its own document only (_select_blocks),
         # blocks are numbered in token order, and the data pipeline caps a
         # document at max_context_length tokens. So a chunk's selections fall in
