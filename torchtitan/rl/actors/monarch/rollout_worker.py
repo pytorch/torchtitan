@@ -35,10 +35,15 @@ class RolloutWorkerActor(Actor):
         worker_config: BaseRolloutWorker.Config,
         num_threads: int,
         structured_logger_init_fn: functools.partial[None] | None,
+        first_worker_index: int,
     ) -> None:
+        # This worker's index in the whole pool: its log rank and its recorder file.
+        # `current_rank()` counts within one proc mesh, so an actor system that spawns one mesh
+        # per host passes each mesh's first index.
+        self._worker_rank = first_worker_index + current_rank().rank
         if structured_logger_init_fn is not None:
             structured_logger_init_fn(
-                source="rl_rollout_worker", rank=current_rank().rank
+                source="rl_rollout_worker", rank=self._worker_rank
             )
         asyncio.get_running_loop().set_default_executor(
             ThreadPoolExecutor(max_workers=num_threads)
@@ -56,6 +61,7 @@ class RolloutWorkerActor(Actor):
         tokenizer_config: HuggingFaceTokenizer.Config,
         renderer_config: RendererConfig,
         hf_assets_path: str,
+        dump_dir: str,
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
         self._worker = self._worker_config.build()
@@ -63,6 +69,8 @@ class RolloutWorkerActor(Actor):
             tokenizer_config=tokenizer_config,
             renderer_config=renderer_config,
             hf_assets_path=hf_assets_path,
+            dump_dir=dump_dir,
+            worker_rank=self._worker_rank,
             vision_processor_config=vision_processor_config,
         )
 
@@ -76,14 +84,16 @@ class RolloutWorkerActor(Actor):
         group_id: int,
         group_size: int,
         sampling: Any,
+        is_validation: bool,
     ) -> RolloutGroup:
-        return await self._worker.run_group(
+        return await self._worker.run_and_record_group(
             generate_fn=generate_fn,
             release_session_fn=release_session_fn,
             sample=sample,
             group_id=group_id,
             group_size=group_size,
             sampling=sampling,
+            is_validation=is_validation,
         )
 
     @concurrent_endpoint
