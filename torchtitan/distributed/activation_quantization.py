@@ -72,8 +72,16 @@ _FLOAT8_NEG_INF_CODE = 0xFF
 def _quantize_float8(
     flat: torch.Tensor, data: torch.Tensor, scales: torch.Tensor
 ) -> None:
-    """Block-wise FP8 of ``flat``, padded to whole 128-element blocks: e4m3
-    values into ``data``, one float32 scale per block into ``scales``."""
+    """Block-wise FP8 of ``flat``: e4m3 values into ``data``, one float32 scale
+    per block into ``scales``.
+
+    ``flat`` is cut into blocks of 128 consecutive elements, the last padded
+    with zeros. Each block's scale is its largest finite ``|x|`` / 448, the
+    largest e4m3 value, and each value is stored as ``x / scale``. Per-block
+    scales keep one outlier from hurting the rest of the tensor. Infinities
+    use e4m3fn's two NaN codes and stay out of the scale, so a NaN makes its
+    whole block NaN.
+    """
     num_blocks = scales.shape[0]
     blocks = F.pad(
         flat.float(), (0, num_blocks * _FLOAT8_BLOCK_SIZE - flat.numel())
