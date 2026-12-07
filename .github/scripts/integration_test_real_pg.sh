@@ -30,13 +30,10 @@ export HF_HOME="$RUNNER_TEMP/hf_home"
 export HF_DATASETS_CACHE="$RUNNER_TEMP/hf_home/datasets"
 
 pip config --user set global.progress_bar off
-TORCH_SPEC="torch"
-if [ -n "${TORCH_VERSION}" ]; then
-  TORCH_SPEC="torch==${TORCH_VERSION}"
-fi
-python -m pip install --force-reinstall --pre \
-  "${TORCH_SPEC}" torchvision --index-url "${INDEX_URL}"
-USE_CPP=0 python -m pip install --pre -r .github/requirements-torchao.txt --index-url "${INDEX_URL}"
+bash .github/scripts/install_torch_nightly.sh \
+  --index-url "${INDEX_URL}" \
+  --torch-version "${TORCH_VERSION}" \
+  --with-torchvision --with-torchao
 
 GPU_ARCH="a10g"
 if [[ "${GPU_ARCH_TYPE}" == "rocm" ]]; then
