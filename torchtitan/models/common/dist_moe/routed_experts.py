@@ -13,7 +13,6 @@ for model dimension.
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -55,8 +54,9 @@ class DistMoeRoutedExperts(Module):
             w13: Grouped gate/up projection with stored shape ``(E, 2, F, D)``.
             w2: Grouped down projection with stored shape ``(E, D, F)``.
             top_k: Number of experts selected for each local input token.
-            output_postprocess: Optional module translated into the annex's
-                typed or eager post-expert processing policy.
+            output_postprocess: Optional module that Dist-MoE calls on each
+                route's expert output, before score weighting and top-k
+                reduction.
             inplace_wgrad_accum: Whether Dist-MoE writes W13/W2 gradients
                 directly into existing standard ``parameter.grad`` buffers.
                 This is enabled by default and remains visible to graph tracing.
@@ -113,15 +113,6 @@ class DistMoeRoutedExperts(Module):
                     f"activation={self.activation!r} requires exactly "
                     f"{sorted(required)}; got {sorted(given)}"
                 )
-            postprocess_config = self.output_postprocess
-            owner = None if postprocess_config is None else postprocess_config._owner
-            if postprocess_config is not None and not callable(
-                getattr(owner, "to_dist_moe_postprocess", None)
-            ):
-                raise TypeError(
-                    f"{type(postprocess_config).__qualname__} cannot execute "
-                    "inside Dist-MoE"
-                )
 
     def __init__(self, config: Config):
         Module.__init__(self)
@@ -161,29 +152,6 @@ class DistMoeRoutedExperts(Module):
         w2_EDF = self.w2.weight
         w13_EFD = w13_E2FD.flatten(1, 2)
         return w13_EFD, w2_EDF
-
-    def _output_postprocess(
-        self,
-    ) -> dist_moe.RMSNormPostprocess | Callable[[torch.Tensor], torch.Tensor] | None:
-        """Bind the current TorchTitan postprocess parameters to the annex."""
-        module = self.output_postprocess
-        if module is None:
-            return None
-        factory = getattr(module, "to_dist_moe_postprocess", None)
-        if not callable(factory):
-            raise TypeError(
-                f"{type(module).__qualname__} cannot execute inside Dist-MoE"
-            )
-        postprocess = factory()
-        if not (
-            isinstance(postprocess, dist_moe.RMSNormPostprocess)
-            or callable(postprocess)
-        ):
-            raise TypeError(
-                "to_dist_moe_postprocess() must return an RMSNormPostprocess "
-                "or callable"
-            )
-        return postprocess
 
     def forward(
         self,
@@ -235,16 +203,15 @@ class DistMoeRoutedExperts(Module):
                 topk_expert_ids_TK, (0, 0, 0, num_padded_tokens), value=-1
             )
         w13_operand, w2_operand = self._weight_operands()
-        postprocess = self._output_postprocess()
         execution_options = dist_moe.ExecutionOptions(
             inplace_wgrad_accum=self.inplace_wgrad_accum,
-            experts_output_postprocess=postprocess,
+            experts_output_postprocess=self.output_postprocess,
             # -1 routes come from the padding mask (rows inside the call) and
             # from the pad above (rows appended up to the call size). A Python
             # callback otherwise reads unspecified storage in those rows, and
             # their stale values can reach its gradients.
             zero_out_padded_callback_inputs=(
-                callable(postprocess)
+                self.output_postprocess is not None
                 and (padding_mask_T is not None or num_padded_tokens > 0)
             ),
         )
