@@ -63,8 +63,8 @@ def build_rl_model_configs(
         cast(Decoder.Config, transform_model_config_(model_config, all_transforms))
         for model_config in model_configs
     )
+
     # With a backward the region is 0.81-0.90x eager speed (10-19% slower, Qwen3-8B,
     # 4k-32k tokens), so the trainer keeps it off.
-    if "qkv_norm_rope" not in generator_model.local_compile.regions:
-        generator_model.local_compile.regions.append("qkv_norm_rope")
+    generator_model.local_compile.regions.append("qkv_norm_rope")
     return trainer_model, generator_model

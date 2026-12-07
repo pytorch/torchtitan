@@ -66,7 +66,6 @@ __all__ = [
     "SlidingWindowVarlenInnerAttention",
     "VarlenInnerAttention",
     "VarlenAttentionMetadata",
-    "compile_qkv_norm_rope",
     "create_attention_mask",
     "create_varlen_metadata_for_document",
     "get_causal_mask_mod",
@@ -215,21 +214,6 @@ def split_qkv(
     )
 
 
-# Shared by `GQAttention._prepare_query_key_value` and its overrides.
-# emulate_precision_casts rounds normed q/k to bf16 before RoPE (without it ~31% of q
-# elements differ); no pointwise autotuning keeps rounding stable across runs.
-# recompile_limit=16: interleaved RoPE/NoPE models compile 2 paths x 3 graphs = 6 (default 8).
-compile_qkv_norm_rope = local_compile(
-    "qkv_norm_rope",
-    batch_invariant=False,
-    options={
-        "emulate_precision_casts": True,
-        "triton.autotune_pointwise": False,
-    },
-    recompile_limit=16,
-)
-
-
 class GQAttention(Attention):
     """Grouped-Query Attention with a fused Q/K/V projection.
 
@@ -341,7 +325,17 @@ class GQAttention(Attention):
         out_TD = out_THV.view(out_THV.shape[0], -1)
         return self.wo(out_TD)
 
-    @compile_qkv_norm_rope
+    @local_compile(
+        "qkv_norm_rope",
+        batch_invariant=False,
+        options={
+            # Round the normed q/k to bf16 before RoPE, as eager does. Without it ~31% of
+            # q elements differ from eager.
+            "emulate_precision_casts": True,
+            # Pointwise autotuning can pick another kernel on the next run, which changes rounding.
+            "triton.autotune_pointwise": False,
+        },
+    )
     def _prepare_query_key_value(
         self, qkv: torch.Tensor, positions: torch.Tensor | None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -360,8 +354,7 @@ class GQAttention(Attention):
         )
 
         if self.q_norm is not None or self.k_norm is not None:
-            if self.q_norm is None or self.k_norm is None:
-                raise ValueError("GQAttention needs both q_norm and k_norm.")
+            assert self.q_norm is not None and self.k_norm is not None
             remat.recompute_needs_tensor(xq_THK)
             xq_THK = self.q_norm(xq_THK)
             remat.recompute_needs_tensor(xk_THK)
