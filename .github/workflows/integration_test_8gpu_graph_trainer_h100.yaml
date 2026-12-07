@@ -6,13 +6,11 @@ on:
     paths:
       - 'torchtitan/experiments/graph_trainer/**'
       - '.github/workflows/integration_test_8gpu_graph_trainer_h100.yaml'
-      - '.github/scripts/run_parallel_gpu_pytest.py'
   pull_request:
     types: [labeled, synchronize]
     paths:
       - 'torchtitan/experiments/graph_trainer/**'
       - '.github/workflows/integration_test_8gpu_graph_trainer_h100.yaml'
-      - '.github/scripts/run_parallel_gpu_pytest.py'
   schedule:
     # Runs every 12 hours
     - cron: '0 */12 * * *'
@@ -108,7 +106,7 @@ jobs:
         NCCL_NVLS_ENABLE=0 python -m torchtitan.experiments.graph_trainer.tests.run_precompile_tests $RUNNER_TEMP/artifacts-to-be-uploaded/precompile --ngpu 8 --test_name aot_fx_trace_deepseek_v3_precompile_fsdp_tp_ep
 
         # Run single-GPU bitwise deterministic classes sharded across all 8 H100s
-        python .github/scripts/run_parallel_gpu_pytest.py --ngpu 8 \
+        python -m torchtitan.experiments.graph_trainer.tests.run_parallel_pytest --ngpu 8 \
           torchtitan/experiments/graph_trainer/tests/test_bitwise_deterministic.py
 
         # AutoParallel depends on a separately installed package that can break

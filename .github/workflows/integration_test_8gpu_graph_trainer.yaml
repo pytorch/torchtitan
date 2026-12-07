@@ -6,13 +6,11 @@ on:
     paths:
       - 'torchtitan/experiments/graph_trainer/**'
       - '.github/workflows/integration_test_8gpu_graph_trainer.yaml'
-      - '.github/scripts/run_parallel_gpu_pytest.py'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'torchtitan/experiments/graph_trainer/**'
       - '.github/workflows/integration_test_8gpu_graph_trainer.yaml'
-      - '.github/scripts/run_parallel_gpu_pytest.py'
   schedule:
     # Runs every 12 hours
     - cron: '0 */12 * * *'
@@ -101,7 +99,7 @@ jobs:
 
         # Run single-GPU bitwise deterministic, SAC peak-memory, and profiler
         # suites sharded by class across all 8 GPUs.
-        python .github/scripts/run_parallel_gpu_pytest.py --ngpu 8 \
+        python -m torchtitan.experiments.graph_trainer.tests.run_parallel_pytest --ngpu 8 \
           torchtitan/experiments/graph_trainer/tests/test_bitwise_deterministic.py \
           torchtitan/experiments/graph_trainer/tests/test_sac_peak_memory.py \
           torchtitan/experiments/graph_trainer/tests/test_profiler.py
