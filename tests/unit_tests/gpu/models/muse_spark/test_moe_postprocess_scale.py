@@ -30,108 +30,119 @@ class TestEPOutputPostprocess(unittest.TestCase):
         capacity = 64
 
         with torch.device("meta"):
-            post_ref = MuseSparkRMSNormWithInputScale.Config(
+            postprocess_eager = MuseSparkRMSNormWithInputScale.Config(
                 normalized_shape=dim, eps=1e-6
             ).build()
-            post_cmp = MuseSparkRMSNormWithInputScale.Config(
+            postprocess_compiled = MuseSparkRMSNormWithInputScale.Config(
                 normalized_shape=dim, eps=1e-6
             ).build()
-        for post in (post_ref, post_cmp):
-            post.to(torch.bfloat16)
-            post.to_empty(device="cuda")
-            post.init_states(buffer_device=torch.device("cuda"))
+        for postprocess in (postprocess_eager, postprocess_compiled):
+            postprocess.to(torch.bfloat16)
+            postprocess.to_empty(device="cuda")
+            postprocess.init_states(buffer_device=torch.device("cuda"))
         with torch.no_grad():
-            for param in post_ref.parameters():
+            for param in postprocess_eager.parameters():
                 param.normal_(1.0, 0.05)
-        post_cmp.load_state_dict(post_ref.state_dict())
+        postprocess_compiled.load_state_dict(postprocess_eager.state_dict())
 
         routed_base = torch.randn(capacity, dim, device="cuda", dtype=torch.bfloat16)
         scores_base = torch.rand(capacity, device="cuda", dtype=torch.float32)
         grad_out = torch.randn(capacity, dim, device="cuda", dtype=torch.bfloat16)
         offsets_E = torch.tensor([20, valid_rows], device="cuda", dtype=torch.int32)
 
-        # True fp64 reference (gain_center=1.0 -> effective_weight = 1 + weight).
-        w64 = post_ref.weight.detach().double().requires_grad_(True)
-        x64 = routed_base[:valid_rows].detach().double().requires_grad_(True)
-        s64 = scores_base[:valid_rows].detach().double().requires_grad_(True)
-        out64 = F.rms_norm((1.0 + w64) * x64, (dim,), None, 1e-6) * s64.reshape(-1, 1)
-        out64.backward(grad_out[:valid_rows].double())
+        # fp64 reference (gain_center=1.0 -> effective_weight = 1 + weight).
+        weight_fp64 = postprocess_eager.weight.detach().double().requires_grad_(True)
+        rows_fp64 = routed_base[:valid_rows].detach().double().requires_grad_(True)
+        scores_fp64 = scores_base[:valid_rows].detach().double().requires_grad_(True)
+        out_fp64 = F.rms_norm(
+            (1.0 + weight_fp64) * rows_fp64, (dim,), None, 1e-6
+        ) * scores_fp64.reshape(-1, 1)
+        grads_fp64 = torch.autograd.grad(
+            out_fp64,
+            (rows_fp64, scores_fp64, weight_fp64),
+            grad_out[:valid_rows].double(),
+        )
 
         # Case 1: unmasked (DeepEP / blocking HybridEP).
-        x_ref = routed_base[:valid_rows].clone().requires_grad_(True)
-        s_ref = scores_base[:valid_rows].clone().requires_grad_(True)
+        rows_eager = routed_base[:valid_rows].clone().requires_grad_(True)
+        scores_eager = scores_base[:valid_rows].clone().requires_grad_(True)
         LocalCompileConfig(regions=[]).apply()
-        out_ref = _ep_output_postprocess(
-            post_ref, x_ref, offsets_E=None, scores_R=s_ref
+        out_eager = _ep_output_postprocess(
+            postprocess_eager, rows_eager, offsets_E=None, scores_R=scores_eager
         )
-        out_ref.backward(grad_out[:valid_rows])
+        grads_eager = torch.autograd.grad(
+            out_eager,
+            (rows_eager, scores_eager, postprocess_eager.weight),
+            grad_out[:valid_rows],
+        )
 
-        x_cmp = routed_base[:valid_rows].clone().requires_grad_(True)
-        s_cmp = scores_base[:valid_rows].clone().requires_grad_(True)
+        rows_compiled = routed_base[:valid_rows].clone().requires_grad_(True)
+        scores_compiled = scores_base[:valid_rows].clone().requires_grad_(True)
         LocalCompileConfig(
             regions=[
                 "moe_ep_output_postprocess",
                 "muse_spark_input_scaled_rmsnorm",
             ]
         ).apply()
-        out_cmp = _ep_output_postprocess(
-            post_cmp, x_cmp, offsets_E=None, scores_R=s_cmp
+        out_compiled = _ep_output_postprocess(
+            postprocess_compiled,
+            rows_compiled,
+            offsets_E=None,
+            scores_R=scores_compiled,
         )
-        out_cmp.backward(grad_out[:valid_rows])
+        grads_compiled = torch.autograd.grad(
+            out_compiled,
+            (rows_compiled, scores_compiled, postprocess_compiled.weight),
+            grad_out[:valid_rows],
+        )
 
-        # Compiled fusion eliminates an intermediate bf16 cast, keeping error vs fp64
-        # at or below eager's rounding bound.
-        self.assertLessEqual(
-            (out_cmp.double() - out64).abs().max().item(),
-            (out_ref.double() - out64).abs().max().item() + 1e-3,
+        # Compiled rounds to bf16 once, eager twice: compiled is at least as close to fp64
+        # (small slack allows Triton reduction rounding, slightly larger on reduced weight grad).
+        results = zip(
+            (out_compiled, *grads_compiled),
+            (out_eager, *grads_eager),
+            (out_fp64, *grads_fp64),
+            (1e-3, 1e-3, 1e-3, 2e-3),
+            strict=True,
         )
-        assert (
-            x_cmp.grad is not None
-            and x_ref.grad is not None
-            and x64.grad is not None
-            and s_cmp.grad is not None
-            and s_ref.grad is not None
-            and s64.grad is not None
-        )
-        self.assertLessEqual(
-            (x_cmp.grad.double() - x64.grad).abs().max().item(),
-            (x_ref.grad.double() - x64.grad).abs().max().item() + 1e-3,
-        )
-        self.assertLessEqual(
-            (s_cmp.grad.double() - s64.grad).abs().max().item(),
-            (s_ref.grad.double() - s64.grad).abs().max().item() + 1e-3,
-        )
-        self.assertLessEqual(
-            (post_cmp.weight.grad.double() - w64.grad).abs().max().item(),
-            (post_ref.weight.grad.double() - w64.grad).abs().max().item() + 2e-3,
-        )
+        for compiled, eager, fp64, slack in results:
+            self.assertLessEqual(
+                (compiled.double() - fp64).abs().max().item(),
+                (eager.double() - fp64).abs().max().item() + slack,
+            )
 
         # Case 2: non-blocking HybridEP with NaNs in unwritten capacity rows.
-        post_cmp.zero_grad(set_to_none=True)
-        x_pad = routed_base.clone()
-        s_pad = scores_base.clone()
-        g_pad = grad_out.clone()
-        x_pad[valid_rows:] = float("nan")
-        s_pad[valid_rows:] = float("nan")
-        g_pad[valid_rows:] = float("nan")
-        x_pad.requires_grad_(True)
-        s_pad.requires_grad_(True)
+        rows_padded = routed_base.clone()
+        scores_padded = scores_base.clone()
+        grad_out_padded = grad_out.clone()
+        rows_padded[valid_rows:] = float("nan")
+        scores_padded[valid_rows:] = float("nan")
+        grad_out_padded[valid_rows:] = float("nan")
+        rows_padded.requires_grad_(True)
+        scores_padded.requires_grad_(True)
 
-        out_pad = _ep_output_postprocess(
-            post_cmp, x_pad, offsets_E=offsets_E, scores_R=s_pad
+        out_padded = _ep_output_postprocess(
+            postprocess_compiled,
+            rows_padded,
+            offsets_E=offsets_E,
+            scores_R=scores_padded,
         )
-        out_pad.backward(g_pad)
+        grad_rows_padded, grad_scores_padded, grad_weight_padded = torch.autograd.grad(
+            out_padded,
+            (rows_padded, scores_padded, postprocess_compiled.weight),
+            grad_out_padded,
+        )
 
-        self.assertTrue(torch.isfinite(out_pad).all())
-        torch.testing.assert_close(out_pad[:valid_rows], out_cmp, rtol=0, atol=0)
-        self.assertTrue((out_pad[valid_rows:] == 0).all())
-        assert x_pad.grad is not None and s_pad.grad is not None
-        self.assertTrue(torch.isfinite(x_pad.grad).all())
-        self.assertTrue(torch.isfinite(s_pad.grad).all())
-        self.assertTrue((x_pad.grad[valid_rows:] == 0).all())
-        self.assertTrue((s_pad.grad[valid_rows:] == 0).all())
-        for p_cmp in post_cmp.parameters():
-            self.assertTrue(torch.isfinite(p_cmp.grad).all())
+        self.assertTrue(torch.isfinite(out_padded).all())
+        torch.testing.assert_close(
+            out_padded[:valid_rows], out_compiled, rtol=0, atol=0
+        )
+        self.assertTrue((out_padded[valid_rows:] == 0).all())
+        self.assertTrue(torch.isfinite(grad_rows_padded).all())
+        self.assertTrue(torch.isfinite(grad_scores_padded).all())
+        self.assertTrue(torch.isfinite(grad_weight_padded).all())
+        self.assertTrue((grad_rows_padded[valid_rows:] == 0).all())
+        self.assertTrue((grad_scores_padded[valid_rows:] == 0).all())
 
 
 if __name__ == "__main__":

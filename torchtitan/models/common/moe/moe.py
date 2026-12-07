@@ -86,8 +86,9 @@ def _ep_output_postprocess(
     Compiling the region fuses the masks and the score scaling into the postprocess
     kernels.
     """
-    # Promote the product without saving a float32 output copy.
+    # fp32 scores make the product fp32; casting it back keeps no fp32 [R, D] output.
     scores_R1 = scores_R.reshape(-1, 1).to(torch.float32)
+
     if offsets_E is None:
         routed_output_RD = postprocess(routed_output_RD)
         return (routed_output_RD * scores_R1).to(routed_output_RD.dtype)
@@ -218,8 +219,10 @@ class RoutedExperts(Module):
                         and self.token_dispatcher.non_blocking_capacity_factor
                         is not None
                     )
+
                     # The postprocess region reads scores_R, a dispatch output.
                     remat.recompute_needs_tensor(metadata.scores_R)
+
                     # A nonlinear postprocess must run before score multiplication.
                     routed_output_RD = _ep_output_postprocess(
                         self.output_postprocess,
