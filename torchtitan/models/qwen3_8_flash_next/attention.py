@@ -399,9 +399,9 @@ class QSAIndexer(Module):
         num_selected = min(self.block_topk, num_blocks)
         if num_selected:
             # Keep selected block ids ([T, B] int32) across activation remat.
-            # lightning_indexer breaks ties differently from run to run, so a
-            # recomputed selection can disagree with the KL target, and the
-            # attention output if saved, that forward kept.
+            # lightning_indexer can break ties differently on a rerun, so a
+            # recomputed selection could disagree with what forward kept: the
+            # KL target, and the attention output when it is saved.
             blocks_TB = remat.region(
                 self._select_blocks, "indexer_select", recompute=False
             )(query_THK, key_GK, metadata, num_selected=num_selected)
