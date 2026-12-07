@@ -69,7 +69,7 @@ from torchtitan.components.loss import (
     compute_topk_logprobs,
 )
 from torchtitan.config import CommConfig, TORCH_DTYPE_MAP
-from torchtitan.config.transform import apply_transforms
+from torchtitan.config.transform import apply_transforms, FullPrecisionLinearTransform
 from torchtitan.distributed import utils as dist_utils
 from torchtitan.distributed.batch_invariant import set_batch_invariance
 from torchtitan.distributed.spmd_types import spmd_mesh_group
@@ -91,7 +91,7 @@ from torchtitan.rl.generator.types import (
 from torchtitan.rl.rollout.types import Prompt
 from torchtitan.tools.utils import activate_cuda_flash_attention_impl
 from torchtitan_recipes.rl.alphabet_sort import (
-    rl_grpo_qwen3_0_6b_varlen_batch_invariant,
+    rl_grpo_qwen3_0_6b_untied_varlen_batch_invariant,
 )
 from torchtitan_recipes.rl.model_configs import build_rl_model_configs
 from torchtitan_recipes.tests.rl.alphabet_sort import (
@@ -552,7 +552,7 @@ class TestSGLangBitwiseParityVarlen(SGLangBitwiseParityTestBase):
         self.assertGreater(num_padded, 0)
 
     __test__ = True
-    config_fn = staticmethod(rl_grpo_qwen3_0_6b_varlen_batch_invariant)
+    config_fn = staticmethod(rl_grpo_qwen3_0_6b_untied_varlen_batch_invariant)
 
     def test_context_length_limits(self):
         lengths = [self.max_context_length - 1, self.max_context_length]
@@ -737,9 +737,11 @@ def _debug_model_config(
         generator_parallelism=generator_parallelism,
         **kwargs,
     )
-    # Local compile regions do not support batch-invariant mode.
+    # Local compile regions do not support batch-invariant mode; nor does
+    # HiMidLoLinear (router gates, the fp32 lm_head), which becomes FullPrecisionLinear.
     for model_config in (trainer_model, generator_model):
         model_config.local_compile.regions = []
+        FullPrecisionLinearTransform().transform(model_config)
     config.trainer = dataclasses.replace(
         config.trainer, model=trainer_model, parallelism=trainer_parallelism
     )
@@ -834,9 +836,11 @@ def _kimi_k3_debug_dp2_tp2_ep4_config() -> Controller.Config:
         trainer_parallelism=trainer_parallelism,
         generator_parallelism=generator_parallelism,
     )
-    # Local compile regions do not support batch-invariant mode.
+    # Local compile regions do not support batch-invariant mode; nor does
+    # HiMidLoLinear (router gates, the fp32 lm_head), which becomes FullPrecisionLinear.
     for model_config in (trainer_model, generator_model):
         model_config.local_compile.regions = []
+        FullPrecisionLinearTransform().transform(model_config)
     config.trainer = dataclasses.replace(
         config.trainer, model=trainer_model, parallelism=trainer_parallelism
     )
