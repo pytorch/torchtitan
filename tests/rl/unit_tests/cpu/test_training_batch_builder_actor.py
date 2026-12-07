@@ -13,8 +13,9 @@ import numpy as np
 import pytest
 import torch
 from monarch.actor import ActorError, this_host
-from torchtitan.rl.actors.monarch.training_batch_builder import TrainingBatchBuilderActor
-from torchtitan.rl.actors.monarch.rdma_microbatch import _TensorRef
+from torchtitan.rl.actors.monarch.training_batch_builder import (
+    TrainingBatchBuilderActor,
+)
 from torchtitan.rl.rollout.types import (
     Rollout,
     RolloutGroup,
@@ -24,6 +25,7 @@ from torchtitan.rl.rollout.types import (
 )
 
 from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
+from torchtitan.rl.transport.rdma_microbatch import _TensorRef
 
 _TRAINING_BATCH_BUILDER_KWARGS = dict(
     num_tokens_per_microbatch_per_dp_rank=256,
@@ -64,9 +66,7 @@ def _group(group_id: int, rewards: list[float]) -> RolloutGroup:
     return RolloutGroup(group_id=group_id, rollouts=rollouts)
 
 
-def test_training_batch_builder_actor_returns_the_in_process_batch(tmp_path, monkeypatch) -> None:
-    # TCP, not ibverbs: works on any CI host. The training batch builder process inherits the env var.
-    monkeypatch.setenv("MONARCH_RDMA_DISABLE_IBVERBS", "1")
+def test_training_batch_builder_actor_returns_the_in_process_batch(tmp_path) -> None:
     # Batch A after group 2, batch B after group 4. Group 1 has zero reward spread, so the
     # builder drops it: it rides along but isn't trainable.
     groups = [
@@ -77,8 +77,12 @@ def test_training_batch_builder_actor_returns_the_in_process_batch(tmp_path, mon
         _group(4, [1.0, 0.0]),
     ]
 
-    training_batch_builder = TrainingBatchBuilder.Config(rdma_min_tensor_bytes=None).build(**_TRAINING_BATCH_BUILDER_KWARGS)
-    expected = [training_batch_builder.add_group(rollout_group=group) for group in groups]
+    training_batch_builder = TrainingBatchBuilder.Config(
+        rdma_min_tensor_bytes=None
+    ).build(**_TRAINING_BATCH_BUILDER_KWARGS)
+    expected = [
+        training_batch_builder.add_group(rollout_group=group) for group in groups
+    ]
 
     async def run() -> tuple[list, list, list]:
         mesh = this_host().spawn_procs(per_host={"cpus": 1})
@@ -89,7 +93,10 @@ def test_training_batch_builder_actor_returns_the_in_process_batch(tmp_path, mon
                 enable_structured_logging=False,
             )
             actor = mesh.spawn(
-                "training_batch_builder", TrainingBatchBuilderActor, TrainingBatchBuilder.Config(), **spawn_kwargs
+                "training_batch_builder",
+                TrainingBatchBuilderActor,
+                TrainingBatchBuilder.Config(),
+                **spawn_kwargs,
             )
             by_value = mesh.spawn(
                 "training_batch_builder_by_value",

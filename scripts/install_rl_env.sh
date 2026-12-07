@@ -107,7 +107,8 @@ uv pip install --no-deps \
   "git+https://github.com/thinking-machines-lab/batch_invariant_ops.git@main"
 
 # Mooncake and NIXL backends of torch.distributed._transport, for
-# ModelStateDictTransport (torchtitan/rl/transport/MODEL_STATE_DICT_TRANSPORT.md). The
+# ModelStateDictTransport (torchtitan/rl/transport/MODEL_STATE_DICT_TRANSPORT.md);
+# NIXL also for RDMA microbatches (torchtitan/rl/transport/rdma_microbatch.py). The
 # CUDA 13 builds match cu132. --no-deps: nixl-cu13 requires torch, and the nixl
 # package also requires nixl-cu12; mooncake's deps (aiohttp, requests, msgpack)
 # come with vllm.
