@@ -11,7 +11,10 @@ import torch
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.models.common import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
-from torchtitan.models.kimi_k3.model import AttentionResidual
+from torchtitan.models.kimi_k3.attention_residual import (
+    AttentionResidual,
+    TritonAttentionResidual,
+)
 
 
 def _build_modules(dim: int) -> tuple[Linear, RMSNorm]:
@@ -157,6 +160,15 @@ class TestKimiK3AttentionResidualLocalCompile(unittest.TestCase):
                     torch.testing.assert_close(compiled_grad, reference_grad)
 
     def test_forward_and_backward_are_batch_invariant(self):
+        # Batch-invariant RL recipes rely on this for both implementations.
+        for attention_residual in (
+            self.attention_residual,
+            TritonAttentionResidual.Config().build(),
+        ):
+            with self.subTest(attention_residual=type(attention_residual).__name__):
+                self._assert_batch_invariant(attention_residual)
+
+    def _assert_batch_invariant(self, attention_residual: AttentionResidual) -> None:
         torch.manual_seed(42)
         projection, norm = _build_modules(128)
         partial_block_TD = torch.randn(
@@ -172,7 +184,7 @@ class TestKimiK3AttentionResidualLocalCompile(unittest.TestCase):
             block_residual_TND: torch.Tensor,
             grad_output_TD: torch.Tensor,
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            output_TD = self.attention_residual(
+            output_TD = attention_residual(
                 partial_block_TD,
                 block_residual_TND,
                 projection,

@@ -6,18 +6,19 @@
 
 # pyrefly: ignore-errors
 
-"""Fused Triton override for Kimi K3 attention residual aggregation.
+"""Kimi K3 attention residual (AttnRes) aggregation.
+
+``AttentionResidual`` is the FP32 PyTorch reference, compiled under the
+``attention_residual`` local_compile region. ``TritonAttentionResidual`` is the
+fused CUDA implementation that K3 uses by default; select
+``AttentionResidual.Config`` to run on other devices.
 
 The fused forward and backward algorithms are adapted from the MIT-licensed FLA
 AttnRes operator introduced in
 https://github.com/fla-org/flash-linear-attention/pull/878.
-This implementation directly consumes TorchTitan's ``[T, N, D]`` residual bank
-and optional ``[T, D]`` partial residual, avoiding a concatenation or layout
-conversion.
-
-Activate with::
-
-    --override torchtitan_recipes.overrides.kimi_attention_residual.triton_attention_residual
+The fused implementation directly consumes TorchTitan's ``[T, N, D]`` residual
+bank and optional ``[T, D]`` partial residual, avoiding a concatenation or
+layout conversion.
 """
 
 from dataclasses import dataclass
@@ -27,16 +28,50 @@ import torch
 import triton
 import triton.language as tl
 
-from torchtitan.config import derive, override
+from torchtitan.config.function import Function
+from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.common import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
-from torchtitan.models.kimi_k3.model import AttentionResidual
 
-__all__ = [
-    "attention_residual_op",
-    "TritonAttentionResidual",
-    "triton_attention_residual",
-]
+# Shape suffixes:
+# T = packed tokens, D = model dimension, N = attention-residual entries.
+
+
+class AttentionResidual(Function[torch.Tensor]):
+    """Configurable callable for Kimi K3 attention residual aggregation."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Function.Config):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        pass
+
+    # N grows across attention-residual blocks, so keep one shape-polymorphic graph.
+    @local_compile("attention_residual", batch_invariant=True, dynamic=True)
+    def __call__(
+        self,
+        partial_block_TD: torch.Tensor | None,
+        block_residual_TND: torch.Tensor,
+        projection: Linear,
+        norm: RMSNorm,
+    ) -> torch.Tensor:
+        """Apply Kimi's block-level attention residual in FP32."""
+        assert norm.eps is not None
+
+        values_TND = (
+            block_residual_TND
+            if partial_block_TD is None
+            else torch.cat((block_residual_TND, partial_block_TD.unsqueeze(1)), dim=1)
+        )
+        values_float = values_TND.float()
+        variance = values_float.pow(2).mean(dim=-1, keepdim=True)
+        keys_TND = values_float * torch.rsqrt(variance + norm.eps)
+        score_weight_D = norm.weight.float() * projection.weight.squeeze(0).float()
+        scores_TN = (keys_TND * score_weight_D).sum(dim=-1)
+        probs_TN1 = torch.softmax(scores_TN, dim=-1).unsqueeze(-1)
+        output_TD = (probs_TN1 * values_float).sum(dim=1)
+        return output_TD.to(values_TND.dtype)
 
 
 @triton.jit
@@ -74,20 +109,10 @@ def _load_residual_tile(
     return values
 
 
-@triton.autotune(
-    configs=[
-        triton.Config(
-            {"BLOCK_N": block_n},
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
-        for block_n in [1, 2, 4, 8]
-        for num_warps in [4, 8, 16]
-        for num_stages in [2, 3]
-    ],
-    key=["SOURCE_BUCKET", "DIM", "HAS_PARTIAL"],
-    cache_results=True,
-)
+# The launchers pass fixed block sizes and warp counts instead of autotuning:
+# they set the reduction order, so a timing-based pick would make two runs differ
+# bitwise. They never depend on the token count, which keeps the forward and
+# the input gradients batch invariant. Chosen on GB300 at D = 7168.
 @triton.jit(do_not_specialize=["NUM_SOURCES"])
 def _attention_residual_forward_kernel(
     partial_block,
@@ -100,7 +125,6 @@ def _attention_residual_forward_kernel(
     lse,
     NUM_TOKENS,
     NUM_SOURCES,
-    SOURCE_BUCKET: tl.constexpr,
     DIM: tl.constexpr,
     EPS: tl.constexpr,
     block_stride_t,
@@ -166,20 +190,6 @@ def _attention_residual_forward_kernel(
     tl.store(output + token * DIM + dim, mixed / score_sum, mask=dim_mask)
 
 
-@triton.autotune(
-    configs=[
-        triton.Config(
-            {"BLOCK_N": block_n},
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
-        for block_n in [1, 2, 4, 8]
-        for num_warps in [4, 8, 16]
-        for num_stages in [2, 3]
-    ],
-    key=["SOURCE_BUCKET", "DIM", "HAS_PARTIAL"],
-    cache_results=True,
-)
 @triton.jit(do_not_specialize=["NUM_SOURCES"])
 def _attention_residual_backward_values_kernel(
     grad_output,
@@ -195,7 +205,6 @@ def _attention_residual_backward_values_kernel(
     grad_score_weight,
     NUM_TOKENS,
     NUM_SOURCES,
-    SOURCE_BUCKET: tl.constexpr,
     DIM: tl.constexpr,
     block_stride_t,
     block_stride_n,
@@ -336,25 +345,6 @@ def _attention_residual_backward_values_kernel(
     tl.store(grad_score_weight + token * DIM + dim, score_weight_grad, mask=dim_mask)
 
 
-@triton.autotune(
-    configs=[
-        triton.Config(
-            {"BLOCK_T": block_t, "BLOCK_D": block_d},
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
-        for block_t, block_d, num_warps in [
-            (1024, 16, 4),
-            (2048, 32, 4),
-            (2048, 32, 8),
-            (4096, 32, 8),
-            (4096, 64, 8),
-        ]
-        for num_stages in [3, 4]
-    ],
-    key=["NUM_TOKENS", "DIM"],
-    cache_results=True,
-)
 @triton.jit
 def _attention_residual_backward_weights_kernel(
     projection_weight,
@@ -425,9 +415,6 @@ def attention_residual_forward_kernel(
         device=block_residual_TND.device,
         dtype=torch.float32,
     )
-    # Bucket source counts like FLA's padded pointer tuple so nearby counts
-    # reuse one autotune result while NUM_SOURCES remains a runtime value.
-    source_bucket = max(8, triton.next_power_of_2(total_sources))
     _attention_residual_forward_kernel[(num_tokens,)](
         partial_block_TD,
         block_residual_TND,
@@ -439,7 +426,6 @@ def attention_residual_forward_kernel(
         lse_T,
         NUM_TOKENS=num_tokens,
         NUM_SOURCES=num_sources,
-        SOURCE_BUCKET=source_bucket,
         DIM=dim,
         EPS=eps,
         block_stride_t=block_residual_TND.stride(0),
@@ -448,7 +434,10 @@ def attention_residual_forward_kernel(
         partial_stride_t=partial_block_TD.stride(0),
         partial_stride_d=partial_block_TD.stride(1),
         HAS_PARTIAL=has_partial,
+        BLOCK_N=1 if total_sources <= 8 else 2,
         BLOCK_D=triton.next_power_of_2(dim),
+        num_warps=4,
+        num_stages=3,
     )
     return output_TD, rstd_NT, logits_NT, lse_T
 
@@ -475,7 +464,6 @@ def attention_residual_backward_kernel(
     )
     grad_projection_weight_1D = torch.empty_like(projection_weight_1D)
     grad_norm_weight_D = torch.empty_like(norm_weight_D)
-    source_bucket = max(8, triton.next_power_of_2(total_sources))
     _attention_residual_backward_values_kernel[(num_tokens,)](
         grad_output_TD,
         partial_block_TD,
@@ -490,7 +478,6 @@ def attention_residual_backward_kernel(
         grad_score_weight_TD,
         NUM_TOKENS=num_tokens,
         NUM_SOURCES=num_sources,
-        SOURCE_BUCKET=source_bucket,
         DIM=dim,
         block_stride_t=block_residual_TND.stride(0),
         block_stride_n=block_residual_TND.stride(1),
@@ -505,13 +492,13 @@ def attention_residual_backward_kernel(
         grad_partial_stride_t=grad_partial_TD.stride(0),
         grad_partial_stride_d=grad_partial_TD.stride(1),
         HAS_PARTIAL=has_partial,
+        BLOCK_N=1,
         BLOCK_D=triton.next_power_of_2(dim),
+        num_warps=4,
+        num_stages=3,
     )
-
-    def grid(meta):
-        return (triton.cdiv(dim, meta["BLOCK_D"]),)
-
-    _attention_residual_backward_weights_kernel[grid](
+    weights_block_d = 16
+    _attention_residual_backward_weights_kernel[(triton.cdiv(dim, weights_block_d),)](
         projection_weight_1D,
         norm_weight_D,
         grad_score_weight_TD,
@@ -519,6 +506,10 @@ def attention_residual_backward_kernel(
         grad_norm_weight_D,
         NUM_TOKENS=num_tokens,
         DIM=dim,
+        BLOCK_T=1024,
+        BLOCK_D=weights_block_d,
+        num_warps=4,
+        num_stages=4,
     )
     return (
         grad_partial_TD,
@@ -783,7 +774,7 @@ def attention_residual_op(
 
 
 class TritonAttentionResidual(AttentionResidual):
-    """Kimi K3 attention residual aggregation implemented with Triton."""
+    """Kimi K3 attention residual aggregation implemented with Triton (CUDA only)."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(AttentionResidual.Config):
@@ -799,6 +790,12 @@ class TritonAttentionResidual(AttentionResidual):
         projection: Linear,
         norm: RMSNorm,
     ) -> torch.Tensor:
+        if block_residual_TND.device.type != "cuda":
+            raise ValueError(
+                "TritonAttentionResidual requires CUDA tensors, got "
+                f"{block_residual_TND.device.type}. Select "
+                "AttentionResidual.Config for the PyTorch reference."
+            )
         assert projection.bias is None
         assert norm.eps is not None
         return attention_residual_op(
@@ -808,14 +805,3 @@ class TritonAttentionResidual(AttentionResidual):
             norm.weight,
             norm.eps,
         )
-
-
-@override(
-    target=AttentionResidual.Config,
-    exact=True,
-    description="Fuse Kimi K3 attention residual aggregation with Triton.",
-)
-def triton_attention_residual(
-    cfg: AttentionResidual.Config,
-) -> TritonAttentionResidual.Config:
-    return derive(cfg, TritonAttentionResidual.Config)

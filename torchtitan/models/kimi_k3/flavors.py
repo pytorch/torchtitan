@@ -80,12 +80,8 @@ from torchtitan.models.kimi_k2_7.sharding import (
     moonvit_projector_sharding_config,
 )
 from .attention import KimiMLAAttention
-from .model import (
-    AttentionResidual,
-    KimiK3Model,
-    KimiK3MultimodalModel,
-    KimiK3TransformerBlock,
-)
+from .attention_residual import TritonAttentionResidual
+from .model import KimiK3Model, KimiK3MultimodalModel, KimiK3TransformerBlock
 from .moe import KimiLatentMoE
 from .sharding import (
     inner_kda_sharding_config,
@@ -713,7 +709,7 @@ def kimi_k3_config(
                 attention_res_proj=None if layer_idx == 0 else residual_proj(),
                 ffn_res_norm=residual_norm(),
                 ffn_res_proj=residual_proj(),
-                attention_residual=AttentionResidual.Config(),
+                attention_residual=TritonAttentionResidual.Config(),
             )
         )
 
