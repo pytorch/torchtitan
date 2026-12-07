@@ -162,6 +162,7 @@ def rl_grpo_qwen3_0_6b_varlen(*, seq_len: int = 2048) -> Controller.Config:
                 last_save_model_only=False,
             ),
             loss=ChunkedLossWrapper.Config(
+                skip_non_loss_tokens=True,
                 num_chunks=8,
                 loss_fn=GRPOLoss.Config(
                     global_vocab_size=decoder_vocab_size(trainer_model)
@@ -250,6 +251,7 @@ def rl_grpo_qwen3_0_6b_flex() -> Controller.Config:
                 last_save_model_only=False,
             ),
             loss=ChunkedLossWrapper.Config(
+                skip_non_loss_tokens=True,
                 num_chunks=8,
                 loss_fn=GRPOLoss.Config(
                     global_vocab_size=decoder_vocab_size(trainer_model)
@@ -418,6 +420,7 @@ def rl_grpo_gpt_oss_20b_varlen() -> Controller.Config:
                 last_save_model_only=False,
             ),
             loss=ChunkedLossWrapper.Config(
+                skip_non_loss_tokens=True,
                 num_chunks=8,
                 loss_fn=GRPOLoss.Config(
                     global_vocab_size=decoder_vocab_size(trainer_model)
@@ -492,6 +495,7 @@ def rl_grpo_qwen3_1_7b() -> Controller.Config:
                 last_save_model_only=False,
             ),
             loss=ChunkedLossWrapper.Config(
+                skip_non_loss_tokens=True,
                 num_chunks=8,
                 loss_fn=GRPOLoss.Config(
                     global_vocab_size=decoder_vocab_size(trainer_model)
@@ -563,6 +567,7 @@ def rl_grpo_qwen3_14b() -> Controller.Config:
                 last_save_model_only=False,
             ),
             loss=ChunkedLossWrapper.Config(
+                skip_non_loss_tokens=True,
                 num_chunks=8,
                 loss_fn=GRPOLoss.Config(
                     global_vocab_size=decoder_vocab_size(trainer_model)
@@ -647,6 +652,7 @@ def rl_grpo_qwen3_30b_a3b_varlen() -> Controller.Config:
                 last_save_model_only=False,
             ),
             loss=ChunkedLossWrapper.Config(
+                skip_non_loss_tokens=True,
                 num_chunks=8,
                 loss_fn=GRPOLoss.Config(
                     global_vocab_size=decoder_vocab_size(trainer_model)
@@ -762,6 +768,7 @@ def rl_grpo_qwen3_0_6b_varlen_batch_invariant(
             ),
             debug=batch_invariant_config,
             loss=ChunkedLossWrapper.Config(
+                skip_non_loss_tokens=True,
                 num_chunks=8,
                 loss_fn=GRPOLoss.Config(
                     global_vocab_size=decoder_vocab_size(trainer_model),
@@ -859,6 +866,7 @@ def rl_grpo_qwen3_5_9b_varlen() -> Controller.Config:
                 last_save_model_only=False,
             ),
             loss=ChunkedLossWrapper.Config(
+                skip_non_loss_tokens=True,
                 num_chunks=8,
                 loss_fn=GRPOLoss.Config(
                     global_vocab_size=decoder_vocab_size(trainer_model)

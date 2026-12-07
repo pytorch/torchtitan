@@ -197,6 +197,7 @@ def rl_muse_spark_816b_a42b_slake_lora_gb300(
             # checkpointing; torch_remat recomputes whole blocks with saved-tensor hooks.
             activation_remat=ActivationRematConfig(save_regions=[]),
             loss=ChunkedLossWrapper.Config(
+                skip_non_loss_tokens=True,
                 num_chunks=8,
                 loss_fn=GRPOLoss.Config(
                     global_vocab_size=decoder_vocab_size(trainer_model)

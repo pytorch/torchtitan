@@ -238,6 +238,7 @@ def rl_grpo_qwen35_9b_terminal_bench() -> Controller.Config:
                 async_mode="async",
             ),
             loss=ChunkedLossWrapper.Config(
+                skip_non_loss_tokens=True,
                 num_chunks=32,
                 loss_fn=GRPOLoss.Config(
                     global_vocab_size=decoder_vocab_size(trainer_model)
@@ -380,6 +381,7 @@ def rl_grpo_qwen35_35b_a3b_terminal_bench() -> Controller.Config:
                 async_mode="async",
             ),
             loss=ChunkedLossWrapper.Config(
+                skip_non_loss_tokens=True,
                 num_chunks=32,
                 loss_fn=GRPOLoss.Config(
                     global_vocab_size=decoder_vocab_size(trainer_model)
@@ -498,6 +500,7 @@ def rl_grpo_muse_glimmer_30b_terminal_bench() -> Controller.Config:
                 async_mode="async",
             ),
             loss=ChunkedLossWrapper.Config(
+                skip_non_loss_tokens=True,
                 num_chunks=8,
                 loss_fn=GRPOLoss.Config(
                     global_vocab_size=decoder_vocab_size(trainer_model)

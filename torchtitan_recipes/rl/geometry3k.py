@@ -137,6 +137,7 @@ def rl_grpo_qwen3_5_0_8b_geometry3k() -> Controller.Config:
                 last_save_model_only=False,
             ),
             loss=ChunkedLossWrapper.Config(
+                skip_non_loss_tokens=True,
                 num_chunks=4,
                 loss_fn=GRPOLoss.Config(
                     global_vocab_size=decoder_vocab_size(trainer_model)
