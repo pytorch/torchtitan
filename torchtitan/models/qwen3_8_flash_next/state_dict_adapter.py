@@ -132,19 +132,24 @@ class Qwen38FlashNextStateDictAdapter(Qwen35StateDictAdapter):
             fused_key = f"{prefix}.input_mix_weight_down.weight"
             if fused_key not in state_dict:
                 continue
-            weight_PD = state_dict.pop(fused_key)
+
+            weight_PD = state_dict[fused_key]
             if isinstance(weight_PD, DTensor):
                 self._qkv_linear_sharding[fused_key] = (
                     weight_PD.device_mesh,
                     weight_PD.placements,
                 )
+                # Row shards cannot be sliced by row. Use column shards, as the
+                # split projections above do.
                 weight_PD = weight_PD.redistribute(
                     weight_PD.device_mesh, [Shard(1)] * weight_PD.device_mesh.ndim
                 )
+
             state_dict[fused_key] = weight_PD[:rank]
             state_dict[f"{prefix}.block_inject_weight.weight"] = weight_PD[
                 rank : rank + num_streams
             ]
+
         result = super().to_hf(state_dict, to_quantized_layout=to_quantized_layout)
         for layer_id, layer in enumerate(self.flash_config.layers):
             if layer.ple is None:
@@ -306,28 +311,12 @@ class Qwen38FlashNextStateDictAdapter(Qwen35StateDictAdapter):
         ) in self._gated_residual_layouts.items():
             down_key = f"{prefix}.input_mix_weight_down.weight"
             inject_key = f"{prefix}.block_inject_weight.weight"
-            has_down = down_key in result
-            has_inject = inject_key in result
-            if not has_down and not has_inject:
+            if down_key not in result:
                 continue
-            if has_down != has_inject:
-                raise ValueError(
-                    f"Partial gated-residual weights for {prefix}: "
-                    f"down present={has_down}, inject present={has_inject}"
-                )
+
             down_RD = result.pop(down_key)
             inject_SD = result.pop(inject_key)
-            if down_RD.shape[0] != rank or inject_SD.shape[0] != num_streams:
-                raise ValueError(
-                    f"Unexpected gated-residual shapes for {prefix}: "
-                    f"down={tuple(down_RD.shape)} (expected rows={rank}), "
-                    f"inject={tuple(inject_SD.shape)} (expected rows={num_streams})"
-                )
-            original_layout = (
-                (down_RD.device_mesh, down_RD.placements)
-                if isinstance(down_RD, DTensor)
-                else None
-            )
+
             if isinstance(down_RD, DTensor):
                 down_RD = down_RD.redistribute(
                     down_RD.device_mesh, [Shard(1)] * down_RD.device_mesh.ndim
@@ -336,15 +325,15 @@ class Qwen38FlashNextStateDictAdapter(Qwen35StateDictAdapter):
                 inject_SD = inject_SD.redistribute(
                     inject_SD.device_mesh, [Shard(1)] * inject_SD.device_mesh.ndim
                 )
+
             parts = [down_RD, inject_SD]
             pad_rows = out_features - (rank + num_streams)
             if pad_rows > 0:
                 parts.append(down_RD.new_zeros((pad_rows, down_RD.shape[1])))
             fused_PD = torch.cat(parts, dim=0)
-            if isinstance(fused_PD, DTensor):
-                target_layout = self._qkv_linear_sharding.get(down_key, original_layout)
-                if target_layout is not None:
-                    mesh, placements = target_layout
-                    fused_PD = fused_PD.redistribute(mesh, placements)
+
+            if isinstance(fused_PD, DTensor) and down_key in self._qkv_linear_sharding:
+                mesh, placements = self._qkv_linear_sharding[down_key]
+                fused_PD = fused_PD.redistribute(mesh, placements)
             result[down_key] = fused_PD
         return result

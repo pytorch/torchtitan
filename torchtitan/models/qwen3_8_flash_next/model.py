@@ -13,7 +13,6 @@ import spmd_types as spmd
 import torch
 import torch.nn.functional as F
 import torch_remat as remat
-from torch.distributed.tensor import DTensor, Replicate
 
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
@@ -60,13 +59,12 @@ class GatedResidual(Module):
     class Config(Module.Config):
         dim: int
         num_streams: int
+        # True: forward also returns per-stream write gates. False: it returns only the read.
+        use_combine: bool
         hc_norm: GroupedOffsetRMSNorm.Config
-        # Holds [down (R)] when use_combine=False, or [down | inject | optional zero pad]
-        # when use_combine=True so both projections run as one aligned GEMM.
+        # Rows: [down (R)], or with use_combine [down (R) | inject (S) | pad], so both run as one GEMM.
         input_mix_weight_down: Linear.Config
         input_mix_weight_up: Linear.Config
-        # Whether to emit per-stream write gates (block residual mixers vs final reader).
-        use_combine: bool = True
 
         def __post_init__(self) -> None:
             mix_rank = self.input_mix_weight_up.in_features
@@ -86,28 +84,9 @@ class GatedResidual(Module):
         self.num_streams = config.num_streams
         self.mix_rank = config.input_mix_weight_up.in_features
         self.use_combine = config.use_combine
-        self._num_proj = self.mix_rank + (self.num_streams if self.use_combine else 0)
         self.hc_norm = config.hc_norm.build()
         self.input_mix_weight_down = config.input_mix_weight_down.build()
         self.input_mix_weight_up = config.input_mix_weight_up.build()
-
-    def _init_self_parameters(self) -> None:
-        super()._init_self_parameters()
-        weight = self.input_mix_weight_down.weight
-        if self._num_proj < weight.shape[0]:
-            with torch.no_grad():
-                # In-place mask works on FSDP Shard(0) DTensors where slicing
-                # along dim 0 creates a redistributed copy instead of a view.
-                active_mask = (
-                    torch.arange(weight.shape[0], device=weight.device) < self._num_proj
-                ).unsqueeze(1)
-                if isinstance(weight, DTensor):
-                    active_mask = DTensor.from_local(
-                        active_mask,
-                        weight.device_mesh,
-                        [Replicate()] * weight.device_mesh.ndim,
-                    )
-                weight.copy_(torch.where(active_mask, weight, 0.0))
 
     @staticmethod
     @local_compile("gated_residual", batch_invariant=True)
@@ -130,10 +109,10 @@ class GatedResidual(Module):
         read_TSD = read_logits_TC.sigmoid().unflatten(-1, (num_streams, -1))
         return (read_TSD * x_norm_TC.unflatten(-1, (num_streams, -1))).mean(-2)
 
-    def _forward_from_norm(
-        self, x_TC: torch.Tensor, x_norm_TC: torch.Tensor
+    def forward(
+        self, x_TC: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run the fused down/inject projection, stream read, and optional write gates."""
+        x_norm_TC = self.hc_norm(x_TC)
         remat.recompute_needs_tensor(x_norm_TC)
 
         # Bare ops read the projections below, so selective remat must keep
@@ -145,19 +124,14 @@ class GatedResidual(Module):
         remat.recompute_needs_tensor(mix_TR)
         up_TC = self.input_mix_weight_up(mix_TR)
         remat.recompute_needs_tensor(up_TC)
-        mixed_TD = self.read_streams(up_TC, x_norm_TC, self.num_streams)
 
+        mixed_TD = self.read_streams(up_TC, x_norm_TC, self.num_streams)
         if not self.use_combine:
             return mixed_TD
 
-        inject_TS = proj_TP[..., self.mix_rank : self._num_proj]
+        inject_TS = proj_TP[..., self.mix_rank : self.mix_rank + self.num_streams]
         write_TS = self.write_gates(inject_TS, self.num_streams)
         return mixed_TD, x_TC, write_TS
-
-    def forward(
-        self, x_TC: torch.Tensor
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return self._forward_from_norm(x_TC, self.hc_norm(x_TC))
 
 
 class Qwen38FlashNextBlock(TransformerBlock):

@@ -114,9 +114,9 @@ def _grouped_norm(dim, *, group_size, layout):
     )
 
 
-# Pad the fused [down | inject] rows (e.g. 320 + 4 = 324 -> 352) to a multiple of 32
-# so cuBLAS picks a fast TensorCore GEMM kernel and weights stay MXFP8-eligible.
-_GATED_RESIDUAL_PROJ_ALIGN = 32
+# Pad the fused [down | inject] rows to a multiple of 16 (125B-A6B: 320 + 4 = 324 -> 336).
+# cuBLAS runs the aligned GEMM ~5.3x faster (1.35 -> 0.25 ms fwd+bwd at T=16k, GB300).
+_GATED_RESIDUAL_PROJ_ALIGN = 16
 
 
 def _gated_residual(*, dim, num_streams, rank, enable_sp, use_combine=True):
@@ -131,14 +131,12 @@ def _gated_residual(*, dim, num_streams, rank, enable_sp, use_combine=True):
             sharding_config=unsharded_linear_sharding(layout),
         )
 
-    if use_combine:
-        down_out_features = (
-            (rank + num_streams + _GATED_RESIDUAL_PROJ_ALIGN - 1)
-            // _GATED_RESIDUAL_PROJ_ALIGN
-            * _GATED_RESIDUAL_PROJ_ALIGN
-        )
-    else:
-        down_out_features = rank
+    fused_rows = rank + num_streams
+    down_out_features = (
+        math.ceil(fused_rows / _GATED_RESIDUAL_PROJ_ALIGN) * _GATED_RESIDUAL_PROJ_ALIGN
+        if use_combine
+        else rank
+    )
 
     return GatedResidual.Config(
         dim=dim,
