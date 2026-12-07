@@ -286,6 +286,7 @@ class TokenChoiceTopKRouter(Module):
         *,
         padding_mask_T: torch.Tensor | None = None,
         aux_loss_denominator: torch.Tensor | None = None,
+        routed_expert_ids_TK: torch.Tensor | None = None,
         **router_kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
@@ -293,6 +294,9 @@ class TokenChoiceTopKRouter(Module):
             x_TD: Input ``(T, D)``.
             expert_bias_E: Optional load-balancing bias ``(E,)``.
             padding_mask_T: Boolean ``(T,)`` mask that is true for padding.
+            routed_expert_ids_TK: Optional experts ``(T, K)`` to route real tokens to instead of
+                this router's top-k, e.g. the RL generator's (router replay). The gate weights
+                still come from this router's scores, at those experts.
 
         Returns:
             topk_scores_TK: Routing scores ``(T, K)``.
@@ -329,6 +333,22 @@ class TokenChoiceTopKRouter(Module):
             **router_kwargs,
         )
         remat.recompute_needs_tensor(topk_expert_ids_TK)
+
+        if routed_expert_ids_TK is not None:
+            # Tokens whose replayed set equals this router's own top-k keep their own ids: with
+            # route_norm, the weights' sum over K depends on the order of the ids in its last bits.
+            # Other real tokens take the replayed ids, sorted by id.
+            replayed_expert_ids_TK = routed_expert_ids_TK.long().sort(dim=-1).values
+            keeps_own_ids_T1 = torch.eq(
+                topk_expert_ids_TK.sort(dim=-1).values, replayed_expert_ids_TK
+            ).all(dim=-1, keepdim=True)
+            if padding_mask_T is not None:
+                # Padding rows are zeros (expert 0, K times), not a set of K experts.
+                keeps_own_ids_T1 = keeps_own_ids_T1 | padding_mask_T.unsqueeze(-1)
+            topk_expert_ids_TK = torch.where(
+                keeps_own_ids_T1, topk_expert_ids_TK, replayed_expert_ids_TK
+            )
+
         # The expert bias is only used for routing. The gating value is
         # still derived from the original scores.
         topk_scores_TK = scores_TE.gather(dim=-1, index=topk_expert_ids_TK)
@@ -830,12 +850,15 @@ class MoE(FeedForward):
         *,
         padding_mask_T: torch.Tensor | None = None,
         aux_loss_denominator: torch.Tensor | None = None,
+        routed_expert_ids_TK: torch.Tensor | None = None,
         **router_kwargs,
     ) -> torch.Tensor:
         """
         Args:
             x_TD: Input ``(T, D)``.
             padding_mask_T: Boolean ``(T,)`` mask that is true for padding.
+            routed_expert_ids_TK: Optional experts ``(T, K)`` to route to; see
+                ``TokenChoiceTopKRouter.forward``.
 
         Returns:
             Output ``(T, D)``.
@@ -848,7 +871,10 @@ class MoE(FeedForward):
         (
             routed_x_TD,
             routed_padding_mask_T,
-        ) = self._maybe_shard_routed_branch_inputs_across_tp(x_TD, padding_mask_T)
+            routed_expert_ids_TK,
+        ) = self._maybe_shard_routed_branch_inputs_across_tp(
+            x_TD, padding_mask_T, routed_expert_ids_TK
+        )
 
         # topk scores and expert IDs have shape (T, K); the routing map (T, E)
         # marks the experts each token is routed to (built inside the router).
@@ -857,6 +883,7 @@ class MoE(FeedForward):
             self.expert_bias_E,
             padding_mask_T=routed_padding_mask_T,
             aux_loss_denominator=aux_loss_denominator,
+            routed_expert_ids_TK=routed_expert_ids_TK,
             **router_kwargs,
         )
 
@@ -909,23 +936,25 @@ class MoE(FeedForward):
         self,
         x_TD: torch.Tensor,
         padding_mask_T: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        routed_expert_ids_TK: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Prepare the router and routed-expert inputs for TP token sharding.
 
         With EP, the routed branch consumes ``Shard(0)`` tokens across TP. Dense
         SP already provides that layout for ``x_TD``; otherwise this boundary
-        explicitly shards it. The padding mask enters the MoE replicated in
-        either case and is explicitly sharded here to follow the routed tokens.
+        explicitly shards it. The padding mask and the replayed expert ids enter
+        the MoE replicated in either case and are explicitly sharded here to
+        follow the routed tokens.
         """
         if spmd_sparse_mesh() is None:
             assert (
                 spmd_mesh_group(MeshAxisName.TP) is None
             ), "MoE requires expert parallelism when tensor parallelism is enabled on dense modules"
-            return x_TD, padding_mask_T
+            return x_TD, padding_mask_T, routed_expert_ids_TK
 
         tp_group = spmd_mesh_group(MeshAxisName.TP)
         if tp_group is None:
-            return x_TD, padding_mask_T
+            return x_TD, padding_mask_T, routed_expert_ids_TK
 
         if not spmd_dense_sp_enabled():
             x_TD = spmd.redistribute(
@@ -935,7 +964,7 @@ class MoE(FeedForward):
                 dst=spmd.S(0),
                 backward_options={"op_dtype": x_TD.dtype},
             )
-        # The padding mask is replicated even when SP has already sharded x_TD.
+        # The padding mask and replayed ids are replicated even when SP has already sharded x_TD.
         if padding_mask_T is not None:
             padding_mask_T = spmd.redistribute(
                 padding_mask_T,
@@ -944,7 +973,15 @@ class MoE(FeedForward):
                 dst=spmd.S(0),
                 backward_options={"op_dtype": padding_mask_T.dtype},
             )
-        return x_TD, padding_mask_T
+        if routed_expert_ids_TK is not None:
+            routed_expert_ids_TK = spmd.redistribute(
+                routed_expert_ids_TK,
+                tp_group,
+                src=spmd.R,
+                dst=spmd.S(0),
+                backward_options={"op_dtype": routed_expert_ids_TK.dtype},
+            )
+        return x_TD, padding_mask_T, routed_expert_ids_TK
 
     def _maybe_zero_fill_routed_output_to_tp_partial(
         self, routed_output_TD: torch.Tensor

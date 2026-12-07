@@ -41,6 +41,7 @@ from torchtitan.models.common.attention.gdn import GDN
 from torchtitan.models.common.attention.kda import KDA
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.dist_moe import DistMoeRoutedExperts, DistMoeRuntime
+from torchtitan.models.common.moe import TokenChoiceTopKRouter
 from torchtitan.models.qwen3_8_flash_next.attention import QSAAttention
 from torchtitan.models.qwen3_8_flash_next.embedding import PLELayer
 from torchtitan.rl.generator.engine import ModelStateDictLoadMode
@@ -345,6 +346,7 @@ class VLLMModelWrapper(Module):
         prefix: str = "",
         dist_moe_runtime: DistMoeRuntime.Config | None = None,
         model_state_dict_load_mode: ModelStateDictLoadMode,
+        return_routed_experts: bool = False,
     ):
         super().__init__()
 
@@ -394,6 +396,9 @@ class VLLMModelWrapper(Module):
 
         # Give each gpt-oss attention's vLLM backend its sink rescale.
         self._inject_attention_sinks()
+
+        if return_routed_experts:
+            self._expose_routed_experts_to_vllm()
 
         # Route the TP all-reduce through vLLM's custom AR (off under
         # batch-invariant mode, where its size-dependent algorithm breaks). It sends
@@ -479,6 +484,32 @@ class VLLMModelWrapper(Module):
                     out, lse, attention.sinks
                 )
             )
+
+    def _expose_routed_experts_to_vllm(self) -> None:
+        """Hook every router so vLLM records each token's experts (router replay).
+
+            router(x) -> (scores, topk_expert_ids_TK, routing_map)
+                              | forward hook
+                              v
+            capture_fn(topk_expert_ids_TK)    # vLLM's RoutedExpertsCapturer.capture
+                              v
+            CompletionOutput.routed_experts   # [num_tokens - 1, num_layers, top_k]
+
+        vLLM binds ``capture_fn`` on every module with ``layer_id`` and ``capture_fn``
+        (``RoutedExpertsCaptureSource``) when it builds the capturer.
+        """
+
+        def capture(router, args, output):
+            if router.capture_fn is not None:
+                # This rank's ids; vLLM's capturer stores them at [token, layer_id].
+                router.capture_fn(output[1])
+
+        for layer_name, layer in self.model.layers.items():
+            for module in layer.modules():
+                if isinstance(module, TokenChoiceTopKRouter):
+                    module.layer_id = int(layer_name)
+                    module.capture_fn = None
+                    module.register_forward_hook(capture)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         """vLLM required API.

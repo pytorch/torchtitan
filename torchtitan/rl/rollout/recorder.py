@@ -119,7 +119,8 @@ class RolloutSampleRecorder(Configurable):
         """JSONL filename written under `dump_dir`."""
         log_tensors: bool = False
         """Also record each turn's `prompt_prefix_len`, `prompt_delta_token_ids` and `completion_token_ids`;
-        `RolloutTurn` shows how to rebuild the full prompt."""
+        `RolloutTurn` shows how to rebuild the full prompt. With router replay, also its
+        `routed_expert_ids`: num_layers * top_k numbers per token next to its one token id."""
         log_logprobs: bool = False
         """Also record the raw per-token completion logprob arrays per turn, plus the
         generator's top-k when `RequestSampling.num_topk_logprobs` > 0. The top-k adds 2 * k
@@ -217,6 +218,12 @@ class RolloutSampleRecorder(Configurable):
             encoded["prompt_prefix_len"] = turn.prompt_prefix_len
             encoded["prompt_delta_token_ids"] = turn.prompt_delta_token_ids.tolist()
             encoded["completion_token_ids"] = turn.completion_token_ids.tolist()
+            # Null without router replay, so every dump keeps one schema.
+            encoded["routed_expert_ids"] = (
+                None
+                if turn.routed_expert_ids is None
+                else turn.routed_expert_ids.tolist()
+            )
         if self._log_logprobs:
             encoded["completion_logprobs"] = turn.completion_logprobs.tolist()
             # Null at k=0, so every dump keeps one schema.

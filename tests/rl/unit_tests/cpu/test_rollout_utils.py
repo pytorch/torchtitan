@@ -637,3 +637,109 @@ def test_topk_rows_follow_loss_tokens_across_turns() -> None:
     np.testing.assert_allclose(
         training_sample.topk_logprobs, [[-0.1, -2.0], [-0.2, -3.0], [-0.3, -1.5]]
     )
+
+
+def _add_routed_expert_rows(rollout: Rollout) -> Rollout:
+    """Give each turn the rows vLLM returns for it; each row holds its token's id."""
+    previous: list[int] = []
+    for turn in rollout.turns:
+        prompt = (
+            previous[: turn.prompt_prefix_len] + turn.prompt_delta_token_ids.tolist()
+        )
+        sequence = prompt + turn.completion_token_ids.tolist()
+        start = max(turn.prompt_prefix_len - 1, 0)
+        turn.routed_expert_ids = np.array(sequence[start:-1], dtype=np.uint8).reshape(
+            -1, 1, 1
+        )
+        previous = sequence
+    return rollout
+
+
+@pytest.mark.parametrize(
+    "second_prompt, prompt_prefix_len",
+    [([7, 8], 0), ([1, 8], 1), ([1, 2, 8], 2), ([1, 2, 3, 8], 3)],
+)
+def test_routed_expert_rows_follow_token_positions(
+    second_prompt: list[int], prompt_prefix_len: int
+) -> None:
+    # Prefix 3 continues the first turn's [1, 2, 3]; shorter prefixes branch into a new sample,
+    # which copies the shared prefix's rows from the first sample.
+    rollout = _add_routed_expert_rows(
+        _scored_rollout(
+            [
+                _turn(prompt_token_ids=[1, 2], completion_token_ids=[3], version=0),
+                _turn(
+                    prompt_token_ids=second_prompt, completion_token_ids=[9], version=0
+                ),
+            ],
+            reward=1.0,
+            advantage=0.5,
+        )
+    )
+    assert rollout.turns[1].prompt_prefix_len == prompt_prefix_len
+
+    training_samples = (
+        TrainingSampleBuilder.Config()
+        .build(replay_routed_experts=True)
+        .rollout_to_training_samples(rollout)
+    )
+
+    assert len(training_samples) == (1 if prompt_prefix_len == 3 else 2)
+    for training_sample in training_samples:
+        assert (
+            training_sample.routed_expert_ids[:, 0, 0].tolist()
+            == training_sample.token_ids[:-1].tolist()
+        )
+
+
+def _rollout_with_rows(rollout_id: int, reward: float) -> Rollout:
+    rollout = _add_routed_expert_rows(
+        _scored_rollout(
+            [_turn(prompt_token_ids=[1, 2], completion_token_ids=[5, 6], version=1)],
+            reward=reward,
+            advantage=reward - 0.5,
+        )
+    )
+    rollout.rollout_id = rollout_id
+    return rollout
+
+
+@pytest.mark.parametrize("rewards", [[1.0, 0.0, 1.0, 0.0], [0.0, 0.0, 1.0, 1.0]])
+def test_rollout_with_bad_routed_expert_ids_is_dropped(rewards: list[float]) -> None:
+    # Rollout 0 has a turn without rows, rollout 1 one row too few. Their siblings train, unless
+    # what is left has zero reward std: [1, 1] after dropping two 0-reward rollouts.
+    rollouts = [
+        _rollout_with_rows(rollout_id, reward)
+        for rollout_id, reward in enumerate(rewards)
+    ]
+    rollouts[0].turns[0].routed_expert_ids = None
+    rollouts[1].turns[0].routed_expert_ids = rollouts[1].turns[0].routed_expert_ids[1:]
+
+    group = (
+        TrainingSampleBuilder.Config()
+        .build(replay_routed_experts=True)
+        .build_from_group(
+            rollout_group=RolloutGroup(group_id=_GROUP_ID, rollouts=rollouts)
+        )
+    )
+
+    metrics = {
+        metric.key: metric.value.value
+        for metric in group.metrics
+        if metric.key.startswith("training_sample_builder/num_")
+    }
+    assert (
+        metrics["training_sample_builder/num_rollouts_dropped/no_routed_expert_ids"]
+        == 1
+    )
+    assert (
+        metrics[
+            "training_sample_builder/num_rollouts_dropped/routed_expert_ids_count_mismatch"
+        ]
+        == 1
+    )
+    if rewards[2] == rewards[3]:
+        assert group.training_samples == []
+        assert metrics["training_sample_builder/num_groups_dropped_zero_std"] == 1
+    else:
+        assert [s.rollout_id.rollout_id for s in group.training_samples] == [2, 3]

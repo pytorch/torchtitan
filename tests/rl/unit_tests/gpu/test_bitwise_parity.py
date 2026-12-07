@@ -66,6 +66,8 @@ from torchtitan.distributed.batch_invariant import (
 )
 from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.common.attention import FlexInnerAttention
+from torchtitan.models.common.moe import TokenChoiceTopKRouter
+from torchtitan.models.qwen3 import build_model_config as build_qwen3_model_config
 from torchtitan.observability.logging import init_logger
 from torchtitan.rl.controller.controller import Controller
 from torchtitan.rl.generator.vllm.registry import (
@@ -80,6 +82,7 @@ from torchtitan_recipes.rl.alphabet_sort import (
     rl_grpo_qwen3_0_6b_varlen_batch_invariant,
     rl_grpo_qwen3_5_9b_varlen_batch_invariant,
 )
+from torchtitan_recipes.rl.model_configs import build_rl_model_configs
 from torchtitan_recipes.tests.rl.alphabet_sort import (
     rl_grpo_gpt_oss_debug_varlen_batch_invariant,
     rl_grpo_kimi_k3_debug_varlen_batch_invariant,
@@ -213,7 +216,9 @@ def clear_dtensor_sharding_caches() -> None:
     DTensor._op_dispatcher.sharding_propagator.propagate_op_sharding.cache_clear()
 
 
-def build_inference_engine(config: Controller.Config) -> LLMEngine:
+def build_inference_engine(
+    config: Controller.Config, *, return_routed_experts: bool = False
+) -> LLMEngine:
     """Create a vLLM LLMEngine with torchtitan model from the RL config."""
     gen_config = config.generator
 
@@ -276,6 +281,8 @@ def build_inference_engine(config: Controller.Config) -> LLMEngine:
         engine_kwargs["compilation_config"] = vllm_compilation_config
     if gen_config.debug.seed is not None:
         engine_kwargs["seed"] = gen_config.debug.seed
+    if return_routed_experts:
+        engine_kwargs["enable_return_routed_experts"] = True
 
     return LLMEngine.from_engine_args(EngineArgs(**engine_kwargs))
 
@@ -398,7 +405,7 @@ def _flex_prefill_logprobs(model, input_tensors, seq_lens, device):
     return results
 
 
-def varlen_prefill_logits(model, input_tensors, device):
+def varlen_prefill_logits(model, input_tensors, device, **model_kwargs):
     """``[sum of lengths, V]`` logits of one packed variable-length prefill of the
     ``input_tensors`` (one 1-D token tensor per sequence)."""
     packed_ids = torch.cat(input_tensors)
@@ -409,13 +416,18 @@ def varlen_prefill_logits(model, input_tensors, device):
     # which can break torch.compile with symbolic shapes.
     # Hybrid models may require different metadata for each attention type.
     attention_metadata = model._get_attention_metadata(positions)
-    return model(packed_ids, attention_metadata=attention_metadata, positions=positions)
+    return model(
+        packed_ids,
+        attention_metadata=attention_metadata,
+        positions=positions,
+        **model_kwargs,
+    )
 
 
-def _varlen_prefill_logprobs(model, input_tensors, seq_lens, device):
+def _varlen_prefill_logprobs(model, input_tensors, seq_lens, device, **model_kwargs):
     """Compute per-sequence logprobs using packed variable-length segments."""
     packed_ids = torch.cat(input_tensors)
-    logits = varlen_prefill_logits(model, input_tensors, device)
+    logits = varlen_prefill_logits(model, input_tensors, device, **model_kwargs)
 
     # Build pre-shifted labels matching the trainer convention:
     # labels[i] = packed_ids[i+1] within each segment, IGNORE_INDEX otherwise.
@@ -621,6 +633,8 @@ class BitwiseParityTestBase(unittest.TestCase):
     # When True, vLLM skips its own checkpoint load and the trainer model's
     # weights (including attention sinks) are copied into the engine in-process.
     sync_weights_from_trainer: bool = False
+    # Build the engine with vLLM's routed-experts capture (router replay).
+    return_routed_experts: bool = False
 
     # Shared across all tests in the class (built once in setUpClass)
     model: torch.nn.Module
@@ -686,6 +700,7 @@ class BitwiseParityTestBase(unittest.TestCase):
             precision=config.precision,
             checkpointer_config=generator_checkpointer,
             model_state_dict_load_mode="cpu_prefetch",
+            return_routed_experts=cls.return_routed_experts,
         )
 
         # Test runs trainer and generator in the same process, so limit
@@ -695,7 +710,9 @@ class BitwiseParityTestBase(unittest.TestCase):
         cls.model, cls.device, cls.parallelism_context = build_trainer_model(config)
 
         clear_dtensor_sharding_caches()
-        cls.engine = build_inference_engine(config)
+        cls.engine = build_inference_engine(
+            config, return_routed_experts=cls.return_routed_experts
+        )
         if cls.sync_weights_from_trainer:
             _sync_trainer_weights_to_vllm(cls.model, cls.engine)
 
@@ -1137,6 +1154,230 @@ class TestBitwiseParityMoEEP(BitwiseParityTestBase):
     attn_backend = "varlen"
     min_world_size = 4
     hf_assets_env_var = "MOE_HF_ASSETS_PATH"
+
+
+def _routed_expert_ids_by_layer(model, forward) -> dict[int, torch.Tensor]:
+    """Run ``forward()`` and return each trainer router's ``[T, K]`` experts by layer."""
+    expert_ids_by_layer: dict[int, torch.Tensor] = {}
+
+    def record(layer_id):
+        def hook(router, args, output):
+            expert_ids_by_layer.setdefault(layer_id, output[1])
+
+        return hook
+
+    handles = [
+        router.register_forward_hook(record(int(layer_name)))
+        for layer_name, layer in model.layers.items()
+        for router in layer.modules()
+        if isinstance(router, TokenChoiceTopKRouter)
+    ]
+    try:
+        forward()
+    finally:
+        for handle in handles:
+            handle.remove()
+    return expert_ids_by_layer
+
+
+def qwen3_moe_debug_tp1_bitwise_config() -> Controller.Config:
+    """Two-GPU MoE EP parity config: trainer FSDP 2 x EP 2, generator DP 2 x EP 2, TP 1."""
+    config = rl_grpo_qwen3_moe_debug_varlen_batch_invariant()
+    trainer_parallelism = dataclasses.replace(
+        config.trainer.parallelism,
+        tensor_parallel_degree=1,
+        expert_parallel_degree=2,
+    )
+    generator_parallelism = dataclasses.replace(
+        config.generator.parallelism,
+        tensor_parallel_degree=1,
+        expert_parallel_degree=2,
+    )
+    trainer_model, generator_model = build_rl_model_configs(
+        build_qwen3_model_config,
+        "debugmodel_moe",
+        seq_len=config.trainer.model.max_context_length,
+        attn_backend="varlen",
+        trainer_parallelism=trainer_parallelism,
+        generator_parallelism=generator_parallelism,
+    )
+    # Local compile regions do not support batch-invariant mode.
+    for model_config in (trainer_model, generator_model):
+        model_config.local_compile.regions = []
+    config.trainer = dataclasses.replace(
+        config.trainer, model=trainer_model, parallelism=trainer_parallelism
+    )
+    config.generator = dataclasses.replace(
+        config.generator, model=generator_model, parallelism=generator_parallelism
+    )
+    return config
+
+
+class TestBitwiseParityMoEEPRoutedExperts(TestBitwiseParityMoEEP):
+    """vLLM's routed-expert capture (router replay) with generator DP 2 x EP 2 (TP 1).
+
+    The inherited tests show that capture leaves logprobs bitwise equal.
+    """
+
+    __test__ = True
+    config_fn = staticmethod(qwen3_moe_debug_tp1_bitwise_config)
+    min_world_size = 2
+    return_routed_experts = True
+    # The bundled debug MoE has no weights: both sides use the trainer's random init.
+    sync_weights_from_trainer = True
+
+    def _run_engine_on_dp_rank_0(self, request_id, prompt_ids, sampling_params):
+        """One request on generator DP rank 0; the other DP ranks run idle steps."""
+        dp_rank = self.engine.vllm_config.parallel_config.data_parallel_rank
+        if dp_rank == 0:
+            self.engine.add_request(
+                request_id, {"prompt_token_ids": prompt_ids}, sampling_params
+            )
+        outputs = []
+        while self.engine.has_unfinished_requests():
+            outputs.extend(self.engine.step())
+        return outputs
+
+    def test_vllm_routed_experts_equal_trainer_routing(self):
+        """vLLM returns the trainer's own expert sets, and a trainer forward routes to them.
+
+        1. Greedy generation: vLLM's rows of every token and layer are the trainer's own
+           sets on the same tokens; a start returns their tail; a lone request (an idle DP
+           rank) returns the same rows.
+        2. A trainer forward replaying vLLM's rows gives bitwise-equal logprobs.
+        3. A forward with one row changed routes that token to the changed set.
+        """
+        params = SamplingParams(
+            temperature=0.0,
+            max_tokens=self.MAX_GEN_TOKENS,
+            ignore_eos=True,
+            output_kind=RequestOutputKind.FINAL_ONLY,
+        )
+        outputs = _run_engine(self.engine, "routed", self.prompt_ids, params)
+        sequences = [
+            prompt + list(output.outputs[0].token_ids)
+            for prompt, output in zip(self.prompt_ids, outputs, strict=True)
+        ]
+        start = 40
+        start_outputs = _run_engine(
+            self.engine,
+            "routed_start",
+            self.prompt_ids,
+            SamplingParams(
+                temperature=0.0,
+                max_tokens=self.MAX_GEN_TOKENS,
+                ignore_eos=True,
+                output_kind=RequestOutputKind.FINAL_ONLY,
+                routed_experts_prompt_start=start,
+            ),
+        )
+        lone_outputs = self._run_engine_on_dp_rank_0(
+            "routed_lone", self.prompt_ids[0], params
+        )
+
+        # ======== The trainer's own routing on the same tokens ========
+        model = self.model
+        seq_lens = [len(sequence) for sequence in sequences]
+        input_tensors = [
+            torch.tensor(sequence, dtype=torch.long, device=self.device)
+            for sequence in sequences
+        ]
+
+        def trainer_logprobs(**model_kwargs):
+            return torch.cat(
+                _varlen_prefill_logprobs(
+                    model, input_tensors, seq_lens, self.device, **model_kwargs
+                )
+            )
+
+        with type(self).parallelism_context.activate_spmd(), torch.no_grad():
+            own_logprobs = []
+            own_ids_by_layer = _routed_expert_ids_by_layer(
+                model, lambda: own_logprobs.append(trainer_logprobs())
+            )
+        num_layers = len(model.layers)
+        top_k = next(iter(own_ids_by_layer.values())).shape[1]
+        num_tokens = sum(seq_lens)
+
+        # vLLM has no row for each sequence's last token; it takes the trainer's own.
+        routed_expert_ids_TLK = torch.zeros(
+            num_tokens, num_layers, top_k, dtype=torch.int16, device=self.device
+        )
+        for layer_id, own_ids_TK in own_ids_by_layer.items():
+            routed_expert_ids_TLK[:, layer_id] = own_ids_TK
+        offset = 0
+        for output, seq_len in zip(outputs, seq_lens, strict=True):
+            rows = torch.from_numpy(output.outputs[0].routed_experts.astype(np.int16))
+            self.assertEqual(rows.shape, (seq_len - 1, num_layers, top_k))
+            for layer_id in own_ids_by_layer:
+                routed_expert_ids_TLK[offset : offset + seq_len - 1, layer_id] = rows[
+                    :, layer_id
+                ].to(self.device)
+            offset += seq_len
+
+        # ======== 1. vLLM's rows are the trainer's own sets ========
+        def sets(expert_ids_TK):
+            return expert_ids_TK.long().sort(dim=-1).values
+
+        for layer_id, own_ids_TK in own_ids_by_layer.items():
+            self.assertTrue(
+                torch.equal(sets(routed_expert_ids_TLK[:, layer_id]), sets(own_ids_TK)),
+                f"layer {layer_id}: vLLM's expert sets differ from the trainer's",
+            )
+        for output, start_output in zip(outputs, start_outputs, strict=True):
+            np.testing.assert_array_equal(
+                start_output.outputs[0].routed_experts,
+                output.outputs[0].routed_experts[start:],
+            )
+        if self.engine.vllm_config.parallel_config.data_parallel_rank == 0:
+            [lone_output] = lone_outputs
+            np.testing.assert_array_equal(
+                lone_output.outputs[0].routed_experts,
+                outputs[0].outputs[0].routed_experts,
+            )
+
+        # ======== 2. Replaying vLLM's rows changes nothing ========
+        with type(self).parallelism_context.activate_spmd(), torch.no_grad():
+            replay_logprobs = []
+            replay_ids_by_layer = _routed_expert_ids_by_layer(
+                model,
+                lambda: replay_logprobs.append(
+                    trainer_logprobs(routed_expert_ids=routed_expert_ids_TLK)
+                ),
+            )
+        self._assert_logprobs_equal(
+            "trainer replaying vLLM's rows vs trainer",
+            replay_logprobs[0],
+            own_logprobs[0],
+            "Replay",
+            "Trainer",
+        )
+
+        # ======== 3. A changed row reaches its router ========
+        # The last row vLLM sent, at the first MoE layer.
+        token, layer_id = num_tokens - 2, min(own_ids_by_layer)
+        num_experts = model.layers[str(layer_id)].feed_forward.router.num_experts
+        changed_TLK = routed_expert_ids_TLK.clone()
+        changed_TLK[token, layer_id] = (changed_TLK[token, layer_id] + 1) % num_experts
+        self.assertFalse(
+            torch.equal(
+                sets(changed_TLK[token : token + 1, layer_id]),
+                sets(routed_expert_ids_TLK[token : token + 1, layer_id]),
+            )
+        )
+        with type(self).parallelism_context.activate_spmd(), torch.no_grad():
+            changed_ids_by_layer = _routed_expert_ids_by_layer(
+                model, lambda: trainer_logprobs(routed_expert_ids=changed_TLK)
+            )
+        for routed_TLK, ids_by_layer in (
+            (routed_expert_ids_TLK, replay_ids_by_layer),
+            (changed_TLK, changed_ids_by_layer),
+        ):
+            for layer_id, expert_ids_TK in ids_by_layer.items():
+                self.assertTrue(
+                    torch.equal(sets(expert_ids_TK), sets(routed_TLK[:, layer_id])),
+                    f"layer {layer_id}: the trainer did not route to the replayed sets",
+                )
 
 
 class TestBitwiseParityGptOssVarlen(BitwiseParityTestBase):

@@ -264,6 +264,7 @@ class KimiK25Model(MultimodalModel, KimiK2Model):
         positions: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
+        routed_expert_ids: torch.Tensor | None = None,
     ):
         """Forward pass for Kimi K2.5.
 
@@ -281,6 +282,7 @@ class KimiK25Model(MultimodalModel, KimiK2Model):
                 required for image/video batches, None for text-only.
             attention_metadata: Decoder attention masks.
             positions: Per-token position IDs for packed sequences.
+            routed_expert_ids: See ``Decoder.forward``.
 
         Returns:
             ``(num_tokens, vocab_size)`` logits.
@@ -311,4 +313,5 @@ class KimiK25Model(MultimodalModel, KimiK2Model):
             attention_metadata,
             padding_mask=padding_mask,
             aux_loss_denominators=aux_loss_denominators,
+            routed_expert_ids=routed_expert_ids,
         )

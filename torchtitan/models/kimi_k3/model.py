@@ -24,7 +24,11 @@ from torchtitan.distributed.spmd_types import (
 )
 from torchtitan.models.common import Linear
 from torchtitan.models.common.attention import AttentionMetadata, AttentionMetadataMap
-from torchtitan.models.common.decoder import Decoder, TransformerBlock
+from torchtitan.models.common.decoder import (
+    Decoder,
+    routed_expert_ids_kwargs,
+    TransformerBlock,
+)
 from torchtitan.models.common.decoder_sharding import (
     decoder_input_sharding,
     loss_kwarg_sharding,
@@ -136,6 +140,7 @@ class KimiK3TransformerBlock(TransformerBlock):
         *,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominator: torch.Tensor | None = None,
+        routed_expert_ids_TK: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.first_layer_in_block:
             block_residual_TND = torch.cat(
@@ -182,6 +187,7 @@ class KimiK3TransformerBlock(TransformerBlock):
                 h_TD,
                 padding_mask_T=padding_mask,
                 aux_loss_denominator=aux_loss_denominator,
+                **routed_expert_ids_kwargs(routed_expert_ids_TK),
             )
         else:
             h_TD = self.feed_forward(h_TD)
@@ -255,6 +261,7 @@ class KimiK3Model(Decoder):
         attention_metadata: AttentionMetadataMap | None = None,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
+        routed_expert_ids: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         h_TD = (
             self.tok_embeddings(tokens) if self.tok_embeddings is not None else tokens
@@ -266,6 +273,7 @@ class KimiK3Model(Decoder):
             block_residual_TND=block_residual_TND,
             padding_mask=padding_mask,
             aux_loss_denominators=aux_loss_denominators,
+            routed_expert_ids=routed_expert_ids,
         )
 
     def forward_embeddings(
@@ -277,6 +285,7 @@ class KimiK3Model(Decoder):
         block_residual_TND: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
+        routed_expert_ids: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """`Decoder.forward_embeddings` through Kimi K3's attention-residual blocks.
 
@@ -291,7 +300,7 @@ class KimiK3Model(Decoder):
             aux_loss_denominator = (
                 None if aux_loss_denominators is None else aux_loss_denominators[0]
             )
-        for block in self.layers.values():
+        for layer_name, block in self.layers.items():
             h_TD, block_residual_TND = block(
                 h_TD,
                 block_residual_TND,
@@ -303,6 +312,7 @@ class KimiK3Model(Decoder):
                 positions,
                 padding_mask=padding_mask,
                 aux_loss_denominator=aux_loss_denominator,
+                **routed_expert_ids_kwargs(routed_expert_ids, layer_id=int(layer_name)),
             )
 
         if self.output_res_proj is None:
@@ -486,6 +496,7 @@ class KimiK3MultimodalModel(KimiK3Model, MultimodalModel):
         padding_mask: torch.Tensor | None = None,
         vision_bank_indices_T: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
+        routed_expert_ids: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if pixel_values_videos is not None or grid_thw_videos is not None:
             raise NotImplementedError("Kimi K3 v1 supports images but not videos.")
@@ -524,4 +535,5 @@ class KimiK3MultimodalModel(KimiK3Model, MultimodalModel):
             block_residual_TND=block_residual_TND,
             padding_mask=padding_mask,
             aux_loss_denominators=aux_loss_denominators,
+            routed_expert_ids=routed_expert_ids,
         )

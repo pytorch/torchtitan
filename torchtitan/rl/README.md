@@ -284,6 +284,8 @@ environment: expandable segments invalidate the memory oneCCL registers.
 
 Install the batch-invariant kernels shown in [Prerequisites](#prerequisites), then follow the [bitwise parity guide](./BITWISE_PARITY.md) for configuration, supported layouts, verification, and limitations.
 
+MoE models can also train each token on the experts the generator chose (router replay): set `Generator.Config.return_routed_experts=True` (vLLM only). The generator needs `tensor_parallel_degree=1` for now. Every MoE recipe except Qwen3-30B-A3B DAPO math runs generator TP 2 or 4, so it can't use replay yet.
+
 For background, see [train/inference mismatch in asynchronous RL](https://yichuan-w.github.io/blog/GDN-train-inference-mismatch-asyncRL/) and [Defeating Nondeterminism in LLM Inference](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/).
 
 ## Observability

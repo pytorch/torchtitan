@@ -116,6 +116,7 @@ def _generator_worker(
             precision=PrecisionConfig(dtype="bfloat16"),
             gpu_memory_limit=0.15,
             max_num_batched_tokens=1024,
+            return_routed_experts=False,
             checkpointer=None,
             dist_moe_runtime=None,
             debug=DebugConfig(seed=42),

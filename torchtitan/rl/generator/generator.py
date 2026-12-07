@@ -147,6 +147,13 @@ class Generator(Configurable):
         (prefill + decode, summed over the batch). ``None`` (default) leaves the
         engine's own default in place."""
 
+        return_routed_experts: bool = False
+        """MoE router replay: return each token's experts with its completion
+        (``Completion.routed_expert_ids``), and the trainer routes those tokens to them.
+        vLLM with generator ``tensor_parallel_degree=1`` only; vLLM refuses some engine
+        options with it (see vLLM's ``VllmConfig._verify_aux_output_compatibility``). With
+        load balancing on, the expert counts then count the replayed routing."""
+
         checkpointer: CheckpointManager.Config | None = None
         """Optional initial-weight loader for the engine's model.
 
@@ -271,6 +278,7 @@ class Generator(Configurable):
                     precision=precision,
                     gpu_memory_limit=config.gpu_memory_limit,
                     max_num_batched_tokens=config.max_num_batched_tokens,
+                    return_routed_experts=config.return_routed_experts,
                     checkpointer=config.checkpointer,
                     dist_moe_runtime=config.dist_moe_runtime,
                     debug=config.debug,
