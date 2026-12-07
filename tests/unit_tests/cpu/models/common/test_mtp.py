@@ -27,7 +27,7 @@ from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.decoder_sharding import replicated_state_sharding_config
 from torchtitan.models.common.linear import Linear
-from torchtitan.models.common.mtp import MTPCrossEntropyLoss
+from torchtitan.models.common.mtp import MTPLossWrapper
 from torchtitan.models.deepseek_v3 import build_model_config
 
 _NUM_MTP_LAYERS = 2
@@ -99,10 +99,8 @@ class TestMTPFSDPGathers(DTensorTestBase):
     @parametrize(
         "loss_config",
         (
-            MTPCrossEntropyLoss.Config(),
-            ChunkedLossWrapper.Config(
-                num_chunks=2, loss_fn=MTPCrossEntropyLoss.Config()
-            ),
+            MTPLossWrapper.Config(),
+            ChunkedLossWrapper.Config(num_chunks=2, loss_fn=MTPLossWrapper.Config()),
         ),
         name_fn=lambda loss_config: type(loss_config).__qualname__.split(".")[0],
     )

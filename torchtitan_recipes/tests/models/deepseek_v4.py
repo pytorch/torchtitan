@@ -35,7 +35,7 @@ from torchtitan.models.common.config_utils import (
     decoder_vocab_size,
     DEFAULT_DEBUG_MODEL_SEQ_LEN,
 )
-from torchtitan.models.common.mtp import MTPCrossEntropyLoss
+from torchtitan.models.common.mtp import MTPLossWrapper
 from torchtitan.models.deepseek_v4 import build_model_config, DeepSeekV4Model
 from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.trainer import Trainer
@@ -375,8 +375,10 @@ def deepseek_v4_mtp_debugmodel(
     )
     return _DeepSeekV4TrainerConfig(
         loss=ChunkedLossWrapper.Config(
-            loss_fn=MTPCrossEntropyLoss.Config(
-                global_vocab_size=decoder_vocab_size(model_config),
+            loss_fn=MTPLossWrapper.Config(
+                loss_fn=CrossEntropyLoss.Config(
+                    global_vocab_size=decoder_vocab_size(model_config),
+                ),
             ),
         ),
         metrics=MetricsProcessor.Config(log_freq=1),

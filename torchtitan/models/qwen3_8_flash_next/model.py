@@ -213,7 +213,7 @@ class Qwen38FlashNextModel(Qwen35Model):
         # feeds the LM head. Decoder.Config requires a norm slot, so it holds
         # Identity.
         norm: Identity.Config  # pyrefly: ignore [bad-override]
-        # Qwen3.5's regions plus the gated residual stream read and write.
+        # Qwen3.5's regions plus the gated residual, QSA indexer, and PLE regions.
         local_compile: LocalCompileConfig = field(
             default_factory=lambda: LocalCompileConfig(
                 regions=[
@@ -229,6 +229,10 @@ class Qwen38FlashNextModel(Qwen35Model):
                     "gdn_gate",
                     "gated_residual",
                     "indexer_scores",
+                    "indexer_loss",
+                    "ple_hash_ids",
+                    "ple_gate",
+                    "ple_conv",
                 ]
             )
         )
@@ -348,14 +352,24 @@ class Qwen38FlashNextModel(Qwen35Model):
         self,
         tokens: torch.Tensor,
         *,
-        document_positions: torch.Tensor,
-        ple_input_ids: torch.Tensor,
+        document_positions: torch.Tensor | None = None,
+        ple_input_ids: torch.Tensor | None = None,
         ple_routing: RowShardedEmbeddingMetadata | None = None,
         positions: torch.Tensor | None = None,
         attention_metadata: AttentionMetadataMap | None = None,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if document_positions is None or ple_input_ids is None:
+            if self.tok_embeddings is None or positions is None:
+                raise ValueError(
+                    "Flash-Next needs document_positions and ple_input_ids unless it "
+                    "embeds the token IDs itself and gets text positions"
+                )
+            document_positions = (
+                positions if document_positions is None else document_positions
+            )
+            ple_input_ids = tokens if ple_input_ids is None else ple_input_ids
         if self.tok_embeddings is None:
             x_TC = tokens
         else:

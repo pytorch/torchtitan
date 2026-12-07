@@ -80,8 +80,8 @@ The package is organized by responsibility and dependency boundary:
 - `trainer/` contains the standalone trainer service, its batching,
   training-sample construction, losses, and the controller state it
   checkpoints. Each component defines the data types it produces (e.g.
-  `TrainingSample` in `training_sample_builder.py`, `TrainerStepBatch` in
-  `batcher.py`).
+  `TrainingSample` in `training_sample_builder.py`, `TrainingBatch` in
+  `training_batch_builder.py`).
 - `generator/` contains the standalone generator service (`generator.py`), the
   SPMD engine loop that drives it (`engine_loop.py`), request dispatch across
   data-parallel replicas (`dispatcher.py`), the inference engine interface
@@ -101,7 +101,7 @@ The package is organized by responsibility and dependency boundary:
 - `transport/` contains data movement between actors: `ModelStateDictTransport`
   (`model_state_dict.py`), which moves the trainer's model state dict to the
   generators, and `RDMAMicrobatch` (`rdma_microbatch.py`), the interface the
-  batcher and trainer use to move microbatches over RDMA.
+  training batch builder and trainer use to move microbatches over RDMA.
 - `actors/` contains the `ActorSystem` interface (`system.py`), which places
   the services on processes and is selected by `Controller.Config.actor_system`,
   and its implementations; `actors/monarch/` holds the Monarch actor system and
