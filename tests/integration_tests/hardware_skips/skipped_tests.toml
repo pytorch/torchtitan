@@ -88,12 +88,12 @@ xpu = [
 
   ###########################################################################################
   # XPU graph capture corrupts below tests, See https://github.com/pytorch/torchtitan/issues/6207
-  "cp",
-  "fsdp+cp",
-  "hsdp+cp_with_dp_shard",
-  "validation_tp_cp_pp",
-  "fsdp+tp+cp",
-  "override_fused_swiglu_moe",
+  #"cp",
+  #"fsdp+cp",
+  #"hsdp+cp_with_dp_shard",
+  #"validation_tp_cp_pp",
+  #"fsdp+tp+cp",
+  #"override_fused_swiglu_moe",
   ###########################################################################################
 
   ###########################################################################################
@@ -109,8 +109,8 @@ xpu = [
   ###########################################################################################
   # XPU device-side assert (TensorCompareKernels.cpp:194) on fast GPU reuse in --parallel; passes standalone, likely a driver cleanup race
   # TODO(xpu-ci): file this assert against intel/torch-xpu-ops and link the issue here.
-  #"sft",             # torch-xpu-ops TensorCompareKernels.cpp:194 assert `input_[0] != 0` -> SIGABRT, needs upstream fix
-  #"sft_multiturn",   # same TensorCompareKernels.cpp assertion as `sft`
+  "sft",             # torch-xpu-ops TensorCompareKernels.cpp:194 assert `input_[0] != 0` -> SIGABRT, needs upstream fix
+  "sft_multiturn",   # same TensorCompareKernels.cpp assertion as `sft`
   ###########################################################################################
 
 ]
