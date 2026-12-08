@@ -97,8 +97,9 @@ class StorageShardingConfig(ABC):
 
     Supported for decoders whose FSDP units run in the order
     ``tok_embeddings -> layers -> norm/lm_head``, which is the chain the
-    explicit prefetching follows. Raises for models with MTP layers or
-    multimodal encoders, and for Flux.
+    explicit prefetching follows; models with MTP layers extend the chain
+    with the MTP pass. Raises for models with multimodal encoders, and for
+    Flux.
     """
 
     def __post_init__(self) -> None:
@@ -156,9 +157,10 @@ class StorageShardingConfig(ABC):
         precision: PrecisionConfig,
     ) -> None:
         """Shard a decoder's parameters over its data-parallel meshes: ``dp_mesh``
-        and ``dp_mesh_dims`` from ``resolve_fsdp_mesh``, and for routed experts,
-        ``edp_mesh`` and ``edp_mesh_dims`` from ``resolve_sparse_fsdp_mesh``, which
-        are ``None`` without expert parallelism."""
+        and ``dp_mesh_dims`` from ``resolve_fsdp_mesh``, and for params whose
+        declared layout has the EP axis, ``edp_mesh`` and ``edp_mesh_dims`` from
+        ``resolve_sparse_fsdp_mesh``, which are ``None`` without expert
+        parallelism."""
 
     @abstractmethod
     def clip_grad_norm_(

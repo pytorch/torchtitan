@@ -15,6 +15,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from torchtitan.rl.actors.system import TrainerHandle
 from torchtitan.rl.controller.controller import Controller, ValidationConfig
@@ -110,7 +111,7 @@ def _controller(
     controller.generator_router = SimpleNamespace(
         sync_log_step=_Endpoint(), pull_model_state_dict=_Endpoint(pull)
     )
-    controller.batcher = SimpleNamespace(
+    controller.training_batch_builder = SimpleNamespace(
         sync_log_step=SimpleNamespace(broadcast=lambda step: None),
         maybe_release_oldest_batch=SimpleNamespace(broadcast=lambda: None),
     )
@@ -142,7 +143,7 @@ def _batch_queue(num_batches: int) -> asyncio.Queue:
         queue.put_nowait(
             SimpleNamespace(
                 microbatch_groups=[],
-                global_loss_token_counts=[1],
+                global_loss_token_counts=torch.tensor(1),
                 global_routing_token_counts=None,
                 group_ids=[],
                 min_policy_versions=[0],

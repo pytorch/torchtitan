@@ -4,6 +4,12 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+# TODO: Move this module into storage_sharding/ as its callers move onto
+# StorageShardingConfig: decoder_storage_sharding_units and the mesh resolvers,
+# which both configs use, to protocol.py, and the FSDP2-only helpers to fsdp.py.
+# It stays here until then, so code that still calls FSDP2 directly (models that
+# override _apply_fsdp, GraphTrainer) doesn't change.
+
 import logging
 from typing import Any, cast, NamedTuple, TYPE_CHECKING
 
@@ -107,7 +113,8 @@ class StorageShardingUnit(NamedTuple):
 
     ``placements`` holds every parameter whose placement isn't ``Shard(0)``,
     plus all routed-expert parameters. ``routed_experts`` is the block's routed
-    experts, which expert parallelism shards over a separate mesh.
+    experts. Expert parallelism shards the parameters whose declared layout has
+    the EP axis, normally the routed experts', over a separate mesh.
     """
 
     modules: list[nn.Module]
@@ -141,7 +148,8 @@ def decoder_storage_sharding_units(
         reshard_after_forward_policy: "default", "always" or "never".
         pp_enabled: Whether pipeline parallelism is enabled.
         ep_degree: The expert-parallel degree.
-        edp_mesh: The FSDP mesh for routed experts when ``ep_degree > 1``.
+        edp_mesh: The FSDP mesh for params whose declared layout has the EP
+            axis, when ``ep_degree > 1``.
     """
     reshard_after_forward = get_fsdp_reshard_after_forward_policy(
         reshard_after_forward_policy, pp_enabled

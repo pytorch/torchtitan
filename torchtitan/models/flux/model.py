@@ -293,6 +293,9 @@ class FluxModel(BaseModel):
         precision: PrecisionConfig,
         parallelism: ParallelismConfig,
     ) -> None:
+        # TODO: Shard with parallelism.storage_sharding, as Decoder._apply_fsdp
+        # does. Until then Flux always uses FSDP2 with its options from that
+        # config, and FlexShardConfig rejects Flux.
         if parallelism.storage_sharding.unshard_in_current_stream:
             raise ValueError(
                 "parallelism.storage_sharding.unshard_in_current_stream is not "

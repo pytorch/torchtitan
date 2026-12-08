@@ -103,7 +103,7 @@ TraceEventsOnlyFilter  (drops records that reached the logger WITHOUT a
     └── TraceMyDBHandler*     ──▶  TraceMyDBFormatter     ──▶  MyDB # extra handler defined by user
 ```
 
-The default JSONL handler formats each record on the calling thread and writes it on a background listener thread, so a stalled file write (e.g. on NFS) doesn't block training. At interpreter exit, `logging.shutdown` writes every queued record; records emitted after that (e.g. from late `atexit` hooks or daemon threads) are written synchronously. Records still queued when the process is killed (SIGKILL, SIGTERM, a native crash, `os._exit`) are lost; the listener normally lags by well under a millisecond, but longer while the calling thread keeps the GIL busy with pure-Python work.
+The default JSONL handler formats each record on the calling thread and writes it on a background listener thread, so a stalled file write (e.g. on NFS) doesn't block training. At interpreter exit, an `atexit` hook in `jsonl_handler.py` writes every queued record and closes the files; records emitted after that (e.g. from late `atexit` hooks or daemon threads) are written synchronously. If the handler is closed before exit (e.g. by `logging.config.dictConfig`, which `import vllm` runs), the next record restarts the listener, so writes stay off the calling thread. Records still queued when the process is killed (SIGKILL, SIGTERM, a native crash, `os._exit`) are lost; the listener normally lags by well under a millisecond, but longer while the calling thread keeps the GIL busy with pure-Python work.
 
 ## Custom handlers
 

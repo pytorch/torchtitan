@@ -130,8 +130,9 @@ class FullyShardConfig(StorageShardingConfig):
                     shard_placement_fn=block.placements.get,
                 )
             else:
-                # With EP > 1, routed-expert parameters use edp_mesh, while other
-                # parameters use dp_mesh: a mesh per parameter.
+                # With EP > 1, parameters whose declared layout has the EP axis
+                # use edp_mesh, while other parameters use dp_mesh: a mesh per
+                # parameter.
                 from torch.distributed.fsdp._fully_shard._fsdp_common import (
                     FSDPMeshInfo,
                     ShardPlacementResult,
@@ -139,6 +140,9 @@ class FullyShardConfig(StorageShardingConfig):
                 from torch.distributed.fsdp._fully_shard._fsdp_init import (
                     _get_mesh_info,
                 )
+
+                from torchtitan.distributed.parallelism_context import MeshAxisName
+                from torchtitan.models.base.module import Module
 
                 assert edp_mesh is not None
 
@@ -152,19 +156,28 @@ class FullyShardConfig(StorageShardingConfig):
                 assert isinstance(edp_mesh_info, FSDPMeshInfo)
                 assert isinstance(dp_mesh_info, FSDPMeshInfo)
 
-                expert_params = set(block.routed_experts.parameters())
+                sparse_params = {
+                    param
+                    for unit_module in block.modules
+                    for module in unit_module.modules()
+                    if isinstance(module, Module)
+                    and module._sharding_config is not None
+                    for name, param in module.named_parameters(recurse=False)
+                    if MeshAxisName.EP
+                    in module._sharding_config.state_shardings[name].local_type
+                }
 
                 def _shard_placement_fn(
                     param: nn.Parameter,
                     _placements: dict[nn.Parameter, Shard] = block.placements,
-                    _expert_params: set[nn.Parameter] = expert_params,
+                    _sparse_params: set[nn.Parameter] = sparse_params,
                     _edp_mesh_info: FSDPMeshInfo = edp_mesh_info,
                     _dp_mesh_info: FSDPMeshInfo = dp_mesh_info,
                 ) -> ShardPlacementResult:
                     return ShardPlacementResult(
                         placement=_placements.get(param, Shard(0)),
                         mesh_info=(
-                            _edp_mesh_info if param in _expert_params else _dp_mesh_info
+                            _edp_mesh_info if param in _sparse_params else _dp_mesh_info
                         ),
                     )
 
