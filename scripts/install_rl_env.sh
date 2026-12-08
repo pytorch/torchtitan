@@ -165,7 +165,7 @@ if [[ "$install_sglang" == "1" ]]; then
   # commit, which no SGLang release contains yet.
   # sgl-project/sglang#49681 on SGLang 76589d6fde. TODO: move to its merge commit;
   # newer SGLang changed the scheduler APIs the engine uses.
-  sglang_commit="10122ebc0a3e1a830959530a0d4935463606e1f8"
+  sglang_commit="6b55f51a0835b629c61c42d074693332d46ef797"
   overrides="$(mktemp)"
   # Keep this environment's PyTorch, Monarch and openai (vLLM needs a newer one
   # than SGLang pins).
