@@ -24,6 +24,10 @@ travel in the object; every rank turns them into pixel values itself. With
 `BaseRolloutWorker.Config.rdma_min_tensor_bytes` set, each worker's reply is one RDMA object of
 all of the samples the leader takes from it, which the leader reads in one read
 (`RDMAObject.read`).
+
+When the next step's plan is already queued as this step's forward/backward starts (off-policy
+runs), the controller has each leader start reading the next step's samples right after it
+(`Trainer.start_reading_training_samples`), so the reads overlap the optimizer step.
 """
 
 import asyncio
