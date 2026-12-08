@@ -24,6 +24,17 @@ jobs:
       # an unrelated @claude comment.
       # "[1m]": without it Claude Code assumes a 200K window for this Bedrock id.
       model: ${{ ((github.event_name == 'issue_comment' && contains(github.event.comment.body, 'fable')) || (github.event_name == 'issues' && contains(github.event.issue.body, 'fable'))) && 'global.anthropic.claude-fable-5' || 'global.anthropic.claude-opus-5-5[1m]' }}
+      # The review's image (pr-review Step 7). `python3` in Claude's commands is setup-python's
+      # Python, with Pillow. The renderer is copied from this default-branch checkout before the
+      # action checks out the PR. Both are root-owned (Python first), so no file edit or PR symlink
+      # can change what runs. A failed step costs the image, never the job.
+      python-version: "3.12"
+      setup_script: >-
+        ( python -m pip install pillow==13.0.0 &&
+        sudo chown -R root:root "$(python -c 'import sys; print(sys.prefix)')" &&
+        sudo install -D -o root -g root -m 0644
+        .claude/skills/pr-image/scripts/render_html.py /tmp/pr-image-renderer/render_html.py ) ||
+        echo "pr-image setup failed; reviews post without images"
       # Keep the comment text out of claude_args: only these hardcoded effort values
       # can reach the CLI. "effort=max" wins if multiple values appear.
       # gh commands are read-only except `gh pr review`. The review tools
@@ -31,8 +42,11 @@ jobs:
       # review; `gh pr review` and the inline-comment tool are the fallback. Other
       # GitHub MCP tools (e.g. merge) are not allowed, nor is `gh api`, which can
       # write anything.
+      # The renderer's page can't read files or reach the network, and --upload writes
+      # only under the workflow's public review-logs prefix. An image is one more public
+      # channel, and the action redacts secrets only from text. Claude can already post text.
       additional_claude_args: >-
-        --allowedTools "Skill,Bash(gh issue view:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr list:*),Bash(gh pr review:*),mcp__github_inline_comment__create_inline_comment,mcp__github__create_pending_pull_request_review,mcp__github__add_comment_to_pending_review,mcp__github__submit_pending_pull_request_review,mcp__github__delete_pending_pull_request_review,mcp__github__create_and_submit_pull_request_review" --effort
+        --allowedTools "Skill,Bash(python3 -I /tmp/pr-image-renderer/render_html.py:*),Bash(gh issue view:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr list:*),Bash(gh pr review:*),mcp__github_inline_comment__create_inline_comment,mcp__github__create_pending_pull_request_review,mcp__github__add_comment_to_pending_review,mcp__github__submit_pending_pull_request_review,mcp__github__delete_pending_pull_request_review,mcp__github__create_and_submit_pull_request_review" --effort
         ${{
           ((github.event_name == 'issue_comment' && contains(github.event.comment.body, 'effort=max')) ||
            (github.event_name == 'issues' && contains(github.event.issue.body, 'effort=max'))) && 'max' ||
