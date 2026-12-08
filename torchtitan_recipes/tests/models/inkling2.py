@@ -12,11 +12,11 @@ from torchtitan.trainer import Trainer
 from torchtitan_recipes import inkling2
 
 
-def inkling2_small_debug(
-    *, seq_len: int = 16, parallelism: ParallelismConfig | None = None
+def _debug_recipe(
+    flavor: str, *, seq_len: int, parallelism: ParallelismConfig | None
 ) -> Trainer.Config:
     config = inkling2.build_training_config(
-        "debug-small",
+        flavor,
         hf_assets_path="./tests/assets/tokenizer",
         dataset="c4_test",
         steps=10,
@@ -26,3 +26,15 @@ def inkling2_small_debug(
     )
     config.metrics.log_freq = 1
     return config
+
+
+def inkling2_small_debug(
+    *, seq_len: int = 16, parallelism: ParallelismConfig | None = None
+) -> Trainer.Config:
+    return _debug_recipe("debug-small", seq_len=seq_len, parallelism=parallelism)
+
+
+def inkling2_mini_debug(
+    *, seq_len: int = 16, parallelism: ParallelismConfig | None = None
+) -> Trainer.Config:
+    return _debug_recipe("debug-mini", seq_len=seq_len, parallelism=parallelism)

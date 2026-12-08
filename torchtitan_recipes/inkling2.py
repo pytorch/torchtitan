@@ -18,7 +18,8 @@ from torchtitan.components.optim import (
 )
 from torchtitan.config import TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.models.inkling2 import build_model_config
+from torchtitan.distributed.activation_remat import ActivationRematConfig
+from torchtitan.models.inkling2 import build_model_config, Inkling2Mini
 from torchtitan.trainer import Trainer
 
 from torchtitan_recipes.data import c4_document_capacity
@@ -37,7 +38,7 @@ def build_training_config(
 ) -> Trainer.Config:
     parallelism = parallelism or ParallelismConfig()
     model = build_model_config(flavor, seq_len=seq_len, parallelism=parallelism)
-    return Trainer.Config(
+    config = Trainer.Config(
         model=model,
         hf_assets_path=hf_assets_path,
         dataloader=GrainDataLoader.Config(
@@ -67,3 +68,11 @@ def build_training_config(
             last_save_model_only=False,
         ),
     )
+    if isinstance(model, Inkling2Mini.Config):
+        # Mini also replays its message gates from the block inputs; their
+        # [T, 2D] input and FP32 [T, D] outputs dominate saved memory.
+        config.activation_remat = ActivationRematConfig(
+            save_regions=["*"],
+            recompute_regions=["*routed_experts.w13.*", "*message_gates.*"],
+        )
+    return config

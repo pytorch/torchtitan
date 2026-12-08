@@ -5,7 +5,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Compare the BF16 Small debug decoder with same-weight eager Transformers 5.25.0.
+"""Compare BF16 debug decoders with same-weight eager Transformers 5.25.0.
 
 CPU uses the dense eager reference for both logits and gradients. Use
 --device cuda to check compiled FlexAttention against HF on the same GPU.
@@ -80,8 +80,9 @@ def hf_config(flavor: str) -> PreTrainedConfig:
     from transformers import AutoConfig
 
     shape = MODEL_FLAVORS[flavor]
+    loop = shape.loop
     return AutoConfig.for_model(
-        "inkling2_text",
+        "inkling2_loop_text" if loop else "inkling2_text",
         hidden_size=shape.dim,
         moe_intermediate_size=shape.expert_hidden_dim,
         n_routed_experts=shape.num_experts,
@@ -105,6 +106,16 @@ def hf_config(flavor: str) -> PreTrainedConfig:
         vocab_size=shape.vocab_size,
         unpadded_vocab_size=shape.output_vocab_size,
         eos_token_id=2003,
+        **(
+            dict(
+                loop_layer_index_start=loop.start,
+                loop_layer_index_end=loop.end,
+                loop_num_passes=loop.passes,
+                loop_gate_rank=shape.loop_gate_rank,
+            )
+            if loop
+            else {}
+        ),
     )
 
 
@@ -127,8 +138,9 @@ def check_decoder_parity(
         for name, parameter in reference.named_parameters():
             if name.endswith(".query"):
                 parameter.normal_(std=0.07)
-        # Amplify the logits to exercise softcapping.
-        reference.lm_head.weight.mul_(16)
+        if flavor == "debug-small":
+            # Small tests the shared softcap; 16x Mini's ~0.002 BF16 noise exceeds 2*eps.
+            reference.lm_head.weight.mul_(16)
 
     with set_default_dtype(torch.bfloat16):
         model = config.build()
@@ -161,11 +173,11 @@ def check_decoder_parity(
     else:
         # Flex rounds unnormalized exponentials to BF16 before PV and applies the
         # sink afterwards; HF rounds normalized sink-inclusive probabilities.
-        # GB200 logit rel-L2: 0.72% (debug-Small).
+        # GB200 logit rel-L2: 0.72% (debug-Small), 0.84% (debug-Mini).
         assert relative_l2 <= 0.016, f"Logit relative L2 error: {relative_l2:.2%}"
         assert top1_matches == tokens.numel(), f"Top-1: {top1_matches}/{tokens.numel()}"
         # Flex softmax rounding also propagates into the decoder gradients.
-        # Three cold GB200 autotunes peaked at 2.63%; leave room for other reductions.
+        # Three cold GB200 autotunes peaked at 2.90%; leave room for other reductions.
         grad_rtol = 8 * eps  # 6.25%
     F.cross_entropy(actual, labels).backward()
     F.cross_entropy(expected, labels).backward()
@@ -201,8 +213,9 @@ def check_decoder_parity(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--flavor", choices=("debug-small",), default="debug-small")
+    parser.add_argument("--flavor", choices=("debug-small", "debug-mini"))
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     args = parser.parse_args()
-    result = check_decoder_parity(args.flavor, device=args.device)
-    print(json.dumps({"flavor": args.flavor, **result}))
+    for flavor in (args.flavor,) if args.flavor else ("debug-small", "debug-mini"):
+        result = check_decoder_parity(flavor, device=args.device)
+        print(json.dumps({"flavor": flavor, **result}))
