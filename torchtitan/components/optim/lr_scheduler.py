@@ -64,7 +64,8 @@ class LRSchedulersContainer(Stateful, Configurable):
     **Checkpoint behavior**
     All schedulers share the same lambda and step together. On save, only
     ``last_epoch`` is saved. On load, ``last_epoch`` is restored and each
-    scheduler recomputes its lr from its own optimizer's ``base_lrs``. This
+    scheduler recomputes its lr from its own optimizer's ``base_lrs`` (taken
+    from the current config) and writes it into the param groups. This
     handles mixed optimizers (different base lrs) and resharding (different
     number of schedulers between save and load).
 
@@ -307,8 +308,22 @@ class LRSchedulersContainer(Stateful, Configurable):
         # of (last_epoch, base_lr) — LambdaLR with a pure lambda. If a stateful
         # scheduler (e.g. ReduceLROnPlateau) is added, this method must be updated
         # to restore additional state.
+        #
+        # The recomputed lr is written into the param groups here because the
+        # optimizer runs before the scheduler in each training step: without
+        # it, the first resumed step would use whatever lr the param groups
+        # hold, not the scheduled lr for the current config.
         last_epoch = state_dict["last_epoch"]
         for scheduler in self.schedulers:
             scheduler.last_epoch = last_epoch
             scheduler._step_count = last_epoch + 1
             scheduler._last_lr = scheduler.get_lr()
+            for param_group, lr in zip(
+                scheduler.optimizer.param_groups, scheduler._last_lr
+            ):
+                if isinstance(param_group["lr"], Tensor):
+                    # Capturable optimizers: update in place so captured
+                    # graphs see the new value.
+                    param_group["lr"].fill_(lr)
+                else:
+                    param_group["lr"] = lr
