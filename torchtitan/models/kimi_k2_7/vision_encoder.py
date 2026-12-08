@@ -191,20 +191,58 @@ def _tpool_patch_merger(
     kh, kw = merge_kernel_size
     merged_dim = kh * kw * d_model
 
-    merged: list[torch.Tensor] = []
-    offset = 0
-    for t, h, w in grids:
-        num_patches = t * h * w
-        seq = hidden_TD[offset : offset + num_patches]
-        offset += num_patches
-        new_h, new_w = h // kh, w // kw
-        # (t, new_h, kh, new_w, kw, D) -> mean over t -> group spatial kernel.
-        seq = seq.view(t, new_h, kh, new_w, kw, d_model)
-        seq = seq.permute(0, 1, 3, 2, 4, 5).mean(dim=0)
-        merged.append(seq.reshape(new_h * new_w, merged_dim))
+    lengths = [t * h * w for t, h, w in grids]
+    num_patches = sum(lengths)
+    if num_patches < hidden_TD.shape[0]:
+        hidden_TD = hidden_TD[:num_patches]
 
-    packed_merged = torch.cat(merged, dim=0)
-    return packed_merged
+    if (
+        grids
+        and num_patches == hidden_TD.shape[0]
+        and hidden_TD.is_floating_point()
+        and all(t == 1 and h > 0 and w > 0 for t, h, w in grids)
+    ):
+        # Skip temporal pooling for single-frame inputs.
+        templates: dict[tuple[int, int], torch.Tensor] = {}
+        indices: list[torch.Tensor] = []
+        offset = 0
+        with spmd.no_typecheck():
+            for _, h, w in grids:
+                if (h, w) not in templates:
+                    templates[h, w] = (
+                        torch.arange(h * w, dtype=torch.long, device="cpu")
+                        .view(h // kh, kh, w // kw, kw)
+                        .permute(0, 2, 1, 3)
+                        .reshape(-1)
+                    )
+                indices.append(templates[h, w] + offset)
+                offset += h * w
+            index_T = torch.cat(indices).to(hidden_TD.device, non_blocking=True)
+        if spmd.is_type_checking():
+            spmd.assert_type(index_T, spmd.get_local_type(hidden_TD))
+        with spmd.local():
+            merged_MK = hidden_TD.index_select(0, index_T).reshape(
+                num_patches // (kh * kw), merged_dim
+            )
+        if spmd.is_type_checking():
+            spmd.assert_type_like(merged_MK, hidden_TD)
+        return merged_MK
+
+    # The split sizes describe this rank's packed items. Share one split
+    # backward across their temporal pooling operations.
+    with spmd.local():
+        chunks = hidden_TD.split(lengths, dim=0)
+        merged: list[torch.Tensor] = []
+        for seq, (t, h, w) in zip(chunks, grids, strict=True):
+            new_h, new_w = h // kh, w // kw
+            # (t, new_h, kh, new_w, kw, D) -> mean over t -> group spatial kernel.
+            seq = seq.view(t, new_h, kh, new_w, kw, d_model)
+            seq = seq.permute(0, 1, 3, 2, 4, 5).mean(dim=0)
+            merged.append(seq.reshape(new_h * new_w, merged_dim))
+        merged_MK = torch.cat(merged, dim=0)
+    if spmd.is_type_checking():
+        spmd.assert_type_like(merged_MK, hidden_TD)
+    return merged_MK
 
 
 class VisionProjector(Module):
