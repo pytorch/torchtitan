@@ -120,10 +120,9 @@ def _swe_rebench_rollouter_config(
                 taskset=training_taskset,
                 agent=vf.AgentConfig(
                     # Summarizes the history when the context nears its limit.
-                    # TODO: this recipe hasn't trained with compaction on yet. In its first run, check that
-                    #   `bit_wise/logprob_diff/mean` is no higher than in a run with `compaction=None`, and
-                    #   that `rollout/status_rate/error_parse` (no usable summary) is below that run's
-                    #   `rollout/status_rate/truncated_prompt_too_long`. If not, set `compaction=None` here.
+                    # TODO: compare `bit_wise/logprob_diff/mean` with a run with `compaction=None`, and
+                    #   set `compaction=None` here if it is higher with compaction. A 3-step run with
+                    #   compaction had -1e-4, and at most 1% `rollout/status_rate/error_parse`.
                     harness=BashHarnessConfig(),
                     runtime=vf.DockerConfig(),
                     max_turns=max_turns,
