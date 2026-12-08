@@ -662,6 +662,59 @@ def test_runtime_passes_inference_to_annex() -> None:
     assert context_config.device_scratch_capacity_factor == 4.0
 
 
+@pytest.mark.parametrize("expert_precision", ["mxfp8", "nvfp4_w4a16"])
+def test_runtime_matches_mega_fused_inference_to_inference(
+    expert_precision: Literal["mxfp8", "nvfp4_w4a16"],
+) -> None:
+    """Mega experts need an inference runtime; W4A16 inference needs Mega."""
+    block_scaled_config = (
+        dist_moe.BlockScaledConfig(pipeline="mega")
+        if expert_precision == "mxfp8"
+        else None
+    )
+
+    def resolve(mega_fused_inference: bool, inference: bool) -> dist_moe.Config:
+        module = cast(
+            DistMoeRoutedExperts,
+            DistMoeTransform(
+                expert_precision=expert_precision,
+                block_scaled_config=block_scaled_config,
+                mega_fused_inference=mega_fused_inference,
+            )
+            .transform(
+                make_routed_experts_config(
+                    dim=256,
+                    hidden_dim=256,
+                    num_experts=4,
+                    top_k=2,
+                    param_init=_parameter_initializers(),
+                    enable_ep=False,
+                )
+            )
+            .build(),
+        )
+        runtime = _runtime()
+        runtime.config = DistMoeRuntime.Config(
+            scratch_capacity_factor=4.0, inference=inference
+        )
+        return runtime._resolve_context_config(
+            module,
+            max_num_local_input_tokens=128,
+            max_live_activation_slots=0 if inference else 1,
+            max_moe_layers_per_activation_slot=1,
+        )
+
+    assert resolve(mega_fused_inference=True, inference=True).inference
+    assert not resolve(mega_fused_inference=False, inference=False).inference
+    with pytest.raises(ValueError, match="DistMoeRuntime.Config.inference"):
+        resolve(mega_fused_inference=True, inference=False)
+    if expert_precision == "nvfp4_w4a16":
+        with pytest.raises(ValueError, match="mega_fused_inference"):
+            resolve(mega_fused_inference=False, inference=True)
+    else:
+        assert resolve(mega_fused_inference=False, inference=True).inference
+
+
 def test_mxfp8_transform_is_independent_and_uses_prepared_weights() -> None:
     """MXFP8 transforms stock experts directly and installs prepared weights."""
     transformed = DistMoeTransform(expert_precision="mxfp8").transform(_stock_config())

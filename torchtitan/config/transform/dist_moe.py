@@ -162,7 +162,8 @@ class DistMoeTransform(ModelConfigTransform):
         elif self.expert_precision == "mxfp8":
             if self.bf16_grouped_gemm_preset is not None:
                 raise ValueError(
-                    "bf16_grouped_gemm_preset requires expert_precision='bf16'"
+                    "bf16_grouped_gemm_preset requires expert_precision 'bf16' or "
+                    "'nvfp4_w4a16'"
                 )
             block_scaled_config = (
                 self.block_scaled_config or dist_moe.BlockScaledConfig()
