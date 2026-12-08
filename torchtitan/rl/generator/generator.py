@@ -33,7 +33,7 @@ from torchtitan.rl.generator.dispatcher import RequestDispatcher
 from torchtitan.rl.generator.engine import GenerationEngine, ModelStateDictLoadMode
 from torchtitan.rl.generator.engine_loop import EngineLoop, EngineLoopThread
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
-from torchtitan.rl.generator.types import EngineRequest, SamplingConfig
+from torchtitan.rl.generator.types import EngineRequest, RequestSampling, SamplingConfig
 from torchtitan.rl.rollout.types import Completion, Prompt
 from torchtitan.rl.routing.intra_generator import IntraGeneratorRouter
 from torchtitan.rl.transport.model_state_dict import (
@@ -85,6 +85,8 @@ class Generator(Configurable):
         model_path: Path to the HF model checkpoint.
         max_num_seqs: The engine's upper bound on concurrently scheduled sequences (it may admit
             fewer if KV is tight).
+        max_num_topk_logprobs: The engine's upper bound on a request's
+            ``RequestSampling.num_topk_logprobs``.
         output_dir: Structured-logger output directory.
         open_result_channel: Opens the asynchronous channel used to fan in
             completions from nonzero data-parallel replicas to rank 0. It must
@@ -125,8 +127,11 @@ class Generator(Configurable):
         engine's data-parallel ranks (no effect when data_parallel_degree == 1,
         where there is a single DP rank)."""
 
+        # TODO: only the controller reads this (into each request's `RequestSampling`); move
+        # it to the controller's config, with the recipes that set `generator.sampling`.
         sampling: SamplingConfig = field(default_factory=SamplingConfig)
-        """Default sampling parameters for generation."""
+        """The run's sampling parameters; the controller extends them into each request's
+        `RequestSampling`."""
 
         dist_moe_runtime: DistMoeRuntime.Config | None = None
         """Dist-MoE runtime policy, with ``inference=True``, required when the
@@ -222,6 +227,7 @@ class Generator(Configurable):
         precision: PrecisionConfig,
         model_path: str,
         max_num_seqs: int,
+        max_num_topk_logprobs: int,
         output_dir: str,
         rank: int | None = None,
         generator_name: str = "generator",
@@ -261,6 +267,7 @@ class Generator(Configurable):
                     parallelism=config.parallelism,
                     model_path=model_path,
                     max_num_seqs=max_num_seqs,
+                    max_num_topk_logprobs=max_num_topk_logprobs,
                     precision=precision,
                     gpu_memory_limit=config.gpu_memory_limit,
                     max_num_batched_tokens=config.max_num_batched_tokens,
@@ -392,7 +399,7 @@ class Generator(Configurable):
         request_id: str,
         group_id: int,
         routing_session_id: str,
-        sampling_config: SamplingConfig | None = None,
+        sampling_config: RequestSampling,
     ) -> Completion:
         """Generates one completion for one prompt.
 
@@ -412,8 +419,7 @@ class Generator(Configurable):
                 salt; `release_groups` drops it. Also sets the vLLM priority; see
                 `EngineRequest.group_id`.
             routing_session_id: Stable session key for in-mesh DP routing.
-            sampling_config: Optional per-call override for the generator's
-                default SamplingConfig.
+            sampling_config: This request's sampling, from the controller.
 
         Example:
 
@@ -422,19 +428,14 @@ class Generator(Configurable):
                 request_id="step=3/group=0/sample=0/turn=0",
                 group_id=0,
                 routing_session_id="group=0/rollout=0",
+                sampling_config=request_sampling,
             )
         """
-        sampling = (
-            sampling_config if sampling_config is not None else self.config.sampling
-        )
-        assert (
-            sampling.stop_token_ids is not None
-        ), f"{request_id}: stop_token_ids must be set from the renderer"
         return await self._engine_loop.generate(
             EngineRequest(
                 request_id=request_id,
                 prompt=prompt,
-                sampling=sampling,
+                sampling=sampling_config,
                 group_id=group_id,
                 routing_session_id=routing_session_id,
                 arrival_time=time.time(),
