@@ -1239,9 +1239,7 @@ def rl_grpo_qwen3_8_flash_next_debug() -> Controller.Config:
     config = rl_grpo_qwen3_moe_debug_varlen()
     config.trainer.parallelism = ParallelismConfig(data_parallel_shard_degree=2)
     config.generator.parallelism = InferenceParallelismConfig(
-        tensor_parallel_degree=2,
-        expert_parallel_degree=2,
-        enable_sequence_parallel=True,
+        tensor_parallel_degree=2, expert_parallel_degree=2
     )
     config.trainer.model, config.generator.model = build_rl_model_configs(
         build_flash_next_model_config,
@@ -1265,6 +1263,12 @@ def rl_grpo_qwen3_8_flash_next_debug() -> Controller.Config:
     config.generator.engine.cuda_graph.mode = "FULL_DECODE_ONLY"
     config.generator.engine.extra_engine_args = {"enable_prefix_caching": False}
     config.generator.max_num_batched_tokens = 1024
+    config.override = OverrideConfig(
+        imports=[
+            "torchtitan_recipes.overrides.fused_softmax_topk_router."
+            "fused_softmax_topk_router"
+        ]
+    )
     config = _configure_ci(
         config,
         steps=3,

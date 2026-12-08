@@ -14,9 +14,11 @@ from torchtitan.components.data.multimodal.vision_processor import VisionProcess
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.rl.actors.monarch.actor import Actor
-from torchtitan.rl.actors.monarch.rdma_microbatch import MonarchRDMAMicrobatch
 from torchtitan.rl.rollout.types import RolloutGroup
-from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder, TrainingBatch
+from torchtitan.rl.trainer.training_batch_builder import (
+    TrainingBatch,
+    TrainingBatchBuilder,
+)
 
 
 class _TrainingBatchBuilderActorEndpoints:
@@ -56,7 +58,6 @@ class _TrainingBatchBuilderActorEndpoints:
             temperature=temperature,
             num_topk_logprobs=num_topk_logprobs,
             replays_kept_sets=replays_kept_sets,
-            register_rdma_microbatch=MonarchRDMAMicrobatch.register,
             vision_processor=vision_processor,
             build_mrope_positions=build_mrope_positions,
         )
@@ -79,7 +80,9 @@ class _TrainingBatchBuilderActorEndpoints:
         sl.set_step(step)
 
 
-class TrainingBatchBuilderActor(Actor, _TrainingBatchBuilderActorEndpoints, TrainingBatchBuilder):
+class TrainingBatchBuilderActor(
+    Actor, _TrainingBatchBuilderActorEndpoints, TrainingBatchBuilder
+):
     """Expose a :class:`TrainingBatchBuilder` through Monarch endpoints, in its own process.
 
     Why not batch in the controller, whose busy event loop holds the GIL:
@@ -95,6 +98,6 @@ class TrainingBatchBuilderActor(Actor, _TrainingBatchBuilderActorEndpoints, Trai
             **other_init_kwargs,  # see `_TrainingBatchBuilderActorEndpoints.__init__`
         )
         await training_batch_builder.add_group.call_one(rollout_group=group0)  # -> (None, True)
-        await training_batch_builder.add_group.call_one(rollout_group=group1)  # -> (batch of MonarchRDMAMicrobatches, True)
+        await training_batch_builder.add_group.call_one(rollout_group=group1)  # -> (batch of RDMAMicrobatches, True)
         training_batch_builder.maybe_release_oldest_batch.broadcast()  # once every trainer rank has read group1's batch
     """
