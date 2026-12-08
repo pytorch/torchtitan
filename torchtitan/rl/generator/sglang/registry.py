@@ -148,18 +148,22 @@ def _patch_hybrid_full_attention_v_head_dim() -> None:
     )
 
 
-def _patch_page_major_attention_backend_allow_list() -> None:
-    """Let ``TorchTitanVarlenAttnBackend`` run on SGLang's unified memory
-    (``enable_unified_memory``), whose per-layer K/V caches are views with a page
-    stride of the whole entry.
+def _patch_attention_backend_allow_lists() -> None:
+    """Let ``TorchTitanVarlenAttnBackend`` pass SGLang's by-name backend checks for
+    unified memory (``enable_unified_memory``).
 
-    SGLang accepts only backends it audited for such views, by name. The TorchTitan
-    backend is SGLang's FlashAttention backend with PyTorch's varlen FlashAttention
-    kernel (FA3 or FA4), which reads that stride, so check it as ``fa3``.
+    The TorchTitan backend is SGLang's FlashAttention backend with PyTorch's varlen
+    FlashAttention kernel (FA3 or FA4), so check it as ``fa3`` in:
+
+    - ``handle_page_major_kv_layout``: the per-layer K/V caches are views with a page
+      stride of the whole entry, which that kernel reads.
+    - ``handle_unified_memory_pool``: full prefill CUDA graphs, whose metadata the
+      FlashAttention backend builds; SGLang otherwise falls back to eager prefill.
 
     TODO(https://github.com/sgl-project/sglang/pull/49681): register the backend
-    with ``page_major_kv_layout=True`` and drop this patch once the pinned SGLang
-    has that PR.
+    with ``page_major_kv_layout=True`` once the pinned SGLang has that PR.
+    TODO(https://github.com/sgl-project/sglang/blob/851642ade7d02002cf6c73a43a22987ba7511a4b/python/sglang/srt/arg_groups/kv_cache_hook.py#L656-L671):
+    SGLang allows full prefill graphs on unified memory for fa3/fa4 by name.
     """
     from sglang.srt.arg_groups import kv_cache_hook
 
@@ -167,20 +171,25 @@ def _patch_page_major_attention_backend_allow_list() -> None:
         TORCHTITAN_VARLEN_ATTENTION_BACKEND,
     )
 
-    original = kv_cache_hook.handle_page_major_kv_layout
     backends_of = kv_cache_hook.attention_backends_of
 
-    def handle_page_major_kv_layout(server_args: Any) -> None:
-        kv_cache_hook.attention_backends_of = lambda cfg: tuple(
+    def backends_as_fa3(cfg: Any) -> tuple:
+        return tuple(
             "fa3" if backend == TORCHTITAN_VARLEN_ATTENTION_BACKEND else backend
             for backend in backends_of(cfg)
         )
-        try:
-            original(server_args)
-        finally:
-            kv_cache_hook.attention_backends_of = backends_of
 
-    kv_cache_hook.handle_page_major_kv_layout = handle_page_major_kv_layout
+    for name in ("handle_page_major_kv_layout", "handle_unified_memory_pool"):
+        original = getattr(kv_cache_hook, name)
+
+        def checked_as_fa3(server_args: Any, original=original) -> None:
+            kv_cache_hook.attention_backends_of = backends_as_fa3
+            try:
+                original(server_args)
+            finally:
+                kv_cache_hook.attention_backends_of = backends_of
+
+        setattr(kv_cache_hook, name, checked_as_fa3)
 
 
 def register_to_sglang(
@@ -330,7 +339,7 @@ def register_to_sglang(
         )
 
         _patch_hybrid_full_attention_v_head_dim()
-        _patch_page_major_attention_backend_allow_list()
+        _patch_attention_backend_allow_lists()
         # SGLang's extra_buffer mamba radix cache strategy keeps overlap scheduling
         # and snapshots each request's state at chunk boundaries mid-prompt, into the
         # track slots the backends fill (TorchTitanLinearAttnBackend).
