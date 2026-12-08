@@ -163,7 +163,7 @@ Locally also matplotlib or graphviz. Gotchas in [references/tools.md](references
 
 ## 5. Reply (local)
 
-- Reply with the PNG path, the alt text and `<!-- pr-image drawn at <PR head sha> -->`. The person posts it:
+- Reply with the PNG path, the alt text and `<!-- pr-image drawn at <40-hex PR head sha> -->` on its own line. The person posts it:
   github.com hosts a PNG dragged into a PR description or comment.
 - Asked again after the PR head moved past the "drawn at" sha: run §4 on the new diff. Passes: reply with the new
   sha. Fails: redraw.

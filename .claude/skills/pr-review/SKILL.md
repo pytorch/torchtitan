@@ -289,7 +289,8 @@ ghstack PRs (Write is disabled there): no image and no line about it.
 1. Find the last review by `claude` (`author.login`) with a line that is exactly
    `<!-- pr-image drawn at <40-hex sha> -->`, outside a code block (a review that
    quotes the marker drew nothing): `gh pr view <N> --json reviews`. If there is
-   none, use such a line in the PR body (an image the author drew with pr-image).
+   none, look for such a line in the raw PR body (an image the author drew with
+   pr-image): `gh pr view <N> --json body`. The prompt's copy drops HTML comments.
 2. None: draw. Found: check that image against the current diff (its alt text, and
    the image sources under that review's Details).
    - Its main claim still holds, even if a name or line number changed: no image and
