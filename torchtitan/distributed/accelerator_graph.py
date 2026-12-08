@@ -224,6 +224,12 @@ def _unsupported_reason() -> str | None:
         if torch.version.hip is not None:
             return "ROCm is not supported"
         return None
+    if utils.device_type == "xpu":
+        # TODO: remove once XCCL raises on oneCCL graph-recording failures.
+        return (
+            "XCCL silently drops oneCCL graph-recording failures "
+            "(https://github.com/intel/torch-xpu-ops/issues/6510)"
+        )        
     try:
         torch.accelerator.Graph()
     except RuntimeError as e:
