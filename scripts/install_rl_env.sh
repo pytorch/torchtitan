@@ -166,7 +166,7 @@ if [[ "$install_sglang" == "1" ]]; then
   # TODO(https://github.com/sgl-project/sglang/issues/48473): the pinned commit
   # plus the output_sink API, from a fork; pin the upstream commit once it lands.
   sglang_repo="https://github.com/acisseJZhong/sglang.git"
-  sglang_commit="e3bd24b53c2759a693bf34891ee6e23174c63f8b"
+  sglang_commit="5cc4b8c797b8c100dfaa02747eaa436814b459dd"
   overrides="$(mktemp)"
   # Keep this environment's PyTorch, Monarch and openai (vLLM needs a newer one
   # than SGLang pins).
