@@ -8,7 +8,7 @@ import unittest
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import call, patch
+from unittest.mock import call, Mock, patch
 
 import spmd_types as spmd
 import torch
@@ -36,7 +36,9 @@ from torchtitan.models.common.linear import (
 )
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
 from torchtitan.models.common.moe import (
+    ExpertBalanceMetrics,
     MoE,
+    register_moe_load_balancing_hook,
     RoundRobinTokenChoiceTopKRouter,
     sharding as moe_sharding,
     TokenChoiceTopKRouter,
@@ -340,8 +342,7 @@ class TestMoE(unittest.TestCase):
                     atol=0,
                 )
 
-    def _build_moe(self):
-        num_experts = 2
+    def _build_moe(self, num_experts: int = 2):
         dim = 4
         top_k = 1
         moe = make_moe_config(
@@ -387,6 +388,145 @@ class TestMoE(unittest.TestCase):
         torch.testing.assert_close(
             moe.router.tokens_per_expert_E,
             training_counts,
+        )
+
+    def test_expert_balance_metrics_sum_counts_of_one_optimizer_step_over_ranks(self):
+        model = nn.Module()
+        model.layers = nn.ModuleDict({"3": nn.Module(), "4": nn.Module()})
+        for block in model.layers.values():
+            block.feed_forward = self._build_moe()
+        moe = model.layers["3"].feed_forward
+        tp_group, loss_group = Mock(), Mock()
+        parallelism_context = SimpleNamespace(
+            ep_enabled=True,
+            tp=2,
+            get_dense_tp_mesh=lambda: SimpleNamespace(get_group=lambda: tp_group),
+            get_optional_mesh=lambda name: SimpleNamespace(
+                get_group=lambda: loss_group
+            ),
+        )
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.0, foreach=True)
+        # Built before the balancing hook is registered: the order is free.
+        expert_balance_metrics = ExpertBalanceMetrics.Config().build(
+            model_parts=[model],
+            optimizers=optimizer,
+            parallelism_context=parallelism_context,
+        )
+        register_moe_load_balancing_hook(optimizer, [model], parallelism_context)
+
+        # Counts of the other ranks, added by the all-reduce over each mesh: by the
+        # balancing hook per layer and by the metrics with the layers concatenated.
+        other_ranks_tokens_LE = {
+            tp_group: torch.tensor([[1.0, 0.0], [4.0, 4.0]]),
+            loss_group: torch.tensor([[0.0, 1.0], [0.0, 8.0]]),
+        }
+        moe.router.tokens_per_expert_E.copy_(torch.tensor([0.0, 30.0]))
+        with patch(
+            "torch.distributed.all_reduce",
+            side_effect=lambda tokens, group, **kwargs: tokens.add_(
+                other_ranks_tokens_LE[group].view_as(tokens)
+            ),
+        ):
+            metrics = expert_balance_metrics.collect()
+            # Layer 3 is [1, 31] globally and layer 4 is [4, 12].
+            self.assertEqual(
+                {name: value.item() for name, value in metrics.items()},
+                {
+                    "expert_balance/layers.3.feed_forward/load_cv": 0.9375,
+                    "expert_balance/layers.3.feed_forward/peak_load_factor": 1.9375,
+                    "expert_balance/layers.3.feed_forward/cold_expert_fraction": 0.5,
+                    "expert_balance/layers.4.feed_forward/load_cv": 0.5,
+                    "expert_balance/layers.4.feed_forward/peak_load_factor": 1.5,
+                    "expert_balance/layers.4.feed_forward/cold_expert_fraction": 0.0,
+                },
+            )
+
+            # The balancing hook still sees the local counts: without them the
+            # experts of layer 3 would be level and the bias would not move.
+            optimizer.step()
+            self.assertEqual(moe.expert_bias_E.sign().tolist(), [1.0, -1.0])
+
+            # The counts were zeroed, so the next step is counted alone.
+            moe.router.tokens_per_expert_E.copy_(torch.tensor([0.0, 8.0]))
+            metrics = expert_balance_metrics.collect()
+            # Layer 3 is [1, 9] globally.
+            self.assertEqual(
+                metrics["expert_balance/layers.3.feed_forward/peak_load_factor"],
+                1.8,
+            )
+
+            # A layer without tokens has no balance, not a perfect one.
+            optimizer.step()
+            for other_rank_tokens_LE in other_ranks_tokens_LE.values():
+                other_rank_tokens_LE.zero_()
+            metrics = expert_balance_metrics.collect()
+        self.assertTrue(torch.stack(list(metrics.values())).isnan().all())
+
+    def test_expert_balance_metrics_report_one_step_without_balancing_hook(self):
+        model = nn.Module()
+        model.layers = nn.ModuleDict({"0": nn.Module()})
+        moe = model.layers["0"].feed_forward = self._build_moe()
+        moe.freeze_expert_bias = True
+        parallelism_context = SimpleNamespace(
+            ep_enabled=False, get_optional_mesh=lambda name: None
+        )
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.0, foreach=True)
+        # Registers no hook for a frozen expert bias.
+        register_moe_load_balancing_hook(optimizer, [model], parallelism_context)
+        expert_balance_metrics = ExpertBalanceMetrics.Config().build(
+            model_parts=[model],
+            optimizers=optimizer,
+            parallelism_context=parallelism_context,
+        )
+
+        moe.router.tokens_per_expert_E.copy_(torch.tensor([3.0, 1.0]))
+        optimizer.step()
+        moe.router.tokens_per_expert_E.add_(torch.tensor([1.0, 1.0]))
+
+        metrics = expert_balance_metrics.collect()
+        self.assertEqual(
+            metrics["expert_balance/layers.0.feed_forward/peak_load_factor"], 1.0
+        )
+
+    def test_expert_balance_metrics_cover_layers_with_different_expert_counts(self):
+        model = nn.Module()
+        model.layers = nn.ModuleDict({"0": nn.Module(), "1": nn.Module()})
+        narrow = model.layers["0"].feed_forward = self._build_moe()
+        wide = model.layers["1"].feed_forward = self._build_moe(num_experts=4)
+        parallelism_context = SimpleNamespace(
+            ep_enabled=False,
+            get_optional_mesh=lambda name: SimpleNamespace(get_group=Mock()),
+        )
+        expert_balance_metrics = ExpertBalanceMetrics.Config().build(
+            model_parts=[model],
+            optimizers=torch.optim.SGD(model.parameters(), lr=0.0, foreach=True),
+            parallelism_context=parallelism_context,
+        )
+
+        narrow.router.tokens_per_expert_E.copy_(torch.tensor([0.0, 2.0]))
+        wide.router.tokens_per_expert_E.copy_(torch.tensor([0.0, 2.0, 2.0, 0.0]))
+        # The other ranks add [1, 1] to the first layer and [0, 0, 0, 4] to the second.
+        with patch(
+            "torch.distributed.all_reduce",
+            side_effect=lambda tokens, **kwargs: tokens.add_(
+                torch.tensor([1.0, 1.0, 0.0, 0.0, 0.0, 4.0])
+            ),
+        ):
+            metrics = expert_balance_metrics.collect()
+
+        # Globally [1, 3] and [0, 2, 2, 4].
+        self.assertEqual(
+            {
+                name.removeprefix("expert_balance/layers."): value.item()
+                for name, value in metrics.items()
+                if not name.endswith("load_cv")
+            },
+            {
+                "0.feed_forward/peak_load_factor": 1.5,
+                "0.feed_forward/cold_expert_fraction": 0.0,
+                "1.feed_forward/peak_load_factor": 2.0,
+                "1.feed_forward/cold_expert_fraction": 0.25,
+            },
         )
 
     def test_padding_is_excluded_from_counts_but_still_dispatched(self):
