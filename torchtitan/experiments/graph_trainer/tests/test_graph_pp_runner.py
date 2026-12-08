@@ -1159,7 +1159,7 @@ class GraphRuntimeTraceTest(unittest.TestCase):
                 loss_fn=loss_fn,
                 trainer_config=trainer_config,
                 parallelism_context=types.SimpleNamespace(),
-                optimizer_update=None,
+                optimizer_step=None,
             )
 
         self.assertIsInstance(stage.graphs, GraphTrainerJointStageGraphs)
@@ -1320,7 +1320,7 @@ class GraphRuntimeTraceTest(unittest.TestCase):
                         trainer_config=cast(Any, trainer_config),
                         loss_fn=mock.Mock(),
                         parallelism_context=mock.Mock(),
-                        optimizer_update=None,
+                        optimizer_step=None,
                     )
                 config = register_mock.call_args.kwargs["config"]
                 self.assertEqual(

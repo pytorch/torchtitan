@@ -3,26 +3,31 @@
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
-"""Optimizer update traced into the SPMD joint train-step graph."""
+"""Optimizer step traced into the SPMD joint train-step graph."""
 
 import torch
 from torch.fx.traceback import annotate
 
 from torchtitan.components.optim import Optim
 from torchtitan.components.optim.utils import init_optim_state
-from torchtitan.experiments.graph_trainer.common_utils import OPTIMIZER_UPDATE_META
+from torchtitan.experiments.graph_trainer.common_utils import OPTIMIZER_STEP_META
 
 
-class TracedOptimizerUpdate:
+class TracedOptimizerStep:
     """Trace ``Optim``'s update into the GraphTrainer train-step graph.
+
+    ``Optim._update`` clips gradients, checks that the loss and gradient norm
+    are finite, and calls ``optimizer.step()``, so all three are traced.
 
     ``minimal_fx_tracer`` swaps the traced parameters and state into every
     optimizer, so ``Optim._update`` traces into graph ops on those inputs.
     ``Optim.parameters`` still holds the live parameters, so it points at the
     traced ones while the update is traced.
 
-    The update's ops are annotated with ``OPTIMIZER_UPDATE_META`` so dead-code
-    elimination keeps its non-finite step assert.
+    The finite check is a ``torch._assert_async``, which GraphTrainer's
+    dead-code elimination removes by default. The update's ops are annotated
+    with ``OPTIMIZER_STEP_META`` so that pass keeps it, and a non-finite step
+    still stops training before the parameters change.
 
     The learning rate scheduler and EMA stay eager in ``Optim.step``.
     Capturable optimizers keep ``lr`` as a device tensor that the scheduler
@@ -42,7 +47,7 @@ class TracedOptimizerUpdate:
         ]
         if hooked:
             raise ValueError(
-                "Tracing the optimizer update does not support optimizer step "
+                "Tracing the optimizer step does not support optimizer step "
                 f"hooks (registered on: {hooked}), e.g. MoE "
                 "load balancing, qk_clip, or bf16 moments."
             )
@@ -66,7 +71,7 @@ class TracedOptimizerUpdate:
         live_parameters = self.optim.parameters
         self.optim.parameters = parameters
         try:
-            with annotate({OPTIMIZER_UPDATE_META: True}):
+            with annotate({OPTIMIZER_STEP_META: True}):
                 return self.optim._update(loss)
         finally:
             self.optim.parameters = live_parameters

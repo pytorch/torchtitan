@@ -240,7 +240,7 @@ class TestGraphGradientAccumulation(unittest.TestCase):
             device=engine.device,
             loss_fn=engine.loss_fn,
             trainer_config=engine.config,
-            optimizer_update=None,
+            optimizer_step=None,
         )
 
     def test_aot_fx_runs_multi_microbatch_group_through_graph_runtime(self):
@@ -1332,12 +1332,12 @@ class TestReparametrizeOptimizer(unittest.TestCase):
             self.assertTrue(torch.equal(ep, tp))
 
 
-class TestTracedOptimizerUpdate(unittest.TestCase):
-    def test_dead_code_elimination_keeps_optimizer_update_assert(self):
+class TestTracedOptimizerStep(unittest.TestCase):
+    def test_dead_code_elimination_keeps_optimizer_step_assert(self):
         from torch.fx.traceback import annotate
 
         from torchtitan.experiments.graph_trainer.common_utils import (
-            OPTIMIZER_UPDATE_META,
+            OPTIMIZER_STEP_META,
         )
         from torchtitan.experiments.graph_trainer.remove_noop_passes import (
             eliminate_dead_code_pass,
@@ -1345,7 +1345,7 @@ class TestTracedOptimizerUpdate(unittest.TestCase):
 
         def fn(x):
             torch._assert_async(torch.isfinite(x).all(), "runtime guard")
-            with annotate({OPTIMIZER_UPDATE_META: True}):
+            with annotate({OPTIMIZER_STEP_META: True}):
                 torch._assert_async(torch.isfinite(x).all(), "optimizer guard")
             return x * 2
 
@@ -1365,7 +1365,7 @@ class TestTracedOptimizerUpdate(unittest.TestCase):
 
         events = []
         engine = object.__new__(GraphTrainingEngine)
-        engine._optimizer_update = MagicMock()
+        engine._optimizer_step = MagicMock()
         engine.checkpointer = MagicMock()
         engine.checkpointer.maybe_wait_for_staging.side_effect = lambda: events.append(
             "wait"

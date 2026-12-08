@@ -51,7 +51,7 @@ from torchtitan.experiments.graph_trainer.precompile import (
 from torchtitan.experiments.graph_trainer.registry import PASS_PIPELINE_REGISTRY
 from torchtitan.experiments.graph_trainer.storage import DiskStorageAdapter
 from torchtitan.experiments.graph_trainer.traced_optimizer import (
-    TracedOptimizerUpdate,
+    TracedOptimizerStep,
 )
 
 
@@ -62,7 +62,7 @@ if TYPE_CHECKING:
 def make_fwd_bwd_step(
     model,
     loss_fn,
-    optimizer_update: TracedOptimizerUpdate | None = None,
+    optimizer_step: TracedOptimizerStep | None = None,
 ):
     """Return a function that computes loss and explicit parameter gradients.
 
@@ -70,8 +70,8 @@ def make_fwd_bwd_step(
         ``(inputs, labels, global_loss_token_counts, extra_kwargs)``
         ``-> (loss, *parameter_gradients)``
 
-    With ``optimizer_update``, the gradients are assigned to the parameters and
-    consumed by the optimizer update inside the step instead:
+    With ``optimizer_step``, the gradients are assigned to the parameters and
+    consumed by the optimizer step inside the step instead:
         ``(inputs, labels, global_loss_token_counts, extra_kwargs)``
         ``-> (loss, grad_norm)``
 
@@ -98,14 +98,14 @@ def make_fwd_bwd_step(
             if parameter.requires_grad
         ]
         grads = compute_parameter_gradients(loss, named_params)
-        if optimizer_update is None:
+        if optimizer_step is None:
             return [loss, *grads]
         parameters: dict[int, torch.Tensor] = {}
         for (_, parameter), grad in zip(named_params, grads, strict=True):
             if id(parameter) not in parameters:
                 parameter.grad = grad
                 parameters[id(parameter)] = parameter
-        grad_norm = optimizer_update(loss, list(parameters.values()))
+        grad_norm = optimizer_step(loss, list(parameters.values()))
         return [loss, grad_norm]
 
     return fwd_bwd_step
@@ -119,7 +119,7 @@ class GraphTrainerJointStageGraphs(JointStageGraphs):
     module: nn.Module
     num_param_grads: int
     runtime_meshes: list[DeviceMesh] | None = None
-    optimizer_update: TracedOptimizerUpdate | None = None
+    optimizer_step: TracedOptimizerStep | None = None
     _run: Callable[..., Any] = dataclasses.field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -127,8 +127,8 @@ class GraphTrainerJointStageGraphs(JointStageGraphs):
             self.traced,
             module=self.module,
             optimizers=(
-                self.optimizer_update.optimizers
-                if self.optimizer_update is not None
+                self.optimizer_step.optimizers
+                if self.optimizer_step is not None
                 else ()
             ),
             precompile_meshes=self.runtime_meshes,
@@ -177,9 +177,9 @@ class GraphTrainerJointStageGraphs(JointStageGraphs):
             global_loss_token_counts,
             kwargs,
         )
-        if self.optimizer_update is not None:
+        if self.optimizer_step is not None:
             loss, grad_norm = outputs
-            self.optimizer_update.record_grad_norm(grad_norm)
+            self.optimizer_step.record_grad_norm(grad_norm)
             return loss, [None] * self.num_param_grads
         if len(outputs) != self.num_param_grads + 1:
             raise ValueError(
@@ -229,7 +229,7 @@ def _trace_joint_stage_graph(
     loss_fn: Callable,
     compile_config: GraphTrainerCompileConfig,
     parallelism_context: ParallelismContext,
-    optimizer_update: TracedOptimizerUpdate | None,
+    optimizer_step: TracedOptimizerStep | None,
 ) -> tuple[TracedResult, list[DeviceMesh] | None]:
     """Trace or load the joint forward/backward graph for either SPMD path."""
     runtime_meshes: list[DeviceMesh] | None = None
@@ -263,15 +263,15 @@ def _trace_joint_stage_graph(
     full_forward_backward_step: Callable[..., Any] = make_fwd_bwd_step(
         stage.submod,
         loss_fn,
-        optimizer_update,
+        optimizer_step,
     )
-    if optimizer_update is not None:
-        optimizer_update.initialize_state()
+    if optimizer_step is not None:
+        optimizer_step.initialize_state()
     traced = minimal_fx_tracer(
         full_forward_backward_step,
         module=stage.submod,
         optimizers=(
-            optimizer_update.optimizers if optimizer_update is not None else ()
+            optimizer_step.optimizers if optimizer_step is not None else ()
         ),
     )(*runtime_args)
     return traced, runtime_meshes
@@ -285,7 +285,7 @@ def _bind_direct_joint_stage_graph(
     parallelism_context: ParallelismContext,
     num_param_grads: int,
     runtime_meshes: list[DeviceMesh] | None,
-    optimizer_update: TracedOptimizerUpdate | None,
+    optimizer_step: TracedOptimizerStep | None,
 ) -> None:
     """Apply passes and bind the SPMD without gradient accumulation executor."""
     passes: list[Callable] = construct_joint_train_step_passes(
@@ -305,7 +305,7 @@ def _bind_direct_joint_stage_graph(
         module=stage.submod,
         num_param_grads=num_param_grads,
         runtime_meshes=runtime_meshes,
-        optimizer_update=optimizer_update,
+        optimizer_step=optimizer_step,
     )
 
 
@@ -319,7 +319,7 @@ def _trace_spmd_stage_graph(
     loss_fn: Callable,
     compile_config: GraphTrainerCompileConfig,
     parallelism_context: ParallelismContext,
-    optimizer_update: TracedOptimizerUpdate | None,
+    optimizer_step: TracedOptimizerStep | None,
 ) -> tuple[TracedResult, list[DeviceMesh] | None, int]:
     """Trace the joint graph for either SPMD path.
 
@@ -347,7 +347,7 @@ def _trace_spmd_stage_graph(
         loss_fn=loss_fn,
         compile_config=compile_config,
         parallelism_context=parallelism_context,
-        optimizer_update=optimizer_update,
+        optimizer_step=optimizer_step,
     )
     num_param_grads: int = sum(
         parameter.requires_grad
@@ -366,7 +366,7 @@ def _build_fwd_bwd_graphs(
     loss_fn: Callable,
     trainer_config: "GraphTrainer.Config",
     parallelism_context: ParallelismContext,
-    optimizer_update: TracedOptimizerUpdate | None,
+    optimizer_step: TracedOptimizerStep | None,
 ) -> None:
     """Build the SPMD without gradient accumulation graph executor."""
     traced, runtime_meshes, num_param_grads = _trace_spmd_stage_graph(
@@ -378,7 +378,7 @@ def _build_fwd_bwd_graphs(
         loss_fn=loss_fn,
         compile_config=trainer_config.compile,
         parallelism_context=parallelism_context,
-        optimizer_update=optimizer_update,
+        optimizer_step=optimizer_step,
     )
     _bind_direct_joint_stage_graph(
         stage,
@@ -387,5 +387,5 @@ def _build_fwd_bwd_graphs(
         parallelism_context=parallelism_context,
         num_param_grads=num_param_grads,
         runtime_meshes=runtime_meshes,
-        optimizer_update=optimizer_update,
+        optimizer_step=optimizer_step,
     )
