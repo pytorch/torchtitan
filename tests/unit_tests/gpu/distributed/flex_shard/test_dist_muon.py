@@ -48,6 +48,7 @@ from torchtitan.distributed.flex_shard.dist_muon import (
     DistMuon,
 )
 from torchtitan.distributed.parallelism_context import ParallelismContext
+from torchtitan.distributed.process_group_options import NCCLProcessGroupOptions
 
 
 def _flat_mesh(mesh: DeviceMesh) -> DeviceMesh:
@@ -104,7 +105,9 @@ class TestDistMuon(DTensorTestBase):
                 )
             },
             bucket_configs=[BucketConfig(patterns=("matrix",))],
-            max_nccl_ctas_for_comms=8,
+            redistribution_process_group_options=NCCLProcessGroupOptions(
+                max_ctas=8, split_share=False
+            ),
         ).build(
             params=[{"params": [parameter], "param_names": ["matrix"]}],
             parallelism_context=parallelism_context,

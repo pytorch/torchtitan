@@ -35,6 +35,7 @@ from torchtitan.distributed.flex_shard import (
     Owned,
 )
 from torchtitan.distributed.parallelism_context import MeshAxisName
+from torchtitan.distributed.process_group_options import NCCLProcessGroupOptions
 from torchtitan.models.common.attention.kda import KDA
 from torchtitan.models.common.config_utils import decoder_vocab_size
 from torchtitan.models.common.dist_moe import DistMoeRuntime
@@ -254,7 +255,9 @@ def dist_muon_optimizer(
                 # FSDP. At 64 ranks and ~12 MiB per peer/channel, the 32-to-8
                 # channel connection-state estimate falls from ~23.6 to ~5.9 GiB
                 # per rank; revisit the cap if redistribution is bandwidth-bound.
-                max_nccl_ctas_for_comms=8,
+                redistribution_process_group_options=NCCLProcessGroupOptions(
+                    max_ctas=8, split_share=False
+                ),
             ),
             # The remaining parameters are embeddings, norms, biases, the LM
             # head, the KDA scalars/convolutions, and the vision tower.
