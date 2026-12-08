@@ -130,12 +130,15 @@ side:        +-----------------------> shared experts --------------------+
 ```
 
 The host launches the shared experts after the routed experts, as before.
-With a dispatcher that syncs with the CPU (all-to-all, DeepEP training), the
-host returns from the routed experts while the GPU still runs the dispatch
-communication, so the shared GEMMs overlap the dispatch and combine all-to-all.
-Without that sync (`LocalTokenDispatcher`), they overlap routed compute, which
-usually gains little. Loss and gradients are bitwise identical with and without
-the option. It is eager only, and both branches' activations can be live at once.
+With a dispatcher that syncs with the CPU (all-to-all, DeepEP training,
+blocking HybridEP), the host returns from the routed experts while the GPU
+still runs the dispatch communication, so the shared GEMMs overlap the dispatch
+and combine all-to-all. Without that sync (`LocalTokenDispatcher`, non-blocking
+HybridEP, Dist-MoE) or under accelerator graph capture, the shared GEMMs can
+start at MoE entry and compete with the routed work for SMs; measure before
+enabling. Loss and gradients are bitwise identical with and without the option.
+It is not supported under `torch.compile`, and both branches' activations can
+be live at once.
 
 Enable it per MoE in a recipe:
 

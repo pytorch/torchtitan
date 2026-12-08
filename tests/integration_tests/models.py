@@ -163,13 +163,6 @@ def deepseek_v3_debugmodel_fsdp8_ep8() -> Trainer.Config:
     )
 
 
-def deepseek_v3_debugmodel_fsdp8_ep8_overlap_shared_experts() -> Trainer.Config:
-    config = deepseek_v3_debugmodel_fsdp8_ep8()
-    for _, moe_config, _, _ in config.model.traverse(MoE.Config):
-        moe_config.overlap_shared_experts = moe_config.shared_experts is not None
-    return config
-
-
 def deepseek_v3_debugmodel_fsdp2_tp2_cp2_ep8() -> Trainer.Config:
     config = deepseek_v3_debugmodel(
         attn_backend="flex",
@@ -206,6 +199,9 @@ def deepseek_v3_debugmodel_fsdp2_cp2_pp2_ep4() -> Trainer.Config:
     config.parallelism.data_parallel_shard_degree = 2
     config.parallelism.context_parallel_degree = 2
     config.training.disable_accelerator_graphs = True
+    # Overlap keeps numerics bitwise; the golden was generated without it.
+    for _, moe_config, _, _ in config.model.traverse(MoE.Config):
+        moe_config.overlap_shared_experts = moe_config.shared_experts is not None
     return apply_transforms(
         config,
         [
@@ -684,16 +680,6 @@ def build_model_tests_list() -> list[IntegrationTestDefinition]:
             test_descr="DeepSeek V3 FSDP+EP",
             test_name="deepseek_v3_fsdp+ep",
             ngpu=8,
-            golden_numerics_path=(
-                "tests/assets/losses/{execution_mode}/{gpu_arch}/deepseek_v3.txt"
-            ),
-        ),
-        IntegrationTestDefinition(
-            configs=[deepseek_v3_debugmodel_fsdp8_ep8_overlap_shared_experts],
-            test_descr="DeepSeek V3 FSDP+EP with shared-expert overlap",
-            test_name="deepseek_v3_fsdp+ep+overlap_shared_experts",
-            ngpu=8,
-            # Overlap must not change numerics: same golden as deepseek_v3_fsdp+ep.
             golden_numerics_path=(
                 "tests/assets/losses/{execution_mode}/{gpu_arch}/deepseek_v3.txt"
             ),

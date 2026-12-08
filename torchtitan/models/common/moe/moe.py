@@ -804,8 +804,8 @@ class MoE(FeedForward):
         shared_experts: DenseFeedForward.Config | None = None
         overlap_shared_experts: bool = False
         """Run the shared experts on a side stream so they overlap the routed
-        experts. Eager only. The two branches' activations can be live at once,
-        so peak memory can grow."""
+        experts. Not supported under torch.compile. The two branches'
+        activations can be live at once, so peak memory can grow."""
 
         def __post_init__(self) -> None:
             if self.overlap_shared_experts and self.shared_experts is None:
@@ -933,7 +933,10 @@ class MoE(FeedForward):
         side_stream.wait_event(input_ready)
         _record_stream(x_TD, side_stream)
         with side_stream:
-            shared_TD = self.shared_experts(x_TD)
+            # The view puts x_TD's backward node on the side stream, after the
+            # shared weights' AccumulateGrad, so the event the current stream
+            # waits on in backward also covers their gradient accumulation.
+            shared_TD = self.shared_experts(x_TD.view_as(x_TD))
         current_stream.wait_stream(side_stream)
         _record_stream(shared_TD, current_stream)
         return shared_TD
@@ -943,7 +946,7 @@ class MoE(FeedForward):
         routed_out_TD: torch.Tensor,
         x_TD: torch.Tensor,
         *,
-        shared_input_ready: torch.Event | None = None,
+        shared_input_ready: torch.Event | None,
     ) -> torch.Tensor:
         """Add the shared experts' output of ``x_TD`` to the routed output and
         materialize the MoE output across TP.
