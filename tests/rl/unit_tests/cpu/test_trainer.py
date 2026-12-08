@@ -18,8 +18,8 @@ from torchtitan.config.transform import LoRATransform
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
-from torchtitan.rl.trainer.batcher import TrainingMicrobatch
 from torchtitan.rl.trainer.trainer import MirroredState, Trainer
+from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
 from torchtitan.rl.transport.rdma_microbatch import (
     RDMAMicrobatch,
     RDMAMicrobatchPrefetcher,
@@ -571,7 +571,7 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             patch("torchtitan.rl.trainer.trainer.time.perf_counter", return_value=2.0),
             patch(
                 "torchtitan.rl.trainer.trainer.collect_aux_loss_metrics",
-                return_value={"aux_loss/mean": 0.5},
+                return_value={"aux_loss/mean": torch.tensor(0.5)},
             ),
             patch(
                 "torchtitan.rl.trainer.trainer.compute_training_performance_metrics",
