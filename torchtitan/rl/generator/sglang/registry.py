@@ -161,9 +161,8 @@ def _patch_attention_backend_allow_lists() -> None:
       FlashAttention backend builds; SGLang otherwise falls back to eager prefill.
 
     TODO(https://github.com/sgl-project/sglang/pull/49681): register the backend
-    with ``page_major_kv_layout=True`` once the pinned SGLang has that PR.
-    TODO(https://github.com/sgl-project/sglang/blob/851642ade7d02002cf6c73a43a22987ba7511a4b/python/sglang/srt/arg_groups/kv_cache_hook.py#L656-L671):
-    SGLang allows full prefill graphs on unified memory for fa3/fa4 by name.
+    with ``page_major_kv_layout=True, full_prefill_cuda_graph=True`` and drop this
+    patch once the pinned SGLang has that PR.
     """
     from sglang.srt.arg_groups import kv_cache_hook
 
