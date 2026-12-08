@@ -1239,9 +1239,7 @@ def rl_grpo_qwen3_8_flash_next_debug() -> Controller.Config:
     config = rl_grpo_qwen3_moe_debug_varlen()
     config.trainer.parallelism = ParallelismConfig(data_parallel_shard_degree=2)
     config.generator.parallelism = InferenceParallelismConfig(
-        tensor_parallel_degree=2,
-        expert_parallel_degree=2,
-        enable_sequence_parallel=True,
+        tensor_parallel_degree=2, expert_parallel_degree=2
     )
     config.trainer.model, config.generator.model = build_rl_model_configs(
         build_flash_next_model_config,

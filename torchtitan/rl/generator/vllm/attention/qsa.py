@@ -25,6 +25,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
     FullAttentionSpec,
+    KVCacheSpec,
     MLAAttentionSpec,
 )
 
@@ -117,7 +118,9 @@ class QSAPagedBackend(AttentionBackend):
         return QSAPagedMetadataBuilder
 
     @staticmethod
-    def get_supported_kernel_block_sizes():
+    def get_supported_kernel_block_sizes(
+        kv_cache_spec: KVCacheSpec | None = None,
+    ) -> list[int | MultipleOf]:
         return [MultipleOf(16)]
 
 

@@ -40,6 +40,16 @@ flash_attn="auto"
 install_nvcc=0
 install_sglang=0
 constraints=(--constraint requirements.txt)
+# nvidia-cuda-nvcc 13.5.79 adds an nvcc console script to the venv's bin/, which
+# the activated venv puts ahead of the CUDA toolkit's nvcc. FlashInfer's JIT then
+# compiles with nvcc 13.5 against the CUDA 13.2 headers ("CUDA compiler and CUDA
+# toolkit headers are incompatible"), and SGLang's JIT takes the venv as its CUDA
+# home and fails to link -lcudart.
+# TODO: lift the cap once FlashInfer and SGLang JIT work with the pip nvcc.
+nvcc_constraint="$(mktemp)"
+trap 'rm -f "$nvcc_constraint"' EXIT
+echo "nvidia-cuda-nvcc<13.5.79" > "$nvcc_constraint"
+constraints+=(--constraint "$nvcc_constraint")
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -61,7 +71,8 @@ cd "$(dirname "$0")/.."
 set -x
 
 if [[ "$skip_base" == "0" ]]; then
-  uv pip install -r requirements.txt -r torchtitan/rl/requirements.txt
+  uv pip install -r requirements.txt -r torchtitan/rl/requirements.txt \
+    --constraint "$nvcc_constraint"
 fi
 
 # torchvision nightlies use torch's stable ABI and need only torch>=2.14, so
@@ -130,12 +141,12 @@ fi
 IFS=, read -r -a flash_attn_versions <<< "$flash_attn"
 for version in "${flash_attn_versions[@]}"; do
   case "$version" in
-    4) uv pip install "flash-attn-4[cu13]>=4.0.0b38" ;;
+    4) uv pip install "flash-attn-4[cu13]>=4.0.0b38" --constraint "$nvcc_constraint" ;;
     # FA3 ships one CUDA 13.0 wheel on the torch stable ABI; every CUDA 13
     # PyTorch index, including the nightly one used above, serves it.
     3) uv pip install flash-attn-3 \
          --extra-index-url "https://download.pytorch.org/whl/nightly/${cuda}" \
-         --index-strategy unsafe-best-match ;;
+         --index-strategy unsafe-best-match --constraint "$nvcc_constraint" ;;
     none) ;;
     *) echo "Unknown --flash-attn value: $version" >&2; exit 1 ;;
   esac
@@ -146,7 +157,7 @@ done
 uv pip uninstall tilelang || true
 
 if [[ "$install_nvcc" == "1" ]]; then
-  uv pip install nvidia-cuda-nvcc
+  uv pip install nvidia-cuda-nvcc --constraint "$nvcc_constraint"
 fi
 
 if [[ "$install_sglang" == "1" ]]; then
@@ -164,6 +175,6 @@ if [[ "$install_sglang" == "1" ]]; then
   # to its Python implementation.
   SGLANG_BUILD_RUST_EXTS=none uv pip install \
     "sglang @ git+https://github.com/sgl-project/sglang.git@${sglang_commit}#subdirectory=python" \
-    --override "$overrides" --prerelease allow
+    --override "$overrides" --constraint "$nvcc_constraint" --prerelease allow
   rm "$overrides"
 fi
