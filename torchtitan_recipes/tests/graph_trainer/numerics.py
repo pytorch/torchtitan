@@ -9,9 +9,7 @@
 from typing import Literal
 
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.experiments.graph_trainer.common_utils import (
-    disable_inplace_wgrad_accum,
-)
+from torchtitan.graph_trainer.common_utils import disable_inplace_wgrad_accum
 
 from torchtitan_recipes.tests.graph_trainer.b200 import (
     graph_trainer_deepseek_v3_debugmodel_dist_moe_bf16_fsdp2_ep2,

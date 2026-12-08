@@ -12,16 +12,14 @@ from torchtitan.config.transform import (
     MXFP8GroupedLinearTransform,
     TokenDispatcherTransform,
 )
-from torchtitan.experiments.graph_trainer.configs import (
+from torchtitan.graph_trainer.configs import (
     GraphTrainerCompileConfig,
     to_graph_trainer_config,
 )
 
-from torchtitan.experiments.graph_trainer.deepseek_v3 import build_model_config
-from torchtitan.experiments.graph_trainer.deepseek_v3.model import (
-    GraphTrainerDeepSeekV3Model,
-)
-from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
+from torchtitan.graph_trainer.deepseek_v3 import build_model_config
+from torchtitan.graph_trainer.deepseek_v3.model import GraphTrainerDeepSeekV3Model
+from torchtitan.graph_trainer.trainer import GraphTrainer
 from torchtitan.models.common.config_utils import DEFAULT_DEBUG_MODEL_SEQ_LEN
 from torchtitan.models.common.moe.token_dispatcher import HybridEPTokenDispatcher
 

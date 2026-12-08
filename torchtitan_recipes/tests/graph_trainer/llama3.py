@@ -9,16 +9,16 @@
 from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.config.transform import apply_transforms
 from torchtitan.distributed.context_parallel import HeadTailCPLoadBalancer
-from torchtitan.experiments.graph_trainer.configs import (
+from torchtitan.graph_trainer.configs import (
     GraphTrainerCompileConfig,
     to_graph_trainer_config,
 )
-from torchtitan.experiments.graph_trainer.llama3 import (
+from torchtitan.graph_trainer.llama3 import (
     build_model_config as build_graph_llama3_model_config,
 )
 
-from torchtitan.experiments.graph_trainer.llama3.model import GraphTrainerLlama3Model
-from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
+from torchtitan.graph_trainer.llama3.model import GraphTrainerLlama3Model
+from torchtitan.graph_trainer.trainer import GraphTrainer
 from torchtitan.models.common.config_utils import (
     decoder_vocab_size,
     DEFAULT_DEBUG_MODEL_SEQ_LEN,

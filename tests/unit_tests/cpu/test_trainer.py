@@ -27,7 +27,7 @@ from torchtitan.components.data.types import (
 )
 from torchtitan.components.optim import GradientClipper, Optim
 from torchtitan.distributed.accelerator_graph import wrap_with_accelerator_graph
-from torchtitan.experiments.graph_trainer.trainer import GraphTrainingEngine
+from torchtitan.graph_trainer.trainer import GraphTrainingEngine
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.observability.kernel_spans import KernelSpanRecorder
 from torchtitan.observability.metrics import compute_training_performance_metrics

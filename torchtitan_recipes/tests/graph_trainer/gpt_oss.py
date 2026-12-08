@@ -7,12 +7,12 @@
 """GPT-OSS GraphTrainer configurations used by tests."""
 
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.experiments.graph_trainer.configs import (
+from torchtitan.graph_trainer.configs import (
     GraphTrainerCompileConfig,
     to_graph_trainer_config,
 )
-from torchtitan.experiments.graph_trainer.gpt_oss.model import GraphTrainerGptOssModel
-from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
+from torchtitan.graph_trainer.gpt_oss.model import GraphTrainerGptOssModel
+from torchtitan.graph_trainer.trainer import GraphTrainer
 
 from torchtitan_recipes.tests.models.gpt_oss import (
     gpt_oss_debugmodel,

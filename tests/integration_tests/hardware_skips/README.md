@@ -61,10 +61,10 @@ def register_skips() -> None:
 ### 2. Explicit call
 
 Call `register_hardware_skips` explicitly with the TOML file you maintain. An
-in-repo example is `torchtitan/experiments/graph_trainer/tests/integration_tests.py`:
+in-repo example is `tests/graph_trainer/integration_tests.py`:
 
 ```python
-# torchtitan/experiments/graph_trainer/tests/integration_tests.py
+# tests/graph_trainer/integration_tests.py
 register_hardware_skips(
     Path(__file__).parent / "hardware_skips" / "skipped_tests.toml"
 )

@@ -21,10 +21,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 from torch.utils._pytree import tree_map
 
 from torchtitan.distributed.spmd_types import set_current_spmd_mesh
-from torchtitan.experiments.graph_trainer.make_fx_tracer import (
-    minimal_fx_tracer,
-    run_traced,
-)
+from torchtitan.graph_trainer.make_fx_tracer import minimal_fx_tracer, run_traced
 from torchtitan.models.common.attention import (
     create_varlen_metadata_for_document,
     SlidingWindowVarlenInnerAttention,

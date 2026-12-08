@@ -20,7 +20,7 @@ DeepEP and HybridEP require EP>1. TorchTitan does not expose a separate DeepEP
 v1 or direct NCCL EP dispatcher.
 
 HybridEP is developed by NVIDIA with CUDA graph support and has TorchTitan
-[graph-trainer](../../../experiments/graph_trainer/README.md) recipes and
+[graph-trainer](../../../graph_trainer/README.md) recipes and
 integration tests. DeepEP's graph-trainer compatibility has not been validated
 here; its current training adapter's CPU sync prevents CUDA graph capture.
 

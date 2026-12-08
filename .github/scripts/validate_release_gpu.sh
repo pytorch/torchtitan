@@ -139,7 +139,7 @@ VALIDATION_ROOT="${RUNNER_TEMP}/validate-release-gpu"
 mkdir -p \
   "${ARTIFACTS}" \
   "${VALIDATION_ROOT}/scripts" \
-  "${VALIDATION_ROOT}/torchtitan/experiments/graph_trainer" \
+  "${VALIDATION_ROOT}/torchtitan/graph_trainer" \
   "${VALIDATION_ROOT}/torchtitan/models/flux/inference"
 
 # Copy test support files without copying TorchTitan Python packages. Training
@@ -157,8 +157,8 @@ cp \
   "${REPO_ROOT}/torchtitan/models/flux/inference/prompts.txt" \
   "${VALIDATION_ROOT}/torchtitan/models/flux/inference/prompts.txt"
 cp \
-  "${REPO_ROOT}/torchtitan/experiments/graph_trainer/run_train_precompile.sh" \
-  "${VALIDATION_ROOT}/torchtitan/experiments/graph_trainer/run_train_precompile.sh"
+  "${REPO_ROOT}/torchtitan/graph_trainer/run_train_precompile.sh" \
+  "${VALIDATION_ROOT}/torchtitan/graph_trainer/run_train_precompile.sh"
 
 # Installed test recipes resolve repository-local assets relative to
 # site-packages. Link that location to the staged source-test assets.
@@ -336,9 +336,9 @@ run_transformers_modeling_backend_tests() {
 }
 
 run_graph_trainer_tests() {
-  local tests_root="${TORCHTITAN_PACKAGE_ROOT}/experiments/graph_trainer/tests"
+  local tests_root="tests/graph_trainer"
 
-  python -m torchtitan.experiments.graph_trainer.tests.integration_tests \
+  python -m tests.graph_trainer.integration_tests \
     --test_suite graph_trainer_default \
     --gpu_arch_type cuda \
     "${ARTIFACTS}/graph_trainer" \
@@ -350,7 +350,7 @@ run_graph_trainer_tests() {
   python -m pytest "${tests_root}/test_profiler.py" -v
   python -m pytest "${tests_root}/test_trace_module.py" -v
   python -m pytest "${tests_root}/test_precompile.py" -v
-  python -m torchtitan.experiments.graph_trainer.tests.run_precompile_tests \
+  python -m tests.graph_trainer.run_precompile_tests \
     "${ARTIFACTS}/graph_trainer_precompile" \
     --ngpu 8 \
     --test_name aot_fx_trace_llama3_precompile_fsdp_tp
@@ -424,20 +424,20 @@ run_h100_tests() {
 }
 
 run_graph_trainer_h100_tests() {
-  local tests_root="${TORCHTITAN_PACKAGE_ROOT}/experiments/graph_trainer/tests"
+  local tests_root="tests/graph_trainer"
 
   python -m pip install flash-attn-3 \
     --extra-index-url "${PYTORCH_INDEX_URL}"
 
   install_hybrid_ep
-  python -m torchtitan.experiments.graph_trainer.tests.integration_tests \
+  python -m tests.graph_trainer.integration_tests \
     --test_suite graph_trainer_h100 \
     --gpu_arch_type cuda \
     "${ARTIFACTS}/graph_trainer_h100" \
     --ngpu 8
   python -m pytest "${tests_root}/test_numerics.py::TestGraphTrainerNumerics" \
     -v -k moe
-  python -m torchtitan.experiments.graph_trainer.tests.run_precompile_tests \
+  python -m tests.graph_trainer.run_precompile_tests \
     "${ARTIFACTS}/graph_trainer_h100_precompile" \
     --ngpu 8 \
     --test_name aot_fx_trace_deepseek_v3_precompile_fsdp_tp_ep
