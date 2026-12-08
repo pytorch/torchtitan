@@ -278,8 +278,6 @@ def test_optim_step_keeps_eager_state_outside_update(
         del device_module.is_initialized
     else:
         device_module.is_initialized.return_value = device_initialized
-    device_module.synchronize.side_effect = lambda: events.append("synchronize")
-    device_module.empty_cache.side_effect = lambda: events.append("empty_cache")
 
     with (
         patch(
@@ -287,6 +285,14 @@ def test_optim_step_keeps_eager_state_outside_update(
             return_value=True,
         ),
         patch("torchtitan.components.optim.optim.device_module", device_module),
+        patch(
+            "torchtitan.components.optim.optim.torch.accelerator.synchronize",
+            side_effect=lambda: events.append("synchronize"),
+        ),
+        patch(
+            "torchtitan.components.optim.optim.torch.accelerator.empty_cache",
+            side_effect=lambda: events.append("empty_cache"),
+        ),
         patch("torchtitan.components.optim.optim.device_type", patched_device_type),
     ):
         grad_norm = optim.step(torch.tensor(1.0), current_step=3)

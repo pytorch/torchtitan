@@ -28,7 +28,7 @@ from torch.distributed.tensor import DTensor
 
 from torchtitan.config import CommConfig, DebugConfig
 from torchtitan.distributed.parallelism_context import DistributedTopology
-from torchtitan.tools.utils import device_module, device_type, get_local_device
+from torchtitan.tools.utils import device_type, get_local_device
 
 logger = logging.getLogger(__name__)
 
@@ -604,8 +604,8 @@ def set_pg_timeouts(
     # otherwise, some ranks may issue collectives with the new/shorter timeout and
     # those may time out, before other ranks have finished with initialization done
     # under the old/slow timeout.
-    torch.distributed.barrier(device_ids=[device_module.current_device()])
-    device_module.synchronize()
+    torch.distributed.barrier(device_ids=[torch.accelerator.current_device_index()])
+    torch.accelerator.synchronize()
 
     # None represents the 'default' PG, not part of the mesh
     groups: list[torch.distributed.ProcessGroup | None] = [
