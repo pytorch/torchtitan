@@ -17,7 +17,9 @@ the template:
    GPUs), and an integration entry in ``tests/integration_tests/h100.py`` runs a
    real training step end to end; see ``dist_gemm`` there.
 
-The CUDA-guarded numerics classes need 2 GPUs, so they carry the ``multi_gpu`` marker.
+The CUDA-guarded numerics classes need 2 GPUs with P2P access (symmetric memory), so
+they carry the ``multi_gpu`` marker and skip without P2P. CI's A10G runners have none,
+so the B200 job (``integration_test_b200.yaml``) runs this file.
 """
 
 import unittest

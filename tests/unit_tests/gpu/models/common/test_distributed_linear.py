@@ -40,7 +40,8 @@ from torchtitan.models.common.linear.async_linear import (
 @unittest.skipUnless(
     torch.cuda.device_count() >= 2, "symmetric memory requires two CUDA devices"
 )
-# Symmetric memory maps the peer GPU's memory, so it needs CUDA P2P access.
+# Symmetric memory maps the peer GPU's memory, so it needs CUDA P2P access. CI's A10G
+# runners have none, so the B200 job (integration_test_b200.yaml) runs this file.
 @requires_cuda_p2p_access()
 class TestDistLinearPrimitives(DTensorTestBase):
     """Forward and backward parity against an unsharded reference."""
