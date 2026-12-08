@@ -41,8 +41,7 @@ backpropagates through the attention lse. With the default `varlen` backend
 only FA4 (SM100) supports that backward, and other hardware raises a
 `ValueError`; use the flex recipes (`attn_backend="flex"`) there.
 
-Those jobs use Interleaved1F1B. FlexInnerAttention zero-bubble / split-backward PP
-tests are disabled in `tests/integration_tests/features.py` because
-FlexInnerAttention `BlockMask` is not a Tensor (`stage_backward_input` calls
-`requires_grad` on every stage input). Full-backward schedules
-(1F1B / GPipe / Interleaved1F1B) are unaffected.
+Those jobs use Interleaved1F1B. The registered gpt-oss PP job
+`gpt_oss_debugmodel_flex_fsdp2_cp2_pp2_ep4_sac` in
+`tests/integration_tests/models.py` sets
+`pipeline_parallel_schedule = "Interleaved1F1B"`.

@@ -23,6 +23,12 @@ class DeepSeekV3Router(TokenChoiceTopKRouter):
         num_expert_groups: int | None = None
         num_limited_groups: int | None = None
 
+        def __post_init__(self) -> None:
+            if self.num_expert_groups is not None and self.num_expert_groups < 1:
+                raise ValueError(
+                    f"num_expert_groups must be positive, got {self.num_expert_groups}"
+                )
+
     def __init__(self, config: Config):
         super().__init__(config)
         self.num_expert_groups = config.num_expert_groups
