@@ -9,7 +9,7 @@
 import os
 
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
+from torchtitan.graph_trainer.trainer import GraphTrainer
 
 from torchtitan_recipes.tests.graph_trainer.deepseek_v3 import (
     graph_trainer_deepseek_v3_debugmodel,

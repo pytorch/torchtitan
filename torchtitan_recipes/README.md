@@ -28,9 +28,9 @@ The package is organized by ownership:
 | `torchtitan_recipes.models.flux` | Flux pretraining | `torchtitan/models/flux/README.md` |
 | `torchtitan_recipes.models.muse_glimmer` | Muse Glimmer pretraining | `torchtitan/models/muse_glimmer/README.md` |
 | `torchtitan_recipes.models.muse_spark` | Muse Spark pretraining | `torchtitan/models/muse_spark/README.md` |
-| `torchtitan_recipes.graph_trainer.llama3` | GraphTrainer Llama 3 | `torchtitan/experiments/graph_trainer/README.md` |
-| `torchtitan_recipes.graph_trainer.qwen3` | GraphTrainer Qwen3 | `torchtitan/experiments/graph_trainer/README.md` |
-| `torchtitan_recipes.graph_trainer.deepseek_v3` | GraphTrainer DeepSeek V3 | `torchtitan/experiments/graph_trainer/README.md` |
+| `torchtitan_recipes.graph_trainer.llama3` | GraphTrainer Llama 3 | `torchtitan/graph_trainer/README.md` |
+| `torchtitan_recipes.graph_trainer.qwen3` | GraphTrainer Qwen3 | `torchtitan/graph_trainer/README.md` |
+| `torchtitan_recipes.graph_trainer.deepseek_v3` | GraphTrainer DeepSeek V3 | `torchtitan/graph_trainer/README.md` |
 | `torchtitan_recipes.rl.alphabet_sort` | RL alphabet sort | `torchtitan/rl/examples/alphabet_sort/` |
 | `torchtitan_recipes.rl.dapo_math` | RL DAPO math | `torchtitan/rl/examples/dapo_math/` |
 | `torchtitan_recipes.rl.search_r1` | RL Search-R1 | `torchtitan/rl/examples/search_r1/` |

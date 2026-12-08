@@ -32,8 +32,8 @@ maintained; it has to earn its cost.
 
 ## Placement
 - Unit tests go in `tests/unit_tests/{cpu,gpu}/` mirroring the source tree; RL
-  tests in `tests/rl/`; an experiment's tests in that experiment's folder. Never
-  under `torchtitan/`.
+  tests in `tests/rl/`; GraphTrainer tests in `tests/graph_trainer/`; an
+  experiment's tests in that experiment's folder. Never under `torchtitan/`.
 - Experiment and RL jobs don't go into core CI workflow files.
 - Don't put GPU-only (`skipUnless(cuda)`) tests in CPU-only suites: they never run.
 - Don't guard tests on packages that are already in `requirements-dev.txt`.

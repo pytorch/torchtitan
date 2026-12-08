@@ -24,7 +24,7 @@ from torchtitan.distributed.accelerator_graph import (  # noqa: E402
     accelerator_graph_teardown,
     AcceleratorGraphWrapper,
 )
-from torchtitan.experiments.graph_trainer.simple_fsdp import (  # noqa: E402
+from torchtitan.graph_trainer.simple_fsdp import (  # noqa: E402
     data_parallel,
     disable_active_parametrization,
     MixedPrecisionPolicy as SimpleFSDPMixedPrecisionPolicy,

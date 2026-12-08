@@ -7,13 +7,13 @@
 """Qwen3 GraphTrainer configurations used by tests."""
 
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.experiments.graph_trainer.configs import (
+from torchtitan.graph_trainer.configs import (
     GraphTrainerCompileConfig,
     to_graph_trainer_config,
 )
 
-from torchtitan.experiments.graph_trainer.qwen3.model import GraphTrainerQwen3Model
-from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
+from torchtitan.graph_trainer.qwen3.model import GraphTrainerQwen3Model
+from torchtitan.graph_trainer.trainer import GraphTrainer
 
 from torchtitan_recipes.tests.models.qwen3 import qwen3_debugmodel, qwen3_moe_debug
 

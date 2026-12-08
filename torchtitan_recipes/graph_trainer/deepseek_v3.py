@@ -6,14 +6,12 @@
 
 """Verified DeepSeek V3 GraphTrainer recipes."""
 
-from torchtitan.experiments.graph_trainer.configs import (
+from torchtitan.graph_trainer.configs import (
     GraphTrainerCompileConfig,
     to_graph_trainer_config,
 )
-from torchtitan.experiments.graph_trainer.deepseek_v3.model import (
-    GraphTrainerDeepSeekV3Model,
-)
-from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
+from torchtitan.graph_trainer.deepseek_v3.model import GraphTrainerDeepSeekV3Model
+from torchtitan.graph_trainer.trainer import GraphTrainer
 from torchtitan.trainer import Trainer
 
 from torchtitan_recipes.models.deepseek_v3 import (

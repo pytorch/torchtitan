@@ -113,7 +113,7 @@ The fix is to walk the graph node-by-node with an FX interpreter that
 restores the FQN / stack / phase that the traced commit already stashed in
 `node.meta`, so capture gets the same context that eager would.
 
-**3a. `torchtitan/experiments/graph_trainer/debug_utils.py`** — append:
+**3a. `torchtitan/graph_trainer/debug_utils.py`** — append:
 
 ```python
 class FQNInterpreter(torch.fx.Interpreter):
@@ -162,10 +162,10 @@ class FQNInterpreter(torch.fx.Interpreter):
 ```
 
 `run_traced` already accepts an `interpreter_cls` kwarg (in
-`torchtitan/experiments/graph_trainer/make_fx_tracer.py`), so no patch is
+`torchtitan/graph_trainer/make_fx_tracer.py`), so no patch is
 needed there — just pass `FQNInterpreter` through.
 
-**3b. `torchtitan/experiments/graph_trainer/trainer.py`** — pick the
+**3b. `torchtitan/graph_trainer/trainer.py`** — pick the
 interpreter only when capture is active, and thread it through
 `run_traced`:
 
@@ -177,7 +177,7 @@ def _maybe_get_fqn_interpreter(self) -> type | None:
     )
 
     if is_numerics_capture_active():
-        from torchtitan.experiments.graph_trainer.debug_utils import FQNInterpreter
+        from torchtitan.graph_trainer.debug_utils import FQNInterpreter
 
         return FQNInterpreter
 

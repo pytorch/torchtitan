@@ -63,14 +63,14 @@ jobs:
           mkdir -p "$RUNNER_TEMP/artifacts-to-be-uploaded"
 
           CUDA_HOME=/usr/local/cuda TORCH_SHOW_CPP_STACKTRACES=1 \
-            python -m torchtitan.experiments.graph_trainer.tests.integration_tests \
+            python -m tests.graph_trainer.integration_tests \
             "$RUNNER_TEMP/artifacts-to-be-uploaded/graph_trainer_b200" \
             --test_suite graph_trainer_b200 \
             --gpu_arch_type cuda \
             --ngpu 8
 
           NCCL_NVLS_ENABLE=0 pytest \
-            torchtitan/experiments/graph_trainer/tests/test_numerics.py::TestDistMoePipelineNumerics \
+            tests/graph_trainer/test_numerics.py::TestDistMoePipelineNumerics \
             -v
 
           rm -rf "$RUNNER_TEMP/artifacts-to-be-uploaded/graph_trainer_b200"/*/checkpoint

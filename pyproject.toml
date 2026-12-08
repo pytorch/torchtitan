@@ -54,7 +54,11 @@ markers = [
 
 [tool.pyrefly]
 python-version = "3.11"
-project-excludes = ["torchtitan/experiments", "torchtitan/rl", "**/tests/**"]
+# TODO: type-check torchtitan/graph_trainer; it was excluded as an experiment
+# and has ~190 Pyrefly errors to fix before it can be checked.
+project-excludes = [
+    "torchtitan/experiments", "torchtitan/graph_trainer", "torchtitan/rl", "**/tests/**",
+]
 replace-imports-with-any = [
     "torchao.*", "torchft", "torchvision.*", "deep_ep.*", "jinja2.*", "batch_invariant_ops", "verifiers.*", # optional dependencies
     "dist_moe", "dist_moe.*", # optional dependency without Pyrefly stubs

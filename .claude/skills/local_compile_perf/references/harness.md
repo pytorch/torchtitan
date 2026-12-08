@@ -97,7 +97,7 @@ Or for one function: `torch._dynamo.eval_frame._debug_get_cache_entry_list(fn.__
 ## Eager cost and GraphTrainer timing
 
 - Eager cost of a rewrite: force the new branch on in eager (patch the gate) and time the 2-layer step with inputs requiring grad.
-- GraphTrainer (only if the model trains with it): trace the 2-layer step with make_fx and compile it with `full_inductor_compilation_pass` (`torchtitan/experiments/graph_trainer/inductor_passes.py`), then time old vs new branch in the same process from profiler kernel time.
+- GraphTrainer (only if the model trains with it): trace the 2-layer step with make_fx and compile it with `full_inductor_compilation_pass` (`torchtitan/graph_trainer/inductor_passes.py`), then time old vs new branch in the same process from profiler kernel time.
 
 ## CUDA-graph and SAC checks
 

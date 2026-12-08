@@ -6,15 +6,13 @@
 
 """Muse Glimmer GraphTrainer configurations used by tests."""
 
-from torchtitan.experiments.graph_trainer.configs import (
+from torchtitan.graph_trainer.configs import (
     GraphTrainerCompileConfig,
     to_graph_trainer_config,
 )
 
-from torchtitan.experiments.graph_trainer.muse_glimmer.model import (
-    GraphTrainerMuseGlimmerModel,
-)
-from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
+from torchtitan.graph_trainer.muse_glimmer.model import GraphTrainerMuseGlimmerModel
+from torchtitan.graph_trainer.trainer import GraphTrainer
 
 from torchtitan_recipes.tests.models.muse_glimmer import muse_glimmer_debugmodel
 

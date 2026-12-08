@@ -16,8 +16,8 @@ from torchtitan.distributed.accelerator_graph import (
     accelerator_graph_manager,
     accelerator_graph_teardown,
 )
-from torchtitan.experiments.graph_trainer.graph_pp.runner import GraphRuntime
-from torchtitan.experiments.graph_trainer.trainer import GraphTrainingEngine
+from torchtitan.graph_trainer.graph_pp.runner import GraphRuntime
+from torchtitan.graph_trainer.trainer import GraphTrainingEngine
 from torchtitan.trainer import Trainer
 from torchtitan.training_engine import TrainingEngine
 from torchtitan_recipes.tests.graph_trainer.muse_glimmer import (
