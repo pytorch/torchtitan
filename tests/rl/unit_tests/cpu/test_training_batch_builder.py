@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""CPU tests for batcher packing (fixed-bin LPT, FFD fallback) and image microbatches."""
+"""CPU tests for training batch builder packing (fixed-bin LPT, FFD fallback) and image microbatches."""
 
 import dataclasses
 import random
@@ -27,7 +27,7 @@ from torchtitan.models.common.attention.attention import (
 from torchtitan.models.qwen3_5 import QWEN3_5_VISION_PROCESSOR_KWARGS
 from torchtitan.rl.rollout.types import PromptImage, RolloutTurnID
 
-from torchtitan.rl.trainer.batcher import Batcher
+from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
 from torchtitan.rl.trainer.training_sample_builder import TrainingSample
 
 
@@ -47,23 +47,25 @@ def _make_samples(lengths: list[int]) -> list[TrainingSample]:
 
 
 def test_padding_workload_matches_existing_full_length_segments() -> None:
-    batcher = Batcher.Config(max_num_documents=20, rdma_min_tensor_bytes=None).build(
+    training_batch_builder = TrainingBatchBuilder.Config(max_num_documents=20, rdma_min_tensor_bytes=None).build(
         num_tokens_per_microbatch_per_dp_rank=60,
         max_context_length=10,
         num_prompts_per_train_step=1,
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
     long_samples = _make_samples([8] * 6)
     short_samples = _make_samples([1] * 20)
 
-    assert batcher._attention_workload(long_samples) == 6 * 8**2 + 10**2 + 2**2
-    assert batcher._attention_workload(short_samples) == 20 + 4 * 10**2
-    assert batcher._attention_workload([]) == 6 * 10**2
+    assert training_batch_builder._attention_workload(long_samples) == 6 * 8**2 + 10**2 + 2**2
+    assert training_batch_builder._attention_workload(short_samples) == 20 + 4 * 10**2
+    assert training_batch_builder._attention_workload([]) == 6 * 10**2
 
     for samples in (long_samples, short_samples, []):
-        microbatch = batcher._pack_training_samples(samples)
+        microbatch = training_batch_builder._pack_training_samples(samples)
         num_padding_segments = int(
             ((microbatch.positions == 0) & microbatch.padding_mask).sum().item()
         )
@@ -71,70 +73,76 @@ def test_padding_workload_matches_existing_full_length_segments() -> None:
 
 
 def test_lpt_uses_padding_workload_for_full_length_documents() -> None:
-    batcher = Batcher.Config(rdma_min_tensor_bytes=None).build(
+    training_batch_builder = TrainingBatchBuilder.Config(rdma_min_tensor_bytes=None).build(
         num_tokens_per_microbatch_per_dp_rank=48,
         max_context_length=8,
         num_prompts_per_train_step=1,
         dp_degree=2,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
     samples = _make_samples([8] * 3 + [2] * 16)
 
-    assignments = batcher._assign_training_samples_to_microbatches(samples)
+    assignments = training_batch_builder._assign_training_samples_to_microbatches(samples)
 
     assert [
-        batcher._attention_workload(rank_samples)
+        training_batch_builder._attention_workload(rank_samples)
         for row in assignments
         for rank_samples in row
     ] == [288, 264]
     assert sorted(
-        sum(map(batcher.num_tokens_to_pack, rank_samples))
+        sum(map(training_batch_builder.num_tokens_to_pack, rank_samples))
         for row in assignments
         for rank_samples in row
     ) == [26, 30]
 
 
 def test_lpt_does_not_leave_a_full_length_document_in_an_expensive_bin() -> None:
-    batcher = Batcher.Config(rdma_min_tensor_bytes=None).build(
+    training_batch_builder = TrainingBatchBuilder.Config(rdma_min_tensor_bytes=None).build(
         num_tokens_per_microbatch_per_dp_rank=20,
         max_context_length=10,
         num_prompts_per_train_step=1,
         dp_degree=2,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
     samples = _make_samples([10, 5, 5, 5, 5])
 
-    assignments = batcher._assign_training_samples_to_microbatches(samples)
+    assignments = training_batch_builder._assign_training_samples_to_microbatches(samples)
 
     assert [
-        batcher._attention_workload(rank_samples)
+        training_batch_builder._attention_workload(rank_samples)
         for row in assignments
         for rank_samples in row
     ] == [150, 100]
 
 
 def test_lpt_rebalances_ffd_bins_with_document_limit() -> None:
-    batcher = Batcher.Config(max_num_documents=3, rdma_min_tensor_bytes=None).build(
+    training_batch_builder = TrainingBatchBuilder.Config(max_num_documents=3, rdma_min_tensor_bytes=None).build(
         num_tokens_per_microbatch_per_dp_rank=8,
         max_context_length=4,
         num_prompts_per_train_step=1,
         dp_degree=2,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
     samples = _make_samples([4, 4, 3, 3, 3, 3, 2, 2])
 
-    assignments = batcher._assign_training_samples_to_microbatches(samples)
+    assignments = training_batch_builder._assign_training_samples_to_microbatches(samples)
 
     assert [
-        [batcher._attention_workload(rank_samples) for rank_samples in microbatch]
+        [training_batch_builder._attention_workload(rank_samples) for rank_samples in microbatch]
         for microbatch in assignments
     ] == [[26, 26], [22, 22]]
     assert all(
         len(rank_samples) <= 3
-        and sum(map(batcher.num_tokens_to_pack, rank_samples)) <= 8
+        and sum(map(training_batch_builder.num_tokens_to_pack, rank_samples)) <= 8
         for microbatch in assignments
         for rank_samples in microbatch
     )
@@ -147,22 +155,24 @@ def test_lpt_rebalances_ffd_bins_with_document_limit() -> None:
 
 
 def test_lpt_falls_back_when_ffd_fits_but_lpt_cannot() -> None:
-    batcher = Batcher.Config(max_num_documents=3, rdma_min_tensor_bytes=None).build(
+    training_batch_builder = TrainingBatchBuilder.Config(max_num_documents=3, rdma_min_tensor_bytes=None).build(
         num_tokens_per_microbatch_per_dp_rank=6,
         max_context_length=3,
         num_prompts_per_train_step=1,
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
     samples = _make_samples([3] * 8 + [2] * 9)
-    assert batcher._pack_with_lpt(samples, target_num_bins=7) is None
+    assert training_batch_builder._pack_with_lpt(samples, target_num_bins=7) is None
 
-    assignments = batcher._assign_training_samples_to_microbatches(samples)
+    assignments = training_batch_builder._assign_training_samples_to_microbatches(samples)
 
     assert len(assignments) == 7
     assert [
-        sum(batcher.num_tokens_to_pack(sample) for sample in rank_samples)
+        sum(training_batch_builder.num_tokens_to_pack(sample) for sample in rank_samples)
         for (rank_samples,) in assignments
     ] == [6] * 7
     assert (
@@ -172,23 +182,25 @@ def test_lpt_falls_back_when_ffd_fits_but_lpt_cannot() -> None:
 
 
 def test_three_pp_microbatches_balance_rank_costs_within_step() -> None:
-    batcher = Batcher.Config(max_num_documents=1, rdma_min_tensor_bytes=None).build(
+    training_batch_builder = TrainingBatchBuilder.Config(max_num_documents=1, rdma_min_tensor_bytes=None).build(
         num_tokens_per_microbatch_per_dp_rank=10,
         max_context_length=10,
         num_prompts_per_train_step=1,
         dp_degree=2,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
     samples = _make_samples([10, 9, 8, 7, 6, 5])
 
-    assignments = batcher._assign_training_samples_to_microbatches(
+    assignments = training_batch_builder._assign_training_samples_to_microbatches(
         samples, num_pp_microbatches=3
     )
 
     assert len(assignments) == 3
     workloads = [
-        [batcher._attention_workload(rank_samples) for rank_samples in microbatch]
+        [training_batch_builder._attention_workload(rank_samples) for rank_samples in microbatch]
         for microbatch in assignments
     ]
     assert workloads == [[100, 82], [58, 68], [50, 52]]
@@ -204,7 +216,7 @@ def test_packing_preserves_all_samples_and_capacity_constraints() -> None:
         dp_degree = rng.randint(1, 4)
         num_pp_microbatches = rng.choice([1, 3])
         max_num_documents = rng.choice([None, 1, 3, 6])
-        batcher = Batcher.Config(
+        training_batch_builder = TrainingBatchBuilder.Config(
             max_num_documents=max_num_documents,
             per_sample_pad_multiple=pad_multiple,
             rdma_min_tensor_bytes=None,
@@ -215,12 +227,14 @@ def test_packing_preserves_all_samples_and_capacity_constraints() -> None:
             dp_degree=dp_degree,
             pad_id=0,
             temperature=1.0,
+            num_topk_logprobs=0,
+            replays_kept_sets=False,
         )
         samples = _make_samples(
             [rng.randint(1, seq_len) for _ in range(rng.randint(1, 30))]
         )
 
-        assignments = batcher._assign_training_samples_to_microbatches(
+        assignments = training_batch_builder._assign_training_samples_to_microbatches(
             samples, num_pp_microbatches=num_pp_microbatches
         )
 
@@ -228,12 +242,12 @@ def test_packing_preserves_all_samples_and_capacity_constraints() -> None:
         assert all(len(row) == dp_degree for row in assignments)
         for row in assignments:
             for rank_samples in row:
-                assert sum(map(batcher.num_tokens_to_pack, rank_samples)) <= (
+                assert sum(map(training_batch_builder.num_tokens_to_pack, rank_samples)) <= (
                     num_rows * seq_len
                 )
                 if max_num_documents is not None:
                     assert len(rank_samples) <= max_num_documents
-                microbatch = batcher._pack_training_samples(rank_samples)
+                microbatch = training_batch_builder._pack_training_samples(rank_samples)
                 assert int((~microbatch.padding_mask).sum()) == sum(
                     len(sample.token_ids) - 1 for sample in rank_samples
                 )
@@ -254,7 +268,7 @@ def test_per_sample_padding_preserves_shifted_fields(pad_multiple) -> None:
     samples[0].logprobs = np.array([0, -1, -2, -np.inf, -4, -5], dtype=np.float64)
     samples[0].advantage = np.arange(6, dtype=np.float32)
     samples[0].loss_mask[1] = False
-    batcher = Batcher.Config(
+    training_batch_builder = TrainingBatchBuilder.Config(
         per_sample_pad_multiple=pad_multiple, rdma_min_tensor_bytes=None
     ).build(
         num_tokens_per_microbatch_per_dp_rank=24,
@@ -263,8 +277,10 @@ def test_per_sample_padding_preserves_shifted_fields(pad_multiple) -> None:
         dp_degree=1,
         pad_id=99,
         temperature=1.0,
+        num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
-    microbatch = batcher._pack_training_samples(samples)
+    microbatch = training_batch_builder._pack_training_samples(samples)
     valid = ~microbatch.padding_mask
     assert microbatch.input[valid].tolist() == [10, 11, 12, 13, 14, 20, 21, 22]
     assert microbatch.labels[valid].tolist() == [11, 12, 13, 14, 15, 21, 22, 23]
@@ -277,10 +293,10 @@ def test_per_sample_padding_preserves_shifted_fields(pad_multiple) -> None:
     assert not microbatch.loss_mask[~valid].any()
     assert not microbatch.generator_logprobs[~valid].any()
     assert not microbatch.advantages[~valid].any()
-    assert microbatch.loss_token_counts.tolist() == [6]
+    assert microbatch.loss_token_counts.tolist() == 6
     assert microbatch.routing_token_counts.tolist() == [8]
     lengths = {1: [5, 3], 4: [8, 4], 8: [8, 8]}[pad_multiple]
-    assert [batcher.num_tokens_to_pack(sample) for sample in samples] == lengths
+    assert [training_batch_builder.num_tokens_to_pack(sample) for sample in samples] == lengths
     assert microbatch.positions.tolist() == [
         position
         for length in (*lengths, 24 - sum(lengths))
@@ -290,19 +306,21 @@ def test_per_sample_padding_preserves_shifted_fields(pad_multiple) -> None:
     samples[0].advantage = samples[0].advantage[:-1]
     samples[1].advantage = np.pad(samples[1].advantage, (0, 1))
     with pytest.raises(ValueError, match="Segment fields must share one length"):
-        batcher._pack_training_samples(samples)
+        training_batch_builder._pack_training_samples(samples)
 
 
 def test_microbatch_carries_the_sampling_temperature_into_the_loss() -> None:
-    batcher = Batcher.Config(rdma_min_tensor_bytes=None).build(
+    training_batch_builder = TrainingBatchBuilder.Config(rdma_min_tensor_bytes=None).build(
         num_tokens_per_microbatch_per_dp_rank=8,
         max_context_length=8,
         num_prompts_per_train_step=1,
         dp_degree=1,
         pad_id=0,
         temperature=0.5,
+        num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
-    microbatch = batcher._pack_training_samples(_make_samples([3]))
+    microbatch = training_batch_builder._pack_training_samples(_make_samples([3]))
 
     temperature = microbatch.as_input_dict()["loss_kwargs"]["temperature"]
     assert temperature.dtype == torch.float32
@@ -310,15 +328,17 @@ def test_microbatch_carries_the_sampling_temperature_into_the_loss() -> None:
 
 
 def test_microbatch_moves_loss_kwargs_with_the_model_inputs() -> None:
-    batcher = Batcher.Config(rdma_min_tensor_bytes=None).build(
+    training_batch_builder = TrainingBatchBuilder.Config(rdma_min_tensor_bytes=None).build(
         num_tokens_per_microbatch_per_dp_rank=8,
         max_context_length=8,
         num_prompts_per_train_step=1,
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
-    microbatch = batcher._pack_training_samples(_make_samples([3]))
+    microbatch = training_batch_builder._pack_training_samples(_make_samples([3]))
 
     input_dict = microbatch.to_input_dict("meta")
 
@@ -387,15 +407,16 @@ def _image_sample(
 
 
 def test_microbatch_encodes_each_distinct_image_once(image_paths) -> None:
-    batcher = Batcher.Config(
-        build_mrope_positions=True, rdma_min_tensor_bytes=None
-    ).build(
+    training_batch_builder = TrainingBatchBuilder.Config(rdma_min_tensor_bytes=None).build(
+        build_mrope_positions=True,
         num_tokens_per_microbatch_per_dp_rank=64,
         max_context_length=32,
         num_prompts_per_train_step=1,
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
+        replays_kept_sets=False,
         vision_processor=_VISION_PROCESSOR,
     )
     image_a, placeholder_a = _prompt_image(image_paths[0], offset=1)
@@ -409,10 +430,10 @@ def test_microbatch_encodes_each_distinct_image_once(image_paths) -> None:
         _image_sample(2, [], 5),
     ]
 
-    microbatch = batcher._pack_training_samples(samples)
+    microbatch = training_batch_builder._pack_training_samples(samples)
     kwargs = microbatch.model_kwargs
 
-    # The batcher ships the image files once each; moving the inputs to the trainer's
+    # The training batch builder ships the image files once each; moving the inputs to the trainer's
     # device turns them into the model's pixel_values.
     processor = _VISION_PROCESSOR.build()
     pixel_values = torch.cat(
@@ -459,26 +480,27 @@ def test_microbatch_encodes_each_distinct_image_once(image_paths) -> None:
     assert torch.equal(kwargs["mrope_positions"], expected_mrope)
 
 
-def _image_batcher(
+def _image_training_batch_builder(
     num_tokens: int = 16, *, build_mrope_positions: bool = True
-) -> Batcher:
-    return Batcher.Config(
-        build_mrope_positions=build_mrope_positions, rdma_min_tensor_bytes=None
-    ).build(
+) -> TrainingBatchBuilder:
+    return TrainingBatchBuilder.Config(rdma_min_tensor_bytes=None).build(
+        build_mrope_positions=build_mrope_positions,
         num_tokens_per_microbatch_per_dp_rank=num_tokens,
         max_context_length=num_tokens,
         num_prompts_per_train_step=1,
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
+        replays_kept_sets=False,
         vision_processor=_VISION_PROCESSOR,
     )
 
 
 def test_text_microbatch_with_a_vision_processor_has_no_image_inputs() -> None:
-    batcher = _image_batcher()
+    training_batch_builder = _image_training_batch_builder()
 
-    microbatch = batcher._pack_training_samples(_make_samples([5]))
+    microbatch = training_batch_builder._pack_training_samples(_make_samples([5]))
 
     # The model uses the 1D positions and runs its dummy vision forward, as on every
     # rank without images.
@@ -489,9 +511,9 @@ def test_image_microbatch_without_mrope_positions(image_paths) -> None:
     """Without build_mrope_positions (a model whose image tokens take 1D positions, e.g.
     Muse Spark), an image microbatch carries no mrope_positions: the model uses positions."""
     image, placeholder = _prompt_image(image_paths[0], offset=1)
-    batcher = _image_batcher(num_tokens=64, build_mrope_positions=False)
+    training_batch_builder = _image_training_batch_builder(num_tokens=64, build_mrope_positions=False)
 
-    microbatch = batcher._pack_training_samples(
+    microbatch = training_batch_builder._pack_training_samples(
         [_image_sample(0, [(image, placeholder)], 12)]
     )
 
@@ -506,12 +528,12 @@ def test_image_grid_must_match_the_resized_image(image_paths) -> None:
     # count) for the same image.
     image = dataclasses.replace(image, grid_thw=(t, h + 2, w))
     placeholder = PlaceholderRange(offset=1, length=t * (h + 2) * w // 4)
-    batcher = _image_batcher(num_tokens=64)
-    microbatch = batcher._pack_training_samples(
+    training_batch_builder = _image_training_batch_builder(num_tokens=64)
+    microbatch = training_batch_builder._pack_training_samples(
         [_image_sample(0, [(image, placeholder)], 12)]
     )
 
-    # The trainer resizes the file and finds the batcher's vision processor's grid.
+    # The trainer resizes the file and finds the training batch builder's vision processor's grid.
     with pytest.raises(ValueError, match="same vision processor"):
         microbatch.preprocess_images()
 
@@ -520,21 +542,23 @@ def test_placeholder_count_must_match_the_grid(image_paths) -> None:
     image, placeholder = _prompt_image(image_paths[0], offset=1)
     # Embedding rows follow the placeholder count, the vision encoder's embeddings the grid.
     placeholder = PlaceholderRange(offset=1, length=placeholder.length - 1)
-    batcher = _image_batcher(num_tokens=64)
+    training_batch_builder = _image_training_batch_builder(num_tokens=64)
 
     with pytest.raises(ValueError, match="placeholders"):
-        batcher._pack_training_samples([_image_sample(0, [(image, placeholder)], 12)])
+        training_batch_builder._pack_training_samples([_image_sample(0, [(image, placeholder)], 12)])
 
 
 def test_packing_keeps_samples_of_an_image_together(image_paths) -> None:
     # Two groups of three samples, one image per group: each group fits one microbatch.
-    batcher = Batcher.Config(rdma_min_tensor_bytes=None).build(
+    training_batch_builder = TrainingBatchBuilder.Config(rdma_min_tensor_bytes=None).build(
         num_tokens_per_microbatch_per_dp_rank=64,
         max_context_length=64,
         num_prompts_per_train_step=1,
         dp_degree=2,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
+        replays_kept_sets=False,
         vision_processor=_VISION_PROCESSOR,
     )
     images = [_prompt_image(path, offset=1) for path in image_paths]
@@ -545,7 +569,7 @@ def test_packing_keeps_samples_of_an_image_together(image_paths) -> None:
             for index in range(3)
         ]
 
-    [row] = batcher._assign_training_samples_to_microbatches(samples)
+    [row] = training_batch_builder._assign_training_samples_to_microbatches(samples)
 
     hashes_per_microbatch = sorted(
         sorted({image.hash_value for sample in bin_ for image in sample.images})
@@ -556,18 +580,20 @@ def test_packing_keeps_samples_of_an_image_together(image_paths) -> None:
 
 def test_token_budget_need_not_be_a_multiple_of_the_context() -> None:
     """A 2.5-context budget packs whole samples; padding positions wrap at the context."""
-    batcher = Batcher.Config(rdma_min_tensor_bytes=None).build(
+    training_batch_builder = TrainingBatchBuilder.Config(rdma_min_tensor_bytes=None).build(
         num_tokens_per_microbatch_per_dp_rank=25,
         max_context_length=10,
         num_prompts_per_train_step=1,
         dp_degree=1,
         pad_id=0,
         temperature=1.0,
+        num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
     samples = _make_samples([10, 10, 4])
 
-    assignments = batcher._assign_training_samples_to_microbatches(samples)
-    microbatch = batcher._pack_training_samples(samples)
+    assignments = training_batch_builder._assign_training_samples_to_microbatches(samples)
+    microbatch = training_batch_builder._pack_training_samples(samples)
     metadata = create_varlen_metadata_for_document(
         microbatch.positions,
         padding_mask=microbatch.padding_mask,
@@ -584,11 +610,90 @@ def test_token_budget_need_not_be_a_multiple_of_the_context() -> None:
 
 def test_token_budget_must_fit_a_full_context_sample() -> None:
     with pytest.raises(ValueError, match="must be at least max_context_length"):
-        Batcher.Config(rdma_min_tensor_bytes=None).build(
+        TrainingBatchBuilder.Config(rdma_min_tensor_bytes=None).build(
             num_tokens_per_microbatch_per_dp_rank=9,
             max_context_length=10,
             num_prompts_per_train_step=1,
             dp_degree=1,
             pad_id=0,
             temperature=1.0,
+            num_topk_logprobs=0,
+            replays_kept_sets=False,
         )
+
+
+def test_microbatch_ships_topk_rows_for_loss_tokens_only() -> None:
+    training_batch_builder = TrainingBatchBuilder.Config(rdma_min_tensor_bytes=None).build(
+        num_tokens_per_microbatch_per_dp_rank=8,
+        max_context_length=8,
+        num_prompts_per_train_step=1,
+        dp_degree=1,
+        pad_id=0,
+        temperature=1.0,
+        num_topk_logprobs=2,
+        replays_kept_sets=False,
+    )
+    first, second = _make_samples([3, 3])
+    # Prompt, completion, env reply, completion: two loss tokens, so two top-k rows.
+    first.loss_mask = np.array([False, True, False, True])
+    first.topk_token_ids = np.array([[5, 6], [9, 4]], dtype=np.int32)
+    first.topk_logprobs = np.array([[-0.1, -2.0], [-0.3, -4.0]], dtype=np.float32)
+    second.loss_mask = np.array([False, False, True, True])
+    second.topk_token_ids = np.array([[1, 2], [3, 7]], dtype=np.int32)
+    second.topk_logprobs = np.array([[-0.5, -1.0], [-0.6, -1.1]], dtype=np.float32)
+
+    microbatch = training_batch_builder._pack_training_samples([first, second])
+    loss_kwargs = microbatch.to_input_dict("cpu")["loss_kwargs"]
+
+    assert microbatch.generator_topk_token_ids.shape == (4, 2)
+    # Shifted like generator_logprobs: row t holds the top-k that sampled labels[t].
+    assert loss_kwargs["generator_topk_token_ids"].tolist() == (
+        [[5, 6], [0, 0], [9, 4]] + [[0, 0], [1, 2], [3, 7]] + [[0, 0]] * 2
+    )
+    assert torch.equal(
+        loss_kwargs["generator_topk_logprobs"],
+        torch.tensor(
+            [[-0.1, -2.0], [0.0, 0.0], [-0.3, -4.0]]
+            + [[0.0, 0.0], [-0.5, -1.0], [-0.6, -1.1]]
+            + [[0.0, 0.0]] * 2
+        ),
+    )
+    # An empty bin ships no rows but still gives the loss [T, k], so every rank calls it alike.
+    empty_microbatch = training_batch_builder._pack_training_samples([])
+    assert empty_microbatch.generator_topk_token_ids.shape == (0, 2)
+    empty_loss_kwargs = empty_microbatch.to_input_dict("cpu")["loss_kwargs"]
+    assert empty_loss_kwargs["generator_topk_token_ids"].tolist() == [[0, 0]] * 8
+    # A wrong row count shifts later rows, so packing checks each sample: 3 + 1 rows for
+    # 2 + 2 loss tokens has the right total but is refused.
+    first.topk_token_ids = np.array([[5, 6], [9, 4], [8, 8]], dtype=np.int32)
+    first.topk_logprobs = np.zeros((3, 2), dtype=np.float32)
+    second.topk_token_ids = second.topk_token_ids[:1]
+    second.topk_logprobs = second.topk_logprobs[:1]
+    with pytest.raises(ValueError, match="3 top-k rows for 2 loss tokens"):
+        training_batch_builder._pack_training_samples([first, second])
+
+    # With top-k/top-p sampling the rows are kept sets padded with -inf, which the loss
+    # receives under its replay arguments. Labels: 1 and 3.
+    training_batch_builder._replays_kept_sets = True
+    first, second = _make_samples([3, 3])
+    for sample in (first, second):
+        sample.loss_mask = np.array([False, True, False, True])
+        sample.topk_token_ids = np.array([[1, 0], [3, 4]], dtype=np.int32)
+        sample.topk_logprobs = np.log(np.array([[1.0, 0.0], [0.75, 0.25]], np.float32))
+    loss_kwargs = training_batch_builder._pack_training_samples([first, second]).to_input_dict("cpu")[
+        "loss_kwargs"
+    ]
+    assert "generator_topk_logprobs" not in loss_kwargs
+    assert loss_kwargs["generator_kept_logprobs"][0].tolist() == [0.0, -np.inf]
+    assert loss_kwargs["generator_kept_token_ids"][2].tolist() == [3, 4]
+    # A row that lost part of its kept set, or its label, would bias the replayed ratios.
+    second.topk_logprobs = np.log(np.array([[1.0, 0.0], [0.75, 0.0]], np.float32))
+    with pytest.raises(ValueError, match="not its token's whole kept set"):
+        training_batch_builder._pack_training_samples([first, second])
+    second.topk_logprobs = first.topk_logprobs
+    second.topk_token_ids = np.array([[1, 0], [5, 4]], dtype=np.int32)
+    with pytest.raises(ValueError, match="not its token's whole kept set"):
+        training_batch_builder._pack_training_samples([first, second])
+    # The loss drops a token with a non-finite generator logprob, so its row is not checked.
+    second.logprobs[3] = np.nan
+    training_batch_builder._pack_training_samples([first, second])

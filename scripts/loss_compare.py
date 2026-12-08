@@ -30,16 +30,15 @@ Example usages:
 
 3. Compare losses between two commits using a different model module:
    loss_compare.py main my_branch \
-       --baseline-module='qwen3' --baseline-config='qwen3_debugmodel'
+       --baseline-module=torchtitan_recipes.tests.models.qwen3 \
+       --baseline-config=qwen3_debugmodel
 
 4. Compare commits with the same command but skip seed checkpoint for
    faster execution:
    loss_compare.py main my_branch --no-seed-checkpoint
 
 5. Compare the same commit with different training configurations:
-   loss_compare.py . . \
-       --baseline-config='llama3_fsdp1' \
-       --test-config='llama3_fsdp2'
+   loss_compare.py . . --test-config=llama3_debugmodel_ce_loss
 
 6. Assert that losses are equal (for CI testing):
    loss_compare.py main my_branch --assert-equal
@@ -55,7 +54,7 @@ Example usages:
    loss_compare.py . . --export-result=baseline_losses.txt
 
 10. Run baseline with a specific config and export the losses:
-    loss_compare.py . . --baseline-config='llama3_fsdp2' \
+    loss_compare.py . . --baseline-config=llama3_debugmodel_ce_loss \
         --export-result=my_config_losses.txt
 
 11. Use a model-equivalent config with a seed-safe optimizer only while
@@ -67,6 +66,7 @@ Example usages:
 
 import argparse
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -116,9 +116,11 @@ def get_log_path(scenario: str, output_folder: str | None) -> str:
 
 def build_base_command(module: str, config: str, job_dump_folder: str) -> str:
     """Build the base command from module and config."""
-    cmd = f"MODULE='{module}' CONFIG='{config}' ./run_train.sh"
-    cmd += f" --output-dir={job_dump_folder}"
-    return cmd
+    output_arg = shlex.quote(f"--output-dir={job_dump_folder}")
+    return (
+        f"MODULE={shlex.quote(module)} CONFIG={shlex.quote(config)} "
+        f"./run_train.sh {output_arg}"
+    )
 
 
 def run_with_realtime_output(cmd: str, logfile: str, env: dict[str, Any]) -> None:
@@ -251,9 +253,31 @@ def validate_arguments(
     """Validate command line arguments.
 
     Returns:
-        True if baseline-only mode (all settings identical with import_result),
-        False otherwise.
+        True when exporting baseline metrics, or when comparing identical
+        settings against imported metrics. False otherwise.
     """
+    # Validate export-result and import-result are mutually exclusive
+    if export_result and import_result:
+        log_print(
+            "Error: --export-result and --import-result cannot be " "used together"
+        )
+        log_print(
+            "       Use export to save results or import to compare "
+            "against saved results"
+        )
+        sys.exit(1)
+
+    # Validate export-result and assert-equal are mutually exclusive
+    if export_result is not None and assert_equal:
+        log_print("Error: --export-result and --assert-equal cannot be used together")
+        sys.exit(1)
+
+    # Validate import-result requires assert-equal
+    if import_result and not assert_equal:
+        log_print("Error: --import-result requires --assert-equal")
+        log_print("       Import is used to verify all losses match")
+        sys.exit(1)
+
     # Validate that we are comparing different settings
     commits_differ = baseline_commit != test_commit
     configs_differ = baseline_config != test_config
@@ -262,15 +286,15 @@ def validate_arguments(
 
     # Determine baseline-only mode:
     # - With --export-result: always run baseline only (export the losses)
-    # - With --import-result and --assert-equal: run baseline, compare against imported
+    # - With --import-result and identical settings, compare against imported metrics.
     baseline_only = export_result is not None or (
-        all_identical and import_result is not None and assert_equal
+        all_identical and import_result is not None
     )
 
     if export_result:
         log_print("Baseline-only mode: --export-result specified")
         log_print("Will run baseline only and export the losses")
-    elif all_identical and import_result and assert_equal:
+    elif all_identical and import_result:
         log_print("Baseline-only mode: all settings identical with --import-result")
         log_print("Will run baseline only and compare against imported losses")
     elif all_identical:
@@ -286,23 +310,6 @@ def validate_arguments(
     # Validate steps is a positive integer
     if steps <= 0:
         log_print(f"Error: --steps must be a positive integer, got: {steps}")
-        sys.exit(1)
-
-    # Validate import-result requires assert-equal
-    if import_result and not assert_equal:
-        log_print("Error: --import-result requires --assert-equal")
-        log_print("       Import is used to verify all losses match")
-        sys.exit(1)
-
-    # Validate export-result and import-result are mutually exclusive
-    if export_result and import_result:
-        log_print(
-            "Error: --export-result and --import-result cannot be " "used together"
-        )
-        log_print(
-            "       Use export to save results or import to compare "
-            "against saved results"
-        )
         sys.exit(1)
 
     # Validate import file exists
@@ -1045,11 +1052,10 @@ def parse_arguments() -> argparse.Namespace:
 Examples:
   %(prog)s abc123 def456
   %(prog)s abc123 def456 --steps=200
-  %(prog)s abc123 def456 --baseline-module='my_configs' \\
-      --baseline-config='llama3_tp2' --steps=50
+  %(prog)s abc123 def456 --baseline-module=torchtitan_recipes.tests.models.qwen3 \\
+      --baseline-config=qwen3_debugmodel --steps=50
   %(prog)s abc123 def456 --no-seed-checkpoint
-  %(prog)s . . --baseline-config='llama3_fsdp1' \\
-      --test-config='llama3_fsdp2' --steps=30
+  %(prog)s . . --test-config=llama3_debugmodel_ce_loss --steps=30
         """,
     )
 
@@ -1057,8 +1063,8 @@ Examples:
     parser.add_argument("test_commit", help="Git commit hash for test")
     parser.add_argument(
         "--baseline-module",
-        default="llama3",
-        help="Module name for baseline run (default: llama3)",
+        default="torchtitan_recipes.tests.models.llama3",
+        help="Module name for baseline run (default: %(default)s)",
     )
     parser.add_argument(
         "--test-module",
@@ -1124,8 +1130,8 @@ Examples:
         "--export-result",
         default="",
         help=(
-            "Export losses to specified file path (requires --assert-equal). "
-            "Exports only when losses match. Format: '{step} {loss}' per line."
+            "Run only the baseline and export per-step metrics to the specified file. "
+            "Cannot be used with --assert-equal."
         ),
     )
     parser.add_argument(
@@ -1359,18 +1365,8 @@ def main() -> None:
                 ngpus=args.baseline_ngpus,
             )
 
-            # Export metrics if requested (only after assertion passes)
-            if args.export_result:
-                export_metrics_to_file(
-                    baseline_metrics,
-                    args.export_result,
-                    args.baseline_config,
-                    args.baseline_ngpus,
-                )
-
-        # Export metrics in baseline-only mode without assertion
-        # (when --export-result is used with identical settings)
-        if args.export_result and baseline_only_mode and not args.assert_equal:
+        # --export-result selects baseline-only mode and excludes --assert-equal.
+        if args.export_result:
             export_metrics_to_file(
                 baseline_metrics,
                 args.export_result,

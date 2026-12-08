@@ -29,6 +29,7 @@ from torchtitan.experiments.torchft.optimizer import (
 )
 from torchtitan.models.base import BaseModel
 from torchtitan.models.common.aux_loss import collect_aux_loss_metrics
+from torchtitan.models.common.multimodal import MultimodalModel
 from torchtitan.observability.metrics import (
     build_device_memory_monitor,
     ensure_pp_loss_visible,
@@ -206,6 +207,10 @@ class FaultTolerantTrainer(Configurable):
             if config.vision_processor is not None
             else None
         )
+        self.build_mrope_positions = (
+            isinstance(config.model, MultimodalModel.Config)
+            and config.model.uses_mrope_positions
+        )
 
         num_pp_microbatches = (
             config.parallelism.num_pp_microbatches
@@ -223,6 +228,7 @@ class FaultTolerantTrainer(Configurable):
             max_context_length=config.model.max_context_length,
             num_tokens_per_microbatch=num_tokens_per_microbatch,
             vision_processor=self.vision_processor,
+            build_mrope_positions=self.build_mrope_positions,
         )
 
         # metrics logging (FT addition: ft_enable, ft_replica_id)
@@ -316,6 +322,7 @@ class FaultTolerantTrainer(Configurable):
                 dp_rank=dp_rank,
                 tokenizer=self.tokenizer,
                 vision_processor=self.vision_processor,
+                build_mrope_positions=self.build_mrope_positions,
                 parallelism_context=parallelism_context,
                 loss_fn=engine.loss_fn,
                 metrics_processor=self.metrics_processor,
@@ -453,18 +460,25 @@ class FaultTolerantTrainer(Configurable):
             # global_avg_loss = sum(local_loss_sum) / global_valid_tokens
             #                 = sum(accumulated_loss)
             #
-            # For global_max_loss, we want the max of local average losses across ranks:
-            # local_avg_loss = local_loss_sum / local_valid_tokens
-            #                = (accumulated_loss * global_valid_tokens) / local_valid_tokens
-            # global_max_loss = max(local_avg_loss)
-            local_avg_loss = (
-                accumulated_loss
+            # For global_max_loss, we want the max of the DP-local average losses.
+            # local_valid_tokens counts the tokens of the whole CP group, so the
+            # DP-local loss sum also sums over CP:
+            # dp_local_avg_loss = dp_local_loss_sum / local_valid_tokens
+            #                   = sum_cp(accumulated_loss) * global_valid_tokens
+            #                     / local_valid_tokens
+            # global_max_loss = max_dp(dp_local_avg_loss)
+            dp_local_loss = dist_utils.dist_sum_tensor(
+                accumulated_loss, parallelism_context.get_optional_mesh("cp")
+            )
+            dp_local_avg_loss = (
+                dp_local_loss
                 * global_main_loss_token_count
                 / local_main_loss_token_count
             )
+            dp_mesh = parallelism_context.get_optional_mesh("dp")
             global_avg_loss, global_max_loss, global_ntokens_seen = (
                 dist_utils.dist_sum_tensor(accumulated_loss, loss_mesh, ft_pg),
-                dist_utils.dist_max_tensor(local_avg_loss, loss_mesh, ft_pg),
+                dist_utils.dist_max_tensor(dp_local_avg_loss, dp_mesh, ft_pg),
                 dist_utils.dist_sum_tensor(
                     torch.tensor(engine.ntokens_seen, dtype=torch.int64).to(
                         engine.device, non_blocking=True
@@ -473,7 +487,6 @@ class FaultTolerantTrainer(Configurable):
                     ft_pg,
                 ),
             )
-            dp_mesh = parallelism_context.get_optional_mesh("dp")
             if dp_mesh is not None or ft_pg is not None:
                 mean_num_flops = dist_utils.dist_sum_tensor(
                     torch.tensor(mean_num_flops, dtype=torch.float64).to(

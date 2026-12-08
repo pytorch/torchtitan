@@ -28,12 +28,14 @@ from vllm.v1.worker.utils import select_common_block_size
         ("FA3", (9, 0), False, 16),
         ("FA4", (10, 0), True, 16),
         ("FA4", (12, 0), False, 16),
+        (None, (8, 0), False, 256),
     ],
 )
 def test_kv_page_size_follows_flash_impl(
     backend, flash_impl, capability, batch_invariant, page_size
 ):
-    """FA4 on SM100/SM103 gets 128-token pages, except in batch-invariant mode; the rest keep 16."""
+    """FA4 on SM100/SM103 gets 128-token pages, except in batch-invariant mode; FA2 needs
+    multiples of 256; the rest keep 16."""
     with (
         patch.object(
             vllm_attention, "get_cuda_flash_attention_impl", return_value=flash_impl
@@ -48,19 +50,30 @@ def test_kv_page_size_follows_flash_impl(
         assert backend.get_preferred_block_size(16) == page_size
 
 
-@pytest.mark.parametrize("batch_invariant, page_size", [(False, 128), (True, 16)])
-def test_fa4_splits_hybrid_kv_blocks_into_pages(batch_invariant, page_size):
-    """A hybrid model's KV block, aligned to its linear-attention state, splits into FA4 pages.
+@pytest.mark.parametrize(
+    "flash_impl, capability, batch_invariant, page_size",
+    [
+        ("FA4", (10, 0), False, 128),
+        ("FA4", (10, 0), True, 16),
+        ("FA3", (9, 0), False, 1152),
+        ("FA3", (9, 0), True, 16),
+    ],
+)
+def test_hybrid_kv_blocks_split_into_flash_attention_pages(
+    flash_impl, capability, batch_invariant, page_size
+):
+    """A hybrid model's 1152-token KV block splits into kernel pages, or stays one page.
 
-    Batch-invariant mode needs 16-token pages: a whole 1152-token page would admit SwapAB.
+    Batch-invariant mode needs 16-token pages: one 1152-token page would put FA4's decode
+    on SwapAB, or give FA3's long prefills (not its decode) 128-key TMA tiles.
     """
     backend = vllm_attention.TorchTitanVarlenInnerAttentionBackend
     with (
         patch.object(
-            vllm_attention, "get_cuda_flash_attention_impl", return_value="FA4"
+            vllm_attention, "get_cuda_flash_attention_impl", return_value=flash_impl
         ),
         patch.object(
-            vllm_attention.torch.cuda, "get_device_capability", return_value=(10, 0)
+            vllm_attention.torch.cuda, "get_device_capability", return_value=capability
         ),
         patch.object(
             vllm_attention, "is_in_batch_invariant_mode", return_value=batch_invariant
@@ -70,7 +83,7 @@ def test_fa4_splits_hybrid_kv_blocks_into_pages(batch_invariant, page_size):
 
 
 def test_fa4_page_size_with_kv_cache_spec():
-    """vLLM main calls the hook with the layer's KV cache spec."""
+    """vLLM 0.33 and later call the hook with the layer's KV cache spec."""
     spec = FullAttentionSpec(
         block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )

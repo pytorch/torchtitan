@@ -108,6 +108,7 @@ and [`torchtitan_recipes`](torchtitan_recipes/README.md) for the verified recipe
 | [Llama 3](torchtitan/models/llama3) | 1B – 405B | Text | `llama3_8b`, `llama3_70b` | ✅ |
 | [Qwen3](torchtitan/models/qwen3) | 0.6B – 32B dense; 30B-A3B, 235B-A22B MoE | Text | `qwen3_14b` | ✅ |
 | [Qwen3.5](torchtitan/models/qwen3_5) / [3.6](torchtitan/models/qwen3_6) / [3.8](torchtitan/models/qwen3_8) | 0.8B – 397B-A17B; 2.4T-A95B (3.8) | Text, vision | | ✅ text |
+| [Qwen4](torchtitan/models/qwen4) / [Qwen3.8-Flash-Next](torchtitan/models/qwen3_8_flash_next) | 35B-A3B; 125B-A6B (Flash-Next) | Text, vision | `qwen4_35b_a3b`, `qwen38_flash_next_125b_dist_moe` | ✅ text |
 | [DeepSeek V3](torchtitan/models/deepseek_v3) | 16B, 236B, 671B | Text | `deepseek_v3_671b` (+ Dist-MoE, NVFP4) | |
 | [DeepSeek V4](torchtitan/models/deepseek_v4) | Flash, Pro | Text | | Soon |
 | [gpt-oss](torchtitan/models/gpt_oss) | 20B, 120B | Text | | ✅ |
@@ -233,8 +234,8 @@ validated against; see [RELEASE.md](RELEASE.md).
   ```bash
   USE_CPP=0 pip install --pre -r .github/requirements-torchao.txt --index-url https://download.pytorch.org/whl/nightly/cu132
   ```
-- **RL:** `scripts/install_rl_env.sh` installs the vLLM, Monarch, and TorchStore
-  nightlies and the FlashAttention build for your GPU. See the
+- **RL:** `scripts/install_rl_env.sh` installs the PyTorch nightly, a vLLM
+  release, Monarch, TorchStore and the FlashAttention build for your GPU. See the
   [RL quick start](torchtitan/rl/README.md#quick-start).
 - **Extras** for vision, FLUX, RL, and development are also available as
   `pip install -e ".[vlm,flux,rl,dev]"`.

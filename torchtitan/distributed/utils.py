@@ -376,6 +376,8 @@ def _init_real_pp_fake_spmd(
     logical_world_size: int,
     pp_degree: int,
     timeout: timedelta,
+    *,
+    backend: str,
 ) -> DistributedTopology:
     """Initialize real PP communication inside a fake logical SPMD world."""
     physical_world_size = _env_int("WORLD_SIZE")
@@ -423,7 +425,7 @@ def _init_real_pp_fake_spmd(
         group_size=physical_world_size,
         group_rank=physical_rank,
         global_ranks_in_group=logical_pp_ranks,
-        backend="nccl",
+        backend=backend,
         store=store,
         group_name=group_name,
         timeout=timeout,
@@ -444,8 +446,9 @@ def _init_real_pp_fake_spmd(
 
 
 def _warn_overwrite_env(name: str, value: str) -> None:
-    if name in os.environ:
-        logger.warning("%s=%s will be overridden to %s.", name, os.environ[name], value)
+    old = os.environ.get(name)
+    if old is not None and old != value:
+        logger.warning("%s=%s will be overridden to %s.", name, old, value)
     os.environ[name] = value
 
 
@@ -518,10 +521,15 @@ def init_distributed(
     if comm_config.backend in {"fake", "real_pp_fake_spmd"}:
         logical_world_size = _env_int("NGPU")
         if comm_config.backend == "real_pp_fake_spmd":
+            if backend is None:
+                raise ValueError(
+                    f"No default communication backend for device type {device_type!r}"
+                )
             return _init_real_pp_fake_spmd(
                 logical_world_size,
                 pipeline_parallel_degree,
                 timedelta(seconds=comm_config.init_timeout_seconds),
+                backend=backend,
             )
         rank = _fake_logical_rank(logical_world_size, pipeline_parallel_degree)
         if not 0 <= rank < logical_world_size:
@@ -551,7 +559,12 @@ def init_distributed(
     # to get flight recorder dumps. See https://github.com/pytorch/pytorch/issues/121055
     # This could be done only when flight recorder is enabled, but its nice to be consistent to avoid subtle
     # behavior differences
-    _warn_overwrite_env(ASYNC_ERROR_HANDLING, SKIP_CLEANUP)
+    # torchrun sets TORCH_NCCL_ASYNC_ERROR_HANDLING=1 when it is unset, so "1"
+    # from any source is treated as that default and overridden silently.
+    if os.environ.get(ASYNC_ERROR_HANDLING) == "1":
+        os.environ[ASYNC_ERROR_HANDLING] = SKIP_CLEANUP
+    else:
+        _warn_overwrite_env(ASYNC_ERROR_HANDLING, SKIP_CLEANUP)
 
     # enable torch nccl flight recorder in the mode that would dump files if timeout is detected
     _warn_overwrite_env(TRACE_BUFFER_SIZE, str(comm_config.trace_buf_size))
