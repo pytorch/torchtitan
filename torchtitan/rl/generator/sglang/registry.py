@@ -225,10 +225,10 @@ def register_to_sglang(
                 hf_assets_path=hf_assets_path,
             )
 
-    # TODO(https://github.com/sgl-project/sglang/issues/48475): SGLang registers models
-    # by importing packages (ModelRegistry.register(package_name)); write the dict
-    # directly to register a class built at runtime.
-    ModelRegistry.models[TORCHTITAN_ARCHITECTURE] = TorchTitanForCausalLM
+    # Every engine build registers a new class, so overwrite the previous one.
+    ModelRegistry.register_class(
+        TORCHTITAN_ARCHITECTURE, TorchTitanForCausalLM, overwrite=True
+    )
 
     gdn_kwargs = _linear_attention_config_kwargs(
         model_config,
