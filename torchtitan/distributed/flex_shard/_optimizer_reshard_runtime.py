@@ -20,7 +20,6 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
-from types import ModuleType
 from typing import Any, Generic, TypeAlias
 
 import torch
@@ -253,6 +252,40 @@ class _PipelineSlot:
     pending_work: torch.distributed.Work | None = None
 
 
+class _AcceleratorStreamHandle:
+    """The stream/event subset of a device module, via device-generic APIs.
+
+    ``torch.Stream``, ``torch.Event`` and ``torch.accelerator`` cover every
+    accelerator backend, including those without a public device module.
+    """
+
+    def __init__(self, device: torch.device) -> None:
+        self._device = device
+
+    def current_stream(self, device: torch.device | None = None) -> torch.Stream:
+        return torch.accelerator.current_stream(device)
+
+    def stream(self, stream: torch.Stream) -> torch.Stream:
+        # A torch.Stream is a context manager that makes it current.
+        return stream
+
+    def Stream(self, priority: int = 0) -> torch.Stream:  # noqa: N802
+        return torch.Stream(device=self._device, priority=priority)
+
+    def Event(self, **kwargs: Any) -> torch.Event:  # noqa: N802
+        return torch.Event(**kwargs)
+
+    def device(self, device: torch.device):
+        return torch.accelerator.device_index(device.index)
+
+
+def _stream_handle(device: torch.device) -> Any:
+    # torch.accelerator has no CPU streams: keep torch.cpu's no-op stubs there.
+    if device.type == "cpu":
+        return torch.get_device_module(device)
+    return _AcceleratorStreamHandle(device)
+
+
 @dataclass(slots=True)
 class _BucketWork(Generic[_ItemT]):
     plan: _RedistributionBucketPlan[_ItemT]
@@ -263,7 +296,7 @@ class _BucketWork(Generic[_ItemT]):
 
 @dataclass(slots=True)
 class _CommunicationContext:
-    device_handle: ModuleType
+    device_handle: Any
     transfer_stream: torch.Stream
     slots: tuple[_PipelineSlot, ...]
 
@@ -272,7 +305,7 @@ class _CommunicationContext:
         cls,
         device: torch.device,
     ) -> _CommunicationContext:
-        device_handle = torch.get_device_module(device)
+        device_handle = _stream_handle(device)
         with device_handle.stream(device_handle.current_stream(device)):
             transfer_stream = device_handle.Stream(priority=0)
 
@@ -362,7 +395,7 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         device_handle = (
             context.device_handle
             if context is not None
-            else torch.get_device_module(self._device)
+            else _stream_handle(self._device)
         )
         compute_stream = device_handle.current_stream(self._device)
         local_requirements: dict[_BufferKey, _BufferRequirements] = {}
@@ -471,7 +504,7 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         handle = (
             context.device_handle
             if context is not None
-            else torch.get_device_module(self._device)
+            else _stream_handle(self._device)
         )
         caller = handle.current_stream(self._device)
         self._local_slot.allocate()
@@ -955,7 +988,7 @@ class _HostComputeStager:
     def __init__(self, device: torch.device) -> None:
         # pyrefly: ignore [read-only]
         self._device = device
-        self.handle = torch.get_device_module(device)
+        self.handle = _stream_handle(device)
         with self.handle.device(device):
             self.h2d = self.handle.Stream()
             self.d2h = self.handle.Stream()

@@ -792,19 +792,22 @@ def _run_fsdp_cpu_offload_composition(rank: int, world_size: int, port: int) -> 
         expected = _grads(build(_without_offload(remat_config)), inputs)
         model = build(remat_config)
         offloader = _offloader(model)
-        # Record which streams the reload stream waits on.
-        waited_on: list[torch.cuda.Stream] = []
-        wait_stream = torch.cuda.Stream.wait_stream
+        # Record which streams the reload stream waits on. torch.Stream is an
+        # immutable type, so wrap the same stream in a recording subclass.
+        waited_on: list[torch.Stream] = []
 
-        def recording_wait_stream(self, stream):
-            if self == offloader._reload_stream:
+        class _RecordingStream(torch.Stream):
+            def wait_stream(self, stream: torch.Stream) -> None:
                 waited_on.append(stream)
-            return wait_stream(self, stream)
+                super().wait_stream(stream)
 
-        with unittest.mock.patch.object(
-            torch.cuda.Stream, "wait_stream", recording_wait_stream
-        ):
-            actual = _grads(model, inputs)
+        reload_stream = offloader._reload_stream
+        offloader._reload_stream = _RecordingStream(
+            stream_id=reload_stream.stream_id,
+            device_index=reload_stream.device_index,
+            device_type=reload_stream.device_type,
+        )
+        actual = _grads(model, inputs)
         for e, a in zip(expected, actual, strict=True):
             torch.testing.assert_close(a.to_local(), e.to_local(), rtol=0, atol=0)
         # Every reload waits on FSDP2's copy-in stream, where FSDP2 queued the

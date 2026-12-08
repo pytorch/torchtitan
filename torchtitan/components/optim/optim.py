@@ -167,8 +167,8 @@ class Optim(Configurable):
                 not hasattr(device_module, "is_initialized")
                 or device_module.is_initialized()
             ):
-                device_module.synchronize()
-            device_module.empty_cache()
+                torch.accelerator.synchronize()
+            torch.accelerator.empty_cache()
         self._is_first_step_call = False
         grad_norm = self._run_update(loss)
         self.lr_schedulers.step()
