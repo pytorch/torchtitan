@@ -220,6 +220,9 @@ class HFTransformerModel(BaseModel):
 
         from .parallelize import apply_fsdp
 
+        # TODO: Shard with parallelism.storage_sharding, as Decoder._apply_fsdp
+        # does. Until then this backend always uses FSDP2 with its options from
+        # that config, and FlexShardConfig rejects it.
         dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
         edp_mesh, edp_mesh_dims = resolve_sparse_fsdp_mesh(parallelism_context)
         apply_fsdp(
@@ -1268,11 +1271,16 @@ class HFTransformerModel(BaseModel):
         from torchtitan.models.common.attention.cp_attention import (
             AllGatherKVFlexInnerAttention,
         )
-        from torchtitan.models.common.decoder_sharding import decoder_input_sharding
+        from torchtitan.models.common.decoder_sharding import (
+            decoder_input_sharding,
+            loss_kwarg_sharding,
+        )
 
         input_shardings = decoder_input_sharding()
         loss_kwargs = input_dict.pop("loss_kwargs", {})
-        input_shardings.update(dict.fromkeys(loss_kwargs, input_shardings["labels"]))
+        input_shardings.update(
+            loss_kwarg_sharding(loss_kwargs, input_shardings["labels"])
+        )
         input_dict.update(loss_kwargs)
         input_dict.pop("padding_mask", None)
         if "attention_metadata" not in input_dict:
