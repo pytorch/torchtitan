@@ -6,11 +6,13 @@ on:
     paths:
       - 'torchtitan/experiments/graph_trainer/**'
       - '.github/workflows/integration_test_8gpu_graph_trainer.yaml'
+      - '.github/scripts/install_torch_nightly.sh'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'torchtitan/experiments/graph_trainer/**'
       - '.github/workflows/integration_test_8gpu_graph_trainer.yaml'
+      - '.github/scripts/install_torch_nightly.sh'
   schedule:
     # Runs every 12 hours
     - cron: '0 */12 * * *'
@@ -65,14 +67,9 @@ jobs:
 
         pip config --user set global.progress_bar off
 
-        # torch nightly now depends on cuda-toolkit[...] extras (e.g.
-        # nvidia-curand==10.4.0.35) whose wheels live on PyPI, not on the pytorch
-        # nightly index. --index-url *replaces* the default PyPI index, so add it
-        # back via --extra-index-url or pip cannot resolve those cuda deps.
-        python -m pip install --force-reinstall --pre \
-          torch torchvision \
+        bash .github/scripts/install_torch_nightly.sh \
           --index-url https://download.pytorch.org/whl/nightly/cu132 \
-          --extra-index-url https://pypi.org/simple
+          --with-torchvision
         python -m pip install git+https://github.com/meta-pytorch/autoparallel.git
 
         sudo mkdir -p "$RUNNER_TEMP/artifacts-to-be-uploaded"

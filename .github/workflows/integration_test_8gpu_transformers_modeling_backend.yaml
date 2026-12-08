@@ -6,11 +6,15 @@ on:
     paths:
       - 'torchtitan/experiments/transformers_modeling_backend/**'
       - '.github/workflows/integration_test_8gpu_transformers_modeling_backend.yaml'
+      - '.github/scripts/install_torch_nightly.sh'
+      - '.github/requirements-torchao.txt'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'torchtitan/experiments/transformers_modeling_backend/**'
       - '.github/workflows/integration_test_8gpu_transformers_modeling_backend.yaml'
+      - '.github/scripts/install_torch_nightly.sh'
+      - '.github/requirements-torchao.txt'
   schedule:
     # Runs every 12 hours
     - cron: '0 */12 * * *'
@@ -64,22 +68,18 @@ jobs:
 
         pip config --user set global.progress_bar off
 
-        TORCH_SPEC="torch"
-        if [ -n "${{ matrix.torch-version }}" ]; then
-          TORCH_SPEC="torch==${{ matrix.torch-version }}"
-        fi
         # torchvision must be installed from the nightly channel alongside torch
         # so its C++ extensions (e.g. torchvision::nms) match the torch ABI.
         # transformers pulls in torchvision transitively via image_utils.
-        python -m pip install --force-reinstall --pre \
-          "${TORCH_SPEC}" torchvision --index-url ${{ matrix.index-url }}
+        bash .github/scripts/install_torch_nightly.sh \
+          --index-url "${{ matrix.index-url }}" \
+          --torch-version "${{ matrix.torch-version }}" \
+          --with-torchvision --with-torchao
 
         if [[ "${{ matrix.gpu-arch-type }}" == "rocm" ]]; then
           export HIPBLASLT_TENSILE_LIBPATH="$(python -c 'import os, torch; print(os.path.join(os.path.dirname(torch.__file__), "lib", "hipblaslt", "library"))')"
           echo "HIPBLASLT_TENSILE_LIBPATH=${HIPBLASLT_TENSILE_LIBPATH}"
         fi
-
-        USE_CPP=0 python -m pip install --pre -r .github/requirements-torchao.txt --index-url ${{ matrix.index-url }}
 
         # MoE parallelism requires transformers >= 5.0.0 (grouped experts format).
         # Install here rather than in the shared Docker image to avoid affecting
