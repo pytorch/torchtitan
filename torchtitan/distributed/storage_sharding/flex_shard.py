@@ -875,7 +875,8 @@ class FlexShardConfig(StorageShardingConfig):
         bucket: Any, *, run_backward: bool, outer_backward_follows: bool
     ) -> Iterator["PartialBackwardHooks"]:
         """``fsdp_partial_backwards`` for a module whose FSDP2 group is the FlexShard
-        ``bucket`` (``_bucket``), with the collectives FSDP2 issues for its group.
+        ``bucket`` (``_bucket``), with the reduce-scatters FSDP2 issues for its
+        group.
 
         A call of the module on its own leaves its bucket's forward open, so
         FlexShard runs no post-forward for it and finishes the bucket as soon as
@@ -920,4 +921,11 @@ class FlexShardConfig(StorageShardingConfig):
             bucket.set_reshard_after_backward(reshard_after_backward)
             # The last call's backward has resharded the bucket, unless there was
             # no backward.
+            # TODO: FSDP2 keeps its group gathered here when the group also holds
+            # a module whose backward follows (norm) and doesn't reshard after
+            # forward, so norm's backward reuses it. A syncing FlexShard backward
+            # always reshards, so norm's backward gathers the bucket again: one
+            # all-gather more than FSDP2 per microbatch, with the same values.
+            # Needs a FlexShard way to keep a bucket unsharded through a syncing
+            # backward.
             bucket.reshard()

@@ -14,6 +14,7 @@ import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.pipelining import PipelineStage
+from torch.distributed.tensor import DTensor
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     with_comms,
@@ -158,9 +159,11 @@ def _exercise_pipeline_accumulation(rank, world_size, device):
             stages=[stage],
             loss_fn=partial(loss_fn, global_loss_token_counts=count),
         )
-        optimizer = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
+        optimizer = torch.optim.SGD(
+            model.parameters(), lr=0.01, momentum=0.9, foreach=True
+        )
         reference_optimizer = torch.optim.SGD(
-            reference.parameters(), lr=0.01, momentum=0.9
+            reference.parameters(), lr=0.01, momentum=0.9, foreach=True
         )
         label = f"{schedule_name}/{replicated=}/{deferred=}/{frozen=}/{tied=}"
         for step in range(3):
@@ -340,9 +343,11 @@ class TestChunkedLossFSDP(DTensorTestBase):
                 fully_shard(model, mesh=mesh)
                 loss_fn = ChunkedLossWrapper.Config(num_chunks=4).build()
                 loss_fn.set_lm_head(model.lm_head)
-                optimizer = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
+                optimizer = torch.optim.SGD(
+                    model.parameters(), lr=0.01, momentum=0.9, foreach=True
+                )
                 reference_optimizer = torch.optim.SGD(
-                    reference.parameters(), lr=0.01, momentum=0.9
+                    reference.parameters(), lr=0.01, momentum=0.9, foreach=True
                 )
                 count = torch.tensor(24, device=device)
 
@@ -404,7 +409,31 @@ class TestChunkedLossFSDP(DTensorTestBase):
                                 raise RuntimeError(
                                     "Chunked loss changed the caller's FSDP policy"
                                 )
-                            loss.backward()
+                            if (
+                                layout == "separate"
+                                and not frozen
+                                and (final or not deferred)
+                            ):
+                                assert isinstance(
+                                    model.lm_head.weight, DTensor
+                                )  # resharded
+                            with patch.object(
+                                dist, "all_gather_single", wraps=dist.all_gather_single
+                            ) as all_gather:
+                                loss.backward()
+                            # The head group is not gathered again in backward:
+                            # projection is, and so is a separately sharded norm.
+                            # FSDP stops implicit backward prefetch at each
+                            # forward's start, here the chunks' head forward, so
+                            # norm's gather no longer runs early inside loss_fn.
+                            expected_gathers = (
+                                0 if frozen else (2 if layout == "separate" else 1)
+                            )
+                            if all_gather.call_count != expected_gathers:
+                                raise RuntimeError(
+                                    f"Expected {expected_gathers} backward all-gathers, "
+                                    f"got {all_gather.call_count}"
+                                )
                             expected_loss = (
                                 torch.nn.functional.cross_entropy(
                                     reference.lm_head(reference(inputs)),
