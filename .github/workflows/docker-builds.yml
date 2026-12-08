@@ -36,7 +36,7 @@ jobs:
     needs: check-draft
     # Skip draft PRs. Skip scheduled runs on forks, where they would only fail and email the fork owner.
     if: >-
-      ${{ !cancelled() && (needs.check-draft.result == 'success' || needs.check-draft.result == 'skipped')
+      ${{ !failure() && !cancelled()
       && needs.check-draft.outputs.is-draft != 'true'
       && (github.repository_owner == 'pytorch' || github.event_name != 'schedule') }}
     strategy:

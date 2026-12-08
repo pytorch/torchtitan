@@ -26,8 +26,9 @@ jobs:
 
   rl-b200:
     needs: check-draft
+    # Skip draft PRs (check-draft.yaml).
     if: >-
-      ${{ !cancelled() && (needs.check-draft.result == 'success' || needs.check-draft.result == 'skipped')
+      ${{ !failure() && !cancelled()
       && needs.check-draft.outputs.is-draft != 'true'
       && github.repository_owner == 'pytorch' }}
     runs-on: linux.dgx.b200.8

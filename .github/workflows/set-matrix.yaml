@@ -25,7 +25,7 @@ on:
       matrix:
         description: >-
           dynamically set matrix, narrowed to the gpu-arch input (both CUDA and ROCm when 'all').
-          Empty on a draft PR's ciflow tag run, so a job that reads it must skip when it is empty.
+          Empty on a draft PR's ciflow tag push, so a job that reads it must skip when it is empty.
         value: ${{ jobs.set.outputs.matrix }}
       docker-hash:
         description: Git tree hash of .ci/docker, used to build the OSDC image tag. Empty when matrix is.
@@ -37,10 +37,10 @@ jobs:
 
   set:
     needs: check-draft
-    # Skip draft PRs: a pull_request event has the flag, a ciflow tag run asks check-draft.
-    # !cancelled(): still run when check-draft is skipped (any run that isn't a ciflow tag).
+    # Skip draft PRs: a pull_request event has the flag, a ciflow tag push asks check-draft.
+    # !failure() && !cancelled(): still run when check-draft is skipped (any run that isn't a ciflow tag push).
     if: >-
-      ${{ !cancelled() && (needs.check-draft.result == 'success' || needs.check-draft.result == 'skipped')
+      ${{ !failure() && !cancelled()
       && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
       && needs.check-draft.outputs.is-draft != 'true' }}
     runs-on: ubuntu-latest
