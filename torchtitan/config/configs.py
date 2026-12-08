@@ -180,6 +180,12 @@ class DebugConfig:
     distinct_seed_mesh_axes: list[str] = field(default_factory=lambda: ["pp"])
     """Mesh axes whose ranks each get a distinct RNG seed."""
 
+    shard_invariant_init: bool = False
+    """Initialize parameters so their values depend only on the seed and each
+    parameter's FQN, not on sharding or parallelism layout (CPU offload matches up
+    to floating-point rounding). Requires a PyTorch build with
+    torch.func._random.shard_normal_ / shard_uniform_."""
+
     spmd_typechecking: bool = False
     """Enable global SPMD type checking."""
 

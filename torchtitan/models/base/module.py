@@ -27,6 +27,7 @@ from torchtitan.distributed.spmd_types import (
     spmd_axes,
     spmd_distribute_tensor,
 )
+from torchtitan.models.base.shard_invariant_init import shard_invariant_rng
 from torchtitan.models.base.sharding import ShardingConfig
 
 
@@ -179,7 +180,8 @@ class Module(nn.Module, Configurable):
         self._init_self_parameters()
 
         with self._preserve_buffer_spmd_types():
-            self._init_self_buffers(buffer_device=buffer_device)
+            with shard_invariant_rng(self, tag="buffers"):
+                self._init_self_buffers(buffer_device=buffer_device)
 
     def _apply(self, fn, recurse=True):
         """Preserve SPMD annotations and reject dtype changes to materialized buffers.
@@ -259,7 +261,8 @@ class Module(nn.Module, Configurable):
 
         reset = getattr(self, "reset_parameters", None)
         if callable(reset):
-            reset()
+            with shard_invariant_rng(self):
+                reset()
             return
 
         own_param_names = [name for name, _ in self.named_parameters(recurse=False)]
@@ -287,7 +290,8 @@ class Module(nn.Module, Configurable):
                 f"{type(self).__name__}. "
                 f"Available: {list(self._param_init.keys())}"
             )
-        self._param_init[name](param)
+        with shard_invariant_rng(param):
+            self._param_init[name](param)
 
     def _init_self_buffers(self, *, buffer_device: torch.device | None = None) -> None:
         """Initialize this module's own buffers.
