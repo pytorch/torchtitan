@@ -292,7 +292,7 @@ ghstack PRs (Write is disabled there): no image and no line about it.
    none, look for such a line in the raw PR body (an image the author drew with
    pr-image): `gh pr view <N> --json body`. The prompt's copy drops HTML comments.
 2. None: draw. Found: check that image against the current diff (its alt text, and
-   the image sources under that review's Details).
+   the image sources under that review's Details; a body image has only alt text).
    - Its main claim still holds, even if a name or line number changed: no image and
      no line.
    - Its main claim is false, or the PR's main change moved: draw a new one.
