@@ -45,6 +45,5 @@ jobs:
 
         # 8 workers, one per vCPU of mt-l-x86iavx512-8-64, one torch thread each: torch sizes its
         # thread pool from the CPUs it sees, which in a CPU-quota pod can be the host's.
-        # loadgroup keeps each xdist_group (tests that bind one fixed port) on one worker.
         # TODO: drop pytest-cov from requirements-dev.txt, or upload coverage if someone needs it.
-        OMP_NUM_THREADS=1 pytest tests/unit_tests/cpu -n 8 --dist loadgroup --durations=20 -vv
+        OMP_NUM_THREADS=1 pytest tests/unit_tests/cpu -n 8 --durations=20 -vv

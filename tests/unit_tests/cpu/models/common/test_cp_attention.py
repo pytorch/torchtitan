@@ -12,7 +12,6 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest import mock
 
-import pytest
 import spmd_types as spmd
 
 import torch
@@ -898,7 +897,6 @@ class TestAllGather(unittest.TestCase):
         self.assertEqual([torch.bfloat16] * 2, self._reduce_dtypes(config))
 
 
-@pytest.mark.xdist_group("tcp_port_12362")
 class TestAllGatherCollective(unittest.TestCase):
     """Exercise the real collective and its backward.
 
@@ -911,7 +909,7 @@ class TestAllGatherCollective(unittest.TestCase):
         if cls._owns_pg:
             dist.init_process_group(
                 backend="gloo",
-                init_method="tcp://localhost:12362",
+                store=dist.HashStore(),
                 world_size=1,
                 rank=0,
             )
