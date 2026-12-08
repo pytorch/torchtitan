@@ -5,6 +5,8 @@ on:
     branches: [ main ]
     paths:
       - 'torchtitan/experiments/graph_trainer/**'
+      - 'torchtitan_recipes/graph_trainer/**'
+      - 'torchtitan_recipes/tests/graph_trainer/**'
       - '.github/workflows/integration_test_8gpu_graph_trainer_h100.yaml'
   pull_request:
     # Drafts skip these jobs (set-matrix.yaml), so also run them when a labeled draft is marked ready.
@@ -13,6 +15,8 @@ on:
     types: [labeled, synchronize, ready_for_review]
     paths:
       - 'torchtitan/experiments/graph_trainer/**'
+      - 'torchtitan_recipes/graph_trainer/**'
+      - 'torchtitan_recipes/tests/graph_trainer/**'
       - '.github/workflows/integration_test_8gpu_graph_trainer_h100.yaml'
   schedule:
     # Runs every 12 hours
