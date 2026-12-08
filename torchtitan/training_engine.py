@@ -270,6 +270,17 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                         "are enabled: set sdc_replayer.num_replays=1 or "
                         "training.disable_accelerator_graphs=True."
                     )
+            if (
+                isinstance(self.loss, ChunkedLossWrapper.Config)
+                and self.loss.skip_non_loss_tokens
+                and not self.training.disable_accelerator_graphs
+                and accelerator_graphs_supported()
+            ):
+                # TODO: keep the skip under graphs (graph the decoder only, or a fixed row budget).
+                raise ValueError(
+                    "loss.skip_non_loss_tokens=True needs training.disable_accelerator_graphs=True: "
+                    "accelerator graphs need a fixed lm_head row count."
+                )
 
     config: Config
     device: torch.device

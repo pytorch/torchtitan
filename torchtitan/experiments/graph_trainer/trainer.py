@@ -13,6 +13,7 @@ from typing import Any
 import torch
 
 from torchtitan.components.data.types import TrainingMicrobatch
+from torchtitan.components.loss import ChunkedLossWrapper
 from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.distributed.accelerator_graph import (
     accelerator_graphs_supported,
@@ -435,6 +436,14 @@ class GraphTrainer(Trainer):
                 raise ValueError(
                     "training.preprocess_microbatch_groups_lazily is not supported "
                     "with GraphTrainer."
+                )
+            if (
+                isinstance(self.loss, ChunkedLossWrapper.Config)
+                and self.loss.skip_non_loss_tokens
+            ):
+                raise ValueError(
+                    "GraphTrainer traces the step, which needs a fixed lm_head row "
+                    "count. Set loss.skip_non_loss_tokens=False."
                 )
             if (
                 self.activation_remat is not None

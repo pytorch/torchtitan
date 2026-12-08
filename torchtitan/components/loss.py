@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -987,7 +988,10 @@ class ChunkedLossWrapper(Loss[LossInput]):
 
     The flow:
     1. Model forward with _skip_lm_head=True to get one or more hidden states [T, D]
-    2. Split each hidden state and its labels into N chunks along seq dim
+    2. Split each hidden state and its labels into N chunks along seq dim.
+       With ``skip_non_loss_tokens``, only the loss tokens run, in fewer chunks of the same length:
+           T=8, num_chunks=4, is_loss_token=[F T T F F F T F]
+           -> rows=[1 2 | 6 0]: 3 loss tokens + 1 pad, 2 chunks of 2
     3. Detach each hidden-state chunk at the lm_head boundary
     4. Disable FSDP reshard on lm_head across all outputs and chunks
     5. For each chunk: lm_head on each output -> loss_fn(logits, labels, gvt) -> backward()
@@ -1028,8 +1032,18 @@ class ChunkedLossWrapper(Loss[LossInput]):
         loss_fn: Loss.Config = field(default_factory=CrossEntropyLoss.Config)
         """Loss applied to each chunk's logits."""
 
+        skip_non_loss_tokens: bool = False
+        """Run the lm_head only on loss tokens; the other tokens get zero grad.
+
+            RL:   loss tokens = ``loss_mask``
+            SFT:  loss tokens = labels != ``IGNORE_INDEX`` (MTP: read by any output's labels)
+
+        ``loss_fn`` must read only loss tokens (no entropy or KL over all tokens).
+        Needs accelerator graphs off: the lm_head row count changes every microbatch."""
+
     def __init__(self, config: Config):
         self.num_chunks = config.num_chunks
+        self.skip_non_loss_tokens = config.skip_non_loss_tokens
         self.loss_fn: Callable[..., LossResult] = config.loss_fn.build()
         self.lm_head: nn.Module | None = None
 
@@ -1098,26 +1112,62 @@ class ChunkedLossWrapper(Loss[LossInput]):
         # GradAccumulator's sequential slice
         # writes, which use one chunk length for each write offset.
         def _chunk_local(t):
-            seq_len = t.shape[0]
-            torch._check(
-                seq_len % num_chunks == 0,
-                lambda: "ChunkedLossWrapper sequence length must be divisible by num_chunks",
-            )
-            chunk_len = seq_len // num_chunks
+            chunk_len = t.shape[0] // num_chunks
             return tuple(
                 c.contiguous() for c in torch.split(t, [chunk_len] * num_chunks, dim=0)
             )
 
         with spmd.local():
-            # ``detach`` + ``requires_grad_`` makes each chunk a leaf so it
-            # accumulates ``.grad`` for ``GradAccumulator``.
-            hidden_state_chunks_per_output = tuple(
-                tuple(
-                    chunk.detach().requires_grad_(decoder_requires_grad)
-                    for chunk in _chunk_local(hidden_state)
-                )
-                for hidden_state in pred
+            # Checked on the full length, so every rank raises alike, whatever its loss-token count.
+            torch._check(
+                pred[0].shape[0] % num_chunks == 0,
+                lambda: "ChunkedLossWrapper sequence length must be divisible by num_chunks",
             )
+
+            rows = None
+            if self.skip_non_loss_tokens:
+                # Loss tokens first, in order (stable sort); non-loss tokens pad the last chunk.
+                # TODO: pass a loss_mask in SFT too, so SFT and RL pick loss tokens the same way.
+                # Not done here: it changes the SFT data pipeline.
+                is_loss_token = (
+                    loss_inputs["loss_mask"]
+                    if "loss_mask" in loss_inputs
+                    else torch.stack([label != IGNORE_INDEX for label in labels]).any(
+                        dim=0
+                    )
+                )
+                num_tokens = is_loss_token.shape[0]
+                # At least one row: FSDP reduce-scatters the lm_head grad in the last chunk.
+                num_loss_tokens = max(1, int(is_loss_token.sum()))  # host sync
+                # With every token a loss token, the code below runs as without the skip.
+                if num_loss_tokens < num_tokens:
+                    # Ranks can run different chunk counts. Safe: TP ranks see the same tokens, and
+                    # FSDP's only collective in the loop is the last chunk's reduce-scatter.
+                    num_chunks = math.ceil(num_loss_tokens * num_chunks / num_tokens)
+                    chunk_len = math.ceil(num_loss_tokens / num_chunks)
+                    rows = torch.argsort(is_loss_token, descending=True, stable=True)
+                    rows = rows[: num_chunks * chunk_len]
+                    labels = tuple(label[rows] for label in labels)
+                    loss_inputs = {
+                        key: value[rows] if isinstance(value, torch.Tensor) else value
+                        for key, value in loss_inputs.items()
+                    }
+
+            if rows is None:
+                # ``detach`` + ``requires_grad_`` makes each chunk a leaf so it
+                # accumulates ``.grad`` for ``GradAccumulator``.
+                hidden_state_chunks_per_output = tuple(
+                    tuple(
+                        chunk.detach().requires_grad_(decoder_requires_grad)
+                        for chunk in _chunk_local(hidden_state)
+                    )
+                    for hidden_state in pred
+                )
+            else:
+                # The loop gathers pred's rows one chunk at a time, so no [K, D] copy of pred is
+                # held. Their grads fill a [K, D] buffer, scattered into [T, D] after the loop.
+                hidden_state_chunks_per_output = ()
+
             label_chunks_per_output = tuple(_chunk_local(label) for label in labels)
             input_chunks = {
                 key: _chunk_local(value) if isinstance(value, torch.Tensor) else value
@@ -1126,7 +1176,8 @@ class ChunkedLossWrapper(Loss[LossInput]):
             grad_accumulators = (
                 tuple(
                     GradAccumulator(
-                        hidden_state,
+                        # Only its shape is read: [K, D] with the skip.
+                        hidden_state if rows is None else hidden_state[: len(rows)],
                         num_chunks=num_chunks,
                         dtype=hidden_state.dtype,
                     )
@@ -1154,9 +1205,19 @@ class ChunkedLossWrapper(Loss[LossInput]):
                     if chunk_index == num_chunks - 1:
                         fsdp.before_last_forward()
 
-                    h_chunks = tuple(
-                        chunks[chunk_index] for chunks in hidden_state_chunks_per_output
-                    )
+                    if rows is None:
+                        h_chunks = tuple(
+                            chunks[chunk_index]
+                            for chunks in hidden_state_chunks_per_output
+                        )
+                    else:
+                        chunk_rows = rows.view(num_chunks, -1)[chunk_index]
+                        h_chunks = tuple(
+                            hidden_state.detach()[chunk_rows].requires_grad_(
+                                decoder_requires_grad
+                            )
+                            for hidden_state in pred
+                        )
                     label_chunks: LossInput = tuple(
                         chunks[chunk_index] for chunks in label_chunks_per_output
                     )
@@ -1206,6 +1267,12 @@ class ChunkedLossWrapper(Loss[LossInput]):
             accumulated_grads = tuple(
                 grad_accumulator.buffer for grad_accumulator in grad_accumulators
             )
+            if rows is not None:
+                # Skipped tokens get zero grad.
+                accumulated_grads = tuple(
+                    torch.zeros_like(hidden_state).index_copy_(0, rows, grad)
+                    for hidden_state, grad in zip(pred, accumulated_grads, strict=True)
+                )
 
         with spmd.no_typecheck():
             loss = self._gradient_backprop(

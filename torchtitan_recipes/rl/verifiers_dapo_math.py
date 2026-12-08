@@ -175,6 +175,7 @@ def _qwen3_4b_verifiers_config(
                 keep_latest_k=3,
             ),
             loss=ChunkedLossWrapper.Config(
+                skip_non_loss_tokens=True,
                 num_chunks=8,
                 loss_fn=DAPOLoss.Config(
                     ratio_clip_low=0.2,
