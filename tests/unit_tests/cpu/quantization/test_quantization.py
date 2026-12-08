@@ -880,6 +880,13 @@ def test_builtin_mxfp8_configs_assign_input_activation_format_for_backward(
 
     trainer_config = build_config()
     model_config = trainer_config.model
+    if config_factory.endswith("_graph"):
+        assert model_config.local_compile.regions == []
+    else:
+        assert (
+            model_config.local_compile.regions.count("mxfp8_weight_scale_transpose")
+            == 1
+        )
     assignments = {
         fqn: config.input_activation_format_for_backward
         for fqn, config, _parent, _attr in model_config.traverse(MXFP8Linear.Config)

@@ -26,7 +26,6 @@ MXFP8 training can provide substantial training speedups for models where the ma
 
 - NVIDIA B200 (SM100 or SM100a)
 - PyTorch build with `torch.nn.functional.quantize_tensor` and `quantize_tensor_dual`
-- Triton for dense weight scale layout transforms
 - TorchAO 0.18.0 or later for grouped GEMMs (MoE)
 - `nvidia-cutlass-dsl` and `apache-tvm-ffi` for the PyTorch quantizers
 
@@ -160,6 +159,10 @@ config = apply_transforms(
     ],
 )
 ```
+
+The transform enables the `mxfp8_weight_scale_transpose` local compile region
+by default for the regular Trainer. GraphTrainer traces the scale transpose
+with the rest of the training step.
 
 **Hardware Requirements:**
 

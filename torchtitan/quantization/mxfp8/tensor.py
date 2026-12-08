@@ -9,11 +9,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import cast
 
 import torch
 import torch.nn.functional as F
 from torch.nn.functional import ScalingAlgorithm, ScalingType, SwizzleType
+
+from torchtitan.distributed.local_compile import local_compile
 
 from .._fsdp_tensor import _ShardedFSDPTensor
 
@@ -58,7 +59,7 @@ class _MXFP8LinearOperands:
         return self.weight_qdata_dgrad_NK.t()
 
 
-@torch.library.custom_op("torchtitan::_transpose_mxfp8_weight_scales", mutates_args=())
+@local_compile("mxfp8_weight_scale_transpose", batch_invariant=True)
 def _transpose_mxfp8_weight_scales(
     scale_fprop_swizzled_bytes: torch.Tensor,
     num_weight_rows: int,
@@ -70,52 +71,38 @@ def _transpose_mxfp8_weight_scales(
     a column tensor of DGRAD scale bytes, with zero-filled layout padding.
     Each square tile has one scale repeated across its 32 weight rows.
 
-    Note: this is needed because `F.quantize_tensor_dual` does not support
-    32x32 mxfp8 casting combined with skipping outputting the qdata quantized
-    along the reverse of the specified quantization dim pair. If that is ever
-    supported in a future version of PyTorch, we can remove this op at that
-    time. See https://github.com/pytorch/pytorch/issues/195481.
+    TODO(https://github.com/pytorch/pytorch/issues/195481): Remove this helper
+    when `F.quantize_tensor_dual` can return both 32x32 scale layouts with
+    only one qdata tensor.
     """
-    # Load Triton only on execution, so CPU-only imports remain supported.
-    import triton
-    from triton.runtime.jit import JITFunction
-
-    from .weight_scales_kernels import transpose_mxfp8_weight_scales_kernel
-
-    num_bytes = (
-        ((num_weight_rows + 127) // 128) * ((num_weight_cols + 127) // 128) * 512
+    num_row_tiles = (num_weight_rows + 127) // 128
+    num_col_tiles = (num_weight_cols + 127) // 128
+    # A swizzled 128x4 tile is stored as [32, 4, 4]. Select one of the 32
+    # identical rows per square block, then swap the outer tile coordinates
+    # and the two coordinates within each tile.
+    scale_tiles = scale_fprop_swizzled_bytes.view(
+        num_row_tiles, num_col_tiles, 32, 4, 4
     )
-    assert (
-        scale_fprop_swizzled_bytes.dtype == torch.uint8
-        and scale_fprop_swizzled_bytes.is_contiguous()
-        and scale_fprop_swizzled_bytes.numel() == num_bytes
-    ), "MXFP8 scales must be contiguous uint8 padded scale storage"
-    output = scale_fprop_swizzled_bytes.new_empty(num_bytes).view(1, -1).t()
-    # One 512-byte swizzled tile per program; two warps won the shape sweep.
-    cast(JITFunction, transpose_mxfp8_weight_scales_kernel)[
-        (triton.cdiv(num_bytes, 512),)
-    ](
-        scale_fprop_swizzled_bytes,
-        output,
-        num_weight_rows,
-        num_weight_cols,
-        num_bytes,
-        BLOCK_SIZE=512,
-        num_warps=2,
-    )
-    return output
+    transposed_tiles = scale_tiles[:, :, 0].permute(1, 0, 3, 2)
 
+    # Rebuild destination padding regardless of the bytes in source padding.
+    if num_weight_rows % 128 or num_weight_cols % 128:
+        device = scale_fprop_swizzled_bytes.device
+        valid_rows = torch.arange(num_col_tiles * 4, device=device).view(
+            num_col_tiles, 1, 4, 1
+        ) < (num_weight_cols // 32)
+        valid_cols = torch.arange(num_row_tiles * 4, device=device).view(
+            1, num_row_tiles, 1, 4
+        ) < (num_weight_rows // 32)
+        transposed_tiles = torch.where(valid_rows & valid_cols, transposed_tiles, 0)
 
-@_transpose_mxfp8_weight_scales.register_fake
-def _(
-    scale_fprop_swizzled_bytes: torch.Tensor,
-    num_weight_rows: int,
-    num_weight_cols: int,
-) -> torch.Tensor:
-    num_bytes = (
-        ((num_weight_rows + 127) // 128) * ((num_weight_cols + 127) // 128) * 512
+    return (
+        transposed_tiles.unsqueeze(2)
+        .expand(num_col_tiles, num_row_tiles, 32, 4, 4)
+        .contiguous()
+        .view(1, -1)
+        .t()
     )
-    return scale_fprop_swizzled_bytes.new_empty(num_bytes).view(1, -1).t()
 
 
 def _quantize_mxfp8_weight(weight_NK: torch.Tensor) -> _MXFP8LinearOperands:

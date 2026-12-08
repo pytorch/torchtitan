@@ -229,5 +229,6 @@ def deepseek_v3_671b_nvfp4_ffn_mxfp8_attn(
             ),
         ],
     )
+    # Keep only loss, overriding the model and transform defaults.
     config.model.local_compile.regions = ["loss"]
     return config

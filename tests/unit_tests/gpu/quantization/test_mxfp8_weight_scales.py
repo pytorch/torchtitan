@@ -8,6 +8,7 @@ import pytest
 import torch
 
 import torchtitan.quantization.mxfp8.tensor as mxfp8_tensor
+from torchtitan.distributed.local_compile import LocalCompileConfig
 
 
 # Copied from TorchAO's torchao/prototype/mx_formats/utils.py (BSD-3-Clause),
@@ -98,25 +99,23 @@ def test_transpose_mxfp8_weight_scales_compile_and_capture():
     scales = torch.randint(256, scales.shape, dtype=torch.uint8, device="cuda")
     expected = _reference(scales, *shape)
 
-    def transpose_scales(scales):
-        return mxfp8_tensor._transpose_mxfp8_weight_scales(
-            scales.view(torch.uint8), *shape
-        ).view(torch.float8_e8m0fnu)
-
-    compiled = torch.compile(transpose_scales, fullgraph=True)
-    actual = compiled(scales.view(torch.float8_e8m0fnu))
-    assert torch.equal(actual.view(torch.uint8), expected)
-    torch.library.opcheck(mxfp8_tensor._transpose_mxfp8_weight_scales, (scales, *shape))
-
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        mxfp8_tensor._transpose_mxfp8_weight_scales(scales, *shape)
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    LocalCompileConfig(regions=["mxfp8_weight_scale_transpose"]).apply()
+    try:
         actual = mxfp8_tensor._transpose_mxfp8_weight_scales(scales, *shape)
-    for _ in range(2):
-        scales.random_(0, 256)
-        graph.replay()
-        assert torch.equal(actual, _reference(scales, *shape))
+        assert torch.equal(actual, expected)
+        assert actual.stride() == expected.stride()
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            mxfp8_tensor._transpose_mxfp8_weight_scales(scales, *shape)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = mxfp8_tensor._transpose_mxfp8_weight_scales(scales, *shape)
+        for _ in range(2):
+            scales.random_(0, 256)
+            graph.replay()
+            assert torch.equal(actual, _reference(scales, *shape))
+    finally:
+        LocalCompileConfig().apply()

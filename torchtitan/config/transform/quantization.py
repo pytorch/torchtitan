@@ -13,6 +13,7 @@ from typing import cast, Literal
 
 import torch.nn.functional as F
 
+from torchtitan.models.base.model import BaseModel
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import QKVLinear
 from torchtitan.models.common.linear import (
@@ -228,6 +229,12 @@ class MXFP8LinearTransform(QuantizationTransform):
             f"formats: {num_bf16} bf16, {num_mxfp8} mxfp8"
         )
         logger.debug(f"Linears saving MXFP8 input activations: {sorted(mxfp8_fqns)}")
+        if (
+            targets
+            and isinstance(model, BaseModel.Config)
+            and "mxfp8_weight_scale_transpose" not in model.local_compile.regions
+        ):
+            model.local_compile.regions.append("mxfp8_weight_scale_transpose")
         return model
 
 

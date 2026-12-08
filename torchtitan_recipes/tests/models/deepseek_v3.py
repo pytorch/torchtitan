@@ -451,6 +451,7 @@ def deepseek_v3_debugmodel_nvfp4_ffn_mxfp8_attn(
             MXFP8LinearTransform(fqns=["attention.wq", "attention.wo"]),
         ],
     )
+    # Keep only loss, overriding the model and transform defaults.
     config.model.local_compile.regions = ["loss"]
     return config
 
@@ -489,5 +490,6 @@ def deepseek_v3_16b_nvfp4_ffn_mxfp8_attn(
             ),
         ],
     )
+    # Keep only loss, overriding the model and transform defaults.
     config.model.local_compile.regions = ["loss"]
     return config
