@@ -176,6 +176,8 @@ def _render(chrome: str, page_url: str, png: Path, max_height: int) -> Image.Ima
                 [
                     chrome,
                     "--headless",
+                    # TODO: check that the runner's Chrome starts without --no-sandbox, and drop the
+                    # flag if it does: with it, a Chrome bug that the page triggers runs unsandboxed.
                     "--no-sandbox",
                     "--disable-gpu",
                     "--hide-scrollbars",

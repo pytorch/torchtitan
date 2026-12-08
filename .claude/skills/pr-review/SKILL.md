@@ -276,17 +276,19 @@ to you, don't approve on the strength of an assumption about it.
 
 ### Step 6: Write
 Write the whole review in the output format below. In Actions mode, write it to
-`review_body.md` in the working directory (never commit it). Don't post it yet.
+`review_body.md` in the working directory (never commit it). On a ghstack PR,
+Write is disabled: keep the review as text and skip Step 7. Don't post it yet.
 
 ### Step 7: Image (GitHub Actions mode)
 Only after `review_body.md` is written, so drawing never shapes the review. Don't
 open pr-image's files before this step. A picture of the change goes under "What
 this PR does" on the first review, and again only after a major change. Only for
 a full review or a re-review (see "What was asked"). Skip this step locally, for
-"review my review", for a question, and on ghstack PRs (Write is disabled there):
-no image and no line about it.
-1. Find the last review by `claude` (`author.login`) whose body has
-   `<!-- pr-image drawn at <sha> -->`: `gh pr view <N> --json reviews`.
+"review my review", for a question, for an "override" with no new commits, and on
+ghstack PRs (Write is disabled there): no image and no line about it.
+1. Find the last review by `claude` (`author.login`) with a line that is exactly
+   `<!-- pr-image drawn at <40-hex sha> -->`, outside a code block (a review that
+   quotes the marker drew nothing): `gh pr view <N> --json reviews`.
 2. None: draw. Found: check that image against the current diff (its alt text, and
    the image sources under that review's Details).
    - Its main claim still holds, even if a name or line number changed: no image and
@@ -296,9 +298,9 @@ no image and no line about it.
 4. Only now load the `pr-image` skill, and draw with its "GitHub Actions" section.
    When its §2 says nothing runs differently: no image and no line.
 5. Upload the picked image (pr-image's `--upload` command, which prints its URL).
-   In `review_body.md`, put `![<alt>](<url>)` and `<!-- pr-image drawn at <PR head
-   sha> -->` under "What this PR does", and the image sources (label -> `path:line`
-   or diff hunk) under Details.
+   In `review_body.md`, put `![<alt>](<url>)` and, on its own line,
+   `<!-- pr-image drawn at <40-hex PR head sha> -->` under "What this PR does", and
+   the image sources (label -> `path:line` or diff hunk) under Details.
 6. A failed render or upload, or a run over the render budget: no image, and one
    line under "Not verified": "No image: <the reason>".
 
@@ -307,7 +309,8 @@ disabled there. A render flag that takes the page as an argument could cover the
 (stdin would need a pipe or a redirect, which are denied). Untested.
 
 ### Step 8: Post
-Post `review_body.md` (Actions mode, see "Posting") or print the review (local mode).
+Post the review (Actions mode, see "Posting"): `review_body.md`, or the Step 6 text
+on a ghstack PR. Locally, print it.
 
 ## Reviewing a maintainer's review
 

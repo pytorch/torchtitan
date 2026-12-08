@@ -1,6 +1,6 @@
 ---
 name: pr-image
-description: Draw one PNG that shows a PR's problem and fix at a glance, for your own message: the @claude review (pr-review calls it in GitHub Actions) or your reply to a person. HTML rendered by headless Chrome.
+description: "Draw one PNG that shows a PR's problem and fix at a glance, for your own message: the @claude review (pr-review calls it in GitHub Actions) or your reply to a person. HTML rendered by headless Chrome."
 ---
 
 # pr-image
@@ -179,11 +179,11 @@ Locally also matplotlib or graphviz. Gotchas in [references/tools.md](references
 - HTML only. Name the page `[a-z0-9_-]{1,40}.html` (it becomes part of the image URL), e.g. `lanes.html`. Run each
   command from the checkout root exactly as written, with no `cd`, pipe or redirect, or it is denied:
   ```bash
-  python3 -I /tmp/pr-image/render_html.py pr_image/<form>.html
-  python3 -I /tmp/pr-image/render_html.py pr_image/<form>.html --upload
+  python3 -I /tmp/pr-image-renderer/render_html.py pr_image/<form>.html
+  python3 -I /tmp/pr-image-renderer/render_html.py pr_image/<form>.html --upload
   ```
   The first writes `<form>.png` and `<form>_900px.png`. The second renders the page again, refuses unless the result
-  is pixel-equal to `<form>.png`, uploads it and prints its URL. `/tmp/pr-image/` holds the default branch's copy of
+  is pixel-equal to `<form>.png`, uploads it and prints its URL. `/tmp/pr-image-renderer/` holds the default branch's copy of
   `scripts/render_html.py`, put there by the workflow's setup step.
 - Facts: no probes or downloads. The only commands are pr-review's `gh` ones and the two above. The checkout is the
   PR head; the base is the `-` and context lines of `gh pr diff`.
