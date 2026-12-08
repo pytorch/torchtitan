@@ -24,6 +24,7 @@ applied to every transformer block with `config.apply(model)`:
 - `FullActivationRematConfig` is a fixed policy with `save_regions=[]`. It
   recomputes every block operation except the regions model code always
   retains with `recompute=False`, such as routing decisions and trailing adds.
+  It also skips the forward replay of [absorbed native W2](../models/common/moe/ROUTER_SCORE_ABSORPTION.md#checkpoint-dependencies).
 - `DefaultActivationRematConfig` is the trainer's default policy:
   `save_regions=["*"]` and `recompute_regions=["*routed_experts.w13.*"]`.
   Its regions may change as measurements improve; use `ActivationRematConfig`
@@ -317,11 +318,6 @@ communication regions:
 - `tp_output_reduction`, which controls the final TP all-reduce when sequence
   parallelism is disabled. In batch-invariant mode with shared experts, the routed
   output has its own TP all-reduce, `tp_routed_reduction`.
-
-Absorbed native W2, including its output dtype cast, is a model-declared SAVE
-exception when output postprocessing is absent, even if `recompute_regions`
-matches W2. Its scored input is rebuilt during replay rather than retained
-from forward.
 
 For a common MoE module named `moe`, the corresponding policy is:
 

@@ -36,17 +36,9 @@ class GptOssGroupedLinear(GroupedLinear):
         offsets_E: torch.Tensor,
         *,
         scores_R: torch.Tensor | None = None,
-        output_dtype: torch.dtype | None = None,
-        recompute: bool | None = None,
+        full_ac_output_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
-        output_RO = super().forward(
-            input_RI,
-            offsets_E,
-            scores_R=scores_R,
-            recompute=recompute,
-        )
-        if recompute is None:
-            recompute = self.remat_should_recompute("grouped_mm")
+        output_RO = super().forward(input_RI, offsets_E, scores_R=scores_R)
         bias_RO = self._expand_grouped_bias(
             self.bias.flatten(1), offsets_E, output_RO.shape[0]
         )
@@ -54,12 +46,18 @@ class GptOssGroupedLinear(GroupedLinear):
             bias_RO = (bias_RO * scores_R.reshape(-1, 1).to(torch.float32)).to(
                 output_RO.dtype
             )
-        # Add bias before the output cast to preserve the addition's precision.
+        # A saved bias addition consumes the matmul output only during forward.
+        save_absorbed_w2 = self._save_absorbed_w2(scores_R)
         return remat.region(
             self._add_grouped_bias,
             self.remat_region_name("bias_add"),
-            recompute=recompute,
-        )(output_RO, bias_RO.reshape_as(output_RO), output_dtype)
+            recompute=not save_absorbed_w2
+            and self.remat_should_recompute("grouped_mm"),
+        )(
+            output_RO,
+            bias_RO.reshape_as(output_RO),
+            full_ac_output_dtype if save_absorbed_w2 else None,
+        )
 
     @staticmethod
     def _expand_grouped_bias(

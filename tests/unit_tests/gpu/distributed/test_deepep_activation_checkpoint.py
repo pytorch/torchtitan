@@ -269,28 +269,31 @@ class _EPActivationCheckpointing(DTensorTestBase):
                         )
                     ).to(self.device_type, torch.bfloat16)
                     reference.load_state_dict(baseline.state_dict())
-                check_w2_saved_bytes = (
+                save_absorbed_w2 = (
                     isinstance(activation_remat, FullActivationRematConfig)
                     and output_postprocess is None
                 )
-                w2_saved_storages = {}
-                saved_kinds = set()
+                if save_absorbed_w2 and grouped_linear_cls is GptOssGroupedLinear:
+                    # Exercise rebuilding an FP32 parameter's BF16 compute copy.
+                    for model in (baseline, ac_model, reference):
+                        if model is not None:
+                            w2 = model.layers["0"].routed_experts.w2
+                            w2.weight = torch.nn.Parameter(w2.weight.detach().float())
+                w2_retained_bytes = 0
+                saved_output_regions = set()
 
                 def pack(tensor):
+                    nonlocal w2_retained_bytes
                     info = remat.current_saved_tensor_info()
-                    saved_kinds.add(info.kind)
-                    if (
-                        info.kind is remat.SavedTensorKind.BACKWARD
-                        and info.region is not None
-                        and ".w2." in info.region
-                    ):
-                        storage = tensor.untyped_storage()
-                        w2_saved_storages[storage.data_ptr()] = storage.nbytes()
+                    if info.kind is remat.SavedTensorKind.SAVE_OUTPUT:
+                        saved_output_regions.add(info.region)
+                    if info.region is not None and ".w2." in info.region:
+                        w2_retained_bytes += tensor.untyped_storage().nbytes()
                     return tensor.detach()
 
                 hooks = (
                     remat.saved_tensors_hooks(pack, lambda tensor: tensor)
-                    if check_w2_saved_bytes
+                    if save_absorbed_w2
                     else nullcontext()
                 )
                 activation_remat.apply(ac_model)
@@ -303,6 +306,14 @@ class _EPActivationCheckpointing(DTensorTestBase):
                     reference.layers["0"].routed_experts.token_dispatcher.init_buffer()
 
                 w2 = ac_model.layers["0"].routed_experts.w2
+                num_w2_calls = 0
+                grouped_mm = w2._grouped_mm
+
+                def counted_w2(**kwargs):
+                    nonlocal num_w2_calls
+                    num_w2_calls += 1
+                    return grouped_mm(**kwargs)
+
                 num_calls = {"dispatch": 0, "combine": 0}
                 original = {
                     "dispatch": getattr(buffer_type, dispatch_method),
@@ -343,8 +354,7 @@ class _EPActivationCheckpointing(DTensorTestBase):
                         autospec=True,
                         side_effect=counted("combine"),
                     ),
-                    patch.object(w2, "forward", wraps=w2.forward) as w2_forward,
-                    patch.object(w2, "_grouped_mm", wraps=w2._grouped_mm) as w2_mm,
+                    patch.object(w2, "_grouped_mm", new=counted_w2),
                 ):
                     expected = _run_forward_backward(baseline, x_TD)
                     baseline_calls = dict(num_calls)
@@ -389,14 +399,18 @@ class _EPActivationCheckpointing(DTensorTestBase):
                     },
                     msg=f"unexpected EP communication replays: {num_calls}",
                 )
-                absorbed = w2_forward.call_args.kwargs.get("scores_R") is not None
-                self.assertEqual(
-                    w2_mm.call_count,
-                    1 + int(not absorbed and w2.remat_should_recompute("grouped_mm")),
+                replay_w2 = not save_absorbed_w2 and w2.remat_should_recompute(
+                    "grouped_mm"
                 )
-                if check_w2_saved_bytes and absorbed:
-                    self.assertIn(remat.SavedTensorKind.CHECKPOINT_INPUT, saved_kinds)
-                    self.assertEqual(sum(w2_saved_storages.values()), 0)
+                self.assertEqual(num_w2_calls, 1 + int(replay_w2))
+                if save_absorbed_w2:
+                    # The loss explicitly reads combine's output during replay.
+                    dispatcher = ac_model.layers["0"].routed_experts.token_dispatcher
+                    self.assertIn(
+                        dispatcher.remat_region_name("ep_communication.combine"),
+                        saved_output_regions,
+                    )
+                    self.assertEqual(w2_retained_bytes, 0)
                 if exact:
                     for actual_grad, expected_grad in zip(actual, expected):
                         torch.testing.assert_close(
@@ -459,7 +473,12 @@ class TestDeepEPActivationCheckpointing(_EPActivationCheckpointing):
     @with_comms
     def test_region_ac_replay_is_exact(self):
         self._check_deepep_activation_checkpointing(
-            (FullActivationRematConfig(), ActivationRematConfig(save_regions=[])),
+            (
+                FullActivationRematConfig(),
+                ActivationRematConfig(
+                    save_regions=["*w2*"], recompute_regions=["*w2*"]
+                ),
+            ),
             num_replays=1,
         )
 
@@ -525,7 +544,12 @@ class TestHybridEPActivationCheckpointing(_EPActivationCheckpointing):
     @with_comms
     def test_region_ac_replay_is_exact(self):
         self._check_hybridep_activation_checkpointing(
-            (FullActivationRematConfig(), ActivationRematConfig(save_regions=[])),
+            (
+                FullActivationRematConfig(),
+                ActivationRematConfig(
+                    save_regions=["*w2*"], recompute_regions=["*w2*"]
+                ),
+            ),
             num_replays=1,
         )
 
