@@ -160,6 +160,9 @@ class DeepSeekV4Model(MTPDecoder):
                     "fused_binary_activation",
                     "fp32_to_bf16_split",
                     "rope",
+                    "indexer_teacher",
+                    "sparse_indexer_scores",
+                    "indexer_loss",
                 ]
             )
         )

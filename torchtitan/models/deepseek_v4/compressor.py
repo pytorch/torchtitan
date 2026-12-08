@@ -16,6 +16,8 @@ from torch import nn
 from torch.distributed._functional_collectives import all_reduce, wait_tensor
 from torch.distributed.tensor import DTensor, Replicate
 
+from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
+from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.spmd_types import spmd_mesh_group, spmd_mesh_size
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.attn_gym import lightning_indexer
@@ -58,16 +60,22 @@ def compressed_gather_indices(
     ratio: int,
 ) -> torch.Tensor:
     """Translate document-local selections into safe compressed-pool indices."""
-    gather_TK = topk_indices_TK.clamp_min(0).long()
     doc_T = torch.searchsorted(
         attention_metadata.cu_seq_q[1:],
-        torch.arange(topk_indices_TK.size(0), device=topk_indices_TK.device),
+        torch.arange(
+            topk_indices_TK.size(0),
+            device=topk_indices_TK.device,
+            dtype=attention_metadata.cu_seq_q.dtype,
+        ),
         right=True,
         out_int32=True,
     )
-    gather_TK = gather_TK + attention_metadata.cu_seq_compressed[doc_T, None]
+
+    # Stay in topk_indices_TK's dtype (int32): half the [T, K] memory of int64.
+    gather_TK = topk_indices_TK + attention_metadata.cu_seq_compressed[doc_T, None]
+
     # Empty documents can start at the end of the pool; invalid slots read row 0.
-    return gather_TK.masked_fill(topk_indices_TK < 0, 0)
+    return gather_TK.masked_fill_(topk_indices_TK < 0, 0)
 
 
 class Compressor(Module):
@@ -261,6 +269,16 @@ class Indexer(Module):
         )
 
 
+@local_compile("sparse_indexer_scores", batch_invariant=False)
+def _weighted_relu_scores(
+    logits_THK: torch.Tensor,
+    idx_w_TH: torch.Tensor,
+    valid_TK: torch.Tensor,
+) -> torch.Tensor:
+    topk_scores_TK = (logits_THK.relu() * idx_w_TH.unsqueeze(-1)).sum(dim=1)
+    return topk_scores_TK.masked_fill(~valid_TK, -torch.inf)
+
+
 class InnerIndexer(Module):
     """Local-SPMD boundary for discrete selection and differentiable scores."""
 
@@ -332,15 +350,34 @@ class InnerIndexer(Module):
         # so the backward scatter-add has no single hot row. F.embedding's backward sums
         # repeated rows in fp32. max(S, 1) avoids % 0 when the pool is empty.
         row_ids_T1 = (
-            torch.arange(topk_indices.size(0), device=topk_indices.device)
+            torch.arange(
+                topk_indices.size(0),
+                device=topk_indices.device,
+                dtype=gather_indices_TK.dtype,
+            )
             % max(idx_k.size(0), 1)
         ).unsqueeze(-1)
         gather_indices_TK = torch.where(valid_TK, gather_indices_TK, row_ids_T1)
         selected_TKD = F.embedding(gather_indices_TK, idx_k)
         logits_THK = torch.einsum("thd,tkd->thk", idx_q, selected_TKD)
-        topk_scores = (logits_THK.relu() * idx_w.unsqueeze(-1)).sum(dim=1)
-        topk_scores = topk_scores.masked_fill(~valid_TK, -torch.inf)
+        topk_scores = _weighted_relu_scores(logits_THK, idx_w, valid_TK)
         return topk_indices, topk_scores
+
+
+@local_compile("indexer_teacher", batch_invariant=False)
+def _sparse_indexer_teacher_chunk(
+    *,
+    logits_THK: torch.Tensor,
+    attn_lse_TH: torch.Tensor,
+    valid_TK: torch.Tensor,
+    softmax_scale: float,
+    num_heads: int,
+) -> torch.Tensor:
+    """Turn a chunk of raw q.k logits into head-averaged teacher target weights."""
+    # attn_lse_TH is from the main attention kernel: window, compressed slots and sink.
+    logits_THK = logits_THK * softmax_scale - attn_lse_TH[:, :, None].float()
+    logits_THK = logits_THK.masked_fill(~valid_TK[:, None], -torch.inf)
+    return logits_THK.exp().sum(dim=1) / num_heads
 
 
 class SparseIndexerLoss(AuxLoss):
@@ -395,6 +432,18 @@ class SparseIndexerLoss(AuxLoss):
         gather_TK = compressed_gather_indices(
             topk_indices_TK, attention_metadata, self.compress_ratio
         )
+
+        # One bf16/fp16 GEMM that sums in fp32: ~2.5x faster than the fp32 einsum below
+        # (GB300), and the keys are gathered at half the size. aten::bmm.dtype has no CPU
+        # kernel. cmp_k_SD already has q's dtype: gather_attn requires it.
+        use_fp32_output_bmm = (
+            q_THD.is_cuda
+            and q_THD.dtype in (torch.bfloat16, torch.float16)
+            # TODO: batch-invariant mode overrides only aten::bmm (cuBLAS's out_dtype
+            # GEMM isn't batch-invariant), so it takes the fp32 einsum. A bf16-input,
+            # fp32-output bmm in batch_invariant_ops would let it take this path.
+            and not is_in_batch_invariant_mode()
+        )
         targets = []
         # Bound gathered keys and fp32 logits by chunk_size, not context length.
         with torch.autocast(device_type=q_THD.device.type, enabled=False):
@@ -403,38 +452,54 @@ class SparseIndexerLoss(AuxLoss):
                 valid_TK = topk_indices_TK[start:stop] >= 0
                 if padding_mask_T is not None:
                     valid_TK = valid_TK & ~padding_mask_T[start:stop, None]
-                keys_TKD = cmp_k_SD[gather_TK[start:stop]].float()
-                logits_THK = (
-                    torch.einsum("thd,tkd->thk", q_THD[start:stop].float(), keys_TKD)
-                    * self.softmax_scale
+                keys_TKD = cmp_k_SD[gather_TK[start:stop]]
+                if use_fp32_output_bmm:
+                    logits_THK = torch.bmm(
+                        q_THD[start:stop],
+                        keys_TKD.transpose(-1, -2),
+                        out_dtype=torch.float32,
+                    )
+                else:
+                    logits_THK = torch.einsum(
+                        "thd,tkd->thk", q_THD[start:stop].float(), keys_TKD.float()
+                    )
+                targets.append(
+                    _sparse_indexer_teacher_chunk(
+                        logits_THK=logits_THK,
+                        attn_lse_TH=attn_lse_TH[start:stop],
+                        valid_TK=valid_TK,
+                        softmax_scale=self.softmax_scale,
+                        num_heads=self.num_heads,
+                    )
                 )
-                # The main kernel includes window, compressed slots and sink.
-                logits_THK = logits_THK - attn_lse_TH[start:stop, :, None].float()
-                logits_THK = logits_THK.masked_fill(~valid_TK[:, None], -torch.inf)
-                targets.append(logits_THK.exp().sum(dim=1) / self.num_heads)
         p_TK = torch.cat(targets)
         tp_group = spmd_mesh_group("tp")
         if tp_group is not None:
             p_TK = wait_tensor(all_reduce(p_TK, "sum", tp_group))
         return p_TK
 
+    @staticmethod
+    @local_compile("indexer_loss", batch_invariant=False)
     def _logged_kl(
-        self,
         p_TK: torch.Tensor,
         t_TK: torch.Tensor,
         logits_TK: torch.Tensor,
         slot_valid_TK: torch.Tensor,
+        *,
+        mass_weighted: bool,
     ) -> torch.Tensor:
+        """Compute summed per-token KL over valid sparse-indexer slots."""
         log_student_TK = F.log_softmax(
             logits_TK.masked_fill(~slot_valid_TK, -torch.inf).masked_fill(
                 ~slot_valid_TK.any(dim=-1, keepdim=True), 0.0
             ),
             dim=-1,
         )
-        weight_TK = p_TK if self.mass_weighted else t_TK
+
+        weight_TK = p_TK if mass_weighted else t_TK
         log_student_TK = log_student_TK.masked_fill(~slot_valid_TK, 0.0)
         weighted_TK = torch.special.xlogy(weight_TK, t_TK) - weight_TK * log_student_TK
-        return weighted_TK.masked_fill(~slot_valid_TK, 0.0)
+        return weighted_TK.masked_fill(~slot_valid_TK, 0.0).sum()
 
     def forward(
         self,
@@ -468,8 +533,12 @@ class SparseIndexerLoss(AuxLoss):
         if padding_mask_T is not None:
             slot_valid_TK = slot_valid_TK & ~padding_mask_T[:, None]
         raw_sum = self._logged_kl(
-            p_TK, t_TK, topk_scores_TK.float(), slot_valid_TK
-        ).sum()
+            p_TK=p_TK,
+            t_TK=t_TK,
+            logits_TK=topk_scores_TK.float(),
+            slot_valid_TK=slot_valid_TK,
+            mass_weighted=self.mass_weighted,
+        )
         # TP-replicated students sum their gradients. Keep the globally correct
         # metric, but contribute only 1/TP of its gradient on each rank.
         tp_size = spmd_mesh_size("tp")
