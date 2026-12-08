@@ -18,6 +18,7 @@ import torch.nn.functional as F
 import torch_remat as remat
 from torch.optim import Optimizer
 
+from torchtitan.config import Configurable
 from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 from torchtitan.distributed.local_compile import local_compile
@@ -1127,6 +1128,96 @@ def register_moe_load_balancing_hook(
         )
 
 
+class ExpertBalanceMetrics(Configurable):
+    """Per-layer statistics of how evenly an optimizer step loaded the experts.
+
+    Covers every MoE layer of the model.  A router accumulates
+    ``tokens_per_expert_E`` over the forward passes of a step; ``collect`` sums
+    these counts over all ranks, with one all-reduce per mesh for all layers.
+    See ``torchtitan/observability/METRICS.md`` for the statistics.
+
+    Args:
+        config: Placing it in the config tree turns the metrics on.
+        model_parts: Model parts whose MoE layers are reported.
+        optimizers: Receives a step post-hook that zeroes the counts.
+        parallelism_context: Provides the meshes the counts are summed over.
+
+    Raises:
+        ValueError: If the model has no MoE layer.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Configurable.Config):
+        pass
+
+    def __init__(
+        self,
+        config: Config,
+        *,
+        model_parts: list[nn.Module],
+        optimizers: Optimizer,
+        parallelism_context: ParallelismContext,
+    ):
+        self._moe_layers = {
+            name: module
+            for model_part in model_parts
+            for name, module in model_part.named_modules()
+            if isinstance(module, MoE)
+        }
+        if not self._moe_layers:
+            raise ValueError("expert_balance_metrics requires a model with MoE layers.")
+        # The meshes over which the balancing hooks sum the same counts.
+        self._reduction_groups = []
+        if parallelism_context.ep_enabled and parallelism_context.tp > 1:
+            self._reduction_groups.append(
+                parallelism_context.get_dense_tp_mesh().get_group()
+            )
+        loss_mesh = parallelism_context.get_optional_mesh("loss")
+        if loss_mesh is not None:
+            self._reduction_groups.append(loss_mesh.get_group())
+
+        # The balancing hooks zero the counts only of the layers whose expert
+        # bias they update.  Zeroing all of them here makes every layer's counts
+        # those of a single step.  A post-hook, as those hooks read the counts in
+        # their pre-hooks.
+        def _zero_counts(*args, **kwargs) -> None:
+            for moe in self._moe_layers.values():
+                moe.router.tokens_per_expert_E.zero_()
+
+        optimizers.register_step_post_hook(_zero_counts)
+
+    def collect(self) -> dict[str, torch.Tensor]:
+        """Return device scalars keyed ``expert_balance/{layer}/{statistic}``.
+
+        All ranks call this on a logged step, between its forward passes and
+        its optimizer step.  A layer that received no tokens reports NaN for
+        every statistic.
+        """
+        counts = [moe.router.tokens_per_expert_E for moe in self._moe_layers.values()]
+        # Concatenated, as the layers may differ in their number of experts.
+        # float64 adds the float32 counts of the ranks without rounding.
+        loads = torch.cat(counts).double()
+        for group in self._reduction_groups:
+            torch.distributed.all_reduce(
+                loads, group=group, op=torch.distributed.ReduceOp.SUM
+            )
+        metrics = {}
+        for name, load_E in zip(
+            self._moe_layers,
+            loads.split([count_E.numel() for count_E in counts]),
+            strict=True,
+        ):
+            mean_load = load_E.mean()
+            prefix = f"expert_balance/{name}"
+            metrics[f"{prefix}/load_cv"] = load_E.std(correction=0) / mean_load
+            metrics[f"{prefix}/peak_load_factor"] = load_E.amax() / mean_load
+            # Cold: an expert with less than a tenth of the mean load.
+            metrics[f"{prefix}/cold_expert_fraction"] = torch.where(
+                mean_load > 0, (10 * load_E < mean_load).double().mean(), torch.nan
+            )
+        return metrics
+
+
 def register_moe_quantile_balancing_hook(
     optimizers: Optimizer,
     model_parts: list[nn.Module],
@@ -1209,5 +1300,6 @@ def _should_register_moe_balancing_hook(moe_layers: list[_MoELike]) -> bool:
             "across all MoE layers."
         )
     # TODO: frozen layers never zero router.tokens_per_expert_E (or the quantile
-    # histogram). Add a zero-only hook once something else reads them.
+    # histogram). Add a zero-only hook once something else reads them;
+    # ExpertBalanceMetrics, the only reader so far, zeroes the counts itself.
     return not frozen

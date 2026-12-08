@@ -29,6 +29,7 @@ from torchtitan.components.optim import GradientClipper, Optim
 from torchtitan.distributed.accelerator_graph import wrap_with_accelerator_graph
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainingEngine
 from torchtitan.models.common.aux_loss import AuxLoss
+from torchtitan.models.common.moe import ExpertBalanceMetrics
 from torchtitan.observability.kernel_spans import KernelSpanRecorder
 from torchtitan.observability.metrics import compute_training_performance_metrics
 from torchtitan.observability.profiler import CuspyTraceProfiler, Profiler
@@ -141,6 +142,7 @@ def _training_loop(trainer: TrainingEngine) -> SimpleNamespace:
         gradient_accumulation_steps=trainer.gradient_accumulation_steps,
         num_pp_microbatches=trainer.num_pp_microbatches,
         metrics_processor=trainer.metrics_processor,
+        expert_balance_metrics=None,
         _local_num_flops_since_last_log=0,
     )
 
@@ -952,6 +954,93 @@ def no_registered_aux_losses():
     yield
     AuxLoss._group_counts.clear()
     AuxLoss._group_counts.update(saved_group_counts)
+
+
+@pytest.mark.parametrize("failing_close", [None, "dataloader", "engine", "metrics"])
+def test_trainer_closes_when_expert_balance_metrics_reject_the_model(
+    failing_close: str | None,
+) -> None:
+    config = MagicMock()
+    config.override.imports = []
+    config.training.num_tokens_per_microbatch_per_dp_rank = 4
+    config.training.num_tokens_per_train_step = 4
+    config.vision_processor = None
+    config.expert_balance_metrics = ExpertBalanceMetrics.Config()
+    engine = MagicMock()
+    engine.parallelism_context.dp_enabled = False
+    engine.parallelism_context.pp_enabled = False
+    engine.model_parts = [torch.nn.Linear(2, 2)]
+    closes = {
+        "dataloader": config.dataloader.build.return_value.close,
+        "engine": engine.close,
+        "metrics": config.metrics.build.return_value.close,
+    }
+    if failing_close is not None:
+        closes[failing_close].side_effect = OSError("close failed")
+
+    # The rejection, also when one of the closes fails.
+    with (
+        patch.object(Trainer, "engine_cls", return_value=engine),
+        pytest.raises(ValueError, match="requires a model with MoE layers"),
+    ):
+        Trainer(config)
+
+    engine.initialize.assert_called_once()
+    for close in closes.values():
+        close.assert_called_once_with()
+
+
+@pytest.mark.usefixtures("no_registered_aux_losses")
+def test_train_step_collects_expert_balance_before_optim_step_when_logging() -> None:
+    events = []
+    expert_load = torch.tensor(2.0)
+    metrics_processor = SimpleNamespace(
+        should_log=MagicMock(return_value=True),
+        step_last_log=0,
+        reset=MagicMock(),
+        log_async=MagicMock(),
+        flush=MagicMock(),
+    )
+    engine = cast(
+        TrainingEngine,
+        SimpleNamespace(
+            config=SimpleNamespace(),
+            optim=SimpleNamespace(
+                lr_schedulers=SimpleNamespace(get_metrics=lambda: {}),
+            ),
+            parallelism_context=SimpleNamespace(
+                dp_enabled=False,
+                dp_cp_enabled=False,
+                get_optional_mesh=lambda name: None,
+            ),
+            gradient_accumulation_steps=1,
+            num_pp_microbatches=1,
+            device=torch.device("cpu"),
+            forward_backward=lambda **kwargs: ForwardBackwardResult(
+                torch.tensor(0.0), [], 0
+            ),
+            # The optimizer step pre-hooks zero the counts being reported.
+            optim_step=lambda: events.append("optim_step") or expert_load.zero_(),
+            metrics_processor=metrics_processor,
+            num_completed_steps=0,
+            ntokens_seen=1,
+        ),
+    )
+    training_loop = _training_loop(engine)
+    training_loop.expert_balance_metrics = SimpleNamespace(
+        collect=lambda: events.append("collect") or {"load": expert_load.clone()}
+    )
+
+    Trainer.train_step(training_loop, iter([_batch()]))
+
+    assert events == ["collect", "optim_step"]
+    assert metrics_processor.log_async.call_args.kwargs["extra_metrics"]["load"] == 2.0
+
+    # No collective on a step that is not logged.
+    metrics_processor.should_log.return_value = False
+    Trainer.train_step(training_loop, iter([_batch()]))
+
+    assert events == ["collect", "optim_step", "optim_step"]
 
 
 @pytest.mark.parametrize("failure_kind", ["none", "oom", "wrapped_oom"])
