@@ -150,15 +150,10 @@ def _patch_hybrid_full_attention_v_head_dim() -> None:
 
 def _patch_attention_backend_allow_lists() -> None:
     """Let ``TorchTitanVarlenAttnBackend`` pass SGLang's by-name backend checks for
-    unified memory (``enable_unified_memory``).
-
-    The TorchTitan backend is SGLang's FlashAttention backend with PyTorch's varlen
-    FlashAttention kernel (FA3 or FA4), so check it as ``fa3`` in:
-
-    - ``handle_page_major_kv_layout``: the per-layer K/V caches are views with a page
-      stride of the whole entry, which that kernel reads.
-    - ``handle_unified_memory_pool``: full prefill CUDA graphs, whose metadata the
-      FlashAttention backend builds; SGLang otherwise falls back to eager prefill.
+    unified memory (``enable_unified_memory``): it is SGLang's FlashAttention backend
+    with PyTorch's varlen FlashAttention kernel (FA3 or FA4), so check it as ``fa3`` in
+    ``handle_page_major_kv_layout`` (per-layer K/V views with a page stride) and
+    ``handle_unified_memory_pool`` (full prefill CUDA graphs, else eager prefill).
 
     TODO(https://github.com/sgl-project/sglang/pull/49681): register the backend
     with ``page_major_kv_layout=True, full_prefill_cuda_graph=True`` and drop this

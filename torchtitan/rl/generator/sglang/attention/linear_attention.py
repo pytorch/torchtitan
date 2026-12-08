@@ -127,10 +127,8 @@ class TorchTitanLinearAttnBackend(MambaAttnBackendBase):
     which the kernels skip. Speculative decoding is not supported.
     """
 
-    # The extend reads only the state slots, query offsets and track fields of
-    # forward_metadata and the batch's extend_prefix_lens and track buffers, and the
-    # Attention Gym kernels launch on grids the token count fixes: SGLang's full
-    # prefill CUDA graphs capture it.
+    # The extend reads only forward_metadata and static batch buffers, on grids the
+    # token count fixes, so SGLang's full prefill CUDA graphs can capture it.
     supports_full_cuda_graph_prefill = True
 
     def __init__(self, model_runner) -> None:
