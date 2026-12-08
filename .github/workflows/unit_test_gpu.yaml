@@ -72,8 +72,6 @@ jobs:
       runner-cuda: mt-l-x86aavx2-45-167-a10g-4
       gpu-arch: cuda
 
-  # TODO: run 2-GPU tests two at a time (pytest-xdist, one CUDA_VISIBLE_DEVICES pair per worker)
-  # once run time, not the runner queue, sets how fast PRs get results.
   multi-gpu-unit-tests:
     name: Multi-GPU Unit Tests
     needs: set-matrix-multi-gpu
@@ -109,5 +107,5 @@ jobs:
         export HF_HUB_OFFLINE=1
         pytest tests/unit_tests/gpu -m multi_gpu --strict-markers --durations=20 -vv | tee /tmp/pytest.log
 
-        # A test that needs more GPUs than this runner's 4 never runs in CI.
+        # Fail if a test skipped for lack of GPUs: no other CI job runs it.
         bash .github/scripts/check_gpu_count_skips.sh /tmp/pytest.log
