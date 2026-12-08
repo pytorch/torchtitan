@@ -141,7 +141,8 @@ returns the one a generate call goes to, and every other generator call goes
 through the router's endpoints. These calls appear in the controller (and its
 `GenerateFn`), the rollouter (`.choose()` on the worker pool) and the router (on
 generator handles). The trainer reads RDMA microbatches through
-`RDMAMicrobatch`.
+`RDMAMicrobatch`, which moves each one in one `RDMAObject`, its large tensors out of
+band.
 
 Another actor framework (e.g. Ray) would add its own `ActorSystem`
 implementation and adapters, wrapping its handles to provide this call
