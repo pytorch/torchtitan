@@ -117,6 +117,34 @@ Dist-MoE always retains its outer region and owns its internal activation
 save/recompute decisions. See [ACTIVATION_REMAT.md](../../../distributed/ACTIVATION_REMAT.md) for
 policy details.
 
+## Shared-expert overlap
+
+`MoE.Config.overlap_shared_experts=True` runs the shared experts on a side
+stream. The side stream waits only for the MoE input, so the shared experts
+overlap the routed experts instead of running after the combine:
+
+```text
+caller: input ready -> router -> dispatch -> routed experts -> combine -> wait -> add
+             |                                                            ^
+side:        +-----------------------> shared experts --------------------+
+```
+
+The host launches the shared experts after the routed experts, as before.
+With a dispatcher that syncs with the CPU (all-to-all, DeepEP training), the
+host returns from the routed experts while the GPU still runs the dispatch
+communication, so the shared GEMMs overlap the dispatch and combine all-to-all.
+Without that sync (`LocalTokenDispatcher`), they overlap routed compute, which
+usually gains little. Loss and gradients are bitwise identical with and without
+the option. It is eager only, and both branches' activations can be live at once.
+
+Enable it per MoE in a recipe:
+
+```python
+for _, moe_config, _, _ in config.model.traverse(MoE.Config):
+    if moe_config.shared_experts is not None:
+        moe_config.overlap_shared_experts = True
+```
+
 ## Dependencies
 
 DeepEP v2 and HybridEP currently live on incompatible branches of the same
