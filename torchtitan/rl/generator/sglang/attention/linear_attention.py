@@ -129,7 +129,7 @@ class TorchTitanLinearAttnBackend(MambaAttnBackendBase):
 
     # The extend reads only forward_metadata and static batch buffers, on grids the
     # token count fixes, so SGLang's full prefill CUDA graphs can capture it.
-    supports_full_cuda_graph_prefill = True
+    supports_full_prefill_cuda_graph = True
 
     def __init__(self, model_runner) -> None:
         super().__init__(model_runner)
