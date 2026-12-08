@@ -134,12 +134,9 @@ def paged_kda(
         replay_state=replay_state,
         # Steps without cu_seqlens (decode) use the fused kernels, which Attention Gym
         # no longer defaults to on SM100 ("auto" picks warpdrive there).
-        # TODO(acisseJZhong, https://github.com/meta-pytorch/attention-gym/issues/980):
-        # warpdrive kernels can't write state checkpoints yet, so prefills that take
-        # a snapshot use the fused kernels too.
         kernel_options=(
             chunk_kernel_options(query_BTHK)
-            if cu_seqlens is not None and checkpoints is None
+            if cu_seqlens is not None
             else KernelOptions(backend="fused")
         ),
         state_checkpoints=checkpoints,
