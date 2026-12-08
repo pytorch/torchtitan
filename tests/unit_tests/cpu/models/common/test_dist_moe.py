@@ -10,6 +10,7 @@ from typing import Any, cast, Literal
 from unittest.mock import Mock, patch
 
 import pytest
+import spmd_types as spmd
 import torch
 
 dist_moe = pytest.importorskip(
@@ -33,9 +34,11 @@ from torchtitan.config.transform import (
 )
 from torchtitan.config.transform.dist_moe import DistMoeTransform
 from torchtitan.models.base.module import Module
+from torchtitan.models.base.sharding import ShardingConfig
 from torchtitan.models.common.activation import ClampedSwiGLU, SiTUGLU
 from torchtitan.models.common.attention import VarlenInnerAttention
 from torchtitan.models.common.config_utils import make_routed_experts_config
+from torchtitan.models.common.decoder_sharding import dense_param_placement
 from torchtitan.models.common.dist_moe import (
     DistMoeRoutedExperts,
     DistMoeRuntime,
@@ -44,8 +47,8 @@ from torchtitan.models.common.dist_moe import (
 from torchtitan.models.common.dist_moe.runtime import _DistMoeForwardContext
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import RoutedExperts
+from torchtitan.models.common.moe.sharding import replicated_param_placement_sparse
 from torchtitan.models.common.moe.token_dispatcher import HybridEPTokenDispatcher
-from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.quantization._fsdp_tensor import _ShardedFSDPTensor
 from torchtitan.training_engine import TrainingEngine
 from torchtitan_recipes.tests.models.deepseek_v3 import deepseek_v3_debugmodel
@@ -146,33 +149,6 @@ def _runtime() -> DistMoeRuntime:
     return runtime
 
 
-class _NativePostprocess(Module):
-    @dataclass(kw_only=True, slots=True)
-    class Config(Module.Config):
-        dim: int
-        eps: float = 1e-8
-        gain_center: float = 1.0
-
-    def __init__(self, config: Config):
-        super().__init__()
-        self.weight = torch.nn.Parameter(torch.ones(config.dim))
-        self.eps = config.eps
-        self.gain_center = config.gain_center
-
-    def forward(self, value_D: torch.Tensor) -> torch.Tensor:
-        return value_D
-
-    def to_dist_moe_postprocess(self) -> dist_moe.RMSNormPostprocess:
-        """Bind this module's current parameter to the annex descriptor."""
-        return dist_moe.RMSNormPostprocess(
-            eps=self.eps,
-            norm_output_dtype=torch.bfloat16,
-            output_dtype=torch.bfloat16,
-            weight=self.weight,
-            gain_center=self.gain_center,
-        )
-
-
 class _CallbackPostprocess(Module):
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
@@ -184,10 +160,6 @@ class _CallbackPostprocess(Module):
 
     def forward(self, value_TD: torch.Tensor) -> torch.Tensor:
         return value_TD * self.weight
-
-    def to_dist_moe_postprocess(self) -> "_CallbackPostprocess":
-        """Return the module so normal forward hooks remain active."""
-        return self
 
 
 def test_runtime_close_releases_context_and_module_bindings() -> None:
@@ -293,15 +265,6 @@ def test_transform_rejects_specialized_routed_experts() -> None:
 
     with pytest.raises(TypeError, match="unmodified RoutedExperts.Config"):
         DistMoeTransform().transform(specialized)
-
-
-def test_transform_rejects_postprocess_without_native_translation() -> None:
-    """Unsupported postprocessors fail before model construction."""
-    stock = _stock_config()
-    stock.output_postprocess = RMSNorm.Config(normalized_shape=32)
-
-    with pytest.raises(TypeError, match="cannot execute inside Dist-MoE"):
-        DistMoeTransform().transform(stock)
 
 
 def test_bf16_transform_preserves_parameter_layout() -> None:
@@ -759,10 +722,10 @@ def test_dist_moe_transform_rejects_incompatible_transforms(
         )
 
 
-def test_forward_passes_native_postprocess_and_wgrad_policy() -> None:
-    """Forward passes module-owned postprocessing and annex-owned WGRAD policy."""
+def test_forward_passes_postprocess_module_and_wgrad_policy() -> None:
+    """Forward passes the postprocess module itself and annex-owned WGRAD policy."""
     stock = _stock_config()
-    stock.output_postprocess = _NativePostprocess.Config(dim=32)
+    stock.output_postprocess = _CallbackPostprocess.Config(dim=32)
     transformed = DistMoeTransform().transform(stock)
     module = cast(DistMoeRoutedExperts, transformed.build())
     module._runtime = _runtime()
@@ -789,9 +752,7 @@ def test_forward_passes_native_postprocess_and_wgrad_policy() -> None:
         )
 
     options = execute.call_args.kwargs["options"]
-    descriptor = options.experts_output_postprocess
-    assert isinstance(descriptor, dist_moe.RMSNormPostprocess)
-    assert descriptor.weight is module.output_postprocess.weight
+    assert options.experts_output_postprocess is module.output_postprocess
     assert options.inplace_wgrad_accum
     assert options.wgrad_parameter_owners is None
     assert "output_postprocess.weight" in module.state_dict()
@@ -799,33 +760,23 @@ def test_forward_passes_native_postprocess_and_wgrad_policy() -> None:
     recompute_needs_tensor.assert_called_once_with(out_TD)
 
 
-def test_eager_postprocess_callback_preserves_module_hooks_and_gradients() -> None:
-    """Callable postprocessing uses Module.__call__ and ordinary autograd."""
+def test_transform_places_postprocess_on_dense_mesh() -> None:
+    """The token-owner postprocess moves from the expert mesh to the dense mesh."""
     stock = _stock_config()
-    stock.output_postprocess = _CallbackPostprocess.Config(dim=32)
-    transformed = DistMoeTransform().transform(stock)
-    module = cast(DistMoeRoutedExperts, transformed.build())
-    postprocess = cast(_CallbackPostprocess, module.output_postprocess)
-    forward_pre_hook = Mock(return_value=None)
-    hook = postprocess.register_forward_pre_hook(forward_pre_hook)
+    stock.output_postprocess = _CallbackPostprocess.Config(
+        dim=32,
+        sharding_config=ShardingConfig(
+            state_shardings={"weight": replicated_param_placement_sparse()}
+        ),
+    )
+    transformed = cast(DistMoeRoutedExperts.Config, DistMoeTransform().transform(stock))
 
-    callback = module._output_postprocess()
-    assert callback is postprocess
-    assert dist_moe.ExecutionOptions(experts_output_postprocess=callback).requires_eager
-    value_TD = torch.randn(2, 32, requires_grad=True)
-    callback(value_TD).square().sum().backward()
-
-    hook.remove()
-    forward_pre_hook.assert_called_once()
-    assert value_TD.grad is not None
-    assert postprocess.weight.grad is not None
-    assert "output_postprocess.weight" in module.state_dict()
-
-    with (
-        patch.object(postprocess, "to_dist_moe_postprocess", return_value=object()),
-        pytest.raises(TypeError, match="RMSNormPostprocess or callable"),
-    ):
-        module._output_postprocess()
+    assert transformed.output_postprocess is not None
+    sharding_config = transformed.output_postprocess.sharding_config
+    assert sharding_config is not None
+    assert sharding_config.state_shardings == {
+        "weight": dense_param_placement(tp=spmd.R)
+    }
 
 
 def _run_forward_with_padding(
