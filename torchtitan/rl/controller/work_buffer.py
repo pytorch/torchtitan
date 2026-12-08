@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 """Active work buffer shared between the controller's data-input, rollout, and training batch
-builder loops.
+planner loops.
 NOTE: The buffer holds work slots, and not the finalized RolloutGroups necessarily.
 
 """
@@ -54,17 +54,17 @@ class RolloutGroupWork:
 
 class RolloutGroupWorkBuffer(Configurable):
     """Buffer of `RolloutGroupWork` shared between the controller's data-input, rollout, and
-    training batch builder loops.
+    training batch planner loops.
 
     Each entry is a RolloutGroupWork moving WAITING -> CLAIMED -> FINALIZED. An active-slot budget
     caps the pipeline at `max_active_rollout_groups` active slots. With `window_size=None`, the
-    controller's `_training_batch_builder_loop` takes the oldest finalized group anywhere in the
+    controller's `_training_batch_planner_loop` takes the oldest finalized group anywhere in the
     buffer. A finite `window_size` restricts it to a look-ahead range anchored at the oldest entry.
 
     For details on the buffer's callers, check the diagram in the controller.py file.
 
     NOTE: a work slot is **NOT** released when marked as FINALIZED or taken by the controller's
-    `_training_batch_builder_loop`. Instead, it is only released on `release_active_groups` calls by
+    `_training_batch_planner_loop`. Instead, it is only released on `release_active_groups` calls by
     the trainer or data filtering. This is done this way so that we can guarantee we never have more
     than `max_active_rollout_groups` in the entire pipeline (buffer+queue+training).
     Otherwise, we would produce born-stale examples.
@@ -108,7 +108,7 @@ class RolloutGroupWorkBuffer(Configurable):
         self._condition = asyncio.Condition()
         self._closed = False
         # TODO(async-rl): warm start -- admit a small number of groups at first and grow the
-        # effective cap as `_training_batch_builder_loop` consumes, so a cold start doesn't fill the
+        # effective cap as `_training_batch_planner_loop` consumes, so a cold start doesn't fill the
         # whole off-policy window at policy version 0.
 
     def _has_active_slot_available(self) -> bool:
@@ -159,7 +159,7 @@ class RolloutGroupWorkBuffer(Configurable):
 
     async def finalize_work(self, rollout_group: RolloutGroup) -> None:
         """Rollout loop: store the produced RolloutGroup on its work entry (CLAIMED -> FINALIZED)
-        and wake `_training_batch_builder_loop`."""
+        and wake `_training_batch_planner_loop`."""
         async with self._condition:
             work = self._work_by_group_id.get(rollout_group.group_id)
             if work is None:
@@ -171,7 +171,7 @@ class RolloutGroupWorkBuffer(Configurable):
 
     @sl.log_trace_span("take_finalized")
     async def take_finalized(self) -> RolloutGroup | None:
-        """Controller's `_training_batch_builder_loop`: return the oldest FINALIZED group the window
+        """Controller's `_training_batch_planner_loop`: return the oldest FINALIZED group the window
         allows.
 
         Cases:
@@ -212,7 +212,7 @@ class RolloutGroupWorkBuffer(Configurable):
 
     async def release_active_groups(self, count: int, *, reason: str) -> None:
         """Free active slots: the trainer releases trained slots after its model state dict pull;
-        `_training_batch_builder_loop` releases untrainable/filtered slots immediately.
+        `_training_batch_planner_loop` releases untrainable/filtered slots immediately.
 
         Args:
             count:  Number of rollout groups leaving the active slots.
@@ -221,7 +221,7 @@ class RolloutGroupWorkBuffer(Configurable):
         Example:
             # trainer pulled weights after a step over 8 groups -> free their 8 slots
             await buffer.release_active_groups(8, reason="trained")
-            # _training_batch_builder_loop dropped one zero-std group -> free its single slot
+            # _training_batch_planner_loop dropped one zero-std group -> free its single slot
             await buffer.release_active_groups(1, reason="untrainable_group")
         """
         if count < 0:

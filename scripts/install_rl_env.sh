@@ -108,10 +108,10 @@ uv pip install --no-deps \
 
 # Mooncake and NIXL backends of torch.distributed._transport, for
 # ModelStateDictTransport (torchtitan/rl/transport/MODEL_STATE_DICT_TRANSPORT.md);
-# NIXL also for RDMA microbatches (torchtitan/rl/transport/rdma_microbatch.py). The
-# CUDA 13 builds match cu132. --no-deps: nixl-cu13 requires torch, and the nixl
-# package also requires nixl-cu12; mooncake's deps (aiohttp, requests, msgpack)
-# come with vllm.
+# NIXL also for RDMA training samples
+# (RDMAObject.register, torchtitan/rl/transport/rdma_object.py). The CUDA 13 builds match
+# cu132. --no-deps: nixl-cu13 requires torch, and the nixl package also requires
+# nixl-cu12; mooncake's deps (aiohttp, requests, msgpack) come with vllm.
 uv pip install --no-deps "mooncake-transfer-engine-cuda13==0.3.14" \
   "nixl==1.5.0" "nixl-cu13==1.5.0"
 

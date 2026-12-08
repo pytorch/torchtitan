@@ -294,7 +294,7 @@ def test_training_recipe_uses_separate_datasets() -> None:
     (optimizer,) = config.trainer.optim.optimizer.optimizers
     assert optimizer.fused
     assert (
-        config.async_loop.training_batch_builder.training_sample_builder.drop_zero_std_reward_groups
+        config.async_loop.training_batch_planner.training_sample_builder.drop_zero_std_reward_groups
     )
     assert isinstance(config.trainer.activation_remat, FullActivationRematConfig)
     assert config.trainer.checkpointer.interval == 20
@@ -434,7 +434,7 @@ def test_recipes_share_the_loop_and_keep_fp32_master_weights(name: str) -> None:
     assert config.async_loop.num_samples_per_prompt == 32
     assert config.async_loop.num_training_steps == 100
     assert (
-        config.async_loop.training_batch_builder.training_sample_builder.drop_zero_std_reward_groups
+        config.async_loop.training_batch_planner.training_sample_builder.drop_zero_std_reward_groups
     )
     assert config.generator.sampling.max_tokens == 16384
     agent = config.rollouter.worker.environment.agent

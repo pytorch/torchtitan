@@ -57,7 +57,7 @@ The pipeline has three layers.
 
 **1. Experiment logic.** A `Rollouter` composes training/validation data, a `MessageEnv`, a rubric, and a function to run rollouts. It should be flexible enough to express most custom patterns.
 
-**2. Controller and dataflow.** Independent loops load data, produce rollouts, pack batches, and update the policy. `RolloutGroupWorkBuffer` connects them: `target_offpolicy_steps` sets its depth and so the mean policy age, `windowed_fifo_batches` bounds how far one slow group may exceed it (`None`, the default, leaves it unbounded; `1` is FIFO by batch; see [controller/WINDOWED_FIFO.md](controller/WINDOWED_FIFO.md)). Set `target_offpolicy_steps=0` for synchronous execution.
+**2. Controller and dataflow.** Independent loops load data, produce rollouts, plan training batches, and update the policy. The training batch planner builds each group's training samples, keeps them and plans each step from the samples' specs, and each trainer DP replica's leader reads the samples in its part of the plan from the planner, then packs them and broadcasts them to the replica's other ranks, one microbatch group at a time as the engine takes it (`MicrobatchGroups`). `RolloutGroupWorkBuffer` connects them: `target_offpolicy_steps` sets its depth and so the mean policy age, `windowed_fifo_batches` bounds how far one slow group may exceed it (`None`, the default, leaves it unbounded; `1` is FIFO by batch; see [controller/WINDOWED_FIFO.md](controller/WINDOWED_FIFO.md)). Set `target_offpolicy_steps=0` for synchronous execution.
 
 **3. Distributed execution.** A router picks one of the vLLM generator replicas for each request, and the caller sends the request to it directly. `Trainer` runs on a separately configured TorchTitan mesh, and `ModelStateDictTransport` (see [MODEL_STATE_DICT_TRANSPORT.md](transport/MODEL_STATE_DICT_TRANSPORT.md)) publishes new weights back to the generators. Training and generation can be scaled independently for the workload.
 
@@ -80,7 +80,8 @@ The package is organized by responsibility and dependency boundary:
 - `trainer/` contains the standalone trainer service, its batching,
   training-sample construction, losses, and the controller state it
   checkpoints. Each component defines the data types it produces (e.g.
-  `TrainingSample` in `training_sample_builder.py`, `TrainingBatch` in
+  `TrainingSample` in `training_sample_builder.py`, `TrainingBatchPlan` in
+  `training_batch_planner.py`, `TrainingMicrobatch` in
   `training_batch_builder.py`).
 - `generator/` contains the standalone generator service (`generator.py`), the
   SPMD engine loop that drives it (`engine_loop.py`), request dispatch across
@@ -100,10 +101,10 @@ The package is organized by responsibility and dependency boundary:
 - `routing/` contains request routing across and within generators.
 - `transport/` contains data movement between actors: `ModelStateDictTransport`
   (`model_state_dict.py`), which moves the trainer's model state dict to the
-  generators, `RDMAObject` (`rdma_object.py`), which moves large picklable
-  values between processes by RDMA over torch transport, and `RDMAMicrobatch`
-  (`rdma_microbatch.py`), which the training batch builder and trainer use to
-  move microbatches in `RDMAObject`s.
+  generators, and `RDMAObject` (`rdma_object.py`), which moves large picklable
+  values between processes by RDMA over torch transport, e.g. the training
+  samples a trainer DP replica leader packs, from the training batch planner,
+  in one `RDMAObject` per reply (`RDMAObject.register`).
 - `actors/` contains the `ActorSystem` interface (`system.py`), which places
   the services on processes and is selected by `Controller.Config.actor_system`,
   and its implementations; `actors/monarch/` holds the Monarch actor system and
@@ -231,7 +232,7 @@ scripts/install_rl_env.sh
 The script installs the core and RL requirements (Monarch, OpenTelemetry, ...),
 PyTorch and torchvision CUDA nightlies, a vLLM release, TorchStore and
 batch-invariant ops (git main, without dependencies so they cannot replace the
-nightly torch), Mooncake and NIXL for `ModelStateDictTransport` (NIXL also for RDMA microbatches), and the Flash
+nightly torch), Mooncake and NIXL for `ModelStateDictTransport` (NIXL also for RDMA training samples), and the Flash
 Attention build for the local GPU: FA4 on Blackwell (SM100+), FA3 on Hopper
 (SM90). TorchTitan uses the FA2 implementation bundled with PyTorch on older
 GPUs such as A100. Flags documented in the script header select another CUDA

@@ -68,6 +68,8 @@ class LoopbackTransport:
     def __init__(self) -> None:
         self.registered: dict[int, torch.Tensor] = {}
         """Live registrations by key."""
+        self.registered_sizes: list[int] = []
+        """The bytes of every `register_memory` call, in order, live or not."""
         self.reads: list[_LoopbackRemoteBuffer] = []
         self.connected_urls: list[bytes] = []
         self.fail_reads = False
@@ -83,6 +85,7 @@ class LoopbackTransport:
     def register_memory(self, tensor: torch.Tensor) -> _LoopbackMemory:
         key, self._next_key = self._next_key, self._next_key + 1
         self.registered[key] = tensor
+        self.registered_sizes.append(tensor.numel())
         return _LoopbackMemory(key, tensor)
 
     def unregister_memory(self, memory: _LoopbackMemory) -> None:
