@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, cast, Literal
 
@@ -36,7 +35,10 @@ from torchtitan.models.common.attention import (
 )
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
-from torchtitan.models.common.decoder_sharding import decoder_input_sharding
+from torchtitan.models.common.decoder_sharding import (
+    decoder_input_sharding,
+    loss_kwarg_sharding,
+)
 from torchtitan.models.common.embedding import VocabParallelEmbedding
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
@@ -213,11 +215,12 @@ class MuseSparkAttention(GQAttention):
 
     # Limit 16: RoPE and no-RoPE layers share this region and use 8 graphs, exactly the default limit.
     # No pointwise autotuning, as in ComplexRoPE.forward: RoPE is inlined here, so this region's options apply.
+    # combo_kernels launches the independent q-norm, k-norm and v-copy kernels together.
     @local_compile(
         "muse_spark_attention_qk",
         batch_invariant=False,
         recompile_limit=16,
-        options={"triton.autotune_pointwise": False},
+        options={"triton.autotune_pointwise": False, "combo_kernels": True},
     )
     def _prepare_query_key_value(
         self,
@@ -335,12 +338,6 @@ class MuseSparkRMSNormWithInputScale(MuseSparkRMSNorm):
             input = effective_weight_D * input
         output_TD = F.rms_norm(input, self.normalized_shape, None, self.eps)
         return output_TD.to(input_dtype)
-
-    def to_dist_moe_postprocess(
-        self,
-    ) -> Callable[[torch.Tensor], torch.Tensor]:
-        """Return the learned RMSNorm as an eager Dist-MoE callback."""
-        return self
 
 
 class MuseSparkNormPreservingResidualConnection(Module):
@@ -772,7 +769,9 @@ class MuseSparkMultimodalModel(MuseSparkModel, MultimodalModel):
             "audio_bank_indices_T",
         ):
             input_sharding[bank_indices_name] = bank_indices_placement
-        input_sharding.update(dict.fromkeys(loss_kwargs, input_sharding["labels"]))
+        input_sharding.update(
+            loss_kwarg_sharding(loss_kwargs, input_sharding["labels"])
+        )
         batch.update(loss_kwargs)
         if parallelism_context.cp_enabled:
             batch = self._cp_shard(
