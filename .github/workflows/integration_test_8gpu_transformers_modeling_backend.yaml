@@ -5,11 +5,13 @@ on:
     branches: [ main ]
     paths:
       - 'torchtitan/experiments/transformers_modeling_backend/**'
+      - 'torchtitan_recipes/tests/transformers_modeling_backend.py'
       - '.github/workflows/integration_test_8gpu_transformers_modeling_backend.yaml'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'torchtitan/experiments/transformers_modeling_backend/**'
+      - 'torchtitan_recipes/tests/transformers_modeling_backend.py'
       - '.github/workflows/integration_test_8gpu_transformers_modeling_backend.yaml'
   schedule:
     # Runs every 12 hours

@@ -5,7 +5,7 @@
   draft: false
 
 "ciflow/fake-pg":
-  # Every file except what the core suites (features, models, flux) never read: RL (ciflow/rl), experiments,
+  # The files and folders the core suites (features, models, flux) read, minus RL (ciflow/rl), experiments,
   # unit tests and Markdown. pytorch-bot can't exclude paths, so each glob opts out with !(...).
   globs:
     - .ci/docker/**
@@ -22,10 +22,9 @@
     - torchtitan/!(*.md)
     - torchtitan/!(rl|experiments)/**/!(*.md)
     - torchtitan_recipes/!(*.md)
-    # TODO: no workflow runs on a graph_trainer or torchft recipe change: the core suites don't read them,
-    # and their own workflows filter on torchtitan/experiments/ only. Add the recipe paths there.
+    # Experiment recipes run in each experiment's own workflow.
     - torchtitan_recipes/!(rl|graph_trainer|torchft|tests)/**/!(*.md)
-    - torchtitan_recipes/tests/!(*.md)
+    - torchtitan_recipes/tests/!(transformers_modeling_backend.py|*.md)
     - torchtitan_recipes/tests/!(rl|graph_trainer|torchft)/**/!(*.md)
   draft: false
 
