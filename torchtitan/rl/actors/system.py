@@ -46,8 +46,34 @@ class TrainerHandle(ServiceHandle):
     leader_by_dp_rank: list[Any]
     """``leader_by_dp_rank[i]`` reaches the one actor of DP rank ``i`` (pipeline stage 0, CP and
     TP rank 0) that receives the replica's batch plan, reads the training samples in it from the
-    training batch planner, packs them and broadcasts the packed microbatches to the replica's
-    other ranks, e.g. ``leader_by_dp_rank[i].receive_dp_replica_batch_plan.call_one(...)``."""
+    rollout workers, packs them and broadcasts the packed microbatches to the replica's other
+    ranks, e.g. ``leader_by_dp_rank[i].receive_dp_replica_batch_plan.call_one(...)``."""
+
+
+# TODO(fault tolerance): a spec's `worker_rank` (`TrainingSampleSpec.worker_rank`) indexes
+# `by_worker` for the whole run, which holds today because any actor's death fails the run.
+# A worker restart or an elastic pool must keep each worker's index
+# (`first_worker_index + rank`), replace `by_worker[i]` everywhere it is held (the trainer
+# leaders get the list once at setup, `receive_rollout_workers`), and treat the groups whose
+# samples the lost worker kept as failed so they are regenerated.
+@dataclass(frozen=True, slots=True)
+class RolloutWorkersHandle:
+    """Handles to the rollout workers, grouped by host and one per worker.
+
+    Example, 5 workers on 3 hosts:
+
+        by_host   = [host A's 2 workers, host B's 2 workers, host C's 1 worker]
+        by_worker = [A0, A1, B0, B1, C0]
+
+    Monarch spawns every worker on the controller host today: ``by_host`` has one entry.
+    """
+
+    by_host: list[Any]
+    """``by_host[i]`` reaches every worker on host ``i``, e.g. ``by_host[i].sync_log_step.call(step)``."""
+
+    by_worker: list[Any]
+    """``by_worker[i]`` reaches worker ``i`` only, the worker whose index in the pool is ``i``
+    (`TrainingSampleSpec.worker_rank`), e.g. ``by_worker[i].get_training_samples.call_one(...)``."""
 
 
 class ActorSystem(Configurable, abc.ABC):
@@ -73,7 +99,6 @@ class ActorSystem(Configurable, abc.ABC):
     - ``.call(...)``: on every actor of the handle; the result holds each rank's
       value, read with ``.get(rank)``;
     - ``.call_one(...)``: on a single-actor handle; returns its value;
-    - ``.choose(...)``: on any one actor of the handle;
     - ``.stream(...)``: on every actor, yielding each rank's value as it arrives;
     - ``.broadcast(...)``: on every actor, without waiting for or returning a result.
 
@@ -129,7 +154,7 @@ class ActorSystem(Configurable, abc.ABC):
         *,
         num_workers: int,
         num_threads: int,
-    ) -> Any:
+    ) -> RolloutWorkersHandle:
         """Spawn a pool of ``num_workers`` rollout worker processes on the
         controller host, each running ``num_threads`` rollout threads."""
 

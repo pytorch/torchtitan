@@ -107,6 +107,8 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         """Maximum concurrent rollouts sharing one Verifiers renderer instance."""
 
         def __post_init__(self) -> None:
+            # Explicit base call: zero-argument super() fails in slots=True dataclasses.
+            BaseRolloutWorker.Config.__post_init__(self)
             if self.renderer_multiplex <= 0:
                 raise ValueError("renderer_multiplex must be positive")
 
@@ -114,6 +116,8 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
             return {
                 "rubric": self.rubric.to_dict(),
                 "advantage": self.advantage.to_dict(),
+                "training_sample_builder": self.training_sample_builder.to_dict(),
+                "rdma_min_tensor_bytes": self.rdma_min_tensor_bytes,
                 "recorder": self.recorder.to_dict(),
                 "environment": self.environment.model_dump(mode="json"),
                 "generation_server": self.generation_server.to_dict(),
@@ -153,6 +157,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         hf_assets_path: str,
         dump_dir: str,
         worker_rank: int,
+        num_mtp_layers: int,
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
         """Start the local servers this worker's episodes use:
@@ -205,7 +210,11 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
             renderer_model_name=hf_assets_path,
         )
 
-        # The end of `BaseRolloutWorker.setup_async`, which this worker skips: Verifiers builds its own renderer.
+        # Steps 1 and 3-5 of `BaseRolloutWorker.setup_async`, which this worker skips: Verifiers
+        # builds its own renderer.
+        self.start_storing_training_samples(
+            worker_rank=worker_rank, num_mtp_layers=num_mtp_layers
+        )
         self.start_recorder(dump_dir=dump_dir, worker_rank=worker_rank)
         GarbageCollector.freeze(
             "Full GC before freezing the rollout worker's setup objects"

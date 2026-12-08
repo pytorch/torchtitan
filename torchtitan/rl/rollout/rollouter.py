@@ -10,10 +10,12 @@ import asyncio
 import itertools
 import logging
 import math
+import random
+import traceback
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
-from typing import Any, TYPE_CHECKING
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -22,6 +24,7 @@ from torchtitan.components.renderer import RendererConfig
 
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.config import Configurable
+from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.advantage import AdvantageEstimator
 from torchtitan.rl.rollout.data import RLDataset, RolloutDataLoader
@@ -30,6 +33,12 @@ from torchtitan.rl.rollout.metrics import compute_rollout_metrics
 from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
 from torchtitan.rl.rollout.rubric import Rubric, RubricOutput
 from torchtitan.rl.rollout.token_env import TokenEnv
+from torchtitan.rl.rollout.training_sample_builder import (
+    TrainingSample,
+    TrainingSampleBuilder,
+    TrainingSampleGroup,
+    TrainingSampleSpec,
+)
 from torchtitan.rl.rollout.types import (
     error_entry,
     GenerateFn,
@@ -40,18 +49,27 @@ from torchtitan.rl.rollout.types import (
     RolloutTurn,
     RolloutTurnID,
 )
+from torchtitan.rl.transport import rdma_object
+from torchtitan.rl.transport.rdma_object import RDMAObject
 from torchtitan.tools.garbage_collector import GarbageCollector
 
 if TYPE_CHECKING:
     from renderers import Renderer
 
-    from torchtitan.rl.actors.system import ActorSystem
+    from torchtitan.rl.actors.system import ActorSystem, RolloutWorkersHandle
 
     # Type-only: importing the generator module here would pull in vLLM at import time.
     from torchtitan.rl.generator.types import RequestSampling
 
 
 logger = logging.getLogger(__name__)
+
+
+class TrainingSampleBuildError(Exception):
+    """A rollout worker failed to build a training group's samples, e.g. from a turn that breaks
+    the `split_prompt` contract. A bug in the rollouter or env, which later groups would hit too,
+    so it ends the run: the controller drops a group that fails to run, but not this one
+    (`Controller._rollout_loop`)."""
 
 
 class Rollouter(Configurable):
@@ -67,7 +85,9 @@ class Rollouter(Configurable):
     batch.
 
         index, sample = rollouter.get_training_sample()
-        group = await rollouter.run_group_rollouts(     # one worker runs and scores the group
+        # One worker runs and scores the group, then builds its training samples: it keeps them
+        # and returns their specs.
+        training_sample_group = await rollouter.run_group_rollouts(
             generate_fn=generate_fn, release_session_fn=release_session_fn,
             sample=sample, group_id=index,
             group_size=N, sampling=sampling, is_validation=False)
@@ -91,10 +111,12 @@ class Rollouter(Configurable):
         Rollouter supports customization at several levels:
           - Sample source: provide source configs for training and validation.
           - Group execution, coarse: override `run_group_rollouts` for your own
-            orchestration. It must return the group with its rollout metrics, and record the
-            group itself, as `BaseRolloutWorker.run_and_record_group` does. The worker then
-            becomes optional -- but override `setup_async` too, or the worker pool is still
-            spawned unused.
+            orchestration. A group must come from a pool worker's `run_group` endpoint
+            (`self.workers.by_worker[i].run_group.call_one(...)`): unlike
+            `BaseRolloutWorker.run_group`, the endpoint also records the group, builds a training
+            group's samples, keeps them in that worker for the trainer DP replica leaders, and
+            returns the `TrainingSampleGroup` of their specs; return that unchanged, and raise the
+            `TrainingSampleBuildError` it returns instead.
           - Group execution, fine: keep the stock orchestration and point `worker`
             at a `MessageEnvRolloutWorker.Config` subclass, overriding only what you need
             (`make_env_group`, `score_group`, `run_group`). A worker whose env isn't a
@@ -155,11 +177,15 @@ class Rollouter(Configurable):
             raise ValueError("training_dataloader must build a RolloutDataLoader")
         self._training_dataloader = iter(training_dataloader)
 
-        # The worker pool's actor handle and the actor system that spawned it.
-        self._worker_actors: Any | None = None
+        # The rollout workers' handles and the actor system that spawned them.
+        self._workers: RolloutWorkersHandle | None = None
         self._actor_system: ActorSystem | None = None
         # `run_group` calls still running on a worker, including those whose caller was cancelled.
-        self._inflight_run_group_calls: set[asyncio.Future[RolloutGroup]] = set()
+        self._inflight_run_group_calls: set[
+            asyncio.Future[
+                TrainingSampleGroup[TrainingSampleSpec] | TrainingSampleBuildError
+            ]
+        ] = set()
 
     def get_training_sample(self) -> tuple[int, object]:
         """Return the next globally identified input from the training loader."""
@@ -188,6 +214,7 @@ class Rollouter(Configurable):
         renderer_config: RendererConfig,
         hf_assets_path: str,
         dump_dir: str,
+        num_mtp_layers: int,
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
         """Spawn one rollout worker per `rollouts_per_worker` training rollouts in flight, rounded up,
@@ -195,8 +222,9 @@ class Rollouter(Configurable):
 
         ``dump_dir``: each worker records the groups it runs to its own JSONL file under it
         (`BaseRolloutWorker.start_recorder`).
+        ``num_mtp_layers``: see `BaseRolloutWorker.setup_async`.
         """
-        if self._worker_actors is not None:
+        if self._workers is not None:
             raise RuntimeError("rollout worker pool is already initialized")
 
         num_workers = math.ceil(
@@ -210,20 +238,33 @@ class Rollouter(Configurable):
         )
 
         self._actor_system = actor_system
-        self._worker_actors = await actor_system.spawn_rollout_workers(
+        self._workers = await actor_system.spawn_rollout_workers(
             self._config.worker,
             num_workers=num_workers,
             num_threads=math.ceil(
                 self._config.rollouts_per_worker / self._config.rollouts_per_thread
             ),
         )
-        await self._worker_actors.setup_async.call(
-            tokenizer_config=tokenizer_config,
-            renderer_config=renderer_config,
-            hf_assets_path=hf_assets_path,
-            dump_dir=dump_dir,
-            vision_processor_config=vision_processor_config,
+        await asyncio.gather(
+            *(
+                host_workers.setup_async.call(
+                    tokenizer_config=tokenizer_config,
+                    renderer_config=renderer_config,
+                    hf_assets_path=hf_assets_path,
+                    dump_dir=dump_dir,
+                    num_mtp_layers=num_mtp_layers,
+                    vision_processor_config=vision_processor_config,
+                )
+                for host_workers in self._workers.by_host
+            )
         )
+
+    @property
+    def workers(self) -> RolloutWorkersHandle:
+        """The rollout workers' handles. A trainer DP replica leader takes a sample whose spec
+        names a worker (`TrainingSampleSpec.worker_rank`) from `by_worker[worker_rank]`."""
+        assert self._workers is not None
+        return self._workers
 
     async def close(self) -> None:
         """Wait for in-flight `run_group` calls, close each worker (what it still runs, then its
@@ -239,8 +280,8 @@ class Rollouter(Configurable):
         sessions) instead of being cut off when its worker stops.
         """
         actor_system = self._actor_system
-        workers = self._worker_actors
-        self._worker_actors = None
+        workers = self._workers
+        self._workers = None
         self._actor_system = None
 
         # ======== Drain the groups ========
@@ -269,7 +310,10 @@ class Rollouter(Configurable):
                 # Each worker stops what it still runs, e.g. its episodes' sandboxes, then closes its
                 # recorder.
                 await asyncio.wait_for(
-                    workers.close.call(), timeout=self._config.worker_close_timeout_s
+                    asyncio.gather(
+                        *(host_workers.close.call() for host_workers in workers.by_host)
+                    ),
+                    timeout=self._config.worker_close_timeout_s,
                 )
         except TimeoutError:
             logger.warning(
@@ -281,8 +325,20 @@ class Rollouter(Configurable):
 
     async def sync_log_step(self, step: int) -> None:
         """Propagate the controller log step to every rollout worker."""
-        if self._worker_actors is not None:
-            await self._worker_actors.sync_log_step.call(step)
+        if self._workers is not None:
+            await asyncio.gather(
+                *(
+                    host_workers.sync_log_step.call(step)
+                    for host_workers in self._workers.by_host
+                )
+            )
+
+    def release_groups(self, group_ids: list[int]) -> None:
+        """Tell every rollout worker that these groups are released: the worker that keeps
+        training samples of each drops them. One-way, not awaited."""
+        assert self._workers is not None
+        for host_workers in self._workers.by_host:
+            host_workers.release_groups.broadcast(group_ids)
 
     async def run_group_rollouts(
         self,
@@ -294,8 +350,9 @@ class Rollouter(Configurable):
         group_size: int,
         sampling: RequestSampling,
         is_validation: bool,
-    ) -> RolloutGroup:
-        """Send one prompt group to a rollout worker and return its scored group.
+    ) -> TrainingSampleGroup[TrainingSampleSpec]:
+        """Send one prompt group to a rollout worker and return its training samples' specs; the
+        worker keeps the samples.
 
         Args:
             generate_fn: Async callable that returns a Completion given a prompt.
@@ -309,15 +366,21 @@ class Rollouter(Configurable):
                 recorded rollouts carry `is_validation` (see `BaseRolloutWorker.run_and_record_group`).
 
         Returns:
-            One scored `RolloutGroup`, with its rollout metrics. The worker has recorded it.
+            The specs of the group's training samples (none for a validation group), which its
+            worker keeps until `release_groups`, with its metrics. The worker has recorded the
+            group (`BaseRolloutWorker.run_group_and_store_training_samples`).
+
+        Raises:
+            TrainingSampleBuildError: The worker failed to build the training group's samples.
+            Any other exception: The group failed to run.
         """
-        if self._worker_actors is None:
+        if self._workers is None:
             raise RuntimeError("rollout worker pool is not initialized")
 
-        # `choose` (see ActorSystem's call convention) sends the call to the `run_group`
-        # endpoint of one worker in the pool.
+        # A worker picked uniformly at random from the whole pool, as Monarch's `.choose()` did
+        # on one mesh: `by_worker` holds one handle per worker, across every host.
         call = asyncio.ensure_future(
-            self._worker_actors.run_group.choose(
+            random.choice(self._workers.by_worker).run_group.call_one(
                 generate_fn=generate_fn,
                 release_session_fn=release_session_fn,
                 sample=sample,
@@ -330,9 +393,17 @@ class Rollouter(Configurable):
         self._inflight_run_group_calls.add(call)
         call.add_done_callback(self._on_run_group_call_done)
         # Shield `call` from the controller's end-of-training cancel, so `close` can still wait for it.
-        return await asyncio.shield(call)
+        result = await asyncio.shield(call)
+        if isinstance(result, TrainingSampleBuildError):
+            raise result
+        return result
 
-    def _on_run_group_call_done(self, call: asyncio.Future[RolloutGroup]) -> None:
+    def _on_run_group_call_done(
+        self,
+        call: asyncio.Future[
+            TrainingSampleGroup[TrainingSampleSpec] | TrainingSampleBuildError
+        ],
+    ) -> None:
         self._inflight_run_group_calls.discard(call)
         # A cancelled caller never reads the error; read it so asyncio does not log it.
         if not call.cancelled():
@@ -379,7 +450,9 @@ def log_failed_rollout(rollout: Rollout) -> None:
 
 class BaseRolloutWorker(Configurable, ABC):
     """Runs one rollout group in a rollout worker process, then scores it and computes its
-    advantages. Subclasses implement `run_group`."""
+    advantages. Subclasses implement `run_group`. It builds each training group's training
+    samples and keeps them (`store_training_samples`) until a trainer DP replica leader takes them
+    (`get_training_samples`) or the controller releases the group (`release_groups`)."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
@@ -392,6 +465,25 @@ class BaseRolloutWorker(Configurable, ABC):
         """Post-scoring advantage estimator. Default = Dr.GRPO (mean-baseline only);
         set `AdvantageEstimator.Config(should_std_normalize=True)` for standard GRPO."""
 
+        training_sample_builder: TrainingSampleBuilder.Config = field(
+            default_factory=TrainingSampleBuilder.Config
+        )
+        """How a scored training group becomes training samples: its filters, e.g.
+        `drop_zero_std_reward_groups` (`store_training_samples`)."""
+
+        # TODO: once a nixl release includes https://github.com/ai-dynamo/nixl/pull/2541, bump
+        # nixl in scripts/install_rl_env.sh. Until then each worker's NIXL agent keeps a core busy
+        # (nixl 1.5's progress thread polls with no delay).
+        rdma_min_tensor_bytes: int | None = 1024
+        """Send the training samples of a `get_training_samples` reply to a trainer DP replica
+        leader by RDMA, as one RDMA object (`RDMAObject.register`), and their arrays of at
+        least this many bytes out of band, so that the leader views them in its read buffer:
+            None: the samples in the reply, by value.
+            1024 (default): the leader reads every sample in one read; arrays >= 1 KiB are views
+            of the read buffer, smaller ones (e.g. a short sample's loss mask) are unpickled.
+        1 KiB because a view saves little on a few bytes. A worker's RDMA pool keeps its peak
+        size. Requires NIXL in the workers and the trainer (`scripts/install_rl_env.sh`)."""
+
         recorder: RolloutSampleRecorder.Config = field(
             default_factory=RolloutSampleRecorder.Config
         )
@@ -399,7 +491,31 @@ class BaseRolloutWorker(Configurable, ABC):
         inspection and debugging; each worker writes its own file (`start_recorder`) on the host
         it runs on. With workers on several hosts, `dump_folder` must be a shared filesystem."""
 
+        def __post_init__(self) -> None:
+            if (
+                self.rdma_min_tensor_bytes is not None
+                and self.rdma_min_tensor_bytes < 1
+            ):
+                raise ValueError(
+                    "rdma_min_tensor_bytes must be None or >= 1 (transports reject empty tensors), "
+                    f"got {self.rdma_min_tensor_bytes}"
+                )
+
     def __init__(self, config: Config) -> None:
+        # Set in start_storing_training_samples, which gets this worker's rank and the trainer's
+        # MTP depth.
+        self._worker_rank: int
+        self._training_sample_builder: TrainingSampleBuilder
+        # group id -> sample id -> sample, for each training group with samples until it is
+        # released; a leader takes the samples it trains on out (`get_training_samples`).
+        self._training_samples_by_group_id: dict[
+            int, dict[RolloutTurnID, TrainingSample]
+        ]
+        # Each RDMA reply of `get_training_samples`, with the groups its samples came from that
+        # are not released yet.
+        self._rdma_replies: list[tuple[RDMAObject, set[int]]]
+        self._training_sample_builder_config = config.training_sample_builder
+        self._rdma_min_tensor_bytes = config.rdma_min_tensor_bytes
         self.rubric: Rubric = config.rubric.build()
         self.advantage_estimator: AdvantageEstimator = config.advantage.build()
         self._recorder_config = config.recorder
@@ -417,19 +533,33 @@ class BaseRolloutWorker(Configurable, ABC):
         hf_assets_path: str,
         dump_dir: str,
         worker_rank: int,
+        num_mtp_layers: int,
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
         """Called once in the worker process after it is spawned:
-        1. build the renderer,
-        2. start the rollout recorder,
-        3. freeze the setup objects,
-        4. start this process's metrics.
-        A subclass that overrides it calls `super().setup_async(...)` last, or ends with steps 2-4 itself.
+        1. start storing training samples (`start_storing_training_samples`),
+        2. build the renderer,
+        3. start the rollout recorder (`start_recorder`),
+        4. freeze the setup objects,
+        5. start this process's metrics.
+        A subclass that overrides it calls `super().setup_async(...)` last, or does steps 1 and
+        3-5 itself.
 
-        ``dump_dir``, ``worker_rank``: see `start_recorder`.
+        ``dump_dir``: see `start_recorder`.
+        ``worker_rank``: this worker's index in the whole pool, across hosts
+        (`RolloutWorkersHandle.by_worker`).
+        ``num_mtp_layers``: the trainer's MTP depth (`MicrobatchPacker.Config.num_mtp_layers`).
+        The loss at each MTP depth is divided by that depth's token count over the whole step
+        (`TrainingBatchPlan.global_loss_token_counts`), which the planner sums from the samples'
+        counts instead of counting packed microbatches. Depth d shifts a sample's labels d
+        positions left, so its counts differ per depth, and this worker counts them as it builds
+        the sample (`TrainingSample.loss_token_counts`).
         ``vision_processor_config``: `Controller.Config.vision_processor`, for a renderer that
         reads image files; None for text prompts.
         """
+        self.start_storing_training_samples(
+            worker_rank=worker_rank, num_mtp_layers=num_mtp_layers
+        )
         tokenizer = tokenizer_config.build(tokenizer_path=hf_assets_path)
         vision_processor = (
             vision_processor_config.build()
@@ -456,6 +586,97 @@ class BaseRolloutWorker(Configurable, ABC):
         self._recorder = self._recorder_config.build(
             dump_dir=dump_dir, worker_rank=worker_rank
         )
+
+    def start_storing_training_samples(
+        self, *, worker_rank: int, num_mtp_layers: int
+    ) -> None:
+        """Start storing the training samples this worker builds (`store_training_samples`).
+        `worker_rank` (this worker's index in the whole pool) goes into each sample's spec, so a
+        trainer DP replica leader knows which worker to take the sample from.
+        Each sample counts its tokens at every MTP depth up to `num_mtp_layers` (see
+        `setup_async`). With `rdma_min_tensor_bytes` set, a host without the RDMA backend fails
+        here, at setup."""
+        self._worker_rank = worker_rank
+        self._training_sample_builder = self._training_sample_builder_config.build(
+            num_mtp_layers=num_mtp_layers
+        )
+        self._training_samples_by_group_id = {}
+        self._rdma_replies = []
+        if self._rdma_min_tensor_bytes is not None:
+            rdma_object.start_owner()
+
+    def store_training_samples(
+        self, group: RolloutGroup
+    ) -> TrainingSampleGroup[TrainingSampleSpec]:
+        """Build a scored training group's samples (`TrainingSampleBuilder.build_from_group`: its
+        filters, then `rollout_to_training_samples`) with the group's metrics. Keep the samples
+        here until a trainer DP replica leader takes them (`get_training_samples`) or the
+        controller releases the group (`release_groups`), and return their specs in their place.
+        The rollouts are not kept: this worker already computed their metrics and recorded them.
+
+        Raises:
+            Whatever building a sample raises, e.g. `ValueError` for a turn that breaks the
+            `split_prompt` contract.
+        """
+        with sl.log_trace_span("training_sample_builder"):
+            training_sample_group = self._training_sample_builder.build_from_group(
+                rollout_group=group
+            )
+        samples = training_sample_group.training_samples
+        if samples:
+            self._training_samples_by_group_id[group.group_id] = {
+                sample.rollout_id: sample for sample in samples
+            }
+        return TrainingSampleGroup(
+            group_id=training_sample_group.group_id,
+            training_samples=[
+                sample.spec(worker_rank=self._worker_rank) for sample in samples
+            ],
+            metrics=training_sample_group.metrics,
+        )
+
+    def get_training_samples(
+        self, sample_ids: list[RolloutTurnID]
+    ) -> list[TrainingSample] | RDMAObject:
+        """Take the training samples kept here with these ids out, in that order, for a trainer
+        DP replica leader (`read_training_samples`): as values, or with `rdma_min_tensor_bytes` set
+        as one RDMA object of all of them (`RDMAObject.register`), which the leader reads
+        (`RDMAObject.read`) and which stays until `release_groups` drops it.
+
+        Served once: each leader asks only for the samples it trains on, so a second request for
+        one raises `KeyError`.
+        """
+        training_samples = [
+            self._training_samples_by_group_id[sample_id.group_id].pop(sample_id)
+            for sample_id in sample_ids
+        ]
+        if self._rdma_min_tensor_bytes is None:
+            return training_samples
+        reply = RDMAObject.register(
+            training_samples, min_buffer_bytes=self._rdma_min_tensor_bytes
+        )
+        self._rdma_replies.append(
+            (reply, {sample_id.group_id for sample_id in sample_ids})
+        )
+        return reply
+
+    async def release_groups(self, group_ids: list[int]) -> None:
+        """Drop the training samples still kept of these released groups, and each RDMA reply of
+        `get_training_samples` whose groups are all released, returning its pool range. The
+        controller releases a group after its step's weight pull, when every leader has read its
+        samples, and sends every worker the same ids, so the others are ignored. A reply with a
+        group not released yet stays: a leader may still be reading it."""
+        for group_id in group_ids:
+            self._training_samples_by_group_id.pop(group_id, None)
+        released = set(group_ids)
+        kept_replies = []
+        for reply, unreleased_group_ids in self._rdma_replies:
+            unreleased_group_ids -= released
+            if unreleased_group_ids:
+                kept_replies.append((reply, unreleased_group_ids))
+            else:
+                await reply.drop()
+        self._rdma_replies = kept_replies
 
     def start_process_metrics(self) -> None:
         """Start measuring this process's event-loop lag and thread-pool lag."""
@@ -570,6 +791,66 @@ class BaseRolloutWorker(Configurable, ABC):
         assert self._recorder is not None, "setup_async starts the recorder"
         self._recorder.record(is_validation=is_validation, rollout_groups=[group])
         return group
+
+    async def run_group_and_store_training_samples(
+        self,
+        *,
+        generate_fn: GenerateFn,
+        release_session_fn: ReleaseSessionFn,
+        sample: object,
+        group_id: int,
+        group_size: int,
+        sampling: RequestSampling,
+        is_validation: bool,
+    ) -> TrainingSampleGroup[TrainingSampleSpec] | TrainingSampleBuildError:
+        """Run one group (`run_and_record_group`) and return what the controller gets for it; the
+        worker's `run_group` endpoint runs this.
+
+            training group    its training samples' specs with its metrics: the samples stay
+                              here (`store_training_samples`)
+            validation group  its metrics, plus `validation_reward/best_of_{group_size}` when
+                              group_size > 1; nothing stays here
+
+        A group that fails to run raises, and the controller drops it. A training group whose
+        samples fail to build returns a `TrainingSampleBuildError` instead, which ends the run
+        (`Rollouter.run_group_rollouts` raises it): returned, not raised, so that the controller
+        can tell it from a failed group, as an actor framework wraps what an endpoint raises.
+        """
+        group = await self.run_and_record_group(
+            generate_fn=generate_fn,
+            release_session_fn=release_session_fn,
+            sample=sample,
+            group_id=group_id,
+            group_size=group_size,
+            sampling=sampling,
+            is_validation=is_validation,
+        )
+        if is_validation:
+            metrics = list(group.metrics)
+            if group_size > 1:
+                # The mean over groups is pass@n when rewards are 0/1. A group with no scored
+                # rollout adds no observation to it.
+                rewards = [
+                    rollout.reward
+                    for rollout in group.rollouts
+                    if rollout.reward is not None
+                ]
+                metrics.append(
+                    m.Metric(
+                        f"validation_reward/best_of_{group_size}",
+                        m.Mean.from_list([max(rewards)] if rewards else []),
+                    )
+                )
+            return TrainingSampleGroup(
+                group_id=group_id, training_samples=[], metrics=metrics
+            )
+        try:
+            return self.store_training_samples(group)
+        except Exception:
+            return TrainingSampleBuildError(
+                f"Building the training samples of rollout group {group_id} failed:\n"
+                f"{traceback.format_exc()}"
+            )
 
     async def close(self) -> None:
         """Stop what this worker still runs, then write every recorded rollout to its file and close

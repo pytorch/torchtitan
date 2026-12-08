@@ -22,8 +22,8 @@ dependency of its own: it declares the service's methods as
 | `trainer.py` | `TrainerActor`, the endpoints of `rl/trainer/trainer.py`'s `Trainer`. |
 | `generator.py` | `GeneratorActor`, the endpoints of `rl/generator/generator.py`'s `Generator`; supplies `Channel.open` for the data-parallel result fan-in. |
 | `router.py` | `InterGeneratorRouterActor`, the endpoints of `rl/routing/inter_generator.py`'s `InterGeneratorRouter`; enforces that the router is a singleton. |
-| `training_batch_planner.py` | `TrainingBatchPlannerActor`, the endpoints of `rl/trainer/training_batch_planner.py`'s `TrainingBatchPlanner`, in its own CPU process: builds each group's training samples and keeps them until the controller releases the group after its step, and serves them to the trainer DP replica leaders (`get_training_samples`). |
-| `rollout_worker.py` | `RolloutWorkerActor`, a rollout worker in the controller-host CPU pool. |
+| `training_batch_planner.py` | `TrainingBatchPlannerActor`, the endpoints of `rl/trainer/training_batch_planner.py`'s `TrainingBatchPlanner`, in its own CPU process: plans each step from the training samples' specs. |
+| `rollout_worker.py` | `RolloutWorkerActor`, a rollout worker in the controller-host CPU pool: runs and scores groups, builds each training group's training samples and keeps them until the controller releases the group (after the group's step, or right after planning if it has nothing to train), and serves them to the trainer DP replica leaders (`get_training_samples`). |
 | `provisioning.py` | Proc meshes: the trainer and generator GPU meshes (`spawn_proc_mesh`, `PerHostProvisioner`), CPU procs on the controller host (`spawn_cpu_procs`), and the Monarch client's `shutdown`. |
 | `torch_elastic.py` | Sets the torch-elastic env vars (`RANK`, `MASTER_PORT`, ...) on a proc mesh before `init_process_group`; rank 0 keeps its rendezvous store port open so no other socket takes it. |
 | `launcher/` | Scheduler launchers: `MonarchLauncher`, `MonarchControllerWithLauncher` and the shared layout planner (`base.py`), `SlurmLauncher` (`slurm.py`), `PBSLauncher` (`pbs.py`), and the submit command (`submit.py`). |
@@ -133,18 +133,20 @@ the abstract `ActorSystem`.
 
 What remains outside is the call convention on the handles an actor system
 returns (see `ActorSystem`): `.call()` with `.get(rank)` on its result,
-`.call_one()`, `.choose()`, `.stream()` and `.broadcast()`. The trainer comes
+`.call_one()`, `.stream()` and `.broadcast()`. The trainer comes
 back as a `TrainerHandle` with all-ranks, rank-0 and per-DP-rank handles, and
 one per DP replica's leader (`leader_by_dp_rank`, which gets the replica's
-part of the training batch plan), and each generator as a `ServiceHandle` the
-router gets, so callers never slice meshes themselves. Generator handles come
-only from the router: its `reserve` returns the one a generate call goes to, and
-every other generator call goes through the router's endpoints. These calls
-appear in the controller (and its `GenerateFn`), the rollouter (`.choose()` on
-the worker pool), the router (on generator handles), and a trainer DP replica
-leader, which takes the training samples it trains on from the training batch
-planner (`.call_one()`), all of them in one `RDMAObject`
-(`RDMAObject.register`).
+part of the training batch plan), each generator as a `ServiceHandle` the router
+gets, and the rollout workers as a `RolloutWorkersHandle` with per-host and
+per-worker handles, so callers never slice meshes themselves. Generator handles
+come only from the router: its `reserve` returns the one a generate call goes to,
+and every other generator call goes through the router's endpoints. These calls
+appear in the controller (and its `GenerateFn`), the rollouter (`.call()` and
+`.broadcast()` on each host's workers, `.call_one()` on one worker), the router
+(on generator handles), and a trainer DP replica leader, which takes the training
+samples it trains on from the workers that keep them (`.call_one()` on the worker
+each spec names): with `rdma_min_tensor_bytes` set, all of a worker's in one
+`RDMAObject` (`RDMAObject.register`).
 
 Another actor framework (e.g. Ray) would add its own `ActorSystem`
 implementation and adapters, wrapping its handles to provide this call

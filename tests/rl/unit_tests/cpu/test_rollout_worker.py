@@ -33,8 +33,10 @@ from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
 from torchtitan.rl.rollout.rollouter import MessageEnvRolloutWorker
 from torchtitan.rl.rollout.rubric import RewardFn, Rubric, RubricOutput
 from torchtitan.rl.rollout.token_env import TokenEnv, TokenEnvOutput
+from torchtitan.rl.rollout.training_sample_builder import TrainingSampleBuilder
 from torchtitan.rl.rollout.types import Completion
-from torchtitan.rl.trainer.training_sample_builder import TrainingSampleBuilder
+
+from tests.rl.unit_tests.cpu.test_rollout_utils import rollout_to_training_samples
 
 
 class _Config:
@@ -144,6 +146,8 @@ def test_worker_executes_group_without_actor_mesh(tmp_path) -> None:
             token_env=token_env_config,
             advantage=_Config(_AdvantageEstimator()),
             recorder=RolloutSampleRecorder.Config(),
+            training_sample_builder=TrainingSampleBuilder.Config(),
+            rdma_min_tensor_bytes=None,
         )
         worker = _CustomWorker(worker_config)
         released = []
@@ -157,6 +161,7 @@ def test_worker_executes_group_without_actor_mesh(tmp_path) -> None:
             hf_assets_path="tests/assets/tokenizer",
             dump_dir=str(tmp_path),
             worker_rank=0,
+            num_mtp_layers=0,
         )
         group = await worker.run_group(
             generate_fn=generate_fn,
@@ -307,6 +312,8 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
                 token_env=_TokenEnvConfig(),
                 advantage=AdvantageEstimator.Config(),
                 recorder=RolloutSampleRecorder.Config(),
+                training_sample_builder=TrainingSampleBuilder.Config(),
+                rdma_min_tensor_bytes=None,
             )
         )
         await worker.setup_async(
@@ -315,6 +322,7 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
             hf_assets_path="tests/assets/tokenizer",
             dump_dir=str(tmp_path),
             worker_rank=0,
+            num_mtp_layers=0,
         )
         return await worker.run_group(
             generate_fn=_GenerateFnFailingRolloutZero(),
@@ -348,9 +356,10 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
             token_env=None,
             advantage=_Config(None),
             recorder=RolloutSampleRecorder.Config(),
+            training_sample_builder=TrainingSampleBuilder.Config(),
+            rdma_min_tensor_bytes=None,
         )
     )
-    builder = TrainingSampleBuilder.Config().build(num_mtp_layers=0)
 
     async def generate_fn(prompt, **kwargs) -> Completion:
         token_ids = [rng.randrange(100) for _ in range(rng.randint(1, 3))]
@@ -397,7 +406,7 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
                     expected.append((turn_id, prompt + completion))
                 previous = prompt + completion
 
-            samples = builder.rollout_to_training_samples(rollout)
+            samples = rollout_to_training_samples(rollout)
             assert [
                 (s.rollout_id.turn_id, s.token_ids.tolist()) for s in samples
             ] == expected
@@ -429,6 +438,8 @@ def test_rollout_sends_and_records_prompt_images() -> None:
             token_env=None,
             advantage=_Config(None),
             recorder=RolloutSampleRecorder.Config(),
+            training_sample_builder=TrainingSampleBuilder.Config(),
+            rdma_min_tensor_bytes=None,
         )
     )
     generate_fn = _GenerateFn()

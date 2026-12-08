@@ -21,11 +21,11 @@ import torch
 
 from monarch.actor import Actor, current_rank, endpoint, this_host
 from renderers import PlaceholderRange
-from torchtitan.rl.rollout.types import PromptImage, RolloutTurnID
-from torchtitan.rl.trainer.training_sample_builder import (
+from torchtitan.rl.rollout.training_sample_builder import (
     get_sample_token_counts,
     TrainingSample,
 )
+from torchtitan.rl.rollout.types import PromptImage, RolloutTurnID
 from torchtitan.rl.transport import rdma_object
 from torchtitan.rl.transport.rdma_object import RDMAError, RDMAObject, start_owner
 from torchtitan.tools.utils import round_up

@@ -9,9 +9,10 @@
 other ranks as the engine takes it (`MicrobatchGroups`): every rank must train on exactly its batch
 plan's microbatches packed in plan order from the full groups.
 
-With RDMA (`rdma_min_tensor_bytes`), the multi-process tests read the samples' large arrays over
-real NIXL, the planner and the leader in one process with separate transports;
-the single-process test reads them over `LoopbackTransport`."""
+The samples stay in a rollout worker (`LocalRolloutWorker`). With RDMA (the worker's
+`rdma_min_tensor_bytes`), the multi-process tests read them over real NIXL, the worker and the
+leader in one process with separate transports; the single-process test reads them over
+`LoopbackTransport`."""
 
 from __future__ import annotations
 
@@ -27,6 +28,11 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from torchtitan.distributed.parallelism_context import ParallelismContext
+from torchtitan.rl.rollout.training_sample_builder import (
+    TrainingSampleBuilder,
+    TrainingSampleGroup,
+    TrainingSampleSpec,
+)
 from torchtitan.rl.rollout.types import RolloutGroup, RolloutTurnID
 from torchtitan.rl.trainer.trainer import build_dp_replica_group, Trainer
 from torchtitan.rl.trainer.training_batch_builder import (
@@ -39,14 +45,10 @@ from torchtitan.rl.trainer.training_batch_planner import (
     TrainingBatchPlan,
     TrainingBatchPlanner,
 )
-from torchtitan.rl.trainer.training_sample_builder import (
-    TrainingSampleBuilder,
-    TrainingSampleSpec,
-)
 from torchtitan.rl.transport import rdma_object
 
-from tests.rl.unit_tests.cpu.test_training_batch_planner import (
-    LocalTrainingBatchPlanner,
+from tests.rl.unit_tests.cpu.test_rollout_worker_training_samples import (
+    LocalRolloutWorker,
 )
 from tests.rl.unit_tests.cpu.test_training_sample_spec import _NAN, _rollout
 from tests.rl.unit_tests.cpu.transport.rdma_loopback import use_loopback_rdma
@@ -54,8 +56,8 @@ from tests.rl.unit_tests.cpu.transport.rdma_loopback import use_loopback_rdma
 
 _SEQ_LEN = 16
 _NUM_TOKENS_PER_MICROBATCH = 32
-# A sample's int64 token ids of 2+ tokens and float32 logprobs of 4+ go by RDMA, the rest by
-# value.
+# A sample's int64 token ids of 2+ tokens and float32 logprobs of 4+ go out of band, the rest in
+# the pickle bytes.
 _RDMA_MIN_TENSOR_BYTES = 16
 
 
@@ -107,22 +109,22 @@ def _packer() -> MicrobatchPacker:
     )
 
 
-def _batch_plans_and_planner(
+def _batch_plans_and_worker(
     *,
     dp_degree: int,
     num_pp_microbatches: int,
     rdma_min_tensor_bytes: int | None = None,
-) -> tuple[list[list[list[list[TrainingSampleSpec]]]], LocalTrainingBatchPlanner]:
-    """Plan `_groups()` with the training batch planner, which keeps their training samples, and
-    cut each DP rank's batch plan as the controller does. Also returns the planner, for the
-    leaders to read the samples from."""
-    plan, training_batch_planner = _plan(
+) -> tuple[list[list[list[list[TrainingSampleSpec]]]], LocalRolloutWorker]:
+    """Keep `_groups()`'s training samples in a rollout worker, plan them with the training batch
+    planner, and cut each DP rank's batch plan as the controller does. Also returns the worker,
+    for the leaders to take the samples from."""
+    worker = LocalRolloutWorker(rdma_min_tensor_bytes=rdma_min_tensor_bytes)
+    plan = _plan(
+        [worker.store_training_samples(group) for group in _groups()],
         dp_degree=dp_degree,
         num_pp_microbatches=num_pp_microbatches,
-        rdma_min_tensor_bytes=rdma_min_tensor_bytes,
     )
-    batch_plans = _batch_plans(plan, dp_degree=dp_degree)
-    return batch_plans, LocalTrainingBatchPlanner(training_batch_planner)
+    return _batch_plans(plan, dp_degree=dp_degree), worker
 
 
 def _batch_plans(
@@ -133,16 +135,13 @@ def _batch_plans(
 
 
 def _plan(
+    training_sample_groups: list[TrainingSampleGroup[TrainingSampleSpec]],
     *,
     dp_degree: int,
     num_pp_microbatches: int,
-    rdma_min_tensor_bytes: int | None = None,
-) -> tuple[TrainingBatchPlan, TrainingBatchPlanner]:
-    """Plan `_groups()` with a training batch planner; returns the plan and the planner, which
-    keeps the groups' training samples."""
-    training_batch_planner = TrainingBatchPlanner.Config(
-        rdma_min_tensor_bytes=rdma_min_tensor_bytes
-    ).build(
+) -> TrainingBatchPlan:
+    """Plan `_groups()`'s training sample groups with a training batch planner."""
+    training_batch_planner = TrainingBatchPlanner.Config().build(
         num_tokens_per_microbatch_per_dp_rank=_NUM_TOKENS_PER_MICROBATCH,
         max_context_length=_SEQ_LEN,
         num_prompts_per_train_step=4,
@@ -153,10 +152,11 @@ def _plan(
     )
     # The 4th group completes the step.
     [*_, (batch, _)] = [
-        training_batch_planner.add_group(rollout_group=group) for group in _groups()
+        training_batch_planner.add_group(training_sample_group=training_sample_group)
+        for training_sample_group in training_sample_groups
     ]
     assert batch is not None
-    return batch, training_batch_planner
+    return batch
 
 
 def _reference_packed_batch_plan(
@@ -211,10 +211,9 @@ def _run_rank(
     time, as the engine does, from the trainer's `MicrobatchGroups`
     (`Trainer._build_microbatch_groups`), and save them, with how many microbatches its packer had
     packed when it took each group (or the error it raised and how many groups it took first), to
-    `result_dir`. With
-    `rdma_min_tensor_bytes`, its planner owns the samples' RDMA objects and its leader reads them,
-    both over real NIXL. `failure`: "read" releases the samples before the leaders read them;
-    "pack" makes the leaders' packer fail on the second group."""
+    `result_dir`. With `rdma_min_tensor_bytes`, its rollout worker owns the samples' RDMA objects
+    and its leader reads them, both over real NIXL. `failure`: "read" releases the samples before
+    the leaders read them; "pack" makes the leaders' packer fail on the second group."""
     dist.init_process_group(
         "gloo",
         init_method=f"file://{init_file}",
@@ -240,18 +239,16 @@ def _run_rank(
         dp_rank = parallelism_context.get_optional_mesh(
             "dp", include_singleton_axes=True
         ).get_local_rank()
-        batch_plans, training_batch_planner = _batch_plans_and_planner(
+        batch_plans, worker = _batch_plans_and_worker(
             dp_degree=layout["dp_degree"],
             num_pp_microbatches=num_pp_microbatches,
             rdma_min_tensor_bytes=rdma_min_tensor_bytes,
         )
         batch_plan = batch_plans[dp_rank] if is_leader else None
         if failure == "read":
-            # The planner no longer has the samples: the leader's read raises.
+            # The worker no longer has the samples: the leader's read raises.
             asyncio.run(
-                training_batch_planner.planner.release_groups(
-                    [group.group_id for group in _groups()]
-                )
+                worker.worker.release_groups([group.group_id for group in _groups()])
             )
         packer = _CountingPacker(
             _packer(),
@@ -259,7 +256,7 @@ def _run_rank(
         )
         # The trainer's state that `Trainer._build_microbatch_groups` uses.
         trainer = object.__new__(Trainer)
-        trainer._training_batch_planner = training_batch_planner if is_leader else None
+        trainer._rollout_workers = [worker] if is_leader else None
         trainer._microbatch_packer = packer
         trainer._replica_group = replica_group
         trainer.engine = SimpleNamespace(device=torch.device("cpu"))
@@ -382,7 +379,7 @@ def test_every_rank_trains_on_its_batch_plan_packed_in_plan_order(
         rdma_min_tensor_bytes=rdma_min_tensor_bytes,
     )
 
-    batch_plans, _ = _batch_plans_and_planner(
+    batch_plans, _ = _batch_plans_and_worker(
         dp_degree=layout["dp_degree"], num_pp_microbatches=num_pp_microbatches
     )
     for dp_rank, ranks in enumerate(ranks_by_dp_rank):
@@ -455,41 +452,61 @@ def test_a_leader_that_fails_to_read_or_pack_fails_every_rank_of_its_replica(
 @pytest.mark.parametrize(
     "rdma_min_tensor_bytes", [None, _RDMA_MIN_TENSOR_BYTES], ids=["by_value", "rdma"]
 )
-def test_a_leader_reads_only_its_training_samples_from_the_planner_in_one_call(
+def test_a_leader_takes_only_its_training_samples_from_each_worker_in_one_call(
     monkeypatch, rdma_min_tensor_bytes: int | None
 ) -> None:
-    """Each leader takes the samples in its batch plan from the training batch planner with one
-    call, with RDMA as one RDMA object read in one read (one registered buffer, one transfer),
-    and packs exactly what it packs from the full groups."""
+    """Rollout worker 0 keeps the samples of the even groups, worker 1 those of the odd groups.
+    Each leader takes the samples in its batch plan, one call per worker, all in flight together;
+    with RDMA, each reply is one RDMA object read in one read (one registered buffer, one
+    transfer). It packs exactly what it packs from the full groups."""
     transport = use_loopback_rdma(monkeypatch)
-    plan, training_batch_planner = _plan(
+    rollout_workers = [
+        LocalRolloutWorker(rank=rank, rdma_min_tensor_bytes=rdma_min_tensor_bytes)
+        for rank in range(2)
+    ]
+    plan = _plan(
+        [
+            rollout_workers[group.group_id % 2].store_training_samples(group)
+            for group in _groups()
+        ],
         dp_degree=2,
         num_pp_microbatches=1,
-        rdma_min_tensor_bytes=rdma_min_tensor_bytes,
     )
-    local_training_batch_planner = LocalTrainingBatchPlanner(training_batch_planner)
+
+    def num_pool_chunks() -> int:
+        # By value, no worker starts its RDMA owner.
+        return 0 if rdma_object._owner is None else len(rdma_object._owner[2]._chunks)
 
     for batch_plan in _batch_plans(plan, dp_degree=2):
         expected = _reference_packed_batch_plan(batch_plan)
-        local_training_batch_planner.get_calls.clear()
+        for worker in rollout_workers:
+            worker.get_calls.clear()
         transport.reads.clear()
         num_registrations = len(transport.registered_sizes)
-        num_pool_chunks = len(rdma_object._owner[2]._chunks)
+        num_pool_chunks_before = num_pool_chunks()
         training_samples = asyncio.run(
-            read_training_samples(local_training_batch_planner, batch_plan)
+            read_training_samples(rollout_workers, batch_plan)
         )
+
         _assert_microbatches_equal(_leader_microbatch_groups(training_samples), expected)
-        # One call, naming only the batch plan's samples, in plan order.
-        sample_ids = [
-            spec.rollout_id for group in batch_plan for specs in group for spec in specs
+        # One call per worker, naming only the batch plan's samples it keeps, in plan order.
+        specs = [spec for group in batch_plan for row in group for spec in row]
+        sample_ids_by_worker_rank = {
+            worker_rank: [
+                spec.rollout_id for spec in specs if spec.worker_rank == worker_rank
+            ]
+            for worker_rank in range(2)
+        }
+        assert all(sample_ids_by_worker_rank.values())
+        assert [worker.get_calls for worker in rollout_workers] == [
+            [sample_ids_by_worker_rank[worker_rank]] for worker_rank in range(2)
         ]
-        assert local_training_batch_planner.get_calls == [sample_ids]
-        by_rdma = rdma_min_tensor_bytes is not None
-        assert len(transport.reads) == by_rdma
-        # The read registers one buffer; a new pool chunk is the planner's registration.
-        num_new_pool_chunks = len(rdma_object._owner[2]._chunks) - num_pool_chunks
+        num_rdma_reads = 0 if rdma_min_tensor_bytes is None else 2
+        assert len(transport.reads) == num_rdma_reads
+        # Each read registers one buffer; a new pool chunk is a worker's registration.
+        num_new_pool_chunks = num_pool_chunks() - num_pool_chunks_before
         assert len(transport.registered_sizes) == (
-            num_registrations + num_new_pool_chunks + by_rdma
+            num_registrations + num_new_pool_chunks + num_rdma_reads
         )
 
 
@@ -514,13 +531,8 @@ def test_a_rank_preprocesses_the_next_group_on_a_thread_while_the_engine_trains(
     """Turning image files into pixel values takes the CPU for a while (a 4096 px PNG decodes in
     ~0.1 s), so each rank does it for group i + 1 on a thread while the engine trains on group
     i, not on the engine's thread when the engine asks for group i + 1."""
-    plan, training_batch_planner = _plan(dp_degree=1, num_pp_microbatches=1)
-    [batch_plan] = _batch_plans(plan, dp_degree=1)
-    training_samples = asyncio.run(
-        read_training_samples(
-            LocalTrainingBatchPlanner(training_batch_planner), batch_plan
-        )
-    )
+    [batch_plan], worker = _batch_plans_and_worker(dp_degree=1, num_pp_microbatches=1)
+    training_samples = asyncio.run(read_training_samples([worker], batch_plan))
     assert len(training_samples) >= 2
     preprocessing_threads = []
     second_group_started = threading.Event()
@@ -558,12 +570,11 @@ def test_a_leader_raises_when_a_microbatch_packs_other_token_counts_than_its_sam
 ) -> None:
     """The step's loss normalizer is the samples' token counts summed (`TrainingBatchPlan`): a
     sample that counts one token more than it packs to fails its microbatch."""
-    plan, training_batch_planner = _plan(dp_degree=1, num_pp_microbatches=1)
-    [batch_plan] = _batch_plans(plan, dp_degree=1)
+    [batch_plan], worker = _batch_plans_and_worker(dp_degree=1, num_pp_microbatches=1)
     last_group = len(batch_plan) - 1
     miscounted_id = batch_plan[last_group][0][0].rollout_id
     counts_field = f"{kind}_token_counts"
-    get_training_samples = training_batch_planner.get_training_samples
+    get_training_samples = worker.worker.get_training_samples
 
     def get_miscounted_training_samples(sample_ids):
         return [
@@ -581,15 +592,9 @@ def test_a_leader_raises_when_a_microbatch_packs_other_token_counts_than_its_sam
         ]
 
     monkeypatch.setattr(
-        training_batch_planner,
-        "get_training_samples",
-        get_miscounted_training_samples,
+        worker.worker, "get_training_samples", get_miscounted_training_samples
     )
-    training_samples = asyncio.run(
-        read_training_samples(
-            LocalTrainingBatchPlanner(training_batch_planner), batch_plan
-        )
-    )
+    training_samples = asyncio.run(read_training_samples([worker], batch_plan))
 
     with pytest.raises(
         ValueError,
@@ -598,9 +603,9 @@ def test_a_leader_raises_when_a_microbatch_packs_other_token_counts_than_its_sam
         _leader_microbatch_groups(training_samples)
 
 
-class _FakeTrainingBatchPlanner:
-    """Stands in for the training batch planner's actor handle: the sample of id
-    `RolloutTurnID(0, i, 0)` has `index` i and counts one loss token and one routing token."""
+class _FakeRolloutWorker:
+    """Stands in for a rollout worker's actor handle: the sample of id `RolloutTurnID(0, i, 0)`
+    has `index` i and counts one loss token and one routing token."""
 
     def __init__(self) -> None:
         self.get_training_samples = SimpleNamespace(call_one=self._get)
@@ -608,6 +613,7 @@ class _FakeTrainingBatchPlanner:
     async def _get(self, *, sample_ids: list[RolloutTurnID]) -> list[SimpleNamespace]:
         return [
             SimpleNamespace(
+                rollout_id=sample_id,
                 index=sample_id.rollout_id,
                 loss_token_counts=(1,),
                 routing_token_counts=(1,),
@@ -616,18 +622,19 @@ class _FakeTrainingBatchPlanner:
         ]
 
 
-# Where `fake_batch_plan`'s samples are: set it as the trainer's `_training_batch_planner`.
-fake_training_batch_planner = _FakeTrainingBatchPlanner()
+# Where `fake_batch_plan`'s samples are: set it as the trainer's `_rollout_workers`.
+fake_rollout_workers = [_FakeRolloutWorker()]
 
 
 def fake_batch_plan(microbatch_groups: list[list[list[int]]]) -> list[list[list]]:
-    """A batch plan whose samples have the given indices, read from
-    `fake_training_batch_planner`."""
+    """A batch plan whose samples have the given indices, read from rollout worker 0 of
+    `fake_rollout_workers`."""
     return [
         [
             [
                 SimpleNamespace(
-                    rollout_id=RolloutTurnID(group_id=0, rollout_id=index, turn_id=0)
+                    rollout_id=RolloutTurnID(group_id=0, rollout_id=index, turn_id=0),
+                    worker_rank=0,
                 )
                 for index in microbatch
             ]

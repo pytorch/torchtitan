@@ -40,6 +40,7 @@ from torchtitan.rl.generator.types import RequestSampling, SamplingConfig
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
 from torchtitan.rl.rollout.rollouter import log_failed_rollout
+from torchtitan.rl.rollout.training_sample_builder import TrainingSampleBuilder
 from torchtitan.rl.rollout.types import Completion, Rollout, RolloutStatus
 from verifiers.v1.trace import Error as VerifiersError
 
@@ -238,6 +239,8 @@ def test_setup_async_builds_the_train_client_and_bypasses_the_proxy(
     worker = object.__new__(VerifiersRolloutWorker)
     worker._config = SimpleNamespace(renderer_multiplex=8)
     worker._recorder_config = RolloutSampleRecorder.Config()
+    worker._training_sample_builder_config = TrainingSampleBuilder.Config()
+    worker._rdma_min_tensor_bytes = None
     worker._generation_server = SimpleNamespace(
         start=AsyncMock(), base_url="http://127.0.0.1:2/v1"
     )
@@ -256,6 +259,7 @@ def test_setup_async_builds_the_train_client_and_bypasses_the_proxy(
             hf_assets_path="muse-checkpoint",
             dump_dir=str(tmp_path),
             worker_rank=0,
+            num_mtp_layers=0,
         )
     )
 

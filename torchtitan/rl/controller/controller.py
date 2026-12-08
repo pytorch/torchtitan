@@ -14,12 +14,16 @@ _data_input_loop -> _rollout_loop -> _training_batch_planner_loop -> training_ba
 Detailed diagram:
 
 _data_input_loop                                      _rollout_loop[N] (group workers)
-+--------------------------------------------------+  +--------------------------------------------------+
-| group_buffer.wait_for_slot()                     |  | work = group_buffer.claim_next()                  |
-| index, sample = rollouter.get_training_sample()  |  | group = rollouter.run_group_rollouts(work.sample) |
-| work = RolloutGroupWork(group_id, sample)        |  | group_buffer.finalize_work(group)                 |
-| group_buffer.add_work(work)                      |  +-----------------------+--------------------------+
-+-----------------------+--------------------------+                          ^ |
++--------------------------------------------------+  +--------------------------------------------------------+
+| group_buffer.wait_for_slot()                     |  | work = group_buffer.claim_next()                       |
+| index, sample = rollouter.get_training_sample()  |  | training_sample_group =                                |
+| work = RolloutGroupWork(group_id, sample)        |  |     rollouter.run_group_rollouts(work.sample)          |
+| group_buffer.add_work(work)                      |  |     (one rollout worker runs the group, then builds    |
+|                                                  |  |     its training samples: keeps them, and returns      |
+|                                                  |  |     their specs)                                       |
+|                                                  |  | group_buffer.finalize_work(training_sample_group)      |
++-----------------------+--------------------------+  +-----------------------+--------------------------------+
+                        |                                                     ^ |
                         |                                                     | |
                         | adds work entry                                     | | updates same entry
                         v                                                     | v
@@ -31,39 +35,39 @@ RolloutGroupWorkBuffer
 | caller                        group_buffer call                              state / active slot                  |
 | _data_input_loop              add_work(RolloutGroupWork)                     WAITING; slot acquired               |
 | _rollout_loop[N]              claim_next()                                   WAITING -> CLAIMED                   |
-| _rollout_loop[N]              finalize_work(RolloutGroup)                    CLAIMED -> FINALIZED                 |
-| _training_batch_planner_loop  RolloutGroup = take_finalized()                FINALIZED -> taken (slot still held) |
+| _rollout_loop[N]              finalize_work(TrainingSampleGroup)             CLAIMED -> FINALIZED                 |
+| _training_batch_planner_loop  TrainingSampleGroup = take_finalized()         FINALIZED -> taken (slot still held) |
 | _training_batch_planner_loop  release_active_groups(1, "untrainable_group")  slot released                        |
 | _trainer_loop                 release_active_groups(n, "trained")            slots released after state dict pull |
 +-------------------------------------------------------------------------------------------------------------------+
                                                   |
-                                                  | group = group_buffer.take_finalized()
+                                                  | training_sample_group = group_buffer.take_finalized()
                                                   v
 _training_batch_planner_loop
-+----------------------------------------------------------------------------------------+
-| batch, trainable = training_batch_planner.add_group.call_one(group)                    |
-| if no trainable samples: group_buffer.release_active_groups(1, "untrainable_group")    |
-| training_batch_queue.put(TrainingBatchPlan)                                            |
-+-----------------------+------------------------------+---------------------------------+
++------------------------------------------------------------------------------------------+
+| batch, trainable = training_batch_planner.add_group.call_one(training_sample_group)      |
+| if not trainable: release_active_groups(1, "untrainable_group")                          |
+|                   if it has samples (all longer than the context):                       |
+|                       rollouter.release_groups([group_id])                               |
+| training_batch_queue.put(TrainingBatchPlan)                                              |
++-----------------------+------------------------------+-----------------------------------+
                         |  ^                           |
              add group  |  | maybe_plan                | put plan
                         v  |                           v
 TrainingBatchPlanner (own process)                   training_batch_queue
 +-------------------------------------------------+   +----------------------------------------------+
-| per group: build and keep the training samples, |   | size 1; holds TrainingBatchPlan | None       |
-|   drop oversized ones (by their specs)          |   +---------------------+------------------------+
-| at P groups: plan (specs only)                  |                         |
-|   -> TrainingBatchPlan                          |                         |
+| per group: drop oversized samples (by specs)    |   | size 1; holds TrainingBatchPlan | None       |
+| at P groups: plan (specs) -> TrainingBatchPlan  |   +---------------------+------------------------+
 +-------------------------------------------------+                         |
                                                                          | plan = training_batch_queue.get()
                                                                          v
 _trainer_loop
 +----------------------------------------------------------------------------------------------------------+
 | per DP rank d: leader_by_dp_rank[d].receive_dp_replica_batch_plan(DP rank d's part of the plan)          |
-| by_dp_rank[d].forward_backward(num groups, global counts): the leader reads its training samples         |
-|   from the training batch planner, packs, broadcasts to its replica                                      |
+| by_dp_rank[d].forward_backward(num groups, global counts): the leader takes its training samples from    |
+|   the rollout workers that keep them, packs, broadcasts to its replica                                   |
 | -> optim -> push/pull weights -> release_active_groups(n, "trained")                                     |
-|    + training_batch_planner.release_groups(plan.trainable_group_ids): drops their training samples       |
+|    + rollouter.release_groups(plan.trainable_group_ids): each worker drops what it still keeps of them   |
 +----------------------------------------------------------------------------------------------------------+
 
 Backpressure (each loop: what it consumes/produces, and what gates each side):
@@ -76,7 +80,7 @@ _rollout_loop[N]
   consumes: a WAITING RolloutGroupWork (group_buffer.claim_next)
     waits for:    a claimable WAITING entry
     unblocked by: _data_input_loop group_buffer.add_work()
-  produces: RolloutGroup (group_buffer.finalize_work)
+  produces: TrainingSampleGroup (group_buffer.finalize_work)
     waits for:    nothing (admits its own claimed slot)
     unblocked by: n/a
 
@@ -136,8 +140,11 @@ from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.mooncake_master import start_master
 from torchtitan.rl.generator.types import RequestSampling
 from torchtitan.rl.observability import metrics as m
-from torchtitan.rl.rollout import RolloutGroup
-from torchtitan.rl.rollout.rollouter import Rollouter
+from torchtitan.rl.rollout.rollouter import Rollouter, TrainingSampleBuildError
+from torchtitan.rl.rollout.training_sample_builder import (
+    TrainingSampleGroup,
+    TrainingSampleSpec,
+)
 from torchtitan.rl.rollout.types import Completion, GenerateFn, Prompt, ReleaseSessionFn
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 from torchtitan.rl.trainer.losses import PolicyGradientLoss, ScoreCentering
@@ -932,13 +939,14 @@ class Controller(Configurable):
                 renderer_config=config.renderer,
                 hf_assets_path=config.hf_assets_path,
                 dump_dir=config.dump_folder,
+                num_mtp_layers=config.trainer.microbatch_packer.num_mtp_layers,
                 vision_processor_config=config.vision_processor,
             )
-            # Each leader reads its training samples from the training batch planner.
+            # Each leader takes its training samples from the workers that keep them.
             await asyncio.gather(
                 *(
-                    leader.receive_training_batch_planner.call_one(
-                        self.training_batch_planner
+                    leader.receive_rollout_workers.call_one(
+                        self._rollouter.workers.by_worker
                     )
                     for leader in self.trainer.leader_by_dp_rank
                 )
@@ -996,7 +1004,7 @@ class Controller(Configurable):
         sampling: RequestSampling,
         num_samples_per_prompt: int,
         step: int,
-    ) -> tuple[list[RolloutGroup], list[m.Metric]]:
+    ) -> tuple[list[TrainingSampleGroup[TrainingSampleSpec]], list[m.Metric]]:
         """Run each held-out prompt `num_samples_per_prompt` times concurrently and emit validation metrics.
 
         Example: 2 prompts x 2 samples with rewards [[1, 0], [0, 0]]:
@@ -1028,7 +1036,7 @@ class Controller(Configurable):
         await self.generator_router.release_groups.call_one(group_ids)
 
         # Keep the groups that succeeded; log + count the ones that raised.
-        rollout_groups: list[RolloutGroup] = []
+        rollout_groups: list[TrainingSampleGroup[TrainingSampleSpec]] = []
         num_failed_groups = 0
         for group_id, result in zip(group_ids, group_results, strict=True):
             if isinstance(result, BaseException):
@@ -1038,9 +1046,11 @@ class Controller(Configurable):
                 )
                 num_failed_groups += 1
                 continue
+            # A validation group has no training samples, only its metrics.
             rollout_groups.append(result)
 
-        # The rollout workers computed each group's metrics (`run_and_record_group`).
+        # The rollout workers computed each group's metrics, `validation_reward/best_of_{n}`
+        # included (`BaseRolloutWorker.run_group_and_store_training_samples`).
         metrics = [metric for group in rollout_groups for metric in group.metrics]
         # Training logs the same turn metrics, so prefix validation's to keep them apart in W&B:
         #   generator/queue_time_ms -> validation_generator/queue_time_ms
@@ -1052,23 +1062,6 @@ class Controller(Configurable):
         metrics.append(
             m.Metric("validation/group_failures", m.Sum(float(num_failed_groups)))
         )
-        if num_samples_per_prompt > 1:
-            # Equals pass@n when rewards are 0/1. A prompt with no scored rollout is left out.
-            best_rewards = []
-            for group in rollout_groups:
-                rewards = [
-                    rollout.reward
-                    for rollout in group.rollouts
-                    if rollout.reward is not None
-                ]
-                if rewards:
-                    best_rewards.append(max(rewards))
-            metrics.append(
-                m.Metric(
-                    f"validation_reward/best_of_{num_samples_per_prompt}",
-                    m.Mean.from_list(best_rewards),
-                )
-            )
         return rollout_groups, metrics
 
     @sl.log_trace_span("validate")
@@ -1369,12 +1362,14 @@ class Controller(Configurable):
 
         Staleness is bounded by the buffer's active-slot budget. The rollout worker computes the group's
         rollout metrics and records its rollouts before any drop, so dropped groups stay inspectable on disk
-        (see `BaseRolloutWorker.run_and_record_group`).
+        (see `BaseRolloutWorker.run_and_record_group`). A `TrainingSampleBuildError` (the worker
+        could not build a training group's samples) is not a failed group: it ends the run.
 
         consumes: a WAITING RolloutGroupWork (group_buffer.claim_next)
             waits for:    a claimable WAITING entry
             unblocked by: _data_input_loop group_buffer.add_work()
-        produces: RolloutGroup (group_buffer.finalize_work)
+        produces: TrainingSampleGroup (group_buffer.finalize_work): the specs of its training
+            samples, which its rollout worker keeps until the group is released
             waits for:    nothing (admits its own claimed slot)
             unblocked by: n/a
         """
@@ -1385,7 +1380,7 @@ class Controller(Configurable):
                 return
             try:
                 with sl.log_trace_span("rollout_group"):
-                    group = await self._rollouter.run_group_rollouts(
+                    training_sample_group = await self._rollouter.run_group_rollouts(
                         generate_fn=generate_fn,
                         release_session_fn=release_session_fn,
                         sample=work.sample,
@@ -1394,27 +1389,33 @@ class Controller(Configurable):
                         sampling=self._sampling,
                         is_validation=False,
                     )
+            except TrainingSampleBuildError:
+                # A rollouter or env bug, which later groups would hit too: end the run.
+                raise
             except Exception:
                 logger.exception(f"rollout group {work.group_id} failed; dropping")
-                group = RolloutGroup(
+                # Its worker may have kept samples of it before the failure: every worker drops
+                # them.
+                self._rollouter.release_groups([work.group_id])
+                training_sample_group = TrainingSampleGroup(
                     group_id=work.group_id,
-                    rollouts=[],
+                    training_samples=[],
                     metrics=[m.Metric("rollout/group_failures", m.Sum(1.0))],
                 )
             # The group makes no more generation calls, so its cache salts can go.
             await self.generator_router.release_groups.call_one([work.group_id])
-            await group_buffer.finalize_work(group)
-
-            # Drop both refs (work.rollout_group is the group too): held groups made every full GC slow.
-            del group, work
+            await group_buffer.finalize_work(training_sample_group)
+            # Drop both refs (work.training_sample_group is the group too): held groups made every
+            # full GC slow.
+            del training_sample_group, work
 
     async def _training_batch_planner_loop(
         self,
         *,
         training_batch_queue: "asyncio.Queue[TrainingBatchPlan | Exception | None]",
     ) -> None:
-        """Send finalized groups to the training batch planner actor and queue each training batch
-        plan it returns.
+        """Send each finalized group's training samples to the training batch planner actor and
+        queue each training batch plan it returns. Release an untrainable group.
 
         On a clean close/shutdown the group_buffer drains and returns None; we forward a `None` sentinel
         so the trainer stops.
@@ -1427,8 +1428,8 @@ class Controller(Configurable):
             unblocked by: _trainer_loop training_batch_queue.get()
         """
         while True:
-            rollout_group = await self._group_buffer.take_finalized()
-            if rollout_group is None:  # closed and drained
+            training_sample_group = await self._group_buffer.take_finalized()
+            if training_sample_group is None:  # closed and drained
                 logger.info("Buffer drained; training batch planner loop stopping")
                 break
             # We put a group in. We may get a plan back
@@ -1438,13 +1439,17 @@ class Controller(Configurable):
                     maybe_plan,
                     group_is_trainable,
                 ) = await self.training_batch_planner.add_group.call_one(
-                    rollout_group=rollout_group
+                    training_sample_group=training_sample_group
                 )
             if not group_is_trainable:
                 await self._group_buffer.release_active_groups(
                     1, reason="untrainable_group"
                 )
-            del rollout_group
+                # Only when its worker keeps samples of it (all longer than the context). A
+                # failed group was released when it failed.
+                if training_sample_group.training_samples:
+                    self._rollouter.release_groups([training_sample_group.group_id])
+            del training_sample_group
             if maybe_plan is not None:
                 await training_batch_queue.put(maybe_plan)
         await training_batch_queue.put(None)
@@ -1712,8 +1717,8 @@ class Controller(Configurable):
         await self._group_buffer.release_active_groups(
             len(trainable_group_ids), reason="trained"
         )
-        # Drop the groups' training samples and their RDMA objects (one-way, not awaited). A trained
-        # group is safe to drop: its leaders read its samples before their `forward_backward`
-        # returned, and this runs after the step's weight pull.
-        self.training_batch_planner.release_groups.broadcast(trainable_group_ids)
+        # The rollout workers drop what they still keep of these groups, and their RDMA replies
+        # (one-way, not awaited). A trained group is safe to drop: its leaders read its samples
+        # before their `forward_backward` returned, and this runs after the step's weight pull.
+        self._rollouter.release_groups(trainable_group_ids)
         return pull_s
