@@ -15,7 +15,7 @@ import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from hashlib import sha256
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -87,6 +87,7 @@ def add_extra_vllm_engine_args(
     config_field_by_engine_arg = {
         "max_num_batched_tokens": "Generator.Config.max_num_batched_tokens",
         "compilation_config": "VLLMEngine.Config.cuda_graph",
+        "kv_cache_dtype": "VLLMEngine.Config.kv_cache_dtype",
         "kv_transfer_config": "VLLMEngine.Config.kv_offload",
         "seed": "Generator.Config.debug.seed",
         "watermark": "VLLMEngine.Config.watermark",
@@ -195,6 +196,26 @@ class VLLMEngine(GenerationEngine):
             no request running: admitted at any watermark
         """
 
+        kv_cache_dtype: Literal["auto", "fp8"] = "auto"
+        """KV cache element type:
+
+            "auto"   the model dtype (bf16); attention runs the trainer's kernel
+            "fp8"    e4m3 with scale 1; the query is quantized to e4m3 too, and attention
+                     runs FA4's fp8 forward (SM100 family only)
+
+        fp8 vs auto:
+
+            KV cache full, or long unique contexts   fp8: 2x tokens fit, decode reads half the bytes
+            many requests sharing long prompts       auto: fp8 decode can be slower
+                                                     (see `paged_varlen_attention_out`)
+            trainer-vs-generator logprob gap         fp8: ~1.9x auto's mean abs diff, ~3.2x its k3 KL
+            a hybrid model's KV block                fp8: ~2x the tokens per block (Qwen3.8-27B:
+                                                     896 -> 1,664), so prefix-cache hits are coarser
+
+        Ratios from an offline rescoring (Qwen3.8-27B, temperature 1). A run's step-1
+        `bit_wise/logprob_diff/mean` gives its own fp8 floor.
+        """
+
         kv_offload: SimpleCPUKVOffloadConfig | MooncakeStoreKVOffloadConfig | None = (
             None
         )
@@ -277,6 +298,50 @@ class VLLMEngine(GenerationEngine):
                 "session_kv_holder needs reset_kv_cache_on_model_state_dict_load=False: vLLM "
                 "cannot reset the prefix cache while blocks are held"
             )
+        if debug.batch_invariant and config.kv_cache_dtype != "auto":
+            raise ValueError(
+                f"debug.batch_invariant needs kv_cache_dtype='auto', got "
+                f"{config.kv_cache_dtype!r}: fp8 attention runs FA4's fp8 forward, which the "
+                "trainer does not run, so generator logprobs can't match the trainer's bitwise"
+            )
+        if config.kv_cache_dtype == "fp8":
+            if parallelism.tensor_parallel_degree > 1:
+                # TODO: allow TP > 1 once a TP2 run's fp8 logprobs match TP1's; no run has checked it.
+                raise ValueError(
+                    "kv_cache_dtype='fp8' is untested with tensor parallelism, but "
+                    f"tensor_parallel_degree={parallelism.tensor_parallel_degree}; set "
+                    "tensor_parallel_degree=1 or kv_cache_dtype='auto'"
+                )
+            if config.kv_offload is not None:
+                # TODO: test fp8 with KV offload (SimpleCPU and Mooncake), then lift this.
+                raise ValueError(
+                    "kv_cache_dtype='fp8' is untested with KV offload, but kv_offload is "
+                    f"{type(config.kv_offload).__name__}; set kv_offload=None or "
+                    "kv_cache_dtype='auto'"
+                )
+            windowed_layers = [
+                (layer_id, layer.attention.sliding_window_size)
+                for layer_id, layer in enumerate(model.layers)
+                if getattr(layer.attention, "sliding_window_size", None) is not None
+            ]
+            if windowed_layers:
+                # TODO: test fp8 with sliding windows (and gpt-oss's attention sinks), then lift this.
+                raise ValueError(
+                    "kv_cache_dtype='fp8' is untested with sliding-window attention, but "
+                    f"(layer, window) {windowed_layers[:2]} use one; set kv_cache_dtype='auto'"
+                )
+            mla_layers = [
+                layer_id
+                for layer_id, layer in enumerate(model.layers)
+                if hasattr(layer.attention, "qk_nope_head_dim")
+            ]
+            if mla_layers:
+                # TODO: test fp8 with MLA (DeepSeek-V3, Kimi K3), then lift this. Its K and V head dims
+                # differ, and vLLM runs the attention backend TorchTitan passes for it unchecked.
+                raise ValueError(
+                    "kv_cache_dtype='fp8' is untested with MLA attention, but layers "
+                    f"{mla_layers[:2]} use it; set kv_cache_dtype='auto'"
+                )
         validate_ep_token_dispatchers(
             model,
             parallelism=parallelism,
@@ -447,6 +512,13 @@ class VLLMEngine(GenerationEngine):
         if max_num_batched_tokens is not None:
             engine_kwargs["max_num_batched_tokens"] = max_num_batched_tokens
         engine_kwargs["watermark"] = self.config.watermark
+        # TODO: fp8 grows a hybrid model's KV block (Qwen3.8-27B: 896 -> 1,664 tokens), and a
+        # prefix-cache hit ends on a block boundary, so each agent turn recomputes ~400 more
+        # prompt tokens (GB300: 2,053 vs 1,679 per turn)
+        #   - vLLM's `prefix_match_unit=128` wins the hits back (B200, Qwen3.5-27B,
+        #     8K shared prompts: hit rate 71.7% -> 86.9%, fp8 throughput 0.90x -> 0.96x bf16's)
+        #   - Not measured: a smaller `mamba_block_size`.
+        engine_kwargs["kv_cache_dtype"] = self.config.kv_cache_dtype
         # Smaller `priority` runs first and is preempted last; we pass `EngineRequest.group_id`
         # (-1 for all validation), so older groups have higher priority (see its docstring).
         # TODO: validation requests (priority -1) are admitted before training requests, also while a
