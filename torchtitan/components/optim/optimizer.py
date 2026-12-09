@@ -273,8 +273,8 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
         Newton-Schulz there and copies the result back. Momentum, parameters,
         gradients and the exchange between ranks stay where they are, so this only
         changes anything when the parameters live on the host."""
-        momentum_cpu_offload_fraction: float = 0.0
-        """Share of local momentum bytes stored in pinned CPU memory. Two device
+        momentum_cpu_offload: bool = False
+        """Store all local momentum in pinned CPU memory. Two device
         buffers prefetch momentum; updates and NS still run on the accelerator.
         Requires accelerator parameter storage and eager optimizer execution."""
         max_nccl_ctas_for_comms: int = -1  # Cap NCCL CTAs to save memory; <=0 disables.
@@ -293,10 +293,6 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
         with lower-memory redistribution, such as a pull-based symmetric-memory
         implementation.
         """
-
-        def __post_init__(self) -> None:
-            if not 0 <= self.momentum_cpu_offload_fraction <= 1:
-                raise ValueError("momentum_cpu_offload_fraction must be in [0, 1]")
 
     def __init__(
         self,
@@ -364,7 +360,7 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
             ns_steps=config.ns_steps,
             adjust_lr_fn=config.adjust_lr_fn,
             ns_device=config.ns_device,
-            momentum_cpu_offload_fraction=config.momentum_cpu_offload_fraction,
+            momentum_cpu_offload=config.momentum_cpu_offload,
         )
 
 

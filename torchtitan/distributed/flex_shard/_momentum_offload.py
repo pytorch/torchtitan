@@ -30,7 +30,7 @@ class _MomentumOffload:
     already have changed parameters or momentum.
     """
 
-    def __init__(self, parameters: Sequence[DTensor], *, fraction: float) -> None:
+    def __init__(self, parameters: Sequence[DTensor]) -> None:
         device = parameters[0].to_local().device
         if device.type == "cpu":
             raise ValueError("momentum CPU offload requires accelerator parameters")
@@ -38,13 +38,9 @@ class _MomentumOffload:
         self.device = device
         self.handle = torch.get_device_module(device)
         self.all_parameters = tuple(parameters)
-        target = fraction * sum(param.to_local().nbytes for param in parameters)
         self.momenta: dict[DTensor, DTensor] = {}
-        size = 0
         for param in parameters:
             local = param.to_local()
-            if size >= target:
-                break
             if not local.is_contiguous():
                 raise ValueError("momentum CPU offload requires contiguous shards")
             if not local.numel():
@@ -58,8 +54,7 @@ class _MomentumOffload:
                     memory_format=torch.preserve_format,
                 ),
             )
-            size += self.momenta[param].to_local().nbytes
-        self.parameters = tuple(param for param in parameters if param in self.momenta)
+        self.parameters = tuple(self.momenta)
         self.capacity = max(
             (param.to_local().nbytes for param in self.parameters), default=0
         )
@@ -74,8 +69,8 @@ class _MomentumOffload:
             )
 
     def restore_state(self, state: dict[Tensor, Any]) -> None:
-        # Muon requires every gradient when stepping. Materialize all momentum
-        # so init_optim_state never tries a step for only the resident subset.
+        # Initialize empty shards too, so init_optim_state does not trigger a
+        # partial step; Muon requires every gradient when stepping.
         for param in self.all_parameters:
             if param in self.momenta:
                 state[param]["momentum_buffer"] = self.momenta[param]

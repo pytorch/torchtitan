@@ -243,10 +243,8 @@ class DistMuon(Optimizer):
         ns_steps: int = 5,
         adjust_lr_fn: str | None = None,
         ns_device: Literal["accelerator"] | None = None,
-        momentum_cpu_offload_fraction: float = 0.0,
+        momentum_cpu_offload: bool = False,
     ) -> None:
-        if not 0 <= momentum_cpu_offload_fraction <= 1:
-            raise ValueError("momentum_cpu_offload_fraction must be in [0, 1]")
         self._momentum_offload: _MomentumOffload | None = None
         self._ns_device = self._resolve_ns_device(ns_device)
         defaults = {
@@ -270,7 +268,7 @@ class DistMuon(Optimizer):
             bucket_configs=bucket_configs,
             transport_meshes=transport_meshes,
         )
-        if momentum_cpu_offload_fraction:
+        if momentum_cpu_offload:
             parameters = []
             for plan in self._bucket_plans:
                 items = (
@@ -279,9 +277,7 @@ class DistMuon(Optimizer):
                     else (*plan.redistributed_items, *plan.unredistributed_items)
                 )
                 parameters.extend(item.param for item in items)
-            self._momentum_offload = _MomentumOffload(
-                parameters, fraction=momentum_cpu_offload_fraction
-            )
+            self._momentum_offload = _MomentumOffload(parameters)
             self._momentum_offload.restore_state(self.state)
 
     @staticmethod
