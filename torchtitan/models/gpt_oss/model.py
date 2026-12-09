@@ -17,7 +17,7 @@ from torch import nn
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.activation_remat import ActivationRematConfig
-from torchtitan.distributed.local_compile import LocalCompileConfig
+from torchtitan.distributed.local_compile import local_compile, LocalCompileConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.common.attention import (
     Attention,
@@ -36,13 +36,21 @@ from torchtitan.models.common.rope import RoPE
 from .state_dict_adapter import GptOssStateDictAdapter
 
 
+# No pointwise autotuning: it picks a kernel config by timing, and configs can round
+# differently, so numerics could change from run to run.
+@local_compile(
+    "gpt_oss_attention_sink",
+    batch_invariant=True,
+    options={"triton.autotune_pointwise": False},
+)
 def apply_attention_sink_rescale(
     out: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor
 ) -> torch.Tensor:
     """Rescale attention output by the learned per-head sink term."""
     sinks = sinks.view(*([1] * (lse.ndim - 1)), -1)
     sink_scale = torch.sigmoid(lse - sinks).unsqueeze(-1)
-    return out * sink_scale.to(out.dtype)
+    # Multiply in fp32 and round once. Rounding sink_scale to bf16 first costs ~3e-2 on lse.grad.
+    return (out * sink_scale).to(out.dtype)
 
 
 class GptOssAttention(Attention):
@@ -233,6 +241,7 @@ class GptOssModel(Decoder):
                 regions=[
                     "loss",
                     "fused_binary_activation",
+                    "gpt_oss_attention_sink",
                     "rope",
                     "fp32_to_bf16_split",
                 ]
