@@ -23,8 +23,6 @@ above and runs this file as a uv script, so it is never imported by TorchTitan.
 Python stays below 3.15 because uv otherwise picks the newest interpreter, and
 Harbor's litellm dependency pulls fastuuid, which has no 3.15 wheel and fails to
 build from source there (its PyO3 supports up to 3.14).
-
-TODO: delete this file together with ``harness.py``, as its TODO says.
 """
 
 import argparse
