@@ -177,7 +177,10 @@ keep advancing the request's own slot.
 
 A request with a cached prompt reuses the state at the prompt's last 64-token
 boundary, and a session's next turn resumes from the previous turn's last
-snapshot, at most 63 tokens before its end.
+snapshot, at most 63 tokens before its end. With FA4 on SM100/SM103 outside
+batch-invariant mode, the KV cache uses 128-token pages (so FA4 decodes on its
+SwapAB kernel) and SGLang needs the snapshot interval to be a page multiple:
+there, every 64 above is 128.
 
 In batch-invariant mode, a KDA state is the state after the last complete
 64-token chunk plus Attention Gym's replay state of the unfinished chunk, as in
