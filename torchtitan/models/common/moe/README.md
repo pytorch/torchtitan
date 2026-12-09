@@ -131,11 +131,12 @@ routed (high):          +-> dispatch -> routed experts -> combine -------+
 ```
 
 When both streams have work queued, the GPU schedules the routed experts'
-kernels (including the all-to-all) first and the shared GEMMs fill the
-remaining SMs. Autograd runs each backward on its forward's stream, so this
-also holds in backward. The host still launches the router, the routed experts
-and the shared experts in that order, so loss and gradients are bitwise
-identical with and without the option.
+kernels first and the shared GEMMs fill the remaining SMs. With the all-to-all
+dispatcher this includes the NCCL kernels, which run on the issuing stream;
+DeepEP and HybridEP communicate on their own streams. Autograd runs each
+backward on its forward's stream, so this also holds in backward. The host
+still launches the router, the routed experts and the shared experts in that
+order, so loss and gradients are bitwise identical with and without the option.
 
 The option is not supported under `torch.compile`. Both branches' activations
 can be live at once, and the two streams keep separate allocator caches, so

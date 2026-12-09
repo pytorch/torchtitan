@@ -74,8 +74,8 @@ class KimiLatentMoE(MoE):
             **router_kwargs,
         )
 
-        def routed_fn(routed_x_TD: torch.Tensor) -> torch.Tensor:
-            routed_down_TD = self.routed_down(routed_x_TD)
+        def routed_fn(routed_input_TD: torch.Tensor) -> torch.Tensor:
+            routed_down_TD = self.routed_down(routed_input_TD)
             # The token dispatcher reads the routed_down projection output with bare ops.
             remat.recompute_needs_tensor(routed_down_TD)
             routed_TD = self.routed_experts(

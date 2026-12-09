@@ -924,7 +924,8 @@ class MoE(FeedForward):
         Args:
             routed_fn: The routed branch, from its input to its output.
             routed_x_TD: The routed branch's input.
-            routed_inputs: Other tensors ``routed_fn`` reads.
+            routed_inputs: Every other tensor ``routed_fn`` reads that was
+                produced on the current stream; they get ``record_stream``.
         """
         if not self.overlap_shared_experts:
             return routed_fn(routed_x_TD)
