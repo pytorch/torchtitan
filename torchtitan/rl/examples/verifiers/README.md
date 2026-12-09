@@ -56,9 +56,10 @@ One group, top to bottom. Each column is a process, or the agent in its runtime.
 4. The GenerationServer finds the call's group by its session id, the trace id (a session it
    doesn't know gets 422). It calls TitanRL's `generate_fn`, which reserves a generator at the
    router and then calls that generator.
-5. The GenerationServer answers with the tokens and logprobs, and keeps the call's policy version
-   and generator metrics: the trace has no field for them. The agent gets its reply. Steps 3 to
-   5 repeat every turn.
+5. The GenerationServer answers with the tokens and logprobs (with score centering, also each
+   token's top-k logprobs, from which `renderers` picks the head it stores on the trace), and
+   keeps the call's policy version and generator metrics: the trace has no field for them. The
+   agent gets its reply. Steps 3 to 5 repeat every turn.
 6. When the agent stops, Verifiers grades the rollout, e.g. by running the task's tests.
 7. The worker releases the routing session of each trace Verifiers made, a retried attempt's
    included.

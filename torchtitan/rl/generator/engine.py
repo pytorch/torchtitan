@@ -39,6 +39,7 @@ class GenerationEngine(Configurable, abc.ABC):
         model_path: Path to the HF model checkpoint (tokenizer assets and, with a
             ``checkpointer``, initial weights).
         max_num_seqs: Upper bound on concurrently scheduled sequences.
+        max_num_topk_logprobs: Upper bound on a request's ``RequestSampling.num_topk_logprobs``.
         precision: The trainer's parameter and compute dtypes, which the engine's model
             mirrors: it computes in ``param_dtype`` and receives the trainer's weights
             in the dtypes the trainer sends them.

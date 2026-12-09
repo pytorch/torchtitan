@@ -110,7 +110,6 @@ def _shares_storage(a: torch.Tensor, b: torch.Tensor) -> bool:
         a = a._local_tensor
     if isinstance(b, DTensor):
         b = b._local_tensor
-    # pyrefly: ignore [missing-attribute]
     return torch._C._is_alias_of(a, b)
 
 

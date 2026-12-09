@@ -48,7 +48,7 @@ from torchtitan.rl.rollout.types import (
 from torchtitan.tools.garbage_collector import GarbageCollector
 
 if TYPE_CHECKING:
-    from torchtitan.rl.generator.types import SamplingConfig
+    from torchtitan.rl.generator.types import RequestSampling
 
 
 logger = logging.getLogger(__name__)
@@ -230,7 +230,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         sample: object,
         group_id: int,
         group_size: int,
-        sampling: SamplingConfig,
+        sampling: RequestSampling,
     ) -> RolloutGroup:
         """Run one task `group_size` times in Verifiers, then compute rewards and advantages."""
         # Each group sets it again. That's safe: every group's `generate_fn` routes the same way.
@@ -288,7 +288,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         *,
         release_session_fn: ReleaseSessionFn,
         slot: RunSlot,
-        sampling: SamplingConfig,
+        sampling: RequestSampling,
         group_id: int,
         rollout_id: int,
     ) -> Rollout:
@@ -304,6 +304,10 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                     top_p=sampling.top_p,
                     max_tokens=sampling.max_tokens,
                     seed=sampling.seed,
+                    # top-k logprobs to retrieve, for score centering or top-k/top-p replay
+                    # (0: none)
+                    logprobs=sampling.num_topk_logprobs,
+                    **({} if sampling.top_k is None else {"top_k": sampling.top_k}),
                 ),
             )
 
@@ -314,7 +318,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                 # Verifiers calls this before the trace's first model call.
                 session_ids.append(trace.id)
                 self._generation_server.start_session(
-                    session_id=trace.id, group_id=group_id
+                    session_id=trace.id, group_id=group_id, sampling=sampling
                 )
 
             # TODO: free each session's KV cache once its agent stops and its last model call ends.
@@ -359,6 +363,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                 generation_metadata=generation_metadata_by_session[trace.id],
                 group_id=group_id,
                 rollout_id=rollout_id,
+                num_topk_logprobs=sampling.num_topk_logprobs,
             )
             status = self.rollout_status(
                 verifiers_episode=verifiers_episode, trace=trace
@@ -513,6 +518,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         generation_metadata: VerifiersGenerationMetadata | None,
         group_id: int,
         rollout_id: int,
+        num_topk_logprobs: int,
     ) -> list[RolloutTurn]:
         """Flatten a Verifiers trace into TitanRL rollout turns, one per span of trainable tokens.
 
@@ -525,6 +531,9 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
 
         A node shared by several branches is emitted once. Every turn gets the rollout-wide
         min/max policy version from the generation server; generator metrics go on turn 0 only.
+
+        With ``num_topk_logprobs`` > 0 (score centering or top-k/top-p sampling), each turn also
+        gets its completion tokens' top-k logprobs from the trace (`_padded_topk_logprobs`).
         """
         if generation_metadata is None:
             if any(any(node.mask) for node in trace.nodes):
@@ -550,6 +559,12 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
             # int32 and float32 arrays; the turns below keep views of them.
             token_ids = branch.token_ids
             logprobs = branch.logprobs
+            # [num_tokens, k] each, or None without top-k rows.
+            topk_token_ids = topk_logprobs = None
+            if num_topk_logprobs > 0:
+                topk_token_ids, topk_logprobs = _padded_topk_logprobs(
+                    branch.top_logprobs, num_tokens=len(token_ids), k=num_topk_logprobs
+                )
             branch_offset = 0
             reply_to: RolloutTurn | None = None
 
@@ -602,6 +617,16 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                             completion_logprobs=logprobs[
                                 absolute_start:absolute_end
                             ].astype(np.float32, copy=False),
+                            completion_topk_token_ids=(
+                                None
+                                if topk_token_ids is None
+                                else topk_token_ids[absolute_start:absolute_end]
+                            ),
+                            completion_topk_logprobs=(
+                                None
+                                if topk_logprobs is None
+                                else topk_logprobs[absolute_start:absolute_end]
+                            ),
                             min_policy_version=generation_metadata.min_policy_version,
                             max_policy_version=generation_metadata.max_policy_version,
                             completion_message=message_to_wire(node.message),
@@ -618,6 +643,50 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
                     reply_to.env_messages.append(message_to_wire(node.message))
                 branch_offset += len(node.token_ids)
         return turns
+
+
+def _padded_topk_logprobs(
+    heads: vf.TopLogprobs | None, *, num_tokens: int, k: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """A branch's top-k logprobs as ``[num_tokens, k]`` id and logprob arrays, padded with
+    id 0 and logprob -inf, which the loss reads as outside the head.
+
+    `renderers` stores each token's top-k flat: token i owns the next ``counts[i]`` entries
+    (0 for tokens that weren't sampled).
+
+    Example (k = 3):
+
+        heads.ids      = [5,    8,    2,    4,    1]
+        heads.logprobs = [-0.1, -2.5, -0.3, -0.9, -1.2]
+        heads.counts   = [0, 2, 3]
+        -> ids      [[0, 0, 0],          [5, 8, 0],          [2, 4, 1]]
+           logprobs [[-inf, -inf, -inf], [-0.1, -2.5, -inf], [-0.3, -0.9, -1.2]]
+
+    A sampled token can have fewer than k entries, even none: `renderers` drops every token
+    tied with the k-th, so the result doesn't depend on how the engine broke the tie. With
+    bf16 logits such ties are common. With top-k/top-p sampling, a token's entries are its
+    kept set instead.
+    """
+    # TODO(#6388): Verifiers main replaces TopLogprobs with SamplerSupport
+    # (PrimeIntellect-ai/verifiers#3123); read `branch.sampler_support` once a release has it.
+    if heads is None or len(heads.counts) != num_tokens:
+        raise ValueError(
+            "score centering or top-k/top-p sampling needs top-k logprobs for every token of a "
+            "Verifiers trace, "
+            f"got {'none' if heads is None else len(heads.counts)} for {num_tokens} tokens"
+        )
+    counts = heads.counts[:, None]
+    if (counts > k).any():
+        raise ValueError(
+            f"top-k logprobs with {counts.max()} entries, more than k = {k}"
+        )
+    starts = (np.cumsum(heads.counts) - heads.counts)[:, None]
+    columns = np.arange(k)
+    # Columns past a token's entries point at one padding entry appended at the end.
+    flat = np.where(columns < counts, starts + columns, len(heads.ids))
+    ids = np.append(heads.ids, 0).astype(np.int32)[flat]
+    logprobs = np.append(heads.logprobs, -np.inf).astype(np.float32)[flat]
+    return ids, logprobs
 
 
 def _trainable_token_spans(mask: np.ndarray) -> list[tuple[int, int]]:
