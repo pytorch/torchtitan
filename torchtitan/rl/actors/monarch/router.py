@@ -15,7 +15,7 @@ from typing import Any
 from monarch.actor import concurrent_endpoint, current_size
 
 from torchtitan.rl.actors.monarch.actor import Actor
-from torchtitan.rl.actors.system import ServiceHandle
+from torchtitan.rl.actors.system import GeneratorIncarnation, ServiceHandle
 from torchtitan.rl.routing.inter_generator import GeneratorHealth, InterGeneratorRouter
 
 
@@ -51,8 +51,14 @@ class _InterGeneratorRouterActorEndpoints:
         return super().generator_health()
 
     @concurrent_endpoint
-    async def has_reservations(self, generator: int) -> bool:
+    async def has_reservations(self, generator: GeneratorIncarnation) -> bool:
         return super().has_reservations(generator)
+
+    @concurrent_endpoint
+    async def join_generator(
+        self, generator: GeneratorIncarnation, *, handle: ServiceHandle
+    ) -> None:
+        await super().join_generator(generator, handle=handle)
 
     @concurrent_endpoint
     async def start_engine_loop(self) -> None:

@@ -8,8 +8,9 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
-from torchtitan.rl.routing.inter_generator import GeneratorHealth
 
+from torchtitan.rl.actors.system import GeneratorIncarnation
+from torchtitan.rl.routing.inter_generator import GeneratorHealth
 from torchtitan.rl.scheduling import generator_scheduler
 from torchtitan.rl.scheduling.generator_scheduler import GeneratorScheduler
 
@@ -20,7 +21,9 @@ def _failures(*indices: int) -> list[GeneratorHealth]:
     """The router's scan of three generators, of which those at `indices` failed."""
     return [
         GeneratorHealth(
-            index=index, failure=_ERRORS[index] if index in indices else None
+            generator=GeneratorIncarnation(index=index, incarnation=0),
+            failure=_ERRORS[index] if index in indices else None,
+            joining=False,
         )
         for index in range(3)
     ]
@@ -42,7 +45,7 @@ def _scheduler(
     async def generator_health() -> list[GeneratorHealth]:
         return remaining.pop(0) if len(remaining) > 1 else remaining[0]
 
-    async def has_reservations(index: int) -> bool:
+    async def has_reservations(generator: GeneratorIncarnation) -> bool:
         return turn_waits
 
     return GeneratorScheduler.Config(
@@ -66,11 +69,11 @@ def test_a_failed_stop_asks_once_about_its_generator_when_the_grace_ends(
 ) -> None:
     """A failed stop asks once, when the 30s grace ends, whether a reservation on its generator is still recorded."""
     now_s = 0.0
-    queries: list[tuple[int, float]] = []
+    queries: list[tuple[GeneratorIncarnation, float]] = []
     stop_error = RuntimeError("stop failed")
 
-    async def has_reservations(index: int) -> bool:
-        queries.append((index, now_s))
+    async def has_reservations(generator: GeneratorIncarnation) -> bool:
+        queries.append((generator, now_s))
         return now_s < released_at_s
 
     async def stop_generator(index: int) -> None:
@@ -88,7 +91,10 @@ def test_a_failed_stop_asks_once_about_its_generator_when_the_grace_ends(
     )
     # The scheduler's sleeps advance the test's clock instead of waiting.
     monkeypatch.setattr(generator_scheduler, "asyncio", SimpleNamespace(sleep=sleep))
-    stop = asyncio.wait_for(scheduler._stop_generator(1), timeout=5)
+    stop = asyncio.wait_for(
+        scheduler._stop_generator(GeneratorIncarnation(index=1, incarnation=0)),
+        timeout=5,
+    )
 
     if ends_the_run:
         with pytest.raises(
@@ -98,7 +104,7 @@ def test_a_failed_stop_asks_once_about_its_generator_when_the_grace_ends(
         assert excinfo.value.__cause__ is stop_error
     else:
         asyncio.run(stop)
-    assert queries == [(1, 30.0)]
+    assert queries == [(GeneratorIncarnation(index=1, incarnation=0), 30.0)]
 
 
 @pytest.mark.parametrize(

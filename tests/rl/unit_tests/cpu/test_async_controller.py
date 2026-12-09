@@ -19,7 +19,7 @@ import numpy as np
 import pytest
 import torch
 from torchtitan.observability import structured_logger as sl
-from torchtitan.rl.actors.system import ServiceHandle
+from torchtitan.rl.actors.system import GeneratorIncarnation, ServiceHandle
 from torchtitan.rl.controller.controller import Controller, ValidationConfig
 from torchtitan.rl.controller.metrics import (
     compute_perf_ratio_metrics,
@@ -978,7 +978,11 @@ async def _train_one_step(*args, **kwargs) -> None:
 def _scan(*failures: BaseException | None) -> list[GeneratorHealth]:
     """The router's scan of one generator per entry of `failures`, failed with it unless it is None."""
     return [
-        GeneratorHealth(index=index, failure=failure)
+        GeneratorHealth(
+            generator=GeneratorIncarnation(index=index, incarnation=0),
+            failure=failure,
+            joining=False,
+        )
         for index, failure in enumerate(failures)
     ]
 

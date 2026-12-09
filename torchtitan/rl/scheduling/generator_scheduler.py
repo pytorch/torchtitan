@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from torchtitan.config import Configurable
-from torchtitan.rl.actors.system import ActorSystem
+from torchtitan.rl.actors.system import ActorSystem, GeneratorIncarnation
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +32,7 @@ class GeneratorScheduler(Configurable):
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
         min_healthy_generators: int | None = None
-        """Fewest healthy generators (in routing) the run trains with,
+        """Fewest healthy generators (taking turns) the run trains with,
         below ``num_generators``. Unset (the default), no generator may fail, so the first failure ends the run."""
 
     def __init__(
@@ -64,14 +64,17 @@ class GeneratorScheduler(Configurable):
         """Scan the router's record and raise if a failure there or a finished stop's error ends the run, else stop
         each newly failed generator in a task of its own."""
         health = await self._generator_router.generator_health.call_one()
-        failures = {g.index: g.failure for g in health if g.failure is not None}
+        failures = {
+            g.generator.index: g.failure for g in health if g.failure is not None
+        }
         minimum = (
             len(health)
             if self._config.min_healthy_generators is None
             else self._config.min_healthy_generators
         )
-        num_healthy = len(health) - len(failures)
+        num_healthy = sum(g.healthy for g in health)
         if num_healthy < minimum:
+            # A joining restart is unhealthy without a failure of its own, so the error names only the failures.
             raise RuntimeError(
                 f"Generators {sorted(failures)} failed, leaving {num_healthy} of "
                 f"{len(health)} healthy where {minimum} are required"
@@ -81,21 +84,21 @@ class GeneratorScheduler(Configurable):
                 if (error := stop.exception()) is not None:
                     raise error
         for g in health:
-            if g.failure is not None and g.index not in self._stops:
-                self._stops[g.index] = asyncio.create_task(
-                    self._stop_generator(g.index)
+            if g.failure is not None and g.generator.index not in self._stops:
+                self._stops[g.generator.index] = asyncio.create_task(
+                    self._stop_generator(g.generator)
                 )
 
-    async def _stop_generator(self, index: int) -> None:
-        """Stop generator ``index``, which left routing. A stop that fails or times out raises, which ends the run,
+    async def _stop_generator(self, generator: GeneratorIncarnation) -> None:
+        """Stop ``generator``, which left routing. A stop that fails or times out raises, which ends the run,
         if a reservation on it is still recorded ``_TURN_GRACE_S`` later, as that could be an unfinished turn."""
-        logger.info(f"Stopping generator {index}, which left routing")
+        logger.info(f"Stopping generator {generator}, which left routing")
         try:
-            await self._actor_system.stop_generator(index)
+            await self._actor_system.stop_generator(generator.index)
         except Exception as error:
-            logger.exception(f"Stopping generator {index} failed")
+            logger.exception(f"Stopping generator {generator} failed")
             await asyncio.sleep(_TURN_GRACE_S)
-            if await self._generator_router.has_reservations.call_one(index):
+            if await self._generator_router.has_reservations.call_one(generator):
                 raise RuntimeError(
-                    f"Stopping generator {index} failed while a reservation on it is still recorded"
+                    f"Stopping generator {generator} failed while a reservation on it is still recorded"
                 ) from error
