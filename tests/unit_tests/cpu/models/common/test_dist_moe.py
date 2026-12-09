@@ -220,7 +220,7 @@ def test_engine_builds_dist_moe_runtime_with_eager_pp_schedule() -> None:
             preprocess_microbatch_groups_lazily=False,
         ),
         parallelism=SimpleNamespace(
-            fsdp_defer_gradient_reduction=False,
+            storage_sharding=SimpleNamespace(defer_gradient_reduction=False),
         ),
     )
     engine.model_parts = [Mock()]

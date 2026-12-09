@@ -223,8 +223,10 @@ def test_forward_backward_uses_global_token_count() -> None:
                 preprocess_microbatch_groups_lazily=False,
             ),
             parallelism=SimpleNamespace(
-                fsdp_defer_gradient_reduction=False,
-                fsdp_reshard_after_forward="default",
+                storage_sharding=SimpleNamespace(
+                    defer_gradient_reduction=False,
+                    reshard_after_forward="default",
+                ),
             ),
         ),
         parallelism_context=SimpleNamespace(

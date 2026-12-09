@@ -78,10 +78,10 @@ class GraphTrainingEngine(TrainingEngine):
                 "model.local_compile.regions = [] "
                 f"(got {model_config.local_compile.regions})."
             )
-        if config.parallelism.fsdp_symm_mem_scope is not None:
+        if config.parallelism.storage_sharding.symm_mem_scope is not None:
             raise ValueError(
                 "GraphTrainer's SimpleFSDP does not support "
-                "parallelism.fsdp_symm_mem_scope; set it to None."
+                "parallelism.storage_sharding.symm_mem_scope; set it to None."
             )
         validate_memory_policy_config(config.compile)
         # Fail before building the model rather than at trace time.
@@ -112,9 +112,10 @@ class GraphTrainingEngine(TrainingEngine):
         return kwargs
 
     def _initialize_forward_backward(self) -> None:
-        if self.config.parallelism.fsdp_defer_gradient_reduction:
+        if self.config.parallelism.storage_sharding.defer_gradient_reduction:
             raise ValueError(
-                "GraphTrainer does not support fsdp_defer_gradient_reduction."
+                "GraphTrainer does not support "
+                "parallelism.storage_sharding.defer_gradient_reduction."
             )
 
         if self.config.dist_moe_runtime is not None:

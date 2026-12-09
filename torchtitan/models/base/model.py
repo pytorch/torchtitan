@@ -177,6 +177,7 @@ class BaseModel(Module, ABC):
         that activation remat checkpoints."""
         return ["layers"]
 
+    # TODO: Rename to _apply_flex_shard once FlexShard replaces FSDP2.
     @abstractmethod
     def _apply_fsdp(
         self,

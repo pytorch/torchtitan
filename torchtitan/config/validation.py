@@ -78,7 +78,7 @@ def _validate_declared_parallel_axes(
     that is only partly sharded must not pass.
 
     Dense and sparse layouts get different treatment. As in
-    ``apply_fsdp_to_decoder``, when ``expert_parallel_degree > 1`` a
+    ``FullyShardConfig.apply_to_decoder``, when ``expert_parallel_degree > 1`` a
     layout that names the ``ep`` axis lives in the sparse
     ``{dp_replicate, edp_shard, ep}`` region, and every other layout
     (including a Dist-MoE postprocess under ``routed_experts``) lives in
@@ -298,6 +298,10 @@ def validate_model_training_config(
             "Set model.local_compile.regions=[] or disable "
             "debug.spmd_typechecking."
         )
+
+    parallelism.storage_sharding.validate_model(
+        model, parallelism=parallelism, training=training, debug=debug
+    )
 
     validate_context_parallel(model, parallelism)
 

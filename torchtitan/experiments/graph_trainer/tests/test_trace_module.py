@@ -170,11 +170,13 @@ class TestGraphGradientAccumulation(unittest.TestCase):
 
         engine = object.__new__(GraphTrainingEngine)
         engine.config = SimpleNamespace(
-            parallelism=SimpleNamespace(fsdp_defer_gradient_reduction=True)
+            parallelism=SimpleNamespace(
+                storage_sharding=SimpleNamespace(defer_gradient_reduction=True)
+            )
         )
 
         with self.assertRaisesRegex(
-            ValueError, "does not support fsdp_defer_gradient_reduction"
+            ValueError, "does not support parallelism.storage_sharding.defer_gradient"
         ):
             engine._initialize_forward_backward()
 
@@ -188,7 +190,9 @@ class TestGraphGradientAccumulation(unittest.TestCase):
         engine.config = SimpleNamespace(
             compile=SimpleNamespace(memory_policy="none", trace_optimizer_step=False),
             dist_moe_runtime=None,
-            parallelism=SimpleNamespace(fsdp_defer_gradient_reduction=False),
+            parallelism=SimpleNamespace(
+                storage_sharding=SimpleNamespace(defer_gradient_reduction=False)
+            ),
             profiler=Profiler.Config(),
             sdc_replayer=None,
             training=SimpleNamespace(
