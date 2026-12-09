@@ -882,6 +882,89 @@ def test_session_kv_holder_rejects_kv_cache_reset_on_model_state_dict_load(tmp_p
         )
 
 
+# A model whose first layer uses a 128-token sliding window; the check reads only that field.
+_SLIDING_WINDOW_MODEL_CONFIG = SimpleNamespace(
+    first_full_attention=_MODEL_CONFIG.first_full_attention,
+    layers=[SimpleNamespace(attention=SimpleNamespace(sliding_window_size=128))],
+    max_context_length=1024,
+)
+# A model whose first layer is MLA; the check reads only whether it has `qk_nope_head_dim`.
+_MLA_MODEL_CONFIG = SimpleNamespace(
+    first_full_attention=_MODEL_CONFIG.first_full_attention,
+    layers=[
+        SimpleNamespace(
+            attention=SimpleNamespace(sliding_window_size=None, qk_nope_head_dim=128)
+        )
+    ],
+    max_context_length=1024,
+)
+
+
+@pytest.mark.parametrize(
+    "model, parallelism, debug, kv_offload, match",
+    [
+        (
+            _MODEL_CONFIG,
+            _PARALLELISM,
+            DebugConfig(batch_invariant=True),
+            None,
+            "batch_invariant needs kv_cache_dtype='auto'",
+        ),
+        (
+            _MODEL_CONFIG,
+            InferenceParallelismConfig(tensor_parallel_degree=2),
+            DebugConfig(),
+            None,
+            "untested with tensor parallelism, but tensor_parallel_degree=2",
+        ),
+        (
+            _MODEL_CONFIG,
+            _PARALLELISM,
+            DebugConfig(),
+            SimpleCPUKVOffloadConfig(cpu_bytes_per_rank=1 << 30),
+            "untested with KV offload, but kv_offload is SimpleCPUKVOffloadConfig",
+        ),
+        (
+            _SLIDING_WINDOW_MODEL_CONFIG,
+            _PARALLELISM,
+            DebugConfig(),
+            None,
+            r"untested with sliding-window attention, but \(layer, window\) \[\(0, 128\)\]",
+        ),
+        (
+            _MLA_MODEL_CONFIG,
+            _PARALLELISM,
+            DebugConfig(),
+            None,
+            r"untested with MLA attention, but layers \[0\]",
+        ),
+    ],
+    ids=["batch_invariant", "tensor_parallel", "kv_offload", "sliding_window", "mla"],
+)
+def test_fp8_kv_cache_refusals(tmp_path, model, parallelism, debug, kv_offload, match):
+    with pytest.raises(ValueError, match=match):
+        VLLMEngine.Config(kv_cache_dtype="fp8", kv_offload=kv_offload).build(
+            model=model,
+            parallelism=parallelism,
+            model_path="unused",
+            max_num_seqs=8,
+            max_num_topk_logprobs=0,
+            precision=PrecisionConfig(),
+            gpu_memory_limit=0.9,
+            max_num_batched_tokens=None,
+            checkpointer=None,
+            dist_moe_runtime=None,
+            debug=debug,
+            reset_kv_cache_on_model_state_dict_load=False,
+            model_state_dict_load_mode="cpu_prefetch",
+            vision_processor=None,
+            mooncake_master_address=None,
+            rank=0,
+            generator_name="generator",
+            output_dir=str(tmp_path),
+        )
+
+
 def test_qwen36_27b_perf_config():
     from torchtitan_recipes.rl.alphabet_sort import rl_grpo_qwen3_6_27b_varlen_perf
 
@@ -1079,6 +1162,7 @@ def test_kv_offload_without_prefix_caching_rejected_before_engine_creation():
         ),
         ("seed", r"use Generator\.Config\.debug\.seed"),
         ("watermark", r"use VLLMEngine\.Config\.watermark"),
+        ("kv_cache_dtype", r"use VLLMEngine\.Config\.kv_cache_dtype"),
         ("kv_transfer_config", r"use VLLMEngine\.Config\.kv_offload"),
     ],
 )
