@@ -171,28 +171,36 @@ class _StandInOwner(GeneratorOwnerActor):
         self._spawned_procs[-1].may_finish_setup.set()
 
 
+@pytest.mark.parametrize("restart", [False, True], ids=["first_spawn", "restart"])
 def test_a_stop_while_the_spawn_sets_up_torch_elastic_fails_that_spawn(
-    monkeypatch,
+    restart, monkeypatch
 ) -> None:
-    """A stop while the spawn sets up torch elastic stops the procs, and the spawn raises without using them."""
+    """A stop while a first spawn or a restart sets up torch elastic fails that spawn before it uses the procs."""
     monkeypatch.setattr(
         monarch_generator, "setup_torch_elastic_env", _gated_torch_elastic_setup
     )
 
     async def run() -> None:
-        owner = this_proc().spawn("stopped_spawn_owner", _StandInOwner)
+        owner = this_proc().spawn(f"stopped_spawn_owner_{restart}", _StandInOwner)
         try:
+            if restart:
+                await asyncio.wait_for(owner.stop_procs.call_one(), timeout=5)
             spawn = asyncio.ensure_future(
-                owner.spawn_generator.call_one("generator_0", config=None)
+                owner.spawn_generator.call_one(
+                    "generator_0_r1" if restart else "generator_0", config=None
+                )
             )
             await asyncio.wait_for(owner.wait_until_setting_up.call_one(), timeout=5)
             await asyncio.wait_for(owner.stop_procs.call_one(), timeout=5)
             await asyncio.wait_for(owner.finish_setup.call_one(), timeout=5)
-            with pytest.raises(ActorError, match="stopped while it spawned"):
+            with pytest.raises(
+                ActorError, match="stopped or replaced while it spawned"
+            ):
                 await asyncio.wait_for(spawn, timeout=5)
+            # Each incarnation's procs are stopped, with nothing spawned on them.
             assert await asyncio.wait_for(
                 owner.spawned_procs.call_one(), timeout=5
-            ) == [(True, [])]
+            ) == [(True, [])] * (2 if restart else 1)
         finally:
             await asyncio.wait_for(owner.stop(), timeout=10)
 
@@ -295,13 +303,25 @@ async def _wait_until(condition) -> None:
         await asyncio.sleep(0.1)
 
 
-def test_a_generator_owner_absorbs_the_report_of_its_dead_proc(
+class _StandInGenerator(Actor):
+    """Stands in for `GeneratorActor` on an owner's procs, so no engine starts."""
+
+    def __init__(self, config, **kwargs) -> None:
+        pass
+
+    @endpoint
+    async def pid(self) -> int:
+        return os.getpid()
+
+
+def test_a_generator_owner_absorbs_the_report_of_its_dead_proc_then_respawns_it(
     caplog, monkeypatch, tmp_path
 ) -> None:
-    """Monarch reports a SIGKILLed generator proc to its owner, so the root client's fault hook never fires."""
+    """The root client's fault hook never fires for a SIGKILLed generator proc, and a restart respawns it."""
     faults = []
     # Record unhandled faults instead of exiting the test process.
     monkeypatch.setattr(monarch.actor, "unhandled_fault_hook", faults.append)
+    monkeypatch.setattr(monarch_generator, "GeneratorActor", _StandInGenerator)
     pid_file = tmp_path / "pid"
 
     def absorbed() -> bool:
@@ -321,9 +341,21 @@ def test_a_generator_owner_absorbs_the_report_of_its_dead_proc(
                 _wait_until(lambda: pid_file.exists() and pid_file.read_text()),
                 timeout=30,
             )
-            os.kill(int(pid_file.read_text()), signal.SIGKILL)
+            killed_pid = int(pid_file.read_text())
+            os.kill(killed_pid, signal.SIGKILL)
             await asyncio.wait_for(
                 _wait_until(lambda: absorbed() or faults), timeout=30
+            )
+            # A restart: a repeat stop returns at once, and the next spawn runs on a new proc.
+            await asyncio.wait_for(owner.stop_procs.call_one(), timeout=30)
+            await asyncio.wait_for(owner.stop_procs.call_one(), timeout=5)
+            restart = await asyncio.wait_for(
+                owner.spawn_generator.call_one("generator_0_r1", config=None),
+                timeout=30,
+            )
+            assert (
+                await asyncio.wait_for(restart.rank0.pid.call_one(), timeout=5)
+                != killed_pid
             )
         finally:
             try:

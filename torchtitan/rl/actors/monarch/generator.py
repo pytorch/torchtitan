@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 from collections.abc import Callable
 from typing import Any
@@ -158,23 +159,31 @@ class GeneratorOwnerActor(Actor):
         env: dict[str, str],
         bootstrap: Callable[[], None],
     ) -> None:
-        self._procs: ProcMesh | None = host_mesh.spawn_procs(
+        # Kept so a restart respawns the procs on the same hosts and GPUs.
+        self._spawn_procs = functools.partial(
+            host_mesh.spawn_procs,
             per_host=per_host,
             bootstrap=bootstrap,
             bootstrap_command=default_bootstrap_cmd().with_env(env),
         )
+        self._procs: ProcMesh | None = self._spawn_procs()
         self._stop: Future[None] | None = None
 
     @concurrent_endpoint
     async def spawn_generator(
         self, name: str, *, config: Generator.Config, **kwargs: Any
     ) -> ServiceHandle:
-        """Set up torch elastic on the generator's procs and spawn the generator there as ``name``."""
+        """Set up torch elastic on the procs, spawned anew for a restart once the previous ones are stopped, and spawn
+        the generator there as ``name``. Raises if those procs are stopped or replaced before it spawns on them."""
+        if self._procs is None:
+            # A restart, which follows the stop of its predecessor's procs.
+            self._procs = self._spawn_procs()
         procs = self._procs
-        assert procs is not None, "spawn the generator before stopping its procs"
         await setup_torch_elastic_env(procs)
         if self._procs is not procs:
-            raise RuntimeError(f"Generator {name} was stopped while it spawned")
+            raise RuntimeError(
+                f"Generator {name} was stopped or replaced while it spawned"
+            )
         generator = procs.spawn(name, GeneratorActor, config, **kwargs)
         return ServiceHandle(
             all_ranks=generator, rank0=generator.flatten("rank").slice(rank=0)
@@ -182,8 +191,8 @@ class GeneratorOwnerActor(Actor):
 
     @concurrent_endpoint
     async def stop_procs(self) -> None:
-        """Stop the generator's procs, even while ``spawn_generator`` waits on them. A repeat call shares
-        that stop's outcome, success or error, waiting for it if it still runs."""
+        """Stop the procs, even while ``spawn_generator`` waits on them. A repeat call before the next restart shares
+        the first stop's outcome, success or error, waiting for it if it still runs."""
         if self._procs is not None:
             self._stop = self._procs.stop()
             self._procs = None

@@ -35,6 +35,17 @@ class ServiceHandle:
     """Endpoint calls on this reach rank 0 only, e.g. ``rank0.generate.call_one(...)``."""
 
 
+@dataclass(frozen=True, kw_only=True, slots=True)
+class GeneratorIncarnation:
+    """One process lifetime of a generator: a restart keeps its index and starts the next incarnation."""
+
+    index: int
+    """Position in the list ``spawn_generator_router`` spawned."""
+
+    incarnation: int
+    """0 for the generator ``spawn_generator_router`` spawned, one more for each restart."""
+
+
 @dataclass(frozen=True, slots=True)
 class TrainerHandle(ServiceHandle):
     """Handles to the trainer's actors, also grouped by data-parallel rank."""
@@ -157,8 +168,13 @@ class ActorSystem(Configurable, abc.ABC):
 
     @abc.abstractmethod
     async def stop_generator(self, index: int) -> None:
-        """Stop generator ``index``'s processes, raising ``TimeoutError`` after about 3x the slowest stop
-        measured on 8 GPUs. A repeat call shares the first stop's outcome, waiting for it if it still runs."""
+        """Stop generator ``index``'s processes, given one stop or restart per generator at a time. A repeat stop shares
+        the first one's outcome. A stop raises ``TimeoutError`` after about 3x the slowest stop measured on 8 GPUs."""
+
+    @abc.abstractmethod
+    async def restart_generator(self, generator: GeneratorIncarnation) -> ServiceHandle:
+        """Spawn the restart ``generator`` on its hosts with setup's config and model state dict sources, once its
+        predecessor's stop returned. A raise, ``TimeoutError`` included, can leave procs for the caller to stop."""
 
     @abc.abstractmethod
     async def stop(self) -> None:

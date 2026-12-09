@@ -24,7 +24,11 @@ from torchtitan.rl.actors.monarch import (
     system as monarch_system,
 )
 from torchtitan.rl.actors.monarch.system import MonarchActorSystem
-from torchtitan.rl.actors.system import ServiceHandle, TrainerHandle
+from torchtitan.rl.actors.system import (
+    GeneratorIncarnation,
+    ServiceHandle,
+    TrainerHandle,
+)
 from torchtitan.rl.controller.controller import AsyncLoopConfig
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
@@ -807,5 +811,114 @@ def test_stop_generator_times_out_a_stop_that_never_returns(monkeypatch):
         stop = asyncio.create_task(actor_system.stop_generator(0))
         await asyncio.wait({stop}, timeout=5)
         assert isinstance(stop.exception(), TimeoutError)
+
+    asyncio.run(run())
+
+
+class _StubGenerator:
+    """One generator's actors: report a layout and record each transport connect."""
+
+    def __init__(self, name, events):
+        self._name = name
+        self._events = events
+        self.model_state_dict_layout = SimpleNamespace(call=self._layout)
+        self.connect_model_state_dict_transport = SimpleNamespace(call=self._connect)
+
+    async def _layout(self):
+        return {0: "layout"}
+
+    async def _connect(self, config, *, trainer_sources, generator_index):
+        self._events.append(
+            ("connect", self._name, config, trainer_sources, generator_index)
+        )
+
+
+class _StubSpawningOwner:
+    """Stands in for owner `index`, whose `spawn_generator` records the index and what it spawns."""
+
+    def __init__(self, events, index):
+        self._events = events
+        self._index = index
+        self.spawn_generator = SimpleNamespace(call_one=self._spawn_generator)
+
+    async def _spawn_generator(self, name, *, config, **kwargs):
+        self._events.append(("spawn", self._index, name, config, kwargs))
+        generator = _StubGenerator(name, self._events)
+        return ServiceHandle(all_ranks=generator, rank0=generator)
+
+
+def test_restart_generator_replays_the_generator_config_and_sources_of_setup(
+    monkeypatch,
+):
+    """A restart spawns on its owner with setup's config and connects to setup's sources."""
+    events: list[tuple] = []
+    actor_system = MonarchActorSystem(MonarchActorSystem.Config())
+    actor_system._generator_owners = [
+        _StubSpawningOwner(events, index) for index in range(2)
+    ]
+    actor_system._router_mesh = SimpleNamespace(spawn=lambda *args, **kwargs: None)
+
+    async def register_model_state_dict_source(config, *, generator_rank_layouts):
+        return {0: "trainer source"}
+
+    actor_system._trainer = SimpleNamespace(
+        register_model_state_dict_source=SimpleNamespace(
+            call=register_model_state_dict_source
+        )
+    )
+    monkeypatch.setattr(monarch_system, "shared_rank_layouts", lambda layouts: None)
+
+    async def run():
+        await actor_system.spawn_generator_router(
+            InterGeneratorRouter.Config(),
+            generator_config="generator config",
+            max_num_seqs=4,
+        )
+        await actor_system.initialize_model_state_dict_transport("transport config")
+        events.clear()
+        return await actor_system.restart_generator(
+            GeneratorIncarnation(index=1, incarnation=2)
+        )
+
+    handle = asyncio.run(run())
+
+    assert events == [
+        ("spawn", 1, "generator_1_r2", "generator config", {"max_num_seqs": 4}),
+        ("connect", "generator_1_r2", "transport config", ["trainer source"], 1),
+    ]
+    assert handle.all_ranks._name == "generator_1_r2"
+
+
+@pytest.mark.parametrize("stuck_step", ["spawn", "connect"])
+def test_restart_generator_times_out_a_restart_that_never_returns(
+    stuck_step, monkeypatch
+):
+    """A restart whose spawn or transport connect never returns fails at its bound, 0.01s here."""
+    monkeypatch.setattr(monarch_system, "_MIN_RESTART_TIMEOUT_S", 0.01)
+    actor_system = MonarchActorSystem(MonarchActorSystem.Config())
+    actor_system._model_state_dict_transport = "transport config"
+
+    async def never_returns(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    async def spawn_generator(name, **kwargs):
+        if stuck_step == "spawn":
+            await never_returns()
+        generator = SimpleNamespace(
+            connect_model_state_dict_transport=SimpleNamespace(call=never_returns)
+        )
+        return ServiceHandle(all_ranks=generator, rank0=generator)
+
+    actor_system._generator_owners = [
+        SimpleNamespace(spawn_generator=SimpleNamespace(call_one=spawn_generator))
+    ]
+
+    async def run():
+        restart = asyncio.create_task(
+            actor_system.restart_generator(GeneratorIncarnation(index=0, incarnation=1))
+        )
+        await asyncio.wait({restart}, timeout=5)
+        assert restart.done()
+        assert isinstance(restart.exception(), TimeoutError)
 
     asyncio.run(run())
