@@ -194,6 +194,41 @@ def test_optim_accelerator_graph_falls_back_for_unsupported_device(
     assert "Optim graph capture is disabled" in caplog.text
 
 
+def test_optim_capturable_builds_capturable_optimizers_without_graph() -> None:
+    model = torch.nn.Linear(2, 2)
+    optimizer_build = MagicMock(return_value=MagicMock())
+    config = SimpleNamespace(
+        optimizer=_OptimizersConfig(
+            optimizers=[_OptimizerConfig()],
+            build=optimizer_build,
+        ),
+        lr_scheduler=SimpleNamespace(build=MagicMock()),
+        ema=None,
+        max_norm=1.0,
+        gradient_clipper=SimpleNamespace(build=MagicMock()),
+        enable_accelerator_graph=False,
+    )
+    parallelism_context = MagicMock()
+
+    with patch("torchtitan.components.optim.optim.wrap_with_accelerator_graph") as wrap:
+        optim = Optim(
+            config,
+            model_parts=[model],
+            parallelism_context=parallelism_context,
+            training_steps=10,
+            pp_has_last_stage=True,
+            capturable=True,
+        )
+
+    optimizer_build.assert_called_once_with(
+        model_parts=[model],
+        parallelism_context=parallelism_context,
+        enable_accelerator_graph=True,
+    )
+    wrap.assert_not_called()
+    assert optim._run_update == optim._update
+
+
 def test_optim_builds_configured_grad_clip() -> None:
     model = torch.nn.Linear(2, 2)
     config = SimpleNamespace(

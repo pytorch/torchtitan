@@ -186,9 +186,8 @@ class TestGraphGradientAccumulation(unittest.TestCase):
 
         engine = object.__new__(GraphTrainingEngine)
         engine.config = SimpleNamespace(
-            compile=SimpleNamespace(memory_policy="none"),
+            compile=SimpleNamespace(memory_policy="none", trace_optimizer_step=False),
             dist_moe_runtime=None,
-            optim=SimpleNamespace(enable_accelerator_graph=False),
             parallelism=SimpleNamespace(fsdp_defer_gradient_reduction=False),
             profiler=Profiler.Config(),
             sdc_replayer=None,

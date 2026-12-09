@@ -809,6 +809,24 @@ def test_training_engine_skips_gradient_accumulation_graph_when_unsupported() ->
     assert not engine._forward_backward_accelerator_graph_enabled
 
 
+def test_graph_training_engine_rejects_optimizer_accelerator_graph() -> None:
+    config = SimpleNamespace(optim=SimpleNamespace(enable_accelerator_graph=True))
+
+    with (
+        patch.object(TrainingEngine, "__init__") as init,
+        pytest.raises(ValueError, match="not supported with GraphTrainer"),
+    ):
+        GraphTrainingEngine(
+            config,
+            model_config=MagicMock(),
+            precision=MagicMock(),
+            max_num_documents=None,
+            output_dir="",
+        )
+
+    init.assert_not_called()
+
+
 def test_graph_training_engine_rejects_local_compile() -> None:
     config = SimpleNamespace(optim=SimpleNamespace(enable_accelerator_graph=False))
 
@@ -873,6 +891,7 @@ def test_initialize_optim_builds_component() -> None:
             pp_has_last_stage=True,
             model_cls=SimpleNamespace(_register_optimizer_hooks=MagicMock()),
             parallelism_context=MagicMock(),
+            _optimizers_must_be_capturable=MagicMock(return_value=False),
         ),
     )
 
@@ -884,6 +903,7 @@ def test_initialize_optim_builds_component() -> None:
         training_steps=10,
         pp_has_last_stage=True,
         cuda_graph_annotation_config=None,
+        capturable=False,
     )
     engine.model_cls._register_optimizer_hooks.assert_called_once_with(
         optim.optimizers,

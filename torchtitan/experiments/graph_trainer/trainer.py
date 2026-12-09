@@ -70,6 +70,8 @@ class GraphTrainingEngine(TrainingEngine):
         max_num_documents: int | None,
         output_dir: str,
     ) -> None:
+        if config.optim.enable_accelerator_graph:
+            raise ValueError("Optim CUDA graphs are not supported with GraphTrainer.")
         if model_config.local_compile.regions:
             raise ValueError(
                 "GraphTrainer traces the whole step into one graph; set "
@@ -159,15 +161,20 @@ class GraphTrainingEngine(TrainingEngine):
                     num_tokens_per_train_step // num_tokens_per_microbatch
                 )
             optimizer_step = None
-            if self.config.optim.enable_accelerator_graph and all(
-                group.get("capturable", False)
-                for optimizer in self.optim.optimizers
-                for group in optimizer.param_groups
-            ):
+            if self.config.compile.trace_optimizer_step:
                 if num_microbatches > 1:
                     raise ValueError(
-                        "optim.enable_accelerator_graph is not supported with "
-                        "gradient accumulation in GraphTrainer."
+                        "compile.trace_optimizer_step is not supported with "
+                        "gradient accumulation."
+                    )
+                if not all(
+                    group.get("capturable", False)
+                    for optimizer in self.optim.optimizers
+                    for group in optimizer.param_groups
+                ):
+                    raise ValueError(
+                        "compile.trace_optimizer_step requires capturable "
+                        "optimizers on an accelerator."
                     )
                 optimizer_step = TracedOptimizerStep(self.optim)
                 self.optim._run_update = optimizer_step.recorded_grad_norm
@@ -245,6 +252,9 @@ class GraphTrainingEngine(TrainingEngine):
             self._pinned_pool_ctx.__enter__()
         else:
             self._pinned_pool_ctx = None
+
+    def _optimizers_must_be_capturable(self) -> bool:
+        return self.config.compile.trace_optimizer_step
 
     def forward_backward(
         self,
@@ -470,29 +480,30 @@ class GraphTrainer(Trainer):
                     "training.preprocess_microbatch_groups_lazily is not supported "
                     "with GraphTrainer."
                 )
-            if self.optim.enable_accelerator_graph:
+            if self.compile.trace_optimizer_step:
                 if self.parallelism.pipeline_parallel_degree > 1:
                     raise ValueError(
-                        "optim.enable_accelerator_graph is not supported with pipeline "
-                        "parallelism in GraphTrainer."
+                        "compile.trace_optimizer_step is not supported with pipeline "
+                        "parallelism yet: the optimizer step would need its own "
+                        "stage and schedule action."
                     )
                 if self.sdc_replayer is not None:
                     raise ValueError(
-                        "optim.enable_accelerator_graph does not support SDC replay in "
-                        "GraphTrainer: replay reruns a step whose graph already "
+                        "compile.trace_optimizer_step does not support SDC replay: "
+                        "replay reruns a step whose graph already "
                         "applied the optimizer step."
                     )
                 if self.compile.memory_policy == "sac_and_paged_stash":
                     raise ValueError(
-                        "optim.enable_accelerator_graph does not support "
-                        "memory_policy='sac_and_paged_stash' in GraphTrainer: an "
+                        "compile.trace_optimizer_step does not support "
+                        "memory_policy='sac_and_paged_stash': an "
                         "overflowed step cannot be skipped after its graph applied "
                         "the optimizer step."
                     )
                 if self.compile.precompile_artifact_dir:
                     raise ValueError(
-                        "optim.enable_accelerator_graph is not supported with "
-                        "precompiled artifacts in GraphTrainer."
+                        "compile.trace_optimizer_step is not supported with "
+                        "precompiled artifacts."
                     )
             if (
                 self.activation_remat is not None
