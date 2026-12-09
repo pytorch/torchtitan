@@ -21,6 +21,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Any, cast
 
+import torch
 import torch.distributed as dist
 import torch.nn as nn
 
@@ -31,9 +32,12 @@ from torchtitan.components.checkpointer import (
     EMA,
     LR_SCHEDULER,
     MODEL,
+    ModelWrapper,
     OPTIMIZER,
     TRAIN_STATE,
 )
+from torchtitan.components.checkpointer.base import _shares_storage
+from torchtitan.components.checkpointer.utils import canonical_fqn
 from torchtitan.components.optim import (  # noqa: N811
     EMA as EMAContainer,
     LRSchedulersContainer,
@@ -47,6 +51,56 @@ from torchtitan.tools.garbage_collector import GarbageCollector
 
 
 logger = logging.getLogger(__name__)
+
+
+def _check_recovery_model_state(model: ModelWrapper) -> None:
+    """Raise unless every cached model state entry tracks the live model.
+
+    TorchFT recovery sends ``ModelWrapper.cached_state_dict`` without calling
+    ``state_dict()``, so an entry is only current if it shares storage with a
+    parameter or buffer that training updates in place. An entry that a
+    ``state_dict`` hook or ``get_extra_state`` produces is a copy made at
+    construction, and a recovering replica would receive its stale values.
+
+    Args:
+        model: The checkpoint manager's model state.
+
+    Raises:
+        ValueError: If a cached entry is not a tensor sharing storage with a
+            parameter or buffer of the model.
+    """
+    tensors: dict[str, torch.Tensor] = {}
+    for part in model.model:
+        for name, tensor in (
+            *part.named_parameters(remove_duplicate=False),
+            *part.named_buffers(remove_duplicate=False),
+        ):
+            tensors[canonical_fqn(name)] = tensor
+
+    def tracks_model(key: str, value: Any) -> bool:
+        if not isinstance(value, torch.Tensor):
+            return False
+        # Most keys name their parameter or buffer; scan the rest, e.g. a view
+        # of a parameter under a new key.
+        same_name = tensors.get(key)
+        if same_name is not None and _shares_storage(value, same_name):
+            return True
+        return any(_shares_storage(value, tensor) for tensor in tensors.values())
+
+    stale = [
+        key
+        for key, value in model.cached_state_dict.items()
+        if not tracks_model(key, value)
+    ]
+    if stale:
+        raise ValueError(
+            "TorchFT recovery sends the model state dict cached when the "
+            "checkpoint manager is built, without calling model.state_dict(), "
+            "so each entry must share storage with a parameter or buffer of "
+            f"the model. These entries do not: {stale}. They are likely "
+            "produced by a state_dict hook or get_extra_state(), whose values "
+            "TorchFT recovery cannot serve from the cache."
+        )
 
 
 class TorchFTCheckpointManager(CheckpointManager):
@@ -117,6 +171,9 @@ class TorchFTCheckpointManager(CheckpointManager):
             )
 
         if self.ft_manager:
+            model_state = self.states[MODEL]
+            assert isinstance(model_state, ModelWrapper)
+            _check_recovery_model_state(model_state)
             optimizers.init_cache_state_dict()
 
             def state_dict():
@@ -124,7 +181,17 @@ class TorchFTCheckpointManager(CheckpointManager):
                 optimizers._refresh_cached_state_dict()
                 ret = {}
                 for k, v in self.states.items():
-                    if k in {MODEL, OPTIMIZER, LR_SCHEDULER, TRAIN_STATE, EMA}:
+                    if k == MODEL:
+                        assert isinstance(v, ModelWrapper)
+                        # TorchFT calls this on its quorum thread, while the
+                        # training thread runs the step. model.state_dict()
+                        # would run FSDP2's pre-save hook, which reshards the
+                        # parameters a running forward or backward uses. The
+                        # state dict cached at construction holds the sharded
+                        # parameters and needs no hook (checked above by
+                        # _check_recovery_model_state).
+                        ret[k] = v.cached_state_dict
+                    elif k in {OPTIMIZER, LR_SCHEDULER, TRAIN_STATE, EMA}:
                         ret[k] = v.state_dict()
                 return ret
 

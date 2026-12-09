@@ -5,6 +5,8 @@
 # LICENSE file in the root directory of this source tree.
 
 import copy
+import functools
+import io
 import os
 import shutil
 import tempfile
@@ -19,6 +21,18 @@ import torch.distributed as dist
 import torch.distributed.checkpoint as dist_checkpoint
 import torch.nn as nn
 from torch.distributed._composable.fsdp.fully_shard import FSDPModule
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import fully_shard
+from torch.distributed.tensor import DTensor
+from torch.distributed.tensor.parallel import (
+    ColwiseParallel,
+    parallelize_module,
+    RowwiseParallel,
+)
+from torch.testing._internal.distributed._tensor.common_dtensor import (
+    DTensorTestBase,
+    with_comms,
+)
 from torch.utils.data import DataLoader
 
 from torchtitan.components.checkpointer import CheckpointManager, DATALOADER
@@ -448,6 +462,259 @@ class TestFTCheckpointManager(unittest.TestCase):
 
         torch.testing.assert_close(
             joining.model.weight, healthy.model.weight, rtol=0, atol=0
+        )
+
+    def test_live_sync_does_not_run_module_state_dict_hooks(self):
+        """The quorum thread exports state mid-forward; FSDP2's state_dict
+        pre-hook would swap unsharded params under the running forward."""
+        replica = self._build_replica(replica_id=0)
+        hook_calls = []
+        replica.model.register_state_dict_pre_hook(
+            lambda *args, **kwargs: hook_calls.append(args)
+        )
+        exported = replica.state_dict()
+        self.assertEqual(hook_calls, [])
+        self.assertEqual(
+            exported["model"]["weight"].data_ptr(), replica.model.weight.data_ptr()
+        )
+
+    def _build_checkpoint(self, model, ft_manager):
+        optimizers = TorchFTOptimizersContainer(
+            TorchFTOptimizersContainer.Config(
+                optimizers=[AdamW.Config(pattern=r".*", lr=0.08, fused=False)],
+            ),
+            model_parts=[model],
+        )
+        checkpoint = TorchFTCheckpointManager(
+            TorchFTCheckpointManager.Config(
+                folder=self.test_folder,
+                keep_latest_k=0,
+                enable_ft_dataloader_checkpoints=False,
+            ),
+            model_parts=[model],
+            optimizers=optimizers,
+            lr_schedulers=self.lr_schedulers,
+            ema=None,
+            extra_states={},
+            sd_adapter=None,
+            ft_manager=ft_manager,
+        )
+        self.addCleanup(checkpoint.close)
+        return checkpoint
+
+    def test_recovery_rejects_model_state_the_cache_cannot_track(self):
+        # The recovery state is the model state dict cached at construction;
+        # these entries are copies made then, so a peer would heal with stale
+        # values.
+        def split_weight(module, state_dict, prefix, local_metadata):
+            weight = state_dict.pop(f"{prefix}weight")
+            state_dict[f"{prefix}w0"] = weight[:, 0].contiguous()
+            state_dict[f"{prefix}w1"] = weight[:, 1].contiguous()
+
+        class WithExtraState(nn.Linear):
+            def get_extra_state(self):
+                return {"calls": 1}
+
+            def set_extra_state(self, state):
+                pass
+
+        hooked = nn.Linear(2, 2, bias=False)
+        hooked.register_state_dict_post_hook(split_weight)
+        for model, keys in (
+            (hooked, r"\['w0', 'w1'\]"),
+            (WithExtraState(2, 2), r"\['_extra_state'\]"),
+        ):
+            with self.subTest(keys=keys):
+                with self.assertRaisesRegex(
+                    ValueError, rf"These entries do not: {keys}.*state_dict hook"
+                ):
+                    self._build_checkpoint(model, DummyFTManager())
+
+    def test_recovery_accepts_model_state_that_shares_parameter_storage(self):
+        # A hook entry that views a parameter tracks training, like the
+        # parameters and persistent buffers themselves.
+        def rename_weight(module, state_dict, prefix, local_metadata):
+            weight = state_dict.pop(f"{prefix}weight")
+            state_dict[f"{prefix}w0"] = weight[0]
+            state_dict[f"{prefix}w1"] = weight[1]
+
+        model = nn.Linear(2, 2)
+        model.register_buffer("scale", torch.ones(2))
+        model.register_state_dict_post_hook(rename_weight)
+        self._build_checkpoint(model, DummyFTManager())
+
+    def test_checkpoint_without_torchft_accepts_state_dict_hooks(self):
+        # Only TorchFT recovery serves the cache without a refresh; checkpoint
+        # saves call ModelWrapper.state_dict(), which refreshes hook entries.
+        def split_weight(module, state_dict, prefix, local_metadata):
+            weight = state_dict.pop(f"{prefix}weight")
+            state_dict[f"{prefix}w0"] = weight[:, 0].contiguous()
+
+        model = nn.Linear(2, 2, bias=False)
+        model.register_state_dict_post_hook(split_weight)
+        self._build_checkpoint(model, DummyFTManager(enabled=False))
+
+
+class _FusedQKVModel(nn.Module):
+    """A fused QKV projection, its output projection and a persistent buffer."""
+
+    def __init__(self):
+        super().__init__()
+        self.tok_embeddings = nn.Embedding(16, 8)
+        self.wqkv = nn.Linear(8, 24, bias=False)
+        self.wo = nn.Linear(24, 8, bias=False)
+        # Seed-dependent, so a recovery that dropped it would leave the joining
+        # replica's own values and fail the round trip.
+        self.register_buffer("scale", torch.rand(8))
+
+    def forward(self, tokens):
+        return self.wo(self.wqkv(self.tok_embeddings(tokens))) * self.scale
+
+
+def _removes_checkpoint_folders(test):
+    """Remove the checkpoint folders that ``_build_replica`` creates.
+
+    The ranks of a ``DTensorTestBase`` test call the test method directly, so
+    ``addCleanup`` callbacks don't run there.
+    """
+
+    @functools.wraps(test)
+    def wrapper(self):
+        self._checkpoint_folders = []
+        try:
+            return test(self)
+        finally:
+            for folder in self._checkpoint_folders:
+                shutil.rmtree(folder, ignore_errors=True)
+
+    return wrapper
+
+
+class TestFTRecoveryStateWithFSDPAndTP(DTensorTestBase):
+    """The recovery state_dict on a 2 x 2 (dp_shard x tp) mesh."""
+
+    @property
+    def world_size(self):
+        return 4
+
+    def _build_replica(self, seed):
+        mesh = init_device_mesh(
+            self.device_type, (2, 2), mesh_dim_names=("dp_shard", "tp")
+        )
+        torch.manual_seed(seed)
+        model = _FusedQKVModel()
+        parallelize_module(
+            model,
+            mesh["tp"],
+            {"wqkv": ColwiseParallel(), "wo": RowwiseParallel()},
+        )
+        fully_shard(model, mesh=mesh["dp_shard"])
+        ft_manager = DummyFTManager()
+        ft_manager.use_async_quorum = True
+        ft_manager.manager.should_commit.return_value = True
+        optimizers = TorchFTOptimizersContainer(
+            TorchFTOptimizersContainer.Config(
+                optimizers=[AdamW.Config(pattern=r".*", lr=0.08, fused=False)],
+            ),
+            model_parts=[model],
+        )
+        optimizers.configure_fault_tolerance(ft_manager)
+        schedulers = LRSchedulersContainer.Config(warmup_steps=2).build(
+            optimizers=optimizers, training_steps=8
+        )
+        folder = tempfile.mkdtemp()
+        self._checkpoint_folders.append(folder)
+        checkpoint = TorchFTCheckpointManager(
+            TorchFTCheckpointManager.Config(
+                folder=folder,
+                keep_latest_k=0,
+                enable_ft_dataloader_checkpoints=False,
+            ),
+            model_parts=[model],
+            optimizers=optimizers,
+            lr_schedulers=schedulers,
+            ema=None,
+            extra_states={},
+            sd_adapter=None,
+            ft_manager=ft_manager,
+        )
+        self.addCleanup(checkpoint.close)
+        (
+            load_state_dict,
+            state_dict,
+        ) = ft_manager.manager.set_state_dict_fns.call_args.args
+        return SimpleNamespace(
+            model=model,
+            optimizers=optimizers,
+            schedulers=schedulers,
+            state_dict=state_dict,
+            load_state_dict=load_state_dict,
+        )
+
+    @with_comms
+    @_removes_checkpoint_folders
+    def test_recovery_state_leaves_unsharded_parameters_in_place(self):
+        # TorchFT reads the state on its quorum thread, while a forward or
+        # backward on the training thread holds FSDP's unsharded parameters.
+        replica = self._build_replica(seed=0)
+        model = replica.model
+        sharded_shape = model.wqkv.weight.to_local().shape
+        model.unshard()
+        unsharded_weight = model.wqkv.weight
+
+        state = replica.state_dict()
+
+        # Not assertIs: its message would print a parameter whose storage FSDP
+        # freed when it resharded.
+        self.assertTrue(
+            model.wqkv.weight is unsharded_weight,
+            "the recovery state resharded a parameter in use",
+        )
+        self.assertEqual(state["model"]["wqkv.weight"].to_local().shape, sharded_shape)
+        model.reshard()
+
+    @with_comms
+    @_removes_checkpoint_folders
+    def test_recovery_restores_the_healthy_replica_shards_and_learning_rate(self):
+        healthy = self._build_replica(seed=0)
+        joining = self._build_replica(seed=1)
+        tokens = torch.arange(8, device=self.device_type).reshape(2, 4)
+        for _ in range(3):
+            healthy.model(tokens).sum().backward()
+            healthy.optimizers.step()
+            healthy.schedulers.step()
+            healthy.optimizers.zero_grad()
+
+        # The HTTP transport pickles the state.
+        buffer = io.BytesIO()
+        torch.save(healthy.state_dict(), buffer)
+        buffer.seek(0)
+        joining.load_state_dict(torch.load(buffer, weights_only=False))
+
+        healthy_state = healthy.model.state_dict()
+        joining_state = joining.model.state_dict()
+        self.assertEqual(healthy_state.keys(), joining_state.keys())
+        for key, value in healthy_state.items():
+            torch.testing.assert_close(
+                joining_state[key].to_local()
+                if isinstance(value, DTensor)
+                else joining_state[key],
+                value.to_local() if isinstance(value, DTensor) else value,
+                rtol=0,
+                atol=0,
+            )
+        self.assertEqual(
+            joining.optimizers.optimizers[0].param_groups[0]["lr"],
+            healthy.optimizers.optimizers[0].param_groups[0]["lr"],
+        )
+        healthy_exp_avg = healthy.optimizers.optimizers[0].state[
+            healthy.model.wqkv.weight
+        ]["exp_avg"]
+        joining_exp_avg = joining.optimizers.optimizers[0].state[
+            joining.model.wqkv.weight
+        ]["exp_avg"]
+        torch.testing.assert_close(
+            joining_exp_avg.to_local(), healthy_exp_avg.to_local(), rtol=0, atol=0
         )
 
 
