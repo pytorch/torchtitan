@@ -38,7 +38,10 @@ _ACTIVATION_PARAMETERS: dict[str, frozenset[str]] = {
 
 
 @local_compile(
-    "dist_moe_padded_route_mask", batch_invariant=True, options={"combo_kernels": True}
+    "dist_moe_padded_route_mask",
+    batch_invariant=True,
+    is_bitwise=True,
+    options={"combo_kernels": True},
 )
 def _mask_padded_routes(
     topk_expert_ids_TK: torch.Tensor,

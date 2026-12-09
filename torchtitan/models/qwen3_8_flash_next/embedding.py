@@ -207,7 +207,7 @@ class NGramEmbedding(Module):
             )
         )
 
-    @local_compile("ple_hash_ids", batch_invariant=True)
+    @local_compile("ple_hash_ids", batch_invariant=True, is_bitwise=True)
     def hash_ids(
         self, input_ids_T: torch.Tensor, *, document_positions_T: torch.Tensor
     ) -> torch.Tensor:

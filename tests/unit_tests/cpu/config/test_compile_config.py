@@ -69,6 +69,23 @@ def test_local_compile_binds_once_from_existing_config(monkeypatch) -> None:
     assert named_calls[0][1]["fullgraph"] is True
 
 
+def test_bitwise_only_compiles_only_bitwise_functions(monkeypatch) -> None:
+    @local_compile("test_bitwise_only", batch_invariant=False, is_bitwise=True)
+    def bitwise_fn() -> str:
+        return "eager"
+
+    @local_compile("test_bitwise_only", batch_invariant=False)
+    def non_bitwise_fn() -> str:
+        return "eager"
+
+    monkeypatch.setattr(
+        torch, "compile", lambda reference, **kwargs: lambda: "compiled"
+    )
+    LocalCompileConfig(regions=["test_bitwise_only"], bitwise_only=True).apply()
+
+    assert (bitwise_fn(), non_bitwise_fn()) == ("compiled", "eager")
+
+
 def test_local_compile_forwards_compile_kwargs(monkeypatch) -> None:
     compiled_calls = []
     options = {"max_autotune": True}
