@@ -1596,23 +1596,16 @@ class Controller(Configurable):
                     # metric-only zero-std groups excluded from model inputs.
                     self._rollouter.commit_training_sample_ids(packed.group_ids)
                     last_step = step == num_training_steps
-                    # The resume state carries every scored, uncommitted group; send it
-                    # only on steps the trainer checkpoints, so other steps don't pay for it.
-                    checkpointer_config = self.config.trainer.checkpointer
-                    is_checkpoint_step = (
-                        checkpointer_config is not None
-                        and checkpointer_config.should_save(step, last_step=last_step)
-                    )
                     optimizer_result = self._get_rank_0_value(
                         await self.trainer.all_ranks.optim_step.call(
-                            resume_state=(
-                                self._rollouter.state_dict()
-                                if is_checkpoint_step
-                                else None
-                            ),
-                            last_step=last_step,
+                            last_step=last_step
                         )
                     )
+                    if optimizer_result.should_save:
+                        await self.trainer.all_ranks.save_checkpoint.call(
+                            resume_state=self._rollouter.state_dict(),
+                            last_step=last_step,
+                        )
                 self._trainer_policy_version = optimizer_result.policy_version
 
                 # Await the generator model state dict pull to finish before the trainer's next push.
