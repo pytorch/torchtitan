@@ -30,7 +30,8 @@ Example of the GraphTrainer branch: MoE dispatch/combine as a gather-sum costs +
 
 ## Numerics
 
-- Compiled fused pointwise math is not bitwise vs eager: Triton contracts into FMAs, so ~1 bf16 ulp differences appear. Tests should allow ~1 ulp; keep bitwise checks only for batch invariance.
+- Compiled fused pointwise math is rarely bitwise vs eager: Inductor skips eager's bf16 rounding between fused ops, reorders reductions, and decomposes backwards differently (sigmoid backward is `g*(y*(1-y))`), so ~1 ulp differences appear. Tests should allow ~1 ulp unless the region is declared `is_bitwise=True`.
+- What stays bitwise on any GPU: copies, splits and cats without a broadcast (whose backward is a reduction), masking, integer index math, exact casts. Pointwise float math (rotary, logit soft caps) can match eager on one GPU and not another (`rope`: GB300 yes, A10G no). `numerics="strict"` is not a fix: it disables FMA contraction, which eager CUDA kernels use, and leaves reduction order and sigmoid backward unchanged.
 - Routing-dependent tensors (router gate grads) can differ by 0.1 relative under any compile because ties in top-k flip with rounding. Check that eager-vs-eager variants and block compile show the same pattern before blaming your change.
 - Report rel L2 vs fp64; fused fp32 accumulation often makes compiled closer to fp64 than eager.
 - Correctness procedure: measurement.md.

@@ -377,7 +377,9 @@ def _narrow_backward(
 
 # dynamic=True compiles one graph per (num_pieces, dim, cols % 16 == 0) regardless
 # of token count (plus 0- and 1-token shapes), keeping fullgraph=True within Dynamo's limit.
-@local_compile("fp32_to_bf16_split", batch_invariant=True, dynamic=True)
+@local_compile(
+    "fp32_to_bf16_split", batch_invariant=True, is_bitwise=True, dynamic=True
+)
 def _split_into_bf16_pieces(
     tensor: torch.Tensor, num_pieces: int, dim: int
 ) -> torch.Tensor:

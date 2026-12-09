@@ -99,6 +99,7 @@ class SplitInProjGDN(GDN):
     @local_compile(
         "gdn_split_in_proj",
         batch_invariant=True,
+        is_bitwise=True,
         options={
             "max_pointwise_cat_inputs": 0,
             "max_complex_pointwise_cat_inputs": 0,
@@ -117,7 +118,10 @@ class SplitInProjGDN(GDN):
 
     @staticmethod
     @local_compile(
-        "gdn_split_in_proj", batch_invariant=True, options={"combo_kernels": True}
+        "gdn_split_in_proj",
+        batch_invariant=True,
+        is_bitwise=True,
+        options={"combo_kernels": True},
     )
     def _split_projections_no_grad(
         projection_TC: torch.Tensor,
