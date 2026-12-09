@@ -17,6 +17,7 @@ Recipes:
 
     recipe                                   reference                         GPUs
     deepseek_v3_671b_mlperf_256gpu           MLPerf v6.1 deepseekv3            256 GB300
+    muse_spark_816b_a42b_dist_moe_bf16_64gpu torchtitan #6134 run              64 GB300
 """
 
 from dataclasses import replace
@@ -45,6 +46,7 @@ from torchtitan.models.deepseek_v3 import build_model_config
 from torchtitan.trainer import Trainer
 
 from torchtitan_recipes.data import FixedLengthDocumentsConfig
+from torchtitan_recipes.models import muse_spark as muse_spark_recipes
 
 
 def deepseek_v3_671b_mlperf_256gpu() -> Trainer.Config:
@@ -187,4 +189,48 @@ def deepseek_v3_671b_mlperf_256gpu() -> Trainer.Config:
         ),
         checkpointer=CheckpointManager.Config(initial_load_in_hf=True, load_only=True),
         validator=None,
+    )
+
+
+def muse_spark_816b_a42b_dist_moe_bf16_64gpu() -> Trainer.Config:
+    """Muse Spark Open 816B-A42B, BF16 Dist-MoE, on 64 GB300: GBS 64 x 32K tokens.
+
+    Reference: ``muse_spark_816b_a42b_dist_moe_bf16_spmd_64`` in
+    ``torchtitan_recipes/models/muse_spark.py`` (pytorch/torchtitan#5882) and its
+    published run on 64 GB300: 2,178.8 tokens/sec/GPU, the mean of steps 71-90
+    of 100 steps, step-1 peak 257.81 GiB allocated and 268.66 GiB reserved (the
+    "before" row of pytorch/torchtitan#6134's Performance section). Launch with
+    NUMA binding (``torchrun --numa-binding=node``), since the Adam moments live
+    in pinned host memory. ``hf_assets_path`` needs only the Muse Spark Open
+    tokenizer files; no weights are loaded.
+
+    This recipe is that recipe with the published run's conditions
+    (published run -> this recipe):
+
+        random init                              no checkpointer
+        c4_test                                  c4_test
+        max_num_documents 64 (stated for the     max_num_documents 64; the recipe
+          same harness in #6135)                   sets 128
+        100 steps                                100 steps
+
+    Everything else is the recipe's: DP8 x CP8 (K/V all-gather) x EP64, TP1, one
+    32K-token row per microbatch, GBS 64, FA4 varlen attention, BF16 Dist-MoE
+    with learned routing, a CUDA graph per microbatch group, attention and
+    Dist-MoE outputs saved for backward, and Adam moments in pinned host memory.
+
+    Not copied: the reference launcher's other settings, which are not
+    published. As in the published run, tokens/sec counts padding tokens.
+    """
+    config = muse_spark_recipes.muse_spark_816b_a42b_dist_moe_bf16_spmd_64()
+    return replace(
+        config,
+        checkpointer=None,
+        dataloader=replace(
+            config.dataloader,
+            dataset=ConcatThenSplitPackingConfig(dataset=DATASETS["c4_test"]),
+            # Every published real run of this recipe used 64 slots. At 128,
+            # #5882 ran it on real GPUs only with later memory savings.
+            max_num_documents=64,
+        ),
+        training=replace(config.training, steps=100),
     )
