@@ -322,11 +322,42 @@ def muse_glimmer_graph_numerics():
 
 
 def _kimi_k3_numerics(config):
+    """Run Kimi K3 with Ulysses context parallelism for MLA and KDA.
+
+    SimpleFSDP and FSDP2 shard parameters over the CP axis.
+    """
+    from torchtitan.config.transform import apply_transforms, ContextParallelTransform
+    from torchtitan.models.common.attention.cp_kda import UlyssesInnerKDA
+    from torchtitan.models.common.attention.cp_mla import UlyssesMLAAttention
+    from torchtitan.models.common.attention.kda import InnerKDA
+    from torchtitan.models.common.attention.mla import MLAAttention
+
     # The debugmodel's DistMuon rejects TP, so TP is set after construction.
-    config.parallelism.data_parallel_shard_degree = 2
+    config.parallelism.context_parallel_degree = 2
     config.parallelism.tensor_parallel_degree = 2
     config.parallelism.expert_parallel_degree = 2
-    return config
+    # Ulysses moves the CP shard onto heads, so tokens stay contiguous.
+    config.parallelism.context_parallel_load_balancer = None
+    return apply_transforms(
+        config,
+        [
+            ContextParallelTransform(
+                inner_attention_map={
+                    InnerKDA: UlyssesInnerKDA,
+                    MLAAttention: UlyssesMLAAttention,
+                }
+            )
+        ],
+    )
+
+
+def kimi_k3_seed_numerics():
+    """Create the Kimi K3 seed checkpoint on one GPU.
+
+    The seed run sets every parallel degree to 1, which CP inner attention
+    rejects. CP inner attention has no parameters, so the checkpoint matches.
+    """
+    return kimi_k3_debugmodel_text()
 
 
 def kimi_k3_eager_numerics():
