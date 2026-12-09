@@ -119,26 +119,27 @@ policy details.
 
 ## Shared-expert overlap
 
-`MoE.Config.overlap_shared_experts=True` runs the shared experts on a side
-stream. The side stream waits only for the MoE input, so the shared experts
-overlap the routed experts instead of running after the combine:
+`MoE.Config.overlap_shared_experts=True` runs the routed experts (dispatch,
+expert GEMMs, combine) on a stream with higher priority than the default
+stream. The router and the shared experts stay on the default stream, so the
+shared experts overlap the routed experts instead of running after the combine:
 
 ```text
-caller: input ready -> router -> dispatch -> routed experts -> combine -> wait -> add
-             |                                                            ^
-side:        +-----------------------> shared experts --------------------+
+default (low):  router -+--------------------------- shared experts -> wait -> add
+                        |                                                ^
+routed (high):          +-> dispatch -> routed experts -> combine -------+
 ```
 
-The host launches the shared experts after the routed experts, as before.
-With a dispatcher that syncs with the CPU (all-to-all, DeepEP training,
-blocking HybridEP), the host returns from the routed experts while the GPU
-still runs the dispatch communication, so the shared GEMMs overlap the dispatch
-and combine all-to-all. Without that sync (`LocalTokenDispatcher`, non-blocking
-HybridEP, Dist-MoE) or under accelerator graph capture, the shared GEMMs can
-start at MoE entry and compete with the routed work for SMs; measure before
-enabling. Loss and gradients are bitwise identical with and without the option.
-It is not supported under `torch.compile`, and both branches' activations can
-be live at once.
+When both streams have work queued, the GPU schedules the routed experts'
+kernels (including the all-to-all) first and the shared GEMMs fill the
+remaining SMs. Autograd runs each backward on its forward's stream, so this
+also holds in backward. The host still launches the router, the routed experts
+and the shared experts in that order, so loss and gradients are bitwise
+identical with and without the option.
+
+The option is not supported under `torch.compile`. Both branches' activations
+can be live at once, and the two streams keep separate allocator caches, so
+reserved memory can grow.
 
 Enable it per MoE in a recipe:
 

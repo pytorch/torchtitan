@@ -62,7 +62,6 @@ class KimiLatentMoE(MoE):
         padding_mask_T: torch.Tensor | None = None,
         **router_kwargs,
     ) -> torch.Tensor:
-        shared_input_ready = self._maybe_record_shared_experts_input_ready(x_TD)
         (
             routed_x_TD,
             routed_padding_mask_T,
@@ -75,22 +74,31 @@ class KimiLatentMoE(MoE):
             **router_kwargs,
         )
 
-        routed_down_TD = self.routed_down(routed_x_TD)
-        # The token dispatcher reads the routed_down projection output with bare ops.
-        remat.recompute_needs_tensor(routed_down_TD)
-        routed_TD = self.routed_experts(
-            routed_down_TD,
+        def routed_fn(routed_x_TD: torch.Tensor) -> torch.Tensor:
+            routed_down_TD = self.routed_down(routed_x_TD)
+            # The token dispatcher reads the routed_down projection output with bare ops.
+            remat.recompute_needs_tensor(routed_down_TD)
+            routed_TD = self.routed_experts(
+                routed_down_TD,
+                weights_TK,
+                expert_ids_TK,
+                routing_map_TE,
+                padding_mask_T=routed_padding_mask_T,
+            )
+            # routed_norm reads the routed experts' combined output with bare ops.
+            remat.recompute_needs_tensor(routed_TD)
+            out_TD = self.routed_up(self.routed_norm(routed_TD))
+            # The TP zero-fill and the shared-expert add read the routed_up projection
+            # output with bare ops.
+            remat.recompute_needs_tensor(out_TD)
+            return out_TD
+
+        out_TD = self._maybe_run_on_routed_stream(
+            routed_fn,
+            routed_x_TD,
             weights_TK,
             expert_ids_TK,
             routing_map_TE,
-            padding_mask_T=routed_padding_mask_T,
+            routed_padding_mask_T,
         )
-        # routed_norm reads the routed experts' combined output with bare ops.
-        remat.recompute_needs_tensor(routed_TD)
-        out_TD = self.routed_up(self.routed_norm(routed_TD))
-        # The TP zero-fill and the shared-expert add read the routed_up projection
-        # output with bare ops.
-        remat.recompute_needs_tensor(out_TD)
-        return self._add_shared_experts_and_reduce_across_tp(
-            out_TD, x_TD, shared_input_ready=shared_input_ready
-        )
+        return self._add_shared_experts_and_reduce_across_tp(out_TD, x_TD)
