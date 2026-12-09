@@ -465,7 +465,7 @@ def _default_memory_policy_pass(
 ) -> torch.fx.GraphModule:
     """SAC policy that saves compute-intensive ops and required FSDP unshards."""
     fsdp_reshard_after_forward = get_fsdp_reshard_after_forward_policy(
-        config.parallelism.fsdp_reshard_after_forward,
+        config.parallelism.storage_sharding.reshard_after_forward,
         pp_enabled=config.parallelism.pipeline_parallel_degree > 1,
     )
     force_save_nodes = (

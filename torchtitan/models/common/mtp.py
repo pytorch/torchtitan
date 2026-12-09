@@ -187,13 +187,20 @@ class MTPDecoder(Decoder):
             for key in mtp_layer_keys:
                 del self.layers[key]
 
+        # TODO: The rest is FSDP2's. Move it behind parallelism.storage_sharding
+        # when FlexShard supports MTP; until then FlexShardConfig rejects models
+        # that override Decoder._apply_fsdp.
         from torchtitan.distributed.fsdp import get_fsdp_reshard_after_forward_policy
         from torchtitan.distributed.fsdp_lifecycle import complete_fsdp_grouped_forward
 
+        # The config Decoder._apply_fsdp sharded with, whose prefetch chain this
+        # extends.
+        storage_sharding = parallelism_context.storage_sharding
         decoder_layers = cast(list[FSDPModule], list(self.layers.values()))
-        # Same condition as apply_fsdp_to_decoder's explicit prefetching.
+        # Same condition as FullyShardConfig.apply_to_decoder's explicit
+        # prefetching.
         explicit_prefetch = (
-            parallelism_context.ep > 1 or parallelism.fsdp_unshard_in_current_stream
+            parallelism_context.ep > 1 or storage_sharding.unshard_in_current_stream
         )
         if explicit_prefetch:
             # The chain above has the last decoder layer prefetch the first MTP
@@ -220,7 +227,7 @@ class MTPDecoder(Decoder):
         # Tied, tok_embeddings shares the norm/lm_head unit, which does not
         # reshard after forward unless the policy is "always".
         reshard_after_forward = get_fsdp_reshard_after_forward_policy(
-            parallelism.fsdp_reshard_after_forward, parallelism_context.pp_enabled
+            storage_sharding.reshard_after_forward, parallelism_context.pp_enabled
         )
         if self.enable_weight_tying or not reshard_after_forward:
             return
@@ -232,8 +239,8 @@ class MTPDecoder(Decoder):
         # Activation remat replays only the wrapped block forward, not module
         # hooks, so these run once per forward.
         embedding = cast(FSDPModule, self.tok_embeddings)
-        # apply_fsdp_to_decoder's explicit forward prefetch of the first
-        # decoder layer.
+        # FullyShardConfig.apply_to_decoder's explicit forward prefetch of the
+        # first decoder layer.
         forward_prefetch = [decoder_layers[0]] if explicit_prefetch else []
 
         def keep_unsharded(*_) -> None:
