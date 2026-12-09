@@ -16,10 +16,9 @@ and defaults. To grade as ``harbor run`` does, it also stops tmux only after
 scoring, passes the prompts in a file instead of argv, and nests the agent's shell
 (in ``terminus_harness.py``).
 
-TODO: once a Verifiers release includes
-https://github.com/PrimeIntellect-ai/verifiers/pull/2458 and the Harbor-parity
-changes listed here, delete this file and ``terminus_harness.py`` and use
-Verifiers' ``Terminus2HarnessConfig`` in the recipe.
+Verifiers removed its Terminus-2 harness in 0.5.0
+(https://github.com/PrimeIntellect-ai/verifiers/pull/3262), so TorchTitan keeps
+this copy.
 """
 
 import asyncio
@@ -114,12 +113,17 @@ class TerminalBenchTerminusHarness(Harness[TerminalBenchTerminusHarnessConfig]):
         program = await runtime.prepare_uv_script(
             self._program_source(), self.config.resolved_env
         )
-        return await runtime.run_program([*program, *args], env)
+        return await runtime.run(argv=[*program, *args], env=env)
 
     async def cleanup(self, trace: Trace, runtime: Runtime) -> None:
         """Stop Terminus-2's tmux server. Verifiers calls this after scoring, so
         ``tests/test.sh`` still sees the agent's jobs (``python3 server.py &``)
         running, as under ``harbor run``."""
+        # Setup failed (e.g. the sandbox never started): Terminus-2 never ran, so there is nothing
+        # to stop. Verifiers may also have torn the runtime down already.
+        if not trace.timing.agent.start:
+            return
+
         # Harbor normally destroys its whole sandbox; this adapter borrows the
         # Verifiers runtime, so clean up Terminus-2's detached tmux server ourselves.
         # 30 s cap: Verifiers awaits cleanup with no timeout, so a hung

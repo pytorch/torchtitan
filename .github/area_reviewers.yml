@@ -80,6 +80,7 @@ areas:
       - torchtitan/distributed/fsdp.py
       - torchtitan/distributed/FSDP.md
       - torchtitan/distributed/flex_shard/
+      - torchtitan/distributed/storage_sharding/
     reviewers: [weifengpy]
 
   - name: spmd_types

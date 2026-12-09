@@ -98,6 +98,7 @@ class DeepSeekV3Model(MTPDecoder):
                     "moe_aux_loss",
                     "rope",
                     "mla_qk",
+                    "mla_kv",
                 ]
             )
         )
@@ -105,46 +106,21 @@ class DeepSeekV3Model(MTPDecoder):
     def __init__(self, config: Config):
         super().__init__(config)
 
-    def forward(
+    def _forward_layers(
         self,
-        tokens: torch.Tensor | tuple[torch.Tensor, ...],
-        positions: torch.Tensor | None = None,
-        attention_metadata: AttentionMetadataMap | None = None,
-        mtp_input_valid_masks: tuple[torch.Tensor, ...] | None = None,
+        tokens: torch.Tensor,
+        positions: torch.Tensor | None,
+        attention_metadata: AttentionMetadataMap | None,
         *,
-        padding_mask: torch.Tensor | None = None,
-        aux_loss_denominators: torch.Tensor | None = None,
-    ):
-        if not self.mtp_layers:
-            return super().forward(
-                cast(torch.Tensor, tokens),
-                positions,
-                attention_metadata,
-                padding_mask=padding_mask,
-                aux_loss_denominators=aux_loss_denominators,
-            )
-        if self.tok_embeddings is None:
-            raise ValueError("MTP decoder forward requires token embeddings.")
-        if not isinstance(tokens, tuple) or len(tokens) != len(self.mtp_layers) + 1:
-            raise ValueError(
-                "MTP decoder requires one main token tensor and one prepared "
-                "token tensor per MTP layer."
-            )
-        if mtp_input_valid_masks is None or len(mtp_input_valid_masks) != len(
-            self.mtp_layers
-        ):
-            raise ValueError("MTP decoder requires one validity mask per MTP layer.")
+        padding_mask: torch.Tensor | None,
+        aux_loss_denominators: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Embed ``tokens`` and run the main decoder layers.
 
-        main_tokens, *mtp_input_tokens = tokens
-
-        # Keep this aligned with Decoder.forward(), but preserve the pre-norm
-        # hidden state because MTP consumes the last decoder-layer output.
-        h = self.tok_embeddings(main_tokens)
-        if (
-            aux_loss_denominators is not None
-            and aux_loss_denominators.numel() != len(self.mtp_layers) + 1
-        ):
-            raise ValueError("Expected one aux-loss denominator per MTP objective.")
+        Returns the hidden state before the final norm. On a later PP stage,
+        ``tokens`` is already the previous stage's hidden state.
+        """
+        h = self.tok_embeddings(tokens) if self.tok_embeddings is not None else tokens
         with spmd.no_typecheck():
             main_aux_loss_denominator = (
                 None if aux_loss_denominators is None else aux_loss_denominators[0]
@@ -162,9 +138,59 @@ class DeepSeekV3Model(MTPDecoder):
                 padding_mask=padding_mask,
                 aux_loss_denominator=main_aux_loss_denominator,
             )
+        return h
+
+    def forward(
+        self,
+        tokens: torch.Tensor | tuple[torch.Tensor, ...],
+        positions: torch.Tensor | None = None,
+        attention_metadata: AttentionMetadataMap | None = None,
+        mtp_input_valid_masks: tuple[torch.Tensor, ...] | None = None,
+        *,
+        padding_mask: torch.Tensor | None = None,
+        aux_loss_denominators: torch.Tensor | None = None,
+    ):
+        if not self.mtp_layers:
+            h = self._forward_layers(
+                cast(torch.Tensor, tokens),
+                positions,
+                attention_metadata,
+                padding_mask=padding_mask,
+                aux_loss_denominators=aux_loss_denominators,
+            )
+            h = self._pre_lm_head_norm_and_gather(h)
+            if self._skip_lm_head or self.lm_head is None:
+                return h
+            return self.lm_head(h)
+        if self.tok_embeddings is None:
+            raise ValueError("MTP decoder forward requires token embeddings.")
+        if not isinstance(tokens, tuple) or len(tokens) != len(self.mtp_layers) + 1:
+            raise ValueError(
+                "MTP decoder requires one main token tensor and one prepared "
+                "token tensor per MTP layer."
+            )
+        if mtp_input_valid_masks is None or len(mtp_input_valid_masks) != len(
+            self.mtp_layers
+        ):
+            raise ValueError("MTP decoder requires one validity mask per MTP layer.")
+        if (
+            aux_loss_denominators is not None
+            and aux_loss_denominators.numel() != len(self.mtp_layers) + 1
+        ):
+            raise ValueError("Expected one aux-loss denominator per MTP objective.")
+
+        main_tokens, *mtp_input_tokens = tokens
+
+        # MTP consumes the last decoder-layer output, before the final norm.
+        h = self._forward_layers(
+            main_tokens,
+            positions,
+            attention_metadata,
+            padding_mask=padding_mask,
+            aux_loss_denominators=aux_loss_denominators,
+        )
 
         prev_depth_hidden = h
-        h = self._pre_lm_head_norm_and_gather(h)
 
         mtp_outputs = []
         for depth, (layer, depth_tokens, mtp_input_valid_mask) in enumerate(
@@ -199,14 +225,15 @@ class DeepSeekV3Model(MTPDecoder):
             )
             mtp_outputs.append(mtp_output)
 
+        h = self._pre_lm_head_norm_and_gather(h)
         outputs = (h, *mtp_outputs)
-        if self._skip_lm_head:
+        if self._skip_lm_head or self.lm_head is None:
             predictions = outputs
         else:
-            predictions = tuple(
-                self.lm_head(item) if self.lm_head is not None else item
-                for item in outputs
-            )
+            # One lm_head call for all outputs: FSDP reshards the norm/lm_head
+            # unit after the backward of its first call, so one call per output
+            # would all-gather it again in backward.
+            predictions = self.lm_head(torch.cat(outputs)).split(outputs[0].shape[0])
         return predictions
 
     @classmethod

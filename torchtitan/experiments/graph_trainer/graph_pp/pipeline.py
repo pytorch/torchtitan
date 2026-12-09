@@ -201,10 +201,11 @@ def _validate_graph_pp_config(
             "GraphPP does not support compile.precompile_artifact_dir yet. "
             "Trace and graph construction are stage-local runtime operations."
         )
-    if parallelism.fsdp_reshard_after_forward == "always":
+    if parallelism.storage_sharding.reshard_after_forward == "always":
         raise ValueError(
             "GraphPP assumes ZeRO-2 style FSDP with "
-            "parallelism.fsdp_reshard_after_forward='default'/'never', not 'always'."
+            "parallelism.storage_sharding.reshard_after_forward='default'/'never', "
+            "not 'always'."
         )
     schedule_class = get_schedule_class(parallelism.pipeline_parallel_schedule)
     if not issubclass(schedule_class, _PipelineScheduleRuntime):
@@ -296,10 +297,10 @@ def resolve_graph_execution_plan(
     if not pp_enabled and plan.has_gradient_accumulation:
         _validate_spmd_gradient_accumulation_support(compile_config)
     if plan.reuse_unsharded_parameters and (
-        parallelism.fsdp_reshard_after_forward == "always"
+        parallelism.storage_sharding.reshard_after_forward == "always"
     ):
         logger.warning(
-            "Ignoring parallelism.fsdp_reshard_after_forward='always': "
+            "Ignoring parallelism.storage_sharding.reshard_after_forward='always': "
             "compile.spmd_gradient_accumulation.fsdp_param_unshard_mode=%r "
             "reuses unsharded parameters across microbatches",
             unshard,
@@ -461,14 +462,18 @@ def _make_spmd_graph_runtime(
     """Build the runtime for either SPMD path."""
     if (
         plan.reuse_unsharded_parameters
-        and trainer_config.parallelism.fsdp_reshard_after_forward != "never"
+        and trainer_config.parallelism.storage_sharding.reshard_after_forward != "never"
     ):
         # Unsharded parameters live until the final RESHARD, so graph passes
         # must not treat FSDP all-gathers as resharded after forward.
         trainer_config = dataclasses.replace(
             trainer_config,
             parallelism=dataclasses.replace(
-                trainer_config.parallelism, fsdp_reshard_after_forward="never"
+                trainer_config.parallelism,
+                storage_sharding=dataclasses.replace(
+                    trainer_config.parallelism.storage_sharding,
+                    reshard_after_forward="never",
+                ),
             ),
         )
     schedule = _make_spmd_runtime_schedule(

@@ -4,6 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -31,7 +33,9 @@ from tests.integration_tests.features import (
 from tests.integration_tests.h100 import build_h100_tests_list
 from tests.integration_tests.models import build_model_tests_list
 from tests.integration_tests.run_tests import (
+    _filter_tests,
     _parse_test_suites,
+    main,
     run_single_test,
     run_tests,
 )
@@ -56,27 +60,36 @@ def test_spmd_typechecking_config_disables_local_compile() -> None:
     config.__post_init__()
 
 
-def test_integration_run_exports_test_output_dir(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("entrypoint", ["torchtitan.train", "torchtitan.rl.train"])
+@pytest.mark.parametrize("output_dir", ["worker's outputs", "./-runs"])
+def test_integration_run_exports_test_output_dir(
+    monkeypatch, entrypoint: str, output_dir: str
+) -> None:
+    captured_args = []
     captured_env = None
 
     def fake_run_cmd(cmd, timeout=None, env=None):
         nonlocal captured_env
+        captured_args.extend(shlex.split(cmd))
         captured_env = env
         return subprocess.CompletedProcess(cmd, 0, stdout="")
 
     monkeypatch.setattr("tests.integration_tests.run_tests._run_cmd", fake_run_cmd)
     test = IntegrationTestDefinition(
         configs=[llama3_debugmodel],
+        entrypoints=[entrypoint],
         test_name="output_dir_test",
         ngpu=1,
     )
 
-    run_single_test(test, str(tmp_path))
+    run_single_test(test, output_dir)
 
+    expected_output_dir = str(Path(output_dir) / "output_dir_test")
+    assert captured_args[-1] == f"--output-dir={expected_output_dir}"
     assert captured_env is not None
-    assert captured_env["TORCHTITAN_TEST_OUTPUT_DIR"] == str(
-        tmp_path / "output_dir_test"
-    )
+    assert captured_env["TORCHTITAN_TEST_OUTPUT_DIR"] == expected_output_dir
+    if entrypoint == "torchtitan.train":
+        assert captured_env["TORCH_TRACE"] == f"{expected_output_dir}/compile_trace"
 
 
 @pytest.mark.parametrize(
@@ -310,3 +323,51 @@ def test_fake_pg_incompatible_test_requires_explicit_marker(
 
     test.use_real_pg = True
     validate_fake_pg_compatibility(test, config)
+
+
+def test_test_name_selects_comma_separated_tests() -> None:
+    tests = [
+        IntegrationTestDefinition(configs=[llama3_debugmodel], test_name=name, ngpu=1)
+        for name in ("a", "b", "c")
+    ]
+    args = SimpleNamespace(test_name="a, c", ngpu=8)
+
+    runnable, _, _ = _filter_tests(args, tests)
+
+    assert [t.test_name for t in runnable] == ["a", "c"]
+
+
+def test_unknown_test_name_fails(monkeypatch, tmp_path: Path, capsys) -> None:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_tests",
+            str(tmp_path / "outputs"),
+            "--test_suite=models",
+            "--test_name=llama3_fsdp+tp+cp,renamed_test",
+        ],
+    )
+
+    with pytest.raises(SystemExit):
+        main()
+
+    assert (
+        "no test named renamed_test in --test_suite models" in capsys.readouterr().err
+    )
+    assert not (tmp_path / "outputs").exists()
+
+
+def test_pytorch_ci_model_tests_check_fake_pg_goldens() -> None:
+    # PyTorch CI runs `scripts/ci/pytorch_ci_test_runner.sh model_tests` on one
+    # GPU with Fake PG to catch PyTorch changes to these goldens.
+    script = (
+        Path(__file__).parents[3] / "scripts/ci/pytorch_ci_test_runner.sh"
+    ).read_text()
+    match = re.search(r'model_tests\).*?--test_name "([^"]+)"', script, re.DOTALL)
+    assert match is not None
+    tests = {t.test_name: t for t in build_model_tests_list()}
+
+    for name in match.group(1).split(","):
+        assert not tests[name].use_real_pg, name
+        assert "{execution_mode}" in tests[name].golden_numerics_path, name

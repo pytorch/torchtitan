@@ -59,6 +59,7 @@ class _FakeTransport:
         self.url = str(next(self._urls)).encode()
         self.connected = set()
         self.registered = []
+        self.batch_timeouts = []
 
     def register_memory(self, tensor):
         assert tensor.numel() > 0 and tensor.is_contiguous()
@@ -71,14 +72,12 @@ class _FakeTransport:
     def connect(self, url):
         self.connected.add(url)
 
-    def read(self, local, remote, *, async_op):
-        assert remote.url in self.connected
-        assert local.shape == remote.data.shape
-        local.copy_(remote.data)
-
-
-async def _wait_all(works, *, timeout):
-    pass
+    async def read_batch_async(self, transfers, *, timeout):
+        self.batch_timeouts.append(timeout)
+        for local, remote in transfers:
+            assert remote.url in self.connected
+            assert local.shape == remote.data.shape
+            local.copy_(remote.data)
 
 
 def _boxes(shape, num_shards, dim):
@@ -116,20 +115,12 @@ def _transfer(
         lambda tensor: boxes[id(tensor)],
     )
     config = ModelStateDictTransport.Config(backend="nixl", min_read_bytes_per_s=1e3)
-    rank_nbytes = 0
 
     def new_transport(backend):
         assert backend == config.backend
         return _FakeTransport()
 
-    async def wait_all(works, *, timeout):
-        assert (
-            timeout
-            == m._READ_TIMEOUT_BASE_S + rank_nbytes / config.min_read_bytes_per_s
-        )
-
     monkeypatch.setattr(m, "new_transport", new_transport)
-    monkeypatch.setattr(m, "wait_all", wait_all)
 
     generator_sds = []
     for shards in generator_shards:
@@ -170,6 +161,8 @@ def _transfer(
         )
         assert len(generator._transport.registered) <= 1
         asyncio.run(generator.read())
+        timeout = m._READ_TIMEOUT_BASE_S + rank_nbytes / config.min_read_bytes_per_s
+        assert generator._transport.batch_timeouts == ([timeout] if rank_nbytes else [])
         loaded = {key: torch.full_like(tensor, -1) for key, tensor in sd.items()}
         generator.copy_prefetched_(loaded)
         loaded_sds.append(loaded)
@@ -409,7 +402,6 @@ class TestStageDTensors(DTensorTestBase):
         global_offset_and_local_shape = m._global_offset_and_local_shape
         with (
             patch.object(m, "new_transport", lambda backend: _FakeTransport()),
-            patch.object(m, "wait_all", _wait_all),
             patch.object(
                 m,
                 "_global_offset_and_local_shape",
