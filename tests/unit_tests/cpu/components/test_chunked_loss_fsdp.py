@@ -11,17 +11,27 @@ from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.fsdp import fully_shard
+from torch.distributed.fsdp import fully_shard, MixedPrecisionPolicy
 from torch.distributed.pipelining import PipelineStage
 from torch.distributed.tensor import DTensor
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     with_comms,
 )
-from torchtitan.components.loss import ChunkedLossWrapper
+from torchtitan.components.loss import (
+    ChunkedLossWrapper,
+    CrossEntropyLoss,
+    IGNORE_INDEX,
+)
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.pipeline_parallel import _build_pipeline_schedule
+from torchtitan.distributed.spmd_types import set_current_spmd_mesh
+from torchtitan.models.common.decoder_sharding import (
+    cp_vocab_parallel_lm_head_sharding_config,
+)
+from torchtitan.models.common.linear import Linear
 
 
 class _Decoder(torch.nn.Module):
@@ -300,6 +310,100 @@ def _exercise_multi_output_head(device, world_size):
             )
 
 
+def _exercise_mixed_precision_grad_dtype(device, world_size):
+    # Chunk backwards through a separate lm_head unit must keep the decoder's
+    # forward grad_dtype. Otherwise its outer backward writes fp32 gradients.
+    mesh = init_device_mesh(device.type, (world_size,), mesh_dim_names=("dp_shard",))
+    torch.manual_seed(42)
+    model = _Decoder().to(device)
+    policy = MixedPrecisionPolicy(
+        param_dtype=torch.bfloat16, reduce_dtype=torch.float32
+    )
+    for module in (model.projection, model.norm):
+        fully_shard(module, mesh=mesh, mp_policy=policy)
+    fully_shard(model.lm_head, mesh=mesh, mp_policy=policy, reshard_after_forward=False)
+    fully_shard(model, mesh=mesh, mp_policy=policy)
+    loss_fn = ChunkedLossWrapper.Config(num_chunks=2).build()
+    loss_fn.set_lm_head(model.lm_head)
+    hidden = model(model.sample_inputs(device))
+    decoder_params = [
+        fsdp_param._unsharded_param
+        for module in (model.projection, model.norm)
+        for group in module._get_fsdp_state()._fsdp_param_groups
+        for fsdp_param in group.fsdp_params
+    ]
+    expected = [param.grad_dtype for param in decoder_params]
+    labels = torch.randint(16, (8,), device=device)
+    loss, _ = loss_fn(hidden, labels, torch.tensor(8, device=device))
+    if [param.grad_dtype for param in decoder_params] != expected:
+        raise RuntimeError("Chunk backward changed the decoder grad_dtype")
+    loss.backward()
+
+
+def _exercise_cp_vocab_parallel(device, world_size, *, z_loss_weight):
+    # Each CP rank holds 1/cp of the tokens and of the lm_head vocab rows. The
+    # loss and metrics summed over CP, the hidden-state gradient, and the
+    # lm_head gradient must match a full-vocab reference. Only the last rank
+    # has ignored labels, so the ranks hold different numbers of valid tokens.
+    mesh = init_device_mesh(
+        device.type, (1, world_size, 1), mesh_dim_names=("dp", "cp", "tp")
+    )
+    rank = mesh.get_local_rank("cp")
+    num_local_tokens, dim, vocab = 4, 8, 16
+    torch.manual_seed(0)
+    hidden = torch.randn(num_local_tokens * world_size, dim, device=device)
+    weight = torch.randn(vocab, dim, device=device)
+    labels = torch.randint(vocab, (num_local_tokens * world_size,), device=device)
+    labels[-num_local_tokens::2] = IGNORE_INDEX
+    num_valid = (labels != IGNORE_INDEX).sum()
+
+    reference_hidden = hidden.clone().requires_grad_()
+    reference_weight = weight.clone().requires_grad_()
+    logits = reference_hidden @ reference_weight.T
+    ce = F.cross_entropy(logits, labels, ignore_index=IGNORE_INDEX, reduction="sum")
+    reference_loss = ce
+    reference_metrics = {}
+    if z_loss_weight is not None:
+        lse = torch.logsumexp(logits, dim=-1)
+        z = torch.where(labels != IGNORE_INDEX, lse.square(), 0).sum()
+        reference_loss = ce + z_loss_weight * z
+        reference_metrics = {
+            "ce_loss/mean": ce / num_valid,
+            "z_loss/mean": z / num_valid,
+        }
+    (reference_loss / num_valid).backward()
+
+    own_tokens = slice(rank * num_local_tokens, (rank + 1) * num_local_tokens)
+    vocab_rows = slice(rank * vocab // world_size, (rank + 1) * vocab // world_size)
+    lm_head = Linear.Config(
+        in_features=dim,
+        out_features=vocab // world_size,
+        inplace_wgrad_accum=False,
+        sharding_config=cp_vocab_parallel_lm_head_sharding_config(),
+    ).build()
+    with torch.no_grad():
+        lm_head.weight.copy_(weight[vocab_rows])
+    loss_fn = ChunkedLossWrapper.Config(
+        num_chunks=2,
+        loss_fn=CrossEntropyLoss.Config(
+            global_vocab_size=vocab, z_loss_weight=z_loss_weight
+        ),
+    ).build()
+    loss_fn.set_lm_head(lm_head)
+    local_hidden = hidden[own_tokens].clone().requires_grad_()
+    with set_current_spmd_mesh(mesh):
+        loss, metrics = loss_fn(local_hidden, labels[own_tokens], num_valid)
+    loss.backward()
+
+    loss = loss.detach()
+    for value in (loss, *metrics.values()):
+        dist.all_reduce(value, group=mesh.get_group("cp"))
+    torch.testing.assert_close(loss, reference_loss.detach() / num_valid)
+    torch.testing.assert_close(metrics, reference_metrics)
+    torch.testing.assert_close(local_hidden.grad, reference_hidden.grad[own_tokens])
+    torch.testing.assert_close(lm_head.weight.grad, reference_weight.grad[vocab_rows])
+
+
 class TestChunkedLossFSDP(DTensorTestBase):
     device_type = "cpu"
 
@@ -477,3 +581,8 @@ class TestChunkedLossFSDP(DTensorTestBase):
 
         _exercise_pipeline_accumulation(self.rank, self.world_size, device)
         _exercise_multi_output_head(device, self.world_size)
+        _exercise_mixed_precision_grad_dtype(device, self.world_size)
+        for z_loss_weight in (None, 1e-2):
+            _exercise_cp_vocab_parallel(
+                device, self.world_size, z_loss_weight=z_loss_weight
+            )

@@ -21,6 +21,8 @@ from torchtitan.config import Function
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.spmd_types import current_spmd_mesh, spmd_mesh_size
+from torchtitan.models.base.module import Module
+from torchtitan.models.common.decoder_sharding import vocab_sharded_on_cp
 
 # PyTorch's default ignore index for cross-entropy loss
 IGNORE_INDEX = -100
@@ -57,6 +59,7 @@ def cross_entropy_loss(
     *,
     global_vocab_size: int | None = None,
     reduction: Literal["sum", "none"] = "sum",
+    vocab_parallel_axis: Literal["tp", "cp"] = "tp",
 ) -> torch.Tensor:
     """Cross-entropy over ``pred[T, V]`` and ``labels[T]``.
 
@@ -68,7 +71,7 @@ def cross_entropy_loss(
     """
     if reduction not in ("sum", "none"):
         raise ValueError(f"Unsupported cross-entropy reduction: {reduction}")
-    if spmd_mesh_size("tp") > 1:
+    if spmd_mesh_size(vocab_parallel_axis) > 1:
         if global_vocab_size is None:
             raise ValueError(
                 "global_vocab_size is required for vocab-parallel cross-entropy"
@@ -76,7 +79,8 @@ def cross_entropy_loss(
         return _LossParallelCrossEntropy.apply(
             pred,
             labels,
-            current_spmd_mesh().get_group("tp"),  # pyrefly: ignore[missing-attribute]
+            # pyrefly: ignore[missing-attribute]
+            current_spmd_mesh().get_group(vocab_parallel_axis),
             global_vocab_size,
             reduction,
         )
@@ -95,15 +99,16 @@ def cross_entropy_and_logsumexp(
     labels: torch.Tensor,
     *,
     global_vocab_size: int | None = None,
+    vocab_parallel_axis: Literal["tp", "cp"] = "tp",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Summed cross-entropy and per-token logsumexp over ``pred[T, V]``.
 
     Returns ``(ce, lse)``: ``ce`` is the CE summed over valid tokens, and
     ``lse[T]`` is ``logsumexp`` over the full vocabulary, 0 for
-    ``IGNORE_INDEX`` labels. Both share one logsumexp; under TP the lse comes
-    from the vocab-parallel CE's existing all-reduces.
+    ``IGNORE_INDEX`` labels. Both share one logsumexp; under vocab parallelism
+    the lse comes from the vocab-parallel CE's existing all-reduces.
     """
-    if spmd_mesh_size("tp") > 1:
+    if spmd_mesh_size(vocab_parallel_axis) > 1:
         if global_vocab_size is None:
             raise ValueError(
                 "global_vocab_size is required for vocab-parallel cross-entropy"
@@ -111,7 +116,8 @@ def cross_entropy_and_logsumexp(
         return _LossParallelCrossEntropy.apply(
             pred,
             labels,
-            current_spmd_mesh().get_group("tp"),  # pyrefly: ignore[missing-attribute]
+            # pyrefly: ignore[missing-attribute]
+            current_spmd_mesh().get_group(vocab_parallel_axis),
             global_vocab_size,
             "sum",
             True,  # return_lse; apply() is positional-only under spmd typechecking
@@ -379,30 +385,56 @@ class CrossEntropyLoss(Loss[torch.Tensor]):
         pred: torch.Tensor,
         labels: torch.Tensor,
         global_loss_token_counts: torch.Tensor | None = None,
+        *,
+        vocab_parallel_axis: Literal["tp", "cp"] = "tp",
         **kwargs: Any,
     ) -> LossResult:
+        """``vocab_parallel_axis`` names the mesh axis that shards the vocab dim
+        of ``pred`` when that axis has size > 1."""
         del kwargs
         metrics: dict[str, torch.Tensor] = {}
         if self.z_loss_weight is None:
             ce = cross_entropy_loss(
-                pred, labels, global_vocab_size=self.global_vocab_size
+                pred,
+                labels,
+                global_vocab_size=self.global_vocab_size,
+                vocab_parallel_axis=vocab_parallel_axis,
             )
             loss = ce
         else:
             ce, lse = cross_entropy_and_logsumexp(
-                pred, labels, global_vocab_size=self.global_vocab_size
+                pred,
+                labels,
+                global_vocab_size=self.global_vocab_size,
+                vocab_parallel_axis=vocab_parallel_axis,
             )
             z = lse.square().sum()
             loss = ce + self.z_loss_weight * z
             metrics = {"ce_loss/mean": ce.detach(), "z_loss/mean": z.detach()}
 
         # loss: V->P, annotate global_loss_token_counts
-        if current_spmd_mesh() is not None:
+        if current_spmd_mesh() is not None and vocab_parallel_axis == "tp":
             spmd.assert_type(ce, {"dp": spmd.P, "cp": spmd.P})
             if global_loss_token_counts is not None:
                 spmd.assert_type(
                     global_loss_token_counts,
                     {"dp": spmd.R, "cp": spmd.R, "tp": spmd.I},
+                )
+        elif current_spmd_mesh() is not None and vocab_parallel_axis == "cp":
+            # With the vocab sharded over CP, every CP rank holds the loss of
+            # all CP-gathered tokens, so the loss is CP-invariant. The
+            # vocab-parallel CE drops the token sharding, so mark the sum over
+            # this DP rank's tokens as DP-partial.
+            if spmd.is_type_checking():
+                loss = spmd.mutate_type(loss, "dp", src=spmd.V, dst=spmd.P)
+                metrics = {
+                    key: spmd.mutate_type(value, "dp", src=spmd.V, dst=spmd.P)
+                    for key, value in metrics.items()
+                }
+            if global_loss_token_counts is not None:
+                spmd.assert_type(
+                    global_loss_token_counts,
+                    {"dp": spmd.R, "cp": spmd.I, "tp": spmd.I},
                 )
 
         if global_loss_token_counts is not None:
@@ -930,6 +962,10 @@ class ChunkedLossWrapper(Loss[LossInput]):
         all-reduce for the correct log-sum-exp.
 
     CP: Further chunks the local sequence dimension. Works out of the box.
+    If the lm_head sharding config shards the vocab over CP, hidden states
+    and labels are all-gathered over CP, each CP rank computes CE on its
+    ``V/cp`` slice for all gathered tokens and reports 1/cp of the loss. The
+    accumulated hidden-state gradient is reduce-scattered back.
 
     Compile: the inner ``loss_fn`` can be compiled independently; lm_head is not compiled.
     """
@@ -946,10 +982,14 @@ class ChunkedLossWrapper(Loss[LossInput]):
         self.num_chunks = config.num_chunks
         self.loss_fn: Callable[..., LossResult] = config.loss_fn.build()
         self.lm_head: nn.Module | None = None
+        self._vocab_on_cp = False
 
     def set_lm_head(self, lm_head: nn.Module) -> None:
         """Set the lm_head module. Must be called before the first __call__."""
         self.lm_head = lm_head
+        self._vocab_on_cp = isinstance(lm_head, Module) and vocab_sharded_on_cp(
+            lm_head._sharding_config
+        )
 
     def __call__(
         self,
@@ -1023,6 +1063,25 @@ class ChunkedLossWrapper(Loss[LossInput]):
             )
 
         with spmd.local():
+            cp_group = None
+            loss_pred = pred
+            cp_loss_kwargs = {}
+            if self._vocab_on_cp:
+                # loss_inputs are not gathered over CP. validation.py allows only
+                # CrossEntropyLoss here, and it ignores loss_inputs.
+                cp_loss_kwargs = {"vocab_parallel_axis": "cp"}
+                # pyrefly: ignore[missing-attribute]
+                cp_group = current_spmd_mesh().get_group("cp")
+                loss_pred = tuple(
+                    spmd.redistribute(h.detach(), cp_group, src=spmd.S(0), dst=spmd.R)
+                    for h in pred
+                )
+                # Labels have no gradient, so they gather to CP-invariant, as
+                # the vocab-parallel CE expects.
+                labels = tuple(
+                    spmd.redistribute(label, cp_group, src=spmd.S(0), dst=spmd.I)
+                    for label in labels
+                )
             # ``detach`` + ``requires_grad_`` makes each chunk a leaf so it
             # accumulates ``.grad`` for ``GradAccumulator``.
             hidden_state_chunks_per_output = tuple(
@@ -1030,7 +1089,7 @@ class ChunkedLossWrapper(Loss[LossInput]):
                     chunk.detach().requires_grad_(decoder_requires_grad)
                     for chunk in _chunk_local(hidden_state)
                 )
-                for hidden_state in pred
+                for hidden_state in loss_pred
             )
             label_chunks_per_output = tuple(_chunk_local(label) for label in labels)
             input_chunks = {
@@ -1044,7 +1103,7 @@ class ChunkedLossWrapper(Loss[LossInput]):
                         num_chunks=num_chunks,
                         dtype=hidden_state.dtype,
                     )
-                    for hidden_state in pred
+                    for hidden_state in loss_pred
                 )
                 if decoder_requires_grad
                 else ()
@@ -1095,11 +1154,32 @@ class ChunkedLossWrapper(Loss[LossInput]):
                         label_chunks,
                         global_loss_token_counts,
                         **loss_inputs,
+                        **cp_loss_kwargs,
                     )
+                    reported_loss = chunk_loss
+                    if cp_group is not None:
+                        # Every CP rank holds the same loss of all gathered
+                        # tokens. The trainer sums the loss and metrics over CP,
+                        # so report 1/cp of them.
+                        cp_size = cp_group.size()
+                        reported_loss = chunk_loss / cp_size
+                        chunk_metrics = {
+                            key: value / cp_size for key, value in chunk_metrics.items()
+                        }
+                        if spmd.is_type_checking():
+                            reported_loss = spmd.mutate_type(
+                                reported_loss, cp_group, src=spmd.I, dst=spmd.P
+                            )
+                            chunk_metrics = {
+                                key: spmd.mutate_type(
+                                    value, cp_group, src=spmd.I, dst=spmd.P
+                                )
+                                for key, value in chunk_metrics.items()
+                            }
                     # Free logits before backward.
                     del logits
                     chunk_metrics_list.append(chunk_metrics)
-                    total_loss = total_loss + chunk_loss.detach()
+                    total_loss = total_loss + reported_loss.detach()
 
                     if run_backward:
                         with spmd.no_typecheck():
@@ -1120,6 +1200,18 @@ class ChunkedLossWrapper(Loss[LossInput]):
             accumulated_grads = tuple(
                 grad_accumulator.buffer for grad_accumulator in grad_accumulators
             )
+            if cp_group is not None:
+                # Each CP rank holds the gradient contribution of its vocab
+                # slice for all gathered tokens.
+                if spmd.is_type_checking():
+                    accumulated_grads = tuple(
+                        spmd.mutate_type(grad, cp_group, src=spmd.R, dst=spmd.P)
+                        for grad in accumulated_grads
+                    )
+                accumulated_grads = tuple(
+                    spmd.redistribute(grad, cp_group, src=spmd.P, dst=spmd.S(0))
+                    for grad in accumulated_grads
+                )
 
         with spmd.no_typecheck():
             loss = self._gradient_backprop(
