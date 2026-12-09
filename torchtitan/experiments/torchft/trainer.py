@@ -166,6 +166,13 @@ class FaultTolerantTrainer(Configurable):
         checkpointer: TorchFTCheckpointManager.Config | None = None
         fault_tolerance: FaultTolerance = field(default_factory=FaultTolerance)
 
+        def __post_init__(self):
+            Trainer.Config.__post_init__(self)
+            if self.expert_balance_metrics is not None:
+                raise ValueError(
+                    "expert_balance_metrics is not supported with TorchFT."
+                )
+
     engine: FaultTolerantTrainingEngine
 
     def __init__(self, config: Config):

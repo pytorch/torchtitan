@@ -22,6 +22,7 @@ from torchtitan.config.transform import LoRATransform
 from torchtitan.distributed import DistributedTopology, ParallelismContext
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.feed_forward import DenseFeedForward
+from torchtitan.models.common.moe import ExpertBalanceMetrics
 from torchtitan.models.llama3 import build_model_config
 from torchtitan.models.muse_glimmer import (
     build_model_config as build_muse_glimmer_config,
@@ -214,6 +215,20 @@ def test_ft_rejects_accelerator_graphed_fsdp_gradient_accumulation(monkeypatch) 
         match="does not support accelerator-graphed FSDP gradient accumulation",
     ):
         ft.FaultTolerantTrainer(config)
+
+
+def test_ft_rejects_expert_balance_metrics() -> None:
+    parallelism = ParallelismConfig()
+    with pytest.raises(ValueError, match="not supported with TorchFT"):
+        ft.FaultTolerantTrainer.Config(
+            model=build_model_config(
+                "debugmodel", seq_len=2048, attn_backend="flex", parallelism=parallelism
+            ),
+            tokenizer=None,
+            loss=CrossEntropyLoss.Config(),
+            parallelism=parallelism,
+            expert_balance_metrics=ExpertBalanceMetrics.Config(),
+        )
 
 
 def test_ft_training_engine_rejects_optimizer_accelerator_graph() -> None:

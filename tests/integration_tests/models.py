@@ -30,7 +30,7 @@ from torchtitan.models.common.attention.cp_attention import (
     AllGatherKVSlidingWindowFlexInnerAttention,
 )
 from torchtitan.models.common.attention.cp_mla import AllGatherKVMLAFlexAttention
-from torchtitan.models.common.moe import MoE
+from torchtitan.models.common.moe import ExpertBalanceMetrics, MoE
 from torchtitan.trainer import Trainer
 from torchtitan_recipes.tests import _set_spmd_typechecking
 from torchtitan_recipes.tests.models.deepseek_v3 import (
@@ -150,6 +150,7 @@ def deepseek_v3_debugmodel_mtp_tp2_cp2() -> Trainer.Config:
         )
     )
     config.parallelism.tensor_parallel_degree = 2
+    config.expert_balance_metrics = ExpertBalanceMetrics.Config()
     return config
 
 

@@ -15,6 +15,7 @@ from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.validation import validate_model_training_config
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
+from torchtitan.models.common.moe import ExpertBalanceMetrics
 from torchtitan.models.common.moe.token_dispatcher import HybridEPTokenDispatcher
 from torchtitan.observability.sdc_replayer import SDCReplayer
 from torchtitan.training_engine import TrainingEngine
@@ -340,6 +341,16 @@ def test_spmd_typechecking_rejects_pipeline_parallelism() -> None:
             training=TrainingConfig(disable_accelerator_graphs=True),
             parallelism=ParallelismConfig(pipeline_parallel_degree=2),
         )
+
+
+def test_expert_balance_metrics_reject_pipeline_parallelism() -> None:
+    config = deepseek_v3_debugmodel()
+    config.expert_balance_metrics = ExpertBalanceMetrics.Config()
+    config.__post_init__()
+
+    config.parallelism.pipeline_parallel_degree = 2
+    with pytest.raises(ValueError, match="expert_balance_metrics"):
+        config.__post_init__()
 
 
 def test_varlen_accelerator_graphs_require_document_bound() -> None:

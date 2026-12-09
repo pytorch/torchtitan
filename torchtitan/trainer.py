@@ -34,6 +34,7 @@ from torchtitan.config.validation import validate_model_training_config
 from torchtitan.distributed import utils as dist_utils
 from torchtitan.models.base.model import BaseModel
 from torchtitan.models.common.aux_loss import collect_aux_loss_metrics
+from torchtitan.models.common.moe import ExpertBalanceMetrics
 from torchtitan.models.common.multimodal import MultimodalModel
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.metrics import ensure_pp_loss_visible, MetricsProcessor
@@ -81,6 +82,9 @@ class Trainer(Configurable):
         the dataloader, like the tokenizer. None: no image or video inputs."""
         dataloader: BaseDataLoader.Config = field(default_factory=BaseDataLoader.Config)
         validator: Validator.Config | None = None
+        expert_balance_metrics: ExpertBalanceMetrics.Config | None = None
+        """Log how evenly each MoE layer loads its experts, see
+        ``torchtitan/observability/METRICS.md``. None: not logged."""
         dump_folder: str = "./outputs"
 
         create_seed_checkpoint: bool = False
@@ -100,6 +104,17 @@ class Trainer(Configurable):
             if self.debug.batch_invariant:
                 raise ValueError(
                     "Batch-invariant mode is not needed in supervised learning."
+                )
+            # TODO: support pipeline parallelism. A rank holds the counts of its
+            # own stages only, so the rank that exports metrics would miss the
+            # layers of the other stages.
+            if (
+                self.expert_balance_metrics is not None
+                and self.parallelism.pipeline_parallel_degree > 1
+            ):
+                raise ValueError(
+                    "expert_balance_metrics is not supported with pipeline "
+                    "parallelism."
                 )
 
             if self.model is not None:
@@ -146,6 +161,7 @@ class Trainer(Configurable):
     vision_processor: VisionProcessor | None
     dataloader: BaseDataLoader
     validator: BaseValidator
+    expert_balance_metrics: ExpertBalanceMetrics | None = None
     metrics_processor: MetricsProcessor
     gradient_accumulation_steps: int
     num_pp_microbatches: int
@@ -247,6 +263,26 @@ class Trainer(Configurable):
             # so the outer entrypoint has no object through which to close it.
             engine.close()
             raise
+
+        if config.expert_balance_metrics is not None:
+            try:
+                self.expert_balance_metrics = config.expert_balance_metrics.build(
+                    model_parts=engine.model_parts,
+                    optimizers=engine.optim.optimizers,
+                    parallelism_context=parallelism_context,
+                )
+            except Exception:
+                # Same as above; the model may have no MoE layer.  A close that
+                # fails must neither replace that error nor leave the rest open.
+                for resource in (self.dataloader, engine, self.metrics_processor):
+                    try:
+                        resource.close()
+                    except Exception:
+                        logger.exception(
+                            "%s.close() failed during error cleanup",
+                            type(resource).__name__,
+                        )
+                raise
 
         if parallelism_context.pp_enabled:
             ensure_pp_loss_visible(
@@ -418,6 +454,13 @@ class Trainer(Configurable):
         # Capture the learning rates used by this optimizer update before the
         # scheduler advances in engine.optim_step().
         lr_metrics = engine.optim.lr_schedulers.get_metrics() if should_log else {}
+        # Likewise the expert loads, before the optimizer step hooks zero the
+        # counts in engine.optim_step().
+        expert_balance_metrics = (
+            self.expert_balance_metrics.collect()
+            if should_log and self.expert_balance_metrics is not None
+            else {}
+        )
         grad_norm = engine.optim_step()
         self._local_num_flops_since_last_log += forward_backward_result.num_flops
 
@@ -494,6 +537,7 @@ class Trainer(Configurable):
             "n_tokens_seen": global_ntokens_seen,
             **lr_metrics,
             **collect_aux_loss_metrics(parallelism_context),
+            **expert_balance_metrics,
             **loss_metrics,
         }
         self.metrics_processor.log_async(
