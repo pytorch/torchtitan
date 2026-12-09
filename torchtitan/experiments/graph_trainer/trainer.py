@@ -34,6 +34,8 @@ from torchtitan.experiments.graph_trainer.paged_stash_memory_policy import (
 )
 from torchtitan.experiments.graph_trainer.passes import resolve_registered_graph_passes
 from torchtitan.models.base import BaseModel
+from torchtitan.models.common.decoder_sharding import vocab_sharded_on_cp
+from torchtitan.models.common.embedding import VocabParallelEmbedding
 from torchtitan.models.common.linear import Linear
 from torchtitan.observability import structured_logger as sl
 from torchtitan.trainer import Trainer
@@ -458,6 +460,19 @@ class GraphTrainer(Trainer):
                     "GraphTrainer traces the backward, which cannot add a WGRAD "
                     "into weight.grad in place. Set inplace_wgrad_accum=False on "
                     f"{enabled}."
+                )
+            # SimpleFSDP reduces every parameter over DP x CP, which is wrong
+            # for a vocab sharded over CP.
+            vocab_on_cp = [
+                fqn
+                for config_type in (VocabParallelEmbedding.Config, Linear.Config)
+                for fqn, module_config, _, _ in self.model.traverse(config_type)
+                if vocab_sharded_on_cp(module_config.sharding_config)
+            ]
+            if vocab_on_cp:
+                raise ValueError(
+                    "GraphTrainer does not support CP vocab parallelism "
+                    f"(set on {vocab_on_cp})."
                 )
 
     engine_cls = GraphTrainingEngine
