@@ -201,21 +201,18 @@ class VLLMEngine(GenerationEngine):
 
             "auto"   the model dtype (bf16); attention runs the trainer's kernel
             "fp8"    e4m3 with scale 1; the query is quantized to e4m3 too, and attention
-                     runs FA4's fp8 forward (varlen attention on the SM100 family only;
-                     vLLM's flex backend refuses fp8)
+                     runs FA4's fp8 forward (SM100 family only)
 
         fp8 vs auto:
 
             KV cache full, or long unique contexts   fp8: 2x tokens fit, decode reads half the bytes
             many requests sharing long prompts       auto: fp8 decode can be slower
                                                      (see `paged_varlen_attention_out`)
-            trainer-vs-generator logprob gap         fp8: ~3.2x auto's k3 KL (Qwen3.8-27B, 27K-78K
-                                                     contexts), ~16x (Qwen3.5-0.8B, short sequences)
+            trainer-vs-generator logprob gap         fp8: ~1.9x auto's mean abs diff, ~3.2x its k3 KL
             a hybrid model's KV block                fp8: ~2x the tokens per block (Qwen3.8-27B:
                                                      896 -> 1,664), so prefix-cache hits are coarser
 
-        The logprob-gap ratio depends on the model and workload (27B: offline rescoring at
-        temperature 1; 0.8B: on-policy RL at temperature 0.8). A run's step-1
+        Ratios from an offline rescoring (Qwen3.8-27B, temperature 1). A run's step-1
         `bit_wise/logprob_diff/mean` gives its own fp8 floor.
         """
 
