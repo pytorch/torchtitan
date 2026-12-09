@@ -73,8 +73,32 @@ from torchtitan.rl.generator.types import (
     RequestMetricsInputs,
     RequestSampling,
 )
+from torchtitan.tools.utils import get_cuda_flash_attention_impl
 
 logger = logging.getLogger(__name__)
+
+
+def _kv_page_size(*, batch_invariant: bool) -> int:
+    """KV page size in tokens, as vLLM's ``_FlashAttentionPageSize`` picks it.
+
+        FA4 on SM100/SM103:  128, or 1 if batch-invariant
+        otherwise:           1 (SGLang's default for this backend)
+
+    On SM100/SM103, FA4 decodes one token per sequence on its SwapAB kernel only when
+    a page is a multiple of 128 tokens; on 1-token pages decode runs FA4's general
+    forward kernel. Example: Qwen3.5-9B on GB300 at ~45K-token contexts, decode time
+    per token 17.4 ms on 1-token pages vs 12.7 ms on 128-token pages.
+    Batch-invariant runs keep 1-token pages: SwapAB reads 256 keys per tile and prefill
+    reads 128, so decode would not match prefill bitwise.
+    """
+    if (
+        not batch_invariant
+        and get_cuda_flash_attention_impl() == "FA4"
+        and torch.cuda.get_device_capability()[0] == 10
+    ):
+        return 128
+    return 1
+
 
 # ServerArgs fields that SGLangEngine sets itself or does not support, so
 # extra_server_args cannot set them. Every key that names CUDA graphs is also
@@ -418,6 +442,7 @@ class SGLangEngine(GenerationEngine):
         mooncake_master_address: str | None,
     ) -> ServerArgs:
         """Build SGLang's ``ServerArgs`` (see ``GenerationEngine`` for the arguments)."""
+        page_size = _kv_page_size(batch_invariant=debug.batch_invariant)
         server_kwargs: dict[str, Any] = dict(
             # Locates the checkpoint's generation config; the model config comes from
             # the TorchTitan config parser and the weights from the wrapper.
@@ -441,11 +466,7 @@ class SGLangEngine(GenerationEngine):
             max_running_requests=max_num_seqs * parallelism.data_parallel_degree,
             context_length=model.max_context_length + CONTEXT_LENGTH_MARGIN,
             attention_backend=TORCHTITAN_VARLEN_ATTENTION_BACKEND,
-            # SGLang's default for this backend (its 128-token pages are for its own
-            # FA4 backend). 128-token pages would put batch-invariant decode on FA4's
-            # SwapAB kernel, which does not match prefill bitwise (see vLLM's
-            # _FlashAttentionPageSize).
-            page_size=1,
+            page_size=page_size,
             # Smaller `priority` runs first and is preempted last; EngineRequest.group_id
             # (-1 for all validation) puts older groups first (see its docstring).
             # SGLang breaks ties by when a request entered its waiting queue, and
@@ -457,12 +478,13 @@ class SGLangEngine(GenerationEngine):
             # unreferenced KV first, and referenced KV only when nothing else is left.
             enable_session_radix_cache=True,
             # Linear attention (GDN, KDA) models: while decoding, SGLang's extra_buffer
-            # prefix cache snapshots each request's state every 64 tokens. A session's
+            # prefix cache snapshots each request's state every 64 tokens (128 on
+            # 128-token pages: SGLang needs a multiple of the page size). A session's
             # next turn resumes from the previous turn's last snapshot, so it
-            # recomputes at most the previous turn's last 63 tokens (up to 255 with
-            # SGLang's default of 256). KDA needs a multiple of 64: its decode
+            # recomputes at most the previous turn's last 63 (127) tokens (up to 255
+            # with SGLang's default of 256). KDA needs a multiple of 64: its decode
             # snapshots assume an empty replay state.
-            mamba_track_interval=64,
+            mamba_track_interval=max(64, page_size),
             disable_cuda_graph=self.config.cuda_graph == "none",
             # The wrapper loads its weights when SGLang builds it.
             skip_server_warmup=True,
