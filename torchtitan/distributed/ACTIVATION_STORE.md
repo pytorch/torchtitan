@@ -1,18 +1,21 @@
-# Activation offloading
+# Activation store
 
-Activation offloading lowers peak memory by copying activations from GPU HBM
-to CPU DRAM during forward and back during backward. This doc covers how
-TorchTitan implements it (`activation_offload.py`), how it composes with remat
+`ActivationStore` (`activation_store.py`) keeps the activations remat retains
+for backward: on GPU or CPU, in their dtype or quantized. Activation
+offloading lowers peak memory by copying activations from GPU HBM to CPU DRAM
+during forward and back during backward; quantizing them to FP8 halves their
+bytes. This doc
+covers how TorchTitan implements both, how they compose with remat
 ([ACTIVATION_REMAT.md](ACTIVATION_REMAT.md)), FSDP2, pipeline parallelism and
-CUDA graphs, and what it costs.
+CUDA graphs, and what they cost.
 
 ## What is offloaded
 
-The offloader works on **saved tensors**, the tensors autograd keeps from
+The store works on **saved tensors**, the tensors autograd keeps from
 forward for backward, through saved-tensor hooks: `pack` runs when a tensor is
 saved, `unpack` when backward reads it.
 
-Offloading always runs under remat. The offloader installs
+Offloading always runs under remat. The store installs
 `torch_remat.saved_tensors_hooks` around each transformer block's remat
 checkpoint, so it sees only what remat keeps (anything remat recomputes is
 never packed), and for each tensor why it is kept (`SavedTensorInfo.kind`) and
@@ -39,8 +42,9 @@ no region retains (`recompute_needs_tensor`) stay on GPU; the first-forward
 summary lists them as "outside any region", and a large amount there points
 at a missing region.
 
-When the policy offloads anything, `ActivationRematConfig.apply` checkpoints
-the blocks and installs an `ActivationOffloader` on the model part; its
+When the policy offloads or quantizes anything
+([Quantized storage](#quantized-storage)), `ActivationRematConfig.apply` checkpoints
+the blocks and installs an `ActivationStore` on the model part; its
 forward hooks keep it alive, so nothing holds a handle to it. Offloading
 requires CUDA: `apply` raises on other accelerators. Every block `apply`
 checkpoints is offloaded according to its policy; no block is special-cased.
@@ -81,7 +85,7 @@ recipe.
 blocks of every container the model lists in `_remat_block_container_fqns`
 (e.g. `vision_encoder.layers`, `layers`, `mtp_layers`). It records the full
 FQN of every block (e.g. `vision_encoder.layers.0`), and at the model part's
-first forward the one offloader hooks every recorded block under it; block
+first forward the one store hooks every recorded block under it; block
 overrides name encoder and MTP blocks by that FQN. Groups chain in the order
 blocks run, so an encoder's blocks chain into the decoder blocks that follow:
 its last group is freed at the end of decoder block 0's forward and reloaded
@@ -106,8 +110,64 @@ read reused memory.
 backward (`save_for_backward`) and checks it when backward reads it
 (`saved_tensors`), so a tensor modified in place after it was saved raises
 instead of producing wrong gradients. Autograd skips this check when
-saved-tensor hooks pack the tensor, so the offloader records the version at
+saved-tensor hooks pack the tensor, so the store records the version at
 `pack` and runs the same check at `unpack`.
+
+## Quantized storage
+
+`quantization` stores what its `regions` retain in a quantized format, picked
+by the config's type. The one format so far, `Float8Blockwise128Quantizer`,
+stores `float8_e4m3fn` with one float32 scale per 128 consecutive elements of
+a storage, about half the bytes of bf16. `regions` takes glob patterns like
+`offload_regions`, `block_overrides` can replace it per block, and it is
+independent of where the tensor goes:
+
+| Region matches | Stored |
+|---|---|
+| neither | original dtype, on GPU |
+| `offload_regions` only | original dtype, on CPU |
+| `quantization.regions` only | quantized, on GPU |
+| both | quantized, on CPU: the copy and the pinned buffer are half the size |
+
+```python
+fp8 = Float8Blockwise128Quantizer.Config
+
+# dense: the SwiGLU input
+DefaultActivationRematConfig(quantization=fp8(regions=["feed_forward.w13.*"]))
+
+# MoE: what the feed-forward retains; the preset recomputes the routed experts' w13
+DefaultActivationRematConfig(quantization=fp8(regions=["feed_forward.*"]))
+```
+
+Tensors other than bf16 and fp16 keep their dtype: the fp32 attention
+log-sum-exp (in FP8 it made a Llama 3 run diverge), integer routing data, and
+the MXFP8 inputs `MXFP8Linear` already saves. The first-forward summary lists
+the bytes quantized per region.
+
+Quantized storage changes numerics. A storage is quantized once, at its
+first save, and every later save of it reads that copy. Two rules follow:
+
+1. One storage has one format. If two regions save it, select both or
+   neither, or `pack` raises naming both, in either order. For example,
+   `attention.wo.linear` saves the attention output that
+   `attention.inner_attention` also saves, and MLA's `wkv_b` output is saved
+   whole by `attention.inner_attention.wkv_b.linear` and in part (`v`) by
+   `attention.inner_attention`. So a storage is never kept in both bf16 and
+   FP8.
+2. The whole storage is quantized, even when its first save is only a slice
+   of it. Kimi K3's KDA attention saves `q`, `k` and `v` as slices of one
+   convolution output: the save of `q` quantizes the whole output, and the
+   saves of `k` and `v` read that copy. Bytes that nothing writes are
+   quantized too: non-blocking HybridEP never writes the rows of its output
+   past the routed tokens, so config validation requires its `pad_multiple`
+   times each expert row width to be a multiple of 128, which starts those
+   rows on a block boundary.
+
+`Float8Blockwise128Quantizer` is only verified on NVIDIA GPUs from SM89, and
+raises on other hardware.
+
+TODO: if a consumer reads the FP8 payload directly, such as an FP8 backward
+GEMM that skips dequantizing, the layout has to match that kernel's.
 
 ## How it works
 
@@ -130,7 +190,7 @@ All waits are GPU-side event waits between streams; the CPU never blocks.
 |---|---|---|
 | offload group | `_OffloadGroup` | the storages packed by one call of one transformer block; freed and reloaded together |
 | copy-done event | `group.copy_done_event` | recorded on the offload stream when the block's forward returns; completes after all of the group's D2H copies |
-| reload event | `_OffloadedStorage.reload_event` | recorded on the reload stream after one storage's H2D copy |
+| reload event | `_PackedStorage.reload_event` | recorded on the reload stream after one storage's H2D copy |
 
 **Forward, block `i`:**
 
@@ -171,11 +231,11 @@ finish in time (TODO).
 ## Design choices
 
 **Offload around remat, at remat's granularity.** The nesting that works is
-`offload(remat(block))`: the block's checkpoint runs inside the offloader's
+`offload(remat(block))`: the block's checkpoint runs inside the store's
 saved-tensor hooks, so remat first decides what the block keeps (its inputs,
 and what its save regions retain) and `pack` sees exactly that. Offloading
 attention and MLP apart under block remat reverses it to
-`remat(offload(sub-block))`, and the offloader no longer sees what remat
+`remat(offload(sub-block))`, and the store no longer sees what remat
 keeps. For example, remat packs the block input when the checkpoint is
 entered, before any sub-block's hooks are active, so it would never be
 offloaded.
@@ -189,7 +249,7 @@ need finer remat checkpoints (Megatron does both per submodule).
 Only the loss runs between the last block's forward and its backward, so
 offloading it pays two transfers to free memory for almost no time: its free
 point waits on copies just queued, and its backward waits on its reload. The
-offloader treats it like any other block, since which block runs last
+store treats it like any other block, since which block runs last
 depends on the model (an MTP head, a pipeline stage split). To keep it on
 GPU, give it a block override ("Keeping a block on GPU" in
 [What is offloaded](#what-is-offloaded)).
@@ -243,7 +303,7 @@ would do.)
 
 **Hook order.** `parallelize` applies remat, and with it offloading, before
 `fully_shard`. FSDP2 registers its pre-forward hook with `prepend=True`, so it
-still runs first. The offloader registers its block hooks at the model part's
+still runs first. The store registers its block hooks at the model part's
 first forward, after `fully_shard`, and prepends its block post-forward hook,
 so it still runs before FSDP2's:
 
@@ -293,7 +353,7 @@ after the parameters, and the copy-in stream is idle:
 
 ## Pipeline parallelism
 
-Basic PP needs no changes: each stage is a model part with its own offloader,
+Basic PP needs no changes: each stage is a model part with its own store,
 and groups are per block call, kept alive by each forward's autograd graph,
 so several microbatches can be in flight per stage. The cost is each stage's
 last block (see [The last block](#the-last-block)). Offloading it needs the
@@ -314,7 +374,7 @@ the reload would let PyTorch's caching host allocator recycle it, except
 under CUDA graphs, which TorchTitan uses for the whole step by default: the
 allocator never reuses a block allocated during capture, so every captured
 microbatch would hold fresh pinned memory for the life of the process. Each
-offloader keeps its own pool (`_PinnedBufferPool`):
+store keeps its own pool (`_PinnedBufferPool`):
 
 1. An offload takes a free buffer of the storage's size rounded up to a power
    of two, or allocates one. The caching host allocator rounds to that size
@@ -329,7 +389,7 @@ offloader keeps its own pool (`_PinnedBufferPool`):
 once: one microbatch's worth per rank with gradient accumulation, times the
 microbatches in flight under PP, times the rounding (none for power-of-two
 sizes, e.g. a bf16 32K x 8192 block input is 512 MiB; under 2x in general).
-Buffers live as long as the offloader.
+Buffers live as long as the store.
 
 **Capture.** The hooks run once, during capture, and the copies, free points
 and reload triggers replay unchanged (static shapes). Every cross-stream
@@ -364,5 +424,6 @@ only with CUDA graphs points here. Not enforced yet (TODO in
   autograd saves, so offload cannot reach them (28.95 GiB per rank at Muse
   Spark 816B). The region's output and routing metadata are ordinary saves
   and are offloaded.
-- **GraphTrainer** rejects a remat policy that offloads: the eager hooks do
-  not run in a traced step, which has its own CPU-offload graph pass.
+- **GraphTrainer** rejects a remat policy that offloads or quantizes: the
+  eager hooks do not run in a traced step, which has its own CPU-offload graph
+  pass.
