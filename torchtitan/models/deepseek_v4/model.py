@@ -163,6 +163,7 @@ class DeepSeekV4Model(MTPDecoder):
                     "indexer_teacher",
                     "sparse_indexer_scores",
                     "indexer_loss",
+                    "moe_router_topk",
                 ]
             )
         )

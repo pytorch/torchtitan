@@ -281,11 +281,19 @@ which regions are saved or recomputed.
 ## Forward side effects
 
 State accumulated for logging or optimizer-step updates must advance only on
-the original forward. The always-retained MoE `routing_decision` region owns
-expert selection and quantile-histogram observation, while token-count
-accumulation explicitly ignores checkpoint replay. Both reuse the routing map
-built for dispatch and auxiliary loss. Kimi K2.7 QK-clipping statistics also
-ignore replay. Auxiliary-loss accumulation uses an always-retained region.
+the original forward:
+
+- **MoE expert selection (`routing_decision`)**:
+  - `moe_router_topk` off: retained, so replay reuses the original expert IDs.
+  - `moe_router_topk` on: replay recomputes expert selection. This matches the
+    original forward only when the recomputed router input and gate GEMM are
+    bitwise equal (`test_router_grads_match_without_remat_with_topk_region`).
+- **MoE token counts and quantile histogram**: both run in eager outside the
+  compiled region and skip replay via `remat.is_recomputing()`. Token counts
+  come from `_score_and_select_experts`. The quantile histogram derives its
+  Top-(k+1) cutoff from `scores_TE` and the dispatch routing map.
+- **Kimi K2.7 QK-clipping statistics**: explicitly ignore replay.
+- **Auxiliary-loss accumulation**: wrapped in an always-retained region.
 
 The currently supported transformer blocks do not advance RNG state
 inside their forwards, so they do not require a `RecomputeStateHook`. Any future
@@ -338,5 +346,5 @@ ActivationRematConfig(
 Without EP there is no communication to save, so the local expert ordering
 and the score-weighted scatter-add are ordinary operations. Operations outside
 these regions, including token-shard zero-fill and branch addition, are
-recomputed. Routing decisions are retained separately to keep expert selection
-identical during replay.
+recomputed. Expert selection is retained when `moe_router_topk` is off and
+recomputed during replay when it is on (see [Forward side effects](#forward-side-effects)).
