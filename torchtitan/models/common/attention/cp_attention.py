@@ -11,8 +11,7 @@ Tensor suffixes: ``T`` tokens, ``H`` heads, ``K`` qk head dim, ``V`` v head dim.
 
 from abc import ABC, abstractmethod
 from bisect import bisect_left
-from collections.abc import Callable
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from typing import Generic, Literal, TYPE_CHECKING, TypeVar
 from weakref import WeakValueDictionary
 
@@ -279,9 +278,14 @@ class AllGatherKVSlidingWindowFlexInnerAttention(
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AllGatherKVVarlenAttentionMetadata(VarlenAttentionMetadata):
-    """Global document offsets and optional K/V reordering indices."""
+    """Varlen offsets for K/V all-gather CP.
 
-    inverse_permutation: torch.Tensor | None
+    Without a load balancer, the offsets are global. With head-tail, they
+    describe one call over this rank's Q runs (``_head_tail_varlen_metadata``),
+    and ``kv_index`` selects that call's K/V rows from the all-gathered K/V.
+    """
+
+    kv_index: torch.Tensor | None
 
 
 register_dataclass(AllGatherKVVarlenAttentionMetadata)
@@ -341,61 +345,141 @@ def _chunk_varlen_metadata(
     )
 
 
-def _run_varlen_cp_attention(
+def _lookback(metadata: VarlenAttentionMetadata) -> int:
+    """Return how many earlier keys a query may need."""
+    left = metadata.window_size[0]
+    # A query needs at most one document length of earlier keys.
+    return metadata.max_k if left == -1 else min(left, metadata.max_k)
+
+
+def _head_tail_runs(
+    global_tokens: int,
+    cp_size: int,
+    cp_rank: int,
+    *,
+    metadata: VarlenAttentionMetadata,
+) -> tuple[tuple[tuple[int, int], ...], tuple[int, ...]]:
+    """Return this rank's head-tail Q runs and the K/V start of each run.
+
+    The middle rank's head and tail are adjacent and become one run.
+    """
+    runs = cp_query_ranges(global_tokens, cp_size, cp_rank, head_tail=True)
+    if runs[0][1] == runs[1][0]:
+        runs = ((runs[0][0], runs[1][1]),)
+    lookback = _lookback(metadata)
+    return runs, tuple(max(0, start - lookback) for start, _ in runs)
+
+
+def _head_tail_varlen_metadata(
+    metadata: VarlenAttentionMetadata,
+    *,
+    runs: tuple[tuple[int, int], ...],
+    kv_starts: tuple[int, ...],
+) -> tuple[VarlenAttentionMetadata, torch.Tensor]:
+    """Describe one varlen call over all of this rank's Q runs.
+
+    Local Q holds the runs back to back. So does the call's K/V: run ``i``
+    holds global tokens ``[kv_starts[i], end_i)``. Each run has one segment
+    without queries, from its K/V start to its first document with queries,
+    then one segment per document with queries. Every K/V row stays in a
+    segment, so the kernel writes zeros to unused dK/dV rows. Unused segment
+    slots move to the end with zero length, so the segment count is static:
+    ``num_documents + 3 * num_runs - 2``.
+
+    Example: global offsets ``[0, 5, 12, 16]``, Q runs ``[4, 6)`` and
+    ``[10, 12)``, K/V starts ``(0, 0)``. The call's K/V holds global tokens
+    ``[0, 6)`` then ``[0, 12)``::
+
+        cu_seq_q = [0, 0, 1, 2, 2, 2, 4, 4]
+        cu_seq_k = [0, 0, 5, 6, 6, 11, 18, 18]
+
+    Segment ``k 6..11`` is document 0, which has no queries in run 1.
+
+    Also returns a 0/1 mask over ``cu_seq_k``: the entries to shift when the
+    K/V buffer has rows between runs (the boundary before a later run stays,
+    so its segment without queries absorbs those rows).
+    """
+    # TODO: FA4's varlen backward launches CTAs for every K/V row and every
+    # segment slot, and empty CTAs are not free: concatenating the runs'
+    # uncompacted segments is slower than two calls. Drop the compaction once
+    # its backward grid follows real tiles (upstream issue not filed yet).
+    global_cu_seq = metadata.cu_seq_q
+    if spmd.is_type_checking():
+        # Document offsets vary across DP but are shared across CP and TP.
+        spmd.assert_type(
+            global_cu_seq,
+            spmd.R,
+            {MeshAxisName.DP: spmd.V},
+            partition_spec=spmd.PartitionSpec(MeshAxisName.DP),
+        )
+    entries_q, entries_k, keep, shift = [], [], [], []
+    q_offset = k_offset = 0
+    for run, ((q_start, end), kv_start) in enumerate(zip(runs, kv_starts)):
+        # Start of the document that holds the run's first query.
+        doc_start = torch.where(global_cu_seq <= q_start, global_cu_seq, 0).amax()
+        cu_seq_q = global_cu_seq.clamp(min=q_start, max=end) + (q_offset - q_start)
+        cu_seq_k = torch.maximum(global_cu_seq, doc_start.clamp(min=kv_start))
+        cu_seq_k = cu_seq_k.clamp(max=end) + (k_offset - kv_start)
+        q_end, k_end = q_offset + end - q_start, k_offset + end - kv_start
+        # Entries: run start, document starts, run end.
+        for entries, cu_seq, first, last in (
+            (entries_q, cu_seq_q, q_offset, q_end),
+            (entries_k, cu_seq_k, k_offset, k_end),
+        ):
+            entries += [cu_seq.new_full((1,), first), cu_seq[:-1]]
+            entries.append(cu_seq.new_full((1,), last))
+        has_queries = cu_seq_q[1:] > cu_seq_q[:-1]
+        keep += [has_queries.new_ones(1), has_queries, has_queries.new_ones(1)]
+        shift += [cu_seq_k.new_zeros(1)]
+        shift.append(cu_seq_k.new_full(cu_seq_k.shape, int(run > 0)))
+        q_offset, k_offset = q_end, k_end
+    keep_mask = torch.cat(keep)
+    # Each run keeps its two ends and the starts of its documents with
+    # queries. At most one document has queries in two runs.
+    num_entries = global_cu_seq.shape[0] + 3 * len(runs) - 2
+    slot = torch.where(keep_mask, keep_mask.cumsum(0) - 1, num_entries)
+    cu_seq_q, cu_seq_k, tail_k_mask = (
+        torch.cat(entries)
+        .new_full((num_entries + 1,), padding)
+        .scatter_(0, slot, torch.cat(entries))[:num_entries]
+        for entries, padding in (
+            (entries_q, q_offset),
+            (entries_k, k_offset),
+            (shift, int(len(runs) > 1)),
+        )
+    )
+    if spmd.is_type_checking():
+        # cu_seq_q and cu_seq_k have different values across CP ranks.
+        for cu_seq in (cu_seq_q, cu_seq_k):
+            spmd.mutate_type(cu_seq, MeshAxisName.CP, src=spmd.R, dst=spmd.V)
+    local_metadata = VarlenAttentionMetadata(
+        cu_seq_q=cu_seq_q,
+        cu_seq_k=cu_seq_k,
+        max_q=min(metadata.max_q, q_offset),
+        max_k=min(metadata.max_k, k_offset),
+        window_size=metadata.window_size,
+    )
+    return local_metadata, tail_k_mask
+
+
+def _varlen_cp_attention(
     attention: VarlenInnerAttention[_VarlenMetadataT],
     q_THK: torch.Tensor,
+    k_THK: torch.Tensor,
+    v_THV: torch.Tensor,
     *,
     attention_metadata: VarlenAttentionMetadata,
-    query_runs: tuple[tuple[int, int], ...],
-    select_kv: Callable[[int, int], tuple[torch.Tensor, torch.Tensor]],
     **kwargs,
 ) -> torch.Tensor:
-    """Run one varlen call per local Q range.
-
-    Each Q range uses a K/V interval that includes its causal lookback.
-
-    Args:
-        attention: Varlen attention module used for each Q chunk.
-        q_THK: Rank-local Q with shape ``[T, H, K]``.
-        attention_metadata: Global document offsets, length bounds, and window.
-        query_runs: Global ``[q_start, end)`` ranges for equal-sized chunks of
-            ``q_THK``, in local Q order.
-        select_kv: Callback ``(kv_start, end) -> (k, v)`` for each Q range.
-            It reads ``[kv_start, end)`` from full gathered K/V or a compact
-            selected buffer, in global token order. The start includes the
-            needed lookback; the end matches the Q range.
-        **kwargs: Arguments forwarded to the varlen kernel wrapper.
-
-    Returns:
-        Attention outputs joined in local Q order.
-    """
-    left = attention_metadata.window_size[0]
-    # A chunk needs at most one document length of earlier keys.
-    max_document_length = attention_metadata.max_k
-    max_lookback = max_document_length if left == -1 else min(left, max_document_length)
-    outputs = []
-    for q_chunk_THK, (q_start, end) in zip(
-        q_THK.chunk(len(query_runs)), query_runs, strict=True
-    ):
-        kv_start = max(0, q_start - max_lookback)
-        metadata = _chunk_varlen_metadata(
-            attention_metadata,
-            q_start=q_start,
-            end=end,
-            kv_start=kv_start,
-        )
-        k_chunk_THK, v_chunk_THV = select_kv(kv_start, end)
-        outputs.append(
-            VarlenInnerAttention._forward_varlen(
-                attention,
-                q_chunk_THK,
-                k_chunk_THK,
-                v_chunk_THV,
-                attention_metadata=metadata,
-                **kwargs,
-            )
-        )
-    out_THV = outputs[0] if len(outputs) == 1 else torch.cat(outputs)
+    """Run one varlen call over rank-local Q and the selected K/V."""
+    out_THV = VarlenInnerAttention._forward_varlen(
+        attention,
+        q_THK,
+        k_THK,
+        v_THV,
+        attention_metadata=attention_metadata,
+        **kwargs,
+    )
     if kwargs.get("out_transform") is None and spmd.is_type_checking():
         spmd.assert_type(
             out_THV,
@@ -403,6 +487,24 @@ def _run_varlen_cp_attention(
             spmd.get_partition_spec(q_THK),
         )
     return out_THV
+
+
+def _contiguous_shard_metadata(
+    metadata: VarlenAttentionMetadata,
+    *,
+    num_local_tokens: int,
+    cp_group: dist.ProcessGroup,
+) -> tuple[VarlenAttentionMetadata, int, int]:
+    """Return chunk metadata and the K/V ``[start, end)`` of a contiguous Q shard."""
+    cp_size = cp_group.size()
+    ((q_start, end),) = cp_query_ranges(
+        num_local_tokens * cp_size, cp_size, dist.get_rank(cp_group), head_tail=False
+    )
+    kv_start = max(0, q_start - _lookback(metadata))
+    chunk_metadata = _chunk_varlen_metadata(
+        metadata, q_start=q_start, end=end, kv_start=kv_start
+    )
+    return chunk_metadata, kv_start, end
 
 
 class AllGatherKVVarlen(
@@ -422,23 +524,47 @@ class AllGatherKVVarlen(
         *,
         permutation: torch.Tensor | None,
     ) -> AllGatherKVVarlenAttentionMetadata:
-        """Prepare global document offsets and K/V reordering indices."""
+        """Prepare offsets and, for head-tail, the K/V rows of one call."""
         _validate_varlen_cp_metadata(attention_metadata, permutation=permutation)
-        inverse_permutation = None
-        if permutation is not None:
-            seq_len = permutation.shape[1]
-            inverse_permutation = torch.empty_like(permutation[0])
-            inverse_permutation[permutation[0]] = torch.arange(
-                seq_len,
-                device=permutation.device,
-                dtype=permutation.dtype,
+        if permutation is None:
+            return AllGatherKVVarlenAttentionMetadata(
+                **{
+                    field.name: getattr(attention_metadata, field.name)
+                    for field in fields(VarlenAttentionMetadata)
+                },
+                kv_index=None,
             )
+        cp_group = spmd_mesh_group(MeshAxisName.CP)
+        assert cp_group is not None
+        seq_len = permutation.shape[1]
+        runs, kv_starts = _head_tail_runs(
+            seq_len,
+            cp_group.size(),
+            dist.get_rank(cp_group),
+            metadata=attention_metadata,
+        )
+        local_metadata, _ = _head_tail_varlen_metadata(
+            attention_metadata, runs=runs, kv_starts=kv_starts
+        )
+        inverse_permutation = torch.empty_like(permutation[0])
+        inverse_permutation[permutation[0]] = torch.arange(
+            seq_len, device=permutation.device, dtype=permutation.dtype
+        )
+        # Gathered rows are in permuted order; a run may repeat earlier rows.
+        kv_index = inverse_permutation[
+            torch.cat(
+                [
+                    torch.arange(kv_start, end, device=permutation.device)
+                    for kv_start, (_, end) in zip(kv_starts, runs)
+                ]
+            )
+        ]
         return AllGatherKVVarlenAttentionMetadata(
             **{
-                field.name: getattr(attention_metadata, field.name)
+                field.name: getattr(local_metadata, field.name)
                 for field in fields(VarlenAttentionMetadata)
             },
-            inverse_permutation=inverse_permutation,
+            kv_index=kv_index,
         )
 
     def forward(
@@ -460,35 +586,25 @@ class AllGatherKVVarlen(
             (k_THK, v_THV),
             reduce_dtype=self.reduce_dtype,
         )
-        inverse_permutation = attention_metadata.inverse_permutation
-        if inverse_permutation is not None:
+        kv_index = attention_metadata.kv_index
+        if kv_index is None:
+            cp_group = spmd_mesh_group(MeshAxisName.CP)
+            assert cp_group is not None
+            metadata, kv_start, end = _contiguous_shard_metadata(
+                attention_metadata, num_local_tokens=q_THK.shape[0], cp_group=cp_group
+            )
+            k_THK, v_THV = k_THK[kv_start:end], v_THV[kv_start:end]
+        else:
+            metadata = attention_metadata
             gathered_k_THK, gathered_v_THV = k_THK, v_THV
             with spmd.no_typecheck():
-                k_THK = gathered_k_THK.index_select(0, inverse_permutation)
-                v_THV = gathered_v_THV.index_select(0, inverse_permutation)
+                k_THK = gathered_k_THK.index_select(0, kv_index)
+                v_THV = gathered_v_THV.index_select(0, kv_index)
             if spmd.is_type_checking():
                 spmd.assert_type_like(k_THK, gathered_k_THK)
                 spmd.assert_type_like(v_THV, gathered_v_THV)
-        cp_group = spmd_mesh_group(MeshAxisName.CP)
-        assert cp_group is not None
-        rank = dist.get_rank(cp_group)
-        query_runs = cp_query_ranges(
-            q_THK.shape[0] * cp_group.size(),
-            cp_group.size(),
-            rank,
-            head_tail=inverse_permutation is not None,
-        )
-
-        def select_kv(start: int, end: int) -> tuple[torch.Tensor, torch.Tensor]:
-            return k_THK[start:end], v_THV[start:end]
-
-        return _run_varlen_cp_attention(
-            self,
-            q_THK,
-            attention_metadata=attention_metadata,
-            query_runs=query_runs,
-            select_kv=select_kv,
-            **kwargs,
+        return _varlen_cp_attention(
+            self, q_THK, k_THK, v_THV, attention_metadata=metadata, **kwargs
         )
 
 
@@ -532,7 +648,13 @@ class AllGatherKVSlidingWindowVarlenInnerAttention(
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _SelectiveGatherVarlenMetadata(VarlenAttentionMetadata):
-    head_tail: bool
+    """Global offsets, or with head-tail the offsets of one local call.
+
+    With head-tail, ``cu_seq_k`` assumes run 1's K/V directly follows run 0's;
+    ``tail_k_mask`` is 1 on the entries the selective-gather layout shifts.
+    """
+
+    tail_k_mask: torch.Tensor | None
 
 
 register_dataclass(_SelectiveGatherVarlenMetadata)
@@ -690,13 +812,25 @@ class SelectiveGatherKVSlidingWindowVarlenInnerAttention(
         _validate_varlen_cp_metadata(attention_metadata, permutation=permutation)
         if attention_metadata.window_size[0] < 0:
             raise ValueError("Selective gather requires a sliding window.")
+        metadata, tail_k_mask = attention_metadata, None
+        if permutation is not None:
+            cp_group = spmd_mesh_group(MeshAxisName.CP)
+            assert cp_group is not None
+            runs, kv_starts = _head_tail_runs(
+                permutation.shape[1],
+                cp_group.size(),
+                dist.get_rank(cp_group),
+                metadata=attention_metadata,
+            )
+            metadata, tail_k_mask = _head_tail_varlen_metadata(
+                attention_metadata, runs=runs, kv_starts=kv_starts
+            )
         return _SelectiveGatherVarlenMetadata(
-            cu_seq_q=attention_metadata.cu_seq_q,
-            cu_seq_k=attention_metadata.cu_seq_k,
-            max_q=attention_metadata.max_q,
-            max_k=attention_metadata.max_k,
-            window_size=attention_metadata.window_size,
-            head_tail=permutation is not None,
+            **{
+                field.name: getattr(metadata, field.name)
+                for field in fields(VarlenAttentionMetadata)
+            },
+            tail_k_mask=tail_k_mask,
         )
 
     def forward(
@@ -713,37 +847,67 @@ class SelectiveGatherKVSlidingWindowVarlenInnerAttention(
         cp_group = spmd_mesh_group(MeshAxisName.CP)
         if cp_group is None:
             raise RuntimeError("Selective gather requires a multi-rank CP axis.")
+        tail_k_mask = attention_metadata.tail_k_mask
         exchange = self._get_exchange(
-            k_THK, v_THV, cp_group=cp_group, head_tail=attention_metadata.head_tail
+            k_THK, v_THV, cp_group=cp_group, head_tail=tail_k_mask is not None
         )
         compact_k_THK, compact_v_THV = self._exchange_kv(exchange, k_THK, v_THV)
         assert self._layout is not None
-        rank = cp_group.rank()
-        global_blocks = self._layout[rank]
+        global_blocks = self._layout[dist.get_rank(cp_group)]
         remat.recompute_needs_tensor(compact_k_THK, compact_v_THV)
 
-        def select_kv(kv_start: int, end: int) -> tuple[torch.Tensor, torch.Tensor]:
-            # Each chunk's K/V interval is contiguous in the compact buffer.
-            offset = (
-                bisect_left(global_blocks, kv_start // self.gather_block_size)
-                * self.gather_block_size
-                + kv_start % self.gather_block_size
-            )
-            stop = offset + end - kv_start
-            return compact_k_THK[offset:stop], compact_v_THV[offset:stop]
+        def compact_offset(kv_start: int) -> int:
+            block_size = self.gather_block_size
+            block = bisect_left(global_blocks, kv_start // block_size)
+            return block * block_size + kv_start % block_size
 
-        return _run_varlen_cp_attention(
-            self,
-            q_THK,
-            attention_metadata=attention_metadata,
-            query_runs=cp_query_ranges(
-                k_THK.shape[0] * cp_group.size(),
-                cp_group.size(),
-                rank,
-                head_tail=attention_metadata.head_tail,
-            ),
-            select_kv=select_kv,
-            **kwargs,
+        if tail_k_mask is None:
+            metadata, kv_start, end = _contiguous_shard_metadata(
+                attention_metadata, num_local_tokens=q_THK.shape[0], cp_group=cp_group
+            )
+            offset = compact_offset(kv_start)
+            stop = offset + end - kv_start
+            return _varlen_cp_attention(
+                self,
+                q_THK,
+                compact_k_THK[offset:stop],
+                compact_v_THV[offset:stop],
+                attention_metadata=metadata,
+                **kwargs,
+            )
+
+        # Each run's K/V interval is contiguous in the compact buffer.
+        runs, kv_starts = _head_tail_runs(
+            k_THK.shape[0] * cp_group.size(),
+            cp_group.size(),
+            dist.get_rank(cp_group),
+            metadata=attention_metadata,
+        )
+        intervals = [
+            (compact_offset(kv_start), compact_offset(kv_start) + end - kv_start)
+            for kv_start, (_, end) in zip(kv_starts, runs)
+        ]
+        metadata = attention_metadata
+        if len(intervals) == 2 and intervals[1][0] < intervals[0][1]:
+            # The window reaches back into the head run: copy both runs.
+            k_THK, v_THV = (
+                torch.cat([x[start:stop] for start, stop in intervals])
+                for x in (compact_k_THK, compact_v_THV)
+            )
+        else:
+            start, stop = intervals[0][0], intervals[-1][1]
+            k_THK, v_THV = compact_k_THK[start:stop], compact_v_THV[start:stop]
+            gap = intervals[-1][0] - intervals[0][1]
+            if gap > 0:
+                # Block rounding leaves rows between the runs. Shifting the
+                # tail adds them to the segment without queries before it.
+                metadata = replace(
+                    attention_metadata,
+                    cu_seq_k=attention_metadata.cu_seq_k.add(tail_k_mask, alpha=gap),
+                    max_k=attention_metadata.max_k + gap,
+                )
+        return _varlen_cp_attention(
+            self, q_THK, k_THK, v_THV, attention_metadata=metadata, **kwargs
         )
 
 

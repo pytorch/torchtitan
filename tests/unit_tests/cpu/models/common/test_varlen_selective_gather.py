@@ -22,7 +22,7 @@ from torchtitan.distributed.activation_remat import (
     FullActivationRematConfig,
 )
 from torchtitan.models.base.module import Module
-from torchtitan.models.common.attention import GQAttention, QKVLinear
+from torchtitan.models.common.attention import cp_attention, GQAttention, QKVLinear
 from torchtitan.models.common.attention.cp_attention import (
     SelectiveGatherKVSlidingWindowVarlenInnerAttention,
 )
@@ -42,9 +42,12 @@ def _prepare(config, positions, *, head_tail=True):
     permutation = (
         _HeadTailLoadBalancer(16, 2, "cpu")._generate_indices() if head_tail else None
     )
-    return SelectiveGatherKVSlidingWindowVarlenInnerAttention.prepare_cp_metadata(
-        metadata, permutation=permutation
-    )
+    with mock.patch.object(
+        cp_attention, "spmd_mesh_group", return_value=mock.Mock(size=lambda: 2)
+    ), mock.patch.object(cp_attention.dist, "get_rank", return_value=0):
+        return SelectiveGatherKVSlidingWindowVarlenInnerAttention.prepare_cp_metadata(
+            metadata, permutation=permutation
+        )
 
 
 def test_selective_varlen_rejects_full_causal_metadata() -> None:

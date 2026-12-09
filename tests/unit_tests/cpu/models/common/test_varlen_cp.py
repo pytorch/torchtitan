@@ -6,7 +6,9 @@
 
 """Tests for K/V all-gather varlen context parallelism."""
 
+from bisect import bisect_right
 from dataclasses import replace
+from itertools import product
 from types import SimpleNamespace
 from typing import NamedTuple
 from unittest import mock
@@ -31,6 +33,7 @@ from torchtitan.models.common.attention.cp_attention import (
     AllGatherKVSlidingWindowVarlenInnerAttention,
     AllGatherKVVarlen,
     AllGatherKVVarlenInnerAttention,
+    SelectiveGatherKVSlidingWindowVarlenInnerAttention,
 )
 
 
@@ -42,24 +45,107 @@ def _metadata(offsets: list[int]) -> VarlenAttentionMetadata:
     )
 
 
+def _attended_tokens(
+    metadata: VarlenAttentionMetadata,
+    q_tokens: list[int],
+    k_tokens: list[int],
+) -> list[list[int]]:
+    """Return the global K tokens each local query attends in one varlen call."""
+    left = metadata.window_size[0]
+    cu_seq_q, cu_seq_k = metadata.cu_seq_q.tolist(), metadata.cu_seq_k.tolist()
+    attended = [[] for _ in q_tokens]
+    for q_start, q_end, k_start, k_end in zip(
+        cu_seq_q[:-1], cu_seq_q[1:], cu_seq_k[:-1], cu_seq_k[1:]
+    ):
+        for row in range(q_start, q_end):
+            # Varlen aligns the last query of a segment with its last key.
+            last = k_end - (q_end - row)
+            first = k_start if left == -1 else max(k_start, last - left)
+            attended[row] = k_tokens[first : last + 1]
+    return attended
+
+
 class TestAllGatherKVVarlenPreparation(TestCase):
-    def test_restores_head_tail_order(self) -> None:
-        permutation = _HeadTailLoadBalancer(
-            8, 2, torch.device("cpu")
-        )._generate_indices()
-        metadata = AllGatherKVVarlen.prepare_cp_metadata(
-            _metadata([0, 3, 7, 8]), permutation=permutation
-        )
-        reordered = torch.arange(8).index_select(0, permutation[0])
-        self.assertEqual(
-            reordered.index_select(0, metadata.inverse_permutation), torch.arange(8)
-        )
+    def test_head_tail_metadata_runs_one_compact_call(self) -> None:
+        seq_len = 16
+        for cp_size, offsets, window in product(
+            (2, 4),
+            ([0, 3, 10, 16], [0, 3, 13, 16], [0, 16, 16, 16]),
+            ((-1, 0), (2, 0)),
+        ):
+            global_metadata = replace(_metadata(offsets), window_size=window)
+            permutation = _HeadTailLoadBalancer(
+                seq_len, cp_size, torch.device("cpu")
+            )._generate_indices()
+            local_tokens = seq_len // cp_size
+            for rank in range(cp_size):
+                with self.subTest(
+                    cp_size=cp_size, offsets=offsets, window=window, rank=rank
+                ), mock.patch.object(
+                    cp_attention,
+                    "spmd_mesh_group",
+                    return_value=SimpleNamespace(size=lambda: cp_size),
+                ), mock.patch.object(
+                    cp_attention.dist, "get_rank", return_value=rank
+                ):
+                    metadata = AllGatherKVVarlen.prepare_cp_metadata(
+                        global_metadata, permutation=permutation
+                    )
+                    q_tokens = permutation[
+                        0, rank * local_tokens : (rank + 1) * local_tokens
+                    ].tolist()
+                    k_tokens = permutation[0, metadata.kv_index].tolist()
+                    # The last rank's head and tail are adjacent: one Q run.
+                    num_runs = 1 if rank == cp_size - 1 else 2
+                    num_entries = len(offsets) + 3 * num_runs - 2
+                    for cu_seq, num_rows in (
+                        (metadata.cu_seq_q, local_tokens),
+                        (metadata.cu_seq_k, len(k_tokens)),
+                    ):
+                        # Static size, and every row is in exactly one segment.
+                        self.assertEqual(cu_seq.shape, (num_entries,))
+                        self.assertEqual(cu_seq[0], 0)
+                        self.assertEqual(cu_seq[-1], num_rows)
+                        self.assertTrue((cu_seq.diff() >= 0).all())
+                    expected = [
+                        [
+                            k
+                            for k in range(token + 1)
+                            if bisect_right(offsets, k) == bisect_right(offsets, token)
+                            and (window[0] == -1 or token - k <= window[0])
+                        ]
+                        for token in q_tokens
+                    ]
+                    self.assertEqual(
+                        _attended_tokens(metadata, q_tokens, k_tokens), expected
+                    )
+                    if window == (-1, 0):
+                        continue
+                    sg_metadata = (
+                        SelectiveGatherKVSlidingWindowVarlenInnerAttention
+                    ).prepare_cp_metadata(global_metadata, permutation=permutation)
+                    self.assertEqual(sg_metadata.cu_seq_k, metadata.cu_seq_k)
+                    tail_k_mask = sg_metadata.tail_k_mask
+                    assert tail_k_mask is not None
+                    # Rows between the runs join the tail's first segment.
+                    gap = 3
+                    head_rows = int(metadata.cu_seq_k[tail_k_mask == 0].max())
+                    gapped_metadata = replace(
+                        sg_metadata, cu_seq_k=sg_metadata.cu_seq_k + gap * tail_k_mask
+                    )
+                    gapped_k_tokens = (
+                        k_tokens[:head_rows] + [-1] * gap + k_tokens[head_rows:]
+                    )
+                    self.assertEqual(
+                        _attended_tokens(gapped_metadata, q_tokens, gapped_k_tokens),
+                        expected,
+                    )
 
     def test_builds_chunk_metadata(self) -> None:
         metadata = AllGatherKVVarlen.prepare_cp_metadata(
             _metadata([0, 3, 7, 8]), permutation=None
         )
-        self.assertIsNone(metadata.inverse_permutation)
+        self.assertIsNone(metadata.kv_index)
         for kv_start, expected_k in ((0, [0, 3, 6, 6]), (2, [0, 1, 4, 4])):
             with self.subTest(kv_start=kv_start):
                 chunk = cp_attention._chunk_varlen_metadata(
@@ -135,12 +221,17 @@ class TestVarlenMetadataCudaGraphInputs(TestCase):
                         if head_tail
                         else None
                     )
-                    captured_metadata = AllGatherKVVarlen.prepare_cp_metadata(
-                        captured_metadata, permutation=permutation
-                    )
-                    rebuilt_metadata = AllGatherKVVarlen.prepare_cp_metadata(
-                        rebuilt_metadata, permutation=permutation
-                    )
+                    with mock.patch.object(
+                        cp_attention,
+                        "spmd_mesh_group",
+                        return_value=SimpleNamespace(size=lambda: 2),
+                    ), mock.patch.object(cp_attention.dist, "get_rank", return_value=0):
+                        captured_metadata = AllGatherKVVarlen.prepare_cp_metadata(
+                            captured_metadata, permutation=permutation
+                        )
+                        rebuilt_metadata = AllGatherKVVarlen.prepare_cp_metadata(
+                            rebuilt_metadata, permutation=permutation
+                        )
                 spec = AcceleratorGraphInputSpec({"metadata": captured_metadata})
                 captured = spec.flatten({"metadata": captured_metadata})
                 rebuilt = spec.flatten({"metadata": rebuilt_metadata})
@@ -162,7 +253,7 @@ class _ForwardCase(NamedTuple):
 
 
 class TestKVAllGatherVarlenInnerAttention(TestCase):
-    def test_forward_uses_bounded_shared_kv_views(self) -> None:
+    def test_forward_runs_one_call_on_selected_kv(self) -> None:
         dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=8)
         self.addCleanup(dist.destroy_process_group)
         mesh = init_device_mesh("cpu", (2, 2, 2), mesh_dim_names=("dp", "cp", "tp"))
@@ -171,12 +262,22 @@ class TestKVAllGatherVarlenInnerAttention(TestCase):
             _ForwardCase(head_tail=True, window=(-1, 0), kv_ranges=((0, 2), (2, 8))),
             _ForwardCase(head_tail=True, window=(10, 0), kv_ranges=((0, 2), (2, 8))),
             _ForwardCase(head_tail=True, window=(2, 0), kv_ranges=((0, 2), (4, 8))),
+            # The last rank's head and tail merge into one run.
+            _ForwardCase(head_tail=True, window=(-1, 0), kv_ranges=((0, 6),), rank=1),
             _ForwardCase(head_tail=False, window=(-1, 0), kv_ranges=((0, 8),), rank=1),
             _ForwardCase(head_tail=False, window=(2, 0), kv_ranges=((2, 8),), rank=1),
         )
         with set_current_spmd_mesh(mesh):
             for case in cases:
-                with self.subTest(case=case):
+                with self.subTest(case=case), mock.patch.object(
+                    cp_attention,
+                    "spmd_mesh_group",
+                    return_value=SimpleNamespace(size=lambda: 2),
+                ), mock.patch.object(
+                    cp_attention.dist,
+                    "get_rank",
+                    return_value=case.rank,
+                ):
                     config = (
                         AllGatherKVVarlenInnerAttention.Config()
                         if case.window == (-1, 0)
@@ -203,10 +304,9 @@ class TestKVAllGatherVarlenInnerAttention(TestCase):
                     if permutation is not None:
                         gathered_k_THK = k_THK.index_select(0, permutation[0])
                         gathered_v_THV = v_THV.index_select(0, permutation[0])
-                    chunk_len = q_THK.shape[0] // len(case.kv_ranges)
-                    outputs = [torch.randn(chunk_len, 1, 4) for _ in case.kv_ranges]
+                    output_THV = torch.randn_like(q_THK)
                     spmd.assert_type(
-                        (q_THK, *outputs),
+                        (q_THK, output_THV),
                         spmd.PartitionSpec(("dp", "cp"), "tp", None),
                         spmd.V,
                     )
@@ -224,45 +324,31 @@ class TestKVAllGatherVarlenInnerAttention(TestCase):
                         VarlenInnerAttention,
                         "_forward_varlen",
                         autospec=True,
-                        side_effect=outputs,
-                    ) as inner_forward, mock.patch.object(
-                        cp_attention,
-                        "spmd_mesh_group",
-                        return_value=SimpleNamespace(size=lambda: 2),
-                    ), mock.patch.object(
-                        cp_attention.dist,
-                        "get_rank",
-                        return_value=case.rank,
-                    ):
+                        return_value=output_THV,
+                    ) as inner_forward:
                         actual = attention(
                             q_THK,
                             torch.empty(0),
                             torch.empty(0),
                             attention_metadata=metadata,
                         )
-                    self.assertEqual(actual, torch.cat(outputs))
-                    calls = inner_forward.call_args_list
-                    self.assertEqual(len(calls), len(case.kv_ranges))
-                    for index, (call, (start, end)) in enumerate(
-                        zip(calls, case.kv_ranges)
-                    ):
+                    self.assertEqual(actual, output_THV)
+                    (call,) = inner_forward.call_args_list
+                    q_call, k_call, v_call = call.args[1:4]
+                    self.assertEqual(q_call, q_THK)
+                    for actual_kv, kv in ((k_call, k_THK), (v_call, v_THV)):
                         self.assertEqual(
-                            call.args[1],
-                            q_THK[index * chunk_len : (index + 1) * chunk_len],
+                            actual_kv,
+                            torch.cat([kv[start:end] for start, end in case.kv_ranges]),
                         )
-                        self.assertEqual(call.args[2], k_THK[start:end])
-                        self.assertEqual(call.args[3], v_THV[start:end])
+                    call_metadata = call.kwargs["attention_metadata"]
+                    self.assertEqual(call_metadata.window_size, case.window)
+                    if case.head_tail:
+                        self.assertIs(call_metadata, metadata)
+                    else:
+                        # Without a load balancer, K/V is a view of the gather.
                         self.assertEqual(
-                            call.kwargs["attention_metadata"].window_size, case.window
-                        )
-                        for arg_index in (2, 3):
-                            self.assertEqual(
-                                call.args[arg_index].untyped_storage().data_ptr(),
-                                calls[0].args[arg_index].untyped_storage().data_ptr(),
-                            )
-                    if not case.head_tail:
-                        self.assertEqual(
-                            calls[0].args[2].untyped_storage().data_ptr(),
+                            k_call.untyped_storage().data_ptr(),
                             k_THK.untyped_storage().data_ptr(),
                         )
 

@@ -18,14 +18,12 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     with_comms,
 )
-from torchtitan.distributed.context_parallel import cp_query_ranges
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import (
     cp_attention as attention_module,
     VarlenInnerAttention,
 )
 from torchtitan.models.common.attention.cp_attention import (
-    _run_varlen_cp_attention,
     SelectiveGatherKVSlidingWindowVarlenInnerAttention,
 )
 
@@ -80,6 +78,7 @@ class TestSelectiveGatherVarlenAttention(DTensorTestBase):
         self,
         *,
         device: torch.device,
+        group: dist.ProcessGroup,
         head_tail: bool,
         sliding_window_size: int,
         document_lengths: tuple[int, ...] = (3, 7, 6, 9, 7),
@@ -101,18 +100,19 @@ class TestSelectiveGatherVarlenAttention(DTensorTestBase):
             if head_tail
             else None
         )
-        cp_metadata = (
-            SelectiveGatherKVSlidingWindowVarlenInnerAttention.prepare_cp_metadata(
-                metadata,
-                permutation=permutation,
+        with mock.patch.object(attention_module, "spmd_mesh_group", return_value=group):
+            cp_metadata = (
+                SelectiveGatherKVSlidingWindowVarlenInnerAttention.prepare_cp_metadata(
+                    metadata,
+                    permutation=permutation,
+                )
             )
-        )
         indices = (
             permutation[0]
             if permutation is not None
             else torch.arange(32, device=device)
         )
-        return config.build(), cp_metadata, indices
+        return config.build(), metadata, cp_metadata, indices
 
     @staticmethod
     def _copy_metadata_tensors(
@@ -166,27 +166,25 @@ class TestSelectiveGatherVarlenAttention(DTensorTestBase):
             gathered_v_THV.index_select(0, restore_indices).detach().requires_grad_()
         )
         local_q_THK = q_local_THK.detach().clone().requires_grad_()
-
-        def select_kv(start: int, end: int) -> tuple[torch.Tensor, torch.Tensor]:
-            return global_k_THK[start:end], global_v_THV[start:end]
-
-        output_THV = _run_varlen_cp_attention(
-            attention,
-            local_q_THK,
-            attention_metadata=metadata,
-            query_runs=cp_query_ranges(
-                32, group.size(), group.rank(), head_tail=metadata.head_tail
-            ),
-            select_kv=select_kv,
+        rank_start = dist.get_rank(group) * 8
+        local_indices = permutation[rank_start : rank_start + 8]
+        # Other rows of Q are zero; only the local rows enter the loss.
+        global_q_THK = local_q_THK.new_zeros(32, *local_q_THK.shape[1:]).index_copy(
+            0, local_indices, local_q_THK
         )
+        output_THV = VarlenInnerAttention._forward_varlen(
+            attention,
+            global_q_THK,
+            global_k_THK,
+            global_v_THV,
+            attention_metadata=metadata,
+        ).index_select(0, local_indices)
         (output_THV.float() * output_weight_THV).sum().backward()
         assert local_q_THK.grad is not None
         assert global_k_THK.grad is not None
         assert global_v_THV.grad is not None
         dist.all_reduce(global_k_THK.grad, group=group)
         dist.all_reduce(global_v_THV.grad, group=group)
-        rank_start = dist.get_rank(group) * 8
-        local_indices = permutation[rank_start : rank_start + 8]
         return (
             output_THV,
             local_q_THK.grad,
@@ -199,18 +197,21 @@ class TestSelectiveGatherVarlenAttention(DTensorTestBase):
     ) -> None:
         device = torch.device(self.device_type)
         group = cast(dist.ProcessGroup, dist.new_group(tuple(range(self.world_size))))
-        attention, metadata, permutation = self._prepare(
+        attention, global_metadata, metadata, permutation = self._prepare(
             device=device,
+            group=group,
             head_tail=head_tail,
             sliding_window_size=sliding_window_size,
         )
-        other_attention, _, _ = self._prepare(
+        other_attention, _, _, _ = self._prepare(
             device=device,
+            group=group,
             head_tail=head_tail,
             sliding_window_size=sliding_window_size,
         )
-        _, replay_metadata, _ = self._prepare(
+        _, replay_global_metadata, replay_metadata, _ = self._prepare(
             device=device,
+            group=group,
             document_lengths=(8, 5, 3, 7, 9),
             head_tail=head_tail,
             sliding_window_size=sliding_window_size,
@@ -318,7 +319,7 @@ class TestSelectiveGatherVarlenAttention(DTensorTestBase):
                 side_effect=lambda *args: _poisoned_exchange_kv(attention, *args),
             ):
                 eager_output_THV = run(*eager_inputs)
-            check_reference(eager_inputs, eager_output_THV, metadata)
+            check_reference(eager_inputs, eager_output_THV, global_metadata)
             capture_stream = torch.cuda.Stream()
             capture_stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(capture_stream):
@@ -345,7 +346,7 @@ class TestSelectiveGatherVarlenAttention(DTensorTestBase):
             torch.cuda.synchronize()
 
             self.assertFalse(torch.equal(output_THV, first_output_THV))
-            check_reference(static_inputs, output_THV, replay_metadata)
+            check_reference(static_inputs, output_THV, replay_global_metadata)
         finally:
             del graph
             gc.collect()

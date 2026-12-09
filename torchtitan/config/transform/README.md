@@ -115,10 +115,9 @@ It may change input sharding and preprocessing, but it preserves the selected
 attention algorithm and metadata format.
 
 Graph-safe varlen K/V all-gather supports contiguous and head-tail sharding.
-Set `context_parallel_load_balancer=None` for one varlen call per rank.
-Head-tail uses two calls to balance long causal documents. It also works for
-sliding-only models because it does not need attention metadata. PTRR is not
-supported by these varlen backends.
+Both run one varlen call per rank. Head-tail balances long causal documents.
+It also works for sliding-only models because it does not need attention
+metadata. PTRR is not supported by these varlen backends.
 
 ## Dependency direction
 
