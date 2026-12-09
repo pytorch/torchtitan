@@ -1358,7 +1358,7 @@ class Controller(Configurable):
                     self._rollouter.get_training_sample
                 )
             # A replayed id whose group was scored before the restart skips generation.
-            restored_group = self._rollouter.pop_restored_group(index)
+            restored_group = self._rollouter.get_restored_group(index)
             if restored_group is not None:
                 await group_buffer.add_finalized(restored_group)
                 continue

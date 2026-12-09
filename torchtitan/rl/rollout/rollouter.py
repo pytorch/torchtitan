@@ -165,8 +165,6 @@ class Rollouter(Configurable):
         # bytes object is not tracked by the cyclic GC, while live groups made every full GC
         # slow (see `del group, work` in `Controller._rollout_loop`).
         self._finalized_groups: dict[int, bytes] = {}
-        # Ids of groups loaded from a checkpoint and not yet returned by `pop_restored_group`.
-        self._restored_group_ids: set[int] = set()
 
     def get_training_sample(self) -> tuple[int, object]:
         """Return the next globally identified input from the training loader."""
@@ -183,16 +181,14 @@ class Rollouter(Configurable):
         """Keep a scored group until its id is committed, so a restart doesn't regenerate it."""
         self._finalized_groups[group.group_id] = pickle.dumps(group)
 
-    def pop_restored_group(self, group_id: int) -> RolloutGroup | None:
-        """Return the checkpointed group for a replayed training sample id, if there is one.
+    def get_restored_group(self, group_id: int) -> RolloutGroup | None:
+        """Return the group scored before a restart for a just-yielded training sample id.
 
-        Each restored group is returned at most once; it stays in the checkpoint until its
-        id is committed.
+        The training dataloader yields each id once per run, and a group scored in this run
+        is recorded only after its id was yielded and looked up here.
         """
-        if group_id not in self._restored_group_ids:
-            return None
-        self._restored_group_ids.remove(group_id)
-        return pickle.loads(self._finalized_groups[group_id])
+        group_bytes = self._finalized_groups.get(group_id)
+        return None if group_bytes is None else pickle.loads(group_bytes)
 
     def get_validation_samples(self, steps: int) -> list[object]:
         """Materialize one fresh validation pass, optionally bounded by steps."""
@@ -368,8 +364,9 @@ class Rollouter(Configurable):
             )
         self._training_dataloader.load_state_dict(state_dict["dataloader"])
         self._finalized_groups = dict(state_dict["finalized_groups"])
-        self._restored_group_ids = set(self._finalized_groups)
-        logger.info(f"Restored {len(self._restored_group_ids)} scored rollout groups.")
+        # TODO: Groups still generating at the checkpoint (WAITING/CLAIMED in the work buffer)
+        # are regenerated whole; resuming partial rollouts would avoid redoing long groups.
+        logger.info(f"Restored {len(self._finalized_groups)} scored rollout groups.")
 
 
 def log_failed_rollout(rollout: Rollout) -> None:

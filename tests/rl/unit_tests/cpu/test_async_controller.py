@@ -972,7 +972,7 @@ def test_data_input_loop_admits_restored_groups_without_generation() -> None:
     controller = object.__new__(Controller)
     controller._rollouter = SimpleNamespace(
         get_training_sample=lambda: next(replay),
-        pop_restored_group=lambda group_id: restored.pop(group_id, None),
+        get_restored_group=restored.get,
     )
 
     async def run() -> None:
@@ -1023,7 +1023,6 @@ def test_rollout_loop_records_finished_groups_in_the_rollouter_state() -> None:
     rollouter = Rollouter.__new__(Rollouter)
     rollouter._training_dataloader = SimpleNamespace(state_dict=lambda: {})
     rollouter._finalized_groups = {}
-    rollouter._restored_group_ids = set()
     rollouter.run_group_rollouts = run_group_rollouts
     controller = object.__new__(Controller)
     controller._rollouter = rollouter

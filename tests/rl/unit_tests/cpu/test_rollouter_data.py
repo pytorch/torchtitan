@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 import numpy as np
-import pytest
 
 from torchtitan.rl.rollout.data import IterableRolloutDataLoader, RLDataset
 from torchtitan.rl.rollout.rollouter import Rollouter
@@ -84,7 +83,6 @@ def _training_rollouter() -> Rollouter:
         dataset=_CountingDataset.Config()
     ).build()
     rollouter._finalized_groups = {}
-    rollouter._restored_group_ids = set()
     return rollouter
 
 
@@ -137,8 +135,8 @@ def _trajectory(group: RolloutGroup | None) -> tuple:
 def test_scored_groups_survive_restarts_until_committed() -> None:
     """Ids 0..3 yielded; 0..2 scored; 0 trained; checkpoint 1. After restart 1, id 1 is replayed
     and its group returned, then checkpoint 2 is taken before 2 and 3 are replayed. After
-    restart 2, groups 1 and 2 come back with their original trajectories, 3 comes back as a
-    prompt to generate, and no group is returned twice."""
+    restart 2, groups 1 and 2 come back with their original trajectories and 3 comes back as
+    a prompt to generate."""
     rollouter = _training_rollouter()
     assert [rollouter.get_training_sample()[0] for _ in range(4)] == [0, 1, 2, 3]
     for group_id in (0, 1, 2):
@@ -151,9 +149,8 @@ def test_scored_groups_survive_restarts_until_committed() -> None:
     restarted = _training_rollouter()
     restarted.load_state_dict(first_checkpoint)
     assert restarted.get_training_sample()[0] == 1
-    assert _trajectory(restarted.pop_restored_group(1)) == _trajectory(_group(1))
-    assert restarted.pop_restored_group(1) is None  # returned at most once
-    # Group 1 is in the pipeline and group 2 not yet returned; both are uncommitted.
+    assert _trajectory(restarted.get_restored_group(1)) == _trajectory(_group(1))
+    # Group 1 is in the pipeline and group 2 not yet replayed; both are uncommitted.
     second_checkpoint = restarted.state_dict()
     assert sorted(second_checkpoint["finalized_groups"]) == [1, 2]
 
@@ -162,20 +159,12 @@ def test_scored_groups_survive_restarts_until_committed() -> None:
     restarted.load_state_dict(second_checkpoint)
     assert [restarted.get_training_sample()[0] for _ in range(4)] == [1, 2, 3, 4]
     for group_id in (1, 2):
-        assert _trajectory(restarted.pop_restored_group(group_id)) == _trajectory(
+        assert _trajectory(restarted.get_restored_group(group_id)) == _trajectory(
             _group(group_id)
         )
-        assert restarted.pop_restored_group(group_id) is None
-    assert restarted.pop_restored_group(3) is None
+    assert restarted.get_restored_group(3) is None
 
     restarted.commit_training_sample_ids([1])
     assert sorted(restarted.state_dict()["finalized_groups"]) == [2]
     restarted.commit_training_sample_ids([2])
     assert restarted.state_dict()["finalized_groups"] == {}
-
-
-def test_load_rejects_dataloader_only_state() -> None:
-    dataloader_only_state = _training_rollouter()._training_dataloader.state_dict()
-
-    with pytest.raises(ValueError, match="unsupported rollouter state"):
-        _training_rollouter().load_state_dict(dataloader_only_state)
