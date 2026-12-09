@@ -122,6 +122,7 @@ class Trainer(Configurable):
             debug=config.debug,
             activation_remat=config.activation_remat,
             max_num_documents=max_num_documents,
+            loss=config.loss,
         )
 
         self.engine = TrainingEngine(
@@ -298,11 +299,6 @@ class Trainer(Configurable):
         microbatches = [
             microbatch for group in microbatch_groups for microbatch in group
         ]
-        # The batcher pads every microbatch to the same token count.
-        self._step_num_tokens_per_dp_rank = (
-            len(microbatches)
-            * self.config.training.num_tokens_per_microbatch_per_dp_rank
-        )
         uses_rdma = bool(microbatches) and isinstance(microbatches[0], RDMAMicrobatch)
         if uses_rdma:
             # A wrong column, or a batch read twice or out of order, fails here instead of training.
@@ -335,6 +331,10 @@ class Trainer(Configurable):
             global_routing_token_counts=global_routing_token_counts,
         )
         self._num_flops = result.num_flops
+        # Mean non-padding tokens per DP rank. The batcher's counts are on CPU.
+        self._step_num_tokens_per_dp_rank = (
+            global_routing_token_counts[0].item() / self.dp_size
+        )
         if not engine.pp_has_last_stage:
             return None
         microbatch_metrics: list[dict[str, float]] = []

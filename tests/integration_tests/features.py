@@ -43,6 +43,7 @@ from torchtitan.distributed.context_parallel import HeadTailCPLoadBalancer
 from torchtitan.models.base import BaseModel
 from torchtitan.models.common.attention import (
     FlexInnerAttention,
+    InnerAttention,
     SlidingWindowVarlenInnerAttention,
     VarlenInnerAttention,
 )
@@ -52,6 +53,10 @@ from torchtitan.models.common.attention.cp_attention import (
     AllGatherKVVarlenInnerAttention,
     UlyssesFlexInnerAttention,
     UlyssesVarlenInnerAttention,
+)
+from torchtitan.models.common.decoder_sharding import (
+    cp_vocab_parallel_lm_head_sharding_config,
+    cp_vocab_parallel_token_embedding_sharding_config,
 )
 from torchtitan.models.muse_glimmer import build_model_config
 from torchtitan.observability.metrics import TensorBoardLogger
@@ -570,6 +575,21 @@ def llama3_debugmodel_fsdp2_cp2() -> Trainer.Config:
     )
 
 
+def llama3_debugmodel_fsdp2_cp2_vocab() -> Trainer.Config:
+    """FSDP+CP with the token embedding and lm_head vocab sharded over CP."""
+    config = llama3_debugmodel_fsdp2_cp2()
+    _set_spmd_typechecking(config, typechecking=True)
+    model = config.model
+    model.tok_embeddings = replace(
+        model.tok_embeddings,
+        sharding_config=cp_vocab_parallel_token_embedding_sharding_config(),
+    )
+    model.lm_head = replace(
+        model.lm_head, sharding_config=cp_vocab_parallel_lm_head_sharding_config()
+    )
+    return config
+
+
 def llama3_debugmodel_ddp2_cp2() -> Trainer.Config:
     config = llama3_debugmodel(seq_len=2048, attn_backend="flex")
     _set_spmd_typechecking(config, typechecking=False)
@@ -767,8 +787,20 @@ def llama3_debugmodel_varlen_attn_fsdp4_sac() -> Trainer.Config:
     return config
 
 
-def muse_glimmer_debugmodel_fsdp2_cp2_varlen() -> Trainer.Config:
-    """Muse Glimmer varlen attention under FSDP and context parallelism."""
+def muse_glimmer_debugmodel_fsdp2_cp2_varlen(
+    *,
+    sliding_inner_attention: type[InnerAttention] = (
+        AllGatherKVSlidingWindowVarlenInnerAttention
+    ),
+) -> Trainer.Config:
+    """Muse Glimmer varlen attention under FSDP and context parallelism.
+
+    Args:
+        sliding_inner_attention: CP backend for the sliding-window layers.
+
+    Returns:
+        Training config with all-gather full attention.
+    """
     seq_len = 2048
     config = muse_glimmer_debugmodel(seq_len=seq_len)
     config.parallelism.data_parallel_shard_degree = 2
@@ -789,9 +821,7 @@ def muse_glimmer_debugmodel_fsdp2_cp2_varlen() -> Trainer.Config:
             ContextParallelTransform(
                 inner_attention_map={
                     VarlenInnerAttention: AllGatherKVVarlenInnerAttention,
-                    SlidingWindowVarlenInnerAttention: (
-                        AllGatherKVSlidingWindowVarlenInnerAttention
-                    ),
+                    SlidingWindowVarlenInnerAttention: sliding_inner_attention,
                 }
             )
         ],
@@ -1037,8 +1067,8 @@ def build_features_test_list() -> list[IntegrationTestDefinition]:
             ngpu=8,
         ),
         IntegrationTestDefinition(
-            configs=[llama3_debugmodel_fsdp2_cp2],
-            test_descr="FSDP+CP",
+            configs=[llama3_debugmodel_fsdp2_cp2_vocab],
+            test_descr="FSDP+CP with the vocab sharded over CP",
             test_name="fsdp+cp",
             ngpu=4,
         ),
