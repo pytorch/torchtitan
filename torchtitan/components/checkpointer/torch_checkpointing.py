@@ -533,6 +533,7 @@ class TorchCheckpointingManager(BaseCheckpointManager):
         # Preserve the published and staging directories of this and later steps.
         self._purge_stale_checkpoints(
             saving_step=curr_step,
+            last_step=last_step,
             staging_dir_prefix=(
                 self._manager_config.save.writer_config.temp_dir_prefix
             ),
