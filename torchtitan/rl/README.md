@@ -288,7 +288,7 @@ For background, see [train/inference mismatch in asynchronous RL](https://yichua
 
 ## Generator fault tolerance
 
-By default the first generator failure ends the run. With `generator_fault_tolerance` set, a generator that fails any call from the router leaves routing for good, `GeneratorFaultTolerance` stops it off the training path, and the run fails once fewer than `min_healthy_generators` generators are healthy, meaning in routing:
+By default the first generator failure ends the run. With `generator_fault_tolerance` set, a generator that fails any call from the router leaves routing for good, `GeneratorFaultTolerance` stops it off the training path, and the run fails once fewer than `min_healthy_generators` generators are healthy, meaning in routing and holding the trainer's weights:
 
 ```python
 config.generator_fault_tolerance = GeneratorFaultTolerance.Config(min_healthy_generators=2)

@@ -34,7 +34,7 @@ class GeneratorFaultTolerance(Configurable):
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
         min_healthy_generators: int
-        """Fewest healthy generators (in routing) the run trains with,
+        """Fewest healthy generators (in routing and holding the trainer's weights) the run trains with,
         below `num_generators`. Required, since it trades rollout throughput for staying alive."""
 
         def __post_init__(self) -> None:
@@ -60,11 +60,15 @@ class GeneratorFaultTolerance(Configurable):
     def handle_scan(self, health: list[GeneratorHealth]) -> None:
         """Raise once fewer than the minimum generators are healthy or a stop raised, else stop each newly
         failed generator in a task of its own."""
-        failures = {g.index: g.failure for g in health if g.failure is not None}
-        num_healthy = len(health) - len(failures)
+        unhealthy = [g.generator.index for g in health if not g.healthy]
+        num_healthy = len(health) - len(unhealthy)
         if num_healthy < self._min_healthy_generators:
+            # A joining restart has no failure of its own, so chain from the lowest-numbered failure.
+            failures = {
+                g.generator.index: g.failure for g in health if g.failure is not None
+            }
             raise RuntimeError(
-                f"Generators {sorted(failures)} are unhealthy, leaving {num_healthy} of "
+                f"Generators {sorted(unhealthy)} are unhealthy, leaving {num_healthy} of "
                 f"{len(health)} healthy where {self._min_healthy_generators} are required"
             ) from failures[min(failures)]
         for stop in self._stops.values():
@@ -72,9 +76,9 @@ class GeneratorFaultTolerance(Configurable):
                 if (error := stop.exception()) is not None:
                     raise error
         for g in health:
-            if g.failure is not None and g.index not in self._stops:
-                self._stops[g.index] = asyncio.create_task(
-                    self._stop_generator(g.index)
+            if g.failure is not None and g.generator.index not in self._stops:
+                self._stops[g.generator.index] = asyncio.create_task(
+                    self._stop_generator(g.generator.index)
                 )
 
     async def close(self) -> None:
@@ -94,7 +98,7 @@ class GeneratorFaultTolerance(Configurable):
             logger.exception(f"Stopping generator {index} failed")
             loop = asyncio.get_running_loop()
             deadline = loop.time() + _TURN_GRACE_S
-            while await self._generator_router.has_reservations.call_one(index):
+            while await self._generator_router.has_reservations.call_one(generator):
                 if loop.time() >= deadline:
                     raise RuntimeError(
                         f"Stopping generator {index} failed while a turn still waits on it"

@@ -21,7 +21,9 @@ def _failures(*indices: int) -> list[GeneratorHealth]:
     """The router's scan of three generators, of which those at `indices` failed."""
     return [
         GeneratorHealth(
-            index=index, failure=_ERRORS[index] if index in indices else None
+            generator=GeneratorIncarnation(index=index, incarnation=0),
+            failure=_ERRORS[index] if index in indices else None,
+            joining=False,
         )
         for index in range(3)
     ]
@@ -36,7 +38,7 @@ def _fault_tolerance(
     """Fault tolerance whose reservation queries return `turn_waits` in order and then the last one again."""
     answers = list(turn_waits) if isinstance(turn_waits, tuple) else [turn_waits]
 
-    async def has_reservations(index: int) -> bool:
+    async def has_reservations(generator: GeneratorIncarnation) -> bool:
         return answers.pop(0) if len(answers) > 1 else answers[0]
 
     return GeneratorFaultTolerance.Config(
@@ -69,10 +71,10 @@ def test_a_failed_stop_returns_once_the_reservations_clear_inside_the_grace(
     monkeypatch.setattr(generator_fault_tolerance, "GENERATOR_POLL_INTERVAL_S", 0)
     # Far past the test's own 5s bound, so only the queries can end the stop.
     monkeypatch.setattr(generator_fault_tolerance, "_TURN_GRACE_S", 3600.0)
-    queries: list[int] = []
+    queries: list[GeneratorIncarnation] = []
 
-    async def has_reservations(index: int) -> bool:
-        queries.append(index)
+    async def has_reservations(generator: GeneratorIncarnation) -> bool:
+        queries.append(generator)
         return len(queries) < 3
 
     async def stop_generator(generator: GeneratorIncarnation) -> bool:
@@ -87,7 +89,7 @@ def test_a_failed_stop_returns_once_the_reservations_clear_inside_the_grace(
 
     asyncio.run(asyncio.wait_for(fault_tolerance._stop_generator(1), timeout=5))
 
-    assert queries == [1, 1, 1]
+    assert queries == [GeneratorIncarnation(index=1, incarnation=0)] * 3
 
 
 @pytest.mark.parametrize(

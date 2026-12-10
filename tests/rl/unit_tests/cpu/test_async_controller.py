@@ -981,7 +981,11 @@ async def _train_one_step(*args, **kwargs) -> None:
 def _scan(*failures: BaseException | None) -> list[GeneratorHealth]:
     """The router's scan of one generator per entry of `failures`, failed with it unless it is None."""
     return [
-        GeneratorHealth(index=index, failure=failure)
+        GeneratorHealth(
+            generator=GeneratorIncarnation(index=index, incarnation=0),
+            failure=failure,
+            joining=False,
+        )
         for index, failure in enumerate(failures)
     ]
 
@@ -1695,7 +1699,7 @@ def test_run_with_fault_tolerance_on_a_failed_stop(turn_waits, monkeypatch) -> N
         stop_failed.set()
         raise TimeoutError("stop timed out")
 
-    async def has_reservations(index: int) -> bool:
+    async def has_reservations(generator: GeneratorIncarnation) -> bool:
         return turn_waits
 
     async def lose_generator_0() -> None:
@@ -1775,7 +1779,7 @@ def test_run_with_fault_tolerance_fails_on_a_failed_stop_after_the_last_scan(
         await finish_stop.wait()
         raise TimeoutError("stop timed out")
 
-    async def has_reservations(index: int) -> bool:
+    async def has_reservations(generator: GeneratorIncarnation) -> bool:
         queried.set()
         return True
 
