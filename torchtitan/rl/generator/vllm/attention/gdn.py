@@ -7,7 +7,8 @@
 """vLLM paged-cache adapter for TorchTitan's Gated DeltaNet.
 
 The enclosing Qwen3.5 module owns all parameters. This adapter runs Attention
-Gym's paging-aware convolution and GDN kernels.
+Gym's paging-aware convolution and GDN kernels, including the speculative verify
+kernels (see `VLLMInnerGDN._forward_speculative`).
 
 Batch-invariant execution has two additional requirements:
 
@@ -48,6 +49,7 @@ from torchtitan.rl.generator.vllm.attention.linear_attention import (
     get_linear_attention_metadata,
     LinearAttentionExecutionPath,
     TorchTitanLinearAttentionBackend,
+    TorchTitanLinearAttentionMetadata,
     unique_state_shape,
 )
 
@@ -59,7 +61,8 @@ class VLLMInnerGDN(InnerAttention, MambaBase):
     module owns only vLLM cache plumbing and kernel dispatch.
 
     The enclosing module and vLLM cache are both head-sharded under tensor
-    parallelism. Speculative decoding is not supported.
+    parallelism. With speculative decoding, verify rows run Attention Gym's
+    speculative convolution and GDN kernels (see `_forward_speculative`).
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -82,8 +85,8 @@ class VLLMInnerGDN(InnerAttention, MambaBase):
         self.num_speculative_tokens = (
             speculative_config.num_speculative_tokens if speculative_config else 0
         )
-        # vLLM speculative decoding retains one state per draft position and
-        # commits the accepted state; Attention Gym currently mutates one slot.
+        # TODO: allow drafts once VLLMEngine sets up the MTP drafter; `_forward_speculative`
+        # already runs their steps.
         if self.num_speculative_tokens != 0:
             raise ValueError("Attention Gym GDN does not support speculative decoding.")
 
@@ -189,13 +192,30 @@ class VLLMInnerGDN(InnerAttention, MambaBase):
         gdn_metadata = get_linear_attention_metadata(self.prefix)
         if gdn_metadata is None:
             return mixed_qkv.new_zeros(output_shape)
-        assert (
-            gdn_metadata.spec_sequence_masks is None
-        ), "VLLMInnerGDN does not support speculative decoding"
 
         num_actual_tokens = gdn_metadata.num_actual_tokens
         if num_actual_tokens == 0:
             return mixed_qkv.new_zeros(output_shape)
+
+        if self.num_speculative_tokens:
+            output = self._forward_speculative(
+                mixed_qkv[:num_actual_tokens],
+                a[:num_actual_tokens],
+                b[:num_actual_tokens],
+                conv_weight,
+                A_log,
+                dt_bias,
+                gdn_metadata,
+            )
+            # Zero the rows past the metadata (the rows that
+            # `VLLMModelWrapper._pad_for_expert_sequence_parallel` added).
+            if num_actual_tokens < num_tokens:
+                padding = output.new_zeros(
+                    num_tokens - num_actual_tokens, *output.shape[1:]
+                )
+                output = torch.cat([output, padding])
+            return output
+
         state_indices = gdn_metadata.non_spec_state_indices_tensor
         cu_seqlens = gdn_metadata.non_spec_query_start_loc
         has_initial_state = gdn_metadata.has_initial_state
@@ -314,6 +334,86 @@ class VLLMInnerGDN(InnerAttention, MambaBase):
                 num_tokens - num_actual_tokens, *output.shape[1:]
             )
             output = torch.cat([output, padding])
+        return output
+
+    def _forward_speculative(
+        self,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        conv_weight: torch.Tensor,
+        A_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        metadata: TorchTitanLinearAttentionMetadata,
+    ) -> torch.Tensor:
+        """Run one step with drafts; zero on rows no sequence owns. Each kernel runs every row
+        and skips the rows with the null slot (`TorchTitanLinearAttentionMetadataBuilder._build_with_drafts`):
+
+            VERIFY   the speculative conv and GDN kernels on every token
+            PACKED   the speculative kernels on the first S tokens, where the verify rows sit,
+                     and the prefill conv and chunk kernels on every token
+
+        A verify row reads the state after its last accepted token and writes one state per
+        draft position, so a rejected draft leaves the accepted state intact. Null-slot rows
+        get zero output from every kernel, so the two kernels' outputs add.
+        """
+        spec_slots = metadata.spec_state_indices_tensor
+        num_verify_tokens = metadata.num_verify_tokens
+        assert spec_slots is not None and num_verify_tokens is not None
+        is_verify = metadata.execution_path is LinearAttentionExecutionPath.VERIFY
+        runs_verify_kernels = (
+            is_verify
+            or metadata.num_spec_decodes > 0
+            or torch.cuda.is_current_stream_capturing()
+        )
+        if runs_verify_kernels:
+            verify_conv_output = causal_conv1d_decode(
+                mixed_qkv[:num_verify_tokens],
+                conv_weight,
+                self.kv_cache[0],
+                activation="silu",
+                state_indices=spec_slots[:, 0],
+                cu_seqlens=metadata.spec_query_start_loc,
+                num_accepted_tokens=metadata.num_accepted_tokens,
+            )
+            verify_output = recurrent_gdn_decode(
+                verify_conv_output,
+                a[:num_verify_tokens].unsqueeze(0),
+                b[:num_verify_tokens].unsqueeze(0),
+                A_log,
+                dt_bias,
+                self.kv_cache[1],
+                spec_slots,
+                cu_seqlens=metadata.spec_query_start_loc,
+                num_accepted_tokens=metadata.num_accepted_tokens,
+                scale=self.head_k_dim**-0.5,
+            ).squeeze(0)
+        if is_verify:
+            return verify_output
+
+        # The chunk kernel sees the verify rows as one null interval, so their conv output
+        # here is never read.
+        conv_output = paged_causal_conv1d(
+            mixed_qkv.unsqueeze(0),
+            conv_weight,
+            self.kv_cache[0][:, : self.conv_kernel_size - 1],
+            metadata.prefill_state_indices,
+            activation="silu",
+            cu_seqlens=metadata.prefill_query_start_loc,
+            has_initial_state=metadata.has_initial_state,
+        ).squeeze(0)
+        output = self._forward_gdn(
+            conv_output,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            metadata.prefill_query_start_loc,
+            metadata.prefill_state_indices,
+            metadata.has_initial_state,
+        )
+        if runs_verify_kernels:
+            output[:num_verify_tokens].add_(verify_output)
         return output
 
     def _forward_gdn(
