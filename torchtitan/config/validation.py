@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 from torchtitan.models.common.attention import Attention, LinearAttention
@@ -77,7 +78,7 @@ def _validate_declared_parallel_axes(
     that is only partly sharded must not pass.
 
     Dense and sparse layouts get different treatment. As in
-    ``apply_fsdp_to_decoder``, when ``expert_parallel_degree > 1`` a
+    ``FullyShardConfig.apply_to_decoder``, when ``expert_parallel_degree > 1`` a
     layout that names the ``ep`` axis lives in the sparse
     ``{dp_replicate, edp_shard, ep}`` region, and every other layout
     (including a Dist-MoE postprocess under ``routed_experts``) lives in
@@ -168,9 +169,12 @@ def validate_model_training_config(
 ) -> None:
     """Validate compatibility between a model and its training configuration."""
     from torchtitan.distributed.accelerator_graph import accelerator_graphs_supported
+    from torchtitan.distributed.activation_quantization import (
+        Float8Blockwise128Quantizer,
+    )
     from torchtitan.models.common.attention import VarlenInnerAttention
     from torchtitan.models.common.decoder import Decoder
-    from torchtitan.models.common.moe import MoE
+    from torchtitan.models.common.moe import MoE, RoutedExperts
     from torchtitan.models.common.moe.token_dispatcher import (
         DeepEPTokenDispatcher,
         HybridEPTokenDispatcher,
@@ -230,6 +234,35 @@ def validate_model_training_config(
         if mtp_layers and parallelism.pipeline_parallel_degree > 1:
             raise NotImplementedError("MTP does not support pipeline parallelism yet.")
 
+    quantizations = (
+        [activation_remat.quantization]
+        + [override.quantization for override in activation_remat.block_overrides]
+        if activation_remat
+        else []
+    )
+    if any(
+        isinstance(quantization, Float8Blockwise128Quantizer.Config)
+        for quantization in quantizations
+    ):
+        for fqn, experts, _, _ in model.traverse(RoutedExperts.Config):
+            dispatcher = experts.token_dispatcher
+            if not (
+                isinstance(dispatcher, HybridEPTokenDispatcher.Config)
+                and dispatcher.non_blocking_capacity_factor is not None
+            ):
+                continue
+            widths = (experts.w13.in_features, experts.w2.in_features)
+            required = math.lcm(*(128 // math.gcd(width, 128) for width in widths))
+            if (dispatcher.pad_multiple or 1) % required:
+                raise ValueError(
+                    "Float8Blockwise128Quantizer with non-blocking HybridEP "
+                    f"requires pad_multiple to be a multiple of {required} for "
+                    f"{fqn} (rows of {widths[0]} and {widths[1]} elements); got "
+                    f"{dispatcher.pad_multiple}. Set pad_multiple on the HybridEP "
+                    "dispatcher, or remove Float8Blockwise128Quantizer from "
+                    "activation_remat."
+                )
+
     if not training.disable_accelerator_graphs and accelerator_graphs_supported():
         if max_num_documents is None:
             for fqn, _, _, _ in model.traverse(VarlenInnerAttention.Config):
@@ -265,6 +298,10 @@ def validate_model_training_config(
             "Set model.local_compile.regions=[] or disable "
             "debug.spmd_typechecking."
         )
+
+    parallelism.storage_sharding.validate_model(
+        model, parallelism=parallelism, training=training, debug=debug
+    )
 
     validate_context_parallel(model, parallelism)
 

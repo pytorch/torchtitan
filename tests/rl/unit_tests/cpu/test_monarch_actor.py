@@ -7,16 +7,25 @@
 """Unit test for the RL Monarch actor base class, over real Monarch."""
 
 import asyncio
+from types import SimpleNamespace
 
 import monarch.actor
+import pytest
 from monarch.actor import (
     Actor as MonarchActor,
+    ActorError,
     concurrent_endpoint,
     endpoint,
+    returns_future,
     this_host,
+    this_proc,
 )
 
 from torchtitan.rl.actors.monarch.actor import Actor
+from torchtitan.rl.actors.monarch.generator import GeneratorOwnerActor
+from torchtitan.rl.actors.monarch.router import InterGeneratorRouterActor
+from torchtitan.rl.actors.system import ServiceHandle
+from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 
 
 class _Callee(Actor):
@@ -62,3 +71,88 @@ def test_reply_to_a_stopped_caller_does_not_fail_the_callee(monkeypatch) -> None
 
     asyncio.run(run())
     assert faults == []
+
+
+class _GatedProcs:
+    """Stands in for a `ProcMesh` whose stop, a Monarch future like the real one, fails once `finish` is set."""
+
+    def __init__(self) -> None:
+        self.stopping = asyncio.Event()
+        self.finish = asyncio.Event()
+
+    @returns_future
+    async def stop(self) -> None:
+        self.stopping.set()
+        await self.finish.wait()
+        raise RuntimeError("stop failed")
+
+
+class _GatedStopOwner(GeneratorOwnerActor):
+    """A `GeneratorOwnerActor` on `_GatedProcs`, with endpoints that wait for their stop to start and finish it."""
+
+    def __init__(self) -> None:
+        self._gated_procs = _GatedProcs()
+        super().__init__(
+            SimpleNamespace(spawn_procs=lambda **kwargs: self._gated_procs),
+            per_host={},
+            env={},
+            bootstrap=lambda: None,
+        )
+
+    @concurrent_endpoint
+    async def wait_until_stopping(self) -> None:
+        await self._gated_procs.stopping.wait()
+
+    @concurrent_endpoint
+    async def finish_stop(self) -> None:
+        self._gated_procs.finish.set()
+
+
+def test_a_repeat_stop_waits_for_the_first_and_shares_its_error() -> None:
+    """A `stop_procs` sent while the first waits on the procs, or after it failed, fails with the first's error."""
+
+    async def run() -> None:
+        owner = this_proc().spawn("gated_stop_owner", _GatedStopOwner)
+        try:
+            first = asyncio.ensure_future(owner.stop_procs.call_one())
+            await asyncio.wait_for(owner.wait_until_stopping.call_one(), timeout=5)
+            second = asyncio.ensure_future(owner.stop_procs.call_one())
+            await asyncio.wait_for(owner.finish_stop.call_one(), timeout=5)
+            for stop in (first, second):
+                with pytest.raises(ActorError, match="stop failed"):
+                    await asyncio.wait_for(stop, timeout=5)
+            with pytest.raises(ActorError, match="stop failed"):
+                await asyncio.wait_for(owner.stop_procs.call_one(), timeout=5)
+        finally:
+            await asyncio.wait_for(owner.stop(), timeout=10)
+
+    asyncio.run(run())
+
+
+def test_a_release_sent_right_after_its_reserve_frees_the_reservation() -> None:
+    """Monarch starts one caller's router calls in the order sent, so no release runs before its reserve."""
+
+    async def run() -> None:
+        router = this_proc().spawn(
+            "router",
+            InterGeneratorRouterActor,
+            InterGeneratorRouter.Config(),
+            generators=[ServiceHandle(all_ranks=None, rank0="gen0")],
+        )
+        try:
+            for turn in range(20):
+                reserved = router.reserve.call_one(
+                    f"turn {turn}", routing_session_id=None
+                )
+                router.release_reservation.broadcast(f"turn {turn}")
+                assert await asyncio.wait_for(reserved, timeout=5) == "gen0"
+            # A reserve of an id the router still holds raises, so this fails if any release ran before its reserve.
+            for turn in range(20):
+                await asyncio.wait_for(
+                    router.reserve.call_one(f"turn {turn}", routing_session_id=None),
+                    timeout=5,
+                )
+        finally:
+            await asyncio.wait_for(router.stop(), timeout=10)
+
+    asyncio.run(run())

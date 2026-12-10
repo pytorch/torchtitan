@@ -145,7 +145,9 @@ def build_minimal_trainer(
             parallelism=SimpleNamespace(
                 enable_sequence_parallel=False,
                 pipeline_parallel_degree=1,
-                fsdp_reshard_after_forward=fsdp_reshard_after_forward,
+                storage_sharding=SimpleNamespace(
+                    reshard_after_forward=fsdp_reshard_after_forward
+                ),
             ),
         )
         engine._pinned_pool_ctx = None
@@ -241,8 +243,10 @@ def build_minimal_trainer(
             training=TrainingConfig(disable_accelerator_graphs=True),
             parallelism=SimpleNamespace(
                 enable_sequence_parallel=False,
-                fsdp_defer_gradient_reduction=False,
-                fsdp_reshard_after_forward="default",
+                storage_sharding=SimpleNamespace(
+                    defer_gradient_reduction=False,
+                    reshard_after_forward="default",
+                ),
             ),
         )
 

@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Unit tests for async-controller pieces: batcher group-counting, the active-slot buffer backpressure,
+"""Unit tests for async-controller pieces: training batch builder group-counting, the active-slot buffer backpressure,
 the consume-time staleness invariant, the metrics timer drain, and RolloutTurnID."""
 
 import asyncio
@@ -19,6 +19,8 @@ import numpy as np
 import pytest
 import torch
 from torchtitan.observability import structured_logger as sl
+from torchtitan.rl.actors.system import ServiceHandle
+from torchtitan.rl.controller import controller as controller_module
 from torchtitan.rl.controller.controller import Controller, ValidationConfig
 from torchtitan.rl.controller.metrics import (
     compute_perf_ratio_metrics,
@@ -29,18 +31,20 @@ from torchtitan.rl.controller.work_buffer import (
     RolloutGroupWork,
     RolloutGroupWorkBuffer,
 )
-from torchtitan.rl.generator.types import SamplingConfig
+from torchtitan.rl.generator.types import RequestSampling
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import RolloutGroup
 from torchtitan.rl.rollout.types import (
+    GenerateFn,
     Prompt,
     Rollout,
     RolloutStatus,
     RolloutTurn,
     RolloutTurnID,
 )
+from torchtitan.rl.routing.inter_generator import GeneratorHealth, InterGeneratorRouter
 
-from torchtitan.rl.trainer.batcher import Batcher
+from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
 from torchtitan.rl.trainer.training_sample_builder import (
     TrainingSample,
     TrainingSampleGroup,
@@ -103,7 +107,7 @@ def test_a_group_larger_than_rollouts_per_worker_raises(
 
 
 def test_greedy_training_sampling_raises() -> None:
-    # The batcher hands this temperature to the loss, which divides the logits by it.
+    # The training batch builder hands this temperature to the loss, which divides the logits by it.
     config = _controller_config_with_groups(num_groups=16, group_size=8)
     generator = dataclasses.replace(
         config.generator,
@@ -134,7 +138,9 @@ def test_rollout_loop_keeps_the_metrics_a_worker_sent_with_its_group() -> None:
     controller.config = SimpleNamespace(
         async_loop=SimpleNamespace(num_samples_per_prompt=1)
     )
-    controller._sampling = SamplingConfig()
+    controller._sampling = RequestSampling(
+        stop_token_ids=[], num_topk_logprobs=0, seed=None
+    )
     controller._rollouter = SimpleNamespace(run_group_rollouts=run_group_rollouts)
     controller.rollout_recorder = SimpleNamespace(record=lambda **kwargs: None)
     controller.generator_router = SimpleNamespace(
@@ -210,10 +216,10 @@ def _untrainable_group(group_id: int) -> TrainingSampleGroup:
     return TrainingSampleGroup(group_id=group_id, training_samples=[], metrics=[])
 
 
-def _build_batcher(
+def _build_training_batch_builder(
     *, num_prompts_per_train_step: int, num_mtp_layers: int = 0
-) -> Batcher:
-    config = Batcher.Config(rdma_min_tensor_bytes=None)
+) -> TrainingBatchBuilder:
+    config = TrainingBatchBuilder.Config(rdma_min_tensor_bytes=None)
     config.num_mtp_layers = num_mtp_layers
     return config.build(
         num_tokens_per_microbatch_per_dp_rank=16384,
@@ -223,63 +229,70 @@ def _build_batcher(
         pad_id=0,
         temperature=1.0,
         num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
 
 
-def test_batcher_counts_trainable_groups_not_rollouts() -> None:
+def test_training_batch_builder_counts_trainable_groups_not_rollouts() -> None:
     # Target is 2 GROUPS. A single group with many rollouts is not a full batch; two groups are,
     # regardless of how many rollouts each contributes.
-    batcher = _build_batcher(num_prompts_per_train_step=2)
-    batch, group_is_trainable = batcher.add_training_samples(
+    training_batch_builder = _build_training_batch_builder(num_prompts_per_train_step=2)
+    batch, group_is_trainable = training_batch_builder.add_training_samples(
         training_sample_group=_trainable_group(0, num_samples=8)
     )
     assert batch is None
     assert group_is_trainable
-    batch, group_is_trainable = batcher.add_training_samples(
+    batch, group_is_trainable = training_batch_builder.add_training_samples(
         training_sample_group=_trainable_group(1, num_samples=1)
     )
     assert batch is not None
     assert group_is_trainable
 
 
-def test_batcher_packs_groups_in_id_order_regardless_of_arrival() -> None:
-    batcher = _build_batcher(num_prompts_per_train_step=2)
+def test_training_batch_builder_packs_groups_in_id_order_regardless_of_arrival() -> None:
+    training_batch_builder = _build_training_batch_builder(num_prompts_per_train_step=2)
     late_group = _trainable_group(7, num_samples=1)
     early_group = _trainable_group(3, num_samples=1)
     late_group.training_samples[0].min_policy_version = 7
     early_group.training_samples[0].min_policy_version = 3
 
     # g7 finishes first; the packed batch still lists g3 before g7.
-    batcher.add_training_samples(training_sample_group=late_group)
-    batch, _ = batcher.add_training_samples(training_sample_group=early_group)
+    training_batch_builder.add_training_samples(training_sample_group=late_group)
+    batch, _ = training_batch_builder.add_training_samples(
+        training_sample_group=early_group
+    )
 
     assert batch is not None
     assert batch.min_policy_versions == [3, 7]
     assert batch.group_ids == [3, 7]
 
 
-def test_batcher_carries_metric_only_groups_until_trainable_batch() -> None:
+def test_training_batch_builder_carries_metric_only_groups_until_trainable_batch() -> None:
     # Metric-only (empty) groups do not count toward the target and cannot form a zero-token batch;
     # they ride along until a trainable group completes the batch.
-    batcher = _build_batcher(num_prompts_per_train_step=1)
+    training_batch_builder = _build_training_batch_builder(num_prompts_per_train_step=1)
     metric_only = TrainingSampleGroup(group_id=0, training_samples=[], metrics=[])
-    assert batcher.add_training_samples(training_sample_group=metric_only) == (
+    assert training_batch_builder.add_training_samples(
+        training_sample_group=metric_only
+    ) == (
         None,
         False,
     )
-    batch, group_is_trainable = batcher.add_training_samples(
+    batch, group_is_trainable = training_batch_builder.add_training_samples(
         training_sample_group=_trainable_group(1, num_samples=2)
     )
     assert batch is not None
     assert group_is_trainable
-    assert batch.global_loss_token_counts[0] > 0
+    assert batch.global_loss_token_counts > 0
     assert batch.global_routing_token_counts.shape == (1,)
     assert batch.group_ids == [0, 1]
 
 
-def test_batcher_prepares_per_depth_mtp_token_counts() -> None:
-    batcher = _build_batcher(num_prompts_per_train_step=1, num_mtp_layers=2)
-    batch, _ = batcher.add_training_samples(
+def test_training_batch_builder_prepares_per_depth_mtp_token_counts() -> None:
+    training_batch_builder = _build_training_batch_builder(
+        num_prompts_per_train_step=1, num_mtp_layers=2
+    )
+    batch, _ = training_batch_builder.add_training_samples(
         training_sample_group=_trainable_group(1, num_samples=2)
     )
 
@@ -288,14 +301,18 @@ def test_batcher_prepares_per_depth_mtp_token_counts() -> None:
     assert batch.global_routing_token_counts.shape == (3,)
 
 
-def test_batcher_warns_after_each_batch_of_untrainable_groups(
+def test_training_batch_builder_warns_after_each_batch_of_untrainable_groups(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    batcher = _build_batcher(num_prompts_per_train_step=2)
+    training_batch_builder = _build_training_batch_builder(num_prompts_per_train_step=2)
 
     with caplog.at_level(logging.WARNING):
-        batcher.add_training_samples(training_sample_group=_untrainable_group(0))
-        batcher.add_training_samples(training_sample_group=_untrainable_group(1))
+        training_batch_builder.add_training_samples(
+            training_sample_group=_untrainable_group(0)
+        )
+        training_batch_builder.add_training_samples(
+            training_sample_group=_untrainable_group(1)
+        )
 
     assert (
         "Consecutive untrainable batches: 1/10 "
@@ -303,37 +320,49 @@ def test_batcher_warns_after_each_batch_of_untrainable_groups(
     ) in caplog.text
 
 
-def test_batcher_resets_no_progress_count_on_trainable_group(
+def test_training_batch_builder_resets_no_progress_count_on_trainable_group(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    batcher = _build_batcher(num_prompts_per_train_step=2)
+    training_batch_builder = _build_training_batch_builder(num_prompts_per_train_step=2)
 
     with caplog.at_level(logging.WARNING):
-        batcher.add_training_samples(training_sample_group=_untrainable_group(0))
-        batcher.add_training_samples(training_sample_group=_untrainable_group(1))
-        batcher.add_training_samples(
+        training_batch_builder.add_training_samples(
+            training_sample_group=_untrainable_group(0)
+        )
+        training_batch_builder.add_training_samples(
+            training_sample_group=_untrainable_group(1)
+        )
+        training_batch_builder.add_training_samples(
             training_sample_group=_trainable_group(2, num_samples=1)
         )
         caplog.clear()
-        batcher.add_training_samples(training_sample_group=_untrainable_group(3))
+        training_batch_builder.add_training_samples(
+            training_sample_group=_untrainable_group(3)
+        )
 
     assert "zero-output batch equivalents" not in caplog.text
 
 
-def test_batcher_raises_at_consecutive_untrainable_group_limit() -> None:
-    batcher = _build_batcher(num_prompts_per_train_step=2)
+def test_training_batch_builder_raises_at_consecutive_untrainable_group_limit() -> None:
+    training_batch_builder = _build_training_batch_builder(num_prompts_per_train_step=2)
 
     for group_id in range(19):
-        batcher.add_training_samples(training_sample_group=_untrainable_group(group_id))
+        training_batch_builder.add_training_samples(
+            training_sample_group=_untrainable_group(group_id)
+        )
 
     with pytest.raises(RuntimeError, match="10 consecutive untrainable batches"):
-        batcher.add_training_samples(training_sample_group=_untrainable_group(19))
+        training_batch_builder.add_training_samples(
+            training_sample_group=_untrainable_group(19)
+        )
 
 
 def test_dp_assignment_avoids_all_padding_ranks_when_possible() -> None:
     # Five two-token samples need four rank inputs across two microbatches.
     # Redistributing one sample keeps every rank input trainable.
-    batcher = Batcher.Config(max_num_documents=4, rdma_min_tensor_bytes=None).build(
+    training_batch_builder = TrainingBatchBuilder.Config(
+        max_num_documents=4, rdma_min_tensor_bytes=None
+    ).build(
         num_tokens_per_microbatch_per_dp_rank=4,
         max_context_length=2,
         num_prompts_per_train_step=1,
@@ -341,8 +370,9 @@ def test_dp_assignment_avoids_all_padding_ranks_when_possible() -> None:
         pad_id=0,
         temperature=1.0,
         num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
-    batch, group_is_trainable = batcher.add_training_samples(
+    batch, group_is_trainable = training_batch_builder.add_training_samples(
         training_sample_group=_trainable_group(0, num_samples=5)
     )
     assert batch is not None
@@ -360,8 +390,10 @@ def test_dp_assignment_avoids_all_padding_ranks_when_possible() -> None:
         assert not cell.padding_mask[cell.loss_mask].any()
 
 
-def test_batcher_uses_flat_rank_capacity_and_reports_padding() -> None:
-    batcher = Batcher.Config(rdma_min_tensor_bytes=None).build(
+def test_training_batch_builder_uses_flat_rank_capacity_and_reports_padding() -> None:
+    training_batch_builder = TrainingBatchBuilder.Config(
+        rdma_min_tensor_bytes=None
+    ).build(
         num_tokens_per_microbatch_per_dp_rank=8,
         max_context_length=4,
         num_prompts_per_train_step=1,
@@ -369,8 +401,9 @@ def test_batcher_uses_flat_rank_capacity_and_reports_padding() -> None:
         pad_id=0,
         temperature=1.0,
         num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
-    batch, group_is_trainable = batcher.add_training_samples(
+    batch, group_is_trainable = training_batch_builder.add_training_samples(
         training_sample_group=_variable_length_group(
             0,
             token_lengths=[4, 4, 3],
@@ -383,12 +416,12 @@ def test_batcher_uses_flat_rank_capacity_and_reports_padding() -> None:
     microbatch = batch.microbatch_groups[0][0][0]
     assert microbatch.positions.tolist() == [0, 1, 2, 0, 1, 2, 0, 1]
     assert not microbatch.padding_mask.any()
-    torch.testing.assert_close(microbatch.loss_token_counts, torch.tensor([8]))
+    torch.testing.assert_close(microbatch.loss_token_counts, torch.tensor(8))
     assert _metric_value(batch, "train_batch/padding_frac") == 0.0
 
 
 def test_flat_rank_packing_preserves_padding_mask() -> None:
-    batcher = Batcher.Config(
+    training_batch_builder = TrainingBatchBuilder.Config(
         per_sample_pad_multiple=4, rdma_min_tensor_bytes=None
     ).build(
         num_tokens_per_microbatch_per_dp_rank=8,
@@ -398,15 +431,16 @@ def test_flat_rank_packing_preserves_padding_mask() -> None:
         pad_id=0,
         temperature=1.0,
         num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
-    batch, _ = batcher.add_training_samples(
+    batch, _ = training_batch_builder.add_training_samples(
         training_sample_group=_variable_length_group(0, token_lengths=[4])
     )
 
     assert batch is not None
     microbatch = batch.microbatch_groups[0][0][0]
     assert microbatch.positions.tolist() == [0, 1, 2, 3, 0, 1, 2, 3]
-    torch.testing.assert_close(microbatch.loss_token_counts, torch.tensor([3]))
+    torch.testing.assert_close(microbatch.loss_token_counts, torch.tensor(3))
     assert microbatch.padding_mask.tolist() == [
         False,
         False,
@@ -419,8 +453,10 @@ def test_flat_rank_packing_preserves_padding_mask() -> None:
     ]
 
 
-def test_batcher_balances_packing_across_dp_ranks() -> None:
-    batcher = Batcher.Config(rdma_min_tensor_bytes=None).build(
+def test_training_batch_builder_balances_packing_across_dp_ranks() -> None:
+    training_batch_builder = TrainingBatchBuilder.Config(
+        rdma_min_tensor_bytes=None
+    ).build(
         num_tokens_per_microbatch_per_dp_rank=8,
         max_context_length=8,
         num_prompts_per_train_step=1,
@@ -428,8 +464,9 @@ def test_batcher_balances_packing_across_dp_ranks() -> None:
         pad_id=0,
         temperature=1.0,
         num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
-    batch, group_is_trainable = batcher.add_training_samples(
+    batch, group_is_trainable = training_batch_builder.add_training_samples(
         training_sample_group=_variable_length_group(
             0,
             token_lengths=[5, 4, 4, 3],
@@ -444,8 +481,10 @@ def test_batcher_balances_packing_across_dp_ranks() -> None:
     ] == [[6, 6]]
 
 
-def test_batcher_fills_new_bin_from_multiple_heaviest_bins() -> None:
-    batcher = Batcher.Config(rdma_min_tensor_bytes=None).build(
+def test_training_batch_builder_fills_new_bin_from_multiple_heaviest_bins() -> None:
+    training_batch_builder = TrainingBatchBuilder.Config(
+        rdma_min_tensor_bytes=None
+    ).build(
         num_tokens_per_microbatch_per_dp_rank=40,
         max_context_length=40,
         num_prompts_per_train_step=1,
@@ -453,6 +492,7 @@ def test_batcher_fills_new_bin_from_multiple_heaviest_bins() -> None:
         pad_id=0,
         temperature=1.0,
         num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
     samples = _variable_length_group(
         0,
@@ -460,14 +500,18 @@ def test_batcher_fills_new_bin_from_multiple_heaviest_bins() -> None:
     ).training_samples
     bins = [samples[:4], samples[4:8], samples[8:]]
 
-    batcher._expand_bins_by_splitting(bins, target_num_bins=4)
+    training_batch_builder._expand_bins_by_splitting(bins, target_num_bins=4)
 
     assert [len(bin_) for bin_ in bins] == [3, 3, 3, 3]
-    assert [batcher._attention_workload(bin_) for bin_ in bins] == [400] * 4
+    assert [training_batch_builder._attention_workload(bin_) for bin_ in bins] == [
+        400
+    ] * 4
 
 
-def test_batcher_pads_when_no_bin_can_donate_a_sample() -> None:
-    batcher = Batcher.Config(rdma_min_tensor_bytes=None).build(
+def test_training_batch_builder_pads_when_no_bin_can_donate_a_sample() -> None:
+    training_batch_builder = TrainingBatchBuilder.Config(
+        rdma_min_tensor_bytes=None
+    ).build(
         num_tokens_per_microbatch_per_dp_rank=10,
         max_context_length=10,
         num_prompts_per_train_step=1,
@@ -475,17 +519,20 @@ def test_batcher_pads_when_no_bin_can_donate_a_sample() -> None:
         pad_id=0,
         temperature=1.0,
         num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
     samples = _variable_length_group(0, token_lengths=[6, 6]).training_samples
     bins = [[samples[0]], [samples[1]]]
 
-    batcher._expand_bins_by_splitting(bins, target_num_bins=4)
+    training_batch_builder._expand_bins_by_splitting(bins, target_num_bins=4)
 
     assert bins == [[samples[0]], [samples[1]], [], []]
 
 
-def test_batcher_splits_sorts_and_zigzags_by_attention_workload() -> None:
-    batcher = Batcher.Config(rdma_min_tensor_bytes=None).build(
+def test_training_batch_builder_splits_sorts_and_zigzags_by_attention_workload() -> None:
+    training_batch_builder = TrainingBatchBuilder.Config(
+        rdma_min_tensor_bytes=None
+    ).build(
         num_tokens_per_microbatch_per_dp_rank=10,
         max_context_length=10,
         num_prompts_per_train_step=1,
@@ -493,6 +540,7 @@ def test_batcher_splits_sorts_and_zigzags_by_attention_workload() -> None:
         pad_id=0,
         temperature=1.0,
         num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
     samples = _variable_length_group(
         0,
@@ -501,9 +549,14 @@ def test_batcher_splits_sorts_and_zigzags_by_attention_workload() -> None:
         token_lengths=[7, 7, 7, 5, 5, 5],
     ).training_samples
 
-    assignments = batcher._assign_training_samples_to_microbatches(samples)
+    assignments = training_batch_builder._assign_training_samples_to_microbatches(
+        samples
+    )
     workloads = [
-        [batcher._attention_workload(rank_samples) for rank_samples in microbatch]
+        [
+            training_batch_builder._attention_workload(rank_samples)
+            for rank_samples in microbatch
+        ]
         for microbatch in assignments
     ]
 
@@ -512,8 +565,10 @@ def test_batcher_splits_sorts_and_zigzags_by_attention_workload() -> None:
     assert workloads == [[52, 52], [36, 52]]
 
 
-def test_batcher_zigzags_workloads_across_dp_ranks() -> None:
-    batcher = Batcher.Config(max_num_documents=1, rdma_min_tensor_bytes=None).build(
+def test_training_batch_builder_zigzags_workloads_across_dp_ranks() -> None:
+    training_batch_builder = TrainingBatchBuilder.Config(
+        max_num_documents=1, rdma_min_tensor_bytes=None
+    ).build(
         num_tokens_per_microbatch_per_dp_rank=10,
         max_context_length=10,
         num_prompts_per_train_step=1,
@@ -521,6 +576,7 @@ def test_batcher_zigzags_workloads_across_dp_ranks() -> None:
         pad_id=0,
         temperature=1.0,
         num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
     samples = _variable_length_group(
         0,
@@ -529,9 +585,14 @@ def test_batcher_zigzags_workloads_across_dp_ranks() -> None:
         token_lengths=[11, 9, 7, 5],
     ).training_samples
 
-    assignments = batcher._assign_training_samples_to_microbatches(samples)
+    assignments = training_batch_builder._assign_training_samples_to_microbatches(
+        samples
+    )
     workloads = [
-        [batcher._attention_workload(rank_samples) for rank_samples in microbatch]
+        [
+            training_batch_builder._attention_workload(rank_samples)
+            for rank_samples in microbatch
+        ]
         for microbatch in assignments
     ]
 
@@ -539,8 +600,10 @@ def test_batcher_zigzags_workloads_across_dp_ranks() -> None:
     assert [sum(rank_workloads) for rank_workloads in zip(*workloads)] == [152, 120]
 
 
-def test_batcher_reports_padding_when_document_limit_blocks_greedy_order() -> None:
-    batcher = Batcher.Config(max_num_documents=3, rdma_min_tensor_bytes=None).build(
+def test_training_batch_builder_reports_padding_when_document_limit_blocks_greedy_order() -> None:
+    training_batch_builder = TrainingBatchBuilder.Config(
+        max_num_documents=3, rdma_min_tensor_bytes=None
+    ).build(
         num_tokens_per_microbatch_per_dp_rank=6,
         max_context_length=3,
         num_prompts_per_train_step=1,
@@ -548,8 +611,9 @@ def test_batcher_reports_padding_when_document_limit_blocks_greedy_order() -> No
         pad_id=0,
         temperature=1.0,
         num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
-    batch, _ = batcher.add_training_samples(
+    batch, _ = training_batch_builder.add_training_samples(
         training_sample_group=_variable_length_group(
             0,
             token_lengths=[2, 2, 4, 2, 2, 4],
@@ -566,9 +630,11 @@ def test_batcher_reports_padding_when_document_limit_blocks_greedy_order() -> No
 
 
 def test_document_limit_applies_to_each_local_microbatch() -> None:
-    # A local microbatch is capped at three documents. The batcher must keep all
+    # A local microbatch is capped at three documents. The training batch builder must keep all
     # five documents and distribute them 2 + 3 across two microbatches.
-    batcher = Batcher.Config(max_num_documents=3, rdma_min_tensor_bytes=None).build(
+    training_batch_builder = TrainingBatchBuilder.Config(
+        max_num_documents=3, rdma_min_tensor_bytes=None
+    ).build(
         num_tokens_per_microbatch_per_dp_rank=8,
         max_context_length=4,
         num_prompts_per_train_step=1,
@@ -576,8 +642,9 @@ def test_document_limit_applies_to_each_local_microbatch() -> None:
         pad_id=0,
         temperature=1.0,
         num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
-    batch, group_is_trainable = batcher.add_training_samples(
+    batch, group_is_trainable = training_batch_builder.add_training_samples(
         training_sample_group=_trainable_group(0, num_samples=5)
     )
 
@@ -593,7 +660,9 @@ def test_document_limit_applies_to_each_local_microbatch() -> None:
 
 
 def test_document_limit_can_be_smaller_than_rows_per_microbatch() -> None:
-    batcher = Batcher.Config(max_num_documents=1, rdma_min_tensor_bytes=None).build(
+    training_batch_builder = TrainingBatchBuilder.Config(
+        max_num_documents=1, rdma_min_tensor_bytes=None
+    ).build(
         num_tokens_per_microbatch_per_dp_rank=4,
         max_context_length=2,
         num_prompts_per_train_step=1,
@@ -601,8 +670,9 @@ def test_document_limit_can_be_smaller_than_rows_per_microbatch() -> None:
         pad_id=0,
         temperature=1.0,
         num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
-    batch, _ = batcher.add_training_samples(
+    batch, _ = training_batch_builder.add_training_samples(
         training_sample_group=_trainable_group(0, num_samples=2)
     )
 
@@ -613,8 +683,10 @@ def test_document_limit_can_be_smaller_than_rows_per_microbatch() -> None:
         assert int(real_document_starts.sum().item()) == 1
 
 
-def test_batcher_filters_training_samples_longer_than_context() -> None:
-    batcher = Batcher.Config(rdma_min_tensor_bytes=None).build(
+def test_training_batch_builder_filters_training_samples_longer_than_context() -> None:
+    training_batch_builder = TrainingBatchBuilder.Config(
+        rdma_min_tensor_bytes=None
+    ).build(
         num_tokens_per_microbatch_per_dp_rank=4,
         max_context_length=4,
         num_prompts_per_train_step=1,
@@ -622,6 +694,7 @@ def test_batcher_filters_training_samples_longer_than_context() -> None:
         pad_id=0,
         temperature=1.0,
         num_topk_logprobs=0,
+        replays_kept_sets=False,
     )
     sample = _training_sample(group_id=0, rollout_id=0)
     sample.token_ids = np.arange(6)
@@ -629,7 +702,7 @@ def test_batcher_filters_training_samples_longer_than_context() -> None:
     sample.logprobs = np.zeros(6, dtype=np.float32)
     sample.advantage = np.zeros(6, dtype=np.float32)
 
-    pending, group_is_trainable = batcher.add_training_samples(
+    pending, group_is_trainable = training_batch_builder.add_training_samples(
         training_sample_group=TrainingSampleGroup(
             group_id=0,
             training_samples=[sample],
@@ -639,7 +712,7 @@ def test_batcher_filters_training_samples_longer_than_context() -> None:
     assert pending is None
     assert not group_is_trainable
 
-    batch, _ = batcher.add_training_samples(
+    batch, _ = training_batch_builder.add_training_samples(
         training_sample_group=_trainable_group(1, num_samples=1)
     )
     assert batch is not None
@@ -647,7 +720,7 @@ def test_batcher_filters_training_samples_longer_than_context() -> None:
     dropped_metric = next(
         metric
         for metric in batch.metrics
-        if metric.key == "batcher/num_samples_dropped_oversized"
+        if metric.key == "training_batch_builder/num_samples_dropped_oversized"
     )
     assert dropped_metric.value.value == 1
 
@@ -727,7 +800,9 @@ def test_untrainable_group_releases_before_training() -> None:
         buffer = RolloutGroupWorkBuffer.Config().build(
             max_active_rollout_groups=1, window_size=None
         )
-        batcher = Batcher.Config(rdma_min_tensor_bytes=None).build(
+        training_batch_builder = TrainingBatchBuilder.Config(
+            rdma_min_tensor_bytes=None
+        ).build(
             num_tokens_per_microbatch_per_dp_rank=16384,
             max_context_length=2048,
             num_prompts_per_train_step=1,
@@ -735,6 +810,7 @@ def test_untrainable_group_releases_before_training() -> None:
             pad_id=0,
             temperature=1.0,
             num_topk_logprobs=0,
+            replays_kept_sets=False,
         )
 
         if not await buffer.wait_for_slot():
@@ -745,7 +821,7 @@ def test_untrainable_group_releases_before_training() -> None:
             group_id=0, training_samples=[], metrics=[]
         )
         await buffer.release_active_groups(1, reason="untrainable_group")
-        assert batcher.add_training_samples(
+        assert training_batch_builder.add_training_samples(
             training_sample_group=training_sample_group
         ) == (
             None,
@@ -898,15 +974,27 @@ async def _train_one_step(*args, **kwargs) -> None:
     await asyncio.sleep(0)
 
 
-def _run_with_generator_watcher(
-    watcher,
+def _scan(*failures: BaseException | None) -> list[GeneratorHealth]:
+    """The router's scan of one generator per entry of `failures`, failed with it unless it is None."""
+    return [
+        GeneratorHealth(index=index, failure=failure)
+        for index, failure in enumerate(failures)
+    ]
+
+
+async def _no_failed_generators() -> list[GeneratorHealth]:
+    return _scan(None)
+
+
+def _run_with_generator_scan(
+    scan=_no_failed_generators,
     *,
     trainer_loop=_block_forever,
     validate=None,
     validation=None,
     on_close=None,
 ) -> Controller:
-    """Run Controller.run with stub loops: `watcher` waits on the engine loops, `trainer_loop` trains, the rest block."""
+    """Run Controller.run with stub loops: `scan` returns the router's scan, `trainer_loop` trains, the rest block."""
     controller = object.__new__(Controller)
     controller.config = SimpleNamespace(
         async_loop=SimpleNamespace(
@@ -938,7 +1026,7 @@ def _run_with_generator_watcher(
     controller.tokenizer = SimpleNamespace(eos_id=0)
     controller._sampling = SimpleNamespace(temperature=1.0)
     controller.generator_router = SimpleNamespace(
-        wait_engine_loop=SimpleNamespace(call_one=watcher)
+        generator_health=SimpleNamespace(call_one=scan)
     )
     with (
         patch.multiple(
@@ -947,7 +1035,7 @@ def _run_with_generator_watcher(
             _make_generate_fn=lambda self: None,
             _data_input_loop=_block_forever,
             _rollout_loop=_block_forever,
-            _batcher_loop=_block_forever,
+            _training_batch_builder_loop=_block_forever,
             _trainer_loop=trainer_loop,
         ),
     ):
@@ -956,21 +1044,15 @@ def _run_with_generator_watcher(
 
 
 def test_run_fails_when_an_engine_loop_crashes() -> None:
-    async def crashed() -> None:
-        raise RuntimeError("engine loop crashed")
+    error = RuntimeError("engine loop crashed")
 
-    with pytest.raises(RuntimeError, match="engine loop crashed"):
-        _run_with_generator_watcher(crashed)
+    async def crashed() -> list[GeneratorHealth]:
+        return _scan(error)
 
+    with pytest.raises(RuntimeError, match=r"Generators \[0\] failed") as excinfo:
+        _run_with_generator_scan(crashed)
 
-def test_run_fails_when_the_engine_loops_exit_mid_run() -> None:
-    async def exited() -> None:
-        return None
-
-    with pytest.raises(
-        RuntimeError, match="generator_wait_engine_loop exited unexpectedly"
-    ):
-        _run_with_generator_watcher(exited)
+    assert excinfo.value.__cause__ is error
 
 
 @pytest.mark.parametrize(
@@ -1010,8 +1092,7 @@ def test_run_ends_validation(
         await asyncio.sleep(0)  # the validation returns
 
     def run() -> Controller:
-        return _run_with_generator_watcher(
-            _block_forever,
+        return _run_with_generator_scan(
             trainer_loop=_train_one_step,
             validate=validate,
             validation=ValidationConfig(
@@ -1119,10 +1200,17 @@ def test_generate_fn_forwards_the_session_and_releases_on_failure() -> None:
     )
     generate = controller._make_generate_fn()
     prompt = Prompt(token_ids=[1, 2])
+    sampling = RequestSampling(stop_token_ids=[1], num_topk_logprobs=0, seed=None)
 
     with pytest.raises(RuntimeError, match="generator failed"):
         asyncio.run(
-            generate(prompt, request_id="r0", group_id=0, routing_session_id="s0")
+            generate(
+                prompt,
+                request_id="r0",
+                group_id=0,
+                routing_session_id="s0",
+                sampling_config=sampling,
+            )
         )
 
     # The session reaches both routing layers: the router and the generator's DP routing.
@@ -1132,9 +1220,57 @@ def test_generate_fn_forwards_the_session_and_releases_on_failure() -> None:
         request_id="r0",
         group_id=0,
         routing_session_id="s0",
-        sampling_config=None,
+        sampling_config=sampling,
     )
     release.assert_called_once_with("r0")
+
+
+def _generate_fn(*, reserve, release) -> GenerateFn:
+    """The controller's `GenerateFn` over stand-in router calls."""
+    controller = object.__new__(Controller)
+    controller.generator_router = SimpleNamespace(
+        reserve=SimpleNamespace(call_one=reserve),
+        release_reservation=SimpleNamespace(broadcast=release),
+    )
+    return controller._make_generate_fn()
+
+
+def test_a_turn_cancelled_while_its_reserve_is_in_flight_still_releases() -> None:
+    """The router commits the reservation before the turn sees the reply, and the turn's release frees it."""
+    router = InterGeneratorRouter(
+        InterGeneratorRouter.Config(),
+        generators=[ServiceHandle(all_ranks=None, rank0=None) for _ in range(2)],
+    )
+    reserving = asyncio.Event()
+
+    async def reserve(request_id: str, *, routing_session_id: str | None) -> None:
+        router.reserve(request_id, routing_session_id=routing_session_id)
+        reserving.set()
+        # The reply never arrives.
+        await asyncio.Event().wait()
+
+    generate = _generate_fn(reserve=reserve, release=router.release_reservation)
+
+    async def run() -> None:
+        turn = asyncio.create_task(
+            generate(
+                Prompt(token_ids=[1, 2]),
+                request_id="r0",
+                group_id=0,
+                sampling_config=RequestSampling(
+                    stop_token_ids=[], num_topk_logprobs=0, seed=None
+                ),
+            )
+        )
+        await asyncio.wait_for(reserving.wait(), timeout=5)
+        turn.cancel()
+        await asyncio.wait({turn}, timeout=5)
+        assert turn.cancelled()
+
+    asyncio.run(run())
+
+    assert router._reservations == {}
+    assert [h.reserved_load for h in router._generators] == [0, 0]
 
 
 def test_validation_renames_turn_metrics_and_uses_fresh_group_ids() -> None:
@@ -1178,7 +1314,9 @@ def test_validation_renames_turn_metrics_and_uses_fresh_group_ids() -> None:
         for step in (0, 2):
             _, metrics = await controller._collect_validation_rollouts(
                 samples=["prompt 1", "prompt 2"],
-                sampling=SamplingConfig(),
+                sampling=RequestSampling(
+                    stop_token_ids=[], num_topk_logprobs=0, seed=None
+                ),
                 num_samples_per_prompt=1,
                 step=step,
             )
@@ -1235,7 +1373,9 @@ def test_validate_rolls_out_each_prompt_n_times(
             )
         )
     )
-    controller._sampling = SamplingConfig(temperature=0.8, seed=7, stop_token_ids=[1])
+    controller._sampling = RequestSampling(
+        temperature=0.8, stop_token_ids=[1], num_topk_logprobs=0, seed=7
+    )
     controller._validation_group_ids = itertools.count(start=-1, step=-1)
     controller.generator_router = SimpleNamespace(
         release_groups=SimpleNamespace(call_one=AsyncMock())
@@ -1256,7 +1396,9 @@ def test_validate_rolls_out_each_prompt_n_times(
 
     calls = run_group_rollouts.call_args_list
     assert [call.kwargs["group_size"] for call in calls] == [num_samples_per_prompt] * 2
-    expected_sampling = SamplingConfig(temperature=1.0, seed=7, stop_token_ids=[1])
+    expected_sampling = RequestSampling(
+        temperature=1.0, stop_token_ids=[1], num_topk_logprobs=0, seed=7
+    )
     assert [call.kwargs["sampling"] for call in calls] == [expected_sampling] * 2
     aggregated = m.MetricsProcessor._aggregate_metrics(metrics)
     assert aggregated["validation_reward/_mean"] == expected_mean
@@ -1286,8 +1428,7 @@ def test_run_cancels_the_in_flight_pull_when_the_trainer_loop_fails() -> None:
         raise RuntimeError("forward/backward failed")
 
     with pytest.raises(RuntimeError, match="forward/backward failed"):
-        _run_with_generator_watcher(
-            _block_forever,
+        _run_with_generator_scan(
             trainer_loop=failing_trainer_loop,
             on_close=buffer_closed.set,
         )
@@ -1311,3 +1452,61 @@ def test_release_session_fn_logs_a_failed_release(caplog, monkeypatch) -> None:
 
     assert "releasing routing session group=1/rollout=0 failed" in caplog.text
     assert trace_events == ["release_session_failed"]
+
+
+@pytest.mark.parametrize(
+    "lost_in",
+    ["last_pull", "validation_after_training", "hanging_validation_after_training"],
+)
+def test_a_generator_lost_after_training_fails_the_run(lost_in, monkeypatch) -> None:
+    """A generator lost in the last pull or the validation after training fails the run, even one that hangs."""
+    monkeypatch.setattr(controller_module, "_GENERATOR_POLL_INTERVAL_S", 0.01)
+    polled = asyncio.Event()
+    lost = False
+    validated_steps: list[int] = []
+
+    async def scan() -> list[GeneratorHealth]:
+        polled.set()
+        return _scan(RuntimeError("generator 0 lost") if lost else None)
+
+    async def trainer_loop(self, *args, **kwargs) -> None:
+        nonlocal lost
+        await polled.wait()
+        lost = lost_in == "last_pull"
+
+    events: list[str] = []
+    run = Controller.run
+
+    async def run_then_record(self) -> None:
+        try:
+            await run(self)
+        finally:
+            events.append("run ended")
+
+    monkeypatch.setattr(Controller, "run", run_then_record)
+
+    async def validate(self, *, step: int) -> list[m.Metric]:
+        nonlocal lost
+        validated_steps.append(step)
+        if step == 1:
+            lost = True
+            if lost_in == "hanging_validation_after_training":
+                # As a turn behind a frozen TP peer does, which only a stop or the run's end fails.
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    events.append("validation cancelled")
+                    raise
+        return []
+
+    with pytest.raises(RuntimeError, match=r"Generators \[0\] failed"):
+        _run_with_generator_scan(
+            scan,
+            trainer_loop=trainer_loop,
+            validate=validate,
+            validation=ValidationConfig(validate_after_training=True),
+        )
+    # run() cancels a validation it left running, and that task ends before run() raises.
+    hanging = lost_in == "hanging_validation_after_training"
+    assert events == (["validation cancelled"] if hanging else []) + ["run ended"]
+    assert (1 in validated_steps) == (lost_in != "last_pull")

@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import asyncio
+import logging
 import os
 import pathlib
 import sys
@@ -17,7 +18,11 @@ import torch
 from torchtitan.config import OverrideConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.rl import train
-from torchtitan.rl.actors.monarch import provisioning, system as monarch_system
+from torchtitan.rl.actors.monarch import (
+    generator as monarch_generator,
+    provisioning,
+    system as monarch_system,
+)
 from torchtitan.rl.actors.monarch.system import MonarchActorSystem
 from torchtitan.rl.actors.system import ServiceHandle, TrainerHandle
 from torchtitan.rl.controller.controller import AsyncLoopConfig
@@ -151,7 +156,7 @@ def _make_stub_rl_trainer(tmp_path):
                 get_stop_token_ids=lambda: []
             )
         )
-        # __init__ reads generator.sampling (a dataclass, for replace) and
+        # __init__ reads generator.sampling (a dataclass, for asdict) and
         # generator.debug.seed; resolve_overrides is stubbed below.
         trainer = SimpleNamespace(model=None)
         generator = SimpleNamespace(
@@ -258,7 +263,7 @@ class _RouterCloseEndpoint:
         self._router = router
 
     async def call_one(self):
-        return await self._router._fanout("close", return_exceptions=True)
+        await self._router.close_generators()
 
 
 class _StubRouterHandle:
@@ -283,15 +288,19 @@ def _trainer(actor) -> TrainerHandle:
     return TrainerHandle(all_ranks=actor, rank0=actor, by_dp_rank=[actor])
 
 
-def _actor_system(*mesh_names, events, batcher_mesh_name=None) -> MonarchActorSystem:
+def _actor_system(
+    *mesh_names, events, training_batch_builder_mesh_name=None
+) -> MonarchActorSystem:
     """A Monarch actor system holding stub meshes: the router's, the trainer's, then
-    one per generator; and the batcher's if named."""
+    one per generator behind its owner, and the training batch builder's if named."""
     actor_system = MonarchActorSystem(MonarchActorSystem.Config())
     meshes = [_StubMesh(name, events) for name in mesh_names]
     actor_system._router_mesh, actor_system._trainer_mesh = meshes[0], meshes[1]
-    actor_system._generator_meshes = meshes[2:]
-    if batcher_mesh_name is not None:
-        actor_system._batcher_mesh = _StubMesh(batcher_mesh_name, events)
+    actor_system._generator_owners = [_StubOwner(mesh) for mesh in meshes[2:]]
+    if training_batch_builder_mesh_name is not None:
+        actor_system._training_batch_builder_mesh = _StubMesh(
+            training_batch_builder_mesh_name, events
+        )
     return actor_system
 
 
@@ -302,6 +311,19 @@ class _StubMesh:
 
     async def stop(self):
         self._events.append(self._name)
+
+
+class _StubOwner:
+    """Stands in for a `GeneratorOwnerActor`, which stops its generator's procs once."""
+
+    def __init__(self, procs):
+        self._procs = procs
+        self.stop_procs = SimpleNamespace(call_one=self._stop_procs)
+
+    async def _stop_procs(self):
+        procs, self._procs = self._procs, None
+        if procs is not None:
+            await procs.stop()
 
 
 def _set_generator_router(rl_trainer, generators):
@@ -328,7 +350,7 @@ def test_shutdown_calls_actor_close_before_mesh_stop(tmp_path):
         "mesh.stop[trainer]",
         "mesh.stop[generator]",
         events=events,
-        batcher_mesh_name="mesh.stop[batcher]",
+        training_batch_builder_mesh_name="mesh.stop[training_batch_builder]",
     )
 
     asyncio.run(rl_trainer.close())
@@ -339,7 +361,7 @@ def test_shutdown_calls_actor_close_before_mesh_stop(tmp_path):
         "generator.close",
         "rollouter.close",
         "mesh.stop[router]",
-        "mesh.stop[batcher]",
+        "mesh.stop[training_batch_builder]",
         "mesh.stop[trainer]",
         "mesh.stop[generator]",
     ]
@@ -436,11 +458,19 @@ class _FakeHostMesh:
 
 @pytest.fixture
 def bootstrap_cmd_returns_env(monkeypatch):
-    """`default_bootstrap_cmd().with_env(env)` returns `env`, so `_FakeHostMesh` can read it."""
+    """`default_bootstrap_cmd().with_env(env)` returns `env` for `_FakeHostMesh`, and owners run in process."""
+    for module in (provisioning, monarch_generator):
+        monkeypatch.setattr(
+            module,
+            "default_bootstrap_cmd",
+            lambda: SimpleNamespace(with_env=lambda env: env),
+        )
+
+    def spawn_in_process(name, actor_class, *args, **kwargs):
+        return actor_class(*args, **kwargs)
+
     monkeypatch.setattr(
-        provisioning,
-        "default_bootstrap_cmd",
-        lambda: SimpleNamespace(with_env=lambda env: env),
+        provisioning, "this_proc", lambda: SimpleNamespace(spawn=spawn_in_process)
     )
 
 
@@ -603,10 +633,8 @@ def test_the_close_endpoint_reaches_each_worker_process(tmp_path):
     assert len(list(tmp_path.glob("closed-*"))) == 2
 
 
-def test_monarch_actor_system_provisions_every_role_before_spawning(monkeypatch):
-    """`provision` spawns the GPU meshes on the launcher's hosts, then the router's and
-    the batcher's procs, then sets up torch elastic on each GPU mesh, before any actor
-    is spawned."""
+def test_monarch_actor_system_provisions_meshes_and_owners_first(monkeypatch):
+    """`provision` spawns GPU meshes and owners, then CPU procs, then sets up torch elastic on the trainer's mesh."""
     events: list[str] = []
 
     def spawn_proc_mesh(trainer_world_size, per_generator_world_size, **kwargs):
@@ -615,7 +643,7 @@ def test_monarch_actor_system_provisions_every_role_before_spawning(monkeypatch)
             f"{kwargs['num_generators']}x{per_generator_world_size} "
             f"on {kwargs['host_meshes']}"
         )
-        return "trainer_mesh", ["generator_mesh_0", "generator_mesh_1"]
+        return "trainer_mesh", ["generator_owner_0", "generator_owner_1"]
 
     async def setup_torch_elastic_env(mesh):
         events.append(f"torch elastic {mesh}")
@@ -644,8 +672,6 @@ def test_monarch_actor_system_provisions_every_role_before_spawning(monkeypatch)
         "cpu procs 1",
         "cpu procs 1",
         "torch elastic trainer_mesh",
-        "torch elastic generator_mesh_0",
-        "torch elastic generator_mesh_1",
     ]
 
 
@@ -713,3 +739,45 @@ def test_monarch_actor_system_spans_pipeline_stages_per_dp_rank():
 def test_monarch_actor_system_rejects_a_trainer_not_laid_out_as_dp_cp_tp():
     with pytest.raises(RuntimeError, match="DP rank 0 report DP ranks"):
         _spawn_trainer(_FakeTrainerRanks([0, 1, 0, 1]), dp_degree=2)
+
+
+def test_stop_stops_everything_at_once_and_logs_each_failure_as_it_happens(caplog):
+    """Generator 1's failure logs while the trainer's stop waits on it, and generator 2's cancel ends no other stop."""
+    events: list[str] = []
+    actor_system = _actor_system(
+        "mesh.stop[router]", "mesh.stop[trainer]", events=events
+    )
+    generator_stop_started = asyncio.Event()
+    logged_before_the_trainer_stopped: list[str] = []
+
+    async def trainer_stop():
+        await generator_stop_started.wait()
+        await asyncio.sleep(0)
+        logged_before_the_trainer_stopped.extend(r.getMessage() for r in caplog.records)
+        raise RuntimeError("stop failed")
+
+    async def first_stop():
+        events.append("generator[0] stopped")
+
+    async def second_stop():
+        generator_stop_started.set()
+        raise RuntimeError("stop failed")
+
+    async def cancelled_stop():
+        raise asyncio.CancelledError
+
+    actor_system._trainer_mesh = SimpleNamespace(stop=trainer_stop)
+    actor_system._generator_owners = [
+        SimpleNamespace(stop_procs=SimpleNamespace(call_one=stop))
+        for stop in (first_stop, second_stop, cancelled_stop)
+    ]
+
+    with caplog.at_level(logging.ERROR, logger="torchtitan.rl.actors.monarch.system"):
+        asyncio.run(asyncio.wait_for(actor_system.stop(), timeout=5))
+
+    assert events == ["mesh.stop[router]", "generator[0] stopped"]
+    assert logged_before_the_trainer_stopped == ["Stopping generator 1 failed"]
+    assert [record.getMessage() for record in caplog.records] == [
+        "Stopping generator 1 failed",
+        "Stopping the trainer failed",
+    ]

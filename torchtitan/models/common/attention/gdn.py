@@ -177,6 +177,7 @@ def _chunk_gdn_gradients(
             cu_seqlens=cu_seqlens,
             scale=inputs[0].shape[-1] ** -0.5,
             impl="fused",
+            kernel_options=chunk_kernel_options(normalized_q_BTHK),
         )
         grad_q, grad_k, grad_v, grad_g, grad_beta = torch.autograd.grad(
             output_BTHV, inputs, grad_output
@@ -492,8 +493,13 @@ class InnerGDN(InnerAttention):
             routing=routing,
         )
 
+    # combo_kernels packs the independent decay-gate and beta-sigmoid kernels into one launch.
     @staticmethod
-    @local_compile("gdn_gate", batch_invariant=True)
+    @local_compile(
+        "gdn_gate",
+        batch_invariant=True,
+        options={"combo_kernels": True},
+    )
     def _compute_gdn_gates(
         a_TH: torch.Tensor,
         b_TH: torch.Tensor,
