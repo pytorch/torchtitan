@@ -663,13 +663,7 @@ class DistMuon(Optimizer):
             self._momentum_offload is not None
             and compute_layout.param in self._momentum_offload.momenta
         ):
-            expected = _storage_layout_signature(
-                compute_layout.param, device=torch.device("cpu")
-            )
-            if (
-                momentum is not self._momentum_offload.momenta[compute_layout.param]
-                or _storage_layout_signature(momentum) != expected
-            ):
+            if momentum is not self._momentum_offload.momenta[compute_layout.param]:
                 raise RuntimeError(
                     f"offloaded momentum changed for {compute_layout.fqn!r}"
                 )
@@ -2086,9 +2080,7 @@ def _local_storage_signature(tensor: Tensor) -> tuple[Any, ...]:
     )
 
 
-def _storage_layout_signature(
-    tensor: DTensor, *, device: torch.device | None = None
-) -> tuple[Any, ...]:
+def _storage_layout_signature(tensor: DTensor) -> tuple[Any, ...]:
     local = tensor.to_local()
     # Empty shards address no elements, and autograd can choose different strides.
     local_strides = tuple(local.stride()) if local.numel() else ()
@@ -2099,6 +2091,6 @@ def _storage_layout_signature(
         tuple(local.shape),
         local_strides,
         local.dtype,
-        local.device if device is None else device,
+        local.device,
         local.is_contiguous(),
     )

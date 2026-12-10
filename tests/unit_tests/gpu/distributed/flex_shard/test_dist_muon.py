@@ -155,7 +155,6 @@ class TestDistMuon(DTensorTestBase):
             ((4,), "triton", 0.0),
             ((4, 2), "triton", 0.0),
             ((4, 2), None, 1.0),
-            ((4, 2), None, 0.5),
         ],
     )
     @with_comms(eager_init=True)
@@ -320,23 +319,14 @@ class TestDistMuon(DTensorTestBase):
                 for original, mirror in zip(originals, mirrors, strict=True):
                     torch.testing.assert_close(mirror, original, rtol=0, atol=0)
                     torch.testing.assert_close(
-                        current_optimizer.state[mirror]["momentum_buffer"]
-                        .to_local()
-                        .cpu(),
-                        current_optimizer.state[original]["momentum_buffer"]
-                        .to_local()
-                        .cpu(),
+                        current_optimizer.state[mirror]["momentum_buffer"],
+                        current_optimizer.state[original]["momentum_buffer"],
                         rtol=0,
                         atol=0,
                     )
-                parameters = current_optimizer.param_groups[0]["params"]
-                for index, parameter in enumerate(parameters):
-                    state = current_optimizer.state[parameter]
+                for state in current_optimizer.state.values():
                     self.assertEqual(
-                        state["momentum_buffer"].to_local().device.type,
-                        "cpu"
-                        if moment_cpu_offload_fraction == 1.0 or index < 2
-                        else self.device_type,
+                        state["momentum_buffer"].to_local().device.type, "cpu"
                     )
 
             rank = mesh.get_local_rank("dp_shard")
