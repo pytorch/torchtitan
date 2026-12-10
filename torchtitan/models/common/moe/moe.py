@@ -959,15 +959,15 @@ class MoE(FeedForward):
             x_TD: The MoE input.
         """
         shared_TD = None
-        if self.overlap_shared_experts:
-            assert self.shared_experts is not None
-            # Launch the shared experts before waiting for the routed stream,
-            # so they run while the routed experts are still in flight.
+        if self.shared_experts is not None:
             shared_TD = self.shared_experts(x_TD)
+        if self.overlap_shared_experts:
+            # Join after launching the shared experts, so they run while the
+            # routed experts are still in flight.
             current_stream = torch.accelerator.current_stream(x_TD.device)
             current_stream.wait_stream(_routed_experts_stream(x_TD.device))
             _record_stream(routed_out_TD, current_stream)
-        if self.shared_experts is not None and is_in_batch_invariant_mode():
+        if shared_TD is not None and is_in_batch_invariant_mode():
             # Adding a token's routed output to its TP rank's shared-expert partial
             # sum (below) makes the reduced sum depend on which rank owns the token,
             # which moves with the token count. Reduce the routed output (exact: the
@@ -977,16 +977,12 @@ class MoE(FeedForward):
                 self._maybe_zero_fill_routed_output_to_tp_partial(routed_out_TD),
                 region_name="tp_routed_reduction",
             )
-            shared_TD = self._maybe_all_reduce_moe_output_across_tp(
-                shared_TD if shared_TD is not None else self.shared_experts(x_TD)
-            )
+            shared_TD = self._maybe_all_reduce_moe_output_across_tp(shared_TD)
             return remat.region(
                 torch.add, self.remat_region_name("shared_add"), recompute=False
             )(routed_out_TD, shared_TD)
         out_TD = self._maybe_zero_fill_routed_output_to_tp_partial(routed_out_TD)
-        if self.shared_experts is not None:
-            if shared_TD is None:
-                shared_TD = self.shared_experts(x_TD)
+        if shared_TD is not None:
             # Trailing add, always saved: it saves nothing for backward, so replay skips
             # it and its inputs need no persisting, matching checkpoint early stop.
             out_TD = remat.region(
