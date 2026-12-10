@@ -7,7 +7,8 @@ on:
       - 'torchtitan/experiments/graph_trainer/**'
       - '.github/workflows/integration_test_8gpu_graph_trainer_h100.yaml'
   pull_request:
-    types: [labeled, synchronize]
+    # Drafts skip these jobs (set-matrix.yaml), so also run them when a labeled draft is marked ready.
+    types: [labeled, synchronize, ready_for_review]
     paths:
       - 'torchtitan/experiments/graph_trainer/**'
       - '.github/workflows/integration_test_8gpu_graph_trainer_h100.yaml'

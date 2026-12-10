@@ -35,9 +35,15 @@ This directory contains tests for the torchtitan project, including unit tests a
 
 ## TorchTitan CI Design
 
-Draft PRs run no test jobs, not even for a `ciflow/*` label
-(`.github/workflows/check-draft.yaml`). Once the PR is ready, push a commit. For
-a skipped `ciflow/*` tag run, "Re-run all jobs" also works.
+### Draft PRs
+
+A draft PR runs no workflow job. Lint and the unit tests start when the PR is
+marked ready. To run a suite on a draft, add its `ciflow/*` label by hand:
+pytorch-bot adds these labels only to ready PRs.
+
+`.github/scripts/check_drafts_skip_ci.py` (a pre-commit hook) fails a workflow
+or a `.github/labeler.yml` rule that breaks this. A new workflow that has to run
+on drafts goes in that script's `RUNS_ON_DRAFTS` list.
 
 ### Integration tests (Goal: E2E composability)
 

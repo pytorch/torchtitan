@@ -115,3 +115,13 @@ repos:
         - "--retry-wait-time=10"
         - "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
       types_or: [markdown, python]
+
+    # Draft PRs run no CI: see "Draft PRs" in tests/README.md.
+    - id: check-drafts-skip-ci
+      name: check-drafts-skip-ci
+      language: python
+      additional_dependencies:
+        - pyyaml
+      entry: python .github/scripts/check_drafts_skip_ci.py
+      pass_filenames: false
+      files: ^\.github/(workflows/|labeler\.yml$|scripts/check_drafts_skip_ci\.py$)

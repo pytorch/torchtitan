@@ -21,16 +21,8 @@ permissions:
   contents: read
 
 jobs:
-  check-draft:
-    uses: ./.github/workflows/check-draft.yaml
-
   rl-b200:
-    needs: check-draft
-    # Skip draft PRs (check-draft.yaml).
-    if: >-
-      ${{ !failure() && !cancelled()
-      && needs.check-draft.outputs.is-draft != 'true'
-      && github.repository_owner == 'pytorch' }}
+    if: github.repository_owner == 'pytorch'
     runs-on: linux.dgx.b200.8
     timeout-minutes: 90
     container:
