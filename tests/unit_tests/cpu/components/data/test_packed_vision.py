@@ -252,6 +252,16 @@ class TestPackedVision(unittest.TestCase):
             positions, torch.tensor([[0, 0], [0, 1], [1, 0], [1, 1]]).repeat(3, 1)
         )
 
+    def test_qwen_position_embeddings_keep_table_at_table_size(self) -> None:
+        table = torch.randn(16, 4)
+
+        learned_pos = _compute_learned_pos_embeds(
+            table, [[1, 4, 4]], num_grid_per_side=4, spatial_merge_size=1, dim=4
+        )
+
+        # Resizing a 4x4 table to 4x4 returns it, so a wrong axis order fails here.
+        torch.testing.assert_close(learned_pos, table)
+
     def test_qwen_patch_merger_keeps_packed_order(self) -> None:
         merger = PatchMerger(
             PatchMerger.Config(
