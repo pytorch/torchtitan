@@ -6,7 +6,7 @@
 
 """Runtime FSDP lifecycle helpers that isolate private upstream state."""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any, cast, NamedTuple
 
@@ -16,6 +16,8 @@ from torch.distributed.fsdp import FSDPModule
 from torch.distributed.fsdp._fully_shard._fsdp_common import FSDPMeshInfo
 from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
 
+from torchtitan.distributed.storage_sharding.protocol import PartialBackwardHooks
+
 
 class _GroupPolicy(NamedTuple):
     group: FSDPParamGroup
@@ -23,11 +25,6 @@ class _GroupPolicy(NamedTuple):
     reshard_after_backward: bool
     reduce_grads: bool
     all_reduce_grads: bool
-
-
-class _PartialBackwardHooks(NamedTuple):
-    before_last_forward: Callable[[], None]
-    after_forward: Callable[[Any], Any]
 
 
 def complete_fsdp_grouped_forward(module: FSDPModule, output: Any) -> Any:
@@ -44,7 +41,7 @@ def complete_fsdp_grouped_forward(module: FSDPModule, output: Any) -> Any:
 @contextmanager
 def fsdp_partial_backwards(
     module: nn.Module, *, run_backward: bool, outer_backward_follows: bool
-) -> Iterator[_PartialBackwardHooks]:
+) -> Iterator[PartialBackwardHooks]:
     """Keep one module unsharded across partial backwards, preserving policy.
 
     Only ``module`` runs in the inner forwards and backwards. Call
@@ -60,7 +57,7 @@ def fsdp_partial_backwards(
     Forward-only calls complete the same scope without running backward.
     """
     if not isinstance(module, FSDPModule):
-        yield _PartialBackwardHooks(lambda: None, lambda output: output)
+        yield PartialBackwardHooks(lambda: None, lambda output: output)
         return
 
     # TODO: Use scoped partial backward and value-based policy restoration.
@@ -123,7 +120,7 @@ def fsdp_partial_backwards(
         # next FSDP module when CUDA graph capture follows the warmup.
         with spmd.no_typecheck():
             module.unshard()
-        yield _PartialBackwardHooks(before_last_forward, after_forward)
+        yield PartialBackwardHooks(before_last_forward, after_forward)
     finally:
         state_ctx.is_last_backward = is_last_backward
         state._auto_reshard_after_forward = auto_reshard_after_forward
