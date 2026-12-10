@@ -80,6 +80,7 @@ from torchtitan.experiments.graph_trainer.mutation_utils import (
     base_tensor_for_mutation_target,
     mutation_deps,
     mutation_target_nodes,
+    node_closure_with_mutations,
 )
 from torchtitan.experiments.graph_trainer.passes import apply_graph_passes
 from torchtitan.experiments.graph_trainer.selective_activation_remat import (
@@ -855,6 +856,144 @@ class GraphPPPartitionTest(unittest.TestCase):
         self.assertTrue(torch.equal(split_inputs[1], joint_inputs[1]))
         self.assertTrue(torch.equal(split_inputs[2], joint_inputs[2]))
         self.assertTrue(torch.equal(split_rng_state, joint_rng_state))
+
+    def test_partition_saves_inputs_to_backward_tensor_list_writes(self) -> None:
+        x = torch.randn(2, 4)
+        output_grad = torch.randn_like(x)
+        base_traced = minimal_fx_tracer(lambda a, b: [a, b])(x, output_grad)
+
+        graph = fx.Graph()
+        graph_x = graph.placeholder("x")
+        graph_output_grad = graph.placeholder("output_grad")
+        scratch = graph.call_function(torch.ops.aten.empty_like.default, (graph_x,))
+        graph.call_function(torch.ops.aten.copy_.default, (scratch, graph_x))
+        full = graph.call_function(torch.ops.aten.empty_like.default, (graph_x,))
+        fwd_value = graph.call_function(torch.ops.aten.view.default, (full, [2, 4]))
+        graph.call_function(torch.ops.aten._foreach_copy_.default, ([full], [scratch]))
+        buffer = graph.call_function(torch.ops.aten.empty.memory_format, args=([2, 4],))
+        rows = [
+            graph.call_function(torch.ops.aten.select.int, args=(buffer, 0, index))
+            for index in range(2)
+        ]
+        full_grad = graph.call_function(
+            torch.ops.aten.mul.Tensor, args=(fwd_value, graph_output_grad)
+        )
+        grad_rows = [
+            graph.call_function(torch.ops.aten.select.int, args=(full_grad, 0, index))
+            for index in range(2)
+        ]
+        writers = [
+            graph.call_function(
+                torch.ops.aten._foreach_copy_.default, args=([row], [grad_row])
+            )
+            for row, grad_row in zip(rows, grad_rows)
+        ]
+        fwd_output = graph.call_function(torch.ops.aten.sin.default, args=(fwd_value,))
+        bwd_output = graph.call_function(torch.ops.aten.cos.default, args=(buffer,))
+        for node in (buffer, *rows, full_grad, *grad_rows, *writers, bwd_output):
+            node.meta["autograd_backward"] = True
+        graph.output((fwd_output, bwd_output, fwd_value))
+        joint = _make_graph_module(graph)
+        traced = replace(base_traced, gm=joint)
+
+        fw_module, bw_module, meta = partition_joint_graph(
+            traced, num_fwd_outputs=1, backward_only_input_indices=(1,)
+        )
+
+        self.assertIn(fwd_value.name, meta.saved_for_backward_names)
+        self.assertNotIn(scratch.name, meta.saved_for_backward_names)
+        self.assertEqual(meta.backward_grad_input_indices, (0,))
+        self.assertEqual(
+            len(
+                fw_module.graph.find_nodes(
+                    op="call_function", target=torch.ops.aten._foreach_copy_.default
+                )
+            ),
+            1,
+        )
+        self.assertEqual(
+            len(
+                bw_module.graph.find_nodes(
+                    op="call_function", target=torch.ops.aten._foreach_copy_.default
+                )
+            ),
+            2,
+        )
+        joint_outputs = _boxed_run(joint, [x.clone(), output_grad.clone()])
+        fw_outputs = _boxed_run(fw_module, [x.clone()])
+        bw_args = _backward_args_from_partition(
+            meta, fw_outputs, (output_grad.clone(),)
+        )
+        bw_outputs = _boxed_run(bw_module, bw_args)
+        _assert_tensor_sequence_equal(self, fw_outputs[:1], joint_outputs[:1])
+        _assert_tensor_sequence_equal(self, bw_outputs, joint_outputs[1:])
+
+    def test_forward_writer_inputs_do_not_cross_into_backward(self) -> None:
+        x = torch.randn(2, 4)
+        y = torch.randn(2, 4)
+        output_grad = torch.randn_like(x)
+        base_traced = minimal_fx_tracer(lambda a, b, c: [a, b, c])(x, y, output_grad)
+
+        graph = fx.Graph()
+        graph_x, graph_y, graph_output_grad = (
+            graph.placeholder(name) for name in ("x", "y", "output_grad")
+        )
+        buffer = graph.call_function(torch.ops.aten.empty_like.default, (graph_y,))
+        graph.call_function(torch.ops.aten.copy_.default, (buffer, graph_x))
+        fwd_output = graph.call_function(torch.ops.aten.sin.default, args=(graph_y,))
+        bwd_output = graph.call_function(
+            torch.ops.aten.mul.Tensor, args=(buffer, graph_output_grad)
+        )
+        bwd_output.meta["autograd_backward"] = True
+        graph.output((fwd_output, bwd_output))
+        joint = _make_graph_module(graph)
+
+        fw_module, bw_module, meta = partition_joint_graph(
+            replace(base_traced, gm=joint),
+            num_fwd_outputs=1,
+            backward_only_input_indices=(2,),
+        )
+
+        self.assertIn(buffer.name, meta.saved_for_backward_names)
+        self.assertNotIn(graph_x.name, meta.saved_for_backward_names)
+        joint_outputs = _boxed_run(joint, [x.clone(), y.clone(), output_grad.clone()])
+        fw_outputs = _boxed_run(fw_module, [x.clone(), y.clone()])
+        bw_args = _backward_args_from_partition(
+            meta, fw_outputs, (output_grad.clone(),)
+        )
+        bw_outputs = _boxed_run(bw_module, bw_args)
+        _assert_tensor_sequence_equal(self, fw_outputs[:1], joint_outputs[:1])
+        _assert_tensor_sequence_equal(self, bw_outputs, joint_outputs[1:])
+
+    def test_forward_value_returned_by_backward_is_saved(self) -> None:
+        x = torch.randn(2, 4)
+        output_grad = torch.randn_like(x)
+        base_traced = minimal_fx_tracer(lambda a, b: [a, b])(x, output_grad)
+
+        graph = fx.Graph()
+        graph_x, graph_output_grad = (
+            graph.placeholder(name) for name in ("x", "output_grad")
+        )
+        returned = graph.call_function(torch.ops.aten.sin.default, args=(graph_x,))
+        fwd_output = graph.call_function(torch.ops.aten.cos.default, args=(returned,))
+        graph.output((fwd_output, returned))
+        joint = _make_graph_module(graph)
+
+        fw_module, bw_module, meta = partition_joint_graph(
+            replace(base_traced, gm=joint),
+            num_fwd_outputs=1,
+            backward_only_input_indices=(1,),
+        )
+
+        self.assertIn(returned.name, meta.saved_for_backward_names)
+        joint_outputs = _boxed_run(joint, [x.clone(), output_grad.clone()])
+        fw_outputs = _boxed_run(fw_module, [x.clone()])
+        bw_args = _backward_args_from_partition(
+            meta, fw_outputs, (output_grad.clone(),)
+        )
+        _assert_tensor_sequence_equal(
+            self, _boxed_run(bw_module, bw_args), joint_outputs[1:]
+        )
 
     def test_real_dsv3_moe_block_partition_matches_joint_graph(self) -> None:
         traced_block = _trace_dsv3_moe_block_stage()
@@ -3047,6 +3186,57 @@ class GraphPPFSDPCollectiveSplitDsv3Test(_GraphPPDsv3FSDPTest):
             *compute_outputs[traced_block.num_param_grad_values :],
         )
         _assert_tensor_sequence_equal(self, split_bw_outputs, bw_outputs)
+
+
+def _diamond_graph() -> tuple[fx.Graph, fx.Node]:
+    """x feeds sin and cos, which feed the result; one more node is dead."""
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    left = graph.call_function(torch.ops.aten.sin.default, (x,))
+    right = graph.call_function(torch.ops.aten.cos.default, (x,))
+    result = graph.call_function(torch.ops.aten.add.Tensor, (left, right))
+    graph.call_function(torch.ops.aten.mul.Tensor, (left, 2))
+    graph.output((result,))
+    return graph, result
+
+
+class MutationAwareHelpersTest(unittest.TestCase):
+    def test_closure_is_the_set_of_ancestors(self) -> None:
+        graph, result = _diamond_graph()
+        ancestors = set(list(graph.nodes)[:4])
+        for backward in (False, True):
+            self.assertEqual(
+                node_closure_with_mutations([None, result], backward=backward),
+                ancestors,
+            )
+
+    def test_closure_adds_the_writes_of_its_region_before_a_read(self) -> None:
+        graph = fx.Graph()
+        source = graph.placeholder("source")
+        buffer = graph.call_function(torch.ops.aten.empty.memory_format, ([2],))
+        alias = graph.call_function(torch.ops.aten.alias.default, (buffer,))
+        write = graph.call_function(
+            torch.ops.aten._foreach_copy_.default, ([alias], [source])
+        )
+        result = graph.call_function(torch.ops.aten.sin.default, (alias,))
+        later_write = graph.call_function(torch.ops.aten.zero_.default, (buffer,))
+        unrelated = graph.call_function(torch.ops.aten.cos.default, (source,))
+        graph.output((result, later_write, unrelated))
+        with_write = {source, buffer, alias, write, result}
+        without_write = {buffer, alias, result}
+        self.assertEqual(
+            node_closure_with_mutations([result], backward=False), with_write
+        )
+        self.assertEqual(
+            node_closure_with_mutations([result], backward=True), without_write
+        )
+        write.meta["autograd_backward"] = True
+        self.assertEqual(
+            node_closure_with_mutations([result], backward=False), without_write
+        )
+        self.assertEqual(
+            node_closure_with_mutations([result], backward=True), with_write
+        )
 
 
 if __name__ == "__main__":
