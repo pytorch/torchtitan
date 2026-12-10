@@ -107,6 +107,13 @@ def get_device_info() -> tuple[str, ModuleType]:
 device_type, device_module = get_device_info()
 
 
+def flash_attention_accepts_num_splits() -> bool:
+    """Whether the active device's flash attention kernel accepts `num_splits`."""
+    # ROCm reports device_type "cuda" but its _flash_attention_forward rejects
+    # num_splits outright. XPU has no FA2/FA3 kernel that accepts it either.
+    return device_type == "cuda" and torch.version.hip is None
+
+
 # Env var each accelerator runtime reads to restrict which devices a process
 # sees. CUDA and ROCm read CUDA_VISIBLE_DEVICES; Level Zero (XPU) reads
 # ZE_AFFINITY_MASK.
