@@ -20,6 +20,10 @@ from torchtitan_recipes.tests.graph_trainer.b200 import (
 from torchtitan_recipes.tests.graph_trainer.deepseek_v3 import (
     graph_trainer_deepseek_v3_debugmodel,
 )
+from torchtitan_recipes.tests.graph_trainer.kimi_k3 import (
+    graph_trainer_kimi_k3_debugmodel,
+    kimi_k3_debugmodel_text,
+)
 from torchtitan_recipes.tests.graph_trainer.llama3 import (
     graph_trainer_llama3_debugmodel,
     graph_trainer_llama3_debugmodel_varlen_cross_entropy_loss,
@@ -315,6 +319,62 @@ def muse_glimmer_eager_numerics():
 
 def muse_glimmer_graph_numerics():
     return _muse_glimmer_numerics(graph_trainer_muse_glimmer_debugmodel_flex())
+
+
+def _kimi_k3_numerics(config):
+    """Run Kimi K3 with Ulysses context parallelism for MLA and KDA.
+
+    SimpleFSDP and FSDP2 shard parameters over the CP axis.
+    """
+    from torchtitan.config.transform import apply_transforms, ContextParallelTransform
+    from torchtitan.models.common.attention.cp_kda import UlyssesInnerKDA
+    from torchtitan.models.common.attention.cp_mla import UlyssesMLAAttention
+    from torchtitan.models.common.attention.kda import InnerKDA
+    from torchtitan.models.common.attention.mla import MLAAttention
+
+    # The debugmodel's DistMuon rejects TP, so TP is set after construction.
+    config.parallelism.context_parallel_degree = 2
+    config.parallelism.tensor_parallel_degree = 2
+    config.parallelism.expert_parallel_degree = 2
+    # Ulysses moves the CP shard onto heads, so tokens stay contiguous.
+    config.parallelism.context_parallel_load_balancer = None
+    return apply_transforms(
+        config,
+        [
+            ContextParallelTransform(
+                inner_attention_map={
+                    InnerKDA: UlyssesInnerKDA,
+                    MLAAttention: UlyssesMLAAttention,
+                }
+            )
+        ],
+    )
+
+
+def kimi_k3_seed_numerics():
+    """Create the Kimi K3 seed checkpoint on one GPU.
+
+    The seed run sets every parallel degree to 1, which CP inner attention
+    rejects. CP inner attention has no parameters, so the checkpoint matches.
+    """
+    return kimi_k3_debugmodel_text()
+
+
+def kimi_k3_eager_numerics():
+    config = kimi_k3_debugmodel_text(
+        parallelism=ParallelismConfig(expert_parallel_degree=2)
+    )
+    # Match GraphTrainer, which captures model and loss in one eager FX graph.
+    config.model.local_compile.regions = []
+    return _without_inplace_wgrad_accum(_kimi_k3_numerics(config))
+
+
+def kimi_k3_graph_numerics():
+    return _kimi_k3_numerics(
+        graph_trainer_kimi_k3_debugmodel(
+            parallelism=ParallelismConfig(expert_parallel_degree=2)
+        )
+    )
 
 
 def llama3_varlen_manual_numerics():

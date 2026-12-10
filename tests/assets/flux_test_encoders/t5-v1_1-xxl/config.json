@@ -3,7 +3,7 @@
   "architectures": [
     "T5ForConditionalGeneration"
   ],
-  "d_ff": 10240,
+  "d_ff": 1024,
   "d_kv": 64,
   "d_model": 4096,
   "decoder_start_token_id": 0,
@@ -14,9 +14,9 @@
   "is_encoder_decoder": true,
   "layer_norm_epsilon": 1e-06,
   "model_type": "t5",
-  "num_decoder_layers": 24,
+  "num_decoder_layers": 2,
   "num_heads": 64,
-  "num_layers": 24,
+  "num_layers": 2,
   "output_past": true,
   "pad_token_id": 0,
   "relative_attention_num_buckets": 32,
