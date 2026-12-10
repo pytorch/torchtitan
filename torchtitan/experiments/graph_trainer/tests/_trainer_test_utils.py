@@ -15,8 +15,10 @@ import torch.nn as nn
 
 from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.config import DebugConfig, TrainingConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.activation_remat import ActivationRematConfig
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.experiments.graph_trainer.common_utils import (
     accumulate_param_grads_,
     maybe_register_attention_metadata_pytree_nodes,
@@ -142,10 +144,10 @@ def build_minimal_trainer(
             dataloader=SimpleNamespace(max_num_documents=max_num_documents),
             debug=DebugConfig(),
             training=TrainingConfig(disable_accelerator_graphs=True),
-            parallelism=SimpleNamespace(
+            parallelism=ParallelismConfig(
                 enable_sequence_parallel=False,
                 pipeline_parallel_degree=1,
-                storage_sharding=SimpleNamespace(
+                storage_sharding=FullyShardConfig(
                     reshard_after_forward=fsdp_reshard_after_forward
                 ),
             ),
@@ -241,9 +243,9 @@ def build_minimal_trainer(
             dataloader=SimpleNamespace(max_num_documents=max_num_documents),
             debug=DebugConfig(),
             training=TrainingConfig(disable_accelerator_graphs=True),
-            parallelism=SimpleNamespace(
+            parallelism=ParallelismConfig(
                 enable_sequence_parallel=False,
-                storage_sharding=SimpleNamespace(
+                storage_sharding=FullyShardConfig(
                     defer_gradient_reduction=False,
                     reshard_after_forward="default",
                 ),

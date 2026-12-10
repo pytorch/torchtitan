@@ -37,6 +37,10 @@ from torchtitan.experiments.graph_trainer.configs import (
     GraphTrainerCompileConfig,
     SPMDGradientAccumulationConfig,
 )
+from torchtitan.experiments.graph_trainer.fsdp_strategy import (
+    get_fsdp_strategy,
+    SIMPLE_FSDP_STRATEGY,
+)
 from torchtitan.experiments.graph_trainer.graph_builder import (
     GraphExecutionPlan,
     GraphTrainerStageGraphProvider,
@@ -246,6 +250,13 @@ def resolve_graph_execution_plan(
         parallelism: Parallelism configuration.
         pp_enabled: Whether pipeline parallelism is enabled.
     """
+    # FlexShard action extraction is added with PP and microbatch accumulation.
+    if (pp_enabled or num_microbatches > 1) and (
+        get_fsdp_strategy(parallelism.storage_sharding) is not SIMPLE_FSDP_STRATEGY
+    ):
+        raise ValueError(
+            "FlexShard currently requires no PP and one microbatch per step"
+        )
     if pp_enabled:
         _validate_graph_pp_config(
             compile_config=compile_config,

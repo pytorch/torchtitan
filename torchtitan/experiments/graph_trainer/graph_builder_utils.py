@@ -38,6 +38,7 @@ from torchtitan.experiments.graph_trainer.common_utils import (
 )
 from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
 from torchtitan.experiments.graph_trainer.fsdp_passes import (
+    deduplicate_fsdp_unshard_chains_pass,
     joint_transformer_block_bucketing_reordering_pass,
 )
 from torchtitan.experiments.graph_trainer.graph_pp.stage import GraphPipelineStage
@@ -53,7 +54,6 @@ from torchtitan.experiments.graph_trainer.passes import (
     canonicalize_graph_pass,
     compile_time_passes,
     construct_mandatory_graph_passes,
-    deduplicate_fsdp_unshard_chains_pass,
     eliminate_dead_code_pass,
     final_inductor_compile_passes,
 )
