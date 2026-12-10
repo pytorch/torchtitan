@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 import torch
 from torchtitan.observability import structured_logger as sl
+from torchtitan.rl.controller import controller as controller_module
 from torchtitan.rl.controller.controller import Controller, ValidationConfig
 from torchtitan.rl.controller.metrics import (
     compute_perf_ratio_metrics,
@@ -39,6 +40,7 @@ from torchtitan.rl.rollout.types import (
     RolloutTurn,
     RolloutTurnID,
 )
+from torchtitan.rl.routing.inter_generator import GeneratorHealth
 
 from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
 from torchtitan.rl.trainer.training_sample_builder import (
@@ -970,15 +972,27 @@ async def _train_one_step(*args, **kwargs) -> None:
     await asyncio.sleep(0)
 
 
-def _run_with_generator_watcher(
-    watcher,
+def _scan(*failures: BaseException | None) -> list[GeneratorHealth]:
+    """The router's scan of one generator per entry of `failures`, failed with it unless it is None."""
+    return [
+        GeneratorHealth(index=index, failure=failure)
+        for index, failure in enumerate(failures)
+    ]
+
+
+async def _no_failed_generators() -> list[GeneratorHealth]:
+    return _scan(None)
+
+
+def _run_with_generator_scan(
+    scan=_no_failed_generators,
     *,
     trainer_loop=_block_forever,
     validate=None,
     validation=None,
     on_close=None,
 ) -> Controller:
-    """Run Controller.run with stub loops: `watcher` waits on the engine loops, `trainer_loop` trains, the rest block."""
+    """Run Controller.run with stub loops: `scan` returns the router's scan, `trainer_loop` trains, the rest block."""
     controller = object.__new__(Controller)
     controller.config = SimpleNamespace(
         async_loop=SimpleNamespace(
@@ -1010,7 +1024,7 @@ def _run_with_generator_watcher(
     controller.tokenizer = SimpleNamespace(eos_id=0)
     controller._sampling = SimpleNamespace(temperature=1.0)
     controller.generator_router = SimpleNamespace(
-        wait_engine_loop=SimpleNamespace(call_one=watcher)
+        generator_health=SimpleNamespace(call_one=scan)
     )
     with (
         patch.multiple(
@@ -1028,21 +1042,15 @@ def _run_with_generator_watcher(
 
 
 def test_run_fails_when_an_engine_loop_crashes() -> None:
-    async def crashed() -> None:
-        raise RuntimeError("engine loop crashed")
+    error = RuntimeError("engine loop crashed")
 
-    with pytest.raises(RuntimeError, match="engine loop crashed"):
-        _run_with_generator_watcher(crashed)
+    async def crashed() -> list[GeneratorHealth]:
+        return _scan(error)
 
+    with pytest.raises(RuntimeError, match=r"Generators \[0\] failed") as excinfo:
+        _run_with_generator_scan(crashed)
 
-def test_run_fails_when_the_engine_loops_exit_mid_run() -> None:
-    async def exited() -> None:
-        return None
-
-    with pytest.raises(
-        RuntimeError, match="generator_wait_engine_loop exited unexpectedly"
-    ):
-        _run_with_generator_watcher(exited)
+    assert excinfo.value.__cause__ is error
 
 
 @pytest.mark.parametrize(
@@ -1082,8 +1090,7 @@ def test_run_ends_validation(
         await asyncio.sleep(0)  # the validation returns
 
     def run() -> Controller:
-        return _run_with_generator_watcher(
-            _block_forever,
+        return _run_with_generator_scan(
             trainer_loop=_train_one_step,
             validate=validate,
             validation=ValidationConfig(
@@ -1371,8 +1378,7 @@ def test_run_cancels_the_in_flight_pull_when_the_trainer_loop_fails() -> None:
         raise RuntimeError("forward/backward failed")
 
     with pytest.raises(RuntimeError, match="forward/backward failed"):
-        _run_with_generator_watcher(
-            _block_forever,
+        _run_with_generator_scan(
             trainer_loop=failing_trainer_loop,
             on_close=buffer_closed.set,
         )
@@ -1396,3 +1402,61 @@ def test_release_session_fn_logs_a_failed_release(caplog, monkeypatch) -> None:
 
     assert "releasing routing session group=1/rollout=0 failed" in caplog.text
     assert trace_events == ["release_session_failed"]
+
+
+@pytest.mark.parametrize(
+    "lost_in",
+    ["last_pull", "validation_after_training", "hanging_validation_after_training"],
+)
+def test_a_generator_lost_after_training_fails_the_run(lost_in, monkeypatch) -> None:
+    """A generator lost in the last pull or the validation after training fails the run, even one that hangs."""
+    monkeypatch.setattr(controller_module, "_GENERATOR_POLL_INTERVAL_S", 0.01)
+    polled = asyncio.Event()
+    lost = False
+    validated_steps: list[int] = []
+
+    async def scan() -> list[GeneratorHealth]:
+        polled.set()
+        return _scan(RuntimeError("generator 0 lost") if lost else None)
+
+    async def trainer_loop(self, *args, **kwargs) -> None:
+        nonlocal lost
+        await polled.wait()
+        lost = lost_in == "last_pull"
+
+    events: list[str] = []
+    run = Controller.run
+
+    async def run_then_record(self) -> None:
+        try:
+            await run(self)
+        finally:
+            events.append("run ended")
+
+    monkeypatch.setattr(Controller, "run", run_then_record)
+
+    async def validate(self, *, step: int) -> list[m.Metric]:
+        nonlocal lost
+        validated_steps.append(step)
+        if step == 1:
+            lost = True
+            if lost_in == "hanging_validation_after_training":
+                # As a turn behind a frozen TP peer does, which only a stop or the run's end fails.
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    events.append("validation cancelled")
+                    raise
+        return []
+
+    with pytest.raises(RuntimeError, match=r"Generators \[0\] failed"):
+        _run_with_generator_scan(
+            scan,
+            trainer_loop=trainer_loop,
+            validate=validate,
+            validation=ValidationConfig(validate_after_training=True),
+        )
+    # run() cancels a validation it left running, and that task ends before run() raises.
+    hanging = lost_in == "hanging_validation_after_training"
+    assert events == (["validation cancelled"] if hanging else []) + ["run ended"]
+    assert (1 in validated_steps) == (lost_in != "last_pull")
