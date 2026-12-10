@@ -286,6 +286,22 @@ Install the batch-invariant kernels shown in [Prerequisites](#prerequisites), th
 
 For background, see [train/inference mismatch in asynchronous RL](https://yichuan-w.github.io/blog/GDN-train-inference-mismatch-asyncRL/) and [Defeating Nondeterminism in LLM Inference](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/).
 
+## Generator fault tolerance
+
+By default the first generator failure ends the run. With `generator_fault_tolerance` set, a generator that fails any call from the router leaves routing for good, `GeneratorFaultTolerance` stops it off the training path, and the run fails once fewer than `min_healthy_generators` generators are healthy, meaning in routing:
+
+```python
+config.generator_fault_tolerance = GeneratorFaultTolerance.Config(min_healthy_generators=2)
+```
+
+It requires `model_state_dict_transport`, whose reads give up at a deadline.
+
+- A failed pull, load or other router call, or a crashed engine loop, takes that generator out while the others keep training, down to `min_healthy_generators`.
+- An engine loop that is busy but makes no progress for 60s, or a weight load from pinned CPU memory that runs past 60s, takes its generator out of routing like a crash. This stall check runs only with fault tolerance on.
+- A turn whose generator is gone gets one more attempt with the same inputs, as a new sample, if another generator is healthy. A request's own error fails its turn without taking the generator out.
+- A generator process that dies leaves routing like a crash, and its owner actor absorbs Monarch's report of the death.
+- A stop that fails or runs past 60s ends the run if a reservation on that generator is still recorded 30s later, and otherwise leaves it out.
+
 ## Observability
 
 TitanRL exposes four complementary views of a run:
