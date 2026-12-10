@@ -27,6 +27,7 @@ from vllm.exceptions import VLLMClientError
 from vllm.inputs import EngineInput
 from vllm.outputs import RequestOutput
 from vllm.sampling_params import RequestOutputKind
+from vllm.usage.usage_lib import UsageContext
 from vllm.utils.cache import LRUCache
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -482,20 +483,50 @@ class VLLMEngine(GenerationEngine):
                 engine_kwargs[
                     "scheduler_cls"
                 ] = "torchtitan.rl.generator.vllm.kv_offload_scheduler.create_kv_offload_scheduler"
-        vllm_compilation_config = self.config.cuda_graph.get_vllm_compilation_config(
-            max_num_seqs=max_num_seqs,
-            max_model_len=model.max_context_length,
-            max_num_batched_tokens=max_num_batched_tokens,
-            expert_sequence_parallel_size=parallelism.expert_sequence_parallel_size,
-        )
-        if vllm_compilation_config is not None:
-            engine_kwargs["compilation_config"] = vllm_compilation_config
         if seed is not None:
             engine_kwargs["seed"] = seed
         if serves_images:
             # Image prompts bypass vLLM's processor, so its cache would only hold copies.
             engine_kwargs["mm_processor_cache_gb"] = 0
         add_extra_vllm_engine_args(engine_kwargs, self.config.extra_engine_args)
+
+        if max_num_batched_tokens is None:
+            # Ask vLLM for its default on this device (what `vllm serve` picks): the CUDA graph sizes
+            # below go up to it. Ask without max_num_seqs: vLLM raises when that is above its default.
+            # TODO: let vLLM size the prefill graphs (`max_prefill_cudagraph_capture_tokens`) and drop our
+            # prefill sizes. Measure its grid first: more large sizes, no expert_sequence_parallel_size filter.
+            max_num_batched_tokens = (
+                EngineArgs(**{**engine_kwargs, "max_num_seqs": None})
+                .create_engine_config(UsageContext.OPENAI_API_SERVER)
+                .scheduler_config.max_num_batched_tokens
+            )
+            # A step holds at most max_num_seqs requests of max_model_len tokens (vLLM's own cap).
+            max_num_batched_tokens = min(
+                max_num_batched_tokens, max_num_seqs * model.max_context_length
+            )
+            logger.info(
+                "max_num_batched_tokens is unset: using vLLM's default for this device, %d",
+                max_num_batched_tokens,
+            )
+            engine_kwargs["max_num_batched_tokens"] = max_num_batched_tokens
+
+        if max_num_seqs > max_num_batched_tokens:
+            # vLLM raises if max_num_seqs > max_num_batched_tokens.
+            logger.info(
+                "Lowering max_num_seqs from %d to max_num_batched_tokens, %d",
+                max_num_seqs,
+                max_num_batched_tokens,
+            )
+            max_num_seqs = max_num_batched_tokens
+            engine_kwargs["max_num_seqs"] = max_num_seqs
+
+        vllm_compilation_config = self.config.cuda_graph.get_vllm_compilation_config(
+            max_num_seqs=max_num_seqs,
+            max_model_len=model.max_context_length,
+            max_num_batched_tokens=max_num_batched_tokens,
+            expert_sequence_parallel_size=parallelism.expert_sequence_parallel_size,
+        )
+        engine_kwargs["compilation_config"] = vllm_compilation_config
         return EngineArgs(**engine_kwargs)
 
     def _build_stat_loggers(self, context: StatLoggerContext) -> list | None:

@@ -143,9 +143,9 @@ class Generator(Configurable):
         """Fraction of GPU memory to use for the engine (0.0 to 1.0)."""
 
         max_num_batched_tokens: int | None = None
-        """The engine's chunked-prefill chunk size: max tokens scheduled per engine step
-        (prefill + decode, summed over the batch). ``None`` (default) leaves the
-        engine's own default in place."""
+        """The engine's chunked-prefill chunk size: max tokens scheduled per engine step on a
+        DP rank (prefill + decode, summed over the batch). ``None`` (default) leaves the
+        engine's own default for the device in place."""
 
         checkpointer: CheckpointManager.Config | None = None
         """Optional initial-weight loader for the engine's model.
