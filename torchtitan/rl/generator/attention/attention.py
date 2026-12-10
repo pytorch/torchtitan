@@ -34,8 +34,8 @@ def kv_page_size(flash_impl: str | None, *, batch_invariant: bool) -> int | None
     prefill's 128), and FA3 skips paged TMA, which changes its key tile
     (``get_pagedkv_tma`` in ``hopper/flash_api.cpp``).
 
-    TODO: keep larger pages in batch-invariant runs once torch's varlen attention can
-    pick FA4's decode kernel and FA3's paged TMA per call.
+    TODO: batch-invariant runs can keep larger pages once torch's varlen attention can
+    keep FA4 off SwapAB and FA3 off paged TMA per call.
     TODO: at head dim 192, the trainer's unpaged FA3 call uses 128-key tiles and paged
     calls 96, which likely explains why batch-invariant logprobs differ on H100 (Kimi
     K3: ``bit_wise/logprob_diff/max`` ~0.1).
