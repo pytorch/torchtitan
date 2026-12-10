@@ -127,6 +127,7 @@ class _FakeGenerationEngine(GenerationEngine):
                     ),
                 )
             )
+        self._failure_injector.after_step(finished)
         return finished
 
     def load_model_state_dict(
@@ -237,7 +238,7 @@ def cpu_run_env(output_dir: str) -> dict[str, str]:
 
 def rl_grpo_generator_failures_cpu() -> FailureInjectionController.Config:
     """Five TP=2 CPU generators, one of them required, that lose a process, a pull, an engine loop and a
-    frozen process while training goes on with the fifth."""
+    frozen process while training goes on with the fifth, and restart each in place."""
     config = derive(
         rl_grpo_fsdp2_gen_tp2_no_compile(), FailureInjectionController.Config
     )
@@ -280,7 +281,7 @@ def rl_grpo_generator_failures_cpu() -> FailureInjectionController.Config:
         )
     )
     config.generator_fault_tolerance = GeneratorFaultTolerance.Config(
-        min_healthy_generators=1
+        min_healthy_generators=1, max_restarts_per_generator=1
     )
     config.rollouter.training_dataloader.dataset = AlphabetSortDataset.Config(
         seed=42, hf_dataset=os.path.join(_ASSETS, "alphabet_sort_test")
@@ -288,7 +289,7 @@ def rl_grpo_generator_failures_cpu() -> FailureInjectionController.Config:
     config.async_loop.validation = ValidationConfig(steps=0)
     # The fake trainer reads microbatches from the RPC message, not through RDMA buffers.
     config.async_loop.training_batch_builder.rdma_min_tensor_bytes = None
-    # Long enough for the owners to absorb Monarch's reports of the dead and frozen processes while the run trains:
-    # in our runs those came 25s to 32s after each failure and at least 50s before the last step.
+    # Long enough for the owners to absorb Monarch's reports of the dead and frozen processes and for each restart to
+    # finish a request while the run trains: in our runs both happened at least 20s before the last step.
     config.async_loop.num_training_steps = 100
     return config

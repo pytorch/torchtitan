@@ -42,12 +42,13 @@ class GeneratorFailure:
 
 
 def _markers_dir(output_dir: str) -> str:
-    """Where each failure marks that it fired."""
+    """Where each failure marks that it fired and each generator that its engine finished a request after a load."""
     return os.path.join(output_dir, "failure_injection")
 
 
 class GeneratorFailureInjector:
-    """Fires the failures scheduled for one rank of one generator, each once."""
+    """Fires the failures scheduled for one rank of one generator, each once, and marks the generator served once
+    its rank 0's engine finishes a request after a load."""
 
     def __init__(
         self,
@@ -68,9 +69,17 @@ class GeneratorFailureInjector:
         self._markers_dir = _markers_dir(output_dir)
         os.makedirs(self._markers_dir, exist_ok=True)
         self._num_loads = 0
+        self._served = False
 
     def before_step(self) -> None:
         self._maybe_fail("step")
+
+    def after_step(self, finished: list[FinishedRequest]) -> None:
+        if self._rank == 0 and self._num_loads and finished and not self._served:
+            self._served = True
+            open(
+                os.path.join(self._markers_dir, f"{self._generator_name}.served"), "w"
+            ).close()
 
     def before_load(self) -> None:
         self._maybe_fail("load")
@@ -131,7 +140,9 @@ class _FailureInjectingVLLMEngine(VLLMEngine):
 
     def step(self) -> list[FinishedRequest]:
         self._failure_injector.before_step()
-        return super().step()
+        finished = super().step()
+        self._failure_injector.after_step(finished)
+        return finished
 
     def load_model_state_dict(
         self, fetch: Callable[[dict[str, torch.Tensor]], Iterable[str]]
@@ -142,8 +153,8 @@ class _FailureInjectingVLLMEngine(VLLMEngine):
 
 
 class FailureInjectionController(Controller):
-    """Fails the run, once training ends, if it stopped before its last step or a scheduled generator failure
-    never fired."""
+    """Fails the run, once training ends, if it stopped before its last step, a scheduled failure never fired, or
+    the restart of a generator it took down, with restarts left, never had its engine finish a request."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(Controller.Config):
@@ -171,16 +182,29 @@ class FailureInjectionController(Controller):
             for index, failure in enumerate(failures)
             if not os.path.exists(os.path.join(markers_dir, f"failure_{index}.fired"))
         ]
+        fault_tolerance = self.config.generator_fault_tolerance
+        max_restarts = (
+            0 if fault_tolerance is None else fault_tolerance.max_restarts_per_generator
+        )
+        for failure in failures:
+            restart = f"{failure.generator_name}_r1"
+            if max_restarts > 0 and not os.path.exists(
+                os.path.join(markers_dir, f"{restart}.served")
+            ):
+                missing.append(f"{restart} never finished a request")
         if missing:
             raise AssertionError(
                 f"Injected generator failures did not run as scheduled: {', '.join(missing)}"
             )
-        logger.info(f"All {len(failures)} scheduled generator failures fired")
+        logger.info(
+            f"All {len(failures)} scheduled generator failures fired, and each generator they took "
+            "down finished a request again while it had restarts left"
+        )
 
 
 def rl_grpo_generator_fault_tolerance() -> FailureInjectionController.Config:
     """Three TP=2 generators, one of them required, that lose a TP peer's engine loop and a TP peer's
-    process, the failures only GPUs show."""
+    process, the failures only GPUs show, and restart each in place."""
     config = derive(
         rl_grpo_fsdp2_gen_tp2_no_compile(), FailureInjectionController.Config
     )
@@ -208,11 +232,11 @@ def rl_grpo_generator_fault_tolerance() -> FailureInjectionController.Config:
         ),
     )
     config.generator_fault_tolerance = GeneratorFaultTolerance.Config(
-        min_healthy_generators=1
+        min_healthy_generators=1, max_restarts_per_generator=1
     )
-    # Long enough for the owner to absorb Monarch's report of the killed process while the run trains. In our runs a
-    # report, when one came, arrived 25s to 29s after the kill, and the last step ran 35s to 39s after the kill.
-    config.async_loop.num_training_steps = 50
+    # On 8 A100s both restarts' engines finished a request before step 100, so 150 steps
+    # leave room for slower runners.
+    config.async_loop.num_training_steps = 150
     # Skip validation and save only after the last step, so the steps keep that pace.
     config.async_loop.validation = ValidationConfig(steps=0)
     assert config.trainer.checkpointer is not None
