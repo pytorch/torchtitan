@@ -38,6 +38,7 @@ from torchtitan.rl.rollout.types import Completion, Prompt
 from torchtitan.rl.routing.intra_generator import IntraGeneratorRouter
 from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
+    pin_prefetch_buffers,
     shard_layout,
     TensorShard,
     TrainerSource,
@@ -285,7 +286,8 @@ class Generator(Configurable):
                     output_dir=output_dir,
                 )
             )
-            # The prefetch buffers below and each prefetch's TorchStore read pin memory through
+            # Pinning the prefetch buffers (in `connect_model_state_dict_transport` or
+            # `initialize_torchstore_client`) and each prefetch's TorchStore read go through
             # the CUDA runtime, on the calling thread's device. Both run on this thread, which
             # would otherwise use device 0, rank 0's GPU.
             torch.accelerator.set_device_index(
@@ -460,13 +462,16 @@ class Generator(Configurable):
         self._engine_loop.release_sessions(session_ids)
 
     async def initialize_torchstore_client(self, requester_index: int) -> None:
-        """Initialize this process as a TorchStore routing requester.
+        """Initialize this process as a TorchStore routing requester, and pin the
+        prefetch buffers its reads fill.
 
         Args:
             requester_index: Index used to namespace this generator mesh.
         """
         await ts.client(role=RankRole.REQUESTER, group=requester_index)
         self._torchstore_loop = asyncio.get_running_loop()
+        if self._prefetched_model_state_dict is not None:
+            pin_prefetch_buffers(self._prefetched_model_state_dict)
 
     async def model_state_dict_layout(self) -> tuple[int, dict[str, TensorShard]]:
         """Return this rank and the layout of its prefetched model state dict."""

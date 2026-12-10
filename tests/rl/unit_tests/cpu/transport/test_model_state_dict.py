@@ -10,6 +10,7 @@ across trainer FSDP/HSDP and generator TP shardings, over an in-process fake
 transport."""
 
 import asyncio
+import gc
 import itertools
 from unittest.mock import patch
 
@@ -314,6 +315,85 @@ def test_no_reads(monkeypatch):
         [{"w": (((0, 0), (0, 3)), torch.float32)}],
     )
     assert out["w"].shape == (0, 3)
+
+
+def _fake_pinning(monkeypatch):
+    """Pretend CUDA is available and fake pinning, tracking pins for
+    ``UntypedStorage.is_pinned``; returns the registrations, pins and unpins, in
+    order."""
+    events, pinned = [], set()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.UntypedStorage,
+        "is_pinned",
+        lambda storage, device=None: storage.data_ptr() in pinned,
+    )
+
+    def pin_memory(ptr, nbytes):
+        pinned.add(ptr)
+        events.append(("pin", ptr, nbytes))
+
+    def unpin_memory(ptr):
+        pinned.discard(ptr)
+        events.append(("unpin", ptr))
+
+    monkeypatch.setattr(m.pin_memory_utils, "pin_memory", pin_memory)
+    monkeypatch.setattr(m.pin_memory_utils, "unpin_memory", unpin_memory)
+    register_memory = _FakeTransport.register_memory
+
+    def record_register_memory(transport, tensor):
+        events.append(("register", tensor.data_ptr(), tensor.nbytes))
+        return register_memory(transport, tensor)
+
+    monkeypatch.setattr(_FakeTransport, "register_memory", record_register_memory)
+    return events
+
+
+def test_registers_before_pinning(monkeypatch):
+    # With ROCm, Mooncake registering pinned memory stalls the process's GPU work.
+    events = _fake_pinning(monkeypatch)
+    (out,) = _transfer(
+        monkeypatch,
+        [{"w": (torch.arange(6.0).view(2, 3), ((0, 0), (2, 3)))}],
+        [{"w": (((0, 0), (2, 3)), torch.float32)}],
+    )
+    assert torch.equal(out["w"], torch.arange(6.0).view(2, 3))
+    gc.collect()
+    # The trainer's staging buffer, then the generator's prefetch buffer; each is
+    # unpinned once freed.
+    staging, prefetch = events[0][1:], events[2][1:]
+    assert events[:4] == [
+        ("register", *staging),
+        ("pin", *staging),
+        ("register", *prefetch),
+        ("pin", *prefetch),
+    ]
+    assert sorted(events[4:]) == sorted([("unpin", staging[0]), ("unpin", prefetch[0])])
+
+
+def test_pin_prefetch_buffers(monkeypatch):
+    events = _fake_pinning(monkeypatch)
+    sd = m.prefetch_buffers({"a": torch.empty(3), "b": torch.empty(2, 2)})
+    m.pin_prefetch_buffers(sd)
+    storage = sd["b"].untyped_storage()
+    pin = ("pin", storage.data_ptr(), storage.nbytes())
+    del storage, sd["a"]
+    gc.collect()
+    assert events == [pin]
+    del sd
+    gc.collect()
+    assert events == [pin, ("unpin", pin[1])]
+
+
+def test_pin_skips_pinned_memory(monkeypatch):
+    # A transport may pin a buffer when it registers it.
+    events = _fake_pinning(monkeypatch)
+    storage = m._cpu_buffer(16).untyped_storage()
+    m.pin_memory_utils.pin_memory(storage.data_ptr(), storage.nbytes())
+    m._pin(storage)
+    del storage
+    gc.collect()
+    assert [event[0] for event in events] == ["pin"]
 
 
 def test_shared_rank_layouts():

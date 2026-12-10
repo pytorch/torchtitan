@@ -116,24 +116,36 @@ def _global_offset_and_local_shape(
     return tuple(offset), tuple(shape)
 
 
-def _pinned_buffer(nbytes: int) -> torch.Tensor:
-    """A pinned CPU byte buffer, pageable without an accelerator."""
-    if not torch.cuda.is_available():
-        return torch.empty(
-            nbytes,
-            dtype=torch.uint8,
-            device="cpu",
-            pin_memory=torch.accelerator.is_available(),
-        )
+def _cpu_buffer(nbytes: int) -> torch.Tensor:
+    """A zeroed CPU byte buffer to ``_pin``, allocated pinned with an accelerator
+    other than CUDA, which cannot pin in place.
+
+    Zeroed so its pages exist, on the NUMA node this process is bound to, before a
+    transport registers it: Mooncake picks NICs by the pages' node.
+    """
+    return torch.zeros(
+        nbytes,
+        dtype=torch.uint8,
+        device="cpu",
+        pin_memory=not torch.cuda.is_available() and torch.accelerator.is_available(),
+    )
+
+
+def _pin(storage: torch.UntypedStorage) -> None:
+    """Pin ``storage`` in place unless it is pinned already, as a transport may do when
+    it registers it; a no-op without CUDA.
+
+    After a transport registers it, not before: with ROCm, Mooncake registering a
+    pinned buffer of more than ~2 GiB stops this process's GPU work for seconds while
+    the driver remaps it.
+    """
+    if not torch.cuda.is_available() or storage.is_pinned():
+        return
     # TODO: switch to a device-agnostic API once one exists. Unlike
     # pin_memory=True, this does not round the buffer up to a power of two.
-    buffer = torch.empty(nbytes, dtype=torch.uint8, device="cpu")
-    pin_memory_utils.pin_memory(buffer.data_ptr(), buffer.nbytes)
-    # On the storage, not the tensor: views of the buffer can outlive it.
-    weakref.finalize(
-        buffer.untyped_storage(), pin_memory_utils.unpin_memory, buffer.data_ptr()
-    )
-    return buffer
+    pin_memory_utils.pin_memory(storage.data_ptr(), storage.nbytes())
+    # On the storage, not a tensor: views of the buffer can outlive the tensor.
+    weakref.finalize(storage, pin_memory_utils.unpin_memory, storage.data_ptr())
 
 
 def _local(tensor: torch.Tensor) -> torch.Tensor:
@@ -141,12 +153,12 @@ def _local(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def prefetch_buffers(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """Uninitialized pinned CPU tensors shaped like ``state_dict``'s local tensors, for a
-    generator rank's prefetches to fill. A DTensor's buffer is a DTensor with its spec.
+    """Zeroed CPU tensors shaped like ``state_dict``'s local tensors, for a generator
+    rank's prefetches to fill. A DTensor's buffer is a DTensor with its spec.
 
-    They are views of one pinned buffer, which ``connect_generator`` registers once:
-    registering hundreds of keys one by one can take tens of seconds on some backends
-    (Mooncake).
+    They are views of one buffer, which ``connect_generator`` registers once, then
+    pins: registering hundreds of keys one by one can take tens of seconds on some
+    backends (Mooncake). Without a transport, ``pin_prefetch_buffers`` pins it.
     """
     locals_ = {key: _local(tensor) for key, tensor in state_dict.items()}
     offsets = {}
@@ -154,7 +166,7 @@ def prefetch_buffers(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Ten
     for key, local in locals_.items():
         offsets[key] = nbytes
         nbytes += -(-local.nbytes // _ALIGNMENT) * _ALIGNMENT
-    buffer = _pinned_buffer(max(nbytes, 1))
+    buffer = _cpu_buffer(max(nbytes, 1))
     buffers = {}
     for key, tensor in state_dict.items():
         local = locals_[key]
@@ -167,6 +179,14 @@ def prefetch_buffers(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Ten
             else view
         )
     return buffers
+
+
+def pin_prefetch_buffers(prefetched_model_state_dict: dict[str, torch.Tensor]) -> None:
+    """Pin the buffer behind ``prefetch_buffers``' tensors, to fill them without a
+    transport."""
+    if prefetched_model_state_dict:
+        tensor = next(iter(prefetched_model_state_dict.values()))
+        _pin(_local(tensor).untyped_storage())
 
 
 def shard_layout(state_dict: dict[str, torch.Tensor]) -> dict[str, TensorShard]:
@@ -395,8 +415,8 @@ class ModelStateDictTransport(Configurable):
         transfer_dtype: torch.dtype | None,
         preserve_dtype_keys: frozenset[str],
     ) -> TrainerSource:
-        """Allocate and register this trainer rank's staging buffer for the generator
-        ranks' layouts, which every generator shares.
+        """Allocate, register and then pin this trainer rank's staging buffer for the
+        generator ranks' layouts, which every generator shares.
 
         Args:
             model_state_dict: This trainer rank's model state dict.
@@ -428,8 +448,9 @@ class ModelStateDictTransport(Configurable):
             boxes[key] = _global_offset_and_local_shape(tensor)
 
         pieces, nbytes = _staged_pieces(boxes, generator_rank_layouts)
-        staging = _pinned_buffer(max(nbytes, 1))
+        staging = _cpu_buffer(max(nbytes, 1))
         memory = self._transport.register_memory(staging)
+        _pin(staging.untyped_storage())
         self._staging_plan = {}
         copied = set()
         for rank_pieces in pieces:
@@ -471,8 +492,8 @@ class ModelStateDictTransport(Configurable):
         rank: int,
         generator_index: int,
     ) -> None:
-        """Register this generator rank's prefetch buffers, connect to every trainer
-        rank and plan the reads.
+        """Register and then pin this generator rank's prefetch buffers, connect to
+        every trainer rank and plan the reads.
 
         Args:
             prefetched_model_state_dict: The buffers ``read`` fills, from
@@ -510,6 +531,7 @@ class ModelStateDictTransport(Configurable):
             memory = self._transport.register_memory(
                 torch.empty(0, dtype=torch.uint8, device=storage.device).set_(storage)
             )
+            _pin(storage)
             self._reads = [
                 (
                     memory.to_mutable_view(

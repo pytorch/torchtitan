@@ -192,12 +192,28 @@ class _FakeVisionProcessor:
 def test_initialize_torchstore_client_uses_requester_index():
     async def main():
         generator = Generator.__new__(Generator)
+        generator._prefetched_model_state_dict = None
         client = AsyncMock()
         with patch.object(generator_module.ts, "client", client):
             await generator.initialize_torchstore_client(requester_index=3)
 
         client.assert_awaited_once_with(role=RankRole.REQUESTER, group=3)
         assert generator._torchstore_loop is asyncio.get_running_loop()
+
+    asyncio.run(main())
+
+
+def test_initialize_torchstore_client_pins_prefetch_buffers():
+    async def main():
+        generator = Generator.__new__(Generator)
+        generator._prefetched_model_state_dict = {"weight": torch.zeros(2)}
+        with (
+            patch.object(generator_module.ts, "client", AsyncMock()),
+            patch.object(generator_module, "pin_prefetch_buffers") as pin,
+        ):
+            await generator.initialize_torchstore_client(requester_index=0)
+
+        pin.assert_called_once_with(generator._prefetched_model_state_dict)
 
     asyncio.run(main())
 

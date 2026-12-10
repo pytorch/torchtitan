@@ -53,7 +53,7 @@ class GenerationEngine(Configurable, abc.ABC):
         reset_kv_cache_on_model_state_dict_load: Whether each model state dict load resets
             all KV (and vLLM's encoder cache for image prompts). When False, a request may
             reuse only KV and image embeddings salted with its ``min_policy_version``.
-        model_state_dict_load_mode: ``"cpu_prefetch"`` allocates the pinned CPU buffers of
+        model_state_dict_load_mode: ``"cpu_prefetch"`` allocates the CPU buffers of
             ``prefetched_model_state_dict``; ``"gpu_fetch"`` does not.
         vision_processor: Preprocesses image prompts' files (`PromptImage.data`). None:
             text only; requests with images are rejected.

@@ -430,17 +430,17 @@ class ModelStateDictLoader:
     """Loads model state dicts into a generator model built by ``build_inference_model``.
 
     Build it once the model is built, every FSDP group still sharded: it loads the
-    initial weights, groups the state dict by FSDP group, allocates the pinned CPU
+    initial weights, groups the state dict by FSDP group, allocates the CPU
     buffers of a ``"cpu_prefetch"`` load, and then unshards every group, so the engine
     profiles GPU memory with the representation the forward uses. Bind the process to
-    its GPU's NUMA node first, so first-touch places the pinned buffers on that node.
+    its GPU's NUMA node first, so first-touch places the buffers on that node.
 
     Args:
         model: The generator's model, every FSDP group sharded.
         checkpointer_config: Loads the initial weights; None skips it, and every weight
             arrives by model state dict loads. Required when the model config freezes
             parameters (e.g. a LoRA base): weight syncs never carry them.
-        model_state_dict_load_mode: ``"cpu_prefetch"`` allocates the pinned CPU buffers
+        model_state_dict_load_mode: ``"cpu_prefetch"`` allocates the CPU buffers
             of ``prefetched_model_state_dict``; ``"gpu_fetch"`` does not.
         frozen_param_keys: Canonical FQNs of the parameters the model config freezes,
             from ``build_inference_model``. Loads leave them out. Passed in because the
