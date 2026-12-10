@@ -33,7 +33,10 @@ from torchtitan.models.base.module import Module
 from torchtitan.models.base.sharding import ShardingConfig
 from torchtitan.models.common.attention import InnerAttention
 from torchtitan.models.common.decoder_sharding import dense_param_placement
-from torchtitan.rl.generator.attention.attention import paged_varlen_attention_out
+from torchtitan.rl.generator.attention.attention import (
+    fa4_kv_page_size,
+    paged_varlen_attention_out,
+)
 from torchtitan.tools.utils import (
     activate_cuda_flash_attention_impl,
     get_cuda_flash_attention_impl,
@@ -53,18 +56,12 @@ class _FlashAttentionPageSize:
     vLLM picks the KV cache block size from these sizes (e.g. 256 on SM80) unless the
     engine sets one.
 
-    On SM100/SM103, FA4 loads prefill K/V with one bulk copy (TMA) only when a page
-    holds exactly one 128-key tile, and decodes one token per sequence on its SwapAB
-    kernel. 16-token pages get a slower gather. vLLM already picks 128 for head
-    dim 256.
-    Costs: prefix-cache reuse in whole 128-token pages, up to 127 KV slots wasted
-    per sequence, and an explicit ``block_size`` that is not a multiple of 128 now
-    fails.
+    FA4 on SM100/SM103: see ``fa4_kv_page_size``, shared with the SGLang engine. vLLM
+    already picks 128 for head dim 256. An explicit ``block_size`` that is not a multiple
+    of 128 fails there.
     Why 16 if batch-invariant: with larger pages, decode and prefill can sum keys in
     different tiles, so they would not match bitwise.
-    - FA4 runs its SwapAB decode kernel on any page that is a multiple of 128
-      (``SwapABPolicy.page_multiple`` in ``flash_attn/cute/config.py``). SwapAB reads
-      256 keys per tile and prefill reads 128.
+    - FA4: see ``fa4_kv_page_size``.
     - FA3 uses TMA for paged K/V only when a page is a multiple of its TMA key tile and
       the call's longest query fills more than one query tile (``get_pagedkv_tma`` in
       ``hopper/flash_api.cpp``). So a step with a long prefill uses TMA for all its
@@ -91,9 +88,13 @@ class _FlashAttentionPageSize:
         flash_impl = get_cuda_flash_attention_impl()
         if flash_impl is None:
             return [MultipleOf(256)]
-        if flash_impl == "FA4" and torch.cuda.get_device_capability()[0] == 10:
-            return [16] if is_in_batch_invariant_mode() else [128]
-        if flash_impl == "FA3" and is_in_batch_invariant_mode():
+        batch_invariant = is_in_batch_invariant_mode()
+        page_size = fa4_kv_page_size(
+            flash_impl, batch_invariant=batch_invariant, batch_invariant_page_size=16
+        )
+        if page_size is not None:
+            return [page_size]
+        if flash_impl == "FA3" and batch_invariant:
             return [16]
         return super().get_supported_kernel_block_sizes(kv_cache_spec)
 

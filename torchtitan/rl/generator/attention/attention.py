@@ -17,6 +17,30 @@ from torch.nn.attention.varlen import AuxRequest
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 
 
+def fa4_kv_page_size(
+    flash_impl: str | None, *, batch_invariant: bool, batch_invariant_page_size: int
+) -> int | None:
+    """KV page size in tokens for FA4 on SM100/SM103, or None where FA4 does not run there.
+
+        FA4 on SM100/SM103:  128, or ``batch_invariant_page_size`` if batch-invariant
+        otherwise:           None (the engine picks)
+
+    On SM100/SM103, FA4 loads prefill K/V with one bulk copy (TMA) only when a page
+    holds exactly one 128-key tile, and decodes one token per sequence on its SwapAB
+    kernel only on pages that are a multiple of 128 (``SwapABPolicy.page_multiple`` in
+    ``flash_attn/cute/config.py``). Smaller pages get a slower gather and FA4's general
+    forward kernel for decode.
+    Costs: prefix-cache reuse in whole 128-token pages, and up to 127 KV slots wasted
+    per sequence.
+    Batch-invariant runs take smaller pages: SwapAB reads 256 keys per tile and prefill
+    reads 128, so decode would not match prefill bitwise. Each engine passes the
+    smallest page it supports (vLLM 16, SGLang 1).
+    """
+    if flash_impl == "FA4" and torch.cuda.get_device_capability()[0] == 10:
+        return batch_invariant_page_size if batch_invariant else 128
+    return None
+
+
 def paged_varlen_attention_out(
     out: torch.Tensor,
     query: torch.Tensor,
