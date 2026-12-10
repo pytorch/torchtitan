@@ -19,7 +19,7 @@ from torch.distributed.fsdp import (
 from torch.distributed.tensor import Shard
 
 from torchtitan.config import PrecisionConfig
-from torchtitan.config.parallelism import FSDPSymmMemScope, ParallelismConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.activation_remat import ActivationRematConfig
 from torchtitan.distributed.fsdp import (
@@ -28,6 +28,7 @@ from torchtitan.distributed.fsdp import (
     get_fsdp_reshard_after_forward_policy,
 )
 from torchtitan.distributed.local_compile import LocalCompileConfig
+from torchtitan.distributed.storage_sharding import SymmMemScope
 
 
 logger = logging.getLogger(__name__)
@@ -189,7 +190,7 @@ def parallelize_hf_transformers(
         parallelism=parallelism,
     )
 
-    if parallelism.fsdp_enable_cpu_offloading:
+    if parallelism.storage_sharding.enable_cpu_offloading:
         logger.info("Applied CPU Offloading to the model")
 
     if parallelism_context.cp_enabled:
@@ -224,7 +225,7 @@ def apply_fsdp(
     dp_mesh_dims: DataParallelMeshDims | None = None,
     edp_mesh_dims: DataParallelMeshDims | None = None,
     gradient_divide_factor: int | None = None,
-    symm_mem_scope: FSDPSymmMemScope = None,
+    symm_mem_scope: SymmMemScope = None,
 ):
     """Apply data parallelism (via FSDP2) to the model.
 
