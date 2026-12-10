@@ -18,40 +18,27 @@ from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 
 
 def kv_page_size(flash_impl: str | None, *, batch_invariant: bool) -> int | None:
-    """KV page size in tokens for the FlashAttention version, shared by the vLLM and
-    SGLang engines; None leaves the choice to the engine.
+    """KV page size in tokens, shared by the vLLM and SGLang engines; None leaves it
+    to the engine.
 
         FA4 on SM100/SM103:  128, or 16 if batch-invariant
         FA3 (SM90):          None, or 16 if batch-invariant
         otherwise:           None
 
-    On SM100/SM103, FA4 loads prefill K/V with one bulk copy (TMA) only when a page
-    holds exactly one 128-key tile, and decodes one token per sequence on its SwapAB
-    kernel only on pages that are a multiple of 128 (``SwapABPolicy.page_multiple`` in
-    ``flash_attn/cute/config.py``). Smaller pages get a slower gather and FA4's general
-    forward kernel for decode.
-    Costs: prefix-cache reuse in whole 128-token pages, and up to 127 KV slots wasted
-    per sequence.
-    Why 16 if batch-invariant: with larger pages, decode and prefill can sum keys in
-    different tiles, so they would not match bitwise. 16 is the smallest page vLLM's
-    FlashAttention backend accepts.
-    - FA4 decodes on SwapAB on 128-token pages; SwapAB reads 256 keys per tile and
-      prefill reads 128.
-    - FA3 uses TMA for paged K/V only when a page is a multiple of its TMA key tile and
-      the call's longest query fills more than one query tile (``get_pagedkv_tma`` in
-      ``hopper/flash_api.cpp``). So a step with a long prefill uses TMA for all its
-      rows, and a decode-only step never does. At head dim 192, a TMA key tile holds
-      128 keys and a non-TMA tile 96 (``hopper/tile_size.h``).
-    Cost: on 16-token pages neither FA4 nor FA3 uses TMA, and FA4 decode skips SwapAB,
-    so batch-invariant runs can be slower than with larger pages.
-    TODO: batch-invariant runs can keep larger pages once torch's varlen attention can
-    ask FA4 for its standard decode kernel per call, and FA3 gets a switch for paged
-    TMA (its ``fwd`` op has none).
-    TODO: at head dim 192, the trainer's unpaged FA3 call gets 128-key tiles and paged
-    calls get 96, which likely explains why batch-invariant trainer and generator
-    logprobs differ on H100 (Kimi K3: ``bit_wise/logprob_diff/max`` ~0.1). Needs one key
-    tile on both sides: FA3 can't pick it per call, and torch's ``varlen_attn`` rejects
-    ``block_table`` under autograd.
+    FA4 decodes on its SwapAB kernel, and loads prefill K/V with TMA, only on pages
+    that are a multiple of 128 tokens. Cost: up to 127 unused KV slots per sequence,
+    and prefix-cache reuse in whole pages.
+
+    Batch-invariant decode must sum keys in the same tiles as prefill, so it uses
+    16-token pages (the smallest vLLM accepts): FA4 skips SwapAB (256-key tiles vs
+    prefill's 128), and FA3 skips paged TMA, which changes its key tile
+    (``get_pagedkv_tma`` in ``hopper/flash_api.cpp``).
+
+    TODO: keep larger pages in batch-invariant runs once torch's varlen attention can
+    pick FA4's decode kernel and FA3's paged TMA per call.
+    TODO: at head dim 192, the trainer's unpaged FA3 call uses 128-key tiles and paged
+    calls 96, which likely explains why batch-invariant logprobs differ on H100 (Kimi
+    K3: ``bit_wise/logprob_diff/max`` ~0.1).
     """
     if flash_impl == "FA4" and torch.cuda.get_device_capability()[0] == 10:
         return 16 if batch_invariant else 128
