@@ -32,6 +32,7 @@ from torchtitan.distributed.storage_sharding import (
 )
 from torchtitan.models.common.param_init import skip_param_init
 from torchtitan.models.llama3 import build_model_config as build_llama3_config
+from torchtitan.models.muse_spark import build_model_config as build_muse_spark_config
 from torchtitan.models.qwen3 import build_model_config as build_qwen3_config
 
 flex_shard = pytest.importorskip("flex_shard")
@@ -135,8 +136,11 @@ class TestFlexShardDecoder(DTensorTestBase):
             mesh = parallelism_context.get_mesh("dp_shard")
             if parallelism_context.ep > 1 and ".routed_experts." in fqn:
                 # EP splits the experts, and edp_shard shards each EP rank's part.
-                ep_mesh = parallelism_context.get_mesh("ep")
-                expected = expected.chunk(ep_mesh.size())[ep_mesh.get_local_rank()]
+                # A parameter all experts share, e.g. output_postprocess's, is
+                # whole on each EP rank.
+                if ".output_postprocess." not in fqn:
+                    ep_mesh = parallelism_context.get_mesh("ep")
+                    expected = expected.chunk(ep_mesh.size())[ep_mesh.get_local_rank()]
                 mesh = parallelism_context.get_mesh("edp_shard")
             expected = expected.chunk(mesh.size(), placement.dim)
             self.assertTrue(
@@ -290,5 +294,17 @@ class TestFlexShardDecoder(DTensorTestBase):
             ep=2,
             cases=product(
                 [(build_qwen3_config, "debugmodel_moe")], ["default"], (1, 2)
+            ),
+        )
+
+    @with_comms
+    def test_matches_fsdp2_for_muse_spark_with_expert_parallelism(self):
+        # Muse Spark's routed experts end in output_postprocess, a norm whose
+        # weight all experts share: whole on each EP rank, with a grad from its
+        # experts' tokens only, which is summed over ep.
+        self._check_matches_fsdp2(
+            ep=2,
+            cases=product(
+                [(build_muse_spark_config, "debugmodel")], ["default"], (1, 2)
             ),
         )
