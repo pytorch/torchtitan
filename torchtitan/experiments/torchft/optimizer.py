@@ -62,6 +62,7 @@ class TorchFTOptimizersContainer(OptimizersContainer):
             init_optim_state(optim)
         self.cache_state_dict: dict[str, Any] = {}
         self._quorum_manager = None
+        self._pre_quorum_hooks: list[Callable[[], None]] = []
 
     def configure_fault_tolerance(self, ft_manager: "TorchFTManager") -> None:
         """Configure quorum handling after the optimizer is built."""
@@ -69,6 +70,22 @@ class TorchFTOptimizersContainer(OptimizersContainer):
         self._quorum_manager = (
             ft_manager.manager if ft_manager.use_async_quorum else None
         )
+
+    def register_pre_quorum_hook(self, hook: Callable[[], None]) -> None:
+        """Run ``hook`` in :meth:`zero_grad` right before it starts the quorum.
+
+        The hook runs on the training thread while no forward or backward is
+        running, and the optimizer doesn't update the parameters until this
+        step commits, so the hook can capture the state the quorum sends to a
+        recovering replica.
+        """
+        # Semi-sync training starts the quorum itself, so the hook would never
+        # run.
+        assert self._quorum_manager is not None, (
+            "pre-quorum hooks need zero_grad() to start the quorum; call "
+            "configure_fault_tolerance() first, without semi-sync training"
+        )
+        self._pre_quorum_hooks.append(hook)
 
     def init_cache_state_dict(self) -> None:
         self.cache_state_dict = super().state_dict()
@@ -106,6 +123,8 @@ class TorchFTOptimizersContainer(OptimizersContainer):
 
     def zero_grad(self, set_to_none: bool = True) -> None:
         if self._quorum_manager is not None:
+            for hook in self._pre_quorum_hooks:
+                hook()
             self._quorum_manager.start_quorum()
         super().zero_grad(set_to_none=set_to_none)
 

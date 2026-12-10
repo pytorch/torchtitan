@@ -21,7 +21,6 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Any, cast
 
-import torch
 import torch.distributed as dist
 import torch.nn as nn
 
@@ -36,8 +35,6 @@ from torchtitan.components.checkpointer import (
     OPTIMIZER,
     TRAIN_STATE,
 )
-from torchtitan.components.checkpointer.base import shares_storage
-from torchtitan.components.checkpointer.utils import canonical_fqn
 from torchtitan.components.optim import (  # noqa: N811
     EMA as EMAContainer,
     LRSchedulersContainer,
@@ -53,49 +50,19 @@ from torchtitan.tools.garbage_collector import GarbageCollector
 logger = logging.getLogger(__name__)
 
 
-def _check_recovery_model_state(model: ModelWrapper) -> None:
-    """Raise unless every cached model state entry tracks the live model.
+def _snapshot_model_state(model: ModelWrapper) -> dict[str, Any]:
+    """Return a new flattened state dict of the current model state.
 
-    TorchFT recovery sends ``ModelWrapper.cached_state_dict`` without calling
-    ``state_dict()``, so an entry is only current if it shares storage with the
-    parameter or buffer of the same name, which training updates in place. An
-    entry that a ``state_dict`` hook or ``get_extra_state`` produces can be a
-    copy made at construction, and a recovering replica would receive its stale
-    values, so every entry under another key is rejected too.
-
-    Args:
-        model: The checkpoint manager's model state.
-
-    Raises:
-        ValueError: If a cached entry is not a tensor sharing storage with the
-            parameter or buffer of the same name.
+    Matches ``ModelWrapper.state_dict()`` except that it leaves
+    ``ModelWrapper.cached_state_dict`` untouched, so it never writes to tensors
+    an async checkpoint may be staging.
     """
-    tensors: dict[str, torch.Tensor] = {}
-    for part in model.model:
-        for name, tensor in (
-            *part.named_parameters(remove_duplicate=False),
-            *part.named_buffers(remove_duplicate=False),
-        ):
-            tensors[canonical_fqn(name)] = tensor
-
-    stale = [
-        key
-        for key, value in model.cached_state_dict.items()
-        if not (
-            isinstance(value, torch.Tensor)
-            and key in tensors
-            and shares_storage(value, tensors[key])
-        )
-    ]
-    if stale:
-        raise ValueError(
-            "TorchFT recovery sends the model state dict cached when the "
-            "checkpoint manager is built, without calling model.state_dict(), "
-            "so each entry must share storage with the parameter or buffer of "
-            f"the same name. These entries do not: {stale}. They are likely "
-            "produced by a state_dict hook or get_extra_state(), whose values "
-            "TorchFT recovery cannot serve from the cache."
-        )
+    return {
+        k: v
+        for part in model.model
+        for k, v in part.state_dict().items()
+        if model.state_dict_key_filter is None or model.state_dict_key_filter(k)
+    }
 
 
 class TorchFTCheckpointManager(CheckpointManager):
@@ -166,27 +133,40 @@ class TorchFTCheckpointManager(CheckpointManager):
             )
 
         if self.ft_manager:
+            assert ft_manager is not None
             model_state = self.states[MODEL]
             assert isinstance(model_state, ModelWrapper)
-            _check_recovery_model_state(model_state)
             optimizers.init_cache_state_dict()
+
+            # zero_grad() starts the quorum, and with an async quorum TorchFT
+            # calls state_dict() on its quorum thread while the training thread
+            # runs the forward and backward. model.state_dict() would run FSDP2's
+            # pre-save hook there, which reshards the parameters they use. So
+            # the training thread snapshots the model state right before each
+            # quorum starts. Semi-sync training (LocalSGD, DiLoCo) starts the
+            # quorum from its own sync hooks, outside zero_grad(), and the
+            # training thread waits for it there, so it reads model.state_dict()
+            # when asked.
+            recovery_model_state: dict[str, Any] | None = None
+            if ft_manager.use_async_quorum and isinstance(
+                optimizers, TorchFTOptimizersContainer
+            ):
+                recovery_model_state = _snapshot_model_state(model_state)
+
+                def snapshot_model_state() -> None:
+                    nonlocal recovery_model_state
+                    recovery_model_state = _snapshot_model_state(model_state)
+
+                optimizers.register_pre_quorum_hook(snapshot_model_state)
 
             def state_dict():
                 assert isinstance(optimizers, TorchFTOptimizersContainer)
                 optimizers._refresh_cached_state_dict()
                 ret = {}
                 for k, v in self.states.items():
-                    if k == MODEL:
-                        assert isinstance(v, ModelWrapper)
-                        # TorchFT calls this on its quorum thread, while the
-                        # training thread runs the step. model.state_dict()
-                        # would run FSDP2's pre-save hook, which reshards the
-                        # parameters a running forward or backward uses. The
-                        # state dict cached at construction holds the sharded
-                        # parameters and needs no hook (checked above by
-                        # _check_recovery_model_state).
-                        ret[k] = v.cached_state_dict
-                    elif k in {OPTIMIZER, LR_SCHEDULER, TRAIN_STATE, EMA}:
+                    if k == MODEL and recovery_model_state is not None:
+                        ret[k] = recovery_model_state
+                    elif k in {MODEL, OPTIMIZER, LR_SCHEDULER, TRAIN_STATE, EMA}:
                         ret[k] = v.state_dict()
                 return ret
 
@@ -197,7 +177,6 @@ class TorchFTCheckpointManager(CheckpointManager):
 
             # pyrefly: ignore [missing-attribute]
             self.ft_manager.set_state_dict_fns(load_state_dict, state_dict)
-            assert ft_manager is not None
             self.ft_replica_id = ft_manager.replica_id
 
         # FT may need staging even without async_with_pinned_mem
