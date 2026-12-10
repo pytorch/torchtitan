@@ -4,29 +4,25 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Unit tests for the RL Monarch actors, over real Monarch."""
+"""Unit test for the RL Monarch actor base class, over real Monarch."""
 
 import asyncio
-import os
-import signal
+from types import SimpleNamespace
 
 import monarch.actor
 import pytest
 from monarch.actor import (
     Actor as MonarchActor,
+    ActorError,
     concurrent_endpoint,
     endpoint,
+    returns_future,
     this_host,
     this_proc,
 )
-from monarch.config import configured
 
 from torchtitan.rl.actors.monarch.actor import Actor
-from torchtitan.rl.actors.monarch.provisioning import RolePlacement
-from torchtitan.rl.actors.monarch.router import InterGeneratorRouterActor
-from torchtitan.rl.actors.monarch.system import _GeneratorOwnerActor
-from torchtitan.rl.actors.system import ServiceHandle
-from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
+from torchtitan.rl.actors.monarch.generator import GeneratorOwnerActor
 
 
 class _Callee(Actor):
@@ -74,77 +70,57 @@ def test_reply_to_a_stopped_caller_does_not_fail_the_callee(monkeypatch) -> None
     assert faults == []
 
 
-_PID_FILE_ENV = "TORCHTITAN_TEST_PID_FILE"
+class _GatedProcs:
+    """Stands in for a `ProcMesh` whose stop, a Monarch future like the real one, fails once `finish` is set."""
+
+    def __init__(self) -> None:
+        self.stopping = asyncio.Event()
+        self.finish = asyncio.Event()
+
+    @returns_future
+    async def stop(self) -> None:
+        self.stopping.set()
+        await self.finish.wait()
+        raise RuntimeError("stop failed")
 
 
-def _record_pid() -> None:
-    """``RolePlacement`` bootstrap that writes this proc's pid to the file ``_PID_FILE_ENV`` names."""
-    with open(os.environ[_PID_FILE_ENV], "w") as file:
-        file.write(str(os.getpid()))
+class _GatedStopOwner(GeneratorOwnerActor):
+    """A `GeneratorOwnerActor` on `_GatedProcs`, with endpoints that wait for their stop to start and finish it."""
 
-
-async def _wait_until(condition) -> None:
-    while not await condition():
-        await asyncio.sleep(0.1)
-
-
-@pytest.mark.parametrize(
-    "training_goes_on",
-    [True, False, None],
-    ids=["router_keeps_training", "router_ends_training", "no_router"],
-)
-def test_a_dead_generator_process_reaches_the_router_before_the_fault_hook(
-    monkeypatch, tmp_path, training_goes_on
-) -> None:
-    """The router's answer to an owner's report of its dead proc decides whether Monarch's fault hook fires."""
-    faults = []
-    # Record unhandled faults instead of exiting the test process.
-    monkeypatch.setattr(monarch.actor, "unhandled_fault_hook", faults.append)
-    pid_file = tmp_path / "pid"
-
-    async def run() -> int | None:
-        placement = RolePlacement(
-            this_host(), 1, {_PID_FILE_ENV: str(pid_file)}, _record_pid
+    def __init__(self) -> None:
+        self._gated_procs = _GatedProcs()
+        super().__init__(
+            SimpleNamespace(spawn_procs=lambda **kwargs: self._gated_procs),
+            per_host={},
+            env={},
+            bootstrap=lambda: None,
         )
-        owner = this_proc().spawn(
-            "generator_owner", _GeneratorOwnerActor, placement, index=2
-        )
-        # Losing generator 2 of 3 keeps training on with one required, and ends it with all three.
-        router = this_proc().spawn(
-            "generator_router",
-            InterGeneratorRouterActor,
-            InterGeneratorRouter.Config(),
-            generators=[ServiceHandle(all_ranks=None, rank0=None)] * 3,
-            min_healthy_generators=1 if training_goes_on else 3,
-        )
-        failed = None
+
+    @concurrent_endpoint
+    async def wait_until_stopping(self) -> None:
+        await self._gated_procs.stopping.wait()
+
+    @concurrent_endpoint
+    async def finish_stop(self) -> None:
+        self._gated_procs.finish.set()
+
+
+def test_a_repeat_stop_waits_for_the_first_and_shares_its_error() -> None:
+    """A `stop_procs` sent while the first waits on the procs, or after it failed, fails with the first's error."""
+
+    async def run() -> None:
+        owner = this_proc().spawn("gated_stop_owner", _GatedStopOwner)
         try:
-            if training_goes_on is not None:
-                await owner.set_router.call_one(router)
-
-            async def pid_written() -> bool:
-                return pid_file.exists() and bool(pid_file.read_text())
-
-            async def hook_fired() -> bool:
-                return bool(faults)
-
-            await asyncio.wait_for(_wait_until(pid_written), timeout=30)
-            os.kill(int(pid_file.read_text()), signal.SIGKILL)
-            if training_goes_on is not None:
-                failed = await asyncio.wait_for(
-                    router.next_failed_generator.call_one(), timeout=30
-                )
-            if not training_goes_on:
-                await asyncio.wait_for(_wait_until(hook_fired), timeout=30)
+            first = asyncio.ensure_future(owner.stop_procs.call_one())
+            await asyncio.wait_for(owner.wait_until_stopping.call_one(), timeout=5)
+            second = asyncio.ensure_future(owner.stop_procs.call_one())
+            await asyncio.wait_for(owner.finish_stop.call_one(), timeout=5)
+            for stop in (first, second):
+                with pytest.raises(ActorError, match="stop failed"):
+                    await asyncio.wait_for(stop, timeout=5)
+            with pytest.raises(ActorError, match="stop failed"):
+                await asyncio.wait_for(owner.stop_procs.call_one(), timeout=5)
         finally:
-            # The owner first, so none of its reports reaches a stopped router.
-            for stop in (owner.stop_procs.call_one, owner.stop, router.stop):
-                await asyncio.gather(stop(), return_exceptions=True)
-        return failed
+            await asyncio.wait_for(owner.stop(), timeout=10)
 
-    # Monarch reports a dead proc after this long without its keepalives (30s by default).
-    with configured(data_supervision_timeout="2s"):
-        failed = asyncio.run(run())
-
-    assert failed == (None if training_goes_on is None else 2)
-    assert bool(faults) is (not training_goes_on)
+    asyncio.run(run())
