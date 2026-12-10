@@ -98,6 +98,8 @@ class Generator(Configurable):
             preprocesses image prompts' files with it. None: text only.
         mooncake_master_address: ``host:port`` of the Mooncake Store master the controller
             started, passed to the engine. None without a Mooncake Store.
+        stall_timeout_s: How long rank 0's busy engine loop may go without progress, or run one
+            model state dict load, before `wait_engine_loop` raises. None: no stall check.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -234,6 +236,7 @@ class Generator(Configurable):
         open_result_channel: Callable[[], tuple[Any, Any]] | None = None,
         vision_processor: VisionProcessor.Config | None = None,
         mooncake_master_address: str | None = None,
+        stall_timeout_s: float | None,
     ):
         init_logger()
         # TODO: Quiet torchstore's per-op transport-resolve INFO spam (very noisy in CI).
@@ -347,6 +350,7 @@ class Generator(Configurable):
                 if config.model_state_dict_load_mode == "cpu_prefetch"
                 else self._fetch_model_state_dict_from_storage_volume
             ),
+            stall_timeout_s=stall_timeout_s,
         )
 
         logger.info("Generator initialized")
@@ -384,11 +388,8 @@ class Generator(Configurable):
         self._engine_loop.start()
 
     async def wait_engine_loop(self) -> None:
-        """Wait until this rank's engine loop exits, raising whatever crashed it.
-
-        The router keeps this call in flight on every rank, so a crashed loop takes its generator out
-        of routing, instead of leaving a closed generator that fails every call routed to it.
-        """
+        """Wait until this rank's engine loop exits, raising whatever crashed it. With a stall timeout it also
+        raises `TimeoutError` on rank 0 once the busy loop passes its stall deadline."""
         await self._engine_loop.wait()
 
     @sl.log_trace_span("generate")
