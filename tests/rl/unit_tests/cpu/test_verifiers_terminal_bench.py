@@ -81,8 +81,9 @@ def _run_terminus_program(
     recording stand-in for Harbor's ``Terminus2``.
 
     Returns the program's argv, the keyword arguments it passes to ``Terminus2``
-    (``kwargs``), the agent it built (``terminus``), and the calls it makes on the
-    agent, in order (``calls``).
+    (``kwargs``), the agent it built (``terminus``), the environment the agent runs
+    its commands in (``environment``), and the calls it makes on the agent, in order
+    (``calls``).
     """
     harbor_terminus = pytest.importorskip("harbor.agents.terminus_2")
     from harbor.models.trial.paths import EnvironmentPaths
@@ -133,6 +134,7 @@ def _run_terminus_program(
             self._session = RecordingSession()
 
         async def setup(self, environment: object) -> None:
+            recorded.environment = environment
             recorded.calls.append(("setup",))
 
         async def run(self, instruction: str, *args: object) -> None:
@@ -182,6 +184,16 @@ def test_agent_shell_runs_inside_the_login_shell(tmp_path, monkeypatch) -> None:
         ("send_keys", ["clear", "Enter"], 0.0),
         ("run", "Fix the parser in /app."),
     ]
+
+
+def test_agent_command_output_that_is_not_utf8_does_not_crash(
+    tmp_path, monkeypatch
+) -> None:
+    """Command output can contain bytes that aren't UTF-8 (``tmux capture-pane`` passes
+    some through); they must not crash the program and end the rollout."""
+    environment = _run_terminus_program(tmp_path, monkeypatch).environment
+    result = asyncio.run(environment.exec("printf 'ok \\377\\n'"))
+    assert result.stdout == "ok \ufffd\n"
 
 
 def test_tmux_server_outlives_launch_until_cleanup() -> None:
