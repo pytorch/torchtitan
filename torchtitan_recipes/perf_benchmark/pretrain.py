@@ -205,8 +205,7 @@ def qwen3_235b_a22b_megatron_bridge_mxfp8_256gpu() -> Trainer.Config:
     """Megatron-Bridge Qwen3 235B-A22B MXFP8 on 256 GB300: GBS 8192 x 4K tokens, PP4/VP12/EP32.
 
     Reference: the DGX-GB300 MXFP8 row of the Megatron-Bridge performance summary
-    for the 26.10.01 NeMo container (Megatron-Bridge v0.7.1), 9,166 tokens/sec/GPU
-    and 1,357 model TFLOP/sec/GPU
+    for the 26.10.01 NeMo container (Megatron-Bridge v0.7.1)
     (https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/v0.7.1/docs/performance-summary.md).
     It runs ``qwen3_235b_a22b_pretrain_256gpu_gb300_fp8mx_config``
     (``src/megatron/bridge/perf_recipes/qwen/gb300/qwen3_moe.py``), built on
@@ -244,7 +243,7 @@ def qwen3_235b_a22b_megatron_bridge_mxfp8_256gpu() -> Trainer.Config:
           over train_iters 50                        over 50 steps
         cuda_graph_impl full_iteration             accelerator graphs (the default)
         moe_expert_rank_capacity_factor 1.5        Dist-MoE scratch for 1.5x balanced
-        cross_entropy_fusion_impl "te"             chunked lm_head + loss (neither
+        Transformer Engine fused cross entropy     chunked lm_head + loss (neither
                                                      holds the full fp32 logits)
         mock data, reset_attention_mask False      C4 documents joined into 4096-token
                                                      rows that attention spans whole
