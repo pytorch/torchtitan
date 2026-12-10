@@ -53,15 +53,21 @@ class GradientClipper(Configurable):
         with an equivalent value on every rank. Preserve non-finite values and
         do not reuse the returned norm as the clip coefficient or scratch.
         """
-        from torchtitan.distributed.fsdp import resolve_sparse_fsdp_mesh
+        from torchtitan.distributed.fsdp import (
+            resolve_fsdp_mesh,
+            resolve_sparse_fsdp_mesh,
+        )
 
-        # The mesh the routed experts were sharded over, as Decoder._apply_fsdp
-        # resolves it for apply_to_decoder.
+        # The meshes the parameters were sharded over, as Decoder._apply_fsdp
+        # resolves them for apply_to_decoder.
+        dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
         edp_mesh, _ = resolve_sparse_fsdp_mesh(parallelism_context)
         return parallelism_context.storage_sharding.clip_grad_norm_(
             parameters,
             max_norm,
             foreach=True,
+            dp_mesh=dp_mesh,
+            dp_mesh_dims=dp_mesh_dims,
             edp_mesh=edp_mesh,
             pp_mesh=parallelism_context.get_optional_mesh("pp"),
         )
