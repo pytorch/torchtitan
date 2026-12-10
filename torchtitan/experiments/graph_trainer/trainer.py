@@ -478,6 +478,19 @@ class GraphTrainer(Trainer):
                     "Gym's state-passing KDA context parallelism. Use "
                     f"UlyssesInnerKDA on {untraceable}."
                 )
+            if self.parallelism.pipeline_parallel_degree > 1:
+                from torchtitan.models.common.attention.cp_attention import Ulysses
+
+                # TODO: support once spmd_types' all_to_all uses functional
+                # collectives. Its in-place c10d all_to_all traces with a
+                # ProcessGroup object, which GraphPP's graph partitioning and
+                # compilation cannot handle.
+                ulysses = [fqn for fqn, _, _, _ in self.model.traverse(Ulysses.Config)]
+                if ulysses:
+                    raise ValueError(
+                        "GraphPP does not support Ulysses context parallelism, "
+                        f"used by {ulysses}."
+                    )
 
     engine_cls = GraphTrainingEngine
     engine: GraphTrainingEngine

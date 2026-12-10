@@ -413,6 +413,22 @@ def _run_kimi_k3_loss_compare() -> bool:
     )
 
 
+def _run_kimi_k3_pp_loss_compare() -> bool:
+    """Compare Kimi K3 eager PP and GraphPP with PP2+FSDP2+EP2 on four GPUs."""
+    # Rank 2 is the first rank of the last PP stage, which logs the loss.
+    with _log_rank(2):
+        return run_loss_compare(
+            baseline_module=NUMERICS_CONFIG_MODULE,
+            baseline_config="kimi_k3_eager_pp_numerics",
+            test_module=NUMERICS_CONFIG_MODULE,
+            test_config="kimi_k3_graph_pp_numerics",
+            baseline_ngpus=4,
+            test_ngpus=4,
+            metrics=("loss", "grad_norm"),
+            seed_config="kimi_k3_seed_numerics",
+        )
+
+
 def _run_autoparallel_llama3_loss_compare() -> bool:
     """Compare manual and AutoParallel Llama3 using Varlen attention."""
     return run_loss_compare_close(
@@ -486,6 +502,9 @@ class TestGraphTrainerNumerics(unittest.TestCase):
     )
     def test_moe_kimi_k3_aot_fx_trace_vs_eager(self):
         self.assertTrue(_run_kimi_k3_loss_compare())
+
+    def test_graph_pp_moe_kimi_k3_vs_eager(self):
+        self.assertTrue(_run_kimi_k3_pp_loss_compare())
 
 
 def _run_dist_moe_pp_loss_compare(
