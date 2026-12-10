@@ -206,14 +206,15 @@ def test_compiled_split_matches_eager_split(num_pieces, dim):
     assert torch.equal(compiled.view(torch.int16), eager.view(torch.int16))
 
 
-def test_backward_compiles_the_split_once_per_pieces_and_layout():
+def test_backward_compiles_the_split_once_per_pieces_layout_and_alignment():
     # The split compiles with symbolic shapes (dynamic=True): one graph per (number of pieces,
-    # layout), whatever the token count (here >= 2) or out_features.
+    # layout, whether out_features is a multiple of 16), whatever the token count (here >= 2).
     torch._dynamo.reset()
     counters = torch._dynamo.utils.counters
     counters.clear()
-    # 1024 and 2048 out_features take the LM-head layout, 16 and 32 the router one.
-    cases = itertools.product((2, 3), (1024, 2048, 16, 32), (64, 65, 333, 999))
+    # 1024 and 2048 out_features take the LM-head layout, 16 and 32 the router one, and 1000
+    # exercises the unaligned (not divisible by 16) LM-head branch.
+    cases = itertools.product((2, 3), (1024, 2048, 1000, 16, 32), (64, 65, 333, 999))
     with _compiled_split():
         for num_pieces, out_features, num_tokens in cases:
             x = torch.randn(
@@ -231,7 +232,7 @@ def test_backward_compiles_the_split_once_per_pieces_and_layout():
             )
             torch.autograd.grad(output, (x, weight), torch.randn_like(output))
 
-    assert counters["stats"]["unique_graphs"] == 4
+    assert counters["stats"]["unique_graphs"] == 6
 
 
 def _forward_backward(x, weight, grad_output):

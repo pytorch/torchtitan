@@ -116,7 +116,7 @@ def deepseek_v3_671b_dist_moe_bf16(seq_len: int = 4096) -> Trainer.Config:
     config.parallelism.pipeline_parallel_layers_per_stage = 4
     config.parallelism.num_pp_microbatches = 120
     config.parallelism.expert_parallel_degree = 64
-    config.parallelism.fsdp_defer_gradient_reduction = True
+    config.parallelism.storage_sharding.defer_gradient_reduction = True
     config.model = build_model_config(
         "671B",
         seq_len=seq_len,
@@ -158,7 +158,7 @@ def deepseek_v3_671b_dist_moe_mxfp8(seq_len: int = 4096) -> Trainer.Config:
     config.parallelism.pipeline_parallel_layers_per_stage = 4
     config.parallelism.num_pp_microbatches = 240
     config.parallelism.expert_parallel_degree = 64
-    config.parallelism.fsdp_defer_gradient_reduction = True
+    config.parallelism.storage_sharding.defer_gradient_reduction = True
     config.model = build_model_config(
         "671B",
         seq_len=seq_len,

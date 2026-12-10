@@ -20,7 +20,6 @@ if TYPE_CHECKING:
     from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
     from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
     from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
-    from torchtitan.rl.trainer.batcher import Batcher
     from torchtitan.rl.trainer.trainer import Trainer
     from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
 
@@ -42,19 +41,20 @@ class TrainerHandle(ServiceHandle):
 
     by_dp_rank: list[Any]
     """``by_dp_rank[i]`` reaches the pp * cp * tp actors at DP rank ``i``, which train
-    the batcher's column ``i``, e.g. ``by_dp_rank[i].forward_backward.call(...)``."""
+    the training batch builder's column ``i``, e.g. ``by_dp_rank[i].forward_backward.call(...)``."""
 
 
 class ActorSystem(Configurable, abc.ABC):
     """Places the RL services on processes and returns handles to them.
 
     The services (``Trainer``, ``Generator``, ``InterGeneratorRouter``,
-    ``Batcher``, ``BaseRolloutWorker``) are framework-free classes; an actor system
+    ``TrainingBatchBuilder``, ``BaseRolloutWorker``) are framework-free classes; an actor system
     runs each in its framework's actors. The controller builds it from
     ``Controller.Config.actor_system`` (or takes one its launcher built) and
-    drives it: ``provision`` once, then a ``spawn_*`` call per service,
-    ``stop_generator`` for each generator that leaves routing before training ends,
-    and ``stop`` on close. The rollouter spawns and stops its worker pool through it.
+    drives it: ``provision`` once, then a ``spawn_*`` call per service, and
+    ``stop`` on close. With fault tolerance on, ``GeneratorFaultTolerance`` also
+    stops failed generators mid-run. The rollouter spawns and stops its worker pool
+    through it.
 
     The name follows Akka/Pekko, where an actor system is the container that
     creates actors, places them and stops them
@@ -90,7 +90,7 @@ class ActorSystem(Configurable, abc.ABC):
         num_generators: int,
     ) -> None:
         """Reserve the processes for the trainer, ``num_generators`` generators, the
-        generator router and the batcher, before any of them is spawned."""
+        generator router and the training batch builder, before any of them is spawned."""
 
     @abc.abstractmethod
     async def spawn_trainer(
@@ -104,19 +104,19 @@ class ActorSystem(Configurable, abc.ABC):
         self,
         config: InterGeneratorRouter.Config,
         *,
-        min_healthy_generators: int | None,
         generator_config: Generator.Config,
         **generator_kwargs: Any,
     ) -> Any:
         """Spawn the provisioned generators and the singleton router over them;
         returns the router's single-actor handle, the only way to reach the
-        generators. ``min_healthy_generators`` goes to the router and ``generator_kwargs`` to
-        ``Generator``'s constructor."""
+        generators. ``generator_kwargs`` go to ``Generator``'s constructor."""
 
     @abc.abstractmethod
-    async def spawn_batcher(self, config: Batcher.Config, **kwargs: Any) -> Any:
-        """Spawn the batcher in its own process; returns a single-actor handle.
-        ``kwargs`` go to ``Batcher``'s constructor."""
+    async def spawn_training_batch_builder(
+        self, config: TrainingBatchBuilder.Config, **kwargs: Any
+    ) -> Any:
+        """Spawn the training batch builder in its own process; returns a single-actor handle.
+        ``kwargs`` go to ``TrainingBatchBuilder``'s constructor."""
 
     @abc.abstractmethod
     async def spawn_rollout_workers(
@@ -134,17 +134,6 @@ class ActorSystem(Configurable, abc.ABC):
         """Stop the rollout worker pool, if any."""
 
     @abc.abstractmethod
-    async def stop_generator(self, index: int) -> None:
-        """Stop the generator at position ``index`` in the list ``spawn_generator_router`` spawned and free its
-        processes. A repeat call, and ``stop``, return only once those processes are stopped."""
-
-    @staticmethod
-    @abc.abstractmethod
-    def is_generator_unavailable(error: Exception) -> bool:
-        """Whether ``error`` from a generator call means that generator can no longer serve.
-        Static so a ``GenerateFn`` shipped to another process can carry it."""
-
-    @abc.abstractmethod
     async def initialize_torchstore(self) -> None:
         """Initialize TorchStore, with its storage colocated with the trainer, and the
         TorchStore client of every trainer and generator actor.
@@ -159,6 +148,17 @@ class ActorSystem(Configurable, abc.ABC):
         """Connect every generator rank to every trainer rank's
         ``ModelStateDictTransport`` staging buffer, laid out for the generators'
         shards."""
+
+    @staticmethod
+    @abc.abstractmethod
+    def is_generator_unavailable(error: Exception) -> bool:
+        """Whether a generator call's ``error`` means that generator serves no more calls. Static, so a shipped
+        ``GenerateFn`` carries it by reference."""
+
+    @abc.abstractmethod
+    async def stop_generator(self, index: int) -> None:
+        """Stop generator ``index``'s processes, raising ``TimeoutError`` once that takes so long that
+        its host is likely gone. A repeat call shares the first stop's outcome, waiting for it if it still runs."""
 
     @abc.abstractmethod
     async def stop(self) -> None:
