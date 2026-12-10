@@ -106,5 +106,12 @@ python -m torchtitan.rl.examples.verifiers.terminal_bench.prepare_tmax \
 
 ## Known issues
 
+- A job the agent starts in the background (`cmd &`) keeps running after the agent ends,
+  but its output pipe closes then. Before `tests/test.sh` runs, a server that logs to
+  stdout or stderr starts failing every request, and a loop that prints dies. Jobs
+  started with their output redirected (`cmd > log 2>&1 &`) are unaffected.
+- The agent's program runs in the sandbox with the model endpoint and API key on its
+  command line, so an agent command such as `pkill -f api` or `pkill -f python` ends the
+  rollout as an error.
 - Verifiers stages each task's `tests/` with a plain `tar -x`, which restores host file
   ownership and fails in a rootless container with unmapped host IDs.
