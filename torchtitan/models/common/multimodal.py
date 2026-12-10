@@ -38,6 +38,9 @@ class MultimodalModel(Decoder):
     """
 
     multimodal_encoder_fqns: tuple[str, ...] = ()
+    # Whether the model's image tokens take 3D (temporal, height, width) M-RoPE positions:
+    # its ``preprocess_inputs`` reads ``mrope_positions``, which the data side builds.
+    uses_mrope_positions: bool = False
 
     @dataclass(kw_only=True, slots=True)
     class Config(Decoder.Config):
@@ -53,6 +56,12 @@ class MultimodalModel(Decoder):
                     f"{owner.multimodal_encoder_fqns}; use the model family's "
                     "text-only Decoder for a model without encoders."
                 )
+
+        @property
+        def uses_mrope_positions(self) -> bool:
+            """The model's `MultimodalModel.uses_mrope_positions`: whether the data side
+            builds 3D M-RoPE positions (``mrope_positions``) for image tokens."""
+            return cast(type[MultimodalModel], type(self)._owner).uses_mrope_positions
 
         def build_flops_estimator(
             self,
@@ -112,6 +121,10 @@ class MultimodalModel(Decoder):
         dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(
             parallelism_context, shard_on_cp_axis=False
         )
+        # TODO: Shard the encoders with parallelism.storage_sharding, as
+        # Decoder._apply_fsdp shards the decoder. Until then they always use
+        # FSDP2 with its options from that config, and FlexShardConfig rejects
+        # multimodal models.
         for encoder_fqn in self.multimodal_encoder_fqns:
             encoder = getattr(self, encoder_fqn)
             if encoder is not None:
@@ -120,11 +133,11 @@ class MultimodalModel(Decoder):
                     dp_mesh,
                     param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
                     reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
-                    reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
+                    reshard_after_forward_policy=parallelism.storage_sharding.reshard_after_forward,
                     pp_enabled=parallelism_context.pp_enabled,
-                    cpu_offload=parallelism.fsdp_enable_cpu_offloading,
+                    cpu_offload=parallelism.storage_sharding.enable_cpu_offloading,
                     dp_mesh_dims=dp_mesh_dims,
-                    unshard_in_current_stream=parallelism.fsdp_unshard_in_current_stream,
+                    unshard_in_current_stream=parallelism.storage_sharding.unshard_in_current_stream,
                 )
         super()._apply_fsdp(
             parallelism_context=parallelism_context,

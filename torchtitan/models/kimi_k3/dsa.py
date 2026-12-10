@@ -368,6 +368,5 @@ class KimiDSAAttention(KimiMLAAttention):
         )
         gate_TD = self.gate(x_TD)
         remat.recompute_needs_tensor(out_THV, gate_TD)
-        out_TD = out_THV.flatten(-2)
-        out_TD = out_TD * torch.sigmoid(gate_TD)
+        out_TD = self._apply_output_gate(out_THV, gate_TD)
         return self.wo(out_TD)
