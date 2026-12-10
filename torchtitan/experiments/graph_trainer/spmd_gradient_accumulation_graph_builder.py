@@ -25,6 +25,10 @@ from torch.distributed.device_mesh import DeviceMesh
 
 from torchtitan.distributed import ParallelismContext
 from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
+from torchtitan.experiments.graph_trainer.fsdp_strategy import (
+    FsdpGraphStrategy,
+    get_fsdp_strategy,
+)
 from torchtitan.experiments.graph_trainer.grad_accumulation import (
     insert_graph_gradient_accumulation_before_reduction,
     insert_graph_gradient_accumulation_from_outputs,
@@ -454,6 +458,7 @@ def _apply_fsdp_action_overlap_scheduling(
     gm: fx.GraphModule,
     fsdp_bucketing_pass: Callable | None,
     *,
+    fsdp_strategy: FsdpGraphStrategy,
     compile_config: GraphTrainerCompileConfig,
     bucket_all_gathers: bool,
     bucket_reduce_scatters: bool,
@@ -464,6 +469,7 @@ def _apply_fsdp_action_overlap_scheduling(
         return gm
     configured_bucketing_pass = _configure_fsdp_bucketing_pass(
         fsdp_bucketing_pass,
+        fsdp_strategy=fsdp_strategy,
         bucket_all_gathers=bucket_all_gathers,
         bucket_reduce_scatters=bucket_reduce_scatters,
         bucket_all_reduces=bucket_all_reduces,
@@ -536,11 +542,16 @@ def _extract_fwd_bwd_action_graphs(
     )
     num_param_grad_values: int = param_grad_values.num_flat_values
 
+    fsdp_strategy = get_fsdp_strategy(trainer_config.parallelism.storage_sharding)
+    get_regions = fsdp_strategy.graph_regions
     reduce_grad_extraction: FSDPReduceGradExtraction = extract_fsdp_reduce_grad_graph(
         traced.gm,
         num_param_grads=num_param_grad_values,
         param_grad_output_start=1,
         mode="cut" if plan.split_fsdp_grad_reduction else "keep",
+        regions=get_regions(
+            traced.gm, num_param_grads=num_param_grad_values, param_grad_output_start=1,
+        ),
     )
     joint_input_names: tuple[str, ...] = placeholder_names(
         reduce_grad_extraction.compute_module
@@ -551,6 +562,11 @@ def _extract_fwd_bwd_action_graphs(
         input_names=joint_input_names,
         flat_input_indices=tuple(range(len(joint_input_names))),
         mode="cut" if plan.split_fsdp_param_unshard else "keep",
+        regions=get_regions(
+            reduce_grad_extraction.compute_module,
+            param_input_names=joint_input_names[:num_sharded_param_values],
+            include_reduce_grad_inputs=False,
+        ),
     )
 
     repeated_computation_type = plan.repeated_computation_type
@@ -589,6 +605,10 @@ def _extract_fwd_bwd_action_graphs(
             input_names=last_input_names,
             flat_input_indices=tuple(range(len(last_input_names))),
             mode="cut" if plan.split_fsdp_param_unshard else "keep",
+            regions=get_regions(
+                traced.gm, param_input_names=last_input_names[:num_sharded_param_values],
+                include_reduce_grad_inputs=False,
+            ),
         )
         fwd_bwd_with_reduce_grad = last_unshard_extraction.compute_module
         call_specs[FORWARD_BACKWARD_LAST_WITH_REDUCE_GRAD] = _FwdBwdCallSpec(
@@ -698,6 +718,7 @@ def _schedule_fwd_bwd_edge_fsdp_collectives(
     graphs: _ScheduledFwdBwdGraphs,
     fsdp_bucketing_pass: Callable | None,
     *,
+    fsdp_strategy: FsdpGraphStrategy,
     compile_config: GraphTrainerCompileConfig,
 ) -> _ScheduledFwdBwdGraphs:
     """Schedule the collective direction retained by each edge graph."""
@@ -711,6 +732,7 @@ def _schedule_fwd_bwd_edge_fsdp_collectives(
             module=_apply_fsdp_action_overlap_scheduling(
                 first_call.module,
                 fsdp_bucketing_pass,
+                fsdp_strategy=fsdp_strategy,
                 compile_config=compile_config,
                 bucket_all_gathers=True,
                 bucket_reduce_scatters=False,
@@ -725,6 +747,7 @@ def _schedule_fwd_bwd_edge_fsdp_collectives(
             module=_apply_fsdp_action_overlap_scheduling(
                 last_call.module,
                 fsdp_bucketing_pass,
+                fsdp_strategy=fsdp_strategy,
                 compile_config=compile_config,
                 bucket_all_gathers=False,
                 bucket_reduce_scatters=True,
@@ -799,6 +822,7 @@ def _build_scheduled_fwd_bwd_graphs(
     graphs = _schedule_fwd_bwd_edge_fsdp_collectives(
         graphs,
         fsdp_bucketing_pass,
+        fsdp_strategy=get_fsdp_strategy(trainer_config.parallelism.storage_sharding),
         compile_config=trainer_config.compile,
     )
     graphs = _compile_scheduled_fwd_bwd_graphs(

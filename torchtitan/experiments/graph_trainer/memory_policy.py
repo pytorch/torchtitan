@@ -34,21 +34,20 @@ from torch._functorch.partitioners import (
 from torch.utils._ordered_set import OrderedSet
 from torch.utils.checkpoint import _is_cacheable_effect, CheckpointPolicy
 
-from torchtitan.distributed.fsdp import get_fsdp_reshard_after_forward_policy
 from torchtitan.experiments.graph_trainer.common_utils import (
     _get_layer_id,
     _get_module_fqn,
     _is_backward_node,
     _MODULE_FQN,
     _NOT_IN_LAYERS,
+    collect_forward_recompute_regions,
     matches_module_fqn_pattern,
+    RECOMPUTE_REGION,
 )
 from torchtitan.experiments.graph_trainer.cpu_offload import (
     tag_all_offloadable_activations,
 )
-from torchtitan.experiments.graph_trainer.fsdp_patterns import (
-    find_fsdp_unshard_outputs_by_param,
-)
+from torchtitan.experiments.graph_trainer.fsdp_strategy import get_fsdp_strategy
 from torchtitan.experiments.graph_trainer.log_activation_memory_policy import (
     log_activation_memory_policy,
 )
@@ -141,13 +140,6 @@ def _make_no_ac_memory_policy() -> Callable:
         return CheckpointPolicy.MUST_SAVE
 
     return policy_fn
-
-
-def _find_fsdp_unshard_save_nodes(gm: torch.fx.GraphModule) -> set[torch.fx.Node]:
-    outputs_by_param = find_fsdp_unshard_outputs_by_param(
-        gm.graph.find_nodes(op="placeholder")
-    )
-    return {output for outputs in outputs_by_param.values() for output in outputs}
 
 
 def _resolve_op_target(op_name: str) -> object:
@@ -296,6 +288,8 @@ def tag_sac_policy(
     includes the final layer output consumed by the model epilogue.
 
     ``getitem`` / ``wait_tensor`` nodes inherit the parent's tag.
+    ``recompute_region`` groups nodes under one decision; ``recompute`` remains
+    the per-node CheckpointPolicy consumed by rematerialization.
 
     The model must have been annotated with ``annotate_module_fqns`` before
     tracing so that nodes carry ``module_fqn`` metadata.
@@ -378,6 +372,8 @@ def tag_sac_policy(
             or "recompute" not in node.meta
             or not isinstance(node.target, torch._ops.OpOverload)
             or not node.target._schema.is_mutable
+            # A recompute region replays its writes with the rest of the region.
+            or node.meta.get(RECOMPUTE_REGION) is not None
         ):
             continue
         node.meta["recompute"] = CheckpointPolicy.MUST_SAVE
@@ -409,6 +405,15 @@ def tag_sac_policy(
                 node.meta["recompute"] = CheckpointPolicy.MUST_SAVE
                 boundary_saves += 1
                 break
+
+    for region in collect_forward_recompute_regions(gm.graph).values():
+        region_policy = region[0].meta["recompute"]
+        if any(
+            node.meta.get("recompute") is CheckpointPolicy.MUST_SAVE for node in region
+        ):
+            region_policy = CheckpointPolicy.MUST_SAVE
+        for node in region:
+            node.meta["recompute"] = region_policy
 
     gm.recompile()
 
@@ -464,16 +469,15 @@ def _default_memory_policy_pass(
     config: "GraphTrainer.Config",
 ) -> torch.fx.GraphModule:
     """SAC policy that saves compute-intensive ops and required FSDP unshards."""
-    fsdp_reshard_after_forward = get_fsdp_reshard_after_forward_policy(
-        config.parallelism.storage_sharding.reshard_after_forward,
-        pp_enabled=config.parallelism.pipeline_parallel_degree > 1,
-    )
-    force_save_nodes = (
-        _find_fsdp_unshard_save_nodes(gm) if not fsdp_reshard_after_forward else None
+    policy_fn = _make_default_memory_policy()
+    force_save_nodes = get_fsdp_strategy(
+        config.parallelism.storage_sharding
+    ).prepare_memory_policy(
+        gm, policy_fn=policy_fn, parallelism=config.parallelism, save_unshards=True
     )
     tag_sac_policy(
         gm,
-        policy_fn=_make_default_memory_policy(),
+        policy_fn=policy_fn,
         force_save_nodes=force_save_nodes,
     )
     return gm
@@ -486,10 +490,13 @@ def _full_memory_policy_pass(
     config: "GraphTrainer.Config",
 ) -> torch.fx.GraphModule:
     """Full recompute except for user-selected module operations."""
-    tag_sac_policy(
-        gm,
-        policy_fn=_make_full_memory_policy(config.compile.full_recompute_save_ops),
+    policy_fn = _make_full_memory_policy(config.compile.full_recompute_save_ops)
+    force_save_nodes = get_fsdp_strategy(
+        config.parallelism.storage_sharding
+    ).prepare_memory_policy(
+        gm, policy_fn=policy_fn, parallelism=config.parallelism, save_unshards=False
     )
+    tag_sac_policy(gm, policy_fn=policy_fn, force_save_nodes=force_save_nodes)
     return gm
 
 
@@ -500,7 +507,13 @@ def _eager_memory_policy_pass(
     config: "GraphTrainer.Config",
 ) -> torch.fx.GraphModule:
     """SAC policy that alternates mm ops between save/recompute."""
-    tag_sac_policy(gm, policy_fn=_make_eager_memory_policy())
+    policy_fn = _make_eager_memory_policy()
+    force_save_nodes = get_fsdp_strategy(
+        config.parallelism.storage_sharding
+    ).prepare_memory_policy(
+        gm, policy_fn=policy_fn, parallelism=config.parallelism, save_unshards=False
+    )
+    tag_sac_policy(gm, policy_fn=policy_fn, force_save_nodes=force_save_nodes)
     return gm
 
 
@@ -637,6 +650,13 @@ def _min_cut_memory_policy_pass(
     force_save_collectives(gm)
     force_save_effectful_ops(gm)
     force_save_bw_mutation_src(gm)
+    force_save_nodes = get_fsdp_strategy(
+        config.parallelism.storage_sharding
+    ).prepare_memory_policy(
+        gm, policy_fn=None, parallelism=config.parallelism, save_unshards=False
+    )
+    for node in force_save_nodes or ():
+        node.meta["recompute"] = CheckpointPolicy.MUST_SAVE
     saved_values = choose_saved_values_set(gm.graph, node_info)
     tag_min_cut_saved_values(gm, backward_side, set(saved_values))
     return gm

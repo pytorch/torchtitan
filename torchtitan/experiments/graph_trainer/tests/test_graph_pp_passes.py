@@ -6,6 +6,7 @@
 
 import contextlib
 import functools
+import importlib.util
 import operator
 import unittest
 import warnings
@@ -50,6 +51,7 @@ from torchtitan.experiments.graph_trainer.fsdp_patterns import (
     find_fsdp_unshard_save_node,
     find_fsdp_unshard_save_nodes,
 )
+from torchtitan.experiments.graph_trainer.fsdp_strategy import SIMPLE_FSDP_STRATEGY
 from torchtitan.experiments.graph_trainer.grad_accumulation import (
     insert_graph_gradient_accumulation,
 )
@@ -64,6 +66,12 @@ from torchtitan.experiments.graph_trainer.graph_pp import (
     split_di_dw_graph,
 )
 from torchtitan.experiments.graph_trainer.graph_pp.partition import GraphMeta
+from torchtitan.experiments.graph_trainer.graph_pp.region_utils import (
+    eliminate_dead_code_with_region_effects,
+)
+from torchtitan.experiments.graph_trainer.graph_pp.split_fsdp_collectives import (
+    FSDPGraphRegions,
+)
 from torchtitan.experiments.graph_trainer.graph_pp.utils import (
     example_inputs_from_placeholders,
     flatten_graph_values,
@@ -80,6 +88,7 @@ from torchtitan.experiments.graph_trainer.mutation_utils import (
     base_tensor_for_mutation_target,
     mutation_deps,
     mutation_target_nodes,
+    node_closure_with_mutations,
 )
 from torchtitan.experiments.graph_trainer.passes import apply_graph_passes
 from torchtitan.experiments.graph_trainer.selective_activation_remat import (
@@ -855,6 +864,114 @@ class GraphPPPartitionTest(unittest.TestCase):
         self.assertTrue(torch.equal(split_inputs[1], joint_inputs[1]))
         self.assertTrue(torch.equal(split_inputs[2], joint_inputs[2]))
         self.assertTrue(torch.equal(split_rng_state, joint_rng_state))
+
+    def test_partition_saves_inputs_to_backward_tensor_list_writes(self) -> None:
+        x = torch.randn(2, 4)
+        output_grad = torch.randn_like(x)
+        base_traced = minimal_fx_tracer(lambda a, b: [a, b])(x, output_grad)
+
+        graph = fx.Graph()
+        graph_x = graph.placeholder("x")
+        graph_output_grad = graph.placeholder("output_grad")
+        scratch = graph.call_function(torch.ops.aten.empty_like.default, (graph_x,))
+        graph.call_function(torch.ops.aten.copy_.default, (scratch, graph_x))
+        full = graph.call_function(torch.ops.aten.empty_like.default, (graph_x,))
+        fwd_value = graph.call_function(torch.ops.aten.view.default, (full, [2, 4]))
+        graph.call_function(torch.ops.aten._foreach_copy_.default, ([full], [scratch]))
+        buffer = graph.call_function(torch.ops.aten.empty.memory_format, args=([2, 4],))
+        rows = [
+            graph.call_function(torch.ops.aten.select.int, args=(buffer, 0, index))
+            for index in range(2)
+        ]
+        full_grad = graph.call_function(
+            torch.ops.aten.mul.Tensor, args=(fwd_value, graph_output_grad)
+        )
+        grad_rows = [
+            graph.call_function(torch.ops.aten.select.int, args=(full_grad, 0, index))
+            for index in range(2)
+        ]
+        writers = [
+            graph.call_function(
+                torch.ops.aten._foreach_copy_.default, args=([row], [grad_row])
+            )
+            for row, grad_row in zip(rows, grad_rows)
+        ]
+        fwd_output = graph.call_function(torch.ops.aten.sin.default, args=(fwd_value,))
+        bwd_output = graph.call_function(torch.ops.aten.cos.default, args=(buffer,))
+        for node in (buffer, *rows, full_grad, *grad_rows, *writers, bwd_output):
+            node.meta["autograd_backward"] = True
+        graph.output((fwd_output, bwd_output, fwd_value))
+        joint = _make_graph_module(graph)
+        traced = replace(base_traced, gm=joint)
+
+        fw_module, bw_module, meta = partition_joint_graph(
+            traced, num_fwd_outputs=1, backward_only_input_indices=(1,)
+        )
+
+        self.assertIn(fwd_value.name, meta.saved_for_backward_names)
+        self.assertNotIn(scratch.name, meta.saved_for_backward_names)
+        self.assertEqual(meta.backward_grad_input_indices, (0,))
+        self.assertEqual(
+            len(
+                fw_module.graph.find_nodes(
+                    op="call_function", target=torch.ops.aten._foreach_copy_.default
+                )
+            ),
+            1,
+        )
+        self.assertEqual(
+            len(
+                bw_module.graph.find_nodes(
+                    op="call_function", target=torch.ops.aten._foreach_copy_.default
+                )
+            ),
+            2,
+        )
+        joint_outputs = _boxed_run(joint, [x.clone(), output_grad.clone()])
+        fw_outputs = _boxed_run(fw_module, [x.clone()])
+        bw_args = _backward_args_from_partition(
+            meta, fw_outputs, (output_grad.clone(),)
+        )
+        bw_outputs = _boxed_run(bw_module, bw_args)
+        _assert_tensor_sequence_equal(self, fw_outputs[:1], joint_outputs[:1])
+        _assert_tensor_sequence_equal(self, bw_outputs, joint_outputs[1:])
+
+    def test_forward_writer_inputs_do_not_cross_into_backward(self) -> None:
+        x = torch.randn(2, 4)
+        y = torch.randn(2, 4)
+        output_grad = torch.randn_like(x)
+        base_traced = minimal_fx_tracer(lambda a, b, c: [a, b, c])(x, y, output_grad)
+
+        graph = fx.Graph()
+        graph_x, graph_y, graph_output_grad = (
+            graph.placeholder(name) for name in ("x", "y", "output_grad")
+        )
+        buffer = graph.call_function(torch.ops.aten.empty_like.default, (graph_y,))
+        graph.call_function(torch.ops.aten.copy_.default, (buffer, graph_x))
+        fwd_output = graph.call_function(torch.ops.aten.sin.default, args=(graph_y,))
+        bwd_output = graph.call_function(
+            torch.ops.aten.mul.Tensor, args=(buffer, graph_output_grad)
+        )
+        bwd_output.meta["autograd_backward"] = True
+        graph.output((fwd_output, bwd_output))
+        joint = _make_graph_module(graph)
+
+        fw_module, bw_module, meta = partition_joint_graph(
+            replace(base_traced, gm=joint),
+            num_fwd_outputs=1,
+            backward_only_input_indices=(2,),
+        )
+
+        self.assertIn(buffer.name, meta.saved_for_backward_names)
+        self.assertNotIn(graph_x.name, meta.saved_for_backward_names)
+        joint_outputs = _boxed_run(joint, [x.clone(), y.clone(), output_grad.clone()])
+        fw_outputs = _boxed_run(fw_module, [x.clone(), y.clone()])
+        bw_args = _backward_args_from_partition(
+            meta, fw_outputs, (output_grad.clone(),)
+        )
+        bw_outputs = _boxed_run(bw_module, bw_args)
+        _assert_tensor_sequence_equal(self, fw_outputs[:1], joint_outputs[:1])
+        _assert_tensor_sequence_equal(self, bw_outputs, joint_outputs[1:])
 
     def test_forward_value_returned_by_backward_is_saved(self) -> None:
         x = torch.randn(2, 4)
@@ -1995,6 +2112,7 @@ class GraphPPActionBucketingTest(unittest.TestCase):
             ):
                 configured_pass = _configure_fsdp_bucketing_pass(
                     scoped_pass,
+                    fsdp_strategy=SIMPLE_FSDP_STRATEGY,
                     bucket_all_gathers=enabled_types[0],
                     bucket_reduce_scatters=enabled_types[1],
                     bucket_all_reduces=enabled_types[2],
@@ -2154,10 +2272,13 @@ class GraphPPActionBucketingTest(unittest.TestCase):
                 ]
                 original_pass = passes[0]
                 if extract_unshard or extract_reduce_grad:
-                    bucketing_pass = _find_fsdp_bucketing_pass(passes)
+                    bucketing_pass = _find_fsdp_bucketing_pass(
+                        passes, joint_transformer_block_bucketing_reordering_pass
+                    )
                     self.assertIs(bucketing_pass, original_pass)
                     configured_pass = _configure_fsdp_bucketing_pass(
                         bucketing_pass,
+                        fsdp_strategy=SIMPLE_FSDP_STRATEGY,
                         bucket_all_gathers=not extract_unshard,
                         bucket_reduce_scatters=not extract_reduce_grad,
                         bucket_all_reduces=not extract_reduce_grad,
@@ -2183,6 +2304,473 @@ class GraphPPActionBucketingTest(unittest.TestCase):
 
 
 class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
+    def test_communication_free_transport_preserves_resident_dtype_and_snapshot(self):
+        from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+        from torchtitan.experiments.graph_trainer.passes import canonicalize_graph_pass
+
+        backends = ("simple",)
+        if importlib.util.find_spec("flex_shard"):
+            from torchtitan.experiments.graph_trainer.flex_shard_passes import (
+                get_flex_shard_graph_regions,
+            )
+
+            backends = (*backends, "flex")
+        for backend in backends:
+            for resident_dtype, master_dtype in (
+                (torch.bfloat16, torch.float32),
+                (torch.float32, torch.bfloat16),
+            ):
+                for writer in ("none", "copy", "foreach", "mm_out"):
+                    with self.subTest(
+                        backend=backend, resident_dtype=resident_dtype, writer=writer
+                    ):
+                        graph = fx.Graph()
+                        source, buffer, other = (
+                            graph.placeholder(name)
+                            for name in ("source", "buffer", "other")
+                        )
+                        if writer == "mm_out":
+                            identity = graph.call_function(
+                                torch.ops.aten.eye.default,
+                                (2,),
+                                {"dtype": resident_dtype},
+                            )
+                            frontier = graph.call_function(
+                                torch.ops.aten.mm.out,
+                                (identity, source),
+                                {"out": buffer},
+                            )
+                        else:
+                            frontier = graph.call_function(
+                                torch.ops.aten.clone.default, (source,)
+                            )
+                        transported = graph.call_function(
+                            torch.ops.aten._to_copy.default,
+                            (frontier,),
+                            {"dtype": master_dtype},
+                        )
+                        transported.meta["autograd_backward"] = True
+                        if backend == "simple":
+                            transported.meta["custom"] = {
+                                FSDP_PARAM_FQNS_META: ("weight",)
+                            }
+                        else:
+                            custom = {
+                                "fsdp_call_id": 0,
+                                "fsdp_param_fqns": ("weight",),
+                                "fsdp_mesh_axis_names": ("dp_shard",),
+                            }
+                            transported.meta["custom"] = custom
+                        written = frontier
+                        if writer == "foreach":
+                            graph.call_function(
+                                torch.ops.aten._foreach_copy_.default,
+                                ([frontier], [other]),
+                            )
+                        elif writer != "none":
+                            written = graph.call_function(
+                                torch.ops.aten.copy_.default,
+                                (buffer if writer == "mm_out" else frontier, other),
+                            )
+                        graph.output((transported, written))
+                        if writer == "mm_out":
+                            self.assertEqual(len(frontier.users), 1)
+                        gm = fx.GraphModule({}, graph)
+                        inputs = (
+                            torch.tensor([[1.001], [2.003]], dtype=resident_dtype),
+                            torch.zeros((2, 1), dtype=resident_dtype),
+                            torch.tensor([[-5.01], [-7.02]], dtype=resident_dtype),
+                        )
+                        FakeTensorProp(gm).propagate(*inputs)
+                        canonicalize_graph_pass(gm)
+                        expected = gm(*(value.clone() for value in inputs))
+                        regions = (
+                            get_flex_shard_graph_regions(gm)
+                            if backend == "flex"
+                            else SIMPLE_FSDP_STRATEGY.graph_regions(
+                                gm, num_param_grads=1
+                            )
+                        )
+                        split = extract_fsdp_reduce_grad_graph(
+                            gm, num_param_grads=1, regions=regions
+                        )
+                        self.assertIsNotNone(split.reduce_grad_module)
+                        computed = split.compute_module(
+                            *(value.clone() for value in inputs)
+                        )
+                        self.assertEqual(computed[0].dtype, resident_dtype)
+                        actual = (*split.reduce_grad_module(computed[0]), computed[1])
+                        for value, reference in zip(actual, expected, strict=True):
+                            torch.testing.assert_close(value, reference, atol=0, rtol=0)
+                        snapshots = [
+                            node
+                            for node in split.compute_module.graph.nodes
+                            if node.target is torch.ops.aten.clone.default
+                        ]
+                        self.assertEqual(
+                            len(snapshots), 1 if writer in ("none", "mm_out") else 2
+                        )
+
+    def test_communication_free_transport_rejects_external_output_write(self):
+        from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+        backends = ("simple",)
+        if importlib.util.find_spec("flex_shard"):
+            from torchtitan.experiments.graph_trainer.flex_shard_passes import (
+                get_flex_shard_graph_regions,
+            )
+
+            backends = (*backends, "flex")
+        for backend in backends:
+            for resident_dtype, master_dtype in (
+                (torch.bfloat16, torch.float32),
+                (torch.float32, torch.bfloat16),
+            ):
+                with self.subTest(backend=backend, resident_dtype=resident_dtype):
+                    graph = fx.Graph()
+                    frontier, other = (
+                        graph.placeholder(name) for name in ("frontier", "other")
+                    )
+                    transported = graph.call_function(
+                        torch.ops.aten._to_copy.default,
+                        (frontier,),
+                        {"dtype": master_dtype},
+                    )
+                    transported.meta["autograd_backward"] = True
+                    if backend == "simple":
+                        transported.meta["custom"] = {FSDP_PARAM_FQNS_META: ("weight",)}
+                    else:
+                        transported.meta["custom"] = {
+                            "fsdp_call_id": 0,
+                            "fsdp_param_fqns": ("weight",),
+                            "fsdp_mesh_axis_names": ("dp_shard",),
+                        }
+                    written = graph.call_function(
+                        torch.ops.aten.copy_.default, (transported, other)
+                    )
+                    graph.output((transported, written))
+                    gm = fx.GraphModule({}, graph)
+                    FakeTensorProp(gm).propagate(
+                        torch.ones(2, dtype=resident_dtype),
+                        torch.full((2,), -5, dtype=master_dtype),
+                    )
+                    regions = (
+                        get_flex_shard_graph_regions(gm)
+                        if backend == "flex"
+                        else SIMPLE_FSDP_STRATEGY.graph_regions(gm, num_param_grads=1)
+                    )
+                    with self.assertRaisesRegex(
+                        ValueError, "output storage is written outside its region"
+                    ):
+                        extract_fsdp_reduce_grad_graph(
+                            gm, num_param_grads=1, regions=regions
+                        )
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("flex_shard"), "FlexShard is not installed"
+    )
+    def test_bucket_collective_does_not_hide_peer_transport_write(self):
+        from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+        from torchtitan.experiments.graph_trainer.flex_shard_passes import (
+            get_flex_shard_graph_regions,
+        )
+
+        class CollectiveFakeTensorProp(FakeTensorProp):
+            def call_function(self, target, args, kwargs):
+                if target is torch.ops._c10d_functional.all_reduce.default:
+                    return args[0].clone()
+                if target is torch.ops._c10d_functional.wait_tensor.default:
+                    return args[0]
+                return super().call_function(target, args, kwargs)
+
+        for peer in (False, True):
+            for resident_dtype, master_dtype in (
+                (torch.bfloat16, torch.float32),
+                (torch.float32, torch.bfloat16),
+            ):
+                with self.subTest(peer=peer, resident_dtype=resident_dtype):
+                    graph = fx.Graph()
+                    frontier, other = (
+                        graph.placeholder(name) for name in ("frontier", "other")
+                    )
+
+                    def marked(node, owner, phase):
+                        node.meta.update(
+                            autograd_backward=True,
+                            custom={
+                                "fsdp_call_id": 0 if owner == "first.weight" else 1,
+                                "fsdp_param_fqns": (owner,),
+                                "fsdp_mesh_axis_names": ("dp_shard",),
+                            },
+                        )
+                        return node
+
+                    reduced = marked(
+                        graph.call_function(
+                            torch.ops._c10d_functional.all_reduce.default,
+                            (frontier, "sum", _FAKE_PG),
+                        ),
+                        "first.weight",
+                        "execute",
+                    )
+                    waited = marked(
+                        graph.call_function(
+                            torch.ops._c10d_functional.wait_tensor.default, (reduced,)
+                        ),
+                        "first.weight",
+                        "execute",
+                    )
+                    received = (
+                        frontier
+                        if peer
+                        else marked(
+                            graph.call_function(
+                                torch.ops.aten.empty_like.default, (frontier,)
+                            ),
+                            "first.weight",
+                            "finish",
+                        )
+                    )
+                    marked(
+                        graph.call_function(
+                            torch.ops.aten._foreach_copy_.default,
+                            ([received], [waited]),
+                        ),
+                        "first.weight",
+                        "finish",
+                    )
+                    output = marked(
+                        graph.call_function(
+                            torch.ops.aten._to_copy.default,
+                            (received,),
+                            {"dtype": master_dtype},
+                        ),
+                        "first.weight",
+                        "finish",
+                    )
+                    outputs = (output,)
+                    if peer:
+                        peer_output = marked(
+                            graph.call_function(
+                                torch.ops.aten._to_copy.default,
+                                (frontier,),
+                                {"dtype": master_dtype},
+                            ),
+                            "second.weight",
+                            "finish",
+                        )
+                        written = graph.call_function(
+                            torch.ops.aten.copy_.default, (peer_output, other)
+                        )
+                        outputs = (*outputs, peer_output, written)
+                    graph.output(outputs)
+                    gm = fx.GraphModule({}, graph)
+                    inputs = (
+                        torch.tensor([1.001, 2.003], dtype=resident_dtype),
+                        torch.tensor([-5.01, -7.02], dtype=master_dtype),
+                    )
+                    CollectiveFakeTensorProp(gm).propagate(*inputs)
+                    regions = get_flex_shard_graph_regions(gm)
+                    if peer:
+                        input_names = dict(regions.reduce_grad_inputs)
+                        self.assertEqual(
+                            input_names[output.name], input_names[peer_output.name]
+                        )
+                        owned = dict(regions.reduce_grad_output_regions)
+                        self.assertNotEqual(owned[output.name], owned[peer_output.name])
+                        with self.assertRaisesRegex(
+                            ValueError, "another gradient region"
+                        ):
+                            extract_fsdp_reduce_grad_graph(
+                                gm, num_param_grads=2, regions=regions
+                            )
+                    else:
+                        split = extract_fsdp_reduce_grad_graph(
+                            gm, num_param_grads=1, regions=regions
+                        )
+                        self.assertIsNotNone(split.reduce_grad_module)
+                        computed = _FakeCollectiveInterpreter(split.compute_module).run(
+                            *inputs
+                        )
+                        actual = _FakeCollectiveInterpreter(
+                            split.reduce_grad_module
+                        ).run(computed[0])
+                        expected = _FakeCollectiveInterpreter(gm).run(*inputs)
+                        for value, reference in zip(actual, expected, strict=True):
+                            torch.testing.assert_close(value, reference, atol=0, rtol=0)
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("flex_shard"), "FlexShard is not installed"
+    )
+    def test_communication_free_bucket_outputs_share_one_snapshot(self):
+        from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+        from torchtitan.experiments.graph_trainer.flex_shard_passes import (
+            get_flex_shard_graph_regions,
+        )
+
+        graph = fx.Graph()
+        frontier, other = (graph.placeholder(name) for name in ("frontier", "other"))
+        outputs = tuple(
+            graph.call_function(
+                torch.ops.aten._to_copy.default, (frontier,), {"dtype": torch.bfloat16}
+            )
+            for _ in range(2)
+        )
+        for output in outputs:
+            output.meta.update(
+                autograd_backward=True,
+                custom={
+                    "fsdp_call_id": 0,
+                    "fsdp_param_fqns": ("first.weight", "second.weight"),
+                    "fsdp_mesh_axis_names": ("dp_shard",),
+                },
+            )
+        written = graph.call_function(torch.ops.aten.copy_.default, (frontier, other))
+        graph.output((*outputs, written))
+        gm = fx.GraphModule({}, graph)
+        inputs = (torch.tensor([1.001, 2.003]), torch.tensor([-5.01, -7.02]))
+        FakeTensorProp(gm).propagate(*inputs)
+        expected = gm(*(value.clone() for value in inputs))
+        split = extract_fsdp_reduce_grad_graph(
+            gm, num_param_grads=2, regions=get_flex_shard_graph_regions(gm)
+        )
+        self.assertIsNotNone(split.reduce_grad_module)
+        computed = split.compute_module(*(value.clone() for value in inputs))
+        self.assertIs(computed[0], computed[1])
+        actual = (*split.reduce_grad_module(computed[0]), computed[2])
+        for value, reference in zip(actual, expected, strict=True):
+            torch.testing.assert_close(value, reference, atol=0, rtol=0)
+        self.assertEqual(
+            sum(
+                node.target is torch.ops.aten.clone.default
+                for node in split.compute_module.graph.nodes
+            ),
+            1,
+        )
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("flex_shard"), "FlexShard is not installed"
+    )
+    def test_communication_free_bucket_rejects_external_read_of_finish_write(self):
+        from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+        from torchtitan.experiments.graph_trainer.flex_shard_passes import (
+            get_flex_shard_graph_regions,
+        )
+
+        graph = fx.Graph()
+        frontier = graph.placeholder("frontier")
+        received = graph.call_function(torch.ops.aten.empty_like.default, (frontier,))
+        copied = graph.call_function(
+            torch.ops.aten._foreach_copy_.default, ([received], [frontier])
+        )
+        # The copy-in packs; the in-place divide is the deferred transport's write.
+        divided = graph.call_function(torch.ops.aten.div_.Scalar, (received, 2))
+        transported = graph.call_function(
+            torch.ops.aten._to_copy.default, (received,), {"dtype": torch.bfloat16}
+        )
+        for node in (received, copied, divided, transported):
+            node.meta.update(
+                autograd_backward=True,
+                custom={
+                    "fsdp_call_id": 0,
+                    "fsdp_param_fqns": ("weight",),
+                    "fsdp_mesh_axis_names": ("dp_shard",),
+                },
+            )
+        observed = graph.call_function(torch.ops.aten.sin.default, (received,))
+        graph.output((transported, observed))
+        gm = fx.GraphModule({}, graph)
+        FakeTensorProp(gm).propagate(torch.tensor([1.001, 2.003]))
+        with self.assertRaisesRegex(
+            ValueError, "writes are observed outside its region"
+        ):
+            extract_fsdp_reduce_grad_graph(
+                gm, num_param_grads=1, regions=get_flex_shard_graph_regions(gm)
+            )
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("flex_shard"), "FlexShard is not installed"
+    )
+    def test_bucket_split_preserves_packing_and_reduction_buffer_writes(self) -> None:
+        from torchtitan.experiments.graph_trainer.flex_shard_passes import (
+            get_flex_shard_graph_regions,
+        )
+
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        x.meta["val"] = torch.empty(4)
+        packed = graph.call_function(torch.ops.aten.empty_like.default, args=(x,))
+        packed.meta["val"] = x.meta["val"]
+        packing_view = graph.call_function(
+            torch.ops.aten.view.default, args=(packed, [4])
+        )
+        graph.call_function(torch.ops.aten.copy_.default, args=(packing_view, x))
+        execution_start = len(list(graph.nodes))
+        received = graph.call_function(
+            torch.ops.aten.empty_like.default, args=(packed,)
+        )
+        reduced = graph.call_function(
+            torch.ops._c10d_functional.reduce_scatter_tensor.default,
+            args=(packed, "sum", 1, _FAKE_PG),
+        )
+        waited = graph.call_function(
+            torch.ops._c10d_functional.wait_tensor.default, args=(reduced,)
+        )
+        graph.call_function(torch.ops.aten.copy_.default, args=(received, waited))
+        outputs = tuple(
+            graph.call_function(
+                torch.ops.aten.slice.Tensor, args=(received, 0, start, start + 2)
+            )
+            for start in (0, 2)
+        )
+        for output in outputs:
+            output.meta["val"] = torch.empty(2)
+        for node in list(graph.nodes)[execution_start:]:
+            node.meta["autograd_backward"] = True
+            node.meta["custom"] = {
+                "fsdp_call_id": 0,
+                "fsdp_param_fqns": ("first.weight", "second.weight"),
+                "fsdp_mesh_axis_names": ("fsdp",),
+            }
+        outputs = tuple(
+            graph.call_function(
+                torch.ops.aten._to_copy.default, (output,), {"dtype": torch.float64}
+            )
+            for output in outputs
+        )
+        for output in outputs:
+            output.meta["val"] = torch.empty(2, dtype=torch.float64)
+        graph.output(outputs)
+        gm = fx.GraphModule(torch.nn.Module(), graph)
+        split = extract_fsdp_reduce_grad_graph(
+            gm,
+            num_param_grads=2,
+            regions=get_flex_shard_graph_regions(gm),
+        )
+        self.assertIsNotNone(split.reduce_grad_module)
+        assert split.reduce_grad_module is not None
+        self.assertEqual(split.reduce_grad_input_names, (packed.name,))
+        current = torch.tensor([1.0, 2.0, 3.0, 4.0])
+        packed_outputs = _FakeCollectiveInterpreter(split.compute_module).run(current)
+        self.assertIs(packed_outputs[0], packed_outputs[1])
+        actual = _FakeCollectiveInterpreter(split.reduce_grad_module).run(
+            packed_outputs[0]
+        )
+        expected = _FakeCollectiveInterpreter(gm).run(current)
+        _assert_tensor_sequence_equal(self, actual, expected)
+        for module in (split.compute_module, split.reduce_grad_module):
+            self.assertEqual(
+                sum(
+                    node.target == torch.ops.aten.copy_.default
+                    for node in module.graph.nodes
+                ),
+                1,
+            )
+
     def test_forward_pattern_batch_lookup(self) -> None:
         gm = _make_forward_graph_with_unshard_and_replicated_param()
         deduplicate_fsdp_unshard_chains_pass(gm)
@@ -2214,6 +2802,14 @@ class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
             num_params=2,
             input_names=("sharded_param", "replicated_param", "x"),
             flat_input_indices=(0, 1, 2),
+            regions=SIMPLE_FSDP_STRATEGY.graph_regions(
+                gm,
+                param_input_names=tuple(
+                    name
+                    for name, index in zip(_placeholder_names(gm), (0, 1, 2))
+                    if index < 2
+                ),
+            ),
         )
 
         self.assertIsNotNone(split.unshard_module)
@@ -2243,6 +2839,14 @@ class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
             num_params=3,
             input_names=("dense_param_0", "dense_param_1", "expert_param"),
             flat_input_indices=(0, 1, 2),
+            regions=SIMPLE_FSDP_STRATEGY.graph_regions(
+                gm,
+                param_input_names=tuple(
+                    name
+                    for name, index in zip(_placeholder_names(gm), (0, 1, 2))
+                    if index < 3
+                ),
+            ),
         )
 
         self.assertIsNotNone(split.unshard_module)
@@ -2302,6 +2906,14 @@ class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
             num_params=1,
             input_names=("sharded_param", "x"),
             flat_input_indices=(0, 1),
+            regions=SIMPLE_FSDP_STRATEGY.graph_regions(
+                gm,
+                param_input_names=tuple(
+                    name
+                    for name, index in zip(_placeholder_names(gm), (0, 1))
+                    if index < 1
+                ),
+            ),
         )
 
         self.assertIsNotNone(split.unshard_module)
@@ -2324,6 +2936,14 @@ class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
             input_names=("sharded_param", "x"),
             flat_input_indices=(0, 1),
             mode="split",
+            regions=SIMPLE_FSDP_STRATEGY.graph_regions(
+                gm,
+                param_input_names=tuple(
+                    name
+                    for name, index in zip(_placeholder_names(gm), (0, 1))
+                    if index < 1
+                ),
+            ),
         )
 
         self.assertIsNotNone(extraction.unshard_module)
@@ -2352,6 +2972,9 @@ class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
             num_param_grads=1,
             param_grad_output_start=1,
             mode="split",
+            regions=SIMPLE_FSDP_STRATEGY.graph_regions(
+                gm, num_param_grads=1, param_grad_output_start=1
+            ),
         )
         unshard = extract_fsdp_unshard_graph(
             reduce_grad.compute_module,
@@ -2359,6 +2982,16 @@ class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
             input_names=("sharded_param", "x"),
             flat_input_indices=(0, 1),
             mode="split",
+            regions=SIMPLE_FSDP_STRATEGY.graph_regions(
+                reduce_grad.compute_module,
+                param_input_names=tuple(
+                    name
+                    for name, index in zip(
+                        _placeholder_names(reduce_grad.compute_module), (0, 1)
+                    )
+                    if index < 1
+                ),
+            ),
         )
 
         self.assertIsNotNone(unshard.unshard_module)
@@ -2421,6 +3054,14 @@ class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
             num_params=1,
             input_names=("sharded_param", "x"),
             flat_input_indices=(0, 1),
+            regions=SIMPLE_FSDP_STRATEGY.graph_regions(
+                gm,
+                param_input_names=tuple(
+                    name
+                    for name, index in zip(_placeholder_names(gm), (0, 1))
+                    if index < 1
+                ),
+            ),
         )
         self.assertIsNotNone(split.unshard_module)
         for target in (
@@ -2452,6 +3093,14 @@ class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
             num_params=2,
             input_names=("sharded_param", "x"),
             flat_input_indices=(0, 2),
+            regions=SIMPLE_FSDP_STRATEGY.graph_regions(
+                gm,
+                param_input_names=tuple(
+                    name
+                    for name, index in zip(_placeholder_names(gm), (0, 2))
+                    if index < 2
+                ),
+            ),
         )
 
         self.assertIsNotNone(split.unshard_module)
@@ -2686,6 +3335,14 @@ class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
             input_names=("sharded_param", "x"),
             flat_input_indices=(0, 1),
             side_effect_output_names=(bucket_all_gather.name,),
+            regions=SIMPLE_FSDP_STRATEGY.graph_regions(
+                gm,
+                param_input_names=tuple(
+                    name
+                    for name, index in zip(_placeholder_names(gm), (0, 1))
+                    if index < 1
+                ),
+            ),
         )
 
         self.assertIsNotNone(split.unshard_module)
@@ -2704,6 +3361,79 @@ class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
             split.compute_output_names,
         )
 
+    def test_forward_split_drops_scratch_effect_without_dropping_real_output(
+        self,
+    ) -> None:
+        for keep_real_copy_output in (False, True):
+            with self.subTest(keep_real_copy_output=keep_real_copy_output):
+                graph = fx.Graph()
+                param = graph.placeholder("param")
+                x = graph.placeholder("x")
+                scratch = graph.call_function(
+                    torch.ops.aten.empty_like.default, args=(param,)
+                )
+                copied = graph.call_function(
+                    torch.ops.aten.copy_.default, args=(scratch, param)
+                )
+                full = graph.call_function(
+                    torch.ops.aten.empty_like.default, args=(param,)
+                )
+                graph.call_function(
+                    torch.ops.aten._foreach_copy_.default, args=([full], [scratch])
+                )
+                owned_names = frozenset(
+                    node.name for node in graph.nodes if node.op == "call_function"
+                )
+                computed = graph.call_function(
+                    torch.ops.aten.add.Tensor, args=(full, x)
+                )
+                real_outputs = (
+                    (computed, copied) if keep_real_copy_output else (computed,)
+                )
+                output = graph.output((*real_outputs, copied))
+                output.meta["desc"] = [
+                    *range(len(real_outputs)),
+                    "scratch_effect",
+                ]
+                gm = _make_graph_module(graph)
+                split = extract_fsdp_unshard_graph(
+                    gm,
+                    num_params=1,
+                    input_names=(param.name, x.name),
+                    flat_input_indices=(0, 1),
+                    side_effect_output_names=(copied.name,),
+                    regions=FSDPGraphRegions(
+                        unshard_node_names=owned_names,
+                        unshard_output_names=(copied.name, full.name),
+                        reduce_grad_node_names=frozenset(),
+                        reduce_grad_inputs=(),
+                    ),
+                )
+                self.assertEqual(
+                    copied.name in split.unshard_output_names,
+                    keep_real_copy_output,
+                )
+                self.assertNotIn(param.name, split.compute_input_names)
+                self.assertEqual(
+                    split.compute_output_names,
+                    tuple(node.name for node in real_outputs),
+                )
+                self.assertEqual(
+                    split.compute_module.graph.find_nodes(op="output")[0].meta["desc"],
+                    list(range(len(real_outputs))),
+                )
+                self.assertIsNotNone(split.unshard_module)
+                assert split.unshard_module is not None
+                values = (torch.randn(4), torch.randn(4))
+                unsharded = split.unshard_module(values[0])
+                actual = split.compute_module(*unsharded, values[1])
+                expected = gm(*values)[: len(real_outputs)]
+                _assert_tensor_sequence_equal(self, actual, expected)
+                self.assertIn(
+                    torch.ops.aten._foreach_copy_.default,
+                    _call_targets(split.unshard_module),
+                )
+
     def test_forward_split_no_fsdp_is_noop(self) -> None:
         gm = _make_forward_graph_without_fsdp()
         split = extract_fsdp_unshard_graph(
@@ -2711,6 +3441,14 @@ class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
             num_params=1,
             input_names=("param", "x"),
             flat_input_indices=(0, 1),
+            regions=SIMPLE_FSDP_STRATEGY.graph_regions(
+                gm,
+                param_input_names=tuple(
+                    name
+                    for name, index in zip(_placeholder_names(gm), (0, 1))
+                    if index < 1
+                ),
+            ),
         )
 
         self.assertIsNone(split.unshard_module)
@@ -2725,12 +3463,26 @@ class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
                 num_params=1,
                 input_names=("param", "x"),
                 flat_input_indices=(0, 1),
+                regions=SIMPLE_FSDP_STRATEGY.graph_regions(
+                    _make_forward_graph_without_wait(),
+                    param_input_names=tuple(
+                        name
+                        for name, index in zip(
+                            _placeholder_names(_make_forward_graph_without_wait()),
+                            (0, 1),
+                        )
+                        if index < 1
+                    ),
+                ),
             )
 
     def test_backward_split_extracts_reduce_grad_epilogues(self) -> None:
         split = extract_fsdp_reduce_grad_graph(
             _make_backward_graph_with_reduce_grad_epilogues(),
             num_param_grads=3,
+            regions=SIMPLE_FSDP_STRATEGY.graph_regions(
+                _make_backward_graph_with_reduce_grad_epilogues(), num_param_grads=3
+            ),
         )
 
         self.assertIsNotNone(split.reduce_grad_module)
@@ -2767,6 +3519,9 @@ class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
         split = extract_fsdp_reduce_grad_graph(
             _make_backward_graph_with_reduce_grad_layout(),
             num_param_grads=1,
+            regions=SIMPLE_FSDP_STRATEGY.graph_regions(
+                _make_backward_graph_with_reduce_grad_layout(), num_param_grads=1
+            ),
         )
 
         self.assertIsNotNone(split.reduce_grad_module)
@@ -2796,6 +3551,10 @@ class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
         split = extract_fsdp_reduce_grad_graph(
             _make_backward_graph_with_reduce_grad_layout(reduce_dtype_cast=True),
             num_param_grads=1,
+            regions=SIMPLE_FSDP_STRATEGY.graph_regions(
+                _make_backward_graph_with_reduce_grad_layout(reduce_dtype_cast=True),
+                num_param_grads=1,
+            ),
         )
 
         self.assertIsNotNone(split.reduce_grad_module)
@@ -2822,7 +3581,11 @@ class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
         for node in (cast, reduce_scatter, wait):
             node.meta["custom"] = {FSDP_MESH_AXIS_NAMES_META: ("edp_shard",)}
 
-        split = extract_fsdp_reduce_grad_graph(gm, num_param_grads=3)
+        split = extract_fsdp_reduce_grad_graph(
+            gm,
+            num_param_grads=3,
+            regions=SIMPLE_FSDP_STRATEGY.graph_regions(gm, num_param_grads=3),
+        )
 
         self.assertIsNotNone(split.reduce_grad_module)
         if split.reduce_grad_module is None:
@@ -2847,8 +3610,16 @@ class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
         )
         with gm.graph.inserting_before(first_compute):
             loss = gm.graph.placeholder("loss")
+            loss_reduction = gm.graph.call_function(
+                torch.ops._c10d_functional.all_reduce.default,
+                (loss, "sum", _FAKE_PG),
+            )
+            reduced_loss = gm.graph.call_function(
+                torch.ops._c10d_functional.wait_tensor.default,
+                (loss_reduction,),
+            )
         output = gm.graph.find_nodes(op="output")[0]
-        output.args = ((loss, *output.args[0]),)
+        output.args = ((reduced_loss, *output.args[0]),)
         gm.graph.lint()
         gm.recompile()
 
@@ -2856,10 +3627,19 @@ class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
             gm,
             num_param_grads=3,
             param_grad_output_start=1,
+            regions=SIMPLE_FSDP_STRATEGY.graph_regions(
+                gm, num_param_grads=3, param_grad_output_start=1
+            ),
         )
 
         self.assertIsNotNone(split.reduce_grad_module)
-        self.assertEqual(split.compute_output_names[0], "loss")
+        self.assertEqual(split.compute_output_names[0], reduced_loss.name)
+        self.assertNotIn(loss_reduction.name, split.reduction_node_names)
+        self.assertNotIn(reduced_loss.name, split.reduction_node_names)
+        self.assertIn(
+            torch.ops._c10d_functional.all_reduce.default,
+            _call_targets(split.compute_module),
+        )
         self.assertEqual(
             split.reduce_grad_input_names,
             split.compute_output_names[1:3],
@@ -2868,7 +3648,11 @@ class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
 
     def test_unbucketed_split_accumulates_before_one_final_bucket(self) -> None:
         gm = _make_unbucketed_action_graph("reduce_scatter")
-        split = extract_fsdp_reduce_grad_graph(gm, num_param_grads=2)
+        split = extract_fsdp_reduce_grad_graph(
+            gm,
+            num_param_grads=2,
+            regions=SIMPLE_FSDP_STRATEGY.graph_regions(gm, num_param_grads=2),
+        )
         self.assertIsNotNone(split.reduce_grad_module)
         if split.reduce_grad_module is None:
             self.fail("Expected an extracted reduce-grad graph")
@@ -2946,6 +3730,9 @@ class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
                 split = extract_fsdp_reduce_grad_graph(
                     _make_graph_module(graph),
                     num_param_grads=1,
+                    regions=SIMPLE_FSDP_STRATEGY.graph_regions(
+                        _make_graph_module(graph), num_param_grads=1
+                    ),
                 )
 
                 self.assertIsNotNone(split.reduce_grad_module)
@@ -2965,7 +3752,11 @@ class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
         gm = _make_non_fsdp_split_backward_graph()
         output = gm.graph.find_nodes(op="output")[0].args[0][0]
         self.assertIsNone(find_fsdp_reduce_grad_input(output))
-        split = extract_fsdp_reduce_grad_graph(gm, num_param_grads=1)
+        split = extract_fsdp_reduce_grad_graph(
+            gm,
+            num_param_grads=1,
+            regions=SIMPLE_FSDP_STRATEGY.graph_regions(gm, num_param_grads=1),
+        )
         self.assertIs(split.compute_module, gm)
         self.assertIsNone(split.reduce_grad_module)
 
@@ -2997,13 +3788,21 @@ class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
 
     def test_backward_split_no_fsdp_is_noop_and_validates_grad_count(self) -> None:
         gm = _make_backward_graph_without_fsdp()
-        split = extract_fsdp_reduce_grad_graph(gm, num_param_grads=1)
+        split = extract_fsdp_reduce_grad_graph(
+            gm,
+            num_param_grads=1,
+            regions=SIMPLE_FSDP_STRATEGY.graph_regions(gm, num_param_grads=1),
+        )
 
         self.assertIsNone(split.reduce_grad_module)
         self.assertIs(split.compute_module, gm)
 
         with self.assertRaisesRegex(ValueError, "num_param_grads cannot exceed"):
-            extract_fsdp_reduce_grad_graph(gm, num_param_grads=2)
+            extract_fsdp_reduce_grad_graph(
+                gm,
+                num_param_grads=2,
+                regions=SIMPLE_FSDP_STRATEGY.graph_regions(gm, num_param_grads=2),
+            )
 
 
 class GraphPPFSDPCollectiveSplitDsv3Test(_GraphPPDsv3FSDPTest):
@@ -3029,10 +3828,23 @@ class GraphPPFSDPCollectiveSplitDsv3Test(_GraphPPDsv3FSDPTest):
             num_params=traced_block.num_sharded_param_values,
             input_names=meta.fwd_input_names,
             flat_input_indices=meta.fwd_flat_input_indices,
+            regions=SIMPLE_FSDP_STRATEGY.graph_regions(
+                fw_module,
+                param_input_names=tuple(
+                    name
+                    for name, index in zip(
+                        _placeholder_names(fw_module), meta.fwd_flat_input_indices
+                    )
+                    if index < traced_block.num_sharded_param_values
+                ),
+            ),
         )
         reduce_grad_extraction = extract_fsdp_reduce_grad_graph(
             bw_module,
             num_param_grads=traced_block.num_param_grad_values,
+            regions=SIMPLE_FSDP_STRATEGY.graph_regions(
+                bw_module, num_param_grads=traced_block.num_param_grad_values
+            ),
         )
 
         self.assertIsNotNone(unshard_extraction.unshard_module)
@@ -3103,6 +3915,82 @@ class GraphPPFSDPCollectiveSplitDsv3Test(_GraphPPDsv3FSDPTest):
             *compute_outputs[traced_block.num_param_grad_values :],
         )
         _assert_tensor_sequence_equal(self, split_bw_outputs, bw_outputs)
+
+
+def _diamond_graph() -> tuple[fx.Graph, fx.Node]:
+    """x feeds sin and cos, which feed the result; one more node is dead."""
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    left = graph.call_function(torch.ops.aten.sin.default, (x,))
+    right = graph.call_function(torch.ops.aten.cos.default, (x,))
+    result = graph.call_function(torch.ops.aten.add.Tensor, (left, right))
+    graph.call_function(torch.ops.aten.mul.Tensor, (left, 2))
+    graph.output((result,))
+    return graph, result
+
+
+class MutationAwareHelpersTest(unittest.TestCase):
+    """Without in-place writes, the mutation-aware helpers are the plain ones."""
+
+    def test_closure_is_the_set_of_ancestors(self) -> None:
+        graph, result = _diamond_graph()
+        ancestors = set(list(graph.nodes)[:4])
+        for backward in (False, True):
+            self.assertEqual(
+                node_closure_with_mutations([None, result], backward=backward),
+                ancestors,
+            )
+
+    def test_closure_adds_the_writes_of_its_region_before_a_read(self) -> None:
+        graph = fx.Graph()
+        source = graph.placeholder("source")
+        buffer = graph.call_function(torch.ops.aten.empty.memory_format, ([2],))
+        alias = graph.call_function(torch.ops.aten.alias.default, (buffer,))
+        write = graph.call_function(
+            torch.ops.aten._foreach_copy_.default, ([alias], [source])
+        )
+        result = graph.call_function(torch.ops.aten.sin.default, (alias,))
+        later_write = graph.call_function(torch.ops.aten.zero_.default, (buffer,))
+        unrelated = graph.call_function(torch.ops.aten.cos.default, (source,))
+        graph.output((result, later_write, unrelated))
+        with_write = {source, buffer, alias, write, result}
+        without_write = {buffer, alias, result}
+        self.assertEqual(
+            node_closure_with_mutations([result], backward=False), with_write
+        )
+        self.assertEqual(
+            node_closure_with_mutations([result], backward=True), without_write
+        )
+        write.meta["autograd_backward"] = True
+        self.assertEqual(
+            node_closure_with_mutations([result], backward=False), without_write
+        )
+        self.assertEqual(
+            node_closure_with_mutations([result], backward=True), with_write
+        )
+
+    def test_dead_code_elimination_is_fxs_without_in_place_ops(self) -> None:
+        expected, _ = _diamond_graph()
+        actual, _ = _diamond_graph()
+        expected.eliminate_dead_code()
+        eliminate_dead_code_with_region_effects(actual, region_node_names=())
+        self.assertEqual(
+            [node.name for node in actual.nodes],
+            [node.name for node in expected.nodes],
+        )
+
+    def test_dead_code_elimination_keeps_only_the_regions_in_place_ops(self) -> None:
+        graph = fx.Graph()
+        buffer, source = graph.placeholder("buffer"), graph.placeholder("source")
+        kept = graph.call_function(torch.ops.aten.copy_.default, (buffer, source))
+        dropped = graph.call_function(torch.ops.aten.copy_.default, (buffer, source))
+        graph.output((source,))
+        eliminate_dead_code_with_region_effects(graph, region_node_names={kept.name})
+        self.assertEqual(
+            [node.name for node in graph.nodes],
+            ["buffer", "source", kept.name, "output"],
+        )
+        self.assertNotIn(dropped, graph.nodes)
 
 
 if __name__ == "__main__":
