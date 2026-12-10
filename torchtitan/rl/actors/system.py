@@ -45,6 +45,11 @@ class GeneratorIncarnation:
     incarnation: int
     """0 for the generator ``spawn_generator_router`` spawned, one more for each restart."""
 
+    def __str__(self) -> str:
+        """How logs name it: ``0`` for generator 0 and ``0 (restart 1)`` for its first restart."""
+        restart = f" (restart {self.incarnation})" if self.incarnation else ""
+        return f"{self.index}{restart}"
+
 
 @dataclass(frozen=True, slots=True)
 class TrainerHandle(ServiceHandle):
