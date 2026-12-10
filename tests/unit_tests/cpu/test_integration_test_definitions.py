@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import re
 import shlex
 import subprocess
 import sys
@@ -32,7 +33,9 @@ from tests.integration_tests.features import (
 from tests.integration_tests.h100 import build_h100_tests_list
 from tests.integration_tests.models import build_model_tests_list
 from tests.integration_tests.run_tests import (
+    _filter_tests,
     _parse_test_suites,
+    main,
     run_single_test,
     run_tests,
 )
@@ -320,3 +323,51 @@ def test_fake_pg_incompatible_test_requires_explicit_marker(
 
     test.use_real_pg = True
     validate_fake_pg_compatibility(test, config)
+
+
+def test_test_name_selects_comma_separated_tests() -> None:
+    tests = [
+        IntegrationTestDefinition(configs=[llama3_debugmodel], test_name=name, ngpu=1)
+        for name in ("a", "b", "c")
+    ]
+    args = SimpleNamespace(test_name="a, c", ngpu=8)
+
+    runnable, _, _ = _filter_tests(args, tests)
+
+    assert [t.test_name for t in runnable] == ["a", "c"]
+
+
+def test_unknown_test_name_fails(monkeypatch, tmp_path: Path, capsys) -> None:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_tests",
+            str(tmp_path / "outputs"),
+            "--test_suite=models",
+            "--test_name=llama3_fsdp+tp+cp,renamed_test",
+        ],
+    )
+
+    with pytest.raises(SystemExit):
+        main()
+
+    assert (
+        "no test named renamed_test in --test_suite models" in capsys.readouterr().err
+    )
+    assert not (tmp_path / "outputs").exists()
+
+
+def test_pytorch_ci_model_tests_check_fake_pg_goldens() -> None:
+    # PyTorch CI runs `scripts/ci/pytorch_ci_test_runner.sh model_tests` on one
+    # GPU with Fake PG to catch PyTorch changes to these goldens.
+    script = (
+        Path(__file__).parents[3] / "scripts/ci/pytorch_ci_test_runner.sh"
+    ).read_text()
+    match = re.search(r'model_tests\).*?--test_name "([^"]+)"', script, re.DOTALL)
+    assert match is not None
+    tests = {t.test_name: t for t in build_model_tests_list()}
+
+    for name in match.group(1).split(","):
+        assert not tests[name].use_real_pg, name
+        assert "{execution_mode}" in tests[name].golden_numerics_path, name
