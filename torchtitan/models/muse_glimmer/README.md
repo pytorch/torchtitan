@@ -38,8 +38,10 @@ built in [`__init__.py`](./__init__.py).
   output gate applied before `wo`.
 - **iRoPE**: RoPE skipped on NoPE layers (`every_n_layers_nope = 4`), complex
   RoPE backend with `theta = 500_000`.
-- **Per-layer sliding-window vs global attention** from a cyclic pattern;
-  implemented with the **Flex** attention backend currently.
+- **Per-layer sliding-window vs global attention** from a cyclic pattern.
+  The default `attn_backend` is `varlen`, which uses
+  `SlidingWindowVarlenInnerAttention`. `flex` uses
+  `SlidingWindowFlexInnerAttention`.
 - **Post-norm residuals** and a SwiGLU FFN.
 - **`SoftCappedLinear` lm_head** applying the output multiplier + tanh soft-cap
   inside the head (so it stays correct under `ChunkedLossWrapper`).
