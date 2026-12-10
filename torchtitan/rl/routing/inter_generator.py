@@ -253,6 +253,10 @@ class InterGeneratorRouter(Configurable):
             GeneratorHealth(index=h.index, failure=h.failure) for h in self._generators
         ]
 
+    def has_reservations(self, generator: int) -> bool:
+        """Whether a turn still holds a reservation on ``generator``."""
+        return any(h.index == generator for h in self._reservations.values())
+
     async def _fanout(
         self, call: Callable[[_GeneratorHandle], Coroutine[Any, Any, object]]
     ) -> None:

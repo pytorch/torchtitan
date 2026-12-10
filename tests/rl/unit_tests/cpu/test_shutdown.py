@@ -781,3 +781,22 @@ def test_stop_stops_everything_at_once_and_logs_each_failure_as_it_happens(caplo
         "Stopping generator 1 failed",
         "Stopping the trainer failed",
     ]
+
+
+def test_stop_generator_times_out_a_stop_that_never_returns(monkeypatch):
+    monkeypatch.setattr(monarch_system, "_STOP_TIMEOUT_S", 0.01)
+    actor_system = MonarchActorSystem(MonarchActorSystem.Config())
+
+    async def never_returns():
+        await asyncio.Event().wait()
+
+    actor_system._generator_owners = [
+        SimpleNamespace(stop_procs=SimpleNamespace(call_one=never_returns))
+    ]
+
+    async def _run():
+        stop = asyncio.create_task(actor_system.stop_generator(0))
+        await asyncio.wait({stop}, timeout=5)
+        assert isinstance(stop.exception(), TimeoutError)
+
+    asyncio.run(_run())
