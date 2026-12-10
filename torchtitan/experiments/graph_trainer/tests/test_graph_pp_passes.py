@@ -856,6 +856,36 @@ class GraphPPPartitionTest(unittest.TestCase):
         self.assertTrue(torch.equal(split_inputs[2], joint_inputs[2]))
         self.assertTrue(torch.equal(split_rng_state, joint_rng_state))
 
+    def test_forward_value_returned_by_backward_is_saved(self) -> None:
+        x = torch.randn(2, 4)
+        output_grad = torch.randn_like(x)
+        base_traced = minimal_fx_tracer(lambda a, b: [a, b])(x, output_grad)
+
+        graph = fx.Graph()
+        graph_x, graph_output_grad = (
+            graph.placeholder(name) for name in ("x", "output_grad")
+        )
+        returned = graph.call_function(torch.ops.aten.sin.default, args=(graph_x,))
+        fwd_output = graph.call_function(torch.ops.aten.cos.default, args=(returned,))
+        graph.output((fwd_output, returned))
+        joint = _make_graph_module(graph)
+
+        fw_module, bw_module, meta = partition_joint_graph(
+            replace(base_traced, gm=joint),
+            num_fwd_outputs=1,
+            backward_only_input_indices=(1,),
+        )
+
+        self.assertIn(returned.name, meta.saved_for_backward_names)
+        joint_outputs = _boxed_run(joint, [x.clone(), output_grad.clone()])
+        fw_outputs = _boxed_run(fw_module, [x.clone()])
+        bw_args = _backward_args_from_partition(
+            meta, fw_outputs, (output_grad.clone(),)
+        )
+        _assert_tensor_sequence_equal(
+            self, _boxed_run(bw_module, bw_args), joint_outputs[1:]
+        )
+
     def test_real_dsv3_moe_block_partition_matches_joint_graph(self) -> None:
         traced_block = _trace_dsv3_moe_block_stage()
 
