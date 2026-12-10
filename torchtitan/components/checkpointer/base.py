@@ -110,7 +110,6 @@ def _shares_storage(a: torch.Tensor, b: torch.Tensor) -> bool:
         a = a._local_tensor
     if isinstance(b, DTensor):
         b = b._local_tensor
-    # pyrefly: ignore [missing-attribute]
     return torch._C._is_alias_of(a, b)
 
 
@@ -901,9 +900,4 @@ class BaseCheckpointManager(Configurable, ABC):
                 logger.warning(
                     "checkpointer.load_only is True; enable_first_step_checkpoint "
                     "will be ignored."
-                )
-            if self.initial_load_model_only and not self.initial_load_path:
-                logger.warning(
-                    "initial_load_model_only=True has no effect without "
-                    "an initial_load_path."
                 )

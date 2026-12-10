@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from torchtitan.components.optim import GradientClipper, Optim
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.tools.utils import device_type
 
 
@@ -49,15 +50,14 @@ class _TestGradientClipper(GradientClipper):
 def test_default_gradient_clipper_uses_distributed_clip_grad_norm() -> None:
     parameters = [torch.nn.Parameter(torch.tensor(1.0))]
     parallelism_context = MagicMock()
-    pp_mesh = MagicMock()
-    parallelism_context.get_optional_mesh.return_value = pp_mesh
+    parallelism_context.storage_sharding = FullyShardConfig()
     gradient_clipper_config = Optim.Config().gradient_clipper
     assert isinstance(gradient_clipper_config, GradientClipper.Config)
     gradient_clipper = gradient_clipper_config.build()
     expected_grad_norm = torch.tensor(2.0)
 
     with patch(
-        "torchtitan.components.optim.optim.dist_utils.clip_grad_norm_",
+        "torchtitan.distributed.storage_sharding.fsdp.FullyShardConfig.clip_grad_norm_",
         return_value=expected_grad_norm,
     ) as clip_grad_norm:
         grad_norm = gradient_clipper.clip_grad_norm_(
@@ -70,7 +70,7 @@ def test_default_gradient_clipper_uses_distributed_clip_grad_norm() -> None:
         parameters,
         1.0,
         foreach=True,
-        pp_mesh=pp_mesh,
+        pp_mesh=parallelism_context.get_optional_mesh("pp"),
     )
     assert grad_norm is expected_grad_norm
 
@@ -90,6 +90,7 @@ def test_optim_builds_owned_components(enable_accelerator_graph: bool) -> None:
     lr_schedulers = MagicMock()
     ema = MagicMock()
     gradient_clipper = MagicMock()
+    parallelism_context = MagicMock()
     optimizer_config = _OptimizersConfig(
         optimizers=[_OptimizerConfig()],
         build=MagicMock(return_value=optimizers),
@@ -117,13 +118,14 @@ def test_optim_builds_owned_components(enable_accelerator_graph: bool) -> None:
         optim = Optim(
             config,
             model_parts=[model],
-            parallelism_context=MagicMock(),
+            parallelism_context=parallelism_context,
             training_steps=10,
             pp_has_last_stage=True,
         )
 
     optimizer_config.build.assert_called_once_with(
         model_parts=[model],
+        parallelism_context=parallelism_context,
         enable_accelerator_graph=enable_accelerator_graph,
     )
     config.lr_scheduler.build.assert_called_once_with(
@@ -168,6 +170,7 @@ def test_optim_accelerator_graph_falls_back_for_unsupported_device(
         enable_accelerator_graph=True,
     )
 
+    parallelism_context = MagicMock()
     with patch(
         "torchtitan.components.optim.optim.accelerator_graphs_supported",
         return_value=runtime_supported,
@@ -175,13 +178,14 @@ def test_optim_accelerator_graph_falls_back_for_unsupported_device(
         optim = Optim(
             config,
             model_parts=[model],
-            parallelism_context=MagicMock(),
+            parallelism_context=parallelism_context,
             training_steps=10,
             pp_has_last_stage=True,
         )
 
     optimizer_build.assert_called_once_with(
         model_parts=[model],
+        parallelism_context=parallelism_context,
         enable_accelerator_graph=False,
     )
     gradient_clipper_config.build.assert_called_once_with()
@@ -231,7 +235,7 @@ def test_optim_update_uses_configured_grad_clip() -> None:
     optim.gradient_clipper = gradient_clipper
 
     with patch(
-        "torchtitan.components.optim.optim.dist_utils.clip_grad_norm_"
+        "torchtitan.distributed.storage_sharding.fsdp.FullyShardConfig.clip_grad_norm_"
     ) as eager_grad_clip:
         grad_norm = optim._update(torch.tensor(1.0))
 

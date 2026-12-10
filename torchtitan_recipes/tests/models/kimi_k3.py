@@ -16,7 +16,7 @@ from torchtitan.components.data.multimodal.vision_processor import (
     VisionProcessor,
 )
 from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
-from torchtitan.components.optim import DistMuon, LRSchedulersContainer, Optim
+from torchtitan.components.optim import LRSchedulersContainer, Optim
 from torchtitan.components.tokenizer import MultiModalTokenizer
 from torchtitan.config import PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
@@ -36,9 +36,7 @@ from torchtitan.trainer import Trainer
 
 from torchtitan_recipes.dist_moe import dist_moe_runtime_config, require_dist_moe
 from torchtitan_recipes.models.kimi_k3 import dist_muon_optimizer
-from torchtitan_recipes.tests.models.kimi_k2_7 import (
-    _align_dist_muon_expert_compute_layouts,
-)
+from torchtitan_recipes.tests.models.kimi_k2_7 import _align_dist_muon_compute_layouts
 
 
 def _kimi_k3_multimodal_dataloader(
@@ -46,9 +44,7 @@ def _kimi_k3_multimodal_dataloader(
 ) -> GrainDataLoader.Config:
     return GrainDataLoader.Config(
         dataset=dataset,
-        collator=MultiModalCollator.Config(
-            build_mrope_positions=False,
-        ),
+        collator=MultiModalCollator.Config(),
     )
 
 
@@ -140,20 +136,7 @@ def kimi_k3_debugmodel_dist_moe_mxfp8(
 class _KimiK3TrainerConfig(Trainer.Config):
     def __post_init__(self) -> None:
         Trainer.Config.__post_init__(self)
-        self.optim.optimizer = _align_dist_muon_expert_compute_layouts(
+        self.optim.optimizer = _align_dist_muon_compute_layouts(
             self.optim.optimizer,
             parallelism=self.parallelism,
         )
-        # TODO(#3353): Support TP-produced _StridedShard layouts in DistMuon.
-        uses_dist_muon = any(
-            isinstance(config, DistMuon.Config)
-            for config in self.optim.optimizer.optimizers
-        )
-        if uses_dist_muon and self.parallelism.tensor_parallel_degree > 1:
-            # Fail during config parsing, before TP/FSDP creates _StridedShard
-            # storage. Recipes that need TP replace the optimizer.
-            raise ValueError(
-                "Kimi K3 DistMuon currently requires tensor_parallel_degree=1: "
-                "tensor parallelism can produce unsupported _StridedShard "
-                "parameter layouts."
-            )
