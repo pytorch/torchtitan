@@ -297,6 +297,7 @@ config.generator_fault_tolerance = GeneratorFaultTolerance.Config(min_healthy_ge
 It requires `model_state_dict_transport`, whose reads give up at a deadline.
 
 - A failed pull, load or other router call, or a crashed engine loop, takes that generator out while the others keep training, down to `min_healthy_generators`.
+- An engine loop that is busy but makes no progress for 60s, or a weight load from pinned CPU memory that runs past 60s, takes its generator out of routing like a crash. This stall check runs only with fault tolerance on.
 - Monarch's report of a failed generator process, such as one that dies or freezes, still ends the run. Not every death brings one.
 - A stop that fails or runs past 60s ends the run if a reservation on that generator is still recorded 30s later, and otherwise leaves it out.
 

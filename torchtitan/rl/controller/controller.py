@@ -152,6 +152,10 @@ from torchtitan.tools.utils import flash_attention_accepts_num_splits
 
 logger = logging.getLogger(__name__)
 
+# With fault tolerance, a busy engine loop with no decision or step, or a pinned weight load, this long fails its
+# generator: a step forwards a capped number of tokens over a capped context, and a pinned load reads no network.
+_GENERATOR_STALL_TIMEOUT_S = 60.0
+
 
 @dataclass(kw_only=True, slots=True)
 class ValidationConfig:
@@ -926,6 +930,12 @@ class Controller(Configurable):
                 output_dir=config.dump_folder,
                 vision_processor=config.vision_processor,
                 mooncake_master_address=mooncake_master_address,
+                # The stall check fails a generator, which only fault tolerance survives.
+                stall_timeout_s=(
+                    _GENERATOR_STALL_TIMEOUT_S
+                    if config.generator_fault_tolerance is not None
+                    else None
+                ),
             )
             self.training_batch_builder = await actor_system.spawn_training_batch_builder(
                 async_loop.training_batch_builder,

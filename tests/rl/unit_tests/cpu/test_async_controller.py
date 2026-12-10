@@ -1526,6 +1526,44 @@ def test_a_generator_lost_after_training_fails_the_run(lost_in, monkeypatch) -> 
     assert (1 in validated_steps) == (lost_in != "last_pull")
 
 
+class _SetupStopped(Exception):
+    pass
+
+
+@pytest.mark.parametrize("fault_tolerance", [False, True])
+def test_setup_gives_the_generators_a_stall_timeout_only_with_fault_tolerance(
+    fault_tolerance,
+) -> None:
+    """The stall check fails a generator, so setup arms it only in a run with fault tolerance."""
+    config = _controller_config_with_groups(num_groups=16, group_size=8)
+    if fault_tolerance:
+        config = dataclasses.replace(
+            config,
+            num_generators=2,
+            generator_fault_tolerance=GeneratorFaultTolerance.Config(
+                min_healthy_generators=1
+            ),
+        )
+    controller = object.__new__(Controller)
+    controller.config = config
+    spawn_generator_router = AsyncMock(side_effect=_SetupStopped)
+    actor_system = SimpleNamespace(
+        provision=AsyncMock(),
+        spawn_trainer=AsyncMock(),
+        spawn_generator_router=spawn_generator_router,
+    )
+    with (
+        patch.object(
+            Controller, "_build_actor_system", AsyncMock(return_value=actor_system)
+        ),
+        pytest.raises(_SetupStopped),
+    ):
+        asyncio.run(controller.setup_async())
+
+    stall_timeout_s = spawn_generator_router.call_args.kwargs["stall_timeout_s"]
+    assert stall_timeout_s == (60.0 if fault_tolerance else None)
+
+
 # The recipe runs one generator.
 @pytest.mark.parametrize(
     "min_healthy_generators, match",

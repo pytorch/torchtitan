@@ -104,6 +104,7 @@ def _bare_loop(
     dp_routing_strategy: RoutingStrategy.Config | None = None,
     reset_kv_cache_on_model_state_dict_load: bool = False,
     fetch_model_state_dict: Callable[[dict], Any] = lambda weights: weights.keys(),
+    stall_timeout_s: float | None = 60.0,
 ) -> EngineLoop:
     # _decide_next_action delegates the in-flight check and routing to the
     # dispatcher, so wire up a bare one (no engine / GPU needed here).
@@ -117,6 +118,7 @@ def _bare_loop(
         max_engine_steps_between_decisions=16,
         reset_kv_cache_on_model_state_dict_load=reset_kv_cache_on_model_state_dict_load,
         fetch_model_state_dict=fetch_model_state_dict,
+        stall_timeout_s=stall_timeout_s,
     )
     # An outstanding generation models in-flight work (possibly in a peer DP rank).
     if inflight:
@@ -1561,5 +1563,96 @@ def test_drain_task_handles_peer_results_on_the_engine_thread(
         assert set(recv_threads) == {engine_loop.engine_thread.thread}
 
         await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stuck_in", ["setup", "step", "load"])
+def test_wait_raises_once_the_loop_stops_making_progress(
+    stuck_in, engine_thread, monkeypatch
+) -> None:
+    """A stuck setup, step or load fails rank 0's wait after the stall timeout."""
+    gate = _StepGate()
+
+    async def load_pre_hook():
+        await asyncio.to_thread(gate)
+
+    async def run() -> None:
+        if stuck_in == "setup":
+            engine_loop = engine_thread(_StuckEngine(gate), stall_timeout_s=0.05)
+            # As a DP>1 setup broadcast behind a stuck peer would.
+            monkeypatch.setattr(
+                engine_loop._request_dispatcher, "setup", lambda on_failure: gate()
+            )
+        elif stuck_in == "step":
+            engine_loop = engine_thread(_StuckEngine(gate), stall_timeout_s=0.05)
+        else:
+            engine_loop = engine_thread(
+                _loading_engine(monkeypatch, load_pre_hook), stall_timeout_s=0.05
+            )
+        engine_loop.start()
+        call = None
+        if stuck_in == "step":
+            call = _generate(engine_loop, "r0")
+        elif stuck_in == "load":
+            call = asyncio.create_task(
+                engine_loop.load_model_state_dict(1, drain=False)
+            )
+        assert await asyncio.to_thread(gate.entered.wait, _TIMEOUT_S)
+
+        with pytest.raises(TimeoutError, match="made no progress"):
+            await asyncio.wait_for(engine_loop.wait(), _TIMEOUT_S)
+
+        gate.release()
+        await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
+        if stuck_in == "step":
+            with pytest.raises(
+                RuntimeError, match="closed before the request finished"
+            ):
+                await asyncio.wait_for(call, _TIMEOUT_S)
+        elif stuck_in == "load":
+            await asyncio.wait_for(call, _TIMEOUT_S)
+
+    asyncio.run(run())
+
+
+def test_wait_never_raises_for_a_stuck_step_without_a_stall_timeout(
+    engine_thread,
+) -> None:
+    """Without a stall timeout, a step stuck for 0.5s sets no deadline and keeps rank 0's wait waiting, as on main."""
+    gate = _StepGate()
+
+    async def run() -> None:
+        engine_loop = engine_thread(_StuckEngine(gate), stall_timeout_s=None)
+        engine_loop.start()
+        call = _generate(engine_loop, "r0")
+        assert await asyncio.to_thread(gate.entered.wait, _TIMEOUT_S)
+        waiting = asyncio.create_task(engine_loop.wait())
+
+        await asyncio.sleep(0.5)
+        assert not waiting.done()
+        assert engine_loop._rank0_stall_deadline_s is None
+        gate.release()
+        await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
+        await asyncio.wait_for(waiting, _TIMEOUT_S)
+        with pytest.raises(RuntimeError, match="closed before the request finished"):
+            await asyncio.wait_for(call, _TIMEOUT_S)
+
+    asyncio.run(run())
+
+
+def test_wait_does_not_count_an_idle_loop_as_stalled(engine_thread) -> None:
+    """A loop that idles for 10x the stall timeout after a step keeps rank 0's wait waiting."""
+
+    async def run() -> None:
+        engine_loop = engine_thread(_FakeEngine(), stall_timeout_s=0.05)
+        engine_loop.start()
+        await asyncio.wait_for(_generate(engine_loop, "r0"), _TIMEOUT_S)
+        waiting = asyncio.create_task(engine_loop.wait())
+
+        await asyncio.sleep(0.5)
+        assert not waiting.done()
+        await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
+        await asyncio.wait_for(waiting, _TIMEOUT_S)
 
     asyncio.run(run())

@@ -94,7 +94,8 @@ does not cover every element of a generator shard, or on `Partial` and uneven
    take at `min_read_bytes_per_s`. A timeout or cancellation can leave reads
    in flight. Without `generator_fault_tolerance`, restart the job.
 4. Load: the generator copies its weights from the prefetch buffers, unpacking
-   packed keys (`copy_prefetched_`).
+   packed keys (`copy_prefetched_`). With `generator_fault_tolerance`, a load
+   still running after 60s fails that generator like a crash.
 
 The controller finishes pull N before push N+1, except on a generator that
 leaves routing, so a single staging buffer is enough. A generator that left

@@ -7,6 +7,7 @@
 """Unit test for the RL Monarch actor base class, over real Monarch."""
 
 import asyncio
+import inspect
 from types import SimpleNamespace
 
 import monarch.actor
@@ -21,10 +22,12 @@ from monarch.actor import (
     this_proc,
 )
 
+from torchtitan.rl.actors.monarch import generator as monarch_generator
 from torchtitan.rl.actors.monarch.actor import Actor
-from torchtitan.rl.actors.monarch.generator import GeneratorOwnerActor
+from torchtitan.rl.actors.monarch.generator import GeneratorActor, GeneratorOwnerActor
 from torchtitan.rl.actors.monarch.router import InterGeneratorRouterActor
 from torchtitan.rl.actors.system import ServiceHandle
+from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 
 
@@ -45,6 +48,36 @@ class _Caller(MonarchActor):
     @endpoint
     async def start_call(self, delay_s: float) -> None:
         self.call = asyncio.ensure_future(self.callee.reply_after.call_one(delay_s))
+
+
+def test_the_generator_actor_takes_every_keyword_of_the_generator(monkeypatch) -> None:
+    """The actor restates the generator's keywords, which Monarch checks spawns against, and passes each value on."""
+    filled_by_the_actor = {"rank", "generator_name", "open_result_channel"}
+    keywords = {
+        name
+        for name, parameter in inspect.signature(Generator.__init__).parameters.items()
+        if parameter.kind is parameter.KEYWORD_ONLY
+    }
+    actor_keywords = set(inspect.signature(GeneratorActor.__init__).parameters)
+    assert keywords - filled_by_the_actor - actor_keywords == set()
+
+    received = {}
+    monkeypatch.setattr(
+        Generator, "__init__", lambda self, config, **kwargs: received.update(kwargs)
+    )
+    monkeypatch.setattr(
+        monarch_generator, "current_rank", lambda: SimpleNamespace(rank=0)
+    )
+    actor_id = SimpleNamespace(actor_name="generator_0")
+    monkeypatch.setattr(
+        monarch_generator,
+        "context",
+        lambda: SimpleNamespace(actor_instance=SimpleNamespace(actor_id=actor_id)),
+    )
+    # A value of its own for each keyword, so a wrapper that passes on another value fails.
+    passed = {name: object() for name in keywords - filled_by_the_actor}
+    GeneratorActor(None, **passed)
+    assert {name: received.get(name) for name in passed} == passed
 
 
 def test_reply_to_a_stopped_caller_does_not_fail_the_callee(monkeypatch) -> None:
