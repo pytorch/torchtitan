@@ -134,6 +134,9 @@ class Optim(Configurable):
             parallelism_context=parallelism_context,
             enable_accelerator_graph=enable_accelerator_graph,
         )
+        parallelism_context.storage_sharding.declare_optimizer_state_layouts(
+            self.optimizers.optimizers, model_parts=model_parts
+        )
         self.lr_schedulers = config.lr_scheduler.build(
             optimizers=self.optimizers,
             training_steps=training_steps,
