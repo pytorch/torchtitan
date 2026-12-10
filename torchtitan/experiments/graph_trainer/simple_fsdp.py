@@ -7,7 +7,7 @@
 import sys
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import count
 
 import spmd_types as spmd
@@ -59,6 +59,10 @@ def disable_active_parametrization() -> Generator[None, None, None]:
 class MixedPrecisionPolicy:
     param_dtype: torch.dtype | None = None
     reduce_dtype: torch.dtype | None = None
+    param_dtype_override_fn: Callable[[nn.Parameter], torch.dtype | None] | None = None
+    """Return the unshard dtype of a parameter, or ``None`` to use
+    ``param_dtype``. Called on the original parameter before sharding, like
+    FSDP2's ``MixedPrecisionPolicy.param_dtype_override_fn``."""
 
 
 """
@@ -554,10 +558,20 @@ def data_parallel(
 
         param_non_dp_mesh_types = {}
         param_shardings: dict[str, tuple[Placement, ...]] = {}
+        param_mp_policies: dict[str, MixedPrecisionPolicy] = {}
 
         for p_name, p in params_dict.items():
             if p is not None:
                 param_sharding = param_shardings[p_name] = get_param_sharding(p)
+                if (
+                    mp_policy is not None
+                    and mp_policy.param_dtype_override_fn is not None
+                    and (param_dtype := mp_policy.param_dtype_override_fn(p))
+                    is not None
+                ):
+                    param_mp_policies[p_name] = replace(
+                        mp_policy, param_dtype=param_dtype
+                    )
             if p is not None and p.numel() > 0:
                 p, non_dp_mesh_types = _prepare_spmd_parameter_for_fsdp(
                     p,
@@ -597,7 +611,7 @@ def data_parallel(
                 device_mesh=device_mesh,
                 param_sharding=param_shardings[param_name],
                 mode=mode,
-                mp_policy=mp_policy,
+                mp_policy=param_mp_policies.get(param_name, mp_policy),
                 non_dp_mesh_types=param_non_dp_mesh_types.get(param_name, {}),
             ),
         )
