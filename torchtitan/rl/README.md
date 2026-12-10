@@ -29,7 +29,7 @@ for the H100/B200 standalone checks and daily GRPO suites.
 Supported entries completed a two-step end-to-end RL run with a representative
 debug model, including rollout generation, training, and the model state dict transfer to the generators.
 Generator DP and TP were tested together at degree 2; EP was tested at degree 4
-for MoE models. Generator sequence parallelism was disabled. DeepSeek V3 and
+for MoE models. DeepSeek V3 and
 Kimi K3 were tested on H100 with two generators at TP=1 and no EP; their MLA decode
 and KDA kernels need SM90+. Image prompts were run end to end with Qwen3.5-0.8B on
 Geometry3K (`rl_grpo_qwen3_5_0_8b_geometry3k`) and Muse Spark 816B-A42B on SLAKE
@@ -76,13 +76,12 @@ The package is organized by responsibility and dependency boundary:
 
 - `controller/` contains the controller: the async rollout and training loop
   (which also schedules the trainer's model state dict push and the
-  generators' pull), the bounded work buffer, controller metrics, and
-  generator fault tolerance, which stops and restarts failed generators.
+  generators' pull), the bounded work buffer, and controller metrics.
 - `trainer/` contains the standalone trainer service, its batching,
   training-sample construction, losses, and the controller state it
   checkpoints. Each component defines the data types it produces (e.g.
-  `TrainingSample` in `training_sample_builder.py`, `TrainerStepBatch` in
-  `batcher.py`).
+  `TrainingSample` in `training_sample_builder.py`, `TrainingBatch` in
+  `training_batch_builder.py`).
 - `generator/` contains the standalone generator service (`generator.py`), the
   SPMD engine loop that drives it (`engine_loop.py`), request dispatch across
   data-parallel replicas (`dispatcher.py`), the inference engine interface
@@ -101,8 +100,8 @@ The package is organized by responsibility and dependency boundary:
 - `routing/` contains request routing across and within generators.
 - `transport/` contains data movement between actors: `ModelStateDictTransport`
   (`model_state_dict.py`), which moves the trainer's model state dict to the
-  generators, and `RDMAMicrobatch` (`rdma_microbatch.py`), the interface the
-  batcher and trainer use to move microbatches over RDMA.
+  generators, and `RDMAMicrobatch` (`rdma_microbatch.py`), which the
+  training batch builder and trainer use to move microbatches over RDMA.
 - `actors/` contains the `ActorSystem` interface (`system.py`), which places
   the services on processes and is selected by `Controller.Config.actor_system`,
   and its implementations; `actors/monarch/` holds the Monarch actor system and
@@ -145,9 +144,8 @@ rollouter = Rollouter.Config(
 Subclass `MessageEnvRolloutWorker` or `Rollouter` only when an experiment changes their
 behavior; a worker whose env isn't a `MessageEnv` subclasses `BaseRolloutWorker`.
 For example, the Verifiers integration keeps a custom
-`VerifiersRollouter` because it owns an external environment server, and a
 `VerifiersRolloutWorker` (no `MessageEnv` or `TokenEnv`)
-because Verifiers runs a different rollout protocol.
+because Verifiers runs the env and its agent loop.
 
 The default path handles rollout, scoring, batching, training, and model state dict transfer.
 
@@ -229,9 +227,9 @@ scripts/install_rl_env.sh
 ```
 
 The script installs the core and RL requirements (Monarch, OpenTelemetry, ...),
-matching PyTorch, torchvision and vLLM CUDA nightlies, TorchStore and
+PyTorch and torchvision CUDA nightlies, a vLLM release, TorchStore and
 batch-invariant ops (git main, without dependencies so they cannot replace the
-nightly torch), Mooncake and NIXL for `ModelStateDictTransport`, and the Flash
+nightly torch), Mooncake and NIXL for `ModelStateDictTransport` (NIXL also for RDMA microbatches), and the Flash
 Attention build for the local GPU: FA4 on Blackwell (SM100+), FA3 on Hopper
 (SM90). TorchTitan uses the FA2 implementation bundled with PyTorch on older
 GPUs such as A100. Flags documented in the script header select another CUDA
@@ -242,9 +240,9 @@ Gated DeltaNet (Qwen3.5) runs Attention Gym's warpdrive chunk kernels on Blackwe
 (SM100/SM103) and its fused kernels elsewhere. TorchTitan's pinned
 `attn-gym[linear]` dependency installs them.
 
-**NOTE:** The pre-built vLLM wheels are built for CUDA 13.2, though they should
-work with most older CUDA versions. A vLLM nightly must match the PyTorch
-nightly build date, which installing both from the same index ensures.
+**NOTE:** The pinned vLLM release (`vllm_version` in `scripts/install_rl_env.sh`)
+is a CUDA 13 wheel. It pins an older PyTorch, but its compiled kernels use only
+torch's stable ABI, so they load on the PyTorch nightly.
 
 2. From the TorchTitan repository root, add the checkout to `PYTHONPATH`. Monarch-spawned RL worker processes inherit this environment variable, so they can import the local `torchtitan` package:
 ```bash
@@ -287,6 +285,22 @@ environment: expandable segments invalidate the memory oneCCL registers.
 Install the batch-invariant kernels shown in [Prerequisites](#prerequisites), then follow the [bitwise parity guide](./BITWISE_PARITY.md) for configuration, supported layouts, verification, and limitations.
 
 For background, see [train/inference mismatch in asynchronous RL](https://yichuan-w.github.io/blog/GDN-train-inference-mismatch-asyncRL/) and [Defeating Nondeterminism in LLM Inference](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/).
+
+## Generator fault tolerance
+
+By default the first generator failure ends the run. With `generator_fault_tolerance` set, a generator that fails any call from the router leaves routing for good, `GeneratorFaultTolerance` stops it off the training path, and the run fails once fewer than `min_healthy_generators` generators are healthy, meaning in routing:
+
+```python
+config.generator_fault_tolerance = GeneratorFaultTolerance.Config(min_healthy_generators=2)
+```
+
+It requires `model_state_dict_transport`, whose reads give up at a deadline.
+
+- A failed pull, load or other router call, or a crashed engine loop, takes that generator out while the others keep training, down to `min_healthy_generators`.
+- An engine loop that is busy but makes no progress for 60s, or a weight load from pinned CPU memory that runs past 60s, takes its generator out of routing like a crash. This stall check runs only with fault tolerance on.
+- A turn whose generator is gone gets one more attempt with the same inputs, as a new sample, if another generator is healthy. A request's own error fails its turn without taking the generator out.
+- A generator process that dies leaves routing like a crash, and its owner actor absorbs Monarch's report of the death.
+- A stop that fails or runs past 60s ends the run if a reservation on that generator is still recorded 30s later, and otherwise leaves it out.
 
 ## Observability
 

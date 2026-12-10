@@ -11,8 +11,14 @@ from typing import Any, cast
 
 import spmd_types as spmd
 import torch
+from torch.distributed.fsdp import FSDPModule
 
-from torchtitan.components.loss import CrossEntropyLoss, IGNORE_INDEX, Loss
+from torchtitan.components.loss import (
+    CrossEntropyLoss,
+    IGNORE_INDEX,
+    Loss,
+    LossFunction,
+)
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
@@ -20,7 +26,10 @@ from torchtitan.distributed.spmd_types import annotate_input_spmd_types
 from torchtitan.models.base.model import FlopsEstimator
 from torchtitan.models.base.module import Module, ModuleList
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
-from torchtitan.models.common.decoder_sharding import decoder_input_sharding
+from torchtitan.models.common.decoder_sharding import (
+    decoder_input_sharding,
+    loss_kwarg_sharding,
+)
 
 
 def roll_mtp_sequence(
@@ -63,7 +72,11 @@ def get_mtp_token_counts(
     padding_mask: torch.Tensor,
     num_mtp_layers: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return loss-token and routed-token counts for the main and MTP depths."""
+    """Return loss-token and routed-token counts for the main and MTP depths.
+
+    Both are ``[1 + num_mtp_layers]``, except that the loss count is a scalar without MTP
+    layers, as the loss expects.
+    """
     loss_token_counts = [target_mask.sum()]
     routing_token_counts = [(~padding_mask).sum()]
     for depth in range(1, num_mtp_layers + 1):
@@ -85,6 +98,8 @@ def get_mtp_token_counts(
         )
         loss_token_counts.append(shifted_target_mask.sum())
         routing_token_counts.append(routing_mask.sum())
+    if num_mtp_layers == 0:
+        return loss_token_counts[0], torch.stack(routing_token_counts)
     return torch.stack(loss_token_counts), torch.stack(routing_token_counts)
 
 
@@ -154,13 +169,6 @@ class MTPDecoder(Decoder):
                 precision=precision,
                 parallelism=parallelism,
             )
-        if parallelism.fsdp_unshard_in_current_stream:
-            # tok_embeddings runs once per MTP depth, which the explicit
-            # prefetching chain in apply_fsdp_to_decoder does not model.
-            raise ValueError(
-                "parallelism.fsdp_unshard_in_current_stream is not supported for models "
-                "with MTP layers."
-            )
         # Wrap the MTP layers like decoder layers by appending them to
         # self.layers for the duration of the Decoder FSDP pass.
         mtp_layer_keys = []
@@ -178,6 +186,74 @@ class MTPDecoder(Decoder):
         finally:
             for key in mtp_layer_keys:
                 del self.layers[key]
+
+        # TODO: The rest is FSDP2's. Move it behind parallelism.storage_sharding
+        # when FlexShard supports MTP; until then FlexShardConfig rejects models
+        # that override Decoder._apply_fsdp.
+        from torchtitan.distributed.fsdp import get_fsdp_reshard_after_forward_policy
+        from torchtitan.distributed.fsdp_lifecycle import complete_fsdp_grouped_forward
+
+        # The config Decoder._apply_fsdp sharded with, whose prefetch chain this
+        # extends.
+        storage_sharding = parallelism_context.storage_sharding
+        decoder_layers = cast(list[FSDPModule], list(self.layers.values()))
+        # Same condition as FullyShardConfig.apply_to_decoder's explicit
+        # prefetching.
+        explicit_prefetch = (
+            parallelism_context.ep > 1 or storage_sharding.unshard_in_current_stream
+        )
+        if explicit_prefetch:
+            # The chain above has the last decoder layer prefetch the first MTP
+            # block, but the MTP pass first runs tok_embeddings.
+            decoder_layers[-1].set_modules_to_forward_prefetch(
+                [
+                    cast(FSDPModule, self.tok_embeddings),
+                    cast(FSDPModule, self.mtp_layers[0]),
+                ]
+            )
+
+        # With _skip_lm_head (chunked loss), lm_head runs after the model
+        # forward, so the root forward would force-complete the norm/lm_head
+        # unit and hook it onto every model output. The MTP outputs never use
+        # that unit, yet a gradient reaching them after norm's backward resharded
+        # it would all-gather it again. Complete the unit on norm's output.
+        def complete_head_forward(module: Module, _, output: Any) -> Any:
+            if self._skip_lm_head:
+                return complete_fsdp_grouped_forward(cast(FSDPModule, module), output)
+            return output
+
+        cast(Module, self.norm).register_forward_hook(complete_head_forward)
+
+        # Tied, tok_embeddings shares the norm/lm_head unit, which does not
+        # reshard after forward unless the policy is "always".
+        reshard_after_forward = get_fsdp_reshard_after_forward_policy(
+            storage_sharding.reshard_after_forward, parallelism_context.pp_enabled
+        )
+        if self.enable_weight_tying or not reshard_after_forward:
+            return
+
+        # The MTP pass calls tok_embeddings once per depth. From the end of the
+        # trunk to the end of the last MTP block, keep it unsharded and
+        # prefetching nothing: one all-gather for the MTP pass instead of one
+        # per depth, and no repeated prefetch of the first decoder layer.
+        # Activation remat replays only the wrapped block forward, not module
+        # hooks, so these run once per forward.
+        embedding = cast(FSDPModule, self.tok_embeddings)
+        # FullyShardConfig.apply_to_decoder's explicit forward prefetch of the
+        # first decoder layer.
+        forward_prefetch = [decoder_layers[0]] if explicit_prefetch else []
+
+        def keep_unsharded(*_) -> None:
+            embedding.set_reshard_after_forward(False)
+            embedding.set_modules_to_forward_prefetch([])
+
+        def reshard(*_) -> None:
+            embedding.reshard()
+            embedding.set_reshard_after_forward(True)
+            embedding.set_modules_to_forward_prefetch(forward_prefetch)
+
+        cast(Module, decoder_layers[-1]).register_forward_hook(keep_unsharded)
+        self.mtp_layers[-1].register_forward_hook(reshard)
 
     def preprocess_inputs(
         self,
@@ -238,7 +314,9 @@ class MTPDecoder(Decoder):
             input_shardings[f"mtp_input_tokens_{depth}"] = input_shardings["input"]
             input_shardings[f"mtp_labels_{depth}"] = input_shardings["labels"]
             input_shardings[f"mtp_input_valid_mask_{depth}"] = input_shardings["input"]
-        input_shardings.update(dict.fromkeys(loss_kwargs, input_shardings["labels"]))
+        input_shardings.update(
+            loss_kwarg_sharding(loss_kwargs, input_shardings["labels"])
+        )
         input_dict.update(loss_kwargs)
 
         if positions is not None:
@@ -278,21 +356,22 @@ class MTPDecoder(Decoder):
         return input_tokens, loss_labels, input_dict, loss_kwargs
 
 
-class MTPCrossEntropyLoss(Loss[tuple[torch.Tensor, ...]]):
-    """Weighted cross-entropy over the main prediction and each MTP depth.
+class MTPLossWrapper(Loss[tuple[torch.Tensor, ...]]):
+    """Weighted ``loss_fn`` over the main prediction and each MTP depth.
 
     The main term has weight 1; the MTP terms share ``mtp_scale`` equally.
+    Each prediction's unweighted loss and its ``loss_fn`` metrics are returned
+    as metrics under ``mtp/main/`` and ``mtp/depth-<k>/``, e.g. ``mtp/depth-1/loss/mean``.
     """
 
     @dataclass(kw_only=True, slots=True)
     class Config(Loss.Config):
         mtp_scale: float = 0.3
-        global_vocab_size: int | None = None
+        loss_fn: Loss.Config = field(default_factory=CrossEntropyLoss.Config)
+        """Loss applied to the main prediction and every MTP depth."""
 
     def __init__(self, config: Config):
-        self.cross_entropy_loss = CrossEntropyLoss(
-            CrossEntropyLoss.Config(global_vocab_size=config.global_vocab_size)
-        )
+        self.loss_fn: LossFunction = config.loss_fn.build()
         self.mtp_scale = config.mtp_scale
 
     def __call__(
@@ -305,24 +384,22 @@ class MTPCrossEntropyLoss(Loss[tuple[torch.Tensor, ...]]):
         """Compute the weighted objective from aligned prediction/label pairs."""
         del loss_inputs
         if not isinstance(pred, tuple) or not isinstance(labels, tuple):
-            raise ValueError(
-                "MTPCrossEntropyLoss expects prediction and labels tuples."
-            )
+            raise ValueError("MTPLossWrapper expects prediction and labels tuples.")
         if len(pred) != len(labels):
             raise ValueError(
-                "MTPCrossEntropyLoss requires one labels tensor per prediction, "
+                "MTPLossWrapper requires one labels tensor per prediction, "
                 f"got {len(pred)} predictions and {len(labels)} labels."
             )
         num_mtp_layers = len(pred) - 1
         if num_mtp_layers <= 0:
             raise ValueError(
-                "MTPCrossEntropyLoss expects a main prediction and at least one auxiliary "
+                "MTPLossWrapper expects a main prediction and at least one auxiliary "
                 "prediction."
             )
         mtp_weight = self.mtp_scale / num_mtp_layers
         if global_loss_token_counts is not None and global_loss_token_counts.ndim != 1:
             raise ValueError(
-                "MTPCrossEntropyLoss requires a per-objective "
+                "MTPLossWrapper requires a per-objective "
                 "global_loss_token_counts vector."
             )
         if (
@@ -330,7 +407,7 @@ class MTPCrossEntropyLoss(Loss[tuple[torch.Tensor, ...]]):
             and global_loss_token_counts.numel() != len(pred)
         ):
             raise ValueError(
-                "MTPCrossEntropyLoss requires one denominator per prediction, "
+                "MTPLossWrapper requires one denominator per prediction, "
                 f"got {global_loss_token_counts.numel()} for {len(pred)} predictions."
             )
         if global_loss_token_counts is None:
@@ -340,7 +417,11 @@ class MTPCrossEntropyLoss(Loss[tuple[torch.Tensor, ...]]):
                 loss_token_counts = tuple(
                     count.clamp_min(1) for count in global_loss_token_counts.unbind()
                 )
-        main_loss, _ = self.cross_entropy_loss(pred[0], labels[0], loss_token_counts[0])
+        main_loss, main_metrics = self.loss_fn(pred[0], labels[0], loss_token_counts[0])
+        metrics = {"mtp/main/loss/mean": main_loss.detach()}
+        metrics.update(
+            {f"mtp/main/{key}": value for key, value in main_metrics.items()}
+        )
         mtp_loss = pred[0].new_zeros((), dtype=torch.float32)
         if spmd.is_type_checking():
             mtp_loss = spmd.mutate_type(
@@ -351,11 +432,18 @@ class MTPCrossEntropyLoss(Loss[tuple[torch.Tensor, ...]]):
         for depth, (mtp_pred, mtp_labels) in enumerate(
             zip(pred[1:], labels[1:], strict=True), 1
         ):
-            depth_loss, _ = self.cross_entropy_loss(
+            depth_loss, depth_metrics = self.loss_fn(
                 mtp_pred,
                 mtp_labels,
                 loss_token_counts[depth],
             )
             mtp_loss = mtp_loss + depth_loss * mtp_weight
+            metrics[f"mtp/depth-{depth}/loss/mean"] = depth_loss.detach()
+            metrics.update(
+                {
+                    f"mtp/depth-{depth}/{key}": value
+                    for key, value in depth_metrics.items()
+                }
+            )
         loss = main_loss + mtp_loss
-        return loss, {}
+        return loss, metrics
