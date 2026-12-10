@@ -299,7 +299,7 @@ It requires `model_state_dict_transport`, whose reads give up at a deadline.
 - A failed pull, load or other router call, or a crashed engine loop, takes that generator out while the others keep training, down to `min_healthy_generators`.
 - An engine loop that is busy but makes no progress for 60s, or a weight load from pinned CPU memory that runs past 60s, takes its generator out of routing like a crash. This stall check runs only with fault tolerance on.
 - A turn whose generator is gone gets one more attempt with the same inputs, as a new sample, if another generator is healthy. A request's own error fails its turn without taking the generator out.
-- Monarch's report of a failed generator process, such as one that dies or freezes, still ends the run. Not every death brings one.
+- A generator process that dies leaves routing like a crash, and its owner actor absorbs Monarch's report of the death.
 - A stop that fails or runs past 60s ends the run if a reservation on that generator is still recorded 30s later, and otherwise leaves it out.
 
 ## Observability

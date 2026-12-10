@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -19,6 +20,7 @@ from monarch.actor import (
     default_bootstrap_cmd,
     Future,
     HostMesh,
+    MeshFailure,
     ProcMesh,
 )
 
@@ -36,6 +38,8 @@ from torchtitan.rl.transport.model_state_dict import (
     TensorShard,
     TrainerSource,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class _GeneratorActorEndpoints:
@@ -184,3 +188,9 @@ class GeneratorOwnerActor(Actor):
         assert self._stop is not None
         # A Monarch future gives every await its one outcome.
         await self._stop
+
+    def __supervise__(self, failure: MeshFailure) -> bool:
+        """Monarch calls this with any report that the generator's procs or an actor on them failed, which came 25s to
+        29s after a death in some of our 8-GPU runs. Absorbs it, since the router's watch and callers see it too."""
+        logger.warning("Generator failure absorbed by its owner: %s", failure.report())
+        return True

@@ -8,6 +8,9 @@
 
 import asyncio
 import inspect
+import logging
+import os
+import signal
 from types import SimpleNamespace
 
 import monarch.actor
@@ -21,6 +24,7 @@ from monarch.actor import (
     this_host,
     this_proc,
 )
+from monarch.config import configured
 
 from torchtitan.rl.actors.monarch import generator as monarch_generator
 from torchtitan.rl.actors.monarch.actor import Actor
@@ -186,3 +190,58 @@ def test_a_release_sent_right_after_its_reserve_frees_the_reservation() -> None:
             await asyncio.wait_for(router.stop(), timeout=10)
 
     asyncio.run(run())
+
+
+_PID_FILE_ENV = "TORCHTITAN_TEST_PID_FILE"
+
+
+def _record_pid() -> None:
+    """Bootstrap that writes this proc's pid to the file `_PID_FILE_ENV` names."""
+    with open(os.environ[_PID_FILE_ENV], "w") as file:
+        file.write(str(os.getpid()))
+
+
+async def _wait_until(condition) -> None:
+    while not condition():
+        await asyncio.sleep(0.1)
+
+
+def test_a_generator_owner_absorbs_the_report_of_its_dead_proc(
+    caplog, monkeypatch, tmp_path
+) -> None:
+    """Monarch reports a SIGKILLed generator proc to its owner, so the root client's fault hook never fires."""
+    faults = []
+    # Record unhandled faults instead of exiting the test process.
+    monkeypatch.setattr(monarch.actor, "unhandled_fault_hook", faults.append)
+    pid_file = tmp_path / "pid"
+
+    def absorbed() -> bool:
+        return any("absorbed by its owner" in r.getMessage() for r in caplog.records)
+
+    async def run() -> None:
+        owner = this_proc().spawn(
+            "generator_owner",
+            GeneratorOwnerActor,
+            this_host(),
+            per_host={"procs": 1},
+            env={_PID_FILE_ENV: str(pid_file)},
+            bootstrap=_record_pid,
+        )
+        try:
+            await asyncio.wait_for(
+                _wait_until(lambda: pid_file.exists() and pid_file.read_text()),
+                timeout=30,
+            )
+            os.kill(int(pid_file.read_text()), signal.SIGKILL)
+            await asyncio.wait_for(
+                _wait_until(lambda: absorbed() or faults), timeout=30
+            )
+        finally:
+            await asyncio.gather(owner.stop_procs.call_one(), return_exceptions=True)
+            await owner.stop()
+
+    # Monarch reports a dead proc after this long without its keepalives (30s by default).
+    with caplog.at_level(logging.WARNING), configured(data_supervision_timeout="2s"):
+        asyncio.run(run())
+
+    assert faults == []
