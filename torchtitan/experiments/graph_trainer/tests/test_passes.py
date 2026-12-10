@@ -209,7 +209,7 @@ class TestDefaultTransformerBlockBuckets(TestCase):
             parallelism=SimpleNamespace(
                 data_parallel_replicate_degree=2,
                 data_parallel_shard_degree=2,
-                fsdp_reshard_after_forward="always",
+                storage_sharding=SimpleNamespace(reshard_after_forward="always"),
                 pipeline_parallel_degree=1,
             ),
             training=TrainingConfig(disable_accelerator_graphs=True),
@@ -2781,7 +2781,9 @@ class TestApplySACPass(TestCase):
                 ) = self._fsdp_unshard_test_graph()
                 config = SimpleNamespace(
                     parallelism=SimpleNamespace(
-                        fsdp_reshard_after_forward=reshard_after_forward,
+                        storage_sharding=SimpleNamespace(
+                            reshard_after_forward=reshard_after_forward
+                        ),
                         pipeline_parallel_degree=pp_degree,
                     )
                 )
@@ -3889,7 +3891,7 @@ class TestChunkPasses(TestCase):
             model=SimpleNamespace(layers=[SimpleNamespace(feed_forward=None)]),
             parallelism=SimpleNamespace(
                 expert_parallel_degree=1,
-                fsdp_reshard_after_forward="default",
+                storage_sharding=SimpleNamespace(reshard_after_forward="default"),
                 pipeline_parallel_degree=1,
             ),
             training=SimpleNamespace(disable_accelerator_graphs=False),
