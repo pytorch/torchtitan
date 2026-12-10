@@ -1,4 +1,31 @@
-## CPU-Offloaded Adam Moments
+## CPU-Offloaded Optimizer Moments
+
+Adam, AdamW and DistMuon use `moment_cpu_offload_fraction`, defaulting to `0.0`.
+Adam/AdamW accept any fraction in [0, 1]. DistMuon accepts only `0.0` (disabled)
+or `1.0` (all local momentum); other fractions raise at config construction.
+
+### DistMuon
+
+Set `DistMuon.Config(..., moment_cpu_offload_fraction=1.0)` to keep momentum in
+pinned CPU memory. Parameters, gradients, Newton-Schulz and parameter updates
+stay on the accelerator. Two temporary device buffers prefetch momentum and
+write it back, overlapping transfers with optimizer computation. Each buffer
+holds at most the largest local momentum shard and is released after the step.
+
+This requires contiguous accelerator parameter shards and eager optimizer
+execution. FSDP parameter CPU offload is incompatible. TorchTitan rejects
+optimizer graph capture when configuring it; standalone FlexShard rejects it
+before executing the step's closure. Saving waits for pending host writes, and
+loading preserves pinned momentum storage.
+
+The CUDA allocator check and NUMA guidance below apply to DistMuon too.
+Initialization allocates pinned memory; subsequent steps transfer momentum in
+both directions. Benchmark full steps on the intended workload, since these
+transfers may outweigh the memory benefit for small models. Adam and Muon
+offload can be enabled together. See the
+[FlexShard pipeline](../../distributed/flex_shard/README.md#momentum-cpu-offload).
+
+### Adam and AdamW
 
 Set an Adam/AdamW config's `moment_cpu_offload_fraction` to keep that share of the local `exp_avg` and `exp_avg_sq` bytes in pinned CPU memory instead of accelerator memory. `0.0` (the default) keeps all moments on the device. `1.0` offloads all of them. The unchanged fused Adam kernel reads and writes the offloaded moments in place over the CPU-GPU link. There are no copies, side streams, or extra kernels, and the step stays CUDA-graph capturable.
 

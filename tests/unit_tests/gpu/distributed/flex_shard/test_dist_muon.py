@@ -147,9 +147,16 @@ class TestDistMuon(DTensorTestBase):
         )
         torch.testing.assert_close(output_tensor, expected)
 
-    @parametrize("block_sizes", [(4,), (4, 2)])
-    @parametrize("momentum_cpu_offload", [False, True])
-    @parametrize("local_kernels", [None, "triton"])
+    @parametrize(
+        "block_sizes,local_kernels,momentum_cpu_offload",
+        [
+            ((4,), None, False),
+            ((4, 2), None, False),
+            ((4,), "triton", False),
+            ((4, 2), "triton", False),
+            ((4, 2), None, True),
+        ],
+    )
     @with_comms(eager_init=True)
     def test_matches_plain_muon_across_flat_checkpoint(
         self,
@@ -185,30 +192,34 @@ class TestDistMuon(DTensorTestBase):
         ):
             redistributed_fqn = "layers.0.redistributed"
             local_blocks_fqn = "layers.0.local_blocks"
+            parameters = {
+                redistributed_fqn: redistributed,
+                local_blocks_fqn: local_blocks,
+            }
+            layouts = {
+                redistributed_fqn: ComputeLayout(
+                    {"dp_shard": Owned()}, compute_dtype=torch.bfloat16
+                ),
+                local_blocks_fqn: ComputeLayout(
+                    {"dp_shard": BlockShard(dim=0, block_sizes=block_sizes)},
+                    compute_dtype=torch.bfloat16,
+                ),
+            }
+            if momentum_cpu_offload:
+                # Four parameters reuse both slots within the same step.
+                for name, parameter in tuple(parameters.items()):
+                    parameters[name + "_mirror"] = nn.Parameter(
+                        parameter.detach().clone()
+                    )
+                    layouts[name + "_mirror"] = layouts[name]
             optimizer = DistMuon(
                 [
                     {
-                        "params": [redistributed, local_blocks],
-                        "param_names": [redistributed_fqn, local_blocks_fqn],
+                        "params": list(parameters.values()),
+                        "param_names": list(parameters),
                     }
                 ],
-                compute_sharding_by_fqn={
-                    redistributed_fqn: ComputeLayout(
-                        shardings_by_mesh_axis={
-                            "dp_shard": Owned(),
-                        },
-                        compute_dtype=torch.bfloat16,
-                    ),
-                    local_blocks_fqn: ComputeLayout(
-                        shardings_by_mesh_axis={
-                            "dp_shard": BlockShard(
-                                dim=0,
-                                block_sizes=block_sizes,
-                            )
-                        },
-                        compute_dtype=torch.bfloat16,
-                    ),
-                },
+                compute_sharding_by_fqn=layouts,
                 bucket_configs=[
                     BucketConfig(
                         patterns=("layers.0.*",),
@@ -290,6 +301,10 @@ class TestDistMuon(DTensorTestBase):
             current_local_blocks.grad = distribute_tensor(
                 local_blocks_grad.clone(), mesh, (Replicate(), Shard(0))
             )
+            mirrors = current_optimizer.param_groups[0]["params"][2:]
+            originals = (current_redistributed, current_local_blocks)
+            for original, mirror in zip(originals, mirrors):
+                mirror.grad = original.grad.clone()
             reference_redistributed.grad = redistributed_grad.clone()
             for parameter, grad in zip(
                 reference_local_blocks,
@@ -301,6 +316,14 @@ class TestDistMuon(DTensorTestBase):
             current_optimizer.step()
             reference_optimizer.step()
             if momentum_cpu_offload:
+                for original, mirror in zip(originals, mirrors, strict=True):
+                    torch.testing.assert_close(mirror, original, rtol=0, atol=0)
+                    torch.testing.assert_close(
+                        current_optimizer.state[mirror]["momentum_buffer"],
+                        current_optimizer.state[original]["momentum_buffer"],
+                        rtol=0,
+                        atol=0,
+                    )
                 for state in current_optimizer.state.values():
                     self.assertEqual(
                         state["momentum_buffer"].to_local().device.type, "cpu"

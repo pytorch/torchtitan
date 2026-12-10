@@ -467,6 +467,13 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         compute: Callable[[_ItemT, Tensor], None],
         finalize: Callable[[_ItemT, Tensor], None],
     ) -> None:
+        """Run callbacks in the schedule's stream order.
+
+        For accelerator storage, prepare visits plans in order: local plans use
+        items order; redistribution plans prepare redistributed_items first,
+        then unredistributed_items. Each item is prepared exactly once. Host
+        lookahead does not provide this ordering guarantee.
+        """
         context = self._context
         handle = (
             context.device_handle

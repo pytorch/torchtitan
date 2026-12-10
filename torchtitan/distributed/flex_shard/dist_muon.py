@@ -22,7 +22,7 @@ from torch.distributed.tensor._utils import _compute_local_shape_and_global_offs
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.optim import Optimizer
 
-from ._momentum_offload import _MomentumOffload
+from ._momentum_offload import MomentumOffload
 from ._optimizer_reshard_runtime import _BucketedRedistributionRuntime
 
 from ._optimizer_reshard_schedule import (
@@ -257,7 +257,7 @@ class DistMuon(Optimizer):
         ns_device: Literal["accelerator"] | None = None,
         momentum_cpu_offload: bool = False,
     ) -> None:
-        self._momentum_offload: _MomentumOffload | None = None
+        self._momentum_offload: MomentumOffload | None = None
         self._ns_device = self._resolve_ns_device(ns_device)
         self._momentum_kernel = None
         self._normalizer = None
@@ -284,6 +284,7 @@ class DistMuon(Optimizer):
             transport_meshes=transport_meshes,
         )
         if momentum_cpu_offload:
+            # Accelerator prepare order is part of the runtime's run() contract.
             parameters = []
             for plan in self._bucket_plans:
                 items = (
@@ -292,7 +293,7 @@ class DistMuon(Optimizer):
                     else (*plan.redistributed_items, *plan.unredistributed_items)
                 )
                 parameters.extend(item.param for item in items)
-            self._momentum_offload = _MomentumOffload(parameters)
+            self._momentum_offload = MomentumOffload(parameters)
             self._momentum_offload.restore_state(self.state)
 
     def _set_kernels(self, backend: Literal["triton"]) -> None:
@@ -331,16 +332,16 @@ class DistMuon(Optimizer):
 
     @torch.no_grad()
     def step(self, closure: Callable[[], float] | None = None) -> float | None:
-        loss = None
-        if closure is not None:
-            with torch.enable_grad():
-                loss = closure()
-
         if (
             self._momentum_offload is not None
             and self._momentum_offload.handle.is_current_stream_capturing()
         ):
             raise ValueError("momentum CPU offload does not support accelerator graphs")
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
         self._preflight_step()
         try:
             if self._momentum_offload is not None:
@@ -656,10 +657,8 @@ class DistMuon(Optimizer):
             self._momentum_offload is not None
             and compute_layout.param in self._momentum_offload.momenta
         ):
-            expected = (
-                *compute_layout.storage_layout_signature[:-2],
-                torch.device("cpu"),
-                compute_layout.storage_layout_signature[-1],
+            expected = _storage_layout_signature(
+                compute_layout.param, device=torch.device("cpu")
             )
             if (
                 momentum is not self._momentum_offload.momenta[compute_layout.param]
@@ -2081,7 +2080,9 @@ def _local_storage_signature(tensor: Tensor) -> tuple[Any, ...]:
     )
 
 
-def _storage_layout_signature(tensor: DTensor) -> tuple[Any, ...]:
+def _storage_layout_signature(
+    tensor: DTensor, *, device: torch.device | None = None
+) -> tuple[Any, ...]:
     local = tensor.to_local()
     # Empty shards address no elements, and autograd can choose different strides.
     local_strides = tuple(local.stride()) if local.numel() else ()
@@ -2092,6 +2093,6 @@ def _storage_layout_signature(tensor: DTensor) -> tuple[Any, ...]:
         tuple(local.shape),
         local_strides,
         local.dtype,
-        local.device,
+        local.device if device is None else device,
         local.is_contiguous(),
     )

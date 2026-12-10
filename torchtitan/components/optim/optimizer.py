@@ -28,8 +28,13 @@ from torchtitan.distributed.flex_shard import (
     ComputeLayout,
     DistMuon as FlexShardDistMuon,
 )
+from torchtitan.distributed.utils import get_local_tensor
 
-from .offloading import init_cpu_offloaded_moments
+from .offloading import (
+    check_cuda_pinned_host_rounding,
+    cuda_pinned_host_bytes,
+    init_cpu_offloaded_moments,
+)
 from .utils import (
     get_flat_optim_state_dict,
     init_optim_state,
@@ -273,10 +278,10 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
         Newton-Schulz there and copies the result back. Momentum, parameters,
         gradients and the exchange between ranks stay where they are, so this only
         changes anything when the parameters live on the host."""
-        momentum_cpu_offload: bool = False
-        """Store all local momentum in pinned CPU memory. Two device
-        buffers prefetch momentum; updates and NS still run on the accelerator.
-        Requires accelerator parameter storage and eager optimizer execution."""
+        moment_cpu_offload_fraction: float = 0.0
+        """Use the shared moment offload setting: 0 keeps momentum on the device,
+        1 offloads all momentum. Partial offload is not supported by DistMuon.
+        See ``CPU_OFFLOADED_MOMENTS.md``."""
         max_nccl_ctas_for_comms: int = -1  # Cap NCCL CTAs to save memory; <=0 disables.
         """Limit NCCL CTAs for DistMuon redistribution only; ``<= 0`` disables.
 
@@ -293,6 +298,10 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
         with lower-memory redistribution, such as a pull-based symmetric-memory
         implementation.
         """
+
+        def __post_init__(self) -> None:
+            if self.moment_cpu_offload_fraction not in (0.0, 1.0):
+                raise ValueError("DistMuon moment_cpu_offload_fraction must be 0 or 1")
 
     def __init__(
         self,
@@ -346,6 +355,10 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
             transport_meshes = parallelism_context.build_optimizer_meshes(
                 axes_list, backend=backend, pg_options=pg_options
             )
+        check_rounding = config.moment_cpu_offload_fraction > 0 and (
+            torch.accelerator.current_accelerator() == torch.device("cuda")
+        )
+        bytes_before = cuda_pinned_host_bytes() if check_rounding else 0
         super().__init__(
             cast(Iterable[dict[str, Any]], params),
             compute_sharding_by_fqn=config.compute_sharding_by_fqn,
@@ -360,8 +373,16 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
             ns_steps=config.ns_steps,
             adjust_lr_fn=config.adjust_lr_fn,
             ns_device=config.ns_device,
-            momentum_cpu_offload=config.momentum_cpu_offload,
+            momentum_cpu_offload=config.moment_cpu_offload_fraction > 0,
         )
+        if check_rounding:
+            check_cuda_pinned_host_rounding(
+                requested_bytes=sum(
+                    get_local_tensor(state["momentum_buffer"]).nbytes
+                    for state in self.state.values()
+                ),
+                bytes_before=bytes_before,
+            )
 
 
 class OptimizersContainer(Optimizer, Stateful, Configurable):

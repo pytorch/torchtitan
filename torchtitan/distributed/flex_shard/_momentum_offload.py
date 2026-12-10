@@ -23,7 +23,7 @@ class _MomentumSlot:
     buffer: Tensor | None = None
 
 
-class _MomentumOffload:
+class MomentumOffload:
     """Two-slot DMA pipeline, consumed in the runtime's prepare order.
 
     All methods run on the caller thread. A failed step is fatal, as it may
@@ -111,12 +111,14 @@ class _MomentumOffload:
             slot.ready.record(self.h2d)
 
     def acquire(self, param: DTensor) -> Tensor:
-        assert self.parameters[self.index] is param
+        if (
+            self.index >= len(self.parameters)
+            or self.parameters[self.index] is not param
+        ):
+            raise RuntimeError("momentum prefetch does not match runtime prepare order")
         slot = self.slots[self.index % 2]
         current = self.handle.current_stream(self.device)
         current.wait_event(slot.ready)
-        assert slot.buffer is not None
-        slot.buffer.record_stream(current)
         return self._view(self.index)
 
     def store(self) -> None:

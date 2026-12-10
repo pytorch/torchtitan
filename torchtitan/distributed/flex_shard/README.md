@@ -104,10 +104,12 @@ recipes.
 
 ## Momentum CPU offload
 
-Set `DistMuon.Config(..., momentum_cpu_offload=True)` in a TorchTitan
-recipe, or pass the same argument directly to FlexShard `DistMuon`, to store
-all local momentum in pinned CPU memory. The default is `False`, keeping
-momentum on the accelerator.
+Pass `momentum_cpu_offload=True` to FlexShard `DistMuon` to store all local
+momentum in pinned CPU memory. The default is `False`, keeping momentum on
+the accelerator. TorchTitan recipes use
+`DistMuon.Config(..., moment_cpu_offload_fraction=1.0)`; see
+[CPU-offloaded moments](../../components/optim/CPU_OFFLOADED_MOMENTS.md) for
+configuration, allocator and NUMA requirements.
 
 Two device buffers overlap momentum H2D/D2H with the existing optimizer work:
 
