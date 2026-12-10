@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from torchtitan.rl.actors.system import GeneratorIncarnation
 from torchtitan.rl.controller import generator_fault_tolerance
 from torchtitan.rl.controller.generator_fault_tolerance import GeneratorFaultTolerance
 from torchtitan.rl.routing.inter_generator import GeneratorHealth
@@ -74,7 +75,7 @@ def test_a_failed_stop_returns_once_the_reservations_clear_inside_the_grace(
         queries.append(index)
         return len(queries) < 3
 
-    async def stop_generator(index: int) -> None:
+    async def stop_generator(generator: GeneratorIncarnation) -> bool:
         raise RuntimeError("stop failed")
 
     fault_tolerance = GeneratorFaultTolerance.Config(min_healthy_generators=2).build(
@@ -142,10 +143,11 @@ def test_scans_stop_each_failed_generator_once_and_end_on_a_failed_stop_a_turn_w
     monkeypatch.setattr(generator_fault_tolerance, "_TURN_GRACE_S", turn_grace_s)
     stops: list[int] = []
 
-    async def stop_generator(index: int) -> None:
-        stops.append(index)
+    async def stop_generator(generator: GeneratorIncarnation) -> bool:
+        stops.append(generator.index)
         if stop_error is not None:
             raise stop_error
+        return True
 
     fault_tolerance = _fault_tolerance(
         min_healthy_generators=1, stop_generator=stop_generator, turn_waits=turn_waits
@@ -177,7 +179,7 @@ def test_close_cancels_the_stops_in_flight_when_too_few_generators_remain():
     """Generator 1's stop never returns, so closing after the scan below the minimum ends it."""
     stop_cancelled = False
 
-    async def stop_generator(index: int) -> None:
+    async def stop_generator(generator: GeneratorIncarnation) -> bool:
         nonlocal stop_cancelled
         try:
             await asyncio.Event().wait()

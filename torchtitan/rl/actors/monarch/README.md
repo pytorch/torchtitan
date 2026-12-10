@@ -21,7 +21,7 @@ dependency of its own: it declares the service's methods as
 | `actor.py` | `Actor`, the base of every actor here: drops a message it sends to a stopped or failed actor instead of failing (Monarch's default). |
 | `errors.py` | `is_generator_unavailable`: which call errors mean a generator is gone, in a light module a shipped `GenerateFn` references. |
 | `trainer.py` | `TrainerActor`, the endpoints of `rl/trainer/trainer.py`'s `Trainer`. |
-| `generator.py` | `GeneratorActor`, the endpoints of `rl/generator/generator.py`'s `Generator`; supplies `Channel.open` for the data-parallel result fan-in. `GeneratorOwnerActor`, on the controller's process, spawns and stops one generator's procs and absorbs Monarch's report of their failure, which the router records from its own calls. |
+| `generator.py` | `GeneratorActor`, the endpoints of `rl/generator/generator.py`'s `Generator`; supplies `Channel.open` for the data-parallel result fan-in. `GeneratorOwnerActor`, on the controller's process, spawns and stops one generator's procs, respawns them on the same hosts for a restart and absorbs Monarch's report of their failure. The router records that failure from its watch, a turn or another call, and before setup starts the engine loops, a setup call that reaches a failed proc fails the run. |
 | `router.py` | `InterGeneratorRouterActor`, the endpoints of `rl/routing/inter_generator.py`'s `InterGeneratorRouter`; enforces that the router is a singleton. |
 | `training_batch_builder.py` | `TrainingBatchBuilderActor`, the endpoints of `rl/trainer/training_batch_builder.py`'s `TrainingBatchBuilder`, in its own CPU process. |
 | `rollout_worker.py` | `RolloutWorkerActor`, a rollout worker in the controller-host CPU pool. |

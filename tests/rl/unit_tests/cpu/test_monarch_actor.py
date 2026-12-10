@@ -151,15 +151,150 @@ def test_a_repeat_stop_waits_for_the_first_and_shares_its_error() -> None:
     async def run() -> None:
         owner = this_proc().spawn("gated_stop_owner", _GatedStopOwner)
         try:
-            first = asyncio.ensure_future(owner.stop_procs.call_one())
+            first = asyncio.ensure_future(owner.stop_procs.call_one(0))
             await asyncio.wait_for(owner.wait_until_stopping.call_one(), timeout=5)
-            second = asyncio.ensure_future(owner.stop_procs.call_one())
+            second = asyncio.ensure_future(owner.stop_procs.call_one(0))
             await asyncio.wait_for(owner.finish_stop.call_one(), timeout=5)
             for stop in (first, second):
                 with pytest.raises(ActorError, match="stop failed"):
                     await asyncio.wait_for(stop, timeout=5)
             with pytest.raises(ActorError, match="stop failed"):
-                await asyncio.wait_for(owner.stop_procs.call_one(), timeout=5)
+                await asyncio.wait_for(owner.stop_procs.call_one(0), timeout=5)
+        finally:
+            await asyncio.wait_for(owner.stop(), timeout=10)
+
+    asyncio.run(run())
+
+
+class _StandInMesh:
+    """Stands in for the generator actor mesh that `spawn_generator` returns handles to."""
+
+    def flatten(self, dim: str) -> "_StandInMesh":
+        return self
+
+    def slice(self, **kwargs) -> "_StandInMesh":
+        return self
+
+
+class _StandInProcs:
+    """Stands in for one incarnation's `ProcMesh`, recording its spawns and its stop, a Monarch future as in Monarch."""
+
+    def __init__(self) -> None:
+        self.stopped = False
+        self.spawned: list[str] = []
+        self.setting_up = asyncio.Event()
+        self.may_finish_setup = asyncio.Event()
+
+    @returns_future
+    async def stop(self) -> None:
+        self.stopped = True
+
+    def spawn(self, name: str, actor_class, *args, **kwargs) -> _StandInMesh:
+        self.spawned.append(name)
+        return _StandInMesh()
+
+
+async def _gated_torch_elastic_setup(procs: _StandInProcs) -> None:
+    procs.setting_up.set()
+    await procs.may_finish_setup.wait()
+
+
+class _StandInOwner(GeneratorOwnerActor):
+    """A `GeneratorOwnerActor` that spawns `_StandInProcs` for each incarnation, and endpoints to read and gate them."""
+
+    def __init__(self) -> None:
+        self._incarnation_procs: list[_StandInProcs] = []
+
+        def spawn_procs(**kwargs) -> _StandInProcs:
+            self._incarnation_procs.append(_StandInProcs())
+            return self._incarnation_procs[-1]
+
+        super().__init__(
+            SimpleNamespace(spawn_procs=spawn_procs),
+            per_host={},
+            env={},
+            bootstrap=lambda: None,
+        )
+
+    @concurrent_endpoint
+    async def incarnation_procs(self) -> list[tuple[bool, list[str]]]:
+        return [(procs.stopped, procs.spawned) for procs in self._incarnation_procs]
+
+    @concurrent_endpoint
+    async def wait_until_setting_up(self) -> None:
+        await self._incarnation_procs[-1].setting_up.wait()
+
+    @concurrent_endpoint
+    async def finish_setup(self) -> None:
+        self._incarnation_procs[-1].may_finish_setup.set()
+
+
+def test_a_stop_of_an_incarnation_a_restart_replaced_does_nothing(monkeypatch) -> None:
+    """Once incarnation 1 is spawned, a late stop of incarnation 0 returns False and leaves incarnation 1 running."""
+
+    async def no_torch_elastic_setup(procs: _StandInProcs) -> None:
+        pass
+
+    monkeypatch.setattr(
+        monarch_generator, "setup_torch_elastic_env", no_torch_elastic_setup
+    )
+
+    async def run() -> None:
+        owner = this_proc().spawn("stale_stop_owner", _StandInOwner)
+        try:
+            assert await asyncio.wait_for(owner.stop_procs.call_one(0), timeout=5)
+            await asyncio.wait_for(
+                owner.spawn_generator.call_one(
+                    "generator_0_r1", incarnation=1, config=None
+                ),
+                timeout=5,
+            )
+            assert not await asyncio.wait_for(owner.stop_procs.call_one(0), timeout=5)
+            assert await asyncio.wait_for(
+                owner.incarnation_procs.call_one(), timeout=5
+            ) == [(True, []), (False, ["generator_0_r1"])]
+            assert await asyncio.wait_for(owner.stop_procs.call_one(1), timeout=5)
+            assert await asyncio.wait_for(
+                owner.incarnation_procs.call_one(), timeout=5
+            ) == [(True, []), (True, ["generator_0_r1"])]
+        finally:
+            await asyncio.wait_for(owner.stop(), timeout=10)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "incarnation", [1, None], ids=["its_incarnation", "none_as_teardown_sends"]
+)
+def test_a_stop_while_a_restart_sets_up_torch_elastic_fails_that_spawn(
+    incarnation, monkeypatch
+) -> None:
+    """A stop of incarnation 1 or None while its spawn sets up torch elastic stops its procs, and the spawn raises unused."""
+    monkeypatch.setattr(
+        monarch_generator, "setup_torch_elastic_env", _gated_torch_elastic_setup
+    )
+
+    async def run() -> None:
+        owner = this_proc().spawn(f"stopped_spawn_owner_{incarnation}", _StandInOwner)
+        try:
+            assert await asyncio.wait_for(owner.stop_procs.call_one(0), timeout=5)
+            spawn = asyncio.ensure_future(
+                owner.spawn_generator.call_one(
+                    "generator_0_r1", incarnation=1, config=None
+                )
+            )
+            await asyncio.wait_for(owner.wait_until_setting_up.call_one(), timeout=5)
+            assert await asyncio.wait_for(
+                owner.stop_procs.call_one(incarnation), timeout=5
+            )
+            await asyncio.wait_for(owner.finish_setup.call_one(), timeout=5)
+            with pytest.raises(
+                ActorError, match="stopped or replaced while it spawned"
+            ):
+                await asyncio.wait_for(spawn, timeout=5)
+            assert await asyncio.wait_for(
+                owner.incarnation_procs.call_one(), timeout=5
+            ) == [(True, []), (True, [])]
         finally:
             await asyncio.wait_for(owner.stop(), timeout=10)
 
@@ -206,13 +341,25 @@ async def _wait_until(condition) -> None:
         await asyncio.sleep(0.1)
 
 
-def test_a_generator_owner_absorbs_the_report_of_its_dead_proc(
+class _StandInGenerator(Actor):
+    """Stands in for `GeneratorActor` on an owner's procs, so no engine starts."""
+
+    def __init__(self, config, **kwargs) -> None:
+        pass
+
+    @endpoint
+    async def pid(self) -> int:
+        return os.getpid()
+
+
+def test_a_generator_owner_absorbs_the_report_of_its_dead_proc_then_respawns_it(
     caplog, monkeypatch, tmp_path
 ) -> None:
-    """Monarch reports a SIGKILLed generator proc to its owner, so the root client's fault hook never fires."""
+    """The root client's fault hook never fires for a SIGKILLed generator proc, and a restart respawns it."""
     faults = []
     # Record unhandled faults instead of exiting the test process.
     monkeypatch.setattr(monarch.actor, "unhandled_fault_hook", faults.append)
+    monkeypatch.setattr(monarch_generator, "GeneratorActor", _StandInGenerator)
     pid_file = tmp_path / "pid"
 
     def absorbed() -> bool:
@@ -232,12 +379,20 @@ def test_a_generator_owner_absorbs_the_report_of_its_dead_proc(
                 _wait_until(lambda: pid_file.exists() and pid_file.read_text()),
                 timeout=30,
             )
-            os.kill(int(pid_file.read_text()), signal.SIGKILL)
+            killed_pid = int(pid_file.read_text())
+            os.kill(killed_pid, signal.SIGKILL)
             await asyncio.wait_for(
                 _wait_until(lambda: absorbed() or faults), timeout=30
             )
+            # A restart: a repeat stop returns at once, and the next spawn runs on a new proc.
+            await owner.stop_procs.call_one(0)
+            await asyncio.wait_for(owner.stop_procs.call_one(0), timeout=5)
+            restart = await owner.spawn_generator.call_one(
+                "generator_0_r1", incarnation=1, config=None
+            )
+            assert await restart.rank0.pid.call_one() != killed_pid
         finally:
-            await asyncio.gather(owner.stop_procs.call_one(), return_exceptions=True)
+            await asyncio.gather(owner.stop_procs.call_one(1), return_exceptions=True)
             await owner.stop()
 
     # Monarch reports a dead proc after this long without its keepalives (30s by default).
