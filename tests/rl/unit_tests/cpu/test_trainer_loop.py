@@ -15,6 +15,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from torchtitan.rl.actors.system import TrainerHandle
 from torchtitan.rl.controller.controller import Controller, ValidationConfig
@@ -52,16 +53,9 @@ class _Endpoint:
 
 
 def _controller(
-    events: list[str],
-    *,
-    on_push=None,
-    on_pull=None,
-    on_forward_backward=None,
-    failed_generators=(),
-    on_stop_generator=None,
+    events: list[str], *, on_push=None, on_pull=None, on_forward_backward=None
 ) -> Controller:
-    """A controller with only the state `_trainer_loop` reads; each actor call appends to `events`.
-    Each pull reports `failed_generators` as failed."""
+    """A controller with only the state `_trainer_loop` reads; each actor call appends to `events`."""
     version = 0
 
     async def forward_backward(*args):
@@ -86,12 +80,6 @@ def _controller(
         events.append(f"pull {policy_version}")
         if on_pull is not None:
             await on_pull()
-        return list(failed_generators)
-
-    async def stop_generator(index):
-        if on_stop_generator is not None:
-            await on_stop_generator()
-        events.append(f"stop {index}")
 
     async def release_active_groups(count, *, reason):
         events.append(f"release {count} {reason}")
@@ -123,8 +111,7 @@ def _controller(
     controller.generator_router = SimpleNamespace(
         sync_log_step=_Endpoint(), pull_model_state_dict=_Endpoint(pull)
     )
-    controller.actor_system = SimpleNamespace(stop_generator=stop_generator)
-    controller.batcher = SimpleNamespace(
+    controller.training_batch_builder = SimpleNamespace(
         sync_log_step=SimpleNamespace(broadcast=lambda step: None),
         maybe_release_oldest_batch=SimpleNamespace(broadcast=lambda: None),
     )
@@ -156,7 +143,7 @@ def _batch_queue(num_batches: int) -> asyncio.Queue:
         queue.put_nowait(
             SimpleNamespace(
                 microbatch_groups=[],
-                global_loss_token_counts=[1],
+                global_loss_token_counts=torch.tensor(1),
                 global_routing_token_counts=None,
                 group_ids=[],
                 min_policy_versions=[0],
@@ -233,59 +220,6 @@ def test_next_push_waits_for_the_previous_pull() -> None:
     # Push 2 must not overwrite the TorchStore key while pull 1 reads it.
     second_push = [i for i, event in enumerate(events) if event == "push start"][1]
     assert events.index("release 5 trained") < second_push
-
-
-def test_only_the_next_push_waits_for_the_stop_of_a_generator_that_failed_the_pull() -> None:
-    async def slow_stop():
-        for _ in range(5):
-            await asyncio.sleep(0)
-
-    events: list[str] = []
-    _run(
-        _controller(events, failed_generators=(1,), on_stop_generator=slow_stop),
-        num_training_steps=2,
-    )
-
-    # Admission doesn't wait for generator 1's stop, since it takes no new turns, but push 2 does:
-    # generator 1 may still read the staging buffer that push 2 rewrites.
-    second_push = [i for i, event in enumerate(events) if event == "push start"][1]
-    assert events.index("release 5 trained") < events.index("stop 1") < second_push
-
-
-def test_generators_that_failed_the_pull_stop_at_once() -> None:
-    num_started = 0
-    both_started = asyncio.Event()
-
-    async def stop_once_both_started():
-        nonlocal num_started
-        num_started += 1
-        if num_started == 2:
-            both_started.set()
-        # Each stop ends only once both started, so stopping one at a time times out.
-        await asyncio.wait_for(both_started.wait(), timeout=5)
-
-    events: list[str] = []
-    _run(
-        _controller(
-            events, failed_generators=(1, 2), on_stop_generator=stop_once_both_started
-        ),
-        num_training_steps=1,
-    )
-
-    assert sorted(event for event in events if event.startswith("stop")) == [
-        "stop 1",
-        "stop 2",
-    ]
-
-
-def test_the_setup_pull_stops_each_generator_whose_pull_failed() -> None:
-    events: list[str] = []
-    controller = _controller(events, failed_generators=(1,))
-
-    asyncio.run(controller._pull_model_state_dict(0, admit_next_groups=False))
-
-    # Setup admits no groups, but generator 1 may still read the staging buffer the first push rewrites.
-    assert events == ["pull 0", "stop 1"]
 
 
 def test_last_push_and_pull_finish_before_the_loop_returns() -> None:

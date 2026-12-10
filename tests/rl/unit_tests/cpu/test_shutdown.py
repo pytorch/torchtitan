@@ -151,7 +151,7 @@ def _make_stub_rl_trainer(tmp_path):
                 get_stop_token_ids=lambda: []
             )
         )
-        # __init__ reads generator.sampling (a dataclass, for replace) and
+        # __init__ reads generator.sampling (a dataclass, for asdict) and
         # generator.debug.seed; resolve_overrides is stubbed below.
         trainer = SimpleNamespace(model=None)
         generator = SimpleNamespace(
@@ -258,7 +258,7 @@ class _RouterCloseEndpoint:
         self._router = router
 
     async def call_one(self):
-        return await self._router.close_generators()
+        return await self._router._fanout("close", return_exceptions=True)
 
 
 class _StubRouterHandle:
@@ -283,15 +283,19 @@ def _trainer(actor) -> TrainerHandle:
     return TrainerHandle(all_ranks=actor, rank0=actor, by_dp_rank=[actor])
 
 
-def _actor_system(*mesh_names, events, batcher_mesh_name=None) -> MonarchActorSystem:
+def _actor_system(
+    *mesh_names, events, training_batch_builder_mesh_name=None
+) -> MonarchActorSystem:
     """A Monarch actor system holding stub meshes: the router's, the trainer's, then
-    one per generator; and the batcher's if named."""
+    one per generator; and the training batch builder's if named."""
     actor_system = MonarchActorSystem(MonarchActorSystem.Config())
     meshes = [_StubMesh(name, events) for name in mesh_names]
     actor_system._router_mesh, actor_system._trainer_mesh = meshes[0], meshes[1]
     actor_system._generator_meshes = meshes[2:]
-    if batcher_mesh_name is not None:
-        actor_system._batcher_mesh = _StubMesh(batcher_mesh_name, events)
+    if training_batch_builder_mesh_name is not None:
+        actor_system._training_batch_builder_mesh = _StubMesh(
+            training_batch_builder_mesh_name, events
+        )
     return actor_system
 
 
@@ -309,7 +313,6 @@ def _set_generator_router(rl_trainer, generators):
         InterGeneratorRouter(
             InterGeneratorRouter.Config(),
             generators=[_service(generator) for generator in generators],
-            min_healthy_generators=None,
         )
     )
 
@@ -329,7 +332,7 @@ def test_shutdown_calls_actor_close_before_mesh_stop(tmp_path):
         "mesh.stop[trainer]",
         "mesh.stop[generator]",
         events=events,
-        batcher_mesh_name="mesh.stop[batcher]",
+        training_batch_builder_mesh_name="mesh.stop[training_batch_builder]",
     )
 
     asyncio.run(rl_trainer.close())
@@ -340,7 +343,7 @@ def test_shutdown_calls_actor_close_before_mesh_stop(tmp_path):
         "generator.close",
         "rollouter.close",
         "mesh.stop[router]",
-        "mesh.stop[batcher]",
+        "mesh.stop[training_batch_builder]",
         "mesh.stop[trainer]",
         "mesh.stop[generator]",
     ]
@@ -419,73 +422,6 @@ def test_shutdown_continues_after_generator_close_failure(tmp_path):
         "mesh.stop[0]",
         "mesh.stop[1]",
     ]
-
-
-def test_stop_generator_stops_only_its_mesh_and_close_skips_it():
-    events: list[str] = []
-    actor_system = _actor_system(
-        "mesh.stop[router]",
-        "mesh.stop[trainer]",
-        "mesh.stop[generator0]",
-        "mesh.stop[generator1]",
-        events=events,
-    )
-
-    asyncio.run(actor_system.stop_generator(1))
-    assert events == ["mesh.stop[generator1]"]
-
-    asyncio.run(actor_system.stop())
-    assert events == [
-        "mesh.stop[generator1]",
-        "mesh.stop[router]",
-        "mesh.stop[trainer]",
-        "mesh.stop[generator0]",
-    ]
-
-
-def test_a_second_stop_and_close_wait_for_a_generator_stop_whose_first_caller_was_cancelled():
-    events: list[str] = []
-    actor_system = _actor_system(
-        "mesh.stop[router]", "mesh.stop[trainer]", "mesh.stop[generator]", events=events
-    )
-
-    async def run() -> None:
-        stop_started, stop_may_end = asyncio.Event(), asyncio.Event()
-
-        async def slow_stop():
-            events.append("mesh.stop[generator]")
-            stop_started.set()
-            await stop_may_end.wait()
-            events.append("mesh.stop[generator] ended")
-
-        actor_system._generator_meshes[0].stop = slow_stop
-
-        async def record_return(name, stopping):
-            await stopping
-            events.append(f"{name} returned")
-
-        stops = [
-            asyncio.create_task(actor_system.stop_generator(0)),
-            asyncio.create_task(
-                record_return("second stop_generator", actor_system.stop_generator(0))
-            ),
-            asyncio.create_task(record_return("stop", actor_system.stop())),
-        ]
-        await asyncio.wait_for(stop_started.wait(), timeout=5)
-        # `run()` cancels a caller this way when it tears down mid-stop.
-        stops[0].cancel()
-        stop_may_end.set()
-        await asyncio.wait_for(
-            asyncio.gather(*stops, return_exceptions=True), timeout=5
-        )
-
-    asyncio.run(run())
-
-    # The mesh stops once, and the second stop and the close both wait for it.
-    assert events.count("mesh.stop[generator]") == 1
-    ended = events.index("mesh.stop[generator] ended")
-    assert ended < events.index("second stop_generator returned")
-    assert ended < events.index("stop returned")
 
 
 class _FakeHostMesh:
@@ -673,7 +609,7 @@ def test_the_close_endpoint_reaches_each_worker_process(tmp_path):
 
 def test_monarch_actor_system_provisions_every_role_before_spawning(monkeypatch):
     """`provision` spawns the GPU meshes on the launcher's hosts, then the router's and
-    the batcher's procs, then sets up torch elastic on each GPU mesh, before any actor
+    the training batch builder's procs, then sets up torch elastic on each GPU mesh, before any actor
     is spawned."""
     events: list[str] = []
 
