@@ -122,7 +122,7 @@ class RolloutSampleRecorder(Configurable):
         `RolloutTurn` shows how to rebuild the full prompt."""
         log_logprobs: bool = False
         """Also record the raw per-token completion logprob arrays per turn, plus the
-        generator's top-k when `SamplingConfig.num_topk_logprobs` > 0. The top-k adds 2 * k
+        generator's top-k when `RequestSampling.num_topk_logprobs` > 0. The top-k adds 2 * k
         numbers per completion token next to its one logprob (65x the logprob dump at k = 32)."""
 
     def __init__(self, config: Config, *, dump_dir: str) -> None:

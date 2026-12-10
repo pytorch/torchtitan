@@ -499,7 +499,14 @@ class CosSinRoPE(RoPE):
     class Config(RoPE.Config):
         pass
 
-    @local_compile("rope", batch_invariant=True)
+    # combo_kernels rotates q and k in one launch. Inductor leaves tensors over 51.2M
+    # elements out, judged at compile time: a dynamic-T graph compiled at small T combines
+    # q and k at every T. Disabled on ROCm: MI350X CI diverges run-to-run on gpt_oss.
+    @local_compile(
+        "rope",
+        batch_invariant=True,
+        options={"combo_kernels": torch.version.hip is None},
+    )
     def forward(
         self,
         query: torch.Tensor,

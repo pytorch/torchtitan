@@ -123,8 +123,7 @@ class MonarchLauncher(Configurable, abc.ABC):
     """Gets an RL job's hosts from a cluster scheduler as Monarch host meshes.
 
     Where the controller runs is up to the scheduler; each launcher documents it.
-    If any role fails, except generators that ``generator_fault_tolerance`` lets
-    training lose, the controller exits non-zero and the job releases all of
+    If any role fails, the controller exits non-zero and the job releases all of
     its hosts; after a clean finish, no worker keeps holding hosts.
     """
 
