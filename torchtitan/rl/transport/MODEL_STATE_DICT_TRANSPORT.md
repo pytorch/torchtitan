@@ -21,10 +21,13 @@ trainer keeps no persistent GPU copy.
 `model_state_dict_load_mode="gpu_fetch"`. TODO: delete the TorchStore path once
 this one covers `gpu_fetch`.
 
+Use a PyTorch nightly from 2026-12-04 or later that includes
+[batched transport reads](https://github.com/pytorch/pytorch/pull/205093).
+NIXL groups reads natively with
+[pytorch/pytorch#205182](https://github.com/pytorch/pytorch/pull/205182).
+
 Mooncake needs `mooncake-transfer-engine-cuda13==0.3.14` (installed by
-`scripts/install_rl_env.sh`) and a PyTorch nightly from 2026-11-10 or later
-(https://github.com/pytorch/pytorch/pull/203623; older ones can drop a
-completed read and time out). Without
+`scripts/install_rl_env.sh`). Without
 https://github.com/pytorch/pytorch/pull/204113, host memory on other NUMA nodes
 uses node 0's NICs, which can cut read bandwidth several times. On IPv6-only
 hosts set `MC_USE_IPV6=1`; Mooncake's handshake otherwise resolves peer
@@ -85,13 +88,16 @@ does not cover every element of a generator shard, or on `Partial` and uneven
    (`connect_generator`).
 2. Push: the trainer casts its shards and copies them into the staging buffer
    (`stage`), with no collectives.
-3. Pull: each generator rank issues its reads (`read`) and waits for them,
-   raising after 60s plus the time its bytes take at `min_read_bytes_per_s`. A
-   timeout leaves the reads in flight, so that generator never loads again: it
-   leaves routing (`min_healthy_generators`) or the run fails.
+3. Pull: each generator rank submits its planned reads in one
+   `read_batch_async` call. NIXL groups ranges by trainer, local memory type
+   and remote memory type. The deadline is 60s plus the time this rank's bytes
+   take at `min_read_bytes_per_s`. A timeout or cancellation can leave reads
+   in flight. Without `generator_fault_tolerance`, restart the job.
 4. Load: the generator copies its weights from the prefetch buffers, unpacking
    packed keys (`copy_prefetched_`).
 
-The controller finishes pull N before push N+1, so a single staging buffer is
-enough. A generator whose pull failed may still read it during push N+1, which
-tears only its own prefetch buffer, and it never loads that buffer.
+The controller finishes pull N before push N+1, except on a generator that
+leaves routing, so a single staging buffer is enough. A generator that left
+routing may still read it during a later push, which tears only its own
+prefetch buffer, and the router starts a generator's load only after all its
+reads succeeded.
