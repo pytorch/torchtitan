@@ -4,11 +4,10 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""A CI recipe that kills generator processes mid-run on a schedule, for generator fault tolerance."""
+"""A CI recipe that injects generator failures mid-run from a schedule, for generator fault tolerance."""
 
 import logging
 import os
-import re
 import shutil
 import signal
 from collections.abc import Callable, Iterable, Sequence
@@ -30,33 +29,25 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class GeneratorFailure:
-    """A SIGKILL of rank ``rank`` of the generator incarnation named ``generator``, in an engine step or at
-    the start of a model state dict load."""
+    """A failure of rank ``rank`` of the generator named ``generator_name``, in an engine step or at the
+    start of a model state dict load."""
 
-    generator: str
+    generator_name: str
     rank: int
     at: Literal["step", "load"]
     after_loads: int
     """Fires once this many loads finished, the first being policy version 0's."""
-    waits_for: str | None = None
-    """Fires only once this generator incarnation served turns after its first load, such as another
-    generator's restart."""
+    action: Literal["sigkill", "raise"]
+    """Kill the process, or raise inside the engine, which ends the engine loop."""
 
 
 def _markers_dir(output_dir: str) -> str:
-    """Where each failure marks that it fired and each generator incarnation that it served turns."""
+    """Where each failure marks that it fired."""
     return os.path.join(output_dir, "failure_injection")
 
 
-def _split_incarnation(generator: str) -> tuple[str, int]:
-    """The generator name and restart count of an incarnation, which ``restart_generator`` names ``<name>_r<k>``."""
-    match = re.fullmatch(r"(.+)_r(\d+)", generator)
-    return (generator, 0) if match is None else (match[1], int(match[2]))
-
-
 class GeneratorFailureInjector:
-    """Fires the failures scheduled for one rank of one generator incarnation, each once per run, and marks
-    the incarnation once its rank 0 steps after a load: a restart steps only once it rejoined routing."""
+    """Fires the failures scheduled for one rank of one generator, each once."""
 
     def __init__(
         self,
@@ -70,21 +61,15 @@ class GeneratorFailureInjector:
         self._failures = [
             (index, failure)
             for index, failure in enumerate(failures)
-            if failure.generator == generator_name and failure.rank == rank
+            if failure.generator_name == generator_name and failure.rank == rank
         ]
         self._generator_name = generator_name
         self._rank = rank
         self._markers_dir = _markers_dir(output_dir)
         os.makedirs(self._markers_dir, exist_ok=True)
         self._num_loads = 0
-        self._served = False
 
     def before_step(self) -> None:
-        if self._num_loads and not self._served and self._rank == 0:
-            self._served = True
-            open(
-                os.path.join(self._markers_dir, f"{self._generator_name}.served"), "w"
-            ).close()
         self._maybe_fail("step")
 
     def before_load(self) -> None:
@@ -97,28 +82,21 @@ class GeneratorFailureInjector:
         for index, failure in self._failures:
             if failure.at != at or self._num_loads < failure.after_loads:
                 continue
-            if failure.waits_for is not None and not os.path.exists(
-                os.path.join(self._markers_dir, f"{failure.waits_for}.served")
-            ):
-                continue
-            # An exclusive create, so a failure fires once even if its process keeps running.
-            try:
-                os.close(
-                    os.open(
-                        os.path.join(self._markers_dir, f"failure_{index}.fired"),
-                        os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                    )
-                )
-            except FileExistsError:
-                continue
+            # Marked first, since a killed process writes nothing after. A fired failure leaves this
+            # engine no later step or load, so firing twice is a bug the exclusive create raises.
+            open(os.path.join(self._markers_dir, f"failure_{index}.fired"), "x").close()
             logger.info(
-                f"Injecting failure {index}: SIGKILL of rank {self._rank} of "
+                f"Injecting failure {index}: {failure.action} on rank {self._rank} of "
                 f"{self._generator_name} at a {at} after {self._num_loads} loads"
             )
+            if failure.action == "raise":
+                raise RuntimeError(
+                    f"Injected failure {index} of {self._generator_name}"
+                )
             os.kill(os.getpid(), signal.SIGKILL)
 
 
-class FailureInjectingVLLMEngine(VLLMEngine):
+class _FailureInjectingVLLMEngine(VLLMEngine):
     """A vLLM engine that fires the generator failures its config schedules."""
 
     @dataclass(kw_only=True, slots=True)
@@ -161,8 +139,8 @@ class FailureInjectingVLLMEngine(VLLMEngine):
 
 
 class FailureInjectionController(Controller):
-    """Fails the run when a scheduled generator failure never fired, or a generator it took down never
-    served turns again while it had restarts left."""
+    """Fails the run, once training ends, if it stopped before its last step or a scheduled generator failure
+    never fired."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(Controller.Config):
@@ -177,60 +155,63 @@ class FailureInjectionController(Controller):
 
     async def run(self) -> None:
         await super().run()
-        fault_tolerance = self.config.generator_fault_tolerance
-        max_restarts = (
-            0 if fault_tolerance is None else fault_tolerance.max_restarts_per_generator
-        )
+        # A nonfinite loss ends training early, and `run` still returns.
+        num_steps = self.config.async_loop.num_training_steps
+        if self._trainer_policy_version < num_steps:
+            raise AssertionError(
+                f"Training stopped after step {self._trainer_policy_version} of {num_steps}"
+            )
         markers_dir = _markers_dir(self.config.dump_folder)
         failures = self.config.generator.engine.failures
-        missing = []
-        for index, failure in enumerate(failures):
-            if not os.path.exists(os.path.join(markers_dir, f"failure_{index}.fired")):
-                missing.append(f"failure {index} on {failure.generator} never fired")
-            name, restarts = _split_incarnation(failure.generator)
-            restart = f"{name}_r{restarts + 1}"
-            if restarts < max_restarts and not os.path.exists(
-                os.path.join(markers_dir, f"{restart}.served")
-            ):
-                missing.append(f"{restart} never served turns")
+        missing = [
+            f"failure {index} on {failure.generator_name} never fired"
+            for index, failure in enumerate(failures)
+            if not os.path.exists(os.path.join(markers_dir, f"failure_{index}.fired"))
+        ]
         if missing:
             raise AssertionError(
                 f"Injected generator failures did not run as scheduled: {', '.join(missing)}"
             )
-        logger.info(
-            f"All {len(failures)} injected generator failures fired, and each generator they took down "
-            "served turns again while it had restarts left"
-        )
+        logger.info(f"All {len(failures)} scheduled generator failures fired")
 
 
 def rl_grpo_generator_fault_tolerance() -> FailureInjectionController.Config:
-    """Three TP=2 generators, two of them required, of which two lose a process and restart in place."""
+    """Three TP=2 generators, one of them required, that lose a TP peer's engine loop and a TP peer's
+    process, the failures only GPUs show."""
     config = derive(
         rl_grpo_fsdp2_gen_tp2_no_compile(), FailureInjectionController.Config
     )
     config.generator.engine = derive(
         config.generator.engine,
-        FailureInjectingVLLMEngine.Config,
+        _FailureInjectingVLLMEngine.Config,
         failures=(
-            # Mid-rollout, once policy version 1 has loaded.
-            GeneratorFailure(generator="generator_0", rank=1, at="step", after_loads=2),
-            # Mid-pull, once generator 0's restart serves turns.
+            # Mid-rollout once policy version 1 loaded. Rank 0 then waits in the step's TP all-reduce,
+            # which has no timeout, until the stop ends it.
             GeneratorFailure(
-                generator="generator_1",
+                generator_name="generator_0",
+                rank=1,
+                at="step",
+                after_loads=2,
+                action="raise",
+            ),
+            # Mid-pull, at the start of policy version 2's load.
+            GeneratorFailure(
+                generator_name="generator_1",
                 rank=1,
                 at="load",
-                after_loads=1,
-                waits_for="generator_0_r1",
+                after_loads=2,
+                action="sigkill",
             ),
         ),
     )
     config.generator_fault_tolerance = GeneratorFaultTolerance.Config(
-        min_healthy_generators=2, max_restarts_per_generator=1
+        min_healthy_generators=1
     )
-    # Steps take under 1s and a restart rejoins within about 100s of its kill. The second kill waits for the
-    # first restart, so 250 steps leave both restarts time to serve.
-    config.async_loop.num_training_steps = 250
+    # Long enough for the owner to absorb Monarch's report of the killed process while the run trains. In our runs a
+    # report, when one came, arrived 25s to 29s after the kill, and the last step ran 35s to 39s after the kill.
+    config.async_loop.num_training_steps = 50
     # Skip validation and save only after the last step, so the steps keep that pace.
     config.async_loop.validation = ValidationConfig(steps=0)
+    assert config.trainer.checkpointer is not None
     config.trainer.checkpointer.interval = config.async_loop.num_training_steps
     return config

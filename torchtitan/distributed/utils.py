@@ -8,11 +8,8 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import math
 import os
-import warnings
-from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
@@ -28,7 +25,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
 
 from torchtitan.config import CommConfig, DebugConfig
-from torchtitan.distributed.parallelism_context import DistributedTopology, MeshAxisName
+from torchtitan.distributed.parallelism_context import DistributedTopology
 from torchtitan.tools.utils import device_module, device_type, get_local_device
 
 logger = logging.getLogger(__name__)
@@ -122,8 +119,8 @@ def dist_sum(
     )
 
 
-def dist_mean(x: torch.Tensor, mesh: DeviceMesh) -> float:
-    """Average a scalar over the mesh.
+def dist_mean_tensor(x: torch.Tensor, mesh: DeviceMesh) -> torch.Tensor:
+    """Average a scalar over the mesh and keep the result on its device.
 
     Divides by the number of values the all-reduce summed, not by the mesh size.
     A fake process group's all-reduce changes nothing, so this returns the local
@@ -134,8 +131,19 @@ def dist_mean(x: torch.Tensor, mesh: DeviceMesh) -> float:
         reduceOp=c10d.ReduceOp.SUM.name,
         mesh=mesh,
         extra_pg=None,
-    ).tolist()
+    )
     return total / count
+
+
+def dist_max_tensor(
+    x: torch.Tensor,
+    mesh: DeviceMesh | None = None,
+    extra_pg: dist.ProcessGroup | None = None,
+) -> torch.Tensor:
+    """Max a tensor across process groups and keep the result on its device."""
+    return _dist_reduce_tensor(
+        x, reduceOp=c10d.ReduceOp.MAX.name, mesh=mesh, extra_pg=extra_pg
+    )
 
 
 def dist_sum_tensor(
@@ -366,6 +374,8 @@ def _init_real_pp_fake_spmd(
     logical_world_size: int,
     pp_degree: int,
     timeout: timedelta,
+    *,
+    backend: str,
 ) -> DistributedTopology:
     """Initialize real PP communication inside a fake logical SPMD world."""
     physical_world_size = _env_int("WORLD_SIZE")
@@ -413,7 +423,7 @@ def _init_real_pp_fake_spmd(
         group_size=physical_world_size,
         group_rank=physical_rank,
         global_ranks_in_group=logical_pp_ranks,
-        backend="nccl",
+        backend=backend,
         store=store,
         group_name=group_name,
         timeout=timeout,
@@ -434,8 +444,9 @@ def _init_real_pp_fake_spmd(
 
 
 def _warn_overwrite_env(name: str, value: str) -> None:
-    if name in os.environ:
-        logger.warning("%s=%s will be overridden to %s.", name, os.environ[name], value)
+    old = os.environ.get(name)
+    if old is not None and old != value:
+        logger.warning("%s=%s will be overridden to %s.", name, old, value)
     os.environ[name] = value
 
 
@@ -464,91 +475,6 @@ def configure_nccl_for_ulysses(
 
     _warn_overwrite_env("NCCL_GRAPH_REGISTER", "0")
     logger.info("Using NCCL_GRAPH_REGISTER=0 for Ulysses on NCCL before 2.32.3.")
-
-
-def build_alternative_fsdp_mesh(
-    storage_mesh: DeviceMesh,
-    *,
-    max_ctas: int,
-) -> DeviceMesh:
-    """Build a storage-shaped mesh with NCCL CTA-capped FSDP shard groups.
-
-    The ``dp_shard`` and ``edp_shard`` axes get resource-independent child
-    communicators. Other axis groups, rank order, and mesh shape stay unchanged.
-    Call collectively and reuse the result across buckets: each call creates
-    new communicators rather than looking them up in a persistent cache.
-
-    Requires NCCL on the FSDP shard axes; other backends raise ``ValueError``.
-    The fake backend preserves its groups, with a warning unless a group has one
-    rank. A mesh without FSDP shard axes is returned unchanged with a warning
-    that the cap is not applied.
-    """
-    mesh_axis_names = storage_mesh.mesh_dim_names
-    if mesh_axis_names is None:
-        raise ValueError("Redistribution storage mesh must have named axes")
-    fsdp_shard_axes = {
-        MeshAxisName.DP_SHARD.value,
-        MeshAxisName.EDP_SHARD.value,
-    }
-    if fsdp_shard_axes.isdisjoint(mesh_axis_names):
-        warnings.warn(
-            "The storage mesh has no FSDP shard axes; max_ctas will not be applied",
-            stacklevel=2,
-        )
-        return storage_mesh
-
-    groups = []
-    replaced_group = False
-    for axis_name in mesh_axis_names:
-        parent_group = storage_mesh.get_group(axis_name)
-        if axis_name not in fsdp_shard_axes:
-            groups.append(parent_group)
-            continue
-
-        backend = dist.get_backend(parent_group)
-        if backend == "fake":
-            # A one-rank group, such as a size-1 dp_shard or edp_shard, has
-            # nothing to cap.
-            if storage_mesh[axis_name].size() != 1:
-                warnings.warn(
-                    "Redistribution max_ctas is not modeled by the fake process "
-                    "group; using the storage-mesh process group",
-                    stacklevel=2,
-                )
-            groups.append(parent_group)
-            continue
-        if backend != dist.Backend.NCCL:
-            raise ValueError(
-                "Redistribution max_ctas requires an NCCL process group, "
-                f"got {backend!r} for mesh axis {axis_name!r}"
-            )
-
-        options = dist.ProcessGroupNCCL.Options()
-        options.config.max_ctas = max_ctas
-        # Keep redistribution channels independent from the FSDP parent.
-        options.config.split_share = 0  # pyrefly: ignore [missing-attribute]
-        num_ranks = dist.get_world_size(parent_group)
-        child_group = dist.split_group(
-            parent_pg=parent_group,
-            split_ranks=[list(range(num_ranks))],
-            pg_options=options,
-            group_desc=f"optimizer_redistribution_{axis_name}",
-            backend="nccl",
-        )
-        assert isinstance(child_group, dist.ProcessGroup)
-        groups.append(child_group)
-        replaced_group = True
-
-    return (
-        DeviceMesh.from_group(
-            groups,
-            storage_mesh.device_type,
-            mesh=storage_mesh.mesh,
-            mesh_dim_names=mesh_axis_names,
-        )
-        if replaced_group
-        else storage_mesh
-    )
 
 
 def init_distributed(
@@ -593,10 +519,15 @@ def init_distributed(
     if comm_config.backend in {"fake", "real_pp_fake_spmd"}:
         logical_world_size = _env_int("NGPU")
         if comm_config.backend == "real_pp_fake_spmd":
+            if backend is None:
+                raise ValueError(
+                    f"No default communication backend for device type {device_type!r}"
+                )
             return _init_real_pp_fake_spmd(
                 logical_world_size,
                 pipeline_parallel_degree,
                 timedelta(seconds=comm_config.init_timeout_seconds),
+                backend=backend,
             )
         rank = _fake_logical_rank(logical_world_size, pipeline_parallel_degree)
         if not 0 <= rank < logical_world_size:
@@ -626,7 +557,12 @@ def init_distributed(
     # to get flight recorder dumps. See https://github.com/pytorch/pytorch/issues/121055
     # This could be done only when flight recorder is enabled, but its nice to be consistent to avoid subtle
     # behavior differences
-    _warn_overwrite_env(ASYNC_ERROR_HANDLING, SKIP_CLEANUP)
+    # torchrun sets TORCH_NCCL_ASYNC_ERROR_HANDLING=1 when it is unset, so "1"
+    # from any source is treated as that default and overridden silently.
+    if os.environ.get(ASYNC_ERROR_HANDLING) == "1":
+        os.environ[ASYNC_ERROR_HANDLING] = SKIP_CLEANUP
+    else:
+        _warn_overwrite_env(ASYNC_ERROR_HANDLING, SKIP_CLEANUP)
 
     # enable torch nccl flight recorder in the mode that would dump files if timeout is detected
     _warn_overwrite_env(TRACE_BUFFER_SIZE, str(comm_config.trace_buf_size))
@@ -676,104 +612,3 @@ def set_pg_timeouts(
     ] + [None]
     for group in groups:
         torch.distributed.set_timeout(timeout, group)
-
-
-@torch.no_grad()
-def clip_grad_norm_(
-    parameters: torch.Tensor | Iterable[torch.Tensor],
-    max_norm: float,
-    norm_type: float = 2.0,
-    error_if_nonfinite: bool = False,
-    foreach: bool | None = None,
-    pp_mesh: DeviceMesh | None = None,
-) -> torch.Tensor:
-    """
-    Clip the gradient norm of an iterable of parameters.
-
-    Gradient norm clipping requires computing the gradient norm over the entire model.
-    `torch.nn.utils.clip_grad_norm_` only computes gradient norm along DP/FSDP/TP dimensions.
-    We need to manually reduce the gradient norm across PP stages.
-    See https://github.com/pytorch/torchtitan/issues/596 for details.
-
-    Gradients are not always on the same DTensor mesh. For example:
-    - With EP, routed experts use the sparse mesh while all other parameters
-      use the dense mesh.
-    - With CP, the decoder is FSDP-sharded over dp_shard and cp. The vision
-      encoder is much smaller, so we deliberately do not apply CP to it and
-      shard it over dp_shard only. The two therefore use different meshes.
-    We compute the norm for each mesh separately, then combine them into
-    one total norm.
-
-    Args:
-        parameters: an iterable of Tensors or a single Tensor that will have gradients normalized
-        max_norm (float): max norm of the gradients
-        norm_type (float): type of the used p-norm. Can be ``'inf'`` for
-            infinity norm.
-        error_if_nonfinite (bool): if True, an error is thrown if the total
-            norm of the gradients from :attr:`parameters` is ``nan``,
-            ``inf``, or ``-inf``. Default: False (will switch to True in the future)
-        foreach (bool): use the faster foreach-based implementation.
-            If ``None``, use the foreach implementation for CUDA and CPU native tensors and silently
-            fall back to the slow implementation for other device types.
-            Default: ``None``
-        pp_mesh: Pipeline Parallel device mesh. If not None, will reduce gradient norm across PP stages.
-
-    Returns:
-        Total norm of the parameter gradients (viewed as a single vector).
-
-    """
-    if isinstance(parameters, torch.Tensor):
-        parameters = [parameters]
-
-    # get_total_norm stacks per-parameter norms, so all gradients passed to it
-    # must be on the same mesh. Meshes can differ even over the same devices:
-    # FSDP over dp_shard and cp gives a (dp_shard_cp, tp) mesh, while FSDP
-    # over dp_shard alone keeps (dp_shard, cp, tp). So group gradients by mesh.
-    params_by_mesh: dict[DeviceMesh | None, list[torch.Tensor]] = defaultdict(list)
-    for p in parameters:
-        if p.grad is not None:
-            mesh = p.grad.device_mesh if isinstance(p.grad, DTensor) else None
-            params_by_mesh[mesh].append(p)
-
-    norms = []
-    # An empty list yields tensor(0.), e.g. on a PP rank without gradients.
-    for params in params_by_mesh.values() or [[]]:
-        norm = torch.nn.utils.get_total_norm(
-            [p.grad for p in params if p.grad is not None],
-            norm_type,
-            error_if_nonfinite,
-            foreach,
-        )
-        # If norm is a DTensor, the placements must be
-        # `torch.distributed._tensor.ops.math_ops._NormPartial`. We can simply
-        # reduce the DTensor to get the norm in this tensor's process group
-        # and then convert it to a local tensor.
-        # NOTE: It has two purposes:
-        #       1. to make sure the total norm is computed correctly when PP
-        #          is used (see below)
-        #       2. to return a reduced total_norm tensor whose .item() would
-        #          return the correct value
-        if isinstance(norm, DTensor):
-            # Will reach here if any non-PP parallelism is used.
-            # If only using PP, norm will be a local tensor.
-            norm = norm.full_tensor()
-        norms.append(norm)
-
-    if len(norms) == 1:
-        total_norm = norms[0]
-    elif math.isinf(norm_type):
-        total_norm = torch.stack(norms).amax()
-    else:
-        total_norm = sum(norm**norm_type for norm in norms) ** (1.0 / norm_type)
-
-    if pp_mesh is not None:
-        if math.isinf(norm_type):
-            dist.all_reduce(total_norm, op=dist.ReduceOp.MAX, group=pp_mesh.get_group())
-        else:
-            total_norm **= norm_type
-            dist.all_reduce(total_norm, op=dist.ReduceOp.SUM, group=pp_mesh.get_group())
-            total_norm **= 1.0 / norm_type
-
-    for params in params_by_mesh.values():
-        torch.nn.utils.clip_grads_with_norm_(params, max_norm, total_norm, foreach)
-    return total_norm

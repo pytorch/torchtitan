@@ -1,6 +1,6 @@
 ---
 name: local-compile-perf
-description: Make a torchtitan model train faster with `local_compile` regions and compile-friendly rewrites: measure, find the slow glue, rewrite it, verify. Use when asked to speed up a model, layer or op with torch.compile, or to review such a change.
+description: "Make a torchtitan model train faster with `local_compile` regions and compile-friendly rewrites: measure, find the slow glue, rewrite it, verify. Use when asked to speed up a model, layer or op with torch.compile, or to review such a change."
 ---
 
 # Speeding up a model with local compile
@@ -14,7 +14,7 @@ Terms:
 - **Per-layer (block) compile:** `torch.compile` on each transformer block. Used here as a baseline, not a deliverable.
 - **Graph budget:** compiled graphs per region; `recompile_limit` is 8 by default and `fullgraph` turns overflow into an error.
 - **Gate:** an if-branch that picks the rewritten form only when compiling.
-- **fp32 matmul precision:** e.g. BF16x9, fp32 matmuls emulated on bf16 tensor cores (`torch.backends.cuda.matmul.fp32_precision`). Trainers differ across trees; match what this tree's trainer sets.
+- **fp32 matmul precision:** e.g. BF16x9, fp32 matmuls emulated on bf16 tensor cores (`torch.backends.cuda.matmul.fp32_precision`). Match what the trainer sets.
 - **SAC:** selective activation checkpointing. **GraphTrainer:** torchtitan's whole-step tracer (make_fx + Inductor).
 
 ## Mental model
@@ -60,15 +60,15 @@ Example: DSv4 q norm + RoPE went from 1497 µs eager to 1044 µs in one region, 
 Before investing in an idea: negative-results.md. If compile itself fails: compile-limits.md.
 ```
 
-0. **Plan.** Set a time budget and a stop rule: stop when the remaining gap to ideal is under ~1% of the layer, or the next candidate's estimated gain is below that. Keep a devlog: one file per effort, a timestamped entry appended right after each measurement, decision and dead end (not in batches). Check how this tree declares regions (harness.md: where regions live) and what fused kernels already exist under `torchtitan_recipes/overrides/` (e.g. `fused_mla`); benchmark them as alternatives.
+0. **Plan.** Set a time budget and a stop rule: stop when the remaining gap to ideal is under ~1% of the layer, or the next candidate's estimated gain is below that. Keep a devlog: one file per effort, a timestamped entry appended right after each measurement, decision and dead end (not in batches). Check which regions the model already enables (harness.md: where regions live) and what fused kernels already exist under `torchtitan_recipes/overrides/` (e.g. `fused_mla`); benchmark them as alternatives.
 1. **Baselines** (harness.md):
    - 2 layers at real dims, covering each block type; packed tokens per rank from small to large (e.g. 2k, 4k, 16k, 32k+). Torchtitan has no batch dim, so long rows are normal.
    - fwd+bwd, with the recipe's activation checkpointing mode (none, full, selective).
    - three trees: eager, upstream regions (what the model's `local_compile.regions` enables on main today), per-layer compile. Rewrites plus regions beat per-layer compile by 18-29% on Kimi K3, so it's a baseline, not a ceiling.
-   - fp32 matmul precision matching this tree's trainer.
+   - fp32 matmul precision matching the trainer.
    - check that the expected attention backend actually loaded (kernel names in the profile) and pin optional deps (requirements.txt); a missing FA4 or a stale attn-gym silently falls back to a slow path (deceiving-quirks.md).
    - record wall and kernel time, peak memory, kernel count; check attention against its FLOP floor. When attention is the largest item and far from its floor, it's a backend choice (flex, varlen, FA4, cuDNN): report it with the floor rather than trying a region.
-   - per-layer compile caveats: attention inlined into an outer compile loses its own region options (flex attention got 25% slower), so compare glue only; on an older tree, `torch.compile` on a SAC `CheckpointWrapper` silently ran eager kernels (not reproduced on current main; check the profile).
+   - per-layer compile caveats: attention inlined into an outer compile loses its own region options (flex attention got 25% slower), so compare glue only.
 2. **Ideal times and best known kernels** per glue op; build a measured / ideal / best-known table. The best known kernel for the same op (the tree's overrides, quack, Liger, Megatron, Transformer Engine, FA4) is a reachable target, and diffing its profile against yours kernel by kernel shows where the gap is. DSv3: FusedMLA proved 1.24 ms was reachable in `mla_qk`; the diff found RoPE's complex mul (0.42 ms).
 3. **Profile and diff** eager vs regions vs per-layer compile by kernel; look up each symptom in symptoms.md.
 4. **Rank** by (measured − ideal) × share of the layer. Items under ~1% are usually not worth a PR unless they fix correctness or remove a host sync.
@@ -81,7 +81,7 @@ Before investing in an idea: negative-results.md. If compile itself fails: compi
    autograd.Function with a hand-written backward
    ```
    Fixes interact: before rejecting a rewrite or an option, try it with the others. DSv3 `mla_qk`: real-arithmetic RoPE alone was slower (46.95 ms), the cat option alone neutral (46.37), both together 46.34 -> 45.85 ms.
-6. **Graph budget, early:** count all shapes and call sites plus a `no_grad` pass. Levers: `mark_static`, a dynamic token dim marked in eager, fewer signatures per region, `triton.mix_order_reduction_non_strict_mode`, raising the limit (we used 16 in several models; how depends on the tree, see measurement.md). Details in measurement.md.
+6. **Graph budget, early:** count all shapes and call sites plus a `no_grad` pass. Levers: `mark_static`, a dynamic token dim marked in eager, fewer signatures per region, `triton.mix_order_reduction_non_strict_mode`, raising the region's `recompile_limit` (we used 16 in several models). Details in measurement.md.
 7. **Screen in one process, confirm with 3 fresh processes** on a quiet GPU. Every comparison reports two rows: normal launch and CUDA-graph replay of the whole fwd+bwd (harness.md). A win that disappears under graphs was host time.
 8. **Correctness and side effects:** measurement.md (correctness) and gating-and-options.md (numerics, AC, parallelism); check deceiving-quirks.md.
 9. **Commit each validated change locally** before the next. Enable new regions in the target model's config or recipe, not a shared default list. A region enabled in a model config also reaches every config that subclasses it (DSv3 -> Kimi K2.7): check subclasses or enable per recipe. List which recipes reach the change.

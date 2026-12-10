@@ -29,7 +29,7 @@ from torchtitan.models.common import (  # noqa: F401
     Softmax,
     VocabParallelEmbedding,
 )
-from torchtitan.models.common.attention import FlexInnerAttention
+from torchtitan.models.common.attention import DeterministicVarlenInnerAttention
 from torchtitan.models.common.attention.gdn import GDN, GDNKernel, InnerGDN
 from torchtitan.models.common.config_utils import (
     fused_gate_up_param_init,
@@ -315,7 +315,7 @@ def make_qwen35_vision_encoder_config(
                     sharding_config=vision_colwise_sharding_config(input_tp=spmd.R),
                 ),
                 proj=_vision_row_parallel_linear(dim, dim),
-                inner_attention=FlexInnerAttention.Config(
+                inner_attention=DeterministicVarlenInnerAttention.Config(
                     sharding_config=vision_inner_attention_sharding_config()
                 ),
                 sharding_config=vision_attention_sharding_config(positions_dp=spmd.V),

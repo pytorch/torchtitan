@@ -35,6 +35,7 @@ from torchtitan.distributed.flex_shard import (
     Owned,
 )
 from torchtitan.distributed.parallelism_context import MeshAxisName
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.models.common.attention.kda import KDA
 from torchtitan.models.common.config_utils import decoder_vocab_size
 from torchtitan.models.common.dist_moe import DistMoeRuntime
@@ -53,17 +54,18 @@ from torchtitan.trainer import Trainer
 from torchtitan_recipes.dist_moe import require_dist_moe
 
 
-def _on_dp_axes(placement) -> ComputeLayout:
-    """A BF16 compute layout with ``placement`` on FSDP's storage axis.
+def _on_dense_axes(placement, parallelism: ParallelismConfig) -> ComputeLayout:
+    """A BF16 compute layout with ``placement`` on every dense storage axis.
 
     FSDP flattens dp_shard and cp into one storage axis under CP, so both
-    names map to the same placement.
+    names map to the same placement. tp is declared only when TP is enabled.
     """
+    axes = (
+        MeshAxisName.DP_SHARD.value,
+        f"{MeshAxisName.DP_SHARD.value}_{MeshAxisName.CP.value}",
+    ) + ((MeshAxisName.TP.value,) if parallelism.tensor_parallel_degree > 1 else ())
     return ComputeLayout(
-        shardings_by_mesh_axis={
-            MeshAxisName.DP_SHARD.value: placement,
-            f"{MeshAxisName.DP_SHARD.value}_{MeshAxisName.CP.value}": placement,
-        },
+        shardings_by_mesh_axis={axis: placement for axis in axes},
         compute_dtype=torch.bfloat16,
     )
 
@@ -73,7 +75,8 @@ def _per_expert_compute_layout(parallelism: ParallelismConfig) -> ComputeLayout:
     if ep_size <= 0:
         raise ValueError("expert_parallel_degree must be positive")
     if ep_size == 1:
-        return _on_dp_axes(Shard(0))
+        # MoE validation requires EP >= TP, so ep == 1 implies tp == 1.
+        return _on_dense_axes(Shard(0), parallelism)
 
     # Preserve exact EP-first DTensor ownership. If an EP-local expert count is
     # smaller than the edp_shard size, add balanced rank assignment only after
@@ -120,11 +123,11 @@ def dist_muon_optimizer(
         for layer in model_config.layers
         if isinstance(layer.attention, KDA.Config)
     )
-    owned = _on_dp_axes(Owned())
+    owned = _on_dense_axes(Owned(), parallelism)
 
     def blocks_of(*num_rows: int) -> ComputeLayout:
         """A repeating BlockShard pattern with one Muon matrix per entry."""
-        return _on_dp_axes(BlockShard(dim=0, block_sizes=num_rows))
+        return _on_dense_axes(BlockShard(dim=0, block_sizes=num_rows), parallelism)
 
     # MLA fuses several projections into one parameter; Kimi runs Newton-Schulz
     # per logical projection, so each fused block is split (see #4692).
@@ -157,7 +160,10 @@ def dist_muon_optimizer(
         "output_gate": per_kda_head,
         "output_proj": owned,
     }
-    feed_forward_shardings = {"w13": _on_dp_axes(Shard(0)), "w2": owned}
+    feed_forward_shardings = {
+        "w13": _on_dense_axes(Shard(0), parallelism),
+        "w2": owned,
+    }
     per_expert = _per_expert_compute_layout(parallelism)
     # Suffixes under each MoE layer's feed_forward, in DistMuon bucket order.
     moe_shardings = {
@@ -278,7 +284,7 @@ def kimi_k3_dist_moe_mxfp8_gb200_512() -> Trainer.Config:
         pipeline_parallel_schedule="Interleaved1F1B",
         num_pp_microbatches=64,
         pipeline_parallel_max_outstanding_sends=8,
-        fsdp_reshard_after_forward="never",
+        storage_sharding=FullyShardConfig(reshard_after_forward="never"),
     )
     model = build_model_config(
         "Kimi-K3", seq_len=4096, attn_backend="varlen", parallelism=parallelism

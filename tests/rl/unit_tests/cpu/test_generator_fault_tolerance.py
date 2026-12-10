@@ -9,104 +9,190 @@ from types import SimpleNamespace
 
 import pytest
 
-from torchtitan.rl.actors.system import GeneratorIncarnation, ServiceHandle
+from torchtitan.rl.controller import generator_fault_tolerance
 from torchtitan.rl.controller.generator_fault_tolerance import GeneratorFaultTolerance
+from torchtitan.rl.routing.inter_generator import GeneratorHealth
+
+_ERRORS = {index: RuntimeError(f"generator {index} failed") for index in range(3)}
+
+
+def _failures(*indices: int) -> list[GeneratorHealth]:
+    """The router's scan of three generators, of which those at `indices` failed."""
+    return [
+        GeneratorHealth(
+            index=index, failure=_ERRORS[index] if index in indices else None
+        )
+        for index in range(3)
+    ]
 
 
 def _fault_tolerance(
-    max_restarts_per_generator: int,
-    calls: list[tuple[str, GeneratorIncarnation]],
     *,
-    stop_fails_for: GeneratorIncarnation | None = None,
+    min_healthy_generators: int,
+    stop_generator=None,
+    turn_waits: bool | tuple[bool, ...] = False,
 ) -> GeneratorFaultTolerance:
-    """Fault tolerance whose actor system and router record each call in `calls`, where every
-    generator's first restart fails to spawn."""
+    """Fault tolerance whose reservation queries return `turn_waits` in order and then the last one again."""
+    answers = list(turn_waits) if isinstance(turn_waits, tuple) else [turn_waits]
 
-    async def stop_generator(generator: GeneratorIncarnation) -> None:
-        calls.append(("stop", generator))
-        if generator == stop_fails_for:
-            raise RuntimeError("stop failed")
+    async def has_reservations(index: int) -> bool:
+        return answers.pop(0) if len(answers) > 1 else answers[0]
 
-    async def restart_generator(generator: GeneratorIncarnation) -> ServiceHandle:
-        calls.append(("restart", generator))
-        if generator.incarnation == 1:
-            raise RuntimeError("spawn failed")
-        return ServiceHandle(all_ranks=None, rank0=None)
-
-    async def join_generator(
-        generator: GeneratorIncarnation, handle: ServiceHandle
-    ) -> None:
-        calls.append(("join", generator))
-
-    return GeneratorFaultTolerance(
-        GeneratorFaultTolerance.Config(
-            min_healthy_generators=1,
-            max_restarts_per_generator=max_restarts_per_generator,
-        ),
+    return GeneratorFaultTolerance.Config(
+        min_healthy_generators=min_healthy_generators
+    ).build(
         generator_router=SimpleNamespace(
-            join_generator=SimpleNamespace(call_one=join_generator)
+            has_reservations=SimpleNamespace(call_one=has_reservations),
         ),
-        actor_system=SimpleNamespace(
-            stop_generator=stop_generator, restart_generator=restart_generator
-        ),
+        actor_system=SimpleNamespace(stop_generator=stop_generator),
     )
+
+
+async def _handle_scans(
+    fault_tolerance: GeneratorFaultTolerance, *scans: list[GeneratorHealth]
+) -> None:
+    """Hand `scans` to `fault_tolerance` in order with one event loop step between them, then close it, as the
+    controller's generator loop does."""
+    try:
+        for health in scans:
+            await asyncio.sleep(0)
+            fault_tolerance.handle_scan(health)
+    finally:
+        await fault_tolerance.close()
+
+
+def test_a_failed_stop_returns_once_the_reservations_clear_inside_the_grace(
+    monkeypatch,
+) -> None:
+    """A failed stop queries the reservations until the third query finds none, then returns inside its grace."""
+    monkeypatch.setattr(generator_fault_tolerance, "GENERATOR_POLL_INTERVAL_S", 0)
+    # Far past the test's own 5s bound, so only the queries can end the stop.
+    monkeypatch.setattr(generator_fault_tolerance, "_TURN_GRACE_S", 3600.0)
+    queries: list[int] = []
+
+    async def has_reservations(index: int) -> bool:
+        queries.append(index)
+        return len(queries) < 3
+
+    async def stop_generator(index: int) -> None:
+        raise RuntimeError("stop failed")
+
+    fault_tolerance = GeneratorFaultTolerance.Config(min_healthy_generators=2).build(
+        generator_router=SimpleNamespace(
+            has_reservations=SimpleNamespace(call_one=has_reservations)
+        ),
+        actor_system=SimpleNamespace(stop_generator=stop_generator),
+    )
+
+    asyncio.run(asyncio.wait_for(fault_tolerance._stop_generator(1), timeout=5))
+
+    assert queries == [1, 1, 1]
 
 
 @pytest.mark.parametrize(
-    ("max_restarts_per_generator", "failed", "expected"),
+    "min_healthy_generators, failed, match",
     [
-        (0, GeneratorIncarnation(1, 0), [("stop", GeneratorIncarnation(1, 0))]),
-        (
-            1,
-            GeneratorIncarnation(1, 0),
-            [
-                ("stop", GeneratorIncarnation(1, 0)),
-                ("restart", GeneratorIncarnation(1, 1)),
-                ("stop", GeneratorIncarnation(1, 1)),
-            ],
-        ),
+        (2, (1,), None),
         (
             2,
-            GeneratorIncarnation(1, 0),
-            [
-                ("stop", GeneratorIncarnation(1, 0)),
-                ("restart", GeneratorIncarnation(1, 1)),
-                ("stop", GeneratorIncarnation(1, 1)),
-                ("restart", GeneratorIncarnation(1, 2)),
-                ("join", GeneratorIncarnation(1, 2)),
-            ],
+            (2, 0),
+            r"Generators \[0, 2\] are unhealthy, leaving 1 of 3 healthy where 2 are required",
         ),
-        (2, GeneratorIncarnation(1, 2), [("stop", GeneratorIncarnation(1, 2))]),
+    ],
+    ids=["above_minimum", "below_minimum"],
+)
+def test_a_scan_below_the_minimum_raises_naming_every_failed_generator(
+    min_healthy_generators, failed, match
+):
+    """The error names every unhealthy generator and chains from the lowest failure."""
+    fault_tolerance = _fault_tolerance(min_healthy_generators=min_healthy_generators)
+
+    if match is None:
+        asyncio.run(_handle_scans(fault_tolerance, _failures(*failed)))
+        return
+    with pytest.raises(RuntimeError, match=match) as excinfo:
+        asyncio.run(_handle_scans(fault_tolerance, _failures(*failed)))
+    assert excinfo.value.__cause__ is _ERRORS[min(failed)]
+
+
+@pytest.mark.parametrize(
+    "stop_error, turn_waits, turn_grace_s",
+    [
+        (None, False, 0),
+        (TimeoutError("stop timed out"), True, 0),
+        (TimeoutError("stop timed out"), False, 0),
+        (RuntimeError("stop failed"), True, 0),
+        (RuntimeError("stop failed"), False, 0),
+        (RuntimeError("stop failed"), (True, False), 5),
     ],
     ids=[
-        "no_restarts",
-        "only_restart_fails",
-        "second_restart_joins",
-        "restarts_used_up",
+        "stops",
+        "timed_out_with_a_turn_waiting",
+        "timed_out_with_no_turn_waiting",
+        "failed_with_a_turn_waiting",
+        "failed_with_no_turn_waiting",
+        "failed_while_a_finished_turn_releases",
     ],
 )
-def test_a_failed_generator_restarts_until_one_joins_or_none_are_left(
-    max_restarts_per_generator, failed, expected
+def test_scans_stop_each_failed_generator_once_and_end_on_a_failed_stop_a_turn_waits_on(
+    stop_error, turn_waits, turn_grace_s, monkeypatch
 ):
-    """A restart that fails to spawn is stopped and counts as one of the generator's restarts."""
-    calls: list[tuple[str, GeneratorIncarnation]] = []
-    fault_tolerance = _fault_tolerance(max_restarts_per_generator, calls)
+    """One stop per failure until too few remain, and a failed stop ends the run only if a turn outlasts the grace."""
+    monkeypatch.setattr(generator_fault_tolerance, "GENERATOR_POLL_INTERVAL_S", 0)
+    monkeypatch.setattr(generator_fault_tolerance, "_TURN_GRACE_S", turn_grace_s)
+    stops: list[int] = []
 
-    asyncio.run(fault_tolerance._stop_and_restart(failed))
+    async def stop_generator(index: int) -> None:
+        stops.append(index)
+        if stop_error is not None:
+            raise stop_error
 
-    assert calls == expected
-
-
-def test_a_failed_restart_that_cannot_be_stopped_still_counts():
-    """A restart whose processes never came up can fail to stop, and the next restart still runs."""
-    calls: list[tuple[str, GeneratorIncarnation]] = []
     fault_tolerance = _fault_tolerance(
-        2, calls, stop_fails_for=GeneratorIncarnation(1, 1)
+        min_healthy_generators=1, stop_generator=stop_generator, turn_waits=turn_waits
+    )
+    scans = (
+        _failures(),
+        _failures(1),
+        _failures(1),
+        _failures(1, 2),
+        _failures(1, 2),
+        _failures(0, 1, 2),
     )
 
-    asyncio.run(fault_tolerance._stop_and_restart(GeneratorIncarnation(1, 0)))
+    ends_at_the_stop = stop_error is not None and turn_waits is True
+    match = (
+        "Stopping generator 1 failed while a turn still waits on it"
+        if ends_at_the_stop
+        else r"Generators \[0, 1, 2\] are unhealthy"
+    )
+    with pytest.raises(RuntimeError, match=match) as excinfo:
+        asyncio.run(asyncio.wait_for(_handle_scans(fault_tolerance, *scans), timeout=5))
 
-    assert calls[-2:] == [
-        ("restart", GeneratorIncarnation(1, 2)),
-        ("join", GeneratorIncarnation(1, 2)),
-    ]
+    assert stops == ([1] if ends_at_the_stop else [1, 2])
+    if ends_at_the_stop:
+        assert excinfo.value.__cause__ is stop_error
+
+
+def test_close_cancels_the_stops_in_flight_when_too_few_generators_remain():
+    """Generator 1's stop never returns, so closing after the scan below the minimum ends it."""
+    stop_cancelled = False
+
+    async def stop_generator(index: int) -> None:
+        nonlocal stop_cancelled
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            stop_cancelled = True
+            raise
+
+    fault_tolerance = _fault_tolerance(
+        min_healthy_generators=2, stop_generator=stop_generator
+    )
+
+    with pytest.raises(RuntimeError, match=r"Generators \[0, 1\]"):
+        asyncio.run(
+            asyncio.wait_for(
+                _handle_scans(fault_tolerance, _failures(1), _failures(0, 1)), timeout=5
+            )
+        )
+    assert stop_cancelled
