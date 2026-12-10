@@ -167,10 +167,15 @@ def _compute_2d_positions(grids: list[list[int]], device: torch.device) -> torch
     return positions_TC
 
 
-def _build_spatial_merge_index(
+@spmd.local_map(
+    in_types=(_PATCH_MERGER_SPMD_TYPE,),
+    out_types=_PATCH_MERGER_SPMD_TYPE,
+)
+def _merge_single_frame_patches(
+    hidden_TD: torch.Tensor,
+    *,
     grids: list[list[int]],
     merge_kernel_size: tuple[int, int],
-    device: torch.device,
 ) -> torch.Tensor:
     kh, kw = merge_kernel_size
     templates: dict[tuple[int, int], torch.Tensor] = {}
@@ -186,25 +191,10 @@ def _build_spatial_merge_index(
             )
         indices.append(templates[h, w] + offset)
         offset += h * w
-    index_T = torch.cat(indices).to(device, non_blocking=True)
+    index_T = torch.cat(indices).to(hidden_TD.device, non_blocking=True)
     if spmd.is_type_checking():
         # The CPU factories infer R, but the grid metadata is rank-local.
         index_T = spmd.mutate_type(index_T, src=spmd.R, dst=_PATCH_MERGER_SPMD_TYPE)
-    return index_T
-
-
-@spmd.local_map(
-    in_types=(_PATCH_MERGER_SPMD_TYPE,),
-    out_types=_PATCH_MERGER_SPMD_TYPE,
-)
-def _merge_single_frame_patches(
-    hidden_TD: torch.Tensor,
-    *,
-    grids: list[list[int]],
-    merge_kernel_size: tuple[int, int],
-) -> torch.Tensor:
-    kh, kw = merge_kernel_size
-    index_T = _build_spatial_merge_index(grids, merge_kernel_size, hidden_TD.device)
     return hidden_TD.index_select(0, index_T).reshape(-1, kh * kw * hidden_TD.shape[-1])
 
 
@@ -212,11 +202,10 @@ def _merge_single_frame_patches(
     in_types=(_PATCH_MERGER_SPMD_TYPE,),
     out_types=_PATCH_MERGER_SPMD_TYPE,
 )
-def _merge_video_patches(
+def _merge_patches_per_item(
     hidden_TD: torch.Tensor,
     *,
     grids: list[list[int]],
-    lengths: list[int],
     merge_kernel_size: tuple[int, int],
 ) -> torch.Tensor:
     d_model = hidden_TD.shape[-1]
@@ -224,6 +213,7 @@ def _merge_video_patches(
     merged_dim = kh * kw * d_model
 
     # Share one split backward across the rank-local items.
+    lengths = [t * h * w for t, h, w in grids]
     chunks = hidden_TD.split(lengths, dim=0)
     merged: list[torch.Tensor] = []
     for seq, (t, h, w) in zip(chunks, grids, strict=True):
@@ -258,25 +248,12 @@ def _tpool_patch_merger(
         ``(sum_i((h_i/kh)*(w_i/kw)), kh*kw*D)``. Each item's token count is
         ``(h/kh) * (w/kw)``.
     """
-    lengths = [t * h * w for t, h, w in grids]
-    num_patches = sum(lengths)
-    if num_patches < hidden_TD.shape[0]:
-        hidden_TD = hidden_TD[:num_patches]
-
-    if (
-        grids
-        and num_patches == hidden_TD.shape[0]
-        and hidden_TD.is_floating_point()
-        and all(t == 1 and h > 0 and w > 0 for t, h, w in grids)
-    ):
+    if all(t == 1 for t, _, _ in grids):
         return _merge_single_frame_patches(
             hidden_TD, grids=grids, merge_kernel_size=merge_kernel_size
         )
-    return _merge_video_patches(
-        hidden_TD,
-        grids=grids,
-        lengths=lengths,
-        merge_kernel_size=merge_kernel_size,
+    return _merge_patches_per_item(
+        hidden_TD, grids=grids, merge_kernel_size=merge_kernel_size
     )
 
 
