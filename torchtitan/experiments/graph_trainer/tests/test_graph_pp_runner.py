@@ -29,6 +29,7 @@ from torch.distributed.pipelining.schedules import (
 )
 
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.experiments.graph_trainer.chunked_loss import (
     ChunkedLossWrapperWithParamGrads,
 )
@@ -1296,7 +1297,9 @@ class GraphRuntimeTraceTest(unittest.TestCase):
 
         trainer_config = TrainerConfig(
             compile=GraphTrainerCompileConfig(),
-            parallelism=ParallelismConfig(fsdp_reshard_after_forward="always"),
+            parallelism=ParallelismConfig(
+                storage_sharding=FullyShardConfig(reshard_after_forward="always")
+            ),
         )
         for num_microbatches, expected_policy in ((1, "always"), (2, "never")):
             with self.subTest(num_microbatches=num_microbatches):
@@ -1321,10 +1324,11 @@ class GraphRuntimeTraceTest(unittest.TestCase):
                     )
                 config = register_mock.call_args.kwargs["config"]
                 self.assertEqual(
-                    config.parallelism.fsdp_reshard_after_forward, expected_policy
+                    config.parallelism.storage_sharding.reshard_after_forward,
+                    expected_policy,
                 )
         self.assertEqual(
-            trainer_config.parallelism.fsdp_reshard_after_forward, "always"
+            trainer_config.parallelism.storage_sharding.reshard_after_forward, "always"
         )
 
     def test_spmd_without_gradient_accumulation_ignores_fsdp_modes(self) -> None:
@@ -1728,16 +1732,18 @@ class GraphRuntimeTraceTest(unittest.TestCase):
                 compile_config=GraphTrainerCompileConfig(),
                 parallelism=ParallelismConfig(
                     pipeline_parallel_schedule="Interleaved1F1B",
-                    fsdp_reshard_after_forward=policy,
+                    storage_sharding=FullyShardConfig(reshard_after_forward=policy),
                 ),
             )
 
-        with self.assertRaisesRegex(ValueError, "fsdp_reshard_after_forward"):
+        with self.assertRaisesRegex(
+            ValueError, "storage_sharding.reshard_after_forward"
+        ):
             _validate_graph_pp_config(
                 compile_config=GraphTrainerCompileConfig(),
                 parallelism=ParallelismConfig(
                     pipeline_parallel_schedule="Interleaved1F1B",
-                    fsdp_reshard_after_forward="always",
+                    storage_sharding=FullyShardConfig(reshard_after_forward="always"),
                 ),
             )
 

@@ -78,7 +78,8 @@ changes it for selected blocks. A uniform policy pays the same price in every
 block: if recomputing one expensive region in two blocks is enough to fit,
 the uniform choice is to recompute it in all of them. An override names
 blocks and replaces any of `save_regions`, `recompute_regions`,
-`offload_block_input` and `offload_regions` for them; a field it leaves `None`
+`offload_block_input`, `offload_regions` and `quantization` for them; a
+field it leaves `None`
 keeps the base value:
 
 ```python
@@ -106,7 +107,7 @@ name the model lacks is not detected, since each pipeline stage holds only
 some blocks. Within a block's result, `recompute_regions` still wins over
 `save_regions`, so an override that sets only `save_regions` cannot retain a
 region the base recomputes; override `recompute_regions` too. The fixed
-presets accept overrides that set only the offload fields; use
+presets accept overrides that set only the offload and quantization fields; use
 `ActivationRematConfig` to change what they retain.
 
 ## Saved-tensor hooks
@@ -124,11 +125,11 @@ torch_remat rejects the hooks when the checkpoint runs under `torch.compile`.
 See torch_remat's
 [offloading guide](https://github.com/meta-pytorch/remat/blob/main/docs/offloading.md).
 
-TorchTitan uses them for CPU offloading, driven by the remat policy:
-`offload_block_input` and `offload_regions` choose which retained tensors go
-to CPU, and `apply` then installs the offloader, which runs the copies
-overlapped with compute. See
-[ACTIVATION_OFFLOAD.md](ACTIVATION_OFFLOAD.md).
+TorchTitan uses them for CPU offloading and quantized storage, driven by the
+remat policy: `offload_block_input` and `offload_regions` choose which
+retained tensors go to CPU, `quantization` which are stored quantized, and
+`apply` then installs the activation store, which runs the copies overlapped
+with compute. See [ACTIVATION_STORE.md](ACTIVATION_STORE.md).
 
 ## Diagnosing the effective policy
 
