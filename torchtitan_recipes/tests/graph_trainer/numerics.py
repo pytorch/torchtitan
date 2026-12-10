@@ -22,6 +22,8 @@ from torchtitan_recipes.tests.graph_trainer.deepseek_v3 import (
 )
 from torchtitan_recipes.tests.graph_trainer.kimi_k3 import (
     graph_trainer_kimi_k3_debugmodel,
+    graph_trainer_kimi_k3_debugmodel_mm,
+    kimi_k3_debugmodel_mm,
     kimi_k3_debugmodel_text,
 )
 from torchtitan_recipes.tests.graph_trainer.llama3 import (
@@ -40,6 +42,9 @@ from torchtitan_recipes.tests.models.deepseek_v3 import (
     deepseek_v3_debugmodel_dist_moe_bf16_fsdp2_ep2,
 )
 from torchtitan_recipes.tests.models.llama3 import llama3_debugmodel
+from torchtitan_recipes.tests.models.multimodal import (
+    set_rank_conditional_image_presence,
+)
 from torchtitan_recipes.tests.models.muse_glimmer import muse_glimmer_debugmodel
 from torchtitan_recipes.tests.models.qwen3 import qwen3_debugmodel, qwen3_moe_debug
 
@@ -341,6 +346,33 @@ def kimi_k3_eager_numerics():
 def kimi_k3_graph_numerics():
     return _kimi_k3_numerics(
         graph_trainer_kimi_k3_debugmodel(
+            parallelism=ParallelismConfig(expert_parallel_degree=2)
+        )
+    )
+
+
+def _kimi_k3_mm_numerics(config):
+    config = _kimi_k3_numerics(config)
+    set_rank_conditional_image_presence(config)
+    # Eager FSDP2's grad_norm can differ from GraphTrainer's by one ulp (see
+    # _run_kimi_k3_mm_loss_compare); without clipping, that cannot reach the
+    # parameters.
+    config.optim.max_norm = float("inf")
+    return config
+
+
+def kimi_k3_mm_eager_numerics():
+    config = kimi_k3_debugmodel_mm(
+        parallelism=ParallelismConfig(expert_parallel_degree=2)
+    )
+    # Match GraphTrainer, which captures model and loss in one eager FX graph.
+    config.model.local_compile.regions = []
+    return _without_inplace_wgrad_accum(_kimi_k3_mm_numerics(config))
+
+
+def kimi_k3_mm_graph_numerics():
+    return _kimi_k3_mm_numerics(
+        graph_trainer_kimi_k3_debugmodel_mm(
             parallelism=ParallelismConfig(expert_parallel_degree=2)
         )
     )

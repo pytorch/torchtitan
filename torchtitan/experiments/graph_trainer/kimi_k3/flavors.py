@@ -15,7 +15,7 @@ from torchtitan.models.kimi_k3 import (
 )
 
 from ..common_utils import disable_inplace_wgrad_accum
-from .model import GraphTrainerKimiK3Model
+from .model import GraphTrainerKimiK3Model, GraphTrainerKimiK3MultimodalModel
 
 
 def build_model_config(
@@ -28,13 +28,12 @@ def build_model_config(
     base = build_kimi_k3_model_config(
         flavor, parallelism=parallelism, seq_len=seq_len, attn_backend=attn_backend
     )
-    if isinstance(base, KimiK3MultimodalModel.Config):
-        raise ValueError(
-            f"GraphTrainer Kimi K3 supports text-only flavors; got {flavor!r}."
-        )
-    config = GraphTrainerKimiK3Model.Config(
-        **{f.name: getattr(base, f.name) for f in fields(base)}
+    model_cls = (
+        GraphTrainerKimiK3MultimodalModel
+        if isinstance(base, KimiK3MultimodalModel.Config)
+        else GraphTrainerKimiK3Model
     )
+    config = model_cls.Config(**{f.name: getattr(base, f.name) for f in fields(base)})
     # GraphTrainer traces the backward.
     disable_inplace_wgrad_accum(config)
     return config

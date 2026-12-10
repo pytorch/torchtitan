@@ -301,8 +301,10 @@ GraphRuntime composability status:
 
 ### Supported Models
 
-GraphTrainer traces one static-shape training step, so multimodal models run
-text-only flavors without a vision encoder.
+GraphTrainer traces one training step. Multimodal models run text-only
+flavors, except Kimi K3: its vision encoder derives every shape from the packed
+patch and image counts, which stay symbolic in the trace, so one graph replays
+any image layout.
 
 | Model | Notes |
 | :-------- | :-------- |
@@ -311,7 +313,7 @@ text-only flavors without a vision encoder.
 | Qwen3 (dense and MoE) | |
 | Muse Glimmer | Text-only flavors; FSDP, TP, and PP; no CP |
 | GPT-OSS | FSDP, TP, EP, and PP; no CP |
-| Kimi K3 | Text-only flavors; FSDP, TP, and EP; no CP or PP |
+| Kimi K3 | Text and image flavors; FSDP, TP, and EP; no CP or PP |
 
 ### Citation
 
