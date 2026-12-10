@@ -812,8 +812,8 @@ class MoE(FeedForward):
         overlap_shared_experts: bool = False
         """Run the routed experts on a higher-priority stream so the shared
         experts overlap them. Tracing the whole MoE (e.g. GraphTrainer) is not
-        supported. Saved activations are unchanged, but the extra stream has its own
-        allocator cache, so reserved memory can grow."""
+        supported. Saved activations are unchanged, but the extra stream has
+        its own allocator cache, so reserved memory can grow."""
 
         def __post_init__(self) -> None:
             if self.overlap_shared_experts and self.shared_experts is None:
