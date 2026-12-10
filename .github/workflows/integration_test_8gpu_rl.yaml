@@ -94,8 +94,15 @@ jobs:
           --import-result "$LOSS_FILE" \
           --assert-equal
 
+        # The generator fault tolerance entry takes minutes of failures and recovery, so only the
+        # 12-hour schedule runs it.
+        EXCLUDE=""
+        if [ "${{ github.event_name }}" != "schedule" ]; then
+          EXCLUDE="--exclude rl_grpo_generator_fault_tolerance"
+        fi
+
         # Run E2E RL integration tests (up to 8 GPUs): includes the MoE TP=4 EP=4
         # random-init test and the batch-invariant debug tests (both need 8 GPUs).
         python -m tests.integration_tests.run_tests \
           "$RUNNER_TEMP/artifacts-to-be-uploaded/integration" --ngpu 8 \
-          --test_suite rl --hf_assets_path "$MODEL_PATH"
+          --test_suite rl --hf_assets_path "$MODEL_PATH" $EXCLUDE

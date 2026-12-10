@@ -75,6 +75,13 @@ jobs:
 
         export PYTHONPATH="$PWD:${PYTHONPATH:-}"
         pytest tests/rl/unit_tests/cpu --strict-markers --durations=20 -vv
+        # The end-to-end generator failure runs take about 5min, so only the 12-hour schedule runs them.
+        # Their exit status waits for the end of the script, so a failure here still lets the Verifiers suite run.
+        scheduled_status=0
+        if [ "${{ github.event_name }}" = "schedule" ]; then
+          pytest tests/rl/integration_tests --strict-markers --durations=20 -vv || scheduled_status=$?
+          python -m scripts.rl.generator_chaos --seeds 0 --output-dir "${RUNNER_TEMP}/generator_chaos" || scheduled_status=$?
+        fi
 
         # Cover the optional Verifiers examples last, without installing them for all
         # RL jobs. Keep torch, torchvision and vLLM as installed above and let Verifiers
@@ -88,3 +95,4 @@ jobs:
           -r torchtitan/rl/examples/verifiers/terminal_bench/requirements.txt \
           --constraint "${RUNNER_TEMP}/rl-constraints.txt"
         pytest tests/rl/unit_tests/cpu --strict-markers --durations=20 -vv
+        exit "$scheduled_status"

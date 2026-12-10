@@ -108,11 +108,14 @@ def build_rl_test_list() -> list[IntegrationTestDefinition]:
             test_name="rl_grpo_qwen3_5_debug_tp2_batch_invariant",
             ngpu=8,
         ),
+        # `.github/workflows/integration_test_8gpu_rl.yaml` excludes it from all but its 12h schedule.
         _rl_test(
             configs=[rl_grpo_generator_fault_tolerance],
-            test_descr="RL GRPO generator processes killed mid-rollout and mid-pull",
+            test_descr="RL GRPO generator TP peer engine loop crash and process kill",
             test_name="rl_grpo_generator_fault_tolerance",
             ngpu=8,
+            # A hang fails with its log here instead of at the job's 60min timeout.
+            timeout=1200,
         ),
     ]
 

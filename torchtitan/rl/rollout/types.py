@@ -18,7 +18,7 @@ from torchtitan.rl.observability import metrics as m
 
 if TYPE_CHECKING:
     # Type-only: importing the generator module here would pull in vLLM at import time.
-    from torchtitan.rl.generator.types import SamplingConfig
+    from torchtitan.rl.generator.types import RequestSampling
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -146,9 +146,10 @@ class Completion:
     token_logprobs: list[float]
     topk_token_ids: np.ndarray | None = None
     """[num_tokens, k] int32 ids of the generator's k most likely tokens at each position;
-    None unless `SamplingConfig.num_topk_logprobs` > 0."""
+    None unless `RequestSampling.num_topk_logprobs` > 0."""
     topk_logprobs: np.ndarray | None = None
-    """[num_tokens, k] float32 generator logprobs of `topk_token_ids`."""
+    """[num_tokens, k] float32 generator logprobs of `topk_token_ids`; -inf pads a row shorter
+    than k (a kept set, with top-k/top-p sampling)."""
     finish_reason: str | None = None
     """vLLM `CompletionOutput.finish_reason` ("stop" | "length" | "abort" | "error")"""
 
@@ -171,7 +172,7 @@ class GenerateFn(Protocol):
         request_id: str,
         group_id: int,
         routing_session_id: str | None = None,
-        sampling_config: SamplingConfig | None = None,
+        sampling_config: RequestSampling,
     ) -> Completion | None:
         """Run one generation.
 
@@ -183,7 +184,7 @@ class GenerateFn(Protocol):
             routing_session_id: Optional stable key for the routing session this call
                 belongs to. A router may use it for session affinity, routing same-key
                 calls to the same generator when possible. `None` means no affinity.
-            sampling_config: Optional per-call sampling overrides.
+            sampling_config: This call's sampling (`RequestSampling`).
 
         Returns:
             The generated `Completion`, or `None` if none is produced.
@@ -335,7 +336,8 @@ class RolloutTurn:
     """The generator's top-k int32 token ids at each completion position (`Completion.topk_token_ids`)."""
 
     completion_topk_logprobs: np.ndarray | None = None  # [num_completion_tokens, k]
-    """The generator's float32 logprobs of `completion_topk_token_ids`."""
+    """The generator's float32 logprobs of `completion_topk_token_ids`; -inf pads a row shorter
+    than k (a kept set with top-k/top-p sampling, or a Verifiers head shortened by a tie)."""
 
     # Filtering
     min_policy_version: int | None = None

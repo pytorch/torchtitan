@@ -41,6 +41,7 @@ import unittest
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
@@ -52,7 +53,11 @@ from torch.distributed.checkpoint.state_dict import (
 from torch.distributed.tensor import distribute_tensor, DTensor
 
 from torchtitan.components.checkpointer import CheckpointManager
-from torchtitan.components.loss import compute_logprobs, IGNORE_INDEX
+from torchtitan.components.loss import (
+    compute_kept_set_logprobs,
+    compute_logprobs,
+    IGNORE_INDEX,
+)
 from torchtitan.config import apply_overrides, CommConfig, TORCH_DTYPE_MAP
 from torchtitan.distributed import ParallelismContext, utils as dist_utils
 from torchtitan.distributed.batch_invariant import (
@@ -252,6 +257,10 @@ def build_inference_engine(config: Controller.Config) -> LLMEngine:
         hf_overrides={"architectures": [VLLM_MODEL_NAME]},
         attention_config=AttentionConfig(backend=backend_enum),
         disable_log_stats=True,
+        # As VLLMEngine: logprobs of the distribution vLLM samples from (after temperature
+        # and top-k/top-p). Unlike VLLMEngine, allow any number of them per request.
+        logprobs_mode="processed_logprobs",
+        max_logprobs=gen_config.model.vocab_size,
     )
 
     engine_kwargs["max_model_len"] = gen_config.model.max_context_length
@@ -389,21 +398,24 @@ def _flex_prefill_logprobs(model, input_tensors, seq_lens, device):
     return results
 
 
-def _varlen_prefill_logprobs(model, input_tensors, seq_lens, device):
-    """Compute per-sequence logprobs using packed variable-length segments."""
+def varlen_prefill_logits(model, input_tensors, device):
+    """``[sum of lengths, V]`` logits of one packed variable-length prefill of the
+    ``input_tensors`` (one 1-D token tensor per sequence)."""
     packed_ids = torch.cat(input_tensors)
     positions = torch.cat(
-        [torch.arange(seq_len, device=device) for seq_len in seq_lens]
+        [torch.arange(ids.shape[0], device=device) for ids in input_tensors]
     )
-
     # Explicit positions avoid dynamic rope_cache[0:seqlen] slice in RoPE,
     # which can break torch.compile with symbolic shapes.
     # Hybrid models may require different metadata for each attention type.
     attention_metadata = model._get_attention_metadata(positions)
+    return model(packed_ids, attention_metadata=attention_metadata, positions=positions)
 
-    logits = model(
-        packed_ids, attention_metadata=attention_metadata, positions=positions
-    )
+
+def _varlen_prefill_logprobs(model, input_tensors, seq_lens, device):
+    """Compute per-sequence logprobs using packed variable-length segments."""
+    packed_ids = torch.cat(input_tensors)
+    logits = varlen_prefill_logits(model, input_tensors, device)
 
     # Build pre-shifted labels matching the trainer convention:
     # labels[i] = packed_ids[i+1] within each segment, IGNORE_INDEX otherwise.
@@ -868,6 +880,92 @@ class TestBitwiseParityVarlen(BitwiseParityTestBase):
     __test__ = True
     config_fn = staticmethod(rl_grpo_qwen3_0_6b_varlen_batch_invariant)
     attn_backend = "varlen"
+
+    def test_trainer_vs_vllm_kept_set_logprobs(self):
+        """Top-k/top-p sampling: vLLM's sampled logprobs and top-k rows (each token's kept set,
+        padded with -inf) equal the trainer's ``compute_kept_set_logprobs`` over the same
+        ids, bitwise, so the loss's replayed ratios are exactly 1."""
+        from torchtitan.rl.generator.types import RequestSampling
+        from torchtitan.rl.generator.vllm.engine import (
+            _build_sampling_params,
+            _finished_request,
+        )
+
+        top_k, temperature = 4, 0.8
+        sampling = RequestSampling(
+            temperature=temperature,
+            top_k=top_k,
+            top_p=0.9,
+            max_tokens=self.MAX_GEN_TOKENS,
+            seed=0,
+            stop_token_ids=[],
+            num_topk_logprobs=top_k,
+        )
+        results = [
+            _finished_request(output)
+            for output in _run_engine(
+                self.engine,
+                "kept_set",
+                self.prompt_ids,
+                _build_sampling_params(sampling),
+            )
+        ]
+        sequences = [
+            torch.tensor(prompt + result.token_ids, device=self.device)
+            for prompt, result in zip(self.prompt_ids, results, strict=True)
+        ]
+        # Packed rows: position p of a sequence predicts its token p + 1, so a completion's
+        # rows start at its prompt length - 1.
+        num_tokens = sum(len(ids) for ids in sequences)
+        labels = torch.zeros(num_tokens, dtype=torch.long, device=self.device)
+        kept_token_ids = torch.zeros(
+            num_tokens, top_k, dtype=torch.long, device=self.device
+        )
+        kept_mask = torch.zeros(num_tokens, top_k, dtype=torch.bool, device=self.device)
+        completion_rows = []
+        offset = 0
+        for ids, prompt, result in zip(
+            sequences, self.prompt_ids, results, strict=True
+        ):
+            start = offset + len(prompt) - 1
+            rows = slice(start, start + len(result.token_ids))
+            labels[rows] = torch.tensor(result.token_ids, device=self.device)
+            kept_token_ids[rows] = torch.from_numpy(result.topk_token_ids).long()
+            kept_mask[rows] = torch.from_numpy(np.isfinite(result.topk_logprobs))
+            completion_rows.append(rows)
+            offset += len(ids)
+        with type(self).parallelism_context.activate_spmd(), torch.no_grad():
+            logits = varlen_prefill_logits(self.model, sequences, self.device)
+            trainer_sampled, trainer_kept = compute_kept_set_logprobs(
+                logits,
+                kept_token_ids,
+                kept_mask,
+                labels=labels,
+                vocab_parallel_group=spmd_mesh_group("tp"),
+                global_vocab_size=self.model.config.lm_head.out_features,
+                temperature=torch.full((num_tokens,), temperature, device=self.device),
+            )
+        if dist.get_rank() != 0:
+            return
+        num_padded = 0
+        for i, (result, rows) in enumerate(zip(results, completion_rows, strict=True)):
+            num_padded += int((~kept_mask[rows]).sum())
+            self._assert_logprobs_equal(
+                f"seq {i}: trainer vs vLLM sampled logprobs (kept set)",
+                trainer_sampled[rows],
+                result.token_logprobs,
+                "Trainer",
+                "vLLM",
+            )
+            self._assert_logprobs_equal(
+                f"seq {i}: trainer vs vLLM kept-set rows",
+                trainer_kept[rows].flatten(),
+                torch.from_numpy(result.topk_logprobs).flatten(),
+                "Trainer",
+                "vLLM",
+            )
+        # Top-p 0.9 cut some kept sets below top_k, so padding was exercised.
+        self.assertGreater(num_padded, 0)
 
 
 class TestBitwiseParityFlex(BitwiseParityTestBase):
