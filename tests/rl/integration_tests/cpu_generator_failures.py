@@ -48,23 +48,11 @@ _ASSETS = os.path.join(os.path.dirname(__file__), "..", "..", "assets")
 
 
 def _model_state_dict() -> dict[str, torch.Tensor]:
-    """The tiny model state dict the CPU trainer pushes and each CPU engine loads."""
+    """The tiny model state dict the fake trainer pushes and each fake engine loads."""
     return {"weight": torch.zeros(1024)}
 
 
-def _finished(request: EngineRequest) -> FinishedRequest:
-    """``request`` answered with the end of its own prompt, closed by its stop token."""
-    token_ids = [*request.prompt.token_ids[-2:], *request.sampling.stop_token_ids[:1]]
-    return FinishedRequest(
-        request_id=request.request_id,
-        token_ids=token_ids,
-        token_logprobs=[-1.0] * len(token_ids),
-        finish_reason="stop",
-        metrics_inputs=RequestMetricsInputs(num_cached_tokens=None, has_stats=False),
-    )
-
-
-class CpuEngine(GenerationEngine):
+class _FakeGenerationEngine(GenerationEngine):
     """Finishes each request in one step and loads a tiny model state dict, firing the generator failures its
     config schedules."""
 
@@ -82,7 +70,7 @@ class CpuEngine(GenerationEngine):
         output_dir: str,
         **kwargs: Any,
     ):
-        # vLLM starts the default process group, which the generator's own collectives use.
+        # vLLM starts the default process group, which the generator's collectives need.
         dist.init_process_group(backend="gloo", init_method="env://")
         self.config = config
         self._data_parallel_size = parallelism.data_parallel_degree
@@ -120,8 +108,26 @@ class CpuEngine(GenerationEngine):
 
     def step(self) -> list[FinishedRequest]:
         self._failure_injector.before_step()
-        finished, self._requests = self._requests, []
-        return [_finished(request) for request in finished]
+        requests, self._requests = self._requests, []
+        finished = []
+        for request in requests:
+            # Answer with the end of the request's own prompt, closed by its stop token.
+            token_ids = [
+                *request.prompt.token_ids[-2:],
+                *request.sampling.stop_token_ids[:1],
+            ]
+            finished.append(
+                FinishedRequest(
+                    request_id=request.request_id,
+                    token_ids=token_ids,
+                    token_logprobs=[-1.0] * len(token_ids),
+                    finish_reason="stop",
+                    metrics_inputs=RequestMetricsInputs(
+                        num_cached_tokens=None, has_stats=False
+                    ),
+                )
+            )
+        return finished
 
     def load_model_state_dict(
         self, fetch: Callable[[dict[str, torch.Tensor]], Iterable[str]]
@@ -134,7 +140,7 @@ class CpuEngine(GenerationEngine):
         pass
 
 
-class CpuTrainerActor(Actor):
+class _FakeTrainerActor(Actor):
     """The trainer endpoints the controller calls, on one CPU rank: each optimizer step advances the policy
     version and each push stages the tiny model state dict through the real transport."""
 
@@ -196,8 +202,8 @@ class CpuTrainerActor(Actor):
         pass
 
 
-class CpuActorSystem(MonarchActorSystem):
-    """The Monarch actor system with a :class:`CpuTrainerActor` for its trainer."""
+class _MonarchActorSystemWithFakeTrainer(MonarchActorSystem):
+    """The Monarch actor system with a :class:`_FakeTrainerActor` for its trainer."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(MonarchActorSystem.Config):
@@ -208,7 +214,7 @@ class CpuActorSystem(MonarchActorSystem):
     ) -> TrainerHandle:
         assert self._trainer_mesh is not None, "provision before spawning"
         self._trainer = self._trainer_mesh.spawn(
-            "trainer", CpuTrainerActor, config, **kwargs
+            "trainer", _FakeTrainerActor, config, **kwargs
         )
         # One trainer rank, so the whole mesh serves as every handle.
         return TrainerHandle(
@@ -220,8 +226,9 @@ def cpu_run_env(output_dir: str) -> dict[str, str]:
     """This process's environment, set up for a run of :func:`rl_grpo_generator_failures_cpu` writing to
     ``output_dir``: no process sees a GPU and nothing reaches the Hub."""
     env = dict(os.environ)
-    # An invalid id for each of the 7 processes the run places on a GPU, so none of them sees one.
-    env["CUDA_VISIBLE_DEVICES"] = ",".join(["-1"] * 7)
+    # An invalid id for each of the 11 processes the run places on a GPU (the trainer's and the 5
+    # generators' 2 each), so none of them sees one.
+    env["CUDA_VISIBLE_DEVICES"] = ",".join(["-1"] * 11)
     # The dataset is a local file: cache it under the run and never reach the Hub.
     env["HF_DATASETS_CACHE"] = os.path.join(output_dir, "datasets_cache")
     env["HF_HUB_OFFLINE"] = "1"
@@ -229,54 +236,59 @@ def cpu_run_env(output_dir: str) -> dict[str, str]:
 
 
 def rl_grpo_generator_failures_cpu() -> FailureInjectionController.Config:
-    """Three TP=2 CPU generators, two required, that lose a process, a pull, an engine loop and a frozen process
-    in turn: each restarts once, and the frozen restart stays out."""
+    """Five TP=2 CPU generators, one of them required, that lose a process, a pull, an engine loop and a
+    frozen process while training goes on with the fifth."""
     config = derive(
         rl_grpo_fsdp2_gen_tp2_no_compile(), FailureInjectionController.Config
     )
     config.hf_assets_path = os.path.join(_ASSETS, "tokenizer")
-    config.actor_system = CpuActorSystem.Config()
+    config.actor_system = _MonarchActorSystemWithFakeTrainer.Config()
+    config.num_generators = 5
     config.trainer.parallelism.data_parallel_shard_degree = 1
-    config.generator.engine = CpuEngine.Config(
-        # Each failure waits for the previous one's restart to serve turns, so two generators stay healthy.
+    config.generator.engine = _FakeGenerationEngine.Config(
         failures=(
-            GeneratorFailure(generator="generator_0", rank=1, at="step", after_loads=2),
             GeneratorFailure(
-                generator="generator_1",
+                generator_name="generator_0",
+                rank=1,
+                at="step",
+                after_loads=2,
+                action="sigkill",
+            ),
+            # Raised on one rank, the load fails on every rank, and so does generator 1's pull.
+            GeneratorFailure(
+                generator_name="generator_1",
                 rank=1,
                 at="load",
-                after_loads=1,
-                waits_for="generator_0_r1",
+                after_loads=2,
                 action="raise",
             ),
+            # Rank 0's engine loop fails its turns, which rerun on other generators.
             GeneratorFailure(
-                generator="generator_2",
+                generator_name="generator_2",
                 rank=0,
                 at="step",
-                after_loads=1,
-                waits_for="generator_1_r1",
+                after_loads=3,
                 action="raise",
             ),
             GeneratorFailure(
-                generator="generator_0_r1",
+                generator_name="generator_3",
                 rank=1,
                 at="step",
-                after_loads=1,
-                waits_for="generator_2_r1",
+                after_loads=3,
                 action="sigstop",
             ),
         )
     )
     config.generator_fault_tolerance = GeneratorFaultTolerance.Config(
-        min_healthy_generators=2, max_restarts_per_generator=1
+        min_healthy_generators=1
     )
     config.rollouter.training_dataloader.dataset = AlphabetSortDataset.Config(
         seed=42, hf_dataset=os.path.join(_ASSETS, "alphabet_sort_test")
     )
     config.async_loop.validation = ValidationConfig(steps=0)
-    # The CPU trainer reads microbatches from the RPC message, not through Monarch RDMA buffers.
-    config.async_loop.batcher.rdma_min_tensor_bytes = None
-    # Steps take about 0.8s, each restart serves turns again 25s to 40s after its failure and the frozen process
-    # takes about 30s to leave routing and stop, so the failures end before step 200 of 300.
-    config.async_loop.num_training_steps = 300
+    # The fake trainer reads microbatches from the RPC message, not through RDMA buffers.
+    config.async_loop.training_batch_builder.rdma_min_tensor_bytes = None
+    # Long enough for the owners to absorb Monarch's reports of the dead and frozen processes while the run trains:
+    # in our runs those came 25s to 32s after each failure and at least 50s before the last step.
+    config.async_loop.num_training_steps = 100
     return config

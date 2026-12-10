@@ -25,7 +25,9 @@ pytestmark = pytest.mark.skipif(
     reason="the fused lightning_indexer requires SM90 or newer",
 )
 
-_NUM_TOKENS = 256
+# Above ATen's 3,072-index embedding backward threshold so CI exercises the
+# sort-and-segment kernel used at 16K training sequence lengths.
+_NUM_TOKENS = 4096
 
 
 def _layout(lengths, padded):
@@ -59,8 +61,8 @@ def test_indexer_graph_replay_refreshes_document_layout():
         _NUM_TOKENS, indexer.index_qk_proj.in_features, device="cuda"
     ).bfloat16()
     # Two documents with trailing padding, then four with padding inside one.
-    captured = _layout((100, 156), slice(236, None))
-    replayed = _layout((40, 60, 70, 86), slice(50, 58))
+    captured = _layout((1600, 2496), slice(3776, None))
+    replayed = _layout((640, 960, 1120, 1376), slice(800, 928))
     assert captured[2].block_indices_GR.shape == replayed[2].block_indices_GR.shape
 
     def step(positions, padding, metadata):

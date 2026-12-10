@@ -220,7 +220,6 @@ def run_single_test(
 ):
     # run_test supports sequence of tests.
     test_name = test_flavor.test_name
-    output_dir_arg = f"--output-dir {output_dir}/{test_name}"
 
     if test_flavor.golden_numerics_path is not None and len(test_flavor.configs) != 1:
         raise ValueError(
@@ -250,6 +249,7 @@ def run_single_test(
 
     for config_index, config_fn in enumerate(test_flavor.configs):
         test_output_dir = str(Path(output_dir) / test_name)
+        output_dir_arg = shlex.quote(f"--output-dir={test_output_dir}")
         entrypoint = test_flavor.entrypoint(config_index)
         config = config_fn()
         config_module = get_importable_config_module(config_fn)
@@ -344,7 +344,7 @@ def run_single_test(
         else:
             # Tests without a golden run directly and guard E2E execution only;
             # they do not assert loss or gradient-norm values.
-            env["TORCH_TRACE"] = f"{output_dir}/{test_name}/compile_trace"
+            env["TORCH_TRACE"] = f"{test_output_dir}/compile_trace"
             cmd = f"./run_train.sh {output_dir_arg}"
             result = _run_cmd(cmd, timeout=test_flavor.timeout, env=env)
         returncode = result.returncode
