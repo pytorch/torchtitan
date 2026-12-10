@@ -2,8 +2,6 @@ name: Lint
 
 on:
   pull_request:
-    # Drafts skip the lint job, so also run it when a draft is marked ready.
-    types: [opened, synchronize, reopened, ready_for_review]
   workflow_call:
 
 concurrency:
@@ -16,8 +14,6 @@ defaults:
 
 jobs:
   lint:
-    # Skip draft PRs (.github/scripts/check_drafts_skip_ci.py).
-    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     strategy:
       matrix:

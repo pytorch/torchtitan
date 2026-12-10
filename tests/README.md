@@ -37,9 +37,10 @@ This directory contains tests for the torchtitan project, including unit tests a
 
 ### Draft PRs
 
-A draft PR runs no workflow job. Lint and the unit tests start when the PR is
-marked ready. To run a suite on a draft, add its `ciflow/*` label by hand: the
-`.github/labeler.yml` rules add these labels only to ready PRs.
+A draft PR starts no test job. Lint still runs on drafts, on a GitHub-hosted
+runner. The unit tests start when the PR is marked ready. To run a suite on a
+draft, add its `ciflow/*` label by hand: the `.github/labeler.yml` rules add
+these labels only to ready PRs.
 
 `.github/scripts/check_drafts_skip_ci.py` (a pre-commit hook) fails a workflow
 or a `.github/labeler.yml` rule that breaks this. A new workflow that has to run

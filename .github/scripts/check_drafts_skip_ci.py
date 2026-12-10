@@ -5,7 +5,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Fail if a workflow or a pytorch-bot label rule can start CI on a draft PR.
+"""Fail if a workflow or a pytorch-bot label rule can start a test job on a draft PR.
 
     workflow trigger                     passes when
     pull_request, pull_request_target    every job skips drafts. If `types` has opened, synchronize,
@@ -16,6 +16,7 @@
 
     `ciflow/*` rule in labeler.yml       passes when it has `draft: false`
 
+A workflow in RUNS_ON_DRAFTS is not checked.
 A person can still run a suite on a draft: a `ciflow/*` label added by hand starts it.
 """
 
@@ -28,6 +29,9 @@ import yaml
 RUNS_ON_DRAFTS = {
     # Runs only when a person writes @claude in a comment.
     "claude-code.yml",
+    # Run on GitHub-hosted runners: a draft gets lint feedback without using the test runners.
+    "lint.yaml",
+    "todo_debt_tracker.yaml",
 }
 
 PR_EVENTS = {"pull_request", "pull_request_target"}
@@ -56,7 +60,7 @@ STATUS_FUNCTIONS = ("always()", "cancelled()", "failure()", "success()")
 
 
 def find_errors(repo_root: Path) -> list[str]:
-    """Return one message per workflow trigger, job or label rule that can start CI on a draft PR."""
+    """Return one message per workflow trigger, job or label rule that can start a job on a draft PR."""
     errors = []
 
     for workflow_path in sorted((repo_root / ".github" / "workflows").iterdir()):
@@ -183,7 +187,7 @@ if __name__ == "__main__":
 
     if errors:
         print(
-            '\nDraft PRs run no CI: see "Draft PRs" in tests/README.md.',
+            '\nDraft PRs start no test job: see "Draft PRs" in tests/README.md.',
             file=sys.stderr,
         )
 

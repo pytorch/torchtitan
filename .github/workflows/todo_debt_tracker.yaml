@@ -14,8 +14,6 @@ on:
 
   pull_request:
     branches: [main]
-    # Drafts skip the job, so also run it when a draft is marked ready.
-    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - '.github/workflows/todo_debt_tracker.yaml'
       - '.github/scripts/todo_debt_tracker.py'
@@ -26,11 +24,8 @@ concurrency:
 jobs:
   check_todos:
     name: Generate Report
-    # Skip draft PRs (.github/scripts/check_drafts_skip_ci.py).
     # Skip scheduled runs on forks, where they would only fail and email the fork owner
-    if: >-
-      ${{ !github.event.pull_request.draft
-      && (github.repository_owner == 'pytorch' || github.event_name != 'schedule') }}
+    if: github.repository_owner == 'pytorch' || github.event_name != 'schedule'
     runs-on: ubuntu-latest
     permissions:
       contents: read

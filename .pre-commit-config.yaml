@@ -116,7 +116,7 @@ repos:
         - "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
       types_or: [markdown, python]
 
-    # Draft PRs run no CI: see "Draft PRs" in tests/README.md.
+    # Draft PRs start no test job: see "Draft PRs" in tests/README.md.
     - id: check-drafts-skip-ci
       name: check-drafts-skip-ci
       language: python
