@@ -19,7 +19,7 @@ import numpy as np
 import pytest
 import torch
 from torchtitan.observability import structured_logger as sl
-from torchtitan.rl.actors.system import ServiceHandle
+from torchtitan.rl.actors.system import GeneratorIncarnation, ServiceHandle
 from torchtitan.rl.controller import (
     controller as controller_module,
     generator_fault_tolerance as generator_fault_tolerance_module,
@@ -1637,9 +1637,10 @@ def test_run_with_fault_tolerance_stops_a_failed_generator_and_keeps_training(
     async def scan() -> list[GeneratorHealth]:
         return _scan(RuntimeError("generator 0 lost") if lost else None, None)
 
-    async def stop_generator(index: int) -> None:
-        stops.append(index)
+    async def stop_generator(generator: GeneratorIncarnation) -> bool:
+        stops.append(generator.index)
         stopped.set()
+        return True
 
     async def lose_generator_0_until_its_stop() -> None:
         nonlocal lost
@@ -1690,7 +1691,7 @@ def test_run_with_fault_tolerance_on_a_failed_stop(turn_waits, monkeypatch) -> N
                 rescanned.set()
         return _scan(RuntimeError("generator 0 lost") if lost else None, None)
 
-    async def stop_generator(index: int) -> None:
+    async def stop_generator(generator: GeneratorIncarnation) -> bool:
         stop_failed.set()
         raise TimeoutError("stop timed out")
 
@@ -1769,7 +1770,7 @@ def test_run_with_fault_tolerance_fails_on_a_failed_stop_after_the_last_scan(
     async def scan() -> list[GeneratorHealth]:
         return _scan(RuntimeError("lost"), None)
 
-    async def stop_generator(index: int) -> None:
+    async def stop_generator(generator: GeneratorIncarnation) -> bool:
         entered_stop.set()
         await finish_stop.wait()
         raise TimeoutError("stop timed out")
