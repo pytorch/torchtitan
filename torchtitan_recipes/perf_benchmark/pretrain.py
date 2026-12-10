@@ -334,16 +334,12 @@ def qwen3_5_397b_a17b_mxfp8_4k_128gpu() -> Trainer.Config:
     """Megatron-LM #8427 Qwen3.5-397B-A17B 4K on 128 GB300: 4096 x 4K tokens, FSDP128/EP64, MXFP8.
 
     Reference: the "397B 4K" row of the Qwen3.5 table in Megatron-LM's MegaMoE
-    roadmap (https://github.com/NVIDIA/Megatron-LM/issues/8427, 2026-12-09):
-    native MoE (run 685010) 649.8 TFLOP/sec/GPU with 156.3 GiB peak allocated;
-    the MOK megakernel (run 784644, MOK 05d7db7) 751.3 TFLOP/sec/GPU with 164.3
-    GiB. With Megatron's FLOP formula (``num_floating_point_operations`` on the
-    dev branch, no MTP) this model costs 101.38 GFLOP per 4K-context token, so
-    6,409 and 7,410 tokens/sec/GPU. The recipe keeps the row's hardware, model,
-    context length and precision but not its parallel layout (see "Layout"). The
-    issue publishes no recipe file; settings not in its row come from NVIDIA's
-    other Qwen3.5-397B configurations, cited below. The model starts from random
-    weights, so ``hf_assets_path`` needs only the Qwen3.5 tokenizer files.
+    roadmap (https://github.com/NVIDIA/Megatron-LM/issues/8427, 2026-12-09). The
+    recipe keeps the row's hardware, model and context length but not its
+    parallel layout (see "Layout"). The issue publishes no recipe file; settings
+    not in its row come from NVIDIA's other Qwen3.5-397B configurations, cited
+    below. The model starts from random weights, so ``hf_assets_path`` needs only
+    the Qwen3.5 tokenizer files.
 
     Copied from #8427 (reference key -> this recipe):
 
@@ -352,15 +348,6 @@ def qwen3_5_397b_a17b_mxfp8_4k_128gpu() -> Trainer.Config:
         4K context                                 4096-token documents
         TP1, EP64, ETP1                            no TP, EP64
         main grad FP32                             fp32 gradient reduction
-        MXFP8 (inferred, see below)                MXFP8 attention, GDN and shared-
-                                                     expert projections and expert
-                                                     GEMMs; router, shared-expert gate
-                                                     and lm_head BF16
-
-    #8427 does not state the precision. Its MOK settings for run 784644 (64/64
-    communication SMs, minibatch 8192, macrobatch 65536) are its MXFP8 recommendation
-    for 4,096 tokens per rank at EP64, and the issue lists comparisons with other
-    changes separately.
 
     Layout: chosen by a roofline search over 128-GB300 layouts, following
     https://anijain2305.github.io/posts/kimi-k3-roofline/ (per-rank compute and
@@ -378,8 +365,12 @@ def qwen3_5_397b_a17b_mxfp8_4k_128gpu() -> Trainer.Config:
           gdn_norm_out] (Megatron-Bridge 397B        saves 5% of compute
           GB300 MXFP8 recipe)
 
-    Copied from other NVIDIA configurations:
+    Copied from other NVIDIA configurations (#8427 does not state the precision):
 
+        mixed_precision fp8_mx (Megatron-Bridge    MXFP8 attention, GDN and shared-
+          Qwen3.5-VL 397B GB300 MXFP8 perf           expert projections and expert
+          recipe)                                    GEMMs; router, shared-expert gate
+                                                     and lm_head BF16
         16,777,216 tokens per step, the batch of   4096 x 4096 tokens per step, 16
           every DeepSeek-V4 row in #8427             microbatches per DP rank
         moe_router_force_load_balancing True       round-robin routing (exact balance)
@@ -406,10 +397,9 @@ def qwen3_5_397b_a17b_mxfp8_4k_128gpu() -> Trainer.Config:
 
     Not copied:
 
-    - Expert execution: Megatron's native path runs Transformer Engine grouped
-      GEMMs behind a token dispatcher, and MOK fuses dispatch, experts and combine
-      in one kernel. Here Dist-MoE runs dispatch, MXFP8 grouped GEMMs and combine;
-      it is torchtitan's expert path that replays in accelerator graphs.
+    - Expert execution: Megatron runs Transformer Engine grouped GEMMs behind a
+      token dispatcher. Here Dist-MoE runs dispatch, MXFP8 grouped GEMMs and
+      combine; it is torchtitan's expert path that replays in accelerator graphs.
     - CUDA graphs: #8427 does not say. Bridge's Qwen3.5 recipes graph attention
       and the router with Transformer Engine; this recipe graphs whole
       microbatches.
@@ -430,33 +420,21 @@ def qwen3_5_397b_a17b_mxfp8_4k_128gpu() -> Trainer.Config:
 def qwen3_5_397b_a17b_mxfp8_64k_128gpu() -> Trainer.Config:
     """Megatron-LM #8427 Qwen3.5-397B-A17B 64K on 128 GB300: 256 x 64K tokens, CP8/FSDP128/EP64, MXFP8.
 
-    Reference: the "397B 64K" row of the Qwen3.5 table in Megatron-LM #8427:
-    native MoE (run 687809) 722.5 TFLOP/sec/GPU with 233.9 GiB peak allocated;
-    MOK (run 760619, MOK e73a7ad) 780.4 TFLOP/sec/GPU with 219.4 GiB. At 146.68
-    GFLOP per 64K-context token (Megatron's formula, no MTP), 4,926 and 5,320
-    tokens/sec/GPU. Everything not listed here is as in
-    ``qwen3_5_397b_a17b_mxfp8_4k_128gpu``.
+    Reference: the "397B 64K" row of the Qwen3.5 table in Megatron-LM #8427.
+    Everything not listed here is as in ``qwen3_5_397b_a17b_mxfp8_4k_128gpu``.
 
     Copied from #8427 (reference key -> this recipe):
 
         64K, CP8, 8,192 tokens per rank            one 65536-token document per
                                                      microbatch, CP8 (8192 tokens
                                                      per rank)
-        MXFP8 (inferred)                           as in the 4K recipe
-
-    The precision is inferred from the issue's other comparison of the same native
-    run, 687809 -> 784978: its MOK settings (72/60 SMs, minibatch 8192, macrobatch
-    131072) are the MXFP8 recommendation for 8,192 tokens per rank, and the listed
-    other changes do not include precision.
 
     Layout, from the same roofline search as the 4K recipe (20.0 s per step
     predicted for this layout, 24.0 s for #8427's layout run in torchtitan):
 
         PP2, VPP2                                  no PP: FSDP over CP8 x DP16, 16
                                                      microbatches per DP rank
-        recompute (the native run recomputes       no recompute: fits in 214 GiB
-          something #8427 does not name; the
-          784978 comparison removes it)
+        recompute (not stated in #8427)            no recompute: fits in 214 GiB
 
     Copied from other sources: 16,777,216 tokens per step (256 documents). For
     context parallelism, Megatron's default ``linear_cp_mode`` for GDN, chunkwise
