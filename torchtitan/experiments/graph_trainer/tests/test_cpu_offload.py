@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.testing._internal.common_utils import TestCase
 from torch.utils.checkpoint import CheckpointPolicy
 
@@ -17,13 +18,18 @@ class TestCpuOffloadPass(TestCase):
     classification and ``module_fqn`` for layer boundaries.
     """
 
+    def setUp(self):
+        super().setUp()
+        self.fake_mode = FakeTensorMode()
+
     def _make_fake_val(self, shape=(64, 64), dtype=torch.float32, device="cuda:0"):
-        """Create a real tensor for use as node.meta["val"].
+        """Create tensor metadata without allocating accelerator storage.
 
         The offload pass reads .nelement(), .element_size(), .is_contiguous(),
         .device, and .to() from node metadata values.
         """
-        return torch.empty(shape, dtype=dtype, device=device)
+        with self.fake_mode:
+            return torch.empty(shape, dtype=dtype, device=device)
 
     def _build_joint_graph(self, num_layers=3, ops_per_layer=2):
         """Build a synthetic joint fwd+bwd graph with layer annotations.

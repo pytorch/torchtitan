@@ -160,7 +160,7 @@ def _deepseek_v3_pp_numerics(config, *, schedule: str):
     """Configure PP numerics on a config built with ``_pp_ep_parallelism()``."""
     config.training.disable_accelerator_graphs = True
     config.training.num_tokens_per_microbatch_per_dp_rank = 2048
-    config.training.max_norm = float("inf")
+    config.optim.max_norm = float("inf")
     config.parallelism.pipeline_parallel_degree = 2
     config.parallelism.num_pp_microbatches = 8
     config.parallelism.data_parallel_shard_degree = 4
@@ -261,16 +261,22 @@ def qwen3_eager_numerics():
     # Match GraphTrainer, which captures model and loss in one eager FX graph.
     config.model.local_compile.regions = []
     config.parallelism.tensor_parallel_degree = 2
-    config.parallelism.data_parallel_shard_degree = 4
+    config.parallelism.data_parallel_shard_degree = 2
     config.training.num_tokens_per_microbatch_per_dp_rank = 16384
+    config.training.steps = 10
+    config.debug.seed = 42
+    config.debug.deterministic = True
     return _without_inplace_wgrad_accum(config)
 
 
 def qwen3_graph_numerics():
     config = graph_trainer_qwen3_debugmodel()
     config.parallelism.tensor_parallel_degree = 2
-    config.parallelism.data_parallel_shard_degree = 4
+    config.parallelism.data_parallel_shard_degree = 2
     config.training.num_tokens_per_microbatch_per_dp_rank = 16384
+    config.training.steps = 10
+    config.debug.seed = 42
+    config.debug.deterministic = True
     return config
 
 

@@ -361,12 +361,16 @@ def _run_graph_pp_deepseek_v3_loss_compare(schedule: str) -> bool:
 
 
 def _run_qwen3_loss_compare() -> bool:
-    """Run loss_compare for qwen3 vs graph_trainer.qwen3 with FSDP+TP."""
+    """Check tied Qwen3 loss and gradient norm with FSDP2 x TP2."""
     return run_loss_compare(
         baseline_module=NUMERICS_CONFIG_MODULE,
         baseline_config="qwen3_eager_numerics",
         test_module=NUMERICS_CONFIG_MODULE,
         test_config="qwen3_graph_numerics",
+        baseline_ngpus=4,
+        test_ngpus=4,
+        metrics=("loss", "grad_norm"),
+        steps=10,
     )
 
 

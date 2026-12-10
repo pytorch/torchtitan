@@ -3,12 +3,86 @@
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
-"""Helpers for reasoning about schema-declared tensor mutations in FX graphs."""
+"""Helpers for reasoning about tensor storage and schema-declared FX mutations."""
 
-from typing import Any
+from collections.abc import Hashable, Iterable, Mapping, Set
+from typing import Any, TypeVar
 
+import torch
 import torch.fx as fx
 import torch.utils._pytree as pytree
+
+_Identity = TypeVar("_Identity", bound=Hashable)
+
+
+def tensor_storages(graph: fx.Graph) -> dict[fx.Node, frozenset[torch.UntypedStorage]]:
+    """Map each node to the tensor storages in its existing value metadata."""
+    return {
+        node: frozenset(
+            value.untyped_storage()
+            for value in pytree.tree_leaves(node.meta.get("val"))
+            if isinstance(value, torch.Tensor)
+        )
+        for node in graph.nodes
+    }
+
+
+def tensor_aliases(
+    graph: fx.Graph,
+) -> dict[fx.Node, set[fx.Node | torch.UntypedStorage]]:
+    """Identify aliases by value storage and schema-declared view bases."""
+    storages = tensor_storages(graph)
+    aliases: dict[fx.Node, set[fx.Node | torch.UntypedStorage]] = {}
+    for node in graph.nodes:
+        base = base_tensor_for_mutation_target(node)
+        aliases[node] = {base} | storages[node]
+        if base is not node:
+            aliases[node] |= aliases[base]
+    return aliases
+
+
+def mutation_write_sets(
+    graph: fx.Graph, aliases: Mapping[fx.Node, Set[_Identity]]
+) -> dict[fx.Node, set[_Identity]]:
+    """Map each node to the supplied identities written by mutable arguments."""
+    return {
+        node: set().union(*(aliases[target] for target in mutation_target_nodes(node)))
+        for node in graph.nodes
+    }
+
+
+def mutation_ordering_deps(graph: fx.Graph) -> dict[fx.Node, set[fx.Node]]:
+    """Preserve original read/write order when FX value edges omit mutations.
+
+    For example, ``copy_(buffer, source); mm(x, view(buffer))`` needs an
+    ordering edge from the copy to the matrix multiply. A later write must
+    also wait for preceding reads, including reads through other aliases.
+    """
+    aliases = tensor_aliases(graph)
+    writes = mutation_write_sets(graph, aliases)
+    written_aliases = set().union(*writes.values())
+    if not written_aliases:
+        return {}
+    last_writer: dict[fx.Node | torch.UntypedStorage, fx.Node] = {}
+    readers: dict[fx.Node | torch.UntypedStorage, set[fx.Node]] = {}
+    deps: dict[fx.Node, set[fx.Node]] = {}
+    for node in graph.nodes:
+        reads = (
+            set().union(*(aliases[value] for value in node.all_input_nodes))
+            & written_aliases
+        )
+        node_deps = set()
+        for identity in reads | writes[node]:
+            if identity in last_writer:
+                node_deps.add(last_writer[identity])
+        for identity in writes[node]:
+            node_deps.update(readers.pop(identity, ()))
+            last_writer[identity] = node
+        for identity in reads - writes[node]:
+            readers.setdefault(identity, set()).add(node)
+        if node_deps:
+            deps[node] = node_deps
+    return deps
 
 
 def _schema_and_bound_arguments(
@@ -192,6 +266,14 @@ def base_tensor_for_mutation_target(node: fx.Node) -> fx.Node:
     return node
 
 
+def mutation_target_bases(node: fx.Node) -> list[fx.Node]:
+    """Return alias bases of writable arguments in target order, including duplicates."""
+    return [
+        base_tensor_for_mutation_target(target)
+        for target in mutation_target_nodes(node)
+    ]
+
+
 def mutation_deps(graph: fx.Graph) -> dict[fx.Node, list[fx.Node]]:
     """Map each mutated alias base to its mutation nodes in graph order.
 
@@ -210,7 +292,62 @@ def mutation_deps(graph: fx.Graph) -> dict[fx.Node, list[fx.Node]]:
 
     mutation_deps: dict[fx.Node, list[fx.Node]] = {}
     for node in graph.nodes:
-        for target in mutation_target_nodes(node):
-            base = base_tensor_for_mutation_target(target)
+        for base in mutation_target_bases(node):
             mutation_deps.setdefault(base, []).append(node)
     return mutation_deps
+
+
+def node_closure_with_mutations(
+    values: Iterable[object], *, backward: bool
+) -> set[fx.Node]:
+    """Return roots, value dependencies, and one region's writes before each read.
+
+    The forward callable runs the writers that autograd did not tag, and the backward
+    callable runs the tagged ones. A writer of the other region is skipped: its
+    effect reaches this region as the value it wrote.
+
+    INPUT: values=[result], backward=False
+        source = placeholder("source")
+        buffer = empty(...)
+        alias = view(buffer, ...)
+        write = _foreach_copy_([alias], [source])  # Returns None; no edge to result.
+        result = sin(alias)                      # Requested root reads the buffer.
+        later_write = zero_(buffer)              # After the read; excluded.
+        unrelated = cos(source)                  # No dependency path; excluded.
+
+    OUTPUT: closure members shown in graph order; returned as a set.
+        source = placeholder("source")           # Needed by the included write.
+        buffer = empty(...)
+        alias = view(buffer, ...)
+        write = _foreach_copy_([alias], [source])  # Included through buffer aliasing.
+        result = sin(alias)
+
+    Roots are read at graph end; dependencies are read at their users.
+    """
+    roots = [value for value in values if isinstance(value, fx.Node)]
+    if not roots:
+        return set()
+    graph = roots[0].graph
+    node_positions = {node: index for index, node in enumerate(graph.nodes)}
+    writers_by_base = mutation_deps(graph)
+    graph_end_position = len(node_positions)
+    pending_reads = [(root, graph_end_position) for root in roots]
+    visited_reads = set()
+    closure = set()
+    while pending_reads:
+        node, read_position = pending_reads.pop()
+        if (node, read_position) in visited_reads:
+            continue
+        visited_reads.add((node, read_position))
+        for writer in writers_by_base.get(base_tensor_for_mutation_target(node), ()):
+            if node_positions[writer] < read_position and (
+                bool(writer.meta.get("autograd_backward", False)) == backward
+            ):
+                pending_reads.append((writer, node_positions[writer]))
+        if node not in closure:
+            closure.add(node)
+            pending_reads.extend(
+                (dependency, node_positions[node])
+                for dependency in node.all_input_nodes
+            )
+    return closure

@@ -26,6 +26,7 @@ from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torchtitan.experiments.graph_trainer.make_fx_tracer import (
     _unwrap_subclasses,
     extract_train_state,
+    FX_TRACE_CONTRACT_VERSION,
     SubclassLayout,
     TracedResult,
 )
@@ -114,6 +115,7 @@ def compute_config_fingerprint(
     h.update(
         f"compile:ep_overlap:module_fqn:{compile_config.ep_overlap.module_fqn}\n".encode()
     )
+    h.update(f"fx_trace_contract:{FX_TRACE_CONTRACT_VERSION}\n".encode())
     h.update(f"torch_version:{torch.__version__}\n".encode())
 
     if torch.cuda.is_available():

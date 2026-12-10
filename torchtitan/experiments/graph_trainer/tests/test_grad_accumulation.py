@@ -17,11 +17,22 @@ from torchtitan.experiments.graph_trainer.grad_accumulation import (
 
 class TestGraphGradientAccumulation(unittest.TestCase):
     @staticmethod
-    def _grad_graph(*, reduce: bool = False) -> tuple[fx.GraphModule, str]:
+    def _grad_graph(
+        *, reduce: bool = False, writer: bool = False
+    ) -> tuple[fx.GraphModule, str]:
         graph = fx.Graph()
         x = graph.placeholder("x")
         x.meta["val"] = torch.empty(2, dtype=torch.float64)
         grad = graph.call_function(torch.ops.aten.mul.Tensor, args=(x, 2))
+        if writer:
+            buffer = graph.call_function(torch.ops.aten.zeros_like.default, args=(x,))
+            # The gradient view exists before its None-returning buffer writer.
+            computed, grad = grad, graph.call_function(
+                torch.ops.aten.view.default, args=(buffer, [2])
+            )
+            graph.call_function(
+                torch.ops.aten._foreach_copy_.default, args=([grad], [computed])
+            )
         grad.meta["val"] = torch.empty(2, dtype=torch.float64)
         result = grad
         if reduce:
@@ -30,10 +41,10 @@ class TestGraphGradientAccumulation(unittest.TestCase):
         graph.output((result,))
         return fx.GraphModule(torch.nn.Module(), graph), grad.name
 
-    def test_last_graph_accumulates_before_reduction_without_wgrad_fusion(self) -> None:
-        first, _ = self._grad_graph()
-        middle, _ = self._grad_graph()
-        last, raw_grad_name = self._grad_graph(reduce=True)
+    def _check_accumulation(self, *, writer: bool) -> None:
+        first, _ = self._grad_graph(writer=writer)
+        middle, _ = self._grad_graph(writer=writer)
+        last, raw_grad_name = self._grad_graph(reduce=True, writer=writer)
         self.assertEqual(
             insert_graph_gradient_accumulation_from_outputs(
                 middle, num_param_grads=1, device=torch.device("cpu")
@@ -60,6 +71,11 @@ class TestGraphGradientAccumulation(unittest.TestCase):
         (reduced,) = last(x2, accumulator)
         torch.testing.assert_close(accumulator, 2 * (x0 + x1 + x2))
         torch.testing.assert_close(reduced, 3 * accumulator)
+
+    def test_last_graph_accumulates_before_reduction_without_wgrad_fusion(self) -> None:
+        for writer in (False, True):
+            with self.subTest(writer=writer):
+                self._check_accumulation(writer=writer)
 
 
 if __name__ == "__main__":

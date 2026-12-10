@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import contextlib
+import tempfile
 import unittest
 from collections import Counter
 from copy import deepcopy
@@ -163,6 +164,48 @@ class _TraceableWrapper(torch.Tensor):
 
 
 class TestGraphGradientAccumulation(unittest.TestCase):
+    def test_tied_dtensor_gradients_are_accumulated_once(self):
+        """Replay must accumulate per-FQN contributions, not duplicate full grads."""
+        import torch.distributed as dist
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.tensor import DTensor, Replicate
+
+        with tempfile.TemporaryDirectory() as directory:
+            dist.init_process_group(
+                "gloo",
+                init_method=f"file://{directory}/rendezvous",
+                rank=0,
+                world_size=1,
+            )
+            try:
+                mesh = init_device_mesh("cpu", (1,), mesh_dim_names=("dp_shard",))
+                model = nn.Module()
+                model.left = nn.Parameter(
+                    DTensor.from_local(torch.ones(2, 3), mesh, [Replicate()])
+                )
+                model.right = model.left
+
+                def step():
+                    loss = model.left.square().sum() + 3 * model.right.sum()
+                    params = tuple(extract_module_state(model).values())
+                    return loss, *torch.autograd.grad(loss, params)
+
+                eager_loss = model.left.square().sum() + 3 * model.right.sum()
+                expected_grad = torch.autograd.grad(eager_loss, (model.left,))[0]
+                traced = minimal_fx_tracer(step, module=model)()
+                actual_loss, *grads = run_traced(traced, module=model)()
+                accumulate_param_grads_(
+                    tuple(extract_module_state(model).values()),
+                    grads,
+                    clone_grads_to_initialize_param_grad=True,
+                )
+                torch.testing.assert_close(actual_loss, eager_loss, rtol=0, atol=0)
+                torch.testing.assert_close(
+                    model.left.grad, expected_grad, rtol=0, atol=0
+                )
+            finally:
+                dist.destroy_process_group()
+
     def test_rejects_fsdp2_deferred_gradient_reduction(self):
         from types import SimpleNamespace
 
@@ -392,6 +435,7 @@ class TestGraphGradientAccumulation(unittest.TestCase):
         engine.model_parts = [model]
         engine.device = torch.device("cpu")
         engine.max_num_documents = None
+        engine.model_config = SimpleNamespace(max_context_length=4)
         engine.preprocess_inputs_kwargs = {}
         engine.ntokens_seen = 0
         engine._forward_backward_num_flops = 0

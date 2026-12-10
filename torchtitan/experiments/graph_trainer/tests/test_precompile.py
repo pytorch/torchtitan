@@ -159,6 +159,7 @@ class TestPrecompileMain(unittest.TestCase):
                     model._get_attention_metadata.return_value = metadata
                     config = SimpleNamespace(
                         loss=MagicMock(),
+                        dataloader=SimpleNamespace(max_num_documents=3),
                         training=SimpleNamespace(
                             num_tokens_per_microbatch_per_dp_rank=16,
                         ),
