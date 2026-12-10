@@ -149,6 +149,12 @@ class ActorSystem(Configurable, abc.ABC):
         ``ModelStateDictTransport`` staging buffer, laid out for the generators'
         shards."""
 
+    @staticmethod
+    @abc.abstractmethod
+    def is_generator_unavailable(error: Exception) -> bool:
+        """Whether a generator call's ``error`` means that generator serves no more calls. Static, so a shipped
+        ``GenerateFn`` carries it by reference."""
+
     @abc.abstractmethod
     async def stop_generator(self, index: int) -> None:
         """Stop generator ``index``'s processes, raising ``TimeoutError`` once that takes so long that
