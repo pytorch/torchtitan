@@ -9,6 +9,7 @@
 from dataclasses import dataclass
 
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 
 
 @dataclass(kw_only=True, slots=True)
@@ -44,5 +45,5 @@ class InferenceParallelismConfig:
             # default (True) would shard the generator model for it.
             enable_sequence_parallel=False,
             # Reuse the unsharded compute representation until the model state dict load.
-            fsdp_reshard_after_forward="never",
+            storage_sharding=FullyShardConfig(reshard_after_forward="never"),
         )

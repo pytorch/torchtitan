@@ -60,8 +60,10 @@ class _RecordingRuntime:
         self.commands: list[tuple[list[str], dict[str, str]]] = []
         self.files: dict[str, bytes] = {}
 
-    async def prepare_uv_script(self, source: str, env: dict[str, str]) -> list[str]:
-        self.source = source
+    async def prepare_uv_script(
+        self, source: str, env: dict[str, str], *, activate: bool = True
+    ) -> list[str]:
+        self.source, self.activate = source, activate
         return ["terminus_harness"]
 
     async def run(self, argv: list[str], env: dict[str, str]) -> ProgramResult:
@@ -79,8 +81,9 @@ def _run_terminus_program(
     recording stand-in for Harbor's ``Terminus2``.
 
     Returns the program's argv, the keyword arguments it passes to ``Terminus2``
-    (``kwargs``), the agent it built (``terminus``), and the calls it makes on the
-    agent, in order (``calls``).
+    (``kwargs``), the agent it built (``terminus``), the environment the agent runs
+    its commands in (``environment``), and the calls it makes on the agent, in order
+    (``calls``).
     """
     harbor_terminus = pytest.importorskip("harbor.agents.terminus_2")
     from harbor.models.trial.paths import EnvironmentPaths
@@ -104,6 +107,7 @@ def _run_terminus_program(
         )
     )
     assert runtime.source.count('"harbor==0.22.0"') == 1
+    assert runtime.activate is False
     # Run the program on a local copy of the prompts file the harness wrote.
     [(prompts_path, prompts)] = runtime.files.items()
     local_prompts = tmp_path / "prompts.json"
@@ -130,6 +134,7 @@ def _run_terminus_program(
             self._session = RecordingSession()
 
         async def setup(self, environment: object) -> None:
+            recorded.environment = environment
             recorded.calls.append(("setup",))
 
         async def run(self, instruction: str, *args: object) -> None:
@@ -179,6 +184,16 @@ def test_agent_shell_runs_inside_the_login_shell(tmp_path, monkeypatch) -> None:
         ("send_keys", ["clear", "Enter"], 0.0),
         ("run", "Fix the parser in /app."),
     ]
+
+
+def test_agent_command_output_that_is_not_utf8_does_not_crash(
+    tmp_path, monkeypatch
+) -> None:
+    """Command output can contain bytes that aren't UTF-8 (``tmux capture-pane`` passes
+    some through); they must not crash the program and end the rollout."""
+    environment = _run_terminus_program(tmp_path, monkeypatch).environment
+    result = asyncio.run(environment.exec("printf 'ok \\377\\n'"))
+    assert result.stdout == "ok \ufffd\n"
 
 
 def test_tmux_server_outlives_launch_until_cleanup() -> None:
