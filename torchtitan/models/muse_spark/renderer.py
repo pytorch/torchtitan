@@ -62,12 +62,6 @@ EOT_ID = 200008
 EOS_ID = 200001
 
 _DEFAULT_CUTOFF_DATE = "2026-01-04"
-_REASONING_EFFORT = {
-    "low": 8,
-    "medium": 32,
-    "high": 256,
-    "xhigh": 512,
-}
 _EFFORT_TO_STRENGTH = (
     ("Reasoning effort", "Reasoning strength"),
     ("Reasoning Effort", "Reasoning Strength"),
@@ -87,6 +81,25 @@ _ATEM_PARAMETER = re.compile(
     r'<atem:parameter name="(?P<name>[^"]+)">(?P<value>.*?)' r"</atem:parameter>",
     re.DOTALL,
 )
+_TEXT_PART_TYPES = frozenset({"text", "input_text", "output_text"})
+_TOOL_EXAMPLES = (
+    "\n\nHere are examples of how to call functions in the tool set. To make "
+    "parallel tool calls, emit each call as its own message (one tool call "
+    "per message) in consecutive messages, as shown below:\n"
+    "(If the tool namespace is not specified, invoke the function directly "
+    "as `example_function_name_1` rather than "
+    "`example_tool_name_1.example_function_name_1`)\n\n"
+    "to=example_tool_name_1.example_function_name_1\n\n"
+    '<atem:function_calls>\n<atem:invoke name="example_tool_name_1.'
+    'example_function_name_1">\n<atem:parameter name="example_parameter_1">'
+    "value_1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\n"
+    "to=example_tool_name_2.example_function_name_2\n\n"
+    '<atem:function_calls>\n<atem:invoke name="example_tool_name_2.'
+    'example_function_name_2">\n<atem:parameter name="example_parameter_2">'
+    'This is the value for the second parameter\nthat can span\n"multiple" '
+    'lines\n</atem:parameter>\n<atem:parameter name="example_parameter_3">'
+    "value_3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+)
 
 
 @dataclass(kw_only=True, slots=True)
@@ -96,10 +109,11 @@ class MuseSparkRendererConfig(RendererConfig):
     current_date: str | None = None
 
     def __post_init__(self) -> None:
-        if self.reasoning_effort not in _REASONING_EFFORT:
+        if self.reasoning_effort not in MuseSparkRenderer.reasoning_strengths:
             raise ValueError(
                 "reasoning_effort must be one of "
-                f"{tuple(_REASONING_EFFORT)}, got {self.reasoning_effort!r}"
+                f"{tuple(MuseSparkRenderer.reasoning_strengths)}, got "
+                f"{self.reasoning_effort!r}"
             )
         if not isinstance(self.cutoff_date, str):
             raise TypeError("cutoff_date must be a string")
@@ -117,7 +131,9 @@ class MuseSparkRendererConfig(RendererConfig):
         parts from their files. TitanRL passes ``Controller.Config.vision_processor``."""
         return MuseSparkRenderer(
             RendererTokenizerWrapper(tokenizer),
-            self,
+            reasoning_effort=self.reasoning_effort,
+            cutoff_date=self.cutoff_date,
+            current_date=self.current_date,
             vision_processor=vision_processor,
         )
 
@@ -163,24 +179,6 @@ def _normalize_tool_calls(messages: list[dict[str, Any]]) -> list[dict[str, Any]
     return normalized_messages
 
 
-def _escape(value: Any) -> str:
-    return (
-        str(value)
-        .replace("<|", "< |")
-        .replace("<image>", "< image>")
-        .replace("<video>", "< video>")
-        .replace("<audio>", "< audio>")
-    )
-
-
-def _escape_header(value: Any) -> str:
-    return _escape(value).replace("\r", " ").replace("\n", " ")
-
-
-def _escape_attribute(value: Any) -> str:
-    return html.escape(_escape_header(value), quote=True).replace("&#x27;", "&#39;")
-
-
 class _ImageFile(NamedTuple):
     hash_value: str
     grid_thw: tuple[int, int, int]
@@ -197,8 +195,11 @@ class _MuseImagePlaceholders:
     ``(1, 34, 46)`` patch grid and renders 391 ``<|patch|>`` tokens.
     """
 
-    def __init__(self, vision_processor: VisionProcessor, tokenizer: Any) -> None:
+    def __init__(
+        self, vision_processor: VisionProcessor, tokenizer: Any, model_name: str
+    ) -> None:
         self._vision_processor = vision_processor
+        self._model_name = model_name
         self.image_start_id, self.patch_id, image_end_id = (
             tokenizer.convert_tokens_to_ids(token)
             for token in (IMAGE_START_STR, IMAGE_STR, IMAGE_END_STR)
@@ -213,8 +214,8 @@ class _MuseImagePlaceholders:
         path = part.get("path")
         if path is None:
             raise ValueError(
-                "Muse Spark image parts need a 'path' to an image file, got keys "
-                f"{sorted(part)}."
+                f"{self._model_name} image parts need a 'path' to an image file, got "
+                f"keys {sorted(part)}."
             )
         with open(path, "rb") as f:
             data = f.read()
@@ -289,41 +290,6 @@ class _MuseImagePlaceholders:
         )
 
 
-def _render_content(content: Any, images: _MuseImagePlaceholders | None = None) -> str:
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return _escape(content)
-    rendered: list[str] = []
-    for part in content:
-        kind = part.get("type", "")
-        if kind == "image":
-            if images is None:
-                # One image token per image; the processor expands it, as in
-                # transformers' MuseSparkProcessor.
-                rendered.append(IMAGE_STR)
-            else:
-                # Added after escaping, so these are the only image tokens in the body.
-                rendered.append(images.span(part))
-            continue
-        if kind in {
-            "input_image",
-            "image_url",
-            "video",
-            "input_video",
-            "video_url",
-            "audio",
-            "input_audio",
-            "audio_url",
-        }:
-            raise ValueError(
-                f"Muse Spark rendering does not support {kind!r} content parts."
-            )
-        if kind in {"text", "input_text", "output_text"}:
-            rendered.append(_escape(part.get("text", "")))
-    return "".join(rendered)
-
-
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
 
@@ -332,143 +298,69 @@ def _tool_function(tool: dict[str, Any]) -> dict[str, Any]:
     return tool.get("function") or tool
 
 
-def _render_tool_definitions(tools: list[dict[str, Any]]) -> str:
-    parts = [
-        "In this environment you have access to a set of tools you can use to "
-        "answer the user's question.\n\n",
-        'You can invoke a function by writing a "<atem:function_calls>" block '
-        "like the following as part of your reply to the user:\n",
-        '<atem:function_calls>\n<atem:invoke name="$FUNCTION_NAME">\n'
-        '<atem:parameter name="$PARAMETER_NAME">$PARAMETER_VALUE'
-        "</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n",
-        "String and scalar parameters should be specified as is, while lists and "
-        "objects should use JSON format. Note that spaces for string values are "
-        "not stripped. The output is not expected to be valid XML and is parsed "
-        "with regular expressions.\n",
-        "Here are the functions available in JSONSchema format:\n",
-        '// Tool metadata\n{"name": "", "description": ""}\n',
-        "// Function schemas",
-    ]
-    for tool in tools:
-        function = _tool_function(tool)
-        # As the published template prints a function: a schema without
-        # additionalProperties gets "additionalProperties": false appended, and
-        # missing parameters become an empty object schema.
-        parameters = function.get("parameters") or {}
-        if not parameters:
-            parameters = {"type": "object", "properties": {}}
-        if isinstance(parameters, dict) and "additionalProperties" not in parameters:
-            parameters = {**parameters, "additionalProperties": False}
-        parts.append(
-            "\n"
-            + _json(
-                {
-                    "name": function["name"],
-                    "description": function.get("description") or "",
-                    "parameters": parameters,
-                }
-            )
-        )
-    parts.extend(
-        [
-            "\n\nHere are examples of how to call functions in the tool set. To make "
-            "parallel tool calls, emit each call as its own message (one tool call "
-            "per message) in consecutive messages, as shown below:\n",
-            "(If the tool namespace is not specified, invoke the function directly "
-            "as `example_function_name_1` rather than "
-            "`example_tool_name_1.example_function_name_1`)\n\n",
-            "to=example_tool_name_1.example_function_name_1\n\n",
-            '<atem:function_calls>\n<atem:invoke name="example_tool_name_1.'
-            'example_function_name_1">\n<atem:parameter name="example_parameter_1">'
-            "value_1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\n",
-            "to=example_tool_name_2.example_function_name_2\n\n",
-            '<atem:function_calls>\n<atem:invoke name="example_tool_name_2.'
-            'example_function_name_2">\n<atem:parameter name="example_parameter_2">'
-            'This is the value for the second parameter\nthat can span\n"multiple" '
-            'lines\n</atem:parameter>\n<atem:parameter name="example_parameter_3">'
-            "value_3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
-        ]
-    )
-    return "".join(parts)
-
-
-def _render_valid_recipients(tools: list[dict[str, Any]] | None) -> str:
-    lines = [
-        "Use the appropriate recipient for each message:\n",
-        '\n- "self": private reasoning and tool planning.',
-        '\n- "commentary": user-visible intermediate updates while the assistant will '
-        "continue working, including messages sent to the user before or between "
-        "tool calls.",
-    ]
-    recipients = ['"self"', '"commentary"']
-    if tools:
-        first_name = _escape_header(_tool_function(tools[0])["name"])
-        lines.append('\n- "tool" or "[tool name]": the name of the tool to call.')
-        recipients.append(f'"[func_name] (e.g., {first_name})"')
-    lines.append(
-        '\n- "user": messages that end the assistant turn, such as a completed '
-        "response or clarification question that waits for the user's reply; do "
-        "not use for pre-tool updates or partial responses.\n\n"
-    )
-    recipients.append('"user"')
-    lines.append(f"# Valid recipients: {', '.join(recipients)}.")
-    return "".join(lines)
-
-
-def _render_atem(tool_call: dict[str, Any]) -> str:
-    function = tool_call["function"]
-    arguments = function.get("arguments")
-    if not isinstance(arguments, dict):
-        raise ValueError("tool_call.function.arguments must be a dict")
-    parts = [
-        '<atem:function_calls>\n<atem:invoke name="',
-        _escape_attribute(function["name"]),
-        '">\n',
-    ]
-    for name, value in arguments.items():
-        if isinstance(value, bool):
-            rendered = "true" if value else "false"
-        elif value is None:
-            rendered = "null"
-        elif isinstance(value, (dict, list, tuple)):
-            rendered = _escape(_json(value))
-        else:
-            rendered = _escape(value)
-        rendered = html.escape(rendered, quote=False)
-        parts.extend(
-            [
-                '<atem:parameter name="',
-                _escape_attribute(name),
-                '">',
-                rendered,
-                "</atem:parameter>\n",
-            ]
-        )
-    parts.append("</atem:invoke>\n</atem:function_calls>")
-    return "".join(parts)
-
-
 class MuseSparkRenderer:
+    """Implements the `renderers.Renderer` Protocol. The class attributes below are the
+    published template's constants."""
+
     is_prefix_stable: bool = False
+
+    model_name = "Muse Spark"
+    """Model name for error messages."""
+    identity = "You are a helpful AI assistant."
+    """First line of the system block."""
+    reasoning_strengths = {"low": 8, "medium": 32, "high": 256, "xhigh": 512}
+    """``reasoning_effort`` -> the ``Reasoning strength: N.`` value."""
+    tool_call_instruction = (
+        'You can invoke a function by writing a "<atem:function_calls>" block '
+        "like the following as part of your reply to the user:\n"
+    )
+    """The line introducing the ATEM call syntax in the tool definitions."""
+    tool_use_constraints = ""
+    """Text after the tool-call examples."""
+    escape_tool_schemas = False
+    """Whether function schema lines escape control sequences like other caller text."""
+    html_escape_tool_arguments = True
+    """Whether rendered tool-call argument values are HTML-escaped (and so unescaped when
+    parsed)."""
+    escaped_media_tags: tuple[str, ...] = ("<image>", "<video>", "<audio>")
+    """Bare media placeholders broken in caller text."""
+    # One image token per image; the processor expands it, as in transformers'
+    # MuseSparkProcessor.
+    media_placeholders: dict[str, str] = {"image": IMAGE_STR}
+    """Content part type -> the token it renders as, without a vision processor."""
+    unsupported_media: frozenset[str] = frozenset(
+        {
+            "input_image",
+            "image_url",
+            "video",
+            "input_video",
+            "video_url",
+            "audio",
+            "input_audio",
+            "audio_url",
+        }
+    )
+    """Content part types that raise."""
 
     def __init__(
         self,
         tokenizer: Any,
-        config: MuseSparkRendererConfig | None = None,
         *,
+        reasoning_effort: str,
+        cutoff_date: str,
+        current_date: str | None,
         vision_processor: VisionProcessor | None = None,
     ) -> None:
         self._tokenizer = tokenizer
-        config = config or MuseSparkRendererConfig()
-        self._cutoff_date = config.cutoff_date
-        self._current_date = config.current_date
-        self._reasoning_effort = config.reasoning_effort
+        self._cutoff_date = cutoff_date
+        self._current_date = current_date
+        self._reasoning_effort = reasoning_effort
         self._bos = tokenizer.bos_token or ""
         self._verify_special_ids()
         self._images = (
             None
             if vision_processor is None
-            else _MuseImagePlaceholders(vision_processor, tokenizer)
+            else _MuseImagePlaceholders(vision_processor, tokenizer, self.model_name)
         )
 
     def _verify_special_ids(self) -> None:
@@ -481,19 +373,156 @@ class MuseSparkRenderer:
             actual = self._tokenizer.convert_tokens_to_ids(token)
             if actual != expected:
                 raise ValueError(
-                    f"Tokenizer maps {token} to id {actual}, but Muse Spark expects "
-                    f"{expected}."
+                    f"Tokenizer maps {token} to id {actual}, but {self.model_name} "
+                    f"expects {expected}."
                 )
+
+    def _escape(self, value: Any) -> str:
+        text = str(value).replace("<|", "< |")
+        for tag in self.escaped_media_tags:
+            text = text.replace(tag, "< " + tag[1:])
+        return text
+
+    def _escape_header(self, value: Any) -> str:
+        return self._escape(value).replace("\r", " ").replace("\n", " ")
+
+    def _escape_attribute(self, value: Any) -> str:
+        return html.escape(self._escape_header(value), quote=True).replace(
+            "&#x27;", "&#39;"
+        )
+
+    def _render_content(self, content: Any, *, expand_images: bool = True) -> str:
+        if content is None:
+            return ""
+        if isinstance(content, str):
+            return self._escape(content)
+        images = self._images if expand_images else None
+        rendered: list[str] = []
+        for part in content:
+            kind = part.get("type", "")
+            if images is not None and kind == "image":
+                # Added after escaping, so these are the only image tokens in the body.
+                rendered.append(images.span(part))
+            elif kind in self.unsupported_media or (
+                images is not None and kind in self.media_placeholders
+            ):
+                suffix = (
+                    "" if kind in self.unsupported_media else " with a vision_processor"
+                )
+                raise ValueError(
+                    f"{self.model_name} rendering does not support {kind!r} content "
+                    f"parts{suffix}."
+                )
+            elif kind in self.media_placeholders:
+                rendered.append(self.media_placeholders[kind])
+            elif kind in _TEXT_PART_TYPES:
+                rendered.append(self._escape(part.get("text", "")))
+        return "".join(rendered)
+
+    def _render_tool_definitions(self, tools: list[dict[str, Any]]) -> str:
+        parts = [
+            "In this environment you have access to a set of tools you can use to "
+            "answer the user's question.\n\n",
+            self.tool_call_instruction,
+            '<atem:function_calls>\n<atem:invoke name="$FUNCTION_NAME">\n'
+            '<atem:parameter name="$PARAMETER_NAME">$PARAMETER_VALUE'
+            "</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n",
+            "String and scalar parameters should be specified as is, while lists and "
+            "objects should use JSON format. Note that spaces for string values are "
+            "not stripped. The output is not expected to be valid XML and is parsed "
+            "with regular expressions.\n",
+            "Here are the functions available in JSONSchema format:\n",
+            '// Tool metadata\n{"name": "", "description": ""}\n',
+            "// Function schemas",
+        ]
+        for tool in tools:
+            function = _tool_function(tool)
+            # As the published template prints a function: a schema without
+            # additionalProperties gets "additionalProperties": false appended, and
+            # missing parameters become an empty object schema.
+            parameters = function.get("parameters") or {}
+            if not parameters:
+                parameters = {"type": "object", "properties": {}}
+            if (
+                isinstance(parameters, dict)
+                and "additionalProperties" not in parameters
+            ):
+                parameters = {**parameters, "additionalProperties": False}
+            line = _json(
+                {
+                    "name": function["name"],
+                    "description": function.get("description") or "",
+                    "parameters": parameters,
+                }
+            )
+            parts.append(
+                "\n" + (self._escape(line) if self.escape_tool_schemas else line)
+            )
+        parts.append(_TOOL_EXAMPLES)
+        parts.append(self.tool_use_constraints)
+        return "".join(parts)
+
+    def _render_valid_recipients(self, tools: list[dict[str, Any]] | None) -> str:
+        lines = [
+            "Use the appropriate recipient for each message:\n",
+            '\n- "self": private reasoning and tool planning.',
+            '\n- "commentary": user-visible intermediate updates while the assistant will '
+            "continue working, including messages sent to the user before or between "
+            "tool calls.",
+        ]
+        recipients = ['"self"', '"commentary"']
+        if tools:
+            first_name = self._escape_header(_tool_function(tools[0])["name"])
+            lines.append('\n- "tool" or "[tool name]": the name of the tool to call.')
+            recipients.append(f'"[func_name] (e.g., {first_name})"')
+        lines.append(
+            '\n- "user": messages that end the assistant turn, such as a completed '
+            "response or clarification question that waits for the user's reply; do "
+            "not use for pre-tool updates or partial responses.\n\n"
+        )
+        recipients.append('"user"')
+        lines.append(f"# Valid recipients: {', '.join(recipients)}.")
+        return "".join(lines)
+
+    def _render_atem(self, tool_call: dict[str, Any]) -> str:
+        function = tool_call["function"]
+        arguments = function.get("arguments")
+        if not isinstance(arguments, dict):
+            raise ValueError("tool_call.function.arguments must be a dict")
+        parts = [
+            '<atem:function_calls>\n<atem:invoke name="',
+            self._escape_attribute(function["name"]),
+            '">\n',
+        ]
+        for name, value in arguments.items():
+            if isinstance(value, bool):
+                rendered = "true" if value else "false"
+            elif value is None:
+                rendered = "null"
+            elif isinstance(value, (dict, list, tuple)):
+                rendered = self._escape(_json(value))
+            else:
+                rendered = self._escape(value)
+            if self.html_escape_tool_arguments:
+                rendered = html.escape(rendered, quote=False)
+            parts.extend(
+                [
+                    '<atem:parameter name="',
+                    self._escape_attribute(name),
+                    '">',
+                    rendered,
+                    "</atem:parameter>\n",
+                ]
+            )
+        parts.append("</atem:invoke>\n</atem:function_calls>")
+        return "".join(parts)
 
     def _system_body(
         self,
         instructions: str | None,
         tools: list[dict[str, Any]] | None,
     ) -> str:
-        parts = [
-            "You are a helpful AI assistant.",
-            f"Knowledge cutoff: {self._cutoff_date}.",
-        ]
+        parts = [self.identity, f"Knowledge cutoff: {self._cutoff_date}."]
         current_date = self._current_date
         if current_date is None:
             current_date = datetime.datetime.now().strftime("%Y-%m-%d")
@@ -504,11 +533,11 @@ class MuseSparkRenderer:
                 instructions = instructions.replace(source, replacement)
             parts.append(instructions)
         if tools:
-            parts.append(_render_tool_definitions(tools))
+            parts.append(self._render_tool_definitions(tools))
         if not instructions or "reasoning strength:" not in instructions.lower():
-            strength = _REASONING_EFFORT[self._reasoning_effort]
+            strength = self.reasoning_strengths[self._reasoning_effort]
             parts.append(f"Reasoning strength: {strength}.")
-        parts.append(_render_valid_recipients(tools))
+        parts.append(self._render_valid_recipients(tools))
         return "\n\n".join(parts)
 
     @staticmethod
@@ -607,7 +636,7 @@ class MuseSparkRenderer:
         rest = messages
         instructions = None
         if messages and messages[0].get("role") in {"system", "developer"}:
-            instructions = _render_content(messages[0].get("content"), self._images)
+            instructions = self._render_content(messages[0].get("content"))
             rest = messages[1:]
         block(
             "system",
@@ -646,7 +675,7 @@ class MuseSparkRenderer:
             elif role == "assistant":
                 self._build_assistant_message(message, end, index, block)
             else:
-                raise ValueError(f"Unsupported Muse Spark chat role: {role!r}")
+                raise ValueError(f"Unsupported {self.model_name} chat role: {role!r}")
 
     def _build_plain_message(
         self,
@@ -655,7 +684,7 @@ class MuseSparkRenderer:
         index: int,
         block: Any,
     ) -> None:
-        body = _render_content(message.get("content"), self._images)
+        body = self._render_content(message.get("content"))
         if (
             role == "user"
             and message.get("render_timestamp")
@@ -663,7 +692,7 @@ class MuseSparkRenderer:
         ):
             timestamp = message["timestamp"]
             if isinstance(timestamp, str):
-                body = f"[{_escape_header(timestamp)}] {body}"
+                body = f"[{self._escape_header(timestamp)}] {body}"
             elif hasattr(timestamp, "strftime"):
                 body = f"[{timestamp.strftime('%a %Y-%m-%d %H:%M %Z').strip()}] {body}"
         block(role, body, EOT_STR, message_index=index, sampled=False)
@@ -677,19 +706,19 @@ class MuseSparkRenderer:
     ) -> None:
         name = self._tool_name(message, all_messages)
         body = (
-            f'<tool_output name="{_escape_attribute(name)}">\n'
-            f"{_render_content(message.get('content'), self._images)}\n</tool_output>"
+            f'<tool_output name="{self._escape_attribute(name)}">\n'
+            f"{self._render_content(message.get('content'))}\n</tool_output>"
         )
         block(
-            f"tool {_escape_header(name)}",
+            f"tool {self._escape_header(name)}",
             body,
             EOT_STR,
             message_index=index,
             sampled=False,
         )
 
-    @staticmethod
     def _build_assistant_message(
+        self,
         message: dict[str, Any],
         end: str,
         index: int,
@@ -702,13 +731,13 @@ class MuseSparkRenderer:
         if reasoning:
             block(
                 "assistant to=self",
-                _escape(reasoning),
+                self._escape(reasoning),
                 EOM_STR,
                 message_index=index,
                 sampled=loss,
                 assistant_output=True,
             )
-        body = _render_content(message.get("content"))
+        body = self._render_content(message.get("content"), expand_images=False)
         tool_calls = message.get("tool_calls")
         if tool_calls:
             if body:
@@ -724,8 +753,8 @@ class MuseSparkRenderer:
                 call_end = end if call_index == len(tool_calls) - 1 else EOM_STR
                 name = tool_call["function"]["name"]
                 block(
-                    f"assistant to={_escape_header(name)}",
-                    _render_atem(tool_call),
+                    f"assistant to={self._escape_header(name)}",
+                    self._render_atem(tool_call),
                     call_end,
                     message_index=index,
                     sampled=loss,
@@ -743,7 +772,7 @@ class MuseSparkRenderer:
             else:
                 end_turn = False
             block(
-                f"assistant to={_escape_header(recipient)}",
+                f"assistant to={self._escape_header(recipient)}",
                 body,
                 EOT_STR if end_turn else EOM_STR,
                 message_index=index,
@@ -987,7 +1016,11 @@ class MuseSparkRenderer:
         for channel in _CHANNEL.finditer(text):
             recipient = channel.group("recipient") or "user"
             body = channel.group("body").strip()
-            calls = _parse_atem(body, param_index=param_index)
+            calls = _parse_atem(
+                body,
+                param_index=param_index,
+                unescape_values=self.html_escape_tool_arguments,
+            )
             if calls:
                 tool_calls.extend(calls)
             elif recipient == "self":
@@ -1005,6 +1038,7 @@ def _parse_atem(
     text: str,
     *,
     param_index: dict[str, dict[str, dict[str, Any]]],
+    unescape_values: bool,
 ) -> list[ParsedToolCall]:
     parsed: list[ParsedToolCall] = []
     for match in _ATEM_CALL.finditer(text):
@@ -1014,8 +1048,9 @@ def _parse_atem(
         any_json_fallback = False
         for parameter in _ATEM_PARAMETER.finditer(match.group("body")):
             parameter_name = html.unescape(parameter.group("name"))
+            value = parameter.group("value")
             value, used_fallback = _coerce_arg_value(
-                html.unescape(parameter.group("value")),
+                html.unescape(value) if unescape_values else value,
                 params.get(parameter_name),
             )
             arguments[parameter_name] = value
