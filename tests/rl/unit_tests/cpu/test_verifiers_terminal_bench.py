@@ -60,8 +60,10 @@ class _RecordingRuntime:
         self.commands: list[tuple[list[str], dict[str, str]]] = []
         self.files: dict[str, bytes] = {}
 
-    async def prepare_uv_script(self, source: str, env: dict[str, str]) -> list[str]:
-        self.source = source
+    async def prepare_uv_script(
+        self, source: str, env: dict[str, str], *, activate: bool = True
+    ) -> list[str]:
+        self.source, self.activate = source, activate
         return ["terminus_harness"]
 
     async def run(self, argv: list[str], env: dict[str, str]) -> ProgramResult:
@@ -104,6 +106,7 @@ def _run_terminus_program(
         )
     )
     assert runtime.source.count('"harbor==0.22.0"') == 1
+    assert runtime.activate is False
     # Run the program on a local copy of the prompts file the harness wrote.
     [(prompts_path, prompts)] = runtime.files.items()
     local_prompts = tmp_path / "prompts.json"
