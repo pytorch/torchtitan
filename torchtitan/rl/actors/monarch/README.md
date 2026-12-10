@@ -17,15 +17,15 @@ dependency of its own: it declares the service's methods as
 
 | Module | Purpose |
 | --- | --- |
-| `system.py` | `MonarchActorSystem`: provisions the proc meshes and torch-elastic setup, spawns each service's actors on them (each generator from an owner actor on the controller's process, which reports the generator's failures to the router with `generator_fault_tolerance`), slices the trainer by DP rank, initializes TorchStore on the trainer mesh and every actor's client (or the `ModelStateDictTransport`), and stops the meshes: a generator's mesh once it leaves routing before training ends (respawning it on the same hosts for a restart), and the rest at close. |
+| `system.py` | `MonarchActorSystem`: provisions the proc meshes, with the trainer's torch-elastic setup, and each generator's owner actor, spawns each service's actors on them, slices the trainer by DP rank, initializes TorchStore on the trainer mesh and the trainer's and generators' clients (or the `ModelStateDictTransport`), and stops the meshes and the generators' procs. |
 | `actor.py` | `Actor`, the base of every actor here: drops a message it sends to a stopped or failed actor instead of failing (Monarch's default). |
+| `errors.py` | `is_generator_unavailable`: which call errors mean a generator is gone, in a light module a shipped `GenerateFn` references. |
 | `trainer.py` | `TrainerActor`, the endpoints of `rl/trainer/trainer.py`'s `Trainer`. |
-| `generator.py` | `GeneratorActor`, the endpoints of `rl/generator/generator.py`'s `Generator`; supplies `Channel.open` for the data-parallel result fan-in. |
+| `generator.py` | `GeneratorActor`, the endpoints of `rl/generator/generator.py`'s `Generator`; supplies `Channel.open` for the data-parallel result fan-in. `GeneratorOwnerActor`, on the controller's process, spawns and stops one generator's procs, respawns them on the same hosts for a restart and absorbs Monarch's report of their failure. The router records that failure from its watch, a turn or another call, and before setup starts the engine loops, a setup call that reaches a failed proc fails the run. |
 | `router.py` | `InterGeneratorRouterActor`, the endpoints of `rl/routing/inter_generator.py`'s `InterGeneratorRouter`; enforces that the router is a singleton. |
-| `batcher.py` | `BatcherActor`, the endpoints of `rl/trainer/batcher.py`'s `Batcher`, in its own CPU process; supplies `MonarchRDMAMicrobatch.register`. |
-| `rdma_microbatch.py` | `MonarchRDMAMicrobatch`, the `RDMAMicrobatch` (`rl/transport/rdma_microbatch.py`) on Monarch RDMA buffers: the batcher keeps a microbatch's large tensors and each trainer rank reads its column. |
+| `training_batch_builder.py` | `TrainingBatchBuilderActor`, the endpoints of `rl/trainer/training_batch_builder.py`'s `TrainingBatchBuilder`, in its own CPU process. |
 | `rollout_worker.py` | `RolloutWorkerActor`, a rollout worker in the controller-host CPU pool. |
-| `provisioning.py` | Proc meshes: the trainer's GPU mesh and each generator's placement (`spawn_proc_mesh`, `RolePlacement`, `PerHostProvisioner`), CPU procs on the controller host (`spawn_cpu_procs`), and the Monarch client's `shutdown`. |
+| `provisioning.py` | Proc meshes: the trainer's GPU mesh and each generator's owner actor (`spawn_proc_mesh`, `PerHostProvisioner`), CPU procs on the controller host (`spawn_cpu_procs`), and the Monarch client's `shutdown`. |
 | `torch_elastic.py` | Sets the torch-elastic env vars (`RANK`, `MASTER_PORT`, ...) on a proc mesh before `init_process_group`; rank 0 keeps its rendezvous store port open so no other socket takes it. |
 | `launcher/` | Scheduler launchers: `MonarchLauncher`, `MonarchControllerWithLauncher` and the shared layout planner (`base.py`), `SlurmLauncher` (`slurm.py`), `PBSLauncher` (`pbs.py`), and the submit command (`submit.py`). |
 
@@ -141,8 +141,8 @@ meshes themselves. Generator handles come only from the router: its `reserve`
 returns the one a generate call goes to, and every other generator call goes
 through the router's endpoints. These calls appear in the controller (and its
 `GenerateFn`), the rollouter (`.choose()` on the worker pool) and the router (on
-generator handles). The batcher and the trainer see RDMA microbatches only
-through the `RDMAMicrobatch` interface.
+generator handles). The trainer reads RDMA microbatches through
+`RDMAMicrobatch`.
 
 Another actor framework (e.g. Ray) would add its own `ActorSystem`
 implementation and adapters, wrapping its handles to provide this call

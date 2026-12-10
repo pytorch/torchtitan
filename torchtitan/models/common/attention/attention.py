@@ -45,7 +45,11 @@ from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.rope import RoPE
 from torchtitan.ops.varlen_attn import deterministic_varlen_attn
-from torchtitan.tools.utils import activate_cuda_flash_attention_impl, round_up
+from torchtitan.tools.utils import (
+    activate_cuda_flash_attention_impl,
+    flash_attention_accepts_num_splits,
+    round_up,
+)
 
 if TYPE_CHECKING:
     from . import AttentionMetadata
@@ -495,11 +499,12 @@ class VarlenInnerAttention(InnerAttention, Generic[_VarlenMetadataT]):
         # returns None when FA2 is the implicit default (SM < 9.0).
         # For FA3, only force num_splits=1 in batch-invariant mode
         # to prevent non-deterministic split-k reductions.
-        # ROCm's _flash_attention_forward rejects num_splits entirely.
+        # ROCm's _flash_attention_forward rejects num_splits entirely, and XPU
+        # has no FA2/FA3 kernel that accepts it either.
         fa_impl = current_flash_attention_impl()
         if (
             fa_impl in (None, "FA2") or is_in_batch_invariant_mode()
-        ) and torch.version.hip is None:
+        ) and flash_attention_accepts_num_splits():
             varlen_kwargs["num_splits"] = 1
 
         # Forward enable_gqa from GQAttention when Q and KV head counts differ
@@ -648,9 +653,12 @@ class DeterministicVarlenInnerAttention(InnerAttention):
         query_THK = q_THK.to(attn_dtype)
         key_THK = k_THK.to(attn_dtype)
         value_THV = v_THV.to(attn_dtype)
-        # ROCm's _flash_attention_forward rejects num_splits entirely.
+        # ROCm's _flash_attention_forward rejects num_splits entirely, and XPU
+        # has no FA2/FA3 kernel that accepts it either.
         num_splits = (
-            1 if is_in_batch_invariant_mode() and torch.version.hip is None else None
+            1
+            if is_in_batch_invariant_mode() and flash_attention_accepts_num_splits()
+            else None
         )
         with spmd.no_typecheck():
             out_THV = deterministic_varlen_attn(

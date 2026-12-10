@@ -99,7 +99,7 @@ def swiglu(x_gate, x_up):
     ...
 ```
 
-- **Check first:** newer trees already ship this for SwiGLU/SiTUGLU (`fused_binary_activation`: packed unbind, `mark_static`, recompile limit 16).
+- **Check first:** main already ships this for SwiGLU/SiTUGLU (`fused_binary_activation`: packed unbind, `mark_static`, recompile limit 16).
 - **`mark_static` inside the region:** SwiGLU with static F made dense/routed/shared calls 1.68-1.75x faster, at 5 graphs instead of 3. Marking a view in eager before the call did not stick.
 - **Unbind a packed projection inside the region:** pass `[R, 2, F]` and unbind in the region, so the unbind's backward (a `stack`, ~90 µs per MoE layer) fuses instead of running as a separate cat kernel.
 - **A Python loop over a dim forces specialization** even under automatic dynamic shapes, one way to keep a small width static.
@@ -168,7 +168,7 @@ Sigmoid scores, expert bias, group-limited top-k and token sums: compile them as
 
 ## 13. fp32 GEMMs
 
-Small fp32 GEMMs (DSv4 HcPre/Compressor projections, a router gate) run as slow SIMT kernels unless an emulated fp32 matmul precision (BF16x9) is on, and newer trees route fp32-output projections through dedicated modules (e.g. `HiMidLoLinear`; check what this tree has), and an upcast of a large bf16 input may be materialized first.
+Small fp32 GEMMs (DSv4 HcPre/Compressor projections, a router gate) run as slow SIMT kernels unless an emulated fp32 matmul precision (BF16x9) is on, and main routes fp32-output projections through `HiMidLoLinear`, and an upcast of a large bf16 input may be materialized first.
 
 - Compute an fp32-output GEMM from bf16 inputs with fp32 accumulation instead of upcasting the input (DSv4 HcPre: 3262 -> 1291 µs).
 - For a narrow fp32 backward, split the operand into exact bf16 pieces stacked along the output dim and use one bf16 GEMM with fp32 output (DSv3 router gate backward at [4096, 7168] x [256, 7168]: 0.288 -> 0.065 ms, same error vs fp64 at that K). The error depends on K: at K=16384 the piece split was ~35x worse than BF16x9, so check accuracy at your K.
