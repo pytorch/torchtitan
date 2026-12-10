@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import spmd_types as spmd
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from spmd_types.checker import typecheck
 from torchtitan.components.data.multimodal.mm_collator import MultiModalCollator
 from torchtitan.components.data.multimodal.vision_processor import (
@@ -28,8 +29,8 @@ from torchtitan.models.common.multimodal import (
 from torchtitan.models.common.nn_modules import LayerNorm
 from torchtitan.models.kimi_k2_7.model import KimiK25Model
 from torchtitan.models.kimi_k2_7.vision_encoder import (
-    _compute_2d_positions as _compute_kimi_2d_positions,
     _compute_learned_pos_embeds as _compute_kimi_learned_pos_embeds,
+    _packed_patch_coordinates,
     _tpool_patch_merger,
 )
 from torchtitan.models.kimi_k3.model import KimiK3MultimodalModel
@@ -119,7 +120,22 @@ class TestPackedVision(unittest.TestCase):
                 self.num_calls += 1
                 return self.patch_embed(pixel_values)
 
-        for model_type in (KimiK25Model, KimiK3MultimodalModel):
+        def kimi_k25_embeds(model, tokens):
+            return model._prepare_multimodal_embeds(
+                tokens, pixel_values=None, grid_thw=None, special_tokens=None
+            )
+
+        def kimi_k3_embeds(model, tokens):
+            # Kimi K3 builds the dummy item in preprocess_inputs.
+            input_dict = {"input": tokens}
+            model._prepare_vision_inputs(input_dict, special_tokens=None)
+            del input_dict["input"]
+            return model._prepare_multimodal_embeds(tokens, **input_dict)
+
+        for model_type, embeds in (
+            (KimiK25Model, kimi_k25_embeds),
+            (KimiK3MultimodalModel, kimi_k3_embeds),
+        ):
             with self.subTest(model_type=model_type.__name__):
                 model = model_type.__new__(model_type)
                 nn.Module.__init__(model)
@@ -129,12 +145,7 @@ class TestPackedVision(unittest.TestCase):
                 tokens = torch.tensor([3, 4])
                 expected_TD = model.tok_embeddings(tokens)
 
-                result_TD = model._prepare_multimodal_embeds(
-                    tokens,
-                    pixel_values=None,
-                    grid_thw=None,
-                    special_tokens=None,
-                )
+                result_TD = embeds(model, tokens)
                 result_TD.sum().backward()
 
                 torch.testing.assert_close(result_TD, expected_TD, rtol=0, atol=0)
@@ -144,6 +155,35 @@ class TestPackedVision(unittest.TestCase):
                     encoder.patch_embed.weight.grad,
                     torch.zeros_like(encoder.patch_embed.weight),
                 )
+
+    def test_kimi_k3_vision_inputs_check_each_placeholder_run(self) -> None:
+        model = KimiK3MultimodalModel.__new__(KimiK3MultimodalModel)
+        nn.Module.__init__(model)
+        model.vision_encoder = SimpleNamespace(merge_kernel_size=(1, 1))
+        image_id = 7
+        # Items of 4 and 1 vision tokens.
+        grid_thw = torch.tensor([[1, 2, 2], [1, 1, 1]])
+
+        def prepare(tokens: list[int]) -> torch.Tensor:
+            input_dict = {
+                "input": torch.tensor(tokens),
+                "pixel_values": torch.zeros(5, 4),
+                "grid_thw": grid_thw,
+            }
+            model._prepare_vision_inputs(
+                input_dict, special_tokens={"image_id": image_id}
+            )
+            return input_dict["vision_bank_indices_T"]
+
+        torch.testing.assert_close(
+            prepare([1, 7, 7, 7, 7, 2, 7, 3]),
+            torch.tensor([-1, 0, 1, 2, 3, -1, 4, -1]),
+        )
+        # The total matches, but the runs (1, then 4) are in the wrong order.
+        with self.assertRaisesRegex(RuntimeError, "placeholder run"):
+            prepare([1, 7, 2, 7, 7, 7, 7, 3])
+        with self.assertRaisesRegex(RuntimeError, "number of image placeholder"):
+            prepare([1, 7, 7, 3])
 
     def test_collator_flattens_text_segments(self) -> None:
         tokenizer = type("Tokenizer", (), {"pad_id": 99})()
@@ -272,28 +312,63 @@ class TestPackedVision(unittest.TestCase):
 
         torch.testing.assert_close(merged_MK, x_TD.view(3, 8))
 
-    def test_kimi_position_embeddings_are_packed(self) -> None:
-        grids = [[1, 2, 2], [2, 2, 2]]
-        learned_pos = _compute_kimi_learned_pos_embeds(
-            torch.randn(2, 2, 4), grids, interpolation_mode="bicubic"
-        )
-        positions = _compute_kimi_2d_positions(grids, device=torch.device("cpu"))
+    def test_kimi_position_embeddings_match_per_item_interpolation(self) -> None:
+        # Up- and downsampled, table-sized, and a 3-frame video item.
+        grid_thw_N3 = torch.tensor([[1, 6, 10], [3, 2, 4], [1, 4, 4], [1, 12, 2]])
+        num_patches = int(grid_thw_N3.prod(dim=-1).sum())
+        coords = _packed_patch_coordinates(grid_thw_N3, num_patches=num_patches)
+        table_HWD = torch.randn(4, 4, 6)
 
-        self.assertEqual(learned_pos.shape, (12, 4))
+        for mode in ("bilinear", "bicubic"):
+            with self.subTest(mode=mode):
+                learned_pos = _compute_kimi_learned_pos_embeds(table_HWD, coords, mode)
+
+                expected = []
+                for t, h, w in grid_thw_N3.tolist():
+                    spatial = F.interpolate(
+                        table_HWD.permute(2, 0, 1).unsqueeze(0), size=(h, w), mode=mode
+                    )
+                    spatial = spatial.squeeze(0).permute(1, 2, 0).reshape(h * w, -1)
+                    frames = torch.arange(t, dtype=torch.float32)
+                    omega = 1.0 / 10000.0 ** (torch.arange(3) / 3.0)
+                    angles = torch.outer(frames, omega)
+                    temporal = torch.cat([angles.sin(), angles.cos()], dim=1)
+                    expected.append(
+                        (
+                            spatial + temporal[:, None] if t > 1 else spatial[None]
+                        ).reshape(t * h * w, -1)
+                    )
+                # Equal up to float32 rounding: the CPU kernel's sums associate
+                # differently.
+                torch.testing.assert_close(
+                    learned_pos, torch.cat(expected), rtol=0, atol=1e-5
+                )
+
+        positions = torch.stack((coords.row, coords.col), dim=-1)
         torch.testing.assert_close(
-            positions, torch.tensor([[0, 0], [0, 1], [1, 0], [1, 1]]).repeat(3, 1)
+            positions[60:68],
+            torch.tensor(
+                [[0, 0], [0, 1], [0, 2], [0, 3], [1, 0], [1, 1], [1, 2], [1, 3]]
+            ),
         )
+        torch.testing.assert_close(positions[68:76], positions[60:68])
 
     def test_kimi_temporal_pool_and_spatial_merge_are_packed(self) -> None:
+        grid_thw_N3 = torch.tensor([[1, 2, 2], [2, 2, 2]])
         hidden_TD = torch.arange(12, dtype=torch.float32).view(12, 1)
+        coords = _packed_patch_coordinates(grid_thw_N3, num_patches=12)
 
         merged_MK = _tpool_patch_merger(
             hidden_TD,
-            grids=[[1, 2, 2], [2, 2, 2]],
+            coords,
+            grid_thw_N3=grid_thw_N3,
             merge_kernel_size=(2, 2),
         )
 
-        expected_MK = torch.tensor([[0.0, 1.0, 2.0, 3.0], [6.0, 7.0, 8.0, 9.0]])
+        # The video's two frames pool into one token, leaving the last row zero.
+        expected_MK = torch.tensor(
+            [[0.0, 1.0, 2.0, 3.0], [6.0, 7.0, 8.0, 9.0], [0.0, 0.0, 0.0, 0.0]]
+        )
         torch.testing.assert_close(merged_MK, expected_MK)
 
     def test_scatter_vision_embeds_uses_packed_layout(self) -> None:
