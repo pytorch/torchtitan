@@ -33,6 +33,7 @@ The package is organized by ownership:
 | `torchtitan_recipes.graph_trainer.llama3` | GraphTrainer Llama 3 | `torchtitan/experiments/graph_trainer/README.md` |
 | `torchtitan_recipes.graph_trainer.qwen3` | GraphTrainer Qwen3 | `torchtitan/experiments/graph_trainer/README.md` |
 | `torchtitan_recipes.graph_trainer.deepseek_v3` | GraphTrainer DeepSeek V3 | `torchtitan/experiments/graph_trainer/README.md` |
+| `torchtitan_recipes.graph_trainer.kimi_k3` | GraphTrainer Kimi K3 throughput benchmarks | `torchtitan_recipes/graph_trainer/kimi_k3.py` |
 | `torchtitan_recipes.perf_benchmark.pretrain` | Pretraining throughput benchmarks matched to MLPerf | `torchtitan_recipes/perf_benchmark/pretrain.py` |
 | `torchtitan_recipes.perf_benchmark.kimi_k3` | Kimi K3 throughput benchmarks matched to measured GB300 runs | `torchtitan_recipes/perf_benchmark/kimi_k3.py` |
 | `torchtitan_recipes.rl.alphabet_sort` | RL alphabet sort | `torchtitan/rl/examples/alphabet_sort/` |
