@@ -5,26 +5,39 @@
 # LICENSE file in the root directory of this source tree.
 
 import asyncio
+import logging
+import os
+import pathlib
+import sys
 from types import SimpleNamespace
 
+import cloudpickle
 import pytest
 import torch
+
+# TODO(https://github.com/meta-pytorch/monarch/issues/5517): monarch.actor exports ActorError but not
+# SupervisionError (through torchmonarch 0.8.1). Import it from there once Monarch does.
+from monarch._rust_bindings.monarch_hyperactor.supervision import SupervisionError
+from monarch.actor import ActorError
 
 from torchtitan.config import OverrideConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.rl import train
-from torchtitan.rl.actors.monarch import provisioning, system as monarch_system
-from torchtitan.rl.actors.monarch.system import MonarchActorSystem
-from torchtitan.rl.actors.system import (
-    GeneratorIncarnation,
-    ServiceHandle,
-    TrainerHandle,
+from torchtitan.rl.actors.monarch import (
+    generator as monarch_generator,
+    provisioning,
+    system as monarch_system,
 )
+from torchtitan.rl.actors.monarch.system import MonarchActorSystem
+from torchtitan.rl.actors.system import ServiceHandle, TrainerHandle
 from torchtitan.rl.controller.controller import AsyncLoopConfig
+from torchtitan.rl.generator.engine_loop import GeneratorUnavailableError
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
+from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
+from torchtitan.rl.rollout.types import RolloutGroup
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 from torchtitan.tools.utils import get_visible_devices_env_var
 
@@ -149,7 +162,7 @@ def _make_stub_rl_trainer(tmp_path):
                 get_stop_token_ids=lambda: []
             )
         )
-        # __init__ reads generator.sampling (a dataclass, for replace) and
+        # __init__ reads generator.sampling (a dataclass, for asdict) and
         # generator.debug.seed; resolve_overrides is stubbed below.
         trainer = SimpleNamespace(model=None)
         generator = SimpleNamespace(
@@ -157,6 +170,7 @@ def _make_stub_rl_trainer(tmp_path):
         )
         override = OverrideConfig()
         rollouter = SimpleNamespace(build=_StubRollouter)
+        num_topk_logprobs = 0
 
         def to_dict(self):
             return {}
@@ -255,7 +269,7 @@ class _RouterCloseEndpoint:
         self._router = router
 
     async def call_one(self):
-        return await self._router.close_generators()
+        await self._router.close_generators()
 
 
 class _StubRouterHandle:
@@ -280,20 +294,19 @@ def _trainer(actor) -> TrainerHandle:
     return TrainerHandle(all_ranks=actor, rank0=actor, by_dp_rank=[actor])
 
 
-def _actor_system(*mesh_names, events, batcher_mesh_name=None) -> MonarchActorSystem:
+def _actor_system(
+    *mesh_names, events, training_batch_builder_mesh_name=None
+) -> MonarchActorSystem:
     """A Monarch actor system holding stub meshes: the router's, the trainer's, then
-    one per generator, each stopped by its owner; and the batcher's if named."""
+    one per generator behind its owner, and the training batch builder's if named."""
     actor_system = MonarchActorSystem(MonarchActorSystem.Config())
     meshes = [_StubMesh(name, events) for name in mesh_names]
     actor_system._router_mesh, actor_system._trainer_mesh = meshes[0], meshes[1]
-    actor_system._generator_owners = {
-        GeneratorIncarnation(index, 0): SimpleNamespace(
-            stop_procs=SimpleNamespace(call_one=mesh.stop)
+    actor_system._generator_owners = [_StubOwner(mesh) for mesh in meshes[2:]]
+    if training_batch_builder_mesh_name is not None:
+        actor_system._training_batch_builder_mesh = _StubMesh(
+            training_batch_builder_mesh_name, events
         )
-        for index, mesh in enumerate(meshes[2:])
-    }
-    if batcher_mesh_name is not None:
-        actor_system._batcher_mesh = _StubMesh(batcher_mesh_name, events)
     return actor_system
 
 
@@ -306,12 +319,24 @@ class _StubMesh:
         self._events.append(self._name)
 
 
+class _StubOwner:
+    """Stands in for a `GeneratorOwnerActor`, which stops its generator's procs once."""
+
+    def __init__(self, procs):
+        self._procs = procs
+        self.stop_procs = SimpleNamespace(call_one=self._stop_procs)
+
+    async def _stop_procs(self):
+        procs, self._procs = self._procs, None
+        if procs is not None:
+            await procs.stop()
+
+
 def _set_generator_router(rl_trainer, generators):
     rl_trainer.generator_router = _StubRouterHandle(
         InterGeneratorRouter(
             InterGeneratorRouter.Config(),
             generators=[_service(generator) for generator in generators],
-            min_healthy_generators=None,
         )
     )
 
@@ -331,7 +356,7 @@ def test_shutdown_calls_actor_close_before_mesh_stop(tmp_path):
         "mesh.stop[trainer]",
         "mesh.stop[generator]",
         events=events,
-        batcher_mesh_name="mesh.stop[batcher]",
+        training_batch_builder_mesh_name="mesh.stop[training_batch_builder]",
     )
 
     asyncio.run(rl_trainer.close())
@@ -342,7 +367,7 @@ def test_shutdown_calls_actor_close_before_mesh_stop(tmp_path):
         "generator.close",
         "rollouter.close",
         "mesh.stop[router]",
-        "mesh.stop[batcher]",
+        "mesh.stop[training_batch_builder]",
         "mesh.stop[trainer]",
         "mesh.stop[generator]",
     ]
@@ -423,76 +448,6 @@ def test_shutdown_continues_after_generator_close_failure(tmp_path):
     ]
 
 
-def test_stop_generator_stops_only_its_mesh_and_close_skips_it():
-    events: list[str] = []
-    actor_system = _actor_system(
-        "mesh.stop[router]",
-        "mesh.stop[trainer]",
-        "mesh.stop[generator0]",
-        "mesh.stop[generator1]",
-        events=events,
-    )
-
-    asyncio.run(actor_system.stop_generator(GeneratorIncarnation(1, 0)))
-    assert events == ["mesh.stop[generator1]"]
-
-    asyncio.run(actor_system.stop())
-    assert events == [
-        "mesh.stop[generator1]",
-        "mesh.stop[router]",
-        "mesh.stop[trainer]",
-        "mesh.stop[generator0]",
-    ]
-
-
-def test_a_second_stop_and_close_wait_for_a_generator_stop_whose_first_caller_was_cancelled():
-    events: list[str] = []
-    actor_system = _actor_system(
-        "mesh.stop[router]", "mesh.stop[trainer]", "mesh.stop[generator]", events=events
-    )
-
-    async def run() -> None:
-        stop_started, stop_may_end = asyncio.Event(), asyncio.Event()
-
-        async def slow_stop():
-            events.append("mesh.stop[generator]")
-            stop_started.set()
-            await stop_may_end.wait()
-            events.append("mesh.stop[generator] ended")
-
-        generator = GeneratorIncarnation(0, 0)
-        actor_system._generator_owners[generator].stop_procs.call_one = slow_stop
-
-        async def record_return(name, stopping):
-            await stopping
-            events.append(f"{name} returned")
-
-        stops = [
-            asyncio.create_task(actor_system.stop_generator(generator)),
-            asyncio.create_task(
-                record_return(
-                    "second stop_generator", actor_system.stop_generator(generator)
-                )
-            ),
-            asyncio.create_task(record_return("stop", actor_system.stop())),
-        ]
-        await asyncio.wait_for(stop_started.wait(), timeout=5)
-        # `run()` cancels a caller this way when it tears down mid-stop.
-        stops[0].cancel()
-        stop_may_end.set()
-        await asyncio.wait_for(
-            asyncio.gather(*stops, return_exceptions=True), timeout=5
-        )
-
-    asyncio.run(run())
-
-    # The mesh stops once, and the second stop and the close both wait for it.
-    assert events.count("mesh.stop[generator]") == 1
-    ended = events.index("mesh.stop[generator] ended")
-    assert ended < events.index("second stop_generator returned")
-    assert ended < events.index("stop returned")
-
-
 class _FakeHostMesh:
     """Records the visible devices of each proc mesh spawned on it."""
 
@@ -507,17 +462,21 @@ class _FakeHostMesh:
         self.visible_devices.append(bootstrap_command[get_visible_devices_env_var()])
 
 
-def _visible_devices(placement: provisioning.RolePlacement) -> str:
-    return placement.env[get_visible_devices_env_var()]
-
-
 @pytest.fixture
 def bootstrap_cmd_returns_env(monkeypatch):
-    """`default_bootstrap_cmd().with_env(env)` returns `env`, so `_FakeHostMesh` can read it."""
+    """`default_bootstrap_cmd().with_env(env)` returns `env` for `_FakeHostMesh`, and owners run in process."""
+    for module in (provisioning, monarch_generator):
+        monkeypatch.setattr(
+            module,
+            "default_bootstrap_cmd",
+            lambda: SimpleNamespace(with_env=lambda env: env),
+        )
+
+    def spawn_in_process(name, actor_class, *args, **kwargs):
+        return actor_class(*args, **kwargs)
+
     monkeypatch.setattr(
-        provisioning,
-        "default_bootstrap_cmd",
-        lambda: SimpleNamespace(with_env=lambda env: env),
+        provisioning, "this_proc", lambda: SimpleNamespace(spawn=spawn_in_process)
     )
 
 
@@ -527,7 +486,7 @@ def test_spawn_proc_mesh_gives_roles_sharing_a_host_mesh_disjoint_gpus(
     """Roles on one host mesh get disjoint GPUs; another host mesh starts at GPU 0."""
     mesh_a, mesh_b = _FakeHostMesh(), _FakeHostMesh()
 
-    _, generators = provisioning.spawn_proc_mesh(
+    provisioning.spawn_proc_mesh(
         trainer_world_size=2,
         per_generator_world_size=1,
         host_meshes=provisioning.HostMeshes(
@@ -538,15 +497,8 @@ def test_spawn_proc_mesh_gives_roles_sharing_a_host_mesh_disjoint_gpus(
         num_generators=6,
     )
 
-    assert mesh_a.visible_devices == ["0,1"]
-    assert [(g.host_mesh, _visible_devices(g)) for g in generators] == [
-        (mesh_a, "2"),
-        (mesh_a, "3"),
-        (mesh_b, "0"),
-        (mesh_b, "1"),
-        (mesh_b, "2"),
-        (mesh_b, "3"),
-    ]
+    assert mesh_a.visible_devices == ["0,1", "2", "3"]
+    assert mesh_b.visible_devices == ["0", "1", "2", "3"]
 
 
 @pytest.mark.parametrize(
@@ -570,11 +522,11 @@ def test_spawn_proc_mesh_on_this_host_follows_the_visible_devices_mask(
     else:
         monkeypatch.setenv(get_visible_devices_env_var(), visible)
 
-    _, generators = provisioning.spawn_proc_mesh(
+    provisioning.spawn_proc_mesh(
         trainer_world_size=2, per_generator_world_size=1, num_generators=2
     )
 
-    assert [*host.visible_devices, *map(_visible_devices, generators)] == expected
+    assert host.visible_devices == expected
 
 
 @pytest.mark.parametrize(
@@ -633,8 +585,62 @@ def test_spawn_proc_mesh_checks_gpus_per_host_before_spawning(
     assert all(mesh.visible_devices == [] for mesh in meshes.values())
 
 
-def test_monarch_actor_system_provisions_every_role_before_spawning(monkeypatch):
-    """`provision` spawns the trainer's mesh, an owner per generator and the CPU procs, then sets up torch elastic."""
+class _MarkerWorker(BaseRolloutWorker):
+    """Its `close` leaves a file: the test can't read a worker process's memory."""
+
+    def __init__(self, marker_dir: str) -> None:
+        # No rubric or advantage estimator: this worker never scores.
+        self.marker_dir = marker_dir
+
+    async def setup_async(self, **kwargs) -> None:
+        pass
+
+    async def run_group(self, *, group_id: int, **kwargs) -> RolloutGroup:
+        return RolloutGroup(group_id=group_id, rollouts=[])
+
+    async def close(self) -> None:
+        pathlib.Path(self.marker_dir, f"closed-{os.getpid()}").touch()
+
+
+class _MarkerWorkerConfig:
+    def __init__(self, marker_dir: str) -> None:
+        self.marker_dir = marker_dir
+
+    def build(self) -> _MarkerWorker:
+        return _MarkerWorker(self.marker_dir)
+
+
+def test_the_close_endpoint_reaches_each_worker_process(tmp_path):
+    """Before `setup_async` builds the workers, as after a failed setup, `close` has nothing to close
+    and returns. After it, `close` reaches each worker process."""
+
+    async def run():
+        system = MonarchActorSystem(MonarchActorSystem.Config())
+        # The worker processes can't import this test module, so ship the fakes by value.
+        cloudpickle.register_pickle_by_value(sys.modules[__name__])
+        try:
+            workers = await system.spawn_rollout_workers(
+                _MarkerWorkerConfig(str(tmp_path)),
+                num_workers=2,
+                num_threads=1,
+            )
+            await workers.close.call()
+            assert list(tmp_path.glob("closed-*")) == []
+
+            await workers.setup_async.call(
+                tokenizer_config=None, renderer_config=None, hf_assets_path=""
+            )
+            await workers.close.call()
+            await system.stop_rollout_workers()
+        finally:
+            cloudpickle.unregister_pickle_by_value(sys.modules[__name__])
+
+    asyncio.run(run())
+    assert len(list(tmp_path.glob("closed-*"))) == 2
+
+
+def test_monarch_actor_system_provisions_meshes_and_owners_first(monkeypatch):
+    """`provision` spawns GPU meshes and owners, then CPU procs, then sets up torch elastic on the trainer's mesh."""
     events: list[str] = []
 
     def spawn_proc_mesh(trainer_world_size, per_generator_world_size, **kwargs):
@@ -643,18 +649,12 @@ def test_monarch_actor_system_provisions_every_role_before_spawning(monkeypatch)
             f"{kwargs['num_generators']}x{per_generator_world_size} "
             f"on {kwargs['host_meshes']}"
         )
-        return "trainer_mesh", ["placement_0", "placement_1"]
+        return "trainer_mesh", ["generator_owner_0", "generator_owner_1"]
 
     async def setup_torch_elastic_env(mesh):
         events.append(f"torch elastic {mesh}")
 
-    def spawn_owner(name, actor_class, placement, *, generator):
-        events.append(f"{name} {generator} on {placement}")
-
     monkeypatch.setattr(monarch_system, "spawn_proc_mesh", spawn_proc_mesh)
-    monkeypatch.setattr(
-        monarch_system, "this_proc", lambda: SimpleNamespace(spawn=spawn_owner)
-    )
     monkeypatch.setattr(
         monarch_system,
         "spawn_cpu_procs",
@@ -675,8 +675,6 @@ def test_monarch_actor_system_provisions_every_role_before_spawning(monkeypatch)
 
     assert events == [
         "gpu meshes 2+2x2 on host_meshes",
-        f"generator_0_owner {GeneratorIncarnation(0, 0)} on placement_0",
-        f"generator_1_owner {GeneratorIncarnation(1, 0)} on placement_1",
         "cpu procs 1",
         "cpu procs 1",
         "torch elastic trainer_mesh",
@@ -749,62 +747,81 @@ def test_monarch_actor_system_rejects_a_trainer_not_laid_out_as_dp_cp_tp():
         _spawn_trainer(_FakeTrainerRanks([0, 1, 0, 1]), dp_degree=2)
 
 
-def test_stop_generator_stops_each_incarnation_of_a_generator_separately():
+def test_stop_stops_everything_at_once_and_logs_each_failure_as_it_happens(caplog):
+    """Generator 1's failure logs while the trainer's stop waits on it, and generator 2's cancel ends no other stop."""
     events: list[str] = []
     actor_system = _actor_system(
-        "mesh.stop[router]", "mesh.stop[trainer]", "mesh.stop[generator]", events=events
+        "mesh.stop[router]", "mesh.stop[trainer]", events=events
     )
-    restart = GeneratorIncarnation(0, 1)
-    actor_system._generator_owners[restart] = SimpleNamespace(
-        stop_procs=SimpleNamespace(
-            call_one=_StubMesh("mesh.stop[restart]", events).stop
-        )
-    )
+    generator_stop_started = asyncio.Event()
+    logged_before_the_trainer_stopped: list[str] = []
 
-    asyncio.run(actor_system.stop_generator(GeneratorIncarnation(0, 0)))
-    asyncio.run(actor_system.stop_generator(restart))
+    async def trainer_stop():
+        await generator_stop_started.wait()
+        await asyncio.sleep(0)
+        logged_before_the_trainer_stopped.extend(r.getMessage() for r in caplog.records)
+        raise RuntimeError("stop failed")
 
-    assert events == ["mesh.stop[generator]", "mesh.stop[restart]"]
+    async def first_stop():
+        events.append("generator[0] stopped")
+
+    async def second_stop():
+        generator_stop_started.set()
+        raise RuntimeError("stop failed")
+
+    async def cancelled_stop():
+        raise asyncio.CancelledError
+
+    actor_system._trainer_mesh = SimpleNamespace(stop=trainer_stop)
+    actor_system._generator_owners = [
+        SimpleNamespace(stop_procs=SimpleNamespace(call_one=stop))
+        for stop in (first_stop, second_stop, cancelled_stop)
+    ]
+
+    with caplog.at_level(logging.ERROR, logger="torchtitan.rl.actors.monarch.system"):
+        asyncio.run(asyncio.wait_for(actor_system.stop(), timeout=5))
+
+    assert events == ["mesh.stop[router]", "generator[0] stopped"]
+    assert logged_before_the_trainer_stopped == ["Stopping generator 1 failed"]
+    assert [record.getMessage() for record in caplog.records] == [
+        "Stopping generator 1 failed",
+        "Stopping the trainer failed",
+    ]
 
 
-def test_a_generator_restarting_when_the_actor_system_stops_is_stopped_too(
-    monkeypatch,
-):
-    events: list[str] = []
+def test_stop_generator_times_out_a_stop_that_never_returns(monkeypatch):
+    monkeypatch.setattr(monarch_system, "_STOP_TIMEOUT_S", 0.01)
     actor_system = MonarchActorSystem(MonarchActorSystem.Config())
-    actor_system._generator_placements = ["placement_0"]
-    actor_system._model_state_dict_transport = "transport"
 
-    async def run() -> None:
-        spawn_started = asyncio.Event()
+    async def never_returns():
+        await asyncio.Event().wait()
 
-        async def spawn_generator(name, config, **kwargs):
-            spawn_started.set()
-            await asyncio.Event().wait()
+    actor_system._generator_owners = [
+        SimpleNamespace(stop_procs=SimpleNamespace(call_one=never_returns))
+    ]
 
-        async def set_router(router):
-            pass
+    async def _run():
+        stop = asyncio.create_task(actor_system.stop_generator(0))
+        await asyncio.wait({stop}, timeout=5)
+        assert isinstance(stop.exception(), TimeoutError)
 
-        async def stop_procs():
-            events.append("stop_procs")
+    asyncio.run(_run())
 
-        owner = SimpleNamespace(
-            set_router=SimpleNamespace(call_one=set_router),
-            spawn_generator=SimpleNamespace(call_one=spawn_generator),
-            stop_procs=SimpleNamespace(call_one=stop_procs),
-        )
-        monkeypatch.setattr(
-            monarch_system,
-            "this_proc",
-            lambda: SimpleNamespace(spawn=lambda name, *args, **kwargs: owner),
-        )
-        restart = asyncio.create_task(
-            actor_system.restart_generator(GeneratorIncarnation(0, 1))
-        )
-        await asyncio.wait_for(spawn_started.wait(), timeout=5)
-        await asyncio.wait_for(actor_system.stop(), timeout=5)
-        restart.cancel()
 
-    asyncio.run(run())
-
-    assert events == ["stop_procs"]
+@pytest.mark.parametrize(
+    "error, unavailable",
+    [
+        (SupervisionError("the process this actor was running on failed"), True),
+        # What an in-flight or a fresh call to a stopped generator raises (CPU probe, torchmonarch 0.8.0).
+        (SupervisionError("has status: stopped: parent draining"), True),
+        (ActorError(GeneratorUnavailableError("engine loop crashed")), True),
+        # Only a GeneratorUnavailableError that an ActorError wraps counts, not every error of its RuntimeError base.
+        (RuntimeError("engine loop crashed"), False),
+        (ActorError(ValueError("prompt too long")), False),
+        (TimeoutError("read timed out"), False),
+    ],
+)
+def test_only_errors_of_a_gone_generator_count_as_unavailable(
+    error, unavailable
+) -> None:
+    assert MonarchActorSystem.is_generator_unavailable(error) is unavailable

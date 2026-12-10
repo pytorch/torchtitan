@@ -14,9 +14,9 @@ import torch
 from monarch.actor import concurrent_endpoint
 
 from torchtitan.rl.actors.monarch.actor import Actor
-from torchtitan.rl.trainer.batcher import TrainingMicrobatch
 
 from torchtitan.rl.trainer.trainer import OptimizerStepOutput, Trainer
+from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
 from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
     TensorShard,
