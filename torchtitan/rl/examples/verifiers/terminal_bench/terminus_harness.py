@@ -13,9 +13,9 @@
 
 Copied from Verifiers 0.3.1's Terminus-2 program (MIT License):
 https://github.com/PrimeIntellect-ai/verifiers/blob/v0.3.1/verifiers/v1/harnesses/terminus_2/program.py
-It adds the ``--enable-summarize`` and ``--no-interleaved-thinking`` flags of
-https://github.com/PrimeIntellect-ai/verifiers/pull/2458, reads the prompts from
-the ``--prompts`` file the harness writes, decodes command output that isn't
+It adds the ``enable_summarize`` and ``interleaved_thinking`` options of
+https://github.com/PrimeIntellect-ai/verifiers/pull/2458, reads all its inputs
+from the file the harness writes, decodes command output that isn't
 UTF-8 instead of raising, and nests the agent's shell so that an ``exit`` behaves
 as it does under ``harbor run``.
 
@@ -26,11 +26,11 @@ Harbor's litellm dependency pulls fastuuid, which has no 3.15 wheel and fails to
 build from source there (its PyO3 supports up to 3.14).
 """
 
-import argparse
 import asyncio
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path, PurePosixPath
 
 from harbor.agents.terminus_2 import Terminus2
@@ -72,33 +72,24 @@ class LocalEnvironment:
         )
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--base-url", required=True)
-    parser.add_argument("--api-key", required=True)
-    parser.add_argument("--model", required=True)
-    parser.add_argument("--prompts", required=True)
-    parser.add_argument("--enable-summarize", action="store_true")
-    parser.add_argument("--no-interleaved-thinking", action="store_true")
-    return parser.parse_args()
-
-
 async def main() -> None:
-    args = parse_args()
-    prompts = json.loads(Path(args.prompts).read_text())
-    model, system_prompt, task = args.model, prompts["system_prompt"], prompts["task"]
+    inputs_path = Path(sys.argv[1])
+    inputs = json.loads(inputs_path.read_text())
+    # Deleted before the agent's shell starts: the file holds the API key.
+    inputs_path.unlink()
+    system_prompt = inputs["system_prompt"]
     logs_dir = Path(os.environ["TMUX_TMPDIR"])
     logs_dir.mkdir(mode=0o700, exist_ok=True)
     EnvironmentPaths.agent_dir = PurePosixPath(logs_dir)
 
     agent = Terminus2(
         logs_dir=logs_dir,
-        model_name=model,
-        api_base=args.base_url,
-        llm_kwargs={"custom_llm_provider": "openai", "api_key": args.api_key},
+        model_name=inputs["model"],
+        api_base=inputs["base_url"],
+        llm_kwargs={"custom_llm_provider": "openai", "api_key": inputs["api_key"]},
         record_terminal_session=False,
-        enable_summarize=args.enable_summarize,
-        interleaved_thinking=not args.no_interleaved_thinking,
+        enable_summarize=inputs["enable_summarize"],
+        interleaved_thinking=inputs["interleaved_thinking"],
     )
     if system_prompt:
         call = agent._llm.call
@@ -120,7 +111,7 @@ async def main() -> None:
     # closes only this shell. Closing the tmux session would make Terminus-2 exit 1 and end the rollout.
     await agent._session.send_keys(keys=["bash", "Enter"], min_timeout_sec=1.0)
     await agent._session.send_keys(keys=["clear", "Enter"])
-    await agent.run(task, environment, AgentContext())
+    await agent.run(inputs["task"], environment, AgentContext())
 
 
 if __name__ == "__main__":
