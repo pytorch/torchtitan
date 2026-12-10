@@ -5,7 +5,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Fail if a workflow or a pytorch-bot label rule can start a test job on a draft PR.
+"""Fail if a workflow or a pytorch-bot label rule can start a job on a draft PR.
 
     workflow trigger                     passes when
     pull_request, pull_request_target    every job skips drafts. If `types` has opened, synchronize,
@@ -188,7 +188,7 @@ if __name__ == "__main__":
 
     if errors:
         print(
-            '\nDraft PRs start no test job: see "Draft PRs" in tests/README.md.',
+            '\nA draft PR starts only the workflows in RUNS_ON_DRAFTS: see "Draft PRs" in tests/README.md.',
             file=sys.stderr,
         )
 
