@@ -121,8 +121,8 @@ class RolloutSampleRecorder(Configurable):
         one group at a time, so a filter that keeps state across calls sees only its worker's
         groups."""
         filename: str = "rollout_samples.jsonl"
-        """JSONL filename under `dump_dir`; each worker inserts its rank before the suffix, e.g.
-        `rollout_samples.rank_3.jsonl`."""
+        """JSONL path under `dump_dir`, possibly in a subdirectory; each worker inserts its rank
+        before the suffix, e.g. `rollout_samples.rank_3.jsonl`."""
         log_tensors: bool = False
         """Also record each turn's `prompt_prefix_len`, `prompt_delta_token_ids` and `completion_token_ids`;
         `RolloutTurn` shows how to rebuild the full prompt."""
@@ -135,10 +135,8 @@ class RolloutSampleRecorder(Configurable):
         self._filter = config.filter.build()
         self._log_tensors = config.log_tensors
         self._log_logprobs = config.log_logprobs
-        filename = Path(config.filename)
-        self._path = (
-            Path(dump_dir) / f"{filename.stem}.rank_{worker_rank}{filename.suffix}"
-        )
+        path = Path(dump_dir) / config.filename
+        self._path = path.with_name(f"{path.stem}.rank_{worker_rank}{path.suffix}")
         self._path.parent.mkdir(parents=True, exist_ok=True)
         # `record` runs on the rollout worker's event loop, so a writer thread does the file
         # I/O; one thread keeps the lines in call order. The file stays open: reopening
@@ -147,6 +145,7 @@ class RolloutSampleRecorder(Configurable):
         self._write_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="rollout_recorder"
         )
+        self._closed = False
 
     @sl.log_trace_span("rollout_record")
     def record(
@@ -157,8 +156,16 @@ class RolloutSampleRecorder(Configurable):
     ) -> None:
         """Queue the filtered rollouts for the JSONL, one JSON object per rollout.
 
-        The rollouts are encoded here; the writer thread appends them to the file.
+        The rollouts are encoded here; the writer thread appends them to the file. After `close`,
+        the groups are dropped with a warning: a group still running when `Rollouter.close` stops
+        waiting (`run_group_drain_timeout_s`) can finish after its worker closed the recorder.
         """
+        if self._closed:
+            logger.warning(
+                "Dropping %d rollout groups recorded after the recorder closed",
+                len(rollout_groups),
+            )
+            return
         lines = []
         for rollout in self._filter(rollout_groups):
             record = {
@@ -177,6 +184,7 @@ class RolloutSampleRecorder(Configurable):
 
     def close(self) -> None:
         """Wait until every recorded rollout is in the file, then close it."""
+        self._closed = True
         self._write_executor.shutdown(wait=True)
         self._file.close()
 
