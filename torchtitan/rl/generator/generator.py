@@ -72,12 +72,12 @@ class Generator(Configurable):
       `VLLMEngine` (`vllm/engine.py`) and `SGLangEngine` (`sglang/engine.py`) and selected by
       `Config.engine`.
 
-    `prefetch_model_state_dict` runs on the caller's event loop and writes the staging buffers the
-    engine loop reads on a load: the router awaits it before `load_model_state_dict`, and the
-    controller awaits that load before the trainer's next push, so the two never overlap.
-    With ``model_state_dict_load_mode="gpu_fetch"``, the prefetch is a no-op and the load reads
-    the StorageVolume snapshot directly into the engine's weights; it resolves only after every
-    rank finishes reading, so the trainer's next push cannot overwrite it mid-read.
+    `prefetch_model_state_dict` runs on the caller's event loop and fills the prefetch buffers a load
+    reads: the router awaits it before `load_model_state_dict` and sends the next prefetch only after
+    that load. With ``model_state_dict_load_mode="gpu_fetch"``, the prefetch is a no-op and the load
+    reads the StorageVolume snapshot directly into the engine's weights. The trainer's next push waits
+    for every rank's prefetch and load unless the router recorded this generator's failure, after
+    which the push may overwrite weights this generator still reads, corrupting only its own copy.
 
     Args:
         config: Generator-specific configuration, including its model.
@@ -386,8 +386,8 @@ class Generator(Configurable):
     async def wait_engine_loop(self) -> None:
         """Wait until this rank's engine loop exits, raising whatever crashed it.
 
-        The controller watches this so a crashed loop fails the run, instead of leaving a closed
-        generator that fails every call routed to it.
+        The router keeps this call in flight on every rank, so a crashed loop takes its generator out
+        of routing, instead of leaving a closed generator that fails every call routed to it.
         """
         await self._engine_loop.wait()
 

@@ -11,6 +11,7 @@ import logging
 import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 from monarch.actor import (
@@ -19,10 +20,12 @@ from monarch.actor import (
     ProcMesh,
     shutdown_context,
     this_host,
+    this_proc,
 )
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.rl._env import apply_env_defaults
+from torchtitan.rl.actors.monarch.generator import GeneratorOwnerActor
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.tools.utils import get_visible_devices_env_var
 
@@ -161,6 +164,26 @@ def _spawn_proc_mesh(
     )
 
 
+def _spawn_generator_owner(
+    name: str,
+    *,
+    host_mesh: HostMesh,
+    per_generator_world_size: int,
+    provisioner: PerHostProvisioner,
+) -> Any:
+    """Spawn on this proc the owner actor of generator ``name``, whose procs go on ``host_mesh``
+    split evenly across its hosts as in ``_spawn_proc_mesh``."""
+    gpus_per_node = per_generator_world_size // len(host_mesh)
+    return this_proc().spawn(
+        f"{name}_owner",
+        GeneratorOwnerActor,
+        host_mesh,
+        per_host={"gpus": gpus_per_node},
+        env=provisioner.allocate(gpus_per_node),
+        bootstrap=_bootstrap_generator,
+    )
+
+
 def _check_gpus_per_host(
     host_meshes: HostMeshes, trainer_world_size: int, per_generator_world_size: int
 ) -> None:
@@ -216,8 +239,8 @@ def spawn_proc_mesh(
     host_meshes: HostMeshes | None = None,
     *,
     num_generators: int = 1,
-) -> tuple[ProcMesh, list[ProcMesh]]:
-    """Spawn the trainer and generator proc meshes.
+) -> tuple[ProcMesh, list[Any]]:
+    """Spawn the trainer's proc mesh and one ``GeneratorOwnerActor`` per generator, which spawns its procs.
 
     Args:
         trainer_world_size: Number of GPU procs to spawn for the trainer.
@@ -230,7 +253,7 @@ def spawn_proc_mesh(
         num_generators: Number of generator proc meshes to spawn.
 
     Returns:
-        The ``(trainer_mesh, generator_meshes)`` proc meshes.
+        The ``(trainer_mesh, generator_owners)`` proc mesh and owner actors.
     """
     total_generator_gpus = num_generators * per_generator_world_size
     total_gpus = trainer_world_size + total_generator_gpus
@@ -265,14 +288,16 @@ def spawn_proc_mesh(
             provisioners[id(trainer_host_mesh)],
             bootstrap=_preimport_torch,
         )
-        generator_meshes = [
-            _spawn_proc_mesh(
-                gen_host_mesh,
-                per_generator_world_size,
-                provisioners[id(gen_host_mesh)],
-                bootstrap=_bootstrap_generator,
+        generator_owners = [
+            _spawn_generator_owner(
+                name,
+                host_mesh=gen_host_mesh,
+                per_generator_world_size=per_generator_world_size,
+                provisioner=provisioners[id(gen_host_mesh)],
             )
-            for gen_host_mesh in generator_host_meshes
+            for name, gen_host_mesh in zip(
+                generator_role_names(num_generators), generator_host_meshes
+            )
         ]
     else:
         # Single-node mode: partition GPUs on this_host() via the visible-devices mask,
@@ -304,18 +329,17 @@ def spawn_proc_mesh(
                 provisioner.allocate(trainer_world_size)
             ),
         )
-        generator_meshes = [
-            host_mesh.spawn_procs(
-                per_host={"gpus": per_generator_world_size},
-                bootstrap=_bootstrap_generator,
-                bootstrap_command=default_bootstrap_cmd().with_env(
-                    provisioner.allocate(per_generator_world_size)
-                ),
+        generator_owners = [
+            _spawn_generator_owner(
+                name,
+                host_mesh=host_mesh,
+                per_generator_world_size=per_generator_world_size,
+                provisioner=provisioner,
             )
-            for _ in range(num_generators)
+            for name in generator_role_names(num_generators)
         ]
 
-    return trainer_mesh, generator_meshes
+    return trainer_mesh, generator_owners
 
 
 def spawn_cpu_procs(num_procs: int) -> ProcMesh:
