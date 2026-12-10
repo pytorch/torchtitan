@@ -43,6 +43,8 @@ def build_rl_model_configs(
         disable_moe_load_balancing  expert bias frozen as loaded, no router aux loss
                                     (DisableMoELoadBalancingTransform); a moving
                                     bias grows the trainer-vs-generator logprob gap
+    Generator only: the ``qkv_norm_rope`` local_compile region; remove it from
+    ``config.generator.model.local_compile.regions`` to opt out.
     Per-role transforms go through ``apply_transforms(config.generator, ...)``.
     """
     model_configs = (
@@ -61,4 +63,8 @@ def build_rl_model_configs(
         cast(Decoder.Config, transform_model_config_(model_config, all_transforms))
         for model_config in model_configs
     )
+
+    # With a backward the region is 0.81-0.90x eager speed (10-19% slower, Qwen3-8B,
+    # 4k-32k tokens), so the trainer keeps it off.
+    generator_model.local_compile.regions.append("qkv_norm_rope")
     return trainer_model, generator_model
