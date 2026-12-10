@@ -23,6 +23,9 @@ from torch.fx.experimental.symbolic_shapes import (
 )
 
 from torchtitan.experiments.graph_trainer.debug_utils import tlparse_log_graph_pass
+from torchtitan.experiments.graph_trainer.graph_pp.region_utils import (
+    eliminate_dead_code_with_region_effects,
+)
 from torchtitan.experiments.graph_trainer.graph_pp.utils import (
     is_fake_tensor_node,
     output_names,
@@ -302,11 +305,9 @@ def split_di_dw_graph(
     # Remove unused copies from the weight-gradient graph so they execute once,
     # while retaining operations needed to compute its outputs.
     di_node_names = {node.name for node in bw_di_graph.nodes}
-    bw_dw_graph.eliminate_dead_code(
-        is_impure_node=lambda node: (
-            node.op != "call_function" or node.name not in di_node_names
-        )
-        and node.is_impure()
+    eliminate_dead_code_with_region_effects(
+        bw_dw_graph,
+        region_node_names={node.name for node in bw_dw_graph.nodes} - di_node_names,
     )
     _add_symint_live_in_uses(bw_dw_graph)
     bw_di_module = _make_graph_module(bw_gm, bw_di_graph)

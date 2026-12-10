@@ -670,9 +670,46 @@ def _build_autoparallel_h100_tests() -> list[IntegrationTestDefinition]:
     ]
 
 
+def deepseek_v3_flex_shard_fsdp_ep():
+    from torchtitan.experiments.graph_trainer.flex_shard import (
+        GraphTrainerFlexShardConfig,
+    )
+
+    config = deepseek_v3_recipes.graph_trainer_deepseek_v3_debugmodel(
+        parallelism=ParallelismConfig(
+            data_parallel_shard_degree=4,
+            expert_parallel_degree=2,
+        )
+    )
+    config.training.steps = 10
+    config.debug.seed = 42
+    config.debug.deterministic = True
+    config.training.disable_accelerator_graphs = True
+    return dataclasses.replace(
+        config,
+        parallelism=dataclasses.replace(
+            config.parallelism,
+            storage_sharding=GraphTrainerFlexShardConfig(),
+        ),
+    )
+
+
 def build_graph_trainer_h100_test_list() -> list[IntegrationTestDefinition]:
     """DeepSeek-v3 + Qwen3 + async_tp tests (for H100 machines)."""
-    return _build_deepseek_v3_tests() + _build_qwen3_tests() + _build_async_tp_tests()
+    return (
+        _build_deepseek_v3_tests()
+        + _build_qwen3_tests()
+        + _build_async_tp_tests()
+        + [
+            IntegrationTestDefinition(
+                configs=[deepseek_v3_flex_shard_fsdp_ep],
+                test_descr="DeepSeek V3 BF16 FlexShard FSDP4/EP2 training",
+                test_name="aot_fx_trace_deepseek_v3_flex_shard_fsdp_ep",
+                ngpu=4,
+                use_real_pg=True,
+            ),
+        ]
+    )
 
 
 def build_graph_trainer_b200_test_list() -> list[IntegrationTestDefinition]:
@@ -684,6 +721,24 @@ def build_graph_trainer_b200_test_list() -> list[IntegrationTestDefinition]:
             ],
             test_descr="GraphTrainer BF16 Dist-MoE with FSDP and EP",
             test_name="graph_trainer_dist_moe_fsdp_ep",
+            ngpu=2,
+            use_real_pg=True,
+        ),
+        IntegrationTestDefinition(
+            configs=[
+                b200_recipes.graph_trainer_deepseek_v3_debugmodel_dist_moe_mxfp8_fsdp4_ep2_flex_shard_block
+            ],
+            test_descr="GraphTrainer MXFP8 Dist-MoE with FlexShard block storage",
+            test_name="graph_trainer_dist_moe_mxfp8_fsdp_ep_flex_shard_block",
+            ngpu=4,
+            use_real_pg=True,
+        ),
+        IntegrationTestDefinition(
+            configs=[
+                b200_recipes.graph_trainer_deepseek_v3_debugmodel_dist_moe_bf16_fsdp2_ep2_flex_shard
+            ],
+            test_descr="GraphTrainer BF16 Dist-MoE with FlexShard and EP",
+            test_name="graph_trainer_dist_moe_fsdp_ep_flex_shard",
             ngpu=2,
             use_real_pg=True,
         ),

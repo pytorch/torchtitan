@@ -5,11 +5,13 @@ on:
     branches: [ main ]
     paths:
       - 'torchtitan/experiments/graph_trainer/**'
+      - 'torchtitan_recipes/tests/graph_trainer/**'
       - '.github/workflows/integration_test_8gpu_graph_trainer_h100.yaml'
   pull_request:
     types: [labeled, synchronize]
     paths:
       - 'torchtitan/experiments/graph_trainer/**'
+      - 'torchtitan_recipes/tests/graph_trainer/**'
       - '.github/workflows/integration_test_8gpu_graph_trainer_h100.yaml'
   schedule:
     # Runs every 12 hours
@@ -87,6 +89,10 @@ jobs:
         # bitwise tests require FA3 instead of PyTorch's FA2 fallback.
         python -m pip install flash-attn-3 \
           --extra-index-url https://download.pytorch.org/whl/test/cu130
+        PIP_EXTRA_INDEX_URL= USE_CPP=0 python -m pip install --pre -r .github/requirements-torchao.txt \
+          --index-url ${{ matrix.index-url }}
+        # Keep the Triton version supplied by PyTorch nightly.
+        python -m pip install --no-deps -r torchtitan/experiments/graph_trainer/requirements.txt
         python -m pip install git+https://github.com/meta-pytorch/autoparallel.git
 
         mkdir -p "$RUNNER_TEMP/artifacts-to-be-uploaded"
@@ -101,6 +107,7 @@ jobs:
 
         # Run the MoE numerics tests
         NCCL_NVLS_ENABLE=0 pytest torchtitan/experiments/graph_trainer/tests/test_numerics.py::TestGraphTrainerNumerics -v -k "moe"
+        NCCL_NVLS_ENABLE=0 pytest torchtitan/experiments/graph_trainer/tests/test_flex_shard.py::TestFlexShardCheckpoint::test_expert_parallel -v
 
         # Run precompile integration tests (DSv3 with EP; Llama3 runs in default workflow)
         NCCL_NVLS_ENABLE=0 python -m torchtitan.experiments.graph_trainer.tests.run_precompile_tests $RUNNER_TEMP/artifacts-to-be-uploaded/precompile --ngpu 8 --test_name aot_fx_trace_deepseek_v3_precompile_fsdp_tp_ep

@@ -6,6 +6,7 @@
 
 """Import-safe GraphTrainer numerical-test configurations."""
 
+from dataclasses import replace
 from typing import Literal
 
 from torchtitan.config.parallelism import ParallelismConfig
@@ -119,6 +120,59 @@ def llama3_graph_hsdp_pp_numerics():
     config = _llama3_hsdp_pp_numerics(graph_trainer_llama3_debugmodel())
     config.compile.inductor_compilation = "regional"
     return config
+
+
+def _fsdp_only(config, *, dp_shard: int):
+    """Shard with FSDP alone, as FlexShard supports no TP and no HSDP."""
+    config.parallelism.tensor_parallel_degree = 1
+    config.parallelism.data_parallel_replicate_degree = 1
+    config.parallelism.data_parallel_shard_degree = dp_shard
+    return config
+
+
+def _flex_shard(config):
+    from torchtitan.experiments.graph_trainer.flex_shard import (
+        GraphTrainerFlexShardConfig,
+    )
+
+    parallelism = replace(
+        config.parallelism, storage_sharding=GraphTrainerFlexShardConfig()
+    )
+    return replace(config, parallelism=parallelism)
+
+
+def llama3_eager_fsdp_numerics():
+    return _fsdp_only(llama3_eager_numerics(), dp_shard=4)
+
+
+def llama3_graph_flex_shard_numerics():
+    return _flex_shard(_fsdp_only(llama3_graph_numerics(), dp_shard=4))
+
+
+def llama3_eager_fsdp_gradient_accumulation_numerics():
+    return _fsdp_only(llama3_eager_hsdp_gradient_accumulation_numerics(), dp_shard=4)
+
+
+def llama3_graph_flex_shard_gradient_accumulation_numerics():
+    return _flex_shard(
+        _fsdp_only(llama3_graph_hsdp_gradient_accumulation_numerics(), dp_shard=4)
+    )
+
+
+def llama3_graph_flex_shard_gradient_accumulation_every_microbatch_numerics():
+    config = llama3_graph_flex_shard_gradient_accumulation_numerics()
+    accumulation = config.compile.spmd_gradient_accumulation
+    accumulation.fsdp_param_unshard_mode = "every_microbatch"
+    accumulation.fsdp_grad_reduce_mode = "every_microbatch"
+    return config
+
+
+def llama3_eager_fsdp_pp_numerics():
+    return _fsdp_only(llama3_eager_hsdp_pp_numerics(), dp_shard=2)
+
+
+def llama3_graph_flex_shard_pp_numerics():
+    return _flex_shard(_fsdp_only(llama3_graph_hsdp_pp_numerics(), dp_shard=2))
 
 
 def deepseek_v3_eager_numerics():
