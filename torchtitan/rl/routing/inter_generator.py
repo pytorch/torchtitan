@@ -76,6 +76,19 @@ class _GeneratorHandle(RoutingCandidate):
     """Keeps ``wait_engine_loop`` in flight on every rank from a successful start until close or a failure."""
 
 
+def _mark_failed(h: _GeneratorHandle, *, what: str, error: BaseException) -> None:
+    """Take ``h`` out of routing for good for failing ``what``. Only its first failure is kept and
+    logged with a traceback."""
+    if h.failure is None:
+        logger.error(f"Generator {h.index} failed {what}", exc_info=error)
+        h.failure = error
+        h.failed.set()
+    else:
+        logger.info(
+            f"Generator {h.index} failed {what} after leaving routing: {error!r}"
+        )
+
+
 async def _call(h: _GeneratorHandle, *, action: str, call: Awaitable[object]) -> bool:
     """Await ``call`` on generator ``h``, record its error as ``h``'s failure and return whether it succeeded.
     Stop waiting once ``h``'s failure is recorded, since a call to a failed generator can wait forever."""
@@ -87,14 +100,7 @@ async def _call(h: _GeneratorHandle, *, action: str, call: Awaitable[object]) ->
             return False
         pending.result()
     except Exception as error:
-        if h.failure is None:
-            logger.exception(f"Generator {h.index} failed to {action}")
-            h.failure = error
-            h.failed.set()
-        else:
-            logger.info(
-                f"Generator {h.index} failed to {action} after leaving routing: {error!r}"
-            )
+        _mark_failed(h, what=f"to {action}", error=error)
         return False
     finally:
         pending.cancel()
@@ -157,8 +163,8 @@ class InterGeneratorRouter(Configurable):
        the singleton.
 
     Failures:
-        The first failure of any call to a generator takes it out of routing for good, and
-        ``generator_health`` reports it to the controller.
+        The first failure of a generator, from any call to it or from a turn's ``mark_failed``, takes
+        it out of routing for good, and ``generator_health`` reports it to the controller.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -246,6 +252,13 @@ class InterGeneratorRouter(Configurable):
         Routing bookkeeping only; unlike ``release_session``, it doesn't call a generator."""
         if (h := self._reservations.pop(request_id, None)) is not None:
             h.reserved_load -= 1
+
+    def mark_failed(self, request_id: str, *, error: BaseException) -> None:
+        """Take the generator holding ``request_id``'s reservation out of routing for ``error``,
+        which that request's turn saw. Call it before ``release_reservation``."""
+        _mark_failed(
+            self._reservations[request_id], what=f"request {request_id}", error=error
+        )
 
     def generator_health(self) -> list[GeneratorHealth]:
         """Return every generator's health in index order, from a scan, since there are few generators."""

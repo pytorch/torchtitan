@@ -488,8 +488,11 @@ def test_pull_skips_the_load_of_a_generator_that_failed_during_its_prefetch():
         pull = asyncio.create_task(router.pull_model_state_dict(4))
         await actors[0].prefetch_model_state_dict.started.wait()
 
-        router._generators[0].failure = RuntimeError("engine loop crashed")
-        router._generators[0].failed.set()
+        inter_generator._mark_failed(
+            router._generators[0],
+            what="to run its engine loop",
+            error=RuntimeError("engine loop crashed"),
+        )
         actors[0].prefetch_model_state_dict.release.set()
         await asyncio.wait_for(pull, timeout=5.0)
 
@@ -662,13 +665,19 @@ def test_reserve_routes_around_failed_generators_and_raises_once_none_is_left():
     )
     assert _route(router, session_id="s0") == "gen0"
 
-    router._generators[0].failure = RuntimeError("gen0 failed")
-    router._generators[0].failed.set()
+    inter_generator._mark_failed(
+        router._generators[0],
+        what="to run its engine loop",
+        error=RuntimeError("gen0 failed"),
+    )
     assert _route(router, session_id="s0") == "gen1"
     assert _route(router, session_id="s1") == "gen1"
 
-    router._generators[1].failure = RuntimeError("gen1 failed")
-    router._generators[1].failed.set()
+    inter_generator._mark_failed(
+        router._generators[1],
+        what="to run its engine loop",
+        error=RuntimeError("gen1 failed"),
+    )
     with pytest.raises(RuntimeError, match="none is left to route to"):
         router.reserve("r", routing_session_id="s0")
 
@@ -729,8 +738,11 @@ def test_close_skips_failed_generators_and_logs_each_failed_close(
         actors[1].close = _Endpoint(**close)
         router = _router(actors)
         await router.start_engine_loop()
-        router._generators[0].failure = RuntimeError("gen0 failed")
-        router._generators[0].failed.set()
+        inter_generator._mark_failed(
+            router._generators[0],
+            what="to run its engine loop",
+            error=RuntimeError("gen0 failed"),
+        )
 
         await asyncio.wait_for(router.close_generators(), timeout=5)
 
@@ -740,5 +752,33 @@ def test_close_skips_failed_generators_and_logs_each_failed_close(
     with caplog.at_level(logging.ERROR, logger="torchtitan.rl.routing.inter_generator"):
         asyncio.run(_run())
     assert [record.getMessage() for record in caplog.records] == [
-        "Generator 1 failed to close"
+        "Generator 0 failed to run its engine loop",
+        "Generator 1 failed to close",
+    ]
+
+
+def test_mark_failed_takes_the_generator_of_a_reservation_out_of_routing(caplog):
+    """A turn's report takes its generator out before release, and a repeat keeps the first error and gets one line."""
+    router = _router([_Actor("gen0"), _Actor("gen1")])
+    assert router.reserve("r0", routing_session_id=None).name == "gen0"
+    first, second = RuntimeError("crashed"), RuntimeError("crashed again")
+
+    with caplog.at_level(logging.INFO, logger=inter_generator.__name__):
+        router.mark_failed("r0", error=first)
+        router.mark_failed("r0", error=second)
+    router.release_reservation("r0")
+
+    assert _failures(router) == {0: first}
+    assert _route(router) == "gen1"
+    assert [
+        (record.getMessage(), record.exc_info is not None)
+        for record in caplog.records
+        if record.name == inter_generator.__name__
+    ] == [
+        ("Generator 0 failed request r0", True),
+        (
+            "Generator 0 failed request r0 after leaving routing: "
+            "RuntimeError('crashed again')",
+            False,
+        ),
     ]

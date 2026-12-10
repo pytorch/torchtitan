@@ -19,6 +19,7 @@ dependency of its own: it declares the service's methods as
 | --- | --- |
 | `system.py` | `MonarchActorSystem`: provisions the proc meshes, with the trainer's torch-elastic setup, and each generator's owner actor, spawns each service's actors on them, slices the trainer by DP rank, initializes TorchStore on the trainer mesh and the trainer's and generators' clients (or the `ModelStateDictTransport`), and stops the meshes and the generators' procs. |
 | `actor.py` | `Actor`, the base of every actor here: drops a message it sends to a stopped or failed actor instead of failing (Monarch's default). |
+| `errors.py` | `is_generator_unavailable`: which call errors mean a generator is gone, in a light module a shipped `GenerateFn` references. |
 | `trainer.py` | `TrainerActor`, the endpoints of `rl/trainer/trainer.py`'s `Trainer`. |
 | `generator.py` | `GeneratorActor`, the endpoints of `rl/generator/generator.py`'s `Generator`; supplies `Channel.open` for the data-parallel result fan-in. `GeneratorOwnerActor`, on the controller's process, spawns and stops one generator's procs, so Monarch reports their failures to it. |
 | `router.py` | `InterGeneratorRouterActor`, the endpoints of `rl/routing/inter_generator.py`'s `InterGeneratorRouter`; enforces that the router is a singleton. |
