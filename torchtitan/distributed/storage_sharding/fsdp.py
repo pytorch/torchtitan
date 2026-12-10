@@ -63,7 +63,6 @@ class FullyShardConfig(StorageShardingConfig):
         """
         from torchtitan.config import TORCH_DTYPE_MAP
         from torchtitan.distributed.fsdp import (
-            decoder_prefetch_order,
             decoder_storage_sharding_units,
             disable_fsdp_gradient_division,
             enable_fsdp_symm_mem,
@@ -142,9 +141,6 @@ class FullyShardConfig(StorageShardingConfig):
                     _get_mesh_info,
                 )
 
-                from torchtitan.distributed.parallelism_context import MeshAxisName
-                from torchtitan.models.base.module import Module
-
                 assert edp_mesh is not None
 
                 # Delegate to FSDP2's mesh-info builder. When mesh_dims is set
@@ -157,16 +153,7 @@ class FullyShardConfig(StorageShardingConfig):
                 assert isinstance(edp_mesh_info, FSDPMeshInfo)
                 assert isinstance(dp_mesh_info, FSDPMeshInfo)
 
-                sparse_params = {
-                    param
-                    for unit_module in block.modules
-                    for module in unit_module.modules()
-                    if isinstance(module, Module)
-                    and module._sharding_config is not None
-                    for name, param in module.named_parameters(recurse=False)
-                    if MeshAxisName.EP
-                    in module._sharding_config.state_shardings[name].local_type
-                }
+                sparse_params = set(self._expert_param_layouts(block.modules))
 
                 def _shard_placement_fn(
                     param: nn.Parameter,
@@ -211,7 +198,9 @@ class FullyShardConfig(StorageShardingConfig):
         if ep_degree == 1 and not unshard_in_current_stream:
             return
 
-        fsdp_modules = [cast(FSDPModule, m) for m in decoder_prefetch_order(model)]
+        fsdp_modules = [
+            cast(FSDPModule, m) for m in self._decoder_prefetch_order(model)
+        ]
         for module, next_module in zip(fsdp_modules, fsdp_modules[1:]):
             module.set_modules_to_forward_prefetch([next_module])
             next_module.set_modules_to_backward_prefetch([module])

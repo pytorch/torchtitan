@@ -11,6 +11,8 @@ training process, so it must stay importable from this module.
 """
 
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.activation_quantization import Float8Blockwise128Quantizer
+from torchtitan.distributed.activation_remat import DefaultActivationRematConfig
 from torchtitan.trainer import Trainer
 from torchtitan_recipes.tests import _set_spmd_typechecking
 from torchtitan_recipes.tests.models.deepseek_v3 import deepseek_v3_debugmodel_hybridep
@@ -42,6 +44,10 @@ def deepseek_v3_debugmodel_hybridep_fsdp4_ep2() -> Trainer.Config:
     config = deepseek_v3_debugmodel_hybridep(seq_len=2048)
     config.parallelism.data_parallel_shard_degree = 4
     config.parallelism.expert_parallel_degree = 2
+    config.activation_remat = DefaultActivationRematConfig(
+        quantization=Float8Blockwise128Quantizer.Config(regions=["*"])
+    )
+    _set_spmd_typechecking(config, typechecking=True)
     return config
 
 
@@ -217,8 +223,9 @@ def build_h100_tests_list() -> list[IntegrationTestDefinition]:
                 deepseek_v3_debugmodel_hybridep_fsdp4_ep2,
                 muse_spark_debugmodel_hybridep_fsdp2_tp2_ep2,
             ],
-            test_descr="FSDP+HybridEP: DeepSeek V3 (FSDP4, EP2) and Muse Spark "
-            "(FSDP2, TP2 with SP, EP2)",
+            test_descr="FSDP+HybridEP: DeepSeek V3 (FSDP4, EP2, FP8 activation "
+            "quantization, SPMD type checking) and Muse Spark (FSDP2, TP2 with "
+            "SP, EP2)",
             test_name="fsdp+hybridep",
             ngpu=4,
         ),
