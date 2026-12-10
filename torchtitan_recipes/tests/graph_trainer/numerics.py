@@ -13,6 +13,7 @@ from torchtitan.experiments.graph_trainer.common_utils import (
     disable_inplace_wgrad_accum,
 )
 
+from torchtitan_recipes.models.kimi_k3 import dist_muon_optimizer
 from torchtitan_recipes.tests.graph_trainer.b200 import (
     graph_trainer_deepseek_v3_debugmodel_dist_moe_bf16_fsdp2_ep2,
 )
@@ -322,7 +323,7 @@ def muse_glimmer_graph_numerics():
 
 
 def _kimi_k3_numerics(config):
-    """Run Kimi K3 with Ulysses context parallelism for MLA and KDA.
+    """Run Kimi K3 with Ulysses context parallelism for MLA and KDA, and DistMuon.
 
     SimpleFSDP and FSDP2 shard parameters over the CP axis.
     """
@@ -338,6 +339,11 @@ def _kimi_k3_numerics(config):
     config.parallelism.expert_parallel_degree = 2
     # Ulysses moves the CP shard onto heads, so tokens stay contiguous.
     config.parallelism.context_parallel_load_balancer = None
+    # Built after the degrees above, so DistMuon's compute layouts declare the
+    # storage axes the parameters end up on under both FSDP2 and SimpleFSDP.
+    config.optim.optimizer = dist_muon_optimizer(
+        config.model, muon_lr=8e-4, adamw_lr=8e-4, parallelism=config.parallelism
+    )
     return apply_transforms(
         config,
         [
