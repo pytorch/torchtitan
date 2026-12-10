@@ -43,10 +43,6 @@ from torchtitan.rl.examples.verifiers.rollouter import (
     RewardFromVerifiers,
     VerifiersRolloutWorker,
 )
-from torchtitan.rl.examples.verifiers.terminal_bench.harness import (
-    register_harness_alias,
-    TerminalBenchTerminusHarnessConfig,
-)
 from torchtitan.rl.examples.verifiers.terminal_bench.taskset import (
     TerminalTasksetConfig,
 )
@@ -72,6 +68,7 @@ from torchtitan.rl.routing.strategies import (
 from torchtitan.rl.trainer.losses import GRPOLoss
 from torchtitan.rl.trainer.trainer import Trainer
 from verifiers.v1.configs.agent import TimeoutConfig as AgentTimeoutConfig
+from verifiers.v1.harnesses import BashHarnessConfig
 
 from torchtitan_recipes.rl.model_configs import build_rl_model_configs
 
@@ -120,9 +117,8 @@ def _terminal_bench_rollouter_config(
             environment=vf.SingleAgentEnvConfig(
                 taskset=training_taskset,
                 agent=vf.AgentConfig(
-                    harness=TerminalBenchTerminusHarnessConfig(
-                        id=register_harness_alias(), version="0.22.0"
-                    ),
+                    # Summarizes the history when the context nears its limit.
+                    harness=BashHarnessConfig(),
                     # TODO: set `Rollouter.Config.worker_close_timeout_s` from a measured Docker
                     #   teardown at worker close (each worker stops its containers on its threads).
                     runtime=vf.DockerConfig(),

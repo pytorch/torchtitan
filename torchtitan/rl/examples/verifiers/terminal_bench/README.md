@@ -1,9 +1,9 @@
 # Terminal-Bench with Verifiers and TitanRL
 
 This example trains a terminal agent with TitanRL on AI2's TMax tasks and validates it
-on the 89 Terminal-Bench 2.1 tasks. Each rollout is one attempt at one task: Harbor's
-Terminus-2 agent works in the task's Docker container, every model call goes to
-TitanRL's generators, and the task's own tests grade the result. Verifiers runs the
+on the 89 Terminal-Bench 2.1 tasks. Each rollout is one attempt at one task: Verifiers'
+bash agent works in the task's Docker container, every model call goes to TitanRL's
+generators, and the task's own tests grade the result. Verifiers runs the
 agent and the grading through the [Verifiers bridge](../README.md).
 
 > **Toy sandbox.** Local Docker keeps this example self-contained; it is not a sandbox
@@ -17,8 +17,9 @@ Each rollout takes the path in the Verifiers README's
 [integration flow](../README.md#integration-flow). Here:
 
 - **Agent.** The rollout worker's env starts a Docker container from the task's `docker_image` and runs
-  Terminus-2 in it ([`harness.py`](./harness.py)). The agent types commands into a tmux shell and
-  reads the screen back. Each agent turn is one model call.
+  Verifiers' `bash` harness in it, the one Prime Intellect runs Terminal-Bench 2 with. Each agent
+  turn is one model call; its tool calls run shell commands (each in a new `bash -c`) or edit
+  files. When the context nears its limit, the harness replaces the history with a summary.
 - **Grading.** When the agent stops, Verifiers runs the task's `tests/test.sh` in the container
   and reads the reward file it writes.
 
@@ -28,7 +29,6 @@ runs beside it (`ValidationConfig`).
 | What | Where |
 | --- | --- |
 | Recipes: model, parallelism, generator, training loop, and the Verifiers setup (datasets, harness, Docker runtime, timeouts) | `torchtitan_recipes/rl/verifiers_terminal_bench.py` |
-| Terminus-2 harness and the program it runs in the container, copied from Verifiers 0.3.1 to expose reasoning in the history and summarization | [`harness.py`](./harness.py), [`terminus_harness.py`](./terminus_harness.py) |
 | Harbor taskset, declared here so each rollout worker imports it | [`taskset.py`](./taskset.py) |
 | Offline TMax to Harbor task conversion | [`prepare_tmax.py`](./prepare_tmax.py) |
 | Bridge: task dataset, rollout worker, generation server, trace to turns | [Verifiers integration](../README.md) |
