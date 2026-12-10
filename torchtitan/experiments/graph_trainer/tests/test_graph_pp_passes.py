@@ -2292,6 +2292,113 @@ class GraphPPActionBucketingTest(unittest.TestCase):
 
 
 class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
+    def test_communication_free_transport_preserves_resident_dtype_and_snapshot(self):
+        from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+        from torchtitan.experiments.graph_trainer.passes import canonicalize_graph_pass
+
+        for resident_dtype, master_dtype in (
+            (torch.bfloat16, torch.float32),
+            (torch.float32, torch.bfloat16),
+        ):
+            for writer in ("none", "copy", "foreach", "mm_out"):
+                with self.subTest(resident_dtype=resident_dtype, writer=writer):
+                    graph = fx.Graph()
+                    source, buffer, other = (
+                        graph.placeholder(name)
+                        for name in ("source", "buffer", "other")
+                    )
+                    if writer == "mm_out":
+                        identity = graph.call_function(
+                            torch.ops.aten.eye.default, (2,), {"dtype": resident_dtype}
+                        )
+                        frontier = graph.call_function(
+                            torch.ops.aten.mm.out, (identity, source), {"out": buffer}
+                        )
+                    else:
+                        frontier = graph.call_function(
+                            torch.ops.aten.clone.default, (source,)
+                        )
+                    transported = graph.call_function(
+                        torch.ops.aten._to_copy.default,
+                        (frontier,),
+                        {"dtype": master_dtype},
+                    )
+                    transported.meta["autograd_backward"] = True
+                    transported.meta["custom"] = {FSDP_PARAM_FQNS_META: ("weight",)}
+                    written = frontier
+                    if writer == "foreach":
+                        graph.call_function(
+                            torch.ops.aten._foreach_copy_.default, ([frontier], [other])
+                        )
+                    elif writer != "none":
+                        written = graph.call_function(
+                            torch.ops.aten.copy_.default,
+                            (buffer if writer == "mm_out" else frontier, other),
+                        )
+                    graph.output((transported, written))
+                    if writer == "mm_out":
+                        self.assertEqual(len(frontier.users), 1)
+                    gm = fx.GraphModule({}, graph)
+                    inputs = (
+                        torch.tensor([[1.001], [2.003]], dtype=resident_dtype),
+                        torch.zeros((2, 1), dtype=resident_dtype),
+                        torch.tensor([[-5.01], [-7.02]], dtype=resident_dtype),
+                    )
+                    FakeTensorProp(gm).propagate(*inputs)
+                    canonicalize_graph_pass(gm)
+                    expected = gm(*(value.clone() for value in inputs))
+                    split = extract_fsdp_reduce_grad_graph(gm, num_param_grads=1)
+                    self.assertIsNotNone(split.reduce_grad_module)
+                    computed = split.compute_module(
+                        *(value.clone() for value in inputs)
+                    )
+                    self.assertEqual(computed[0].dtype, resident_dtype)
+                    actual = (*split.reduce_grad_module(computed[0]), computed[1])
+                    for value, reference in zip(actual, expected, strict=True):
+                        torch.testing.assert_close(value, reference, atol=0, rtol=0)
+                    snapshots = [
+                        node
+                        for node in split.compute_module.graph.nodes
+                        if node.target is torch.ops.aten.clone.default
+                    ]
+                    self.assertEqual(
+                        len(snapshots), 1 if writer in ("none", "mm_out") else 2
+                    )
+
+    def test_communication_free_transport_rejects_external_output_write(self):
+        from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+        for resident_dtype, master_dtype in (
+            (torch.bfloat16, torch.float32),
+            (torch.float32, torch.bfloat16),
+        ):
+            with self.subTest(resident_dtype=resident_dtype):
+                graph = fx.Graph()
+                frontier, other = (
+                    graph.placeholder(name) for name in ("frontier", "other")
+                )
+                transported = graph.call_function(
+                    torch.ops.aten._to_copy.default,
+                    (frontier,),
+                    {"dtype": master_dtype},
+                )
+                transported.meta["autograd_backward"] = True
+                transported.meta["custom"] = {FSDP_PARAM_FQNS_META: ("weight",)}
+                written = graph.call_function(
+                    torch.ops.aten.copy_.default, (transported, other)
+                )
+                graph.output((transported, written))
+                gm = fx.GraphModule({}, graph)
+                FakeTensorProp(gm).propagate(
+                    torch.ones(2, dtype=resident_dtype),
+                    torch.full((2,), -5, dtype=master_dtype),
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "output storage is written outside its region"
+                ):
+                    extract_fsdp_reduce_grad_graph(gm, num_param_grads=1)
+
     def test_forward_pattern_batch_lookup(self) -> None:
         gm = _make_forward_graph_with_unshard_and_replicated_param()
         deduplicate_fsdp_unshard_chains_pass(gm)
@@ -3077,6 +3184,45 @@ class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
         split = extract_fsdp_reduce_grad_graph(gm, num_param_grads=1)
         self.assertIs(split.compute_module, gm)
         self.assertIsNone(split.reduce_grad_module)
+
+        # Provenance alone does not make split/view math a gradient transport.
+        for node in gm.graph.nodes:
+            if node.op == "call_function":
+                node.meta["custom"] = {FSDP_PARAM_FQNS_META: ("linear.weight",)}
+                node.meta["autograd_backward"] = True
+        self.assertIsNone(find_fsdp_reduce_grad_input(output))
+
+    def test_shared_bucket_outputs_are_not_communication_free_transports(self) -> None:
+        for finishing_cast in (False, True):
+            with self.subTest(finishing_cast=finishing_cast):
+                gm = _make_unbucketed_action_graph("reduce_scatter")
+                merge_all_reduce_scatters(gm)
+                output = gm.graph.find_nodes(op="output")[0]
+                if finishing_cast:
+                    with gm.graph.inserting_before(output):
+                        output.args = (
+                            tuple(
+                                gm.graph.call_function(
+                                    torch.ops.aten._to_copy.default,
+                                    (value,),
+                                    {"dtype": torch.bfloat16},
+                                )
+                                for value in output.args[0]
+                            ),
+                        )
+                # Bucketing copies provenance from one gradient onto the bucket.
+                for node in gm.graph.nodes:
+                    if node.op == "call_function":
+                        node.meta["custom"] = {FSDP_PARAM_FQNS_META: ("linear.weight",)}
+                        node.meta["autograd_backward"] = True
+                gm.graph.lint()
+                for value in output.args[0]:
+                    self.assertIsNone(find_fsdp_reduce_grad_input(value))
+                    if finishing_cast:
+                        value.meta["custom"][FSDP_PARAM_FQNS_META] = ("other.weight",)
+                        self.assertIs(
+                            find_fsdp_reduce_grad_input(value), value.all_input_nodes[0]
+                        )
 
     def test_backward_split_no_fsdp_is_noop_and_validates_grad_count(self) -> None:
         gm = _make_backward_graph_without_fsdp()
