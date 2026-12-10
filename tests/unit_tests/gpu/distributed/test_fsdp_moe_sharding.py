@@ -330,6 +330,7 @@ class TestApplyFsdpMoESharding(DTensorTestBase):
                     list(model.parameters()),
                     1.0,
                     foreach=None,
+                    edp_mesh=None,
                     pp_mesh=None,
                 )
                 optimizer.step()
@@ -450,6 +451,7 @@ class TestSharedOuterLoRAExpertParallel(DTensorTestBase):
             list(model.parameters()),
             1.0,
             foreach=None,
+            edp_mesh=None,
             pp_mesh=None,
         )
         optimizer.step()
