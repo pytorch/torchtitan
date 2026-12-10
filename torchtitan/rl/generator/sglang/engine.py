@@ -421,16 +421,13 @@ class SGLangEngine(GenerationEngine):
         mooncake_master_address: str | None,
     ) -> ServerArgs:
         """Build SGLang's ``ServerArgs`` (see ``GenerationEngine`` for the arguments)."""
-        # 128-token pages for FA4 on SM100/SM103 (as vLLM), so decode runs FA4's SwapAB
-        # kernel; 1 (SGLang's default for this backend) elsewhere and if batch-invariant.
-        page_size = (
-            fa4_kv_page_size(
-                get_cuda_flash_attention_impl(),
-                batch_invariant=debug.batch_invariant,
-                batch_invariant_page_size=1,
-            )
-            or 1
-        )
+        # KV pages as vLLM's: 128 tokens for FA4 on SM100/SM103 (decode on FA4's SwapAB
+        # kernel), 16 if batch-invariant; otherwise 1, SGLang's default for this backend.
+        page_size = fa4_kv_page_size(
+            get_cuda_flash_attention_impl(),
+            batch_invariant=debug.batch_invariant,
+            batch_invariant_page_size=16,
+        ) or (16 if debug.batch_invariant else 1)
         server_kwargs: dict[str, Any] = dict(
             # Locates the checkpoint's generation config; the model config comes from
             # the TorchTitan config parser and the weights from the wrapper.
