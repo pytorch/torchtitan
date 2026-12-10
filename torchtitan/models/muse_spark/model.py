@@ -218,7 +218,7 @@ class MuseSparkAttention(GQAttention):
     # combo_kernels launches the independent q-norm, k-norm and v-copy kernels together.
     @local_compile(
         "muse_spark_attention_qk",
-        batch_invariant=False,
+        is_batch_invariant=False,
         recompile_limit=16,
         options={"triton.autotune_pointwise": False, "combo_kernels": True},
     )
@@ -264,7 +264,7 @@ class MuseSparkAttention(GQAttention):
             query_TNH, key_TKH = self.rope(query_TNH, key_TKH, positions)
         return query_TNH, key_TKH, value_TKH
 
-    @local_compile("muse_spark_attention_output", batch_invariant=False)
+    @local_compile("muse_spark_attention_output", is_batch_invariant=False)
     def _flatten_attention_output(
         self,
         output_TNH: torch.Tensor,
@@ -308,7 +308,7 @@ class MuseSparkRMSNorm(RMSNorm):
     # graphs (weight or none, 8192- or 4096-wide weight, FSDP-wrapped or plain). An RL trainer adds a
     # no_grad log-prob pass and micro-batches of varying token counts: 22 graphs measured on Muse Spark
     # with the dapo_math recipe's LoRA setup, so 16 fails the first training step (fullgraph=True).
-    @local_compile("muse_spark_rmsnorm", batch_invariant=False, recompile_limit=32)
+    @local_compile("muse_spark_rmsnorm", is_batch_invariant=False, recompile_limit=32)
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         input_dtype = input.dtype
         effective_weight_D = self._get_effective_weight()
@@ -330,7 +330,7 @@ class MuseSparkRMSNormWithInputScale(MuseSparkRMSNorm):
     class Config(MuseSparkRMSNorm.Config):
         pass
 
-    @local_compile("muse_spark_input_scaled_rmsnorm", batch_invariant=False)
+    @local_compile("muse_spark_input_scaled_rmsnorm", is_batch_invariant=False)
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         input_dtype = input.dtype
         effective_weight_D = self._get_effective_weight()
@@ -362,7 +362,7 @@ class MuseSparkNormPreservingResidualConnection(Module):
         alpha_1D = torch.sqrt(torch.clamp(alpha_squared_1D, min=self.eps))
         return alpha_1D, beta_1D
 
-    @local_compile("muse_spark_residual", batch_invariant=True)
+    @local_compile("muse_spark_residual", is_batch_invariant=True)
     def forward(
         self,
         stream_TD: torch.Tensor,
@@ -409,7 +409,7 @@ class MuseSparkLMHead(HiMidLoLinear):
     # dz * temp * (1 - tanh^2) * (1/temp) * mult (4 fp32 roundings). A custom
     # autograd.Function bwd (recompute tanh from the saved fp32 logits) can cancel
     # temp * (1/temp) into dz * mult * (1 - tanh^2) (2 roundings).
-    @local_compile("muse_spark_logit_postprocess", batch_invariant=True)
+    @local_compile("muse_spark_logit_postprocess", is_batch_invariant=True)
     def postprocess_logits(self, logits_TV: torch.Tensor) -> torch.Tensor:
         """Apply Muse Spark Open's output scaling and smooth logit cap."""
         scaled_logits_TV = logits_TV * self.output_multiplier

@@ -52,7 +52,7 @@ Inductor lowers a cat either as one masked pointwise kernel (per-element index m
 Neither lowering won everywhere for us, so it's worth trying both for the region in question; the option is region-scoped:
 
 ```python
-@local_compile("inverse_rope", batch_invariant=True,
+@local_compile("inverse_rope", is_batch_invariant=True,
                options={"max_pointwise_cat_inputs": 0, "max_complex_pointwise_cat_inputs": 0})
 def inverse_rope(...): ...
 ```
@@ -93,7 +93,7 @@ Or scope `options={"unroll_reductions_threshold": K + 1}` to the region. If the 
 Automatic dynamic shapes make a dim symbolic after it takes a second value. A symbolic hidden size or stack width turns unrolled kernels into loops and adds int64 index math.
 
 ```python
-@local_compile("swiglu", batch_invariant=True)
+@local_compile("swiglu", is_batch_invariant=True)
 def swiglu(x_gate, x_up):
     torch._dynamo.mark_static(x_gate, -1)   # hidden size F is fixed per call site
     ...
@@ -197,8 +197,8 @@ A library kernel that Dynamo can't trace causes a graph break, which inside a ch
 Compile the forward and the backward as two regions inside an `autograd.Function`, and detach inputs before calling the compiled forward. `requires_grad` is part of Dynamo's guards, so detaching the inputs lets a `no_grad` call reuse the same forward graph (no recompile), and you choose exactly what is saved for backward.
 
 ```python
-_fwd = local_compile("name", batch_invariant=True)(fwd_impl)   # returns out and small saved stats
-_bwd = local_compile("name_bwd", batch_invariant=True)(bwd_impl)
+_fwd = local_compile("name", is_batch_invariant=True)(fwd_impl)   # returns out and small saved stats
+_bwd = local_compile("name_bwd", is_batch_invariant=True)(bwd_impl)
 
 class Op(torch.autograd.Function):
     @staticmethod

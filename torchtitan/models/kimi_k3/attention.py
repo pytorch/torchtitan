@@ -151,7 +151,7 @@ class KimiMLAAttention(Attention):
         return self.wo(out_TD)
 
     @staticmethod
-    @local_compile("attn_output_gate", batch_invariant=True)
+    @local_compile("attn_output_gate", is_batch_invariant=True)
     def _apply_output_gate(
         out_THV: torch.Tensor, gate_TD: torch.Tensor
     ) -> torch.Tensor:

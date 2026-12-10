@@ -17,7 +17,7 @@ Example of the GraphTrainer branch: MoE dispatch/combine as a gather-sum costs +
 
 ## Region options
 
-`@local_compile(name, batch_invariant=..., options={...})` passes options to that region's own `torch.compile`. They're dropped when the region is inlined under an outer compile (block compile, GraphTrainer).
+`@local_compile(name, is_batch_invariant=..., options={...})` passes options to that region's own `torch.compile`. They're dropped when the region is inlined under an outer compile (block compile, GraphTrainer).
 
 | Option | What it does | Caveat |
 |---|---|---|

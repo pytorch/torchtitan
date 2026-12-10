@@ -269,7 +269,7 @@ class Indexer(Module):
         )
 
 
-@local_compile("sparse_indexer_scores", batch_invariant=False)
+@local_compile("sparse_indexer_scores", is_batch_invariant=False)
 def _weighted_relu_scores(
     logits_THK: torch.Tensor,
     idx_w_TH: torch.Tensor,
@@ -364,7 +364,7 @@ class InnerIndexer(Module):
         return topk_indices, topk_scores
 
 
-@local_compile("indexer_teacher", batch_invariant=False)
+@local_compile("indexer_teacher", is_batch_invariant=False)
 def _sparse_indexer_teacher_chunk(
     *,
     logits_THK: torch.Tensor,
@@ -479,7 +479,7 @@ class SparseIndexerLoss(AuxLoss):
         return p_TK
 
     @staticmethod
-    @local_compile("indexer_loss", batch_invariant=False)
+    @local_compile("indexer_loss", is_batch_invariant=False)
     def _logged_kl(
         p_TK: torch.Tensor,
         t_TK: torch.Tensor,

@@ -98,7 +98,7 @@ class SplitInProjGDN(GDN):
     @staticmethod
     @local_compile(
         "gdn_split_in_proj",
-        batch_invariant=True,
+        is_batch_invariant=True,
         is_bitwise=True,
         options={
             "max_pointwise_cat_inputs": 0,
@@ -119,7 +119,7 @@ class SplitInProjGDN(GDN):
     @staticmethod
     @local_compile(
         "gdn_split_in_proj",
-        batch_invariant=True,
+        is_batch_invariant=True,
         is_bitwise=True,
         options={"combo_kernels": True},
     )

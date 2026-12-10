@@ -39,7 +39,7 @@ _ACTIVATION_PARAMETERS: dict[str, frozenset[str]] = {
 
 @local_compile(
     "dist_moe_padded_route_mask",
-    batch_invariant=True,
+    is_batch_invariant=True,
     is_bitwise=True,
     options={"combo_kernels": True},
 )

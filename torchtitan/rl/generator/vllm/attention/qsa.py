@@ -70,7 +70,7 @@ class QSAPagedMetadata(AttentionMetadata):
         return self._query_positions[1]
 
 
-@inference_local_compile(batch_invariant=True)
+@inference_local_compile(is_batch_invariant=True)
 def _zero_padding_rows(output_TQK, query_start_loc):
     valid_T = (
         torch.arange(output_TQK.shape[0], device=output_TQK.device)
@@ -266,7 +266,7 @@ class VLLMQSAIndexer(QSAIndexer):
             head_dim=config.head_dim,
         )
 
-    @inference_local_compile(batch_invariant=False)
+    @inference_local_compile(is_batch_invariant=False)
     def _decode_prep(
         self,
         qk_TC,

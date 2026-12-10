@@ -140,7 +140,7 @@ class MRoPE(Qwen35MRoPE):
         return query_THF if key is None else (query_THF, rotate(key))
 
 
-@local_compile("indexer_scores", batch_invariant=True)
+@local_compile("indexer_scores", is_batch_invariant=True)
 def _selected_block_scores(query_QHK, key_GK, blocks_QB, *, scale):
     """Indexer logits of the selected blocks; -inf marks unused slots.
 
@@ -498,7 +498,7 @@ class QSAIndexerLoss(AuxLoss):
         pass
 
     @staticmethod
-    @local_compile("indexer_loss", batch_invariant=False)
+    @local_compile("indexer_loss", is_batch_invariant=False)
     def block_kl(scores_QB: torch.Tensor, teacher_QB: torch.Tensor) -> torch.Tensor:
         # -inf marks unused slots; a NaN score propagates instead of dropping out.
         valid_QB = scores_QB != -torch.inf

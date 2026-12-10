@@ -129,7 +129,7 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
         """
         return {}
 
-    @local_compile("loss", batch_invariant=False)
+    @local_compile("loss", is_batch_invariant=False)
     def __call__(
         self,
         logits: torch.Tensor,

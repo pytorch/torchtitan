@@ -167,7 +167,7 @@ class DeepSeekMLAAttention(Attention):
     # No pointwise autotuning, as in ComplexRoPE.forward: RoPE is inlined here, so this region's options apply.
     @local_compile(
         "mla_qk",
-        batch_invariant=True,
+        is_batch_invariant=True,
         options={
             "max_pointwise_cat_inputs": 0,
             "max_complex_pointwise_cat_inputs": 0,
