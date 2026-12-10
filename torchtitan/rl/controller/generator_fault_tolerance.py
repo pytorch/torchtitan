@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from torchtitan.config import Configurable
-from torchtitan.rl.actors.system import ActorSystem
+from torchtitan.rl.actors.system import ActorSystem, GeneratorIncarnation
 from torchtitan.rl.routing.inter_generator import GeneratorHealth
 
 logger = logging.getLogger(__name__)
@@ -87,8 +87,9 @@ class GeneratorFaultTolerance(Configurable):
         """Stop generator `index`, which left routing. A stop that fails or times out raises, which ends the run, if
         a reservation on that generator is still recorded `_TURN_GRACE_S` later, as its turn may wait forever."""
         logger.info(f"Stopping generator {index}, which left routing")
+        generator = GeneratorIncarnation(index=index, incarnation=0)
         try:
-            await self._actor_system.stop_generator(index)
+            await self._actor_system.stop_generator(generator)
         except Exception as error:
             logger.exception(f"Stopping generator {index} failed")
             loop = asyncio.get_running_loop()
