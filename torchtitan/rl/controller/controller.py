@@ -1360,7 +1360,9 @@ class Controller(Configurable):
         """Hand a scan of the router's record to fault tolerance when it is on, else raise if the scan lists a
         generator failure, chained from the lowest-numbered one."""
         health = await self.generator_router.generator_health.call_one()
-        failures = {g.index: g.failure for g in health if g.failure is not None}
+        failures = {
+            g.generator.index: g.failure for g in health if g.failure is not None
+        }
         if self._generator_fault_tolerance is not None:
             self._generator_fault_tolerance.handle_scan(health)
         elif failures:

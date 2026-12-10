@@ -30,7 +30,7 @@ from torchtitan.rl.actors.monarch import generator as monarch_generator
 from torchtitan.rl.actors.monarch.actor import Actor
 from torchtitan.rl.actors.monarch.generator import GeneratorActor, GeneratorOwnerActor
 from torchtitan.rl.actors.monarch.router import InterGeneratorRouterActor
-from torchtitan.rl.actors.system import ServiceHandle
+from torchtitan.rl.actors.system import GeneratorIncarnation, ServiceHandle
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 
@@ -319,7 +319,10 @@ def test_a_release_sent_right_after_its_reserve_frees_the_reservation() -> None:
                 router.release_reservation.broadcast(f"turn {turn}")
                 assert await asyncio.wait_for(reserved, timeout=5) == "gen0"
             assert not await asyncio.wait_for(
-                router.has_reservations.call_one(0), timeout=5
+                router.has_reservations.call_one(
+                    GeneratorIncarnation(index=0, incarnation=0)
+                ),
+                timeout=5,
             )
         finally:
             await asyncio.wait_for(router.stop(), timeout=10)
