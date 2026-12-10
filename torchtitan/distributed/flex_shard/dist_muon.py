@@ -255,8 +255,10 @@ class DistMuon(Optimizer):
         ns_steps: int = 5,
         adjust_lr_fn: str | None = None,
         ns_device: Literal["accelerator"] | None = None,
-        momentum_cpu_offload: bool = False,
+        moment_cpu_offload_fraction: float = 0.0,
     ) -> None:
+        if not 0.0 <= moment_cpu_offload_fraction <= 1.0:
+            raise ValueError("moment_cpu_offload_fraction must be in [0, 1]")
         self._momentum_offload: MomentumOffload | None = None
         self._ns_device = self._resolve_ns_device(ns_device)
         self._momentum_kernel = None
@@ -283,7 +285,7 @@ class DistMuon(Optimizer):
             bucket_configs=bucket_configs,
             transport_meshes=transport_meshes,
         )
-        if momentum_cpu_offload:
+        if moment_cpu_offload_fraction > 0:
             # Accelerator prepare order is part of the runtime's run() contract.
             parameters = []
             for plan in self._bucket_plans:
@@ -293,7 +295,11 @@ class DistMuon(Optimizer):
                     else (*plan.redistributed_items, *plan.unredistributed_items)
                 )
                 parameters.extend(item.param for item in items)
-            self._momentum_offload = MomentumOffload(parameters)
+            self._momentum_offload = MomentumOffload(
+                [param for group in self.param_groups for param in group["params"]],
+                fraction=moment_cpu_offload_fraction,
+                prepare_order=parameters,
+            )
             self._momentum_offload.restore_state(self.state)
 
     def _set_kernels(self, backend: Literal["triton"]) -> None:

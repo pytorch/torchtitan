@@ -279,8 +279,8 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
         gradients and the exchange between ranks stay where they are, so this only
         changes anything when the parameters live on the host."""
         moment_cpu_offload_fraction: float = 0.0
-        """Use the shared moment offload setting: 0 keeps momentum on the device,
-        1 offloads all momentum. Partial offload is not supported by DistMuon.
+        """Share of local momentum bytes kept in pinned CPU memory: 0 keeps
+        momentum on the device, 1 offloads all. Parameters are selected in order.
         See ``CPU_OFFLOADED_MOMENTS.md``."""
         max_nccl_ctas_for_comms: int = -1  # Cap NCCL CTAs to save memory; <=0 disables.
         """Limit NCCL CTAs for DistMuon redistribution only; ``<= 0`` disables.
@@ -300,8 +300,8 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
         """
 
         def __post_init__(self) -> None:
-            if self.moment_cpu_offload_fraction not in (0.0, 1.0):
-                raise ValueError("DistMuon moment_cpu_offload_fraction must be 0 or 1")
+            if not 0.0 <= self.moment_cpu_offload_fraction <= 1.0:
+                raise ValueError("moment_cpu_offload_fraction must be in [0, 1]")
 
     def __init__(
         self,
@@ -373,13 +373,17 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
             ns_steps=config.ns_steps,
             adjust_lr_fn=config.adjust_lr_fn,
             ns_device=config.ns_device,
-            momentum_cpu_offload=config.moment_cpu_offload_fraction > 0,
+            moment_cpu_offload_fraction=config.moment_cpu_offload_fraction,
         )
         if check_rounding:
             check_cuda_pinned_host_rounding(
                 requested_bytes=sum(
-                    get_local_tensor(state["momentum_buffer"]).nbytes
-                    for state in self.state.values()
+                    momentum.nbytes
+                    for momentum in (
+                        get_local_tensor(state["momentum_buffer"])
+                        for state in self.state.values()
+                    )
+                    if momentum.device.type == "cpu"
                 ),
                 bytes_before=bytes_before,
             )

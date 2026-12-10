@@ -1,13 +1,14 @@
 ## CPU-Offloaded Optimizer Moments
 
 Adam, AdamW and DistMuon use `moment_cpu_offload_fraction`, defaulting to `0.0`.
-Adam/AdamW accept any fraction in [0, 1]. DistMuon accepts only `0.0` (disabled)
-or `1.0` (all local momentum); other fractions raise at config construction.
+All accept a fraction in [0, 1]: `0.0` disables offload and `1.0` offloads all
+local moments. Parameters are selected in optimizer order until their local
+moment bytes reach the target; whole parameters can round the fraction upward.
 
 ### DistMuon
 
-Set `DistMuon.Config(..., moment_cpu_offload_fraction=1.0)` to keep momentum in
-pinned CPU memory. Parameters, gradients, Newton-Schulz and parameter updates
+Set `DistMuon.Config(..., moment_cpu_offload_fraction=0.5)` to keep approximately
+half the local momentum bytes in pinned CPU memory. Parameters, gradients, Newton-Schulz and parameter updates
 stay on the accelerator. Two temporary device buffers prefetch momentum and
 write it back, overlapping transfers with optimizer computation. Each buffer
 holds at most the largest local momentum shard and is released after the step.
