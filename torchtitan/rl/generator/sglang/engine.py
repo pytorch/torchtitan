@@ -420,7 +420,7 @@ class SGLangEngine(GenerationEngine):
         mooncake_master_address: str | None,
     ) -> ServerArgs:
         """Build SGLang's ``ServerArgs`` (see ``GenerationEngine`` for the arguments)."""
-        # vLLM's page size (see kv_page_size), else 1, SGLang's default for this backend.
+        # The page size shared with vLLM, else 1 (SGLang's default for this backend).
         page_size = (
             kv_page_size(
                 get_cuda_flash_attention_impl(), batch_invariant=debug.batch_invariant
