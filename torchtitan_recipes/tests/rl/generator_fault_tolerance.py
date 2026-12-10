@@ -37,8 +37,8 @@ class GeneratorFailure:
     at: Literal["step", "load"]
     after_loads: int
     """Fires once this many loads finished, the first being policy version 0's."""
-    action: Literal["sigkill", "raise"]
-    """Kill the process, or raise inside the engine, which ends the engine loop."""
+    action: Literal["sigkill", "sigstop", "raise"]
+    """Kill the process, freeze it, or raise inside the engine, which ends the engine loop."""
 
 
 def _markers_dir(output_dir: str) -> str:
@@ -93,7 +93,10 @@ class GeneratorFailureInjector:
                 raise RuntimeError(
                     f"Injected failure {index} of {self._generator_name}"
                 )
-            os.kill(os.getpid(), signal.SIGKILL)
+            os.kill(
+                os.getpid(),
+                signal.SIGKILL if failure.action == "sigkill" else signal.SIGSTOP,
+            )
 
 
 class _FailureInjectingVLLMEngine(VLLMEngine):
