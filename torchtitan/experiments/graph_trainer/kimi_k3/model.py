@@ -22,15 +22,6 @@ class GraphTrainerKimiK3Model(GraphTrainerModel, KimiK3Model):
     def __init__(self, config: Config):
         super().__init__(config)
 
-    def parallelize(self, *, parallelism_context, **kwargs):
-        # TODO: Kimi K3 CP needs its ContextParallelTransform attention
-        # backends traced and validated under GraphTrainer.
-        if parallelism_context.cp_enabled:
-            raise ValueError(
-                "Context parallelism is not supported for GraphTrainer Kimi K3."
-            )
-        return super().parallelize(parallelism_context=parallelism_context, **kwargs)
-
     def pipeline(self, **kwargs):
         # TODO: GraphPP does not route Kimi K3's attention-residual blocks
         # between stages (see pipeline_kimi_k3).
