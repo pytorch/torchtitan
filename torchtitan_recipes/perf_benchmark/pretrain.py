@@ -403,6 +403,8 @@ def qwen3_5_397b_a17b_mxfp8_4k_128gpu() -> Trainer.Config:
           aware optimizer with fp32 moments,         moments
           mtp_num_layers 0 (MLPerf v6.1
           qwen35_397b_grpo, NeMo-RL f987c05)
+        distributed optimizer, overlap_grad_reduce gradients reduced once per step
+          (same MLPerf config)
         max_lr 3e-4, min_lr 3e-5, betas            AdamW, lr 3e-4, betas (0.9, 0.95),
           (0.9, 0.95), adam_eps 1e-8, weight         eps 1e-8, weight decay 0.033,
           decay 0.033, clip_grad 1.0 (Bridge         max_norm 1.0 (the default)
