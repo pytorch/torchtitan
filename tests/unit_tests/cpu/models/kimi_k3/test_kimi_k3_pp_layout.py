@@ -8,7 +8,7 @@
 
 import unittest
 
-from torchtitan.models.kimi_k3.pipeline_parallel import _require_loop_style
+from torchtitan.models.kimi_k3.pipeline_parallel import require_loop_style
 from torchtitan.models.kimi_k3.pipeline_parallel.layout import (
     BlockLayoutTables,
     infer_block_layout_tables,
@@ -164,14 +164,14 @@ class TestSplit(unittest.TestCase):
 
 class TestLoopStyleGuard(unittest.TestCase):
     def test_a_loop_style_assignment_passes(self):
-        _require_loop_style(object(), {0: 0, 1: 1, 2: 0, 3: 1}, pp=2)
+        require_loop_style(object(), {0: 0, 1: 1, 2: 0, 3: 1}, pp=2)
 
     def test_any_other_assignment_is_refused(self):
         # Stages 0..3 on ranks 0, 1, 1, 0, the v shape: stage 2 revisits rank 1
         # out of index order, so the rank store would be asked for blocks it
         # never saw. The map is what is checked, whatever schedule produced it.
         with self.assertRaisesRegex(ValueError, "unsupported with attn_res_cache"):
-            _require_loop_style(object(), {0: 0, 1: 1, 2: 1, 3: 0}, pp=2)
+            require_loop_style(object(), {0: 0, 1: 1, 2: 1, 3: 0}, pp=2)
 
 
 if __name__ == "__main__":

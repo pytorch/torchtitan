@@ -7,6 +7,7 @@
 import copy
 import dataclasses
 import logging
+from collections.abc import Callable
 from typing import Any, cast, TYPE_CHECKING
 
 import torch
@@ -799,6 +800,7 @@ def graph_pipeline_llm(
     device: torch.device,
     model_config: BaseModel.Config,
     loss_fn: LossFunction,
+    build_stage: Callable[..., GraphPipelineStage] = GraphPipelineStage,
 ) -> tuple[GraphRuntime, list[BaseModel], bool, bool]:
     """Build a GraphPP pipeline schedule for GraphTrainer.
 
@@ -814,6 +816,9 @@ def graph_pipeline_llm(
         device: Local device for the stage.
         model_config: Model config consumed by stage graph passes.
         loss_fn: Loss function used by upstream PP metadata and GraphPP tracing.
+        build_stage: Builds each local stage with ``GraphPipelineStage``'s
+            arguments. A model whose stage boundaries need their own
+            transport passes a ``GraphPipelineStage`` subclass.
 
     Returns:
         A tuple of ``(runtime, model_parts, has_first_stage, has_last_stage)``.
@@ -866,7 +871,7 @@ def graph_pipeline_llm(
         )
         model_parts.append(model_part)
         stages.append(
-            GraphPipelineStage(
+            build_stage(
                 model_part,
                 stage_index=stage_index,
                 num_stages=len(module_names_per_stage),

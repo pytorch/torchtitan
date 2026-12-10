@@ -202,11 +202,9 @@ def _make_test_stage(
     if not is_last:
         if output_grads is None:
             raise ValueError("non-last test stages must provide output_grads metadata")
-        stage._stage_meta = types.SimpleNamespace(
-            outputs=pytree.tree_leaves(output_grads),
-            output_grads=pytree.tree_leaves(output_grads),
+        stage.graph_example_output_grads = lambda: tuple(
+            pytree.tree_leaves(output_grads)
         )
-        stage._to_tensor = lambda meta: meta
     return stage
 
 
