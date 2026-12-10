@@ -285,6 +285,15 @@ class FullyShardConfig(StorageShardingConfig):
 
         return partial(fsdp_partial_backwards, model.get_submodule(module_fqn))
 
+    def declare_optimizer_state_layouts(
+        self,
+        optimizers: list[torch.optim.Optimizer],
+        *,
+        model_parts: list[nn.Module],
+    ) -> None:
+        # FSDP2's optimizer states are DTensors, which carry their layouts.
+        del optimizers, model_parts
+
     def reshard_after_eval(self, model_parts: list[nn.Module]) -> None:
         from torchtitan.distributed.fsdp import post_validate_fsdp_for_accelerator_graph
 
