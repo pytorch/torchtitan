@@ -53,7 +53,7 @@ from torchtitan.models.common.attention.kda import KDA
 from torchtitan.models.common.attention.linear_attention import LinearAttention
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.dist_moe import DistMoeRuntime
-from torchtitan.rl.generator.attention.attention import fa4_kv_page_size
+from torchtitan.rl.generator.attention.attention import kv_page_size
 from torchtitan.rl.generator.engine import GenerationEngine, ModelStateDictLoadMode
 from torchtitan.rl.generator.model import validate_ep_token_dispatchers
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
@@ -421,13 +421,10 @@ class SGLangEngine(GenerationEngine):
         mooncake_master_address: str | None,
     ) -> ServerArgs:
         """Build SGLang's ``ServerArgs`` (see ``GenerationEngine`` for the arguments)."""
-        # 128-token pages for FA4 on SM100/SM103 (as vLLM), so decode runs FA4's SwapAB
-        # kernel; 1 (SGLang's default for this backend) elsewhere and if batch-invariant.
+        # vLLM's page size (see kv_page_size), else 1, SGLang's default for this backend.
         page_size = (
-            fa4_kv_page_size(
-                get_cuda_flash_attention_impl(),
-                batch_invariant=debug.batch_invariant,
-                batch_invariant_page_size=1,
+            kv_page_size(
+                get_cuda_flash_attention_impl(), batch_invariant=debug.batch_invariant
             )
             or 1
         )
