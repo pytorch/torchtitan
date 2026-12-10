@@ -113,7 +113,14 @@ class FluxModel(BaseModel):
         img_in: Linear.Config
         txt_in: Linear.Config
         local_compile: LocalCompileConfig = field(
-            default_factory=lambda: LocalCompileConfig(regions=["loss"])
+            default_factory=lambda: LocalCompileConfig(
+                regions=[
+                    "loss",
+                    "flux_rope",
+                    "flux_adaln",
+                    "flux_single_cat_gelu",
+                ]
+            )
         )
         in_channels: int = 64
         out_channels: int = 64
