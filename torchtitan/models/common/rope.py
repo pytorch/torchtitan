@@ -452,6 +452,27 @@ class ComplexVisionRoPE(RoPE):
                     "ComplexVisionRoPE does not support frequency scaling."
                 )
 
+    # No pointwise autotuning: kernel configs can round differently, so picking one
+    # by timing could change numerics from run to run.
+    # combo_kernels rotates q and k in one launch. Off on ROCm: not deterministic there.
+    @local_compile(
+        "vision_rope",
+        batch_invariant=True,
+        options={
+            "triton.autotune_pointwise": False,
+            "combo_kernels": torch.version.hip is None,
+        },
+    )
+    def forward(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
+        *,
+        inverse: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return super().forward(query, key, positions, inverse=inverse)
+
     @staticmethod
     def apply_rotary_emb(
         query: torch.Tensor,
@@ -491,6 +512,11 @@ class ComplexVisionRoPE(RoPE):
             rotation_TR2 = torch.stack((col_TF2, row_TF2), dim=-2).flatten(-3, -2)
         else:
             rotation_TR2 = torch.cat((col_TF2, row_TF2), dim=-2)
+
+        if torch.compiler.is_compiling():
+            # Compiled code rotates in real arithmetic, so return the real view,
+            # matching ComplexRoPE._reshape_cache.
+            return rotation_TR2.flatten(-2).unsqueeze(1)
         return torch.view_as_complex(rotation_TR2).unsqueeze(1)
 
 
@@ -595,6 +621,26 @@ class CosSinVisionRoPE(RoPE):
                 )
             if self.scaling is not None:
                 raise ValueError("CosSinVisionRoPE does not support frequency scaling.")
+
+    # FP fusion off: the compiled rotation is bitwise equal to eager, forward and backward.
+    # combo_kernels rotates q and k in one launch. Off on ROCm: not deterministic there.
+    @local_compile(
+        "vision_rope",
+        batch_invariant=True,
+        options={
+            "combo_kernels": torch.version.hip is None,
+            "triton.enable_fp_fusion": False,
+        },
+    )
+    def forward(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
+        *,
+        inverse: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return super().forward(query, key, positions, inverse=inverse)
 
     @staticmethod
     def apply_rotary_emb(

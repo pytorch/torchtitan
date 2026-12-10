@@ -304,6 +304,7 @@ class MuseGlimmerModel(Decoder):
                     "fused_binary_activation",
                     "rope",
                     "muse_glimmer_logit_postprocess",
+                    "vision_rope",
                 ]
             )
         )

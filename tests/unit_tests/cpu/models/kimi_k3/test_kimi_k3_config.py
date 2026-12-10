@@ -34,6 +34,7 @@ def test_kimi_k3_enables_attention_residual_local_compile() -> None:
         "indexer_teacher",
         "sparse_indexer_scores",
         "indexer_loss",
+        "vision_rope",
     ]
 
 
