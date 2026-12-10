@@ -196,7 +196,10 @@ def llama3_debugmodel_sdc_replay_accelerator_graph() -> Trainer.Config:
 def llama3_debugmodel_default() -> Trainer.Config:
     config = llama3_debugmodel(seq_len=2048)
     _set_spmd_typechecking(config, typechecking=True)
-    config.profiler.trace = KinetoTraceProfiler.Config()
+    # TODO: re-enable once rocprofiler-sdk stops deadlocking in queue
+    # interposition when Kineto starts tracing (rocm10.1/gfx950 hangs at step 2).
+    if torch.version.hip is None:
+        config.profiler.trace = KinetoTraceProfiler.Config()
     config.metrics.loggers = [TensorBoardLogger.Config()]
     return config
 
@@ -316,8 +319,8 @@ def muse_glimmer_debugmodel_fsdp2_pp2_deferred_gradient_reduction() -> Trainer.C
     config.parallelism.num_pp_microbatches = 8
     config.parallelism.pipeline_parallel_schedule = "Interleaved1F1B"
     config.parallelism.data_parallel_shard_degree = 2
-    config.parallelism.fsdp_defer_gradient_reduction = True
-    config.parallelism.fsdp_reshard_after_forward = "never"
+    config.parallelism.storage_sharding.defer_gradient_reduction = True
+    config.parallelism.storage_sharding.reshard_after_forward = "never"
     config.training.num_tokens_per_microbatch_per_dp_rank = 2048
     config.training.num_tokens_per_train_step = 65536
     return config
@@ -608,7 +611,7 @@ def llama3_debugmodel_fsdp2_tp2_cp2() -> Trainer.Config:
 def llama3_debugmodel_fsdp_reshard_always() -> Trainer.Config:
     config = llama3_debugmodel(seq_len=2048)
     _set_spmd_typechecking(config, typechecking=True)
-    config.parallelism.fsdp_reshard_after_forward = "always"
+    config.parallelism.storage_sharding.reshard_after_forward = "always"
     return config
 
 
@@ -667,7 +670,7 @@ def muse_glimmer_debugmodel_fsdp2_per_group_accelerator_graph() -> Trainer.Confi
 def muse_glimmer_debugmodel_fsdp2_deferred_gradient_reduction() -> Trainer.Config:
     config = muse_glimmer_debugmodel(seq_len=2048)
     _set_spmd_typechecking(config, typechecking=True)
-    config.parallelism.fsdp_defer_gradient_reduction = True
+    config.parallelism.storage_sharding.defer_gradient_reduction = True
     config.training.num_tokens_per_microbatch_per_dp_rank = 16384
     config.training.num_tokens_per_train_step = 65536
     return config

@@ -65,12 +65,16 @@ back to the trainer's ops:
     `VarlenInnerAttention` through vLLM's `CUSTOM` backend -- the same FA3 varlen
     kernel as the trainer. The shared `num_splits=1` fix above removes the only
     batch-dependent split-k, so the two match bitwise.
+    Not yet on H100 at head dim 192 (MLA models such as Kimi K3): FA3 gives the
+    trainer's unpaged call 128-key tiles and the generator's paged calls 96, which
+    likely explains why their logprobs differ there (TODO in `_FlashAttentionPageSize`).
   - *Flex* (Qwen3 flex): the generator runs vLLM's `FLEX_ATTENTION` backend.
     `BatchInvariantFlexTransform` (a `ModelConfigTransform` the recipe applies
     to both the trainer and generator model configs) pins
-    `BLOCK_M = BLOCK_N = 16` and `BACKEND = "TRITON"` on every `FlexInnerAttention`
-    layer, so both sides use the same Triton tile size and avoid the
-    `flex_decode` kernel.
+    `BLOCK_M = 16`, `BLOCK_N = 64` and `BACKEND = "TRITON"` on every
+    `FlexInnerAttention` layer, so both sides use the same Triton tile sizes and
+    avoid the `flex_decode` kernel. vLLM tiles keys by its KV cache block size (64
+    by default), so `BLOCK_N` follows that default.
   - *GPT-OSS* (varlen + per-layer sliding window + attention sinks): the same
     `CUSTOM` varlen path and `num_splits=1` as Varlen, with the sliding-window
     size baked into each layer's `VarlenInnerAttention` config (identical on both
@@ -81,7 +85,9 @@ back to the trainer's ops:
 - **`force_trainer_logprobs_for_batch_invariance`:** vLLM's v2 GPU sampler computes
   per-token logprobs with a fused Triton kernel that inlines
   `log(softmax(logits))` and never calls PyTorch ops. Replaced with the trainer's
-  `compute_logprobs`, so both share one logprob code path.
+  `compute_logprobs`, so both share one logprob code path. The sampler's Triton
+  temperature kernel (`apply_temperature`) is replaced too: its fp32 division
+  differs from PyTorch's by up to 1 ulp.
 
 **RoPE cache dtype (`freqs_cis`):** `freqs_cis` is stored in fp32 and passed as a
 forward input to each `TransformerBlock`. FSDP2's
@@ -105,7 +111,7 @@ weights and FSDP's `MixedPrecisionPolicy` casts them to bf16 before the forward,
 so the forward is numerically identical to the generator's bf16 path.
 Parameters listed in `preserve_dtype_params` stay in their master dtype on both
 sides. The trainer always wraps the model in FSDP
-(`Decoder._apply_fsdp` applies `apply_fsdp_to_decoder` for the trainer), so this
+(`Decoder._apply_fsdp` applies `FullyShardConfig.apply_to_decoder` for the trainer), so this
 cast happens even at `data_parallel_shard_degree=1`, where FSDP
 acts purely as a mixed-precision boundary (the degree-1 all-gather is a no-op but
 still casts to bf16). No extra GPUs are required relative to TP-only. With

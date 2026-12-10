@@ -8,7 +8,6 @@ import contextlib
 import importlib.util
 import logging
 import os
-import subprocess
 from collections.abc import Generator
 from types import ModuleType
 
@@ -108,6 +107,13 @@ def get_device_info() -> tuple[str, ModuleType]:
 device_type, device_module = get_device_info()
 
 
+def flash_attention_accepts_num_splits() -> bool:
+    """Whether the active device's flash attention kernel accepts `num_splits`."""
+    # ROCm reports device_type "cuda" but its _flash_attention_forward rejects
+    # num_splits outright. XPU has no FA2/FA3 kernel that accepts it either.
+    return device_type == "cuda" and torch.version.hip is None
+
+
 # Env var each accelerator runtime reads to restrict which devices a process
 # sees. CUDA and ROCm read CUDA_VISIBLE_DEVICES; Level Zero (XPU) reads
 # ZE_AFFINITY_MASK.
@@ -168,19 +174,6 @@ def get_local_device() -> torch.device:
 # AMD MI250, MI300X, MI325X, MI350X, MI355X, Intel PVC, and AWS Trainium/Inferentia
 def get_peak_flops(device_name: str) -> float | None:
     """Return the dense BF16 peak FLOPS per device, or None if it is unknown."""
-    try:
-        # Run the lspci command and capture the output
-        result = subprocess.run(["lspci"], stdout=subprocess.PIPE, text=True)
-        # Filter the output for lines containing both "NVIDIA" and "H100"
-        filtered_lines = [
-            line
-            for line in result.stdout.splitlines()
-            if "NVIDIA" in line and "H100" in line
-        ]
-        # Join all filtered lines into a single string
-        device_name = " ".join(filtered_lines) or device_name
-    except FileNotFoundError as e:
-        logger.warning(f"Error running lspci: {e}, fallback to use device_name")
     if "A100" in device_name:
         # data from https://www.nvidia.com/en-us/data-center/a100/
         return 312e12
