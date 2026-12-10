@@ -113,6 +113,22 @@ def test_greedy_training_sampling_raises() -> None:
         dataclasses.replace(config, generator=generator)
 
 
+def test_max_rollout_tokens_above_generator_context_raises() -> None:
+    # The generator rejects a multi-turn prompt between the two limits, and its rollout fails
+    # as an error that is never trained, while the run keeps going.
+    config = _controller_config_with_groups(num_groups=16, group_size=8)
+    max_context_length = config.generator.model.max_context_length
+    worker = config.rollouter.worker
+    token_env = dataclasses.replace(
+        worker.token_env, max_rollout_tokens=max_context_length + 1
+    )
+    rollouter = dataclasses.replace(
+        config.rollouter, worker=dataclasses.replace(worker, token_env=token_env)
+    )
+    with pytest.raises(ValueError, match="max_rollout_tokens"):
+        dataclasses.replace(config, rollouter=rollouter)
+
+
 def test_rollout_loop_keeps_the_metrics_a_worker_sent_with_its_group() -> None:
     """A rollout worker adds its own metrics to each training group (e.g. its event-loop lag).
     The controller adds the rollout metrics next to them."""
