@@ -45,22 +45,7 @@ from torchtitan.tools.utils import (
 
 
 class _FlashAttentionPageSize:
-    """Pick the KV kernel page size for each FlashAttention version.
-
-        FA4 on SM100/SM103:  128 tokens, or 16 if batch-invariant (``kv_page_size``)
-        FA3 (SM90):          vLLM's default (usually the whole KV block), or 16 if
-                             batch-invariant (``kv_page_size``)
-        FA2 (no FA3/FA4):    a multiple of 256 tokens, as torch's FA2 requires for paged K/V;
-                             also ROCm, which got 256 from the engine before too
-        other GPUs:          vLLM's default (e.g. SM120, which runs FA4's SM80 kernel)
-
-    vLLM picks the KV cache block size from these sizes (e.g. 256 on SM80) unless the
-    engine sets one. ``kv_page_size`` is shared with the SGLang engine and explains the
-    FA4 and batch-invariant sizes. vLLM already picks 128 for head dim 256; an explicit
-    ``block_size`` that is not a multiple of 128 fails with FA4 on SM100/SM103.
-    ``MultipleOf(16)`` is not enough for batch-invariant runs: it keeps a hybrid model's
-    whole KV block (e.g. Kimi K3's 256 tokens) as one page.
-    """
+    """Pick the KV kernel page size for each FlashAttention version (see ``kv_page_size``)."""
 
     @classmethod
     def get_supported_kernel_block_sizes(
