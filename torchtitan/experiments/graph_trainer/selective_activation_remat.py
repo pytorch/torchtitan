@@ -17,11 +17,17 @@ from torch._functorch.partitioners import (
     has_recomputable_rng_ops,
     must_recompute,
 )
+from torch._guards import detect_fake_mode
+from torch._subclasses.fake_tensor import disable_fake_tensor_cache
+from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 
 from torchtitan.experiments.graph_trainer.common_utils import (
     _get_module_fqn,
     _is_backward_node,
+    collect_forward_recompute_regions,
+    RECOMPUTE_REGION,
 )
+from torchtitan.experiments.graph_trainer.mutation_utils import is_mutation_node
 
 
 logger = logging.getLogger(__name__)
@@ -118,6 +124,9 @@ def selective_activation_remat_pass(
     preserved, only the duplicates carry a ``_recomputed`` suffix. No
     whole-graph DCE or topological reorder is performed.
 
+    ``recompute`` keeps its per-node meaning. Optional ``recompute_region``
+    membership also gathers initialization writes missing from value edges.
+
     Backward regions are identified by
     ``node.meta["autograd_backward"] == True``, set by both Dynamo and
     non-strict ``make_fx`` tracing when tracing ``torch.autograd.grad``.
@@ -167,6 +176,7 @@ def selective_activation_remat_pass(
     # inserted in front of. The earliest bwd consumer (in graph order)
     # wins via ``setdefault`` below.
     remat_targets: dict[fx.Node, fx.Node] = {}
+    recompute_regions = collect_forward_recompute_regions(gm.graph)
 
     def collect_fw_nodes_to_recompute_for(bwd_node: fx.Node) -> None:
         seen: set[fx.Node] = set()
@@ -178,6 +188,8 @@ def selective_activation_remat_pass(
             remat_targets.setdefault(n, bwd_node)
             for inp in n.all_input_nodes:
                 _gather(inp)
+            for member in recompute_regions.get(n.meta.get(RECOMPUTE_REGION), ()):
+                _gather(member)
 
         # bwd_node itself may not be must_recompute; start from its inputs.
         for inp in bwd_node.all_input_nodes:
@@ -398,7 +410,8 @@ def selective_activation_remat_pass(
     # order so downstream originals are erased first, freeing their upstream
     # originals' user lists for erase in the same pass.
     for orig in reversed(list(recomputed_nodes)):
-        if not orig.users:
+        # A forward buffer fill must execute even without value users.
+        if not orig.users and not is_mutation_node(orig):
             logger.debug(
                 "erased %s, in replace of %s",
                 orig.name,
@@ -410,4 +423,22 @@ def selective_activation_remat_pass(
     gm = raise_getitems(gm)
 
     gm.recompile()
+    # node_copy copies meta["val"], remat buffers will have the same storage in this case.
+    # Here we assign new storages for recomputed ACs via FakeTensorProp for recomputed.
+    if any(
+        node.meta.get(RECOMPUTE_REGION) is not None and _is_backward_node(node)
+        for node in gm.graph.nodes
+    ):
+        fake_inputs = [
+            node.meta["val"] for node in gm.graph.nodes if node.op == "placeholder"
+        ]
+        fake_mode = detect_fake_mode(fake_inputs)
+        assert fake_mode is not None
+        # FakeTensor caching uses fake args as a cache key,
+        # which will use unimplemented ProcessGroup.__eq__.
+        # Disabling fake tensor cache to avoid it.
+        with torch.no_grad(), disable_fake_tensor_cache(fake_mode):
+            FakeTensorProp(gm, mode=fake_mode).propagate_dont_convert_inputs(
+                *fake_inputs
+            )
     return gm

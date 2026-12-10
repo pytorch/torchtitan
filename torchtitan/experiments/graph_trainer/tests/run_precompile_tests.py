@@ -32,6 +32,7 @@ from tests.integration_tests import get_importable_config_module
 
 from torchtitan_recipes.tests.graph_trainer.precompile import (
     deepseek_v3_precompile_fsdp_tp_ep,
+    llama3_precompile_fsdp_flex_shard,
     llama3_precompile_fsdp_tp,
 )
 
@@ -55,6 +56,7 @@ class PrecompileTestDefinition:
 def _build_precompile_tests() -> list[PrecompileTestDefinition]:
     fx_trace_precompile_dir = tempfile.mkdtemp(prefix="fx_trace_precompile_")
     dsv3_fx_trace_precompile_dir = tempfile.mkdtemp(prefix="dsv3_fx_trace_precompile_")
+    flex_shard_precompile_dir = tempfile.mkdtemp(prefix="flex_shard_precompile_")
     return [
         PrecompileTestDefinition(
             config=llama3_precompile_fsdp_tp,
@@ -62,6 +64,13 @@ def _build_precompile_tests() -> list[PrecompileTestDefinition]:
             test_descr="aot_fx_trace llama3 precompile FSDP+TP",
             test_name="aot_fx_trace_llama3_precompile_fsdp_tp",
             ngpu=8,
+        ),
+        PrecompileTestDefinition(
+            config=llama3_precompile_fsdp_flex_shard,
+            artifact_dir=flex_shard_precompile_dir,
+            test_descr="aot_fx_trace llama3 precompile FSDP with FlexShard",
+            test_name="aot_fx_trace_llama3_precompile_fsdp_flex_shard",
+            ngpu=2,
         ),
         # TODO: disabled — precompile sharding propagation fails on aten.view
         # with a data-dependent unbacked symint ("Could not extract specialized

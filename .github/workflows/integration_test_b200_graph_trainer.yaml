@@ -60,6 +60,9 @@ jobs:
           uv pip install \
             "git+https://github.com/meta-pytorch/dist_moe.git@main"
 
+          # Keep the Triton version supplied by PyTorch nightly.
+          uv pip install --no-deps -r torchtitan/experiments/graph_trainer/requirements.txt
+
           mkdir -p "$RUNNER_TEMP/artifacts-to-be-uploaded"
 
           CUDA_HOME=/usr/local/cuda TORCH_SHOW_CPP_STACKTRACES=1 \
@@ -72,6 +75,10 @@ jobs:
           NCCL_NVLS_ENABLE=0 pytest \
             torchtitan/experiments/graph_trainer/tests/test_numerics.py::TestDistMoePipelineNumerics \
             -v
+
+          NCCL_NVLS_ENABLE=0 pytest \
+            torchtitan/experiments/graph_trainer/tests/test_flex_shard.py \
+            -v -k "mxfp8 or dist_moe"
 
           rm -rf "$RUNNER_TEMP/artifacts-to-be-uploaded/graph_trainer_b200"/*/checkpoint
 

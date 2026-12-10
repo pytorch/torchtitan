@@ -63,15 +63,13 @@ from torchtitan.experiments.graph_trainer.ep_process_group_pass import (
     isolate_ep_process_group_pass,
 )
 from torchtitan.experiments.graph_trainer.fsdp_passes import (
-    deduplicate_fsdp_unshard_chains_pass,
-    get_fsdp_param_module_order,
     get_transformer_block_bucket_counts,
     get_transformer_block_layer_ids,
-    joint_transformer_block_bucketing_reordering_pass,
     reassign_collective_pgs_pass,
     reorder_hsdp_grad_collectives_pass,
     schedule_fsdp_comms_to_dense_regions_pass,
 )
+from torchtitan.experiments.graph_trainer.fsdp_strategy import get_fsdp_strategy
 from torchtitan.experiments.graph_trainer.inductor_passes import (
     annotate_flex_attention_for_regional_inductor_pass,
     full_inductor_compilation_pass,
@@ -240,19 +238,19 @@ def compile_time_passes(
         split_moe_expert_buckets=edp_shard_degree > 1,
     )
 
+    fsdp_strategy = get_fsdp_strategy(config.parallelism.storage_sharding)
     passes = construct_mandatory_graph_passes()
     if include_mandatory_normalization:
         passes.extend(
             [
                 eliminate_dead_code_pass,
                 canonicalize_graph_pass,
-                deduplicate_fsdp_unshard_chains_pass,
+                fsdp_strategy.deduplicate_unshards_pass,
             ]
         )
     ep_overlap_module_fqn: str | None = None
     if ep_overlap_enabled:
         _, ep_overlap_module_fqn = validate_ep_overlap_config(config.compile.ep_overlap)
-
     passes.extend(
         [
             functools.partial(
@@ -329,14 +327,9 @@ def compile_time_passes(
     if config.compile.enable_fsdp_ag_rs_overlap:
         passes.append(reassign_collective_pgs_pass)
     passes.append(
-        functools.partial(
-            joint_transformer_block_bucketing_reordering_pass,
+        fsdp_strategy.scheduling_pass(
             module_bucket_plans=module_bucket_plans,
-            # FSDP2 packs buckets in managed parameter order. The traced state
-            # FQNs preserve that registration order, unlike graph execution order.
-            fsdp_param_module_order=get_fsdp_param_module_order(
-                traced_result.state_fqns
-            ),
+            state_fqns=traced_result.state_fqns,
         )
     )
 
