@@ -16,7 +16,7 @@ The package is organized by ownership:
 - `graph_trainer/`, `torchft/`, and `rl/` mirror their owning experimental or
   training subsystem.
 - `perf_benchmark/` contains throughput benchmarks that mirror published
-  reference configurations (MLPerf), one module per trainer type.
+  reference configurations (MLPerf) or measured torchtitan runs (Kimi K3).
 - `overrides/` contains opt-in component implementations.
 - `tests/` contains CI-only model fixtures (integration-suite configurations
   live with their test definitions in the repository's `tests/integration_tests/`).
@@ -34,6 +34,7 @@ The package is organized by ownership:
 | `torchtitan_recipes.graph_trainer.qwen3` | GraphTrainer Qwen3 | `torchtitan/experiments/graph_trainer/README.md` |
 | `torchtitan_recipes.graph_trainer.deepseek_v3` | GraphTrainer DeepSeek V3 | `torchtitan/experiments/graph_trainer/README.md` |
 | `torchtitan_recipes.perf_benchmark.pretrain` | Pretraining throughput benchmarks matched to MLPerf | `torchtitan_recipes/perf_benchmark/pretrain.py` |
+| `torchtitan_recipes.perf_benchmark.kimi_k3` | Kimi K3 throughput benchmarks matched to measured GB300 runs | `torchtitan_recipes/perf_benchmark/kimi_k3.py` |
 | `torchtitan_recipes.rl.alphabet_sort` | RL alphabet sort | `torchtitan/rl/examples/alphabet_sort/` |
 | `torchtitan_recipes.rl.dapo_math` | RL DAPO math | `torchtitan/rl/examples/dapo_math/` |
 | `torchtitan_recipes.rl.search_r1` | RL Search-R1 | `torchtitan/rl/examples/search_r1/` |

@@ -844,7 +844,9 @@ def _kimi_k3(
 MODEL_FLAVORS = {
     "debugmodel": (partial(_debugmodel, has_vision_encoder=False), 16384),
     "debugmodel_mm": (_debugmodel, 16384),
-    "Kimi-K3": (partial(_kimi_k3, has_vision_encoder=False), 262144),
+    # The text-only flavor admits 1M-token sequences, for the 1M throughput
+    # recipe; the multimodal flavor keeps the released 256K bound.
+    "Kimi-K3": (partial(_kimi_k3, has_vision_encoder=False), 1048576),
     "Kimi-K3_mm": (_kimi_k3, 262144),
 }
 
