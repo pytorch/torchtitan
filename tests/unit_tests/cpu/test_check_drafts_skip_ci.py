@@ -92,7 +92,7 @@ on:
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
 jobs:
-  calls_gated:
+  calls_set_matrix:
     uses: ./.github/workflows/called.yaml
 """
 
@@ -157,7 +157,7 @@ jobs:
         pytest.param(
             _PULL_REQUEST_TARGET_CALLS_SET_MATRIX,
             _LABELER,
-            "job `calls_gated` can run on a draft PR's `pull_request_target`",
+            "job `calls_set_matrix` can run on a draft PR's `pull_request_target`",
             id="pull_request_target_calls_set_matrix",
         ),
         pytest.param(
