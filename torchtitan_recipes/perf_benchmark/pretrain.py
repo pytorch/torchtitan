@@ -318,9 +318,8 @@ def _qwen3_5_397b_a17b_mxfp8_128gpu(
             steps=50,
         ),
         parallelism=parallelism,
-        # Both recipes fit without recompute (peak 210 and 214 GiB of 276.6 GiB
-        # in fake-PG runs). Recomputing the attention and GDN cores costs 5% of
-        # compute at 4K in those runs.
+        # Both recipes fit without recompute in fake-PG runs, where recomputing
+        # the attention and GDN cores costs 5% of compute at 4K.
         activation_remat=None,
         # Round-robin routing balances experts exactly, so the default scratch
         # (balanced routing) holds every route.
@@ -361,8 +360,8 @@ def qwen3_5_397b_a17b_mxfp8_4k_128gpu() -> Trainer.Config:
         4,096 tokens per rank per microbatch       two 4096-token documents (8,192
                                                      tokens) per microbatch: 13% less
                                                      compute per step than 4,096
-        recompute_modules [core_attn,              no recompute: fits in 210 GiB,
-          gdn_norm_out] (Megatron-Bridge 397B        saves 5% of compute
+        recompute_modules [core_attn,              no recompute: fits, and saves
+          gdn_norm_out] (Megatron-Bridge 397B        5% of compute
           GB300 MXFP8 recipe)
 
     Copied from other NVIDIA configurations (#8427 does not state the precision):
@@ -434,7 +433,7 @@ def qwen3_5_397b_a17b_mxfp8_64k_128gpu() -> Trainer.Config:
 
         PP2, VPP2                                  no PP: FSDP over CP8 x DP16, 16
                                                      microbatches per DP rank
-        recompute (not stated in #8427)            no recompute: fits in 214 GiB
+        recompute (not stated in #8427)            no recompute: fits
 
     Copied from other sources: 16,777,216 tokens per step (256 documents). For
     context parallelism, Megatron's default ``linear_cp_mode`` for GDN, chunkwise
