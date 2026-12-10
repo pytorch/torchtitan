@@ -22,6 +22,7 @@ from torchtitan.experiments.graph_trainer.fsdp_patterns import (
     find_fsdp_reduce_grad_input,
     find_fsdp_unshard_outputs_by_param,
     is_all_gather_into_tensor,
+    is_reduce_grad_collective,
 )
 from torchtitan.experiments.graph_trainer.graph_pp.utils import (
     allow_fx_graph_extraction_of_side_effectful_ops,
@@ -29,6 +30,13 @@ from torchtitan.experiments.graph_trainer.graph_pp.utils import (
     output_names,
     placeholder_names,
     unique_in_order,
+)
+
+from torchtitan.experiments.graph_trainer.mutation_utils import (
+    is_mutation_node,
+    mutation_ordering_deps,
+    mutation_write_sets,
+    tensor_storages,
 )
 
 
@@ -85,8 +93,8 @@ class FSDPReduceGradExtraction:
         compute_module (fx.GraphModule): Input graph with reduce-grad
             epilogues removed from parameter-gradient outputs.
         reduce_grad_module (fx.GraphModule | None): Graph that performs
-            reduce-scatter/all-reduce epilogues for parameter gradients, or
-            ``None`` when no reduce-grad collective exists.
+            reduce-grad epilogues for parameter gradients, or ``None`` when
+            no epilogue is extracted.
         compute_output_names (tuple[str, ...]): ``compute_module`` output
             names.
         reduce_grad_input_names (tuple[str, ...]): ``reduce_grad_module``
@@ -397,6 +405,83 @@ def extract_fsdp_unshard_graph(
     )
 
 
+def _snapshot_deferred_transport_input(
+    outputs: list[fx.Node],
+    frontier: fx.Node,
+    *,
+    effect_deps: dict[fx.Node, set[fx.Node]],
+    storages: dict[fx.Node, frozenset[torch.UntypedStorage]],
+    writes: dict[fx.Node, set[torch.UntypedStorage]],
+    node_order: dict[fx.Node, int],
+) -> fx.Node:
+    """Preserve a communication-free transport's read before later overwrites."""
+    owned: set[fx.Node] = set()
+    pending = list(outputs)
+    while pending:
+        node = pending.pop()
+        if node is frontier or node in owned:
+            continue
+        owned.add(node)
+        pending.extend(node.all_input_nodes)
+    if any(is_reduce_grad_collective(node) for node in owned):
+        return frontier
+    owned_storages = (
+        set().union(*(storages[node] for node in owned)) - storages[frontier]
+    )
+    if any(
+        written & owned_storages
+        for node, written in writes.items()
+        if node not in owned
+    ):
+        raise ValueError(
+            "Cannot defer communication-free FSDP transport whose output "
+            "storage is written outside its region."
+        )
+    outgoing = {
+        node
+        for node, dependencies in effect_deps.items()
+        if node not in owned and node.op != "output" and dependencies & owned
+    }
+    if not outgoing:
+        return frontier
+    if any(is_mutation_node(node) for node in owned):
+        raise ValueError(
+            "Cannot defer communication-free FSDP transport whose writes "
+            "are observed outside its region."
+        )
+    readers = {
+        node
+        for node in owned
+        if any(
+            storages[argument] & storages[frontier] for argument in node.all_input_nodes
+        )
+    }
+    assert readers, "Transport must read its frontier storage"
+    if any(
+        node_order[node] < max(node_order[reader] for reader in readers)
+        for node in outgoing
+    ):
+        raise ValueError(
+            "Cannot defer communication-free FSDP transport across "
+            "an intervening input-storage write."
+        )
+    first_consumer = min(
+        (node for node in frontier.users if node in owned), key=node_order.__getitem__
+    )
+    # A deferred cast must see the value its original execution would read.
+    # Snapshot at that read point before a later write overwrites the buffer.
+    with frontier.graph.inserting_before(first_consumer):
+        snapshot = frontier.graph.call_function(
+            torch.ops.aten.clone.default, (frontier,)
+        )
+        snapshot.meta = deepcopy(frontier.meta)
+        snapshot.meta["custom"] = {}
+        snapshot.meta["val"] = frontier.meta["val"].clone()
+    for node in owned:
+        node.replace_input_with(frontier, snapshot)
+    return snapshot
+
+
 def extract_fsdp_reduce_grad_graph(
     graph_module: fx.GraphModule,
     *,
@@ -416,9 +501,10 @@ def extract_fsdp_reduce_grad_graph(
     Parameter-gradient outputs begin at ``param_grad_output_start``, permitting
     both backward-only graphs and joint graphs with leading outputs such as
     loss. Parameter-gradient slots that do not end in a
-    reduce-scatter/all-reduce chain, including ``None`` slots for unused or
-    non-differentiable params, are kept in place to preserve the
-    one-output-per-param-grad calling convention.
+    reduce-scatter/all-reduce chain or an annotated communication-free
+    transport are kept in place, including ``None`` slots for unused or
+    non-differentiable params. This preserves the one-output-per-param-grad
+    calling convention.
 
     NOTE: The pre-reduce dtype cast remains in ``compute``. This matches
     eager FSDP accumulation with gradient sync disabled, where local grads are
@@ -479,10 +565,33 @@ def extract_fsdp_reduce_grad_graph(
     reduce_grad_inputs = []
     reduction_outputs = []
     found_collective = False
-    for grad_output in grad_outputs:
-        reduce_grad_input = find_fsdp_reduce_grad_input(grad_output)
+    transport_inputs = [find_fsdp_reduce_grad_input(output) for output in grad_outputs]
+    effect_deps = mutation_ordering_deps(graph)
+    storages = tensor_storages(graph)
+    writes = mutation_write_sets(graph, storages)
+    node_order = {node: index for index, node in enumerate(graph.nodes)}
+    snapshots: dict[tuple[fx.Node, fx.Node], fx.Node] = {}
+    if mode != "keep":
+        for output, frontier in zip(grad_outputs, transport_inputs, strict=True):
+            if frontier is not None and isinstance(output, fx.Node):
+                key = (frontier, output)
+                if key not in snapshots:
+                    snapshots[key] = _snapshot_deferred_transport_input(
+                        [output],
+                        frontier,
+                        effect_deps=effect_deps,
+                        storages=storages,
+                        writes=writes,
+                        node_order=node_order,
+                    )
+    for grad_output, reduce_grad_input in zip(
+        grad_outputs, transport_inputs, strict=True
+    ):
         if reduce_grad_input is not None:
             assert isinstance(grad_output, fx.Node)
+            reduce_grad_input = snapshots.get(
+                (reduce_grad_input, grad_output), reduce_grad_input
+            )
             # For example, before extraction of fsdp reduce grad chain:
             #
             #   cast_grad = grad.to(reduce_dtype)

@@ -385,10 +385,12 @@ class _UnshardAndReduceGradFunction(torch.autograd.Function):
             sharded_grad = partial_grad.redistribute(
                 placements=ctx.dp_placements, forward_dtype=ctx.reduce_dtype
             )
-        return (
-            sharded_grad.to_local().to(ctx.sharded_dtype),
-            *([None] * 7),
-        )
+            # Keep the final cast inside the FSDP annotation. On a one-rank mesh,
+            # this annotation identifies the reduction stage even without a collective.
+            return (
+                sharded_grad.to_local().to(ctx.sharded_dtype),
+                *([None] * 7),
+            )
 
 
 class ReplicateComputation(Module):
