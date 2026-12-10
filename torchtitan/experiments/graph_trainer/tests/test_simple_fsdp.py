@@ -19,6 +19,7 @@ from torchtitan.experiments.graph_trainer.common_utils import apply_simple_fsdp
 from torchtitan.experiments.graph_trainer.simple_fsdp import data_parallel
 from torchtitan.models.common.attention import VarlenInnerAttention
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
+from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE
 from torchtitan.quantization._fsdp_tensor import _ShardedFSDPTensor
 
@@ -95,7 +96,10 @@ class TestApplySimpleFSDPSingleRank(unittest.TestCase):
         precision = PrecisionConfig(param_dtype="bfloat16", reduce_dtype="float32")
 
         model = apply_simple_fsdp(
-            nn.Linear(8, 8),
+            # GraphTrainer traces the backward, so WGRAD can't accumulate in place.
+            Linear.Config(
+                in_features=8, out_features=8, bias=True, inplace_wgrad_accum=False
+            ).build(),
             parallelism_context=parallelism_context,
             precision=precision,
         )
@@ -109,6 +113,35 @@ class TestApplySimpleFSDPSingleRank(unittest.TestCase):
         self.assertEqual(
             model(torch.randn(2, 8, dtype=torch.bfloat16)).dtype, torch.bfloat16
         )
+
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_preserve_dtype_params_unshard_in_their_dtype(self):
+        """Match FSDP2: a preserved fp32 parameter is not cast to param_dtype."""
+        parallelism_context = ParallelismContext(
+            dp_replicate=1,
+            dp_shard=1,
+            cp=1,
+            tp=1,
+            pp=1,
+            ep=1,
+            world_size=1,
+            enable_sequence_parallel=False,
+        )
+        precision = PrecisionConfig(param_dtype="bfloat16", reduce_dtype="float32")
+
+        model = apply_simple_fsdp(
+            Linear.Config(
+                in_features=8,
+                out_features=8,
+                bias=True,
+                preserve_dtype_params=("bias",),
+            ).build(),
+            parallelism_context=parallelism_context,
+            precision=precision,
+        )
+
+        self.assertEqual(model.weight.dtype, torch.bfloat16)
+        self.assertEqual(model.bias.dtype, torch.float32)
 
     @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
     def test_preserves_parameterless_inner_attention_type(self):

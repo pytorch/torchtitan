@@ -199,6 +199,21 @@ class TestDownloadHfAssets(unittest.TestCase):
 
     @patch("huggingface_hub.list_repo_files")
     @patch("huggingface_hub.hf_hub_download")
+    def test_additional_patterns_with_folder(self, mock_download, mock_list_files):
+        """Patterns with a folder match the path from the repository root."""
+        self._setup_mocks(mock_download, mock_list_files)
+
+        self._call_download_hf_assets(
+            asset_types=[],
+            additional_patterns=["original/params.json", "original/*.pth"],
+        )
+
+        self._assert_files_downloaded(
+            mock_download, ["original/params.json", "original/consolidated.00.pth"]
+        )
+
+    @patch("huggingface_hub.list_repo_files")
+    @patch("huggingface_hub.hf_hub_download")
     def test_tokenizer_includes_standalone_chat_template(
         self, mock_download, mock_list_files
     ):
