@@ -138,8 +138,7 @@ backward on its forward's stream, so this also holds in backward. The host
 still launches the router, the routed experts and the shared experts in that
 order, so loss and gradients are bitwise identical with and without the option.
 
-`local_compile` regions inside the experts work as usual; tracing the whole MoE
-(GraphTrainer) is not supported and raises. Autograd saves the same tensors as
+Tracing the whole MoE (e.g. GraphTrainer) is not supported and raises. Autograd saves the same tensors as
 without the option, but the two streams keep separate allocator caches, so
 reserved memory can grow (DSv3-16B on 8x A100: same peak active, +4.2 GiB peak
 reserved).

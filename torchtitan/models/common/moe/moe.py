@@ -811,9 +811,8 @@ class MoE(FeedForward):
         shared_experts: DenseFeedForward.Config | None = None
         overlap_shared_experts: bool = False
         """Run the routed experts on a higher-priority stream so the shared
-        experts overlap them. ``local_compile`` regions inside the experts
-        are fine; tracing the whole MoE (e.g. GraphTrainer) is not supported.
-        Saved activations are unchanged, but the extra stream has its own
+        experts overlap them. Tracing the whole MoE (e.g. GraphTrainer) is not
+        supported. Saved activations are unchanged, but the extra stream has its own
         allocator cache, so reserved memory can grow."""
 
         def __post_init__(self) -> None:
