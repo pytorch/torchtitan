@@ -15,16 +15,15 @@ Copied from Verifiers 0.3.1's Terminus-2 program (MIT License):
 https://github.com/PrimeIntellect-ai/verifiers/blob/v0.3.1/verifiers/v1/harnesses/terminus_2/program.py
 It adds the ``--enable-summarize`` and ``--no-interleaved-thinking`` flags of
 https://github.com/PrimeIntellect-ai/verifiers/pull/2458, reads the prompts from
-the ``--prompts`` file the harness writes, and nests the agent's shell so that an
-``exit`` behaves as it does under ``harbor run``.
+the ``--prompts`` file the harness writes, decodes command output that isn't
+UTF-8 instead of raising, and nests the agent's shell so that an ``exit`` behaves
+as it does under ``harbor run``.
 
 ``TerminalBenchTerminusHarness`` in ``harness.py`` fills in the Harbor version
 above and runs this file as a uv script, so it is never imported by TorchTitan.
 Python stays below 3.15 because uv otherwise picks the newest interpreter, and
 Harbor's litellm dependency pulls fastuuid, which has no 3.15 wheel and fails to
 build from source there (its PyO3 supports up to 3.14).
-
-TODO: delete this file together with ``harness.py``, as its TODO says.
 """
 
 import argparse
@@ -60,7 +59,9 @@ class LocalEnvironment:
             cwd=cwd,
             env={**os.environ, **(env or {})},
             capture_output=True,
-            text=True,
+            # `tmux capture-pane` can pass invalid UTF-8 through; decode as Harbor's environments do.
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_sec,
             check=False,
         )

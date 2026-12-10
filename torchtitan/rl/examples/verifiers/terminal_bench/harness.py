@@ -13,13 +13,13 @@ This copy runs ``terminus_harness.py`` and adds the ``interleaved_thinking`` and
 ``enable_summarize`` options of
 https://github.com/PrimeIntellect-ai/verifiers/pull/2458, with the same names
 and defaults. To grade as ``harbor run`` does, it also stops tmux only after
-scoring, passes the prompts in a file instead of argv, and nests the agent's shell
-(in ``terminus_harness.py``).
+scoring, passes the prompts in a file instead of argv, nests the agent's shell
+(in ``terminus_harness.py``), and keeps the program's uv environment out of that
+shell.
 
-TODO: once a Verifiers release includes
-https://github.com/PrimeIntellect-ai/verifiers/pull/2458 and the Harbor-parity
-changes listed here, delete this file and ``terminus_harness.py`` and use
-Verifiers' ``Terminus2HarnessConfig`` in the recipe.
+Verifiers removed its Terminus-2 harness in 0.5.0
+(https://github.com/PrimeIntellect-ai/verifiers/pull/3262), so TorchTitan keeps
+this copy.
 """
 
 import asyncio
@@ -111,8 +111,10 @@ class TerminalBenchTerminusHarness(Harness[TerminalBenchTerminusHarnessConfig]):
             args.append("--enable-summarize")
         if not self.config.interleaved_thinking:
             args.append("--no-interleaved-thinking")
+        # The agent's shell inherits the program's environment; activate=False keeps uv's
+        # VIRTUAL_ENV and PATH out of it.
         program = await runtime.prepare_uv_script(
-            self._program_source(), self.config.resolved_env
+            self._program_source(), self.config.resolved_env, activate=False
         )
         return await runtime.run(argv=[*program, *args], env=env)
 

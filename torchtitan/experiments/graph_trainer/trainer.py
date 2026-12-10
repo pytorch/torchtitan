@@ -536,6 +536,23 @@ class GraphTrainer(Trainer):
                     "into weight.grad in place. Set inplace_wgrad_accum=False on "
                     f"{enabled}."
                 )
+            from torchtitan.models.common.attention.cp_kda import (
+                ContextParallelInnerKDA,
+            )
+
+            # TODO: trace Attention Gym's state-passing KDA CP once its staged
+            # kernels (state summaries, slot folds, chunk passes) are registered
+            # ops with fake implementations; today they launch raw Triton kernels.
+            untraceable = [
+                fqn
+                for fqn, _, _, _ in self.model.traverse(ContextParallelInnerKDA.Config)
+            ]
+            if untraceable:
+                raise ValueError(
+                    "GraphTrainer cannot trace ContextParallelInnerKDA, Attention "
+                    "Gym's state-passing KDA context parallelism. Use "
+                    f"UlyssesInnerKDA on {untraceable}."
+                )
 
     engine_cls = GraphTrainingEngine
     engine: GraphTrainingEngine
