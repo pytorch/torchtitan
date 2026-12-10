@@ -26,6 +26,7 @@ Usage:
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 from typing import Any, TYPE_CHECKING
@@ -56,6 +57,7 @@ from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.tools.utils import device_type
 
 if TYPE_CHECKING:
+    from vllm.config.model import HfOverrides
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
     from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
@@ -81,6 +83,10 @@ TORCHTITAN_WORKER_CLS = (
     if device_type == "xpu"
     else "torchtitan.rl.generator.vllm.worker.TorchTitanGPUWorker"
 )
+
+# Speculative method of vLLM's MTP drafter built next to a TorchTitan target
+# (``TorchTitanMTPSpeculator``); registered with vLLM in ``register_to_vllm``.
+TORCHTITAN_MTP_METHOD = "torchtitan_mtp"
 
 
 def uses_compressed_mla_cache(inner_attention: InnerAttention.Config) -> bool:
@@ -240,6 +246,26 @@ def model_config_to_hf_config_dict(
     return hf
 
 
+def _is_speculative_draft_parse(hf_overrides: HfOverrides | None) -> bool:
+    """Whether vLLM is parsing a speculative draft's HF config, not the target's.
+
+    vLLM marks a draft parse by its `hf_overrides`
+    (`SpeculativeConfig.compose_draft_hf_overrides`):
+
+        partial(SpeculativeConfig.hf_config_override, ...)           -> True
+        partial(SpeculativeConfig._apply_composed_hf_override, ...)  -> True (the target has its own)
+        None, a dict, or the target's own callable                   -> False
+    """
+    from vllm.config.speculative import SpeculativeConfig
+
+    if isinstance(hf_overrides, functools.partial):
+        hf_overrides = hf_overrides.func
+    return hf_overrides in (
+        SpeculativeConfig.hf_config_override,
+        SpeculativeConfig._apply_composed_hf_override,
+    )
+
+
 def register_to_vllm(
     model_config: Decoder.Config,
     *,
@@ -253,7 +279,7 @@ def register_to_vllm(
     """Register the TorchTitan model class and the TorchTitan config parser with vLLM.
 
     Single entry point for vLLM integration. Must be called before creating
-    a vLLM engine that uses a TorchTitan model. Registers three things:
+    a vLLM engine that uses a TorchTitan model. Registers four things:
 
       1. ``VLLMModelFromSpec`` (subclass of ``VLLMModelWrapper``, or of
          ``VLLMMultimodalModelWrapper`` with a vision processor attached when
@@ -264,12 +290,17 @@ def register_to_vllm(
          and forwards them when vLLM constructs the model.
       2. ``TorchTitanConfigParser`` (subclass of ``ConfigParserBase``)
          with vLLM's parser registry under ``TORCHTITAN_CONFIG_FORMAT``. This
-         produces the HF-shaped ``PretrainedConfig`` from ``model_config``.
+         produces the HF-shaped ``PretrainedConfig`` from ``model_config``. A
+         speculative draft's parse goes to vLLM's HF parser instead
+         (``_is_speculative_draft_parse``).
       3. ``TorchTitanModelArchConfigConvertor`` with vLLM's arch config
          converters under ``TORCHTITAN_MODEL_TYPE``. It reports MLA when the
          HF config has ``kv_lora_rank``, which ``model_config_to_hf_config_dict``
          sets only for compressed MLA caches, so vLLM sizes the cache from the
          latent and sets ``use_mla``.
+      4. The speculative method ``TORCHTITAN_MTP_METHOD``, whose config
+         (``TorchTitanMTPSpeculatorConfig``) builds vLLM's MTP drafter next to
+         the TorchTitan target.
 
     Per-engine torchtitan config (parallelism and checkpoint) is
     delivered to the wrapper via closure rather than via vLLM's
@@ -310,11 +341,14 @@ def register_to_vllm(
 
     from transformers import PretrainedConfig
     from vllm.model_executor.models.registry import ModelRegistry
-    from vllm.transformers_utils.config import register_config_parser
+    from vllm.transformers_utils.config import get_config_parser, register_config_parser
     from vllm.transformers_utils.config_parser_base import ConfigParserBase
     from vllm.transformers_utils.model_arch_config_convertor import (
         MODEL_ARCH_CONFIG_CONVERTORS,
         ModelArchConfigConvertorBase,
+    )
+    from vllm.v1.worker.gpu.spec_decode.speculator_config import (
+        register_speculative_method,
     )
 
     from torchtitan.rl.generator.vllm.model_wrapper import VLLMModelWrapper
@@ -388,6 +422,17 @@ def register_to_vllm(
             code_revision=None,
             **kwargs,
         ):
+            if _is_speculative_draft_parse(kwargs["hf_overrides"]):
+                # vLLM parses the MTP draft's config with the target's config_format. The
+                # draft is vLLM's own model (e.g. Qwen3_5MTP), so it needs the checkpoint's.
+                # TODO: drop once vLLM's SpeculativeConfig takes a draft config_format.
+                return get_config_parser("hf").parse(
+                    model,
+                    trust_remote_code,
+                    revision=revision,
+                    code_revision=code_revision,
+                    **kwargs,
+                )
             config_dict = model_config_to_hf_config_dict(
                 model_config, serves_images=vision_processor is not None
             )
@@ -407,6 +452,11 @@ def register_to_vllm(
     MODEL_ARCH_CONFIG_CONVERTORS[
         TORCHTITAN_MODEL_TYPE
     ] = TorchTitanModelArchConfigConvertor
+
+    register_speculative_method(
+        TORCHTITAN_MTP_METHOD,
+        "torchtitan.rl.generator.vllm.worker.TorchTitanMTPSpeculatorConfig",
+    )
 
     logger.info(
         f"Registered {VLLM_MODEL_NAME} + ConfigParser({TORCHTITAN_CONFIG_FORMAT!r}) "
