@@ -1465,6 +1465,76 @@ class TestTraceCapturableOptimizers(unittest.TestCase):
         for ep, tp in zip(eager_params, traced_params, strict=True):
             self.assertTrue(torch.equal(ep, tp))
 
+    def test_tied_dtensor_parameter_updates_with_full_gradient(self):
+        import torch.distributed as dist
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.tensor import distribute_tensor, DTensor, Replicate
+
+        class TiedModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.embed = nn.Embedding(8, 4)
+                self.head = nn.Linear(4, 8, bias=False)
+
+            def forward(self, tokens):
+                return self.head(self.embed(tokens))
+
+        device = torch.accelerator.current_accelerator()
+        created_group = not dist.is_initialized()
+        if created_group:
+            dist.init_process_group(
+                backend=dist.get_default_backend_for_device(device),
+                init_method="tcp://localhost:12361",
+                world_size=1,
+                rank=0,
+            )
+        try:
+            mesh = init_device_mesh(device.type, (1,))
+            torch.manual_seed(0)
+            module = TiedModel().to(device)
+            weight = nn.Parameter(
+                distribute_tensor(module.embed.weight.detach(), mesh, [Replicate()])
+            )
+            module.embed.weight = weight
+            module.head.weight = weight
+            optimizer = torch.optim.AdamW(
+                [weight],
+                lr=torch.tensor(0.1, device=device),
+                capturable=True,
+                foreach=False,
+            )
+            tokens = DTensor.from_local(
+                torch.randint(0, 8, (2, 5), device=device), mesh, [Replicate()]
+            )
+
+            def train_step(tokens):
+                optimizer.zero_grad(set_to_none=True)
+                loss = module(tokens).sum()
+                loss.backward()
+                optimizer.step()
+                return loss.detach()
+
+            train_step(tokens)
+            traced = minimal_fx_tracer(
+                train_step, module=module, optimizers=[optimizer]
+            )(tokens)
+
+            saved_weight = weight.detach().clone()
+            saved_state = {k: v.clone() for k, v in optimizer.state[weight].items()}
+            train_step(tokens)
+            eager_weight = weight.detach().full_tensor().clone()
+
+            with torch.no_grad():
+                weight.copy_(saved_weight)
+            for k, v in saved_state.items():
+                optimizer.state[weight][k].copy_(v)
+            run_traced(traced, module=module, optimizers=[optimizer])(tokens)
+
+            self.assertTrue(torch.equal(eager_weight, weight.detach().full_tensor()))
+        finally:
+            if created_group:
+                dist.destroy_process_group()
+
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class TestTraceDTensor(unittest.TestCase):

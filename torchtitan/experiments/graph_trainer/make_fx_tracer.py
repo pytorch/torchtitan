@@ -295,6 +295,13 @@ def _reparametrize_train_state(
             id_to_name = {
                 id(p): n for n, p in module.named_parameters(remove_duplicate=False)
             }
+            model_state = {
+                **model_state,
+                **{
+                    n: model_state[id_to_name[id(p)]]
+                    for n, p in module.named_parameters(remove_duplicate=False)
+                },
+            }
         for opt, opt_state in zip(optimizers, optim_state, strict=True):
             params_for_optim = {
                 id_to_name[id(p)]: model_state[id_to_name[id(p)]]
