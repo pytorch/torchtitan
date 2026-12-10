@@ -27,6 +27,9 @@ from torchtitan_recipes.tests.rl.alphabet_sort import (
     rl_grpo_qwen3_5_debug_tp2_batch_invariant,
     rl_grpo_qwen3_8_flash_next_debug,
 )
+from torchtitan_recipes.tests.rl.generator_fault_tolerance import (
+    rl_grpo_generator_fault_tolerance,
+)
 
 from tests.integration_tests import IntegrationTestDefinition
 
@@ -104,6 +107,15 @@ def build_rl_test_list() -> list[IntegrationTestDefinition]:
             test_descr="RL GRPO Qwen3.5 hybrid GDN TP=2 batch-invariant",
             test_name="rl_grpo_qwen3_5_debug_tp2_batch_invariant",
             ngpu=8,
+        ),
+        # `.github/workflows/integration_test_8gpu_rl.yaml` excludes it from all but its 12h schedule.
+        _rl_test(
+            configs=[rl_grpo_generator_fault_tolerance],
+            test_descr="RL GRPO generator TP peer engine loop crash and process kill",
+            test_name="rl_grpo_generator_fault_tolerance",
+            ngpu=8,
+            # A hang fails with its log here instead of at the job's 60min timeout.
+            timeout=1200,
         ),
     ]
 

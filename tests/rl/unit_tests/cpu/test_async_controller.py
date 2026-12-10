@@ -19,7 +19,13 @@ import numpy as np
 import pytest
 import torch
 from torchtitan.observability import structured_logger as sl
+from torchtitan.rl.actors.system import GeneratorIncarnation, ServiceHandle
+from torchtitan.rl.controller import (
+    controller as controller_module,
+    generator_fault_tolerance as generator_fault_tolerance_module,
+)
 from torchtitan.rl.controller.controller import Controller, ValidationConfig
+from torchtitan.rl.controller.generator_fault_tolerance import GeneratorFaultTolerance
 from torchtitan.rl.controller.metrics import (
     compute_perf_ratio_metrics,
     compute_policy_age_metrics,
@@ -33,12 +39,14 @@ from torchtitan.rl.generator.types import RequestSampling
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import RolloutGroup
 from torchtitan.rl.rollout.types import (
+    GenerateFn,
     Prompt,
     Rollout,
     RolloutStatus,
     RolloutTurn,
     RolloutTurnID,
 )
+from torchtitan.rl.routing.inter_generator import GeneratorHealth, InterGeneratorRouter
 
 from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
 from torchtitan.rl.trainer.training_sample_builder import (
@@ -970,15 +978,34 @@ async def _train_one_step(*args, **kwargs) -> None:
     await asyncio.sleep(0)
 
 
-def _run_with_generator_watcher(
-    watcher,
+def _scan(*failures: BaseException | None) -> list[GeneratorHealth]:
+    """The router's scan of one generator per entry of `failures`, failed with it unless it is None."""
+    return [
+        GeneratorHealth(index=index, failure=failure)
+        for index, failure in enumerate(failures)
+    ]
+
+
+async def _no_failed_generators() -> list[GeneratorHealth]:
+    return _scan(None)
+
+
+async def _no_reservations(generator) -> bool:
+    return False
+
+
+def _run_with_generator_scan(
+    scan=_no_failed_generators,
     *,
     trainer_loop=_block_forever,
     validate=None,
     validation=None,
     on_close=None,
+    generator_fault_tolerance=None,
+    actor_system=None,
+    has_reservations=_no_reservations,
 ) -> Controller:
-    """Run Controller.run with stub loops: `watcher` waits on the engine loops, `trainer_loop` trains, the rest block."""
+    """Run Controller.run with stub loops: `scan` returns the router's scan, `trainer_loop` trains, the rest block."""
     controller = object.__new__(Controller)
     controller.config = SimpleNamespace(
         async_loop=SimpleNamespace(
@@ -999,6 +1026,7 @@ def _run_with_generator_watcher(
         trainer=SimpleNamespace(
             training=SimpleNamespace(num_tokens_per_microbatch_per_dp_rank=8)
         ),
+        generator_fault_tolerance=generator_fault_tolerance,
     )
     controller.start_step = 0
     controller._validation_tasks = []
@@ -1009,8 +1037,10 @@ def _run_with_generator_watcher(
     controller.trainer_dp_degree = 1
     controller.tokenizer = SimpleNamespace(eos_id=0)
     controller._sampling = SimpleNamespace(temperature=1.0)
+    controller.actor_system = actor_system
     controller.generator_router = SimpleNamespace(
-        wait_engine_loop=SimpleNamespace(call_one=watcher)
+        generator_health=SimpleNamespace(call_one=scan),
+        has_reservations=SimpleNamespace(call_one=has_reservations),
     )
     with (
         patch.multiple(
@@ -1028,21 +1058,15 @@ def _run_with_generator_watcher(
 
 
 def test_run_fails_when_an_engine_loop_crashes() -> None:
-    async def crashed() -> None:
-        raise RuntimeError("engine loop crashed")
+    error = RuntimeError("engine loop crashed")
 
-    with pytest.raises(RuntimeError, match="engine loop crashed"):
-        _run_with_generator_watcher(crashed)
+    async def crashed() -> list[GeneratorHealth]:
+        return _scan(error)
 
+    with pytest.raises(RuntimeError, match=r"Generators \[0\] failed") as excinfo:
+        _run_with_generator_scan(crashed)
 
-def test_run_fails_when_the_engine_loops_exit_mid_run() -> None:
-    async def exited() -> None:
-        return None
-
-    with pytest.raises(
-        RuntimeError, match="generator_wait_engine_loop exited unexpectedly"
-    ):
-        _run_with_generator_watcher(exited)
+    assert excinfo.value.__cause__ is error
 
 
 @pytest.mark.parametrize(
@@ -1082,8 +1106,7 @@ def test_run_ends_validation(
         await asyncio.sleep(0)  # the validation returns
 
     def run() -> Controller:
-        return _run_with_generator_watcher(
-            _block_forever,
+        return _run_with_generator_scan(
             trainer_loop=_train_one_step,
             validate=validate,
             validation=ValidationConfig(
@@ -1171,6 +1194,15 @@ def test_validation_schedule(
     ] == logged
 
 
+class _GeneratorGone(Exception):
+    """Stands in for the errors the actor system says mean a gone generator."""
+
+
+_ACTOR_SYSTEM = SimpleNamespace(
+    is_generator_unavailable=lambda error: isinstance(error, _GeneratorGone)
+)
+
+
 def test_generate_fn_forwards_the_session_and_releases_on_failure() -> None:
     """A failed call releases its reserved load, or the router would keep counting it."""
 
@@ -1189,6 +1221,7 @@ def test_generate_fn_forwards_the_session_and_releases_on_failure() -> None:
         reserve=SimpleNamespace(call_one=reserve),
         release_reservation=SimpleNamespace(broadcast=release),
     )
+    controller.actor_system = _ACTOR_SYSTEM
     generate = controller._make_generate_fn()
     prompt = Prompt(token_ids=[1, 2])
     sampling = RequestSampling(stop_token_ids=[1], num_topk_logprobs=0, seed=None)
@@ -1214,6 +1247,69 @@ def test_generate_fn_forwards_the_session_and_releases_on_failure() -> None:
         sampling_config=sampling,
     )
     release.assert_called_once_with("r0")
+
+
+def _generate_fn(*, reserve, release, mark_failed) -> GenerateFn:
+    """The controller's `GenerateFn` over stand-in router calls."""
+    controller = object.__new__(Controller)
+    controller.generator_router = SimpleNamespace(
+        reserve=SimpleNamespace(call_one=reserve),
+        mark_failed=SimpleNamespace(call_one=mark_failed),
+        release_reservation=SimpleNamespace(broadcast=release),
+    )
+    controller.actor_system = _ACTOR_SYSTEM
+    return controller._make_generate_fn()
+
+
+@pytest.mark.parametrize("cancelled_in", ["first_try", "rerun"])
+def test_a_turn_cancelled_while_its_reserve_is_in_flight_still_releases(
+    cancelled_in,
+) -> None:
+    """The router commits the reservation before the turn sees the reply, and the turn's release frees it."""
+    router = InterGeneratorRouter(
+        InterGeneratorRouter.Config(),
+        generators=[ServiceHandle(all_ranks=None, rank0=None) for _ in range(2)],
+    )
+    reserving = asyncio.Event()
+
+    async def call(*args, **kwargs) -> None:
+        raise _GeneratorGone("engine loop crashed")
+
+    async def reserve(request_id: str, *, routing_session_id: str | None):
+        router.reserve(request_id, routing_session_id=routing_session_id)
+        if request_id == ("r0" if cancelled_in == "first_try" else "r0/rerun"):
+            reserving.set()
+            # The reply never arrives.
+            await asyncio.Event().wait()
+        return SimpleNamespace(generate=SimpleNamespace(call_one=call))
+
+    async def mark_failed(request_id: str, *, error: BaseException) -> None:
+        router.mark_failed(request_id, error=error)
+
+    generate = _generate_fn(
+        reserve=reserve, release=router.release_reservation, mark_failed=mark_failed
+    )
+
+    async def run() -> None:
+        turn = asyncio.create_task(
+            generate(
+                Prompt(token_ids=[1, 2]),
+                request_id="r0",
+                group_id=0,
+                sampling_config=RequestSampling(
+                    stop_token_ids=[], num_topk_logprobs=0, seed=None
+                ),
+            )
+        )
+        await asyncio.wait_for(reserving.wait(), timeout=5)
+        turn.cancel()
+        await asyncio.wait({turn}, timeout=5)
+        assert turn.cancelled()
+
+    asyncio.run(run())
+
+    assert router._reservations == {}
+    assert [h.reserved_load for h in router._generators] == [0, 0]
 
 
 def test_validation_renames_turn_metrics_and_uses_fresh_group_ids() -> None:
@@ -1323,6 +1419,7 @@ def test_validate_rolls_out_each_prompt_n_times(
     controller.generator_router = SimpleNamespace(
         release_groups=SimpleNamespace(call_one=AsyncMock())
     )
+    controller.actor_system = _ACTOR_SYSTEM
     controller.rollout_recorder = SimpleNamespace(record=lambda **kwargs: None)
     run_group_rollouts = AsyncMock(
         side_effect=[
@@ -1371,8 +1468,7 @@ def test_run_cancels_the_in_flight_pull_when_the_trainer_loop_fails() -> None:
         raise RuntimeError("forward/backward failed")
 
     with pytest.raises(RuntimeError, match="forward/backward failed"):
-        _run_with_generator_watcher(
-            _block_forever,
+        _run_with_generator_scan(
             trainer_loop=failing_trainer_loop,
             on_close=buffer_closed.set,
         )
@@ -1396,3 +1492,390 @@ def test_release_session_fn_logs_a_failed_release(caplog, monkeypatch) -> None:
 
     assert "releasing routing session group=1/rollout=0 failed" in caplog.text
     assert trace_events == ["release_session_failed"]
+
+
+@pytest.mark.parametrize(
+    "lost_in",
+    ["last_pull", "validation_after_training", "hanging_validation_after_training"],
+)
+def test_a_generator_lost_after_training_fails_the_run(lost_in, monkeypatch) -> None:
+    """A generator lost in the last pull or the validation after training fails the run, even one that hangs."""
+    monkeypatch.setattr(controller_module, "GENERATOR_POLL_INTERVAL_S", 0.01)
+    polled = asyncio.Event()
+    lost = False
+    validated_steps: list[int] = []
+
+    async def scan() -> list[GeneratorHealth]:
+        polled.set()
+        return _scan(RuntimeError("generator 0 lost") if lost else None)
+
+    async def trainer_loop(self, *args, **kwargs) -> None:
+        nonlocal lost
+        await polled.wait()
+        lost = lost_in == "last_pull"
+
+    events: list[str] = []
+    run = Controller.run
+
+    async def run_then_record(self) -> None:
+        try:
+            await run(self)
+        finally:
+            events.append("run ended")
+
+    monkeypatch.setattr(Controller, "run", run_then_record)
+
+    async def validate(self, *, step: int) -> list[m.Metric]:
+        nonlocal lost
+        validated_steps.append(step)
+        if step == 1:
+            lost = True
+            if lost_in == "hanging_validation_after_training":
+                # As a turn behind a frozen TP peer does, which only a stop or the run's end fails.
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    events.append("validation cancelled")
+                    raise
+        return []
+
+    with pytest.raises(RuntimeError, match=r"Generators \[0\] failed"):
+        _run_with_generator_scan(
+            scan,
+            trainer_loop=trainer_loop,
+            validate=validate,
+            validation=ValidationConfig(validate_after_training=True),
+        )
+    # run() cancels a validation it left running, and that task ends before run() raises.
+    hanging = lost_in == "hanging_validation_after_training"
+    assert events == (["validation cancelled"] if hanging else []) + ["run ended"]
+    assert (1 in validated_steps) == (lost_in != "last_pull")
+
+
+class _SetupStopped(Exception):
+    pass
+
+
+@pytest.mark.parametrize("fault_tolerance", [False, True])
+def test_setup_gives_the_generators_a_stall_timeout_only_with_fault_tolerance(
+    fault_tolerance,
+) -> None:
+    """The stall check fails a generator, so setup arms it only in a run with fault tolerance."""
+    config = _controller_config_with_groups(num_groups=16, group_size=8)
+    if fault_tolerance:
+        config = dataclasses.replace(
+            config,
+            num_generators=2,
+            generator_fault_tolerance=GeneratorFaultTolerance.Config(
+                min_healthy_generators=1
+            ),
+        )
+    controller = object.__new__(Controller)
+    controller.config = config
+    spawn_generator_router = AsyncMock(side_effect=_SetupStopped)
+    actor_system = SimpleNamespace(
+        provision=AsyncMock(),
+        spawn_trainer=AsyncMock(),
+        spawn_generator_router=spawn_generator_router,
+    )
+    with (
+        patch.object(
+            Controller, "_build_actor_system", AsyncMock(return_value=actor_system)
+        ),
+        pytest.raises(_SetupStopped),
+    ):
+        asyncio.run(controller.setup_async())
+
+    stall_timeout_s = spawn_generator_router.call_args.kwargs["stall_timeout_s"]
+    assert stall_timeout_s == (60.0 if fault_tolerance else None)
+
+
+# The recipe runs one generator.
+@pytest.mark.parametrize(
+    "min_healthy_generators, match",
+    [
+        (0, r"min_healthy_generators must be at least 1, got 0"),
+        (1, r"min_healthy_generators \(1\) must be below num_generators \(1\)"),
+    ],
+)
+def test_min_healthy_generators_out_of_range_raises(
+    min_healthy_generators, match
+) -> None:
+    config = _controller_config_with_groups(num_groups=16, group_size=8)
+    with pytest.raises(ValueError, match=match):
+        dataclasses.replace(
+            config,
+            generator_fault_tolerance=GeneratorFaultTolerance.Config(
+                min_healthy_generators=min_healthy_generators
+            ),
+        )
+
+
+def test_generator_fault_tolerance_without_the_transport_raises() -> None:
+    config = _controller_config_with_groups(num_groups=16, group_size=8)
+    with pytest.raises(ValueError, match="requires model_state_dict_transport"):
+        dataclasses.replace(
+            config,
+            num_generators=2,
+            model_state_dict_transport=None,
+            generator_fault_tolerance=GeneratorFaultTolerance.Config(
+                min_healthy_generators=1
+            ),
+        )
+
+
+@pytest.mark.parametrize("lost_in", ["training", "hanging_validation_after_training"])
+def test_run_with_fault_tolerance_stops_a_failed_generator_and_keeps_training(
+    lost_in, monkeypatch
+) -> None:
+    """Generator 0 of 2 fails, and the run stops it and finishes, also from a hanging validation after training."""
+    monkeypatch.setattr(controller_module, "GENERATOR_POLL_INTERVAL_S", 0.01)
+    lost = False
+    stops: list[int] = []
+    stopped = asyncio.Event()
+
+    async def scan() -> list[GeneratorHealth]:
+        return _scan(RuntimeError("generator 0 lost") if lost else None, None)
+
+    async def stop_generator(generator: GeneratorIncarnation) -> bool:
+        stops.append(generator.index)
+        stopped.set()
+        return True
+
+    async def lose_generator_0_until_its_stop() -> None:
+        nonlocal lost
+        lost = True
+        await stopped.wait()
+
+    async def trainer_loop(self, *args, **kwargs) -> None:
+        if lost_in == "training":
+            await lose_generator_0_until_its_stop()
+
+    async def validate(self, *, step: int) -> list[m.Metric]:
+        if step == 1 and lost_in == "hanging_validation_after_training":
+            await lose_generator_0_until_its_stop()
+        return []
+
+    _run_with_generator_scan(
+        scan,
+        trainer_loop=trainer_loop,
+        validate=validate,
+        validation=ValidationConfig(validate_after_training=True),
+        generator_fault_tolerance=GeneratorFaultTolerance.Config(
+            min_healthy_generators=1
+        ),
+        actor_system=SimpleNamespace(stop_generator=stop_generator),
+    )
+
+    assert stops == [0]
+
+
+@pytest.mark.parametrize(
+    "turn_waits", [True, False], ids=["a_turn_waits", "no_turn_waits"]
+)
+def test_run_with_fault_tolerance_on_a_failed_stop(turn_waits, monkeypatch) -> None:
+    """A failed stop ends the run only while a turn still waits, even from a hanging validation after training."""
+    monkeypatch.setattr(controller_module, "GENERATOR_POLL_INTERVAL_S", 0.01)
+    monkeypatch.setattr(generator_fault_tolerance_module, "_TURN_GRACE_S", 0)
+    lost = False
+    stop_failed = asyncio.Event()
+    scans_after_the_failed_stop = 0
+    rescanned = asyncio.Event()
+    events: list[str] = []
+
+    async def scan() -> list[GeneratorHealth]:
+        nonlocal scans_after_the_failed_stop
+        if stop_failed.is_set():
+            scans_after_the_failed_stop += 1
+            if scans_after_the_failed_stop == 2:
+                rescanned.set()
+        return _scan(RuntimeError("generator 0 lost") if lost else None, None)
+
+    async def stop_generator(generator: GeneratorIncarnation) -> bool:
+        stop_failed.set()
+        raise TimeoutError("stop timed out")
+
+    async def has_reservations(index: int) -> bool:
+        return turn_waits
+
+    async def lose_generator_0() -> None:
+        nonlocal lost
+        lost = True
+
+    async def trainer_loop(self, *args, **kwargs) -> None:
+        if not turn_waits:
+            # Two scans after the failed stop, so training goes on past the scan that would raise.
+            await lose_generator_0()
+            await rescanned.wait()
+
+    async def validate(self, *, step: int) -> list[m.Metric]:
+        if step == 1 and turn_waits:
+            await lose_generator_0()
+            await stop_failed.wait()
+            # The turn the failed stop leaves waiting, which only the run's end fails.
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                events.append("validation cancelled")
+                raise
+        return []
+
+    run = Controller.run
+
+    async def run_then_record(self) -> None:
+        try:
+            await run(self)
+        finally:
+            events.append("run ended")
+
+    monkeypatch.setattr(Controller, "run", run_then_record)
+
+    def run_with_failed_stop() -> None:
+        _run_with_generator_scan(
+            scan,
+            trainer_loop=trainer_loop,
+            validate=validate,
+            validation=ValidationConfig(validate_after_training=True),
+            generator_fault_tolerance=GeneratorFaultTolerance.Config(
+                min_healthy_generators=1
+            ),
+            actor_system=SimpleNamespace(stop_generator=stop_generator),
+            has_reservations=has_reservations,
+        )
+
+    if turn_waits:
+        with pytest.raises(
+            RuntimeError,
+            match="Stopping generator 0 failed while a turn still waits on it",
+        ):
+            run_with_failed_stop()
+        assert events == ["validation cancelled", "run ended"]
+    else:
+        run_with_failed_stop()
+        assert events == ["run ended"]
+
+
+def test_run_with_fault_tolerance_fails_on_a_failed_stop_after_the_last_scan(
+    monkeypatch,
+) -> None:
+    """A stop that fails with a turn waiting after the last scan still fails the run at the final check."""
+    monkeypatch.setattr(controller_module, "GENERATOR_POLL_INTERVAL_S", 60)
+    monkeypatch.setattr(generator_fault_tolerance_module, "_TURN_GRACE_S", 0)
+    entered_stop, finish_stop, queried = (
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
+
+    async def scan() -> list[GeneratorHealth]:
+        return _scan(RuntimeError("lost"), None)
+
+    async def stop_generator(generator: GeneratorIncarnation) -> bool:
+        entered_stop.set()
+        await finish_stop.wait()
+        raise TimeoutError("stop timed out")
+
+    async def has_reservations(index: int) -> bool:
+        queried.set()
+        return True
+
+    async def trainer_loop(self, *args, **kwargs) -> None:
+        await entered_stop.wait()
+
+    async def validate(self, *, step: int) -> list[m.Metric]:
+        if step == 1:
+            finish_stop.set()
+            await queried.wait()
+        return []
+
+    with pytest.raises(
+        RuntimeError, match="Stopping generator 0 failed while a turn still waits on it"
+    ):
+        _run_with_generator_scan(
+            scan,
+            trainer_loop=trainer_loop,
+            validate=validate,
+            validation=ValidationConfig(validate_after_training=True),
+            generator_fault_tolerance=GeneratorFaultTolerance.Config(
+                min_healthy_generators=1
+            ),
+            actor_system=SimpleNamespace(stop_generator=stop_generator),
+            has_reservations=has_reservations,
+        )
+
+
+_GONE = _GeneratorGone("engine loop crashed")
+_REJECTED = ValueError("prompt too long")
+_STOPPED, _KILLED = _GeneratorGone("stopped"), _GeneratorGone("killed")
+
+
+@pytest.mark.parametrize(
+    "errors, events",
+    [
+        (
+            (_GONE, None),
+            [
+                ("reserve", "r0"),
+                ("mark_failed", "r0", _GONE),
+                ("release", "r0"),
+                ("reserve", "r0/rerun"),
+                ("release", "r0/rerun"),
+            ],
+        ),
+        ((_REJECTED,), [("reserve", "r0"), ("release", "r0")]),
+        (
+            (_STOPPED, _KILLED),
+            [
+                ("reserve", "r0"),
+                ("mark_failed", "r0", _STOPPED),
+                ("release", "r0"),
+                ("reserve", "r0/rerun"),
+                ("mark_failed", "r0/rerun", _KILLED),
+                ("release", "r0/rerun"),
+            ],
+        ),
+    ],
+    ids=["generator_gone", "request_error", "rerun_fails_too"],
+)
+def test_generate_fn_reruns_a_turn_once_when_its_generator_is_gone(
+    errors, events
+) -> None:
+    """A gone generator is marked failed before release, the rerun keeps the request id, and a second failure raises."""
+    recorded: list[tuple] = []
+    attempts = iter(errors)
+    completion = SimpleNamespace(request_id="r0")
+
+    async def generate(*args, **kwargs):
+        assert kwargs["request_id"] == "r0"
+        error = next(attempts)
+        if error is None:
+            return completion
+        raise error
+
+    async def reserve(request_id: str, *, routing_session_id: str | None):
+        recorded.append(("reserve", request_id))
+        return SimpleNamespace(generate=SimpleNamespace(call_one=generate))
+
+    async def mark_failed(request_id: str, *, error: BaseException) -> None:
+        recorded.append(("mark_failed", request_id, error))
+
+    def release(request_id: str) -> None:
+        recorded.append(("release", request_id))
+
+    turn = _generate_fn(reserve=reserve, release=release, mark_failed=mark_failed)(
+        Prompt(token_ids=[1, 2]),
+        request_id="r0",
+        group_id=0,
+        routing_session_id="s0",
+        sampling_config=RequestSampling(
+            stop_token_ids=[], num_topk_logprobs=0, seed=None
+        ),
+    )
+
+    if errors[-1] is None:
+        assert asyncio.run(turn) is completion
+    else:
+        with pytest.raises(type(errors[-1])) as excinfo:
+            asyncio.run(turn)
+        assert excinfo.value is errors[-1]
+    assert recorded == events

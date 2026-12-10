@@ -92,9 +92,13 @@ does not cover every element of a generator shard, or on `Partial` and uneven
    `read_batch_async` call. NIXL groups ranges by trainer, local memory type
    and remote memory type. The deadline is 60s plus the time this rank's bytes
    take at `min_read_bytes_per_s`. A timeout or cancellation can leave reads
-   in flight. Restart the job.
+   in flight. Without `generator_fault_tolerance`, restart the job.
 4. Load: the generator copies its weights from the prefetch buffers, unpacking
-   packed keys (`copy_prefetched_`).
+   packed keys (`copy_prefetched_`). With `generator_fault_tolerance`, a load
+   still running after 60s fails that generator like a crash.
 
-The controller finishes pull N before push N+1, so a single staging buffer is
-enough.
+The controller finishes pull N before push N+1, except on a generator that
+leaves routing, so a single staging buffer is enough. A generator that left
+routing may still read it during a later push, which tears only its own
+prefetch buffer, and the router starts a generator's load only after all its
+reads succeeded.

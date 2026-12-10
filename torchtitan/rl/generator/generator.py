@@ -72,12 +72,12 @@ class Generator(Configurable):
       `VLLMEngine` (`vllm/engine.py`) and `SGLangEngine` (`sglang/engine.py`) and selected by
       `Config.engine`.
 
-    `prefetch_model_state_dict` runs on the caller's event loop and writes the staging buffers the
-    engine loop reads on a load: the router awaits it before `load_model_state_dict`, and the
-    controller awaits that load before the trainer's next push, so the two never overlap.
-    With ``model_state_dict_load_mode="gpu_fetch"``, the prefetch is a no-op and the load reads
-    the StorageVolume snapshot directly into the engine's weights; it resolves only after every
-    rank finishes reading, so the trainer's next push cannot overwrite it mid-read.
+    `prefetch_model_state_dict` runs on the caller's event loop and fills the prefetch buffers a load
+    reads: the router awaits it before `load_model_state_dict` and sends the next prefetch only after
+    that load. With ``model_state_dict_load_mode="gpu_fetch"``, the prefetch is a no-op and the load
+    reads the StorageVolume snapshot directly into the engine's weights. The trainer's next push waits
+    for every rank's prefetch and load unless the router recorded this generator's failure, after
+    which the push may overwrite weights this generator still reads, corrupting only its own copy.
 
     Args:
         config: Generator-specific configuration, including its model.
@@ -98,6 +98,8 @@ class Generator(Configurable):
             preprocesses image prompts' files with it. None: text only.
         mooncake_master_address: ``host:port`` of the Mooncake Store master the controller
             started, passed to the engine. None without a Mooncake Store.
+        stall_timeout_s: How long rank 0's busy engine loop may go without progress, or run one
+            model state dict load, before `wait_engine_loop` raises. None: no stall check.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -234,6 +236,7 @@ class Generator(Configurable):
         open_result_channel: Callable[[], tuple[Any, Any]] | None = None,
         vision_processor: VisionProcessor.Config | None = None,
         mooncake_master_address: str | None = None,
+        stall_timeout_s: float | None,
     ):
         init_logger()
         # TODO: Quiet torchstore's per-op transport-resolve INFO spam (very noisy in CI).
@@ -287,10 +290,13 @@ class Generator(Configurable):
             )
             # The prefetch buffers below and each prefetch's TorchStore read pin memory through
             # the CUDA runtime, on the calling thread's device. Both run on this thread, which
-            # would otherwise use device 0, rank 0's GPU.
-            torch.accelerator.set_device_index(
-                self._engine_loop_thread.call(torch.accelerator.current_device_index)
-            )
+            # would otherwise use device 0, rank 0's GPU. A CPU-only process has no device to copy.
+            if torch.accelerator.is_available():
+                torch.accelerator.set_device_index(
+                    self._engine_loop_thread.call(
+                        torch.accelerator.current_device_index
+                    )
+                )
             logger.info("Generator engine initialized")
 
         # The default PG was initialized during engine build. Confirm the configured
@@ -347,6 +353,7 @@ class Generator(Configurable):
                 if config.model_state_dict_load_mode == "cpu_prefetch"
                 else self._fetch_model_state_dict_from_storage_volume
             ),
+            stall_timeout_s=stall_timeout_s,
         )
 
         logger.info("Generator initialized")
@@ -384,11 +391,8 @@ class Generator(Configurable):
         self._engine_loop.start()
 
     async def wait_engine_loop(self) -> None:
-        """Wait until this rank's engine loop exits, raising whatever crashed it.
-
-        The controller watches this so a crashed loop fails the run, instead of leaving a closed
-        generator that fails every call routed to it.
-        """
+        """Wait until this rank's engine loop exits, raising whatever crashed it. With a stall timeout it also
+        raises `TimeoutError` on rank 0 once the busy loop passes its stall deadline."""
         await self._engine_loop.wait()
 
     @sl.log_trace_span("generate")
@@ -409,7 +413,8 @@ class Generator(Configurable):
         the controller attaches to the rollout turn. If the engine rejects the request
         when the engine loop admits it (e.g. a prompt that leaves no room for an
         output token), only this call raises the engine's error (with vLLM,
-        `VLLMValidationError` or `ValueError`).
+        `VLLMValidationError` or `ValueError`). If rank 0's engine loop crashes before `close`, calls
+        raise `GeneratorUnavailableError`.
 
         Args:
             prompt: One prompt: its tokens and images, with their files' bytes (the engine

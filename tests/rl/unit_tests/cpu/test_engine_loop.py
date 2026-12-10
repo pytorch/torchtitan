@@ -42,6 +42,7 @@ from torchtitan.rl.generator.engine_loop import (
     EngineLoopQueue,
     EngineLoopThread,
     GenerationMessage,
+    GeneratorUnavailableError,
     LoopAction,
     LoopDecision,
     ModelStateDictLoadMessage,
@@ -104,6 +105,7 @@ def _bare_loop(
     dp_routing_strategy: RoutingStrategy.Config | None = None,
     reset_kv_cache_on_model_state_dict_load: bool = False,
     fetch_model_state_dict: Callable[[dict], Any] = lambda weights: weights.keys(),
+    stall_timeout_s: float | None = 60.0,
 ) -> EngineLoop:
     # _decide_next_action delegates the in-flight check and routing to the
     # dispatcher, so wire up a bare one (no engine / GPU needed here).
@@ -117,6 +119,7 @@ def _bare_loop(
         max_engine_steps_between_decisions=16,
         reset_kv_cache_on_model_state_dict_load=reset_kv_cache_on_model_state_dict_load,
         fetch_model_state_dict=fetch_model_state_dict,
+        stall_timeout_s=stall_timeout_s,
     )
     # An outstanding generation models in-flight work (possibly in a peer DP rank).
     if inflight:
@@ -162,7 +165,7 @@ async def _put(
     `GenerationMessage` as `generate` does."""
     for message in messages:
         if isinstance(message, CloseMessage):
-            engine_loop._queue.close(message, reason="generator is closed")
+            engine_loop._queue.close(message, error=RuntimeError("generator is closed"))
             continue
         if isinstance(message, EngineRequest):
             message = _message(message)
@@ -236,11 +239,14 @@ def test_queue_close_lands_behind_earlier_puts_and_rejects_later_ones(runner) ->
     message, close_message = _message(_request()), CloseMessage()
     queue.put(message)
     assert not queue.closed
-    queue.close(close_message, reason="closed for the test")
+    error = RuntimeError("closed for the test")
+    queue.close(close_message, error=error)
     assert queue.closed
-    queue.close(CloseMessage(), reason="closed again")  # a no-op
-    with pytest.raises(RuntimeError, match="closed for the test"):
+    queue.close(CloseMessage(), error=RuntimeError("closed again"))  # a no-op
+    with pytest.raises(RuntimeError, match="closed for the test") as raised:
         queue.put(_message(_request("r1")))
+    # A new error each time: every raise of one instance would add to its traceback.
+    assert raised.value is not error
 
     async def take_two() -> list[EngineLoopMessage]:
         return [await queue.get(), await queue.get()]
@@ -265,7 +271,9 @@ def test_queue_close_lands_behind_a_put_from_another_thread_in_progress(runner) 
     putting.start()
     assert put_paused.wait(_TIMEOUT_S)
     closing = threading.Thread(
-        target=queue.close, args=(close_message, "closed for the test")
+        target=queue.close,
+        args=(close_message,),
+        kwargs={"error": RuntimeError("closed for the test")},
     )
     closing.start()
     # Time for `close` to overtake the paused put, were it not ordered behind it.
@@ -1248,11 +1256,11 @@ def test_crash_fails_outstanding_and_queued_calls_and_later_calls(
         await _on_engine_loop(engine_loop, lambda: None)
         released.set()
 
-        for call in (failing_load, *queued):
-            with pytest.raises(RuntimeError, match="TorchStore is down"):
+        with pytest.raises(RuntimeError, match="TorchStore is down"):
+            await asyncio.wait_for(failing_load, _TIMEOUT_S)
+        for call in (*queued, _generate(engine_loop, "r1")):
+            with pytest.raises(GeneratorUnavailableError, match="TorchStore is down"):
                 await asyncio.wait_for(call, _TIMEOUT_S)
-        with pytest.raises(RuntimeError, match="generator is closed"):
-            await asyncio.wait_for(_generate(engine_loop, "r1"), _TIMEOUT_S)
         # `close` only logs the loop's error, so check that failing the queue didn't replace it.
         exc = engine_loop._future.exception(timeout=_TIMEOUT_S)
         assert isinstance(exc, RuntimeError) and str(exc) == "TorchStore is down"
@@ -1260,6 +1268,60 @@ def test_crash_fails_outstanding_and_queued_calls_and_later_calls(
         with pytest.raises(RuntimeError, match="TorchStore is down"):
             await asyncio.wait_for(engine_loop.wait(), _TIMEOUT_S)
         await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cancellations", [1, 2], ids=["once", "again_as_it_settles"])
+def test_cancellation_fails_outstanding_and_queued_calls_and_later_calls(
+    cancellations, engine_thread, monkeypatch
+) -> None:
+    """A loop cancelled mid-load, or again as it settles, fails its active, queued and later calls, then re-raises."""
+    engine_loop_tasks: list[asyncio.Task] = []
+    loading = threading.Event()
+
+    async def load_pre_hook():
+        engine_loop_tasks.append(asyncio.current_task())
+        loading.set()
+        await asyncio.sleep(_TIMEOUT_S)  # until the test cancels the loop's task
+
+    async def run() -> None:
+        engine_loop = engine_thread(_loading_engine(monkeypatch, load_pre_hook))
+        engine_loop.start()
+        active_load = asyncio.create_task(
+            engine_loop.load_model_state_dict(3, drain=False)
+        )
+        assert await asyncio.to_thread(loading.wait, _TIMEOUT_S)
+        queued = [
+            _generate(engine_loop, "r0"),
+            asyncio.create_task(engine_loop.load_model_state_dict(4, drain=False)),
+        ]
+        await asyncio.sleep(0)  # both put their call on the queue
+        # Runs on the engine loop behind both puts, so it finds them on the queue.
+        assert not await _on_engine_loop(engine_loop, engine_loop._queue.empty)
+
+        (engine_loop_task,) = engine_loop_tasks
+        if cancellations == 2:
+            close = engine_loop._queue.close
+
+            def close_and_cancel_again(*args, **kwargs) -> None:
+                close(*args, **kwargs)
+                engine_loop_task.cancel()
+
+            # Closing the queue is the settlement's first step, so the second cancellation lands while it settles.
+            monkeypatch.setattr(engine_loop._queue, "close", close_and_cancel_again)
+        engine_loop._event_loop.call_soon_threadsafe(engine_loop_task.cancel)
+        for call in (active_load, *queued):
+            with pytest.raises(GeneratorUnavailableError, match="CancelledError"):
+                await asyncio.wait_for(call, _TIMEOUT_S)
+        assert engine_loop._queue.closed
+        with pytest.raises(GeneratorUnavailableError, match="CancelledError"):
+            await asyncio.wait_for(
+                engine_loop.load_model_state_dict(5, drain=False), _TIMEOUT_S
+            )
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(engine_loop.wait(), _TIMEOUT_S)
+        assert engine_loop._engine is None  # released by the loop on its way out
 
     asyncio.run(run())
 
@@ -1387,14 +1449,14 @@ def test_close_fails_outstanding_requests_and_later_calls(engine_thread) -> None
                 await request
         with pytest.raises(RuntimeError, match="closed before the load was applied"):
             await asyncio.wait_for(queued_load, _TIMEOUT_S)
-        with pytest.raises(
-            RuntimeError, match="generator is closed; cannot call generate"
-        ):
+        with pytest.raises(RuntimeError, match="generator is closed"):
             await during_close
 
         # Later calls fail instead of hanging, and a second `close` still returns.
-        with pytest.raises(RuntimeError, match="generator is closed"):
+        with pytest.raises(RuntimeError, match="generator is closed") as raised:
             await asyncio.wait_for(_generate(engine_loop, "r3"), _TIMEOUT_S)
+        # Not `GeneratorUnavailableError`: a turn cut off by close does not rerun.
+        assert type(raised.value) is RuntimeError
         with pytest.raises(RuntimeError, match="generator is closed"):
             await asyncio.wait_for(
                 engine_loop.load_model_state_dict(4, drain=False), _TIMEOUT_S
@@ -1527,7 +1589,9 @@ def test_drain_task_handles_peer_results_on_the_engine_thread(
                 await asyncio.wait_for(_generate(engine_loop, "r0"), _TIMEOUT_S)
         elif peer_result == "unknown":
             generation = _generate(engine_loop, "r0")
-            with pytest.raises(KeyError, match="unknown"):
+            with pytest.raises(
+                GeneratorUnavailableError, match="KeyError\\('unknown'\\)"
+            ):
                 await asyncio.wait_for(generation, _TIMEOUT_S)
             with pytest.raises(KeyError, match="unknown"):
                 await asyncio.wait_for(engine_loop.wait(), _TIMEOUT_S)
@@ -1537,9 +1601,7 @@ def test_drain_task_handles_peer_results_on_the_engine_thread(
                 and record.levelno == logging.ERROR
                 for record in caplog.records
             )
-            with pytest.raises(
-                RuntimeError, match="generator is closed; cannot call generate"
-            ):
+            with pytest.raises(GeneratorUnavailableError, match="result drain failed"):
                 await engine_loop.generate(_request("r1"))
         else:
             completion = await asyncio.wait_for(
@@ -1561,5 +1623,96 @@ def test_drain_task_handles_peer_results_on_the_engine_thread(
         assert set(recv_threads) == {engine_loop.engine_thread.thread}
 
         await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stuck_in", ["setup", "step", "load"])
+def test_wait_raises_once_the_loop_stops_making_progress(
+    stuck_in, engine_thread, monkeypatch
+) -> None:
+    """A stuck setup, step or load fails rank 0's wait after the stall timeout."""
+    gate = _StepGate()
+
+    async def load_pre_hook():
+        await asyncio.to_thread(gate)
+
+    async def run() -> None:
+        if stuck_in == "setup":
+            engine_loop = engine_thread(_StuckEngine(gate), stall_timeout_s=0.05)
+            # As a DP>1 setup broadcast behind a stuck peer would.
+            monkeypatch.setattr(
+                engine_loop._request_dispatcher, "setup", lambda on_failure: gate()
+            )
+        elif stuck_in == "step":
+            engine_loop = engine_thread(_StuckEngine(gate), stall_timeout_s=0.05)
+        else:
+            engine_loop = engine_thread(
+                _loading_engine(monkeypatch, load_pre_hook), stall_timeout_s=0.05
+            )
+        engine_loop.start()
+        call = None
+        if stuck_in == "step":
+            call = _generate(engine_loop, "r0")
+        elif stuck_in == "load":
+            call = asyncio.create_task(
+                engine_loop.load_model_state_dict(1, drain=False)
+            )
+        assert await asyncio.to_thread(gate.entered.wait, _TIMEOUT_S)
+
+        with pytest.raises(TimeoutError, match="made no progress"):
+            await asyncio.wait_for(engine_loop.wait(), _TIMEOUT_S)
+
+        gate.release()
+        await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
+        if stuck_in == "step":
+            with pytest.raises(
+                RuntimeError, match="closed before the request finished"
+            ):
+                await asyncio.wait_for(call, _TIMEOUT_S)
+        elif stuck_in == "load":
+            await asyncio.wait_for(call, _TIMEOUT_S)
+
+    asyncio.run(run())
+
+
+def test_wait_never_raises_for_a_stuck_step_without_a_stall_timeout(
+    engine_thread,
+) -> None:
+    """Without a stall timeout, a step stuck for 0.5s sets no deadline and keeps rank 0's wait waiting, as on main."""
+    gate = _StepGate()
+
+    async def run() -> None:
+        engine_loop = engine_thread(_StuckEngine(gate), stall_timeout_s=None)
+        engine_loop.start()
+        call = _generate(engine_loop, "r0")
+        assert await asyncio.to_thread(gate.entered.wait, _TIMEOUT_S)
+        waiting = asyncio.create_task(engine_loop.wait())
+
+        await asyncio.sleep(0.5)
+        assert not waiting.done()
+        assert engine_loop._rank0_stall_deadline_s is None
+        gate.release()
+        await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
+        await asyncio.wait_for(waiting, _TIMEOUT_S)
+        with pytest.raises(RuntimeError, match="closed before the request finished"):
+            await asyncio.wait_for(call, _TIMEOUT_S)
+
+    asyncio.run(run())
+
+
+def test_wait_does_not_count_an_idle_loop_as_stalled(engine_thread) -> None:
+    """A loop that idles for 10x the stall timeout after a step keeps rank 0's wait waiting."""
+
+    async def run() -> None:
+        engine_loop = engine_thread(_FakeEngine(), stall_timeout_s=0.05)
+        engine_loop.start()
+        await asyncio.wait_for(_generate(engine_loop, "r0"), _TIMEOUT_S)
+        waiting = asyncio.create_task(engine_loop.wait())
+
+        await asyncio.sleep(0.5)
+        assert not waiting.done()
+        await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
+        await asyncio.wait_for(waiting, _TIMEOUT_S)
 
     asyncio.run(run())
