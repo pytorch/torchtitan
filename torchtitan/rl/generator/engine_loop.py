@@ -14,6 +14,7 @@ import enum
 import gc
 import logging
 import threading
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import TypeVar
@@ -30,6 +31,11 @@ from torchtitan.rl.rollout.types import Completion
 logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
+
+
+def _deadline_s(timeout_s: float | None) -> float | None:
+    """`timeout_s` from now on the monotonic clock, or None for no deadline."""
+    return None if timeout_s is None else time.monotonic() + timeout_s
 
 
 class EngineLoopThread:
@@ -105,7 +111,7 @@ class EngineLoop:
     run on the caller's event loop and reach the loop only through the thread-safe queue and the
     `concurrent.futures.Future`s it resolves. `release_groups` is an exception: it pops cache-salt
     pins directly; each pop, like the loop's `setdefault`, is a single dict operation, atomic
-    under the GIL.
+    under the GIL. `wait` and `log_engine_stats` may also read the stall deadline and the engine's stats directly.
 
     A model state dict load rides the same loop: `load_model_state_dict` puts a
     `ModelStateDictLoadMessage` on the queue, which rank 0 turns into a
@@ -134,6 +140,8 @@ class EngineLoop:
         reset_kv_cache_on_model_state_dict_load: ``Generator.Config``'s field.
         fetch_model_state_dict: Fills the given model state dict tensors in place with the new
             weights and returns the keys it filled.
+        stall_timeout_s: How long rank 0's busy loop may go with no decision or finished step, and how long a
+            model state dict load may run, or None for no stall check.
     """
 
     def __init__(
@@ -147,8 +155,10 @@ class EngineLoop:
         max_engine_steps_between_decisions: int,
         reset_kv_cache_on_model_state_dict_load: bool,
         fetch_model_state_dict: Callable[[dict[str, torch.Tensor]], Iterable[str]],
+        stall_timeout_s: float | None,
     ):
         self._engine: GenerationEngine | None = engine
+        self._stall_timeout_s = stall_timeout_s
         self._fetch_model_state_dict = fetch_model_state_dict
         self._event_loop = event_loop
         self._request_dispatcher = request_dispatcher
@@ -177,6 +187,9 @@ class EngineLoop:
         # `_run` running on the engine loop thread's event loop, as a future any thread can await;
         # None until `start` starts it.
         self._future: concurrent.futures.Future[None] | None = None
+        # RANK 0: when the busy loop must next decide, finish an engine step or finish a load, for `wait`
+        # to read. None while idle or without a stall timeout.
+        self._rank0_stall_deadline_s: float | None = None
         # RANK 0: raised after broadcasting CLOSE so peers leave their collective first.
         self._rank0_result_drain_failure: Exception | None = None
 
@@ -188,12 +201,27 @@ class EngineLoop:
             )
 
     async def wait(self) -> None:
-        """Wait until the loop exits, raising whatever crashed it."""
+        """Wait until the loop exits, raising whatever crashed it. With a stall timeout it also raises
+        `TimeoutError` on rank 0 once the busy loop passes its stall deadline."""
         if self._future is None:
             raise RuntimeError(
                 "engine loop not started; call start_engine_loop before wait_engine_loop"
             )
-        await asyncio.wrap_future(self._future)
+        exited = asyncio.wrap_future(self._future)
+        while self._stall_timeout_s is not None and not exited.done():
+            deadline = self._rank0_stall_deadline_s
+            if deadline is not None and time.monotonic() > deadline:
+                raise TimeoutError(
+                    "engine loop made no progress before its stall deadline"
+                )
+            # Check again at the deadline, had the loop made no progress since.
+            await asyncio.wait(
+                {exited},
+                timeout=self._stall_timeout_s
+                if deadline is None
+                else deadline - time.monotonic(),
+            )
+        await exited
 
     async def generate(self, engine_request: EngineRequest) -> Completion:
         """RANK 0: queue `engine_request` and wait for its `Completion`. If the engine rejects the
@@ -302,7 +330,10 @@ class EngineLoop:
         # until the next check confirms that requests and cleanup have drained.
         has_unfinished_requests = False
         try:
-            # One-time dispatcher setup before the loop starts.
+            # One-time dispatcher setup before the loop starts. It waits on every rank when DP>1, so
+            # it gets the stall deadline too, which the first idle decision clears.
+            if self._rank == 0:
+                self._rank0_stall_deadline_s = _deadline_s(self._stall_timeout_s)
             self._request_dispatcher.setup(self._rank0_result_drain_failed)
             while True:
                 # Rank 0 decides next decision; followers pass None and learn from the broadcast.
@@ -315,6 +346,8 @@ class EngineLoop:
                     if self._rank == 0
                     else None
                 )
+                if self._rank == 0:
+                    self._rank0_stall_deadline_s = _deadline_s(self._stall_timeout_s)
 
                 # Barrier(gloo, CPU): Ship rank 0's decision (incl. prompts) to every TP rank via gloo/CPU, off the
                 # NCCL stream. broadcast_object_list mutates a list in place; `to_thread` runs the
@@ -352,6 +385,11 @@ class EngineLoop:
                 )
 
                 if decision.action is LoopAction.LOAD_MODEL_STATE_DICT:
+                    if self._rank == 0:
+                        # The load gets a full stall timeout of its own, after the decision's broadcast.
+                        self._rank0_stall_deadline_s = _deadline_s(
+                            self._stall_timeout_s
+                        )
                     await self._load_model_state_dict(decision.load_version)
                     # One load serves every load this decision coalesced (only rank 0 holds any).
                     for load in pending_load_messages:
@@ -393,6 +431,10 @@ class EngineLoop:
                         if not has_unfinished_requests:
                             break
                         finished_requests = self._engine.step()
+                        if self._rank == 0:
+                            self._rank0_stall_deadline_s = _deadline_s(
+                                self._stall_timeout_s
+                            )
                         self._request_dispatcher.process_finished_requests(
                             finished_requests, self.policy_version
                         )
@@ -459,6 +501,7 @@ class EngineLoop:
                     f"{len(pending_engine_requests)} pending engine requests but no outstanding "
                     "generation"
                 )
+            self._rank0_stall_deadline_s = None
             messages = [await self._queue.get()]
 
         # Take everything currently in the queue if there is any, so they all can be part of this decision.

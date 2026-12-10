@@ -332,13 +332,6 @@ class CheckpointManager(BaseCheckpointManager):
 
         # Post-Processing
         if to_hf and fqn_to_index_mapping:
-            # Each rank's to_hf output holds only its own PP stage and experts;
-            # the save's global metadata lists the tensors of every rank.
-            assert self.sd_adapter is not None and isinstance(ret, Metadata)
-            fqn_to_index_mapping = self.sd_adapter.fqn_to_index_mapping_for_save(
-                ret.state_dict_metadata
-            )
-            assert fqn_to_index_mapping is not None
             consolidate_safetensors_files_on_every_rank(
                 input_dir=os.path.join(checkpoint_id, "sharded"),
                 output_dir=checkpoint_id,
