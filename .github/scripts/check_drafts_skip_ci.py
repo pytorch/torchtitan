@@ -125,9 +125,9 @@ def find_errors(repo_root: Path) -> list[str]:
 
     # A labeler rule is a list of globs, or a map with `globs` and an optional `draft`.
     # pytorch-bot adds a rule's label to draft PRs unless the rule has `draft: false`.
-    # TODO: pytorch-bot also adds `ciflow/rocm` to any PR with "rocm" in its title, drafts
-    # included. That rule is in the bot's code (pytorch/test-infra, autoLabelBot.ts), so this
-    # check can't see it. The fix is a draft check there.
+    # Not covered: pytorch-bot also adds `ciflow/rocm` to any PR with "rocm" in its title,
+    # drafts included. That rule is in the bot's code (pytorch/test-infra, autoLabelBot.ts),
+    # not in labeler.yml.
     labeler_rules = yaml.safe_load((repo_root / ".github" / "labeler.yml").read_text())
     for label, rule in labeler_rules.items():
         skips_drafts = isinstance(rule, dict) and rule.get("draft") is False
