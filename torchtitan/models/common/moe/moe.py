@@ -769,7 +769,10 @@ def _routed_experts_stream(device: torch.device) -> torch.Stream:
 def _record_stream(tensor: torch.Tensor, stream: torch.Stream) -> None:
     """Keep the allocator from reusing ``tensor``'s memory while ``stream`` may
     still use it. A remat replay placeholder has no memory to protect."""
+    # In recompute, a saved region's output is a storage-less placeholder,
+    # and remat raises if anything touches its data.
     if not remat.is_placeholder(tensor):
+        # spmd_types has no rule for record_stream and raises under typechecking.
         with spmd.no_typecheck():
             tensor.record_stream(stream)
 
