@@ -17,73 +17,175 @@ assert _spec is not None and _spec.loader is not None
 check_drafts_skip_ci = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(check_drafts_skip_ci)
 
-_READY_TYPES = "types: [opened, synchronize, reopened, ready_for_review]"
-_GATED_JOB = "gated: {if: '${{ !github.event.pull_request.draft }}', runs-on: x}"
-# The form set-matrix.yaml uses: it skips drafts on pull_request, not on pull_request_target.
-_SET_MATRIX_JOB = (
-    "set: {if: \"github.event_name != 'pull_request' "
-    '|| github.event.pull_request.draft == false", runs-on: x}'
-)
-_DRAFT_SAFE_LABELER = "'ciflow/a': {globs: ['a/**'], draft: false}"
+_LABELER = """
+"ciflow/a":
+  globs: [a/**]
+  draft: false
+"""
+
+# Its `if:` is set-matrix.yaml's: it skips drafts on pull_request, not on pull_request_target.
+_CALLED_WORKFLOW = """
+on: workflow_call
+jobs:
+  set:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: x
+"""
+
+_PASSES = """
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 0 * * *'
+jobs:
+  gated:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: x
+  behind_gated:
+    needs: gated
+    runs-on: x
+  calls_gated:
+    uses: ./.github/workflows/called.yaml
+  behind_called:
+    needs: [calls_gated]
+    runs-on: x
+"""
+
+_PASSES_CLOSED_ONLY = """
+on:
+  pull_request:
+    types: [closed]
+jobs:
+  gated:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: x
+"""
+
+_JOB_HAS_NO_DRAFT_CHECK = """
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+jobs:
+  build:
+    runs-on: x
+"""
+
+_STATUS_FUNCTION_BEHIND_GATED_JOB = """
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+jobs:
+  gated:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: x
+  report:
+    needs: gated
+    if: ${{ Always() }}
+    runs-on: x
+"""
+
+_PULL_REQUEST_TARGET_CALLS_SET_MATRIX = """
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+jobs:
+  calls_gated:
+    uses: ./.github/workflows/called.yaml
+"""
+
+_NO_READY_FOR_REVIEW = """
+on: [pull_request]
+jobs:
+  gated:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: x
+"""
+
+_BARE_PUSH = """
+on: push
+jobs:
+  build:
+    runs-on: x
+"""
+
+_CATCH_ALL_PUSH = """
+on:
+  push:
+    branches: ['**']
+jobs:
+  build:
+    runs-on: x
+"""
+
+_UNKNOWN_EVENT = """
+on:
+  pull_request_review:
+    types: [submitted]
+jobs:
+  build:
+    runs-on: x
+"""
+
+_NO_PR_EVENT = """
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: x
+"""
 
 
 @pytest.mark.parametrize(
     "workflow, labeler, expected_error",
     [
-        # Passes: a gated job, a job behind it, a called workflow, a main-only push, a closed-only PR trigger.
-        (
-            f"on: {{pull_request: {{{_READY_TYPES}}}, push: {{branches: [main]}}, schedule: [{{cron: x}}]}}\n"
-            f"jobs: {{{_GATED_JOB}, after: {{needs: gated, runs-on: x}}, "
-            "call: {uses: ./.github/workflows/called.yaml}, after_call: {needs: [call], runs-on: x}}",
-            _DRAFT_SAFE_LABELER,
-            None,
-        ),
-        (
-            f"on: {{pull_request: {{types: [closed]}}}}\njobs: {{{_GATED_JOB}}}",
-            _DRAFT_SAFE_LABELER,
-            None,
-        ),
-        # Fails: each rule on its own.
-        (
-            f"on: {{pull_request: {{{_READY_TYPES}}}}}\njobs: {{build: {{runs-on: x}}}}",
-            _DRAFT_SAFE_LABELER,
+        pytest.param(_PASSES, _LABELER, None, id="passes"),
+        pytest.param(_PASSES_CLOSED_ONLY, _LABELER, None, id="passes_closed_only"),
+        pytest.param(
+            _JOB_HAS_NO_DRAFT_CHECK,
+            _LABELER,
             "job `build` can run on a draft",
+            id="job_has_no_draft_check",
         ),
-        (
-            f"on: {{pull_request: {{{_READY_TYPES}}}}}\n"
-            f"jobs: {{{_GATED_JOB}, report: {{needs: gated, if: '${{{{ Always() }}}}', runs-on: x}}}}",
-            _DRAFT_SAFE_LABELER,
+        pytest.param(
+            _STATUS_FUNCTION_BEHIND_GATED_JOB,
+            _LABELER,
             "job `report` can run on a draft",
+            id="status_function_behind_gated_job",
         ),
-        (
-            f"on: {{pull_request_target: {{{_READY_TYPES}}}}}\njobs: {{{_SET_MATRIX_JOB}}}",
-            _DRAFT_SAFE_LABELER,
-            "job `set` can run on a draft PR's `pull_request_target`",
+        pytest.param(
+            _PULL_REQUEST_TARGET_CALLS_SET_MATRIX,
+            _LABELER,
+            "job `calls_gated` can run on a draft PR's `pull_request_target`",
+            id="pull_request_target_calls_set_matrix",
         ),
-        (
-            f"on: [pull_request]\njobs: {{{_GATED_JOB}}}",
-            _DRAFT_SAFE_LABELER,
+        pytest.param(
+            _NO_READY_FOR_REVIEW,
+            _LABELER,
             "has no `ready_for_review`",
+            id="no_ready_for_review",
         ),
-        (
-            "on: push\njobs: {build: {runs-on: x}}",
-            _DRAFT_SAFE_LABELER,
+        pytest.param(
+            _BARE_PUSH, _LABELER, "`push` runs on every branch", id="bare_push"
+        ),
+        pytest.param(
+            _CATCH_ALL_PUSH,
+            _LABELER,
             "`push` runs on every branch",
+            id="catch_all_push",
         ),
-        (
-            "on: {push: {branches: ['**']}}\njobs: {build: {runs-on: x}}",
-            _DRAFT_SAFE_LABELER,
-            "`push` runs on every branch",
-        ),
-        (
-            "on: {pull_request_review: {types: [submitted]}}\njobs: {build: {runs-on: x}}",
-            _DRAFT_SAFE_LABELER,
+        pytest.param(
+            _UNKNOWN_EVENT,
+            _LABELER,
             "`pull_request_review` is not a known event",
+            id="unknown_event",
         ),
-        (
-            "on: workflow_dispatch\njobs: {build: {runs-on: x}}",
-            "'ciflow/a': ['a/**']",
+        pytest.param(
+            _NO_PR_EVENT,
+            '"ciflow/a": [a/**]',
             "`ciflow/a` has no `draft: false`",
+            id="label_rule_has_no_draft_false",
         ),
     ],
 )
@@ -91,9 +193,7 @@ def test_find_errors(tmp_path, workflow, labeler, expected_error):
     workflows_dir = tmp_path / ".github" / "workflows"
     workflows_dir.mkdir(parents=True)
     (workflows_dir / "new.yaml").write_text(workflow)
-    (workflows_dir / "called.yaml").write_text(
-        f"on: workflow_call\njobs: {{{_SET_MATRIX_JOB}}}"
-    )
+    (workflows_dir / "called.yaml").write_text(_CALLED_WORKFLOW)
     (tmp_path / ".github" / "labeler.yml").write_text(labeler)
 
     errors = check_drafts_skip_ci.find_errors(repo_root=tmp_path)

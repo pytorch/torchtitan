@@ -8,7 +8,8 @@
 """Fail if a workflow or a pytorch-bot label rule can start CI on a draft PR.
 
     workflow trigger                     passes when
-    pull_request, pull_request_target    every job skips drafts, and `types` has `ready_for_review`
+    pull_request, pull_request_target    every job skips drafts. If `types` has opened, synchronize,
+                                         reopened or labeled, it also has `ready_for_review`
     push                                 `branches` or `tags` is set, and no branch is `*` or `**`
     an event in NON_PR_EVENTS            always
     any other event                      never: add the event there, or the file to RUNS_ON_DRAFTS
@@ -41,7 +42,8 @@ NON_PR_EVENTS = {
     "workflow_dispatch",
 }
 
-# Compared with spaces removed. set-matrix.yaml writes the second form after
+# Compared with the `if:` lowercased and its spaces removed, so keep these lowercase and
+# unspaced. set-matrix.yaml writes the second form after
 # `github.event_name != 'pull_request' ||`, which lets a pull_request_target event through.
 DRAFT_CHECKS = {
     "pull_request": (
