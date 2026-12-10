@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,7 +19,6 @@ from monarch.actor import ProcMesh
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.observability import structured_logger as sl
-from torchtitan.rl.actors.monarch.generator import GeneratorActor
 from torchtitan.rl.actors.monarch.provisioning import (
     compute_generator_world_size,
     compute_trainer_world_size,
@@ -57,6 +57,7 @@ class MonarchActorSystem(ActorSystem):
     launcher passes in (e.g. ``MonarchControllerWithLauncher`` in
     ``launcher/base.py``, with the hosts of a submitted job). The router, the
     training batch builder and the rollout worker pool get CPU procs on this host.
+    Each generator's mesh is spawned and stopped by its own owner actor on this process.
 
     Example: a ``Controller`` subclass that allocated its hosts as
     ``self.host_meshes``::
@@ -78,7 +79,7 @@ class MonarchActorSystem(ActorSystem):
         self.config = config
         self._host_meshes = host_meshes
         self._trainer_mesh: ProcMesh | None = None
-        self._generator_meshes: list[ProcMesh] = []
+        self._generator_owners: list[Any] = []
         self._router_mesh: ProcMesh | None = None
         self._training_batch_builder_mesh: ProcMesh | None = None
         self._rollout_worker_mesh: ProcMesh | None = None
@@ -92,7 +93,7 @@ class MonarchActorSystem(ActorSystem):
         generator_parallelism: InferenceParallelismConfig,
         num_generators: int,
     ) -> None:
-        self._trainer_mesh, self._generator_meshes = spawn_proc_mesh(
+        self._trainer_mesh, self._generator_owners = spawn_proc_mesh(
             compute_trainer_world_size(trainer_parallelism),
             compute_generator_world_size(generator_parallelism),
             host_meshes=self._host_meshes,
@@ -108,8 +109,6 @@ class MonarchActorSystem(ActorSystem):
         self._training_batch_builder_mesh = spawn_cpu_procs(1)
 
         await setup_torch_elastic_env(self._trainer_mesh)
-        for generator_mesh in self._generator_meshes:
-            await setup_torch_elastic_env(generator_mesh)
 
     async def spawn_trainer(
         self, config: Trainer.Config, *, dp_degree: int, **kwargs: Any
@@ -153,17 +152,17 @@ class MonarchActorSystem(ActorSystem):
         **generator_kwargs: Any,
     ) -> Any:
         assert self._router_mesh is not None, "provision before spawning"
-        actor_names = generator_role_names(len(self._generator_meshes))
-        for actor_name, generator_mesh in zip(actor_names, self._generator_meshes):
-            generator = generator_mesh.spawn(
-                actor_name, GeneratorActor, generator_config, **generator_kwargs
-            )
-            self._generators.append(
-                ServiceHandle(
-                    all_ranks=generator,
-                    rank0=generator.flatten("rank").slice(rank=0),
+        actor_names = generator_role_names(len(self._generator_owners))
+        self._generators = list(
+            await asyncio.gather(
+                *(
+                    owner.spawn_generator.call_one(
+                        actor_name, config=generator_config, **generator_kwargs
+                    )
+                    for actor_name, owner in zip(actor_names, self._generator_owners)
                 )
             )
+        )
         return self._router_mesh.spawn(
             "generator_router",
             InterGeneratorRouterActor,
@@ -257,24 +256,34 @@ class MonarchActorSystem(ActorSystem):
         )
 
     async def stop(self) -> None:
-        meshes = [
-            mesh
-            for mesh in (
-                self._router_mesh,
-                self._training_batch_builder_mesh,
-                self._trainer_mesh,
-                *self._generator_meshes,
+        stops = {
+            name: mesh.stop()
+            for name, mesh in (
+                ("the router", self._router_mesh),
+                ("the training batch builder", self._training_batch_builder_mesh),
+                ("the trainer", self._trainer_mesh),
             )
             if mesh is not None
-        ]
+        }
+        stops |= {
+            f"generator {index}": owner.stop_procs.call_one()
+            for index, owner in enumerate(self._generator_owners)
+        }
         self._router_mesh, self._training_batch_builder_mesh = None, None
-        self._trainer_mesh, self._generator_meshes = None, []
+        self._trainer_mesh = None
         self._trainer, self._generators = None, []
-        for i, mesh in enumerate(meshes):
+
+        async def stop_and_log(name: str, stop: Awaitable[None]) -> None:
             try:
-                await mesh.stop()
+                await stop
             except Exception:
-                logger.exception("mesh.stop[%d] failed", i)
+                logger.exception("Stopping %s failed", name)
+
+        # At once, and safe to repeat: the meshes are cleared above and each owner stops its procs once.
+        await asyncio.gather(
+            *(stop_and_log(name, stop) for name, stop in stops.items()),
+            return_exceptions=True,
+        )
 
     def shutdown(self) -> None:
         shutdown()
