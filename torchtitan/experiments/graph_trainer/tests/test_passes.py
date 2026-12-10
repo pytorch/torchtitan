@@ -33,6 +33,7 @@ from torchtitan.config import PrecisionConfig, TrainingConfig
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.experiments.graph_trainer.common_utils import (
     _EP_TOKEN_COUNT_EXCHANGE,
     _EP_TOKEN_COUNT_SYNC,
@@ -44,6 +45,7 @@ from torchtitan.experiments.graph_trainer.common_utils import (
     apply_simple_fsdp,
     get_default_transformer_block_buckets,
     get_simple_fsdp_mesh,
+    RECOMPUTE_REGION,
 )
 from torchtitan.experiments.graph_trainer.configs import (
     EpOverlapConfig,
@@ -124,6 +126,7 @@ from torchtitan.experiments.graph_trainer.subgraph_regions import (
     SUBGRAPH_REGION,
     SUBGRAPH_REGION_ROLE,
 )
+from torchtitan.experiments.graph_trainer.tests import _effectful_ops  # noqa: F401
 from torchtitan.experiments.graph_trainer.tests.test_cpu_offload import (  # noqa: F401
     TestCpuOffloadPass,
 )
@@ -139,19 +142,10 @@ from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE
 
 
-@torch.library.custom_op(
-    "torchtitan_graph_trainer_test::ordered_identity", mutates_args=()
-)
-def _ordered_identity(x: torch.Tensor) -> torch.Tensor:
-    return x.clone()
-
-
-@_ordered_identity.register_fake
-def _ordered_identity_fake(x: torch.Tensor) -> torch.Tensor:
-    return torch.empty_like(x)
-
-
-_ordered_identity.register_effect(torch.library.EffectType.ORDERED)
+def _graph_trainer_parallelism(**fields) -> SimpleNamespace:
+    """A parallelism stand-in for GraphTrainer's default (SimpleFSDP) backend."""
+    fields.setdefault("storage_sharding", FullyShardConfig())
+    return SimpleNamespace(**fields)
 
 
 class TestDefaultTransformerBlockBuckets(TestCase):
@@ -170,7 +164,7 @@ class TestDefaultTransformerBlockBuckets(TestCase):
                     layers=[SimpleNamespace(feed_forward=None) for _ in range(2)],
                     mtp_layers=[object()],
                 ),
-                parallelism=SimpleNamespace(),
+                parallelism=_graph_trainer_parallelism(),
                 training=SimpleNamespace(disable_accelerator_graphs=False),
             )
 
@@ -206,10 +200,10 @@ class TestDefaultTransformerBlockBuckets(TestCase):
             ),
             loss=None,
             model=SimpleNamespace(layers=[SimpleNamespace(feed_forward=None)]),
-            parallelism=SimpleNamespace(
+            parallelism=_graph_trainer_parallelism(
                 data_parallel_replicate_degree=2,
                 data_parallel_shard_degree=2,
-                storage_sharding=SimpleNamespace(reshard_after_forward="always"),
+                storage_sharding=FullyShardConfig(reshard_after_forward="always"),
                 pipeline_parallel_degree=1,
             ),
             training=TrainingConfig(disable_accelerator_graphs=True),
@@ -281,7 +275,7 @@ class TestDefaultTransformerBlockBuckets(TestCase):
                 model=SimpleNamespace(
                     layers=[SimpleNamespace(feed_forward=None) for _ in range(2)]
                 ),
-                parallelism=SimpleNamespace(),
+                parallelism=_graph_trainer_parallelism(),
                 training=SimpleNamespace(
                     disable_accelerator_graphs=disable_accelerator_graphs
                 ),
@@ -2780,8 +2774,8 @@ class TestApplySACPass(TestCase):
                     view,
                 ) = self._fsdp_unshard_test_graph()
                 config = SimpleNamespace(
-                    parallelism=SimpleNamespace(
-                        storage_sharding=SimpleNamespace(
+                    parallelism=_graph_trainer_parallelism(
+                        storage_sharding=FullyShardConfig(
                             reshard_after_forward=reshard_after_forward
                         ),
                         pipeline_parallel_degree=pp_degree,
@@ -3062,12 +3056,13 @@ class TestFullMemoryPolicy(TestCase):
             layer_fqns=["layers.3.feed_forward.router.gate"],
         )
         config = SimpleNamespace(
+            parallelism=ParallelismConfig(),
             compile=GraphTrainerCompileConfig(
                 memory_policy="full",
                 full_recompute_save_ops=(
                     "layers.*.feed_forward.router.gate :: aten.mm.default"
                 ),
-            )
+            ),
         )
 
         tag_with_memory_policy_pass(gm, config=config)
@@ -3146,7 +3141,8 @@ class TestMinCutMemoryPolicy(TestCase):
     @staticmethod
     def _config():
         return SimpleNamespace(
-            compile=GraphTrainerCompileConfig(memory_policy="min_cut")
+            compile=GraphTrainerCompileConfig(memory_policy="min_cut"),
+            parallelism=ParallelismConfig(),
         )
 
     @staticmethod
@@ -4084,9 +4080,9 @@ class TestChunkPasses(TestCase):
         )
         config = SimpleNamespace(
             model=SimpleNamespace(layers=[SimpleNamespace(feed_forward=None)]),
-            parallelism=SimpleNamespace(
+            parallelism=_graph_trainer_parallelism(
                 expert_parallel_degree=1,
-                storage_sharding=SimpleNamespace(reshard_after_forward="default"),
+                storage_sharding=FullyShardConfig(reshard_after_forward="default"),
                 pipeline_parallel_degree=1,
             ),
             training=SimpleNamespace(disable_accelerator_graphs=False),
@@ -6388,6 +6384,61 @@ class TestSelectiveActivationRematPass(TestCase):
         self.assertIn(a_name, node_names)
         for inp in bwd_loss.all_input_nodes:
             self.assertEqual(inp.name, a_name)
+
+    def test_loss_region_with_a_recompute_region_excluded_from_remat(self):
+        # Two disjoint backward regions, each consuming a must_recompute forward
+        # node: one is a chunked-loss region (module_fqn 'loss') and one is a
+        # model-layer AC region (module_fqn 'layers.0.*'). Only the model-layer
+        # region drives remat; the loss region is left untouched (no error).
+        graph = torch.fx.Graph()
+        inp1 = graph.placeholder("inp1")
+        inp2 = graph.placeholder("inp2")
+        a = graph.call_function(torch.ops.aten.clone.default, args=(inp1,))
+        b = graph.call_function(torch.ops.aten.clone.default, args=(inp2,))
+        # A recompute region: FlexShard replays unshards in backward under their
+        # layer's fqn, so the model backward starts at its first layers.* node even
+        # though loss gradient nodes follow it.
+        region = graph.call_function(torch.ops.aten.clone.default, args=(inp1,))
+        region.meta[RECOMPUTE_REGION] = 0
+        # The early loss backward also consumes the layer's forward value.
+        bwd_loss = graph.call_function(torch.ops.aten.add.Tensor, args=(a, b))
+        sep = graph.call_function(torch.ops.aten.neg.default, args=(inp1,))
+        bwd_layer = graph.call_function(torch.ops.aten.mul.Tensor, args=(b, b))
+        grad_add = graph.call_function(
+            torch.ops.aten.add.Tensor, args=(bwd_loss, bwd_layer)
+        )
+        graph.output((bwd_loss, sep, bwd_layer, grad_add))
+        for node in (a, b):
+            node.meta["recompute"] = CheckpointPolicy.MUST_RECOMPUTE
+        bwd_loss.meta["autograd_backward"] = True
+        bwd_loss.meta["custom"] = {"module_fqn": "loss"}
+        bwd_layer.meta["autograd_backward"] = True
+        bwd_layer.meta["custom"] = {"module_fqn": "layers.0.attention"}
+        grad_add.meta["autograd_backward"] = True
+        grad_add.meta["custom"] = {"module_fqn": "loss"}
+        a_name, b_name = a.name, b.name
+
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+        inputs = (torch.randn(4), torch.randn(4))
+        expected = gm(*inputs)
+        result = selective_activation_remat_pass(gm)
+        result.graph.lint()
+        self.assertEqual(result(*inputs), expected, atol=0, rtol=0)
+
+        nodes = list(result.graph.nodes)
+        node_names = [n.name for n in nodes]
+        dups = {n.name for n in nodes if n.name.endswith("_recomputed")}
+        # Only the model-layer region's input is rematerialized.
+        self.assertEqual(dups, {b_name + "_recomputed"})
+        for inp in bwd_layer.all_input_nodes:
+            self.assertEqual(inp.name, b_name + "_recomputed")
+        self.assertIn(b_name, node_names)
+        # The loss region is untouched: its recompute input stays and is still
+        # read directly (not remat'd, not erased).
+        self.assertIn(a_name, node_names)
+        self.assertEqual(
+            [inp.name for inp in bwd_loss.all_input_nodes], [a_name, b_name]
+        )
 
     def test_multiple_model_layer_regions_recompute_errors(self):
         # Two disjoint *model-layer* backward regions that both need remat is

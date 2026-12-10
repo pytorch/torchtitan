@@ -9,11 +9,17 @@ import pickle
 import tempfile
 import unittest
 from dataclasses import dataclass, field
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
 
+from torchtitan.distributed import ParallelismContext
+from torchtitan.distributed.storage_sharding import (
+    FullyShardConfig,
+    StorageShardingConfig,
+)
 from torchtitan.experiments.graph_trainer.configs import EpOverlapConfig
 from torchtitan.experiments.graph_trainer.storage import DiskStorageAdapter
 
@@ -95,6 +101,7 @@ class _StubParallelismContext:
     tp: int = 2
     pp: int = 2
     ep: int = 1
+    storage_sharding: StorageShardingConfig = field(default_factory=FullyShardConfig)
 
 
 def _make_stub_model(params=None, buffers=None):
@@ -305,6 +312,93 @@ class TestConfigFingerprint(unittest.TestCase):
         fp_a = compute_config_fingerprint(model_a, cfg, dims)
         fp_b = compute_config_fingerprint(model_b, cfg, dims)
         self.assertNotEqual(fp_a, fp_b)
+
+    def test_placement_fn_callback_does_not_enter_fingerprint(self):
+        from torchtitan.experiments.graph_trainer.precompile import (
+            compute_config_fingerprint,
+        )
+
+        try:
+            from torchtitan.experiments.graph_trainer.flex_shard import (
+                GraphTrainerFlexShardConfig,
+            )
+        except ImportError:
+            self.skipTest("needs flex_shard")
+
+        def fingerprint(backend):
+            context = ParallelismContext(
+                dp_shard=2,
+                dp_replicate=1,
+                cp=1,
+                tp=1,
+                pp=1,
+                ep=1,
+                world_size=2,
+                enable_sequence_parallel=False,
+                storage_sharding=backend,
+            )
+            return compute_config_fingerprint(
+                _make_stub_model(), _StubCompileConfig(), context
+            )
+
+        def placement_fn(*_):
+            return {}
+
+        self.assertEqual(
+            fingerprint(GraphTrainerFlexShardConfig(placement_fn=placement_fn)),
+            fingerprint(
+                GraphTrainerFlexShardConfig(placement_fn=partial(placement_fn))
+            ),
+        )
+
+    def test_flex_shard_placements_enter_the_fingerprint(self):
+        try:
+            from flex_shard.custom_placements import BlockShard, Shard
+
+            from torchtitan.experiments.graph_trainer.flex_shard import (
+                GraphTrainerFlexShardConfig,
+            )
+        except ImportError:
+            self.skipTest("needs flex_shard")
+        from torchtitan.experiments.graph_trainer.precompile import (
+            compute_config_fingerprint,
+        )
+
+        class Opaque:  # Its default repr holds an address.
+            pass
+
+        model = _make_stub_model(params=[("w", torch.zeros(4, 4))], buffers=[])
+        context = _StubParallelismContext(
+            storage_sharding=GraphTrainerFlexShardConfig()
+        )
+
+        def fingerprint(placement):
+            with patch(
+                "torchtitan.experiments.graph_trainer.flex_shard.get_placements",
+                return_value=(placement,),
+            ):
+                return compute_config_fingerprint(model, _StubCompileConfig(), context)
+
+        # Both split the 4 rows over 2 ranks as 2 + 2, so local shapes are equal.
+        self.assertNotEqual(
+            fingerprint(Shard(0)), fingerprint(BlockShard(blocks_per_rank=(1, 1)))
+        )
+        self.assertEqual(fingerprint(Shard(0)), fingerprint(Shard(0)))
+        self.assertEqual(fingerprint(Opaque()), fingerprint(Opaque()))
+        simple_context = _StubParallelismContext()
+        expected = compute_config_fingerprint(
+            model, _StubCompileConfig(), simple_context
+        )
+        with patch(
+            "torchtitan.experiments.graph_trainer.flex_shard.get_placements",
+            side_effect=AssertionError(
+                "SimpleFSDP must not query FlexShard placements"
+            ),
+        ):
+            self.assertEqual(
+                expected,
+                compute_config_fingerprint(model, _StubCompileConfig(), simple_context),
+            )
 
     def test_parallelism_sensitivity(self):
         from torchtitan.experiments.graph_trainer.precompile import (

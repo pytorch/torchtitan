@@ -30,7 +30,7 @@ from torchtitan.experiments.graph_trainer.dynamic_shapes import (
 )
 
 # Bump when tracing semantics invalidate previously precompiled FX graphs.
-FX_TRACE_CONTRACT_VERSION = 5
+FX_TRACE_CONTRACT_VERSION = 6
 
 # Tensors and make_fx-safe primitives are allowed as pytree leaves in args.
 # Everything else (callables, custom objects) should be registered as pytree
