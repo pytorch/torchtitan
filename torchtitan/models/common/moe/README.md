@@ -138,9 +138,10 @@ backward on its forward's stream, so this also holds in backward. The host
 still launches the router, the routed experts and the shared experts in that
 order, so loss and gradients are bitwise identical with and without the option.
 
-The option is not supported under `torch.compile`. Both branches' activations
-can be live at once, and the two streams keep separate allocator caches, so
-reserved memory can grow.
+`local_compile` regions inside the experts work as usual; tracing the whole MoE
+(GraphTrainer) is not supported and raises. Both branches' activations can be
+live at once, and the two streams keep separate allocator caches, so reserved
+memory can grow.
 
 Enable it per MoE in a recipe:
 

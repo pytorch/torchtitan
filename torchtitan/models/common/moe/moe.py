@@ -811,8 +811,10 @@ class MoE(FeedForward):
         shared_experts: DenseFeedForward.Config | None = None
         overlap_shared_experts: bool = False
         """Run the routed experts on a higher-priority stream so the shared
-        experts overlap them. Not supported under torch.compile. The two
-        branches' activations can be live at once, so peak memory can grow."""
+        experts overlap them. ``local_compile`` regions inside the experts
+        are fine; tracing the whole MoE (e.g. GraphTrainer) is not supported.
+        The two branches' activations can be live at once, and the extra
+        stream has its own allocator cache, so peak memory can grow."""
 
         def __post_init__(self) -> None:
             if self.overlap_shared_experts and self.shared_experts is None:
@@ -933,7 +935,9 @@ class MoE(FeedForward):
         if not self.overlap_shared_experts:
             return routed_fn(routed_x_TD)
         if torch.compiler.is_compiling() or torch.compiler._is_non_strict_tracing():
-            raise RuntimeError("overlap_shared_experts requires eager execution")
+            raise RuntimeError(
+                "overlap_shared_experts does not support tracing the whole MoE"
+            )
         routed_stream = _routed_experts_stream(routed_x_TD.device)
         routed_stream.wait_stream(torch.accelerator.current_stream(routed_x_TD.device))
         for tensor in (routed_x_TD, *routed_inputs):
