@@ -75,7 +75,6 @@ ReduceGradPlacement = Literal["last_microbatch", "schedule", "every_microbatch"]
 class GraphExecutionPlan:
     """Resolved FSDP placement, gradient accumulation, and action variants.
 
-    ``reduce_grad`` is ``None`` without FSDP.
     In case of PP and no FSDP parameters preparation (e.g. cast, quantization) are
     also extracted into unshard to do it only once.
 
@@ -93,8 +92,8 @@ class GraphExecutionPlan:
 
     pp_enabled: bool
     num_microbatches: int
-    unshard: UnshardPlacement | None
-    reduce_grad: ReduceGradPlacement | None
+    unshard: UnshardPlacement
+    reduce_grad: ReduceGradPlacement
     fuse_wgrad_accumulation: bool
 
     @property
