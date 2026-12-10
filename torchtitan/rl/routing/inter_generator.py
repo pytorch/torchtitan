@@ -242,9 +242,10 @@ class InterGeneratorRouter(Configurable):
         return h.rank0_actor
 
     def release_reservation(self, request_id: str) -> None:
-        """Free the load unit ``reserve`` placed for ``request_id``. Routing
-        bookkeeping only; unlike ``release_session``, it doesn't call a generator."""
-        self._reservations.pop(request_id).reserved_load -= 1
+        """Free the load unit ``reserve`` placed for ``request_id``, if any, so a repeat call changes nothing.
+        Routing bookkeeping only; unlike ``release_session``, it doesn't call a generator."""
+        if (h := self._reservations.pop(request_id, None)) is not None:
+            h.reserved_load -= 1
 
     def generator_health(self) -> list[GeneratorHealth]:
         """Return every generator's health in index order, from a scan, since there are few generators."""

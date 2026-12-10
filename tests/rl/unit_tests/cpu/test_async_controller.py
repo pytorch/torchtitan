@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 import torch
 from torchtitan.observability import structured_logger as sl
+from torchtitan.rl.actors.system import ServiceHandle
 from torchtitan.rl.controller import controller as controller_module
 from torchtitan.rl.controller.controller import Controller, ValidationConfig
 from torchtitan.rl.controller.metrics import (
@@ -34,13 +35,14 @@ from torchtitan.rl.generator.types import RequestSampling
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import RolloutGroup
 from torchtitan.rl.rollout.types import (
+    GenerateFn,
     Prompt,
     Rollout,
     RolloutStatus,
     RolloutTurn,
     RolloutTurnID,
 )
-from torchtitan.rl.routing.inter_generator import GeneratorHealth
+from torchtitan.rl.routing.inter_generator import GeneratorHealth, InterGeneratorRouter
 
 from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
 from torchtitan.rl.trainer.training_sample_builder import (
@@ -1221,6 +1223,54 @@ def test_generate_fn_forwards_the_session_and_releases_on_failure() -> None:
         sampling_config=sampling,
     )
     release.assert_called_once_with("r0")
+
+
+def _generate_fn(*, reserve, release) -> GenerateFn:
+    """The controller's `GenerateFn` over stand-in router calls."""
+    controller = object.__new__(Controller)
+    controller.generator_router = SimpleNamespace(
+        reserve=SimpleNamespace(call_one=reserve),
+        release_reservation=SimpleNamespace(broadcast=release),
+    )
+    return controller._make_generate_fn()
+
+
+def test_a_turn_cancelled_while_its_reserve_is_in_flight_still_releases() -> None:
+    """The router commits the reservation before the turn sees the reply, and the turn's release frees it."""
+    router = InterGeneratorRouter(
+        InterGeneratorRouter.Config(),
+        generators=[ServiceHandle(all_ranks=None, rank0=None) for _ in range(2)],
+    )
+    reserving = asyncio.Event()
+
+    async def reserve(request_id: str, *, routing_session_id: str | None) -> None:
+        router.reserve(request_id, routing_session_id=routing_session_id)
+        reserving.set()
+        # The reply never arrives.
+        await asyncio.Event().wait()
+
+    generate = _generate_fn(reserve=reserve, release=router.release_reservation)
+
+    async def run() -> None:
+        turn = asyncio.create_task(
+            generate(
+                Prompt(token_ids=[1, 2]),
+                request_id="r0",
+                group_id=0,
+                sampling_config=RequestSampling(
+                    stop_token_ids=[], num_topk_logprobs=0, seed=None
+                ),
+            )
+        )
+        await asyncio.wait_for(reserving.wait(), timeout=5)
+        turn.cancel()
+        await asyncio.wait({turn}, timeout=5)
+        assert turn.cancelled()
+
+    asyncio.run(run())
+
+    assert router._reservations == {}
+    assert [h.reserved_load for h in router._generators] == [0, 0]
 
 
 def test_validation_renames_turn_metrics_and_uses_fresh_group_ids() -> None:

@@ -23,6 +23,9 @@ from monarch.actor import (
 
 from torchtitan.rl.actors.monarch.actor import Actor
 from torchtitan.rl.actors.monarch.generator import GeneratorOwnerActor
+from torchtitan.rl.actors.monarch.router import InterGeneratorRouterActor
+from torchtitan.rl.actors.system import ServiceHandle
+from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 
 
 class _Callee(Actor):
@@ -122,5 +125,34 @@ def test_a_repeat_stop_waits_for_the_first_and_shares_its_error() -> None:
                 await asyncio.wait_for(owner.stop_procs.call_one(), timeout=5)
         finally:
             await asyncio.wait_for(owner.stop(), timeout=10)
+
+    asyncio.run(run())
+
+
+def test_a_release_sent_right_after_its_reserve_frees_the_reservation() -> None:
+    """Monarch starts one caller's router calls in the order sent, so no release runs before its reserve."""
+
+    async def run() -> None:
+        router = this_proc().spawn(
+            "router",
+            InterGeneratorRouterActor,
+            InterGeneratorRouter.Config(),
+            generators=[ServiceHandle(all_ranks=None, rank0="gen0")],
+        )
+        try:
+            for turn in range(20):
+                reserved = router.reserve.call_one(
+                    f"turn {turn}", routing_session_id=None
+                )
+                router.release_reservation.broadcast(f"turn {turn}")
+                assert await asyncio.wait_for(reserved, timeout=5) == "gen0"
+            # A reserve of an id the router still holds raises, so this fails if any release ran before its reserve.
+            for turn in range(20):
+                await asyncio.wait_for(
+                    router.reserve.call_one(f"turn {turn}", routing_session_id=None),
+                    timeout=5,
+                )
+        finally:
+            await asyncio.wait_for(router.stop(), timeout=10)
 
     asyncio.run(run())
