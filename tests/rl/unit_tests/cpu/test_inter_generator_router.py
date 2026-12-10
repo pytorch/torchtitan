@@ -673,6 +673,20 @@ def test_reserve_routes_around_failed_generators_and_raises_once_none_is_left():
         router.reserve("r", routing_session_id="s0")
 
 
+def test_a_repeated_or_unknown_release_changes_nothing():
+    """A turn's repeat release, and a release of an id the router never reserved, free nothing more."""
+    router = _router([_Actor("gen0"), _Actor("gen1")])
+    assert router.reserve("r0", routing_session_id=None).name == "gen0"
+    assert router.reserve("r1", routing_session_id=None).name == "gen1"
+
+    router.release_reservation("r0")
+    router.release_reservation("r0")
+    router.release_reservation("never reserved")
+
+    assert [h.reserved_load for h in router._generators] == [0, 1]
+    assert list(router._reservations) == ["r1"]
+
+
 def test_a_bug_in_building_a_call_raises_and_marks_nothing():
     actors = [_Actor("gen0"), _Actor("gen1")]
     # A misspelled endpoint name: the lookup fails before any call is awaited.

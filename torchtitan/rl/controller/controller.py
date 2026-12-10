@@ -797,13 +797,13 @@ class Controller(Configurable):
             routing_session_id: str | None = None,
             sampling_config: RequestSampling,
         ) -> Completion | None:
-            # TODO: a cancelled caller releases while the generator still runs its call,
-            #   and a caller that dies never releases. Moot today: nothing cancels a
-            #   generate call, and a dead rollout worker fails the run.
-            generator = await generator_router.reserve.call_one(
-                request_id, routing_session_id=routing_session_id
-            )
+            # TODO: abort the generator's call once generators can abort a request. A custom rollout worker can cancel
+            #   a turn, which then releases while its generator still runs the call. A caller that dies never
+            #   releases, which is moot while a dead rollout worker fails the run.
             try:
+                generator = await generator_router.reserve.call_one(
+                    request_id, routing_session_id=routing_session_id
+                )
                 return await generator.generate.call_one(
                     prompt,
                     request_id=request_id,
@@ -812,6 +812,7 @@ class Controller(Configurable):
                     sampling_config=sampling_config,
                 )
             finally:
+                # Also for a turn cancelled before the reserve's reply, since the router may hold that reservation.
                 generator_router.release_reservation.broadcast(request_id)
 
         return generate

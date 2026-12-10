@@ -34,6 +34,8 @@ class _InterGeneratorRouterActorEndpoints:
 
     @concurrent_endpoint
     async def reserve(self, request_id: str, *, routing_session_id: str | None) -> Any:
+        # The reservation commits before any await, and Monarch starts one sender's concurrent endpoint calls in the
+        # order sent (`concurrent_endpoint`'s docstring), so a release a turn sends after its reserve finds it.
         return super().reserve(request_id, routing_session_id=routing_session_id)
 
     @concurrent_endpoint
