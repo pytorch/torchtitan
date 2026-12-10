@@ -74,7 +74,13 @@ class KimiLatentMoE(MoE):
             **router_kwargs,
         )
 
-        def routed_fn(routed_input_TD: torch.Tensor) -> torch.Tensor:
+        with self._maybe_on_routed_stream(
+            routed_x_TD,
+            weights_TK,
+            expert_ids_TK,
+            routing_map_TE,
+            routed_padding_mask_T,
+        ) as routed_input_TD:
             routed_down_TD = self.routed_down(routed_input_TD)
             # The token dispatcher reads the routed_down projection output with bare ops.
             remat.recompute_needs_tensor(routed_down_TD)
@@ -91,14 +97,4 @@ class KimiLatentMoE(MoE):
             # The TP zero-fill and the shared-expert add read the routed_up projection
             # output with bare ops.
             remat.recompute_needs_tensor(out_TD)
-            return out_TD
-
-        out_TD = self._maybe_run_on_routed_stream(
-            routed_fn,
-            routed_x_TD,
-            weights_TK,
-            expert_ids_TK,
-            routing_map_TE,
-            routed_padding_mask_T,
-        )
         return self._add_shared_experts_and_reduce_across_tp(out_TD, x_TD)

@@ -6,7 +6,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cache
 from typing import cast, Protocol
@@ -894,30 +895,28 @@ class MoE(FeedForward):
             **router_kwargs,
         )
 
-        out_TD = self._maybe_run_on_routed_stream(
-            lambda routed_x_TD: self.routed_experts(
-                routed_x_TD,
-                topk_scores_TK,
-                topk_expert_ids_TK,
-                routing_map_TE,
-                padding_mask_T=routed_padding_mask_T,
-            ),
+        with self._maybe_on_routed_stream(
             routed_x_TD,
             topk_scores_TK,
             topk_expert_ids_TK,
             routing_map_TE,
             routed_padding_mask_T,
-        )
+        ) as routed_x_TD:
+            out_TD = self.routed_experts(
+                routed_x_TD,
+                topk_scores_TK,
+                topk_expert_ids_TK,
+                routing_map_TE,
+                padding_mask_T=routed_padding_mask_T,
+            )
         return self._add_shared_experts_and_reduce_across_tp(out_TD, x_TD)
 
-    def _maybe_run_on_routed_stream(
-        self,
-        routed_fn: Callable[[torch.Tensor], torch.Tensor],
-        routed_x_TD: torch.Tensor,
-        *routed_inputs: torch.Tensor | None,
-    ) -> torch.Tensor:
-        """Return ``routed_fn(routed_x_TD)``, run on the routed stream if
-        ``overlap_shared_experts`` is set.
+    @contextmanager
+    def _maybe_on_routed_stream(
+        self, routed_x_TD: torch.Tensor, *routed_inputs: torch.Tensor | None
+    ) -> Iterator[torch.Tensor]:
+        """Run the body on the routed stream if ``overlap_shared_experts`` is
+        set, and yield the routed branch's input to use in it.
 
         The routed stream first waits for the current stream. The current
         stream waits for the routed stream in
@@ -926,13 +925,13 @@ class MoE(FeedForward):
         routed stream too, so its priority also applies in backward.
 
         Args:
-            routed_fn: The routed branch, from its input to its output.
             routed_x_TD: The routed branch's input.
-            routed_inputs: Every other tensor ``routed_fn`` reads that was
-                produced on the current stream; they get ``record_stream``.
+            routed_inputs: Every other tensor the body reads that was produced
+                on the current stream; they get ``record_stream``.
         """
         if not self.overlap_shared_experts:
-            return routed_fn(routed_x_TD)
+            yield routed_x_TD
+            return
         if torch.compiler.is_compiling() or torch.compiler._is_non_strict_tracing():
             raise RuntimeError(
                 "overlap_shared_experts does not support tracing the whole MoE"
@@ -947,7 +946,7 @@ class MoE(FeedForward):
             # stream, after the routed weights' AccumulateGrad, so the event the
             # current stream waits on in backward also covers their gradient
             # accumulation.
-            return routed_fn(routed_x_TD.view_as(routed_x_TD))
+            yield routed_x_TD.view_as(routed_x_TD)
 
     def _add_shared_experts_and_reduce_across_tp(
         self, routed_out_TD: torch.Tensor, x_TD: torch.Tensor
