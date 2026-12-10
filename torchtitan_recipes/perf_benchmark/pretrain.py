@@ -7,7 +7,7 @@
 """Pretraining throughput benchmarks matched to published reference configurations.
 
 Each recipe copies the GPU count, model, batch shape and training settings of one
-published reference and lists what torchtitan cannot copy. Compare tokens/sec/GPU:
+published reference and lists what it does not copy. Compare tokens/sec/GPU:
 frameworks count FLOPs differently. Launch with:
 
     MODULE=torchtitan_recipes.perf_benchmark.pretrain \\
@@ -63,7 +63,6 @@ from torchtitan.models.common.moe import (
     TokenChoiceTopKRouter,
 )
 from torchtitan.models.common.mtp import MTPLossWrapper
-from torchtitan.models.qwen3_5.model import Qwen35Attention
 from torchtitan.trainer import Trainer
 
 from torchtitan_recipes.data import FixedLengthDocumentsConfig
@@ -219,65 +218,43 @@ _QWEN3_5_NO_WEIGHT_DECAY_PATTERN = r"(?:^|\.)(?:[^.]*norm\.weight|bias|A_log|dt_
 
 
 def _qwen3_5_397b_a17b_mxfp8_128gpu(
-    *, seq_len: int, context_parallel_degree: int
+    *, seq_len: int, context_parallel_degree: int, num_documents_per_microbatch: int
 ) -> Trainer.Config:
-    """Qwen3.5-397B-A17B on 128 GB300 as in Megatron-LM #8427: PP2/VPP2/EP64, MXFP8.
+    """Qwen3.5-397B-A17B on 128 GB300 with the model and batch of Megatron-LM #8427.
 
     Shared by the 4K and 64K recipes below; the 4K docstring lists the sources.
+    No pipeline parallelism: FSDP over all 128 ranks, EP64, MXFP8.
     """
     require_dist_moe()
     from torchtitan.config.transform.dist_moe import DistMoeTransform
     from torchtitan.models.common.dist_moe.runtime import DistMoeRuntime
 
     num_gpus = 128
-    pipeline_parallel_degree = 2
-    num_stages_per_rank = 2
     # 16,777,216 tokens per step: the batch of every DeepSeek-V4 row in #8427.
     num_tokens_per_train_step = 4096 * 4096
     lr = 3e-4
-    data_parallel_degree = num_gpus // (
-        pipeline_parallel_degree * context_parallel_degree
-    )
-    global_batch_size = num_tokens_per_train_step // seq_len
     parallelism = ParallelismConfig(
-        data_parallel_shard_degree=data_parallel_degree,
+        data_parallel_shard_degree=num_gpus // context_parallel_degree,
         context_parallel_degree=context_parallel_degree,
         context_parallel_load_balancer=(
             HeadTailCPLoadBalancer.Config() if context_parallel_degree > 1 else None
         ),
-        pipeline_parallel_degree=pipeline_parallel_degree,
-        pipeline_parallel_schedule="Interleaved1F1B",
-        num_pp_microbatches=global_batch_size // data_parallel_degree,
         expert_parallel_degree=64,
-        storage_sharding=FullyShardConfig(defer_gradient_reduction=True),
+        # Weights stay gathered and gradients stay unsharded across the step's
+        # microbatches, so each step all-gathers and reduce-scatters once. Both
+        # span the two NVLink domains, so they run over InfiniBand.
+        storage_sharding=FullyShardConfig(
+            reshard_after_forward="never", defer_gradient_reduction=True
+        ),
     )
     model = qwen3_5.build_model_config(
         "397B-A17B", seq_len=seq_len, attn_backend="varlen", parallelism=parallelism
-    )
-    # Megatron's default split: the same number of decoder layers in every
-    # virtual stage, with the embedding and the output layer not counted.
-    num_model_parts = pipeline_parallel_degree * num_stages_per_rank
-    num_layers_per_part = len(model.layers) // num_model_parts
-    assert num_layers_per_part * num_model_parts == len(model.layers)
-    model_parts = [
-        [f"layers.{i}" for i in range(start, start + num_layers_per_part)]
-        for start in range(0, len(model.layers), num_layers_per_part)
-    ]
-    model_parts[0].insert(0, "tok_embeddings")
-    model_parts[-1].extend(["norm", "lm_head"])
-    parallelism = replace(
-        parallelism, pipeline_parallel_module_fqns_per_model_part=model_parts
     )
     for _, router, parent, attr in list(model.traverse(TokenChoiceTopKRouter.Config)):
         assert parent is not None and isinstance(attr, str)
         setattr(
             parent, attr, convert_config_type(router, RoundRobinTokenChoiceTopKRouter)
         )
-    full_attention_layers = [
-        f"layers.{i}"
-        for i, layer in enumerate(model.layers)
-        if isinstance(layer.attention, Qwen35Attention.Config)
-    ]
     transforms: list[ModelConfigTransform] = [
         # Megatron's MXFP8 recipe covers every Transformer Engine linear layer:
         # attention and GDN projections, shared and routed experts. The router,
@@ -309,7 +286,7 @@ def _qwen3_5_397b_a17b_mxfp8_128gpu(
             dataset=ConcatThenSplitPackingConfig(
                 dataset=FixedLengthDocumentsConfig(dataset=DATASETS["c4"])
             ),
-            max_num_documents=1,
+            max_num_documents=num_documents_per_microbatch,
         ),
         loss=ChunkedLossWrapper.Config(
             loss_fn=CrossEntropyLoss.Config(
@@ -335,22 +312,15 @@ def _qwen3_5_397b_a17b_mxfp8_128gpu(
             dtype="float32", param_dtype="bfloat16", reduce_dtype="float32"
         ),
         training=TrainingConfig(
-            num_tokens_per_microbatch_per_dp_rank=seq_len,
+            num_tokens_per_microbatch_per_dp_rank=num_documents_per_microbatch
+            * seq_len,
             num_tokens_per_train_step=num_tokens_per_train_step,
             steps=50,
         ),
         parallelism=parallelism,
-        # Megatron's selective recompute of core_attn and gdn_norm_out. Bare ops
-        # such as GDN's gated output norm are recomputed under any policy.
-        activation_remat=ActivationRematConfig(
-            save_regions=["*"],
-            block_overrides=[
-                BlockRematOverride(
-                    blocks=full_attention_layers,
-                    recompute_regions=["attention.inner_attention*"],
-                )
-            ],
-        ),
+        # Both recipes fit without recompute (peak 210 and 214 GiB of 276.6 GiB
+        # in fake-PG runs); recomputing the attention cores costs about 8%.
+        activation_remat=None,
         # Round-robin routing balances experts exactly, so the default scratch
         # (balanced routing) holds every route.
         dist_moe_runtime=DistMoeRuntime.Config(),
@@ -360,7 +330,7 @@ def _qwen3_5_397b_a17b_mxfp8_128gpu(
 
 
 def qwen3_5_397b_a17b_mxfp8_4k_128gpu() -> Trainer.Config:
-    """Megatron-LM #8427 Qwen3.5-397B-A17B 4K on 128 GB300: 4096 x 4K tokens, PP2/VPP2/EP64, MXFP8.
+    """Megatron-LM #8427 Qwen3.5-397B-A17B 4K on 128 GB300: 4096 x 4K tokens, FSDP128/EP64, MXFP8.
 
     Reference: the "397B 4K" row of the Qwen3.5 table in Megatron-LM's MegaMoE
     roadmap (https://github.com/NVIDIA/Megatron-LM/issues/8427, 2026-12-09):
@@ -368,19 +338,18 @@ def qwen3_5_397b_a17b_mxfp8_4k_128gpu() -> Trainer.Config:
     the MOK megakernel (run 784644, MOK 05d7db7) 751.3 TFLOP/sec/GPU with 164.3
     GiB. With Megatron's FLOP formula (``num_floating_point_operations`` on the
     dev branch, no MTP) this model costs 101.38 GFLOP per 4K-context token, so
-    6,409 and 7,410 tokens/sec/GPU. The issue publishes no recipe file, so only
-    the settings in its row are copied from it; the rest come from NVIDIA's other
-    Qwen3.5-397B configurations, cited below. The model starts from random
+    6,409 and 7,410 tokens/sec/GPU. The recipe keeps the row's hardware, model,
+    context length and precision but not its parallel layout (see "Layout"). The
+    issue publishes no recipe file; settings not in its row come from NVIDIA's
+    other Qwen3.5-397B configurations, cited below. The model starts from random
     weights, so ``hf_assets_path`` needs only the Qwen3.5 tokenizer files.
 
     Copied from #8427 (reference key -> this recipe):
 
         128 GB300                                  128 GPUs
         397B, MoE H4096/I1024/E512/top-k 10        qwen3_5 "397B-A17B", text only
-        4K, 4,096 tokens per rank                  one 4096-token row per microbatch
-        TP1, PP2, VPP2, CP1                        PP2, Interleaved1F1B, two stages of
-                                                     15 decoder layers per rank
-        EP64, ETP1                                 EP64, FSDP64
+        4K context                                 4096-token documents
+        TP1, EP64, ETP1                            no TP, EP64
         main grad FP32                             fp32 gradient reduction
         MXFP8 (inferred, see below)                MXFP8 attention, GDN and shared-
                                                      expert projections and expert
@@ -392,9 +361,25 @@ def qwen3_5_397b_a17b_mxfp8_4k_128gpu() -> Trainer.Config:
     for 4,096 tokens per rank at EP64, and the issue lists comparisons with other
     changes separately.
 
+    Layout: chosen by a roofline search over 128-GB300 layouts, following
+    https://anijain2305.github.io/posts/kimi-k3-roofline/ (per-rank compute and
+    memory measured in fake-process-group runs, communication modeled). It
+    predicts 12.8 s per step for this layout and 15.9 s for #8427's layout run
+    in torchtitan:
+
+        PP2, VPP2                                  no PP: FSDP over all 128 ranks,
+                                                     EP64 inside each NVLink domain;
+                                                     no pipeline bubble
+        4,096 tokens per rank per microbatch       two 4096-token documents (8,192
+                                                     tokens) per microbatch: larger
+                                                     expert GEMMs, 13% less compute
+        recompute_modules [core_attn,              no recompute: fits in 210 GiB,
+          gdn_norm_out] (Megatron-Bridge 397B        saves about 8%
+          GB300 MXFP8 recipe)
+
     Copied from other NVIDIA configurations:
 
-        16,777,216 tokens per step, the batch of   4096 x 4096 tokens per step, 64
+        16,777,216 tokens per step, the batch of   4096 x 4096 tokens per step, 16
           every DeepSeek-V4 row in #8427             microbatches per DP rank
         moe_router_force_load_balancing True       round-robin routing (exact balance)
           (Megatron-Bridge Qwen3.5-VL perf
@@ -413,9 +398,6 @@ def qwen3_5_397b_a17b_mxfp8_4k_128gpu() -> Trainer.Config:
           parameters (Megatron default)              dt_bias
         train_iters 50, lr_warmup_iters 10, decay  50 steps, warmup 10, cosine to
           over 50 (Bridge ``_benchmark_common``)     0.1 x lr
-        recompute_modules [core_attn,              full-attention core recomputed in
-          gdn_norm_out] (Bridge 397B GB300           the 15 attention layers; GDN's
-          MXFP8 recipe)                              gated norm is always recomputed
         Transformer Engine fused cross entropy     chunked lm_head + loss
           (Bridge ``_benchmark_common``)
         no checkpoint load or save, no eval        random init, no checkpoint, no
@@ -433,16 +415,19 @@ def qwen3_5_397b_a17b_mxfp8_4k_128gpu() -> Trainer.Config:
     - Routing: Megatron's forced balancing routes by random logits, balanced in
       expectation; round-robin routing is exactly balanced.
     - The reference's distributed optimizer shards only optimizer state over its
-      64 DP ranks; FSDP also shards weights and gradients.
+      64 DP ranks; FSDP over 128 ranks also shards weights and gradients between
+      steps.
     - Warmup: torchtitan's first step runs at 1/10 of the peak LR, Megatron's at 0.
     - Data: C4 tokenized with the Qwen3.5 tokenizer, documents joined into rows
       that attention spans whole. #8427 does not state its data.
     """
-    return _qwen3_5_397b_a17b_mxfp8_128gpu(seq_len=4096, context_parallel_degree=1)
+    return _qwen3_5_397b_a17b_mxfp8_128gpu(
+        seq_len=4096, context_parallel_degree=1, num_documents_per_microbatch=2
+    )
 
 
 def qwen3_5_397b_a17b_mxfp8_64k_128gpu() -> Trainer.Config:
-    """Megatron-LM #8427 Qwen3.5-397B-A17B 64K on 128 GB300: 256 x 64K tokens, PP2/VPP2/EP64/CP8.
+    """Megatron-LM #8427 Qwen3.5-397B-A17B 64K on 128 GB300: 256 x 64K tokens, CP8/FSDP128/EP64, MXFP8.
 
     Reference: the "397B 64K" row of the Qwen3.5 table in Megatron-LM #8427:
     native MoE (run 687809) 722.5 TFLOP/sec/GPU with 233.9 GiB peak allocated;
@@ -453,8 +438,9 @@ def qwen3_5_397b_a17b_mxfp8_64k_128gpu() -> Trainer.Config:
 
     Copied from #8427 (reference key -> this recipe):
 
-        64K, CP8, 8,192 tokens per rank            one 65536-token row per microbatch,
-                                                     CP8 (8192 tokens per rank), FSDP8
+        64K, CP8, 8,192 tokens per rank            one 65536-token document per
+                                                     microbatch, CP8 (8192 tokens
+                                                     per rank)
         MXFP8 (inferred)                           as in the 4K recipe
 
     The precision is inferred from the issue's other comparison of the same native
@@ -462,17 +448,26 @@ def qwen3_5_397b_a17b_mxfp8_64k_128gpu() -> Trainer.Config:
     131072) are the MXFP8 recommendation for 8,192 tokens per rank, and the listed
     other changes do not include precision.
 
-    Copied from other sources: 16,777,216 tokens per step (256 rows, 32 microbatches
-    per DP rank). For context parallelism, Megatron's default ``linear_cp_mode``
-    for GDN, chunkwise state passing, becomes ``ContextParallelInnerGDN``.
+    Layout, from the same roofline search as the 4K recipe (20.0 s per step
+    predicted for this layout, 24.0 s for #8427's layout run in torchtitan):
+
+        PP2, VPP2                                  no PP: FSDP over CP8 x DP16, 16
+                                                     microbatches per DP rank
+        recompute (the native run recomputes       no recompute: fits in 214 GiB
+          something #8427 does not name; the
+          784978 comparison removes it)
+
+    Copied from other sources: 16,777,216 tokens per step (256 documents). For
+    context parallelism, Megatron's default ``linear_cp_mode`` for GDN, chunkwise
+    state passing, becomes ``ContextParallelInnerGDN``.
 
     Not copied:
 
-    - Recompute: the native run recomputes something (the 784978 comparison
-      removes it) but #8427 does not say what; this recipe keeps the 4K policy.
     - Full-attention CP: Megatron's default ``cp_comm_type`` p2p (a ring) has no
       torchtitan counterpart. The 15 attention layers all-gather K/V across CP
       ranks (Megatron's ``all_gather``), with head-tail load balancing like
       Megatron's ring.
     """
-    return _qwen3_5_397b_a17b_mxfp8_128gpu(seq_len=65536, context_parallel_degree=8)
+    return _qwen3_5_397b_a17b_mxfp8_128gpu(
+        seq_len=65536, context_parallel_degree=8, num_documents_per_microbatch=1
+    )
