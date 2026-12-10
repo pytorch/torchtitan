@@ -46,7 +46,7 @@ if TYPE_CHECKING:
     from torchtitan.rl.actors.system import ActorSystem
 
     # Type-only: importing the generator module here would pull in vLLM at import time.
-    from torchtitan.rl.generator.types import SamplingConfig
+    from torchtitan.rl.generator.types import RequestSampling
 
 
 logger = logging.getLogger(__name__)
@@ -121,8 +121,8 @@ class Rollouter(Configurable):
 
         run_group_drain_timeout_s: float = 30.0
         """How long `close` waits for in-flight `run_group` calls before it closes their workers
-        anyway. The generators close first, so a group waiting on a model call ends at once. The
-        limit is for a group stuck in a slow env step. Not tuned."""
+        anyway. The generators close first, so a group waiting on a model call ends at once unless the router's close
+        skipped or gave up on its generator. The limit is for that group and one stuck in a slow env step. Not tuned."""
 
         worker_close_timeout_s: float = 60.0
         """How long `close` waits for the workers' own `close`, all workers together. A worker's
@@ -280,7 +280,7 @@ class Rollouter(Configurable):
         sample: object,
         group_id: int,
         group_size: int,
-        sampling: SamplingConfig,
+        sampling: RequestSampling,
     ) -> RolloutGroup:
         """Send one prompt group to a rollout worker and return its scored group.
 
@@ -476,7 +476,7 @@ class BaseRolloutWorker(Configurable, ABC):
         sample: object,
         group_id: int,
         group_size: int,
-        sampling: SamplingConfig,
+        sampling: RequestSampling,
     ) -> RolloutGroup:
         """Roll out one prompt group. A worker ends it by adding this process's metrics:
 
@@ -603,7 +603,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
         sample: object,
         group_id: int,
         group_size: int,
-        sampling: SamplingConfig,
+        sampling: RequestSampling,
     ) -> RolloutGroup:
         """Build `group_size` envs from `sample`, run them concurrently, then score them and fill their advantages."""
         # One prompt becomes [env] * group_size.
@@ -648,7 +648,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
         generate_fn: GenerateFn,
         release_session_fn: ReleaseSessionFn,
         env: TokenEnv,
-        sampling: SamplingConfig,
+        sampling: RequestSampling,
         group_id: int,
         rollout_id: int,
     ) -> Rollout:

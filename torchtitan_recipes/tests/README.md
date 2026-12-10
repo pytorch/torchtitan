@@ -7,8 +7,6 @@ for production training.
 - `graph_trainer/` and `torchft/` contain subsystem-specific test recipes.
 - `rl/` contains debug-model and CI recipes for RL examples, one module per
   example (verified recipes live in `torchtitan_recipes/rl/`).
-- `rl/generator_fault_tolerance.py` contains the CI recipe that injects
-  generator failures mid-run, for generator fault tolerance.
 - `transformers_modeling_backend.py` contains the test recipes for that
   standalone test surface.
 

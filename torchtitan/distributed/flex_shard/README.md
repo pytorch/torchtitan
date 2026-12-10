@@ -102,6 +102,22 @@ provide the first TorchTitan integration. Their shared optimizer configuration:
 The same construction can be used by Kimi-family, Kimi-VL, and Moonlight
 recipes.
 
+## Triton local optimizer updates
+
+Enable Triton local momentum preparation, Newton-Schulz normalization, and
+parameter updates on a constructed DistMuon optimizer before training:
+
+```python
+optimizer._set_kernels("triton")
+```
+
+This private interface is experimental and may change. It works on both FlexShard
+DistMuon and TorchTitan's DistMuon wrapper. The default is PyTorch updates.
+The Triton path requires CUDA FP32 or BF16 storage. New shapes/strides incur JIT
+cost; small models can be slower, so benchmark on the intended workload.
+Norm reduction, NS matrix multiplications, writeback and redistribution retain their
+PyTorch implementations.
+
 ## Package boundary
 
 FlexShard currently lives in TorchTitan while its API matures. We intend to
