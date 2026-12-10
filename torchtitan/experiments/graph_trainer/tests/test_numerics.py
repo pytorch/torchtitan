@@ -362,11 +362,15 @@ def _run_graph_pp_deepseek_v3_loss_compare(schedule: str) -> bool:
 
 def _run_qwen3_loss_compare() -> bool:
     """Run loss_compare for qwen3 vs graph_trainer.qwen3 with FSDP+TP."""
+    # Tied-weight errors can change gradients before they change the loss.
+    # Compare both metrics over ten deterministic steps with FSDP4 x TP2.
     return run_loss_compare(
         baseline_module=NUMERICS_CONFIG_MODULE,
         baseline_config="qwen3_eager_numerics",
         test_module=NUMERICS_CONFIG_MODULE,
         test_config="qwen3_graph_numerics",
+        metrics=("loss", "grad_norm"),
+        steps=10,
     )
 
 
