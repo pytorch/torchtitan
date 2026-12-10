@@ -207,7 +207,7 @@ class NGramEmbedding(Module):
             )
         )
 
-    @local_compile("ple_hash_ids", batch_invariant=True, is_bitwise=True)
+    @local_compile("ple_hash_ids", is_batch_invariant=True, is_bitwise=True)
     def hash_ids(
         self, input_ids_T: torch.Tensor, *, document_positions_T: torch.Tensor
     ) -> torch.Tensor:
@@ -349,7 +349,7 @@ class PLELayer(Module):
             normed_TC = normed_TC * (~padding_mask_T).unsqueeze(-1)
         return self._conv(gated_TC, normed_TC, document_positions_T)
 
-    @local_compile("ple_gate", batch_invariant=False)
+    @local_compile("ple_gate", is_batch_invariant=False)
     def gate(
         self, key_TC: torch.Tensor, x_TC: torch.Tensor, value_TD: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -369,7 +369,7 @@ class PLELayer(Module):
         )
         return gated_TC, self.norm_conv(gated_TC)
 
-    @local_compile("ple_conv", batch_invariant=True)
+    @local_compile("ple_conv", is_batch_invariant=True)
     def _conv(
         self,
         gated_TC: torch.Tensor,

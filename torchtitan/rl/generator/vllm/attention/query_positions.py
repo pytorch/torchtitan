@@ -21,14 +21,14 @@ def _vllm_query_requests(
     return rows_T, request_T, rows_T < query_start_loc[-1]
 
 
-@inference_local_compile(batch_invariant=True)
+@inference_local_compile(is_batch_invariant=True)
 def vllm_query_requests(
     query_start_loc: torch.Tensor, num_requests: int, num_tokens: int
 ):
     return _vllm_query_requests(query_start_loc, num_requests, num_tokens)
 
 
-@inference_local_compile(batch_invariant=True)
+@inference_local_compile(is_batch_invariant=True)
 def vllm_query_positions(
     query_start_loc: torch.Tensor, seq_lens: torch.Tensor, num_tokens: int
 ):

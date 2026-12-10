@@ -20,20 +20,20 @@ _registered_regions: set[str] = set()
 
 def inference_local_compile(
     *,
-    batch_invariant: bool,
+    is_batch_invariant: bool,
     **compile_kwargs: Any,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Register a generator-only function under the shared region that matches
-    ``batch_invariant``: ``INFERENCE_BATCH_INVARIANT_REGION`` or
+    ``is_batch_invariant``: ``INFERENCE_BATCH_INVARIANT_REGION`` or
     ``INFERENCE_BATCH_VARIANT_REGION``.
     """
     name = (
         INFERENCE_BATCH_INVARIANT_REGION
-        if batch_invariant
+        if is_batch_invariant
         else INFERENCE_BATCH_VARIANT_REGION
     )
     _registered_regions.add(name)
-    return local_compile(name, batch_invariant=batch_invariant, **compile_kwargs)
+    return local_compile(name, is_batch_invariant=is_batch_invariant, **compile_kwargs)
 
 
 def inference_regions() -> list[str]:

@@ -249,7 +249,7 @@ def _split_grouped_in_proj(
 # picks a source per element; combo_kernels launches the remaining copies as one kernel.
 @local_compile(
     "gdn_split_in_proj",
-    batch_invariant=True,
+    is_batch_invariant=True,
     is_bitwise=True,
     options={
         "max_pointwise_cat_inputs": 0,
@@ -267,7 +267,7 @@ def _split_in_proj_with_grad(
 # combo kernel. Per-input cat copies would add launches, which dominate at decode sizes.
 @local_compile(
     "gdn_split_in_proj",
-    batch_invariant=True,
+    is_batch_invariant=True,
     is_bitwise=True,
     options={"combo_kernels": True},
 )
@@ -501,7 +501,7 @@ class InnerGDN(InnerAttention):
     @staticmethod
     @local_compile(
         "gdn_gate",
-        batch_invariant=True,
+        is_batch_invariant=True,
         options={"combo_kernels": True},
     )
     def _compute_gdn_gates(

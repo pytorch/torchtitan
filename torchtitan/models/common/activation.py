@@ -32,7 +32,7 @@ class BinaryActivationFn(Function[torch.Tensor], ABC):
     # each gradient into its half, not one kernel that picks a half per element. Both are needed.
     @local_compile(
         "fused_binary_activation",
-        batch_invariant=True,
+        is_batch_invariant=True,
         recompile_limit=16,
         options={"max_pointwise_cat_inputs": 0, "max_complex_pointwise_cat_inputs": 0},
     )

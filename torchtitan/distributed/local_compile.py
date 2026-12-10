@@ -117,7 +117,7 @@ class LocalCompileConfig:
 def local_compile(
     name: str,
     *,
-    batch_invariant: bool,
+    is_batch_invariant: bool,
     is_bitwise: bool = False,
     **compile_kwargs: Any,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
@@ -126,7 +126,7 @@ def local_compile(
     Args:
         name: Name used to enable the function in a model's
             ``local_compile.regions``.
-        batch_invariant: Whether the compiled function preserves batch invariance.
+        is_batch_invariant: Whether the compiled function preserves batch invariance.
         is_bitwise: Whether the compiled function's outputs and input gradients
             are bitwise identical to the eager function's on any GPU: copies,
             masking, integer math, exact casts. Compiled floating-point math can
@@ -148,7 +148,7 @@ def local_compile(
             nonlocal fn
             enabled = name in config.regions and (is_bitwise or not config.bitwise_only)
             batch_invariant_mode = is_in_batch_invariant_mode()
-            if enabled and batch_invariant_mode and not batch_invariant:
+            if enabled and batch_invariant_mode and not is_batch_invariant:
                 raise ValueError(
                     f"Local compile region {name!r} does not support "
                     "batch-invariant mode; remove it from local_compile.regions."
