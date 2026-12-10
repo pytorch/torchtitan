@@ -288,19 +288,22 @@ For background, see [train/inference mismatch in asynchronous RL](https://yichua
 
 ## Generator fault tolerance
 
-By default the first generator failure ends the run. With `generator_fault_tolerance` set, a generator that fails any call from the router leaves routing for good, `GeneratorFaultTolerance` stops it off the training path, and the run fails once fewer than `min_healthy_generators` generators are healthy, meaning in routing and holding the trainer's weights:
+By default the first generator failure ends the run. With `generator_fault_tolerance` set, a generator that fails any call from the router leaves routing, `GeneratorFaultTolerance` stops it off the training path, and the run fails once fewer than `min_healthy_generators` generators are healthy, meaning in routing and holding the trainer's weights. It requires `model_state_dict_transport`, whose reads give up at a deadline, and a minimum below `num_generators`:
 
 ```python
+from torchtitan.rl.controller.generator_fault_tolerance import GeneratorFaultTolerance
+
+config.num_generators = 3
 config.generator_fault_tolerance = GeneratorFaultTolerance.Config(min_healthy_generators=2)
 ```
-
-It requires `model_state_dict_transport`, whose reads give up at a deadline.
 
 - A failed pull, load or other router call, or a crashed engine loop, takes that generator out while the others keep training, down to `min_healthy_generators`.
 - An engine loop that is busy but makes no progress for 60s, or a weight load from pinned CPU memory that runs past 60s, takes its generator out of routing like a crash. This stall check runs only with fault tolerance on.
 - A turn whose generator is gone gets one more attempt with the same inputs, as a new sample, if another generator is healthy. A request's own error fails its turn without taking the generator out.
 - A generator process that dies leaves routing like a crash, and its owner actor absorbs Monarch's report of the death.
-- A stop that fails or runs past 60s ends the run if a reservation on that generator is still recorded 30s later, and otherwise leaves it out.
+- A stop that fails or runs past 60s leaves the generator out for the rest of the run, and ends the run if a reservation on it is still recorded 30s after the stop failed.
+- With `max_restarts_per_generator` above 0, a stopped generator restarts on its own GPUs and takes turns again once its first pull succeeds. That pull is the one the other generators run too, so the trainer's next push and new groups wait for it. Each rank's prefetch has the transport's read deadline, and the load decision's broadcast and the active pinned load each have 60s. Work queued ahead of the load can add delay.
+- A restart attempt whose spawn and transport connect run past the larger of 60s and three times what that generator took from spawn to connect at setup fails and spends one restart.
 
 ## Observability
 

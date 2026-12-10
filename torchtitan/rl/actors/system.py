@@ -68,9 +68,9 @@ class ActorSystem(Configurable, abc.ABC):
     runs each in its framework's actors. The controller builds it from
     ``Controller.Config.actor_system`` (or takes one its launcher built) and
     drives it: ``provision`` once, then a ``spawn_*`` call per service, and
-    ``stop`` on close. With fault tolerance on, ``GeneratorFaultTolerance`` also
-    stops failed generators mid-run. The rollouter spawns and stops its worker pool
-    through it.
+    ``stop`` on close. The rollouter spawns and stops its worker pool through it.
+    With fault tolerance on, ``GeneratorFaultTolerance`` also stops and restarts
+    failed generators mid-run.
 
     The name follows Akka/Pekko, where an actor system is the container that
     creates actors, places them and stops them
