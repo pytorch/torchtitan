@@ -29,8 +29,9 @@ import yaml
 RUNS_ON_DRAFTS = {
     # Runs only when a person writes @claude in a comment.
     "claude-code.yml",
-    # Run on GitHub-hosted runners: a draft gets lint feedback without using the test runners.
+    # Runs on a GitHub-hosted runner: a draft gets lint feedback without using the test runners.
     "lint.yaml",
+    # Runs on a GitHub-hosted runner, only when the tracker script or its workflow changes.
     "todo_debt_tracker.yaml",
 }
 
