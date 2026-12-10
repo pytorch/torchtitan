@@ -241,8 +241,8 @@ def _qwen3_5_397b_a17b_mxfp8_128gpu(
         ),
         expert_parallel_degree=64,
         # Weights stay gathered and gradients stay unsharded across the step's
-        # microbatches, so each step all-gathers and reduce-scatters once. Both
-        # span the two NVLink domains, so they run over InfiniBand.
+        # microbatches, so each step all-gathers and reduce-scatters once. On 128
+        # GB300 in two NVLink domains, both collectives cross InfiniBand.
         storage_sharding=FullyShardConfig(
             reshard_after_forward="never", defer_gradient_reduction=True
         ),
@@ -319,7 +319,8 @@ def _qwen3_5_397b_a17b_mxfp8_128gpu(
         ),
         parallelism=parallelism,
         # Both recipes fit without recompute (peak 210 and 214 GiB of 276.6 GiB
-        # in fake-PG runs); recomputing the attention cores costs about 8%.
+        # in fake-PG runs). Recomputing the attention and GDN cores costs 5% of
+        # compute at 4K in those runs.
         activation_remat=None,
         # Round-robin routing balances experts exactly, so the default scratch
         # (balanced routing) holds every route.
@@ -371,10 +372,10 @@ def qwen3_5_397b_a17b_mxfp8_4k_128gpu() -> Trainer.Config:
                                                      EP64 inside each NVLink domain;
                                                      no pipeline bubble
         4,096 tokens per rank per microbatch       two 4096-token documents (8,192
-                                                     tokens) per microbatch: larger
-                                                     expert GEMMs, 13% less compute
+                                                     tokens) per microbatch: 13% less
+                                                     compute per step than 4,096
         recompute_modules [core_attn,              no recompute: fits in 210 GiB,
-          gdn_norm_out] (Megatron-Bridge 397B        saves about 8%
+          gdn_norm_out] (Megatron-Bridge 397B        saves 5% of compute
           GB300 MXFP8 recipe)
 
     Copied from other NVIDIA configurations:
