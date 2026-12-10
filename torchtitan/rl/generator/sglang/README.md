@@ -330,8 +330,8 @@ SGLangEngine.Config(
   clears GPU and host memory, not the Store, so unsalted requests would read KV
   of earlier weights. SGLang never deletes Store keys; Mooncake evicts them when
   the Store is full.
-- With 1-token pages (see `_build_server_args`), the Store holds one object per
-  token, K and V, and TP rank.
+- The Store holds one object per KV page (see `kv_page_size`: 128 tokens with FA4
+  on SM100/SM103, 16 in batch-invariant mode, otherwise 1), K and V, and TP rank.
 
 Checked on H100, TP 2:
 
