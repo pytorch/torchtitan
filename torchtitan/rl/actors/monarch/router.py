@@ -25,29 +25,20 @@ class _InterGeneratorRouterActorEndpoints:
         config: InterGeneratorRouter.Config,
         *,
         generators: Sequence[ServiceHandle],
-        min_healthy_generators: int | None,
     ) -> None:
         num_actors = math.prod(current_size().values())
         assert (
             num_actors == 1
         ), f"InterGeneratorRouter must be a singleton, but its mesh holds {num_actors} actors"
-        super().__init__(
-            config,
-            generators=generators,
-            min_healthy_generators=min_healthy_generators,
-        )
+        super().__init__(config, generators=generators)
 
     @concurrent_endpoint
     async def reserve(self, request_id: str, *, routing_session_id: str | None) -> Any:
         return super().reserve(request_id, routing_session_id=routing_session_id)
 
     @concurrent_endpoint
-    async def release_reservation(
-        self, request_id: str, *, unavailable_error: BaseException | None = None
-    ) -> bool:
-        return super().release_reservation(
-            request_id, unavailable_error=unavailable_error
-        )
+    async def release_reservation(self, request_id: str) -> None:
+        super().release_reservation(request_id)
 
     @concurrent_endpoint
     async def start_engine_loop(self) -> None:
@@ -56,10 +47,6 @@ class _InterGeneratorRouterActorEndpoints:
     @concurrent_endpoint
     async def wait_engine_loop(self) -> None:
         await super().wait_engine_loop()
-
-    @concurrent_endpoint
-    async def next_failed_generator(self) -> int:
-        return await super().next_failed_generator()
 
     @concurrent_endpoint
     async def sync_log_step(self, step: int) -> None:
@@ -74,11 +61,11 @@ class _InterGeneratorRouterActorEndpoints:
         await super().release_groups(group_ids)
 
     @concurrent_endpoint
-    async def pull_model_state_dict(self, policy_version: int) -> list[int]:
-        return await super().pull_model_state_dict(policy_version)
+    async def pull_model_state_dict(self, policy_version: int) -> None:
+        await super().pull_model_state_dict(policy_version)
 
     @concurrent_endpoint
-    async def close_generators(self) -> dict[int, Any | BaseException]:
+    async def close_generators(self) -> list[Any | BaseException]:
         return await super().close_generators()
 
 

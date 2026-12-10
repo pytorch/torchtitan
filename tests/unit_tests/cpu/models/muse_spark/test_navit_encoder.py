@@ -76,3 +76,39 @@ def test_position_sampling_and_permutation_spmd_types(grid_order):
     torch.testing.assert_close(
         encoder.positional_embedding_vlm.grad, expected_grad, rtol=0, atol=0
     )
+
+
+def test_sparse_perm_matches_padded_window_order():
+    """Window permutation matches raster order inside each window, window by window."""
+    config = muse_spark_navit_encoder_config(
+        latent_dim=32,
+        num_heads=2,
+        num_layers=1,
+        patch_size=2,
+        downsample_factor=2,
+        sparse_attention_factor=2,
+        pos_emb_grid_h=3,
+        pos_emb_grid_w=4,
+    )
+    encoder = config.build()
+    device = torch.device("cpu")
+
+    for grid_h, grid_w in ((2, 4), (3, 4), (4, 6), (7, 5)):
+        perm, slens = encoder._get_sparse_perm_and_slens(grid_h, grid_w, device)
+        expected_perm = []
+        expected_slens = []
+        for row in range(0, grid_h, 3):
+            row_end = min(row + 3, grid_h)
+            for col in range(0, grid_w, 4):
+                col_end = min(col + 4, grid_w)
+                expected_slens.append((row_end - row) * (col_end - col))
+                for r in range(row, row_end):
+                    expected_perm.extend(range(r * grid_w + col, r * grid_w + col_end))
+        assert slens == expected_slens
+        if len(expected_slens) == 1:
+            assert perm is None
+        else:
+            assert perm is not None
+            torch.testing.assert_close(
+                perm, torch.tensor(expected_perm, dtype=torch.long), rtol=0, atol=0
+            )

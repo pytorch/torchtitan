@@ -6,16 +6,14 @@
 
 """Parallelism configuration."""
 
-from dataclasses import dataclass
-from typing import get_args, Literal, TypeAlias
-
-import torch
+from dataclasses import dataclass, field
+from typing import Literal
 
 from torchtitan.distributed.context_parallel import ContextParallelLoadBalancer
-
-
-FSDPSymmMemScope: TypeAlias = Literal["all", "dense", None]
-_FSDP_SYMM_MEM_SCOPES = get_args(FSDPSymmMemScope)
+from torchtitan.distributed.storage_sharding import (
+    FullyShardConfig,
+    StorageShardingConfig,
+)
 
 
 @dataclass(kw_only=True, slots=True)
@@ -43,51 +41,15 @@ class ParallelismConfig:
     only `data_parallel_shard_degree` can be negative. 1 means disabled.
     """
 
-    fsdp_reshard_after_forward: Literal["default", "always", "never"] = "default"
+    storage_sharding: StorageShardingConfig = field(default_factory=FullyShardConfig)
     """
-    `reshard_after_forward` specifies the policy for applying `reshard_after_forward`
-    within an FSDP setup. `reshard_after_forward` controls parameter behavior after forward,
-    trading off memory and communication. See torch's `fully_shard` API for more documentation
-    on `reshard_after_forward`.
-
-    The supported policies include "default", "always" and "never":
-
-    - "default" applies default resharding behavior, implementing "smart defaults" for known optimal
-      scenarios.
-    - "always" will enable `reshard_after_forward` for all forward passes.
-    - "never" will disable `reshard_after_forward` for all forward passes.
-    """
-
-    fsdp_defer_gradient_reduction: bool = False
-    """Defer FSDP gradient reduction until the last accumulation step."""
-
-    fsdp_enable_cpu_offloading: bool = False
-    """
-    Whether to apply CPU offloading of parameters, gradients, and optimizer states in FSDP
-    """
-
-    fsdp_symm_mem_scope: FSDPSymmMemScope = None
-    """
-    Which FSDP modules use symmetric-memory communication. None disables it.
-    "dense" skips any module with routed experts. An MoE transformer block is
-    one FSDP module, so its attention parameters are skipped along with its
-    experts.
-    """
-
-    fsdp_unshard_in_current_stream: bool = False
-    """
-    Issue FSDP pre-forward/pre-backward all-gathers on the current (compute)
-    stream instead of on separate all-gather streams, via
-    ``FSDPModule.set_unshard_in_current_stream``. All-gather
-    buffers are then allocated in the compute stream's memory pool, avoiding
-    inter-stream fragmentation. All-gathers still overlap with compute via
-    explicit forward/backward prefetching, but the pre-all-gather copy-in and
-    dtype cast no longer overlap with compute.
-
-    Supported for decoders whose FSDP units run in the order
-    ``tok_embeddings -> layers -> norm/lm_head``, which is the chain the
-    explicit prefetching follows. Raises for models with MTP layers or
-    multimodal encoders, and for Flux.
+    How parameters are stored: sharded across ranks, and gathered for compute (a
+    ``StorageShardingConfig``, ``torchtitan/distributed/storage_sharding/``), and
+    its options, e.g. ``reshard_after_forward``. ``FullyShardConfig``, the
+    default, applies PyTorch's FSDP2 ``fully_shard``. ``FlexShardConfig`` applies
+    FlexShard (meta-pytorch/flex_shard), with one ``fsdp2_compatible`` bucket per
+    unit FSDP2 would shard, so training from the same parameters is bitwise
+    identical to FSDP2. It rejects what it doesn't support yet.
     """
 
     tensor_parallel_degree: int = 1
@@ -253,23 +215,6 @@ class ParallelismConfig:
                 "values may not exceed pp_max_unsharded_active_stages when "
                 f"that limit is set; got {lookahead!r} for pipeline degree "
                 f"{self.pipeline_parallel_degree}"
-            )
-        if self.fsdp_symm_mem_scope not in _FSDP_SYMM_MEM_SCOPES:
-            raise ValueError(
-                "parallelism.fsdp_symm_mem_scope must be one of: "
-                f"{list(_FSDP_SYMM_MEM_SCOPES)} "
-                f"(got {self.fsdp_symm_mem_scope!r})"
-            )
-        if self.fsdp_symm_mem_scope is not None and (
-            not torch.cuda.is_available()
-            or (
-                torch.version.hip is None
-                and torch.cuda.get_device_capability() < (9, 0)
-            )
-        ):
-            raise ValueError(
-                "For NVIDIA GPUs, parallelism.fsdp_symm_mem_scope is only supported "
-                "for compute capability 9.0 or newer."
             )
         # Import lazily so loading parallelism.py does not pull in pipelining.
         from torch.distributed.pipelining.schedules import get_schedule_class
