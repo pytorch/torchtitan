@@ -1,0 +1,13 @@
+name: Draft check probe
+
+# Never runs: no file matches its path filter. It breaks the draft check on purpose.
+on:
+  pull_request:
+    paths:
+      - 'no_such_folder/**'
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "never runs"
