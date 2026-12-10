@@ -202,7 +202,7 @@ class GraphTrainerCompileConfig:
     trace_optimizer_step: bool = False
     """Trace gradient clipping and ``optimizer.step()`` into the train-step graph.
 
-    The optimizers are built capturable, so the graph reads ``step`` and ``lr``
+    The optimizers are made capturable, so the graph reads ``step`` and ``lr``
     as device tensors. This is independent of ``optim.enable_accelerator_graph``,
     which GraphTrainer does not support.
     """

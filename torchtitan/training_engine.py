@@ -532,10 +532,6 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         # EP-overlap chunking, enable_autoparallel, GraphPP runtime).
         return {"local_compile": self.model_config.local_compile}
 
-    def _optimizers_must_be_capturable(self) -> bool:
-        """Whether the optimizers keep ``step`` and ``lr`` as device tensors."""
-        return False
-
     def _initialize_optim(self) -> None:
         """Construct the parameter update and its state."""
         self.optim = self.config.optim.build(
@@ -544,7 +540,6 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             training_steps=self.config.training.steps,
             pp_has_last_stage=self.pp_has_last_stage,
             cuda_graph_annotation_config=self.config.profiler.maybe_cuda_graph_annotation_config(),
-            capturable=self._optimizers_must_be_capturable(),
         )
         self.model_cls._register_optimizer_hooks(
             self.optim.optimizers,

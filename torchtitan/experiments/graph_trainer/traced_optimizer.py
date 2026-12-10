@@ -5,12 +5,44 @@
 # LICENSE file in the root directory of this source tree.
 """Optimizer step traced into the SPMD joint train-step graph."""
 
+from typing import Any
+
 import torch
 from torch.fx.traceback import annotate
 
 from torchtitan.components.optim import Optim
 from torchtitan.components.optim.utils import init_optim_state
 from torchtitan.experiments.graph_trainer.common_utils import OPTIMIZER_STEP_META
+
+
+def make_optimizer_capturable(optimizer: torch.optim.Optimizer) -> None:
+    """Keep ``step`` and ``lr`` as device tensors so the traced step reads them.
+
+    Mirrors ``OptimizersContainer``'s accelerator-graph setup without
+    capturing ``Optim``'s own graph. The scheduler updates the tensor ``lr``
+    in place, and checkpoints save it as a float.
+    """
+    if any("capturable" not in group for group in optimizer.param_groups):
+        raise ValueError(
+            f"compile.trace_optimizer_step requires capturable optimizers; "
+            f"{type(optimizer).__name__} does not support capturable=True."
+        )
+    for group in optimizer.param_groups:
+        group.setdefault("initial_lr", group["lr"])
+        group["capturable"] = True
+        group["lr"] = torch.tensor(
+            group["lr"], dtype=torch.float32, device=group["params"][0].device
+        )
+
+    def save_host_lr(
+        _optimizer: torch.optim.Optimizer, state_dict: dict[str, Any]
+    ) -> dict[str, Any]:
+        for group in state_dict["param_groups"]:
+            if isinstance(group["lr"], torch.Tensor):
+                group["lr"] = float(group["lr"])
+        return state_dict
+
+    optimizer.register_state_dict_post_hook(save_host_lr)
 
 
 class TracedOptimizerStep:

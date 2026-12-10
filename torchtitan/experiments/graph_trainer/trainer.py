@@ -33,7 +33,10 @@ from torchtitan.experiments.graph_trainer.paged_stash_memory_policy import (
     PagedStashRunner,
 )
 from torchtitan.experiments.graph_trainer.passes import resolve_registered_graph_passes
-from torchtitan.experiments.graph_trainer.traced_optimizer import TracedOptimizerStep
+from torchtitan.experiments.graph_trainer.traced_optimizer import (
+    make_optimizer_capturable,
+    TracedOptimizerStep,
+)
 from torchtitan.models.base import BaseModel
 from torchtitan.models.common.linear import Linear
 from torchtitan.observability import structured_logger as sl
@@ -254,8 +257,11 @@ class GraphTrainingEngine(TrainingEngine):
         else:
             self._pinned_pool_ctx = None
 
-    def _optimizers_must_be_capturable(self) -> bool:
-        return self.config.compile.trace_optimizer_step
+    def _initialize_optim(self) -> None:
+        super()._initialize_optim()
+        if self.config.compile.trace_optimizer_step:
+            for optimizer in self.optim.optimizers:
+                make_optimizer_capturable(optimizer)
 
     def forward_backward(
         self,

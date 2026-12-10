@@ -101,7 +101,6 @@ class Optim(Configurable):
         training_steps: int,
         pp_has_last_stage: bool,
         cuda_graph_annotation_config: dict[str, Any] | None = None,
-        capturable: bool = False,
     ) -> None:
         self.config = config
         self.parallelism_context = parallelism_context
@@ -127,7 +126,7 @@ class Optim(Configurable):
         self.optimizers = config.optimizer.build(
             model_parts=model_parts,
             parallelism_context=parallelism_context,
-            enable_accelerator_graph=enable_accelerator_graph or capturable,
+            enable_accelerator_graph=enable_accelerator_graph,
         )
         self.lr_schedulers = config.lr_scheduler.build(
             optimizers=self.optimizers,

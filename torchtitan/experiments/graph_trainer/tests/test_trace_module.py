@@ -1360,6 +1360,32 @@ class TestTracedOptimizerStep(unittest.TestCase):
         ]
         self.assertEqual(messages, ["optimizer guard"])
 
+    def test_make_optimizer_capturable_keeps_lr_on_device(self):
+        from torchtitan.experiments.graph_trainer.traced_optimizer import (
+            make_optimizer_capturable,
+        )
+
+        param = nn.Parameter(torch.ones(2))
+        optimizer = torch.optim.AdamW([param], lr=0.5)
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 0.5)
+        make_optimizer_capturable(optimizer)
+        lr = optimizer.param_groups[0]["lr"]
+
+        self.assertTrue(optimizer.param_groups[0]["capturable"])
+        self.assertIsInstance(lr, torch.Tensor)
+        scheduler.step()
+        self.assertIs(optimizer.param_groups[0]["lr"], lr)
+        self.assertEqual(optimizer.state_dict()["param_groups"][0]["lr"], 0.25)
+
+    def test_make_optimizer_capturable_rejects_unsupported_optimizer(self):
+        from torchtitan.experiments.graph_trainer.traced_optimizer import (
+            make_optimizer_capturable,
+        )
+
+        optimizer = torch.optim.Adagrad([nn.Parameter(torch.ones(2))])
+        with self.assertRaisesRegex(ValueError, "capturable"):
+            make_optimizer_capturable(optimizer)
+
     def test_waits_for_staging_before_traced_update(self):
         from unittest.mock import MagicMock, patch
 
