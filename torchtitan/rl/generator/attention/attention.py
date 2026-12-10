@@ -32,9 +32,9 @@ def fa4_kv_page_size(
     forward kernel for decode.
     Costs: prefix-cache reuse in whole 128-token pages, and up to 127 KV slots wasted
     per sequence.
-    Batch-invariant runs take smaller pages: SwapAB reads 256 keys per tile and prefill
-    reads 128, so decode would not match prefill bitwise. Each engine passes the
-    smallest page it supports (vLLM 16, SGLang 1).
+    Batch-invariant runs use each engine's smallest page (vLLM 16, SGLang 1) so decode
+    avoids SwapAB, which reads 256 keys per tile while prefill reads 128 and would not
+    match prefill bitwise.
     """
     if flash_impl == "FA4" and torch.cuda.get_device_capability()[0] == 10:
         return batch_invariant_page_size if batch_invariant else 128
