@@ -56,6 +56,7 @@ from torchtitan.models.common.dist_moe import DistMoeRuntime
 from torchtitan.rl.generator.engine import GenerationEngine, ModelStateDictLoadMode
 from torchtitan.rl.generator.model import validate_ep_token_dispatchers
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
+from torchtitan.rl.generator.attention.attention import fa4_kv_page_size
 from torchtitan.rl.generator.sglang.attention.attention import (
     TORCHTITAN_VARLEN_ATTENTION_BACKEND,
 )
@@ -77,27 +78,6 @@ from torchtitan.tools.utils import get_cuda_flash_attention_impl
 
 logger = logging.getLogger(__name__)
 
-
-def _kv_page_size(*, batch_invariant: bool) -> int:
-    """KV page size in tokens, as vLLM's ``_FlashAttentionPageSize`` picks it.
-
-        FA4 on SM100/SM103:  128, or 1 if batch-invariant
-        otherwise:           1 (SGLang's default for this backend)
-
-    On SM100/SM103, FA4 decodes one token per sequence on its SwapAB kernel only when
-    a page is a multiple of 128 tokens; on 1-token pages decode runs FA4's general
-    forward kernel. Example: Qwen3.5-9B on GB300 at ~45K-token contexts, decode time
-    per token 17.4 ms on 1-token pages vs 12.7 ms on 128-token pages.
-    Batch-invariant runs keep 1-token pages: SwapAB reads 256 keys per tile and prefill
-    reads 128, so decode would not match prefill bitwise.
-    """
-    if (
-        not batch_invariant
-        and get_cuda_flash_attention_impl() == "FA4"
-        and torch.cuda.get_device_capability()[0] == 10
-    ):
-        return 128
-    return 1
 
 
 # ServerArgs fields that SGLangEngine sets itself or does not support, so
@@ -442,7 +422,16 @@ class SGLangEngine(GenerationEngine):
         mooncake_master_address: str | None,
     ) -> ServerArgs:
         """Build SGLang's ``ServerArgs`` (see ``GenerationEngine`` for the arguments)."""
-        page_size = _kv_page_size(batch_invariant=debug.batch_invariant)
+        # 128-token pages for FA4 on SM100/SM103 (as vLLM), so decode runs FA4's SwapAB
+        # kernel; 1 (SGLang's default for this backend) elsewhere and if batch-invariant.
+        page_size = (
+            fa4_kv_page_size(
+                get_cuda_flash_attention_impl(),
+                batch_invariant=debug.batch_invariant,
+                batch_invariant_page_size=1,
+            )
+            or 1
+        )
         server_kwargs: dict[str, Any] = dict(
             # Locates the checkpoint's generation config; the model config comes from
             # the TorchTitan config parser and the weights from the wrapper.
