@@ -25,7 +25,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 import torch_remat as remat
 
 from torchtitan.distributed.spmd_types import disable_dense_sp
@@ -44,7 +43,10 @@ def create_block_diagonal_varlen_metadata(
     segment_lengths: torch.Tensor, *, max_segment_length: int
 ) -> VarlenAttentionMetadata:
     """Varlen metadata for full attention within each contiguous packed segment."""
-    cu_seqlens = F.pad(torch.cumsum(segment_lengths, 0, dtype=torch.int32), (1, 0))
+    end_offsets = torch.cumsum(segment_lengths, 0, dtype=torch.int32)
+    # TODO: F.pad would be simpler, but tracing it without the Python dispatcher
+    # (as GraphTrainer's make_fx tracer does) specializes the segment count.
+    cu_seqlens = torch.cat((end_offsets.new_zeros(1), end_offsets))
     return VarlenAttentionMetadata(
         cu_seq_q=cu_seqlens,
         cu_seq_k=cu_seqlens,

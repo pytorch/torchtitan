@@ -5,6 +5,10 @@
 # LICENSE file in the root directory of this source tree.
 
 from .flavors import build_model_config
-from .model import GraphTrainerKimiK3Model
+from .model import GraphTrainerKimiK3Model, GraphTrainerKimiK3MultimodalModel
 
-__all__ = ["GraphTrainerKimiK3Model", "build_model_config"]
+__all__ = [
+    "GraphTrainerKimiK3Model",
+    "GraphTrainerKimiK3MultimodalModel",
+    "build_model_config",
+]

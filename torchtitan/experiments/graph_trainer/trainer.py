@@ -34,6 +34,7 @@ from torchtitan.experiments.graph_trainer.paged_stash_memory_policy import (
 )
 from torchtitan.experiments.graph_trainer.passes import resolve_registered_graph_passes
 from torchtitan.models.base import BaseModel
+from torchtitan.models.common.attention import LinearAttention, VarlenInnerAttention
 from torchtitan.models.common.linear import Linear
 from torchtitan.observability import structured_logger as sl
 from torchtitan.trainer import Trainer
@@ -447,6 +448,20 @@ class GraphTrainer(Trainer):
                     "which GraphTrainer's traced step does not run; use its "
                     "CPU-offload graph pass instead."
                 )
+            # Without a document bound, document metadata has one segment per
+            # document, and varlen metadata carries the longest document as a
+            # host int; the trace fixes both to the first microbatch's values.
+            if self.dataloader.max_num_documents is None:
+                for config_type in (
+                    VarlenInnerAttention.Config,
+                    LinearAttention.Config,
+                ):
+                    for fqn, _, _, _ in self.model.traverse(config_type):
+                        raise ValueError(
+                            "GraphTrainer traces one step, which needs "
+                            f"fixed-shape document metadata for {fqn}, but "
+                            "dataloader.max_num_documents is unset."
+                        )
             # to_graph_trainer_config and the flavor builders turn these off;
             # this catches a transform applied afterwards that builds them with
             # the eager default.

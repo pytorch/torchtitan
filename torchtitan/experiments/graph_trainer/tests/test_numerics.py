@@ -406,6 +406,29 @@ def _run_kimi_k3_loss_compare() -> bool:
     )
 
 
+def _run_kimi_k3_mm_loss_compare() -> bool:
+    """Compare multimodal Kimi K3 eager and GraphTrainer with FSDP+TP+EP on four GPUs.
+
+    One DP rank trains on text only (the dummy vision item), the other on images
+    whose layout differs per microbatch, all replayed by one trace.
+    """
+    # Only loss: eager FSDP2's sharded gradients are views into the
+    # reduce-scatter output at offsets that need not be 16-byte aligned, and
+    # CUDA norm kernels sum in an alignment-dependent order, so grad_norm can
+    # differ by one ulp from GraphTrainer's for bitwise-equal gradients. The
+    # configs disable clipping, so the norm never reaches the parameters, and
+    # each step's loss depends on all of the previous step's gradients.
+    # TODO: Compare grad_norm once FSDP2 aligns its sharded gradient views.
+    return run_loss_compare(
+        baseline_module=NUMERICS_CONFIG_MODULE,
+        baseline_config="kimi_k3_mm_eager_numerics",
+        test_module=NUMERICS_CONFIG_MODULE,
+        test_config="kimi_k3_mm_graph_numerics",
+        baseline_ngpus=4,
+        test_ngpus=4,
+    )
+
+
 def _run_autoparallel_llama3_loss_compare() -> bool:
     """Compare manual and AutoParallel Llama3 using Varlen attention."""
     return run_loss_compare_close(
@@ -479,6 +502,12 @@ class TestGraphTrainerNumerics(unittest.TestCase):
     )
     def test_moe_kimi_k3_aot_fx_trace_vs_eager(self):
         self.assertTrue(_run_kimi_k3_loss_compare())
+
+    @unittest.skipUnless(
+        has_cuda_capability(9, 0), "Attention Gym KDA requires CUDA capability 9.0+"
+    )
+    def test_moe_kimi_k3_mm_aot_fx_trace_vs_eager(self):
+        self.assertTrue(_run_kimi_k3_mm_loss_compare())
 
 
 def _run_dist_moe_pp_loss_compare(
