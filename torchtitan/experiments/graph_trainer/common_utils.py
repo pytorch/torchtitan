@@ -16,10 +16,16 @@ import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Replicate
 from torch.fx.traceback import annotate, annotate_fn
-from torch.utils._pytree import register_constant, register_pytree_node, tree_map
+from torch.utils._pytree import (
+    register_constant,
+    register_dataclass,
+    register_pytree_node,
+    tree_map,
+)
 
 from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.distributed import ParallelismContext
+from torchtitan.distributed.fsdp import mixed_precision_policy
 from torchtitan.experiments.graph_trainer.simple_fsdp import (
     data_parallel,
     FSDP_PARAM_FQNS_META,
@@ -461,14 +467,18 @@ def register_blockmask_pytree_node():
         )
 
 
-def maybe_register_blockmask_pytree_node() -> None:
-    """Register flex-attention pytree helpers if they are missing."""
+def maybe_register_attention_metadata_pytree_nodes() -> None:
+    """Register attention-metadata pytree helpers if they are missing."""
     from torch.nn.attention.flex_attention import _MaskModWrapper, BlockMask
+
+    from torchtitan.models.common.attention import LinearAttentionMetadata
 
     if BlockMask not in torch.utils._pytree.SUPPORTED_NODES:
         register_blockmask_pytree_node()
     if _MaskModWrapper not in torch.utils._pytree.SUPPORTED_NODES:
         register_constant(_MaskModWrapper)
+    if LinearAttentionMetadata not in torch.utils._pytree.SUPPORTED_NODES:
+        register_dataclass(LinearAttentionMetadata)
 
 
 def end_with_pass(passes: list[Callable], names: list[str]) -> bool:
@@ -565,11 +575,11 @@ def get_simple_fsdp_mesh(parallelism_context: ParallelismContext) -> DeviceMesh:
 
 
 def apply_simple_fsdp(
-    model: nn.Module,
+    model: Module,
     *,
     parallelism_context: ParallelismContext,
     precision: PrecisionConfig,
-) -> nn.Module:
+) -> Module:
     """Wrap the model (and any MoE experts) with graph_trainer's simple_fsdp.
 
     For MoE-enabled models, routed W13 and W2 projections are separately
@@ -592,9 +602,18 @@ def apply_simple_fsdp(
         dp_mesh = fsdp_mesh
         dp_mode = "fully_shard"
 
-    mp_policy = MixedPrecisionPolicy(
+    # Take FSDP2's policy so preserve_dtype_params unshard in the same dtype in
+    # eager and GraphTrainer. Build it before data_parallel replaces the
+    # parameters: the override matches parameters by identity.
+    fsdp2_mp_policy = mixed_precision_policy(
+        model,
         param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
         reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
+    )
+    mp_policy = MixedPrecisionPolicy(
+        param_dtype=fsdp2_mp_policy.param_dtype,
+        reduce_dtype=fsdp2_mp_policy.reduce_dtype,
+        param_dtype_override_fn=fsdp2_mp_policy.param_dtype_override_fn,
     )
 
     if parallelism_context.ep_enabled and isinstance(model, Decoder):
