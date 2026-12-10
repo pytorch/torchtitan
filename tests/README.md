@@ -180,7 +180,7 @@ pip install -r requirements.txt
 To run the integration tests:
 
 ```bash
-python -m tests.integration_tests.run_tests <output_dir> [--test_suite TEST_SUITE[,TEST_SUITE...]] [--execution_mode {fake_pg,real_pg}] [--test_scope {all,real_pg_required}] [--test_name TEST_NAME] [--ngpu NGPU]
+python -m tests.integration_tests.run_tests <output_dir> [--test_suite TEST_SUITE[,TEST_SUITE...]] [--execution_mode {fake_pg,real_pg}] [--test_scope {all,real_pg_required}] [--test_name TEST_NAME[,TEST_NAME...]] [--ngpu NGPU]
 ```
 
 Arguments:
@@ -189,7 +189,7 @@ Arguments:
 - `--execution_mode`: (Optional) Run with Fake PG or Real PG (default: `real_pg`)
 - `--test_scope`: (Optional) Run all selected tests or only tests marked
   `use_real_pg=True` (default: `all`)
-- `--test_name`: (Optional) Specific test to run by name (default: "all")
+- `--test_name`: (Optional) Comma-separated test names to run (default: "all")
 - `--ngpu`: (Optional) Number of GPUs to use for testing (default: 8)
 - `--export-numerics`: (Optional) Export results for numerical tests instead of
   comparing against their `golden_numerics_path` files

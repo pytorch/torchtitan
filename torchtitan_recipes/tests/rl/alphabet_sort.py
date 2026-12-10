@@ -32,6 +32,7 @@ from torchtitan.config.transform import (
     ContextParallelTransform,
     TokenDispatcherTransform,
 )
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.models.common.attention import VarlenInnerAttention
 from torchtitan.models.common.attention.cp_attention import UlyssesVarlenInnerAttention
 from torchtitan.models.common.config_utils import decoder_vocab_size
@@ -748,7 +749,7 @@ def rl_grpo_kimi_k3_debug_varlen(*, seq_len: int = 2048) -> Controller.Config:
     trainer_parallelism = ParallelismConfig(
         data_parallel_shard_degree=2,
         tensor_parallel_degree=1,
-        fsdp_defer_gradient_reduction=True,
+        storage_sharding=FullyShardConfig(defer_gradient_reduction=True),
     )
     generator_parallelism = InferenceParallelismConfig(
         data_parallel_degree=1,
