@@ -13,6 +13,7 @@ _SCRIPT = (
     Path(__file__).resolve().parents[3] / ".github/scripts/check_drafts_skip_ci.py"
 )
 _spec = importlib.util.spec_from_file_location("check_drafts_skip_ci", _SCRIPT)
+assert _spec is not None and _spec.loader is not None
 check_drafts_skip_ci = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(check_drafts_skip_ci)
 
