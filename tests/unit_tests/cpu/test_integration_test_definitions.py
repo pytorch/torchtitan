@@ -175,6 +175,11 @@ def test_config_module_resolves_python_m_entrypoint(monkeypatch) -> None:
 def test_numerics_run_uses_seed_config(monkeypatch, tmp_path: Path) -> None:
     captured_command = None
 
+    def golden_config():
+        config = llama3_debugmodel()
+        config.model.local_compile.regions = []
+        return config
+
     def seed_config():
         return llama3_debugmodel()
 
@@ -187,7 +192,7 @@ def test_numerics_run_uses_seed_config(monkeypatch, tmp_path: Path) -> None:
     golden_path.write_text("# step loss\n1 1.0\n")
     monkeypatch.setattr("tests.integration_tests.run_tests.subprocess.run", fake_run)
     test = IntegrationTestDefinition(
-        configs=[llama3_debugmodel],
+        configs=[golden_config],
         test_name="seed_config_test",
         ngpu=1,
         golden_numerics_path=str(golden_path),
@@ -199,6 +204,27 @@ def test_numerics_run_uses_seed_config(monkeypatch, tmp_path: Path) -> None:
     assert captured_command is not None
     assert f"--seed-module={seed_config.__module__}" in captured_command
     assert f"--seed-config={seed_config.__name__}" in captured_command
+
+
+def test_numerics_run_rejects_local_compile_regions(
+    monkeypatch, tmp_path: Path
+) -> None:
+    def fake_run(command, **kwargs):
+        raise AssertionError("loss_compare.py must not launch")
+
+    golden_path = tmp_path / "golden.txt"
+    golden_path.write_text("# step loss\n1 1.0\n")
+    monkeypatch.setattr("tests.integration_tests.run_tests.subprocess.run", fake_run)
+    assert llama3_debugmodel().model.local_compile.regions
+    test = IntegrationTestDefinition(
+        configs=[llama3_debugmodel],
+        test_name="local_compile_golden_test",
+        ngpu=1,
+        golden_numerics_path=str(golden_path),
+    )
+
+    with pytest.raises(ValueError, match="local_compile.regions"):
+        run_single_test(test, str(tmp_path))
 
 
 def test_split_backward_pp_cases_exercise_varlen_accelerator_graphs() -> None:
