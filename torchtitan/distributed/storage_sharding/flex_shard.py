@@ -19,6 +19,10 @@ and the block gets one bucket per group: the parameters whose SPMD type has the
 EP did to each of the former from its type on ``ep``: split it, as the routed
 experts' weights, which becomes the parameter's outer layout; or replicated it,
 as ``output_postprocess``'s weight, whose grad is then summed over ``ep``.
+Likewise under tensor parallelism, each parameter is its tp rank's shard, and
+declares TP's split as its outer layout, or tp as the group its grad is partial
+over. Under context parallelism, the buckets shard over ``dp_shard`` and ``cp``
+flattened into one axis, as ``fully_shard`` does.
 
 FlexShard parameters and grads are plain local shards, with no DTensor.
 ``apply_to_decoder`` wraps each FlexShard parameter's ``param_init`` function
@@ -115,8 +119,6 @@ class FlexShardConfig(StorageShardingConfig):
                     "data_parallel_replicate_degree",
                     parallelism.data_parallel_replicate_degree,
                 ),
-                ("tensor_parallel_degree", parallelism.tensor_parallel_degree),
-                ("context_parallel_degree", parallelism.context_parallel_degree),
                 ("pipeline_parallel_degree", parallelism.pipeline_parallel_degree),
             )
             if degree != 1
@@ -278,20 +280,28 @@ class FlexShardConfig(StorageShardingConfig):
 
         Each bucket names the unit's modules, with its placements and reshard
         setting, and a root bucket takes the parameters left over, as
-        ``fully_shard(model)`` does. Gradients are summed over ``dp_mesh`` without
-        division, as ``disable_fsdp_gradient_division`` makes FSDP2 do. The buckets'
-        collectives then match FSDP2's byte for byte. Each sharded parameter's
-        ``param_init`` function is wrapped with flex_shard's ``init_from_full``, so
-        the shards start as one device's initialization. ``model.state_dict()``
-        declares each local shard's place in the full parameter, so DCP saves the
-        same checkpoints as for FSDP2.
+        ``fully_shard(model)`` does. ``dp_mesh`` and ``dp_mesh_dims`` are the dense
+        storage mesh and its data-parallel axes, as ``fully_shard`` gets them. The
+        buckets shard over the mesh ``fully_shard`` shards over: ``dp_shard``, or
+        under context parallelism, ``dp_shard`` and ``cp`` flattened into one axis.
+        Gradients are summed over it without division, as
+        ``disable_fsdp_gradient_division`` makes FSDP2 do. The buckets' collectives
+        then match FSDP2's byte for byte. Each sharded parameter's ``param_init``
+        function is wrapped with flex_shard's ``init_from_full``, so the shards start
+        as one device's initialization. ``model.state_dict()`` declares each local
+        shard's place in the full parameter, so DCP saves the same checkpoints as for
+        FSDP2.
+
+        Under tensor parallelism, each parameter is its tp rank's local shard, and
+        declares before ``flex_shard()`` how TP splits it and its grad (see
+        ``_declare_tensor_parallelism``).
 
         With expert parallelism, ``edp_mesh`` is the sparse mesh, with the
         ``edp_shard`` and ``ep`` axes. ``fully_shard`` splits an MoE block into one
         group per mesh, so the block gets two buckets: the parameters whose SPMD
-        type has the ``ep`` axis on ``edp_shard``, and its other parameters on
-        ``dp_mesh``. The buckets prefetch as ``FullyShardConfig.apply_to_decoder``
-        sets FSDP2's groups to.
+        type has the ``ep`` axis on ``edp_shard``, and its other parameters on the
+        dense buckets' mesh. The buckets prefetch as
+        ``FullyShardConfig.apply_to_decoder`` sets FSDP2's groups to.
         """
         # flex_shard is an optional dependency, needed only for FlexShardConfig.
         # pyrefly: ignore [missing-import]
@@ -305,10 +315,9 @@ class FlexShardConfig(StorageShardingConfig):
         from torchtitan.config import TORCH_DTYPE_MAP
         from torchtitan.distributed.fsdp import decoder_storage_sharding_units
 
-        # FlexShard's buckets are 1D: validate_model allows only dp_shard and ep.
-        del dp_mesh_dims, edp_mesh_dims
-        dense_mesh, expert_mesh = self._resolve_meshes(
-            dp_mesh=dp_mesh, edp_mesh=edp_mesh
+        del edp_mesh_dims
+        dense_mesh, expert_mesh, tp_mesh = self._resolve_meshes(
+            dp_mesh=dp_mesh, dp_mesh_dims=dp_mesh_dims, edp_mesh=edp_mesh
         )
         embedding, norm_and_lm_head, blocks = decoder_storage_sharding_units(
             model,
@@ -328,6 +337,10 @@ class FlexShardConfig(StorageShardingConfig):
                     expert_param_layouts |= self._expert_param_layouts(unit.modules)
             self._declare_expert_parallelism(
                 model, expert_param_layouts, edp_mesh=edp_mesh
+            )
+        if tp_mesh is not None:
+            self._declare_tensor_parallelism(
+                model, tp_mesh=tp_mesh, expert_params=set(expert_param_layouts)
             )
         mp_policy = MixedPrecisionPolicy(
             param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
@@ -431,6 +444,8 @@ class FlexShardConfig(StorageShardingConfig):
         norm_type: float = 2.0,
         error_if_nonfinite: bool = False,
         foreach: bool | None,
+        dp_mesh: DeviceMesh | None,
+        dp_mesh_dims: "DataParallelMeshDims | None",
         edp_mesh: DeviceMesh | None,
         pp_mesh: DeviceMesh | None,
     ) -> torch.Tensor:
@@ -446,16 +461,8 @@ class FlexShardConfig(StorageShardingConfig):
                 # The root bucket holds every parameter that no other bucket does.
                 assert mesh is not None, tuple(p.shape)
                 params_by_mesh[mesh].append(p)
-        # Under EP, the expert buckets on edp_shard hold parameters that EP split
-        # over ep, so their norm reduces over both. FSDP2's DTensor norm reduces
-        # routed-expert grads over edp_shard and ep in one all-reduce, on
-        # torchtitan's loss mesh, which spans the same ranks and which DTensor finds
-        # by layout. _flatten returns that mesh, and raises if its layout differs.
-        # _grad_norm counts the grads of the parameters EP replicated once.
-        reduce_meshes = (
-            {}
-            if edp_mesh is None
-            else {edp_mesh["edp_shard"]: edp_mesh._flatten("loss_mesh")}
+        reduce_meshes = self._resolve_grad_norm_meshes(
+            dp_mesh=dp_mesh, dp_mesh_dims=dp_mesh_dims, edp_mesh=edp_mesh
         )
         norms = [
             self._grad_norm(
@@ -532,17 +539,35 @@ class FlexShardConfig(StorageShardingConfig):
 
     @staticmethod
     def _resolve_meshes(
-        *, dp_mesh: DeviceMesh, edp_mesh: DeviceMesh | None
-    ) -> tuple[DeviceMesh, DeviceMesh | None]:
-        """The mesh of the dense buckets and, under expert parallelism, the mesh of
-        the expert buckets, from the meshes ``apply_to_decoder`` receives."""
-        # validate_model allows only dp_shard and ep.
-        assert dp_mesh.mesh_dim_names == ("dp_shard",), dp_mesh.mesh_dim_names
+        *,
+        dp_mesh: DeviceMesh,
+        dp_mesh_dims: "DataParallelMeshDims | None",
+        edp_mesh: DeviceMesh | None,
+    ) -> tuple[DeviceMesh, DeviceMesh | None, DeviceMesh | None]:
+        """The mesh of the dense buckets, under expert parallelism the mesh of the
+        expert buckets, and under tensor parallelism the tp mesh, from the meshes
+        ``apply_to_decoder`` receives: ``dp_mesh`` and ``dp_mesh_dims`` from
+        ``resolve_fsdp_mesh``, and ``edp_mesh`` from ``resolve_sparse_fsdp_mesh``."""
+        tp_mesh = dp_mesh["tp"] if "tp" in (dp_mesh.mesh_dim_names or ()) else None
+        if dp_mesh_dims is None:
+            # One rank, where fully_shard takes the mesh as it is.
+            dense_mesh = dp_mesh
+        else:
+            # validate_model rejects HSDP.
+            assert not dp_mesh_dims.replicate_names, dp_mesh_dims
+            shard_names = dp_mesh_dims.shard_names
+            # As fully_shard does. DeviceMesh caches a flattened mesh by name, so
+            # both backends reduce on one process group.
+            dense_mesh = (
+                dp_mesh[shard_names[0]]
+                if len(shard_names) == 1
+                else dp_mesh[shard_names]._flatten("_".join(shard_names))
+            )
         if edp_mesh is None:
-            return dp_mesh, None
+            return dense_mesh, None, tp_mesh
         assert edp_mesh.mesh_dim_names == ("edp_shard", "ep"), edp_mesh.mesh_dim_names
         # clip_grad_norm_ reduces the expert buckets' grad norm over ep too.
-        return dp_mesh, edp_mesh["edp_shard"]
+        return dense_mesh, edp_mesh["edp_shard"], tp_mesh
 
     @staticmethod
     def _declare_expert_parallelism(
@@ -593,6 +618,68 @@ class FlexShardConfig(StorageShardingConfig):
                     f"but {param_fqns[param]} is {ep_type}."
                 )
         spmd_types_to_global_layout(model, split_layouts, edp_mesh)
+
+    @staticmethod
+    def _declare_tensor_parallelism(
+        model: nn.Module,
+        *,
+        tp_mesh: DeviceMesh,
+        expert_params: set[nn.Parameter],
+    ) -> None:
+        """Declare to FlexShard how tensor parallelism splits each parameter of
+        ``model`` and its grad. Call before ``flex_shard()``.
+
+        ``Module._parallelize`` leaves each parameter as its tp rank's local shard,
+        with the SPMD type that FSDP2 lays it out by:
+
+        - A parameter that TP splits declares where its shard sits in the full
+          parameter, as its outer layout. flex_shard composes it with the bucket's
+          split in the layouts the wrapped ``param_init`` functions use.
+        - A parameter typed ``R`` on tp, e.g. a norm weight under sequence
+          parallelism, has a grad that's partial over tp. FSDP2 types the grad
+          ``P`` and all-reduces it over tp before its reduce-scatter. FlexShard does
+          the same for a parameter that declares tp as its partial-grad group.
+        - A parameter typed ``I`` on tp declares nothing: each tp rank computes
+          its whole grad.
+        - Any other type on tp, or none, raises. Untyped, a parameter would declare
+          itself whole, and the grad norm would count it once per tp rank.
+
+        The expert buckets' parameters, ``expert_params``, are skipped. MoE models
+        need ``ep >= tp``, so they're typed on the sparse mesh, and
+        ``_declare_expert_parallelism`` declares their layouts.
+        """
+        # pyrefly: ignore [missing-import]
+        from flex_shard import set_partial_grad_group
+
+        # TODO: Drop once flex_shard() reads the parameters' SPMD types itself, as
+        # fully_shard(..., dp_mesh_dims=...) does. Until then torchtitan declares TP's
+        # layouts, through a flex_shard adapter that flex_shard doesn't export.
+        # pyrefly: ignore [missing-import]
+        from flex_shard.layout_adapters.spmd_types import spmd_types_to_global_layout
+
+        tp_group = tp_mesh.get_group()
+        tp_axis = spmd.MeshAxis.of(tp_group)
+        layouts = {}
+        for fqn, param in model.named_parameters():
+            if param in expert_params:
+                continue
+            local_type = spmd.get_local_type(param)
+            tp_type = local_type.get(tp_axis)
+            if tp_type is spmd.R:
+                set_partial_grad_group(param, tp_group)
+            elif tp_type is spmd.V or isinstance(tp_type, spmd.Shard):
+                # Split by TP: V with its dim in the PartitionSpec, or S(dim). The
+                # adapter raises for V without a dim.
+                layouts[fqn] = spmd.SpmdType(
+                    dict(local_type), spmd.get_partition_spec(param)
+                )
+            elif tp_type is not spmd.I:
+                raise ValueError(
+                    "parallelism.storage_sharding=FlexShardConfig() supports only "
+                    "parameters typed R, I, V or S(dim) on tp under tensor "
+                    f"parallelism, but {fqn} is {tp_type}."
+                )
+        spmd_types_to_global_layout(model, layouts, tp_mesh)
 
     @staticmethod
     def _wrap_param_inits(model: torch.nn.Module) -> None:
@@ -669,6 +756,52 @@ class FlexShardConfig(StorageShardingConfig):
             following[0].set_buckets_to_backward_prefetch(current[::-1])
 
     @staticmethod
+    def _resolve_grad_norm_meshes(
+        *,
+        dp_mesh: DeviceMesh | None,
+        dp_mesh_dims: "DataParallelMeshDims | None",
+        edp_mesh: DeviceMesh | None,
+    ) -> dict[DeviceMesh, DeviceMesh]:
+        """For each mesh of FlexShard buckets whose parameters another parallelism split
+        before FlexShard sharded them, the mesh to reduce their grad norm over
+        (``_grad_norm``): the mesh of FSDP2's DTensor grads for them, with the buckets'
+        ranks as its first dim, or that mesh flattened if their DTensor norm reduces
+        over it in one all-reduce. The grad norms of other buckets reduce over the
+        buckets' own mesh.
+
+        FlexShard knows only each bucket's mesh, so the meshes come from the ones
+        ``apply_to_decoder`` sharded over, which ``clip_grad_norm_`` receives.
+        Tensor parallelism splits the dense parameters over ``tp``, and expert
+        parallelism splits the routed experts over ``ep``, whose buckets are on
+        ``edp_shard``.
+        """
+        meshes = {}
+        tp_mesh = None
+        if dp_mesh is not None:
+            dense_mesh, _, tp_mesh = FlexShardConfig._resolve_meshes(
+                dp_mesh=dp_mesh, dp_mesh_dims=dp_mesh_dims, edp_mesh=None
+            )
+            if tp_mesh is not None:
+                # FSDP2 lays the dense grads out as DTensors on (bucket mesh, tp). No
+                # flattened mesh spans tp, so DTensor reduces their norm over the
+                # bucket mesh, then tp.
+                # TODO: Use a public DeviceMesh API once there is one. _concatenate
+                # reuses the meshes' process groups instead of creating new ones.
+                meshes[dense_mesh] = DeviceMesh._concatenate([dense_mesh, tp_mesh])
+        if edp_mesh is not None:
+            # FSDP2's routed-expert grads are DTensors on edp_mesh. Without TP,
+            # torchtitan's loss mesh spans the same ranks, and DTensor finds it by
+            # layout and reduces their norm over it in one all-reduce. _flatten
+            # returns that mesh, and raises if its layout differs. With TP, no
+            # flattened mesh does, so it reduces over edp_shard, then ep. Flattening
+            # one here would make DTensor reduce differently with FSDP2 in the same
+            # process.
+            meshes[edp_mesh["edp_shard"]] = (
+                edp_mesh if tp_mesh is not None else edp_mesh._flatten("loss_mesh")
+            )
+        return meshes
+
+    @staticmethod
     def _grad_norm(
         params: list[torch.Tensor],
         *,
@@ -679,22 +812,26 @@ class FlexShardConfig(StorageShardingConfig):
         foreach: bool | None,
     ) -> torch.Tensor:
         """The norm of the grads of FlexShard parameters ``params``, whose buckets
-        shard them over ``bucket_mesh``, reduced over the 1D ``mesh``:
-        ``bucket_mesh``, or the mesh ``clip_grad_norm_`` maps it to under expert
-        parallelism.
+        shard them over ``bucket_mesh``, reduced over ``mesh``: ``bucket_mesh``, or
+        the mesh ``_resolve_grad_norm_meshes`` gives for it.
 
-        The grads are plain local shards. This reduces them in the order
-        ``get_total_norm`` does for DTensor grads sharded over ``mesh``, so the
-        result is bitwise equal: each grad's local norm, reduced over the mesh, then
-        the norm of those norms.
+        The grads are plain local shards. Like FSDP2's DTensor grads, each is sharded
+        over the buckets' ranks, and over the rest of ``mesh`` if it has an outer
+        layout: tensor or expert parallelism split it before ``flex_shard()``. Else
+        its grad is the same on the rest of ``mesh``'s ranks, e.g. a norm weight's
+        under TP, or that of a parameter typed ``R`` on ep under EP. This computes
+        the norm as ``get_total_norm`` does for DTensor grads with that layout, so the
+        result is bitwise equal. Each grad's local norm is partial over the ranks that
+        shard it. Stacking the norms makes them partial over every dim that shards
+        any grad: a norm replicated on such a dim is divided by the p-th root of the
+        dim's size (``_NormPartial._partition_value``), so that its copies sum to it.
+        The stacked norms are reduced over each dim in turn, and their norm is taken
+        last. Taking it before the reduction isn't bitwise equal.
 
-        Under expert parallelism, ``mesh`` also spans ep. A parameter that EP split
-        over ep has an outer layout. One that EP replicated, typed ``R`` on ep, has
-        none, and ``mesh`` holds a copy of its grad's shard on each ep rank.
-        DTensor divides the norm of a grad replicated over a mesh dim by the dim's
-        size ``** (1 / p)`` before reducing it with the sharded grads' norms
-        (``_NormPartial._partition_value``), so that its copies count once, and so
-        does this.
+        ``mesh`` has a dim per reduction DTensor makes: the buckets' mesh, then tp
+        under TP, or ep under EP with TP. Under EP without TP, DTensor reduces over
+        ``edp_shard`` and ep in one all-reduce, on the 1D loss mesh, which holds a
+        replicated grad's shard ``mesh.size() // bucket_mesh.size()`` times.
         """
         # pyrefly: ignore [missing-import]
         from flex_shard import get_outer_layout
@@ -706,21 +843,38 @@ class FlexShardConfig(StorageShardingConfig):
             norm_list = [torch.linalg.vector_norm(g, norm_type) for g in grads]
         else:
             norm_list = list(torch._foreach_norm(grads, norm_type))
-        copies = mesh.size() // bucket_mesh.size()
-        # The infinity norm takes a max, which copies don't change.
-        if copies > 1 and not math.isinf(norm_type):
-            scale = math.pow(copies, 1 / norm_type)
-            norm_list = [
-                norm / scale if is_replicated else norm
-                for norm, is_replicated in zip(norm_list, replicated, strict=True)
-            ]
-        norms = torch.stack(norm_list)
-        if math.isinf(norm_type):
-            dist.all_reduce(norms, op=dist.ReduceOp.MAX, group=mesh.get_group())
+        if mesh.ndim > 1:
+            # The dims that shard some grad, over which the stacked norms are partial.
+            dims = range(1 if all(replicated) else mesh.ndim)
+            copies = [mesh.size(dim) for dim in dims[1:]]
         else:
-            norms **= norm_type
-            dist.all_reduce(norms, group=mesh.get_group())
-            norms **= 1.0 / norm_type
+            dims = range(1)
+            copies = [mesh.size() // bucket_mesh.size()]
+        # TODO: Use flex_shard's grad norm for its layouts once it has one. This
+        # copies DTensor's scaling of replicated norms (_NormPartial), which has to
+        # stay in step with DTensor's for the norm to stay bitwise equal. The
+        # infinity norm takes a max, which copies don't change.
+        if not math.isinf(norm_type):
+            for size in copies:
+                if size == 1:
+                    continue
+                scale = math.pow(size, 1 / norm_type)
+                # Each norm on its own, so that no mask has to be copied to the device.
+                norm_list = [
+                    norm / scale if is_replicated else norm
+                    for norm, is_replicated in zip(norm_list, replicated, strict=True)
+                ]
+        norms = torch.stack(norm_list)
+        for dim in dims:
+            # DTensor skips dims of size 1.
+            if mesh.size(dim) == 1:
+                continue
+            if math.isinf(norm_type):
+                dist.all_reduce(norms, op=dist.ReduceOp.MAX, group=mesh.get_group(dim))
+            else:
+                norms **= norm_type
+                dist.all_reduce(norms, group=mesh.get_group(dim))
+                norms **= 1.0 / norm_type
         total_norm = torch.linalg.vector_norm(norms, norm_type)
         if error_if_nonfinite and not torch.isfinite(total_norm):
             raise RuntimeError(
