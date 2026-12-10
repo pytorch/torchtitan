@@ -53,10 +53,10 @@ from torchtitan.models.common.attention.kda import KDA
 from torchtitan.models.common.attention.linear_attention import LinearAttention
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.dist_moe import DistMoeRuntime
+from torchtitan.rl.generator.attention.attention import fa4_kv_page_size
 from torchtitan.rl.generator.engine import GenerationEngine, ModelStateDictLoadMode
 from torchtitan.rl.generator.model import validate_ep_token_dispatchers
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
-from torchtitan.rl.generator.attention.attention import fa4_kv_page_size
 from torchtitan.rl.generator.sglang.attention.attention import (
     TORCHTITAN_VARLEN_ATTENTION_BACKEND,
 )
@@ -77,7 +77,6 @@ from torchtitan.rl.generator.types import (
 from torchtitan.tools.utils import get_cuda_flash_attention_impl
 
 logger = logging.getLogger(__name__)
-
 
 
 # ServerArgs fields that SGLangEngine sets itself or does not support, so
