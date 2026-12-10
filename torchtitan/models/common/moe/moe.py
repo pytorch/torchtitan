@@ -813,8 +813,8 @@ class MoE(FeedForward):
         """Run the routed experts on a higher-priority stream so the shared
         experts overlap them. ``local_compile`` regions inside the experts
         are fine; tracing the whole MoE (e.g. GraphTrainer) is not supported.
-        The two branches' activations can be live at once, and the extra
-        stream has its own allocator cache, so peak memory can grow."""
+        Saved activations are unchanged, but the extra stream has its own
+        allocator cache, so reserved memory can grow."""
 
         def __post_init__(self) -> None:
             if self.overlap_shared_experts and self.shared_experts is None:
