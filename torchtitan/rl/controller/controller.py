@@ -117,6 +117,10 @@ from torchtitan.config.format import format_config
 from torchtitan.models.common.multimodal import MultimodalModel
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.actors.system import ActorSystem, TrainerHandle
+from torchtitan.rl.controller.generator_fault_tolerance import (
+    GENERATOR_POLL_INTERVAL_S,
+    GeneratorFaultTolerance,
+)
 from torchtitan.rl.controller.metrics import (
     compute_perf_ratio_metrics,
     compute_policy_age_metrics,
@@ -147,10 +151,6 @@ from torchtitan.tools.garbage_collector import GarbageCollector
 from torchtitan.tools.utils import flash_attention_accepts_num_splits
 
 logger = logging.getLogger(__name__)
-
-# A scan of the router's record is one cheap call, and the next starts 1s after the last returns, so a
-# generator failure ends the run at the next scan.
-_GENERATOR_POLL_INTERVAL_S = 1.0
 
 
 @dataclass(kw_only=True, slots=True)
@@ -402,6 +402,10 @@ class Controller(Configurable):
         )
         """Generator routing strategy configuration."""
 
+        generator_fault_tolerance: GeneratorFaultTolerance.Config | None = None
+        """Keeps training on the other generators when one fails, down to `min_healthy_generators`.
+        None disables it, so the first generator failure ends the run."""
+
         actor_system: ActorSystem.Config = field(
             default_factory=_default_actor_system_config
         )
@@ -463,6 +467,22 @@ class Controller(Configurable):
             if self.num_generators < 1:
                 raise ValueError(
                     f"num_generators must be at least 1, got {self.num_generators}"
+                )
+            fault_tolerance = self.generator_fault_tolerance
+            if (
+                fault_tolerance is not None
+                and fault_tolerance.min_healthy_generators >= self.num_generators
+            ):
+                raise ValueError(
+                    "generator_fault_tolerance.min_healthy_generators "
+                    f"({fault_tolerance.min_healthy_generators}) must be below num_generators "
+                    f"({self.num_generators}). Set generator_fault_tolerance=None to require "
+                    "every generator."
+                )
+            if fault_tolerance is not None and self.model_state_dict_transport is None:
+                raise ValueError(
+                    "generator_fault_tolerance requires model_state_dict_transport, whose weight reads "
+                    "have a deadline."
                 )
             # The loss scores rollouts under softmax(logits / temperature), which is NaN at
             # 0, and a greedy group repeats one rollout, so all its advantages are 0.
@@ -1118,17 +1138,16 @@ class Controller(Configurable):
         """Start every async loop and run until training completes or a stage crashes.
 
         Producers (_data_input_loop, _rollout_loop[N], _training_batch_builder_loop) loop forever,
-        and so does _generator_loop, which raises at the first generator failure.
+        and so does the generator loop, which raises when a generator failure has to end the run.
         _trainer_loop is the only finite loop -- it runs num_training_steps, then returns, which
-        drives shutdown. _generator_loop runs until the validation after training ends, and a
-        check after _trainer_loop returns and another after that validation catch a generator
-        lost in their last second.
+        drives shutdown.
 
         Shutdown (healthy):  _trainer_loop finishes N steps -> run() finally ->
           group_buffer.close()  (wakes _data_input_loop / _rollout_loop / _training_batch_builder_loop blocked on the buffer)
           -> task.cancel()      (wakes anything blocked on training_batch_queue.put/get; close does NOT wake these)
           -> gather(..., return_exceptions=True)
-          -> _maybe_validate_after_training() raced against _generator_loop, one more check, then _generator_loop is cancelled
+          -> _maybe_validate_after_training()  (logs ended validations; runs the one after training)
+          -> a generator check, as after _trainer_loop, then the generator loop is cancelled
         Shutdown (crash):    any loop raises -> appears in `done` -> run() re-raises -> same finally.
         """
         # Setup objects (modules, configs, dataset, actor handles) live until exit. Freeze them
@@ -1208,7 +1227,15 @@ class Controller(Configurable):
             name="trainer",
         )
 
-        # Raises at the first generator failure, until the validation after training ends. run() waits on
+        self._generator_fault_tolerance = (
+            self.config.generator_fault_tolerance.build(
+                generator_router=self.generator_router,
+                actor_system=self.actor_system,
+            )
+            if self.config.generator_fault_tolerance is not None
+            else None
+        )
+        # Raises when a generator failure has to end the run, until the validation after training ends. run() waits on
         # it with the training tasks and through that validation, and re-raises its error.
         generator_task = asyncio.create_task(
             self._generator_loop(), name="generator_loop"
@@ -1292,16 +1319,24 @@ class Controller(Configurable):
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _generator_loop(self) -> None:
-        """Raise at the first generator failure the router records, with 1s between scans of its record."""
-        while True:
-            await self._check_generators()
-            await asyncio.sleep(_GENERATOR_POLL_INTERVAL_S)
+        """Run `_check_generators` with 1s between scans of the router's record, and close fault tolerance when
+        the loop ends."""
+        try:
+            while True:
+                await self._check_generators()
+                await asyncio.sleep(GENERATOR_POLL_INTERVAL_S)
+        finally:
+            if self._generator_fault_tolerance is not None:
+                await self._generator_fault_tolerance.close()
 
     async def _check_generators(self) -> None:
-        """Raise if the router recorded a generator failure, chained from the lowest-numbered one."""
+        """Hand a scan of the router's record to fault tolerance when it is on, else raise if the scan lists a
+        generator failure, chained from the lowest-numbered one."""
         health = await self.generator_router.generator_health.call_one()
         failures = {g.index: g.failure for g in health if g.failure is not None}
-        if failures:
+        if self._generator_fault_tolerance is not None:
+            self._generator_fault_tolerance.handle_scan(health)
+        elif failures:
             raise RuntimeError(f"Generators {sorted(failures)} failed") from failures[
                 min(failures)
             ]

@@ -146,12 +146,9 @@ def test_a_release_sent_right_after_its_reserve_frees_the_reservation() -> None:
                 )
                 router.release_reservation.broadcast(f"turn {turn}")
                 assert await asyncio.wait_for(reserved, timeout=5) == "gen0"
-            # A reserve of an id the router still holds raises, so this fails if any release ran before its reserve.
-            for turn in range(20):
-                await asyncio.wait_for(
-                    router.reserve.call_one(f"turn {turn}", routing_session_id=None),
-                    timeout=5,
-                )
+            assert not await asyncio.wait_for(
+                router.has_reservations.call_one(0), timeout=5
+            )
         finally:
             await asyncio.wait_for(router.stop(), timeout=10)
 

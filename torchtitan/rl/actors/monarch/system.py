@@ -48,6 +48,10 @@ from torchtitan.rl.transport.model_state_dict import (
 
 logger = logging.getLogger(__name__)
 
+# About 3x the slowest stop on 8 GPUs, 21s for a frozen process that Monarch kills after two 10s
+# waits, so a stop past this means the generator's host is likely gone.
+_STOP_TIMEOUT_S = 60.0
+
 
 class MonarchActorSystem(ActorSystem):
     """Runs the RL services as Monarch actors on proc meshes.
@@ -255,6 +259,10 @@ class MonarchActorSystem(ActorSystem):
             )
         )
 
+    async def stop_generator(self, index: int) -> None:
+        async with asyncio.timeout(_STOP_TIMEOUT_S):
+            await self._generator_owners[index].stop_procs.call_one()
+
     async def stop(self) -> None:
         stops = {
             name: mesh.stop()
@@ -266,8 +274,8 @@ class MonarchActorSystem(ActorSystem):
             if mesh is not None
         }
         stops |= {
-            f"generator {index}": owner.stop_procs.call_one()
-            for index, owner in enumerate(self._generator_owners)
+            f"generator {index}": self.stop_generator(index)
+            for index in range(len(self._generator_owners))
         }
         self._router_mesh, self._training_batch_builder_mesh = None, None
         self._trainer_mesh = None

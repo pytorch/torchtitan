@@ -92,7 +92,7 @@ does not cover every element of a generator shard, or on `Partial` and uneven
    `read_batch_async` call. NIXL groups ranges by trainer, local memory type
    and remote memory type. The deadline is 60s plus the time this rank's bytes
    take at `min_read_bytes_per_s`. A timeout or cancellation can leave reads
-   in flight. Restart the job.
+   in flight. Without `generator_fault_tolerance`, restart the job.
 4. Load: the generator copies its weights from the prefetch buffers, unpacking
    packed keys (`copy_prefetched_`).
 

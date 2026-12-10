@@ -47,6 +47,10 @@ class _InterGeneratorRouterActorEndpoints:
         return super().generator_health()
 
     @concurrent_endpoint
+    async def has_reservations(self, generator: int) -> bool:
+        return super().has_reservations(generator)
+
+    @concurrent_endpoint
     async def start_engine_loop(self) -> None:
         await super().start_engine_loop()
 

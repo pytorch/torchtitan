@@ -673,6 +673,18 @@ def test_reserve_routes_around_failed_generators_and_raises_once_none_is_left():
         router.reserve("r", routing_session_id="s0")
 
 
+def test_a_generator_has_reservations_until_its_turns_release_them():
+    router = _router([_Actor("gen0"), _Actor("gen1")])
+    reserved = int(
+        router.reserve("turn", routing_session_id=None).name.removeprefix("gen")
+    )
+
+    assert router.has_reservations(reserved)
+    assert not router.has_reservations(1 - reserved)
+    router.release_reservation("turn")
+    assert not router.has_reservations(reserved)
+
+
 def test_a_repeated_or_unknown_release_changes_nothing():
     """A turn's repeat release, and a release of an id the router never reserved, free nothing more."""
     router = _router([_Actor("gen0"), _Actor("gen1")])
