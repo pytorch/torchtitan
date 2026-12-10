@@ -8,6 +8,8 @@ on:
       - '.github/workflows/integration_test_8gpu_graph_trainer_h100.yaml'
   pull_request:
     # Drafts skip these jobs (set-matrix.yaml), so also run them when a labeled draft is marked ready.
+    # TODO: a draft with `ciflow/h100.8` skips too. A `ciflow/h100.8/*` tag trigger, as
+    # integration_test_h100.yaml has, would run it, but tag pushes ignore the `paths` filter below.
     types: [labeled, synchronize, ready_for_review]
     paths:
       - 'torchtitan/experiments/graph_trainer/**'

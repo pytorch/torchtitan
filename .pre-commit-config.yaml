@@ -124,4 +124,5 @@ repos:
         - pyyaml
       entry: python .github/scripts/check_drafts_skip_ci.py
       pass_filenames: false
-      files: ^\.github/(workflows/|labeler\.yml$|scripts/check_drafts_skip_ci\.py$)
+      # Not `files:`: the top-level `exclude` above would skip docker-builds.yml.
+      always_run: true
