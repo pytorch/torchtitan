@@ -13,7 +13,7 @@ Tensor suffixes: T is tokens, N is AttnRes blocks, and D is hidden size.
 import copy
 import logging
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import torch
 from torch.distributed.pipelining.schedules import (
@@ -23,7 +23,10 @@ from torch.distributed.pipelining.schedules import (
 )
 from torch.distributed.pipelining.stage import _PipelineStageBase, PipelineStage
 
-from torchtitan.components.loss import ChunkedLossWrapper
+from torchtitan.components.loss import ChunkedLossWrapper, LossFunction
+from torchtitan.config import PrecisionConfig, TrainingConfig
+from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.pipeline_parallel import (
     build_decoder_stage_io,
     DecoderStageIO,
@@ -40,7 +43,14 @@ from .layout import (
 )
 from .stage import AttnResPipelineStage
 
-__all__ = ["pipeline_kimi_k3"]
+if TYPE_CHECKING:
+    from ..model import KimiK3Model
+
+__all__ = [
+    "build_attn_res_routing",
+    "pipeline_kimi_k3",
+    "require_loop_style",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -134,7 +144,7 @@ def _build_attn_res_stage_metadata(
     return metadata
 
 
-def _require_loop_style(
+def require_loop_style(
     schedule: _PipelineSchedule, stage_to_rank: dict[int, int], pp: int
 ) -> None:
     """The rank store keeps a block for the rank's later stages, so the cached transport
@@ -148,6 +158,51 @@ def _require_loop_style(
                 "loop-style assignment the rank store assumes. Use a looped schedule "
                 "such as Interleaved1F1B, or turn attn_res_cache off."
             )
+
+
+def build_attn_res_routing(
+    model_config: "KimiK3Model.Config",
+    *,
+    split: list[list[str]],
+    stage_to_rank: dict[int, int],
+    attn_res_cache: bool,
+    parallelism_context: ParallelismContext,
+    parallelism: ParallelismConfig,
+    training: TrainingConfig,
+    precision: PrecisionConfig,
+    loss_fn: LossFunction,
+) -> tuple[BlockLayoutTables, dict[int, dict[str, Any]]]:
+    """The block routing tables and every stage's static P2P metadata.
+
+    Core infers stage metadata on real process groups by running one serial
+    forward and backward through every stage before step 1. At full K3 scale
+    that pass hit the NCCL timeout, so K3 always declares its boundaries.
+    """
+    layer_cfgs = model_config.layers
+    layout = infer_block_layout_tables(
+        stage_to_rank=stage_to_rank,
+        n_layers=len(layer_cfgs),
+        layers_per_block=layer_cfgs[0].attn_res_block_size,
+        layer_to_stage=layer_to_stage_from_split(split),
+        cache=attn_res_cache,
+    )
+    if parallelism_context.tp_enabled and parallelism.enable_sequence_parallel:
+        if not any(fqn.startswith("layers.") for fqn in split[0]):
+            # The multimodal embedding output is TP-replicated; layer 0 shards it.
+            raise ValueError(
+                "Kimi K3 pipeline parallelism with sequence parallelism needs a "
+                "decoder layer on the first stage, so every boundary carries "
+                "sequence-sharded tokens."
+            )
+    stage_io = build_decoder_stage_io(
+        parallelism_context=parallelism_context,
+        parallelism=parallelism,
+        training=training,
+        precision=precision,
+        model_config=model_config,
+        lm_head_in_loss=isinstance(loss_fn, ChunkedLossWrapper),
+    )
+    return layout, _build_attn_res_stage_metadata(stage_io, layout)
 
 
 def pipeline_kimi_k3(model: BaseModel, *, attn_res_cache: bool = True, **kwargs):
@@ -173,48 +228,19 @@ def pipeline_kimi_k3(model: BaseModel, *, attn_res_cache: bool = True, **kwargs)
 
     stage_to_rank = dict(_schedule_stages(pp_schedule)[0].stage_index_to_group_rank)
     if attn_res_cache:
-        _require_loop_style(
-            pp_schedule, stage_to_rank, kwargs["parallelism_context"].pp
-        )
-    model_config = kwargs["model_config"]
-    layer_cfgs = model_config.layers
-    n_layers = len(layer_cfgs)
-    layers_per_block = layer_cfgs[0].attn_res_block_size
-    layer_to_stage = layer_to_stage_from_split(split)
-    layout = infer_block_layout_tables(
+        require_loop_style(pp_schedule, stage_to_rank, kwargs["parallelism_context"].pp)
+    layout, stage_metadata = build_attn_res_routing(
+        kwargs["model_config"],
+        split=split,
         stage_to_rank=stage_to_rank,
-        n_layers=n_layers,
-        layers_per_block=layers_per_block,
-        layer_to_stage=layer_to_stage,
-        cache=attn_res_cache,
-    )
-
-    # Core infers stage metadata on real process groups by running one serial
-    # forward and backward through every stage before step 1. At full K3 scale
-    # that pass hit the NCCL timeout, so K3 always declares its boundaries.
-    parallelism_context = kwargs["parallelism_context"]
-    if (
-        parallelism_context.tp_enabled
-        and kwargs["parallelism"].enable_sequence_parallel
-    ):
-        if not any(fqn.startswith("layers.") for fqn in split[0]):
-            # The multimodal embedding output is TP-replicated; layer 0 shards it.
-            raise ValueError(
-                "Kimi K3 pipeline parallelism with sequence parallelism needs a "
-                "decoder layer on the first stage, so every boundary carries "
-                "sequence-sharded tokens."
-            )
-    stage_io = build_decoder_stage_io(
-        parallelism_context=parallelism_context,
+        attn_res_cache=attn_res_cache,
+        parallelism_context=kwargs["parallelism_context"],
         parallelism=kwargs["parallelism"],
         training=kwargs["training"],
         precision=kwargs["precision"],
-        model_config=model_config,
-        lm_head_in_loss=isinstance(kwargs["loss_fn"], ChunkedLossWrapper),
+        loss_fn=kwargs["loss_fn"],
     )
-    stages = _swap_in_attn_res_stages(
-        pp_schedule, _build_attn_res_stage_metadata(stage_io, layout)
-    )
+    stages = _swap_in_attn_res_stages(pp_schedule, stage_metadata)
     store = PPRankLocalCache()
     for stage in stages:
         stage.set_routing(layout, store)
