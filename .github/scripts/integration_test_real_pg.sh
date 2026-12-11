@@ -9,6 +9,9 @@
 # Inputs (environment):
 #   GPU_ARCH_TYPE   cuda | rocm
 #   TORCH_VERSION   pinned torch version, or empty for the channel default
+#   PYTHON_VERSION  when set (ROCm), create a conda env at this Python
+#   INSTALLATION    when set (ROCm), the torch install command from the
+#                   test-infra matrix. CUDA leaves this empty.
 #   INDEX_URL       pip index to install torch/torchvision/torchao from
 #   TEST_SUITE      features | models
 #   EXPORT_RESULTS  true to export numerics instead of comparing with goldens
@@ -23,18 +26,29 @@ set -eux
 # Running as a script rather than inline means this is not a login shell, so
 # conda is not initialised. Same as .github/scripts/validate_release_gpu.sh.
 eval "$(conda shell.bash hook)"
-CONDA_ENV=$(conda env list --json | jq -r ".envs | .[-1]")
-conda activate "${CONDA_ENV}"
+if [ -n "${PYTHON_VERSION:-}" ]; then
+  conda create -n venv "python=${PYTHON_VERSION}" -y
+  conda activate venv
+else
+  CONDA_ENV=$(conda env list --json | jq -r ".envs | .[-1]")
+  conda activate "${CONDA_ENV}"
+fi
 export HF_HOME="$RUNNER_TEMP/hf_home"
 export HF_DATASETS_CACHE="$RUNNER_TEMP/hf_home/datasets"
 
 pip config --user set global.progress_bar off
-TORCH_SPEC="torch"
-if [ -n "${TORCH_VERSION}" ]; then
-  TORCH_SPEC="torch==${TORCH_VERSION}"
+if [ -n "${INSTALLATION:-}" ]; then
+  # Torch and torchvision from the test-infra install command. torchao is not
+  # part of that command, so it still comes from the same index.
+  ${INSTALLATION}
+else
+  TORCH_SPEC="torch"
+  if [ -n "${TORCH_VERSION}" ]; then
+    TORCH_SPEC="torch==${TORCH_VERSION}"
+  fi
+  python -m pip install --force-reinstall --pre \
+    "${TORCH_SPEC}" torchvision --index-url "${INDEX_URL}"
 fi
-python -m pip install --force-reinstall --pre \
-  "${TORCH_SPEC}" torchvision --index-url "${INDEX_URL}"
 USE_CPP=0 python -m pip install --pre torchao --index-url "${INDEX_URL}"
 
 GPU_ARCH="a10g"

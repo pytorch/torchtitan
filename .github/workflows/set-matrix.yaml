@@ -134,6 +134,8 @@ jobs:
               echo "::error::ROCm binary matrix from test-infra is empty" >&2
               exit 1
             fi
+            # Docker image, GPU arch, Python, and the torch install command come
+            # from the test-infra matrix. Only the ROCm runner is hardcoded.
             ROCM_ROWS=$(echo "${ROCM_BINARY_MATRIX}" | jq -c --arg runner "${ROCM_RUNNER}" '
               [ .include
                 | unique_by(.gpu_arch_version)
@@ -144,7 +146,9 @@ jobs:
                     runner: $runner,
                     "gpu-arch-type": .gpu_arch_type,
                     "gpu-arch-version": .gpu_arch_version,
-                    "docker-image": "torchtitan-rocm-ubuntu-22.04-clang12",
+                    "python-version": .python_version,
+                    "docker-image": .container_image,
+                    installation: .installation,
                     "index-url": (.installation | sub(".*--index-url "; "")),
                     "torch-version": ""
                   }

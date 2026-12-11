@@ -50,6 +50,8 @@ jobs:
       script: |
         GPU_ARCH_TYPE="${{ matrix.runner_config['gpu-arch-type'] }}" \
         TORCH_VERSION="${{ matrix.runner_config['torch-version'] }}" \
+        PYTHON_VERSION="${{ matrix.runner_config['python-version'] }}" \
+        INSTALLATION="${{ matrix.runner_config.installation }}" \
         INDEX_URL="${{ matrix.runner_config['index-url'] }}" \
         TEST_SUITE="${{ matrix.test_suite }}" \
         EXPORT_RESULTS="false" \
