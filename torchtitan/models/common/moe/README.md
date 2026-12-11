@@ -117,6 +117,40 @@ Dist-MoE always retains its outer region and owns its internal activation
 save/recompute decisions. See [ACTIVATION_REMAT.md](../../../distributed/ACTIVATION_REMAT.md) for
 policy details.
 
+## Shared-expert overlap
+
+`MoE.Config.overlap_shared_experts=True` runs the routed experts (dispatch,
+expert GEMMs, combine) on a stream with higher priority than the default
+stream. The router and the shared experts stay on the default stream, so the
+shared experts overlap the routed experts instead of running after the combine:
+
+```text
+default (low):  router -+--------------------------- shared experts -> wait -> add
+                        |                                                ^
+routed (high):          +-> dispatch -> routed experts -> combine -------+
+```
+
+When both streams have work queued, the GPU schedules the routed experts'
+kernels first and the shared GEMMs fill the remaining SMs. With the all-to-all
+dispatcher this includes the NCCL kernels, which run on the issuing stream;
+DeepEP and HybridEP communicate on their own streams. Autograd runs each
+backward on its forward's stream, so this also holds in backward. The host
+still launches the router, the routed experts and the shared experts in that
+order, so loss and gradients are bitwise identical with and without the option.
+
+Tracing the whole MoE (e.g. GraphTrainer) is not supported and raises.
+Autograd saves the same tensors as without the option, but the two streams
+keep separate allocator caches, so reserved memory can grow (DSv3-16B on
+8x A100: same peak active, +4.2 GiB peak reserved).
+
+Enable it per MoE in a recipe:
+
+```python
+for _, moe_config, _, _ in config.model.traverse(MoE.Config):
+    if moe_config.shared_experts is not None:
+        moe_config.overlap_shared_experts = True
+```
+
 ## Dependencies
 
 DeepEP v2 and HybridEP currently live on incompatible branches of the same

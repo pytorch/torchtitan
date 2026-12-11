@@ -74,20 +74,27 @@ class KimiLatentMoE(MoE):
             **router_kwargs,
         )
 
-        routed_down_TD = self.routed_down(routed_x_TD)
-        # The token dispatcher reads the routed_down projection output with bare ops.
-        remat.recompute_needs_tensor(routed_down_TD)
-        routed_TD = self.routed_experts(
-            routed_down_TD,
+        with self._maybe_on_routed_stream(
+            routed_x_TD,
             weights_TK,
             expert_ids_TK,
             routing_map_TE,
-            padding_mask_T=routed_padding_mask_T,
-        )
-        # routed_norm reads the routed experts' combined output with bare ops.
-        remat.recompute_needs_tensor(routed_TD)
-        out_TD = self.routed_up(self.routed_norm(routed_TD))
-        # The TP zero-fill and the shared-expert add read the routed_up projection
-        # output with bare ops.
-        remat.recompute_needs_tensor(out_TD)
+            routed_padding_mask_T,
+        ) as routed_input_TD:
+            routed_down_TD = self.routed_down(routed_input_TD)
+            # The token dispatcher reads the routed_down projection output with bare ops.
+            remat.recompute_needs_tensor(routed_down_TD)
+            routed_TD = self.routed_experts(
+                routed_down_TD,
+                weights_TK,
+                expert_ids_TK,
+                routing_map_TE,
+                padding_mask_T=routed_padding_mask_T,
+            )
+            # routed_norm reads the routed experts' combined output with bare ops.
+            remat.recompute_needs_tensor(routed_TD)
+            out_TD = self.routed_up(self.routed_norm(routed_TD))
+            # The TP zero-fill and the shared-expert add read the routed_up projection
+            # output with bare ops.
+            remat.recompute_needs_tensor(out_TD)
         return self._add_shared_experts_and_reduce_across_tp(out_TD, x_TD)

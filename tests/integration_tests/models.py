@@ -199,6 +199,9 @@ def deepseek_v3_debugmodel_fsdp2_cp2_pp2_ep4() -> Trainer.Config:
     config.parallelism.data_parallel_shard_degree = 2
     config.parallelism.context_parallel_degree = 2
     config.training.disable_accelerator_graphs = True
+    # Overlap keeps numerics bitwise; the golden was generated without it.
+    for _, moe_config, _, _ in config.model.traverse(MoE.Config):
+        moe_config.overlap_shared_experts = moe_config.shared_experts is not None
     return apply_transforms(
         config,
         [
