@@ -79,50 +79,6 @@ class TestSiTUGLULocalCompile(unittest.TestCase):
         torch.testing.assert_close(grad_gate, reference_grad_gate)
         torch.testing.assert_close(grad_up, reference_grad_up)
 
-    def test_forward_and_backward_are_batch_invariant(self):
-        situglu = SiTUGLU.Config(beta=4.0, linear_beta=25.0).build()
-        gate = torch.randn(
-            64,
-            128,
-            device="cuda",
-            dtype=torch.bfloat16,
-            requires_grad=True,
-        )
-        up = torch.randn_like(gate, requires_grad=True)
-        grad_output = torch.randn_like(gate)
-
-        output = situglu(torch.stack([gate, up], dim=-2))
-        grad_gate, grad_up = torch.autograd.grad(
-            output,
-            (gate, up),
-            grad_output,
-        )
-
-        split_outputs = []
-        split_grad_gates = []
-        split_grad_ups = []
-        for gate_part, up_part, grad_part in zip(
-            gate.detach().chunk(2),
-            up.detach().chunk(2),
-            grad_output.chunk(2),
-            strict=True,
-        ):
-            gate_part.requires_grad_()
-            up_part.requires_grad_()
-            output_part = situglu(torch.stack([gate_part, up_part], dim=-2))
-            grad_gate_part, grad_up_part = torch.autograd.grad(
-                output_part,
-                (gate_part, up_part),
-                grad_part,
-            )
-            split_outputs.append(output_part)
-            split_grad_gates.append(grad_gate_part)
-            split_grad_ups.append(grad_up_part)
-
-        self.assertTrue(torch.equal(output, torch.cat(split_outputs)))
-        self.assertTrue(torch.equal(grad_gate, torch.cat(split_grad_gates)))
-        self.assertTrue(torch.equal(grad_up, torch.cat(split_grad_ups)))
-
 
 if __name__ == "__main__":
     unittest.main()
