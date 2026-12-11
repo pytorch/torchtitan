@@ -26,6 +26,9 @@ Use a PyTorch nightly from 2026-12-04 or later that includes
 NIXL groups reads natively with
 [pytorch/pytorch#205182](https://github.com/pytorch/pytorch/pull/205182).
 
+For `cpu_prefetch`, [delta transport](MODEL_STATE_DICT_DELTA_TRANSPORT.md) can
+send only the changes between consecutive pushes instead of a full state dict.
+
 Mooncake needs `mooncake-transfer-engine-cuda13==0.3.14` (installed by
 `scripts/install_rl_env.sh`). Without
 https://github.com/pytorch/pytorch/pull/204113, host memory on other NUMA nodes
