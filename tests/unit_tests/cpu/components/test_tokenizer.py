@@ -493,6 +493,22 @@ class TestBaseTokenizerChatTemplate(unittest.TestCase):
         result = tok.apply_chat_template([])
         self.assertEqual(result, "012")
 
+    def test_generation_tag_renders_its_body(self):
+        """Hugging Face templates mark assistant output with {% generation %}; plain
+        Jinja rejects the tag, so the template failed to compile."""
+        tok = DummyTokenizer()
+        tok.set_chat_template(
+            "{% for msg in messages %}<|im_start|>{{ msg.role }}\n"
+            "{% if msg.role == 'assistant' %}"
+            "{%- generation %}{{ msg.content }}{%- endgeneration %}"
+            "{% else %}{{ msg.content }}{% endif %}<|im_end|>\n{% endfor %}"
+        )
+        expected = (
+            "<|im_start|>user\nHello<|im_end|>\n"
+            "<|im_start|>assistant\nHi there<|im_end|>\n"
+        )
+        self.assertEqual(tok.apply_chat_template(SAMPLE_MESSAGES), expected)
+
     def test_strftime_now(self):
         """Test that strftime_now works in templates."""
         from datetime import datetime
