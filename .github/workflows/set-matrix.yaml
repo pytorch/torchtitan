@@ -54,7 +54,8 @@ jobs:
       with-xpu: disable
       with-cuda: disable
       with-rocm: enable
-      build-python-only: "disable"
+      # Single oldest Python from test-infra's channel list (auto-bumps).
+      build-python-only: "enable"
 
   set:
     if: >-
@@ -125,39 +126,38 @@ jobs:
           {"include": [$CUDA_MATRIX]}
           JSON
           elif [[ "$IS_MAIN_PUSH" == "true" || "$IS_SCHEDULE" == "true" || "${GPU_ARCH_INPUT}" == "rocm" ]]; then
-            # Latest ROCm from test-infra nightly binary matrix (single entry so
-            # expensive 8-GPU jobs do not multiply across every shipped version).
+            # One row per nightly ROCm version, same as pytorch/ao. The runner
+            # stays the pinned 8-GPU label; the matrix validation_runner is
+            # CPU-only. The image stays torchtitan's, not container_image,
+            # because these jobs are built for that image.
             if [[ -z "${ROCM_BINARY_MATRIX}" ]]; then
               echo "::error::ROCm binary matrix from test-infra is empty" >&2
               exit 1
             fi
-            ROCM_VERSION=$(echo "${ROCM_BINARY_MATRIX}" | jq -r '
-              [.include[].gpu_arch_version]
-              | unique
-              | sort_by(split(".") | map(tonumber))
-              | last
+            ROCM_ROWS=$(echo "${ROCM_BINARY_MATRIX}" | jq -c --arg runner "${ROCM_RUNNER}" '
+              [ .include
+                | unique_by(.gpu_arch_version)
+                | sort_by(.gpu_arch_version | split(".") | map(tonumber))
+                | .[]
+                | {
+                    name: ("rocm" + .gpu_arch_version),
+                    runner: $runner,
+                    "gpu-arch-type": .gpu_arch_type,
+                    "gpu-arch-version": .gpu_arch_version,
+                    "docker-image": "torchtitan-rocm-ubuntu-22.04-clang12",
+                    "index-url": (.installation | sub(".*--index-url "; "")),
+                    "torch-version": ""
+                  }
+              ]
             ')
-            if [[ -z "${ROCM_VERSION}" || "${ROCM_VERSION}" == "null" ]]; then
-              echo "::error::Could not derive ROCm version from test-infra matrix" >&2
+            if [[ -z "${ROCM_ROWS}" || "${ROCM_ROWS}" == "[]" || "${ROCM_ROWS}" == "null" ]]; then
+              echo "::error::Could not derive ROCm rows from test-infra matrix" >&2
               echo "${ROCM_BINARY_MATRIX}" | jq . >&2
               exit 1
             fi
-            echo "Using ROCm version ${ROCM_VERSION} from test-infra generate_binary_build_matrix"
-            ROCM_MATRIX="$(cat <<EOF
-          {
-            "name": "rocm",
-            "runner": "${ROCM_RUNNER}",
-            "gpu-arch-type": "rocm",
-            "gpu-arch-version": "${ROCM_VERSION}",
-            "docker-image": "torchtitan-rocm-ubuntu-22.04-clang12",
-            "index-url": "https://download.pytorch.org/whl/nightly/rocm${ROCM_VERSION}",
-            "torch-version": ""
-          }
-          EOF
-            )"
-            cat > matrix.json <<JSON
-          {"include": [$CUDA_MATRIX,$ROCM_MATRIX]}
-          JSON
+            echo "ROCm rows from test-infra generate_binary_build_matrix: ${ROCM_ROWS}"
+            jq -n --argjson cuda "$(echo "${CUDA_MATRIX}" | jq -c .)" --argjson rocm "${ROCM_ROWS}" \
+              '{include: ([$cuda] + $rocm)}' > matrix.json
           else
             cat > matrix.json <<JSON
           {"include": [$CUDA_MATRIX]}
