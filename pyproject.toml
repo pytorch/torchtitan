@@ -18,6 +18,9 @@ GitHub = "https://github.com/pytorch/torchtitan"
 Documentation = "https://github.com/pytorch/torchtitan/tree/main/docs"
 Issues = "https://github.com/pytorch/torchtitan/issues"
 
+[project.entry-points.torch_dynamo_backends]
+kernel_cache = "torchtitan.experiments.graph_trainer.auto_fuser.substitute_kernels:kernel_cache_backend"
+
 [tool.setuptools.dynamic]
 version = {file = "assets/version.txt"}
 dependencies = {file = ["requirements.txt"]}

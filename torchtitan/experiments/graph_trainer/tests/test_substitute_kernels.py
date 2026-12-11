@@ -269,6 +269,33 @@ class TestSubstituteWithKernelsPass(TestCase):
         self.assertIs(module.run, module.reference)
         self.assertEqual(module.reference(*args), _swiglu(*args))
 
+    def test_local_compile_reuses_whole_region_in_fresh_process(self):
+        script = f"""
+import sys, torch
+from torchtitan.distributed.local_compile import LocalCompileConfig, local_compile
+
+@local_compile("region", batch_invariant=True, backend="kernel_cache",
+               options={{"cache_dir": {str(self.cache)!r}}}, dynamic=True)
+def region(x):
+    return torch.sin(x).relu(), x.sum()
+
+LocalCompileConfig(regions=["region"]).apply()
+torch.save(region(*torch.load(sys.argv[1])), sys.argv[2])
+"""
+        x = torch.randn(8)
+        self.assertEqual(self._run_script(script, (x,)), (x.sin().relu(), x.sum()))
+        (entry,) = self.cache.glob("pat_*/*.py")
+        module = _load_module(entry)
+        self.assertEqual(module.SPEC["outputs"][0]["shape"], ["N0"])
+        entry.write_text(
+            entry.read_text()
+            + "\ndef run(*args):\n    return tuple(x + 1 for x in reference(*args))\n"
+        )
+        x = torch.randn(16)
+        self.assertEqual(
+            self._run_script(script, (x,)), (x.sin().relu() + 1, x.sum() + 1)
+        )
+
     def test_reference_imports_only_fx_builtins_it_uses(self):
         def fn(x, w1, w2):
             masked = x.masked_fill(x > 0, float("-inf"))
