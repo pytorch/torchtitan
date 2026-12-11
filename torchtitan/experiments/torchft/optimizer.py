@@ -122,6 +122,14 @@ class TorchFTOptim(Optim):
             default_factory=TorchFTOptimizersContainer.Config
         )
 
+        def __post_init__(self) -> None:
+            Optim.Config.__post_init__(self)
+            if self.overlap_update_with_forward:
+                # The quorum path steps the optimizers itself.
+                raise ValueError(
+                    "overlap_update_with_forward is not supported with TorchFT."
+                )
+
     def __init__(self, config: Config, **kwargs: Any) -> None:
         super().__init__(config, **kwargs)
         self._quorum_manager = None

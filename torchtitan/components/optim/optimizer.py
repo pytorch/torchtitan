@@ -39,6 +39,8 @@ from .utils import (
 if TYPE_CHECKING:
     from torchtitan.distributed import ParallelismContext
 
+    from .update_overlap import UpdateOverlap
+
 logger = logging.getLogger(__name__)
 
 
@@ -164,8 +166,10 @@ class Adam(torch.optim.Adam, BaseOptimizer):
             weight_decay=config.weight_decay,
             fused=config.fused,
         )
+        # The CPU tensors of the moments kept in pinned memory, per parameter.
+        self.cpu_moments: dict[Tensor, dict[str, Tensor]] = {}
         if config.moment_cpu_offload_fraction > 0:
-            init_cpu_offloaded_moments(
+            self.cpu_moments = init_cpu_offloaded_moments(
                 self,
                 fraction=config.moment_cpu_offload_fraction,
                 moment_dtype=(
@@ -216,8 +220,10 @@ class AdamW(torch.optim.AdamW, BaseOptimizer):
             foreach=config.foreach,
             fused=config.fused,
         )
+        # The CPU tensors of the moments kept in pinned memory, per parameter.
+        self.cpu_moments: dict[Tensor, dict[str, Tensor]] = {}
         if config.moment_cpu_offload_fraction > 0:
-            init_cpu_offloaded_moments(
+            self.cpu_moments = init_cpu_offloaded_moments(
                 self,
                 fraction=config.moment_cpu_offload_fraction,
                 moment_dtype=(
@@ -390,6 +396,8 @@ class OptimizersContainer(Optimizer, Stateful, Configurable):
 
     optimizers: list[Optimizer]
     model_parts: list[nn.Module]
+    update_overlap: UpdateOverlap | None = None
+    """Set by ``Optim`` with ``overlap_update_with_forward``."""
 
     @staticmethod
     def _build_param_group(
@@ -536,11 +544,32 @@ class OptimizersContainer(Optimizer, Stateful, Configurable):
 
     def step(self, closure: Callable[[], float] | None = None) -> float | None:
         assert closure is None, "OptimizersContainer does not support closures"
-        for optimizer in self.optimizers:
-            optimizer.step()
+        if self.update_overlap is None:
+            for optimizer in self.optimizers:
+                optimizer.step()
+            return None
+        if self._optimizer_step_post_hooks:
+            # A post-hook would run before the update finishes, e.g. Kimi
+            # K2.7's QK-clip, which rescales parameters.
+            raise ValueError(
+                "overlap_update_with_forward does not support optimizer step "
+                "post-hooks."
+            )
+        self.update_overlap.issue()
         return None
 
     def zero_grad(self, set_to_none: bool = True) -> None:
+        """Clear the gradients.
+
+        With ``update_overlap``, ``set_to_none=False`` (gradients that persist
+        across steps) leaves them to the update stream, which zeroes each unit's
+        gradients after its update reads them.
+        """
+        if self.update_overlap is not None and not set_to_none:
+            # An in-place zero on this stream would race with the update still
+            # reading the gradients; the update stream zeroes them after it.
+            self.update_overlap.zero_grads_after_update = True
+            return
         for optimizer in self.optimizers:
             optimizer.zero_grad(set_to_none=set_to_none)
 
