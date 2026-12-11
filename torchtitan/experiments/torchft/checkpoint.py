@@ -31,6 +31,7 @@ from torchtitan.components.checkpointer import (
     EMA,
     LR_SCHEDULER,
     MODEL,
+    ModelWrapper,
     OPTIMIZER,
     TRAIN_STATE,
 )
@@ -117,14 +118,38 @@ class TorchFTCheckpointManager(CheckpointManager):
             )
 
         if self.ft_manager:
+            assert ft_manager is not None
+            model_state = self.states[MODEL]
+            assert isinstance(model_state, ModelWrapper)
+            assert isinstance(optimizers, TorchFTOptimizersContainer)
             optimizers.init_cache_state_dict()
 
+            # zero_grad() starts the quorum, and with an async quorum TorchFT
+            # calls state_dict() on its quorum thread while the training thread
+            # runs the forward and backward. model.state_dict() would run FSDP2's
+            # pre-save hook there, which reshards the parameters they use. So
+            # the training thread snapshots the model state right before each
+            # quorum starts. Semi-sync training (LocalSGD, DiLoCo) starts the
+            # quorum from its own sync hooks, outside zero_grad(), and the
+            # training thread waits for it there, so it reads model.state_dict()
+            # when asked.
+            recovery_model_state: dict[str, Any] | None = None
+            if ft_manager.use_async_quorum:
+                recovery_model_state = model_state.snapshot_state_dict()
+
+                def snapshot_model_state() -> None:
+                    nonlocal recovery_model_state
+                    recovery_model_state = model_state.snapshot_state_dict()
+
+                optimizers.register_pre_quorum_hook(snapshot_model_state)
+
             def state_dict():
-                assert isinstance(optimizers, TorchFTOptimizersContainer)
                 optimizers._refresh_cached_state_dict()
                 ret = {}
                 for k, v in self.states.items():
-                    if k in {MODEL, OPTIMIZER, LR_SCHEDULER, TRAIN_STATE, EMA}:
+                    if k == MODEL and recovery_model_state is not None:
+                        ret[k] = recovery_model_state
+                    elif k in {MODEL, OPTIMIZER, LR_SCHEDULER, TRAIN_STATE, EMA}:
                         ret[k] = v.state_dict()
                 return ret
 
@@ -135,7 +160,6 @@ class TorchFTCheckpointManager(CheckpointManager):
 
             # pyrefly: ignore [missing-attribute]
             self.ft_manager.set_state_dict_fns(load_state_dict, state_dict)
-            assert ft_manager is not None
             self.ft_replica_id = ft_manager.replica_id
 
         # FT may need staging even without async_with_pinned_mem
