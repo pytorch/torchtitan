@@ -1,0 +1,57 @@
+name: Integration Tests (XPU)
+
+on:
+  push:
+    tags:
+      - ciflow/xpu/*
+    paths-ignore:
+      - 'torchtitan/experiments/**'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  set-matrix:
+    # Skip scheduled runs on forks, where they would only fail and email the fork owner
+    if: github.repository_owner == 'pytorch' || github.event_name != 'schedule'
+    uses: ./.github/workflows/set-matrix.yaml
+    with:
+      gpu-arch: xpu
+
+
+  # Same shape as integration_test_rocm.yaml (linux_job_v2). docker-image
+  # resolves to the torchtitan-xpu image that docker-builds.yml builds.
+  # No XPU goldens exist yet, so numerics are exported (EXPORT_RESULTS=true)
+  # and uploaded instead of compared.
+  integration-real-pg:
+    name: XPU 8 GPU Integration (Real PG - ${{ matrix.test_suite }})
+    needs: set-matrix
+    if: ${{ needs.set-matrix.outputs.matrix != '' && fromJSON(needs.set-matrix.outputs.matrix).include[0] != null }}
+    uses: pytorch/test-infra/.github/workflows/linux_job_v2.yml@main
+    strategy:
+      fail-fast: false
+      matrix:
+        test_suite: [features]
+        runner_config: ${{ fromJSON(needs.set-matrix.outputs.matrix).include }}
+    with:
+      runner: ${{ matrix.runner_config.runner }}
+      gpu-arch-type: ${{ matrix.runner_config['gpu-arch-type'] }}
+      gpu-arch-version: ${{ matrix.runner_config['gpu-arch-version'] }}
+      docker-image: ${{ matrix.runner_config['docker-image'] }}
+      repository: pytorch/torchtitan
+      upload-artifact: integration-8gpu-xpu-${{ matrix.test_suite }}-outputs
+      timeout: 60
+      script: |
+        GPU_ARCH_TYPE="${{ matrix.runner_config['gpu-arch-type'] }}" \
+        TORCH_VERSION="${{ matrix.runner_config['torch-version'] }}" \
+        INDEX_URL="${{ matrix.runner_config['index-url'] }}" \
+        TEST_SUITE="${{ matrix.test_suite }}" \
+        EXPORT_RESULTS="true" \
+        TEST_NAME="all" \
+        TEST_SCOPE="" \
+        bash .github/scripts/integration_test_real_pg.sh
