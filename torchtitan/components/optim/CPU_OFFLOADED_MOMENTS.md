@@ -1,32 +1,23 @@
 ## CPU-Offloaded Optimizer Moments
 
-Adam, AdamW and DistMuon use `moment_cpu_offload_fraction`, defaulting to `0.0`.
-All accept a fraction in [0, 1]: `0.0` disables offload and `1.0` offloads all
-local moments. Parameters are selected in optimizer order until their local
-moment bytes reach the target; whole parameters can round the fraction upward.
+Adam, AdamW and DistMuon share `moment_cpu_offload_fraction` in [0, 1],
+defaulting to `0.0` (disabled); `1.0` offloads all local moments. Selection
+follows optimizer order by local moment bytes, rounded up to whole parameters.
 
 ### DistMuon
 
-Set `DistMuon.Config(..., moment_cpu_offload_fraction=0.5)` to keep approximately
-half the local momentum bytes in pinned CPU memory. Parameters, gradients, Newton-Schulz and parameter updates
-stay on the accelerator. Two temporary device buffers prefetch momentum and
-write it back, overlapping transfers with optimizer computation. Each buffer
-holds at most the largest local momentum shard and is released after the step.
-DistMuon stages through device buffers because direct host-memory access took
-about twice as long for Muon on the measured H800 and Ascend 910B3 workloads.
+Set `DistMuon.Config(..., moment_cpu_offload_fraction=0.5)` to offload
+approximately half the local momentum bytes to pinned CPU memory. Parameters,
+gradients and computation remain on the accelerator. Two device buffers
+overlap momentum transfers with computation.
 
-This requires contiguous accelerator parameter shards and eager optimizer
-execution. FSDP parameter CPU offload is incompatible. TorchTitan rejects
-optimizer graph capture for all DistMuon configurations, with or without
-momentum offload; standalone FlexShard rejects capture with momentum offload
-before executing the step's closure. Saving waits for pending host writes, and
-loading preserves pinned momentum storage.
+Requires contiguous accelerator shards and eager optimizer execution;
+FSDP parameter CPU offload is incompatible. The CUDA allocator check and NUMA
+guidance below also apply.
 
-The CUDA allocator check and NUMA guidance below apply to DistMuon too.
-Initialization allocates pinned memory; subsequent steps transfer momentum in
-both directions. Benchmark full steps on the intended workload, since these
-transfers may outweigh the memory benefit for small models. Adam and Muon
-offload can be enabled together. See the
+Device staging was chosen because direct host-memory access took about twice
+as long for the Muon optimizer on the tested H800 and Ascend 910B3 workloads.
+See the
 [FlexShard pipeline](../../distributed/flex_shard/README.md#momentum-cpu-offload).
 
 ### Adam and AdamW
