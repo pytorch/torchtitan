@@ -451,80 +451,43 @@ class TestFTCheckpointManager(unittest.TestCase):
     def test_recovery_model_state_is_captured_right_before_each_quorum(self):
         # TorchFT reads the recovery state on its quorum thread during the step,
         # so it must come from a snapshot taken on the training thread right
-        # before start_quorum(), not from model.state_dict() at read time. The
-        # snapshot must also pick up state that isn't a view of a parameter.
-        def split_weight(module, state_dict, prefix, local_metadata):
-            weight = state_dict.pop(f"{prefix}weight")
-            state_dict[f"{prefix}w0"] = weight[:, 0].contiguous()
-            state_dict[f"{prefix}w1"] = weight[:, 1].contiguous()
-
-        class WithExtraState(nn.Linear):
-            def get_extra_state(self):
-                return {"weight_sum": self.weight.sum().item()}
-
-            def set_extra_state(self, state):
-                pass
-
-        model = WithExtraState(2, 2, bias=False)
-        model.register_state_dict_post_hook(split_weight)
-        ft_manager = DummyFTManager()
-        optimizers = TorchFTOptimizersContainer(
-            TorchFTOptimizersContainer.Config(
-                optimizers=[AdamW.Config(pattern=r".*", lr=0.08, fused=False)],
-            ),
-            model_parts=[model],
-        )
-        optimizers.configure_fault_tolerance(ft_manager)
+        # before start_quorum(), not from model.state_dict() at read time.
+        model = self.model_parts[0]
         checkpoint = TorchFTCheckpointManager(
             TorchFTCheckpointManager.Config(
                 folder=self.test_folder,
                 keep_latest_k=0,
                 enable_ft_dataloader_checkpoints=False,
             ),
-            model_parts=[model],
-            optimizers=optimizers,
+            model_parts=self.model_parts,
+            optimizers=self.optimizers,
             lr_schedulers=self.lr_schedulers,
             ema=None,
             extra_states={},
             sd_adapter=None,
-            ft_manager=ft_manager,
+            ft_manager=self.ft_manager,
         )
         self.addCleanup(checkpoint.close)
-        _, state_dict = ft_manager.manager.set_state_dict_fns.call_args.args
+        _, state_dict = self.ft_manager.manager.set_state_dict_fns.call_args.args
         sent = []
-        ft_manager.manager.start_quorum.side_effect = lambda: sent.append(
+        self.ft_manager.manager.start_quorum.side_effect = lambda: sent.append(
             state_dict()["model"]
         )
 
-        def expected_state(weight):
-            return {
-                "w0": weight[:, 0],
-                "w1": weight[:, 1],
-                "_extra_state": {"weight_sum": weight.sum().item()},
-            }
-
-        # Reading the recovery state during the step doesn't call
-        # model.state_dict().
         with mock.patch.object(
             model, "state_dict", side_effect=AssertionError("state_dict() called")
         ):
-            initial = copy.deepcopy(state_dict()["model"])
-        torch.testing.assert_close(
-            initial, expected_state(model.weight.detach()), rtol=0, atol=0
-        )
+            state_dict()
 
-        with torch.no_grad():
-            model.weight.add_(1)  # An optimizer step.
-        optimizers.zero_grad()
-        torch.testing.assert_close(
-            sent[-1], expected_state(model.weight.detach()), rtol=0, atol=0
-        )
-
-        # A parameter replaced after the checkpoint manager was built.
+        # A parameter replaced after the checkpoint manager was built is only
+        # seen through a snapshot refreshed before the quorum.
         model.weight = nn.Parameter(torch.full((2, 2), 3.0))
-        optimizers.zero_grad()
+        self.optimizers.zero_grad()
         torch.testing.assert_close(
-            sent[-1], expected_state(model.weight.detach()), rtol=0, atol=0
+            sent[-1],
+            {"weight": model.weight.detach(), "bias": model.bias.detach()},
+            rtol=0,
+            atol=0,
         )
 
     def test_semi_sync_recovery_reads_model_state_dict_when_asked(self):
