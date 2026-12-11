@@ -13,9 +13,11 @@ try:
     # Keep the package importable for other quantization modes and defer the
     # actionable error to MXFP8LinearTransform.transform.
     from .linear import MXFP8Linear
+    from .tensor import precompute_mxfp8_shards_for_fsdp
 except ImportError as import_error:
     MXFP8Linear = None
+    precompute_mxfp8_shards_for_fsdp = None
     _mxfp8_linear_import_error = import_error
 
 
-__all__ = ["MXFP8Linear"]
+__all__ = ["MXFP8Linear", "precompute_mxfp8_shards_for_fsdp"]

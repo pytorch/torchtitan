@@ -145,6 +145,10 @@ class MXFP8LinearTransform(QuantizationTransform):
     the conservative default, and users can opt selected modules into MXFP8
     with this list.
     """
+    enable_fsdp_mxfp8_all_gather: bool = False
+    """Enable MXFP8-resident FSDP2 all-gather (32x32 FP8 qdata + E8M0 scales,
+    -49.95% wire bytes vs BF16, bit-exact with post-all-gather quantization).
+    """
 
     def __post_init__(self) -> None:
         if any(not fqn for fqn in self.linears_saving_inputs_for_backward_in_mxfp8):
@@ -213,6 +217,7 @@ class MXFP8LinearTransform(QuantizationTransform):
                 input_activation_format_for_backward=(
                     "mxfp8" if fqn in mxfp8_fqns else "bf16"
                 ),
+                enable_fsdp_mxfp8_all_gather=self.enable_fsdp_mxfp8_all_gather,
                 inplace_wgrad_accum=config.inplace_wgrad_accum,
             )
             if parent is None:
