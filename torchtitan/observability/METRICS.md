@@ -97,11 +97,21 @@ microbatches of the step and over all ranks.
 | `expert_balance/<layer>/load_cv` | Population standard deviation of the load over its mean |
 | `expert_balance/<layer>/peak_load_factor` | Maximum load over the mean load |
 | `expert_balance/<layer>/cold_expert_fraction` | Fraction of experts with less than a tenth of the mean load |
+| `expert_balance/<layer>/ep_rank_peak_load_factor` | With expert parallelism: the busiest EP rank's load over the mean rank load |
 
 `<layer>` is the module path of the MoE, such as `layers.3.feed_forward`.
 Example: a layer of four experts that receive `[0, 10, 10, 20]` tokens logs
 `load_cv` 0.707, `peak_load_factor` 2 and `cold_expert_fraction` 0.25. A layer
-that received no tokens logs NaN for all three.
+that received no tokens logs NaN for all statistics.
+
+Under expert parallelism every token of a MoE layer waits for the layer's
+busiest EP rank. EP rank `r` owns the `r`-th `1/ep` of the experts. With EP 2,
+the example's ranks load `[10, 30]`, so `ep_rank_peak_load_factor` is 1.5. The
+counts are summed over the step and all ranks, so a single dispatch is on
+average at least this skewed. No placement of whole experts on ranks gets below
+`max(1, peak_load_factor * ep / num_experts)`, 1.0 in the example. Re-placing
+experts can recover at most the gap down to it; getting below it needs a hot
+expert split over ranks.
 
 Every MoE layer of the model is logged, whichever way its load is balanced
 and whether or not the layers have the same number of experts. On a logged

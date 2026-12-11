@@ -57,7 +57,7 @@ from .token_dispatcher import (
 #   e = num local experts (E / EP, used in token dispatcher for
 #       per-local-expert token counts after EP dispatch /_permute),
 #   K = top-k, N = routed tokens (T*K),
-#   R = routed tokens assigned to local experts,
+#   R = routed tokens assigned to local experts, P = EP ranks,
 #   O = expert output features, I = expert input features
 #       (roles, not model dims: the _grouped_mm seam takes the expert
 #        weight in its stored (E, O, I) orientation, which is (E, F, D)
@@ -1131,6 +1131,8 @@ def register_moe_load_balancing_hook(
 class ExpertBalanceMetrics(Configurable):
     """Per-layer statistics of how evenly an optimizer step loaded the experts.
 
+    Under expert parallelism they also cover the EP ranks that own the experts.
+
     Covers every MoE layer of the model.  A router accumulates
     ``tokens_per_expert_E`` over the forward passes of a step; ``collect`` sums
     these counts over all ranks, with one all-reduce per mesh for all layers.
@@ -1166,6 +1168,9 @@ class ExpertBalanceMetrics(Configurable):
         }
         if not self._moe_layers:
             raise ValueError("expert_balance_metrics requires a model with MoE layers.")
+        # EP rank r owns the r-th 1/ep of each layer's experts: S(0) over EP
+        # (sharding.py) and the dispatcher's view(ep_size, -1).
+        self._ep_degree = parallelism_context.ep
         # The meshes over which the balancing hooks sum the same counts.
         self._reduction_groups = []
         if parallelism_context.ep_enabled and parallelism_context.tp > 1:
@@ -1215,6 +1220,12 @@ class ExpertBalanceMetrics(Configurable):
             metrics[f"{prefix}/cold_expert_fraction"] = torch.where(
                 mean_load > 0, (10 * load_E < mean_load).double().mean(), torch.nan
             )
+            if self._ep_degree > 1:
+                # The busiest EP rank sets the layer's MoE time.
+                load_P = load_E.view(self._ep_degree, -1).sum(dim=-1)
+                metrics[f"{prefix}/ep_rank_peak_load_factor"] = (
+                    load_P.amax() / load_P.mean()
+                )
         return metrics
 
 

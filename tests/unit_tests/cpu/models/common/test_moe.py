@@ -399,6 +399,7 @@ class TestMoE(unittest.TestCase):
         tp_group, loss_group = Mock(), Mock()
         parallelism_context = SimpleNamespace(
             ep_enabled=True,
+            ep=2,
             tp=2,
             get_dense_tp_mesh=lambda: SimpleNamespace(get_group=lambda: tp_group),
             get_optional_mesh=lambda name: SimpleNamespace(
@@ -435,9 +436,12 @@ class TestMoE(unittest.TestCase):
                     "expert_balance/layers.3.feed_forward/load_cv": 0.9375,
                     "expert_balance/layers.3.feed_forward/peak_load_factor": 1.9375,
                     "expert_balance/layers.3.feed_forward/cold_expert_fraction": 0.5,
+                    # One expert per EP rank: the rank peak is the expert peak.
+                    "expert_balance/layers.3.feed_forward/ep_rank_peak_load_factor": 1.9375,
                     "expert_balance/layers.4.feed_forward/load_cv": 0.5,
                     "expert_balance/layers.4.feed_forward/peak_load_factor": 1.5,
                     "expert_balance/layers.4.feed_forward/cold_expert_fraction": 0.0,
+                    "expert_balance/layers.4.feed_forward/ep_rank_peak_load_factor": 1.5,
                 },
             )
 
@@ -468,7 +472,7 @@ class TestMoE(unittest.TestCase):
         moe = model.layers["0"].feed_forward = self._build_moe()
         moe.freeze_expert_bias = True
         parallelism_context = SimpleNamespace(
-            ep_enabled=False, get_optional_mesh=lambda name: None
+            ep_enabled=False, ep=1, get_optional_mesh=lambda name: None
         )
         optimizer = torch.optim.SGD(model.parameters(), lr=0.0, foreach=True)
         # Registers no hook for a frozen expert bias.
@@ -495,6 +499,7 @@ class TestMoE(unittest.TestCase):
         wide = model.layers["1"].feed_forward = self._build_moe(num_experts=4)
         parallelism_context = SimpleNamespace(
             ep_enabled=False,
+            ep=1,
             get_optional_mesh=lambda name: SimpleNamespace(get_group=Mock()),
         )
         expert_balance_metrics = ExpertBalanceMetrics.Config().build(
@@ -526,6 +531,43 @@ class TestMoE(unittest.TestCase):
                 "0.feed_forward/cold_expert_fraction": 0.0,
                 "1.feed_forward/peak_load_factor": 2.0,
                 "1.feed_forward/cold_expert_fraction": 0.25,
+            },
+        )
+
+    def test_expert_balance_metrics_report_ep_rank_load(self):
+        model = nn.Module()
+        model.layers = nn.ModuleDict({"0": nn.Module(), "1": nn.Module()})
+        loads = {
+            # EP rank 0 owns experts 0 and 1, rank 1 owns experts 2 and 3: [10, 30].
+            # Interleaved ownership, {0, 2} and {1, 3}, would give [20, 20].
+            "0": [0.0, 10.0, 20.0, 10.0],
+            "1": [0.0, 0.0, 0.0, 40.0],
+        }
+        for name, block in model.layers.items():
+            block.feed_forward = self._build_moe(num_experts=4)
+            block.feed_forward.router.tokens_per_expert_E.copy_(
+                torch.tensor(loads[name])
+            )
+        parallelism_context = SimpleNamespace(
+            ep_enabled=True, ep=2, tp=1, get_optional_mesh=lambda name: None
+        )
+        expert_balance_metrics = ExpertBalanceMetrics.Config().build(
+            model_parts=[model],
+            optimizers=torch.optim.SGD(model.parameters(), lr=0.0, foreach=True),
+            parallelism_context=parallelism_context,
+        )
+
+        metrics = expert_balance_metrics.collect()
+
+        self.assertEqual(
+            {
+                name.removeprefix("expert_balance/layers."): value.item()
+                for name, value in metrics.items()
+                if "ep_rank" in name
+            },
+            {
+                "0.feed_forward/ep_rank_peak_load_factor": 1.5,
+                "1.feed_forward/ep_rank_peak_load_factor": 2.0,
             },
         )
 
