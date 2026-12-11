@@ -11,7 +11,7 @@ transport."""
 
 import asyncio
 import itertools
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import torch
@@ -25,8 +25,19 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 )
 from torch.testing._internal.distributed.fake_pg import FakeStore
 
-from torchtitan.rl.transport import model_state_dict as m
+from torchtitan.rl.transport import (
+    model_state_dict as m,
+    model_state_dict_delta_encoding as encoding,
+    model_state_dict_delta_transport as m_delta,
+)
 from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
+from torchtitan.rl.transport.model_state_dict_delta_compression import (
+    ZstdDeltaCompression,
+)
+from torchtitan.rl.transport.model_state_dict_delta_encoding import SparseXorRecordCodec
+from torchtitan.rl.transport.model_state_dict_delta_transport import (
+    ModelStateDictDeltaTransport,
+)
 
 
 class _FakeRemoteBuffer:
@@ -58,10 +69,13 @@ class _FakeTransport:
     def __init__(self):
         self.url = str(next(self._urls)).encode()
         self.connected = set()
+        self.registered = []
+        self.reads = []
         self.batch_timeouts = []
 
     def register_memory(self, tensor):
         assert tensor.numel() > 0 and tensor.is_contiguous()
+        self.registered.append(tensor)
         return _FakeMemory(tensor, self.url)
 
     def bind(self):
@@ -75,7 +89,15 @@ class _FakeTransport:
         for local, remote in transfers:
             assert remote.url in self.connected
             assert local.shape == remote.data.shape
+            self.reads.append((local, remote))
             local.copy_(remote.data)
+
+
+def _has_delta(trainer) -> bool:
+    """Whether the trainer's latest delta push staged its changes."""
+    return (
+        m_delta._DeltaHeader.decode(trainer._trainer_delta._delta).records is not None
+    )
 
 
 def _boxes(shape, num_shards, dim):
@@ -102,17 +124,29 @@ def _transfer(
     generator_index=0,
     transfer_dtype=None,
     preserve_dtype_keys=frozenset(),
+    update=None,
+    capacity_divisor=16,
 ):
     """Register and stage each trainer rank's ``{key: (local tensor, box)}``, then
     connect, read and load each generator rank's ``{key: (box, dtype)}``; returns
-    the generator ranks' loaded state dicts."""
+    the generator ranks' loaded state dicts. With ``update``, which changes the
+    trainer's local tensors in place, push and load a second time with delta
+    sync."""
     boxes = {}
     monkeypatch.setattr(
         m,
         "_global_offset_and_local_shape",
         lambda tensor: boxes[id(tensor)],
     )
-    config = ModelStateDictTransport.Config(backend="nixl", min_read_bytes_per_s=1e3)
+    if update is None:
+        config = ModelStateDictTransport.Config(
+            backend="nixl", min_read_bytes_per_s=1e3
+        )
+    else:
+        config = ModelStateDictDeltaTransport.Config(
+            backend="nixl",
+            record_codec=SparseXorRecordCodec.Config(capacity_divisor=capacity_divisor),
+        )
 
     def new_transport(backend):
         assert backend == config.backend
@@ -134,7 +168,7 @@ def _transfer(
         sd = {key: local for key, (local, _) in shards.items()}
         for key, (local, box) in shards.items():
             boxes[id(local)] = box
-        trainer = ModelStateDictTransport(config)
+        trainer = config.build()
         sources.append(
             trainer.register_trainer_source(
                 sd,
@@ -143,23 +177,48 @@ def _transfer(
                 preserve_dtype_keys=preserve_dtype_keys,
             )
         )
-        trainer.stage(sd)
+        asyncio.run(trainer.prepare_transfer(sd))
         trainers.append(trainer)
 
-    loaded_sds = []
+    generators = []
     for rank, sd in enumerate(generator_sds):
-        rank_nbytes = sum(t.numel() * t.element_size() for t in sd.values())
-        generator = ModelStateDictTransport(config)
+        generator = config.build()
         generator.connect_generator(
-            sd, sources=sources, rank=rank, generator_index=generator_index
+            sd,
+            load_groups=[list(sd)],
+            sources=sources,
+            rank=rank,
+            generator_index=generator_index,
         )
-        asyncio.run(generator.read())
-        timeout = m._READ_TIMEOUT_BASE_S + rank_nbytes / config.min_read_bytes_per_s
-        assert generator._transport.batch_timeouts == ([timeout] if rank_nbytes else [])
-        loaded = {key: torch.full_like(tensor, -1) for key, tensor in sd.items()}
-        generator.copy_prefetched_(loaded)
-        loaded_sds.append(loaded)
-    return loaded_sds
+        generators.append(generator)
+
+    def pull() -> list[dict[str, torch.Tensor]]:
+        loaded_sds = []
+        for generator, sd in zip(generators, generator_sds):
+            asyncio.run(generator.read())
+            if update is None:
+                rank_nbytes = sum(t.nbytes for t in sd.values())
+                timeout = (
+                    m._READ_TIMEOUT_BASE_S + rank_nbytes / config.min_read_bytes_per_s
+                )
+                assert generator._transport.batch_timeouts == (
+                    [timeout] if rank_nbytes else []
+                )
+            loaded = {key: torch.full_like(tensor, -1) for key, tensor in sd.items()}
+            generator.copy_prefetched_(loaded)
+            loaded_sds.append(loaded)
+        return loaded_sds
+
+    loaded_sds = pull()
+    if update is None:
+        return loaded_sds
+    update()
+    for trainer, shards in zip(trainers, trainer_shards):
+        model_state_dict = {key: local for key, (local, _) in shards.items()}
+        asyncio.run(trainer.prepare_transfer(model_state_dict))
+    # Not read whole.
+    assert all(_has_delta(trainer) for trainer in trainers)
+    return pull()
 
 
 def _transfer_w(monkeypatch, trainer_locals, generator_boxes, *, dtype, **kwargs):
@@ -295,14 +354,332 @@ def test_dtype_mismatch(monkeypatch):
         )
 
 
-def test_no_reads(monkeypatch):
-    # A generator rank whose shards are all empty has nothing to read.
+@pytest.mark.parametrize("update", [None, lambda: None])
+def test_no_reads(monkeypatch, update):
+    # A generator rank whose shards are all empty has nothing to read; with delta
+    # sync, the trainer rank then stages nothing and sends an empty delta.
     (out,) = _transfer(
         monkeypatch,
         [{"w": (torch.zeros(2, 3), ((0, 0), (2, 3)))}],
         [{"w": (((0, 0), (0, 3)), torch.float32)}],
+        update=update,
     )
     assert out["w"].shape == (0, 3)
+
+
+def test_full_sync_reads_every_push_whole(monkeypatch):
+    config = ModelStateDictTransport.Config(backend="nixl")
+    monkeypatch.setattr(m, "new_transport", lambda backend: _FakeTransport())
+
+    initial = {"w": torch.arange(8, dtype=torch.float32)}
+    prefetched = {"w": torch.zeros_like(initial["w"])}
+    layouts = [m.shard_layout(prefetched)]
+    trainer = config.build()
+    source = trainer.register_trainer_source(
+        initial,
+        generator_rank_layouts=layouts,
+        transfer_dtype=None,
+        preserve_dtype_keys=frozenset(),
+    )
+    assert len(trainer._transport.registered) == 1
+
+    # Exercise the full-sync API used by the actors before delta plumbing.
+    trainer.stage(initial)
+    generator = config.build()
+    generator.connect_generator(
+        prefetched,
+        sources=[source],
+        rank=0,
+        generator_index=0,
+    )
+    asyncio.run(generator.read())
+
+    target = {"w": initial["w"] + 10}
+    trainer.stage(target)
+    asyncio.run(generator.read())
+    assert len(generator._transport.reads) == 2
+    torch.testing.assert_close(prefetched["w"], target["w"], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dim", [0, 1])
+def test_delta_loads_changes(monkeypatch, dim):
+    """A delta load XORs the changes into a key read in place (row pieces) and
+    into a packed key (column pieces), with pieces spanning windows."""
+    monkeypatch.setattr(encoding, "_WINDOW_NBYTES", 32)
+    full = torch.arange(64, dtype=torch.bfloat16).view(8, 8)
+    boxes = _boxes(full.shape, 2, dim)
+    trainer_locals = [full[_index(*box)].clone() for box in boxes]
+
+    def update():
+        trainer_locals[0].view(-1)[[0, 5, 20]] += 1
+        trainer_locals[1].view(-1)[-1] -= 1
+
+    (loaded,) = _transfer(
+        monkeypatch,
+        [{"w": (local, box)} for local, box in zip(trainer_locals, boxes)],
+        [{"w": (((0, 0), (8, 8)), torch.bfloat16)}],
+        update=update,
+        capacity_divisor=1,
+    )
+    expected = torch.empty_like(full)
+    for local, box in zip(trainer_locals, boxes):
+        expected[_index(*box)] = local
+    torch.testing.assert_close(loaded["w"], expected, rtol=0, atol=0)
+
+
+def test_delta_odd_capacity_from_several_trainer_ranks(monkeypatch):
+    """Each trainer rank sends 3 words, so its record capacity is 12 bytes: the
+    next trainer rank's header in the receive buffer must still be 8-byte
+    aligned to decode."""
+    full = torch.arange(6, dtype=torch.bfloat16).view(2, 3)
+    boxes = _boxes(full.shape, 2, 0)
+    trainer_locals = [full[_index(*box)].clone() for box in boxes]
+
+    def update():
+        trainer_locals[0].view(-1)[0] += 1
+        trainer_locals[1].view(-1)[2] -= 1
+
+    (loaded,) = _transfer(
+        monkeypatch,
+        [{"w": (local, box)} for local, box in zip(trainer_locals, boxes)],
+        [{"w": (((0, 0), (2, 3)), torch.bfloat16)}],
+        update=update,
+        capacity_divisor=1,
+    )
+    expected = torch.cat(trainer_locals)
+    torch.testing.assert_close(loaded["w"], expected, rtol=0, atol=0)
+
+
+def _load(generator, prefetched, groups=None, *, noncontiguous=False):
+    """Load the prefetched model state dict into a new state dict."""
+    loaded = {key: torch.full_like(value, -1) for key, value in prefetched.items()}
+    if noncontiguous:
+        loaded = {
+            key: torch.empty((value.numel(), 2), dtype=value.dtype)[:, 0].view(
+                value.shape
+            )
+            for key, value in loaded.items()
+        }
+    for keys in groups or [list(loaded)]:
+        generator.copy_prefetched_({key: loaded[key] for key in keys})
+    return loaded
+
+
+@pytest.mark.parametrize("compression", [ZstdDeltaCompression.Config(), None])
+def test_delta_reads_only_changed_pieces(monkeypatch, compression):
+    config = ModelStateDictDeltaTransport.Config(
+        backend="nixl",
+        record_codec=SparseXorRecordCodec.Config(capacity_divisor=1),
+        compression=compression,
+    )
+    monkeypatch.setattr(m, "new_transport", lambda backend: _FakeTransport())
+    # Allow both raw and framed records to fit the receive budget.
+    initial = {
+        "unchanged": torch.arange(128, dtype=torch.bfloat16),
+        "changed": torch.zeros(66048, dtype=torch.bfloat16),
+        "many_changes": torch.arange(128, dtype=torch.bfloat16) + 400,
+    }
+    prefetched = {key: torch.zeros_like(value) for key, value in initial.items()}
+    layouts = [m.shard_layout(prefetched)]
+
+    trainer = config.build()
+    source = trainer.register_trainer_source(
+        initial,
+        generator_rank_layouts=layouts,
+        transfer_dtype=None,
+        preserve_dtype_keys=frozenset(),
+    )
+    # One dense staging buffer and one delta buffer.
+    assert len(trainer._transport.registered) == 2
+    asyncio.run(trainer.prepare_transfer(initial))
+    assert not _has_delta(trainer)
+
+    load_groups = [["unchanged", "changed"], ["many_changes"]]
+    generator = config.build()
+    generator.connect_generator(
+        prefetched,
+        load_groups=load_groups,
+        sources=[source],
+        rank=0,
+        generator_index=0,
+    )
+    # The prefetch buffers and the buffer records are received in.
+    assert len(generator._transport.registered) == len(prefetched) + 1
+    reads = generator._transport.reads
+    asyncio.run(generator.read())
+    # The rank's part of the header, then the three pieces whole.
+    assert len(reads) == 1 + 3
+    for key in initial:
+        torch.testing.assert_close(prefetched[key], initial[key], rtol=0, atol=0)
+
+    target = {key: value.clone() for key, value in initial.items()}
+    target["changed"][3] += 1
+    target["many_changes"][:125].neg_()
+    asyncio.run(trainer.prepare_transfer(target))
+    assert _has_delta(trainer)
+
+    asyncio.run(generator.read())
+    # The rank's part of the header, then the two changed pieces' records, which
+    # are adjacent in the delta buffer: one read each. The unchanged piece is not
+    # read.
+    assert len(reads) == 4 + 2
+    assert reads[-1][0].numel() < sum(local.numel() for local, _ in reads[1:4])
+    with pytest.raises(RuntimeError, match="previous read was never loaded"):
+        asyncio.run(generator.read())
+    with pytest.raises(RuntimeError, match="omits changed keys"):
+        generator.copy_prefetched_({"unchanged": torch.empty_like(target["unchanged"])})
+    loaded = _load(generator, prefetched, load_groups, noncontiguous=True)
+    for key in target:
+        torch.testing.assert_close(loaded[key], target[key], rtol=0, atol=0)
+
+    # The trainer's staging buffer and the generator's prefetch buffers both
+    # advance, so the following push is relative to `target`.
+    next_target = {key: value.clone() for key, value in target.items()}
+    next_target["changed"][17] += 2
+    # A gap larger than 65535 must survive the 32-bit record path.
+    next_target["changed"][66000] -= 3
+    asyncio.run(trainer.prepare_transfer(next_target))
+    asyncio.run(generator.read())
+    assert len(reads) == 4 + 2 + 2
+    # The read waited for the loaded changes to reach the prefetch buffers.
+    for key in target:
+        torch.testing.assert_close(prefetched[key], target[key], rtol=0, atol=0)
+    delta = generator._generator_delta
+    assert delta is not None
+
+    def fail_write_back(group):
+        raise RuntimeError("write-back failed")
+
+    monkeypatch.setattr(delta, "_write_back", fail_write_back)
+    loaded = _load(generator, prefetched, load_groups)
+    for key in next_target:
+        torch.testing.assert_close(loaded[key], next_target[key], rtol=0, atol=0)
+
+    # A failed write-back must not publish the next decoded delta as loadable.
+    asyncio.run(trainer.prepare_transfer(target))
+    with pytest.raises(RuntimeError, match="write-back failed"):
+        asyncio.run(generator.read())
+    assert not delta._pending
+    assert not delta._writebacks
+    with pytest.raises(RuntimeError, match="restart weight sync"):
+        asyncio.run(generator.read())
+
+
+def test_delta_rejects_invalid_load_groups(monkeypatch):
+    monkeypatch.setattr(m, "new_transport", lambda backend: _FakeTransport())
+    config = ModelStateDictDeltaTransport.Config()
+    state = {"w": torch.zeros(128, dtype=torch.bfloat16)}
+    source = config.build().register_trainer_source(
+        state,
+        generator_rank_layouts=[m.shard_layout(state)],
+        transfer_dtype=None,
+        preserve_dtype_keys=frozenset(),
+    )
+    for groups, message in [
+        ([], "missing read keys"),
+        ([["w"], ["w"]], "multiple times"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            config.build().connect_generator(
+                state, load_groups=groups, sources=[source], rank=0, generator_index=0
+            )
+
+
+def test_read_buffers_batches_and_scales_timeout(monkeypatch):
+    backend = _FakeTransport()
+    backend.read_batch_async = AsyncMock()
+    monkeypatch.setattr(m, "new_transport", lambda backend_name: backend)
+    transport = ModelStateDictTransport.Config(min_read_bytes_per_s=25).build()
+    reads = [(object(), object()), (object(), object())]
+    asyncio.run(transport._read_buffers(reads, nbytes=100))
+    backend.read_batch_async.assert_awaited_once_with(reads, timeout=64.0)
+    assert backend.reads == []
+
+
+def test_delta_reads_whole_past_capacity(monkeypatch):
+    """A window with more changed words than it sends makes the push read whole."""
+    config = ModelStateDictDeltaTransport.Config(backend="nixl")
+    monkeypatch.setattr(m, "new_transport", lambda backend: _FakeTransport())
+    # One window of 128 words, which sends at most 8.
+    initial = {"w": torch.arange(128, dtype=torch.bfloat16)}
+    prefetched = {"w": torch.zeros_like(initial["w"])}
+    trainer = config.build()
+    source = trainer.register_trainer_source(
+        initial,
+        generator_rank_layouts=[m.shard_layout(prefetched)],
+        transfer_dtype=None,
+        preserve_dtype_keys=frozenset(),
+    )
+    asyncio.run(trainer.prepare_transfer(initial))
+    generator = config.build()
+    generator.connect_generator(
+        prefetched,
+        load_groups=[list(prefetched)],
+        sources=[source],
+        rank=0,
+        generator_index=0,
+    )
+    asyncio.run(generator.read())
+    target = {"w": initial["w"].clone()}
+    target["w"][:9] += 1
+    asyncio.run(trainer.prepare_transfer(target))
+    assert not _has_delta(trainer)
+    asyncio.run(generator.read())
+    torch.testing.assert_close(prefetched["w"], target["w"], rtol=0, atol=0)
+    torch.testing.assert_close(_load(generator, prefetched)["w"], target["w"])
+    # The first full load after a capacity fallback is a valid base for the
+    # next delta; a full transfer does not reset the trainer's baseline.
+    next_target = {"w": target["w"].clone()}
+    next_target["w"][-1] += 1
+    asyncio.run(trainer.prepare_transfer(next_target))
+    assert _has_delta(trainer)
+    asyncio.run(generator.read())
+    torch.testing.assert_close(
+        _load(generator, prefetched)["w"], next_target["w"], rtol=0, atol=0
+    )
+
+
+def test_delta_pieces_span_windows(monkeypatch):
+    """A window holding several pieces, and a piece spanning windows, of mixed
+    dtypes, each sent as one record."""
+    config = ModelStateDictDeltaTransport.Config(
+        backend="nixl", record_codec=SparseXorRecordCodec.Config(capacity_divisor=1)
+    )
+    monkeypatch.setattr(m, "new_transport", lambda backend: _FakeTransport())
+    monkeypatch.setattr(encoding, "_WINDOW_NBYTES", 160)
+    initial = {
+        "a": torch.arange(40, dtype=torch.bfloat16),
+        "b": torch.arange(100, dtype=torch.float32),
+        "c": torch.arange(24, dtype=torch.bfloat16),
+    }
+    prefetched = {key: torch.zeros_like(value) for key, value in initial.items()}
+    trainer = config.build()
+    source = trainer.register_trainer_source(
+        initial,
+        generator_rank_layouts=[m.shard_layout(prefetched)],
+        transfer_dtype=None,
+        preserve_dtype_keys=frozenset(),
+    )
+    asyncio.run(trainer.prepare_transfer(initial))
+    generator = config.build()
+    generator.connect_generator(
+        prefetched,
+        load_groups=[list(prefetched)],
+        sources=[source],
+        rank=0,
+        generator_index=0,
+    )
+    asyncio.run(generator.read())
+    target = {key: value.clone() for key, value in initial.items()}
+    target["a"][39] += 1
+    target["b"][[0, 50, 99]] += 0.5
+    target["c"][0] -= 1
+    asyncio.run(trainer.prepare_transfer(target))
+    assert _has_delta(trainer)
+    asyncio.run(generator.read())
+    loaded = _load(generator, prefetched)
+    for key in target:
+        torch.testing.assert_close(loaded[key], target[key], rtol=0, atol=0)
 
 
 def test_shared_rank_layouts():
@@ -422,7 +799,7 @@ class TestStageDTensors(DTensorTestBase):
                     transfer_dtype=None,
                     preserve_dtype_keys=frozenset(),
                 )
-                trainer.stage(sd)
+                asyncio.run(trainer.prepare_transfer(sd))
                 sources = [None] * self.world_size
                 dist.all_gather_object(sources, source)
 
@@ -433,7 +810,11 @@ class TestStageDTensors(DTensorTestBase):
                         boxes[id(generator_sd[key])] = (shard.offset, shard.shape)
                     generator = ModelStateDictTransport(config)
                     generator.connect_generator(
-                        generator_sd, sources=sources, rank=rank, generator_index=0
+                        generator_sd,
+                        load_groups=[list(generator_sd)],
+                        sources=sources,
+                        rank=rank,
+                        generator_index=0,
                     )
                     asyncio.run(generator.read())
                     self.assertEqual(set(generator._packed), packed)
