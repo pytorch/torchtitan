@@ -437,6 +437,12 @@ class GraphTrainer(Trainer):
                     "training.preprocess_microbatch_groups_lazily is not supported "
                     "with GraphTrainer."
                 )
+            if self.parallelism.storage_sharding.reduce_scatter_native_copy:
+                raise ValueError(
+                    "GraphTrainer's SimpleFSDP does not support "
+                    "parallelism.storage_sharding.reduce_scatter_native_copy; "
+                    "set it to False."
+                )
             if self.activation_remat is not None and (
                 self.activation_remat.offloads_activations
                 or self.activation_remat.quantizes_activations

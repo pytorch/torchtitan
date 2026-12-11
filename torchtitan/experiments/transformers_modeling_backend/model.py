@@ -234,6 +234,7 @@ class HFTransformerModel(BaseModel):
             cpu_offload=parallelism.storage_sharding.enable_cpu_offloading,
             reshard_after_forward_policy=parallelism.storage_sharding.reshard_after_forward,
             symm_mem_scope=parallelism.storage_sharding.symm_mem_scope,
+            reduce_scatter_native_copy=parallelism.storage_sharding.reduce_scatter_native_copy,
             ep_degree=parallelism_context.ep,
             dp_mod_ep_mesh=edp_mesh,
             dp_mesh_dims=dp_mesh_dims,

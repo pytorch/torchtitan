@@ -5,17 +5,20 @@
 # LICENSE file in the root directory of this source tree.
 
 import dataclasses
+import sys
 from unittest import mock
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import Shard
 
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.fsdp import (
+    enable_fsdp_reduce_scatter_native_copy,
     enable_fsdp_symm_mem,
     linear_param_shard_placements,
     maybe_store_frozen_params_in_param_dtype_,
@@ -216,3 +219,63 @@ def test_maybe_store_frozen_params_in_param_dtype() -> None:
     assert model.trainable.weight.dtype == torch.float32
     assert model.trainable.bias.dtype == torch.float32
     assert model.preserved.dtype == torch.float32
+
+
+@pytest.mark.parametrize("enable", [True, False])
+@mock.patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+def test_fsdp_reduce_scatter_native_copy_installs_hook(enable: bool) -> None:
+    fsdp_experimental = pytest.importorskip("torch.distributed.fsdp.experimental")
+    native_copy_fn = getattr(
+        fsdp_experimental, "reduce_scatter_input_fn_with_native_copy", None
+    )
+    if native_copy_fn is None:
+        pytest.skip("reduce_scatter_input_fn_with_native_copy not in this torch build")
+
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        parallelism = ParallelismConfig(
+            storage_sharding=FullyShardConfig(reduce_scatter_native_copy=enable)
+        )
+        config = build_model_config("debugmodel", parallelism=parallelism)
+        model = config.build()
+
+        model._apply_fsdp(
+            parallelism_context=ParallelismContext(
+                dp_replicate=1,
+                dp_shard=1,
+                cp=1,
+                tp=1,
+                pp=1,
+                ep=1,
+                world_size=1,
+                enable_sequence_parallel=False,
+                storage_sharding=parallelism.storage_sharding,
+            ),
+            precision=PrecisionConfig(),
+            parallelism=parallelism,
+        )
+
+        param_groups = [
+            group
+            for module in model.modules()
+            if isinstance(module, FSDPModule)
+            for group in module._get_fsdp_state()._fsdp_param_groups
+        ]
+        assert param_groups
+        for group in param_groups:
+            if enable:
+                assert group._prepare_reduce_scatter_inputs is native_copy_fn
+            else:
+                assert group._prepare_reduce_scatter_inputs is not native_copy_fn
+    finally:
+        dist.destroy_process_group()
+
+
+def test_enable_fsdp_reduce_scatter_native_copy_missing_experimental() -> None:
+    module = nn.Linear(2, 2)
+    with mock.patch.dict(sys.modules, {"torch.distributed.fsdp.experimental": None}):
+        enable_fsdp_reduce_scatter_native_copy(module, False)
+        with pytest.raises(
+            RuntimeError, match="reduce_scatter_input_fn_with_native_copy"
+        ):
+            enable_fsdp_reduce_scatter_native_copy(module, True)

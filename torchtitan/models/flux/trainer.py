@@ -15,6 +15,7 @@ from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.distributed import utils as dist_utils
 from torchtitan.distributed.fsdp import (
     disable_fsdp_gradient_division,
+    enable_fsdp_reduce_scatter_native_copy,
     enable_fsdp_symm_mem,
     resolve_fsdp_mesh,
 )
@@ -153,6 +154,7 @@ class FluxTrainer(Trainer):
             precision=config.precision,
             cpu_offload=config.parallelism.storage_sharding.enable_cpu_offloading,
             symm_mem_scope=config.parallelism.storage_sharding.symm_mem_scope,
+            reduce_scatter_native_copy=config.parallelism.storage_sharding.reduce_scatter_native_copy,
         )
         self.engine.preprocess_inputs_kwargs = {
             "autoencoder": self.autoencoder,
@@ -181,6 +183,7 @@ class FluxTrainer(Trainer):
         precision,
         cpu_offload,
         symm_mem_scope,
+        reduce_scatter_native_copy,
     ):
         mp_policy = MixedPrecisionPolicy(
             param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
@@ -200,5 +203,6 @@ class FluxTrainer(Trainer):
             fully_shard(block, **fsdp_config)
         fully_shard(hf_module, **fsdp_config)
         enable_fsdp_symm_mem(hf_module, symm_mem_scope)
+        enable_fsdp_reduce_scatter_native_copy(hf_module, reduce_scatter_native_copy)
         disable_fsdp_gradient_division(hf_module)
         return t5_model, clip_model

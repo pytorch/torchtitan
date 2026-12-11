@@ -127,6 +127,16 @@ def test_graph_trainer_rejects_per_group_accelerator_graphs() -> None:
                 disable_accelerator_graphs=True,
             ),
         )
+    with pytest.raises(
+        ValueError,
+        match=r"parallelism\.storage_sharding\.reduce_scatter_native_copy",
+    ):
+        GraphTrainer.Config(
+            model=config.model,
+            parallelism=ParallelismConfig(
+                storage_sharding=FullyShardConfig(reduce_scatter_native_copy=True)
+            ),
+        )
 
 
 def test_seed_checkpoint_requires_a_saving_checkpointer() -> None:
@@ -346,8 +356,8 @@ def test_microbatch_tokens_match_activation_sharding() -> None:
 def test_flex_shard_rejects_models_it_cannot_shard_or_initialize() -> None:
     # Overriding _apply_fsdp bypasses the FlexShard path, so it must raise rather
     # than silently shard with FSDP2.
-    def validate(config):
-        config.parallelism.storage_sharding = FlexShardConfig()
+    def validate(config, storage_sharding=None):
+        config.parallelism.storage_sharding = storage_sharding or FlexShardConfig()
         config.training.disable_accelerator_graphs = True
         validate_model_training_config(
             config.model,
@@ -374,6 +384,15 @@ def test_flex_shard_rejects_models_it_cannot_shard_or_initialize() -> None:
         ValueError, match=r"modules initialized by reset_parameters\(\)"
     ):
         validate(config)
+
+    with pytest.raises(
+        ValueError,
+        match=r"parallelism\.storage_sharding\.reduce_scatter_native_copy=True",
+    ):
+        validate(
+            llama3_debugmodel(),
+            storage_sharding=FlexShardConfig(reduce_scatter_native_copy=True),
+        )
 
 
 def test_spmd_typechecking_rejects_pipeline_parallelism() -> None:
