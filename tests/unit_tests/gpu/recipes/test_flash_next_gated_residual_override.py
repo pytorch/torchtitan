@@ -8,12 +8,11 @@ import unittest
 
 import torch
 
-from torchtitan.config import derive
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.qwen3_8_flash_next import build_model_config
 from torchtitan.models.qwen3_8_flash_next.attention import QSAIndexerLoss
 from torchtitan.models.qwen3_8_flash_next.norm import GroupedOffsetRMSNorm
-from torchtitan_recipes.overrides.flash_next_gated_residual import FusedGatedResidual
+from torchtitan_recipes.overrides.flash_next_gated_residual import fused_gated_residual
 from torchtitan_recipes.overrides.flash_next_grouped_rms_norm import (
     grouped_offset_rms_norm,
 )
@@ -72,7 +71,7 @@ class TestFlashNextGatedResidualOverride(unittest.TestCase):
         golden = config.build().cuda().double()
         golden.load_state_dict(eager.state_dict())
         eager.bfloat16()
-        fused = derive(config, FusedGatedResidual.Config).build().cuda().bfloat16()
+        fused = fused_gated_residual(config).build().cuda().bfloat16()
         fused.load_state_dict(eager.state_dict())
 
         x = torch.randn(num_tokens, _NUM_STREAMS * _DIM, device="cuda") * 2
