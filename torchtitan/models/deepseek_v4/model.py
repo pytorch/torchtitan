@@ -164,6 +164,8 @@ class DeepSeekV4Model(MTPDecoder):
                     "sparse_indexer_scores",
                     "indexer_loss",
                     "mhc",
+                    "q_norm_rope",
+                    "inverse_partial_rope",
                 ]
             )
         )
