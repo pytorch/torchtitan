@@ -67,10 +67,10 @@ jobs:
       timeout: 180
       script: |
         VALIDATION_SUITE="${{ matrix.validation-suite }}" \
-        TORCH_VERSION="2.15.0" \
+        TORCH_VERSION="2.16.0" \
         TORCHVISION_VERSION="0.29.2" \
-        TORCHAO_INDEX_URL="https://download.pytorch.org/whl/nightly/cu130" \
-        PYTORCH_INDEX_URL="https://download.pytorch.org/whl/test/cu130" \
+        TORCHAO_INDEX_URL="https://download.pytorch.org/whl/nightly/cu132" \
+        PYTORCH_INDEX_URL="https://download.pytorch.org/whl/test/cu132" \
         bash .github/scripts/validate_release_gpu.sh
 
   set-h100-matrix:
@@ -100,10 +100,10 @@ jobs:
       timeout: 180
       script: |
         VALIDATION_SUITE="h100" \
-        TORCH_VERSION="2.15.0" \
+        TORCH_VERSION="2.16.0" \
         TORCHVISION_VERSION="0.29.2" \
-        TORCHAO_INDEX_URL="https://download.pytorch.org/whl/nightly/cu130" \
-        PYTORCH_INDEX_URL="https://download.pytorch.org/whl/test/cu130" \
+        TORCHAO_INDEX_URL="https://download.pytorch.org/whl/nightly/cu132" \
+        PYTORCH_INDEX_URL="https://download.pytorch.org/whl/test/cu132" \
         bash .github/scripts/validate_release_gpu.sh
 
   validate-graph-trainer-h100:
@@ -125,10 +125,10 @@ jobs:
       timeout: 180
       script: |
         VALIDATION_SUITE="graph-trainer-h100" \
-        TORCH_VERSION="2.15.0" \
+        TORCH_VERSION="2.16.0" \
         TORCHVISION_VERSION="0.29.2" \
-        TORCHAO_INDEX_URL="https://download.pytorch.org/whl/nightly/cu130" \
-        PYTORCH_INDEX_URL="https://download.pytorch.org/whl/test/cu130" \
+        TORCHAO_INDEX_URL="https://download.pytorch.org/whl/nightly/cu132" \
+        PYTORCH_INDEX_URL="https://download.pytorch.org/whl/test/cu132" \
         bash .github/scripts/validate_release_gpu.sh
 
   validate-b200:
@@ -155,10 +155,10 @@ jobs:
           bash .ci/docker/common/install_base.sh
 
           VALIDATION_SUITE="b200" \
-          TORCH_VERSION="2.15.0" \
+          TORCH_VERSION="2.16.0" \
           TORCHVISION_VERSION="0.29.2" \
-          TORCHAO_INDEX_URL="https://download.pytorch.org/whl/nightly/cu130" \
-          PYTORCH_INDEX_URL="https://download.pytorch.org/whl/test/cu130" \
+          TORCHAO_INDEX_URL="https://download.pytorch.org/whl/nightly/cu132" \
+          PYTORCH_INDEX_URL="https://download.pytorch.org/whl/test/cu132" \
           bash .github/scripts/validate_release_gpu.sh
 
       - name: Upload artifacts
@@ -194,8 +194,8 @@ jobs:
       timeout: 180
       script: |
         VALIDATION_SUITE="${{ matrix.validation-suite }}" \
-        VLLM_VERSION="1.0.0.dev20261005+cu132" \
-        TORCH_VERSION="2.15.0" \
+        VLLM_VERSION="1.0.0.dev20261107+cu132" \
+        TORCH_VERSION="2.16.0" \
         TORCHVISION_VERSION="0.29.2" \
         PYTORCH_INDEX_URL="https://download.pytorch.org/whl/test/cu132" \
         bash .github/scripts/validate_release_gpu.sh
@@ -222,12 +222,12 @@ jobs:
 
       - name: Validate B200 RL release candidate
         env:
-          VLLM_VERSION: '1.0.0.dev20261005+cu132'
+          VLLM_VERSION: '1.0.0.dev20261107+cu132'
         run: |
           bash .ci/docker/common/install_base.sh
 
           VALIDATION_SUITE="rl-b200" \
-          TORCH_VERSION="2.15.0" \
+          TORCH_VERSION="2.16.0" \
           TORCHVISION_VERSION="0.29.2" \
           PYTORCH_INDEX_URL="https://download.pytorch.org/whl/test/cu132" \
           bash .github/scripts/validate_release_gpu.sh
