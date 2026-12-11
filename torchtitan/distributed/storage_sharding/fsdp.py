@@ -141,9 +141,6 @@ class FullyShardConfig(StorageShardingConfig):
                     _get_mesh_info,
                 )
 
-                from torchtitan.distributed.parallelism_context import MeshAxisName
-                from torchtitan.models.base.module import Module
-
                 assert edp_mesh is not None
 
                 # Delegate to FSDP2's mesh-info builder. When mesh_dims is set
@@ -156,16 +153,7 @@ class FullyShardConfig(StorageShardingConfig):
                 assert isinstance(edp_mesh_info, FSDPMeshInfo)
                 assert isinstance(dp_mesh_info, FSDPMeshInfo)
 
-                sparse_params = {
-                    param
-                    for unit_module in block.modules
-                    for module in unit_module.modules()
-                    if isinstance(module, Module)
-                    and module._sharding_config is not None
-                    for name, param in module.named_parameters(recurse=False)
-                    if MeshAxisName.EP
-                    in module._sharding_config.state_shardings[name].local_type
-                }
+                sparse_params = set(self._expert_param_layouts(block.modules))
 
                 def _shard_placement_fn(
                     param: nn.Parameter,
@@ -210,56 +198,12 @@ class FullyShardConfig(StorageShardingConfig):
         if ep_degree == 1 and not unshard_in_current_stream:
             return
 
-        # set up explicit prefetching for forward
-        transformer_blocks = list(model.layers.values())
-        next_transformer_blocks = transformer_blocks[1:] + [None]
-
-        if model.tok_embeddings is not None and len(model.layers) > 0:
-            model.tok_embeddings.set_modules_to_forward_prefetch(
-                [transformer_blocks[0]]
-            )
-
-        for transformer_block, next_transformer_block in zip(
-            transformer_blocks, next_transformer_blocks
-        ):
-            if next_transformer_block is not None:
-                # pyrefly: ignore [not-callable]
-                transformer_block.set_modules_to_forward_prefetch(
-                    [next_transformer_block]
-                )
-            elif model.norm is not None and model.lm_head is not None:
-                # pyrefly: ignore [not-callable]
-                transformer_block.set_modules_to_forward_prefetch(
-                    [model.norm, model.lm_head]
-                )
-
-        # set up explicit prefetching for backward
-        # pyrefly: ignore [no-matching-overload]
-        reversed_transformer_blocks = list(reversed(model.layers.values()))
-        prev_transformer_blocks = reversed_transformer_blocks[1:] + [None]
-
-        if (
-            model.norm is not None
-            and model.lm_head is not None
-            and len(model.layers) > 0
-        ):
-            model.lm_head.set_modules_to_backward_prefetch(
-                [reversed_transformer_blocks[0]]
-            )
-
-        for transformer_block, prev_transformer_block in zip(
-            reversed_transformer_blocks, prev_transformer_blocks
-        ):
-            if prev_transformer_block is not None:
-                # pyrefly: ignore [missing-attribute]
-                transformer_block.set_modules_to_backward_prefetch(
-                    [prev_transformer_block]
-                )
-            elif model.tok_embeddings is not None:
-                # pyrefly: ignore [missing-attribute]
-                transformer_block.set_modules_to_backward_prefetch(
-                    [model.tok_embeddings]
-                )
+        fsdp_modules = [
+            cast(FSDPModule, m) for m in self._decoder_prefetch_order(model)
+        ]
+        for module, next_module in zip(fsdp_modules, fsdp_modules[1:]):
+            module.set_modules_to_forward_prefetch([next_module])
+            next_module.set_modules_to_backward_prefetch([module])
 
         if unshard_in_current_stream:
             assert isinstance(model, FSDPModule)
@@ -274,8 +218,11 @@ class FullyShardConfig(StorageShardingConfig):
         norm_type: float = 2.0,
         error_if_nonfinite: bool = False,
         foreach: bool | None,
+        edp_mesh: DeviceMesh | None,
         pp_mesh: DeviceMesh | None,
     ) -> torch.Tensor:
+        # FSDP2's grads are DTensors, which carry their meshes, edp_mesh included.
+        del edp_mesh
         # torch.nn.utils.clip_grad_norm_ reduces the norm only over the meshes
         # of the DTensor grads, so this also reduces it across PP stages; see
         # https://github.com/pytorch/torchtitan/issues/596. And grads aren't
