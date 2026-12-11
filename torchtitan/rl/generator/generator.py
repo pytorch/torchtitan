@@ -369,6 +369,7 @@ class Generator(Configurable):
             )
 
         self._prefetched_model_state_dict = engine.prefetched_model_state_dict
+        self._model_state_dict_load_groups = engine.model_state_dict_load_groups
         # Set by `connect_model_state_dict_transport`; None reads from TorchStore.
         self._model_state_dict_transport: ModelStateDictTransport | None = None
         # Set by `initialize_torchstore_client`: the event loop TorchStore reads run on.
@@ -542,6 +543,7 @@ class Generator(Configurable):
         self._model_state_dict_transport = config.build()
         self._model_state_dict_transport.connect_generator(
             self._prefetched_model_state_dict,
+            load_groups=self._model_state_dict_load_groups,
             sources=trainer_sources,
             rank=self._rank,
             generator_index=generator_index,
@@ -623,4 +625,8 @@ class Generator(Configurable):
 
     async def close(self) -> None:
         """Stop the engine loop, which releases the dispatcher and the engine on exit."""
-        await self._engine_loop.close()
+        try:
+            await self._engine_loop.close()
+        finally:
+            if self._model_state_dict_transport is not None:
+                await self._model_state_dict_transport.close()

@@ -482,6 +482,13 @@ class ModelStateDictLoader:
             self._persistent_param_keys,
             self._buffer_keys,
         ) = _fsdp_load_groups(model, frozen_param_keys=frozen_param_keys)
+        self.model_state_dict_load_groups: list[list[str]] = [
+            [key for key, _ in trainable_params]
+            for _, trainable_params, _ in self._fsdp_load_groups
+        ]
+        for keys in (self._persistent_param_keys, self._buffer_keys):
+            if keys:
+                self.model_state_dict_load_groups.append(keys)
         if model_state_dict_load_mode == "gpu_fetch":
             # gpu_fetch writes into the sharded parameter itself, not a quantized
             # parameter's high-precision _tensor.
