@@ -10,8 +10,9 @@ Contract
 ========
 This pass is intentionally a scheduler only.  It consumes a graph that has
 already been chunked by eager chunking and must not change tensor values,
-live-in/live-out materialization, or provenance.  The only semantic input it
-relies on is chunk-body metadata collected by ``collect_chunked_regions``.
+live-in/live-out materialization, or provenance. It uses chunk-body metadata
+collected by ``collect_chunked_regions`` and preserves value dependencies and
+schema-declared read/write ordering through tensor aliases.
 
 For each selected forward/backward region:
 
@@ -23,10 +24,14 @@ For each selected forward/backward region:
   waits may inherit the annotation from traceback and are normalized to
   ``custom[_EP_TOKEN_EXCHANGE_WAIT]``;
 * marker counts and labels must match across chunks;
-* forward emits marker pairs in chunk order 0 then 1, backward emits 1 then 0;
+* forward prefers marker pairs in chunk order 0 then 1, backward prefers 1 then 0;
+  dependency closures can emit a peer marker earlier when required;
 * MoE-root chunking pairs both chunks' first-marker setup before launching the
-  first marker pair; wider transformer-root chunking keeps the regular
-  wait-gated per-chunk closure schedule for every marker;
+  first marker pair when their startup closures are independent; a startup
+  dependency on the other chunk's exchange uses the regular wait-gated schedule
+  and warns once per graph that first-exchange pairing was skipped;
+* wider transformer-root chunking keeps the regular wait-gated per-chunk closure
+  schedule for every marker;
 * token-count sync CPU copies, when present in the first marker closure, are
   launched before their CPU scalar/list consumers;
 * after each marker pair, ready non-collective body work is emitted as filler
@@ -43,8 +48,8 @@ Pseudo-code
    pass metadata.
 2. For each region, collect true token-exchange all-to-all markers per chunk
    and normalize wait annotations inherited from traceback.
-3. Validate both chunks have the same marker signature, then build dependency
-   closures needed to launch each marker.
+3. Validate both chunks have the same marker signature, then build value and
+   mutation dependency closures needed to launch each marker.
 4. Emit wait-gated phases: marker pair in chunk order, ready filler work that
    does not need token-exchange waits, then final tail work with waits allowed.
 5. Apply the requested region phases through a stable topological sort, lint,
@@ -76,6 +81,7 @@ from torchtitan.experiments.graph_trainer.ep_pass_utils import (
     is_c10d_functional_node,
     ordered_nodes,
 )
+from torchtitan.experiments.graph_trainer.mutation_utils import mutation_ordering_deps
 
 
 logger = logging.getLogger(__name__)
@@ -98,6 +104,7 @@ class _TokenExchange:
 class _ScheduledRegion:
     region: ChunkedRegion
     phases: tuple[tuple[fx.Node, ...], ...]
+    serialized_first_token_exchange: bool
 
 
 @dataclass(frozen=True)
@@ -278,13 +285,14 @@ def _hidden_body_deps(
     node: fx.Node,
     *,
     owner_by_node: dict[fx.Node, ChunkOwner],
+    dependencies: dict[fx.Node, tuple[fx.Node, ...]],
     root_fqn: str,
     is_backward: bool,
 ) -> tuple[fx.Node, ...]:
     """Find same-region body deps behind unowned graph plumbing."""
     deps: list[fx.Node] = []
     seen: set[fx.Node] = set()
-    stack = list(node.all_input_nodes)
+    stack = list(dependencies[node])
     while stack:
         dep = stack.pop()
         if dep in seen:
@@ -299,7 +307,7 @@ def _hidden_body_deps(
         if owner is not None:
             deps.append(dep)
         elif owner_by_node.get(dep) is None and dep.op not in _GRAPH_BOUNDARY_OPS:
-            stack.extend(dep.all_input_nodes)
+            stack.extend(dependencies[dep])
     return tuple(deps)
 
 
@@ -308,10 +316,11 @@ def _body_deps(
     *,
     body: ChunkBody,
     owner_by_node: dict[fx.Node, ChunkOwner],
+    dependencies: dict[fx.Node, tuple[fx.Node, ...]],
 ) -> tuple[fx.Node, ...]:
     """Return same-region body deps, including deps behind unowned plumbing."""
     deps: list[fx.Node] = []
-    for dep in node.all_input_nodes:
+    for dep in dependencies[node]:
         owner = _same_region_owner(
             dep,
             owner_by_node=owner_by_node,
@@ -325,6 +334,7 @@ def _body_deps(
                 _hidden_body_deps(
                     dep,
                     owner_by_node=owner_by_node,
+                    dependencies=dependencies,
                     root_fqn=body.owner.root_fqn,
                     is_backward=body.owner.is_backward,
                 )
@@ -337,6 +347,7 @@ def _body_ancestors(
     *,
     body: ChunkBody,
     owner_by_node: dict[fx.Node, ChunkOwner],
+    dependencies: dict[fx.Node, tuple[fx.Node, ...]],
     node_set: set[fx.Node],
 ) -> set[fx.Node]:
     """Return same-body ancestors needed before the requested body nodes."""
@@ -344,7 +355,9 @@ def _body_ancestors(
     stack = [
         dep
         for node in nodes
-        for dep in _body_deps(node, body=body, owner_by_node=owner_by_node)
+        for dep in _body_deps(
+            node, body=body, owner_by_node=owner_by_node, dependencies=dependencies
+        )
         if dep in node_set
     ]
     while stack:
@@ -354,7 +367,9 @@ def _body_ancestors(
         ancestors.add(dep)
         stack.extend(
             next_dep
-            for next_dep in _body_deps(dep, body=body, owner_by_node=owner_by_node)
+            for next_dep in _body_deps(
+                dep, body=body, owner_by_node=owner_by_node, dependencies=dependencies
+            )
             if next_dep in node_set
         )
     return ancestors
@@ -366,6 +381,7 @@ def _split_token_count_sync_closure(
     body: ChunkBody,
     launch_nodes: set[fx.Node],
     owner_by_node: dict[fx.Node, ChunkOwner],
+    dependencies: dict[fx.Node, tuple[fx.Node, ...]],
 ) -> _SyncClosureParts | None:
     """Split the first token-exchange closure around sync D2H copy launches."""
     copies = tuple(node for node in closure if _is_token_count_sync_copy(node))
@@ -395,6 +411,7 @@ def _split_token_count_sync_closure(
         copies,
         body=body,
         owner_by_node=owner_by_node,
+        dependencies=dependencies,
         node_set=closure_set,
     )
     launches = tuple(node for node in closure if node in launch_nodes)
@@ -434,6 +451,7 @@ def _marker_closure(
     body: ChunkBody,
     order: dict[fx.Node, int],
     owner_by_node: dict[fx.Node, ChunkOwner],
+    dependencies: dict[fx.Node, tuple[fx.Node, ...]],
     exchange_index: int,
     exchange_indices: dict[fx.Node, int],
 ) -> tuple[fx.Node, ...]:
@@ -462,6 +480,7 @@ def _marker_closure(
                 _hidden_body_deps(
                     node,
                     owner_by_node=owner_by_node,
+                    dependencies=dependencies,
                     root_fqn=body.owner.root_fqn,
                     is_backward=body.owner.is_backward,
                 ),
@@ -487,7 +506,9 @@ def _marker_closure(
 
         visiting.add(node)
         for dep in sorted(
-            _body_deps(node, body=body, owner_by_node=owner_by_node),
+            _body_deps(
+                node, body=body, owner_by_node=owner_by_node, dependencies=dependencies
+            ),
             key=order.__getitem__,
         ):
             dep_owner = _same_region_owner(
@@ -519,6 +540,7 @@ def _ready_nodes(
     chunk_order: tuple[int, ...],
     order: dict[fx.Node, int],
     owner_by_node: dict[fx.Node, ChunkOwner],
+    dependencies: dict[fx.Node, tuple[fx.Node, ...]],
     include_waits: bool,
 ) -> tuple[fx.Node, ...]:
     """Return currently schedulable body nodes from candidate filler sets."""
@@ -535,7 +557,9 @@ def _ready_nodes(
                 continue
             if not include_waits and _is_c10d_functional_node(node):
                 continue
-            deps = _body_deps(node, body=body, owner_by_node=owner_by_node)
+            deps = _body_deps(
+                node, body=body, owner_by_node=owner_by_node, dependencies=dependencies
+            )
             if all(dep in emitted for dep in deps):
                 ready.append(node)
                 selected.add(node)
@@ -551,6 +575,7 @@ def _append_ready_blocks(
     chunk_order: tuple[int, ...],
     order: dict[fx.Node, int],
     owner_by_node: dict[fx.Node, ChunkOwner],
+    dependencies: dict[fx.Node, tuple[fx.Node, ...]],
     include_waits: bool,
 ) -> bool:
     """Append ready filler/tail blocks until the candidate frontier stalls."""
@@ -565,6 +590,7 @@ def _append_ready_blocks(
                 chunk_order=chunk_order,
                 order=order,
                 owner_by_node=owner_by_node,
+                dependencies=dependencies,
                 include_waits=include_waits,
             )
             if node not in emitted
@@ -582,9 +608,10 @@ def _build_region_phases(
     exchanges_by_chunk: dict[int, tuple[_TokenExchange, ...]],
     order: dict[fx.Node, int],
     owner_by_node: dict[fx.Node, ChunkOwner],
+    dependencies: dict[fx.Node, tuple[fx.Node, ...]],
     pair_first_token_exchange: bool,
     rewrite_token_count_sync_copies: bool,
-) -> tuple[tuple[fx.Node, ...], ...]:
+) -> _ScheduledRegion:
     """Step 4: construct wait-gated phases for one scheduled region."""
     chunk_order = (1, 0) if region.is_backward else (0, 1)
     exchange_indices = {
@@ -601,6 +628,7 @@ def _build_region_phases(
                 body=region.bodies_by_chunk[chunk_id],
                 order=order,
                 owner_by_node=owner_by_node,
+                dependencies=dependencies,
                 exchange_index=idx,
                 exchange_indices=exchange_indices[chunk_id],
             )
@@ -608,6 +636,15 @@ def _build_region_phases(
         )
         for chunk_id in chunk_order
     }
+    # Pairing requires both startup closures to finish before either launch.
+    # A peer launch dependency instead needs the regular wait-gated schedule.
+    serialized_first_token_exchange = pair_first_token_exchange and any(
+        exchange.launch in closures[chunk_id][0]
+        for chunk_id in chunk_order
+        for exchange in exchanges_by_chunk[1 - chunk_id]
+    )
+    if serialized_first_token_exchange:
+        pair_first_token_exchange = False
     closure_nodes = {
         chunk_id: {node for closure in chunk_closures for node in closure}
         for chunk_id, chunk_closures in closures.items()
@@ -660,6 +697,7 @@ def _build_region_phases(
                 body=body,
                 launch_nodes=launch_nodes,
                 owner_by_node=owner_by_node,
+                dependencies=dependencies,
             )
         if any(parts is not None for parts in sync_parts_by_chunk.values()) and not all(
             parts is not None for parts in sync_parts_by_chunk.values()
@@ -742,6 +780,7 @@ def _build_region_phases(
             chunk_order=chunk_order,
             order=order,
             owner_by_node=owner_by_node,
+            dependencies=dependencies,
             include_waits=False,
         )
 
@@ -761,6 +800,7 @@ def _build_region_phases(
                 chunk_order=(chunk_id,),
                 order=order,
                 owner_by_node=owner_by_node,
+                dependencies=dependencies,
                 include_waits=True,
             )
 
@@ -785,7 +825,11 @@ def _build_region_phases(
         len(exchanges_by_chunk[0]),
         [len(block) for block in blocks],
     )
-    return tuple(blocks)
+    return _ScheduledRegion(
+        region=region,
+        phases=tuple(blocks),
+        serialized_first_token_exchange=serialized_first_token_exchange,
+    )
 
 
 def _plan_region(
@@ -793,6 +837,7 @@ def _plan_region(
     *,
     order: dict[fx.Node, int],
     owner_by_node: dict[fx.Node, ChunkOwner],
+    dependencies: dict[fx.Node, tuple[fx.Node, ...]],
     pair_first_token_exchange: bool,
     rewrite_token_count_sync_copies: bool,
 ) -> _ScheduledRegion | None:
@@ -846,15 +891,16 @@ def _plan_region(
         _exchange_labels(exchanges_by_chunk[1]),
     )
 
-    phases = _build_region_phases(
+    planned = _build_region_phases(
         region=region,
         exchanges_by_chunk=exchanges_by_chunk,
         order=order,
         owner_by_node=owner_by_node,
+        dependencies=dependencies,
         pair_first_token_exchange=pair_first_token_exchange,
         rewrite_token_count_sync_copies=rewrite_token_count_sync_copies,
     )
-    return _ScheduledRegion(region=region, phases=phases) if phases else None
+    return planned if planned.phases else None
 
 
 def _phase_order_deps(
@@ -886,9 +932,14 @@ def _phase_order_deps(
 def _apply_schedule(
     gm: fx.GraphModule,
     scheduled_regions: list[_ScheduledRegion],
+    *,
+    dependencies: dict[fx.Node, tuple[fx.Node, ...]],
 ) -> None:
     """Step 5: apply scheduled order, lint, recompile, and validate phases."""
-    _stable_topological_sort(gm.graph, _phase_order_deps(scheduled_regions))
+    deps = {node: OrderedSet(inputs) for node, inputs in dependencies.items()}
+    for node, phase_deps in _phase_order_deps(scheduled_regions).items():
+        deps.setdefault(node, OrderedSet()).update(phase_deps)
+    _stable_topological_sort(gm.graph, deps)
     gm.graph.lint()
     gm.recompile()
     new_order = ordered_nodes(gm)
@@ -918,6 +969,16 @@ def _schedule_ep_overlap_regions(
 ) -> int:
     """Run validation or scheduling for all chunked regions matching a pattern."""
     order = ordered_nodes(gm)
+    mutation_deps = mutation_ordering_deps(gm.graph)
+    dependencies = {
+        node: tuple(
+            sorted(
+                set(node.all_input_nodes) | mutation_deps.get(node, set()),
+                key=order.__getitem__,
+            )
+        )
+        for node in gm.graph.nodes
+    }
     chunked_regions = collect_chunked_regions(gm, module_pattern=module_pattern)
     owner_by_node = {
         node: body.owner
@@ -933,6 +994,7 @@ def _schedule_ep_overlap_regions(
                 region,
                 order=order,
                 owner_by_node=owner_by_node,
+                dependencies=dependencies,
                 pair_first_token_exchange=pair_first_token_exchange,
                 rewrite_token_count_sync_copies=reorder,
             )
@@ -947,7 +1009,21 @@ def _schedule_ep_overlap_regions(
     )
 
     if scheduled_regions and reorder:
-        _apply_schedule(gm, scheduled_regions)
+        _apply_schedule(gm, scheduled_regions, dependencies=dependencies)
+        serialized_roots = sorted(
+            {
+                planned.region.root_fqn
+                for planned in scheduled_regions
+                if planned.serialized_first_token_exchange
+            }
+        )
+        if serialized_roots:
+            logger.warning(
+                "ep_overlap serialized the first token exchanges because one "
+                "chunk's startup depends on the other chunk's exchange; "
+                "requested first-exchange pairing was skipped for: %s",
+                ", ".join(serialized_roots),
+            )
     elif require_all_to_all:
         raise ValueError(
             f"ep_overlap did not find any chunked EP all-to-all regions for "

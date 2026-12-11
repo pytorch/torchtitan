@@ -389,10 +389,13 @@ class _UnshardAndReduceGradFunction(torch.autograd.Function):
             sharded_grad = partial_grad.redistribute(
                 placements=ctx.dp_placements, forward_dtype=ctx.reduce_dtype
             )
-        return (
-            sharded_grad.to_local().to(ctx.sharded_dtype),
-            *([None] * 7),
-        )
+            # Return inside the annotation: without a collective (singleton mesh),
+            # find_fsdp_reduce_grad_input finds the finishing cast by its FSDP
+            # provenance.
+            return (
+                sharded_grad.to_local().to(ctx.sharded_dtype),
+                *([None] * 7),
+            )
 
 
 class ReplicateComputation(Module):

@@ -454,8 +454,31 @@ def find_fsdp_reduce_grad_input(param_grad_output: Any) -> fx.Node | None:
     #   reduced_grad = reduce_scatter_tensor(packed_grad, ...)
     #
     # reduce_grad_input is packed_grad.
-    # None means the scan found no reduce-gradient collective.
+    # Communication-free FSDP still owns the final master-dtype conversion.
+    # Keep accumulation before that annotated transport, preserving grad_dtype.
     if reduce_grad_input is None:
+        transport_output = param_grad_output
+        while (
+            transport_output.target
+            in (torch.ops.aten.alias.default, torch.ops.aten.detach.default)
+            and len(transport_output.all_input_nodes) == 1
+        ):
+            transport_output = transport_output.all_input_nodes[0]
+        if (
+            transport_output.target is torch.ops.aten._to_copy.default
+            and transport_output.meta.get("autograd_backward", False)
+            and fsdp_param_fqns(transport_output)
+        ):
+            # A shared collective suffix is not communication-free transport.
+            node = transport_output
+            while (
+                fsdp_param_fqns(node) == fsdp_param_fqns(transport_output)
+                and len(node.all_input_nodes) == 1
+            ):
+                if is_reduce_grad_collective(node):
+                    return None
+                node = node.all_input_nodes[0]
+            return _find_grad_compute_boundary(transport_output, keep_first_cast=False)
         return None
     # For an annotated layout, look back to cast_grad:
     #
@@ -468,10 +491,12 @@ def find_fsdp_reduce_grad_input(param_grad_output: Any) -> fx.Node | None:
     #   padded = torch.nn.functional.pad(chunks[-1], ...)
     #   packed_grad = torch.cat((*chunks[:-1], padded))
     #   reduced_grad = reduce_scatter_tensor(packed_grad, ...)
-    return _find_grad_compute_boundary(reduce_grad_input)
+    return _find_grad_compute_boundary(reduce_grad_input, keep_first_cast=True)
 
 
-def _find_grad_compute_boundary(collective_input: fx.Node) -> fx.Node:
+def _find_grad_compute_boundary(
+    collective_input: fx.Node, *, keep_first_cast: bool
+) -> fx.Node:
     """Find the value to accumulate before the SimpleFSDP layout.
 
     For example, given::
@@ -482,7 +507,9 @@ def _find_grad_compute_boundary(collective_input: fx.Node) -> fx.Node:
         collective_input = torch.cat((*chunks[:-1], padded))
 
     return ``cast_grad``.
-    Without the cast, return ``grad``.
+    Without the cast, return ``grad``. Communication-free transport only owns
+    finishing casts: autograd supplied grad_dtype before its annotated backward.
+    Its caller sets keep_first_cast=False, preserving that pre-transport input.
     """
     param_fqns = fsdp_param_fqns(collective_input)
     if not param_fqns:
@@ -513,7 +540,8 @@ def _find_grad_compute_boundary(collective_input: fx.Node) -> fx.Node:
 
     layout_users = [user for user in boundary.users if user in layout_nodes]
     if (
-        len(layout_users) == 1
+        keep_first_cast
+        and len(layout_users) == 1
         and layout_users[0].target is torch.ops.aten._to_copy.default
     ):
         return layout_users[0]
