@@ -35,6 +35,19 @@ This directory contains tests for the torchtitan project, including unit tests a
 
 ## TorchTitan CI Design
 
+### Draft PRs
+
+A draft PR starts no test job. Lint still runs on drafts, on a GitHub-hosted
+runner. The unit tests start when the PR is marked ready. To run a suite on a
+draft, add its `ciflow/*` label by hand: the `.github/labeler.yml` rules add
+these labels only to ready PRs.
+The GraphTrainer H100 suite is the exception: with `ciflow/h100.8` it still
+starts only once the PR is ready.
+
+`.github/scripts/check_drafts_skip_ci.py` (a pre-commit hook) fails a workflow
+or a `.github/labeler.yml` rule that breaks this. A new workflow that has to run
+on drafts goes in that script's `RUNS_ON_DRAFTS` list.
+
 ### Integration tests (Goal: E2E composability)
 
 #### Principle
@@ -250,7 +263,7 @@ torchrun --nproc-per-node=2 -m pytest tests/rl/unit_tests/gpu/test_bitwise_parit
 
 The RL CPU and GPU unit workflows (`unit_test_cpu_rl.yaml`, `unit_test_gpu_rl.yaml`) run
 on `main` pushes, every 12 hours, and on PRs with the `ciflow/rl` label, which is added
-automatically to PRs that touch RL code (see `.github/labeler.yml`). When a PR
+automatically to non-draft PRs that touch RL code (see `.github/labeler.yml`). When a PR
 changes `.ci/docker/`, use the existing `ciflow/docker` label to build its image;
 rerun the RL unit job after that image is available.
 

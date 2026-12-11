@@ -49,6 +49,7 @@ def run_loss_compare(
     test_ngpus: int = 8,
     metrics: tuple[str, ...] = ("loss",),
     steps: int = STEPS,
+    seed_config: str | None = None,
 ) -> bool:
     """Run loss_compare.py comparing a baseline module against a graph_trainer module.
 
@@ -61,6 +62,9 @@ def run_loss_compare(
         test_ngpus: Number of GPUs for the test run.
         metrics: Full-precision TensorBoard metrics that must match exactly.
         steps: Number of optimizer steps in both runs.
+        seed_config: Config in ``baseline_module`` that creates the seed
+            checkpoint on one GPU. Defaults to ``baseline_config``; set it when
+            the baseline config cannot run with every parallel degree at 1.
 
     Returns:
         True if the assertion passed, False otherwise.
@@ -84,6 +88,8 @@ def run_loss_compare(
             f"--metrics={','.join(metrics)}",
             f"--job-dump-folder={job_dump_folder}",
         ]
+        if seed_config is not None:
+            cmd += [f"--seed-module={baseline_module}", f"--seed-config={seed_config}"]
         print(f"Running: {' '.join(cmd)}")
         result = subprocess.run(cmd, text=True)
         if result.returncode != 0:
@@ -394,7 +400,7 @@ def _run_muse_glimmer_loss_compare() -> bool:
 
 
 def _run_kimi_k3_loss_compare() -> bool:
-    """Compare Kimi K3 eager and GraphTrainer with FSDP+TP+EP on four GPUs."""
+    """Compare Kimi K3 eager and GraphTrainer with FSDP+CP+TP+EP on four GPUs."""
     return run_loss_compare(
         baseline_module=NUMERICS_CONFIG_MODULE,
         baseline_config="kimi_k3_eager_numerics",
@@ -403,7 +409,24 @@ def _run_kimi_k3_loss_compare() -> bool:
         baseline_ngpus=4,
         test_ngpus=4,
         metrics=("loss", "grad_norm"),
+        seed_config="kimi_k3_seed_numerics",
     )
+
+
+def _run_kimi_k3_pp_loss_compare() -> bool:
+    """Compare Kimi K3 eager PP and GraphPP with PP2+FSDP2+EP2 on four GPUs."""
+    # Rank 2 is the first rank of the last PP stage, which logs the loss.
+    with _log_rank(2):
+        return run_loss_compare(
+            baseline_module=NUMERICS_CONFIG_MODULE,
+            baseline_config="kimi_k3_eager_pp_numerics",
+            test_module=NUMERICS_CONFIG_MODULE,
+            test_config="kimi_k3_graph_pp_numerics",
+            baseline_ngpus=4,
+            test_ngpus=4,
+            metrics=("loss", "grad_norm"),
+            seed_config="kimi_k3_seed_numerics",
+        )
 
 
 def _run_autoparallel_llama3_loss_compare() -> bool:
@@ -479,6 +502,9 @@ class TestGraphTrainerNumerics(unittest.TestCase):
     )
     def test_moe_kimi_k3_aot_fx_trace_vs_eager(self):
         self.assertTrue(_run_kimi_k3_loss_compare())
+
+    def test_graph_pp_moe_kimi_k3_vs_eager(self):
+        self.assertTrue(_run_kimi_k3_pp_loss_compare())
 
 
 def _run_dist_moe_pp_loss_compare(

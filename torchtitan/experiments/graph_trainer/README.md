@@ -311,7 +311,7 @@ text-only flavors without a vision encoder.
 | Qwen3 (dense and MoE) | |
 | Muse Glimmer | Text-only flavors; FSDP, TP, and PP; no CP |
 | GPT-OSS | FSDP, TP, EP, and PP; no CP |
-| Kimi K3 | Text-only flavors; FSDP, TP, and EP; no CP or PP |
+| Kimi K3 | Text-only flavors; FSDP, TP, EP, Ulysses CP, and PP; no Ulysses CP with PP |
 
 ### Citation
 
