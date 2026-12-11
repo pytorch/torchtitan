@@ -104,13 +104,13 @@ install_release_candidate
 if [[ "${VALIDATION_SUITE}" == rl* ]]; then
   python -m pip install "pytest==7.3.2" "expecttest>=0.2.0" uv
   vllm_requirement="vllm==${VLLM_VERSION}"
-  if [[ "${TORCH_VERSION}" == "2.15.0" && \
-        "${VLLM_VERSION}" == "1.0.0.dev20261005+cu132" && \
+  if [[ "${TORCH_VERSION}" == "2.16.0" && \
+        "${VLLM_VERSION}" == "1.0.0.dev20261130+cu132" && \
         "${PYTORCH_INDEX_URL}" == "https://download.pytorch.org/whl/test/cu132" ]]; then
     # Use the RC in place of this wheel's torch nightly dependency.
     export UV_OVERRIDE="${RUNNER_TEMP}/release-vllm-torch-override.txt"
     grep '^torch==' "${PIP_CONSTRAINT}" > "${UV_OVERRIDE}"
-    vllm_requirement="vllm @ https://download.pytorch.org/whl/nightly/cu132/vllm-1.0.0.dev20261005%2Bcu132-cp38-abi3-manylinux_2_28_x86_64.whl"
+    vllm_requirement="vllm @ https://download.pytorch.org/whl/nightly/cu132/vllm-1.0.0.dev20261130%2Bcu132-cp38-abi3-manylinux_2_28_x86_64.whl"
   fi
   uv pip install --constraint "${PIP_CONSTRAINT}" \
     --extra-index-url "${PYTORCH_INDEX_URL}" \
