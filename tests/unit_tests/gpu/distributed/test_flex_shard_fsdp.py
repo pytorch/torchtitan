@@ -6,6 +6,8 @@
 
 """``parallelism.storage_sharding=FlexShardConfig()`` against FSDP2, bit for bit."""
 
+from itertools import product
+
 import pytest
 import spmd_types as spmd
 import torch
@@ -30,6 +32,7 @@ from torchtitan.distributed.storage_sharding import (
 )
 from torchtitan.models.common.param_init import skip_param_init
 from torchtitan.models.llama3 import build_model_config as build_llama3_config
+from torchtitan.models.muse_spark import build_model_config as build_muse_spark_config
 from torchtitan.models.qwen3 import build_model_config as build_qwen3_config
 
 flex_shard = pytest.importorskip("flex_shard")
@@ -77,6 +80,7 @@ class TestFlexShardDecoder(DTensorTestBase):
     ):
         parallelism = ParallelismConfig(
             data_parallel_shard_degree=self.world_size,
+            expert_parallel_degree=parallelism_context.ep,
             storage_sharding=storage_sharding,
         )
         model_config = build_config(
@@ -128,9 +132,20 @@ class TestFlexShardDecoder(DTensorTestBase):
         full_params = dict(reference.named_parameters())
         for fqn, param in model.named_parameters():
             (placement,) = flex_shard.get_placements(param)
-            expected = full_params[fqn].chunk(self.world_size, placement.dim)
+            expected = full_params[fqn]
+            mesh = parallelism_context.get_mesh("dp_shard")
+            if parallelism_context.ep > 1 and ".routed_experts." in fqn:
+                # EP splits the experts, and edp_shard shards each EP rank's part.
+                # A parameter all experts share, e.g. output_postprocess's, is
+                # whole on each EP rank.
+                if ".output_postprocess." not in fqn:
+                    ep_mesh = parallelism_context.get_mesh("ep")
+                    expected = expected.chunk(ep_mesh.size())[ep_mesh.get_local_rank()]
+                mesh = parallelism_context.get_mesh("edp_shard")
+            expected = expected.chunk(mesh.size(), placement.dim)
             self.assertTrue(
-                torch.equal(param, expected[self.rank]), msg=f"{context} init {fqn}"
+                torch.equal(param, expected[mesh.get_local_rank()]),
+                msg=f"{context} init {fqn}",
             )
 
     def _train(
@@ -196,26 +211,19 @@ class TestFlexShardDecoder(DTensorTestBase):
                 torch.equal(expected_tensor, actual[fqn]), msg=f"{context} {fqn}"
             )
 
-    @with_comms
-    def test_matches_fsdp2(self):
-        # One context, as in training: both backends shard over its dp_shard mesh.
+    def _check_matches_fsdp2(self, *, ep: int, cases) -> None:
+        # One context, as in training: both backends shard over its meshes.
         parallelism_context = ParallelismContext(
             dp_replicate=1,
             dp_shard=self.world_size,
             cp=1,
             tp=1,
             pp=1,
-            ep=1,
+            ep=ep,
             world_size=self.world_size,
             enable_sequence_parallel=False,
         )
-        # Two microbatches cover one, and the reshard policy doesn't depend on
-        # the model.
-        for (build_config, flavor), reshard_after_forward, microbatches in (
-            ((build_llama3_config, "debugmodel"), "default", 2),
-            ((build_qwen3_config, "debugmodel_moe"), "always", 2),
-            ((_build_tied_llama3_config, "debugmodel_tied"), "default", 2),
-        ):
+        for (build_config, flavor), reshard_after_forward, microbatches in cases:
             context = (
                 f"{flavor} "
                 f"reshard_after_forward={reshard_after_forward} "
@@ -264,3 +272,39 @@ class TestFlexShardDecoder(DTensorTestBase):
                 self._assert_equal_tensors(
                     expected[3], actual[3], f"{step_context} param"
                 )
+
+    @with_comms
+    def test_matches_fsdp2(self):
+        # Two microbatches cover one, and the reshard policy doesn't depend on
+        # the model.
+        self._check_matches_fsdp2(
+            ep=1,
+            cases=[
+                ((build_llama3_config, "debugmodel"), "default", 2),
+                ((build_qwen3_config, "debugmodel_moe"), "always", 2),
+                ((_build_tied_llama3_config, "debugmodel_tied"), "default", 2),
+            ],
+        )
+
+    @with_comms
+    def test_matches_fsdp2_with_expert_parallelism(self):
+        # Each MoE block's routed experts shard over edp_shard (dp_shard / ep
+        # ranks) within each EP rank's experts, and the rest over dp_shard.
+        self._check_matches_fsdp2(
+            ep=2,
+            cases=product(
+                [(build_qwen3_config, "debugmodel_moe")], ["default"], (1, 2)
+            ),
+        )
+
+    @with_comms
+    def test_matches_fsdp2_for_muse_spark_with_expert_parallelism(self):
+        # Muse Spark's routed experts end in output_postprocess, a norm whose
+        # weight all experts share: whole on each EP rank, with a grad from its
+        # experts' tokens only, which is summed over ep.
+        self._check_matches_fsdp2(
+            ep=2,
+            cases=product(
+                [(build_muse_spark_config, "debugmodel")], ["default"], (1, 2)
+            ),
+        )
