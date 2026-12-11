@@ -120,12 +120,6 @@ CPU momentum -> H2D -> GPU momentum update -> D2H -> CPU momentum
                              +-> GPU redistribution -> NS -> parameter update
 ```
 
-Parameters, gradients and NS work stay on the accelerator. Device staging
-storage is released after each step. `state_dict()` waits for host writes, and
-loading keeps the pinned buffers. This mode requires contiguous accelerator
-shards and eager optimizer execution; accelerator graph capture raises an error.
-Transfers can cost more than they save on small workloads.
-
 ## Triton local optimizer updates
 
 Enable Triton local momentum preparation, Newton-Schulz normalization, and

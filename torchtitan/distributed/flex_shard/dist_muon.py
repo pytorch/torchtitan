@@ -23,7 +23,10 @@ from torch.distributed.tensor.placement_types import _StridedShard
 from torch.optim import Optimizer
 
 from ._momentum_offload import MomentumOffload
-from ._optimizer_reshard_runtime import _BucketedRedistributionRuntime
+from ._optimizer_reshard_runtime import (
+    _BucketedRedistributionRuntime,
+    accelerator_prepare_order,
+)
 
 from ._optimizer_reshard_schedule import (
     _bind_bucket_configs,
@@ -286,19 +289,12 @@ class DistMuon(Optimizer):
             transport_meshes=transport_meshes,
         )
         if moment_cpu_offload_fraction > 0:
-            # Accelerator prepare order is part of the runtime's run() contract.
-            parameters = []
-            for plan in self._bucket_plans:
-                items = (
-                    plan.items
-                    if isinstance(plan, _LocalBucketPlan)
-                    else (*plan.redistributed_items, *plan.unredistributed_items)
-                )
-                parameters.extend(item.param for item in items)
             self._momentum_offload = MomentumOffload(
                 [param for group in self.param_groups for param in group["params"]],
                 fraction=moment_cpu_offload_fraction,
-                prepare_order=parameters,
+                prepare_order=[
+                    item.param for item in accelerator_prepare_order(self._bucket_plans)
+                ],
             )
             self._momentum_offload.restore_state(self.state)
 

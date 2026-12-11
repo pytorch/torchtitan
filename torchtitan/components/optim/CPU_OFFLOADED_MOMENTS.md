@@ -12,10 +12,13 @@ half the local momentum bytes in pinned CPU memory. Parameters, gradients, Newto
 stay on the accelerator. Two temporary device buffers prefetch momentum and
 write it back, overlapping transfers with optimizer computation. Each buffer
 holds at most the largest local momentum shard and is released after the step.
+DistMuon stages through device buffers because direct host-memory access took
+about twice as long for Muon on the measured H800 and Ascend 910B3 workloads.
 
 This requires contiguous accelerator parameter shards and eager optimizer
 execution. FSDP parameter CPU offload is incompatible. TorchTitan rejects
-optimizer graph capture when configuring it; standalone FlexShard rejects it
+optimizer graph capture for all DistMuon configurations, with or without
+momentum offload; standalone FlexShard rejects capture with momentum offload
 before executing the step's closure. Saving waits for pending host writes, and
 loading preserves pinned momentum storage.
 
