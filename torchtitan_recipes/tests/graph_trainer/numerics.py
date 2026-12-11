@@ -13,6 +13,7 @@ from torchtitan.experiments.graph_trainer.common_utils import (
     disable_inplace_wgrad_accum,
 )
 
+from torchtitan_recipes.models.kimi_k3 import dist_muon_optimizer
 from torchtitan_recipes.tests.graph_trainer.b200 import (
     graph_trainer_deepseek_v3_debugmodel_dist_moe_bf16_fsdp2_ep2,
 )
@@ -322,7 +323,7 @@ def muse_glimmer_graph_numerics():
 
 
 def _kimi_k3_numerics(config):
-    """Run Kimi K3 with Ulysses context parallelism for MLA and KDA.
+    """Run Kimi K3 with Ulysses context parallelism for MLA and KDA, and DistMuon.
 
     SimpleFSDP and FSDP2 shard parameters over the CP axis.
     """
@@ -338,6 +339,11 @@ def _kimi_k3_numerics(config):
     config.parallelism.expert_parallel_degree = 2
     # Ulysses moves the CP shard onto heads, so tokens stay contiguous.
     config.parallelism.context_parallel_load_balancer = None
+    # Built after the degrees above, so DistMuon's compute layouts declare the
+    # storage axes the parameters end up on under both FSDP2 and SimpleFSDP.
+    config.optim.optimizer = dist_muon_optimizer(
+        config.model, muon_lr=8e-4, adamw_lr=8e-4, parallelism=config.parallelism
+    )
     return apply_transforms(
         config,
         [
@@ -371,6 +377,49 @@ def kimi_k3_eager_numerics():
 
 def kimi_k3_graph_numerics():
     return _kimi_k3_numerics(
+        graph_trainer_kimi_k3_debugmodel(
+            parallelism=ParallelismConfig(expert_parallel_degree=2)
+        )
+    )
+
+
+def _kimi_k3_pp_numerics(config):
+    """Run Kimi K3 on two PP stages, one per rank, with FSDP2 and EP2.
+
+    With one stage per rank, eager PP's attention-residual cache carries the
+    whole block stack on every hop, as GraphPP does, so the two match bitwise.
+    """
+    config.training.num_tokens_per_microbatch_per_dp_rank = 2048
+    config.parallelism.pipeline_parallel_degree = 2
+    config.parallelism.pipeline_parallel_schedule = "Interleaved1F1B"
+    config.parallelism.num_pp_microbatches = 8
+    config.parallelism.data_parallel_shard_degree = 2
+    config.parallelism.expert_parallel_degree = 2
+    num_layers = len(config.model.layers)
+    config.parallelism.pipeline_parallel_module_fqns_per_model_part = [
+        ["tok_embeddings", *[f"layers.{i}" for i in range(num_layers // 2)]],
+        [
+            *[f"layers.{i}" for i in range(num_layers // 2, num_layers)],
+            "norm",
+            "lm_head",
+            "output_res_proj",
+            "output_res_norm",
+        ],
+    ]
+    return config
+
+
+def kimi_k3_eager_pp_numerics():
+    config = kimi_k3_debugmodel_text(
+        parallelism=ParallelismConfig(expert_parallel_degree=2)
+    )
+    # Match GraphTrainer, which captures model and loss in one eager FX graph.
+    config.model.local_compile.regions = []
+    return _without_inplace_wgrad_accum(_kimi_k3_pp_numerics(config))
+
+
+def kimi_k3_graph_pp_numerics():
+    return _kimi_k3_pp_numerics(
         graph_trainer_kimi_k3_debugmodel(
             parallelism=ParallelismConfig(expert_parallel_degree=2)
         )
