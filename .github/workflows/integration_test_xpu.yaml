@@ -54,7 +54,7 @@ jobs:
         TORCH_VERSION="${{ matrix.runner_config['torch-version'] }}" \
         INDEX_URL="${{ matrix.runner_config['index-url'] }}" \
         TEST_SUITE="${{ matrix.test_suite }}" \
-        EXPORT_RESULTS="true" \
+        EXPORT_RESULTS="false" \
         TEST_NAME="all" \
         TEST_SCOPE="" \
         bash .github/scripts/integration_test_real_pg.sh
