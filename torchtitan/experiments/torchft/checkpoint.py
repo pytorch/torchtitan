@@ -50,21 +50,6 @@ from torchtitan.tools.garbage_collector import GarbageCollector
 logger = logging.getLogger(__name__)
 
 
-def _snapshot_model_state(model: ModelWrapper) -> dict[str, Any]:
-    """Return a new flattened state dict of the current model state.
-
-    Matches ``ModelWrapper.state_dict()`` except that it leaves
-    ``ModelWrapper.cached_state_dict`` untouched, so it never writes to tensors
-    an async checkpoint may be staging.
-    """
-    return {
-        k: v
-        for part in model.model
-        for k, v in part.state_dict().items()
-        if model.state_dict_key_filter is None or model.state_dict_key_filter(k)
-    }
-
-
 class TorchFTCheckpointManager(CheckpointManager):
     """CheckpointManager with TorchFT fault tolerance support.
 
@@ -151,11 +136,11 @@ class TorchFTCheckpointManager(CheckpointManager):
             if ft_manager.use_async_quorum and isinstance(
                 optimizers, TorchFTOptimizersContainer
             ):
-                recovery_model_state = _snapshot_model_state(model_state)
+                recovery_model_state = model_state.snapshot_state_dict()
 
                 def snapshot_model_state() -> None:
                     nonlocal recovery_model_state
-                    recovery_model_state = _snapshot_model_state(model_state)
+                    recovery_model_state = model_state.snapshot_state_dict()
 
                 optimizers.register_pre_quorum_hook(snapshot_model_state)
 

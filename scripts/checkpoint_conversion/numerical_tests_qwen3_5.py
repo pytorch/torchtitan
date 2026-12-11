@@ -272,7 +272,7 @@ def run_tt(model_flavor, checkpoint_path, tt_inputs, special_tokens, device):
     model.to_empty(device="cpu")
     model.init_states(buffer_device=torch.device("cpu"))
 
-    state_dict = ModelWrapper(model)._get_state_dict()
+    state_dict = ModelWrapper(model).snapshot_state_dict()
     print(f"  Loading checkpoint: {checkpoint_path}")
     dcp.load(state_dict, checkpoint_id=checkpoint_path)
     model.to(device)
