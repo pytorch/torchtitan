@@ -60,7 +60,7 @@ jobs:
       # should not follow a change to the default CUDA runner.
       runner: mt-l-x86aavx2-189-704-a10g-8
       gpu-arch-type: cuda
-      gpu-arch-version: "13.2"
+      gpu-arch-version: "13.0"
       docker-image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/torchtitan/torchtitan-ubuntu-22.04-clang12:${{ needs.set-standard-matrix.outputs.docker-hash }}
       repository: pytorch/torchtitan
       upload-artifact: outputs
