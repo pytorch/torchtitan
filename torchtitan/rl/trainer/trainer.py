@@ -414,13 +414,13 @@ class Trainer(Configurable):
             f"policy_version={self.policy_version}"
         )
 
-        checkpointer_config = self.config.checkpointer
-        should_save = (
-            checkpointer_config is not None
-            and checkpointer_config.should_save(
+        should_save = False
+        if self.config.checkpointer is not None:
+            should_save = engine.checkpointer.should_save(
                 self.policy_version, last_step=last_step
             )
-        )
+            if not should_save:
+                engine.checkpointer.maybe_prewarm()
         return OptimizerStepOutput(
             policy_version=self.policy_version,
             should_save=should_save,

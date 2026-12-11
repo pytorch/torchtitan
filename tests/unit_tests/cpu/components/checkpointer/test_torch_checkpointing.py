@@ -480,9 +480,8 @@ class TorchCheckpointingManagerTest(unittest.TestCase):
         )
         manager, backend_manager = self._build_manager(config)
 
-        self.assertFalse(manager.save(curr_step=1))
-        self.assertEqual([], backend_manager.save_calls)
-
+        self.assertFalse(manager.should_save(1))
+        self.assertTrue(manager.should_save(3))
         self.assertTrue(manager.save(curr_step=3))
         self.assertEqual(1, len(backend_manager.save_calls))
         checkpoint_id, checkpoint = backend_manager.save_calls[0]
@@ -504,8 +503,8 @@ class TorchCheckpointingManagerTest(unittest.TestCase):
         )
         manager, backend_manager = self._build_manager(config)
 
-        self.assertFalse(manager.save(curr_step=1))
-        self.assertFalse(manager.save(curr_step=2))
+        manager.maybe_prewarm()
+        manager.maybe_prewarm()
 
         self.assertEqual(1, len(backend_manager.prewarm_calls))
         self.assertEqual(set(manager.states), set(backend_manager.prewarm_calls[0]))
@@ -585,8 +584,7 @@ class TorchCheckpointingManagerTest(unittest.TestCase):
         # A synchronous backend save writes before returning, and returns None.
         backend_manager.save_result = None
 
-        self.assertFalse(manager.save(curr_step=1))
-        self.assertFalse(manager.save(curr_step=2))
+        manager.maybe_prewarm()
         self.assertTrue(manager.save(curr_step=3))
 
         self.assertEqual([], backend_manager.prewarm_calls)

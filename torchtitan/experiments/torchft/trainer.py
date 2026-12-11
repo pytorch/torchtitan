@@ -561,9 +561,12 @@ class FaultTolerantTrainer(Configurable):
                     logger.warning("Ran out of data; last step was canceled.")
                     break
 
-                engine.save_checkpoint(
-                    last_step=(engine.num_completed_steps == config.training.steps),
-                )
+                # The FT checkpointer gates the full save itself: its dataloader
+                # checkpoint is written every step.
+                if config.checkpointer is not None:
+                    engine.save_checkpoint(
+                        last_step=(engine.num_completed_steps == config.training.steps),
+                    )
 
                 # Run validation if validator is available
                 if (

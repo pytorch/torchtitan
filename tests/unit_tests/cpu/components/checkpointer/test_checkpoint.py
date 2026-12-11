@@ -734,8 +734,7 @@ class TestCheckpointManager(unittest.TestCase):
     @mock.patch.object(dist_checkpoint, "load")
     def test_interval_respects_interval(self, mock_load, mock_save, mock_rank):
         """
-        Test that save() only triggers on step 1 and multiples of interval, skipping others,
-        but respects force flag to override interval.
+        Test that should_save() is true only on multiples of interval, or on the last step.
         """
         cfg = self.trainer_config.checkpointer
         cfg.interval = 3
@@ -751,18 +750,12 @@ class TestCheckpointManager(unittest.TestCase):
             sd_adapter=None,
             base_folder=self.trainer_config.dump_folder,
         )
-        manager.save(curr_step=1)
-        self.assertEqual(mock_save.call_count, 0)
-        manager.save(curr_step=2)
-        self.assertEqual(mock_save.call_count, 0)
-        manager.save(curr_step=2, last_step=True)
-        self.assertEqual(mock_save.call_count, 1)
-        manager.save(curr_step=3)
-        self.assertEqual(mock_save.call_count, 2)
-        manager.save(curr_step=4)
-        self.assertEqual(mock_save.call_count, 2)
-        manager.save(curr_step=4, last_step=True)
-        self.assertEqual(mock_save.call_count, 3)
+        self.assertFalse(manager.should_save(1))
+        self.assertFalse(manager.should_save(2))
+        self.assertTrue(manager.should_save(2, last_step=True))
+        self.assertTrue(manager.should_save(3))
+        self.assertFalse(manager.should_save(4))
+        self.assertTrue(manager.should_save(4, last_step=True))
         manager.close()
 
     @mock.patch("torch.distributed.get_rank", return_value=0)
@@ -1078,7 +1071,7 @@ class TestCheckpointManager(unittest.TestCase):
     @mock.patch.object(dist_checkpoint, "save")
     def test_enable_first_step_checkpoint(self, mock_save, mock_rank):
         """
-        Test that enable_first_step_checkpoint triggers checkpoint save at step 1.
+        Test that enable_first_step_checkpoint makes step 1 a checkpointing step.
         """
         mock_save.side_effect = self.fake_save
 
@@ -1098,14 +1091,12 @@ class TestCheckpointManager(unittest.TestCase):
             base_folder=self.trainer_config.dump_folder,
         )
 
-        # Step 1 should not trigger save when enable_first_step_checkpoint=False
+        # Step 1 is not a checkpointing step when enable_first_step_checkpoint=False
         # and not at interval
-        manager.save(curr_step=1)
-        self.assertEqual(mock_save.call_count, 0)
+        self.assertFalse(manager.should_save(1))
 
-        # Step 10 should trigger save due to interval
-        manager.save(curr_step=10)
-        self.assertEqual(mock_save.call_count, 1)
+        # Step 10 is a checkpointing step due to interval
+        self.assertTrue(manager.should_save(10))
 
         manager.close()
 
@@ -1124,17 +1115,14 @@ class TestCheckpointManager(unittest.TestCase):
             base_folder=self.trainer_config.dump_folder,
         )
 
-        # Step 1 should trigger save due to enable_first_step_checkpoint=True
-        manager2.save(curr_step=1)
-        self.assertEqual(mock_save.call_count, 1)
+        # Step 1 is a checkpointing step due to enable_first_step_checkpoint=True
+        self.assertTrue(manager2.should_save(1))
 
-        # Step 2 should not trigger save (not at interval and not forced)
-        manager2.save(curr_step=2)
-        self.assertEqual(mock_save.call_count, 1)
+        # Step 2 is not (not at interval and not the last step)
+        self.assertFalse(manager2.should_save(2))
 
-        # Step 10 should trigger save due to interval
-        manager2.save(curr_step=10)
-        self.assertEqual(mock_save.call_count, 2)
+        # Step 10 is a checkpointing step due to interval
+        self.assertTrue(manager2.should_save(10))
 
         manager2.close()
 
@@ -1209,14 +1197,9 @@ class TestCheckpointManager(unittest.TestCase):
         )
 
         # Test various save conditions that would normally trigger saves
-        manager.save(curr_step=1)  # Regular step save
-        self.assertEqual(mock_save.call_count, 0)
-
-        manager.save(curr_step=5)  # Interval-based save
-        self.assertEqual(mock_save.call_count, 0)
-
-        manager.save(curr_step=10, last_step=True)  # Last step save
-        self.assertEqual(mock_save.call_count, 0)
+        self.assertFalse(manager.should_save(1))  # Regular step save
+        self.assertFalse(manager.should_save(5))  # Interval-based save
+        self.assertFalse(manager.should_save(10, last_step=True))  # Last step save
 
         manager.close()
 
@@ -1235,8 +1218,7 @@ class TestCheckpointManager(unittest.TestCase):
             base_folder=self.trainer_config.dump_folder,
         )
 
-        manager2.save(curr_step=1)  # Should trigger save now
-        self.assertEqual(mock_save.call_count, 1)
+        self.assertTrue(manager2.should_save(1))  # Saves now
 
         manager2.close()
 

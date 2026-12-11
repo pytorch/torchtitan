@@ -983,8 +983,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         return self.checkpointer.load(step=checkpointer_config.load_step)
 
     def save_checkpoint(self, *, last_step: bool = False) -> bool:
-        if not hasattr(self, "checkpointer"):
-            return False
+        """Save a checkpoint. Callers call it only when ``checkpointer.should_save``."""
         return self.checkpointer.save(self.num_completed_steps, last_step=last_step)
 
     def start_profiler(self) -> None:

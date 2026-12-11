@@ -13,7 +13,6 @@ import pytest
 
 import torch
 from torchstore import RankRole
-from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.config import PrecisionConfig, TrainingConfig
 from torchtitan.config.transform import LoRATransform
 from torchtitan.models.base.module import Module
@@ -548,6 +547,7 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             device=torch.device("cpu"),
             device_memory_monitor=device_memory_monitor,
             optim_step=MagicMock(return_value=torch.tensor(2.0)),
+            checkpointer=SimpleNamespace(should_save=MagicMock(return_value=True)),
             save_checkpoint=MagicMock(),
             step_profiler=MagicMock(),
         )
@@ -556,9 +556,7 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             torch.tensor(2.0),
         )[1]
         trainer.engine = engine
-        trainer.config = SimpleNamespace(
-            checkpointer=CheckpointManager.Config(interval=5)
-        )
+        trainer.config = SimpleNamespace(checkpointer=SimpleNamespace())
         trainer.gpu_peak_flops = 1000
         trainer._step_compute_start = 0.0
         trainer._step_num_tokens_per_dp_rank = 10
@@ -588,8 +586,9 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             result = await Trainer.optim_step(trainer)
 
         assert result.policy_version == 5
-        # Step 5 is on the checkpoint interval; the controller saves it with its state.
+        # The controller saves the step with its state, in `Trainer.save_checkpoint`.
         assert result.should_save
+        engine.checkpointer.should_save.assert_called_once_with(5, last_step=False)
         trainer._push_model_state_dict_stream.wait_stream.assert_called_once_with(
             compute_stream
         )
