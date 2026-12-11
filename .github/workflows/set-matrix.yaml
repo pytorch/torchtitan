@@ -126,16 +126,13 @@ jobs:
           {"include": [$CUDA_MATRIX]}
           JSON
           elif [[ "$IS_MAIN_PUSH" == "true" || "$IS_SCHEDULE" == "true" || "${GPU_ARCH_INPUT}" == "rocm" ]]; then
-            # One row per nightly ROCm version, same as pytorch/ao. The runner
-            # stays the pinned 8-GPU label; the matrix validation_runner is
-            # CPU-only. The image stays torchtitan's, not container_image,
-            # because these jobs are built for that image.
+            # One row per nightly ROCm version. Docker image, GPU arch, Python,
+            # and the torch install command come from the test-infra matrix.
+            # The runner stays the pinned 8-GPU label.
             if [[ -z "${ROCM_BINARY_MATRIX}" ]]; then
               echo "::error::ROCm binary matrix from test-infra is empty" >&2
               exit 1
             fi
-            # Docker image, GPU arch, Python, and the torch install command come
-            # from the test-infra matrix. Only the ROCm runner is hardcoded.
             ROCM_ROWS=$(echo "${ROCM_BINARY_MATRIX}" | jq -c --arg runner "${ROCM_RUNNER}" '
               [ .include
                 | unique_by(.gpu_arch_version)
