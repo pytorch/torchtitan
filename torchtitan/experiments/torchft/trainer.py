@@ -242,6 +242,7 @@ class FaultTolerantTrainer(Configurable):
             config_dict=config.to_dict(),
         )
         self._local_num_flops_since_last_log = 0
+        self._local_num_tokens_since_last_log = 0
         color = self.metrics_processor.color
 
         self.num_pp_microbatches = num_pp_microbatches
@@ -353,10 +354,6 @@ class FaultTolerantTrainer(Configurable):
                 microbatch = next(data_iterator)
             except StopIteration as ex:
                 raise DataloaderExhaustedError() from ex
-            ntokens_microbatch = (
-                self.config.training.num_tokens_per_microbatch_per_dp_rank
-            )
-            self.metrics_processor.ntokens_since_last_log += ntokens_microbatch
             self.metrics_processor.data_loading_times.append(
                 time.perf_counter() - data_load_start
             )
@@ -375,6 +372,7 @@ class FaultTolerantTrainer(Configurable):
         if self.metrics_processor.step_last_log == engine.num_completed_steps:
             self.metrics_processor.reset()
             self._local_num_flops_since_last_log = 0
+            self._local_num_tokens_since_last_log = 0
 
         # Keep these variables local to shorten the code as these are
         # the major variables that are used in the training loop.
@@ -442,6 +440,7 @@ class FaultTolerantTrainer(Configurable):
 
         grad_norm = engine.optim_step()
         self._local_num_flops_since_last_log += forward_backward_result.num_flops
+        self._local_num_tokens_since_last_log += int(local_routing_token_counts[0])
 
         # log metrics
         if not should_log:
@@ -449,6 +448,7 @@ class FaultTolerantTrainer(Configurable):
 
         accumulated_loss = forward_backward_result.loss
         mean_num_flops = self._local_num_flops_since_last_log
+        mean_num_tokens = self._local_num_tokens_since_last_log
 
         if parallelism_context.dp_cp_enabled:
             # FT addition: use ft_manager.loss_sync_pg for extra process group
@@ -488,20 +488,22 @@ class FaultTolerantTrainer(Configurable):
                 ),
             )
             if dp_mesh is not None or ft_pg is not None:
-                mean_num_flops = dist_utils.dist_sum_tensor(
-                    torch.tensor(mean_num_flops, dtype=torch.float64).to(
-                        engine.device, non_blocking=True
-                    ),
+                mean_num_flops, mean_num_tokens = dist_utils.dist_sum_tensor(
+                    torch.tensor(
+                        [mean_num_flops, mean_num_tokens], dtype=torch.float64
+                    ).to(engine.device, non_blocking=True),
                     dp_mesh,
                     ft_pg,
-                )
+                ).unbind()
                 if dp_mesh is not None:
                     mean_num_flops /= dp_mesh.size()
+                    mean_num_tokens /= dp_mesh.size()
             # ft_pg is None in semi-sync training.
             if ft_pg is not None:
                 # Avoid artificial jumps in logged loss when replicas leave or rejoin.
                 global_avg_loss /= ft_pg.size()
                 mean_num_flops /= ft_pg.size()
+                mean_num_tokens /= ft_pg.size()
         else:
             global_avg_loss = global_max_loss = accumulated_loss
             global_ntokens_seen = engine.ntokens_seen
@@ -518,6 +520,7 @@ class FaultTolerantTrainer(Configurable):
             grad_norm,
             extra_metrics=extra_metrics,
             num_flops=mean_num_flops,
+            num_tokens=mean_num_tokens,
         )
 
     def train(self):
