@@ -11,6 +11,8 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from torch.distributed.fsdp import DataParallelMeshDims
+from torch.distributed.fsdp._fully_shard._fsdp_common import FSDPMeshInfo
 from torch.distributed.tensor import Shard
 
 from torchtitan.config import PrecisionConfig
@@ -24,6 +26,11 @@ from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.distributed.storage_sharding import FullyShardConfig, SymmMemScope
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.decoder import TransformerBlock
+from torchtitan.models.common.decoder_sharding import (
+    cp_vocab_parallel_lm_head_sharding_config,
+    cp_vocab_parallel_token_embedding_sharding_config,
+)
+from torchtitan.models.common.embedding import VocabParallelEmbedding
 from torchtitan.models.common.feed_forward import DenseFeedForward
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE
@@ -118,6 +125,65 @@ def test_fully_shard_shards_an_moe_held_as_mlp() -> None:
     block_call = next(c for c in fully_shard.call_args_list if c.args[0] == [block])
     shard_placement_fn = block_call.kwargs["shard_placement_fn"]
     assert shard_placement_fn(moe.routed_experts.weight) == Shard(0)
+
+
+def test_fully_shard_reduces_cp_sharded_vocab_over_dp_only() -> None:
+    # Each CP rank holds the full gradient of its vocab slice, so the CP-sharded
+    # embedding and lm_head weights must not be reduced over CP. The norm still
+    # is, in the same unit as the lm_head.
+    model = Module()
+    model.enable_weight_tying = False
+    model.tok_embeddings = VocabParallelEmbedding.Config(
+        num_embeddings=4,
+        embedding_dim=2,
+        sharding_config=cp_vocab_parallel_token_embedding_sharding_config(),
+    ).build()
+    model.norm = nn.LayerNorm(2)
+    model.lm_head = Linear.Config(
+        in_features=2,
+        out_features=4,
+        sharding_config=cp_vocab_parallel_lm_head_sharding_config(),
+    ).build()
+    model.layers = nn.ModuleDict()
+
+    with (
+        mock.patch(
+            "torchtitan.distributed.storage_sharding.fsdp.fully_shard"
+        ) as fully_shard,
+        # Stands in for FSDP2's mesh info, keeping the mesh dims it is built from.
+        mock.patch(
+            "torch.distributed.fsdp._fully_shard._fsdp_init._get_mesh_info",
+            side_effect=lambda mesh, dp_mesh_dims: mock.MagicMock(
+                spec=FSDPMeshInfo, dp_mesh_dims=dp_mesh_dims
+            ),
+        ),
+        mock.patch.object(
+            FullyShardConfig, "_unit_holds_only_embedding_weights", return_value=False
+        ),
+    ):
+        FullyShardConfig().apply_to_decoder(
+            model,
+            dp_mesh=mock.MagicMock(),
+            dp_mesh_dims=DataParallelMeshDims(shard=("dp_shard", "cp")),
+            edp_mesh=None,
+            edp_mesh_dims=None,
+            pp_enabled=False,
+            precision=PrecisionConfig(),
+        )
+
+    def shard_placement_fn(modules: list[nn.Module]):
+        call = next(c for c in fully_shard.call_args_list if c.args[0] == modules)
+        return call.kwargs["shard_placement_fn"]
+
+    def shard_axes(fn, param: nn.Parameter) -> str | tuple[str, ...] | None:
+        return fn(param).mesh_info.dp_mesh_dims.shard
+
+    embedding_fn = shard_placement_fn([model.tok_embeddings])
+    norm_and_lm_head_fn = shard_placement_fn([model.norm, model.lm_head])
+    assert shard_axes(embedding_fn, model.tok_embeddings.weight) == "dp_shard"
+    assert shard_axes(norm_and_lm_head_fn, model.lm_head.weight) == "dp_shard"
+    # None keeps the unit's dp_mesh_dims, which shard over DP x CP.
+    assert norm_and_lm_head_fn(model.norm.weight) is None
 
 
 def test_stacked_linear_shard_placements_use_num_linears() -> None:
