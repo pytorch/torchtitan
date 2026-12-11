@@ -35,21 +35,6 @@ from torchtitan.experiments.torchft.manager import TorchFTManager
 from torchtitan.experiments.torchft.optimizer import TorchFTOptimizersContainer
 
 
-class FakeOptimizersContainer:
-    def __init__(self):
-        self._fake_param = torch.tensor([1.0], dtype=torch.float32)
-
-    def state_dict(self):
-        return {"fake_param": self._fake_param}
-
-    def load_state_dict(self, sd: dict):
-        if "fake_param" in sd:
-            self._fake_param = sd["fake_param"]
-
-    def init_cache_state_dict(self):
-        pass
-
-
 class FakeLRSchedulersContainer:
     def state_dict(self):
         return {}
@@ -107,7 +92,12 @@ class TestFTCheckpointManager(unittest.TestCase):
         self.test_folder = os.path.join(self.base_temp_dir, self._testMethodName)
         os.makedirs(self.test_folder, exist_ok=True)
         self.model_parts = [nn.Linear(2, 2)]
-        self.optimizers = FakeOptimizersContainer()
+        self.optimizers = TorchFTOptimizersContainer(
+            TorchFTOptimizersContainer.Config(
+                optimizers=[AdamW.Config(pattern=r".*", lr=0.08, fused=False)],
+            ),
+            model_parts=self.model_parts,
+        )
         self.lr_schedulers = FakeLRSchedulersContainer()
         self.ema = None
         self.data_loader = FakeDataLoader()
@@ -116,6 +106,7 @@ class TestFTCheckpointManager(unittest.TestCase):
             DATALOADER: self.data_loader,
         }
         self.ft_manager = DummyFTManager(enabled=True, participating_rank=0)
+        self.optimizers.configure_fault_tolerance(self.ft_manager)
         self.patcher_group = mock.patch(
             "torch.distributed.new_group", return_value="pg"
         )

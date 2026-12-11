@@ -121,6 +121,7 @@ class TorchFTCheckpointManager(CheckpointManager):
             assert ft_manager is not None
             model_state = self.states[MODEL]
             assert isinstance(model_state, ModelWrapper)
+            assert isinstance(optimizers, TorchFTOptimizersContainer)
             optimizers.init_cache_state_dict()
 
             # zero_grad() starts the quorum, and with an async quorum TorchFT
@@ -133,9 +134,7 @@ class TorchFTCheckpointManager(CheckpointManager):
             # training thread waits for it there, so it reads model.state_dict()
             # when asked.
             recovery_model_state: dict[str, Any] | None = None
-            if ft_manager.use_async_quorum and isinstance(
-                optimizers, TorchFTOptimizersContainer
-            ):
+            if ft_manager.use_async_quorum:
                 recovery_model_state = model_state.snapshot_state_dict()
 
                 def snapshot_model_state() -> None:
@@ -145,7 +144,6 @@ class TorchFTCheckpointManager(CheckpointManager):
                 optimizers.register_pre_quorum_hook(snapshot_model_state)
 
             def state_dict():
-                assert isinstance(optimizers, TorchFTOptimizersContainer)
                 optimizers._refresh_cached_state_dict()
                 ret = {}
                 for k, v in self.states.items():
