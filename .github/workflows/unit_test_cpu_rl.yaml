@@ -73,6 +73,16 @@ jobs:
         ')"
         eval "${TOKENIZER_EXPORTS}"
 
+        # Mooncake's cuda13 wheel links libcuda.so.1, which a runner without a GPU
+        # doesn't have. Give this job the CUDA toolkit's stub, which fails CUDA
+        # calls cleanly. Not in the image: the GPU jobs share it and need the
+        # injected driver.
+        if ! ldconfig -p | grep -q 'libcuda\.so\.1 '; then
+          mkdir -p "${RUNNER_TEMP}/cuda-stub"
+          ln -s /usr/local/cuda/lib64/stubs/libcuda.so "${RUNNER_TEMP}/cuda-stub/libcuda.so.1"
+          export LD_LIBRARY_PATH="${RUNNER_TEMP}/cuda-stub:${LD_LIBRARY_PATH:-}"
+        fi
+
         export PYTHONPATH="$PWD:${PYTHONPATH:-}"
         pytest tests/rl/unit_tests/cpu --strict-markers --durations=20 -vv
 
