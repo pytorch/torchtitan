@@ -70,6 +70,8 @@ class OptimizerStepOutput:
 
     policy_version: int
     metrics: dict[str, float]
+    # Whether the controller must call `Trainer.save_checkpoint` for this step.
+    should_save: bool
 
 
 class Trainer(Configurable):
@@ -372,9 +374,7 @@ class Trainer(Configurable):
         return metrics
 
     @sl.log_trace_span("optim_step")
-    async def optim_step(
-        self, *, resume_state: dict[str, Any], last_step: bool = False
-    ) -> OptimizerStepOutput:
+    async def optim_step(self, *, last_step: bool = False) -> OptimizerStepOutput:
         """Clip gradients, step optimizer + LR scheduler, return updated state."""
         # TODO: Accept optional optimizer params (e.g. learning rate)
         # to allow controller-owned schedules.
@@ -386,7 +386,6 @@ class Trainer(Configurable):
 
         grad_norm = engine.optim_step()
         self._mark_model_state_dict_ready_for_push()
-        self._resume_state.value = resume_state
 
         # TODO: Move performance, LR, and auxiliary-loss reporting into a shared
         # trainer metrics interface while preserving controller-side aggregation.
@@ -406,7 +405,6 @@ class Trainer(Configurable):
             has_quantization=engine.has_quantization,
         )
 
-        engine.save_checkpoint(last_step=last_step)
         engine.step_profiler()
         device_mem_stats = engine.device_memory_monitor.get_peak_stats()
         engine.device_memory_monitor.reset_peak_stats()
@@ -416,8 +414,16 @@ class Trainer(Configurable):
             f"policy_version={self.policy_version}"
         )
 
+        checkpointer_config = self.config.checkpointer
+        should_save = (
+            checkpointer_config is not None
+            and checkpointer_config.should_save(
+                self.policy_version, last_step=last_step
+            )
+        )
         return OptimizerStepOutput(
             policy_version=self.policy_version,
+            should_save=should_save,
             metrics={
                 "trainer/grad_norm/mean": float(grad_norm.item()),
                 **{f"trainer/{key}": value for key, value in lr_metrics.items()},
@@ -447,6 +453,19 @@ class Trainer(Configurable):
                 ),
             },
         )
+
+    @sl.log_trace_span("save_checkpoint")
+    async def save_checkpoint(
+        self, *, resume_state: dict[str, Any], last_step: bool
+    ) -> None:
+        """Save the checkpoint of the step `optim_step` flagged with `should_save`.
+
+        Args:
+            resume_state: Controller state saved with the trainer state.
+            last_step: Whether this is the final training step.
+        """
+        self._resume_state.value = resume_state
+        self.engine.save_checkpoint(last_step=last_step)
 
     @sl.log_trace_span("push_model_state_dict")
     async def push_model_state_dict(self) -> None:

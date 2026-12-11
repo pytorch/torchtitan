@@ -12,6 +12,7 @@ import dataclasses
 import itertools
 import json
 import logging
+import pickle
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -32,6 +33,7 @@ from torchtitan.rl.controller.work_buffer import (
 from torchtitan.rl.generator.types import RequestSampling
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import RolloutGroup
+from torchtitan.rl.rollout.rollouter import Rollouter
 from torchtitan.rl.rollout.types import (
     Prompt,
     Rollout,
@@ -137,7 +139,9 @@ def test_rollout_loop_keeps_the_metrics_a_worker_sent_with_its_group() -> None:
     controller._sampling = RequestSampling(
         stop_token_ids=[], num_topk_logprobs=0, seed=None
     )
-    controller._rollouter = SimpleNamespace(run_group_rollouts=run_group_rollouts)
+    controller._rollouter = SimpleNamespace(
+        run_group_rollouts=run_group_rollouts, record_finalized_group=lambda group: None
+    )
     controller.rollout_recorder = SimpleNamespace(record=lambda **kwargs: None)
     controller.generator_router = SimpleNamespace(
         release_groups=SimpleNamespace(call_one=AsyncMock())
@@ -928,6 +932,137 @@ def test_windowed_fifo_takes_within_anchored_window() -> None:
         assert (await buffer.take_finalized()).group_id == 4
 
     asyncio.run(run())
+
+
+def test_add_finalized_charges_a_slot_and_obeys_the_window() -> None:
+    async def run() -> None:
+        # Window of 2 ids anchored at g0: a restored g2 is finalized but must wait for g0.
+        buffer = _buffer(capacity=3, window_size=2)
+        await _admit(buffer, 0)
+        assert (await buffer.claim_next()).group_id == 0
+        for group_id in (1, 2):
+            assert await buffer.wait_for_slot()
+            await buffer.add_finalized(RolloutGroup(group_id=group_id, rollouts=[]))
+
+        slot_waiter = asyncio.create_task(buffer.wait_for_slot())
+        await asyncio.sleep(0)
+        assert not slot_waiter.done()  # 3/3 active: restored groups hold slots
+
+        assert (await buffer.take_finalized()).group_id == 1
+        taker = asyncio.create_task(buffer.take_finalized())
+        await asyncio.sleep(0)
+        assert not taker.done()  # g2 is outside [g0, g1]
+        await _finalize(buffer, 0)
+        assert (await taker).group_id == 0
+        assert (await buffer.take_finalized()).group_id == 2
+        assert not slot_waiter.done()
+        slot_waiter.cancel()
+
+    asyncio.run(run())
+
+
+def test_data_input_loop_admits_restored_groups_without_generation() -> None:
+    """Replayed ids 0..3 where 1 and 3 were scored before the restart: 1 and 3 enter the
+    buffer FINALIZED, 0 and 2 enter WAITING for a rollout worker."""
+    replay = iter([(0, "s0"), (1, "s1"), (2, "s2"), (3, "s3")])
+    restored = {
+        1: RolloutGroup(group_id=1, rollouts=[]),
+        3: RolloutGroup(group_id=3, rollouts=[]),
+    }
+    controller = object.__new__(Controller)
+    controller._rollouter = SimpleNamespace(
+        get_training_sample=lambda: next(replay),
+        get_restored_group=restored.get,
+    )
+
+    async def run() -> None:
+        buffer = _buffer(capacity=4, window_size=None)
+        loop = asyncio.create_task(controller._data_input_loop(buffer))
+        claimed = [
+            (await asyncio.wait_for(buffer.claim_next(), timeout=5)).group_id
+            for _ in range(2)
+        ]
+        taken = [
+            (await asyncio.wait_for(buffer.take_finalized(), timeout=5)).group_id
+            for _ in range(2)
+        ]
+        await buffer.close()
+        await asyncio.wait_for(loop, timeout=5)
+        assert claimed == [0, 2]
+        assert taken == [1, 3]
+
+    asyncio.run(run())
+
+
+def test_rollout_loop_records_finished_groups_in_the_rollouter_state() -> None:
+    """The rollout loop puts every group it finishes into the rollouter's checkpoint state:
+    scored group 0 with its trajectory, and failed group 1 as an empty group (its id is
+    committed like any other, so it must not be regenerated after a restart)."""
+
+    async def run_group_rollouts(*, group_id: int, **kwargs) -> RolloutGroup:
+        if group_id == 1:
+            raise RuntimeError("rollout worker failed")
+        turn = RolloutTurn(
+            rollout_id=RolloutTurnID(group_id=group_id, rollout_id=0, turn_id=0),
+            prompt_prefix_len=0,
+            prompt_delta_token_ids=np.array([5, 6], dtype=np.int32),
+            completion_token_ids=np.array([7, 8], dtype=np.int32),
+            completion_logprobs=np.array([-0.5, -0.25], dtype=np.float32),
+            min_policy_version=3,
+            max_policy_version=4,
+        )
+        rollout = Rollout(
+            group_id=group_id,
+            rollout_id=0,
+            status=RolloutStatus.COMPLETED,
+            reward=1.0,
+            turns=[turn],
+        )
+        return RolloutGroup(group_id=group_id, rollouts=[rollout])
+
+    rollouter = Rollouter.__new__(Rollouter)
+    rollouter._training_dataloader = SimpleNamespace(state_dict=lambda: {})
+    rollouter._finalized_groups = {}
+    rollouter.run_group_rollouts = run_group_rollouts
+    controller = object.__new__(Controller)
+    controller._rollouter = rollouter
+    controller.config = SimpleNamespace(
+        async_loop=SimpleNamespace(num_samples_per_prompt=1)
+    )
+    controller._sampling = RequestSampling(
+        stop_token_ids=[], num_topk_logprobs=0, seed=None
+    )
+    controller.rollout_recorder = Mock()
+    controller.generator_router = SimpleNamespace(
+        release_groups=SimpleNamespace(call_one=AsyncMock())
+    )
+
+    async def run() -> None:
+        buffer = _buffer(capacity=2, window_size=None)
+        for group_id in (0, 1):
+            await _admit(buffer, group_id)
+        loop = asyncio.create_task(
+            controller._rollout_loop(
+                group_buffer=buffer, generate_fn=None, release_session_fn=None
+            )
+        )
+        for _ in range(2):
+            await asyncio.wait_for(buffer.take_finalized(), timeout=5)
+        await buffer.close()
+        await asyncio.wait_for(loop, timeout=5)
+
+    asyncio.run(run())
+
+    saved = {
+        group_id: pickle.loads(group_bytes)
+        for group_id, group_bytes in rollouter.state_dict()["finalized_groups"].items()
+    }
+    assert sorted(saved) == [0, 1]
+    [turn] = saved[0].rollouts[0].turns
+    assert turn.completion_token_ids.tolist() == [7, 8]
+    assert turn.completion_logprobs.tolist() == [-0.5, -0.25]
+    assert (turn.min_policy_version, turn.max_policy_version) == (3, 4)
+    assert saved[1].rollouts == []
 
 
 def test_no_window_takes_oldest_ready_group_past_a_stuck_head() -> None:
