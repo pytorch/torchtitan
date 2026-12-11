@@ -71,10 +71,23 @@ class BaseTokenizer(ABC, Configurable):
 
             return datetime.now().strftime(fmt)
 
+        class GenerationTag(jinja2.ext.Extension):
+            # Hugging Face chat templates may wrap assistant output in
+            # {% generation %}...{% endgeneration %}, which transformers reads for
+            # return_assistant_tokens_mask. TorchTitan builds its own loss masks, so
+            # the block renders its body unchanged.
+            tags = {"generation"}
+
+            def parse(self, parser):
+                next(parser.stream)
+                return parser.parse_statements(
+                    ("name:endgeneration",), drop_needle=True
+                )
+
         env = jinja2.sandbox.ImmutableSandboxedEnvironment(
             trim_blocks=True,
             lstrip_blocks=True,
-            extensions=[jinja2.ext.loopcontrols],
+            extensions=[jinja2.ext.loopcontrols, GenerationTag],
         )
         env.globals["raise_exception"] = raise_exception
         env.globals["strftime_now"] = strftime_now
