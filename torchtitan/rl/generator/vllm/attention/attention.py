@@ -33,7 +33,10 @@ from torchtitan.models.base.module import Module
 from torchtitan.models.base.sharding import ShardingConfig
 from torchtitan.models.common.attention import InnerAttention
 from torchtitan.models.common.decoder_sharding import dense_param_placement
-from torchtitan.rl.generator.attention.attention import paged_varlen_attention_out
+from torchtitan.rl.generator.attention.attention import (
+    kv_page_size,
+    paged_varlen_attention_out,
+)
 from torchtitan.tools.utils import (
     activate_cuda_flash_attention_impl,
     get_cuda_flash_attention_impl,
@@ -42,47 +45,7 @@ from torchtitan.tools.utils import (
 
 
 class _FlashAttentionPageSize:
-    """Pick the KV kernel page size for each FlashAttention version.
-
-        FA4 on SM100/SM103:  128 tokens, or 16 if batch-invariant
-        FA3 (SM90):          vLLM's default (usually the whole KV block), or 16 if batch-invariant
-        FA2 (no FA3/FA4):    a multiple of 256 tokens, as torch's FA2 requires for paged K/V;
-                             also ROCm, which got 256 from the engine before too
-        other GPUs:          vLLM's default (e.g. SM120, which runs FA4's SM80 kernel)
-
-    vLLM picks the KV cache block size from these sizes (e.g. 256 on SM80) unless the
-    engine sets one.
-
-    On SM100/SM103, FA4 loads prefill K/V with one bulk copy (TMA) only when a page
-    holds exactly one 128-key tile, and decodes one token per sequence on its SwapAB
-    kernel. 16-token pages get a slower gather. vLLM already picks 128 for head
-    dim 256.
-    Costs: prefix-cache reuse in whole 128-token pages, up to 127 KV slots wasted
-    per sequence, and an explicit ``block_size`` that is not a multiple of 128 now
-    fails.
-    Why 16 if batch-invariant: with larger pages, decode and prefill can sum keys in
-    different tiles, so they would not match bitwise.
-    - FA4 runs its SwapAB decode kernel on any page that is a multiple of 128
-      (``SwapABPolicy.page_multiple`` in ``flash_attn/cute/config.py``). SwapAB reads
-      256 keys per tile and prefill reads 128.
-    - FA3 uses TMA for paged K/V only when a page is a multiple of its TMA key tile and
-      the call's longest query fills more than one query tile (``get_pagedkv_tma`` in
-      ``hopper/flash_api.cpp``). So a step with a long prefill uses TMA for all its
-      rows, and a decode-only step never does. At head dim 192, a TMA key tile holds
-      128 keys and a non-TMA tile 96 (``hopper/tile_size.h``).
-    Cost: on 16-token pages neither FA4 nor FA3 uses TMA, and FA4 decode skips SwapAB,
-    so batch-invariant runs can be slower than with larger pages.
-    ``MultipleOf(16)`` is not enough: it keeps a hybrid model's whole KV block (e.g.
-    Kimi K3's 256 tokens) as one page.
-    TODO: batch-invariant runs can keep vLLM's pages once torch's varlen attention can
-    ask FA4 for its standard decode kernel per call, and FA3 gets a switch for paged
-    TMA (its ``fwd`` op has none).
-    TODO: at head dim 192, the trainer's unpaged FA3 call gets 128-key tiles and paged
-    calls here get 96, which likely explains why batch-invariant trainer and generator
-    logprobs differ on H100 (Kimi K3: ``bit_wise/logprob_diff/max`` ~0.1). Needs one key
-    tile on both sides: FA3 can't pick it per call, and torch's ``varlen_attn`` rejects
-    ``block_table`` under autograd.
-    """
+    """Pick the KV kernel page size for each FlashAttention version (see ``kv_page_size``)."""
 
     @classmethod
     def get_supported_kernel_block_sizes(
@@ -91,10 +54,11 @@ class _FlashAttentionPageSize:
         flash_impl = get_cuda_flash_attention_impl()
         if flash_impl is None:
             return [MultipleOf(256)]
-        if flash_impl == "FA4" and torch.cuda.get_device_capability()[0] == 10:
-            return [16] if is_in_batch_invariant_mode() else [128]
-        if flash_impl == "FA3" and is_in_batch_invariant_mode():
-            return [16]
+        page_size = kv_page_size(
+            flash_impl, batch_invariant=is_in_batch_invariant_mode()
+        )
+        if page_size is not None:
+            return [page_size]
         return super().get_supported_kernel_block_sizes(kv_cache_spec)
 
 
