@@ -1900,11 +1900,9 @@ class TestCheckpointManagerEMAResumeFlexibility(unittest.TestCase):
     def setUpClass(cls):
         cls._owns_pg = not dist.is_initialized()
         if cls._owns_pg:
-            os.environ.setdefault("MASTER_ADDR", "localhost")
-            os.environ.setdefault("MASTER_PORT", "29511")
-            os.environ.setdefault("RANK", "0")
-            os.environ.setdefault("WORLD_SIZE", "1")
-            dist.init_process_group(backend="gloo")
+            dist.init_process_group(
+                backend="gloo", store=dist.HashStore(), rank=0, world_size=1
+            )
 
     @classmethod
     def tearDownClass(cls):
@@ -2164,11 +2162,9 @@ class TestCheckpointManagerParamCheckpointTypeMap(unittest.TestCase):
     def setUpClass(cls):
         cls._owns_pg = not dist.is_initialized()
         if cls._owns_pg:
-            os.environ.setdefault("MASTER_ADDR", "localhost")
-            os.environ.setdefault("MASTER_PORT", "29511")
-            os.environ.setdefault("RANK", "0")
-            os.environ.setdefault("WORLD_SIZE", "1")
-            dist.init_process_group(backend="gloo")
+            dist.init_process_group(
+                backend="gloo", store=dist.HashStore(), rank=0, world_size=1
+            )
 
     @classmethod
     def tearDownClass(cls):

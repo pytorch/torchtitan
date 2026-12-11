@@ -909,7 +909,7 @@ class TestAllGatherCollective(unittest.TestCase):
         if cls._owns_pg:
             dist.init_process_group(
                 backend="gloo",
-                init_method="tcp://localhost:12362",
+                store=dist.HashStore(),
                 world_size=1,
                 rank=0,
             )

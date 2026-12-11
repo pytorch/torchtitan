@@ -380,7 +380,7 @@ class TestParallelismContextMeshOperations(unittest.TestCase):
         if not dist.is_initialized():
             dist.init_process_group(
                 backend="gloo",
-                init_method="tcp://localhost:12356",
+                store=dist.HashStore(),
                 world_size=1,
                 rank=0,
             )
