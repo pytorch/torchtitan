@@ -291,7 +291,7 @@ def register_to_vllm(
         dist_moe_runtime: ``DistMoeRuntime.Config(inference=True)`` for models
             with Dist-MoE routed experts; ``None`` otherwise.
         model_state_dict_load_mode: ``Generator.Config``'s field; ``"cpu_prefetch"``
-            allocates the CPU copy model state dicts are prefetched into.
+            allocates the pinned CPU copy model state dicts are prefetched into.
         vision_processor: Serve image prompts preprocessed with it: registers
             ``VLLMMultimodalModelWrapper`` (keeps the vision encoder), an image
             processor for vLLM's startup, and M-RoPE in the HF config. ``None``: text

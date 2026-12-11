@@ -82,12 +82,10 @@ does not cover every element of a generator shard, or on `Partial` and uneven
 
 1. Init (`ActorSystem.initialize_model_state_dict_transport`): every generator
    reports its ranks' `shard_layout`s, which must match
-   (`shared_rank_layouts`); each trainer rank allocates, registers and then pins
-   its staging buffer (`register_trainer_source`); every generator rank
-   registers and then pins its prefetch buffers, connects to every trainer rank
-   and plans its reads (`connect_generator`). Pinning comes after registering:
-   with ROCm, Mooncake registering pinned memory over ~2 GiB stops the
-   process's GPU work for seconds.
+   (`shared_rank_layouts`); each trainer rank allocates and registers its
+   staging buffer (`register_trainer_source`); every generator rank registers
+   its prefetch buffers, connects to every trainer rank and plans its reads
+   (`connect_generator`).
 2. Push: the trainer casts its shards and copies them into the staging buffer
    (`stage`), with no collectives.
 3. Pull: each generator rank submits its planned reads in one
