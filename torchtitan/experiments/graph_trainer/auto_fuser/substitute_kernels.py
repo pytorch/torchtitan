@@ -247,13 +247,17 @@ def _custom_op_deps(gm: torch.fx.GraphModule) -> OpDeps:
             # E.g. auto_functionalized(op, ...): the wrapped op would be neither
             # imported by <l2>.py nor part of the keys.
             raise ValueError(f"{op.name()} wrapping an op is not supported")
-        if (
-            node.op == "call_function"
-            and isinstance(op, torch._ops.OpOverload)
-            and op.namespace not in _TORCH_NAMESPACES
-        ):
-            for module in _op_modules(op):
-                ops_by_module.setdefault(module, set()).add(op.name())
+        # Dynamo can capture an overload packet rather than a single overload.
+        ops = (
+            op.op_overloads() if isinstance(op, torch._ops.OpOverloadPacket) else (op,)
+        )
+        for overload in ops:
+            if (
+                isinstance(overload, torch._ops.OpOverload)
+                and overload.namespace not in _TORCH_NAMESPACES
+            ):
+                for module in _op_modules(overload):
+                    ops_by_module.setdefault(module, set()).add(overload.name())
     deps = []
     for module in sorted(ops_by_module):
         path = inspect.getsourcefile(sys.modules[module])
@@ -309,7 +313,13 @@ def _pattern_key(gm: torch.fx.GraphModule, op_deps: OpDeps = ()) -> str:
             continue
         args = key_arg((node.args, node.kwargs))
         names[node] = f"v{len(structure)}"
-        structure.append((node.op, str(node.target), args))
+        target = node.target
+        # Python functions and bound torch builtins include an address in their repr.
+        if inspect.isfunction(target) or (
+            inspect.isbuiltin(target) and "." in target.__qualname__
+        ):
+            target = f"{target.__module__}.{target.__qualname__}"
+        structure.append((node.op, str(target), args))
     return "pat_" + hashlib.sha256(repr((structure, op_deps)).encode()).hexdigest()
 
 
@@ -538,6 +548,32 @@ class _KernelModule(torch.nn.Module):
             source = Path(self.path).read_text(encoding="utf-8")
             self._run = PyCodeCache.load(source).run
         return self._run(*args)
+
+
+def kernel_cache_backend(
+    gm: torch.fx.GraphModule,
+    example_inputs: list[Any],
+    *,
+    options: dict[str, Any] | None = None,
+) -> Callable[..., Any]:
+    """Use one kernel cache entry per Dynamo graph, e.g. with
+    ``@local_compile("region", batch_invariant=True, backend="kernel_cache")``.
+
+    Entries are written under ``kernel_cache/`` in the working directory.
+    Override it with ``options={"cache_dir": "..."}``. On a miss the captured
+    graph runs as traced. On a hit autograd runs through the authored kernel.
+    """
+    options = dict(options or {})
+    cache_dir = Path(options.pop("cache_dir", "kernel_cache"))
+    if options:
+        raise ValueError(f"Unknown kernel_cache options: {sorted(options)}")
+    # Dynamo's example tensors have concrete sizes even for a dynamic graph.
+    inputs = [n.meta["example_value"] for n in gm.graph.find_nodes(op="placeholder")]
+    output = torch.fx.node.map_arg(
+        gm.graph.output_node().args[0], lambda n: n.meta["example_value"]
+    )
+    path = _lookup(gm, inputs, cache_dir, output)
+    return gm.forward if path is None else _KernelModule(str(path.resolve()))
 
 
 def substitute_with_kernels_pass(
