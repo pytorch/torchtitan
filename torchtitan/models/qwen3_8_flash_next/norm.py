@@ -33,7 +33,7 @@ class GroupedOffsetRMSNorm(OffsetRMSNorm):
         super().__init__(config)
         self.group_size = config.group_size
 
-    @local_compile("offset_rmsnorm", batch_invariant=False, recompile_limit=16)
+    @local_compile("offset_rmsnorm", batch_invariant=True, recompile_limit=16)
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         x_TC = input
         # Unflatten before casting to fp32: with the cast first, Inductor fuses the
@@ -54,7 +54,7 @@ class InputDtypeGatedRMSNorm(GatedRMSNorm):
     class Config(GatedRMSNorm.Config):
         pass
 
-    @local_compile("gated_rmsnorm", batch_invariant=False)
+    @local_compile("gated_rmsnorm", batch_invariant=True)
     def forward(self, input: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         input_THD, gate_THD = input, gate
         normalized_THD = F.rms_norm(

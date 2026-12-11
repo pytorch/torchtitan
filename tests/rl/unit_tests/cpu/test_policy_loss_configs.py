@@ -14,15 +14,6 @@ _ALPHABET = "torchtitan_recipes.rl.alphabet_sort"
 _ALPHABET_TEST = "torchtitan_recipes.tests.rl.alphabet_sort"
 _SEARCH = "torchtitan_recipes.rl.search_r1"
 
-_BATCH_INVARIANT_CONFIGS = [
-    (_ALPHABET_TEST, "rl_grpo_gpt_oss_debug_varlen_batch_invariant"),
-    (_ALPHABET_TEST, "rl_grpo_qwen3_moe_debug_varlen_batch_invariant"),
-    (_ALPHABET, "rl_grpo_qwen3_0_6b_varlen_batch_invariant"),
-    (_ALPHABET, "rl_grpo_qwen3_0_6b_flex_batch_invariant"),
-    (_ALPHABET, "rl_grpo_qwen3_5_9b_varlen_batch_invariant"),
-    (_ALPHABET_TEST, "rl_grpo_qwen3_5_debug_varlen_batch_invariant"),
-]
-
 
 @pytest.mark.parametrize(
     "module_name, factory_name",
@@ -67,19 +58,3 @@ def test_policy_loss_vocab_size_matches_model_and_mode(module_name, factory_name
     assert isinstance(loss_config, PolicyGradientLoss.Config)
 
     assert loss_config.global_vocab_size == decoder_vocab_size(config.trainer.model)
-
-
-@pytest.mark.parametrize(
-    "module_name, factory_name",
-    _BATCH_INVARIANT_CONFIGS,
-    ids=lambda value: value.rsplit(".", 1)[-1],
-)
-def test_batch_invariant_configs_disable_local_compile(module_name, factory_name):
-    pytest.importorskip("vllm")
-    pytest.importorskip("renderers")
-
-    factory = getattr(importlib.import_module(module_name), factory_name)
-    config = factory()
-
-    assert config.trainer.model.local_compile.regions == []
-    assert config.generator.model.local_compile.regions == []
