@@ -10,7 +10,6 @@ import asyncio
 import itertools
 import logging
 import math
-import pickle
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
@@ -161,10 +160,8 @@ class Rollouter(Configurable):
         # `run_group` calls still running on a worker, including those whose caller was cancelled.
         self._inflight_run_group_calls: set[asyncio.Future[RolloutGroup]] = set()
         # Scored groups whose ids are not committed yet, wherever they are in the pipeline
-        # (work buffer, training batch builder, training batch queue), keyed by group id. Held pickled: a
-        # bytes object is not tracked by the cyclic GC, while live groups made every full GC
-        # slow (see `del group, work` in `Controller._rollout_loop`).
-        self._finalized_groups: dict[int, bytes] = {}
+        # (work buffer, training batch builder, training batch queue), keyed by group id.
+        self._finalized_groups: dict[int, RolloutGroup] = {}
 
     def get_training_sample(self) -> tuple[int, object]:
         """Return the next globally identified input from the training loader."""
@@ -179,7 +176,7 @@ class Rollouter(Configurable):
 
     def record_finalized_group(self, group: RolloutGroup) -> None:
         """Keep a scored group until its id is committed, so a restart doesn't regenerate it."""
-        self._finalized_groups[group.group_id] = pickle.dumps(group)
+        self._finalized_groups[group.group_id] = group
 
     def get_restored_group(self, group_id: int) -> RolloutGroup | None:
         """Return the group scored before a restart for a just-yielded training sample id.
@@ -187,8 +184,7 @@ class Rollouter(Configurable):
         The training dataloader yields each id once per run, and a group scored in this run
         is recorded only after its id was yielded and looked up here.
         """
-        group_bytes = self._finalized_groups.get(group_id)
-        return None if group_bytes is None else pickle.loads(group_bytes)
+        return self._finalized_groups.get(group_id)
 
     def get_validation_samples(self, steps: int) -> list[object]:
         """Materialize one fresh validation pass, optionally bounded by steps."""

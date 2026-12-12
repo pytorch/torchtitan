@@ -12,7 +12,6 @@ import dataclasses
 import itertools
 import json
 import logging
-import pickle
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -1053,10 +1052,7 @@ def test_rollout_loop_records_finished_groups_in_the_rollouter_state() -> None:
 
     asyncio.run(run())
 
-    saved = {
-        group_id: pickle.loads(group_bytes)
-        for group_id, group_bytes in rollouter.state_dict()["finalized_groups"].items()
-    }
+    saved = rollouter.state_dict()["finalized_groups"]
     assert sorted(saved) == [0, 1]
     [turn] = saved[0].rollouts[0].turns
     assert turn.completion_token_ids.tolist() == [7, 8]

@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import pickle
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -147,7 +148,7 @@ def test_scored_groups_survive_restarts_until_committed() -> None:
 
     # Restart 1: only id 1 is replayed before checkpoint 2.
     restarted = _training_rollouter()
-    restarted.load_state_dict(first_checkpoint)
+    restarted.load_state_dict(pickle.loads(pickle.dumps(first_checkpoint)))
     assert restarted.get_training_sample()[0] == 1
     assert _trajectory(restarted.get_restored_group(1)) == _trajectory(_group(1))
     # Group 1 is in the pipeline and group 2 not yet replayed; both are uncommitted.
@@ -156,7 +157,7 @@ def test_scored_groups_survive_restarts_until_committed() -> None:
 
     # Restart 2: every uncommitted id is replayed again, in order.
     restarted = _training_rollouter()
-    restarted.load_state_dict(second_checkpoint)
+    restarted.load_state_dict(pickle.loads(pickle.dumps(second_checkpoint)))
     assert [restarted.get_training_sample()[0] for _ in range(4)] == [1, 2, 3, 4]
     for group_id in (1, 2):
         assert _trajectory(restarted.get_restored_group(group_id)) == _trajectory(
