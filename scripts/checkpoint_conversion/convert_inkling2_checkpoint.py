@@ -38,7 +38,7 @@ def open_inkling2_text_checkpoint(
 ) -> tuple[PreTrainedModel, Callable[[str], torch.Tensor]]:
     """Validate the snapshot; return a meta CausalLM and a reader for each HF parameter."""
     config = AutoConfig.from_pretrained(source).get_text_config()
-    if config.model_type != "inkling2_text":
+    if config.model_type not in {"inkling2_text", "inkling2_loop_text"}:
         raise ValueError(f"Unsupported text architecture: {config.model_type}")
     with torch.device("meta"):
         model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16)

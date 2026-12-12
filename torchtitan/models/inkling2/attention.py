@@ -104,7 +104,8 @@ def _projected_flex_attention(
     kernel_options: FlexKernelOptions,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # The matmul and raw Flex call must share a graph for backward to rebuild
-    # only the bias table. Compiling the sink too changes BF16 output rounding.
+    # only the bias table. Compiling the sink too changes BF16 output rounding
+    # and breaks Mini's 13/13 HF top-1 match through recurrence.
     bias_THO = checkpoint(
         torch.matmul, r_THR, rel_proj_RO, use_reentrant=False, preserve_rng_state=False
     )

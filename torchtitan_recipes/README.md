@@ -25,6 +25,7 @@ The package is organized by ownership:
 | --- | --- | --- |
 | `torchtitan_recipes.models.llama3` | Llama 3 pretraining | `torchtitan/models/llama3/README.md`, `docs/benchmarks/` |
 | `torchtitan_recipes.models.deepseek_v3` | DeepSeek V3 pretraining | `torchtitan/models/deepseek_v3/README.md` |
+| `torchtitan_recipes.models.inkling2` | Inkling 2 Mini text pretraining / full-parameter fine-tuning | [`torchtitan/models/inkling2/README.md`](../torchtitan/models/inkling2/README.md) |
 | `torchtitan_recipes.models.kimi_k3` | K3 pretraining | `torchtitan/models/kimi_k3/README.md` |
 | `torchtitan_recipes.models.qwen3` | Qwen3 pretraining and SFT | `torchtitan/models/qwen3/README.md` |
 | `torchtitan_recipes.models.flux` | Flux pretraining | `torchtitan/models/flux/README.md` |
