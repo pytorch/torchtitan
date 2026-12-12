@@ -22,7 +22,8 @@ from torchtitan.tools.utils import device_module, device_type
 
 from .ema import EMA
 from .lr_scheduler import LRSchedulersContainer
-from .optimizer import OptimizersContainer
+from .optimizer import Adam, AdamW, OptimizersContainer
+from .update_overlap import UpdateOverlap
 
 
 logger = logging.getLogger(__name__)
@@ -88,10 +89,33 @@ class Optim(Configurable):
         """Optimizer-owned gradient clipping implementation."""
         enable_accelerator_graph: bool = False
         """Capture gradient clipping and optimizer updates in one accelerator graph."""
+        overlap_update_with_forward: bool = False
+        """Run the Adam/AdamW update on a side stream, so it overlaps the next
+        step's first forward; each unit's forward waits for the updates it
+        reads. Parameters and optimizer state stay bitwise identical. Worth it
+        when the update is slow, e.g. with CPU-offloaded moments; see
+        ``CPU_OFFLOADED_MOMENTS.md``."""
 
         def __post_init__(self) -> None:
             if self.max_norm < 0:
                 raise ValueError("max_norm must be greater than or equal to 0.")
+            if self.overlap_update_with_forward and self.enable_accelerator_graph:
+                raise ValueError(
+                    "overlap_update_with_forward does not support "
+                    "enable_accelerator_graph."
+                )
+            if self.overlap_update_with_forward and self.ema is not None:
+                # EMA reads the parameters right after the update is issued.
+                raise ValueError("overlap_update_with_forward does not support ema.")
+            if self.overlap_update_with_forward and not all(
+                isinstance(optimizer, (Adam.Config, AdamW.Config))
+                for optimizer in self.optimizer.optimizers
+            ):
+                # The update steps one unit's parameters at a time. DistMuon,
+                # for one, steps all of its parameters on every call.
+                raise ValueError(
+                    "overlap_update_with_forward supports only Adam and AdamW."
+                )
 
     optimizers: OptimizersContainer
     lr_schedulers: LRSchedulersContainer
@@ -144,6 +168,12 @@ class Optim(Configurable):
             else None
         )
         self.gradient_clipper = config.gradient_clipper.build()
+        if config.overlap_update_with_forward:
+            # TrainingEngine.Config rejects pipeline parallelism.
+            assert len(model_parts) == 1
+            self.optimizers.update_overlap = UpdateOverlap(
+                model_parts[0], self.optimizers.optimizers
+            )
 
         self._run_update = self._update
         if enable_accelerator_graph:

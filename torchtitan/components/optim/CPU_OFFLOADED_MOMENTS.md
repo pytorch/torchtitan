@@ -46,6 +46,35 @@ The AdamW time grows by about these bytes divided by the host link bandwidth. Ac
 
 On one GB300 GPU bound to its NUMA node, a 64-GPU fake-process-group Muse Spark run (DP8/CP8/EP64, 32K sequence length, all moments offloaded) moves 2 x 104 GB per AdamW step. AdamW alone takes about 0.63 s (about 330 GB/s), 5.8% of the step, in one synchronized measurement. The two GPUs of a Grace socket share its host bandwidth, so when both run the step at the same time, AdamW takes about 2x longer.
 
+### Overlapping the step with the next forward
+
+The step runs after gradient clipping, which needs the norm of every gradient, so it cannot start before the backward ends. Set `optim.overlap_update_with_forward = True` to issue it on a side stream instead, so it overlaps the next step's first forward:
+
+```
+default:  ... backward | clip | AdamW (all units)       | fwd 0 | fwd 1 | fwd 2 | ...
+overlap:  ... backward | clip | fwd 0 | fwd 1 | fwd 2 | ...
+          side stream:        | AdamW 0 | AdamW 1 | AdamW 2 | AdamW 3 | ...
+          fwd k starts after AdamW k, and after AdamW k+1 under FSDP forward prefetch
+```
+
+A unit is an FSDP unit, or without FSDP a top-level child module (each transformer block). The step runs one unit at a time, in forward order. Before a unit's forward, the current stream and FSDP's all-gather copy-in stream wait for the updates of that unit and of the units it prefetches. `state_dict()` and `load_state_dict()` of the model and the optimizers block until the whole step is done. Each parameter goes through the same fused Adam/AdamW kernel with the same inputs, so parameters and optimizer state are bitwise identical to the default.
+
+Moments kept in pinned memory are staged instead of read in place. The fused kernel waits on the host link while it holds the SMs, so run beside the forward it slows the forward by about as much as it overlaps. With the overlap on, a copy engine copies each unit's pinned moments into one of two device slots, the fused kernel updates them there, and a second copy engine writes them back while the next unit's moments come in. Copy engines use no SMs, and the forward waits for each unit's update, not its write-back:
+
+```
+copy in:   | moments 0 | moments 1 | moments 2 | ...
+update:                | AdamW 0   | AdamW 1   | ...
+copy out:                          | moments 0 | moments 1 | ...
+```
+
+The two slots hold the largest unit's offloaded moments each, for the whole run.
+
+The first forward hides at most its own duration: about `1 / (3 x microbatches per step)` of the step's compute when backward costs twice the forward. The previous step's gradients stay alive until their unit's forward starts. With one microbatch per step, that can raise peak memory by up to the local gradient size; with gradient accumulation, later microbatches already hold the gradients.
+
+With per-group accelerator graphs (`training.accelerator_graph_per_microbatch_group`), the captured forward-backward waits for each unit's update on every replay: the update records CUDA external events, which capture turns into event-wait nodes. Replays after the first of a step find the updates done. The gradients persist across steps, so the update stream zeroes each unit's gradients after its update, and `zero_grad(set_to_none=False)` leaves them alone. Whole-step graphs allocate gradients from the graph pool, where the next replay's forward temporaries could reuse them while a later unit's update still reads them, so they are rejected.
+
+It requires Adam or AdamW, and `FullyShardConfig` storage sharding without `enable_cpu_offloading`. EMA, `enable_accelerator_graph`, whole-step or non-CUDA accelerator graphs, pipeline parallelism, TorchFT and GraphTrainer are rejected at config time, and optimizer step post-hooks at the first step, with `ValueError`.
+
 ### How it works
 
 The optimizer creates the state of the offloaded parameters at construction. Each moment is a CPU tensor from `torch.zeros(..., pin_memory=True)`, exposed to CUDA as a tensor that aliases that memory (`__cuda_array_interface__`). A DTensor parameter gets DTensor moments with the same mesh and placements. The other parameters get device moments lazily, at the first step.

@@ -50,6 +50,7 @@ from torchtitan.distributed.fsdp import maybe_store_frozen_params_in_param_dtype
 from torchtitan.distributed.pipeline_parallel import (
     prepare_pipeline_schedule_for_accelerator_graph,
 )
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.models.base import BaseModel
 from torchtitan.models.base.model import FlopsEstimator
 from torchtitan.observability import structured_logger as sl
@@ -211,6 +212,39 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 raise ValueError(
                     "The optimization accelerator graph requires accelerator graphs to be enabled."
                 )
+            if self.optim.overlap_update_with_forward:
+                if not self.training.disable_accelerator_graphs:
+                    # Whole-step graphs allocate gradients from the graph pool,
+                    # where the next replay's forward temporaries can reuse them
+                    # while a later unit's update still reads them.
+                    if not self.training.accelerator_graph_per_microbatch_group:
+                        raise ValueError(
+                            "optim.overlap_update_with_forward supports accelerator "
+                            "graphs only with "
+                            "training.accelerator_graph_per_microbatch_group=True."
+                        )
+                    # The captured waits use CUDA external events.
+                    if accelerator_graphs_supported() and utils.device_type != "cuda":
+                        raise ValueError(
+                            "optim.overlap_update_with_forward supports accelerator "
+                            "graphs only on CUDA."
+                        )
+                if self.parallelism.pipeline_parallel_degree > 1:
+                    raise ValueError(
+                        "optim.overlap_update_with_forward does not support "
+                        "pipeline parallelism."
+                    )
+                storage_sharding = self.parallelism.storage_sharding
+                # FlexShard all-gathers on streams the update does not order,
+                # and FSDP CPU offloading steps on the host.
+                if (
+                    not isinstance(storage_sharding, FullyShardConfig)
+                    or storage_sharding.enable_cpu_offloading
+                ):
+                    raise ValueError(
+                        "optim.overlap_update_with_forward requires FullyShardConfig "
+                        "storage sharding without enable_cpu_offloading."
+                    )
             if self.training.accelerator_graph_per_microbatch_group:
                 if self.training.disable_accelerator_graphs:
                     raise ValueError(

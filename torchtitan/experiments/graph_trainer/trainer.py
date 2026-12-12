@@ -428,6 +428,13 @@ class GraphTrainer(Trainer):
 
         def __post_init__(self) -> None:
             Trainer.Config.__post_init__(self)
+            if self.optim.overlap_update_with_forward:
+                # The traced step replays no module forward hooks, so nothing
+                # would wait for the overlapped update.
+                raise ValueError(
+                    "optim.overlap_update_with_forward is not supported with "
+                    "GraphTrainer."
+                )
             if self.training.accelerator_graph_per_microbatch_group:
                 raise ValueError(
                     "Per-group CUDA graphs are not supported with GraphTrainer."

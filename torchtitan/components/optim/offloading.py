@@ -164,7 +164,7 @@ def init_cpu_offloaded_moments(
     *,
     fraction: float,
     moment_dtype: torch.dtype | None,
-) -> None:
+) -> dict[Tensor, dict[str, Tensor]]:
     """Create the Adam state of the first parameters, with moments in pinned memory.
 
     Parameters are taken in optimizer order until their moments reach ``fraction``
@@ -174,7 +174,7 @@ def init_cpu_offloaded_moments(
     state, so DCP loads into the pinned memory directly. The moment addresses never
     change, so a captured optimizer graph stays valid. The other parameters get
     device moments lazily, in the same fused step. ``moment_dtype=None`` keeps the
-    parameter dtype.
+    parameter dtype. Returns the CPU moments of each offloaded parameter.
     """
     params = [
         (name, param)
@@ -225,3 +225,4 @@ def init_cpu_offloaded_moments(
         requested_bytes=offloaded_bytes, bytes_before=bytes_before
     )
     _register_cpu_moment_hooks(optimizer, cpu_moments)
+    return cpu_moments

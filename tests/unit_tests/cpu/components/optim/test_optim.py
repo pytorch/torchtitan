@@ -107,6 +107,7 @@ def test_optim_builds_owned_components(enable_accelerator_graph: bool) -> None:
         max_norm=1.0,
         gradient_clipper=gradient_clipper_config,
         enable_accelerator_graph=enable_accelerator_graph,
+        overlap_update_with_forward=False,
     )
     wrapped_update = MagicMock()
 
@@ -170,6 +171,7 @@ def test_optim_accelerator_graph_falls_back_for_unsupported_device(
         max_norm=1.0,
         gradient_clipper=gradient_clipper_config,
         enable_accelerator_graph=True,
+        overlap_update_with_forward=False,
     )
 
     parallelism_context = MagicMock()
@@ -208,6 +210,7 @@ def test_optim_builds_configured_grad_clip() -> None:
         max_norm=1.0,
         gradient_clipper=_TestGradientClipper.Config(grad_norm=3.0),
         enable_accelerator_graph=False,
+        overlap_update_with_forward=False,
     )
 
     optim = Optim(

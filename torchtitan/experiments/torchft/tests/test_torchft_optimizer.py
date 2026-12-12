@@ -17,6 +17,7 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -191,3 +192,8 @@ class TestTorchFTNonFiniteStep(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "consecutive"):
             optim._update(torch.tensor(float("nan")))
         self.assertEqual(manager.report_error.call_count, 2 * limit)
+
+
+def test_rejects_overlap_update_with_forward() -> None:
+    with pytest.raises(ValueError, match="not supported with TorchFT"):
+        TorchFTOptim.Config(overlap_update_with_forward=True)
