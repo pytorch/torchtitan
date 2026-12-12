@@ -72,10 +72,10 @@ class GraphTrainingEngine(TrainingEngine):
                 "model.local_compile.regions = [] "
                 f"(got {model_config.local_compile.regions})."
             )
-        if config.parallelism.fsdp_symm_mem_scope is not None:
+        if config.parallelism.storage_sharding.symm_mem_scope is not None:
             raise ValueError(
                 "GraphTrainer's SimpleFSDP does not support "
-                "parallelism.fsdp_symm_mem_scope; set it to None."
+                "parallelism.storage_sharding.symm_mem_scope; set it to None."
             )
         validate_memory_policy_config(config.compile)
         # Fail before building the model rather than at trace time.
@@ -106,9 +106,10 @@ class GraphTrainingEngine(TrainingEngine):
         return kwargs
 
     def _initialize_forward_backward(self) -> None:
-        if self.config.parallelism.fsdp_defer_gradient_reduction:
+        if self.config.parallelism.storage_sharding.defer_gradient_reduction:
             raise ValueError(
-                "GraphTrainer does not support fsdp_defer_gradient_reduction."
+                "GraphTrainer does not support "
+                "parallelism.storage_sharding.defer_gradient_reduction."
             )
 
         if self.config.dist_moe_runtime is not None:
@@ -436,12 +437,13 @@ class GraphTrainer(Trainer):
                     "training.preprocess_microbatch_groups_lazily is not supported "
                     "with GraphTrainer."
                 )
-            if (
-                self.activation_remat is not None
-                and self.activation_remat.offloads_activations
+            if self.activation_remat is not None and (
+                self.activation_remat.offloads_activations
+                or self.activation_remat.quantizes_activations
             ):
                 raise ValueError(
-                    "Activation offloading relies on eager saved-tensor hooks, "
+                    "Activation offloading and quantization rely on eager "
+                    "saved-tensor hooks, "
                     "which GraphTrainer's traced step does not run; use its "
                     "CPU-offload graph pass instead."
                 )
@@ -459,6 +461,36 @@ class GraphTrainer(Trainer):
                     "into weight.grad in place. Set inplace_wgrad_accum=False on "
                     f"{enabled}."
                 )
+            from torchtitan.models.common.attention.cp_kda import (
+                ContextParallelInnerKDA,
+            )
+
+            # TODO: trace Attention Gym's state-passing KDA CP once its staged
+            # kernels (state summaries, slot folds, chunk passes) are registered
+            # ops with fake implementations; today they launch raw Triton kernels.
+            untraceable = [
+                fqn
+                for fqn, _, _, _ in self.model.traverse(ContextParallelInnerKDA.Config)
+            ]
+            if untraceable:
+                raise ValueError(
+                    "GraphTrainer cannot trace ContextParallelInnerKDA, Attention "
+                    "Gym's state-passing KDA context parallelism. Use "
+                    f"UlyssesInnerKDA on {untraceable}."
+                )
+            if self.parallelism.pipeline_parallel_degree > 1:
+                from torchtitan.models.common.attention.cp_attention import Ulysses
+
+                # TODO: support once spmd_types' all_to_all uses functional
+                # collectives. Its in-place c10d all_to_all traces with a
+                # ProcessGroup object, which GraphPP's graph partitioning and
+                # compilation cannot handle.
+                ulysses = [fqn for fqn, _, _, _ in self.model.traverse(Ulysses.Config)]
+                if ulysses:
+                    raise ValueError(
+                        "GraphPP does not support Ulysses context parallelism, "
+                        f"used by {ulysses}."
+                    )
 
     engine_cls = GraphTrainingEngine
     engine: GraphTrainingEngine

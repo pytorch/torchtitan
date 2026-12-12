@@ -209,7 +209,7 @@ class TestDefaultTransformerBlockBuckets(TestCase):
             parallelism=SimpleNamespace(
                 data_parallel_replicate_degree=2,
                 data_parallel_shard_degree=2,
-                fsdp_reshard_after_forward="always",
+                storage_sharding=SimpleNamespace(reshard_after_forward="always"),
                 pipeline_parallel_degree=1,
             ),
             training=TrainingConfig(disable_accelerator_graphs=True),
@@ -226,10 +226,8 @@ class TestDefaultTransformerBlockBuckets(TestCase):
             return make_mesh(axis, 2)
 
         def get_optional_mesh(axis, *, include_singleton_axes=False):
-            if axis == ["dp_shard", "cp"]:
-                return SimpleNamespace(
-                    _flatten=lambda name: make_mesh(name, 2),
-                )
+            if axis == "dp_shard":
+                return make_mesh(axis, 2)
             if axis == ["dp_replicate", "edp_shard"]:
                 return {
                     "dp_replicate": make_mesh("expert_dp_replicate", 2),
@@ -240,6 +238,7 @@ class TestDefaultTransformerBlockBuckets(TestCase):
         parallelism_context = SimpleNamespace(
             dp_replicate=2,
             dp_shard=2,
+            cp_enabled=False,
             get_mesh=get_mesh,
             get_optional_mesh=get_optional_mesh,
         )
@@ -262,7 +261,7 @@ class TestDefaultTransformerBlockBuckets(TestCase):
         self.assertEqual(
             hsdp_pass.keywords["hsdp_process_group_pairs"],
             (
-                ("dp_replicate", 2, "fsdp"),
+                ("dp_replicate", 2, "dp_shard"),
                 ("expert_dp_replicate", 2, "edp_shard"),
             ),
         )
@@ -2781,7 +2780,9 @@ class TestApplySACPass(TestCase):
                 ) = self._fsdp_unshard_test_graph()
                 config = SimpleNamespace(
                     parallelism=SimpleNamespace(
-                        fsdp_reshard_after_forward=reshard_after_forward,
+                        storage_sharding=SimpleNamespace(
+                            reshard_after_forward=reshard_after_forward
+                        ),
                         pipeline_parallel_degree=pp_degree,
                     )
                 )
@@ -3889,7 +3890,7 @@ class TestChunkPasses(TestCase):
             model=SimpleNamespace(layers=[SimpleNamespace(feed_forward=None)]),
             parallelism=SimpleNamespace(
                 expert_parallel_degree=1,
-                fsdp_reshard_after_forward="default",
+                storage_sharding=SimpleNamespace(reshard_after_forward="default"),
                 pipeline_parallel_degree=1,
             ),
             training=SimpleNamespace(disable_accelerator_graphs=False),

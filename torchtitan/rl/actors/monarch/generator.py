@@ -15,7 +15,7 @@ from torchtitan.config import PrecisionConfig
 from torchtitan.rl.actors.monarch.actor import Actor
 from torchtitan.rl.generator.generator import Generator
 
-from torchtitan.rl.generator.types import SamplingConfig
+from torchtitan.rl.generator.types import RequestSampling
 from torchtitan.rl.rollout.types import Completion, Prompt
 from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
@@ -31,7 +31,8 @@ class _GeneratorActorEndpoints:
         *,
         precision: PrecisionConfig,
         model_path: str,
-        max_num_seqs: int,
+        avg_num_seqs_per_dp_rank: int,
+        max_num_topk_logprobs: int,
         output_dir: str,
         vision_processor: VisionProcessor.Config | None = None,
         mooncake_master_address: str | None = None,
@@ -40,7 +41,8 @@ class _GeneratorActorEndpoints:
             config,
             precision=precision,
             model_path=model_path,
-            max_num_seqs=max_num_seqs,
+            avg_num_seqs_per_dp_rank=avg_num_seqs_per_dp_rank,
+            max_num_topk_logprobs=max_num_topk_logprobs,
             output_dir=output_dir,
             rank=current_rank().rank,
             generator_name=context().actor_instance.actor_id.actor_name,
@@ -89,7 +91,7 @@ class _GeneratorActorEndpoints:
         request_id: str,
         group_id: int,
         routing_session_id: str,
-        sampling_config: SamplingConfig | None = None,
+        sampling_config: RequestSampling,
     ) -> Completion:
         return await super().generate(
             prompt,

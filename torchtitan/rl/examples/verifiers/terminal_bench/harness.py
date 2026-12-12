@@ -13,13 +13,13 @@ This copy runs ``terminus_harness.py`` and adds the ``interleaved_thinking`` and
 ``enable_summarize`` options of
 https://github.com/PrimeIntellect-ai/verifiers/pull/2458, with the same names
 and defaults. To grade as ``harbor run`` does, it also stops tmux only after
-scoring, passes the prompts in a file instead of argv, and nests the agent's shell
-(in ``terminus_harness.py``).
+scoring, passes the program's inputs in a file instead of argv, nests the
+agent's shell (in ``terminus_harness.py``), and keeps the program's uv
+environment out of that shell.
 
-TODO: once a Verifiers release includes
-https://github.com/PrimeIntellect-ai/verifiers/pull/2458 and the Harbor-parity
-changes listed here, delete this file and ``terminus_harness.py`` and use
-Verifiers' ``Terminus2HarnessConfig`` in the recipe.
+Verifiers removed its Terminus-2 harness in 0.5.0
+(https://github.com/PrimeIntellect-ai/verifiers/pull/3262), so TorchTitan keeps
+this copy.
 """
 
 import asyncio
@@ -89,48 +89,57 @@ class TerminalBenchTerminusHarness(Harness[TerminalBenchTerminusHarnessConfig]):
         if prompt is None:
             raise ValueError("Terminus 2 requires a task prompt")
         tmux_dir = f"/tmp/vf-terminus-2-{trace.id}"
-        # Prompts go in a file, not argv or env vars: an agent's `pkill -f <word from the task>`
-        # kills any process with that word on its command line (some runtimes copy env vars there).
+        # The program's inputs go in a file, not argv or env vars: an agent's `pkill -f <word>` (a word
+        # from the task, or `api` to stop its own server) kills any process with that word on its
+        # command line (some runtimes copy env vars there).
         # Next to tmux_dir, not inside it: the program creates tmux_dir itself, private (mode 0700).
-        prompts_path = f"{tmux_dir}.prompts.json"
+        inputs_path = f"{tmux_dir}.inputs.json"
         await runtime.write(
-            prompts_path,
-            json.dumps({"system_prompt": system_prompt or "", "task": prompt}).encode(),
+            inputs_path,
+            json.dumps(
+                {
+                    "base_url": endpoint,
+                    "api_key": secret,
+                    "model": ctx.model,
+                    "system_prompt": system_prompt or "",
+                    "task": prompt,
+                    "enable_summarize": self.config.enable_summarize,
+                    "interleaved_thinking": self.config.interleaved_thinking,
+                }
+            ).encode(),
         )
         env = {
             **self.config.resolved_env,
             "TMUX_TMPDIR": tmux_dir,
         }
-        args = [
-            f"--base-url={endpoint}",
-            f"--api-key={secret}",
-            f"--model={ctx.model}",
-            f"--prompts={prompts_path}",
-        ]
-        if self.config.enable_summarize:
-            args.append("--enable-summarize")
-        if not self.config.interleaved_thinking:
-            args.append("--no-interleaved-thinking")
+        # The agent's shell inherits the program's environment; activate=False keeps uv's
+        # VIRTUAL_ENV and PATH out of it.
         program = await runtime.prepare_uv_script(
-            self._program_source(), self.config.resolved_env
+            self._program_source(), self.config.resolved_env, activate=False
         )
-        return await runtime.run_program([*program, *args], env)
+        return await runtime.run(argv=[*program, inputs_path], env=env)
 
     async def cleanup(self, trace: Trace, runtime: Runtime) -> None:
         """Stop Terminus-2's tmux server. Verifiers calls this after scoring, so
         ``tests/test.sh`` still sees the agent's jobs (``python3 server.py &``)
         running, as under ``harbor run``."""
+        # Setup failed (e.g. the sandbox never started): Terminus-2 never ran, so there is nothing
+        # to stop. Verifiers may also have torn the runtime down already.
+        if not trace.timing.agent.start:
+            return
+
         # Harbor normally destroys its whole sandbox; this adapter borrows the
         # Verifiers runtime, so clean up Terminus-2's detached tmux server ourselves.
         # 30 s cap: Verifiers awaits cleanup with no timeout, so a hung
         # `tmux kill-server` would hold this rollout, and its group, forever.
+        # The program deletes its inputs file once read; the `rm` covers a launch that ended before that.
         await asyncio.wait_for(
             runtime.run(
                 [
                     "sh",
                     "-c",
                     "tmux kill-server >/dev/null 2>&1 || true; "
-                    'rm -rf "$TMUX_TMPDIR" "$TMUX_TMPDIR.prompts.json"',
+                    'rm -rf "$TMUX_TMPDIR" "$TMUX_TMPDIR.inputs.json"',
                 ],
                 {"TMUX_TMPDIR": f"/tmp/vf-terminus-2-{trace.id}"},
             ),

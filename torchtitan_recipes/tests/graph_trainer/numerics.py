@@ -13,12 +13,17 @@ from torchtitan.experiments.graph_trainer.common_utils import (
     disable_inplace_wgrad_accum,
 )
 
+from torchtitan_recipes.models.kimi_k3 import dist_muon_optimizer
 from torchtitan_recipes.tests.graph_trainer.b200 import (
     graph_trainer_deepseek_v3_debugmodel_dist_moe_bf16_fsdp2_ep2,
 )
 
 from torchtitan_recipes.tests.graph_trainer.deepseek_v3 import (
     graph_trainer_deepseek_v3_debugmodel,
+)
+from torchtitan_recipes.tests.graph_trainer.kimi_k3 import (
+    graph_trainer_kimi_k3_debugmodel,
+    kimi_k3_debugmodel_text,
 )
 from torchtitan_recipes.tests.graph_trainer.llama3 import (
     graph_trainer_llama3_debugmodel,
@@ -315,6 +320,110 @@ def muse_glimmer_eager_numerics():
 
 def muse_glimmer_graph_numerics():
     return _muse_glimmer_numerics(graph_trainer_muse_glimmer_debugmodel_flex())
+
+
+def _kimi_k3_numerics(config):
+    """Run Kimi K3 with Ulysses context parallelism for MLA and KDA, and DistMuon.
+
+    SimpleFSDP and FSDP2 shard parameters over the CP axis.
+    """
+    from torchtitan.config.transform import apply_transforms, ContextParallelTransform
+    from torchtitan.models.common.attention.cp_kda import UlyssesInnerKDA
+    from torchtitan.models.common.attention.cp_mla import UlyssesMLAAttention
+    from torchtitan.models.common.attention.kda import InnerKDA
+    from torchtitan.models.common.attention.mla import MLAAttention
+
+    # The debugmodel's DistMuon rejects TP, so TP is set after construction.
+    config.parallelism.context_parallel_degree = 2
+    config.parallelism.tensor_parallel_degree = 2
+    config.parallelism.expert_parallel_degree = 2
+    # Ulysses moves the CP shard onto heads, so tokens stay contiguous.
+    config.parallelism.context_parallel_load_balancer = None
+    # Built after the degrees above, so DistMuon's compute layouts declare the
+    # storage axes the parameters end up on under both FSDP2 and SimpleFSDP.
+    config.optim.optimizer = dist_muon_optimizer(
+        config.model, muon_lr=8e-4, adamw_lr=8e-4, parallelism=config.parallelism
+    )
+    return apply_transforms(
+        config,
+        [
+            ContextParallelTransform(
+                inner_attention_map={
+                    InnerKDA: UlyssesInnerKDA,
+                    MLAAttention: UlyssesMLAAttention,
+                }
+            )
+        ],
+    )
+
+
+def kimi_k3_seed_numerics():
+    """Create the Kimi K3 seed checkpoint on one GPU.
+
+    The seed run sets every parallel degree to 1, which CP inner attention
+    rejects. CP inner attention has no parameters, so the checkpoint matches.
+    """
+    return kimi_k3_debugmodel_text()
+
+
+def kimi_k3_eager_numerics():
+    config = kimi_k3_debugmodel_text(
+        parallelism=ParallelismConfig(expert_parallel_degree=2)
+    )
+    # Match GraphTrainer, which captures model and loss in one eager FX graph.
+    config.model.local_compile.regions = []
+    return _without_inplace_wgrad_accum(_kimi_k3_numerics(config))
+
+
+def kimi_k3_graph_numerics():
+    return _kimi_k3_numerics(
+        graph_trainer_kimi_k3_debugmodel(
+            parallelism=ParallelismConfig(expert_parallel_degree=2)
+        )
+    )
+
+
+def _kimi_k3_pp_numerics(config):
+    """Run Kimi K3 on two PP stages, one per rank, with FSDP2 and EP2.
+
+    With one stage per rank, eager PP's attention-residual cache carries the
+    whole block stack on every hop, as GraphPP does, so the two match bitwise.
+    """
+    config.training.num_tokens_per_microbatch_per_dp_rank = 2048
+    config.parallelism.pipeline_parallel_degree = 2
+    config.parallelism.pipeline_parallel_schedule = "Interleaved1F1B"
+    config.parallelism.num_pp_microbatches = 8
+    config.parallelism.data_parallel_shard_degree = 2
+    config.parallelism.expert_parallel_degree = 2
+    num_layers = len(config.model.layers)
+    config.parallelism.pipeline_parallel_module_fqns_per_model_part = [
+        ["tok_embeddings", *[f"layers.{i}" for i in range(num_layers // 2)]],
+        [
+            *[f"layers.{i}" for i in range(num_layers // 2, num_layers)],
+            "norm",
+            "lm_head",
+            "output_res_proj",
+            "output_res_norm",
+        ],
+    ]
+    return config
+
+
+def kimi_k3_eager_pp_numerics():
+    config = kimi_k3_debugmodel_text(
+        parallelism=ParallelismConfig(expert_parallel_degree=2)
+    )
+    # Match GraphTrainer, which captures model and loss in one eager FX graph.
+    config.model.local_compile.regions = []
+    return _without_inplace_wgrad_accum(_kimi_k3_pp_numerics(config))
+
+
+def kimi_k3_graph_pp_numerics():
+    return _kimi_k3_pp_numerics(
+        graph_trainer_kimi_k3_debugmodel(
+            parallelism=ParallelismConfig(expert_parallel_degree=2)
+        )
+    )
 
 
 def llama3_varlen_manual_numerics():
