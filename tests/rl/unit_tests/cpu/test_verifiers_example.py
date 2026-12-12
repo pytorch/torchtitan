@@ -147,7 +147,7 @@ def test_verifiers_config_keeps_dapo_training_recipe() -> None:
     ],
 )
 def test_a_group_runs_end_to_end_in_a_rollout_worker(
-    monkeypatch, group_id: int, group_size: int, temperature: float
+    monkeypatch, tmp_path, group_id: int, group_size: int, temperature: float
 ) -> None:
     """One group through a real `VerifiersRolloutWorker`: the Verifiers env and agent, the
     renderer client, the generation server, the trace decode and the reward. Only the
@@ -214,6 +214,8 @@ def test_a_group_runs_end_to_end_in_a_rollout_worker(
                     Qwen3RendererConfig(enable_thinking=False)
                 ),
                 hf_assets_path="tests/assets/tokenizer",
+                dump_dir=str(tmp_path),
+                worker_rank=0,
             )
         )
         try:

@@ -26,7 +26,9 @@ from torchtitan.rl.rollout.types import PromptImage, RolloutTurnID
 
 
 def _recorder(tmp_path, **config_kwargs) -> RolloutSampleRecorder:
-    return RolloutSampleRecorder.Config(**config_kwargs).build(dump_dir=str(tmp_path))
+    return RolloutSampleRecorder.Config(**config_kwargs).build(
+        dump_dir=str(tmp_path), worker_rank=3
+    )
 
 
 def _turn(*, completion_logprobs: list[float], policy_version: int = 1) -> RolloutTurn:
@@ -63,7 +65,7 @@ def _group(group_idx: int, *, rewards: list[float | None]) -> RolloutGroup:
 
 def _close_and_read_lines(recorder: RolloutSampleRecorder, tmp_path) -> list[dict]:
     recorder.close()  # waits for the writer thread
-    path = tmp_path / "rollout_samples.jsonl"
+    path = tmp_path / "rollout_samples.rank_3.jsonl"
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
@@ -180,10 +182,32 @@ def test_record_does_not_wait_for_the_file_write(tmp_path) -> None:
 
     recorder._append = blocked_append
     recorder.record(is_validation=False, rollout_groups=[_group(0, rewards=[1.0])])
-    assert (tmp_path / "rollout_samples.jsonl").read_text() == ""  # write still blocked
+    # The write is still blocked.
+    assert (tmp_path / "rollout_samples.rank_3.jsonl").read_text() == ""
     write_may_finish.set()
     (record,) = _close_and_read_lines(recorder, tmp_path)
     assert record["reward"] == 1.0
+
+
+def test_record_after_close_drops_the_groups(tmp_path) -> None:
+    # A group still running when `Rollouter.close` stops waiting finishes after its worker
+    # closed the recorder.
+    recorder = _recorder(tmp_path)
+    recorder.record(is_validation=False, rollout_groups=[_group(0, rewards=[1.0])])
+    recorder.close()
+    recorder.record(is_validation=False, rollout_groups=[_group(1, rewards=[1.0])])
+    path = tmp_path / "rollout_samples.rank_3.jsonl"
+    (record,) = [json.loads(line) for line in path.read_text().splitlines()]
+    assert record["group_id"] == 0
+
+
+def test_filename_keeps_its_subdirectory(tmp_path) -> None:
+    recorder = _recorder(tmp_path, filename="rollouts/samples.jsonl")
+    recorder.record(is_validation=False, rollout_groups=[_group(0, rewards=[1.0])])
+    recorder.close()
+    path = tmp_path / "rollouts" / "samples.rank_3.jsonl"
+    (record,) = [json.loads(line) for line in path.read_text().splitlines()]
+    assert record["group_id"] == 0
 
 
 # --- edge cases ---

@@ -195,6 +195,8 @@ class MonarchActorSystem(ActorSystem):
             worker_config=config,
             num_threads=num_threads,
             structured_logger_init_fn=sl.get_structured_logger_subprocess_init_fn(),
+            # One proc mesh holds every worker, so its ranks are the pool-wide indices.
+            first_worker_index=0,
         )
 
     async def stop_rollout_workers(self) -> None:
