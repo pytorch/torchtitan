@@ -69,6 +69,7 @@ from torchtitan.models.qwen3_5 import (
     QWEN3_5_VISION_PROCESSOR_KWARGS,
 )
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
+from torchtitan.rl.rollout.training_sample_builder import TrainingSampleBuilder
 from torchtitan.rl.rollout.types import (
     PromptImage,
     Rollout,
@@ -80,12 +81,10 @@ from torchtitan.rl.rollout.types import (
 from torchtitan.rl.trainer.losses import GRPOLoss
 from torchtitan.rl.trainer.trainer import Trainer
 from torchtitan.rl.trainer.training_batch_builder import MicrobatchPacker
-from torchtitan.rl.trainer.training_batch_planner import TrainingBatchPlanner
-from torchtitan.rl.trainer.training_sample_builder import TrainingSampleBuilder
 from torchtitan_recipes.rl.model_configs import build_rl_model_configs
 
-from tests.rl.unit_tests.cpu.test_training_batch_planner import (
-    LocalTrainingBatchPlanner,
+from tests.rl.unit_tests.cpu.test_rollout_worker_training_samples import (
+    LocalRolloutWorker,
 )
 
 pytestmark = pytest.mark.multi_gpu
@@ -301,39 +300,17 @@ def _run(layout: str) -> dict[str, dict]:
         capture_decoder_input, with_kwargs=True
     )
     index = _global_token_index(trainer, layout)
-    # The leader reads each case's training samples from this training batch planner. Every rank
-    # builds them in its own planner: each needs their specs for the global token counts.
-    training_batch_planner = TrainingBatchPlanner.Config(
-        training_sample_builder=BUILDER, rdma_min_tensor_bytes=None
-    ).build(
-        num_tokens_per_microbatch_per_dp_rank=SEQ_LEN,
-        max_context_length=SEQ_LEN,
-        num_prompts_per_train_step=1,
-        dp_degree=1,
-        per_sample_pad_multiple=1,
-        num_mtp_layers=0,
-    )
+    # The leader takes each case's training samples from this worker, which keeps them all.
+    # Every rank builds them in its own worker: each needs their specs for the global token
+    # counts.
+    worker = LocalRolloutWorker(training_sample_builder=BUILDER)
     cp_mesh = trainer.engine.parallelism_context.get_optional_mesh("cp")
     if cp_mesh is None or cp_mesh.get_local_rank() == 0:
-        asyncio.run(
-            trainer.receive_training_batch_planner(
-                LocalTrainingBatchPlanner(training_batch_planner)
-            )
-        )
+        asyncio.run(trainer.receive_rollout_workers([worker]))
     results = {}
     for case, rollouts in _cases().items():
         group = RolloutGroup(group_id=0, rollouts=rollouts)
-        plan, _ = training_batch_planner.add_group(rollout_group=group)
-        specs = sorted(
-            (
-                spec
-                for microbatch_group in plan.microbatch_groups
-                for row in microbatch_group
-                for microbatch_specs in row
-                for spec in microbatch_specs
-            ),
-            key=lambda spec: spec.rollout_id.rollout_id,
-        )
+        specs = worker.store_training_samples(group).training_samples
         assert len(specs) == len(rollouts)
         # The replica's leader is its first rank: CP rank 0 here (no PP or TP).
         if cp_mesh is None or cp_mesh.get_local_rank() == 0:

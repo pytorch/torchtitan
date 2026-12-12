@@ -4,14 +4,15 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Converts one generated rollout group into trainable training_samples, in the training batch
-planner (`TrainingBatchPlanner.add_group`).
+"""Converts one generated rollout group into trainable training_samples, on the rollout worker
+that ran the group (`BaseRolloutWorker.store_training_samples`).
 
 RolloutGroup -> rollout filter -> group filters -> rollout_to_training_samples -> sample filters
     -> TrainingSampleGroup
 
 Each sample carries its token counts, counted once as it is built (`get_sample_token_counts`).
-The planner keeps the samples and plans from their specs (`TrainingSample.spec`).
+The worker keeps each sample and sends its spec instead (`TrainingSample.spec`): what the
+training batch planner plans from.
 """
 
 import logging
@@ -19,6 +20,7 @@ import math
 import statistics
 from collections import Counter
 from dataclasses import dataclass, field
+from typing import Generic, TypeVar
 
 import numpy as np
 import torch
@@ -32,6 +34,9 @@ from torchtitan.rl.rollout.types import PromptImage, RolloutTurnID
 
 logger = logging.getLogger(__name__)
 
+# `TrainingSample` where the samples are built, `TrainingSampleSpec` once they leave the worker.
+SampleT = TypeVar("SampleT", "TrainingSample", "TrainingSampleSpec")
+
 
 @dataclass(kw_only=True, slots=True)
 class TrainingSample:
@@ -39,8 +44,8 @@ class TrainingSample:
 
     Per-token fields are numpy arrays, like `RolloutTurn`'s:
     - not lists: a full GC walks every entry of a list, but doesn't track numpy arrays;
-    - not tensors: the turns are already numpy, so a sample is built with no conversion; a
-      trainer DP replica's leader converts once, when it packs the microbatch
+    - not tensors: the turns are already numpy, so the rollout worker builds a sample with no
+      conversion; a trainer DP replica's leader converts once, when it packs the microbatch
       (`MicrobatchPacker.pack`).
 
     Example:
@@ -96,10 +101,12 @@ class TrainingSample:
     def image_hash_values(self) -> tuple[str, ...]:
         return tuple(image.hash_value for image in self.images)
 
-    def spec(self) -> "TrainingSampleSpec":
-        """What the training batch planner plans from, without the arrays."""
+    def spec(self, *, worker_rank: int) -> "TrainingSampleSpec":
+        """What the training batch planner plans from, without the arrays. `worker_rank` is the
+        rollout worker that keeps the sample."""
         return TrainingSampleSpec(
             rollout_id=self.rollout_id,
+            worker_rank=worker_rank,
             num_tokens=self.num_tokens,
             loss_token_counts=self.loss_token_counts,
             routing_token_counts=self.routing_token_counts,
@@ -110,16 +117,20 @@ class TrainingSample:
 
 
 @dataclass(frozen=True, slots=True)
-class TrainingSampleGroup:
-    """The training samples + metrics built from one rollout group.
+class TrainingSampleGroup(Generic[SampleT]):
+    """The training samples + metrics built from one rollout group: the samples themselves
+    (`TrainingSampleBuilder.build_from_group`), or their specs, which the rollout worker that
+    built and keeps them returns (`BaseRolloutWorker.store_training_samples`).
 
     Example:
         TrainingSampleGroup(group_id=3, training_samples=[], metrics=[failure_metric])
-        # -> failed / filtered / zero-std group; metrics still reach the trainer logger
+        # -> failed / filtered / zero-std / validation group; metrics still reach the logger
+        TrainingSampleGroup(group_id=4, training_samples=[spec_a, spec_b], metrics=[...])
+        # -> samples a and b kept in rollout worker spec_a.worker_rank
     """
 
     group_id: int
-    training_samples: list[TrainingSample]
+    training_samples: list[SampleT]
     metrics: list[m.Metric]
 
 
@@ -163,13 +174,16 @@ def get_sample_token_counts(
 @dataclass(frozen=True, slots=True)
 class TrainingSampleSpec:
     """What the training batch planner reads of a `TrainingSample` (`TrainingSample.spec`): its
-    length, token counts, oldest policy version and images. The planner plans bins and global
-    token counts from specs alone, without the arrays.
+    length, token counts, oldest policy version and images, and where it is. The planner plans
+    bins and global token counts from specs alone, without the arrays; a rollout worker that
+    keeps a sample sends its spec instead of the sample.
 
     Example:
-        # The single-turn sample prompt [1, 2] -> completion [3, 4, 5], logprob of 4 NaN:
+        # The single-turn sample prompt [1, 2] -> completion [3, 4, 5], logprob of 4 NaN, kept
+        # in rollout worker 2:
         TrainingSampleSpec(
             rollout_id=RolloutTurnID(group_id=3, rollout_id=1, turn_id=0),
+            worker_rank=2,
             num_tokens=5,                 # len(token_ids)
             loss_token_counts=(2,),       # labels 3 and 5: completion, finite logprob
             routing_token_counts=(4,),    # labels 2, 3, 4, 5
@@ -180,6 +194,12 @@ class TrainingSampleSpec:
 
     rollout_id: RolloutTurnID
     """The sample's id, `TrainingSample.rollout_id`: its rollout and the turn it begins at."""
+    worker_rank: int
+    """The rollout worker that keeps the sample, by its index in the whole pool
+    (`RolloutWorkersHandle.by_worker`). A trainer DP replica leader takes the sample from there
+    (`get_training_samples`). An index, not the actor handle: pickling a handle costs ~1.7 ms,
+    and a plan has one spec per sample. Stable for the run; see the TODO on
+    `RolloutWorkersHandle`."""
     num_tokens: int
     """`TrainingSample.num_tokens`."""
     loss_token_counts: tuple[int, ...]
@@ -294,17 +314,15 @@ class _SampleInProgress:
 
 
 class TrainingSampleBuilder(Configurable):
-    """Build trainable samples and metrics the trainer consumes from rollout groups, in the training
-    batch planner.
+    """Build trainable samples and metrics the trainer consumes from rollout groups, on the rollout
+    worker that ran each group.
 
     `num_mtp_layers` is the trainer's (`MicrobatchPacker.Config.num_mtp_layers`): each sample's
     token counts cover every MTP depth (`get_sample_token_counts`).
 
     Example:
-        builder = config.async_loop.training_batch_planner.training_sample_builder.build(
-            num_mtp_layers=0
-        )
-        output: TrainingSampleGroup = builder.build_from_group(rollout_group=rollout_group)
+        builder = config.rollouter.worker.training_sample_builder.build(num_mtp_layers=0)
+        output = builder.build_from_group(rollout_group=rollout_group)
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -318,7 +336,9 @@ class TrainingSampleBuilder(Configurable):
         self.config = config
         self._num_mtp_layers = num_mtp_layers
 
-    def build_from_group(self, *, rollout_group: RolloutGroup) -> TrainingSampleGroup:
+    def build_from_group(
+        self, *, rollout_group: RolloutGroup
+    ) -> TrainingSampleGroup[TrainingSample]:
         """Apply data-validity filters and convert surviving rollouts to training_samples.
 
         Example:

@@ -27,11 +27,11 @@ from torchtitan.models.common.attention.attention import (
     create_varlen_metadata_for_document,
 )
 from torchtitan.models.qwen3_5 import QWEN3_5_VISION_PROCESSOR_KWARGS
+from torchtitan.rl.rollout.training_sample_builder import TrainingSample
 from torchtitan.rl.rollout.types import PromptImage, RolloutTurnID
 
 from torchtitan.rl.trainer.training_batch_builder import MicrobatchPacker
 from torchtitan.rl.trainer.training_batch_planner import TrainingBatchPlanner
-from torchtitan.rl.trainer.training_sample_builder import TrainingSample
 
 
 def _make_samples(lengths: list[int]) -> list[TrainingSample]:
@@ -76,7 +76,7 @@ def _packer(
 
 
 def test_padding_workload_matches_existing_full_length_segments() -> None:
-    training_batch_planner = TrainingBatchPlanner.Config(max_num_documents=20, rdma_min_tensor_bytes=None).build(
+    training_batch_planner = TrainingBatchPlanner.Config(max_num_documents=20).build(
         num_tokens_per_microbatch_per_dp_rank=60,
         max_context_length=10,
         num_prompts_per_train_step=1,
@@ -88,10 +88,10 @@ def test_padding_workload_matches_existing_full_length_segments() -> None:
     short_samples = _make_samples([1] * 20)
 
     assert training_batch_planner._attention_workload(
-        [sample.spec() for sample in long_samples]
+        [sample.spec(worker_rank=0) for sample in long_samples]
     ) == (6 * 8**2 + 10**2 + 2**2)
     assert training_batch_planner._attention_workload(
-        [sample.spec() for sample in short_samples]
+        [sample.spec(worker_rank=0) for sample in short_samples]
     ) == (20 + 4 * 10**2)
     assert training_batch_planner._attention_workload([]) == 6 * 10**2
 
@@ -114,7 +114,7 @@ def test_packing_preserves_all_samples_and_capacity_constraints() -> None:
         num_pp_microbatches = rng.choice([1, 3])
         max_num_documents = rng.choice([None, 1, 3, 6])
         training_batch_planner = TrainingBatchPlanner.Config(
-            max_num_documents=max_num_documents, rdma_min_tensor_bytes=None
+            max_num_documents=max_num_documents
         ).build(
             num_tokens_per_microbatch_per_dp_rank=num_rows * seq_len,
             max_context_length=seq_len,
@@ -133,7 +133,7 @@ def test_packing_preserves_all_samples_and_capacity_constraints() -> None:
         )
 
         assignments = training_batch_planner._assign_training_samples_to_microbatches(
-            [sample.spec() for sample in samples],
+            [sample.spec(worker_rank=0) for sample in samples],
             num_pp_microbatches=num_pp_microbatches,
         )
 
@@ -169,7 +169,7 @@ def test_per_sample_padding_preserves_shifted_fields(pad_multiple) -> None:
     samples[0].logprobs = np.array([0, -1, -2, -np.inf, -4, -5], dtype=np.float64)
     samples[0].advantage = np.arange(6, dtype=np.float32)
     samples[0].loss_mask[1] = False
-    training_batch_planner = TrainingBatchPlanner.Config(rdma_min_tensor_bytes=None).build(
+    training_batch_planner = TrainingBatchPlanner.Config().build(
         num_tokens_per_microbatch_per_dp_rank=24,
         max_context_length=24,
         num_prompts_per_train_step=1,
@@ -195,7 +195,7 @@ def test_per_sample_padding_preserves_shifted_fields(pad_multiple) -> None:
     assert microbatch.routing_token_counts.tolist() == [8]
     lengths = {1: [5, 3], 4: [8, 4], 8: [8, 8]}[pad_multiple]
     assert [
-        training_batch_planner.num_tokens_to_pack(sample.spec()) for sample in samples
+        training_batch_planner.num_tokens_to_pack(sample.spec(worker_rank=0)) for sample in samples
     ] == lengths
     assert microbatch.positions.tolist() == [
         position
@@ -411,7 +411,7 @@ def test_placeholder_count_must_match_the_grid(image_paths) -> None:
 
 def test_packing_keeps_samples_of_an_image_together(image_paths) -> None:
     # Two groups of three samples, one image per group: each group fits one microbatch.
-    training_batch_planner = TrainingBatchPlanner.Config(rdma_min_tensor_bytes=None).build(
+    training_batch_planner = TrainingBatchPlanner.Config().build(
         num_tokens_per_microbatch_per_dp_rank=64,
         max_context_length=64,
         num_prompts_per_train_step=1,
@@ -429,7 +429,7 @@ def test_packing_keeps_samples_of_an_image_together(image_paths) -> None:
         ]
 
     [row] = training_batch_planner._assign_training_samples_to_microbatches(
-        [sample.spec() for sample in samples]
+        [sample.spec(worker_rank=0) for sample in samples]
     )
 
     hashes_per_microbatch = sorted(
@@ -441,7 +441,7 @@ def test_packing_keeps_samples_of_an_image_together(image_paths) -> None:
 
 def test_token_budget_need_not_be_a_multiple_of_the_context() -> None:
     """A 2.5-context budget packs whole samples; padding positions wrap at the context."""
-    training_batch_planner = TrainingBatchPlanner.Config(rdma_min_tensor_bytes=None).build(
+    training_batch_planner = TrainingBatchPlanner.Config().build(
         num_tokens_per_microbatch_per_dp_rank=25,
         max_context_length=10,
         num_prompts_per_train_step=1,
@@ -452,7 +452,7 @@ def test_token_budget_need_not_be_a_multiple_of_the_context() -> None:
     samples = _make_samples([10, 10, 4])
 
     assignments = training_batch_planner._assign_training_samples_to_microbatches(
-        [sample.spec() for sample in samples]
+        [sample.spec(worker_rank=0) for sample in samples]
     )
     microbatch = _packer(25, max_context_length=10).pack(samples)
     metadata = create_varlen_metadata_for_document(

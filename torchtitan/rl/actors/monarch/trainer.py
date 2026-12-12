@@ -14,8 +14,8 @@ import torch
 from monarch.actor import concurrent_endpoint
 
 from torchtitan.rl.actors.monarch.actor import Actor
+from torchtitan.rl.rollout.training_sample_builder import TrainingSampleSpec
 from torchtitan.rl.trainer.trainer import OptimizerStepOutput, Trainer
-from torchtitan.rl.trainer.training_sample_builder import TrainingSampleSpec
 from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
     TensorShard,
@@ -60,8 +60,8 @@ class _TrainerActorEndpoints:
         await super().sync_log_step(step, relative_step)
 
     @concurrent_endpoint
-    async def receive_training_batch_planner(self, training_batch_planner: Any) -> None:
-        await super().receive_training_batch_planner(training_batch_planner)
+    async def receive_rollout_workers(self, rollout_workers: list[Any]) -> None:
+        await super().receive_rollout_workers(rollout_workers)
 
     @concurrent_endpoint
     async def receive_dp_replica_batch_plan(

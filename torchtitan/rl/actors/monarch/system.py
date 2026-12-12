@@ -35,7 +35,12 @@ from torchtitan.rl.actors.monarch.trainer import TrainerActor
 from torchtitan.rl.actors.monarch.training_batch_planner import (
     TrainingBatchPlannerActor,
 )
-from torchtitan.rl.actors.system import ActorSystem, ServiceHandle, TrainerHandle
+from torchtitan.rl.actors.system import (
+    ActorSystem,
+    RolloutWorkersHandle,
+    ServiceHandle,
+    TrainerHandle,
+)
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
@@ -103,9 +108,7 @@ class MonarchActorSystem(ActorSystem):
         # controller's process so routing does not contend with the training
         # loop for the controller's GIL.
         self._router_mesh = spawn_cpu_procs(1)
-        # Same for the training batch planner: building training samples and planning would
-        # contend for the controller's GIL. It drops its own samples' RDMA objects
-        # (release_groups): the owner pool lives in that process.
+        # Same for the training batch planner: planning would contend for the controller's GIL.
         self._training_batch_planner_mesh = spawn_cpu_procs(1)
 
         await setup_torch_elastic_env(self._trainer_mesh)
@@ -194,9 +197,9 @@ class MonarchActorSystem(ActorSystem):
         *,
         num_workers: int,
         num_threads: int,
-    ) -> Any:
+    ) -> RolloutWorkersHandle:
         self._rollout_worker_mesh = spawn_cpu_procs(num_workers)
-        return self._rollout_worker_mesh.spawn(
+        workers = self._rollout_worker_mesh.spawn(
             "rollout_worker",
             RolloutWorkerActor,
             worker_config=config,
@@ -204,6 +207,10 @@ class MonarchActorSystem(ActorSystem):
             structured_logger_init_fn=sl.get_structured_logger_subprocess_init_fn(),
             # One proc mesh holds every worker, so its ranks are the pool-wide indices.
             first_worker_index=0,
+        )
+        return RolloutWorkersHandle(
+            by_host=[workers],
+            by_worker=[workers.slice(cpus=rank) for rank in range(num_workers)],
         )
 
     async def stop_rollout_workers(self) -> None:

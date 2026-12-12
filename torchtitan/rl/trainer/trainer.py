@@ -31,12 +31,12 @@ from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.observability.metrics import compute_training_performance_metrics
 from torchtitan.rl.controller.metrics import combine_microbatch_metrics
+from torchtitan.rl.rollout.training_sample_builder import TrainingSampleSpec
 from torchtitan.rl.trainer.training_batch_builder import (
     MicrobatchGroups,
     MicrobatchPacker,
     read_training_samples,
 )
-from torchtitan.rl.trainer.training_sample_builder import TrainingSampleSpec
 from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
     TensorShard,
@@ -121,8 +121,8 @@ class Trainer(Configurable):
     explicitly by the controller.
 
     Each DP replica's leader (its first rank) reads the training samples in its batch plan from
-    the training batch planner (`read_training_samples`), packs the replica's microbatches and
-    broadcasts them to the replica's other ranks (`MicrobatchGroups`).
+    the rollout workers (`read_training_samples`), packs the replica's microbatches and broadcasts
+    them to the replica's other ranks (`MicrobatchGroups`).
 
     Args:
         config: Trainer.Config with all model/optimizer/parallelism settings.
@@ -148,7 +148,8 @@ class Trainer(Configurable):
         )
         """How each DP replica's leader packs its microbatches; the controller builds it and
         passes it to the trainer. The training batch planner plans with the same padding and MTP
-        depth, and counts each training sample's tokens at that MTP depth (`TrainingSampleSpec`)."""
+        depth, and the rollout workers count each training sample's tokens at that MTP depth
+        (`TrainingSample.loss_token_counts`)."""
 
     def __init__(
         self,
@@ -244,8 +245,8 @@ class Trainer(Configurable):
 
         # Every broadcast on this group waits up to `train_timeout_seconds`. Before its first
         # broadcast of a step, the leader reads every training sample of its batch plan from the
-        # training batch planner (`forward_backward`), and the other ranks wait for that read
-        # too: it must finish within this timeout.
+        # rollout workers (`forward_backward`), and the other ranks wait for that read too: it
+        # must finish within this timeout.
         self._replica_group, self._is_replica_leader = build_dp_replica_group(
             engine.parallelism_context,
             timeout=timedelta(seconds=config.comm.train_timeout_seconds),
@@ -257,9 +258,10 @@ class Trainer(Configurable):
             else 1
         )
         self._microbatch_packer = microbatch_packer
-        # The training batch planner's handle, which the leader reads its training samples from;
-        # set on the leader at setup (`receive_training_batch_planner`).
-        self._training_batch_planner: Any | None = None
+        # Each rollout worker's handle, by its index in the pool (`RolloutWorkersHandle.by_worker`),
+        # which the leader takes its training samples from; set on the leader at setup
+        # (`receive_rollout_workers`).
+        self._rollout_workers: list[Any] | None = None
         # Set on the leader by `receive_dp_replica_batch_plan` before each `forward_backward`.
         self._replica_batch_plan: list[list[list[TrainingSampleSpec]]] | None = None
 
@@ -334,11 +336,12 @@ class Trainer(Configurable):
         )
         return out
 
-    async def receive_training_batch_planner(self, training_batch_planner: Any) -> None:
-        """Keep the training batch planner's handle, to read training samples from. Called once
-        at setup, on each DP replica's leader."""
-        assert self._is_replica_leader and self._training_batch_planner is None
-        self._training_batch_planner = training_batch_planner
+    async def receive_rollout_workers(self, rollout_workers: list[Any]) -> None:
+        """Keep each rollout worker's handle, indexed by its position in the pool
+        (`RolloutWorkersHandle.by_worker`), to take the training samples they keep from. Called
+        once at setup, on each DP replica's leader."""
+        assert self._is_replica_leader and self._rollout_workers is None
+        self._rollout_workers = rollout_workers
 
     async def receive_dp_replica_batch_plan(
         self, batch_plan: list[list[list[TrainingSampleSpec]]]
@@ -362,8 +365,9 @@ class Trainer(Configurable):
         if batch_plan is not None:
             start = time.perf_counter()
             try:
+                assert self._rollout_workers is not None
                 training_samples = await read_training_samples(
-                    self._training_batch_planner, batch_plan
+                    self._rollout_workers, batch_plan
                 )
             except Exception as error:
                 read_error = error

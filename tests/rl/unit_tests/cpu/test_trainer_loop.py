@@ -124,7 +124,6 @@ def _controller(
     )
     controller.training_batch_planner = SimpleNamespace(
         sync_log_step=SimpleNamespace(broadcast=lambda step: None),
-        release_groups=SimpleNamespace(broadcast=lambda group_ids: None),
     )
 
     async def sync_log_step(step):
@@ -134,6 +133,7 @@ def _controller(
         sync_log_step=sync_log_step,
         commit_training_sample_ids=lambda group_ids: None,
         state_dict=lambda: {},
+        release_groups=lambda group_ids: None,
     )
     controller._group_buffer = SimpleNamespace(
         metrics=lambda: [], release_active_groups=release_active_groups
@@ -234,27 +234,31 @@ def test_push_then_pull_then_release_after_each_optimizer_step() -> None:
     ]
 
 
-def test_trained_groups_go_to_the_planner_once_their_step_releases_their_slots() -> None:
-    """A step's trained group ids go to the training batch planner, which drops their training
-    samples, only after its `forward_backward` returned (every leader read is done) and the pull
-    released their slots."""
+def test_trained_groups_go_to_the_rollout_workers_once_their_step_releases_their_slots() -> (
+    None
+):
+    """A step's trained group ids go to every rollout worker, which drops what it keeps of the
+    groups' training samples, only after its `forward_backward` returned (every leader read is
+    done) and the pull released their slots."""
     events: list[str] = []
     controller = _controller(events)
-    controller.training_batch_planner.release_groups = SimpleNamespace(
-        broadcast=lambda group_ids: events.append(f"release_groups {group_ids}")
+    controller._rollouter.release_groups = lambda group_ids: events.append(
+        f"workers release_groups {group_ids}"
     )
 
     _run(controller, num_training_steps=2)
 
     # Batch 0 trains groups 0..4, batch 1 groups 5..9.
-    releases = [event for event in events if event.startswith("release_groups")]
+    releases = [event for event in events if "release_groups" in event]
     assert releases == [
-        "release_groups [0, 1, 2, 3, 4]",
-        "release_groups [5, 6, 7, 8, 9]",
+        "workers release_groups [0, 1, 2, 3, 4]",
+        "workers release_groups [5, 6, 7, 8, 9]",
     ]
-    assert events.index("release_groups [0, 1, 2, 3, 4]") > events.index("fwd_bwd 1")
+    assert events.index("workers release_groups [0, 1, 2, 3, 4]") > events.index(
+        "fwd_bwd 1"
+    )
     assert (
-        events.index("release_groups [0, 1, 2, 3, 4]")
+        events.index("workers release_groups [0, 1, 2, 3, 4]")
         == events.index("release 5 trained") + 1
     )
 
