@@ -153,9 +153,14 @@ class ModelWrapper(Stateful):
     ) -> None:
         self.model = [model] if isinstance(model, nn.Module) else model
         self.state_dict_key_filter = state_dict_key_filter
-        self.cached_state_dict = self._get_state_dict()
+        self.cached_state_dict = self.snapshot_state_dict()
 
-    def _get_state_dict(self) -> dict[str, Any]:
+    def snapshot_state_dict(self) -> dict[str, Any]:
+        """Return a new flattened state dict of the current model state.
+
+        Unlike ``state_dict()``, it leaves ``cached_state_dict`` untouched, so
+        it never writes to tensors an async checkpoint may be staging.
+        """
         # TorchTitan already makes model state_dict keys canonical.
         return {
             k: v
@@ -167,7 +172,7 @@ class ModelWrapper(Stateful):
     def state_dict(self) -> dict[str, Any]:
         # Recompute the state dict so hook-produced tensors reflect the current
         # parameters, then merge into the cache without changing storage objects.
-        for key, value in self._get_state_dict().items():
+        for key, value in self.snapshot_state_dict().items():
             cached = self.cached_state_dict.get(key)
             if (
                 cached is None
@@ -185,7 +190,7 @@ class ModelWrapper(Stateful):
         for model in self.model:
             model.load_state_dict(state_dict, strict=False)
         # Refresh the cache so state_dict() reflects the freshly loaded values.
-        self.cached_state_dict = self._get_state_dict()
+        self.cached_state_dict = self.snapshot_state_dict()
 
 
 def export_state_dict(
