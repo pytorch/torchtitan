@@ -171,15 +171,6 @@ class GraphTrainingEngine(TrainingEngine):
                         "compile.trace_optimizer_step is not supported with "
                         "gradient accumulation."
                     )
-                if not all(
-                    group.get("capturable", False)
-                    for optimizer in self.optim.optimizers
-                    for group in optimizer.param_groups
-                ):
-                    raise ValueError(
-                        "compile.trace_optimizer_step requires capturable "
-                        "optimizers on an accelerator."
-                    )
                 optimizer_step = TracedOptimizerStep(self.optim)
                 self.optim._run_update = optimizer_step.recorded_grad_norm
                 self._optimizer_step = optimizer_step

@@ -18,9 +18,9 @@ from torchtitan.experiments.graph_trainer.common_utils import OPTIMIZER_STEP_MET
 def make_optimizer_capturable(optimizer: torch.optim.Optimizer) -> None:
     """Keep ``step`` and ``lr`` as device tensors so the traced step reads them.
 
-    Mirrors ``OptimizersContainer``'s accelerator-graph setup without
-    capturing ``Optim``'s own graph. The scheduler updates the tensor ``lr``
-    in place, and checkpoints save it as a float.
+    Must run after the LR schedulers are built: they have already stored the
+    host ``initial_lr`` that ``_HostLRScheduler`` reads. The scheduler then
+    updates the tensor ``lr`` in place, and checkpoints save it as a float.
     """
     if any("capturable" not in group for group in optimizer.param_groups):
         raise ValueError(
@@ -28,7 +28,6 @@ def make_optimizer_capturable(optimizer: torch.optim.Optimizer) -> None:
             f"{type(optimizer).__name__} does not support capturable=True."
         )
     for group in optimizer.param_groups:
-        group.setdefault("initial_lr", group["lr"])
         group["capturable"] = True
         group["lr"] = torch.tensor(
             group["lr"], dtype=torch.float32, device=group["params"][0].device

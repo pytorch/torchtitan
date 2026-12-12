@@ -295,6 +295,8 @@ def _reparametrize_train_state(
             id_to_name = {
                 id(p): n for n, p in module.named_parameters(remove_duplicate=False)
             }
+            # Tied parameters must share one traced leaf; otherwise each FQN
+            # gets its own leaf and the optimizer sees only a partial gradient.
             model_state = {
                 **model_state,
                 **{
