@@ -133,7 +133,7 @@ from torchtitan.rl.generator.types import RequestSampling
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import RolloutGroup
 from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
-from torchtitan.rl.rollout.rollouter import Rollouter
+from torchtitan.rl.rollout.rollouter import MessageEnvRolloutWorker, Rollouter
 from torchtitan.rl.rollout.types import Completion, GenerateFn, Prompt, ReleaseSessionFn
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 from torchtitan.rl.trainer.losses import PolicyGradientLoss, ScoreCentering
@@ -546,9 +546,24 @@ class Controller(Configurable):
                         "model with a vision encoder."
                     )
 
-            # TODO: add a check so that all seq_len related variables make sense
-            # e.g. rollout max length cannot be larger than the model max_seq_len
-            # or the packing len, etc.
+            # TokenEnv ends a rollout once a prompt reaches max_rollout_tokens, but the
+            # engine rejects any prompt that reaches max_context_length. A larger cap
+            # lets multi-turn prompts reach the engine, which fails those rollouts as
+            # errors that are never trained.
+            worker = self.rollouter.worker
+            if isinstance(worker, MessageEnvRolloutWorker.Config):
+                max_rollout_tokens = worker.token_env.max_rollout_tokens
+                max_context_length = self.generator.model.max_context_length
+                if max_rollout_tokens > max_context_length:
+                    raise ValueError(
+                        "rollouter.worker.token_env.max_rollout_tokens "
+                        f"({max_rollout_tokens}) must be at most the generator "
+                        f"model's max_context_length ({max_context_length}): the "
+                        "generator rejects longer prompts, and their rollouts are "
+                        "never trained."
+                    )
+            # TODO: also check the trainer model's max_context_length against the
+            # generator's: TrainingBatchBuilder drops samples longer than the trainer's.
 
             if self.generator.sampling.filters_vocab:
                 loss = self.trainer.loss
