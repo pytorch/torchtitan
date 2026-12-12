@@ -127,6 +127,10 @@ class TorchTitanLinearAttnBackend(MambaAttnBackendBase):
     which the kernels skip. Speculative decoding is not supported.
     """
 
+    # The extend reads only forward_metadata and static batch buffers, on grids the
+    # token count fixes, so SGLang's full prefill CUDA graphs can capture it.
+    supports_full_prefill_cuda_graph = True
+
     def __init__(self, model_runner) -> None:
         super().__init__(model_runner)
         # TODO(https://github.com/sgl-project/sglang/issues/48463): SGLang has no
