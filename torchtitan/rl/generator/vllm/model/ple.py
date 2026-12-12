@@ -169,15 +169,15 @@ class VLLMPLELayer(PLELayer):
         id_state_BI[id_states_T, id_slots_T] = ids_T
         return output_TC
 
-    @local_compile("ple_gate", batch_invariant=False)
+    @local_compile("ple_gate", is_batch_invariant=False)
     def _decode_score(self, key_TC, x_TC):
         return self.gate_score(key_TC, x_TC)
 
-    @local_compile("ple_gate", batch_invariant=False)
+    @local_compile("ple_gate", is_batch_invariant=False)
     def _decode_gate(self, score_TS, value_TD):
         return self.gate_apply(score_TS, value_TD)
 
-    @inference_local_compile(batch_invariant=True)
+    @inference_local_compile(is_batch_invariant=True)
     def _decode_hashes(
         self,
         input_ids_T,
@@ -240,7 +240,7 @@ class VLLMPLELayer(PLELayer):
 
     @local_compile(
         "ple_conv",
-        batch_invariant=True,
+        is_batch_invariant=True,
         options={"triton.prefer_nd_tiling": True, "coordinate_descent_tuning": True},
     )
     def _decode_conv(
@@ -313,7 +313,7 @@ def _gather_owned_rows(
     return embedding_TNE[: hashes_TN.shape[0]]
 
 
-@inference_local_compile(batch_invariant=True)
+@inference_local_compile(is_batch_invariant=True)
 def _owned_rows(
     hashes_QN: torch.Tensor,
     weight_RE: torch.Tensor,

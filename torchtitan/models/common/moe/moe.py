@@ -63,7 +63,7 @@ from .token_dispatcher import (
 #        for the up/gate projections and (E, D, F) for the down one)
 
 
-@local_compile("moe_masked_output_postprocess", batch_invariant=False)
+@local_compile("moe_masked_output_postprocess", is_batch_invariant=False)
 def _masked_output_postprocess(
     postprocess: Module, routed_output_RD: torch.Tensor, offsets_E: torch.Tensor
 ) -> torch.Tensor:
@@ -544,7 +544,7 @@ class QuantileBalancer(Module):
             )
 
 
-@local_compile("moe_aux_loss", batch_invariant=False)
+@local_compile("moe_aux_loss", is_batch_invariant=False)
 def _microbatch_load_balance_local_stats(
     scores_TE: torch.Tensor,
     routing_map_TE: torch.Tensor,

@@ -47,7 +47,7 @@ def test_local_compile_config_rejects_unknown_name() -> None:
 def test_local_compile_binds_once_from_existing_config(monkeypatch) -> None:
     compiled_calls = []
 
-    @local_compile("test_local_compile", batch_invariant=False)
+    @local_compile("test_local_compile", is_batch_invariant=False)
     def fn(value: int) -> tuple[str, int]:
         return "eager", value
 
@@ -69,13 +69,30 @@ def test_local_compile_binds_once_from_existing_config(monkeypatch) -> None:
     assert named_calls[0][1]["fullgraph"] is True
 
 
+def test_bitwise_only_compiles_only_bitwise_functions(monkeypatch) -> None:
+    @local_compile("test_bitwise_only", is_batch_invariant=False, is_bitwise=True)
+    def bitwise_fn() -> str:
+        return "eager"
+
+    @local_compile("test_bitwise_only", is_batch_invariant=False)
+    def non_bitwise_fn() -> str:
+        return "eager"
+
+    monkeypatch.setattr(
+        torch, "compile", lambda reference, **kwargs: lambda: "compiled"
+    )
+    LocalCompileConfig(regions=["test_bitwise_only"], bitwise_only=True).apply()
+
+    assert (bitwise_fn(), non_bitwise_fn()) == ("compiled", "eager")
+
+
 def test_local_compile_forwards_compile_kwargs(monkeypatch) -> None:
     compiled_calls = []
     options = {"max_autotune": True}
 
     @local_compile(
         "test_compile_kwargs",
-        batch_invariant=False,
+        is_batch_invariant=False,
         backend="eager",
         dynamic=True,
         fullgraph=True,
@@ -119,7 +136,7 @@ def test_local_compile_keeps_grad_of_async_collective_input() -> None:
             compile_kwargs.pop("options", None)
             return torch.compile(reference, backend="aot_eager", **compile_kwargs)
 
-    @local_compile("test_async_collective_input", batch_invariant=True)
+    @local_compile("test_async_collective_input", is_batch_invariant=True)
     def double(value: torch.Tensor) -> torch.Tensor:
         return value * 2
 
@@ -134,13 +151,13 @@ def test_local_compile_rejects_fullgraph_false() -> None:
     with pytest.raises(ValueError, match="fullgraph=True"):
         local_compile(
             "test_fullgraph",
-            batch_invariant=False,
+            is_batch_invariant=False,
             fullgraph=False,
         )
 
 
 def test_local_compile_rejects_non_batch_invariant_region(monkeypatch) -> None:
-    @local_compile("test_non_batch_invariant", batch_invariant=False)
+    @local_compile("test_non_batch_invariant", is_batch_invariant=False)
     def fn(value: int) -> int:
         return value
 
@@ -208,7 +225,7 @@ def test_custom_config_controls_all_torchtitan_compile_boundaries(
 ) -> None:
     compiled_calls = []
 
-    @local_compile("test_custom_backend", batch_invariant=False)
+    @local_compile("test_custom_backend", is_batch_invariant=False)
     def region() -> None:
         pass
 

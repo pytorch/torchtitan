@@ -184,28 +184,6 @@ def _compiled_split():
         LocalCompileConfig().apply()
 
 
-@pytest.mark.parametrize("dim", [0, 1])
-@pytest.mark.parametrize("num_pieces", [2, 3])
-def test_compiled_split_matches_eager_split(num_pieces, dim):
-    # Compiled (its local_compile region on), the split must give the eager pieces bit for bit,
-    # including signed zeros, ties (1 + 2^-8 sits halfway between two bf16s) and tiny and huge values.
-    torch._dynamo.reset()
-    torch.manual_seed(0)
-    grad_output = torch.randn(64, 1024, device="cuda")
-    grad_output *= torch.logspace(-30, 30, 1024, device="cuda")
-    grad_output[0, :4] = torch.tensor([0.0, -0.0, 1 + 2**-8, -(1 + 2**-8)])
-    eager = hi_mid_lo_linear._split_into_bf16_pieces.__wrapped__(
-        grad_output, num_pieces, dim
-    )
-
-    with _compiled_split():
-        compiled = hi_mid_lo_linear._split_into_bf16_pieces(
-            grad_output, num_pieces, dim
-        )
-
-    assert torch.equal(compiled.view(torch.int16), eager.view(torch.int16))
-
-
 def test_backward_compiles_the_split_once_per_pieces_layout_and_alignment():
     # The split compiles with symbolic shapes (dynamic=True): one graph per (number of pieces,
     # layout, whether out_features is a multiple of 16), whatever the token count (here >= 2).

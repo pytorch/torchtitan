@@ -283,7 +283,7 @@ class ComplexRoPE(RoPE):
     # that leaves one compressed entry adds a few more: up to 26 in one process. Hence 32.
     @local_compile(
         "rope",
-        batch_invariant=True,
+        is_batch_invariant=True,
         recompile_limit=32,
         options={
             "max_pointwise_cat_inputs": 0,
@@ -504,7 +504,7 @@ class CosSinRoPE(RoPE):
     # q and k at every T. Disabled on ROCm: MI350X CI diverges run-to-run on gpt_oss.
     @local_compile(
         "rope",
-        batch_invariant=True,
+        is_batch_invariant=True,
         options={"combo_kernels": torch.version.hip is None},
     )
     def forward(

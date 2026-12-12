@@ -50,7 +50,7 @@ class Loss(Function[LossResult], Generic[LossInputT], ABC):
         ...
 
 
-@local_compile("loss", batch_invariant=False)
+@local_compile("loss", is_batch_invariant=False)
 def cross_entropy_loss(
     pred: torch.Tensor,
     labels: torch.Tensor,
@@ -89,7 +89,7 @@ def cross_entropy_loss(
     )
 
 
-@local_compile("loss", batch_invariant=False)
+@local_compile("loss", is_batch_invariant=False)
 def cross_entropy_and_logsumexp(
     pred: torch.Tensor,
     labels: torch.Tensor,
@@ -411,7 +411,7 @@ class CrossEntropyLoss(Loss[torch.Tensor]):
         return loss, metrics
 
 
-@local_compile("loss", batch_invariant=False)
+@local_compile("loss", is_batch_invariant=False)
 def mse_loss(pred: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
     """MSE loss with sum reduction for Transformer models training."""
     return torch.nn.functional.mse_loss(
@@ -505,7 +505,7 @@ class _VocabParallelEntropy(torch.autograd.Function):
         return torch.log(sumexp) - weighted_sum / sumexp
 
 
-@local_compile("loss", batch_invariant=False)
+@local_compile("loss", is_batch_invariant=False)
 def compute_logprobs(
     logits: torch.Tensor,
     labels: torch.Tensor,

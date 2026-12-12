@@ -73,6 +73,12 @@ class LocalCompileConfig:
 
     regions: list[str] = field(default_factory=list)
 
+    bitwise_only: bool = False
+    """Compile only the functions declared ``is_bitwise=True``; the other functions
+    of the enabled ``regions`` run eagerly. Use it when a run must match an
+    all-eager run bit for bit, e.g. when comparing loss and grad_norm under
+    ``debug.deterministic``. Not supported in batch-invariant mode."""
+
     @staticmethod
     def _compile(
         reference: Callable[..., Any],
@@ -94,6 +100,12 @@ class LocalCompileConfig:
                 f"Unknown local_compile.regions entries {unknown}; "
                 f"registered values are {sorted(_LOCAL_COMPILE_CALLBACKS)}"
             )
+        if self.bitwise_only and is_in_batch_invariant_mode():
+            # Batch-invariant mode replaces eager kernels (mm, sum, ...) that
+            # is_bitwise declarations were verified against.
+            raise ValueError(
+                "local_compile.bitwise_only is not supported in batch-invariant mode."
+            )
 
         for callbacks in _LOCAL_COMPILE_CALLBACKS.values():
             for bind_local_compile_fn in callbacks:
@@ -105,7 +117,8 @@ class LocalCompileConfig:
 def local_compile(
     name: str,
     *,
-    batch_invariant: bool,
+    is_batch_invariant: bool,
+    is_bitwise: bool = False,
     **compile_kwargs: Any,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Register a function that can be compiled independently.
@@ -113,7 +126,14 @@ def local_compile(
     Args:
         name: Name used to enable the function in a model's
             ``local_compile.regions``.
-        batch_invariant: Whether the compiled function preserves batch invariance.
+        is_batch_invariant: Whether the compiled function preserves batch invariance.
+        is_bitwise: Whether the compiled function's outputs and input gradients
+            are bitwise identical to the eager function's on any GPU: copies,
+            masking, integer math, exact casts. Compiled floating-point math can
+            match eager on one GPU and not another (``rope`` matches on GB300,
+            not on A10G), so it doesn't qualify. A function declared
+            ``is_bitwise=True`` needs a fuzz case in
+            ``tests/unit_tests/gpu/distributed/test_local_compile_bitwise.py``.
         **compile_kwargs: Additional ``torch.compile`` keyword arguments;
             ``fullgraph`` is fixed to ``True`` so each function forms one complete
             compile region.
@@ -126,9 +146,9 @@ def local_compile(
 
         def bind_local_compile(config: LocalCompileConfig) -> None:
             nonlocal fn
-            enabled = name in config.regions
+            enabled = name in config.regions and (is_bitwise or not config.bitwise_only)
             batch_invariant_mode = is_in_batch_invariant_mode()
-            if enabled and batch_invariant_mode and not batch_invariant:
+            if enabled and batch_invariant_mode and not is_batch_invariant:
                 raise ValueError(
                     f"Local compile region {name!r} does not support "
                     "batch-invariant mode; remove it from local_compile.regions."

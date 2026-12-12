@@ -227,7 +227,7 @@ class SoftCappedLinear(Linear):
     # dz * temp * (1 - tanh^2) * (1/temp) * mult (4 fp32 roundings). A custom
     # autograd.Function bwd (recompute tanh from the saved bf16 logits) can cancel
     # temp * (1/temp) into dz * mult * (1 - tanh^2) (2 roundings).
-    @local_compile("muse_glimmer_logit_postprocess", batch_invariant=True)
+    @local_compile("muse_glimmer_logit_postprocess", is_batch_invariant=True)
     def postprocess_logits(self, logits: torch.Tensor) -> torch.Tensor:
         logits = logits.float()
         if self.output_soft_cap_temp is not None:

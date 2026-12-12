@@ -36,7 +36,7 @@ __all__ = [
 # P = packed per-head KV channels (N + V)
 
 
-@local_compile("mla_kv", batch_invariant=True)
+@local_compile("mla_kv", is_batch_invariant=True)
 def materialize_mla_kv(
     q_THK: torch.Tensor,
     kv_THP: torch.Tensor,
