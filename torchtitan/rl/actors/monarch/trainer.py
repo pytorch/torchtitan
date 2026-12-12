@@ -14,15 +14,13 @@ import torch
 from monarch.actor import concurrent_endpoint
 
 from torchtitan.rl.actors.monarch.actor import Actor
-
 from torchtitan.rl.trainer.trainer import OptimizerStepOutput, Trainer
-from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
+from torchtitan.rl.trainer.training_sample_builder import TrainingSampleSpec
 from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
     TensorShard,
     TrainerSource,
 )
-from torchtitan.rl.transport.rdma_microbatch import RDMAMicrobatch
 
 
 class _TrainerActorEndpoints:
@@ -62,18 +60,27 @@ class _TrainerActorEndpoints:
         await super().sync_log_step(step, relative_step)
 
     @concurrent_endpoint
+    async def receive_training_batch_planner(self, training_batch_planner: Any) -> None:
+        await super().receive_training_batch_planner(training_batch_planner)
+
+    @concurrent_endpoint
+    async def receive_dp_replica_batch_plan(
+        self, batch_plan: list[list[list[TrainingSampleSpec]]]
+    ) -> None:
+        await super().receive_dp_replica_batch_plan(batch_plan)
+
+    @concurrent_endpoint
     async def forward_backward(
         self,
-        microbatch_groups: (
-            list[list[TrainingMicrobatch]] | list[list[RDMAMicrobatch]]
-        ),
+        *,
+        num_microbatch_groups: int,
         global_loss_token_counts: torch.Tensor,
         global_routing_token_counts: torch.Tensor,
     ) -> dict[str, float] | None:
         return await super().forward_backward(
-            microbatch_groups,
-            global_loss_token_counts,
-            global_routing_token_counts,
+            num_microbatch_groups=num_microbatch_groups,
+            global_loss_token_counts=global_loss_token_counts,
+            global_routing_token_counts=global_routing_token_counts,
         )
 
     @concurrent_endpoint

@@ -350,7 +350,7 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
             recorder=RolloutSampleRecorder.Config(),
         )
     )
-    builder = TrainingSampleBuilder.Config().build()
+    builder = TrainingSampleBuilder.Config().build(num_mtp_layers=0)
 
     async def generate_fn(prompt, **kwargs) -> Completion:
         token_ids = [rng.randrange(100) for _ in range(rng.randint(1, 3))]

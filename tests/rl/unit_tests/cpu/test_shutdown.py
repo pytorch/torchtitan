@@ -278,21 +278,23 @@ def _service(actor) -> ServiceHandle:
 
 def _trainer(actor) -> TrainerHandle:
     """A single-rank trainer: every handle is the same actor."""
-    return TrainerHandle(all_ranks=actor, rank0=actor, by_dp_rank=[actor])
+    return TrainerHandle(
+        all_ranks=actor, rank0=actor, by_dp_rank=[actor], leader_by_dp_rank=[actor]
+    )
 
 
 def _actor_system(
-    *mesh_names, events, training_batch_builder_mesh_name=None
+    *mesh_names, events, training_batch_planner_mesh_name=None
 ) -> MonarchActorSystem:
     """A Monarch actor system holding stub meshes: the router's, the trainer's, then
-    one per generator; and the training batch builder's if named."""
+    one per generator; and the training batch planner's if named."""
     actor_system = MonarchActorSystem(MonarchActorSystem.Config())
     meshes = [_StubMesh(name, events) for name in mesh_names]
     actor_system._router_mesh, actor_system._trainer_mesh = meshes[0], meshes[1]
     actor_system._generator_meshes = meshes[2:]
-    if training_batch_builder_mesh_name is not None:
-        actor_system._training_batch_builder_mesh = _StubMesh(
-            training_batch_builder_mesh_name, events
+    if training_batch_planner_mesh_name is not None:
+        actor_system._training_batch_planner_mesh = _StubMesh(
+            training_batch_planner_mesh_name, events
         )
     return actor_system
 
@@ -330,7 +332,7 @@ def test_shutdown_calls_actor_close_before_mesh_stop(tmp_path):
         "mesh.stop[trainer]",
         "mesh.stop[generator]",
         events=events,
-        training_batch_builder_mesh_name="mesh.stop[training_batch_builder]",
+        training_batch_planner_mesh_name="mesh.stop[training_batch_planner]",
     )
 
     asyncio.run(rl_trainer.close())
@@ -341,7 +343,7 @@ def test_shutdown_calls_actor_close_before_mesh_stop(tmp_path):
         "generator.close",
         "rollouter.close",
         "mesh.stop[router]",
-        "mesh.stop[training_batch_builder]",
+        "mesh.stop[training_batch_planner]",
         "mesh.stop[trainer]",
         "mesh.stop[generator]",
     ]
@@ -610,8 +612,8 @@ def test_the_close_endpoint_reaches_each_worker_process(tmp_path):
 
 def test_monarch_actor_system_provisions_every_role_before_spawning(monkeypatch):
     """`provision` spawns the GPU meshes on the launcher's hosts, then the router's and
-    the training batch builder's procs, then sets up torch elastic on each GPU mesh, before any actor
-    is spawned."""
+    the training batch planner's procs, then sets up torch elastic on each GPU mesh, before any
+    actor is spawned."""
     events: list[str] = []
 
     def spawn_proc_mesh(trainer_world_size, per_generator_world_size, **kwargs):
@@ -674,11 +676,14 @@ class _FakeTrainerRanks:
         self.dp_degree = dp
         return self
 
-    def slice(self, *, rank=None, dp=None):
+    def slice(self, *, rank=None, pp=None, dp=None, cp_tp=None):
         if rank is not None:
             return _FakeTrainerRanks(self.reported_dp_ranks, [self.ranks[rank]])
         num_ranks_per_stage = len(self.ranks) // self.pp_degree
         num_ranks_per_dp_rank = num_ranks_per_stage // self.dp_degree
+        if pp is not None:
+            index = pp * num_ranks_per_stage + dp * num_ranks_per_dp_rank + cp_tp
+            return _FakeTrainerRanks(self.reported_dp_ranks, [self.ranks[index]])
         ranks_at_dp_rank = []
         for stage in range(self.pp_degree):
             start = stage * num_ranks_per_stage + dp * num_ranks_per_dp_rank
@@ -704,6 +709,7 @@ def test_monarch_actor_system_groups_trainer_ranks_by_dp_rank():
     trainer = _spawn_trainer(_FakeTrainerRanks([0, 0, 1, 1]), dp_degree=2)
 
     assert [handle.ranks for handle in trainer.by_dp_rank] == [[0, 1], [2, 3]]
+    assert [handle.ranks for handle in trainer.leader_by_dp_rank] == [[0], [2]]
     assert trainer.rank0.ranks == [0]
 
 
@@ -713,6 +719,8 @@ def test_monarch_actor_system_spans_pipeline_stages_per_dp_rank():
     trainer = _spawn_trainer(_FakeTrainerRanks([0, 1, 0, 1]), dp_degree=2, pp_degree=2)
 
     assert [handle.ranks for handle in trainer.by_dp_rank] == [[0, 2], [1, 3]]
+    # Each DP rank's leader is in pipeline stage 0.
+    assert [handle.ranks for handle in trainer.leader_by_dp_rank] == [[0], [1]]
 
 
 def test_monarch_actor_system_rejects_a_trainer_not_laid_out_as_dp_cp_tp():

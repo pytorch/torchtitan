@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import pickle
 from dataclasses import replace
 
 import numpy as np
@@ -22,7 +23,7 @@ _GROUP_ID = "step=1/group=0"
 
 # rollout_to_training_samples is the TrainingSampleBuilder override hook; the transform is config-independent.
 rollout_to_training_samples = (
-    TrainingSampleBuilder.Config().build().rollout_to_training_samples
+    TrainingSampleBuilder.Config().build(num_mtp_layers=0).rollout_to_training_samples
 )
 
 
@@ -442,7 +443,7 @@ def test_build_from_group_drops_a_rollout_with_an_empty_completion(
 
     group = (
         TrainingSampleBuilder.Config()
-        .build()
+        .build(num_mtp_layers=0)
         .build_from_group(
             rollout_group=RolloutGroup(group_id=_GROUP_ID, rollouts=[empty, *kept])
         )
@@ -473,7 +474,7 @@ def test_build_from_group_trains_a_zero_advantage_rollout_and_counts_it() -> Non
 
     group = (
         TrainingSampleBuilder.Config()
-        .build()
+        .build(num_mtp_layers=0)
         .build_from_group(
             rollout_group=RolloutGroup(group_id=_GROUP_ID, rollouts=rollouts)
         )
@@ -489,6 +490,39 @@ def test_build_from_group_trains_a_zero_advantage_rollout_and_counts_it() -> Non
     # 1 of the 3 trained rollouts has advantage 0.
     assert zero_advantage_frac.value.value == 1.0
     assert zero_advantage_frac.value.count == 3
+
+
+def test_build_from_group_shares_one_copy_of_each_image_across_siblings() -> None:
+    rollouts = []
+    for rollout_id, (reward, advantage) in enumerate([(1.0, 0.5), (0.0, -0.5)]):
+        rollout_turn = _turn(
+            prompt_token_ids=[1, 7, 2], completion_token_ids=[5], version=1
+        )
+        # Each rollout read the image file itself: the same hash, its own bytes.
+        rollout_turn.prompt_delta_images = (replace(_image("a"), data=bytes(100_000)),)
+        rollout_turn.prompt_delta_image_placeholders = (
+            PlaceholderRange(offset=1, length=1),
+        )
+        rollout = _scored_rollout([rollout_turn], reward=reward, advantage=advantage)
+        rollout.rollout_id = rollout_id
+        rollouts.append(rollout)
+    first_image, second_image = (
+        rollout.turns[0].prompt_delta_images[0] for rollout in rollouts
+    )
+    assert first_image.data is not second_image.data
+
+    group = (
+        TrainingSampleBuilder.Config()
+        .build(num_mtp_layers=0)
+        .build_from_group(
+            rollout_group=RolloutGroup(group_id=_GROUP_ID, rollouts=rollouts)
+        )
+    )
+
+    first, second = group.training_samples
+    assert first.images[0] is second.images[0]
+    # Both samples pickle the image's 100,000 bytes once.
+    assert len(pickle.dumps(group.training_samples, protocol=5)) < 150_000
 
 
 @pytest.mark.parametrize(
@@ -527,7 +561,7 @@ def test_build_from_group_skips_an_unscored_rollout_but_trains_its_siblings(
 
     group = (
         TrainingSampleBuilder.Config()
-        .build()
+        .build(num_mtp_layers=0)
         .build_from_group(
             rollout_group=RolloutGroup(group_id=_GROUP_ID, rollouts=[failed, *siblings])
         )
@@ -554,7 +588,7 @@ def test_build_from_group_drops_a_group_left_with_one_scored_rollout() -> None:
 
     group = (
         TrainingSampleBuilder.Config()
-        .build()
+        .build(num_mtp_layers=0)
         .build_from_group(
             rollout_group=RolloutGroup(group_id=_GROUP_ID, rollouts=[failed, left])
         )
@@ -567,7 +601,7 @@ def test_build_from_group_drops_a_group_left_with_one_scored_rollout() -> None:
 
 
 def test_group_filters_preserve_group_id_for_commit() -> None:
-    builder = TrainingSampleBuilder.Config().build()
+    builder = TrainingSampleBuilder.Config().build(num_mtp_layers=0)
 
     failed = builder.build_from_group(
         rollout_group=RolloutGroup(group_id=7, rollouts=[])
