@@ -117,7 +117,10 @@ def load_flat_optim_state_dict(
     exist (it tells us which state tensors to expect); call ``init_optim_state``
     first. Keys in ``flat_sd`` that this optimizer does not own are ignored, so a
     single flat dict covering several optimizers can be passed to each of them.
-    A saved ``capturable`` value is ignored because the runtime selects it.
+    Only per-param state is loaded. Param-group hyperparameters (``lr``,
+    ``weight_decay``, ``betas``, ...) keep their live values, which come from
+    the current config, so a resumed run uses the config it was launched with.
+    ``LRSchedulersContainer.load_state_dict`` sets the resumed ``lr``.
     State tensors keep their dtype instead of being cast to the parameter dtype.
     DCP loads into the live state, so bfloat16 moments stay bfloat16 and stay in
     their existing buffers.
@@ -171,6 +174,8 @@ def _unflatten_optim_state_dict(
 
     Walks the live optimizer's param groups to recover the FQN order and the set
     of state tensors to expect, then pulls matching values out of ``flat_sd``.
+    Param-group hyperparameters are taken from the live optimizer, not from
+    ``flat_sd``.
     """
     state: dict[int, dict[str, Any]] = {}
     param_groups: list[dict[str, Any]] = []
@@ -196,31 +201,12 @@ def _unflatten_optim_state_dict(
                     state[param_id] = param_state
             param_id += 1
 
-        if not fqns:
-            param_groups.append({"params": ids})
-            continue
-        new_group: dict[str, Any] = {"params": ids}
-        for key in param_group:
-            if key in ("params", "param_names"):
-                continue
-            if key == "capturable":
-                new_group[key] = param_group[key]
-                continue
-            flat_key = f"param_groups.{fqns[0]}.{key}"
-            if flat_key not in flat_sd:
-                raise KeyError(
-                    f"Optimizer param group key {key!r} not found in checkpoint "
-                    f"(looked up via param {fqns[0]!r})."
-                )
-            if (
-                key == "lr"
-                and param_group.get("capturable")
-                and isinstance(param_group[key], torch.Tensor)
-            ):
-                param_group[key].fill_(flat_sd[flat_key])
-                new_group[key] = param_group[key]
-                continue
-            new_group[key] = flat_sd[flat_key]
+        new_group = {
+            key: value
+            for key, value in param_group.items()
+            if key not in ("params", "param_names")
+        }
+        new_group["params"] = ids
         param_groups.append(new_group)
 
     return {"state": state, "param_groups": param_groups}

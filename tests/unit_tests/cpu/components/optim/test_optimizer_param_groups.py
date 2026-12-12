@@ -688,7 +688,8 @@ class TestDCPWithParamGroups(unittest.TestCase):
 
         target_group = target.optimizers[0].param_groups[0]
         self.assertIsInstance(target_group["lr"], float)
-        self.assertAlmostEqual(target_group["lr"], 5e-4)
+        # The target's configured lr wins over the checkpoint's 5e-4.
+        self.assertAlmostEqual(target_group["lr"], 1e-3)
         self.assertFalse(target_group["capturable"])
         self.assertTrue(captured_target.optimizers[0].param_groups[0]["capturable"])
         self.assertIsInstance(
@@ -900,6 +901,65 @@ class TestLRSchedulerWithMixedOptimizers(unittest.TestCase):
                 self.assertAlmostEqual(base_lr, 5e-4, places=6)
             else:
                 self.assertAlmostEqual(base_lr, 1e-3, places=6)
+
+    def test_resume_with_changed_config_uses_config_hyperparameters(self):
+        """A resumed run uses its own config's hyperparameters from the first step.
+
+        Guards against the checkpoint's lr being used for the first resumed
+        step and its weight_decay/betas for the whole run.
+        """
+        lr_config = LRSchedulersContainer.Config(warmup_steps=2, decay_type="linear")
+
+        def build(lr: float, weight_decay: float, betas: tuple[float, float]):
+            model = SimpleModel()
+            optimizers = OptimizersContainer.Config(
+                optimizers=[
+                    Adam.Config(pattern=r"output\.", fused=False, lr=lr / 2),
+                    AdamW.Config(
+                        pattern=r".*",
+                        fused=False,
+                        lr=lr,
+                        weight_decay=weight_decay,
+                        betas=betas,
+                    ),
+                ],
+            ).build(model_parts=[model])
+            schedulers = lr_config.build(optimizers=optimizers, training_steps=10)
+            return model, optimizers, schedulers
+
+        model, optimizers, schedulers = build(1e-3, 0.1, (0.9, 0.95))
+        for _ in range(4):
+            model(torch.randint(0, 32, (2, 4))).sum().backward()
+            optimizers.step()
+            schedulers.step()
+            optimizers.zero_grad()
+
+        with TemporaryDirectory() as checkpoint_dir:
+            dcp.save(
+                {"optimizer": optimizers, "lr_scheduler": schedulers},
+                checkpoint_id=checkpoint_dir,
+                no_dist=True,
+            )
+            _, resumed, resumed_schedulers = build(5e-3, 0.0, (0.8, 0.99))
+            dcp.load(
+                {"optimizer": resumed, "lr_scheduler": resumed_schedulers},
+                checkpoint_id=checkpoint_dir,
+                no_dist=True,
+            )
+
+        # Position in the schedule at the saved step, from the saved AdamW lr.
+        lr_factor = optimizers.optimizers[1].param_groups[0]["lr"] / 1e-3
+        adam, adamw = resumed.optimizers
+        self.assertAlmostEqual(adam.param_groups[0]["lr"], 2.5e-3 * lr_factor)
+        adamw_group = adamw.param_groups[0]
+        self.assertAlmostEqual(adamw_group["lr"], 5e-3 * lr_factor)
+        self.assertEqual(adamw_group["weight_decay"], 0.0)
+        self.assertEqual(tuple(adamw_group["betas"]), (0.8, 0.99))
+        # Per-param state still comes from the checkpoint.
+        saved_state = optimizers.state_dict()
+        for key, value in resumed.state_dict().items():
+            if isinstance(value, torch.Tensor):
+                torch.testing.assert_close(value, saved_state[key], rtol=0, atol=0)
 
     def test_first_capturable_step_uses_stable_tensor_lr(self):
         model = torch.nn.Linear(2, 2)
