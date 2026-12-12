@@ -17,7 +17,6 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed._composable.fsdp import FSDPModule
-from torch.distributed._state_dict_utils import _create_cpu_state_dict
 from torch.distributed.tensor import DTensor
 
 # Registers the "loss" local-compile region. The generator shares the trainer's
@@ -40,6 +39,7 @@ from torchtitan.models.common.moe.token_dispatcher import (
 from torchtitan.quantization._fsdp_tensor import _ShardedFSDPTensor
 from torchtitan.rl.generator.engine import ModelStateDictLoadMode
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
+from torchtitan.rl.transport.model_state_dict import prefetch_buffers
 from torchtitan.tools.utils import set_default_dtype
 
 logger = logging.getLogger(__name__)
@@ -495,7 +495,8 @@ class ModelStateDictLoader:
 
         self.prefetched_model_state_dict: dict[str, torch.Tensor] | None = None
         """The pinned CPU buffers a model state dict is prefetched into, and loaded from
-        by ``load``. None with ``model_state_dict_load_mode="gpu_fetch"``."""
+        by ``load``: views of one buffer. None with
+        ``model_state_dict_load_mode="gpu_fetch"``."""
         if model_state_dict_load_mode == "cpu_prefetch":
             # Built while the model is still sharded. The sharded state dict has the
             # dtypes the trainer sends (see `Trainer._put_model_state_dict`);
@@ -508,10 +509,7 @@ class ModelStateDictLoader:
                 for key, value in model.state_dict().items()
                 if canonical_fqn(key) not in frozen_param_keys
             }
-            with torch.device("cpu"):
-                self.prefetched_model_state_dict = _create_cpu_state_dict(
-                    trainable_state_dict, pin_memory=True
-                )
+            self.prefetched_model_state_dict = prefetch_buffers(trainable_state_dict)
 
         for module in model.modules():
             if isinstance(module, FSDPModule):
