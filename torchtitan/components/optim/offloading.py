@@ -69,21 +69,19 @@ def _cuda_pinned_host_zeros_like(
     return raw.view(dtype).view(local.shape), host
 
 
-def _cuda_pinned_host_bytes() -> int:
+def cuda_pinned_host_bytes() -> int:
     """Return the bytes of pinned blocks handed out by the CUDA host allocator."""
     # The stats are empty before CUDA is initialized, when nothing is pinned.
     return torch.cuda.host_memory_stats().get("active_bytes.current", 0)
 
 
-def _check_cuda_pinned_host_rounding(
-    *, requested_bytes: int, bytes_before: int
-) -> None:
+def check_cuda_pinned_host_rounding(*, requested_bytes: int, bytes_before: int) -> None:
     """Raise if pinned allocations since ``bytes_before`` were rounded up.
 
-    ``bytes_before`` is ``_cuda_pinned_host_bytes()`` before the allocations. By
+    ``bytes_before`` is ``cuda_pinned_host_bytes()`` before the allocations. By
     default the CUDA host allocator rounds each allocation up to a power of two.
     """
-    reserved_bytes = _cuda_pinned_host_bytes() - bytes_before
+    reserved_bytes = cuda_pinned_host_bytes() - bytes_before
     if reserved_bytes > requested_bytes + _PINNED_ROUNDING_SLACK_BYTES:
         raise ValueError(
             "Pinned host memory was rounded up: requested "
@@ -191,7 +189,7 @@ def init_cpu_offloaded_moments(
     )
     target_bytes = fraction * total_bytes
     offloaded_bytes = 0
-    bytes_before = _cuda_pinned_host_bytes()
+    bytes_before = cuda_pinned_host_bytes()
     cpu_moments: dict[Tensor, dict[str, Tensor]] = {}
     for name, param in params:
         if offloaded_bytes >= target_bytes:
@@ -221,7 +219,7 @@ def init_cpu_offloaded_moments(
             offloaded_bytes += host.nbytes
             state[key] = as_dtensor_like(param, moment)
             cpu_moments[param][key] = _as_cpu_like(state[key], host)
-    _check_cuda_pinned_host_rounding(
+    check_cuda_pinned_host_rounding(
         requested_bytes=offloaded_bytes, bytes_before=bytes_before
     )
     _register_cpu_moment_hooks(optimizer, cpu_moments)

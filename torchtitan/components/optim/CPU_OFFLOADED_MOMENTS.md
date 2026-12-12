@@ -1,4 +1,26 @@
-## CPU-Offloaded Adam Moments
+## CPU-Offloaded Optimizer Moments
+
+Adam, AdamW and DistMuon share `moment_cpu_offload_fraction` in [0, 1],
+defaulting to `0.0` (disabled); `1.0` offloads all local moments. Selection
+follows optimizer order by local moment bytes, rounded up to whole parameters.
+
+### DistMuon
+
+Set `DistMuon.Config(..., moment_cpu_offload_fraction=0.5)` to offload
+approximately half the local momentum bytes to pinned CPU memory. Parameters,
+gradients and computation remain on the accelerator. Two device buffers
+overlap momentum transfers with computation.
+
+Requires contiguous accelerator shards and eager optimizer execution;
+FSDP parameter CPU offload is incompatible. The CUDA allocator check and NUMA
+guidance below also apply.
+
+Device staging was chosen because direct host-memory access took about twice
+as long for the Muon optimizer on the tested H800 and Ascend 910B3 workloads.
+See the
+[FlexShard pipeline](../../distributed/flex_shard/README.md#momentum-cpu-offload).
+
+### Adam and AdamW
 
 Set an Adam/AdamW config's `moment_cpu_offload_fraction` to keep that share of the local `exp_avg` and `exp_avg_sq` bytes in pinned CPU memory instead of accelerator memory. `0.0` (the default) keeps all moments on the device. `1.0` offloads all of them. The unchanged fused Adam kernel reads and writes the offloaded moments in place over the CPU-GPU link. There are no copies, side streams, or extra kernels, and the step stays CUDA-graph capturable.
 

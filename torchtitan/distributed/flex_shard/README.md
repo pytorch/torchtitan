@@ -102,6 +102,24 @@ provide the first TorchTitan integration. Their shared optimizer configuration:
 The same construction can be used by Kimi-family, Kimi-VL, and Moonlight
 recipes.
 
+## Momentum CPU offload
+
+Pass `moment_cpu_offload_fraction=0.5` to FlexShard `DistMuon` to store
+approximately half the local momentum bytes in pinned CPU memory. Parameters
+are selected in optimizer order; `0.0` (default) keeps all momentum on the
+accelerator and `1.0` offloads all. TorchTitan recipes use the same setting:
+`DistMuon.Config(..., moment_cpu_offload_fraction=0.5)`; see
+[CPU-offloaded moments](../../components/optim/CPU_OFFLOADED_MOMENTS.md) for
+configuration, allocator and NUMA requirements.
+
+Two device buffers overlap momentum H2D/D2H with the existing optimizer work:
+
+```text
+CPU momentum -> H2D -> GPU momentum update -> D2H -> CPU momentum
+                             |
+                             +-> GPU redistribution -> NS -> parameter update
+```
+
 ## Triton local optimizer updates
 
 Enable Triton local momentum preparation, Newton-Schulz normalization, and
