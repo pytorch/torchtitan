@@ -85,8 +85,8 @@ class FSDPReduceGradExtraction:
         compute_module (fx.GraphModule): Input graph with reduce-grad
             epilogues removed from parameter-gradient outputs.
         reduce_grad_module (fx.GraphModule | None): Graph that performs
-            reduce-scatter/all-reduce epilogues for parameter gradients, or
-            ``None`` when no reduce-grad collective exists.
+            reduce-grad epilogues for parameter gradients, or ``None`` when
+            no epilogue is extracted.
         compute_output_names (tuple[str, ...]): ``compute_module`` output
             names.
         reduce_grad_input_names (tuple[str, ...]): ``reduce_grad_module``
@@ -416,9 +416,10 @@ def extract_fsdp_reduce_grad_graph(
     Parameter-gradient outputs begin at ``param_grad_output_start``, permitting
     both backward-only graphs and joint graphs with leading outputs such as
     loss. Parameter-gradient slots that do not end in a
-    reduce-scatter/all-reduce chain, including ``None`` slots for unused or
-    non-differentiable params, are kept in place to preserve the
-    one-output-per-param-grad calling convention.
+    reduce-scatter/all-reduce chain or an annotated communication-free
+    transport are kept in place, including ``None`` slots for unused or
+    non-differentiable params. This preserves the one-output-per-param-grad
+    calling convention.
 
     NOTE: The pre-reduce dtype cast remains in ``compute``. This matches
     eager FSDP accumulation with gradient sync disabled, where local grads are

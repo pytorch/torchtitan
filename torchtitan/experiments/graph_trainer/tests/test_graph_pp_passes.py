@@ -2969,6 +2969,32 @@ class GraphPPFSDPCollectiveSplitTest(unittest.TestCase):
         self.assertIs(split.compute_module, gm)
         self.assertIsNone(split.reduce_grad_module)
 
+        # Provenance alone does not make split/view math a gradient transport.
+        for node in gm.graph.nodes:
+            if node.op == "call_function":
+                node.meta["custom"] = {FSDP_PARAM_FQNS_META: ("linear.weight",)}
+                node.meta["autograd_backward"] = True
+        self.assertIsNone(find_fsdp_reduce_grad_input(output))
+
+    def test_annotated_finishing_cast_is_singleton_reduce_epilogue(self) -> None:
+        graph = fx.Graph()
+        grad = graph.placeholder("grad")
+        cast = graph.call_function(
+            torch.ops.aten._to_copy.default, (grad,), {"dtype": torch.bfloat16}
+        )
+        cast.meta["autograd_backward"] = True
+        cast.meta["custom"] = {FSDP_PARAM_FQNS_META: ("weight",)}
+        detach = graph.call_function(torch.ops.aten.detach.default, (cast,))
+        alias = graph.call_function(torch.ops.aten.alias.default, (detach,))
+        for output in (cast, detach, alias):
+            self.assertIs(find_fsdp_reduce_grad_input(output), grad)
+        # A dtype conversion outside SimpleFSDP's backward is not an epilogue.
+        cast.meta["autograd_backward"] = False
+        self.assertIsNone(find_fsdp_reduce_grad_input(cast))
+        cast.meta["autograd_backward"] = True
+        cast.meta["custom"] = {}
+        self.assertIsNone(find_fsdp_reduce_grad_input(cast))
+
     def test_backward_split_no_fsdp_is_noop_and_validates_grad_count(self) -> None:
         gm = _make_backward_graph_without_fsdp()
         split = extract_fsdp_reduce_grad_graph(gm, num_param_grads=1)

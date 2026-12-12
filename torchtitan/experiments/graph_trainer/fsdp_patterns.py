@@ -454,8 +454,21 @@ def find_fsdp_reduce_grad_input(param_grad_output: Any) -> fx.Node | None:
     #   reduced_grad = reduce_scatter_tensor(packed_grad, ...)
     #
     # reduce_grad_input is packed_grad.
-    # None means the scan found no reduce-gradient collective.
+    # A singleton mesh has no collective, but SimpleFSDP still owns the final
+    # master-dtype cast. Defer that cast so accumulation uses the reduce dtype.
     if reduce_grad_input is None:
+        cast = param_grad_output
+        while cast.target in (
+            torch.ops.aten.alias.default,
+            torch.ops.aten.detach.default,
+        ):
+            cast = cast.all_input_nodes[0]
+        if (
+            cast.target is torch.ops.aten._to_copy.default
+            and cast.meta.get("autograd_backward", False)
+            and fsdp_param_fqns(cast)
+        ):
+            return cast.all_input_nodes[0]
         return None
     # For an annotated layout, look back to cast_grad:
     #

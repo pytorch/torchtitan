@@ -70,7 +70,6 @@ def _warn_if_spmd_gradient_accumulation_config_ignored(
     *,
     num_microbatches: int,
     pp_enabled: bool,
-    fsdp_enabled: bool,
 ) -> None:
     """Warn when ``compile.spmd_gradient_accumulation`` settings do not apply."""
     default_config = SPMDGradientAccumulationConfig()
@@ -94,18 +93,6 @@ def _warn_if_spmd_gradient_accumulation_config_ignored(
                 "settings: PP places FSDP collectives in schedule actions"
             )
         return
-    if not fsdp_enabled and (
-        gradient_accumulation_config.fsdp_param_unshard_mode
-        != default_config.fsdp_param_unshard_mode
-        or gradient_accumulation_config.fsdp_grad_reduce_mode
-        != default_config.fsdp_grad_reduce_mode
-    ):
-        logger.warning(
-            "Ignoring compile.spmd_gradient_accumulation.fsdp_param_unshard_mode=%r "
-            "and fsdp_grad_reduce_mode=%r: FSDP is disabled",
-            gradient_accumulation_config.fsdp_param_unshard_mode,
-            gradient_accumulation_config.fsdp_grad_reduce_mode,
-        )
 
 
 def _resolve_fsdp_placements(
@@ -113,20 +100,20 @@ def _resolve_fsdp_placements(
     *,
     num_microbatches: int,
     pp_enabled: bool,
-    fsdp_enabled: bool,
-) -> tuple[UnshardPlacement | None, ReduceGradPlacement | None]:
+) -> tuple[UnshardPlacement, ReduceGradPlacement]:
     """Resolve where each FSDP boundary runs.
 
-    ``gradient_accumulation_config`` only applies to SPMD with gradient
-    accumulation. SPMD without gradient accumulation keeps both boundaries in
-    the joint graph, and PP extracts both into the schedule.
+    GraphTrainerModel.parallelize applies SimpleFSDP
+    even on a singleton mesh, which still owns the finishing casts, so every run
+    has both boundaries. ``gradient_accumulation_config`` only applies to SPMD
+    with gradient accumulation. SPMD without gradient accumulation keeps both
+    boundaries in the joint graph, and PP extracts both into the schedule.
     """
+    # SimpleFSDP still converts parameters and gradients on a one-rank mesh.
+    # Place those operations at the FSDP boundaries even when no communication
+    # runs, so gradient accumulation happens before the final cast.
     if pp_enabled:
-        # For FSDP1 fsdp_enabled=False, but we do extraction of common params preparation,
-        # (cast, quantization) into unshard stage to do it only once.
-        return "schedule", "schedule" if fsdp_enabled else None
-    if not fsdp_enabled:
-        return None, None
+        return "schedule", "schedule"
     if num_microbatches == 1:
         return "every_microbatch", "every_microbatch"
 
@@ -146,8 +133,7 @@ def _resolve_fuse_wgrad_accumulation(
     compile_config: GraphTrainerCompileConfig,
     *,
     num_microbatches: int,
-    fsdp_enabled: bool,
-    reduce_grad: ReduceGradPlacement | None,
+    reduce_grad: ReduceGradPlacement,
 ) -> bool:
     """Resolve whether WGrad producers accumulate into gradient buffers.
 
@@ -172,16 +158,15 @@ def _resolve_fuse_wgrad_accumulation(
             raise ValueError(
                 "WGrad accumulation fusion is enabled but its pass is disabled"
             )
-        if fsdp_enabled and not reduce_grad_after_accumulation:
+        if not reduce_grad_after_accumulation:
             raise ValueError(
                 "WGrad accumulation fusion with FSDP requires "
                 "compile.spmd_gradient_accumulation.fsdp_grad_reduce_mode="
                 "'last_microbatch' or PP schedule-owned gradient reduction"
             )
 
-    can_fuse_wgrad = not fsdp_enabled or reduce_grad_after_accumulation
     return (
-        can_fuse_wgrad
+        reduce_grad_after_accumulation
         and compile_config.enable_passes
         and "fuse_wgrad_accumulation_pass" not in compile_config.disable_passes
         and (
@@ -250,7 +235,6 @@ def resolve_graph_execution_plan(
     num_microbatches: int,
     parallelism: ParallelismConfig,
     pp_enabled: bool,
-    fsdp_enabled: bool,
 ) -> GraphExecutionPlan:
     """Resolve and validate every GraphRuntime placement decision once.
 
@@ -260,7 +244,6 @@ def resolve_graph_execution_plan(
             pipeline microbatches for PP.
         parallelism: Parallelism configuration.
         pp_enabled: Whether pipeline parallelism is enabled.
-        fsdp_enabled: Whether FSDP is enabled.
     """
     if pp_enabled:
         _validate_graph_pp_config(
@@ -272,18 +255,15 @@ def resolve_graph_execution_plan(
         compile_config.spmd_gradient_accumulation,
         num_microbatches=num_microbatches,
         pp_enabled=pp_enabled,
-        fsdp_enabled=fsdp_enabled,
     )
     unshard, reduce_grad = _resolve_fsdp_placements(
         compile_config.spmd_gradient_accumulation,
         num_microbatches=num_microbatches,
         pp_enabled=pp_enabled,
-        fsdp_enabled=fsdp_enabled,
     )
     fuse_wgrad_accumulation = _resolve_fuse_wgrad_accumulation(
         compile_config,
         num_microbatches=num_microbatches,
-        fsdp_enabled=fsdp_enabled,
         reduce_grad=reduce_grad,
     )
     plan = GraphExecutionPlan(
@@ -733,7 +713,6 @@ def make_graph_runtime(
         num_microbatches=num_microbatches,
         parallelism=config.parallelism,
         pp_enabled=pp_enabled,
-        fsdp_enabled=parallelism_context.fsdp_enabled,
     )
 
     if pp_enabled:
