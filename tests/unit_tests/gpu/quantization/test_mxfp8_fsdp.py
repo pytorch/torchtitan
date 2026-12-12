@@ -33,6 +33,7 @@ from torchtitan.quantization._fsdp_tensor import _UnshardedFSDPTensor  # noqa: E
 from torchtitan.quantization.mxfp8.linear import MXFP8Linear  # noqa: E402
 from torchtitan.quantization.mxfp8.tensor import (  # noqa: E402
     _LinearShardedTensorWithMXFP8Compute,
+    precompute_mxfp8_shards_for_fsdp,
 )
 
 
@@ -637,3 +638,89 @@ def test_simple_fsdp_disable_active_parametrization():
         nprocs=2,
         join=True,
     )
+
+
+def _run_fsdp_mxfp8_all_gather(rank: int, world: int, port: int, raf: bool) -> None:
+    """Verify MXFP8-resident FSDP2 all-gather matches BF16 all-gather bit-for-bit."""
+    os.environ["MASTER_ADDR"] = "localhost"
+    os.environ["MASTER_PORT"] = str(port)
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", rank=rank, world_size=world)
+    try:
+        mesh = init_device_mesh("cuda", (world,), mesh_dim_names=("dp_shard",))
+        pol = MixedPrecisionPolicy(
+            param_dtype=torch.bfloat16, reduce_dtype=torch.float32
+        )
+
+        def _build(enable_ag: bool) -> MXFP8Linear:
+            torch.manual_seed(7)
+            cfg = MXFP8Linear.Config(
+                in_features=256,
+                out_features=256,
+                bias=False,
+                enable_fsdp_mxfp8_all_gather=enable_ag,
+            )
+            mod = cfg.build().cuda().bfloat16()
+            fully_shard(mod, mesh=mesh, mp_policy=pol, reshard_after_forward=raf)
+            return mod
+
+        baseline, mxfp8_ag = _build(False), _build(True)
+        opt_base = torch.optim.AdamW(baseline.parameters(), lr=1e-2)
+        opt_ag = torch.optim.AdamW(mxfp8_ag.parameters(), lr=1e-2)
+        opt_ag.register_step_post_hook(
+            lambda *_: precompute_mxfp8_shards_for_fsdp(mxfp8_ag)
+        )
+        assert precompute_mxfp8_shards_for_fsdp(mxfp8_ag) == 1
+        assert precompute_mxfp8_shards_for_fsdp(baseline) == 0
+
+        orig_q, q_calls = mxfp8_tensor._quantize_mxfp8_weight, 0
+
+        def counted_q(w: torch.Tensor):
+            nonlocal q_calls
+            q_calls += 1
+            return orig_q(w)
+
+        for step in range(3):
+            torch.manual_seed(100 + step + rank * 17)
+            x_base = torch.randn(64, 256, device="cuda", dtype=torch.bfloat16)
+            x_base.requires_grad_(True)
+            x_ag = x_base.detach().clone().requires_grad_(True)
+
+            y_base = baseline(x_base)
+            y_base.sum().backward()
+            opt_base.step()
+            opt_base.zero_grad()
+
+            q_calls = 0
+            mxfp8_tensor._quantize_mxfp8_weight = counted_q
+            try:
+                y_ag = mxfp8_ag(x_ag)
+                y_ag.sum().backward()
+                assert q_calls == 0, q_calls
+                opt_ag.step()
+                assert q_calls == 1, q_calls
+                opt_ag.zero_grad()
+            finally:
+                mxfp8_tensor._quantize_mxfp8_weight = orig_q
+
+            assert torch.equal(y_ag, y_base)
+            assert x_ag.grad is not None and x_base.grad is not None
+            assert torch.equal(x_ag.grad, x_base.grad)
+            w_ag = mxfp8_ag.weight.to_local()._tensor
+            assert torch.equal(w_ag, baseline.weight.to_local()._tensor)
+
+            wp = _get_weight_param(mxfp8_ag)
+            outs = wp.all_gather_outputs
+            dtypes = [t.dtype for t in outs]
+            assert dtypes == [torch.float8_e4m3fn, torch.float8_e8m0fnu]
+            assert sum(t.numel() * t.element_size() for t in outs) == 256 * 256 + 8 * 8
+            managed = (*outs, *wp._unsharded_inner_tensors)
+            assert all(t.untyped_storage().size() == 0 for t in managed)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("raf", [True, False], ids=["raf-true", "raf-false"])
+def test_mxfp8_fsdp_all_gather(raf):
+    args = (2, get_free_port(), raf)
+    mp.spawn(_run_fsdp_mxfp8_all_gather, args=args, nprocs=2, join=True)

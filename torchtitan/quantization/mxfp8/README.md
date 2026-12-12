@@ -58,9 +58,13 @@ orientations.
 #### FSDP-Managed Dense Weights
 
 The FSDP post-all-gather hook quantizes each unsharded BF16 weight and returns
-independent MXFP8 qdata and scale tensors for FSDP to manage. There is no
-separate module-level or autograd-level weight cache. The unsharded tensor
-therefore follows the normal FSDP lifecycle:
+independent MXFP8 qdata and scale tensors for FSDP to manage. Opting into
+`enable_fsdp_mxfp8_all_gather=True` quantizes 32-aligned local shards before
+all-gather (`float8_e4m3fn` qdata + compact 32x32 `float8_e8m0fnu` scales,
+-49.95% wire bytes vs BF16, bit-exact), and `precompute_mxfp8_shards_for_fsdp`
+pre-quantizes shards after `optimizer.step()`. There is no separate
+module-level or autograd-level weight cache. The unsharded tensor therefore
+follows the normal FSDP lifecycle:
 
 | `reshard_after_forward` | Behavior |
 | --- | --- |
@@ -321,7 +325,8 @@ For distributed training, MXFP8 is compatible with:
 - FSDP2/TP/EP/PP
 - Full activation checkpointing
 
-All distributed communication for MXFP8 training is currently done in high precision.
+FSDP2 dense weight all-gather defaults to high precision (BF16) and supports
+opt-in MXFP8-resident all-gather via `enable_fsdp_mxfp8_all_gather=True`.
 
 ### Known Limitations
 - Currently in prototype stage - no BC guarantees.

@@ -385,6 +385,10 @@ class MXFP8Linear(Linear):
         backward. ``"mxfp8"`` produces the columnwise operands during
         forward and saves its qdata and scales for backward.
         """
+        enable_fsdp_mxfp8_all_gather: bool = False
+        """Quantize 32-aligned dim-0 weight shards to 32x32 MXFP8 before FSDP2
+        all-gather (-49.95% wire bytes vs BF16); incompatible shards fall back to BF16.
+        """
 
         def __post_init__(self) -> None:
             if (
@@ -409,12 +413,16 @@ class MXFP8Linear(Linear):
         self.input_activation_format_for_backward = (
             config.input_activation_format_for_backward
         )
+        self.enable_fsdp_mxfp8_all_gather = config.enable_fsdp_mxfp8_all_gather
         # Install the unsharded-tensor wrapper up front so no caller has to
         # remember to do it. The wrapper is inert until a data parallel
         # implementation drives its unshard lifecycle: until then it just holds
         # the BF16 weight, and forward rejects it.
         self.weight = nn.Parameter(
-            _LinearShardedTensorWithMXFP8Compute(self.weight.data),
+            _LinearShardedTensorWithMXFP8Compute(
+                self.weight.data,
+                enable_fsdp_mxfp8_all_gather=config.enable_fsdp_mxfp8_all_gather,
+            ),
             requires_grad=self.weight.requires_grad,
         )
 
@@ -426,7 +434,10 @@ class MXFP8Linear(Linear):
             return
         distributed_weight = self.weight
         wrapped_weight = nn.Parameter(
-            _LinearShardedTensorWithMXFP8Compute(distributed_weight.data),
+            _LinearShardedTensorWithMXFP8Compute(
+                distributed_weight.data,
+                enable_fsdp_mxfp8_all_gather=self.enable_fsdp_mxfp8_all_gather,
+            ),
             requires_grad=distributed_weight.requires_grad,
         )
         spmd.assert_type_like(wrapped_weight, distributed_weight)
