@@ -15,6 +15,10 @@ import torch.fx as fx
 
 from torchtitan.experiments.graph_trainer.debug_utils import tlparse_log_graph_pass
 from torchtitan.experiments.graph_trainer.graph_pp.utils import graph_outputs
+from torchtitan.experiments.graph_trainer.mutation_utils import (
+    base_tensor_for_mutation_target,
+    mutation_deps,
+)
 
 _GRAD_ACCUMULATOR_INPUT_META = "grad_accumulator_input"
 
@@ -324,8 +328,11 @@ def insert_graph_gradient_accumulation_before_reduction(
     1. Match parameter-gradient outputs to accumulators by node name.
     2. Select the graph nodes named by ``reduce_grad_input_names``.
     3. Insert one graph input for each distinct gradient accumulator.
-    4. Insert an in-place addition after each selected gradient node.
-    5. Redirect each gradient node's users to the in-place addition.
+    4. Insert an in-place addition after each selected gradient node, or after
+       the last in-place write into the buffer that node views.
+    5. Redirect the gradient's later users, other than those writers, to the
+       in-place addition. Raise if another user reads it before the writers
+       finish.
     6. Return distinct accumulators in graph-input order.
 
     Example::
@@ -375,6 +382,8 @@ def insert_graph_gradient_accumulation_before_reduction(
     )
     graph_input_accumulators: list[Any] = []
     seen_accumulators: set[tuple[str, int]] = set()
+    writers = mutation_deps(gm.graph)
+    positions = {node: index for index, node in enumerate(gm.graph.nodes)}
     for grad, accumulator, accumulator_value in zip(
         grad_inputs,
         accumulator_nodes,
@@ -391,8 +400,21 @@ def insert_graph_gradient_accumulation_before_reduction(
         if accumulator_key not in seen_accumulators:
             seen_accumulators.add(accumulator_key)
             graph_input_accumulators.append(accumulator_value)
-        old_users = list(grad.users)
-        with gm.graph.inserting_after(grad):
+        # The gradient may be a view created before its buffer is filled.
+        # Accumulate after the writers, and redirect only later users so the
+        # writers continue to fill the original gradient buffer.
+        grad_writers = writers.get(base_tensor_for_mutation_target(grad), ())
+        anchor = max((grad, *grad_writers), key=positions.__getitem__)
+        old_users = []
+        for user in grad.users:
+            if positions[user] > positions[anchor]:
+                old_users.append(user)
+            elif user not in grad_writers:
+                raise ValueError(
+                    f"Gradient {grad.name} is read by {user.name} before its "
+                    "buffer writers finish; it cannot be accumulated before that read"
+                )
+        with gm.graph.inserting_after(anchor):
             sink = gm.graph.call_function(
                 torch.ops.aten.add_.Tensor,
                 args=(accumulator, grad),
