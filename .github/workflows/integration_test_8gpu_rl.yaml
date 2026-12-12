@@ -99,3 +99,9 @@ jobs:
         python -m tests.integration_tests.run_tests \
           "$RUNNER_TEMP/artifacts-to-be-uploaded/integration" --ngpu 8 \
           --test_suite rl --hf_assets_path "$MODEL_PATH"
+
+        # TODO: this is a unit test. It runs here because it starts two TP2 x DP2 generators
+        # (eight GPUs), and the RL GPU unit job (unit_test_gpu_rl.yaml) has four. Move it back
+        # if that job gets eight GPUs.
+        python -m pytest -q \
+          'tests/rl/unit_tests/gpu/test_kv_offload.py::test_cpu_kv_and_weight_version_isolation[cpu-tp2-dp2-ep4]'

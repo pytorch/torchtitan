@@ -69,6 +69,7 @@ jobs:
   set-matrix-multi-gpu:
     uses: ./.github/workflows/set-matrix.yaml
     with:
+      runner-cuda: mt-l-x86aavx2-45-167-a10g-4
       gpu-arch: cuda
 
   multi-gpu-unit-tests:
@@ -88,7 +89,7 @@ jobs:
       timeout: 30
       hf-cache: false
       script: |
-        set -eux
+        set -euxo pipefail
 
         CONDA_ENV=$(conda env list --json | jq -r ".envs | .[-1]")
         conda activate "${CONDA_ENV}"
@@ -108,4 +109,7 @@ jobs:
 
         # hf-cache is off: a test that reaches the Hugging Face hub fails instead of downloading.
         export HF_HUB_OFFLINE=1
-        pytest tests/unit_tests/gpu -m multi_gpu --strict-markers --durations=20 -vv
+        pytest tests/unit_tests/gpu -m multi_gpu --strict-markers --durations=20 -vv | tee /tmp/pytest.log
+
+        # Fail if a test skipped for lack of GPUs: no other CI job runs it.
+        bash .github/scripts/check_gpu_count_skips.sh /tmp/pytest.log

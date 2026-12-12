@@ -63,6 +63,7 @@ jobs:
     if: github.repository_owner == 'pytorch' || github.event_name != 'schedule'
     uses: ./.github/workflows/set-matrix.yaml
     with:
+      runner-cuda: mt-l-x86aavx2-45-167-a10g-4
       gpu-arch: cuda
 
   rl-multi-gpu-unit-tests:
@@ -117,7 +118,7 @@ jobs:
         TORCHTITAN_QWEN3_5_0_8B_HF_PATH=$(python -c "from huggingface_hub import snapshot_download; print(snapshot_download('Qwen/Qwen3.5-0.8B'))") \
           pytest tests/rl/unit_tests/gpu/test_cp_images.py -v
 
-        # KV offload tests spawn their own generator processes (eight GPUs total).
+        # This KV offload test starts two TP2 generators (four GPUs). The 8-GPU case runs in
+        # integration_test_8gpu_rl.yaml.
         python -m pytest -q \
-          'tests/rl/unit_tests/gpu/test_kv_offload.py::test_cpu_kv_and_weight_version_isolation[cpu-tp2-dp2-ep4]' \
           'tests/rl/unit_tests/gpu/test_kv_offload.py::test_cpu_kv_and_weight_version_isolation[cpu-hybrid-tail-tp2]'
