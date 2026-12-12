@@ -410,9 +410,8 @@ class Controller(Configurable):
         )
         """Moves the model state dict from the trainer into the generators with
         one-sided ``torch.distributed._transport`` reads, or None to move it through
-        TorchStore. Requires ``generator.model_state_dict_load_mode="cpu_prefetch"``;
-        ``gpu_fetch`` needs None. TODO: drop None (and TorchStore) once this covers
-        ``gpu_fetch``. See ``torchtitan/rl/transport/MODEL_STATE_DICT_TRANSPORT.md``."""
+        TorchStore. TODO: drop None (and TorchStore) once this has rolled out. See
+        ``torchtitan/rl/transport/MODEL_STATE_DICT_TRANSPORT.md``."""
 
         # TODO: rename it to metrics_processor
         metrics: m.MetricsProcessor.Config = field(
@@ -479,18 +478,6 @@ class Controller(Configurable):
                     f"async_loop.num_samples_per_prompt ({group_size}) is larger than "
                     f"rollouter.rollouts_per_worker ({rollouts_per_worker}). Please raise "
                     "rollouter.rollouts_per_worker or lower async_loop.num_samples_per_prompt."
-                )
-            # TODO: support "gpu_fetch" by reading into generator GPU memory
-            # (https://github.com/pytorch/torchtitan/issues/6070).
-            if (
-                self.model_state_dict_transport is not None
-                and self.generator.model_state_dict_load_mode != "cpu_prefetch"
-            ):
-                raise ValueError(
-                    "model_state_dict_transport requires "
-                    'generator.model_state_dict_load_mode="cpu_prefetch"; set '
-                    "model_state_dict_transport=None to use TorchStore with "
-                    f'"{self.generator.model_state_dict_load_mode}"'
                 )
             if (
                 self.trainer.dist_moe_runtime is not None
