@@ -70,6 +70,10 @@ class _TrainerActorEndpoints:
         await super().receive_dp_replica_batch_plan(batch_plan)
 
     @concurrent_endpoint
+    async def start_reading_training_samples(self) -> None:
+        await super().start_reading_training_samples()
+
+    @concurrent_endpoint
     async def forward_backward(
         self,
         *,

@@ -68,6 +68,8 @@ _trainer_loop
 |   the rollout workers that keep them, packs, broadcasts to its replica                                   |
 | -> optim -> push/pull weights -> release_active_groups(n, "trained")                                     |
 |    + rollouter.release_groups(plan.trainable_group_ids): each worker drops what it still keeps of them   |
+| read-ahead: if plan N+1 is queued when step N starts, its batch plans go out during forward_backward N,  |
+|   and start_reading_training_samples on each leader begins its sample reads during optim N               |
 +----------------------------------------------------------------------------------------------------------+
 
 Backpressure (each loop: what it consumes/produces, and what gates each side):
@@ -90,9 +92,11 @@ _training_batch_planner_loop
     unblocked by: _rollout_loop[N] group_buffer.finalize_work()
   produces: TrainingBatchPlan (training_batch_queue.put)
     waits for:    a free training_batch_queue slot (maxsize=1)
-    unblocked by: _trainer_loop training_batch_queue.get()
+    unblocked by: _trainer_loop training_batch_queue.get(), or its get_nowait() of the next plan
+                  before forward/backward (read-ahead), so up to one plan more than maxsize is
+                  held: the queue's and the one being read ahead
 _trainer_loop
-  consumes: a TrainingBatchPlan (training_batch_queue.get)
+  consumes: a TrainingBatchPlan (training_batch_queue.get, or get_nowait for read-ahead)
     waits for:    a TrainingBatchPlan in the queue
     unblocked by: _training_batch_planner_loop training_batch_queue.put()
 """
@@ -158,6 +162,17 @@ from torchtitan.tools.garbage_collector import GarbageCollector
 from torchtitan.tools.utils import flash_attention_accepts_num_splits
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class _ReadAhead:
+    """The next step's plan, taken from the queue before this step's forward/backward: its DP
+    replica batch plans are with the leaders, which started reading its training samples
+    (`Controller._read_ahead`).
+    """
+
+    plan: TrainingBatchPlan | None
+    """None when the training batch planner closed: the next step stops on it."""
 
 
 @dataclass(kw_only=True, slots=True)
@@ -1407,7 +1422,8 @@ class Controller(Configurable):
             unblocked by: _rollout_loop[N] group_buffer.finalize_work()
         produces: TrainingBatchPlan (training_batch_queue.put)
             waits for:    a free training_batch_queue slot (maxsize=1)
-            unblocked by: _trainer_loop training_batch_queue.get()
+            unblocked by: _trainer_loop training_batch_queue.get(), or its get_nowait() of the
+                          next plan before forward/backward (read-ahead)
         """
         while True:
             training_sample_group = await self._group_buffer.take_finalized()
@@ -1448,6 +1464,11 @@ class Controller(Configurable):
 
         The pull of policy N overlaps forward/backward N+1; the push before it does not:
 
+            Controller: if plan N+1 is already queued, take it
+            Trainer:    forward/backward N
+                          (Controller, meanwhile: send plan N+1's DP replica batch plans)
+            Controller: if it took plan N+1, start the leaders' sample reads
+                          |-> Trainer leaders: read plan N+1's training samples
             Trainer:    optimizer N -> policy N
             Controller: await pull N-1     (push N must not overwrite pushed weights mid-pull)
             Controller: await push N       (forward/backward N+1 would hold back its reply; see the await)
@@ -1465,12 +1486,15 @@ class Controller(Configurable):
         its next wait for a plan instead of waiting forever. If that plan is already queued, the
         error is raised where this loop awaits the pull instead.
 
-        consumes: a TrainingBatchPlan (training_batch_queue.get)
+        consumes: a TrainingBatchPlan (training_batch_queue.get, or get_nowait for read-ahead)
             waits for:    a TrainingBatchPlan in the queue
             unblocked by: _training_batch_planner_loop training_batch_queue.put()
         """
         # The previous step's pull, returning its wall time; None before the first.
         pull_task: asyncio.Task[float] | None = None
+        # The plan the previous step took from the queue before its forward/backward, with its
+        # DP replica batch plans sent and its sample reads started (`_read_ahead`).
+        read_ahead: _ReadAhead | None = None
         for step in range(self.start_step + 1, num_training_steps + 1):
             sl.set_step(step)  # propagate the step counter to the actors
             with sl.log_trace_span("sync_log_step"):
@@ -1490,7 +1514,14 @@ class Controller(Configurable):
                     sl.log_trace_span("wait_for_training_batch"),
                     step_timer.record("timing/step/wait_for_training_batch"),
                 ):
-                    plan = await training_batch_queue.get()
+                    if read_ahead is None:
+                        plan = await training_batch_queue.get()
+                    else:
+                        plan = read_ahead.plan
+                # This step's batch plans went out and its sample reads started during the
+                # previous step.
+                read_ahead_started = read_ahead is not None
+                read_ahead = None
 
                 # A failed pull put its error here (`_pull_model_state_dict_and_release_groups`).
                 if isinstance(plan, Exception):
@@ -1515,43 +1546,68 @@ class Controller(Configurable):
                 # TODO(async): can't stream microbatches (interleave pack->train) -- the loss is normalized by
                 #   global counts over ALL microbatches, needed before any fwd/bwd. To
                 #   support streaming, accumulate raw loss/token counts across microbatches and scale before optimizer.
-                # TODO: the leaders read only once forward_backward starts, and only lazy
-                #   groups overlap a group's pack and broadcast with the previous group's
-                #   forward/backward (`MicrobatchGroups`), so the batch plan send and the reads
-                #   wait in this step. Sending the batch plans during the previous step would hide
-                #   the leaders' sample reads.
+                # Unless the previous step sent this step's batch plans and started the leaders'
+                #   sample reads (`_read_ahead`: off-policy runs whose plan was queued in time),
+                #   the batch plans go now and the leaders read before forward/backward; each
+                #   group is then packed and broadcast as the engine takes it (`MicrobatchGroups`).
                 with (
                     sl.log_trace_span("send_dp_replica_batch_plans"),
                     step_timer.record("timing/step/send_dp_replica_batch_plans"),
                 ):
-                    await self._send_dp_replica_batch_plans(plan)
-                with (
-                    sl.log_trace_span("forward_backward"),
-                    step_timer.record("timing/step/forward_backward"),
-                ):
-                    fwd_bwd_results = await asyncio.gather(
-                        *(
-                            trainer_at_dp_rank.forward_backward.call(
-                                num_microbatch_groups=len(plan.microbatch_groups),
-                                global_loss_token_counts=plan.global_loss_token_counts,
-                                global_routing_token_counts=(
-                                    plan.global_routing_token_counts
-                                ),
+                    if not read_ahead_started:
+                        await self._send_dp_replica_batch_plans(plan)
+                # If the training batch planner already queued the next plan (trainer-bound
+                # off-policy runs usually have it by now; on-policy, its groups wait for this
+                # step's pull), take it and send its batch plans while forward/backward runs.
+                next_batch_plans_send = (
+                    self._start_sending_next_batch_plans(training_batch_queue)
+                    if step < num_training_steps
+                    else None
+                )
+                try:
+                    with (
+                        sl.log_trace_span("forward_backward"),
+                        step_timer.record("timing/step/forward_backward"),
+                    ):
+                        fwd_bwd_results = await asyncio.gather(
+                            *(
+                                trainer_at_dp_rank.forward_backward.call(
+                                    num_microbatch_groups=len(plan.microbatch_groups),
+                                    global_loss_token_counts=plan.global_loss_token_counts,
+                                    global_routing_token_counts=(
+                                        plan.global_routing_token_counts
+                                    ),
+                                )
+                                for trainer_at_dp_rank in self.trainer.by_dp_rank
                             )
-                            for trainer_at_dp_rank in self.trainer.by_dp_rank
                         )
-                    )
-                    # Under PP, only trainer ranks holding the last stage
-                    # compute the loss; the others return None.
-                    fwd_bwd_metrics = next(
-                        rank_metrics
-                        for rank_metrics in fwd_bwd_results[0].values()
-                        if rank_metrics is not None
-                    )
+                        # Under PP, only trainer ranks holding the last stage
+                        # compute the loss; the others return None.
+                        fwd_bwd_metrics = next(
+                            rank_metrics
+                            for rank_metrics in fwd_bwd_results[0].values()
+                            if rank_metrics is not None
+                        )
 
-                    if not math.isfinite(fwd_bwd_metrics["loss/mean"]):
-                        logger.error("Loss is NaN/Inf; training diverged")
-                        break
+                        if not math.isfinite(fwd_bwd_metrics["loss/mean"]):
+                            logger.error("Loss is NaN/Inf; training diverged")
+                            break
+
+                    # If it took the next plan, start the leaders' sample reads now, so they
+                    # overlap this step's optimizer step, pull wait and push. The timer is what
+                    # stays exposed: the rest of the batch plan send, and the
+                    # start_reading_training_samples calls.
+                    with (
+                        sl.log_trace_span("read_ahead"),
+                        step_timer.record("timing/step/read_ahead"),
+                    ):
+                        if next_batch_plans_send is not None:
+                            read_ahead = await self._read_ahead(next_batch_plans_send)
+                finally:
+                    # Every way out before the read-ahead finishes (an error, the NaN break)
+                    # stops the next step's send, so it does not outlive the loop.
+                    if next_batch_plans_send is not None:
+                        next_batch_plans_send.cancel()
 
                 with (
                     sl.log_trace_span("optim_step"),
@@ -1615,6 +1671,11 @@ class Controller(Configurable):
                     is_validation=False,
                     metrics=[
                         *plan.metrics,
+                        # 1 when this step's batch plans went out and its sample reads started
+                        # during the previous step.
+                        m.Metric(
+                            "trainer/read_ahead", m.NoReduce(float(read_ahead_started))
+                        ),
                         *[
                             m.Metric(key, m.NoReduce(value))
                             for key, value in fwd_bwd_metrics.items()
@@ -1667,6 +1728,48 @@ class Controller(Configurable):
                 for dp_rank, leader in enumerate(self.trainer.leader_by_dp_rank)
             )
         )
+
+    def _start_sending_next_batch_plans(
+        self,
+        training_batch_queue: "asyncio.Queue[TrainingBatchPlan | Exception | None]",
+    ) -> asyncio.Task[_ReadAhead] | None:
+        """If the training batch planner already queued the next plan, take it and start a task
+        that sends its DP replica batch plans; else None, and the next step takes its plan
+        itself. The task runs once the loop yields, after the `forward_backward` calls went out,
+        so the pickling and the transfer overlap `forward_backward`. A batch plan may reach a
+        leader before or after `forward_backward` takes the current one; the leader keeps them
+        in arrival order (`Trainer.receive_dp_replica_batch_plan`).
+        """
+        try:
+            plan = training_batch_queue.get_nowait()
+        except asyncio.QueueEmpty:
+            return None
+        # A failed pull put its error here (`_pull_model_state_dict_and_release_groups`).
+        if isinstance(plan, Exception):
+            raise plan
+
+        async def send() -> _ReadAhead:
+            if plan is not None:
+                await self._send_dp_replica_batch_plans(plan)
+            return _ReadAhead(plan=plan)
+
+        return asyncio.create_task(send())
+
+    async def _read_ahead(
+        self, next_batch_plans_send: asyncio.Task[_ReadAhead]
+    ) -> _ReadAhead:
+        """Finish sending the next step's DP replica batch plans and start each leader's read of
+        its training samples (`Trainer.start_reading_training_samples`). A `None` plan
+        (shutdown) passes through for the next step to stop on."""
+        read_ahead = await next_batch_plans_send
+        if read_ahead.plan is not None:
+            await asyncio.gather(
+                *(
+                    leader.start_reading_training_samples.call_one()
+                    for leader in self.trainer.leader_by_dp_rank
+                )
+            )
+        return read_ahead
 
     async def _pull_model_state_dict_and_release_groups(
         self,

@@ -6,6 +6,8 @@
 
 import asyncio
 import threading
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
@@ -269,6 +271,7 @@ def test_close_stops_training_engine() -> None:
         )
         trainer.engine = engine
         trainer._resume_state = MirroredState()
+        trainer._read_thread = ThreadPoolExecutor(max_workers=1)
 
         await Trainer.close(trainer)
 
@@ -306,7 +309,9 @@ def _leader(
 ) -> None:
     """Make `trainer` its replica's only rank, whose batch plan packs to `packed`, in order."""
     trainer._is_replica_leader = True
-    trainer._replica_batch_plan = None
+    trainer._replica_batch_plans = deque()
+    trainer._started_read = None
+    trainer._read_thread = ThreadPoolExecutor(max_workers=1)
     trainer._num_microbatches_per_group = num_microbatches_per_group
     microbatches = iter(packed)
     trainer._microbatch_packer = SimpleNamespace(
@@ -326,6 +331,25 @@ def _batch_plan(num_groups: int, num_microbatches_per_group: int = 1) -> list:
             for group in range(num_groups)
         ]
     )
+
+
+def test_a_batch_plan_that_arrives_early_waits_for_the_one_before_it() -> None:
+    # Read-ahead's batch plan N+1 can reach the leader before `forward_backward` N takes
+    # batch plan N.
+    async def run() -> None:
+        trainer = object.__new__(Trainer)
+        _leader(trainer, [])
+        step_n, step_n_plus_1 = _batch_plan(2), _batch_plan(3)
+        await trainer.receive_dp_replica_batch_plan(step_n)
+        await trainer.receive_dp_replica_batch_plan(step_n_plus_1)
+
+        reads = [trainer._start_read(), trainer._start_read()]
+
+        assert [batch_plan for batch_plan, _ in reads] == [step_n, step_n_plus_1]
+        for _, read in reads:
+            read.result()
+
+    asyncio.run(run())
 
 
 def test_forward_backward_accumulates_microbatch_metrics() -> None:
@@ -395,7 +419,7 @@ def test_forward_backward_accumulates_microbatch_metrics() -> None:
         )
         # The leader reads and packs its batch plan, in order, before the engine's call.
         assert trained == [[batch_0], [batch_1]]
-        assert trainer._replica_batch_plan is None
+        assert not trainer._replica_batch_plans
         assert trainer._step_num_tokens_per_dp_rank == (
             2 * trainer.config.training.num_tokens_per_microbatch_per_dp_rank
         )
@@ -507,6 +531,68 @@ def test_forward_backward_without_last_pipeline_stage_returns_no_metrics() -> No
         )
         trainer._reduce_forward_backward_metrics.assert_not_called()
         assert result is None
+
+    asyncio.run(run())
+
+
+def test_a_started_read_runs_before_forward_backward_trains_on_its_samples() -> None:
+    """`start_reading_training_samples` returns at once and the leader reads the next step's
+    training samples on its read thread before `forward_backward` is called;
+    `forward_backward` then packs and trains on them, in order."""
+
+    async def run() -> None:
+        trainer = object.__new__(Trainer)
+        engine = SimpleNamespace(
+            num_completed_steps=0, pp_has_last_stage=False, device=torch.device("cpu")
+        )
+        trained = []
+        engine.forward_backward = MagicMock(
+            side_effect=lambda *, microbatch_groups, **kwargs: (
+                trained.extend(microbatch_groups)
+                or ForwardBackwardResult(
+                    loss=torch.tensor(-1.0),
+                    loss_metrics=[[{}], [{}], [{}]],
+                    num_flops=0,
+                )
+            )
+        )
+        trainer.engine = engine
+        trainer.config = Trainer.Config(model=MagicMock())
+        trainer.dp_rank = 0
+        microbatches = [_rl_microbatch(token) for token in range(3)]
+        _leader(trainer, microbatches)
+        read_threads = []
+        read_done = threading.Event()
+        [fake_rollout_worker] = fake_rollout_workers
+
+        async def get_training_samples(*, sample_ids):
+            read_threads.append(threading.current_thread())
+            samples = await fake_rollout_worker.get_training_samples.call_one(
+                sample_ids=sample_ids
+            )
+            read_done.set()
+            return samples
+
+        trainer._rollout_workers = [
+            SimpleNamespace(
+                get_training_samples=SimpleNamespace(call_one=get_training_samples)
+            )
+        ]
+        await trainer.receive_dp_replica_batch_plan(_batch_plan(3))
+
+        await trainer.start_reading_training_samples()
+
+        assert not trainer._replica_batch_plans
+        assert read_done.wait(timeout=10)
+        await Trainer.forward_backward(
+            trainer,
+            num_microbatch_groups=3,
+            global_loss_token_counts=torch.tensor([1]),
+            global_routing_token_counts=torch.tensor([1]),
+        )
+        assert trained == [[microbatch] for microbatch in microbatches]
+        assert read_threads[0] is not threading.main_thread()
+        assert trainer._started_read is None
 
     asyncio.run(run())
 
