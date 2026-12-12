@@ -86,8 +86,8 @@ does not cover every element of a generator shard, or on `Partial` and uneven
    every trainer rank and plans its reads: with
    `model_state_dict_load_mode="cpu_prefetch"` into its registered prefetch
    buffers (`connect_generator`), with `"gpu_fetch"` into two GPU staging
-   buffers, each the size of its largest load group (`connect_generator_gpu`).
-   Load groups include FSDP groups, persistent parameters, and buffers.
+   buffers of at most `gpu_staging_nbytes` (1 GiB by default) each
+   (`connect_generator_gpu`).
 2. Push: the trainer casts its shards and copies them into the staging buffer
    (`stage`), with no collectives.
 3. Pull (`cpu_prefetch`): each generator rank submits its planned reads in one
@@ -96,11 +96,26 @@ does not cover every element of a generator shard, or on `Partial` and uneven
    take at `min_read_bytes_per_s`. A timeout or cancellation can leave reads
    in flight. Restart the job.
 4. Load: `cpu_prefetch` copies the weights from the prefetch buffers, unpacking
-   packed keys (`copy_prefetched_`). `gpu_fetch` allocates and registers the
-   two staging buffers at the load's first group and releases them after its
-   last; it reads each load group into a staging buffer while the previous
-   group is copied out of the other buffer into its GPU shards (unpacking packed
-   pieces). FSDP groups then go through the existing all-gather (`read_into`).
+   packed keys (`copy_prefetched_`). `gpu_fetch` reads each load group (FSDP
+   groups, then persistent parameters, then buffers) through a
+   `DoubleBufferedReader` (`read_into`). The reader sees one flat list of the
+   load's reads, in load order, and knows nothing of groups: `read_into` asks it
+   for the next group's reads. It splits the reads into chunks that fill a
+   staging buffer, cutting a staged piece between elements (between first-dim
+   slices if its key is packed), so a chunk
+   may span two groups, and reads each chunk into one staging buffer while the
+   previous chunk is copied out of the other into its GPU shards; once a
+   group's last piece is copied out, its FSDP group goes through the existing
+   all-gather. The load's first chunk allocates and registers the two staging
+   buffers, and its last group's read releases them:
+
+   ```
+              +-----------+-----------+-----------+
+    RDMA read | g0 -> A   | g1a -> B  | g1b -> A  | ...
+              +-----------+-----------+-----------+-----------+
+    copy out              | g0 from A | g1a from B| g1b from A| ...
+                          +-----------+-----------+-----------+
+   ```
 
    A `gpu_fetch` timeout fails the load without reusing or unregistering its
    staging buffers. Transport shutdown drains pending reads before releasing

@@ -328,7 +328,9 @@ def test_no_reads(monkeypatch):
 
 
 def test_gpu_fetch_reads_through_staging_buffers(monkeypatch):
-    config = ModelStateDictTransport.Config(backend="nixl")
+    # 24-byte buffers: chunks a + b[:2], b[2:] + c[:2], c[2:], so a chunk spans
+    # two groups.
+    config = ModelStateDictTransport.Config(backend="nixl", gpu_staging_nbytes=24)
     monkeypatch.setattr(m, "new_transport", lambda backend: _FakeTransport())
     # Staging buffers on CPU.
     monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: None)
@@ -353,8 +355,8 @@ def test_gpu_fetch_reads_through_staging_buffers(monkeypatch):
     for push in range(2):
         target = {key: value + 10 * push for key, value in initial.items()}
         trainer.stage(target)
-        # Reading a prefetches b, reading b prefetches c, c prefetches nothing, so
-        # the next load reads fresh values.
+        # Reading a prefetches chunk 1, reading b prefetches chunk 2, c
+        # prefetches nothing, so the next load reads fresh values.
         for i, key in enumerate("abc"):
             destination = {key: torch.zeros(4)}
             assert generator.read_into(destination) == destination.keys()
@@ -389,8 +391,9 @@ def test_gpu_fetch_reads_through_staging_buffers(monkeypatch):
         close.assert_awaited_once_with()
 
 
-def test_gpu_fetch_unpacks_staged_pieces(monkeypatch):
-    config = ModelStateDictTransport.Config(backend="nixl")
+def test_gpu_fetch_unpacks_staged_pieces_across_chunks(monkeypatch):
+    # Five 12-byte rows of a [8, 3] float32 piece fit a buffer.
+    config = ModelStateDictTransport.Config(backend="nixl", gpu_staging_nbytes=64)
     monkeypatch.setattr(m, "new_transport", lambda backend: _FakeTransport())
     # Staging buffers on CPU.
     monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: None)
@@ -419,11 +422,13 @@ def test_gpu_fetch_unpacks_staged_pieces(monkeypatch):
     generator.connect_generator_gpu(
         [layout], sources=sources, rank=0, generator_index=0
     )
-    # The staged pieces of w are packed.
-    assert set(generator._gpu_packed) == {"w"}
     destination = {"w": torch.zeros_like(full)}
     generator.read_into(destination)
     torch.testing.assert_close(destination["w"], full, rtol=0, atol=0)
+    # The two [8, 3] column pieces are read in chunks of rows [0, 5), then [5, 8)
+    # and [0, 1) of the second piece, then [1, 6), then [6, 8).
+    assert len(generator._transport.read_batches) == 4
+    assert all(memory.data.numel() <= 64 for memory in generator._transport.registered)
 
 
 def test_shared_rank_layouts():
