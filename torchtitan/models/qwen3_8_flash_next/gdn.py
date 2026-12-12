@@ -23,10 +23,10 @@ are the shared ``GDN``'s, so numerics are bitwise identical; only the
 interleaved copy (and its backward split) is gone.
 """
 
+from dataclasses import dataclass
+
 # T = tokens, C = projection channels, H = value heads, V = value head dim,
 # D = model dimension.
-
-from dataclasses import dataclass
 
 import spmd_types as spmd
 import torch
@@ -34,7 +34,7 @@ import torch_remat as remat
 
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.models.common.attention.gdn import GDN
-from torchtitan.models.common.linear import maybe_gather_tp_input
+from torchtitan.models.common.linear import gather_and_project
 
 from .attention import SplitLinear
 
@@ -160,10 +160,10 @@ class SplitInProjGDN(GDN):
         )
 
     def forward(self, x_TD, attention_metadata=None):
-        x_TD = maybe_gather_tp_input(self, x_TD)
-        num_tokens = x_TD.shape[0]
-        projection_TC = self.in_proj.projection(x_TD)
-        gates_TC = self.in_proj.gates(x_TD)
+        projection_TC, gates_TC = gather_and_project(
+            x_TD, owner=self, projections=(self.in_proj.projection, self.in_proj.gates)
+        )
+        num_tokens = projection_TC.shape[0]
         # The split copies the GEMM outputs with bare ops.
         remat.recompute_needs_tensor(projection_TC, gates_TC)
         mixed_qkv_TC, a_TH, b_TH, gate_THV = self._split_in_proj(

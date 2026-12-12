@@ -55,10 +55,12 @@ from torchtitan.models.common.linear import (
     ColumnParallelLinear,
     Linear,
     RowParallelLinear,
+    SharedInputLinear,
 )
 from torchtitan.models.common.linear.async_linear import (
     AsyncColumnParallelLinear,
     AsyncRowParallelLinear,
+    AsyncSharedInputLinear,
 )
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
 from torchtitan.models.common.moe import RoutedExperts
@@ -777,6 +779,27 @@ class TestAsyncTensorParallelTransform(unittest.TestCase):
         self.assertIs(type(attention.qkv_linear.wqkv), Linear.Config)
         self.assertIs(type(attention.o_gate), Linear.Config)
         self.assertIsInstance(attention.wo, AsyncRowParallelLinear.Config)
+
+    def test_shared_input_projections_convert_to_async(self):
+        # MLA's projections share one gathered input (SharedInputLinear); async
+        # TP converts them to AsyncSharedInputLinear so gather_and_project
+        # fuses their gather. wq_b reads q_norm's output and stays plain.
+        from torchtitan.models.deepseek_v3 import build_model_config
+
+        model = build_model_config("debugmodel", parallelism=ParallelismConfig())
+        attention = model.layers[0].attention
+        names = [n for n in ("wq", "wq_a", "wkv_a") if getattr(attention, n)]
+        for name in names:
+            self.assertIs(type(getattr(attention, name)), SharedInputLinear.Config)
+
+        transformed = AsyncTensorParallelTransform(
+            enable_sequence_parallel=True, disable_inplace_wgrad_accum=True
+        ).transform(model)
+        attention = transformed.layers[0].attention
+        for name in names:
+            self.assertIs(type(getattr(attention, name)), AsyncSharedInputLinear.Config)
+        if attention.wq_b is not None:
+            self.assertIs(type(attention.wq_b), Linear.Config)
 
     def test_gpt_oss_biased_output_projection_uses_async_row_parallel(self):
         from torchtitan.models.gpt_oss import build_model_config

@@ -368,7 +368,13 @@ class TestQwen35DeltaNetVarlen(unittest.TestCase):
         dtype: torch.dtype = torch.float32,
     ):
         try:
-            from torchtitan.models.common import Conv1d, GatedRMSNorm, Linear, SiLU
+            from torchtitan.models.common import (
+                Conv1d,
+                GatedRMSNorm,
+                Linear,
+                SharedInputLinear,
+                SiLU,
+            )
             from torchtitan.models.common.attention.gdn import GDN, GDNKernel, InnerGDN
         except ModuleNotFoundError as exc:
             raise unittest.SkipTest(
@@ -380,7 +386,8 @@ class TestQwen35DeltaNetVarlen(unittest.TestCase):
         in_proj_dim = 2 * key_dim + 2 * value_dim + 2 * num_value_heads
 
         def linear(out_features: int) -> Linear.Config:
-            return Linear.Config(
+            # in_proj consumes the gathered GDN input.
+            return SharedInputLinear.Config(
                 in_features=dim,
                 out_features=out_features,
                 bias=False,

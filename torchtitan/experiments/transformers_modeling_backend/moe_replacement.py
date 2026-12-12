@@ -39,7 +39,7 @@ from torchtitan.models.common.config_utils import (
     make_router_config,
     make_shared_expert_ffn_config,
 )
-from torchtitan.models.common.linear import Linear
+from torchtitan.models.common.linear import SharedInputLinear
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.moe.sharding import shared_experts_sharding_config
 from torchtitan.models.deepseek_v3.flavors import make_deepseek_v3_router_config
@@ -531,7 +531,7 @@ def _build_moe_config(params: dict, *, enable_sp: bool, enable_ep: bool) -> MoE.
             shared_experts = SigmoidGatedFeedForward.Config(
                 # The enclosing MoE gathers once because w13 and the sigmoid
                 # gate consume the same input.
-                w13=Linear.Config(
+                w13=SharedInputLinear.Config(
                     in_features=shared_info["dim"],
                     out_features=shared_info["hidden_dim"],
                     num_linears=2,
@@ -540,7 +540,7 @@ def _build_moe_config(params: dict, *, enable_sp: bool, enable_ep: bool) -> MoE.
                 ),
                 w2=ffn_config.w2,
                 activation_fn=ffn_config.activation_fn,
-                gate=Linear.Config(
+                gate=SharedInputLinear.Config(
                     in_features=shared_info["dim"],
                     out_features=1,
                     bias=False,
