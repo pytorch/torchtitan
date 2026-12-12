@@ -5,11 +5,15 @@ on:
     branches: [ main ]
     paths:
       - 'torchtitan/experiments/graph_trainer/**'
+      - 'torchtitan_recipes/graph_trainer/**'
+      - 'torchtitan_recipes/tests/graph_trainer/**'
       - '.github/workflows/integration_test_8gpu_graph_trainer.yaml'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'torchtitan/experiments/graph_trainer/**'
+      - 'torchtitan_recipes/graph_trainer/**'
+      - 'torchtitan_recipes/tests/graph_trainer/**'
       - '.github/workflows/integration_test_8gpu_graph_trainer.yaml'
   schedule:
     # Runs every 12 hours

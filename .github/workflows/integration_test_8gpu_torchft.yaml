@@ -5,12 +5,16 @@ on:
     branches: [ main ]
     paths:
       - 'torchtitan/experiments/torchft/**'
+      - 'torchtitan_recipes/torchft/**'
+      - 'torchtitan_recipes/tests/torchft/**'
       - 'torchtitan/components/checkpointer/**'
       - '.github/workflows/integration_test_8gpu_torchft.yaml'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'torchtitan/experiments/torchft/**'
+      - 'torchtitan_recipes/torchft/**'
+      - 'torchtitan_recipes/tests/torchft/**'
       - 'torchtitan/components/checkpointer/**'
       - '.github/workflows/integration_test_8gpu_torchft.yaml'
   schedule:
