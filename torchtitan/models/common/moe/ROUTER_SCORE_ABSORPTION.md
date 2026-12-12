@@ -95,11 +95,13 @@ HybridEP also saves its complete combine region; backward uses the forward
 dispatch handle instead of W2's output.
 
 Scores are supplied by replayed dispatch/permutation or retained dispatch
-outputs. The optimized combine does not consume scores. W2 follows its
-configured remat policy, and the GPT-OSS bias addition follows the same
-`grouped_mm` decision rather than an independent bias policy. Replaying even a
-cheap bias addition after a saved matmul would retain the matmul's full routed
-output; saving both avoids this dependency. Other replayed consumers, such as a
-dtype conversion, can still need W2's output, so saved combine alone does not
-guarantee its complete removal from retained memory. FullAC can still replay
-the W2 GEMM and its bias addition.
+outputs. With the FullAC preset, a native W2 with absorbed scores skips
+its forward GEMM during replay. Replay rebuilds the scored input and any BF16
+weight copy. W2's output cast (after the bias addition for GPT-OSS) is in
+the saved region, and combine also skips forward replay, so neither needs to
+retain the routed output. Both gradient GEMMs still run.
+
+An explicit `ActivationRematConfig` uses its normal region rules, including
+`recompute_regions=["*w2*"]`. GPT-OSS's bias addition follows W2's
+`grouped_mm` decision. Quantized and LoRA projections and experts with
+output postprocessing keep their configured replay behavior.

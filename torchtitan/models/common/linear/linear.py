@@ -425,12 +425,25 @@ class GroupedLinear(Module):
             torch.empty(config.group_size, *output_shape, config.in_features)
         )
 
+    # Quantized and LoRA projections create intermediates inside the region.
+    _uses_native_grouped_mm = True
+
+    def _save_absorbed_w2(self, scores_R: torch.Tensor | None) -> bool:
+        # TODO: Remove the FullAC exception once remat skips unused tail regions.
+        # https://github.com/meta-pytorch/remat/issues/6
+        return (
+            self._full_activation_remat
+            and scores_R is not None
+            and self._uses_native_grouped_mm
+        )
+
     def forward(
         self,
         input_RI: torch.Tensor,
         offsets_E: torch.Tensor,
         *,
         scores_R: torch.Tensor | None = None,
+        full_ac_output_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         """Apply each grouped linear to rows selected by cumulative offsets.
 
@@ -440,6 +453,9 @@ class GroupedLinear(Module):
             scores_R: Optional per-row scores absorbed into the input before
                 projection. MoE typically uses this on W2 to reduce activation
                 retention by scoring the input instead of the routed output.
+            full_ac_output_dtype: Include the caller's output cast in the saved
+                projection when FullAC skips its replay. Otherwise the caller
+                applies its usual cast after projection.
 
         Returns:
             Output rows with an optional ``num_linears`` axis before the output
@@ -456,10 +472,24 @@ class GroupedLinear(Module):
             )
         output_shape = self.weight.shape[1:-1]
         weight_EOI = self.weight.flatten(1, -2)
+        save_absorbed_w2 = self._save_absorbed_w2(scores_R)
+        if save_absorbed_w2:
+            # Rebuild the BF16 copy on replay when weights are stored in FP32.
+            weight_EOI = weight_EOI.bfloat16()
+
+        def project_and_cast(*, input_RI, weight_EOI, offsets_E):
+            output_RO = self._grouped_mm(
+                input_RI=input_RI, weight_EOI=weight_EOI, offsets_E=offsets_E
+            )
+            return output_RO.to(dtype=full_ac_output_dtype)
+
         output_RO = remat.region(
-            self._grouped_mm,
+            project_and_cast
+            if save_absorbed_w2 and full_ac_output_dtype is not None
+            else self._grouped_mm,
             self.remat_region_name("grouped_mm"),
-            recompute=self.remat_should_recompute("grouped_mm"),
+            recompute=not save_absorbed_w2
+            and self.remat_should_recompute("grouped_mm"),
         )(input_RI=input_RI, weight_EOI=weight_EOI, offsets_E=offsets_E)
         return output_RO.reshape(*output_RO.shape[:-1], *output_shape)
 

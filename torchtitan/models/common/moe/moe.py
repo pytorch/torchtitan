@@ -174,10 +174,14 @@ class RoutedExperts(Module):
                 and self.output_postprocess is None
             ):
                 routed_output_RD = self.w2(
-                    hidden_RF, offsets_E, scores_R=metadata.scores_R
+                    hidden_RF,
+                    offsets_E,
+                    scores_R=metadata.scores_R,
+                    full_ac_output_dtype=routed_input_RD.dtype,
                 )
             else:
                 routed_output_RD = self.w2(hidden_RF, offsets_E)
+            # A saved FullAC W2 already returns the requested dtype.
             # A real dtype cast and the output postprocess read the w2 output with
             # bare ops, so pin it only then. In the common bf16 case without a
             # postprocess, type_as is a no-op and the w2 output goes straight to

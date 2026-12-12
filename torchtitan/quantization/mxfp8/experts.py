@@ -26,6 +26,8 @@ def _get_mxfp8_grouped_linear_cls(parent_cls: type) -> type:
     parent_config_cls = parent_cls.Config  # type: ignore[attr-defined]
 
     class MXFP8GroupedLinear(parent_cls):  # type: ignore[valid-type, misc]
+        _uses_native_grouped_mm = False
+
         @dataclass(kw_only=True, slots=True)
         class Config(parent_config_cls):  # type: ignore[misc]
             recipe_name: str = "mxfp8_rceil"
