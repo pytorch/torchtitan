@@ -91,6 +91,8 @@ jobs:
         python -m pip install flash-attn-3 \
           --extra-index-url https://download.pytorch.org/whl/test/cu130
         python -m pip install git+https://github.com/meta-pytorch/autoparallel.git
+        # TODO: move pytest-xdist into .ci/docker/requirements-dev.txt at the next image change.
+        python -m pip install pytest-xdist==3.8.0
 
         mkdir -p "$RUNNER_TEMP/artifacts-to-be-uploaded"
 
@@ -108,8 +110,11 @@ jobs:
         # Run precompile integration tests (DSv3 with EP; Llama3 runs in default workflow)
         NCCL_NVLS_ENABLE=0 python -m torchtitan.experiments.graph_trainer.tests.run_precompile_tests $RUNNER_TEMP/artifacts-to-be-uploaded/precompile --ngpu 8 --test_name aot_fx_trace_deepseek_v3_precompile_fsdp_tp_ep
 
-        # Run bitwise deterministic
-        pytest torchtitan/experiments/graph_trainer/tests/test_bitwise_deterministic.py -v
+        # Run single-GPU bitwise deterministic classes sharded across all 8 H100s.
+        # torchtitan/experiments/graph_trainer/tests/conftest.py pins each worker
+        # to one GPU and preflights device_count >= 8.
+        pytest -n 8 --dist loadscope -v \
+          torchtitan/experiments/graph_trainer/tests/test_bitwise_deterministic.py
 
         # AutoParallel depends on a separately installed package that can break
         # on PyTorch internal API movement. Keep it last so the graph_trainer
