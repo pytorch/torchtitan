@@ -78,12 +78,19 @@ jobs:
               raise RuntimeError(
                   f"B200 integration requires SM100 or SM103, got SM{capability[0]}{capability[1]}"
               )
+
+          # Without CUDA P2P access, the symmetric-memory unit tests below skip, and no CI job runs them.
+          gpus = range(torch.cuda.device_count())
+          if not all(torch.cuda.can_device_access_peer(i, j) for i in gpus for j in gpus if i != j):
+              raise RuntimeError("B200 integration requires CUDA P2P access between all GPUs")
           PY
 
           NCCL_NVLS_ENABLE=0 pytest \
             tests/unit_tests/cpu/models/common/test_dist_moe.py \
             tests/unit_tests/cpu/recipes/test_kimi_dist_moe.py::test_full_recipe_selects_dist_moe_before_graph_validation \
+            tests/unit_tests/gpu/models/common/test_async_linear.py \
             tests/unit_tests/gpu/models/common/test_dist_moe.py \
+            tests/unit_tests/gpu/models/common/test_distributed_linear.py \
             tests/unit_tests/gpu/quantization/test_mxfp8_fsdp.py \
             tests/unit_tests/gpu/models/kimi_k3/test_kimi_k3.py::TestKimiK3::test_attention_gym_kda_kernel_matches_recurrent_reference \
             tests/unit_tests/gpu/models/qwen3_8_flash_next/test_qsa_graph.py \

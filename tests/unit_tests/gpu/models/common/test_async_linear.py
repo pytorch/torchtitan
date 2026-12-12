@@ -17,17 +17,20 @@ the template:
    GPUs), and an integration entry in ``tests/integration_tests/h100.py`` runs a
    real training step end to end; see ``dist_gemm`` there.
 
-Both classes here run in CI. Note there is no GPU unit-test job, so anything
-CUDA-guarded is developer-run only.
+The CUDA-guarded numerics classes need 2 GPUs with P2P access (symmetric memory), so
+they carry the ``multi_gpu`` marker and skip without P2P. CI's A10G runners have none,
+so the B200 job (``integration_test_b200.yaml``) runs this file.
 """
 
 import unittest
 from unittest.mock import patch
 
+import pytest
 import spmd_types as spmd
 import torch
 from spmd_types.checker import typecheck
 from torch.distributed.device_mesh import init_device_mesh
+from torch.testing._internal.common_utils import requires_cuda_p2p_access
 
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
@@ -163,9 +166,12 @@ class TestAsyncTensorParallelSharding(DTensorTestBase):
         self.assertEqual(output.shape, x_local.shape)
 
 
+@pytest.mark.multi_gpu
 @unittest.skipUnless(
     torch.cuda.device_count() >= 2, "symmetric memory requires two CUDA devices"
 )
+# Symmetric memory maps the peer GPU's memory, so it needs CUDA P2P access.
+@requires_cuda_p2p_access()
 class TestAsyncQKVNumerics(DTensorTestBase):
     """The async inner projection must preserve fused QKV behavior."""
 
@@ -259,9 +265,11 @@ class TestAsyncQKVNumerics(DTensorTestBase):
         )
 
 
+@pytest.mark.multi_gpu
 @unittest.skipUnless(
     torch.cuda.device_count() >= 2, "symmetric memory requires two CUDA devices"
 )
+@requires_cuda_p2p_access()
 class TestAsyncFeedForwardNumerics(DTensorTestBase):
     """The async FFN projections must match the standard FFN under TP+SP.
 
@@ -359,9 +367,11 @@ class TestAsyncFeedForwardNumerics(DTensorTestBase):
         )
 
 
+@pytest.mark.multi_gpu
 @unittest.skipUnless(
     torch.cuda.device_count() >= 2, "symmetric memory requires two CUDA devices"
 )
+@requires_cuda_p2p_access()
 class TestAsyncFusedSwiGLUNumerics(DTensorTestBase):
     """The Triton-activation FFN with TP overlap must match native SwiGLU.
 
