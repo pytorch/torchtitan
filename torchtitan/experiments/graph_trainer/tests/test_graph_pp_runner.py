@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import dataclasses
+import importlib.util
 import types
 import unittest
 from typing import Any, cast
@@ -714,6 +715,7 @@ class GraphRuntimeTraceTest(unittest.TestCase):
         info = forward_context.resolve_activation_slot.call_args.args[0]
         self.assertEqual((info.stage_index, info.microbatch_index), (0, 0))
 
+    @unittest.skipUnless(importlib.util.find_spec("dist_moe"), "needs dist_moe")
     def test_dist_moe_slot_is_an_explicit_stage_graph_input(self) -> None:
         """The exact BF16 and MXFP8 forward schemas consume one slot input."""
         for op, slot_index in _dist_moe_forward_slot_arguments():
