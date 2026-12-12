@@ -12,9 +12,11 @@ See ``MODEL_STATE_DICT_TRANSPORT.md``.
 
 from __future__ import annotations
 
+import asyncio
 import math
 import weakref
 from collections.abc import Iterable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple
 
@@ -71,7 +73,7 @@ class TrainerSource:
     url: bytes
 
 
-class _Read(NamedTuple):
+class Read(NamedTuple):
     source: int
     """Index of the trainer rank in the generator's sources."""
     byte_offset: int
@@ -127,21 +129,24 @@ def _global_offset_and_local_shape(
     return tuple(offset), tuple(shape)
 
 
-def _pinned_buffer(nbytes: int) -> torch.Tensor:
-    """A pinned CPU byte buffer, pageable without an accelerator."""
+def pinned_buffer(numel: int, *, dtype: torch.dtype = torch.uint8) -> torch.Tensor:
+    """An owning pinned CPU tensor, pageable without an accelerator.
+
+    Keep this tensor, not just a view of it, alive while using the buffer.
+    """
     if not torch.cuda.is_available():
         return torch.empty(
-            nbytes, dtype=torch.uint8, pin_memory=torch.accelerator.is_available()
+            numel, dtype=dtype, pin_memory=torch.accelerator.is_available()
         )
     # TODO: switch to a device-agnostic API once one exists. Unlike
     # pin_memory=True, this does not round the buffer up to a power of two.
-    buffer = torch.empty(nbytes, dtype=torch.uint8)
+    buffer = torch.empty(numel, dtype=dtype)
     pin_memory_utils.pin_memory(buffer.data_ptr(), buffer.nbytes)
     weakref.finalize(buffer, pin_memory_utils.unpin_memory, buffer.data_ptr())
     return buffer
 
 
-def _local(tensor: torch.Tensor) -> torch.Tensor:
+def local_tensor(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.to_local() if isinstance(tensor, DTensor) else tensor
 
 
@@ -239,7 +244,7 @@ def _plan_reads(
     *,
     rank: int,
     generator_index: int,
-) -> tuple[list[_Read], dict[str, list[_PackedPiece]]]:
+) -> tuple[list[Read], dict[str, list[_PackedPiece]]]:
     """Plan the reads that fill generator rank ``rank``'s shards from the trainer.
 
     Each staged piece is read whole, into the key's prefetch buffer at the next
@@ -286,7 +291,7 @@ def _plan_reads(
                 )
             numel = math.prod(piece.shape)
             reads.append(
-                _Read(
+                Read(
                     source,
                     piece.byte_offset,
                     numel * shard.dtype.itemsize,
@@ -331,7 +336,10 @@ class ModelStateDictTransport(Configurable):
     out per generator rank; each generator rank reads its pieces from every trainer
     rank directly into its own registered prefetch buffers.
 
-    Trainer: ``register_trainer_source`` once, then ``stage`` per push.
+    ``ModelStateDictDeltaTransport`` (its own ``Config``) reads only the changes
+    after the first pull.
+
+    Trainer: ``register_trainer_source`` once, then ``prepare_transfer`` per push.
     Generator: ``connect_generator`` once, then ``read`` per prefetch and
     ``copy_prefetched_`` per load.
     """
@@ -348,20 +356,16 @@ class ModelStateDictTransport(Configurable):
     def __init__(self, config: Config):
         self._transport = new_transport(config.backend)
         self._min_read_bytes_per_s = config.min_read_bytes_per_s
-        # Trainer: the staging buffer and, per key with pieces on this rank, the
-        # dtype it is staged in and a (local index, staging view) per piece.
+        # Group staging copies by key so full sync casts each local tensor once.
         self._staging: torch.Tensor | None = None
-        self._staging_plan: dict[
-            str, tuple[torch.dtype, list[tuple[tuple[slice, ...], torch.Tensor]]]
-        ] = {}
+        self._staging_plan: dict[str, tuple[torch.dtype, list[StagingCopy]]] = {}
         # Generator: (local view, remote buffer) per read, or None until connected;
         # the prefetch buffers; and (shard index, packed view) per piece of each
         # packed key.
         self._reads: list[tuple[Any, Any]] | None = None
+        self._read_plan: list[Read] = []
         self._prefetched: dict[str, torch.Tensor] = {}
         self._packed: dict[str, list[tuple[tuple[slice, ...], torch.Tensor]]] = {}
-        # Seconds to wait for the reads, which connect_generator sets from their bytes.
-        self._read_timeout_s = _READ_TIMEOUT_BASE_S
 
     def register_trainer_source(
         self,
@@ -404,7 +408,7 @@ class ModelStateDictTransport(Configurable):
             boxes[key] = _global_offset_and_local_shape(tensor)
 
         pieces, nbytes = _staged_pieces(boxes, generator_rank_layouts)
-        staging = _pinned_buffer(max(nbytes, 1))
+        staging = pinned_buffer(max(nbytes, 1))
         memory = self._transport.register_memory(staging)
         self._staging_plan = {}
         copied = set()
@@ -421,28 +425,42 @@ class ModelStateDictTransport(Configurable):
                     for o, to, n in zip(piece.offset, boxes[key][0], piece.shape)
                 )
                 view = staging[start:end].view(dtype).view(piece.shape)
-                self._staging_plan.setdefault(key, (dtype, []))[1].append((index, view))
+                self._staging_plan.setdefault(key, (dtype, []))[1].append(
+                    StagingCopy(key, index, start, view)
+                )
         self._staging = staging
         return TrainerSource(pieces, memory.to_remote_buffer(), self._transport.bind())
 
     def stage(self, model_state_dict: dict[str, torch.Tensor]) -> None:
-        """Cast this trainer rank's shards and copy them into the staging buffer.
+        """Copy this rank's shards into the staging buffer on the current stream.
 
-        The copies are asynchronous; synchronize the current stream before
-        generators read.
+        Synchronize the stream before generators read the buffer.
         """
         with torch.no_grad():
             for key, (dtype, copies) in self._staging_plan.items():
                 # Cast on the device: a casting device-to-host copy_ goes through
                 # a pageable temporary and casts on the CPU.
-                local = _local(model_state_dict[key]).to(dtype)
-                for index, view in copies:
-                    view.copy_(local[index], non_blocking=True)
+                local = local_tensor(model_state_dict[key]).to(dtype)
+                for copy in copies:
+                    copy.view.copy_(local[copy.local_index], non_blocking=True)
+
+    async def prepare_transfer(
+        self,
+        model_state_dict: dict[str, torch.Tensor],
+        *,
+        stream: torch.Stream | None = None,
+    ) -> None:
+        """Stage the shards, and return once the copies finish."""
+        with stream if stream is not None else nullcontext():
+            self.stage(model_state_dict)
+        if stream is not None:
+            await asyncio.to_thread(stream.synchronize)
 
     def connect_generator(
         self,
         prefetched_model_state_dict: dict[str, torch.Tensor],
         *,
+        load_groups: list[list[str]] | None = None,
         sources: list[TrainerSource],
         rank: int,
         generator_index: int,
@@ -454,6 +472,9 @@ class ModelStateDictTransport(Configurable):
             prefetched_model_state_dict: The buffers ``read`` fills, whose
                 ``shard_layout`` the trainer staged for. Packed keys hold
                 their pieces out of place; load them with ``copy_prefetched_``.
+            load_groups: The keys of each ``copy_prefetched_`` call of a load
+                (e.g. each FSDP group's), covering every prefetched key. Delta
+                sync applies each group's changes at once.
             sources: Every trainer rank's ``register_trainer_source`` result.
             rank: This rank within its generator.
             generator_index: Index of this rank's generator.
@@ -467,7 +488,7 @@ class ModelStateDictTransport(Configurable):
         for source in sources:
             self._transport.connect(source.url)
         locals_ = {
-            key: _local(tensor).view(-1)
+            key: local_tensor(tensor).view(-1)
             for key, tensor in prefetched_model_state_dict.items()
         }
         # Only keys with reads: backends reject registering empty tensors.
@@ -482,6 +503,7 @@ class ModelStateDictTransport(Configurable):
             )
             for r in reads
         ]
+        self._read_plan = reads
         self._prefetched = prefetched_model_state_dict
         self._packed = {
             key: [
@@ -495,10 +517,6 @@ class ModelStateDictTransport(Configurable):
             ]
             for key, pieces in packed.items()
         }
-        self._read_timeout_s = (
-            _READ_TIMEOUT_BASE_S
-            + sum(r.nbytes for r in reads) / self._min_read_bytes_per_s
-        )
 
     async def read(self) -> None:
         """Fill the prefetch buffers from the trainer's staging buffers.
@@ -507,11 +525,18 @@ class ModelStateDictTransport(Configurable):
         undefined and the job must restart.
         """
         assert self._reads is not None, "connect_generator must be called first"
-        if not self._reads:
-            return
-        await self._transport.read_batch_async(
-            self._reads, timeout=self._read_timeout_s
+        await self._read_buffers(
+            self._reads, nbytes=sum(r.nbytes for r in self._read_plan)
         )
+
+    async def _read_buffers(self, reads: list[tuple[Any, Any]], *, nbytes: int) -> None:
+        if reads:
+            timeout = _READ_TIMEOUT_BASE_S + nbytes / self._min_read_bytes_per_s
+            await self._transport.read_batch_async(reads, timeout=timeout)
+
+    async def close(self) -> None:
+        """Release this rank's transport resources."""
+        await asyncio.to_thread(self._transport.close)
 
     def copy_prefetched_(self, state_dict: dict[str, torch.Tensor]) -> Iterable[str]:
         """Copy ``state_dict`` in place from the prefetch buffers, unpacking packed
@@ -524,7 +549,7 @@ class ModelStateDictTransport(Configurable):
                     tensor.copy_(self._prefetched[key])
                     continue
                 unpacked = True
-                local = _local(tensor)
+                local = local_tensor(tensor)
                 for index, view in pieces:
                     local[index].copy_(view, non_blocking=True)
         # Packed copies are async; finish them before the next read reuses
