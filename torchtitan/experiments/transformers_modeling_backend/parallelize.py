@@ -24,6 +24,7 @@ from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.activation_remat import ActivationRematConfig
 from torchtitan.distributed.fsdp import (
     disable_fsdp_gradient_division,
+    enable_fsdp_reduce_scatter_native_copy,
     enable_fsdp_symm_mem,
     get_fsdp_reshard_after_forward_policy,
 )
@@ -226,6 +227,8 @@ def apply_fsdp(
     edp_mesh_dims: DataParallelMeshDims | None = None,
     gradient_divide_factor: int | None = None,
     symm_mem_scope: SymmMemScope = None,
+    *,
+    reduce_scatter_native_copy: bool = False,
 ):
     """Apply data parallelism (via FSDP2) to the model.
 
@@ -354,6 +357,7 @@ def apply_fsdp(
     fully_shard(model, **fsdp_config)
 
     enable_fsdp_symm_mem(model, symm_mem_scope)
+    enable_fsdp_reduce_scatter_native_copy(model, reduce_scatter_native_copy)
 
     # Disable FSDP's automatic gradient division for all FSDP modules
     disable_fsdp_gradient_division(model)

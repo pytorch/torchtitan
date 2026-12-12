@@ -38,6 +38,7 @@ __all__ = [
     "apply_fsdp_to_multimodal_encoder",
     "decoder_storage_sharding_units",
     "disable_fsdp_gradient_division",
+    "enable_fsdp_reduce_scatter_native_copy",
     "enable_fsdp_symm_mem",
     "post_validate_fsdp_for_accelerator_graph",
     "get_fsdp_reshard_after_forward_policy",
@@ -305,6 +306,36 @@ def enable_fsdp_symm_mem(model: nn.Module, scope: SymmMemScope) -> None:
             continue
         module.set_force_sum_reduction_for_comms(True)
         module.set_symm_mem_for_comm()
+
+
+def enable_fsdp_reduce_scatter_native_copy(model: nn.Module, enable: bool) -> None:
+    """Install PyTorch's native-copy reduce-scatter input hook on every FSDP module."""
+    if not enable:
+        return
+
+    try:
+        from torch.distributed.fsdp.experimental import (
+            reduce_scatter_input_fn_with_native_copy,
+        )
+    except ImportError as exc:
+        raise RuntimeError(
+            "parallelism.storage_sharding.reduce_scatter_native_copy requires "
+            "torch.distributed.fsdp.experimental.reduce_scatter_input_fn_with_native_copy "
+            f"(not available in torch {torch.__version__})."
+        ) from exc
+
+    if not hasattr(FSDPModule, "set_reduce_scatter_input_fn"):
+        raise RuntimeError(
+            "parallelism.storage_sharding.reduce_scatter_native_copy requires "
+            "FSDPModule.set_reduce_scatter_input_fn "
+            f"(not available in torch {torch.__version__})."
+        )
+
+    for module in model.modules():
+        if isinstance(module, FSDPModule):
+            module.set_reduce_scatter_input_fn(
+                reduce_scatter_input_fn_with_native_copy, recurse=False
+            )
 
 
 def get_fsdp_reshard_after_forward_policy(

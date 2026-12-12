@@ -103,6 +103,19 @@ class StorageShardingConfig(ABC):
     Flux.
     """
 
+    reduce_scatter_native_copy: bool = False
+    """
+    Copy each gradient straight into FSDP's reduce-scatter buffer via PyTorch's
+    experimental ``reduce_scatter_input_fn_with_native_copy``. Only affects
+    parameters sharded on a dim other than 0 (for example, a stacked ``w13``
+    ``[2, F, D]`` sharded on ``F``), which FSDP otherwise copies through a
+    temporary chunk/cat buffer.
+
+    Raises ``NotImplementedError`` on the first backward if that dim is not
+    divisible by the number of shards. Can be slower when many rows precede the
+    shard dim or when an FSDP group has one rank, so benchmark before enabling.
+    """
+
     def __post_init__(self) -> None:
         if self.symm_mem_scope not in _SYMM_MEM_SCOPES:
             raise ValueError(

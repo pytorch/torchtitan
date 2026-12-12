@@ -306,6 +306,7 @@ class FluxModel(BaseModel):
 
         from torchtitan.distributed.fsdp import (
             disable_fsdp_gradient_division,
+            enable_fsdp_reduce_scatter_native_copy,
             enable_fsdp_symm_mem,
             mixed_precision_policy,
             resolve_fsdp_mesh,
@@ -332,6 +333,9 @@ class FluxModel(BaseModel):
         fully_shard(self.final_layer, **fsdp_config, reshard_after_forward=False)
         fully_shard(self, **fsdp_config)
         enable_fsdp_symm_mem(self, parallelism.storage_sharding.symm_mem_scope)
+        enable_fsdp_reduce_scatter_native_copy(
+            self, parallelism.storage_sharding.reduce_scatter_native_copy
+        )
         disable_fsdp_gradient_division(self)
 
     def preprocess_inputs(

@@ -65,6 +65,7 @@ class FullyShardConfig(StorageShardingConfig):
         from torchtitan.distributed.fsdp import (
             decoder_storage_sharding_units,
             disable_fsdp_gradient_division,
+            enable_fsdp_reduce_scatter_native_copy,
             enable_fsdp_symm_mem,
             mixed_precision_policy,
         )
@@ -179,6 +180,7 @@ class FullyShardConfig(StorageShardingConfig):
         fully_shard(model, **fsdp_config)
 
         enable_fsdp_symm_mem(model, self.symm_mem_scope)
+        enable_fsdp_reduce_scatter_native_copy(model, self.reduce_scatter_native_copy)
 
         # Disable FSDP's automatic gradient division for all FSDP modules
         disable_fsdp_gradient_division(model)
