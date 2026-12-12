@@ -1,7 +1,7 @@
 # Points of contact (PoCs) per area, auto-requested as reviewers by
 # .github/workflows/area_reviewers.yml. Unlike CODEOWNERS, a PoC's approval is
 # not required to merge; the request just routes the PR to people who know the
-# area. Areas with their own code owners (graph_trainer, torchft) are not listed:
+# area. Areas with their own code owners (graph_trainer) are not listed:
 # GitHub already requests code owners.
 #
 # Each changed file counts toward the area with its longest matching path prefix
