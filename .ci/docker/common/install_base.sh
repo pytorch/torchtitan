@@ -27,6 +27,12 @@ install_ubuntu() {
     numactl \
     zip
 
+  # The RL CPU tests run ModelStateDictTransport over Mooncake on TCP. Mooncake
+  # links libibverbs and the mlx5 provider even when the host has no RDMA NIC.
+  if [[ "${INSTALL_RL_DEPS:-0}" == "1" ]]; then
+    apt-get install -y --no-install-recommends libibverbs1 ibverbs-providers
+  fi
+
   # Cleanup package manager
   apt-get autoclean && apt-get clean
   rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
