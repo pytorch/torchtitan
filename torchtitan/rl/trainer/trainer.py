@@ -217,7 +217,11 @@ class Trainer(Configurable):
         the final teardown. Destroying it from this endpoint can race with mesh
         shutdown and hang at process exit.
         """
-        self.engine.close()
+        try:
+            if self._model_state_dict_transport is not None:
+                await self._model_state_dict_transport.close()
+        finally:
+            self.engine.close()
         logger.debug("Trainer close requested; ProcMesh.stop owns PG teardown.")
 
     async def sync_log_step(self, step: int, relative_step: int | None = None) -> None:
@@ -473,18 +477,18 @@ class Trainer(Configurable):
 
         With a ``ModelStateDictTransport``, the push instead stages the tensors in
         its pinned staging buffer, which generators read directly; the same
-        ordering applies, and the next push overwrites the staging buffer.
-        Staging enqueues its copies on the push stream from this thread; only
-        the wait for them is off the event loop.
+        ordering applies, and the next push overwrites the staging buffer. With
+        ``ModelStateDictDeltaTransport``, later pushes also stage the words that
+        changed since the preceding push, which generators read instead and apply
+        when they load. The transport stages on the push stream and waits off the
+        event loop.
         """
         transport = self._model_state_dict_transport
         if transport is not None:
-            stream = self._push_model_state_dict_stream
-            with stream if stream is not None else nullcontext():
-                transport.stage(self._trainable_model_state_dict())
-            # Generators read the staging buffer outside stream order.
-            if stream is not None:
-                await asyncio.to_thread(stream.synchronize)
+            await transport.prepare_transfer(
+                self._trainable_model_state_dict(),
+                stream=self._push_model_state_dict_stream,
+            )
             return
         model_state_dict = self._trainable_model_state_dict()
         await asyncio.to_thread(

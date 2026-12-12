@@ -383,11 +383,11 @@ def test_full_sync_reads_every_push_whole(monkeypatch):
     )
     assert len(trainer._transport.registered) == 1
 
-    # Exercise the full-sync API used by the actors before delta plumbing.
-    trainer.stage(initial)
+    asyncio.run(trainer.prepare_transfer(initial))
     generator = config.build()
     generator.connect_generator(
         prefetched,
+        load_groups=[list(prefetched)],
         sources=[source],
         rank=0,
         generator_index=0,
@@ -395,7 +395,7 @@ def test_full_sync_reads_every_push_whole(monkeypatch):
     asyncio.run(generator.read())
 
     target = {"w": initial["w"] + 10}
-    trainer.stage(target)
+    asyncio.run(trainer.prepare_transfer(target))
     asyncio.run(generator.read())
     assert len(generator._transport.reads) == 2
     torch.testing.assert_close(prefetched["w"], target["w"], rtol=0, atol=0)
