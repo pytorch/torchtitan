@@ -38,6 +38,7 @@ from torchtitan_recipes.tests.models.deepseek_v3 import (
     deepseek_v3_debugmodel_mtp,
 )
 from torchtitan_recipes.tests.models.gpt_oss import gpt_oss_debugmodel_flex
+from torchtitan_recipes.tests.models.inkling2 import inkling2_small_debug
 from torchtitan_recipes.tests.models.llama3 import llama3_debugmodel
 from torchtitan_recipes.tests.models.multimodal import (
     set_rank_conditional_image_presence,
@@ -622,6 +623,16 @@ def muse_spark_debugmodel_mm_fsdp2_tp2_cp2_ep4() -> Trainer.Config:
     return config
 
 
+def inkling2_small_debug_fsdp2_ep2() -> Trainer.Config:
+    config = inkling2_small_debug(
+        parallelism=ParallelismConfig(
+            data_parallel_shard_degree=2, expert_parallel_degree=2
+        )
+    )
+    _set_spmd_typechecking(config, typechecking=True)
+    return config
+
+
 def build_model_tests_list() -> list[IntegrationTestDefinition]:
     """
     Build the list of model parallelism test configurations.
@@ -783,6 +794,13 @@ def build_model_tests_list() -> list[IntegrationTestDefinition]:
             ngpu=8,
             golden_numerics_path="tests/assets/losses/real_pg/{gpu_arch}/gpt_oss_pp.txt",
             loss_compare_seed_config=gpt_oss_debugmodel_flex_expert_bias_seed,
+            use_real_pg=True,
+        ),
+        IntegrationTestDefinition(
+            configs=[inkling2_small_debug_fsdp2_ep2],
+            test_descr="Inkling 2 Small FSDP+EP",
+            test_name="inkling2_small_fsdp+ep",
+            ngpu=2,
             use_real_pg=True,
         ),
         # Integration Test Cases for Kimi K2.7
