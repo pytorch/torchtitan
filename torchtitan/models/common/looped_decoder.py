@@ -13,7 +13,7 @@ from typing import Any, Literal
 import spmd_types as spmd
 import torch
 
-from torchtitan.models.base.model import FlopsEstimator
+from torchtitan.models.base.model import BaseModel, FlopsEstimator
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import Attention, AttentionMetadataMap
 from torchtitan.models.common.decoder import Decoder
@@ -164,6 +164,13 @@ class LoopedDecoder(Decoder):
 
     config: Config
 
+    def pipeline(self, **kwargs: Any) -> tuple[Any, list[BaseModel], bool, bool]:
+        raise NotImplementedError(
+            "Pipeline parallelism is not supported for LoopedDecoder yet: "
+            "splitting the recurrent core across pipeline stages changes "
+            "execution order."
+        )
+
     def _run_layer(
         self,
         layer: Module,
@@ -201,6 +208,12 @@ class LoopedDecoder(Decoder):
             )
 
         all_layers = list(self.layers.values())
+        if len(all_layers) != len(self.config.layers):
+            raise RuntimeError(
+                f"LoopedDecoder expected all {len(self.config.layers)} layers "
+                f"to be present, got {len(all_layers)}. Partial/pruned layer "
+                "stages (such as pipeline parallelism) are not supported."
+            )
         core_start, core_end = self.config.core_layer_range
         prelude = all_layers[:core_start]
         core = all_layers[core_start:core_end]

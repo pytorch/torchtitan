@@ -97,6 +97,20 @@ class TestLoopedDecoder(unittest.TestCase):
         self.assertGreater(f3, f3t)
         self.assertGreater(f3t, f1)
 
+    def test_pipeline_parallel_rejected(self):
+        cfg = _make_looped_config(num_loops=2)
+        model = cfg.build()
+        with self.assertRaises(NotImplementedError):
+            model.pipeline()
+
+    def test_pruned_layers_rejected_in_forward(self):
+        cfg = _make_looped_config(num_loops=2)
+        model = cfg.build()
+        del model.layers["0"]
+        h = torch.zeros(1, 4, cfg.dim)
+        with self.assertRaises(RuntimeError):
+            model.forward_embeddings(h)
+
 
 if __name__ == "__main__":
     unittest.main()
