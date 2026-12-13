@@ -478,6 +478,23 @@ class GraphTrainer(Trainer):
                     "Gym's state-passing KDA context parallelism. Use "
                     f"UlyssesInnerKDA on {untraceable}."
                 )
+            from torchtitan.models.common.dist_moe import DistMoeRoutedExperts
+
+            # TODO: support once Dist-MoE has a traceable training path for a
+            # trainable expert-output postprocess. It runs one only as an eager
+            # Python callback, and refuses tracing.
+            postprocessed = [
+                fqn
+                for fqn, experts, _, _ in self.model.traverse(
+                    DistMoeRoutedExperts.Config
+                )
+                if experts.output_postprocess is not None
+            ]
+            if postprocessed:
+                raise ValueError(
+                    "GraphTrainer cannot trace Dist-MoE with an expert-output "
+                    f"postprocess, used by {postprocessed}."
+                )
             if self.parallelism.pipeline_parallel_degree > 1:
                 from torchtitan.models.common.attention.cp_attention import Ulysses
 

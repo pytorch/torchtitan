@@ -399,6 +399,25 @@ def _run_muse_glimmer_loss_compare() -> bool:
     )
 
 
+def _run_muse_spark_loss_compare() -> bool:
+    """Compare Muse Spark eager and GraphTrainer with FSDP+CP+TP+EP on four GPUs.
+
+    The chunked loss adds the lm_head's fp32 weight gradients (HiMidLoLinear)
+    over chunks, which matches FSDP2 only if GraphTrainer sums them before the
+    reduce-scatter, as FSDP2 does.
+    """
+    return run_loss_compare(
+        baseline_module=NUMERICS_CONFIG_MODULE,
+        baseline_config="muse_spark_eager_numerics",
+        test_module=NUMERICS_CONFIG_MODULE,
+        test_config="muse_spark_graph_numerics",
+        baseline_ngpus=4,
+        test_ngpus=4,
+        metrics=("loss", "grad_norm"),
+        seed_config="muse_spark_seed_numerics",
+    )
+
+
 def _run_kimi_k3_loss_compare() -> bool:
     """Compare Kimi K3 eager and GraphTrainer with FSDP+CP+TP+EP on four GPUs."""
     return run_loss_compare(
@@ -468,6 +487,9 @@ class TestGraphTrainerNumerics(unittest.TestCase):
 
     def test_dense_muse_glimmer_aot_fx_trace_vs_eager(self):
         self.assertTrue(_run_muse_glimmer_loss_compare())
+
+    def test_moe_muse_spark_aot_fx_trace_vs_eager(self):
+        self.assertTrue(_run_muse_spark_loss_compare())
 
     @unittest.skip(
         "Disabled: flaky single-rank crash in DSv3 MoE EP all-to-all. Losses "
