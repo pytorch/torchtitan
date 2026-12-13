@@ -102,7 +102,8 @@ def _forward_with_routed_mask(
         _maybe_zero_fill_routed_output_to_tp_partial=lambda out: out,
         shared_experts=None,
         _maybe_all_reduce_moe_output_across_tp=lambda out: out,
-        _add_shared_experts_and_reduce_across_tp=lambda out, x: out,
+        _maybe_launch_shared_experts_on_side_stream=lambda x: None,
+        _add_shared_experts_and_reduce_across_tp=lambda out, x, **_kw: out,
     )
     moe_cls.forward(cast(Any, moe), torch.zeros(4, 3), padding_mask_T=padding_mask_T)
     return routed_mask_T
@@ -388,6 +389,22 @@ class TestMoE(unittest.TestCase):
             moe.router.tokens_per_expert_E,
             training_counts,
         )
+
+    def test_cpu_no_grad_forward_never_queries_graph_capture(self):
+        # The capture query raises when no accelerator is visible.
+        moe = self._build_moe()
+        moe.shared_experts = make_shared_expert_ffn_config(
+            dim=4, hidden_dim=8, w13_param_init={}, w2_param_init={}, enable_sp=False
+        ).build()
+        moe.eval()
+        with (
+            patch(
+                "torch.accelerator.current_stream",
+                side_effect=RuntimeError("no accelerator is available"),
+            ),
+            torch.no_grad(),
+        ):
+            moe(torch.randn(6, 4))
 
     def test_padding_is_excluded_from_counts_but_still_dispatched(self):
         moe = self._build_moe()

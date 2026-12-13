@@ -41,6 +41,7 @@ from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.feed_forward import DenseFeedForward, FeedForward
 from torchtitan.models.common.linear import GroupedLinear
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
+from torchtitan.tools.utils import device_type
 
 from .token_dispatcher import (
     EPDispatchMetadata,
@@ -776,6 +777,38 @@ class BatchWiseLoadBalanceLoss(AuxLoss):
             return self.inject(loss, carrier=carrier, denominator=denominator)
 
 
+# One side stream per device, shared by every MoE layer: each launch first waits for the main stream.
+_SIDE_STREAMS: dict[torch.device, torch.Stream] = {}
+
+
+def _shared_experts_side_stream(x_TD: torch.Tensor) -> torch.Stream | None:
+    """Return this device's side stream for shared experts, or None to run them inline.
+
+    Returns None when:
+    - ``x_TD`` is not on the accelerator (the capture query requires an accelerator),
+    - grad is enabled (backward would also run on the side stream),
+    - ``torch.compile`` is tracing,
+    - the current stream is not capturing a graph (eager launches one kernel at a time), or
+    - dense SP is enabled (shared experts would issue TP collectives on the side stream).
+
+    With dense SP off, no collective runs on the side stream: EP dispatch/combine and the
+    final TP all-reduce stay on the main stream.
+    """
+    if (
+        x_TD.device.type != device_type
+        or torch.is_grad_enabled()
+        or torch.compiler.is_compiling()
+        or not torch.accelerator.current_stream(x_TD.device).is_capturing()
+        or spmd_dense_sp_enabled()
+    ):
+        return None
+
+    if x_TD.device not in _SIDE_STREAMS:
+        _SIDE_STREAMS[x_TD.device] = torch.Stream(device=x_TD.device)
+
+    return _SIDE_STREAMS[x_TD.device]
+
+
 class MoE(FeedForward):
     """Mixture of Experts layer.
 
@@ -791,7 +824,8 @@ class MoE(FeedForward):
           - AllToAll: all-to-all communication, then scatter_add.
           - DeepEP: combine_tokens followed by backend synchronization.
           - HybridEP: synchronous combine_tokens.
-    3. Shared experts compute their output.
+    3. Shared experts compute their output: in captured no-grad forwards, on a side
+       stream right after step 1, overlapped with step 2.
     4. Routed and shared expert outputs are summed.
     """
 
@@ -882,6 +916,10 @@ class MoE(FeedForward):
             **router_kwargs,
         )
 
+        # Under CUDA graph capture without grad, run shared experts on a side stream so
+        # they overlap with routed experts; the main stream waits before the add.
+        overlapped_shared = self._maybe_launch_shared_experts_on_side_stream(x_TD)
+
         out_TD = self.routed_experts(
             routed_x_TD,
             topk_scores_TK,
@@ -889,10 +927,37 @@ class MoE(FeedForward):
             routing_map_TE,
             padding_mask_T=routed_padding_mask_T,
         )
-        return self._add_shared_experts_and_reduce_across_tp(out_TD, x_TD)
+        return self._add_shared_experts_and_reduce_across_tp(
+            out_TD, x_TD, overlapped_shared=overlapped_shared
+        )
+
+    def _maybe_launch_shared_experts_on_side_stream(
+        self, x_TD: torch.Tensor
+    ) -> tuple[torch.Stream, torch.Tensor] | None:
+        """Launch ``self.shared_experts(x_TD)`` on the side stream when
+        ``_shared_experts_side_stream`` gives one.
+
+        Pass the returned tuple to ``_add_shared_experts_and_reduce_across_tp``, which joins it.
+        """
+        if self.shared_experts is None:
+            return None
+
+        side_stream = _shared_experts_side_stream(x_TD)
+        if side_stream is None:
+            return None
+
+        side_stream.wait_stream(torch.accelerator.current_stream(x_TD.device))
+        with side_stream:
+            shared_TD = self.shared_experts(x_TD)
+
+        return side_stream, shared_TD
 
     def _add_shared_experts_and_reduce_across_tp(
-        self, routed_out_TD: torch.Tensor, x_TD: torch.Tensor
+        self,
+        routed_out_TD: torch.Tensor,
+        x_TD: torch.Tensor,
+        *,
+        overlapped_shared: tuple[torch.Stream, torch.Tensor] | None,
     ) -> torch.Tensor:
         """Add the shared experts' output of ``x_TD`` to the routed output and
         materialize the MoE output across TP.
@@ -900,7 +965,22 @@ class MoE(FeedForward):
         Args:
             routed_out_TD: The routed branch's output, of the routed tokens.
             x_TD: The MoE input.
+            overlapped_shared: ``(side_stream, shared_TD)`` from
+                ``_maybe_launch_shared_experts_on_side_stream``, or None to run the
+                shared experts here.
         """
+
+        def _shared_output(shared: FeedForward) -> torch.Tensor:
+            if overlapped_shared is None:
+                return shared(x_TD)
+
+            side_stream, shared_TD = overlapped_shared
+            # No record_stream on shared_TD: under capture it would keep one
+            # shared_TD per layer alive. Reuse is safe: each launch waits for
+            # the main stream first.
+            torch.accelerator.current_stream(x_TD.device).wait_stream(side_stream)
+            return shared_TD
+
         if self.shared_experts is not None and is_in_batch_invariant_mode():
             # Adding a token's routed output to its TP rank's shared-expert partial
             # sum (below) makes the reduced sum depend on which rank owns the token,
@@ -912,14 +992,15 @@ class MoE(FeedForward):
                 region_name="tp_routed_reduction",
             )
             shared_TD = self._maybe_all_reduce_moe_output_across_tp(
-                self.shared_experts(x_TD)
+                _shared_output(self.shared_experts)
             )
             return remat.region(
                 torch.add, self.remat_region_name("shared_add"), recompute=False
             )(routed_out_TD, shared_TD)
+
         out_TD = self._maybe_zero_fill_routed_output_to_tp_partial(routed_out_TD)
         if self.shared_experts is not None:
-            shared_TD = self.shared_experts(x_TD)
+            shared_TD = _shared_output(self.shared_experts)
             # Trailing add, always saved: it saves nothing for backward, so replay skips
             # it and its inputs need no persisting, matching checkpoint early stop.
             out_TD = remat.region(
