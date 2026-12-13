@@ -452,6 +452,9 @@ def load_ae(
     with torch.device(device):
         ae = autoencoder_config.build()
 
+    ae.eval()
+    ae.requires_grad_(False)
+
     if random_init:
         return ae.to(dtype=dtype)
 

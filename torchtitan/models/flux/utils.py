@@ -49,7 +49,8 @@ def preprocess_data(
 
     if autoencoder is not None:
         images = batch["image"].to(device=device, dtype=dtype)
-        img_encodings = autoencoder.encode(images)
+        with torch.no_grad():
+            img_encodings = autoencoder.encode(images)
         batch["img_encodings"] = img_encodings.to(device=device, dtype=dtype)
 
     batch["clip_encodings"] = clip_text_encodings.to(dtype)
