@@ -750,5 +750,30 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
         _clear_aux_loss_registry()
 
 
+class TestAuxLossRegistryGC(_AuxLossTestCase):
+    def test_gc_cleans_up_group_registry(self):
+        import gc
+
+        class DummyGcAuxLoss(AuxLoss):
+            def __init__(self, reduce_mesh: str):
+                super().__init__(AuxLoss.Config(coeff=0.1, reduce_mesh=reduce_mesh))
+
+        key = ("dp", "dummy_gc_aux_loss")
+        loss_a = DummyGcAuxLoss("dp")
+        loss_b = DummyGcAuxLoss("dp")
+        AuxLoss.group_acc[key] = torch.tensor(1.0)
+        self.assertEqual(AuxLoss._group_counts[key], 2)
+
+        del loss_a
+        gc.collect()
+        self.assertEqual(AuxLoss._group_counts[key], 1)
+        self.assertIn(key, AuxLoss.group_acc)
+
+        del loss_b
+        gc.collect()
+        self.assertNotIn(key, AuxLoss._group_counts)
+        self.assertNotIn(key, AuxLoss.group_acc)
+
+
 if __name__ == "__main__":
     unittest.main()

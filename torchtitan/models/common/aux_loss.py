@@ -23,6 +23,7 @@ reduced by ``collect_aux_loss_metrics``.
 from __future__ import annotations
 
 import re
+import weakref
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import ClassVar
@@ -132,7 +133,20 @@ class AuxLoss(Module):
         self.register_buffer(
             "instance_acc", torch.zeros((), dtype=torch.float32), persistent=False
         )
-        AuxLoss._group_counts[(self.reduce_mesh, self.metric_name)] += 1
+        key = (self.reduce_mesh, self.metric_name)
+        AuxLoss._group_counts[key] += 1
+        weakref.finalize(self, AuxLoss._on_instance_gc, key)
+
+    @staticmethod
+    def _on_instance_gc(key: tuple[str, str]) -> None:
+        count = AuxLoss._group_counts.get(key)
+        if count is None:
+            return
+        if count <= 1:
+            AuxLoss._group_counts.pop(key, None)
+            AuxLoss.group_acc.pop(key, None)
+        else:
+            AuxLoss._group_counts[key] = count - 1
 
     def _reset_accumulators(self) -> None:
         self.instance_acc.zero_()
