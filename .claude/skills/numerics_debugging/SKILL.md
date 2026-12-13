@@ -1,5 +1,5 @@
 ---
-name: numerics_debugging
+name: numerics-debugging
 description: Capture and compare per-op activations between two TorchTitan runs to spot numerics divergence (eager vs aot_fx_trace, FSDP vs no-FSDP, before vs after a refactor). Use when the user wants to debug bitwise / numeric drift in training, or invokes /numerics_debugging.
 ---
 
