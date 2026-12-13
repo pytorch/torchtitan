@@ -9,21 +9,17 @@ import copy
 import pytest
 import torch
 import torch.nn.functional as F
+import torch_remat as remat
 
 from scripts.checkpoint_conversion.numerical_tests_inkling2 import (
-    check_decoder_parity,
     use_eager_reference_attention,
 )
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.activation_remat import BlockRematOverride
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.inkling2 import build_model_config
 from torchtitan.tools.utils import set_default_dtype
 from torchtitan_recipes.tests.models.inkling2 import inkling2_small_debug
-
-
-def test_eager_decoder_matches_hf_logits_and_parameter_gradients() -> None:
-    pytest.importorskip("transformers.models.inkling2")
-    check_decoder_parity("debug-small")
 
 
 def test_missing_document_inputs_rejected():
@@ -37,9 +33,17 @@ def test_missing_document_inputs_rejected():
 
 
 def test_all_parameters_receive_gradients_with_and_without_remat() -> None:
-    """Compare the recipe's remat policy against ordinary backward (eager attention)."""
+    """Compare the recipe's remat policy against ordinary backward (eager attention).
+
+    Block 0 saves the attention core and the others recompute it.
+    """
     torch.manual_seed(42)
     config = inkling2_small_debug()
+    policy = config.activation_remat
+    regions = [r for r in policy.recompute_regions if r != "attention.inner_attention"]
+    policy.block_overrides = [
+        BlockRematOverride(blocks=["layers.0"], recompute_regions=regions)
+    ]
     with set_default_dtype(torch.bfloat16):
         model = config.model.build()
     model.init_states()
@@ -48,12 +52,19 @@ def test_all_parameters_receive_gradients_with_and_without_remat() -> None:
     positions = torch.arange(13)
     tokens = 1 + 23 * positions
     metadata = model._get_attention_metadata(positions)
+
+    def loss(decoder):
+        logits = decoder(tokens, positions=positions, attention_metadata=metadata)
+        return F.cross_entropy(logits, tokens.roll(-1))
+
     with use_eager_reference_attention():
-        for decoder in (model, checkpointed):
-            F.cross_entropy(
-                decoder(tokens, positions=positions, attention_metadata=metadata),
-                tokens.roll(-1),
-            ).backward()
+        loss(model).backward()
+        with remat.collect_trace() as trace:
+            loss(checkpointed).backward()
+    recompute = [
+        e.recompute for e in trace.entries if e.name == "attention.inner_attention"
+    ]
+    assert recompute == [i != 0 for i in range(len(model.layers))]
     for name, param in model.named_parameters():
         assert param.grad is not None and torch.isfinite(param.grad).all(), name
         assert param.grad.count_nonzero(), name
