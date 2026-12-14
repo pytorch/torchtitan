@@ -21,6 +21,7 @@ _registered_regions: set[str] = set()
 def inference_local_compile(
     *,
     is_batch_invariant: bool,
+    is_bitwise: bool,
     **compile_kwargs: Any,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Register a generator-only function under the shared region that matches
@@ -33,7 +34,12 @@ def inference_local_compile(
         else INFERENCE_BATCH_VARIANT_REGION
     )
     _registered_regions.add(name)
-    return local_compile(name, is_batch_invariant=is_batch_invariant, **compile_kwargs)
+    return local_compile(
+        name,
+        is_batch_invariant=is_batch_invariant,
+        is_bitwise=is_bitwise,
+        **compile_kwargs,
+    )
 
 
 def inference_regions() -> list[str]:

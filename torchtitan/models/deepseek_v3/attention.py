@@ -168,6 +168,7 @@ class DeepSeekMLAAttention(Attention):
     @local_compile(
         "mla_qk",
         is_batch_invariant=True,
+        is_bitwise=False,
         options={
             "max_pointwise_cat_inputs": 0,
             "max_complex_pointwise_cat_inputs": 0,

@@ -118,7 +118,7 @@ def local_compile(
     name: str,
     *,
     is_batch_invariant: bool,
-    is_bitwise: bool = False,
+    is_bitwise: bool,
     **compile_kwargs: Any,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Register a function that can be compiled independently.

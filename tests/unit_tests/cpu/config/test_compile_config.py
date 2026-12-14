@@ -47,7 +47,7 @@ def test_local_compile_config_rejects_unknown_name() -> None:
 def test_local_compile_binds_once_from_existing_config(monkeypatch) -> None:
     compiled_calls = []
 
-    @local_compile("test_local_compile", is_batch_invariant=False)
+    @local_compile("test_local_compile", is_batch_invariant=False, is_bitwise=False)
     def fn(value: int) -> tuple[str, int]:
         return "eager", value
 
@@ -74,7 +74,7 @@ def test_bitwise_only_compiles_only_bitwise_functions(monkeypatch) -> None:
     def bitwise_fn() -> str:
         return "eager"
 
-    @local_compile("test_bitwise_only", is_batch_invariant=False)
+    @local_compile("test_bitwise_only", is_batch_invariant=False, is_bitwise=False)
     def non_bitwise_fn() -> str:
         return "eager"
 
@@ -93,6 +93,7 @@ def test_local_compile_forwards_compile_kwargs(monkeypatch) -> None:
     @local_compile(
         "test_compile_kwargs",
         is_batch_invariant=False,
+        is_bitwise=False,
         backend="eager",
         dynamic=True,
         fullgraph=True,
@@ -136,7 +137,9 @@ def test_local_compile_keeps_grad_of_async_collective_input() -> None:
             compile_kwargs.pop("options", None)
             return torch.compile(reference, backend="aot_eager", **compile_kwargs)
 
-    @local_compile("test_async_collective_input", is_batch_invariant=True)
+    @local_compile(
+        "test_async_collective_input", is_batch_invariant=True, is_bitwise=False
+    )
     def double(value: torch.Tensor) -> torch.Tensor:
         return value * 2
 
@@ -152,12 +155,15 @@ def test_local_compile_rejects_fullgraph_false() -> None:
         local_compile(
             "test_fullgraph",
             is_batch_invariant=False,
+            is_bitwise=False,
             fullgraph=False,
         )
 
 
 def test_local_compile_rejects_non_batch_invariant_region(monkeypatch) -> None:
-    @local_compile("test_non_batch_invariant", is_batch_invariant=False)
+    @local_compile(
+        "test_non_batch_invariant", is_batch_invariant=False, is_bitwise=False
+    )
     def fn(value: int) -> int:
         return value
 
@@ -225,7 +231,7 @@ def test_custom_config_controls_all_torchtitan_compile_boundaries(
 ) -> None:
     compiled_calls = []
 
-    @local_compile("test_custom_backend", is_batch_invariant=False)
+    @local_compile("test_custom_backend", is_batch_invariant=False, is_bitwise=False)
     def region() -> None:
         pass
 

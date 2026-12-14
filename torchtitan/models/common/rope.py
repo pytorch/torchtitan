@@ -284,6 +284,7 @@ class ComplexRoPE(RoPE):
     @local_compile(
         "rope",
         is_batch_invariant=True,
+        is_bitwise=False,
         recompile_limit=32,
         options={
             "max_pointwise_cat_inputs": 0,
@@ -505,6 +506,7 @@ class CosSinRoPE(RoPE):
     @local_compile(
         "rope",
         is_batch_invariant=True,
+        is_bitwise=False,
         options={"combo_kernels": torch.version.hip is None},
     )
     def forward(

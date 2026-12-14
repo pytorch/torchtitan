@@ -502,6 +502,7 @@ class InnerGDN(InnerAttention):
     @local_compile(
         "gdn_gate",
         is_batch_invariant=True,
+        is_bitwise=False,
         options={"combo_kernels": True},
     )
     def _compute_gdn_gates(
