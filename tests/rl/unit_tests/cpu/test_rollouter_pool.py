@@ -504,12 +504,16 @@ class _FakeSliceableHostMesh:
 def _make_host_meshes(
     *, trainer_hosts: tuple[str, ...], generator_hosts: tuple[str, ...]
 ) -> provisioning.HostMeshes:
+    trainer_mesh = _FakeSliceableHostMesh(trainer_hosts)
+    gen_meshes = [
+        trainer_mesh if (h,) == trainer_hosts else _FakeSliceableHostMesh((h,))
+        for h in generator_hosts
+    ]
     all_names = tuple(dict.fromkeys([*trainer_hosts, *generator_hosts]))
     return provisioning.HostMeshes(
-        trainer=_FakeSliceableHostMesh(trainer_hosts),
-        generators=[_FakeSliceableHostMesh((h,)) for h in generator_hosts],
+        trainer=trainer_mesh,
+        generators=gen_meshes,
         gpus_per_node=8,
-        generator_hosts=_FakeSliceableHostMesh(generator_hosts),
         all_hosts=_FakeSliceableHostMesh(all_names),
     )
 
@@ -528,6 +532,7 @@ def _make_host_meshes(
             ("h1", "h2", "h3", "h4", "h5"),
             False,
         ),
+        # 6 workers on 5 eligible hosts (h1..h5): ceil(6/5)=2/host -> last 3 hosts (6 workers, not 10).
         (
             ("h0", "h1"),
             ("h2", "h3", "h4", "h5"),
@@ -535,7 +540,7 @@ def _make_host_meshes(
             True,
             6,
             True,
-            ("h1", "h2", "h3", "h4", "h5"),
+            ("h3", "h4", "h5"),
             True,
         ),
         (
@@ -570,14 +575,15 @@ def _make_host_meshes(
             True,
         ),
         # Generators only on non-packed job: h0 is never in the slice, so boot id is not queried.
+        # 5 workers on 4 hosts -> 2/host on last 3 hosts (6 workers, not 8).
         (
             ("h0", "h1"),
             ("h2", "h3", "h4", "h5"),
             ("generators",),
             True,
-            6,
+            5,
             True,
-            ("h2", "h3", "h4", "h5"),
+            ("h3", "h4", "h5"),
             False,
         ),
         # Trainer only: skips controller host h0.
@@ -714,14 +720,14 @@ def test_rollout_workers_spread_across_hosts_as_one_mesh() -> None:
             )
             host_meshes = layout.host_meshes(state.hosts)
 
-            # 4 workers on 4 hosts with exclude_controller_node=True: real boot_id check
-            # matches this machine on h0, so workers spawn on h1..h3 (ceil(4/3) = 2 each).
+            # 5 workers on 4 hosts with exclude_controller_node=True: real boot_id check
+            # matches this machine on h0, so workers spawn on h1..h3 (ceil(5/3) = 2 each = 6).
             system = MonarchActorSystem(
                 MonarchActorSystem.Config(), host_meshes=host_meshes
             )
             workers = await system.spawn_rollout_workers(
                 _HostProbeWorkerConfig(),
-                num_workers=4,
+                num_workers=5,
                 num_threads=1,
                 colocate_with=("trainer", "generators"),
                 exclude_controller_node=True,

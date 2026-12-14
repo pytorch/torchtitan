@@ -127,8 +127,9 @@ class ActorSystem(Configurable, abc.ABC):
         exclude_controller_node: bool,
     ) -> Any:
         """Spawn the rollout worker pool on the nodes ``colocate_with`` names, with equal
-        workers per node (at least ``num_workers`` total, fewer than twice that) and
-        ``num_threads`` threads per worker for ``asyncio.to_thread``.
+        workers per node (at least ``num_workers`` total, fewer than
+        ``num_workers + workers_per_host``) and ``num_threads`` threads per worker for
+        ``asyncio.to_thread``.
 
         When ``exclude_controller_node`` is True on a multi-node job, the controller's node
         runs no workers; raises ``ValueError`` if that leaves no node.
@@ -139,7 +140,7 @@ class ActorSystem(Configurable, abc.ABC):
             colocate_with=("trainer", "generators"), exclude=True,  num_workers=5  -> h1..h5: 1 each
             colocate_with=("trainer", "generators"), exclude=True,  num_workers=2  -> h4..h5: 1 each
             colocate_with=("trainer", "generators"), exclude=False, num_workers=6  -> h0..h5: 1 each
-            colocate_with=("generators",),           exclude=True,  num_workers=5  -> h2..h5: 2 each
+            colocate_with=("generators",),           exclude=True,  num_workers=5  -> h3..h5: 2 each
             colocate_with=("trainer",),              exclude=True,  num_workers=2  -> h1: 2
         """
 

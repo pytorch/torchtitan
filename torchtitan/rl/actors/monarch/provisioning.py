@@ -10,6 +10,7 @@ CPU meshes on the controller host, and the Monarch client's shutdown."""
 from __future__ import annotations
 
 import logging
+import math
 import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -120,8 +121,6 @@ class HostMeshes:
     trainer: HostMesh
     generators: list[HostMesh]
     gpus_per_node: int
-    generator_hosts: HostMesh
-    """Every host that runs a generator, each host once, as one mesh in ``all_hosts`` order."""
     all_hosts: HostMesh
     """Every host of the job, each host once, as one mesh: the trainer's hosts first, the
     generators' hosts last. If the controller runs on one of them, it is host 0."""
@@ -369,7 +368,7 @@ async def rollout_worker_hosts(
         ("trainer", "generators"), exclude=True,  num_workers=5          -> h1..h5
         ("trainer", "generators"), exclude=True,  num_workers=2          -> h4..h5
         ("trainer", "generators"), exclude=False, num_workers=6          -> h0..h5
-        ("generators",),           exclude=True,  num_workers=4          -> h2..h5
+        ("generators",),           exclude=True,  num_workers=5          -> h3..h5 (2 each = 6)
         ("trainer",),              exclude=True,  num_workers=2          -> h1
         1-node job (h0 only),      exclude=True,  num_workers=2          -> h0
     """
@@ -381,14 +380,17 @@ async def rollout_worker_hosts(
     num_hosts = len(all_hosts)
 
     # The trainer's hosts come first in `all_hosts`, the generators' last (`HostMeshes.all_hosts`).
-    first_host = (
-        0
-        if "trainer" in colocate_with
-        else num_hosts - len(host_meshes.generator_hosts)
+    # Packed roles smaller than a node share the trainer's 1-node mesh object at index 0.
+    generators_share_trainer_mesh = any(
+        gen_mesh is host_meshes.trainer for gen_mesh in host_meshes.generators
     )
+    first_generator_host = (
+        0 if generators_share_trainer_mesh else len(host_meshes.trainer)
+    )
+    first_host = 0 if "trainer" in colocate_with else first_generator_host
     end_host = num_hosts if "generators" in colocate_with else len(host_meshes.trainer)
 
-    # Fewer workers than hosts: one worker on each of the last hosts.
+    # Fewer workers than hosts: one worker on each of the last hosts (also skips host 0's probe).
     first_host = max(first_host, end_host - num_workers)
 
     # Keep the controller's node free on multi-node jobs; if it runs in the job, it is host 0.
@@ -406,6 +408,11 @@ async def rollout_worker_hosts(
                 "node. Include 'generators' in rollouter.colocate_workers_with or set "
                 "rollouter.exclude_controller_node=False."
             )
+
+    # Equal workers per host, using only as many hosts as that needs:
+    # 33 workers on 32 hosts -> 2 per host on the last 17 hosts (34), not all 32 (64).
+    workers_per_host = math.ceil(num_workers / (end_host - first_host))
+    first_host = end_host - math.ceil(num_workers / workers_per_host)
 
     return all_hosts.slice(hosts=slice(first_host, end_host))
 

@@ -114,8 +114,8 @@ class Rollouter(Configurable):
         rollouts_per_worker: int = 128
         """Training rollouts in flight per rollout worker process, on average. It sets the target
         pool size, rounded up: 300 training rollouts in flight / 128 per worker -> 3 workers (on
-        several nodes, rounding to equal workers per node can spawn up to 2x as many). Not a cap:
-        validation rollouts come on top, and groups can land unevenly."""
+        several nodes, rounding to equal workers per node can add fewer than one node's share).
+        Not a cap: validation rollouts come on top, and groups can land unevenly."""
 
         rollouts_per_thread: int = 4
         """Rollouts per thread in each worker's `asyncio.to_thread` pool. Threads = rollouts_per_worker /
@@ -597,6 +597,24 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
         super().__init__(config)
         self._message_env_config = config.message_env
         self._token_env_config = config.token_env
+
+    async def setup_async(
+        self,
+        *,
+        tokenizer_config: HuggingFaceTokenizer.Config,
+        renderer_config: RendererConfig,
+        hf_assets_path: str,
+        vision_processor_config: VisionProcessor.Config | None = None,
+    ) -> None:
+        # Check external env dependencies before loading the tokenizer/renderer so an
+        # unreachable service fails fast (and `super()` runs freeze + metrics last).
+        await self._message_env_config.check_worker_host()
+        await super().setup_async(
+            tokenizer_config=tokenizer_config,
+            renderer_config=renderer_config,
+            hf_assets_path=hf_assets_path,
+            vision_processor_config=vision_processor_config,
+        )
 
     def make_env_group(
         self,

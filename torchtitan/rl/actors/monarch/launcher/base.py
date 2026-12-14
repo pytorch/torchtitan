@@ -53,19 +53,17 @@ class Layout:
 
         Example: 8 GPUs per node, a 32-GPU trainer and two 16-GPU generators::
 
-            mesh_nodes       {"trainer": 4, "generator_0": 2, "generator_1": 2}
-            job_hosts        h0 h1 h2 h3 | h4 h5       | h6 h7
-            meshes           trainer     | generator_0 | generator_1
-            generator_hosts                h4 h5         h6 h7
+            mesh_nodes  {"trainer": 4, "generator_0": 2, "generator_1": 2}
+            job_hosts   h0 h1 h2 h3 | h4 h5       | h6 h7
+            meshes      trainer     | generator_0 | generator_1
 
         Example: the same node size, a 4-GPU trainer and three 4-GPU generators packed
         onto two nodes. Roles on one node share its mesh object, so they share its GPUs::
 
-            mesh_nodes       {"node_0": 1, "node_1": 1}
-            job_hosts        h0                   | h1
-            meshes           node_0               | node_1
-            roles            trainer, generator_0 | generator_1, generator_2
-            generator_hosts  h0                     h1
+            mesh_nodes  {"node_0": 1, "node_1": 1}
+            job_hosts   h0                   | h1
+            meshes      node_0               | node_1
+            roles       trainer, generator_0 | generator_1, generator_2
         """
         # `flatten` names the axis "hosts", whatever shape the launcher's mesh has.
         job_hosts = job_hosts.flatten("hosts")
@@ -94,19 +92,11 @@ class Layout:
             )
             num_hosts += num_nodes
 
-        # ======== Map sliced meshes to roles ========
-        # Generator meshes are cut last (or all of them when one is shared with the trainer).
-        num_generator_hosts = sum(
-            self.mesh_nodes[name] for name in set(generator_mesh_names)
-        )
         return HostMeshes(
             trainer=meshes[self.role_mesh["trainer"]],
             generators=[meshes[name] for name in generator_mesh_names],
             gpus_per_node=self.gpus_per_node,
-            generator_hosts=job_hosts.slice(
-                hosts=slice(num_hosts - num_generator_hosts, num_hosts)
-            ),
-            all_hosts=job_hosts.slice(hosts=slice(0, num_hosts)),
+            all_hosts=job_hosts,
         )
 
     def to_json(self) -> str:

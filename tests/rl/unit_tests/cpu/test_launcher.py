@@ -201,7 +201,6 @@ def test_layout_host_meshes_shares_one_object():
     assert host_meshes.generators[0] is host_meshes.trainer
     assert host_meshes.generators[1] == _FakeHostMesh(("h1",))
     assert host_meshes.generators[2] is host_meshes.generators[1]
-    assert host_meshes.generator_hosts == _FakeHostMesh(("h0", "h1"))
     assert host_meshes.all_hosts == _FakeHostMesh(("h0", "h1"))
 
 
@@ -223,7 +222,6 @@ def test_layout_host_meshes_maps_generators_by_name():
         _FakeHostMesh(("h1",)),
         _FakeHostMesh(("h2",)),
     ]
-    assert host_meshes.generator_hosts == _FakeHostMesh(("h1", "h2"))
     assert host_meshes.all_hosts == _FakeHostMesh(("h0", "h1", "h2"))
 
 
@@ -413,7 +411,6 @@ def test_launch_controller_builds_the_actor_system_on_acquired_hosts(
         trainer=node_0,
         generators=[node_0, node_0],
         gpus_per_node=8,
-        generator_hosts=node_0,
         all_hosts=node_0,
     )
     assert actor_system._host_meshes == host_meshes
@@ -552,7 +549,6 @@ def test_slurm_acquire_hosts(monkeypatch):
         trainer=_FakeHostMesh(("h0",)),
         generators=[_FakeHostMesh(("h1",))],
         gpus_per_node=8,
-        generator_hosts=_FakeHostMesh(("h1",)),
         all_hosts=job_hosts,
     )
 
@@ -667,7 +663,6 @@ def test_pbs_acquire_hosts(monkeypatch):
         trainer=_FakeHostMesh(("h0",)),
         generators=[_FakeHostMesh(("h1",))],
         gpus_per_node=8,
-        generator_hosts=_FakeHostMesh(("h1",)),
         all_hosts=job_hosts,
     )
 
