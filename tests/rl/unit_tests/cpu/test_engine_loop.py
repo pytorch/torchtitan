@@ -1571,7 +1571,7 @@ def test_drain_task_handles_peer_results_on_the_engine_thread(
 def test_wait_raises_once_the_loop_stops_making_progress(
     stuck_in, engine_thread, monkeypatch
 ) -> None:
-    """A stuck setup, step or load fails rank 0's wait after the stall timeout."""
+    """A stuck setup, step, or load fails rank 0's wait after the stall timeout."""
     gate = _StepGate()
 
     async def load_pre_hook():
@@ -1600,7 +1600,9 @@ def test_wait_raises_once_the_loop_stops_making_progress(
             )
         assert await asyncio.to_thread(gate.entered.wait, _TIMEOUT_S)
 
-        with pytest.raises(TimeoutError, match="made no progress"):
+        with pytest.raises(
+            TimeoutError, match=r"made no progress within its 0\.05s stall timeout"
+        ):
             await asyncio.wait_for(engine_loop.wait(), _TIMEOUT_S)
 
         gate.release()
@@ -1619,7 +1621,7 @@ def test_wait_raises_once_the_loop_stops_making_progress(
 def test_wait_never_raises_for_a_stuck_step_without_a_stall_timeout(
     engine_thread,
 ) -> None:
-    """Without a stall timeout, a step stuck for 0.5s sets no deadline and keeps rank 0's wait waiting, as on main."""
+    """Without a stall timeout, a step stuck for 0.5s keeps rank 0's wait waiting."""
     gate = _StepGate()
 
     async def run() -> None:
@@ -1631,7 +1633,6 @@ def test_wait_never_raises_for_a_stuck_step_without_a_stall_timeout(
 
         await asyncio.sleep(0.5)
         assert not waiting.done()
-        assert engine_loop._rank0_stall_deadline_s is None
         gate.release()
         await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
         await asyncio.wait_for(waiting, _TIMEOUT_S)
@@ -1641,18 +1642,116 @@ def test_wait_never_raises_for_a_stuck_step_without_a_stall_timeout(
     asyncio.run(run())
 
 
-def test_wait_does_not_count_an_idle_loop_as_stalled(engine_thread) -> None:
-    """A loop that idles for 10x the stall timeout after a step keeps rank 0's wait waiting."""
+@pytest.mark.parametrize("rank", [0, 1], ids=["rank_0", "tp_follower"])
+def test_wait_does_not_count_an_idle_loop_as_stalled(
+    rank, engine_thread, monkeypatch
+) -> None:
+    """A loop idling for 10x the stall timeout keeps the wait waiting on rank 0 after a step and on a TP follower."""
+    in_broadcast, may_close = threading.Event(), threading.Event()
+
+    def broadcast_object_list(container, **kwargs) -> None:
+        # The follower waits here while rank 0 idles, then gets rank 0's CLOSE.
+        in_broadcast.set()
+        assert may_close.wait(_TIMEOUT_S)
+        container[0] = LoopDecision(action=LoopAction.CLOSE, requests_per_dp_rank=[])
 
     async def run() -> None:
-        engine_loop = engine_thread(_FakeEngine(), stall_timeout_s=0.05)
-        engine_loop.start()
-        await asyncio.wait_for(_generate(engine_loop, "r0"), _TIMEOUT_S)
+        if rank == 0:
+            engine_loop = engine_thread(_FakeEngine(), stall_timeout_s=0.05)
+            engine_loop.start()
+            await asyncio.wait_for(_generate(engine_loop, "r0"), _TIMEOUT_S)
+        else:
+            monkeypatch.setattr(
+                engine_loop_module.dist, "broadcast_object_list", broadcast_object_list
+            )
+            # TP rank 1 of a DP=1, TP=2 generator.
+            engine_loop = engine_thread(
+                _FakeEngine(),
+                rank=1,
+                request_dispatcher=_dispatcher(rank=1, tp_rank=1),
+                stall_timeout_s=0.05,
+            )
+            engine_loop.start()
+            assert await asyncio.to_thread(in_broadcast.wait, _TIMEOUT_S)
         waiting = asyncio.create_task(engine_loop.wait())
 
         await asyncio.sleep(0.5)
         assert not waiting.done()
+        may_close.set()
         await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
         await asyncio.wait_for(waiting, _TIMEOUT_S)
 
     asyncio.run(run())
+
+
+def test_a_load_gets_a_full_stall_timeout_from_its_start_after_its_decision_broadcast(
+    engine_thread, monkeypatch
+) -> None:
+    """A load decision whose broadcast takes 55s of its 60s leaves the load a deadline 60s past the load's start."""
+    now_s = 10.0
+    deadlines_s: dict[str, float | None] = {}
+
+    def deadline_s(timeout_s: float | None) -> float | None:
+        return None if timeout_s is None else now_s + timeout_s
+
+    def broadcast_object_list(container, **kwargs) -> None:
+        nonlocal now_s
+        if container[0].action is LoopAction.LOAD_MODEL_STATE_DICT:
+            deadlines_s["decision"] = engine_loop._rank0_stall_deadline_s
+            now_s += 55.0
+
+    async def load_pre_hook() -> None:
+        deadlines_s["load"] = engine_loop._rank0_stall_deadline_s
+
+    # The loop's clock, which only the load decision's broadcast moves.
+    monkeypatch.setattr(engine_loop_module, "_deadline_s", deadline_s)
+    monkeypatch.setattr(
+        engine_loop_module.dist, "broadcast_object_list", broadcast_object_list
+    )
+    engine_loop = engine_thread(
+        _loading_engine(monkeypatch, load_pre_hook), stall_timeout_s=60.0
+    )
+
+    async def run() -> None:
+        engine_loop.start()
+        await asyncio.wait_for(
+            engine_loop.load_model_state_dict(1, drain=False), _TIMEOUT_S
+        )
+        await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
+
+    asyncio.run(run())
+
+    assert deadlines_s == {"decision": 70.0, "load": 125.0}
+
+
+def test_each_engine_step_gives_the_next_a_full_stall_timeout_from_its_end(
+    engine_thread, monkeypatch
+) -> None:
+    """Each 40s step moves the stall deadline to 60s past its end, so a slow but moving burst never stalls."""
+    now_s = 10.0
+    deadlines_s: list[float | None] = []
+
+    def deadline_s(timeout_s: float | None) -> float | None:
+        return None if timeout_s is None else now_s + timeout_s
+
+    def step_hook() -> None:
+        nonlocal now_s
+        deadlines_s.append(engine_loop._rank0_stall_deadline_s)
+        now_s += 40.0
+        if len(deadlines_s) == 2:
+            engine.finish.set()
+
+    # The loop's clock, which only the engine's steps move.
+    monkeypatch.setattr(engine_loop_module, "_deadline_s", deadline_s)
+    engine = _HeldEngine(step_hook)
+    engine_loop = engine_thread(engine, stall_timeout_s=60.0)
+
+    async def run() -> None:
+        engine_loop.start()
+        await asyncio.wait_for(_generate(engine_loop, "r0"), _TIMEOUT_S)
+        await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
+
+    asyncio.run(run())
+
+    # The third step is the one that finishes the request.
+    assert deadlines_s == [70.0, 110.0, 150.0]

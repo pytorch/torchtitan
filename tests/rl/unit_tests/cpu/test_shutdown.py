@@ -794,9 +794,9 @@ def test_stop_generator_times_out_a_stop_that_never_returns(monkeypatch):
         SimpleNamespace(stop_procs=SimpleNamespace(call_one=never_returns))
     ]
 
-    async def _run():
+    async def run():
         stop = asyncio.create_task(actor_system.stop_generator(0))
         await asyncio.wait({stop}, timeout=5)
         assert isinstance(stop.exception(), TimeoutError)
 
-    asyncio.run(_run())
+    asyncio.run(run())

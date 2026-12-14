@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Unit test for the RL Monarch actor base class, over real Monarch."""
+"""Unit tests for the RL Monarch actors."""
 
 import asyncio
 import inspect
@@ -104,6 +104,97 @@ def test_reply_to_a_stopped_caller_does_not_fail_the_callee(monkeypatch) -> None
 
     asyncio.run(run())
     assert faults == []
+
+
+class _StandInMesh:
+    """Stands in for the generator actor mesh that `spawn_generator` returns handles to."""
+
+    def flatten(self, dim: str) -> "_StandInMesh":
+        return self
+
+    def slice(self, **kwargs) -> "_StandInMesh":
+        return self
+
+
+class _StandInProcs:
+    """Stands in for a `ProcMesh`, recording its spawns and its stop, a Monarch future as in Monarch."""
+
+    def __init__(self) -> None:
+        self.stopped = False
+        self.spawned: list[str] = []
+        self.setting_up = asyncio.Event()
+        self.may_finish_setup = asyncio.Event()
+
+    @returns_future
+    async def stop(self) -> None:
+        self.stopped = True
+
+    def spawn(self, name: str, actor_class, *args, **kwargs) -> _StandInMesh:
+        self.spawned.append(name)
+        return _StandInMesh()
+
+
+async def _gated_torch_elastic_setup(procs: _StandInProcs) -> None:
+    procs.setting_up.set()
+    await procs.may_finish_setup.wait()
+
+
+class _StandInOwner(GeneratorOwnerActor):
+    """A `GeneratorOwnerActor` whose procs are `_StandInProcs`, with endpoints to read and gate them."""
+
+    def __init__(self) -> None:
+        self._spawned_procs: list[_StandInProcs] = []
+
+        def spawn_procs(**kwargs) -> _StandInProcs:
+            self._spawned_procs.append(_StandInProcs())
+            return self._spawned_procs[-1]
+
+        super().__init__(
+            SimpleNamespace(spawn_procs=spawn_procs),
+            per_host={},
+            env={},
+            bootstrap=lambda: None,
+        )
+
+    @concurrent_endpoint
+    async def spawned_procs(self) -> list[tuple[bool, list[str]]]:
+        return [(procs.stopped, procs.spawned) for procs in self._spawned_procs]
+
+    @concurrent_endpoint
+    async def wait_until_setting_up(self) -> None:
+        await self._spawned_procs[-1].setting_up.wait()
+
+    @concurrent_endpoint
+    async def finish_setup(self) -> None:
+        self._spawned_procs[-1].may_finish_setup.set()
+
+
+def test_a_stop_while_the_spawn_sets_up_torch_elastic_fails_that_spawn(
+    monkeypatch,
+) -> None:
+    """A stop while the spawn sets up torch elastic stops the procs, and the spawn raises without using them."""
+    monkeypatch.setattr(
+        monarch_generator, "setup_torch_elastic_env", _gated_torch_elastic_setup
+    )
+
+    async def run() -> None:
+        owner = this_proc().spawn("stopped_spawn_owner", _StandInOwner)
+        try:
+            spawn = asyncio.ensure_future(
+                owner.spawn_generator.call_one("generator_0", config=None)
+            )
+            await asyncio.wait_for(owner.wait_until_setting_up.call_one(), timeout=5)
+            await asyncio.wait_for(owner.stop_procs.call_one(), timeout=5)
+            await asyncio.wait_for(owner.finish_setup.call_one(), timeout=5)
+            with pytest.raises(ActorError, match="stopped while it spawned"):
+                await asyncio.wait_for(spawn, timeout=5)
+            assert await asyncio.wait_for(
+                owner.spawned_procs.call_one(), timeout=5
+            ) == [(True, [])]
+        finally:
+            await asyncio.wait_for(owner.stop(), timeout=10)
+
+    asyncio.run(run())
 
 
 class _GatedProcs:
