@@ -1185,6 +1185,16 @@ def test_validation_schedule(
     ] == logged
 
 
+def _generate_fn(*, reserve, release) -> GenerateFn:
+    """The controller's `GenerateFn` over stand-in router calls."""
+    controller = object.__new__(Controller)
+    controller.generator_router = SimpleNamespace(
+        reserve=SimpleNamespace(call_one=reserve),
+        release_reservation=SimpleNamespace(broadcast=release),
+    )
+    return controller._make_generate_fn()
+
+
 def test_generate_fn_forwards_the_session_and_releases_on_failure() -> None:
     """A failed call releases its reserved load, or the router would keep counting it."""
 
@@ -1198,12 +1208,7 @@ def test_generate_fn_forwards_the_session_and_releases_on_failure() -> None:
         return_value=SimpleNamespace(generate=SimpleNamespace(call_one=generate_call))
     )
     release = Mock()
-    controller = object.__new__(Controller)
-    controller.generator_router = SimpleNamespace(
-        reserve=SimpleNamespace(call_one=reserve),
-        release_reservation=SimpleNamespace(broadcast=release),
-    )
-    generate = controller._make_generate_fn()
+    generate = _generate_fn(reserve=reserve, release=release)
     prompt = Prompt(token_ids=[1, 2])
     sampling = RequestSampling(stop_token_ids=[1], num_topk_logprobs=0, seed=None)
 
@@ -1228,16 +1233,6 @@ def test_generate_fn_forwards_the_session_and_releases_on_failure() -> None:
         sampling_config=sampling,
     )
     release.assert_called_once_with("r0")
-
-
-def _generate_fn(*, reserve, release) -> GenerateFn:
-    """The controller's `GenerateFn` over stand-in router calls."""
-    controller = object.__new__(Controller)
-    controller.generator_router = SimpleNamespace(
-        reserve=SimpleNamespace(call_one=reserve),
-        release_reservation=SimpleNamespace(broadcast=release),
-    )
-    return controller._make_generate_fn()
 
 
 def test_a_turn_cancelled_while_its_reserve_is_in_flight_still_releases() -> None:

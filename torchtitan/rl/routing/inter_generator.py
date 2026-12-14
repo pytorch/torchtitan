@@ -300,7 +300,7 @@ class InterGeneratorRouter(Configurable):
         #   all read the trainer's CPU-staged weights at once -- bounds trainer host RAM. Matters for
         #   big models / many generators, not at small scale.
         # No timeout: transport reads have a deadline, a recorded failure ends that generator's wait, and the load waits
-        # on the engine loop as on main. A failed generator may still read into its own buffers during the next push.
+        # on the engine loop. A failed generator may still read into its own buffers during the next push.
         await self._fanout(pull)
 
     async def start_engine_loop(self) -> None:
