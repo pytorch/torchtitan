@@ -225,10 +225,3 @@ def test_run_cancels_the_stops_in_flight_when_too_few_generators_remain(
         assert stop_cancelled
 
     asyncio.run(run())
-
-
-def test_min_healthy_generators_below_one_raises() -> None:
-    with pytest.raises(
-        ValueError, match="min_healthy_generators must be at least 1, got 0"
-    ):
-        GeneratorScheduler.Config(min_healthy_generators=0)

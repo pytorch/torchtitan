@@ -299,8 +299,6 @@ class InterGeneratorRouter(Configurable):
     ) -> None:
         """Put ``handle``, the restart ``generator``, in its slot once its engine loop starts or fails to, unless close
         began. The caller joins each restart once, into the slot of its stopped predecessor."""
-        if self._closing:
-            return
         h = _GeneratorHandle(
             generator=generator,
             actor=handle.all_ranks,
@@ -312,6 +310,11 @@ class InterGeneratorRouter(Configurable):
         if self._closing:
             # Nothing in the router runs for h yet, and the actor system stops h's processes.
             return
+        replaced = self._generators[generator.index]
+        assert (
+            replaced.failure is not None
+            and generator.incarnation > replaced.generator.incarnation
+        ), f"Generator {generator} can only replace a failed earlier incarnation, not {replaced.generator}"
         self._generators[generator.index] = h
         if started:
             _watch_engine_loop(h)
@@ -365,7 +368,7 @@ class InterGeneratorRouter(Configurable):
         #   all read the trainer's CPU-staged weights at once -- bounds trainer host RAM. Matters for
         #   big models / many generators, not at small scale.
         # No timeout: transport reads have a deadline and a recorded failure ends that generator's wait. The load waits
-        # on the engine loop as on main, and the loop's stall check bounds it with fault tolerance on.
+        # on the engine loop, and the loop's stall check bounds it with fault tolerance on.
         await self._fanout(pull)
 
     async def start_engine_loop(self) -> None:

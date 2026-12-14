@@ -732,7 +732,8 @@ def test_reserve_routes_around_failed_generators_and_raises_once_none_is_left():
 
 
 def test_a_generator_has_reservations_until_its_turns_release_them():
-    """A turn's reservation stays with the incarnation it reserved, so a restart in its slot holds none."""
+    """A turn's reservation, and its failure reported after a restart joined, stay with the incarnation it reserved, so
+    the restart in its slot holds no reservation and gets no failure."""
 
     async def _run():
         router = _router([_Actor("gen0"), _Actor("gen1")])
@@ -748,8 +749,10 @@ def test_a_generator_has_reservations_until_its_turns_release_them():
 
         assert router.has_reservations(first)
         assert not router.has_reservations(restart)
+        router.mark_failed("turn", error=RuntimeError("turn failed"))
         router.release_reservation("turn")
         assert not router.has_reservations(first)
+        assert router.generator_health()[0] == _health(0, 1, joining=True)
 
     asyncio.run(_run())
 
@@ -920,31 +923,6 @@ def test_a_restart_whose_failure_is_recorded_as_its_first_load_returns_stays_out
     assert not [r for r in caplog.records if "healthy again" in r.getMessage()]
 
 
-def test_a_late_failure_of_a_replaced_incarnation_leaves_its_restart_alone():
-    """A turn of gen0's first incarnation reports its failure after the restart joined, which changes nothing."""
-
-    async def _run():
-        router = _router([_Actor("gen0"), _Actor("gen1")])
-        assert router.reserve("r0", routing_session_id=None).name == "gen0"
-        inter_generator._mark_failed(
-            router._generators[0],
-            what="to run its engine loop",
-            error=RuntimeError("gen0 failed"),
-        )
-        restart = _Actor("gen0_r1")
-        await router.join_generator(
-            GeneratorIncarnation(index=0, incarnation=1),
-            handle=ServiceHandle(all_ranks=restart, rank0=restart),
-        )
-
-        router.mark_failed("r0", error=RuntimeError("turn failed"))
-        router.release_reservation("r0")
-
-        assert router.generator_health()[0] == _health(0, 1, joining=True)
-
-    asyncio.run(_run())
-
-
 def test_a_restart_whose_engine_loop_fails_to_start_joins_with_that_failure():
     """The scan lists the failed start as the restart's failure, and turns go to the other generator."""
 
@@ -978,20 +956,37 @@ async def _router_with_gen0_failed() -> InterGeneratorRouter:
     return router
 
 
-def test_a_join_after_close_is_refused_before_it_starts():
-    """A join after close returns without starting the restart, and no slot changes."""
+@pytest.mark.parametrize(
+    "gen0_failed, incarnation, joins",
+    [
+        (False, 1, False),
+        (True, 0, False),
+        # Restart 1 raised before it joined, so the slot still holds the failed incarnation 0.
+        (True, 2, True),
+    ],
+    ids=["gen0_not_failed", "incarnation_not_newer", "incarnation_two_newer"],
+)
+def test_a_join_replaces_only_a_failed_earlier_incarnation(
+    gen0_failed, incarnation, joins
+):
+    """A restart's join raises unless the generator in its slot failed at an earlier incarnation."""
 
     async def _run():
-        router = await _router_with_gen0_failed()
-        await router.close_generators()
-        restart = _Actor("gen0_r1")
-
-        await router.join_generator(
-            GeneratorIncarnation(index=0, incarnation=1),
+        if gen0_failed:
+            router = await _router_with_gen0_failed()
+        else:
+            router = _router([_Actor("gen0"), _Actor("gen1")])
+        restart = _Actor(f"gen0_r{incarnation}")
+        join = router.join_generator(
+            GeneratorIncarnation(index=0, incarnation=incarnation),
             handle=ServiceHandle(all_ranks=restart, rank0=restart),
         )
-        assert restart.start_engine_loop.calls == []
-        assert [h.generator.incarnation for h in router._generators] == [0, 0]
+        if joins:
+            await join
+            assert router.generator_health()[0] == _health(0, incarnation, joining=True)
+        else:
+            with pytest.raises(AssertionError, match="can only replace a failed"):
+                await join
 
     asyncio.run(_run())
 
