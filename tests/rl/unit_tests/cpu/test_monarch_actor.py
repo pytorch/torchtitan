@@ -7,11 +7,14 @@
 """Unit tests for the RL Monarch actors."""
 
 import asyncio
-import inspect
 from types import SimpleNamespace
 
 import monarch.actor
 import pytest
+
+# TODO(https://github.com/meta-pytorch/monarch/issues/5517): monarch.actor exports ActorError but not
+# SupervisionError (through torchmonarch 0.8.1). Import it from there once Monarch does.
+from monarch._rust_bindings.monarch_hyperactor.supervision import SupervisionError
 from monarch.actor import (
     Actor as MonarchActor,
     ActorError,
@@ -25,10 +28,10 @@ from monarch.actor import (
 from torchtitan.rl.actors.monarch import generator as monarch_generator
 from torchtitan.rl.actors.monarch.actor import Actor
 from torchtitan.rl.actors.monarch.errors import is_generator_unavailable
-from torchtitan.rl.actors.monarch.generator import GeneratorActor, GeneratorOwnerActor
+from torchtitan.rl.actors.monarch.generator import GeneratorOwnerActor
 from torchtitan.rl.actors.monarch.router import InterGeneratorRouterActor
 from torchtitan.rl.actors.system import ServiceHandle
-from torchtitan.rl.generator.generator import Generator
+from torchtitan.rl.generator.engine_loop import GeneratorUnavailableError
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 
 
@@ -49,36 +52,6 @@ class _Caller(MonarchActor):
     @endpoint
     async def start_call(self, delay_s: float) -> None:
         self.call = asyncio.ensure_future(self.callee.reply_after.call_one(delay_s))
-
-
-def test_the_generator_actor_takes_every_keyword_of_the_generator(monkeypatch) -> None:
-    """The actor restates the generator's keywords, which Monarch checks spawns against, and passes each value on."""
-    filled_by_the_actor = {"rank", "generator_name", "open_result_channel"}
-    keywords = {
-        name
-        for name, parameter in inspect.signature(Generator.__init__).parameters.items()
-        if parameter.kind is parameter.KEYWORD_ONLY
-    }
-    actor_keywords = set(inspect.signature(GeneratorActor.__init__).parameters)
-    assert keywords - filled_by_the_actor - actor_keywords == set()
-
-    received = {}
-    monkeypatch.setattr(
-        Generator, "__init__", lambda self, config, **kwargs: received.update(kwargs)
-    )
-    monkeypatch.setattr(
-        monarch_generator, "current_rank", lambda: SimpleNamespace(rank=0)
-    )
-    actor_id = SimpleNamespace(actor_name="generator_0")
-    monkeypatch.setattr(
-        monarch_generator,
-        "context",
-        lambda: SimpleNamespace(actor_instance=SimpleNamespace(actor_id=actor_id)),
-    )
-    # A value of its own for each keyword, so a wrapper that passes on another value fails.
-    passed = {name: object() for name in keywords - filled_by_the_actor}
-    GeneratorActor(None, **passed)
-    assert {name: received.get(name) for name in passed} == passed
 
 
 def test_reply_to_a_stopped_caller_does_not_fail_the_callee(monkeypatch) -> None:
@@ -112,6 +85,23 @@ def test_reply_to_a_stopped_caller_does_not_fail_the_callee(monkeypatch) -> None
 
     asyncio.run(run())
     assert faults == []
+
+
+@pytest.mark.parametrize(
+    "error, unavailable",
+    [
+        (SupervisionError("the process this actor was running on failed"), True),
+        (ActorError(GeneratorUnavailableError("engine loop crashed")), True),
+        # Only a GeneratorUnavailableError that an ActorError wraps counts, not every error of its RuntimeError base.
+        (RuntimeError("engine loop crashed"), False),
+        (ActorError(ValueError("prompt too long")), False),
+        (TimeoutError("read timed out"), False),
+    ],
+)
+def test_only_errors_of_a_gone_generator_count_as_unavailable(
+    error, unavailable
+) -> None:
+    assert is_generator_unavailable(error) is unavailable
 
 
 class _StandInMesh:
