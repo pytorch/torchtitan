@@ -16,6 +16,7 @@ from spmd_types import SpmdType
 from torch import nn
 
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile, LocalCompileConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import (
@@ -195,7 +196,7 @@ class Qwen35Attention(Attention):
         return self.wo(out_TD)
 
     @staticmethod
-    @local_compile("attn_output_gate", batch_invariant=True)
+    @kernel_override("qwen3_5_attn_output_gate")
     def _apply_output_gate(
         out_THV: torch.Tensor, gate_THV: torch.Tensor
     ) -> torch.Tensor:
@@ -326,7 +327,6 @@ class Qwen35Model(Decoder):
                     "partial_rope",
                     "shared_expert_gate",
                     "fp32_to_bf16_split",
-                    "attn_output_gate",
                     "gdn_gate",
                     "residual_sum_and_norm",
                 ]

@@ -474,21 +474,20 @@ for the full recipe.
 A config override swaps a `Configurable`. A kernel override swaps a *function*:
 torchtitan declares a function that an external kernel may replace with
 `@kernel_override("name")`, and a user maps the name to a kernel. Use it for a
-fused kernel that replaces a region with no `Config` of its own, such as a
-`local_compile` region, without subclassing the module that calls it.
+fused kernel that replaces a function with no `Config` of its own, without
+subclassing the module that calls it.
 
 ```python
-# torchtitan: the declaration, above @local_compile so an active kernel
-# replaces the compiled region too.
-@kernel_override("fused_binary_activation")
-@local_compile("fused_binary_activation", batch_invariant=True, ...)
-def __call__(self, gate_up, *, offsets=None): ...
+# torchtitan: the declaration. By default the eager function runs.
+@staticmethod
+@kernel_override("qwen3_5_attn_output_gate")
+def _apply_output_gate(out_THV, gate_THV): ...
 ```
 
 ```bash
 # The user: same --override flag; a `name:` entry is a kernel override.
-python -m torchtitan.train --module torchtitan_recipes.models.llama3 --config llama3_8b \
-    --override fused_binary_activation:torchtitan_kernels.gpu.inductor.swiglu.swiglu
+python -m torchtitan.train --module torchtitan_recipes.tests.models.qwen3_5 --config qwen35_debugmodel \
+    --override qwen3_5_attn_output_gate:torchtitan_kernels.gpu.inductor.qwen3_5_attn_output_gate.attn_output_gate
 ```
 
 `--override name:module.attribute` (or `config.override.kernels[name] = ...`
@@ -499,7 +498,7 @@ manager directly:
 ```python
 from torchtitan.distributed.kernel_override import override_kernels
 
-with override_kernels({"fused_binary_activation": my_swiglu}):
+with override_kernels({"qwen3_5_attn_output_gate": my_gate_kernel}):
     loss = model(tokens).sum()
 loss.backward()
 ```
@@ -524,12 +523,17 @@ loss.backward()
 - **No per-instance targeting.** The override applies to every call of the
   declared function; to swap a kernel on some layers only, use a config override
   of the calling module.
+- **With `local_compile`.** A `local_compile` region moves to a kernel override
+  by replacing its `@local_compile` with `@kernel_override`: the default runs
+  the eager function, and the compiled kernel, generated ahead of time in a
+  kernel library, is opt-in. Placed above `@local_compile`, an active kernel
+  replaces the compiled region instead.
 
 `torchtitan_kernels` (an external package) is an example kernel library: its
-`gpu.inductor.swiglu` kernel is Inductor's output for the `fused_binary_activation`
-region (compiled to match eager numerics), frozen with fixed launch configs. It
-is deterministic, batch invariant, and bitwise identical to eager SwiGLU, and
-compiles nothing at run time.
+`gpu.inductor.qwen3_5_attn_output_gate` kernel is Inductor's output for
+`_apply_output_gate` (compiled to match eager numerics, with a symbolic token
+count), frozen with fixed launch configs. It is deterministic, batch invariant,
+and bitwise identical to the eager function, and compiles nothing at run time.
 
 ## Composability Notes
 

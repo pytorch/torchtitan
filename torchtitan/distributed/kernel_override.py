@@ -12,14 +12,12 @@ in config with ``--override name:module.kernel`` (stored in
 ``OverrideConfig.kernels``), or in code with the ``override_kernels`` context
 manager::
 
-    @kernel_override("fused_binary_activation")
-    @local_compile("fused_binary_activation", batch_invariant=True)
-    def __call__(self, gate_up): ...
+    @staticmethod
+    @kernel_override("qwen3_5_attn_output_gate")
+    def _apply_output_gate(out_THV, gate_THV): ...
 
-    with override_kernels(
-        {"fused_binary_activation": "torchtitan_kernels.gpu.inductor.swiglu.swiglu"}
-    ):
-        loss = model(tokens)  # SwiGLU runs the kernel, forward and backward
+    with override_kernels({"qwen3_5_attn_output_gate": "my_kernels.attn_output_gate"}):
+        loss = model(tokens)  # the gate runs the kernel, forward and backward
 
 Inside the block, each call to a declared function runs its kernel with the
 same arguments. Outside it, the function runs unchanged. See the "Kernel

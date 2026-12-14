@@ -96,7 +96,7 @@ class OverrideConfig:
     """
     Kernel overrides to activate: a name declared with ``@kernel_override`` ->
     the ``module.attribute`` path of the kernel that replaces it, e.g.
-    ``{"fused_binary_activation": "torchtitan_kernels.gpu.inductor.swiglu.swiglu"}``.
+    ``{"qwen3_5_attn_output_gate": "my_kernels.attn_output_gate"}``.
 
     The trainer runs training inside ``override_kernels(kernels)``. On the CLI,
     pass ``--override name:module.attribute``.
@@ -119,9 +119,9 @@ def parse_cli_overrides(
       a config override target (``module.function``) or a kernel override
       (``name:module.attribute``).
 
-    So ``["a.b.f,fused_binary_activation:k.swiglu", 'my_pkg.r.r={"x": 1}']``
+    So ``["a.b.f,qwen3_5_attn_output_gate:k.gate", 'my_pkg.r.r={"x": 1}']``
     parses to ``(["a.b.f", ("my_pkg.r.r", {"x": 1})],
-    {"fused_binary_activation": "k.swiglu"})``. A token with kwargs must be a
+    {"qwen3_5_attn_output_gate": "k.gate"})``. A token with kwargs must be a
     single shell token, so quote it.
     """
     entries: list[OverrideImport] = []

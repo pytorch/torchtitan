@@ -25,6 +25,10 @@ Update this file in the same PR that starts, finishes, or reverses a migration.
   passed explicitly from the data side, not inferred later.
 - **Activation recompute**: torch_remat via `torchtitan/distributed/activation_remat.py`
   (`torchtitan/distributed/ACTIVATION_REMAT.md`).
+- **Fused kernels**: `@kernel_override` points
+  (`torchtitan/distributed/kernel_override.py`) with kernels generated ahead of
+  time in an external kernel library, opted into per run. `local_compile`
+  regions move to them one at a time (Qwen3.5's `attn_output_gate` first).
 - **MoE**: the all-to-all token dispatcher is the reference implementation;
   DeepEP and HybridEP (`torchtitan/distributed/deepep/`) and Dist-MoE
   (`torchtitan/models/common/dist_moe/`) are the maintained fast paths. Build on
