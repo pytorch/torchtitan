@@ -153,7 +153,7 @@ def prefetch_buffers(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Ten
     nbytes = 0
     for key, local in locals_.items():
         offsets[key] = nbytes
-        nbytes += -(-local.nbytes // _ALIGNMENT) * _ALIGNMENT
+        nbytes += round_up(local.nbytes, _ALIGNMENT)
     buffer = _pinned_buffer(max(nbytes, 1))
     buffers = {}
     for key, tensor in state_dict.items():
