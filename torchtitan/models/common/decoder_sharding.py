@@ -373,3 +373,16 @@ def lm_head_sharding_config() -> ShardingConfig:
         input_shardings={"input": replicated},
         output_shardings=vocab_sharded,
     )
+
+
+def mtp_projection_sharding_config(*, enable_sp: bool) -> ShardingConfig:
+    """MTP fusion projection (DeepSeek-V3 ``eh_proj``, Qwen3.5 ``fc``): replicated weight
+    over residual-layout activations."""
+    activation = residual_activation_placement(enable_sp=enable_sp)
+    return ShardingConfig(
+        state_shardings={
+            "weight": dense_param_placement(tp=spmd.R),
+        },
+        input_shardings={"input": activation},
+        output_shardings=activation,
+    )

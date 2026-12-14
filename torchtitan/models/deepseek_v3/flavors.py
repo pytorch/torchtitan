@@ -41,6 +41,7 @@ from torchtitan.models.common.decoder_sharding import (
     lm_head_sharding_config,
     mla_attention_local_spmd_sharding_config,
     mla_kv_projection_sharding_config,
+    mtp_projection_sharding_config,
     norm_sharding_config,
     replicated_input_colwise_sharding_config,
     replicated_state_sharding_config,
@@ -61,11 +62,7 @@ from .attention import DeepSeekMLAAttention
 from .model import DeepSeekV3Model, DeepSeekV3TransformerBlock
 from .moe import DeepSeekV3Router
 from .mtp import DeepSeekV3MTPBlock
-from .sharding import (
-    mla_attention_sharding_config,
-    mtp_block_sharding_config,
-    mtp_projection_sharding_config,
-)
+from .sharding import mla_attention_sharding_config, mtp_block_sharding_config
 
 __all__ = [
     "DeepSeekV3Model",
