@@ -45,6 +45,16 @@ def transformer_block_sharding_config(*, enable_sp: bool) -> ShardingConfig:
     )
 
 
+def mtp_block_sharding_config(*, enable_sp: bool) -> ShardingConfig:
+    """MTP block boundary: the next token's embedding and the decoder's hidden state in, the
+    normed hidden state out, all in the residual layout."""
+    layer_layout = residual_activation_placement(enable_sp=enable_sp)
+    return ShardingConfig(
+        input_shardings={"embed_TD": layer_layout, "hidden_TD": layer_layout},
+        output_shardings=layer_layout,
+    )
+
+
 def attention_sharding_config(*, enable_sp: bool) -> ShardingConfig:
     """Full-attention boundary: ``x_TD`` in and out in the residual layout."""
     layout = residual_activation_placement(enable_sp=enable_sp)

@@ -59,6 +59,13 @@ checkpoint. Append `_mm` (e.g. `9B_mm`, `35B-A3B_mm`) for
 | 122B-A10B | 3072 | 48 | 256 | 8 | Yes |
 | 397B-A17B | 4096 | 60 | 512 | 10 | Yes |
 
+### MTP layer
+
+Dense flavors can build the checkpoint's one multi-token prediction layer (HF `mtp.*`)
+with `build_model_config(..., num_mtp_layers=1)` (also in `qwen3_6` and `qwen3_8`). The
+layer is frozen and the forward doesn't run it: it drafts for speculative decoding in the
+RL generator. Training a model with it raises.
+
 ## Datasets
 
 | Dataset | Type | Format |
