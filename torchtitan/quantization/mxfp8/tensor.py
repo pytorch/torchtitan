@@ -8,15 +8,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any
 
 import torch
 import torch.nn.functional as F
-from torch import nn
-from torch.distributed.tensor import DTensor
-from torch.utils import _pytree as pytree
 
 from torchao.prototype.mx_formats.kernels import (
     triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale,
@@ -28,7 +23,7 @@ from .._fsdp_tensor import (
     _validate_refilled_tensor_identity,
 )
 
-__all__ = ["precompute_mxfp8_shards_for_fsdp"]
+__all__: list[str] = []
 
 # One E8M0 scale per 32 elements along the scaled axis, per the OCP
 # microscaling spec. Weight quantization uses a *square* 32x32 tile --
@@ -37,7 +32,6 @@ __all__ = ["precompute_mxfp8_shards_for_fsdp"]
 # invariant and lets FPROP and DGRAD share one qdata allocation.
 _MXFP8_BLOCK_SIZE = 32
 _MXFP8_ALL_GATHER_TAG = "mxfp8_32x32"
-_ShardCacheEntry = tuple[torch.Tensor, torch.Tensor, tuple[Any, ...]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,160 +144,137 @@ def _quantize_mxfp8_shard(shard: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
 
 
 class _LinearShardedTensorWithMXFP8Compute(_ShardedFSDPTensor):
-    """The persistent BF16 linear parameter; quantizes to MXFP8 on unshard.
+    """The persistent linear parameter; quantizes to MXFP8 on unshard.
 
-    This is the sharded state only. FSDP shards, all-gathers, reduces
-    gradients into, and checkpoints this BF16 parameter. The MXFP8 operands it
-    produces live on a ``_UnshardedFSDPTensor`` for one unshard lifetime; that
-    holder is generic, so quantization is the only thing a format supplies.
+    This is the sharded state only. FSDP shards, reduces gradients into, and
+    checkpoints this high-precision parameter. For evenly sharded, 32-aligned
+    shards (including stacked ``Shard(1)`` weights), ``fsdp_pre_all_gather``
+    quantizes the local shard into MXFP8 qdata and compact 32x32 scales before
+    communication and ``fsdp_post_all_gather`` aliases the gathered qdata
+    zero-copy. Ineligible shards fall back to BF16 all-gather and post-gather
+    quantization via ``_ShardedFSDPTensor``.
     """
 
-    def __init__(
-        self,
-        tensor: torch.Tensor,
-        *,
-        enable_fsdp_mxfp8_all_gather: bool = False,
-        _shard_cache: list[_ShardCacheEntry | None] | None = None,
-        **logical_metadata: Any,
-    ) -> None:
-        super().__init__(tensor, **logical_metadata)
-        self._enable_fsdp_mxfp8_all_gather = enable_fsdp_mxfp8_all_gather
-        # 1-slot mutable cache box shared across identity aliases (e.g. nn.Parameter).
-        self._shard_cache: list[_ShardCacheEntry | None] = (
-            _shard_cache if _shard_cache is not None else [None]
-        )
-        self._fsdp_mxfp8_all_gather_unsupported = False
-
-    def __tensor_flatten__(self) -> tuple[list[str], tuple[Any, ...]]:
-        return ["_tensor"], (self.dtype, self._enable_fsdp_mxfp8_all_gather)
-
-    @classmethod
-    def __tensor_unflatten__(cls, inner_tensors, metadata, outer_size, outer_stride):
-        del outer_size, outer_stride
-        return cls(
-            inner_tensors["_tensor"],
-            enable_fsdp_mxfp8_all_gather=metadata[1] if len(metadata) > 1 else False,
-        )
-
-    def _rewrap(self, tensor: torch.Tensor) -> _LinearShardedTensorWithMXFP8Compute:
-        t = self._tensor
-        same_view = (
-            tensor.untyped_storage()._cdata == t.untyped_storage()._cdata
-            and tensor.shape == t.shape
-            and tensor.stride() == t.stride()
-            and tensor.storage_offset() == t.storage_offset()
-        )
-        return type(self)(
-            tensor,
-            enable_fsdp_mxfp8_all_gather=self._enable_fsdp_mxfp8_all_gather,
-            _shard_cache=self._shard_cache if same_view else None,
-        )
-
-    @classmethod
-    # pyrefly: ignore [bad-param-name-override]
-    def __torch_dispatch__(cls, func, types, args, kwargs=None):
-        if func._schema.is_mutable:
-            # In-place ATen ops inside __torch_dispatch__ (e.g. DTensor optimizer
-            # updates) do not bump self._tensor._version.
-            pytree.tree_map_only(cls, cls._clear_cache, (args, kwargs))
-        return super().__torch_dispatch__(func, types, args, kwargs)
-
-    def _clear_cache(self) -> None:
-        self._shard_cache[0] = None
-
-    def fsdp_should_release_all_gather_outputs_after_post_all_gather(self) -> bool:
-        return not self._enable_fsdp_mxfp8_all_gather
-
-    def _cache_key(self, dtype: torch.dtype) -> tuple[Any, ...]:
-        t = self._tensor
-        return (dtype, t.device, t.shape, t._version, t.data_ptr())
-
-    def _is_mxfp8_shard_eligible(self, dtype: torch.dtype) -> bool:
+    def _is_local_shard_mxfp8_aligned(self) -> bool:
         t = self._tensor
         return (
-            self._enable_fsdp_mxfp8_all_gather
-            and not self._fsdp_mxfp8_all_gather_unsupported
-            and dtype == torch.bfloat16
-            and t.ndim >= 2
+            t.ndim >= 2
             and t.numel() > 0
             and all(d % _MXFP8_BLOCK_SIZE == 0 for d in t.shape[-2:])
         )
 
-    @torch.no_grad()
-    def precompute_mxfp8_shard(self, param_dtype: torch.dtype = torch.bfloat16) -> bool:
-        """Pre-quantize the local shard so the next FSDP all-gather skips casting."""
-        if not self._is_mxfp8_shard_eligible(param_dtype):
-            return False
-        qdata, scales = _quantize_mxfp8_shard(self._tensor.to(param_dtype).contiguous())
-        self._shard_cache[0] = (qdata, scales, self._cache_key(param_dtype))
-        return True
+    def _mxfp8_all_gather_shard_dim(
+        self,
+        outer_size: torch.Size,
+        world_size: int,
+        comm_dtype: torch.dtype,
+    ) -> int | None:
+        """Return the FSDP shard dim for MXFP8 all-gather, or None to fall back."""
+        t = self._tensor
+        if (
+            world_size <= 1
+            or comm_dtype != torch.bfloat16
+            or not self._is_local_shard_mxfp8_aligned()
+        ):
+            return None
+        sharded_dims = [
+            dim
+            for dim, (local, logical) in enumerate(
+                zip(t.shape, outer_size, strict=True)
+            )
+            if local != logical
+        ]
+        if len(sharded_dims) != 1:
+            return None
+        shard_dim = sharded_dims[0]
+        # Require even sharding so every rank reaches the same decision without
+        # communication. For shard_dim < ndim - 1, scales.shape[:shard_dim]
+        # matches qdata.shape[:shard_dim] (only the trailing matrix dims divide
+        # by 32), so FSDP2's copy-out reassembles both along shard_dim.
+        if (
+            shard_dim >= t.ndim - 1
+            or t.size(shard_dim) * world_size != outer_size[shard_dim]
+        ):
+            return None
+        return shard_dim
+
+    def fsdp_should_release_all_gather_outputs_after_post_all_gather(self) -> bool:
+        """Keep gathered FP8 qdata for 32-aligned shards; release BF16 fallbacks."""
+        # FSDP2 reads this once in FSDPParam._init_extensions() after slicing
+        # the parameter, so self._tensor already has the local sharded shape.
+        return not self._is_local_shard_mxfp8_aligned()
 
     # pyrefly: ignore [bad-override]
     def fsdp_pre_all_gather(self, mesh, outer_size, outer_stride, module, mp_policy):
         comm_dtype = mp_policy.param_dtype or self._tensor.dtype
-        t = self._tensor
-        eligible = self._is_mxfp8_shard_eligible(comm_dtype) and mesh.size() > 1
-        if (
-            not eligible
-            or t.shape[1:] != outer_size[1:]
-            or t.size(0) * mesh.size() != outer_size[0]
-        ):
-            if eligible:
-                self._fsdp_mxfp8_all_gather_unsupported = True
-                self._clear_cache()
+        shard_dim = self._mxfp8_all_gather_shard_dim(
+            outer_size, mesh.size(), comm_dtype
+        )
+        if shard_dim is None:
             return super().fsdp_pre_all_gather(
                 mesh, outer_size, outer_stride, module, mp_policy
             )
-        entry = self._shard_cache[0]
-        if entry is not None and entry[2] == self._cache_key(comm_dtype):
-            qdata, scales = entry[0], entry[1]
-        else:
-            self._clear_cache()
-            with torch.no_grad():
-                qdata, scales = _quantize_mxfp8_shard(t.to(comm_dtype).contiguous())
-        return (qdata, scales), (_MXFP8_ALL_GATHER_TAG, comm_dtype)
+        del outer_stride, module
+        with torch.no_grad():
+            qdata, scales = _quantize_mxfp8_shard(
+                self._tensor.to(comm_dtype).contiguous()
+            )
+        return (qdata, scales), (_MXFP8_ALL_GATHER_TAG, tuple(outer_size), comm_dtype)
 
     def fsdp_post_all_gather(
         self, all_gather_outputs, metadata, param_dtype, *, out=None
     ):
         if not isinstance(metadata, tuple) or metadata[:1] != (_MXFP8_ALL_GATHER_TAG,):
-            return super().fsdp_post_all_gather(
+            result = super().fsdp_post_all_gather(
                 all_gather_outputs, metadata, param_dtype, out=out
             )
-        _, comm_dtype = metadata
+            if not self.fsdp_should_release_all_gather_outputs_after_post_all_gather():
+                # Release temporary BF16 buffers for 32-aligned shards that fell
+                # back at runtime (e.g. world_size == 1, uneven sharding, Shard(-1)).
+                # Safe under boolean reshard_after_forward (TorchTitan's only mode);
+                # int reshard_after_forward requires keeping all_gather_outputs for
+                # post-forward resharding and is unsupported by FSDP2's release hook.
+                for tensor in all_gather_outputs:
+                    if (storage := tensor.untyped_storage()).size() != 0:
+                        storage.resize_(0)
+            return result
+        _, logical_size, comm_dtype = metadata
         qdata_gathered, scales_gathered = all_gather_outputs
-        qdata_NK = qdata_gathered.flatten(0, -2)
-        scales_NK = scales_gathered.flatten(0, -2)
+        # FSDP2 hands Shard(i>0) outputs viewed as (-1, *input.shape[1:]) while
+        # their storage holds the reassembled parameter layout.
+        qdata_logical = qdata_gathered.view(logical_size)
+        qdata_NK = qdata_logical.flatten(0, -2)
+        scales_NK = scales_gathered.view(-1, logical_size[-1] // _MXFP8_BLOCK_SIZE)
 
         if out is None:
             with torch.no_grad():
                 fprop_scale, dgrad_scale = _expand_32x32_scales_for_gemms(scales_NK)
             operands = _MXFP8LinearOperands(qdata_NK, fprop_scale, dgrad_scale)
             unsharded = _UnshardedFSDPTensor(
-                qdata_gathered, operands, _logical_dtype=comm_dtype
+                qdata_logical, operands, _logical_dtype=comm_dtype
             )
             return unsharded, (fprop_scale, dgrad_scale)
 
         if not isinstance(out, _UnshardedFSDPTensor):
             raise RuntimeError("FSDP output does not own operands")
         existing = out.operands
+        if (
+            existing.weight_qdata_dgrad_NK.untyped_storage()._cdata
+            != qdata_NK.untyped_storage()._cdata
+        ):
+            raise RuntimeError(
+                "FSDP MXFP8 all-gather refill received different qdata storage"
+            )
         scales = (
             existing.weight_scale_fprop_swizzled,
             existing.weight_scale_dgrad_swizzled,
         )
-        copy_qdata = (
-            existing.weight_qdata_dgrad_NK.untyped_storage()._cdata
-            != qdata_NK.untyped_storage()._cdata
-        )
-        preserved = (existing.weight_qdata_dgrad_NK, *scales) if copy_qdata else scales
         with (
             torch.no_grad(),
             torch.autograd._unsafe_preserve_version_counter(
-                tuple(t for t in preserved if not t.is_inference())
+                tuple(t for t in scales if not t.is_inference())
             ),
         ):
-            if copy_qdata:
-                existing.weight_qdata_dgrad_NK.copy_(qdata_NK)
             refilled = _expand_32x32_scales_for_gemms(scales_NK, out=existing)
         _validate_refilled_tensor_identity(scales, refilled)
         return None
@@ -327,23 +298,3 @@ class _LinearShardedTensorWithMXFP8Compute(_ShardedFSDPTensor):
         out.weight_scale_fprop_swizzled.copy_(operands.weight_scale_fprop_swizzled)
         out.weight_scale_dgrad_swizzled.copy_(operands.weight_scale_dgrad_swizzled)
         return out
-
-
-@torch.no_grad()
-def precompute_mxfp8_shards_for_fsdp(
-    model: nn.Module | Iterable[nn.Module], *, param_dtype: torch.dtype = torch.bfloat16
-) -> int:
-    """Pre-quantize local MXFP8 shards for FSDP2 parameters with MXFP8 all-gather."""
-    modules = (model,) if isinstance(model, nn.Module) else tuple(model)
-    refreshed = 0
-    seen: set[int] = set()
-    for module in modules:
-        for param in module.parameters():
-            local = param._local_tensor if isinstance(param, DTensor) else param
-            if (
-                isinstance(local, _LinearShardedTensorWithMXFP8Compute)
-                and id(local) not in seen
-            ):
-                seen.add(id(local))
-                refreshed += int(local.precompute_mxfp8_shard(param_dtype=param_dtype))
-    return refreshed

@@ -57,19 +57,21 @@ orientations.
 
 #### FSDP-Managed Dense Weights
 
-The FSDP post-all-gather hook quantizes each unsharded BF16 weight and returns
-independent MXFP8 qdata and scale tensors for FSDP to manage. Opting into
-`enable_fsdp_mxfp8_all_gather=True` quantizes 32-aligned local shards before
-all-gather (`float8_e4m3fn` qdata + compact 32x32 `float8_e8m0fnu` scales,
--49.95% wire bytes vs BF16, bit-exact), and `precompute_mxfp8_shards_for_fsdp`
-pre-quantizes shards after `optimizer.step()`. There is no separate
-module-level or autograd-level weight cache. The unsharded tensor therefore
-follows the normal FSDP lifecycle:
+For evenly sharded, 32-aligned dense weights (including stacked `Shard(1)`
+weights such as `w13`), the FSDP pre-all-gather hook quantizes each rank's
+local shard into `float8_e4m3fn` qdata and compact 32x32 `float8_e8m0fnu`
+scales (-49.95% wire bytes vs BF16, bit-exact with post-all-gather
+quantization). The post-all-gather hook aliases the gathered qdata zero-copy
+and expands the gathered scales into swizzled FPROP/DGRAD layouts. Ineligible
+shards (e.g. non-32-aligned local shards or uneven sharding) fall back to BF16
+all-gather and post-all-gather quantization, releasing the temporary BF16
+buffer immediately. There is no separate module-level or autograd-level weight
+cache. The unsharded tensor therefore follows the normal FSDP lifecycle:
 
 | `reshard_after_forward` | Behavior |
 | --- | --- |
 | `False` | Quantize on the first unshard and reuse the MXFP8 operands until FSDP releases them after backward. Pipeline parallelism can reuse them across microbatches. |
-| `True` | Reshard after forward. Backward performs another BF16 all-gather and post-all-gather quantization. |
+| `True` | Reshard after forward. Backward performs another all-gather (in MXFP8 for eligible shards, BF16 otherwise) and refills scales in place. |
 
 FSDP keeps the storage-free logical tensor stable and allocates, releases, or
 refills its inner qdata and scale tensors. The module keeps an ordinary
@@ -325,8 +327,9 @@ For distributed training, MXFP8 is compatible with:
 - FSDP2/TP/EP/PP
 - Full activation checkpointing
 
-FSDP2 dense weight all-gather defaults to high precision (BF16) and supports
-opt-in MXFP8-resident all-gather via `enable_fsdp_mxfp8_all_gather=True`.
+FSDP2 dense weight all-gather automatically communicates in MXFP8 for evenly
+sharded, 32-aligned weights (both `Shard(0)` and stacked `Shard(1)`) and falls
+back to BF16 otherwise.
 
 ### Known Limitations
 - Currently in prototype stage - no BC guarantees.

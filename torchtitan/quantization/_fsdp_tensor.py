@@ -40,7 +40,9 @@ Instance timeline, from module construction to reshard::
                          |     Returned to FSDP with the operands'
                          |     tensors so FSDP can manage their storage.
                          v
-                         comm tensor released -- C never referenced it
+                         comm tensor released (default path; a format that
+                         overrides pre/post-all-gather for low-precision
+                         communication may retain a gathered buffer zero-copy)
                          |
     forward/backward     compute reads C.operands
                          |
@@ -107,9 +109,11 @@ unsharded inner tensors
     refills across the unshard lifecycle. A strict subset of what the operands
     expose: a derived view belongs in a property, and a property is never one
     of these, since FSDP must not free the same allocation twice. They are
-    exactly the tensors ``__tensor_flatten__`` reports, which FSDP holds as
-    ``FSDPParam._unsharded_inner_tensors`` and frees in
-    ``free_unsharded_param``.
+    what ``__tensor_flatten__`` reports. On the default path all of them are
+    returned as ``FSDPParam._unsharded_inner_tensors``; a format that aliases
+    an ``all_gather_outputs`` buffer zero-copy (such as MXFP8 all-gather)
+    omits that aliased field from the returned tuple because FSDP already
+    manages it through ``all_gather_outputs``.
 
 metadata source
     The tensor an unsharded tensor copies its shape, dtype, device, and

@@ -788,29 +788,6 @@ def _require_mxfp8_tensor():
     return mxfp8_tensor
 
 
-@pytest.mark.parametrize("enable", [False, True])
-def test_mxfp8_transform_propagates_enable_fsdp_mxfp8_all_gather(monkeypatch, enable):
-    mxfp8_t = _require_mxfp8_tensor()
-    monkeypatch.setattr(quantization_transform, "has_cuda_capability", lambda *_: True)
-    kwargs = {"enable_fsdp_mxfp8_all_gather": True} if enable else {}
-    cfg = MXFP8LinearTransform(**kwargs).transform(
-        DenseFeedForward.Config(
-            w13=Linear.Config(in_features=128, out_features=128, num_linears=2),
-            w2=Linear.Config(in_features=128, out_features=128),
-        )
-    )
-    for sub in (cfg.w13, cfg.w2):
-        assert (
-            isinstance(sub, MXFP8Linear.Config)
-            and sub.enable_fsdp_mxfp8_all_gather is enable
-        )
-    w = cfg.w2.build().weight
-    assert isinstance(w, mxfp8_t._LinearShardedTensorWithMXFP8Compute)
-    assert w._enable_fsdp_mxfp8_all_gather is enable
-    assert w.fsdp_should_release_all_gather_outputs_after_post_all_gather() != enable
-    assert w.clone()._enable_fsdp_mxfp8_all_gather is enable
-
-
 @pytest.mark.parametrize(("rows", "cols"), [(128, 128), (256, 384), (96, 160)])
 def test_mxfp8_32x32_block_scale_extract_and_swizzle_roundtrip(rows, cols):
     mxfp8_t = _require_mxfp8_tensor()
@@ -843,116 +820,53 @@ def test_mxfp8_32x32_block_scale_extract_and_swizzle_roundtrip(rows, cols):
     assert torch.equal(rd.view(torch.uint8), dgrad_s.view(torch.uint8))
 
 
-def test_mxfp8_fsdp_all_gather_precompute_and_invalidation(monkeypatch):
-    from torch.distributed.fsdp import MixedPrecisionPolicy
-    from torchtitan.quantization._fsdp_tensor import _UnshardedFSDPTensor
-    from torchtitan.quantization.mxfp8 import precompute_mxfp8_shards_for_fsdp
-
-    mxfp8_t = _require_mxfp8_tensor()
-    sharded_cls = mxfp8_t._LinearShardedTensorWithMXFP8Compute
-    calls = 0
-
-    def fake_quantize(w: torch.Tensor):
-        nonlocal calls
-        calls += 1
-        r, c = w.shape
-        b = w.float().reshape(r // 32, 32, c // 32, 32)
-        amax = b.abs().amax((1, 3)).clamp(min=1e-6)
-        e = torch.ceil(torch.log2(amax / 448.0)).clamp(-127, 127)
-        q = (b * (2.0**-e)[:, None, :, None]).reshape(r, c).to(torch.float8_e4m3fn)
-        s = (e + 127).to(torch.uint8).view(torch.float8_e8m0fnu)
-        fs, ds = mxfp8_t._expand_32x32_scales_for_gemms(s)
-        return mxfp8_t._MXFP8LinearOperands(q, fs, ds)
-
-    monkeypatch.setattr(mxfp8_t, "_quantize_mxfp8_weight", fake_quantize)
-    mesh2 = SimpleNamespace(size=lambda: 2)
-    mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16)
-    full = torch.randn(128, 128, dtype=torch.bfloat16)
-
-    mod = torch.nn.Module()
-
-    def _p(t, en):
-        w = sharded_cls(t.clone(), enable_fsdp_mxfp8_all_gather=en)
-        return torch.nn.Parameter(w)
-
-    mod.w0, mod.w1, mod.off = (
-        _p(full[:64], True),
-        _p(full[64:], True),
-        _p(full[:64], False),
-    )
-
-    def pre_ag(p):
-        return p.fsdp_pre_all_gather(mesh2, full.shape, full.stride(), mod, mp)
-
-    def gather(a, b):
-        return (torch.cat([a[0], b[0]]), torch.cat([a[1], b[1]]))
-
-    assert precompute_mxfp8_shards_for_fsdp(mod) == 2 and calls == 2
-    in0, meta0 = pre_ag(mod.w0)
-    in1, meta1 = pre_ag(mod.w1)
-    assert calls == 2 and meta0 == meta1 and len(in0) == 2
-    assert (in0[0].dtype, in0[1].dtype) == (torch.float8_e4m3fn, torch.float8_e8m0fnu)
-    assert sum(t.numel() * t.element_size() for t in in0) == 64 * 128 + 2 * 4
-
-    gathered = gather(in0, in1)
-    unsharded, inner = mod.w0.fsdp_post_all_gather(gathered, meta0, torch.bfloat16)
-    assert isinstance(unsharded, _UnshardedFSDPTensor) and len(inner) == 2
-    assert unsharded.operands.weight_qdata_dgrad_NK.data_ptr() == gathered[0].data_ptr()
-    ops, exp_ops = unsharded.operands, fake_quantize(full)
-    for name in (
-        "weight_qdata_dgrad_NK",
-        "weight_scale_fprop_swizzled",
-        "weight_scale_dgrad_swizzled",
-    ):
-        got, exp = getattr(ops, name), getattr(exp_ops, name)
-        assert torch.equal(got.view(torch.uint8), exp.view(torch.uint8))
-
-    prev_calls, prev_ids = calls, tuple(map(id, inner))
-    with torch.no_grad():
-        mod.w0._tensor.add_(0.5)
-    in0_upd, _ = pre_ag(mod.w0)
-    assert calls == prev_calls + 1
-    mod.w0.fsdp_post_all_gather(
-        gather(in0_upd, in1), meta0, torch.bfloat16, out=unsharded
-    )
-    assert (
-        id(ops.weight_scale_fprop_swizzled),
-        id(ops.weight_scale_dgrad_swizzled),
-    ) == prev_ids
-
-    assert precompute_mxfp8_shards_for_fsdp(mod) == 2
-    opt = torch.optim.SGD([mod.w0], lr=0.1)
-    mod.w0.grad, prev_calls = torch.ones_like(mod.w0._tensor), calls
-    opt.step()
-    pre_ag(mod.w0)
-    assert calls == prev_calls + 1
-    opt.register_step_post_hook(lambda *_: precompute_mxfp8_shards_for_fsdp(mod))
-    prev_calls = calls
-    opt.step()
-    assert calls == prev_calls + 2
-    pre_ag(mod.w0)
-    assert calls == prev_calls + 2
-
-
 @pytest.mark.parametrize(
-    ("local_shape", "outer_shape", "world_size"),
+    ("local_shape", "outer_shape", "world_size", "expected_release"),
     [
-        ((128, 128), (128, 128), 1),  # world_size == 1
-        ((48, 128), (96, 128), 2),  # non-32-aligned local shard
-        ((2, 64, 128), (2, 128, 128), 2),  # Shard(1) stacked weight
-        ((64, 128), (190, 128), 3),  # uneven sharding
+        ((128, 128), (128, 128), 1, False),  # world_size == 1
+        ((48, 128), (96, 128), 2, True),  # non-32-aligned local shard
+        ((2, 48, 128), (2, 96, 128), 2, True),  # non-32-aligned Shard(1)
+        ((64, 128), (190, 128), 3, False),  # uneven sharding
+        ((128, 64), (128, 128), 2, False),  # Shard(-1) column sharding
     ],
 )
-def test_mxfp8_fsdp_all_gather_bf16_fallbacks(local_shape, outer_shape, world_size):
+def test_mxfp8_fsdp_all_gather_bf16_fallbacks(
+    local_shape, outer_shape, world_size, expected_release
+):
     from torch.distributed.fsdp import MixedPrecisionPolicy
 
     cls = _require_mxfp8_tensor()._LinearShardedTensorWithMXFP8Compute
-    t = torch.randn(local_shape, dtype=torch.bfloat16)
-    shard = cls(t, enable_fsdp_mxfp8_all_gather=True)
+    shard = cls(torch.randn(local_shape, dtype=torch.bfloat16))
+    assert (
+        shard.fsdp_should_release_all_gather_outputs_after_post_all_gather()
+        is expected_release
+    )
     mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16)
     mesh, out_sz = SimpleNamespace(size=lambda: world_size), torch.Size(outer_shape)
     inputs, _ = shard.fsdp_pre_all_gather(mesh, out_sz, (), torch.nn.Module(), mp)
     assert len(inputs) == 1 and inputs[0].dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize(
+    ("local_shape", "outer_shape", "world_size", "expected_dim"),
+    [
+        ((64, 128), (128, 128), 2, 0),
+        ((2, 64, 128), (2, 128, 128), 2, 1),
+        ((4, 64, 128), (8, 64, 128), 2, 0),
+    ],
+)
+def test_mxfp8_fsdp_all_gather_eligible_shard_dims(
+    local_shape, outer_shape, world_size, expected_dim
+):
+    cls = _require_mxfp8_tensor()._LinearShardedTensorWithMXFP8Compute
+    shard = cls(torch.randn(local_shape, dtype=torch.float32))
+    assert not shard.fsdp_should_release_all_gather_outputs_after_post_all_gather()
+    assert (
+        shard._mxfp8_all_gather_shard_dim(
+            torch.Size(outer_shape), world_size, torch.bfloat16
+        )
+        == expected_dim
+    )
 
 
 @pytest.mark.parametrize(
