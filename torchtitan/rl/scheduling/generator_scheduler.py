@@ -40,14 +40,6 @@ class GeneratorScheduler(Configurable):
         GPUs. Set it to the failures per generator the run should outlast, or 0 to keep failed generators out."""
 
         def __post_init__(self) -> None:
-            if (
-                self.min_healthy_generators is not None
-                and self.min_healthy_generators < 1
-            ):
-                raise ValueError(
-                    "generator_scheduler.min_healthy_generators must be at least 1, "
-                    f"got {self.min_healthy_generators}"
-                )
             if self.max_restarts_per_generator < 0:
                 raise ValueError(
                     "generator_scheduler.max_restarts_per_generator must be at least 0, "

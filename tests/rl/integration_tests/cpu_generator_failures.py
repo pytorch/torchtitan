@@ -7,9 +7,11 @@
 """The real RL controller, router, and Monarch processes on CPU, with a fake engine and trainer, for
 injecting generator failures without GPUs."""
 
+import logging
 import os
+import random
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
@@ -18,6 +20,10 @@ from monarch.actor import concurrent_endpoint
 
 from torchtitan.config import derive
 from torchtitan.rl.actors.monarch.actor import Actor
+from torchtitan.rl.actors.monarch.provisioning import (
+    compute_generator_world_size,
+    generator_role_names,
+)
 from torchtitan.rl.actors.monarch.system import MonarchActorSystem
 from torchtitan.rl.actors.system import TrainerHandle
 from torchtitan.rl.controller.controller import ValidationConfig
@@ -43,6 +49,8 @@ from torchtitan_recipes.tests.rl.generator_fault_tolerance import (
     GeneratorFailure,
     GeneratorFailureInjector,
 )
+
+logger = logging.getLogger(__name__)
 
 _ASSETS = os.path.join(os.path.dirname(__file__), "..", "..", "assets")
 
@@ -224,8 +232,8 @@ class _MonarchActorSystemWithFakeTrainer(MonarchActorSystem):
 
 
 def cpu_run_env(output_dir: str) -> dict[str, str]:
-    """This process's environment, set up for a run of :func:`rl_grpo_generator_failures_cpu` writing to
-    ``output_dir``: no process sees a GPU and nothing reaches the Hub."""
+    """This process's environment, set up for a run of a recipe in this module writing to ``output_dir``: no process
+    sees a GPU and nothing reaches the Hub."""
     env = dict(os.environ)
     # An invalid id for each of the 11 processes the run places on a GPU (the trainer's and the 5
     # generators' 2 each), so none of them sees one.
@@ -233,6 +241,8 @@ def cpu_run_env(output_dir: str) -> dict[str, str]:
     # The dataset is a local file: cache it under the run and never reach the Hub.
     env["HF_DATASETS_CACHE"] = os.path.join(output_dir, "datasets_cache")
     env["HF_HUB_OFFLINE"] = "1"
+    # The chaos recipe's seed, 0 unless set, so the scheduled run draws the same failures each time.
+    env.setdefault("TORCHTITAN_RL_CHAOS_SEED", "0")
     return env
 
 
@@ -292,4 +302,32 @@ def rl_grpo_generator_failures_cpu() -> FailureInjectionController.Config:
     # Long enough for the owners to absorb Monarch's reports of the dead and frozen processes and for each restart to
     # finish a request while the run trains: in our runs both happened at least 20s before the last step.
     config.async_loop.num_training_steps = 100
+    return config
+
+
+def rl_generator_chaos_config() -> FailureInjectionController.Config:
+    """:func:`rl_grpo_generator_failures_cpu` with random failures drawn from ``TORCHTITAN_RL_CHAOS_SEED``."""
+    config = rl_grpo_generator_failures_cpu()
+    scheduler_config = config.generator_scheduler
+    assert scheduler_config.min_healthy_generators is not None
+    per_generator_world_size = compute_generator_world_size(
+        config.generator.parallelism
+    )
+    # A seed always gives the same failures: one on each generator the run can lose, at a random rank, point, and kind.
+    rng = random.Random(int(os.environ["TORCHTITAN_RL_CHAOS_SEED"]))
+    failures = tuple(
+        GeneratorFailure(
+            generator_name=generator_name,
+            rank=rng.randrange(per_generator_world_size),
+            at=rng.choice(("step", "load")),
+            after_loads=rng.randint(1, 3),
+            action=rng.choice(("sigkill", "sigstop", "raise")),
+        )
+        for generator_name in rng.sample(
+            generator_role_names(config.num_generators),
+            config.num_generators - scheduler_config.min_healthy_generators,
+        )
+    )
+    logger.info(f"Random generator failures: {failures}")
+    config.generator.engine = replace(config.generator.engine, failures=failures)
     return config

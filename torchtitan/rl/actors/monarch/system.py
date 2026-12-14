@@ -59,8 +59,8 @@ logger = logging.getLogger(__name__)
 # About 3x the slowest stop measured on 8 GPUs, 21s for a frozen process that Monarch kills after two 10s waits.
 _STOP_TIMEOUT_S = 60.0
 
-# A restart repeats its generator's spawn and connect, so it gets 3x setup's time from starting the generator spawns to
-# that connect, which errs long, and at least 60s, since setup's time leaves out the proc bootstrap a restart repeats.
+# A restart repeats its generator's spawn and connect, so it gets 3x setup's time from the generator spawns to the last
+# connect, which errs long, and at least 60s, since setup's time leaves out the proc bootstrap a restart repeats.
 _RESTART_SETUP_MULTIPLE = 3
 _MIN_RESTART_TIMEOUT_S = 60.0
 
@@ -106,9 +106,10 @@ class MonarchActorSystem(ActorSystem):
         self._generator_kwargs: dict[str, Any] = {}
         self._model_state_dict_transport: ModelStateDictTransport.Config | None = None
         self._trainer_sources: list[TrainerSource] = []
-        # Per generator, the seconds from setup's spawn to the end of its transport connect, which size its restarts.
+        # Seconds from the start of setup's generator spawns to the end of the last transport connect, including what
+        # the controller sets up in between, which size each restart's timeout.
         self._generators_spawned_at_s = 0.0
-        self._generator_setup_s: list[float] = []
+        self._generator_setup_s = 0.0
 
     async def provision(
         self,
@@ -272,20 +273,17 @@ class MonarchActorSystem(ActorSystem):
                 )
             ).values()
         )
-
-        async def connect(generator_index: int, generator: ServiceHandle) -> float:
-            await generator.all_ranks.connect_model_state_dict_transport.call(
-                config,
-                trainer_sources=self._trainer_sources,
-                generator_index=generator_index,
-            )
-            return time.monotonic() - self._generators_spawned_at_s
-
-        self._generator_setup_s = list(
-            await asyncio.gather(
-                *(connect(index, g) for index, g in enumerate(self._generators))
+        await asyncio.gather(
+            *(
+                generator.all_ranks.connect_model_state_dict_transport.call(
+                    config,
+                    trainer_sources=self._trainer_sources,
+                    generator_index=generator_index,
+                )
+                for generator_index, generator in enumerate(self._generators)
             )
         )
+        self._generator_setup_s = time.monotonic() - self._generators_spawned_at_s
 
     # The function itself, not a wrapper, so a shipped `GenerateFn` pickles a reference to errors.py.
     is_generator_unavailable = staticmethod(is_generator_unavailable)
@@ -302,7 +300,7 @@ class MonarchActorSystem(ActorSystem):
         owner = self._generator_owners[generator.index]
         timeout_s = max(
             _MIN_RESTART_TIMEOUT_S,
-            _RESTART_SETUP_MULTIPLE * self._generator_setup_s[generator.index],
+            _RESTART_SETUP_MULTIPLE * self._generator_setup_s,
         )
         async with asyncio.timeout(timeout_s):
             handle = await owner.spawn_generator.call_one(

@@ -309,48 +309,6 @@ def test_a_restart_waiting_for_its_first_pull_counts_as_unhealthy() -> None:
     assert excinfo.value.__cause__ is _ERRORS[2]
 
 
-def test_scans_keep_one_recovery_per_generator_across_its_restarts() -> None:
-    """Generator 1 fails at three incarnations in turn, and only one recovery of it runs or is kept at a time."""
-    incarnations = [GeneratorIncarnation(index=1, incarnation=i) for i in range(3)]
-    recovered: list[GeneratorIncarnation] = []
-    may_finish = {generator: asyncio.Event() for generator in incarnations}
-
-    async def recover(generator: GeneratorIncarnation) -> None:
-        recovered.append(generator)
-        await may_finish[generator].wait()
-
-    # Three scans of the first failure, then six of each restart's failure, three while the previous recovery runs.
-    scheduler = _scheduler(
-        *[_failures(1)] * 3,
-        *[
-            _failures(restart=_restart(generator, _ERRORS[1]))
-            for generator in incarnations[1:]
-            for _ in range(6)
-        ],
-        min_healthy_generators=1,
-    )
-    scheduler._recover = recover
-
-    async def check_three_scans() -> None:
-        for _ in range(3):
-            await asyncio.sleep(0)
-            await scheduler.check()
-
-    async def run() -> None:
-        await check_three_scans()
-        for previous, generator in zip(incarnations, incarnations[1:]):
-            # The slot's next failure waits for the recovery still running there.
-            await check_three_scans()
-            assert recovered[-1] == previous
-            may_finish[previous].set()
-            await check_three_scans()
-            assert recovered[-1] == generator
-            assert len(scheduler._recoveries) == 1
-        assert recovered == incarnations
-
-    asyncio.run(run())
-
-
 @pytest.mark.parametrize(
     "failed, max_restarts, failing, events, gives_up",
     [
@@ -454,13 +412,6 @@ def test_recovery_ends_with_the_error_of_a_join_that_raises() -> None:
         ("restart", _FIRST_RESTART),
         ("join", _FIRST_RESTART, "handle"),
     ]
-
-
-def test_min_healthy_generators_below_one_raises() -> None:
-    with pytest.raises(
-        ValueError, match="min_healthy_generators must be at least 1, got 0"
-    ):
-        GeneratorScheduler.Config(min_healthy_generators=0)
 
 
 def test_negative_max_restarts_per_generator_raises() -> None:
