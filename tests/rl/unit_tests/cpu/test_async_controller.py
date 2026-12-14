@@ -113,6 +113,60 @@ def test_greedy_training_sampling_raises() -> None:
         dataclasses.replace(config, generator=generator)
 
 
+def test_skip_zero_advantage_samples_rejects_unsupported_configs() -> None:
+    """Controller.Config rejects skip_zero_advantage_samples with non-PG losses,
+    model AuxLoss, or unfrozen MoE expert-bias load balancing."""
+    from torchtitan.components.loss import CrossEntropyLoss
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models.common.moe import MoE
+    from torchtitan.models.deepseek_v3.flavors import (
+        build_model_config as build_deepseek_v3_config,
+    )
+
+    config = _controller_config_with_groups(num_groups=16, group_size=8)
+    skip_loop = dataclasses.replace(
+        config.async_loop,
+        training_batch_builder=dataclasses.replace(
+            config.async_loop.training_batch_builder,
+            skip_zero_advantage_samples=True,
+        ),
+    )
+
+    # 1. Non-PolicyGradientLoss is rejected.
+    with pytest.raises(ValueError, match="PolicyGradientLoss"):
+        dataclasses.replace(
+            config,
+            async_loop=skip_loop,
+            trainer=dataclasses.replace(config.trainer, loss=CrossEntropyLoss.Config()),
+        )
+
+    # 2. Real DeepSeek-V3 debug model with router AuxLoss is rejected.
+    moe_with_aux = build_deepseek_v3_config(
+        "debugmodel", parallelism=ParallelismConfig()
+    )
+    with pytest.raises(ValueError, match="AuxLoss"):
+        dataclasses.replace(
+            config,
+            async_loop=skip_loop,
+            trainer=dataclasses.replace(config.trainer, model=moe_with_aux),
+            generator=dataclasses.replace(config.generator, model=moe_with_aux),
+        )
+
+    # 3. Same model with AuxLoss cleared still rejects unfrozen MoE expert bias.
+    moe_unfrozen = build_deepseek_v3_config(
+        "debugmodel", parallelism=ParallelismConfig()
+    )
+    for _, moe_cfg, _, _ in moe_unfrozen.traverse(MoE.Config):
+        moe_cfg.router.aux_loss = None
+    with pytest.raises(ValueError, match="unfrozen MoE"):
+        dataclasses.replace(
+            config,
+            async_loop=skip_loop,
+            trainer=dataclasses.replace(config.trainer, model=moe_unfrozen),
+            generator=dataclasses.replace(config.generator, model=moe_unfrozen),
+        )
+
+
 def test_rollout_loop_keeps_the_metrics_a_worker_sent_with_its_group() -> None:
     """A rollout worker adds its own metrics to each training group (e.g. its event-loop lag).
     The controller adds the rollout metrics next to them."""

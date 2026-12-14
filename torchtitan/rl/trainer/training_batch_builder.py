@@ -326,6 +326,14 @@ class TrainingBatchBuilder(Configurable):
             tensors go in the message.
         1 KiB because a read costs far more than sending a few bytes. Requires NIXL
         (`scripts/install_rl_env.sh`)."""
+        skip_zero_advantage_samples: bool = False
+        """Skip packing samples whose response tokens all have zero advantage while
+        rescaling packed advantages by ``N_packed / N_total`` so the policy-gradient
+        loss and gradients match full-batch normalization without diluting diagnostic
+        metrics (``loss/ratio_mean``, ``trainer/entropy/mean``) or resampling groups.
+        Diagnostic metrics, top-k/kept-set validation, policy-age metrics,
+        the ``max_offpolicy_steps`` check, and
+        ``perf/trainer/tokens_per_second_full_step`` cover packed samples only."""
         training_sample_builder: TrainingSampleBuilder.Config = field(
             default_factory=TrainingSampleBuilder.Config
         )
@@ -333,6 +341,11 @@ class TrainingBatchBuilder(Configurable):
         def __post_init__(self) -> None:
             if self.num_mtp_layers < 0:
                 raise ValueError("num_mtp_layers must be non-negative")
+            if self.skip_zero_advantage_samples and self.num_mtp_layers > 0:
+                raise ValueError(
+                    "skip_zero_advantage_samples is not supported with num_mtp_layers > 0 "
+                    "(MTP auxiliary heads produce gradients even when advantage is 0)."
+                )
             if self.per_sample_pad_multiple < 1:
                 raise ValueError("per_sample_pad_multiple must be positive")
             if self.max_num_documents is not None and self.max_num_documents <= 0:
@@ -381,6 +394,7 @@ class TrainingBatchBuilder(Configurable):
         self._per_sample_pad_multiple = config.per_sample_pad_multiple
         self._max_num_documents = config.max_num_documents
         self._num_mtp_layers = config.num_mtp_layers
+        self._skip_zero_advantage_samples = config.skip_zero_advantage_samples
         self._build_mrope_positions = build_mrope_positions
         self._num_prompts_per_train_step = num_prompts_per_train_step
         self._dp_degree = dp_degree
@@ -565,8 +579,31 @@ class TrainingBatchBuilder(Configurable):
             num_metric_only_groups,
             group_ids,
         ) = self._take_groups()
+        skipped_samples: list[TrainingSample] = []
+        if self._skip_zero_advantage_samples:
+            active_samples: list[TrainingSample] = []
+            for sample in training_samples:
+                if np.any(sample.advantage[1:][sample.loss_mask[1:]] != 0.0):
+                    active_samples.append(sample)
+                else:
+                    skipped_samples.append(sample)
+            if active_samples:
+                packed_samples = active_samples
+            else:
+                # All samples in this step have zero advantage: keep the cheapest
+                # sample so the trainer still runs a synchronized zero-gradient step.
+                cheapest_idx = min(
+                    range(len(skipped_samples)),
+                    key=lambda idx: (
+                        len(skipped_samples[idx].images),
+                        self.num_tokens_to_pack(skipped_samples[idx]),
+                    ),
+                )
+                packed_samples = [skipped_samples.pop(cheapest_idx)]
+        else:
+            packed_samples = training_samples
         assignments = self._assign_training_samples_to_microbatches(
-            training_samples, num_pp_microbatches=self._num_pp_microbatches
+            packed_samples, num_pp_microbatches=self._num_pp_microbatches
         )
         microbatches = [
             [self._pack_training_samples(samples) for samples in rank_assignments]
@@ -588,13 +625,41 @@ class TrainingBatchBuilder(Configurable):
                 global_routing_token_counts.add_(microbatch.routing_token_counts)
         assert global_loss_token_counts is not None
         assert global_routing_token_counts is not None
-        num_global_loss_tokens = int(global_loss_token_counts.reshape(-1)[0].item())
-        num_response_tokens = sum(
+        skipped_finite_loss_tokens = 0
+        skipped_response_tokens = 0
+        for sample in skipped_samples:
+            sample_loss_mask = sample.loss_mask[1:]
+            skipped_response_tokens += int(sample_loss_mask.sum())
+            skipped_finite_loss_tokens += int(
+                (sample_loss_mask & np.isfinite(sample.logprobs[1:])).sum()
+            )
+        num_packed_loss_tokens = int(global_loss_token_counts.reshape(-1)[0].item())
+        num_total_loss_tokens = num_packed_loss_tokens + skipped_finite_loss_tokens
+        if skipped_finite_loss_tokens and num_packed_loss_tokens > 0:
+            # Keep global_loss_token_counts equal to N_packed so non-loss metrics
+            # (loss/ratio_mean, trainer/entropy/mean) stay un-diluted, and scale
+            # advantages by N_packed / N_total so PolicyGradientLoss matches full-batch
+            # normalization (see the 1-homogeneity contract on PolicyGradientLoss.token_loss).
+            adv_scale = num_packed_loss_tokens / num_total_loss_tokens
+            for rank_microbatches in microbatches:
+                for microbatch in rank_microbatches:
+                    microbatch.advantages.mul_(adv_scale)
+        num_response_tokens = skipped_response_tokens + sum(
             int(microbatch.loss_mask.sum().item())
             for rank_microbatches in microbatches
             for microbatch in rank_microbatches
         )
         num_pp_microbatches = self._num_pp_microbatches
+        skip_metrics = (
+            [
+                m.Metric(
+                    "train_batch/num_samples_skipped_zero_advantage",
+                    m.NoReduce(float(len(skipped_samples))),
+                )
+            ]
+            if self._skip_zero_advantage_samples
+            else []
+        )
         return TrainingBatch(
             microbatch_groups=[
                 microbatches[start : start + num_pp_microbatches]
@@ -604,18 +669,19 @@ class TrainingBatchBuilder(Configurable):
             global_routing_token_counts=global_routing_token_counts,
             metrics=[
                 *metrics,
+                *skip_metrics,
                 # Keep this response-level metric exact without adding a second
                 # token-count field to TrainingBatch.
                 m.Metric(
                     "loss/generator_logprob_nan_frac",
                     m.NoReduce(
-                        (num_response_tokens - num_global_loss_tokens)
+                        (num_response_tokens - num_total_loss_tokens)
                         / max(num_response_tokens, 1)
                     ),
                 ),
                 *self._packing_metrics(
                     assignments,
-                    training_samples,
+                    packed_samples,
                     num_rollout_groups,
                     num_metric_only_groups,
                 ),
@@ -624,8 +690,7 @@ class TrainingBatchBuilder(Configurable):
             # Trainer computes policy_age from these at consume time (faithful to what it trains on).
             # min_policy_version is the oldest version this training_sample was sampled under.
             min_policy_versions=[
-                training_sample.min_policy_version
-                for training_sample in training_samples
+                training_sample.min_policy_version for training_sample in packed_samples
             ],
         )
 

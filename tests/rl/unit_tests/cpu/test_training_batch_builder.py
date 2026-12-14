@@ -27,8 +27,12 @@ from torchtitan.models.common.attention.attention import (
 from torchtitan.models.qwen3_5 import QWEN3_5_VISION_PROCESSOR_KWARGS
 from torchtitan.rl.rollout.types import PromptImage, RolloutTurnID
 
+from torchtitan.rl.trainer.losses.dapo import DAPOLoss
 from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
-from torchtitan.rl.trainer.training_sample_builder import TrainingSample
+from torchtitan.rl.trainer.training_sample_builder import (
+    TrainingSample,
+    TrainingSampleGroup,
+)
 
 
 def _make_samples(lengths: list[int]) -> list[TrainingSample]:
@@ -697,3 +701,198 @@ def test_microbatch_ships_topk_rows_for_loss_tokens_only() -> None:
     # The loss drops a token with a non-finite generator logprob, so its row is not checked.
     second.logprobs[3] = np.nan
     training_batch_builder._pack_training_samples([first, second])
+
+def test_skip_zero_advantage_samples_preserves_loss_and_gradients() -> None:
+    """skip_zero_advantage_samples skips packing zero-advantage samples while
+    preserving exact DAPOLoss loss/gradients and un-diluted non-loss metrics."""
+    # Config guard: reject num_mtp_layers > 0.
+    with pytest.raises(ValueError, match="num_mtp_layers > 0"):
+        TrainingBatchBuilder.Config(num_mtp_layers=1, skip_zero_advantage_samples=True)
+
+    def _make_sample(
+        group_id: int,
+        rollout_id: int,
+        adv: float,
+        *,
+        length: int = 3,
+        nan_last: bool = False,
+        logprobs: np.ndarray | None = None,
+    ) -> TrainingSample:
+        if logprobs is None:
+            lp = np.full(length + 1, -0.4, dtype=np.float32)
+            lp[0] = 0.0
+            if nan_last:
+                lp[-1] = np.nan
+        else:
+            lp = logprobs
+        return TrainingSample(
+            rollout_id=RolloutTurnID(
+                group_id=group_id, rollout_id=rollout_id, turn_id=0
+            ),
+            token_ids=np.arange(10, 10 + length + 1, dtype=np.int64),
+            logprobs=lp,
+            loss_mask=np.array([False] + [True] * length, dtype=bool),
+            advantage=np.array([0.0] + [adv] * length, dtype=np.float32),
+            min_policy_version=group_id,
+            max_policy_version=group_id,
+        )
+
+    def _build_batch(
+        skip_zero: bool,
+        groups: list[TrainingSampleGroup],
+        *,
+        dp_degree: int = 1,
+        num_pp_microbatches: int = 1,
+    ):
+        builder = TrainingBatchBuilder.Config(
+            rdma_min_tensor_bytes=None,
+            skip_zero_advantage_samples=skip_zero,
+        ).build(
+            num_tokens_per_microbatch_per_dp_rank=8,
+            max_context_length=8,
+            num_prompts_per_train_step=len(groups),
+            dp_degree=dp_degree,
+            num_pp_microbatches=num_pp_microbatches,
+            pad_id=0,
+            temperature=1.0,
+            num_topk_logprobs=0,
+            replays_kept_sets=False,
+        )
+        batch = None
+        for g in groups:
+            batch, _ = builder.add_training_samples(training_sample_group=g)
+        assert batch is not None
+        return batch
+
+    # Build on-policy generator logprobs for the embedding model so loss/ratio_mean == 1.0.
+    loss_fn = DAPOLoss.Config(global_vocab_size=32).build()
+    torch.manual_seed(0)
+    emb = torch.nn.Embedding(32, 32)
+    with torch.no_grad():
+        on_policy_logits = emb(torch.tensor([10, 11, 12], dtype=torch.int64))
+        on_policy_lsm = torch.log_softmax(on_policy_logits, dim=-1)
+        on_policy_lp = np.array(
+            [
+                0.0,
+                on_policy_lsm[0, 11].item(),
+                on_policy_lsm[1, 12].item(),
+                on_policy_lsm[2, 13].item(),
+            ],
+            dtype=np.float32,
+        )
+        expected_entropy = -(on_policy_lsm.exp() * on_policy_lsm).sum(-1).mean().item()
+
+    # Group 0 has 1 active + 1 zero-advantage sample (with 1 non-finite logprob);
+    # Group 1 is entirely zero-advantage (2 samples).
+    groups = [
+        TrainingSampleGroup(
+            group_id=0,
+            training_samples=[
+                _make_sample(0, 0, 1.0, logprobs=on_policy_lp),
+                _make_sample(0, 1, 0.0, nan_last=True),
+            ],
+            metrics=[],
+        ),
+        TrainingSampleGroup(
+            group_id=1,
+            training_samples=[
+                _make_sample(1, 0, 0.0, logprobs=on_policy_lp),
+                _make_sample(1, 1, 0.0, logprobs=on_policy_lp),
+            ],
+            metrics=[],
+        ),
+    ]
+    full_batch = _build_batch(False, groups)
+    skip_batch = _build_batch(True, groups)
+
+    # global_loss_token_counts stays equal to N_packed (3), not N_total (11),
+    # while skipping 3 of 4 samples halves packed microbatches (2 -> 1).
+    assert int(full_batch.global_loss_token_counts.item()) == 11
+    assert int(skip_batch.global_loss_token_counts.item()) == 3
+    assert len(skip_batch.microbatch_groups) < len(full_batch.microbatch_groups)
+    skip_metric = {
+        metric.key: metric.value.value
+        for metric in skip_batch.metrics
+        if metric.key
+        in (
+            "train_batch/num_samples_skipped_zero_advantage",
+            "loss/generator_logprob_nan_frac",
+        )
+    }
+    assert skip_metric["train_batch/num_samples_skipped_zero_advantage"] == 3.0
+    full_nan_frac = next(
+        metric.value.value
+        for metric in full_batch.metrics
+        if metric.key == "loss/generator_logprob_nan_frac"
+    )
+    assert skip_metric["loss/generator_logprob_nan_frac"] == pytest.approx(
+        full_nan_frac
+    )
+
+    # Exact DAPOLoss value & grad parity AND un-diluted loss/ratio_mean + trainer/entropy/mean.
+    def _run_loss(batch):
+        emb.zero_grad()
+        total_loss = torch.zeros(())
+        ratio_mean = torch.zeros(())
+        entropy_mean = torch.zeros(())
+        for group in batch.microbatch_groups:
+            for row in group:
+                for mb in row:
+                    logits = emb(mb.input)
+                    loss_val, metrics_dict = loss_fn(
+                        logits,
+                        mb.labels,
+                        batch.global_loss_token_counts,
+                        generator_logprobs=mb.generator_logprobs,
+                        temperature=mb.temperature,
+                        advantages=mb.advantages,
+                        loss_mask=mb.loss_mask,
+                    )
+                    loss_val.backward()
+                    total_loss = total_loss + loss_val.detach()
+                    ratio_mean = ratio_mean + metrics_dict["loss/ratio_mean"]
+                    entropy_mean = entropy_mean + metrics_dict["trainer/entropy/mean"]
+        assert emb.weight.grad is not None
+        return (
+            total_loss,
+            emb.weight.grad.clone(),
+            ratio_mean.item(),
+            entropy_mean.item(),
+        )
+
+    full_loss, full_grad, _, _ = _run_loss(full_batch)
+    skip_loss, skip_grad, skip_ratio, skip_entropy = _run_loss(skip_batch)
+    torch.testing.assert_close(skip_loss, full_loss, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(skip_grad, full_grad, rtol=1e-6, atol=1e-6)
+    assert skip_ratio == pytest.approx(1.0, abs=1e-5)
+    assert skip_entropy == pytest.approx(expected_entropy, abs=1e-5)
+
+    # Degenerate all-zero-advantage step on multi-DP + PP: picks cheapest sample,
+    # keeps group_ids & min_policy_versions, zero grad, and un-diluted metrics.
+    all_zero_groups = [
+        TrainingSampleGroup(
+            group_id=5,
+            training_samples=[
+                _make_sample(5, 0, 0.0, length=6),
+                _make_sample(5, 1, 0.0, length=3, logprobs=on_policy_lp),
+            ],
+            metrics=[],
+        ),
+        TrainingSampleGroup(
+            group_id=6,
+            training_samples=[_make_sample(6, 0, 0.0, length=5)],
+            metrics=[],
+        ),
+    ]
+    zero_batch = _build_batch(True, all_zero_groups, dp_degree=2, num_pp_microbatches=2)
+    assert zero_batch.group_ids == [5, 6]
+    assert zero_batch.min_policy_versions == [5]
+    assert int(zero_batch.global_loss_token_counts.item()) == 3
+    assert len(zero_batch.microbatch_groups) == 1
+    assert len(zero_batch.microbatch_groups[0]) == 2
+    assert len(zero_batch.microbatch_groups[0][0]) == 2
+    zero_loss, zero_grad, zero_ratio, zero_entropy = _run_loss(zero_batch)
+    assert zero_loss.item() == 0.0
+    assert torch.count_nonzero(zero_grad).item() == 0
+    assert zero_ratio == pytest.approx(1.0, abs=1e-5)
+    assert zero_entropy == pytest.approx(expected_entropy, abs=1e-5)
