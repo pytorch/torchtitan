@@ -595,6 +595,8 @@ def test_the_close_endpoint_reaches_each_worker_process(tmp_path):
                 _MarkerWorkerConfig(str(tmp_path)),
                 num_workers=2,
                 num_threads=1,
+                colocate_with=("trainer", "generators"),
+                exclude_controller_node=True,
             )
             await workers.close.call()
             assert list(tmp_path.glob("closed-*")) == []

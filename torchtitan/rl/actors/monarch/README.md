@@ -64,6 +64,12 @@ generator):
 | 4 GPUs | 1 x 8 GPUs | node 0: trainer; node 1: generator | 4 GPUs on node 0 |
 | 12 GPUs | 1 x 4 GPUs | `ValueError`: 12 is not a multiple of 8 | |
 
+**Rollout workers.** One CPU proc mesh over the nodes of the services in
+`rollouter.colocate_workers_with` (default: the trainer's and the generators'),
+the same number on each. With `rollouter.exclude_controller_node` (default), the
+controller's node runs none when the job has another node. `slurm_args` may not
+set `--batch`, so the controller stays on the job's first node.
+
 ### SLURM
 
 Before you submit, set up the environment, model and dataset per the

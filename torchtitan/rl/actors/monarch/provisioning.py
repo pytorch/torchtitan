@@ -123,8 +123,8 @@ class HostMeshes:
     generator_hosts: HostMesh
     """Every host that runs a generator, each host once, as one mesh in ``all_hosts`` order."""
     all_hosts: HostMesh
-    """Every host of the job, each host once, as one mesh. If the controller runs on one of the
-    job's hosts, that host is host 0 here."""
+    """Every host of the job, each host once, as one mesh: the trainer's hosts first, the
+    generators' hosts last. If the controller runs on one of them, it is host 0."""
 
 
 def generator_role_names(num_generators: int) -> list[str]:
@@ -338,16 +338,17 @@ def spawn_cpu_procs(num_procs: int) -> ProcMesh:
 async def is_this_machine(host: HostMesh) -> bool:
     """Whether one-host mesh ``host`` is the machine this process runs on.
 
-    Both sides read ``/proc/sys/kernel/random/boot_id``. A container can change its
-    hostname, but it shares its host kernel's boot id::
+    Example: both sides read ``/proc/sys/kernel/random/boot_id`` (shared across containers
+    on the same kernel even when hostnames differ)::
 
         this process        boot id 3f2a9c1e-...
-        proc on ``host``    boot id 3f2a9c1e-...  -> same machine (True)
+        proc on ``host``    boot id 3f2a9c1e-...  -> True (same machine)
     """
     procs = host.spawn_procs()
     try:
         boot_id = await procs.spawn("boot_id", BootIdActor).boot_id.call_one()
     finally:
+        # Nothing else holds this temporary proc mesh, so stop it on error too.
         await procs.stop()
     return boot_id == read_boot_id()
 
@@ -375,15 +376,11 @@ async def rollout_worker_hosts(
     if host_meshes is None:
         return this_host()
 
-    if not colocate_with:
-        raise ValueError("colocate_with must name at least one service, got ()")
-
     # `flatten` names the axis "hosts", whatever shape the launcher gave the mesh.
     all_hosts = host_meshes.all_hosts.flatten("hosts")
     num_hosts = len(all_hosts)
 
-    # ======== Pick the chosen services' hosts as one contiguous slice of `all_hosts` ========
-    # `Layout.host_meshes` places trainer hosts first and generator hosts last.
+    # The trainer's hosts come first in `all_hosts`, the generators' last (`HostMeshes.all_hosts`).
     first_host = (
         0
         if "trainer" in colocate_with
@@ -391,11 +388,10 @@ async def rollout_worker_hosts(
     )
     end_host = num_hosts if "generators" in colocate_with else len(host_meshes.trainer)
 
-    # ======== Fewer workers than hosts: keep the last hosts (generators before trainer) ========
+    # Fewer workers than hosts: one worker on each of the last hosts.
     first_host = max(first_host, end_host - num_workers)
 
-    # ======== Keep the controller's node free on multi-node jobs ========
-    # If the controller runs on a job node, it is host 0 (`HostMeshes.all_hosts`).
+    # Keep the controller's node free on multi-node jobs; if it runs in the job, it is host 0.
     if (
         exclude_controller_node
         and first_host == 0

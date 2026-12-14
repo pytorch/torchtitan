@@ -19,22 +19,6 @@ from monarch.actor import (
 
 logger = logging.getLogger(__name__)
 
-_BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
-
-
-def read_boot_id() -> str:
-    """Random id the Linux kernel creates at boot: identical across processes on one machine."""
-    with open(_BOOT_ID_PATH) as boot_id_file:
-        return boot_id_file.read().strip()
-
-
-class BootIdActor(MonarchActor):
-    """Reports the kernel boot id of the machine it runs on."""
-
-    @endpoint
-    async def boot_id(self) -> str:
-        return read_boot_id()
-
 
 class Actor(MonarchActor):
     """A Monarch ``Actor`` that drops messages it sends to a stopped or failed actor."""
@@ -59,3 +43,22 @@ class Actor(MonarchActor):
             failure.invalid_reference_reason,
         )
         return True
+
+
+_BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
+
+
+def read_boot_id() -> str:
+    """Random id the Linux kernel creates at boot: identical across processes on one machine."""
+    with open(_BOOT_ID_PATH) as boot_id_file:
+        return boot_id_file.read().strip()
+
+
+# Kept in this module because it imports no torch: `is_this_machine` starts a short-lived
+# proc solely to run this actor, and importing torch there adds several seconds.
+class BootIdActor(MonarchActor):
+    """Reports the kernel boot id of the machine it runs on."""
+
+    @endpoint
+    async def boot_id(self) -> str:
+        return read_boot_id()

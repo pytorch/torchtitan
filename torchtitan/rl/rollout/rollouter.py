@@ -13,7 +13,7 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, TYPE_CHECKING
+from typing import Any, get_args, Literal, TYPE_CHECKING
 
 import numpy as np
 
@@ -52,7 +52,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 RolloutWorkerHost = Literal["trainer", "generators"]
-_VALID_ROLLOUT_WORKER_HOSTS = frozenset({"trainer", "generators"})
 
 
 class Rollouter(Configurable):
@@ -113,9 +112,10 @@ class Rollouter(Configurable):
         `BaseRolloutWorker` subclass by config type; one worker is built per pool process."""
 
         rollouts_per_worker: int = 128
-        """Training rollouts in flight per rollout worker process, on average. It sets the pool size,
-        rounded up: 300 training rollouts in flight / 128 per worker -> 3 workers. Not a cap: validation
-        rollouts come on top, and groups can land unevenly."""
+        """Training rollouts in flight per rollout worker process, on average. It sets the target
+        pool size, rounded up: 300 training rollouts in flight / 128 per worker -> 3 workers (on
+        several nodes, rounding to equal workers per node can spawn up to 2x as many). Not a cap:
+        validation rollouts come on top, and groups can land unevenly."""
 
         rollouts_per_thread: int = 4
         """Rollouts per thread in each worker's `asyncio.to_thread` pool. Threads = rollouts_per_worker /
@@ -140,8 +140,7 @@ class Rollouter(Configurable):
         Without a launcher every service runs on this node, so the workers do too."""
 
         exclude_controller_node: bool = True
-        """Keep rollout workers off the controller's node when the job has more than one node.
-        Without a launcher every service runs on this node, so the workers do too."""
+        """Keep rollout workers off the controller's node when the job has more than one node."""
 
         def __post_init__(self) -> None:
             if self.rollouts_per_thread < 1:
@@ -155,15 +154,15 @@ class Rollouter(Configurable):
                     f"{self.run_group_drain_timeout_s} and {self.worker_close_timeout_s}"
                 )
 
-            if not self.colocate_workers_with:
+            allowed = get_args(RolloutWorkerHost)
+            if (
+                not isinstance(self.colocate_workers_with, tuple)
+                or not self.colocate_workers_with
+                or not set(self.colocate_workers_with) <= set(allowed)
+            ):
                 raise ValueError(
-                    "colocate_workers_with must name at least one service, got ()"
-                )
-            unknown = set(self.colocate_workers_with) - _VALID_ROLLOUT_WORKER_HOSTS
-            if unknown:
-                raise ValueError(
-                    f"colocate_workers_with contains unknown entries {sorted(unknown)}; "
-                    f"expected values from {sorted(_VALID_ROLLOUT_WORKER_HOSTS)}"
+                    f"colocate_workers_with must be a tuple with at least one of {allowed}, "
+                    f"got {self.colocate_workers_with!r}"
                 )
 
     def __init__(self, config: Config, *, max_rollouts_in_flight: int) -> None:

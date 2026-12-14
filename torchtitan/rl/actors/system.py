@@ -123,15 +123,15 @@ class ActorSystem(Configurable, abc.ABC):
         *,
         num_workers: int,
         num_threads: int,
-        colocate_with: tuple[RolloutWorkerHost, ...] = ("trainer", "generators"),
-        exclude_controller_node: bool = True,
+        colocate_with: tuple[RolloutWorkerHost, ...],
+        exclude_controller_node: bool,
     ) -> Any:
-        """Spawn the rollout worker pool on the nodes ``colocate_with`` names.
+        """Spawn the rollout worker pool on the nodes ``colocate_with`` names, with equal
+        workers per node (at least ``num_workers`` total, fewer than twice that) and
+        ``num_threads`` threads per worker for ``asyncio.to_thread``.
 
-        Every node that runs workers runs the same number: at least ``num_workers`` in all,
-        and fewer than twice that. Each worker gets a ``num_threads``-thread pool for
-        ``asyncio.to_thread``. When ``exclude_controller_node`` is True and the job has more
-        than one node, the controller's node runs no workers.
+        When ``exclude_controller_node`` is True on a multi-node job, the controller's node
+        runs no workers; raises ``ValueError`` if that leaves no node.
 
         Example: nodes h0..h5; h0 and h1 run the trainer, h2..h5 run the generators, and h0
         also runs the controller::

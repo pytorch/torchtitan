@@ -190,8 +190,8 @@ class MonarchActorSystem(ActorSystem):
         *,
         num_workers: int,
         num_threads: int,
-        colocate_with: tuple[RolloutWorkerHost, ...] = ("trainer", "generators"),
-        exclude_controller_node: bool = True,
+        colocate_with: tuple[RolloutWorkerHost, ...],
+        exclude_controller_node: bool,
     ) -> Any:
         hosts = await rollout_worker_hosts(
             host_meshes=self._host_meshes,
@@ -199,6 +199,7 @@ class MonarchActorSystem(ActorSystem):
             exclude_controller_node=exclude_controller_node,
             num_workers=num_workers,
         )
+
         # Monarch spawns the same number of procs on every host of a mesh, so round up:
         # 5 workers on 4 hosts -> 2 on each.
         workers_per_host = math.ceil(num_workers / len(hosts))

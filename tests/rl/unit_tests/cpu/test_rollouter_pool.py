@@ -4,22 +4,27 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Tests for Rollouter's controller-side worker dispatch."""
+"""Tests for Rollouter's worker pool placement, dispatch, and shutdown."""
 
 import asyncio
 import functools
 import gc
+import os
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
+import cloudpickle
 import pytest
+from monarch.job import ProcessJob
 
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.actors.monarch import (
     provisioning,
     rollout_worker as rollout_worker_module,
 )
+from torchtitan.rl.actors.monarch.launcher.base import Layout
 from torchtitan.rl.actors.monarch.rollout_worker import RolloutWorkerActor
 from torchtitan.rl.actors.monarch.system import MonarchActorSystem
 from torchtitan.rl.observability import metrics as m
@@ -625,13 +630,13 @@ def test_rollout_worker_hosts(
     )
 
     assert picked.hosts == expected
-    assert bool(probed) is expect_probe
+    assert probed == ([("h0",)] if expect_probe else [])
 
 
 def test_rollout_worker_hosts_raises_when_excluding_controller_leaves_no_host(
     monkeypatch,
 ) -> None:
-    """On a multi-node job where a pool lives only on the controller's node, excluding
+    """On a multi-node job where a service lives only on the controller's node, excluding
     the controller leaves no host and fails loudly."""
 
     async def always_this_machine(host) -> bool:
@@ -651,18 +656,19 @@ def test_rollout_worker_hosts_raises_when_excluding_controller_leaves_no_host(
         )
 
 
-def test_empty_colocate_workers_with_raises() -> None:
+@pytest.mark.parametrize("bad_value", [(), "generators"])
+def test_invalid_colocate_workers_with_raises(bad_value) -> None:
     with pytest.raises(ValueError, match="colocate_workers_with"):
         Rollouter.Config(
             training_dataloader=SimpleNamespace(),
             validation_dataset=SimpleNamespace(),
             worker=SimpleNamespace(),
-            colocate_workers_with=(),
+            colocate_workers_with=bad_value,
         )
 
 
 class _HostProbeWorker(BaseRolloutWorker):
-    """Returns its Monarch rank and simulated ProcessJob host name."""
+    """Returns its simulated ProcessJob host index in ``RolloutGroup.group_id``."""
 
     def __init__(self) -> None:
         pass
@@ -671,14 +677,12 @@ class _HostProbeWorker(BaseRolloutWorker):
         pass
 
     async def run_group(self, *, group_id: int, **kwargs) -> RolloutGroup:
-        import os
-
+        del group_id
         # TODO: read a public ProcessJob host identifier once Monarch exposes one.
         host_name = os.environ.get("HYPERACTOR_PROCESS_NAME", "unknown")
         return RolloutGroup(
-            group_id=group_id,
+            group_id=int(host_name.rsplit("_", 1)[-1]),
             rollouts=[],
-            metrics={"host_index": float(host_name.rsplit("_", 1)[-1])},
         )
 
     async def close(self) -> None:
@@ -693,27 +697,23 @@ class _HostProbeWorkerConfig:
 def test_rollout_workers_spread_across_hosts_as_one_mesh() -> None:
     """Real Monarch ProcessJob (4 simulated hosts): default config checks h0's boot id,
     skips h0, and spawns one ProcMesh across h1..h3; exclude_controller_node=False uses h0..h3."""
-    import sys
-
-    import cloudpickle
-    from monarch.job import ProcessJob
-    from torchtitan.rl.actors.monarch.launcher.base import Layout
 
     async def run() -> None:
         job = ProcessJob({"hosts": 4})
-        state = job.state(cached_path=None)
-        layout = Layout(
-            gpus_per_node=8,
-            mesh_nodes={"trainer": 2, "generator_0": 1, "generator_1": 1},
-            role_mesh={
-                "trainer": "trainer",
-                "generator_0": "generator_0",
-                "generator_1": "generator_1",
-            },
-        )
-        host_meshes = layout.host_meshes(state.hosts)
         cloudpickle.register_pickle_by_value(sys.modules[__name__])
         try:
+            state = job.state(cached_path=None)
+            layout = Layout(
+                gpus_per_node=8,
+                mesh_nodes={"trainer": 2, "generator_0": 1, "generator_1": 1},
+                role_mesh={
+                    "trainer": "trainer",
+                    "generator_0": "generator_0",
+                    "generator_1": "generator_1",
+                },
+            )
+            host_meshes = layout.host_meshes(state.hosts)
+
             # 4 workers on 4 hosts with exclude_controller_node=True: real boot_id check
             # matches this machine on h0, so workers spawn on h1..h3 (ceil(4/3) = 2 each).
             system = MonarchActorSystem(
@@ -737,9 +737,7 @@ def test_rollout_workers_spread_across_hosts_as_one_mesh() -> None:
                 group_size=1,
                 sampling=None,
             )
-            host_indices = [
-                int(group.metrics["host_index"]) for _, group in results.items()
-            ]
+            host_indices = [group.group_id for _, group in results.items()]
             assert len(host_indices) == 6
             assert set(host_indices) == {1, 2, 3}
             await system.stop_rollout_workers()
@@ -763,14 +761,7 @@ def test_rollout_workers_spread_across_hosts_as_one_mesh() -> None:
                 group_size=1,
                 sampling=None,
             )
-            assert {
-                int(group.metrics["host_index"]) for _, group in results_all.items()
-            } == {
-                0,
-                1,
-                2,
-                3,
-            }
+            assert {group.group_id for _, group in results_all.items()} == {0, 1, 2, 3}
             await system.stop_rollout_workers()
         finally:
             cloudpickle.unregister_pickle_by_value(sys.modules[__name__])

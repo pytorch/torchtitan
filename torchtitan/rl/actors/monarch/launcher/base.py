@@ -95,6 +95,7 @@ class Layout:
             num_hosts += num_nodes
 
         # ======== Map sliced meshes to roles ========
+        # Generator meshes are cut last (or all of them when one is shared with the trainer).
         num_generator_hosts = sum(
             self.mesh_nodes[name] for name in set(generator_mesh_names)
         )
