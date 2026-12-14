@@ -422,13 +422,7 @@ class Qwen38FlashNextModel(Qwen35Model):
                 padding_mask_T=padding_mask,
                 aux_loss_denominator=denominator,
             )
-        # The vocab-sharded lm_head, or the chunked loss, needs TP-Replicate input.
-        x_TD = maybe_gather_tp_input(
-            self.norm, self.norm(self.hyper_connection_mixer(x_TC))
-        )
-        if self._skip_lm_head:
-            return x_TD
-        return self.lm_head(x_TD) if self.lm_head is not None else x_TD
+        return self._maybe_apply_lm_head(self.norm(self.hyper_connection_mixer(x_TC)))
 
 
 class Qwen38FlashNextMultimodalModel(Qwen38FlashNextModel, Qwen35MultimodalModel):

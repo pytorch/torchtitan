@@ -17,7 +17,7 @@ from torchtitan.models.common.attention import (
     VarlenAttentionMetadata,
 )
 from torchtitan.models.common.decoder import TransformerBlock
-from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
+from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.nn_modules import RMSNorm
 
@@ -97,7 +97,7 @@ class DeepSeekV3MTPBlock(TransformerBlock):
         # The residual add reads the feed-forward output with a bare op.
         remat.recompute_needs_tensor(ffn_out)
         h = h + ffn_out
-        return h, maybe_gather_tp_input(self.mtp_norm, self.mtp_norm(h))
+        return h, self.mtp_norm(h)
 
     def _maybe_shard_mtp_valid_mask_across_tp(
         self, mtp_input_valid_mask_T: torch.Tensor

@@ -23,6 +23,7 @@ from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import (
     current_spmd_mesh,
+    spmd_dense_sp_enabled,
     spmd_mesh_group,
     spmd_mesh_size,
 )
@@ -1009,12 +1010,14 @@ class ChunkedLossWrapper(Loss[LossInput]):
 
     The flow:
     1. Model forward with _skip_lm_head=True to get one or more hidden states [T, D]
-    2. Split each hidden state and its labels into N chunks along seq dim
-    3. Detach each hidden-state chunk at the lm_head boundary
-    4. Disable FSDP reshard on lm_head across all outputs and chunks
-    5. For each chunk: lm_head on each output -> loss_fn(logits, labels, gvt) -> backward()
-    6. Assemble one full gradient [T, D] per output via GradAccumulator
-    7. Backward through the decoder once with all accumulated gradients
+    2. Gather each hidden state once over the axis that shards the lm_head vocab
+    3. Split each hidden state and its labels into N chunks along seq dim
+    4. Detach each hidden-state chunk at the lm_head boundary
+    5. Disable FSDP reshard on lm_head across all outputs and chunks
+    6. For each chunk: lm_head on each output -> loss_fn(logits, labels, gvt) -> backward()
+    7. Assemble one full gradient [T, D] per output via GradAccumulator
+    8. Backward through the gather and the decoder once with all accumulated
+       gradients
 
     FSDP2 composability:
         The lm_head's FSDP reshard-after-forward and reshard-after-backward are
@@ -1028,21 +1031,18 @@ class ChunkedLossWrapper(Loss[LossInput]):
         finalization state. Frozen decoders finish through the head backward
         or the caller's manual finalization.
 
-    TP / SP composability:
-        The root decoder norm emits hidden states that are replicated on the
-        TP axis before chunking, so each chunk enters the lm_head as
-        ``Replicate()`` input regardless of whether SP is enabled.
+    Vocab parallelism:
+        The decoder returns hidden states in its residual layout. They are
+        gathered once, before chunking, over the mesh axis that shards the
+        lm_head vocab (TP or CP), so each chunk enters the lm_head replicated
+        over that axis. Over TP this is an all-gather under SP, otherwise a
+        forward no-op whose backward all-reduces. Over CP the labels are also
+        gathered, and CP rank 0 reports the loss. Each rank computes the CE of
+        its vocab slice for all tokens, with an internal all-reduce for the
+        log-sum-exp. The gather is on the autograd graph, so its backward
+        reduces the accumulated hidden-state gradient.
 
-        When loss parallel is applied, each TP rank
-        computes partial CE on its ``V/tp`` slice, with an internal
-        all-reduce for the correct log-sum-exp.
-
-    CP: Further chunks the local sequence dimension. Works out of the box.
-    If the lm_head sharding config shards the vocab over CP, the hidden states
-    and labels are all-gathered over CP, and each CP rank computes the CE of
-    its ``V/cp`` slice for all gathered tokens. CP rank 0 reports the loss. The
-    gather is on the autograd graph, so its backward reduce-scatters the
-    accumulated hidden-state gradient.
+    CP without a CP-sharded vocab: further chunks the local sequence dimension.
 
     Compile: the inner ``loss_fn`` can be compiled independently; lm_head is not compiled.
     """
@@ -1059,15 +1059,15 @@ class ChunkedLossWrapper(Loss[LossInput]):
         self.num_chunks = config.num_chunks
         self.loss_fn: Callable[..., LossResult] = config.loss_fn.build()
         self.lm_head: nn.Module | None = None
-        self._vocab_on_cp = False
+        self._vocab_axis: MeshAxisName | None = None
 
     def set_lm_head(self, lm_head: nn.Module) -> None:
         """Set the lm_head module. Must be called before the first __call__."""
         self.lm_head = lm_head
-        self._vocab_on_cp = (
-            isinstance(lm_head, Module)
-            and state_shard_axis(lm_head._sharding_config, "weight", dim=0)
-            == MeshAxisName.CP
+        self._vocab_axis = (
+            state_shard_axis(lm_head._sharding_config, "weight", dim=0)
+            if isinstance(lm_head, Module)
+            else None
         )
 
     def __call__(
@@ -1141,28 +1141,36 @@ class ChunkedLossWrapper(Loss[LossInput]):
                 c.contiguous() for c in torch.split(t, [chunk_len] * num_chunks, dim=0)
             )
 
-        cp_group = spmd_mesh_group(MeshAxisName.CP) if self._vocab_on_cp else None
+        # The hidden states are sharded on tokens over CP, and over TP under SP;
+        # otherwise they are TP-invariant. The backward of their gather runs
+        # when the accumulated gradients flow into the decoder.
+        vocab_axis = self._vocab_axis
+        vocab_group = spmd_mesh_group(vocab_axis) if vocab_axis is not None else None
+        cp_group = vocab_group if vocab_axis == MeshAxisName.CP else None
         with spmd.local():
             hidden_states = pred
             loss_fn_kwargs = {}
-            if cp_group is not None:
-                # NOTE: this gather undoes the CP split of preprocess_inputs.
-                # Skipping that split for these tensors saves too little to
-                # measure. Each CP rank computes the gradient of its vocab
-                # slice for all gathered tokens, which the backward of this
-                # gather reduce-scatters.
+            if vocab_group is not None:
+                src = (
+                    spmd.S(0)
+                    if cp_group is not None or spmd_dense_sp_enabled()
+                    else spmd.I
+                )
                 hidden_states = tuple(
                     spmd.redistribute(
                         h,
-                        cp_group,
-                        src=spmd.S(0),
+                        vocab_group,
+                        src=src,
                         dst=spmd.R,
                         backward_options={"op_dtype": h.dtype},
                     )
                     for h in pred
                 )
-                # Labels have no gradient, so they gather to CP-invariant, as
-                # the vocab-parallel CE expects.
+            if cp_group is not None:
+                # NOTE: these gathers undo the CP split of preprocess_inputs.
+                # Skipping that split for these tensors saves too little to
+                # measure. Labels have no gradient, so they gather to
+                # CP-invariant, as the vocab-parallel CE expects.
                 labels = tuple(
                     spmd.redistribute(label, cp_group, src=spmd.S(0), dst=spmd.I)
                     for label in labels

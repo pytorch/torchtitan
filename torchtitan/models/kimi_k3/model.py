@@ -321,10 +321,7 @@ class KimiK3Model(Decoder):
             self.output_res_proj,
             self.output_res_norm,
         )
-        h_TD = self._pre_lm_head_norm_and_gather(h_TD)
-        if self._skip_lm_head:
-            return h_TD
-        return self.lm_head(h_TD) if self.lm_head is not None else h_TD
+        return self._maybe_apply_lm_head(self._pre_lm_head_norm(h_TD))
 
 
 class KimiK3MultimodalModel(KimiK3Model, MultimodalModel):

@@ -330,7 +330,7 @@ def test_static_decoder_stage_metadata_is_complete(
     assert middle["input_args"][0].requires_grad
     assert not middle["input_grads"][0].requires_grad
     assert last["output_args"][0].shape == torch.Size(
-        [expected_decoder_tokens, model_config.dim]
+        [expected_hidden_tokens, model_config.dim]
     )
     assert last["output_grads"] == (None,)
 
