@@ -148,20 +148,20 @@ class TestDistMuon(DTensorTestBase):
         torch.testing.assert_close(output_tensor, expected)
 
     @parametrize(
-        "block_sizes,local_kernels,moment_cpu_offload_fraction",
+        "block_sizes,local_kernels,moment_cpu_offload",
         [
-            ((4,), None, 0.0),
-            ((4, 2), None, 0.0),
-            ((4,), "triton", 0.0),
-            ((4, 2), "triton", 0.0),
-            ((4, 2), None, 1.0),
+            ((4,), None, False),
+            ((4, 2), None, False),
+            ((4,), "triton", False),
+            ((4, 2), "triton", False),
+            ((4, 2), None, True),
         ],
     )
     @with_comms(eager_init=True)
     def test_matches_plain_muon_across_flat_checkpoint(
         self,
         block_sizes: tuple[int, ...],
-        moment_cpu_offload_fraction: float,
+        moment_cpu_offload: bool,
         local_kernels: Literal["triton"] | None,
     ):
         lr = 0.03
@@ -205,7 +205,7 @@ class TestDistMuon(DTensorTestBase):
                     compute_dtype=torch.bfloat16,
                 ),
             }
-            if moment_cpu_offload_fraction:
+            if moment_cpu_offload:
                 # Four parameters reuse both slots within the same step.
                 for name, parameter in tuple(parameters.items()):
                     parameters[name + "_mirror"] = nn.Parameter(
@@ -231,7 +231,9 @@ class TestDistMuon(DTensorTestBase):
                 momentum=0.8,
                 nesterov=True,
                 ns_steps=ns_steps,
-                moment_cpu_offload_fraction=moment_cpu_offload_fraction,
+                moment_cpu_offload_fqns=tuple(parameters)
+                if moment_cpu_offload
+                else None,
             )
             if local_kernels is not None:
                 optimizer._set_kernels(local_kernels)
@@ -315,7 +317,7 @@ class TestDistMuon(DTensorTestBase):
 
             current_optimizer.step()
             reference_optimizer.step()
-            if moment_cpu_offload_fraction:
+            if moment_cpu_offload:
                 for original, mirror in zip(originals, mirrors, strict=True):
                     torch.testing.assert_close(mirror, original, rtol=0, atol=0)
                     torch.testing.assert_close(

@@ -34,7 +34,6 @@ class MomentumOffload:
         self,
         parameters: Sequence[DTensor],
         *,
-        fraction: float,
         prepare_order: Sequence[DTensor],
     ) -> None:
         device = parameters[0].to_local().device
@@ -45,11 +44,7 @@ class MomentumOffload:
         self.handle = torch.get_device_module(device)
         self.all_parameters = tuple(parameters)
         self.momenta: dict[DTensor, DTensor] = {}
-        target_bytes = fraction * sum(param.to_local().nbytes for param in parameters)
-        offloaded_bytes = 0
-        for param in parameters:
-            if offloaded_bytes >= target_bytes:
-                break
+        for param in prepare_order:
             local = param.to_local()
             if not local.is_contiguous():
                 raise ValueError("momentum CPU offload requires contiguous shards")
@@ -64,10 +59,7 @@ class MomentumOffload:
                     memory_format=torch.preserve_format,
                 ),
             )
-            offloaded_bytes += local.nbytes
-        self.parameters = tuple(
-            param for param in prepare_order if param in self.momenta
-        )
+        self.parameters = tuple(self.momenta)
         self.capacity = max(
             (param.to_local().nbytes for param in self.parameters), default=0
         )

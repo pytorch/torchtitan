@@ -104,12 +104,13 @@ recipes.
 
 ## Momentum CPU offload
 
-Pass `moment_cpu_offload_fraction=0.5` to FlexShard `DistMuon` to store
-approximately half the local momentum bytes in pinned CPU memory. Parameters
-are selected in optimizer order; `0.0` (default) keeps all momentum on the
-accelerator and `1.0` offloads all. TorchTitan recipes use the same setting:
-`DistMuon.Config(..., moment_cpu_offload_fraction=0.5)`; see
-[CPU-offloaded moments](../../components/optim/CPU_OFFLOADED_MOMENTS.md) for
+Pass `moment_cpu_offload_fqns=("layers.0.weight",)` to FlexShard `DistMuon` to
+keep the named local parameters' momentum in pinned CPU memory. `None` (the
+default) disables offload. In an offload-enabled run, pass `()` on ranks with
+no selected shards so checkpoint state is initialized on every rank. FlexShard
+stages the selected FQNs in runtime prepare order. TorchTitan recipes use
+`DistMuon.Config(..., moment_cpu_offload_fraction=0.5)` to select by local bytes.
+See [CPU-offloaded moments](../../components/optim/CPU_OFFLOADED_MOMENTS.md) for
 configuration, allocator and NUMA requirements.
 
 Two device buffers overlap momentum H2D/D2H with the existing optimizer work:

@@ -7,9 +7,10 @@ follows optimizer order by local moment bytes, rounded up to whole parameters.
 ### DistMuon
 
 Set `DistMuon.Config(..., moment_cpu_offload_fraction=0.5)` to offload
-approximately half the local momentum bytes to pinned CPU memory. Parameters,
-gradients and computation remain on the accelerator. Two device buffers
-overlap momentum transfers with computation.
+approximately half the local momentum bytes to pinned CPU memory. TorchTitan
+selects the parameters and passes their names to FlexShard. The fraction targets
+memory savings. Parameters, gradients and computation remain on the accelerator.
+Two device buffers overlap momentum transfers with computation.
 
 Requires contiguous accelerator shards and eager optimizer execution;
 FSDP parameter CPU offload is incompatible. The CUDA allocator check and NUMA

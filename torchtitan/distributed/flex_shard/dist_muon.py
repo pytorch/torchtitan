@@ -258,10 +258,8 @@ class DistMuon(Optimizer):
         ns_steps: int = 5,
         adjust_lr_fn: str | None = None,
         ns_device: Literal["accelerator"] | None = None,
-        moment_cpu_offload_fraction: float = 0.0,
+        moment_cpu_offload_fqns: Sequence[str] | None = None,
     ) -> None:
-        if not 0.0 <= moment_cpu_offload_fraction <= 1.0:
-            raise ValueError("moment_cpu_offload_fraction must be in [0, 1]")
         self._momentum_offload: MomentumOffload | None = None
         self._ns_device = self._resolve_ns_device(ns_device)
         self._momentum_kernel = None
@@ -288,12 +286,20 @@ class DistMuon(Optimizer):
             bucket_configs=bucket_configs,
             transport_meshes=transport_meshes,
         )
-        if moment_cpu_offload_fraction > 0:
+        # Even ranks with no selected shards must materialize checkpoint state.
+        if moment_cpu_offload_fqns is not None:
+            offload_fqns = set(moment_cpu_offload_fqns)
+            local_fqns = {
+                fqn for group in self.param_groups for fqn in group["param_names"]
+            }
+            if not offload_fqns <= local_fqns:
+                raise ValueError("moment_cpu_offload_fqns contains unknown local FQNs")
             self._momentum_offload = MomentumOffload(
                 [param for group in self.param_groups for param in group["params"]],
-                fraction=moment_cpu_offload_fraction,
                 prepare_order=[
-                    item.param for item in accelerator_prepare_order(self._bucket_plans)
+                    item.param
+                    for item in accelerator_prepare_order(self._bucket_plans)
+                    if item.fqn in offload_fqns
                 ],
             )
             self._momentum_offload.restore_state(self.state)

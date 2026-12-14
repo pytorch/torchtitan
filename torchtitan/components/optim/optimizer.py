@@ -355,7 +355,35 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
             transport_meshes = parallelism_context.build_optimizer_meshes(
                 axes_list, backend=backend, pg_options=pg_options
             )
-        check_rounding = config.moment_cpu_offload_fraction > 0 and (
+        fraction = config.moment_cpu_offload_fraction
+        offload_fqns: list[str] | None = None
+        if fraction > 0:
+            offload_fqns = []
+            params = [
+                {
+                    **group,
+                    "params": (group["params"],)
+                    if isinstance(group["params"], Tensor)
+                    else tuple(group["params"]),
+                    "param_names": tuple(group["param_names"]),
+                }
+                for group in cast(Iterable[dict[str, Any]], params)
+            ]
+            local_momentum_bytes = [
+                (fqn, get_local_tensor(param).nbytes)
+                for group in params
+                for fqn, param in zip(
+                    group["param_names"], group["params"], strict=True
+                )
+            ]
+            target_bytes = fraction * sum(nbytes for _, nbytes in local_momentum_bytes)
+            offloaded_bytes = 0
+            for fqn, nbytes in local_momentum_bytes:
+                if offloaded_bytes >= target_bytes:
+                    break
+                offload_fqns.append(fqn)
+                offloaded_bytes += nbytes
+        check_rounding = fraction > 0 and (
             torch.accelerator.current_accelerator() == torch.device("cuda")
         )
         bytes_before = cuda_pinned_host_bytes() if check_rounding else 0
@@ -373,7 +401,7 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
             ns_steps=config.ns_steps,
             adjust_lr_fn=config.adjust_lr_fn,
             ns_device=config.ns_device,
-            moment_cpu_offload_fraction=config.moment_cpu_offload_fraction,
+            moment_cpu_offload_fqns=offload_fqns,
         )
         if check_rounding:
             check_cuda_pinned_host_rounding(
