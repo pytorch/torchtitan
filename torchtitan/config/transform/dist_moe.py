@@ -18,6 +18,7 @@ from torchtitan.models.common.activation import ClampedSwiGLU, SiTUGLU, SwiGLU
 from torchtitan.models.common.decoder_sharding import replicated_state_sharding_config
 from torchtitan.models.common.dist_moe import (
     _dist_moe as dist_moe,
+    BlockMajorBf16DistMoeRoutedExperts,
     DistMoeRoutedExperts,
     MXFP8DistMoeRoutedExperts,
 )
@@ -127,6 +128,9 @@ class DistMoeTransform(ModelConfigTransform):
             weights and exposes the destination to graph tracing.
         bf16_grouped_gemm_preset: Optional expert override for the annex BF16
             FPROP/DGRAD grouped-GEMM schedule. ``None`` uses production defaults.
+        bf16_prepared_inference: Use ``BlockMajorBf16DistMoeRoutedExperts`` to
+            prepare BF16 weights in block-major (and fused-SwiGLU when
+            supported) layout across FSDP unshards for inference only.
         block_scaled_config: MXFP8 kernel policy. ``None`` selects the annex
             defaults when ``expert_precision`` is ``"mxfp8"``.
         mxfp8_mega_fused_inference: Prepare MXFP8 weights in the
@@ -139,6 +143,7 @@ class DistMoeTransform(ModelConfigTransform):
     expert_precision: Literal["bf16", "mxfp8"] = "bf16"
     inplace_wgrad_accum: bool = True
     bf16_grouped_gemm_preset: dist_moe.Bf16GroupedGemmPreset | None = None
+    bf16_prepared_inference: bool = False
     block_scaled_config: dist_moe.BlockScaledConfig | None = None
     mxfp8_mega_fused_inference: bool = False
 
@@ -156,6 +161,10 @@ class DistMoeTransform(ModelConfigTransform):
             if self.bf16_grouped_gemm_preset is not None:
                 raise ValueError(
                     "bf16_grouped_gemm_preset requires expert_precision='bf16'"
+                )
+            if self.bf16_prepared_inference:
+                raise ValueError(
+                    "bf16_prepared_inference requires expert_precision='bf16'"
                 )
             block_scaled_config = (
                 self.block_scaled_config or dist_moe.BlockScaledConfig()
@@ -182,9 +191,14 @@ class DistMoeTransform(ModelConfigTransform):
         local-compile region, which masks padded routes in one kernel.
         """
         if self.expert_precision == "bf16":
+            experts_cls = (
+                BlockMajorBf16DistMoeRoutedExperts
+                if self.bf16_prepared_inference
+                else DistMoeRoutedExperts
+            )
             model = _replace_routed_experts(
                 model,
-                DistMoeRoutedExperts,
+                experts_cls,
                 inplace_wgrad_accum=self.inplace_wgrad_accum,
                 bf16_grouped_gemm_preset=self.bf16_grouped_gemm_preset,
             )

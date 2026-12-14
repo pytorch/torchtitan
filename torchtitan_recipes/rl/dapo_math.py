@@ -392,7 +392,8 @@ def muse_spark_816b_a42b_dapo_math_gb300_config(
         ],
     )
     config.generator = apply_transforms(
-        config.generator, [DistMoeTransform(inplace_wgrad_accum=True)]
+        config.generator,
+        [DistMoeTransform(inplace_wgrad_accum=True, bf16_prepared_inference=True)],
     )
     return config
 
