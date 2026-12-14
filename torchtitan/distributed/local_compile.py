@@ -65,6 +65,12 @@ def _wait_async_collective_inputs(
 
 _LOCAL_COMPILE_CALLBACKS: dict[str, list[Callable[["LocalCompileConfig"], None]]] = {}
 _ALWAYS_COMPILE_CALLBACKS: list[Callable[["LocalCompileConfig"], None]] = []
+_BATCH_INVARIANT_TARGETS: set[tuple[str, str]] = set()
+
+
+def batch_invariant_targets() -> set[tuple[str, str]]:
+    """Return ``(region, qualname)`` pairs registered with ``batch_invariant=True``."""
+    return set(_BATCH_INVARIANT_TARGETS)
 
 
 @dataclass(kw_only=True, slots=True)
@@ -145,6 +151,10 @@ def local_compile(
             return fn(*args, **kwargs)
 
         _LOCAL_COMPILE_CALLBACKS.setdefault(name, []).append(bind_local_compile)
+        if batch_invariant:
+            _BATCH_INVARIANT_TARGETS.add(
+                (name, f"{reference.__module__}.{reference.__qualname__}")
+            )
         return wrapped
 
     return decorate
@@ -178,6 +188,7 @@ def compile(
 
 
 __all__ = [
+    "batch_invariant_targets",
     "compile",
     "local_compile",
     "LocalCompileConfig",
