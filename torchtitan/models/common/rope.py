@@ -91,7 +91,7 @@ class YaRNScalingConfig:
     attention_factor: float | None = None
     """Fixed q/k magnitude applied to RoPE cos/sin; ``1.0`` keeps a pure rotation."""
     mscale: float | None = None
-    """Magnitude coefficient for rotated dims; RoPE gets ``m(mscale) / m(mscale_all_dim)``."""
+    """Magnitude coefficient for rotated dims; paired with ``mscale_all_dim`` in ``rope_magnitude()``."""
     mscale_all_dim: float | None = None
     """Magnitude coefficient for all head dims, folded squared into ``softmax_scale``.
 
