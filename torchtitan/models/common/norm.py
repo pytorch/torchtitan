@@ -50,7 +50,7 @@ class GatedRMSNorm(Module):
         return (normalized * self.activation_fn(gate.float())).to(input_dtype)
 
 
-@local_compile("residual_sum_and_norm", batch_invariant=False)
+@local_compile("residual_sum_and_norm", is_batch_invariant=False, is_bitwise=False)
 def residual_sum_and_norm(
     residual_TD: torch.Tensor,
     delta_TD: torch.Tensor,
