@@ -63,6 +63,10 @@ class Llama3ScalingConfig:
         )
         return torch.where(medium_F, scaled_F, inv_freq_F)
 
+    def mscale(self, *, coefficient: float = 1.0) -> float:
+        """Llama 3 scaling has no magnitude factor."""
+        return 1.0
+
     def cache_scale(self) -> float:
         """Llama 3 scaling keeps a unit-norm RoPE cache."""
         return 1.0
@@ -208,6 +212,12 @@ class RoPE(Module):
             if self.scaling is None:
                 return _default_inv_freq(self.dim, self.theta)
             return self.scaling.inv_freq(self.dim, self.theta)
+
+        def mscale(self, *, coefficient: float = 1.0) -> float:
+            """YaRN magnitude ``0.1 * coefficient * ln(factor) + 1``; ``1.0`` without YaRN."""
+            if self.scaling is None:
+                return 1.0
+            return self.scaling.mscale(coefficient=coefficient)
 
         def cache_scale(self) -> float:
             """Return the magnitude multiplier baked into the RoPE cache."""

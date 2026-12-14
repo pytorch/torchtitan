@@ -21,12 +21,7 @@ from torchtitan.models.common.attention import (
 )
 from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
 from torchtitan.models.common.nn_modules import RMSNorm
-from torchtitan.models.common.rope import (
-    _RotatePairs,
-    ComplexRoPE,
-    RoPE,
-    YaRNScalingConfig,
-)
+from torchtitan.models.common.rope import _RotatePairs, ComplexRoPE, RoPE
 
 __all__ = ["DeepSeekMLAAttention"]
 
@@ -58,12 +53,9 @@ class DeepSeekMLAAttention(Attention):
             qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
             scale = qk_head_dim**-0.5
 
-            # DeepSeek MLA folds YaRN's mscale^2 across all nope + rope dims together.
-            if isinstance(self.rope.scaling, YaRNScalingConfig):
-                mscale = self.rope.scaling.mscale(coefficient=self.mscale)
-                return scale * mscale * mscale
-
-            return scale
+            # DeepSeek MLA scales nope and rope dims together, so YaRN's magnitude goes here.
+            mscale = self.rope.mscale(coefficient=self.mscale)
+            return scale * mscale * mscale
 
         def __post_init__(self) -> None:
             Attention.Config.__post_init__(self)

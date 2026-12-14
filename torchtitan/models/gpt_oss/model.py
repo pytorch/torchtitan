@@ -32,7 +32,7 @@ from torchtitan.models.common.decoder import Decoder, TransformerBlock
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.norm import residual_sum_and_norm
-from torchtitan.models.common.rope import RoPE, YaRNScalingConfig
+from torchtitan.models.common.rope import RoPE
 
 from .state_dict_adapter import GptOssStateDictAdapter
 
@@ -80,11 +80,9 @@ class GptOssAttention(Attention):
         def softmax_scale(self) -> float:
             scale = 1.0 / math.sqrt(self.head_dim)
 
-            # Fold YaRN's mscale^2 into softmax_scale (rope stays unit-norm via
-            # attention_factor=1.0).
-            if isinstance(self.rope.scaling, YaRNScalingConfig):
-                mscale = self.rope.scaling.mscale()
-                scale *= mscale * mscale
+            # YaRN scales q and k; the unit-norm rope leaves both factors to softmax_scale.
+            mscale = self.rope.mscale()
+            scale *= mscale * mscale
 
             return scale
 
