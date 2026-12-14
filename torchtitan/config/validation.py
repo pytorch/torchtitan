@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from torchtitan.config import DebugConfig, TrainingConfig
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.distributed.activation_remat import ActivationRematConfig
+    from torchtitan.distributed.execution_plan.config import ExecutionPlannerConfig
     from torchtitan.distributed.parallelism_context import MeshAxisName
     from torchtitan.models.base.model import BaseModel
     from torchtitan.models.base.module import Module
@@ -166,6 +167,7 @@ def validate_model_training_config(
     debug: DebugConfig,
     activation_remat: ActivationRematConfig | None,
     max_num_documents: int | None,
+    execution_plan: ExecutionPlannerConfig | None = None,
 ) -> None:
     """Validate compatibility between a model and its training configuration."""
     from torchtitan.distributed.accelerator_graph import accelerator_graphs_supported
@@ -183,8 +185,13 @@ def validate_model_training_config(
 
     _validate_declared_parallel_axes(model, parallelism)
 
+    allow_general_dag_pp = execution_plan is not None and execution_plan.is_enabled
     if isinstance(model, Decoder.Config):
-        if model.enable_weight_tying and parallelism.pipeline_parallel_degree > 1:
+        if (
+            model.enable_weight_tying
+            and parallelism.pipeline_parallel_degree > 1
+            and not allow_general_dag_pp
+        ):
             raise NotImplementedError(
                 "Weight tying is not supported with Pipeline Parallel."
             )
@@ -231,7 +238,11 @@ def validate_model_training_config(
                 )
 
         mtp_layers = getattr(model, "mtp_layers", None)
-        if mtp_layers and parallelism.pipeline_parallel_degree > 1:
+        if (
+            mtp_layers
+            and parallelism.pipeline_parallel_degree > 1
+            and not allow_general_dag_pp
+        ):
             raise NotImplementedError("MTP does not support pipeline parallelism yet.")
 
     quantizations = (

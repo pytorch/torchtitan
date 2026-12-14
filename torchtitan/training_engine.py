@@ -46,6 +46,12 @@ from torchtitan.distributed.activation_remat import (
     DefaultActivationRematConfig,
 )
 from torchtitan.distributed.batch_invariant import set_batch_invariance
+from torchtitan.distributed.execution_plan.config import ExecutionPlannerConfig
+from torchtitan.distributed.execution_plan.integration import (
+    build_execution_runtime,
+    run_execution_plan_step,
+)
+from torchtitan.distributed.execution_plan.runtime import ExecutionRuntime
 from torchtitan.distributed.fsdp import maybe_store_frozen_params_in_param_dtype_
 from torchtitan.distributed.pipeline_parallel import (
     prepare_pipeline_schedule_for_accelerator_graph,
@@ -153,6 +159,10 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         loss: Loss.Config = field(default_factory=Loss.Config)
         dist_moe_runtime: Configurable.Config | None = None
         """Optional rank-wide Dist-MoE memory and pipeline-slot policy."""
+        execution_plan: ExecutionPlannerConfig = field(
+            default_factory=ExecutionPlannerConfig
+        )
+        """Unified two-level execution planner, profiler, and compiled runtime."""
 
         def __post_init__(self) -> None:
             if (
@@ -311,6 +321,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
     _accelerator_graph_per_microbatch_group_enabled: bool
     _global_routing_token_counts: torch.Tensor
     _dist_moe_runtime: "DistMoeRuntime | None"
+    _execution_runtime: ExecutionRuntime | None
 
     def __init__(
         self,
@@ -337,6 +348,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         self._forward_backward_accelerator_graph_enabled = False
         self._accelerator_graph_per_microbatch_group_enabled = False
         self._dist_moe_runtime = None
+        self._execution_runtime = None
         self.preprocess_inputs_kwargs: dict[str, Any] = {}
         self.loss_metrics = {}
         self._initialize_distributed_runtime()
@@ -453,7 +465,24 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             model, seq_len=self.model_config.max_context_length
         )
         config = self.config
-        if self.parallelism_context.pp_enabled:
+        if config.execution_plan.is_enabled and not create_seed_checkpoint:
+            (
+                self._execution_runtime,
+                self.model_parts,
+                self.pp_has_first_stage,
+                self.pp_has_last_stage,
+            ) = build_execution_runtime(
+                model=model,
+                config=config.execution_plan,
+                parallelism_context=self.parallelism_context,
+                training=config.training,
+                parallelism=config.parallelism,
+                max_context_length=self.model_config.max_context_length,
+                loss_fn=self.loss_fn,
+                device=self.device,
+                dump_folder=self.output_dir,
+            )
+        elif self.parallelism_context.pp_enabled:
             (
                 self.pp_schedule,
                 self.model_parts,
@@ -846,7 +875,12 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                     fsdp_root.set_requires_all_reduce(is_last_accumulation_step)
 
             self.loss_metrics = {}
-            if self.parallelism_context.pp_enabled:
+            if self._execution_runtime is not None:
+                loss, group_loss_metrics = run_execution_plan_step(
+                    self._execution_runtime,
+                    prepared_inputs,
+                )
+            elif self.parallelism_context.pp_enabled:
                 arg_mbs, kwarg_mbs, target_mbs, loss_kwarg_mbs = prepared_inputs
                 # Finalization runs after the group's last PP microbatch.
                 loss, group_loss_metrics = self._pp_forward_backward_microbatch_group(
@@ -1028,6 +1062,9 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         if self._dist_moe_runtime is not None:
             self._dist_moe_runtime.close()
             self._dist_moe_runtime = None
+        if self._execution_runtime is not None:
+            self._execution_runtime.close()
+            self._execution_runtime = None
         if hasattr(self, "checkpointer"):
             self.checkpointer.close()
         accelerator_graph_teardown()
