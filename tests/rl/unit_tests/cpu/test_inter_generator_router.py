@@ -445,3 +445,79 @@ def test_pull_logs_a_failure_while_a_slow_generator_still_loads(caplog):
 
     with caplog.at_level(logging.ERROR, logger="torchtitan.rl.routing.inter_generator"):
         asyncio.run(_run())
+
+
+def test_pull_waits_for_host_prefetch_leader_and_propagates_leader_failure():
+    async def _run():
+        # gen0 leads gen1 on host A; gen2 is standalone on host B.
+        actors = [
+            _Actor("gen0", wait_prefetch=True),
+            _Actor("gen1"),
+            _Actor("gen2"),
+        ]
+        router = _router(actors)
+        router.set_prefetch_leaders({1: 0})
+
+        pull = asyncio.create_task(router.pull_model_state_dict(5))
+        await asyncio.wait_for(
+            actors[0].prefetch_model_state_dict.started.wait(), timeout=1.0
+        )
+        # Standalone gen2 loads immediately without waiting for host A's leader.
+        await asyncio.wait_for(
+            actors[2].load_model_state_dict.started.wait(), timeout=1.0
+        )
+        # Follower gen1 does not call prefetch and does not load while gen0 is prefetching.
+        assert actors[1].prefetch_model_state_dict.calls == []
+        assert actors[1].load_model_state_dict.calls == []
+
+        actors[0].prefetch_model_state_dict.release.set()
+        await asyncio.wait_for(pull, timeout=5.0)
+        assert len(actors[0].prefetch_model_state_dict.calls) == 1
+        assert actors[1].prefetch_model_state_dict.calls == []
+        assert actors[1].load_model_state_dict.calls == [((5,), {"drain": True})]
+
+        # If host A's leader fails prefetch, follower gen1 never loads stale weights,
+        # while host B's gen2 still completes cleanly.
+        actors_fail = [
+            _Actor("gen0", raises_prefetch=True),
+            _Actor("gen1"),
+            _Actor("gen2"),
+        ]
+        router_fail = _router(actors_fail)
+        router_fail.set_prefetch_leaders({1: 0})
+        with pytest.raises(RuntimeError, match=r"Generators \[0, 1\] failed"):
+            await asyncio.wait_for(router_fail.pull_model_state_dict(6), timeout=5.0)
+        assert actors_fail[1].load_model_state_dict.calls == []
+        assert actors_fail[2].load_model_state_dict.calls == [((6,), {"drain": True})]
+
+        # Cancelling pull_model_state_dict cancels and reaps prefetch_tasks cleanly.
+        unhandled = []
+        loop = asyncio.get_running_loop()
+        orig_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _l, ctx: unhandled.append(ctx))
+        try:
+            cancel_actors = [_Actor("gen0", wait_prefetch=True), _Actor("gen1")]
+            cancel_router = _router(cancel_actors)
+            cancel_router.set_prefetch_leaders({1: 0})
+            task = asyncio.create_task(cancel_router.pull_model_state_dict(7))
+            await asyncio.wait_for(
+                cancel_actors[0].prefetch_model_state_dict.started.wait(), timeout=1.0
+            )
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            # Early cancellation before _pull_one awaits a raising prefetch task
+            # must also reap the task with zero unhandled loop exceptions.
+            early_actors = [_Actor("gen0", raises_prefetch=True), _Actor("gen1")]
+            early_router = _router(early_actors)
+            early_router.set_prefetch_leaders({1: 0})
+            early_task = asyncio.create_task(early_router.pull_model_state_dict(8))
+            loop.call_soon(early_task.cancel)
+            with pytest.raises(asyncio.CancelledError):
+                await early_task
+        finally:
+            loop.set_exception_handler(orig_handler)
+        assert unhandled == []
+
+    asyncio.run(_run())

@@ -43,7 +43,9 @@ from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 from torchtitan.rl.trainer.trainer import Trainer
 from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
+    plan_host_shared_buffers,
     shared_rank_layouts,
+    SharedHostBuffer,
 )
 
 logger = logging.getLogger(__name__)
@@ -83,6 +85,7 @@ class MonarchActorSystem(ActorSystem):
         self._training_batch_builder_mesh: ProcMesh | None = None
         self._rollout_worker_mesh: ProcMesh | None = None
         self._trainer: Any | None = None
+        self._router: Any | None = None
         self._generators: list[ServiceHandle] = []
 
     async def provision(
@@ -164,12 +167,13 @@ class MonarchActorSystem(ActorSystem):
                     rank0=generator.flatten("rank").slice(rank=0),
                 )
             )
-        return self._router_mesh.spawn(
+        self._router = self._router_mesh.spawn(
             "generator_router",
             InterGeneratorRouterActor,
             config,
             generators=self._generators,
         )
+        return self._router
 
     async def spawn_training_batch_builder(
         self, config: TrainingBatchBuilder.Config, **kwargs: Any
@@ -235,8 +239,9 @@ class MonarchActorSystem(ActorSystem):
                 for generator in self._generators
             )
         )
+        raw_per_gen = [list(r.values()) for r in results]
         generator_rank_layouts = shared_rank_layouts(
-            [list(r.values()) for r in results]
+            [[(row.rank, row.shards) for row in rows] for rows in raw_per_gen]
         )
         trainer_sources = list(
             (
@@ -245,16 +250,85 @@ class MonarchActorSystem(ActorSystem):
                 )
             ).values()
         )
-        await asyncio.gather(
-            *(
-                generator.all_ranks.connect_model_state_dict_transport.call(
-                    config,
-                    trainer_sources=trainer_sources,
-                    generator_index=generator_index,
-                )
-                for generator_index, generator in enumerate(self._generators)
+        plan = plan_host_shared_buffers(raw_per_gen, generator_rank_layouts)
+        for skipped in plan.skipped_low_shm_groups:
+            logger.warning(
+                "Skipping host-shared prefetch buffer for generators %s: "
+                "insufficient free space in /dev/shm",
+                list(skipped),
             )
-        )
+        followers_by_leader: dict[int, list[int]] = {}
+        for follower, leader in plan.prefetch_leaders.items():
+            followers_by_leader.setdefault(leader, []).append(follower)
+        for leader, followers in followers_by_leader.items():
+            logger.info(
+                "Sharing host prefetch buffer across generators %s (leader=%d, "
+                "saving %dx cross-host reads)",
+                [leader, *followers],
+                leader,
+                len(followers),
+            )
+
+        # Wrap both Phase 1 (leader/standalone connect) and Phase 2 (follower attach)
+        # in one finally block, awaiting every Phase 1 RPC before raising so any
+        # leader that created a /dev/shm file is always unlinked.
+        try:
+            phase1_items = list(plan.rdma_reader_indices.items())
+            phase1_results = await asyncio.gather(
+                *(
+                    self._generators[
+                        gen_idx
+                    ].all_ranks.connect_model_state_dict_transport.call(
+                        config,
+                        trainer_sources=trainer_sources,
+                        generator_index=reader_idx,
+                        share_on_host=(gen_idx in followers_by_leader),
+                    )
+                    for gen_idx, reader_idx in phase1_items
+                ),
+                return_exceptions=True,
+            )
+            for res in phase1_results:
+                if isinstance(res, BaseException):
+                    raise res
+            leader_buffers: dict[int, dict[int, SharedHostBuffer]] = {}
+            for (gen_idx, _reader_idx), res in zip(
+                phase1_items, phase1_results, strict=True
+            ):
+                if gen_idx in followers_by_leader:
+                    leader_buffers[gen_idx] = {
+                        rank: buf for rank, buf in res.values() if buf is not None
+                    }
+
+            if plan.prefetch_leaders:
+                await asyncio.gather(
+                    *(
+                        self._generators[
+                            follower
+                        ].all_ranks.attach_shared_model_state_dict_buffer.call(
+                            config,
+                            shared_host_buffers=leader_buffers[leader],
+                        )
+                        for follower, leader in plan.prefetch_leaders.items()
+                    )
+                )
+        finally:
+            if followers_by_leader:
+                await asyncio.gather(
+                    *(
+                        self._generators[
+                            leader
+                        ].all_ranks.unlink_shared_model_state_dict_buffer.call()
+                        for leader in followers_by_leader
+                    ),
+                    return_exceptions=True,
+                )
+
+        if plan.prefetch_leaders:
+            assert (
+                self._router is not None
+            ), "spawn the generator router before initializing transport"
+            await self._router.set_prefetch_leaders.call_one(plan.prefetch_leaders)
 
     async def stop(self) -> None:
         meshes = [
@@ -269,7 +343,7 @@ class MonarchActorSystem(ActorSystem):
         ]
         self._router_mesh, self._training_batch_builder_mesh = None, None
         self._trainer_mesh, self._generator_meshes = None, []
-        self._trainer, self._generators = None, []
+        self._trainer, self._router, self._generators = None, None, []
         for i, mesh in enumerate(meshes):
             try:
                 await mesh.stop()

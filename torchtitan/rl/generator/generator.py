@@ -12,6 +12,7 @@ import asyncio
 import logging
 import math
 import os
+import socket
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -38,9 +39,10 @@ from torchtitan.rl.generator.types import EngineRequest, RequestSampling, Sampli
 from torchtitan.rl.rollout.types import Completion, Prompt
 from torchtitan.rl.routing.intra_generator import IntraGeneratorRouter
 from torchtitan.rl.transport.model_state_dict import (
+    GeneratorRankLayout,
     ModelStateDictTransport,
     shard_layout,
-    TensorShard,
+    SharedHostBuffer,
     TrainerSource,
 )
 
@@ -519,10 +521,22 @@ class Generator(Configurable):
         await ts.client(role=RankRole.REQUESTER, group=requester_index)
         self._torchstore_loop = asyncio.get_running_loop()
 
-    async def model_state_dict_layout(self) -> tuple[int, dict[str, TensorShard]]:
-        """Return this rank and the layout of its prefetched model state dict."""
+    async def model_state_dict_layout(self) -> GeneratorRankLayout:
+        """Return this rank, hostname, ``/dev/shm`` mount info, and prefetch layout."""
         assert self._prefetched_model_state_dict is not None
-        return self._rank, shard_layout(self._prefetched_model_state_dict)
+        shm_dev: int | None = None
+        shm_free = 0
+        if os.path.isdir("/dev/shm"):
+            shm_dev = os.stat("/dev/shm").st_dev
+            st = os.statvfs("/dev/shm")
+            shm_free = st.f_bavail * st.f_frsize
+        return GeneratorRankLayout(
+            rank=self._rank,
+            host=socket.gethostname(),
+            shm_dev=shm_dev,
+            shm_free_bytes=shm_free,
+            shards=shard_layout(self._prefetched_model_state_dict),
+        )
 
     async def connect_model_state_dict_transport(
         self,
@@ -530,22 +544,46 @@ class Generator(Configurable):
         *,
         trainer_sources: list[TrainerSource],
         generator_index: int,
-    ) -> None:
+        share_on_host: bool = False,
+    ) -> tuple[int, SharedHostBuffer | None]:
         """Connect to every trainer rank's staging buffer for prefetches to read.
 
         Args:
             config: The transport config.
             trainer_sources: Every trainer rank's staging buffer.
-            generator_index: Index of this generator.
+            generator_index: Dense RDMA reader index of this generator.
+            share_on_host: If True, allocate a host-shared ``/dev/shm`` buffer and
+                return its descriptor for co-located followers.
         """
         assert self._prefetched_model_state_dict is not None
         self._model_state_dict_transport = config.build()
-        self._model_state_dict_transport.connect_generator(
+        created = self._model_state_dict_transport.connect_generator(
             self._prefetched_model_state_dict,
             sources=trainer_sources,
             rank=self._rank,
             generator_index=generator_index,
+            share_on_host=share_on_host,
         )
+        return self._rank, created
+
+    async def attach_shared_model_state_dict_buffer(
+        self,
+        config: ModelStateDictTransport.Config,
+        *,
+        shared_host_buffers: dict[int, SharedHostBuffer],
+    ) -> None:
+        """Attach this follower rank to its co-located leader's ``/dev/shm`` buffer."""
+        assert self._prefetched_model_state_dict is not None
+        self._model_state_dict_transport = config.build()
+        self._model_state_dict_transport.attach_shared_host_buffer(
+            self._prefetched_model_state_dict,
+            shared_host_buffer=shared_host_buffers[self._rank],
+        )
+
+    async def unlink_shared_model_state_dict_buffer(self) -> None:
+        """Unlink this rank's host-shared ``/dev/shm`` path after followers attach."""
+        if self._model_state_dict_transport is not None:
+            self._model_state_dict_transport.unlink_shared_buffer()
 
     @sl.log_trace_span("load_model_state_dict")
     async def load_model_state_dict(self, version: int, *, drain: bool) -> None:

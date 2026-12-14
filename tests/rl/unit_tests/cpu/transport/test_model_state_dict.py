@@ -11,6 +11,7 @@ transport."""
 
 import asyncio
 import itertools
+import os
 from unittest.mock import patch
 
 import pytest
@@ -446,3 +447,155 @@ class TestStageDTensors(DTensorTestBase):
                             rtol=0,
                             atol=0,
                         )
+
+
+def test_shared_host_buffer_fans_out_across_co_located_generators(monkeypatch):
+    """One leader per host reads over RDMA into a /dev/shm buffer while co-located
+    followers map that same buffer (even after unlink) with zero RDMA reads and no
+    transport context opened, across both contiguous and packed keys."""
+    boxes = {}
+    monkeypatch.setattr(
+        m,
+        "_global_offset_and_local_shape",
+        lambda tensor: boxes[id(tensor)],
+    )
+    config = ModelStateDictTransport.Config(backend="nixl", min_read_bytes_per_s=1e3)
+    created_transports: list[_FakeTransport] = []
+
+    def _new_transport(backend):
+        assert backend == config.backend
+        t = _FakeTransport()
+        created_transports.append(t)
+        return t
+
+    monkeypatch.setattr(m, "new_transport", _new_transport)
+
+    # Trainer shards: contiguous row-sharded 'row_w' [4, 4] and packed col-sharded 'col_w' [4, 6].
+    full_row = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    full_col = torch.arange(24, dtype=torch.float32).reshape(4, 6) + 100
+    t0_sd = {"row_w": full_row[:2].clone(), "col_w": full_col[:, :3].clone()}
+    t1_sd = {"row_w": full_row[2:].clone(), "col_w": full_col[:, 3:].clone()}
+    boxes[id(t0_sd["row_w"])] = ((0, 0), (2, 4))
+    boxes[id(t1_sd["row_w"])] = ((2, 0), (2, 4))
+    boxes[id(t0_sd["col_w"])] = ((0, 0), (4, 3))
+    boxes[id(t1_sd["col_w"])] = ((0, 3), (4, 3))
+
+    def _make_gen_sd():
+        sd = {
+            "row_w": torch.zeros((4, 4), dtype=torch.float32),
+            "col_w": torch.zeros((4, 6), dtype=torch.float32),
+        }
+        boxes[id(sd["row_w"])] = ((0, 0), (4, 4))
+        boxes[id(sd["col_w"])] = ((0, 0), (4, 6))
+        return sd
+
+    leader_sd, f1_sd, f2_sd = _make_gen_sd(), _make_gen_sd(), _make_gen_sd()
+    rank_layouts = [m.shard_layout(leader_sd)]
+
+    trainers = [ModelStateDictTransport(config), ModelStateDictTransport(config)]
+    sources = [
+        tr.register_trainer_source(
+            sd,
+            generator_rank_layouts=rank_layouts,
+            transfer_dtype=None,
+            preserve_dtype_keys=frozenset(),
+        )
+        for tr, sd in zip(trainers, (t0_sd, t1_sd))
+    ]
+
+    leader = ModelStateDictTransport(config)
+    f1, f2 = ModelStateDictTransport(config), ModelStateDictTransport(config)
+    shared = leader.connect_generator(
+        leader_sd, sources=sources, rank=0, generator_index=0, share_on_host=True
+    )
+    assert shared is not None and os.path.exists(shared.path)
+    try:
+        f1.attach_shared_host_buffer(f1_sd, shared_host_buffer=shared)
+        f2.attach_shared_host_buffer(f2_sd, shared_host_buffer=shared)
+    finally:
+        leader.unlink_shared_buffer()
+
+    assert not os.path.exists(shared.path)
+    # Per-process prefetch dicts were freed once views moved into the shared buffer.
+    assert leader_sd == {} and f1_sd == {} and f2_sd == {}
+    # Followers never instantiate a transport backend (only 2 trainers + 1 leader = 3).
+    assert len(created_transports) == 3
+    assert f1._transport is None and f2._transport is None
+
+    for delta in (0.0, 5.0):
+        t0_sd["row_w"].copy_(full_row[:2] + delta)
+        t1_sd["row_w"].copy_(full_row[2:] + delta)
+        t0_sd["col_w"].copy_(full_col[:, :3] + delta)
+        t1_sd["col_w"].copy_(full_col[:, 3:] + delta)
+        for tr, sd in zip(trainers, (t0_sd, t1_sd)):
+            tr.stage(sd)
+
+        asyncio.run(leader.read())
+        asyncio.run(f1.read())
+        asyncio.run(f2.read())
+
+        for gen in (leader, f1, f2):
+            loaded = {
+                "row_w": torch.full((4, 4), -1.0),
+                "col_w": torch.full((4, 6), -1.0),
+            }
+            gen.copy_prefetched_(loaded)
+            torch.testing.assert_close(
+                loaded["row_w"], full_row + delta, rtol=0, atol=0
+            )
+            torch.testing.assert_close(
+                loaded["col_w"], full_col + delta, rtol=0, atol=0
+            )
+
+
+def test_plan_host_shared_buffers_grouping_hsdp_spread_and_shm_checks():
+    """Verify host+shm_dev isolation, TP>1 multi-rank sizing, dense HSDP reader
+    indices across multi-host leaders, low-/dev/shm fallback, and 0-byte skip."""
+    shard = {"w": m.TensorShard((0, 0), (1024, 1024), torch.float32)}  # 4 MiB
+    rank_layouts = [shard]
+
+    def _row(host: str, shm_dev: int | None, shm_free: int, rank: int = 0):
+        return m.GeneratorRankLayout(
+            rank=rank, host=host, shm_dev=shm_dev, shm_free_bytes=shm_free, shards=shard
+        )
+
+    # 2 hosts x 4 replicas sharing /dev/shm + 1 container with same hostname but
+    # different shm_dev (isolated mount) -> 3 dense RDMA readers (0, 1, 2).
+    gib = 1024**3
+    per_gen = [
+        [_row("h0", 10, gib)],  # gen 0: leader for (h0, 10)
+        [_row("h0", 10, gib)],  # gen 1: follower of 0
+        [_row("h0", 10, gib)],  # gen 2: follower of 0
+        [_row("h0", 10, gib)],  # gen 3: follower of 0
+        [_row("h1", 20, gib)],  # gen 4: leader for (h1, 20)
+        [_row("h1", 20, gib)],  # gen 5: follower of 4
+        [_row("h0", 99, gib)],  # gen 6: different container shm_dev -> standalone
+    ]
+    plan = m.plan_host_shared_buffers(per_gen, rank_layouts)
+    assert plan.prefetch_leaders == {1: 0, 2: 0, 3: 0, 5: 4}
+    # Dense RDMA reader indices 0, 1, 2 avoid HSDP replica collapse on 4-GPU/8-GPU nodes.
+    assert plan.rdma_reader_indices == {0: 0, 4: 1, 6: 2}
+    assert plan.skipped_low_shm_groups == ()
+
+    # Low /dev/shm skips sharing cleanly without error.
+    low_plan = m.plan_host_shared_buffers(
+        [[_row("h0", 10, 1024)], [_row("h0", 10, 1024)]], rank_layouts
+    )
+    assert low_plan.prefetch_leaders == {}
+    assert low_plan.skipped_low_shm_groups == ((0, 1),)
+    assert low_plan.rdma_reader_indices == {0: 0, 1: 1}
+
+    # TP=2 co-located pair sums both ranks against /dev/shm free space.
+    tp2_layouts = [shard, shard]
+    tp2_per_gen = [
+        [_row("h0", 10, gib, rank=0), _row("h0", 10, gib, rank=1)],
+        [_row("h0", 10, gib, rank=0), _row("h0", 10, gib, rank=1)],
+    ]
+    tp2_plan = m.plan_host_shared_buffers(tp2_per_gen, tp2_layouts)
+    assert tp2_plan.prefetch_leaders == {1: 0}
+    assert tp2_plan.rdma_reader_indices == {0: 0}
+
+    # 0 trainable bytes skips /dev/shm sharing.
+    empty_row = m.GeneratorRankLayout(0, "h0", 10, gib, {})
+    empty_plan = m.plan_host_shared_buffers([[empty_row], [empty_row]], [{}])
+    assert empty_plan.prefetch_leaders == {}

@@ -98,3 +98,29 @@ does not cover every element of a generator shard, or on `Partial` and uneven
 
 The controller finishes pull N before push N+1, so a single staging buffer is
 enough.
+
+## Host-local shared prefetch buffers
+
+When multiple generator replicas share a physical host (same `(host, /dev/shm st_dev)`
+for every rank, e.g. `8 x TP=1` dense replicas on one 8-GPU node), `plan_host_shared_buffers`
+elects one leader per host group and assigns dense RDMA reader indices `0..N_readers-1`
+across leaders and standalone generators so HSDP round-robin load balances evenly:
+
+```text
+trainer host (8 ranks)  --1x RDMA read-->  leader (gen 0) [/dev/shm pinned mmap]
+                                               |   |  |  |   (zero cross-host reads;
+                                               |   |  |  |    unlinked after attach)
+                                               v   v  v  v
+                                            gen 0..7 parallel H2D copy -> GPUs 0..7
+```
+
+1. Leaders allocate a `/dev/shm` buffer via `posix_fallocate` + `_PinnedMmap` and
+   register it once with the transport (`connect_generator(..., share_on_host=True)`).
+2. Co-located followers attach via `attach_shared_host_buffer` without opening an
+   RDMA transport context or issuing remote reads.
+3. Leaders immediately `unlink` their `/dev/shm` paths after all followers attach
+   (and on any setup error), so crashes never leave stale shared-memory files.
+4. `InterGeneratorRouter.set_prefetch_leaders` makes each follower await its own
+   host leader's prefetch task before calling `load_model_state_dict`. Groups on
+   hosts whose `/dev/shm` lacks space for the model plus 256 MiB headroom stay on
+   private buffers.

@@ -18,8 +18,9 @@ from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.types import RequestSampling
 from torchtitan.rl.rollout.types import Completion, Prompt
 from torchtitan.rl.transport.model_state_dict import (
+    GeneratorRankLayout,
     ModelStateDictTransport,
-    TensorShard,
+    SharedHostBuffer,
     TrainerSource,
 )
 
@@ -56,7 +57,7 @@ class _GeneratorActorEndpoints:
         await super().initialize_torchstore_client(requester_index)
 
     @concurrent_endpoint
-    async def model_state_dict_layout(self) -> tuple[int, dict[str, TensorShard]]:
+    async def model_state_dict_layout(self) -> GeneratorRankLayout:
         return await super().model_state_dict_layout()
 
     @concurrent_endpoint
@@ -66,10 +67,29 @@ class _GeneratorActorEndpoints:
         *,
         trainer_sources: list[TrainerSource],
         generator_index: int,
-    ) -> None:
-        await super().connect_model_state_dict_transport(
-            config, trainer_sources=trainer_sources, generator_index=generator_index
+        share_on_host: bool = False,
+    ) -> tuple[int, SharedHostBuffer | None]:
+        return await super().connect_model_state_dict_transport(
+            config,
+            trainer_sources=trainer_sources,
+            generator_index=generator_index,
+            share_on_host=share_on_host,
         )
+
+    @concurrent_endpoint
+    async def attach_shared_model_state_dict_buffer(
+        self,
+        config: ModelStateDictTransport.Config,
+        *,
+        shared_host_buffers: dict[int, SharedHostBuffer],
+    ) -> None:
+        await super().attach_shared_model_state_dict_buffer(
+            config, shared_host_buffers=shared_host_buffers
+        )
+
+    @concurrent_endpoint
+    async def unlink_shared_model_state_dict_buffer(self) -> None:
+        await super().unlink_shared_model_state_dict_buffer()
 
     @concurrent_endpoint
     async def sync_log_step(self, step: int, relative_step: int | None = None) -> None:

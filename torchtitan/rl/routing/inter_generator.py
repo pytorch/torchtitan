@@ -121,6 +121,13 @@ class InterGeneratorRouter(Configurable):
 
         self._strategy = config.strategy.build()
         self._reservations: dict[str, _GeneratorHandle] = {}
+        # Maps follower generator index -> co-located leader generator index when
+        # multiple generators share a host-local prefetch buffer.
+        self._prefetch_leaders: dict[int, int] = {}
+
+    def set_prefetch_leaders(self, leaders: dict[int, int]) -> None:
+        """Configure follower -> leader prefetch dependencies for shared host buffers."""
+        self._prefetch_leaders = dict(leaders)
 
     def reserve(self, request_id: str, *, routing_session_id: str | None) -> Any:
         """Pick a generator for one generate call, reserve one load unit on it, and
@@ -208,36 +215,58 @@ class InterGeneratorRouter(Configurable):
             policy_version: Trainer policy version whose state dict to pull.
         """
 
-        async def _pull_one(index: int, h: _GeneratorHandle) -> None:
-            try:
-                # Transfer over RDMA while the generator remains available. A no-op
-                # with model_state_dict_load_mode="gpu_fetch", where the load does it.
-                await h.actor.prefetch_model_state_dict.call()
-                drain = not self._config.hot_swap
-                h.draining = drain
-                try:
-                    await h.rank0_actor.load_model_state_dict.call_one(
-                        policy_version, drain=drain
-                    )
-                finally:
-                    h.draining = False
-            except Exception:
-                # Log now, so a slow or stuck generator can't delay or hide this failure.
-                logger.exception(
-                    f"Generator {index} failed to load policy version {policy_version}"
-                )
-                raise
+        # Start each leader (or standalone) generator's RDMA prefetch once; co-located
+        # followers await their host leader's prefetch before loading from the shared
+        # host buffer so they avoid redundant cross-host transfers.
+        # Invariant: a leader's next prefetch must not start until every follower has
+        # finished load_model_state_dict (guaranteed because pull_model_state_dict
+        # gathers all generators and the controller serializes pulls).
+        async def _prefetch(h: _GeneratorHandle) -> None:
+            await h.actor.prefetch_model_state_dict.call()
 
-        # Start the pulls in parallel. Technically we could do rolling sync to
-        # maintain availability during model state dict loads, but that's not a priority
-        # for now.
-        # TODO(perf): stagger the per-generator fetches when num_generators is large so they don't
-        #   all read the trainer's CPU-staged weights at once -- bounds trainer host RAM. Matters for
-        #   big models / many generators, not at small scale.
-        results = await asyncio.gather(
-            *[_pull_one(index, h) for index, h in enumerate(self._generators)],
-            return_exceptions=True,
-        )
+        prefetch_tasks: dict[int, asyncio.Task[None]] = {}
+        try:
+            for index, h in enumerate(self._generators):
+                if index not in self._prefetch_leaders:
+                    prefetch_tasks[index] = asyncio.create_task(_prefetch(h))
+
+            async def _pull_one(index: int, h: _GeneratorHandle) -> None:
+                try:
+                    # Transfer over RDMA while the generator remains available. A no-op
+                    # with model_state_dict_load_mode="gpu_fetch", where the load does it.
+                    leader = self._prefetch_leaders.get(index, index)
+                    await prefetch_tasks[leader]
+                    drain = not self._config.hot_swap
+                    h.draining = drain
+                    try:
+                        await h.rank0_actor.load_model_state_dict.call_one(
+                            policy_version, drain=drain
+                        )
+                    finally:
+                        h.draining = False
+                except Exception:
+                    # Log now, so a slow or stuck generator can't delay or hide this failure.
+                    logger.exception(
+                        f"Generator {index} failed to load policy version {policy_version}"
+                    )
+                    raise
+
+            # Start the pulls in parallel. Technically we could do rolling sync to
+            # maintain availability during model state dict loads, but that's not a priority
+            # for now.
+            # TODO(perf): stagger the per-generator fetches when num_generators is large so they don't
+            #   all read the trainer's CPU-staged weights at once -- bounds trainer host RAM. Matters for
+            #   big models / many generators, not at small scale.
+            results = await asyncio.gather(
+                *[_pull_one(index, h) for index, h in enumerate(self._generators)],
+                return_exceptions=True,
+            )
+        finally:
+            for task in prefetch_tasks.values():
+                if not task.done():
+                    task.cancel()
+            if prefetch_tasks:
+                await asyncio.gather(*prefetch_tasks.values(), return_exceptions=True)
         failed = [
             index
             for index, result in enumerate(results)

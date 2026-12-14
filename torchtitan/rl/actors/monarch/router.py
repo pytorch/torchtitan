@@ -61,6 +61,10 @@ class _InterGeneratorRouterActorEndpoints:
         await super().release_groups(group_ids)
 
     @concurrent_endpoint
+    async def set_prefetch_leaders(self, leaders: dict[int, int]) -> None:
+        super().set_prefetch_leaders(leaders)
+
+    @concurrent_endpoint
     async def pull_model_state_dict(self, policy_version: int) -> None:
         await super().pull_model_state_dict(policy_version)
 
