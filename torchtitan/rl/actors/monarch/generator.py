@@ -173,6 +173,8 @@ class GeneratorOwnerActor(Actor):
         procs = self._procs
         assert procs is not None, "spawn the generator before stopping its procs"
         await setup_torch_elastic_env(procs)
+        if self._procs is not procs:
+            raise RuntimeError(f"Generator {name} was stopped while it spawned")
         generator = procs.spawn(name, GeneratorActor, config, **kwargs)
         return ServiceHandle(
             all_ranks=generator, rank0=generator.flatten("rank").slice(rank=0)
@@ -190,7 +192,7 @@ class GeneratorOwnerActor(Actor):
         await self._stop
 
     def __supervise__(self, failure: MeshFailure) -> bool:
-        """Monarch calls this with any report that the generator's procs or an actor on them failed, which came 25s to
-        29s after a death in some of our 8-GPU runs. Absorbs it, since the router's watch and callers see it too."""
+        """Monarch calls this with any report that the generator's procs or an actor on them failed. It logs and absorbs
+        the report, and the router records the failures its calls or a turn observe."""
         logger.warning("Generator failure absorbed by its owner: %s", failure.report())
         return True
