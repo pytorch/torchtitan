@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
+from torchtitan.models.base.model import BaseModel
 from torchtitan.models.base.module import Module
 
 from torchtitan.models.common.activation import ClampedSwiGLU, SiTUGLU, SwiGLU
@@ -175,20 +176,31 @@ class DistMoeTransform(ModelConfigTransform):
             )
 
     def transform(self, model: Module.Config) -> Module.Config:
-        """Replace each stock routed-expert config with the selected precision."""
+        """Replace each stock routed-expert config with the selected precision.
+
+        Given a whole model, also enables the ``dist_moe_padded_route_mask``
+        local-compile region, which masks padded routes in one kernel.
+        """
         if self.expert_precision == "bf16":
-            return _replace_routed_experts(
+            model = _replace_routed_experts(
                 model,
                 DistMoeRoutedExperts,
                 inplace_wgrad_accum=self.inplace_wgrad_accum,
                 bf16_grouped_gemm_preset=self.bf16_grouped_gemm_preset,
             )
-        return _replace_routed_experts(
-            model,
-            MXFP8DistMoeRoutedExperts,
-            inplace_wgrad_accum=self.inplace_wgrad_accum,
-            block_scaled_config=(
-                self.block_scaled_config or dist_moe.BlockScaledConfig()
-            ),
-            mega_fused_inference=self.mxfp8_mega_fused_inference,
-        )
+        else:
+            model = _replace_routed_experts(
+                model,
+                MXFP8DistMoeRoutedExperts,
+                inplace_wgrad_accum=self.inplace_wgrad_accum,
+                block_scaled_config=(
+                    self.block_scaled_config or dist_moe.BlockScaledConfig()
+                ),
+                mega_fused_inference=self.mxfp8_mega_fused_inference,
+            )
+        if (
+            isinstance(model, BaseModel.Config)
+            and "dist_moe_padded_route_mask" not in model.local_compile.regions
+        ):
+            model.local_compile.regions.append("dist_moe_padded_route_mask")
+        return model

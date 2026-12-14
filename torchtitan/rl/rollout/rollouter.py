@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from torchtitan.rl.actors.system import ActorSystem, RolloutWorkersHandle
 
     # Type-only: importing the generator module here would pull in vLLM at import time.
-    from torchtitan.rl.generator.types import SamplingConfig
+    from torchtitan.rl.generator.types import RequestSampling
 
 
 logger = logging.getLogger(__name__)
@@ -354,7 +354,7 @@ class Rollouter(Configurable):
         sample: object,
         group_id: int,
         group_size: int,
-        sampling: SamplingConfig,
+        sampling: RequestSampling,
     ) -> RolloutGroup:
         """Send one prompt group to a rollout worker and return its scored group.
 
@@ -549,7 +549,7 @@ class BaseRolloutWorker(Configurable, ABC):
         sample: object,
         group_id: int,
         group_size: int,
-        sampling: SamplingConfig,
+        sampling: RequestSampling,
     ) -> RolloutGroup:
         """Roll out one prompt group. A worker ends it by adding this process's metrics:
 
@@ -676,7 +676,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
         sample: object,
         group_id: int,
         group_size: int,
-        sampling: SamplingConfig,
+        sampling: RequestSampling,
     ) -> RolloutGroup:
         """Build `group_size` envs from `sample`, run them concurrently, then score them and fill their advantages."""
         # One prompt becomes [env] * group_size.
@@ -721,7 +721,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
         generate_fn: GenerateFn,
         release_session_fn: ReleaseSessionFn,
         env: TokenEnv,
-        sampling: SamplingConfig,
+        sampling: RequestSampling,
         group_id: int,
         rollout_id: int,
     ) -> Rollout:

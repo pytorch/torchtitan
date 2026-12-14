@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import time
 from collections.abc import Callable, Iterable
@@ -33,7 +34,7 @@ from torchtitan.rl.generator.dispatcher import RequestDispatcher
 from torchtitan.rl.generator.engine import GenerationEngine, ModelStateDictLoadMode
 from torchtitan.rl.generator.engine_loop import EngineLoop, EngineLoopThread
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
-from torchtitan.rl.generator.types import EngineRequest, SamplingConfig
+from torchtitan.rl.generator.types import EngineRequest, RequestSampling, SamplingConfig
 from torchtitan.rl.rollout.types import Completion, Prompt
 from torchtitan.rl.routing.intra_generator import IntraGeneratorRouter
 from torchtitan.rl.transport.model_state_dict import (
@@ -83,8 +84,12 @@ class Generator(Configurable):
         config: Generator-specific configuration, including its model.
         precision: The trainer's dtypes, which the generator's model mirrors.
         model_path: Path to the HF model checkpoint.
-        max_num_seqs: The engine's upper bound on concurrently scheduled sequences (it may admit
-            fewer if KV is tight).
+        avg_num_seqs_per_dp_rank: Each generator DP rank's even share of the training
+            rollouts in flight. With ``Config.max_num_seqs`` it sets the engine's upper bound
+            on concurrently scheduled sequences (``Config.resolve_max_num_seqs``); the engine
+            may admit fewer if KV is tight.
+        max_num_topk_logprobs: The engine's upper bound on a request's
+            ``RequestSampling.num_topk_logprobs``.
         output_dir: Structured-logger output directory.
         open_result_channel: Opens the asynchronous channel used to fan in
             completions from nonzero data-parallel replicas to rank 0. It must
@@ -125,8 +130,11 @@ class Generator(Configurable):
         engine's data-parallel ranks (no effect when data_parallel_degree == 1,
         where there is a single DP rank)."""
 
+        # TODO: only the controller reads this (into each request's `RequestSampling`); move
+        # it to the controller's config, with the recipes that set `generator.sampling`.
         sampling: SamplingConfig = field(default_factory=SamplingConfig)
-        """Default sampling parameters for generation."""
+        """The run's sampling parameters; the controller extends them into each request's
+        `RequestSampling`."""
 
         dist_moe_runtime: DistMoeRuntime.Config | None = None
         """Dist-MoE runtime policy, with ``inference=True``, required when the
@@ -141,6 +149,14 @@ class Generator(Configurable):
         """The engine's chunked-prefill chunk size: max tokens scheduled per engine step
         (prefill + decode, summed over the batch). ``None`` (default) leaves the
         engine's own default in place."""
+
+        max_num_seqs: int | None = None
+        """The engine's cap on concurrently scheduled sequences per generator DP rank.
+        ``None`` (default) derives it from the rollouts in flight
+        (``resolve_max_num_seqs``). Set it lower when the derived cap OOMs the generator
+        at startup: vLLM's CUDA graph memory profile allocates one KV page per sequence,
+        and pages hold 256 tokens on GPUs older than SM90 (PyTorch's FA2 paged KV requires
+        it, see ``VLLMEngine``)."""
 
         checkpointer: CheckpointManager.Config | None = None
         """Optional initial-weight loader for the engine's model.
@@ -215,13 +231,51 @@ class Generator(Configurable):
                     "cached KV cannot cross a policy update"
                 )
 
+        def resolve_max_num_seqs(self, avg_num_seqs_per_dp_rank: int) -> int:
+            """The engine's ``max_num_seqs``: ``self.max_num_seqs`` when set, else 2x
+            ``avg_num_seqs_per_dp_rank`` rounded up to a power of two. Either must lie in
+            [token budget / 64, token budget]: an override outside raises, the derived value
+            is clamped. The token budget is ``max_num_batched_tokens``, or 2048 when unset.
+
+            Checked here, not in ``__post_init__``, so a value assigned after the config is
+            built is checked too.
+
+            Example (token budget unset, ``max_num_seqs`` unset):
+                avg 192 -> 2 x 192 = 384 -> 512
+                avg 22  -> 2 x 22 = 44   -> 64
+                avg 8   -> 2 x 8 = 16    -> 32
+            """
+            max_num_batched_tokens = self.max_num_batched_tokens or 2048
+            # TODO(https://github.com/Dao-AILab/flash-attention/issues/3117): drop the lower
+            # bound once fixed. vLLM's memory profile splits a power-of-two budget evenly over
+            # max_num_seqs; FA2 writes out of bounds past 64 each.
+            min_num_seqs = max_num_batched_tokens / 64
+            if self.max_num_seqs is not None:
+                # vLLM requires max_num_seqs <= max_num_batched_tokens.
+                if not min_num_seqs <= self.max_num_seqs <= max_num_batched_tokens:
+                    raise ValueError(
+                        f"generator.max_num_seqs ({self.max_num_seqs}) must be in "
+                        f"[{math.ceil(min_num_seqs)}, {max_num_batched_tokens}], i.e. "
+                        "[max_num_batched_tokens / 64, max_num_batched_tokens] with "
+                        f"max_num_batched_tokens={max_num_batched_tokens}."
+                    )
+                return self.max_num_seqs
+            # 2x is headroom
+            max_num_seqs = 2 ** math.ceil(
+                math.log2(max(2 * avg_num_seqs_per_dp_rank, min_num_seqs))
+            )
+            # vLLM requires max_num_seqs <= max_num_batched_tokens, which defaults to 2048 for
+            # the engine torchtitan builds.
+            return min(max_num_seqs, max_num_batched_tokens)
+
     def __init__(
         self,
         config: Config,
         *,
         precision: PrecisionConfig,
         model_path: str,
-        max_num_seqs: int,
+        avg_num_seqs_per_dp_rank: int,
+        max_num_topk_logprobs: int,
         output_dir: str,
         rank: int | None = None,
         generator_name: str = "generator",
@@ -252,6 +306,9 @@ class Generator(Configurable):
         set_batch_invariance(config.debug.batch_invariant)
         self._set_determinism(config.debug)
 
+        max_num_seqs = config.resolve_max_num_seqs(avg_num_seqs_per_dp_rank)
+        logger.info("max_num_seqs=%d per generator DP rank", max_num_seqs)
+
         with sl.log_trace_span("engine_init"):
             # The engine is built and used only on the engine loop thread (see `EngineLoop`).
             self._engine_loop_thread = EngineLoopThread(name="engine-loop")
@@ -261,6 +318,7 @@ class Generator(Configurable):
                     parallelism=config.parallelism,
                     model_path=model_path,
                     max_num_seqs=max_num_seqs,
+                    max_num_topk_logprobs=max_num_topk_logprobs,
                     precision=precision,
                     gpu_memory_limit=config.gpu_memory_limit,
                     max_num_batched_tokens=config.max_num_batched_tokens,
@@ -392,7 +450,7 @@ class Generator(Configurable):
         request_id: str,
         group_id: int,
         routing_session_id: str,
-        sampling_config: SamplingConfig | None = None,
+        sampling_config: RequestSampling,
     ) -> Completion:
         """Generates one completion for one prompt.
 
@@ -412,8 +470,7 @@ class Generator(Configurable):
                 salt; `release_groups` drops it. Also sets the vLLM priority; see
                 `EngineRequest.group_id`.
             routing_session_id: Stable session key for in-mesh DP routing.
-            sampling_config: Optional per-call override for the generator's
-                default SamplingConfig.
+            sampling_config: This request's sampling, from the controller.
 
         Example:
 
@@ -422,19 +479,14 @@ class Generator(Configurable):
                 request_id="step=3/group=0/sample=0/turn=0",
                 group_id=0,
                 routing_session_id="group=0/rollout=0",
+                sampling_config=request_sampling,
             )
         """
-        sampling = (
-            sampling_config if sampling_config is not None else self.config.sampling
-        )
-        assert (
-            sampling.stop_token_ids is not None
-        ), f"{request_id}: stop_token_ids must be set from the renderer"
         return await self._engine_loop.generate(
             EngineRequest(
                 request_id=request_id,
                 prompt=prompt,
-                sampling=sampling,
+                sampling=sampling_config,
                 group_id=group_id,
                 routing_session_id=routing_session_id,
                 arrival_time=time.time(),

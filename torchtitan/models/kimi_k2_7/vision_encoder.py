@@ -33,10 +33,13 @@ from torchtitan.models.common import Linear
 from torchtitan.models.common.flops import active_parameter_flops_per_token
 from torchtitan.models.common.nn_modules import GELU, LayerNorm, RMSNorm
 from torchtitan.models.common.vision_encoder import (
-    create_block_diagonal_mask,
+    create_block_diagonal_varlen_metadata,
     get_packed_vision_grids,
     VisionTransformerBlock,
 )
+
+
+_PATCH_MERGER_SPMD_TYPE = {"dp": spmd.V, "cp": spmd.I, "tp": spmd.I}
 
 
 def _get_temporal_pos_embed(
@@ -164,6 +167,64 @@ def _compute_2d_positions(grids: list[list[int]], device: torch.device) -> torch
     return positions_TC
 
 
+@spmd.local_map(
+    in_types=(_PATCH_MERGER_SPMD_TYPE,),
+    out_types=_PATCH_MERGER_SPMD_TYPE,
+)
+def _merge_single_frame_patches(
+    hidden_TD: torch.Tensor,
+    *,
+    grids: list[list[int]],
+    merge_kernel_size: tuple[int, int],
+) -> torch.Tensor:
+    kh, kw = merge_kernel_size
+    templates: dict[tuple[int, int], torch.Tensor] = {}
+    indices: list[torch.Tensor] = []
+    offset = 0
+    for _, h, w in grids:
+        if (h, w) not in templates:
+            templates[h, w] = (
+                torch.arange(h * w, dtype=torch.long, device="cpu")
+                .view(h // kh, kh, w // kw, kw)
+                .permute(0, 2, 1, 3)
+                .reshape(-1)
+            )
+        indices.append(templates[h, w] + offset)
+        offset += h * w
+    index_T = torch.cat(indices).to(hidden_TD.device, non_blocking=True)
+    if spmd.is_type_checking():
+        # The CPU factories infer R, but the grid metadata is rank-local.
+        index_T = spmd.mutate_type(index_T, src=spmd.R, dst=_PATCH_MERGER_SPMD_TYPE)
+    return hidden_TD.index_select(0, index_T).reshape(-1, kh * kw * hidden_TD.shape[-1])
+
+
+@spmd.local_map(
+    in_types=(_PATCH_MERGER_SPMD_TYPE,),
+    out_types=_PATCH_MERGER_SPMD_TYPE,
+)
+def _merge_patches_per_item(
+    hidden_TD: torch.Tensor,
+    *,
+    grids: list[list[int]],
+    merge_kernel_size: tuple[int, int],
+) -> torch.Tensor:
+    d_model = hidden_TD.shape[-1]
+    kh, kw = merge_kernel_size
+    merged_dim = kh * kw * d_model
+
+    # Share one split backward across the rank-local items.
+    lengths = [t * h * w for t, h, w in grids]
+    chunks = hidden_TD.split(lengths, dim=0)
+    merged: list[torch.Tensor] = []
+    for seq, (t, h, w) in zip(chunks, grids, strict=True):
+        new_h, new_w = h // kh, w // kw
+        # (t, new_h, kh, new_w, kw, D) -> mean over t -> group spatial kernel.
+        seq = seq.view(t, new_h, kh, new_w, kw, d_model)
+        seq = seq.permute(0, 1, 3, 2, 4, 5).mean(dim=0)
+        merged.append(seq.reshape(new_h * new_w, merged_dim))
+    return torch.cat(merged, dim=0)
+
+
 def _tpool_patch_merger(
     hidden_TD: torch.Tensor,
     grids: list[list[int]],
@@ -187,24 +248,13 @@ def _tpool_patch_merger(
         ``(sum_i((h_i/kh)*(w_i/kw)), kh*kw*D)``. Each item's token count is
         ``(h/kh) * (w/kw)``.
     """
-    d_model = hidden_TD.shape[-1]
-    kh, kw = merge_kernel_size
-    merged_dim = kh * kw * d_model
-
-    merged: list[torch.Tensor] = []
-    offset = 0
-    for t, h, w in grids:
-        num_patches = t * h * w
-        seq = hidden_TD[offset : offset + num_patches]
-        offset += num_patches
-        new_h, new_w = h // kh, w // kw
-        # (t, new_h, kh, new_w, kw, D) -> mean over t -> group spatial kernel.
-        seq = seq.view(t, new_h, kh, new_w, kw, d_model)
-        seq = seq.permute(0, 1, 3, 2, 4, 5).mean(dim=0)
-        merged.append(seq.reshape(new_h * new_w, merged_dim))
-
-    packed_merged = torch.cat(merged, dim=0)
-    return packed_merged
+    if all(t == 1 for t, _, _ in grids):
+        return _merge_single_frame_patches(
+            hidden_TD, grids=grids, merge_kernel_size=merge_kernel_size
+        )
+    return _merge_patches_per_item(
+        hidden_TD, grids=grids, merge_kernel_size=merge_kernel_size
+    )
 
 
 class VisionProjector(Module):
@@ -355,13 +405,10 @@ class MoonViTEncoder(Module):
         learned_pos_TD, positions_TC = self.compute_position_embeddings(grids)
         x = self.patch_embed(pixel_values) + learned_pos_TD
 
-        # BlockMask creation and use in FlexInnerAttention are blackboxed from
-        # typechecking.
+        # Attention metadata creation is blackboxed from typechecking.
         with spmd.no_typecheck():
-            attention_mask = create_block_diagonal_mask(
-                segment_lengths,
-                total_tokens,
-                x.device,
+            attention_mask = create_block_diagonal_varlen_metadata(
+                segment_lengths, max_segment_length=max(t * h * w for t, h, w in grids)
             )
 
         for block in self.layers.values():

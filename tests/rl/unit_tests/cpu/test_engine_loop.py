@@ -52,7 +52,7 @@ from torchtitan.rl.generator.types import (
     EngineRequest,
     FinishedRequest,
     RequestMetricsInputs,
-    SamplingConfig,
+    RequestSampling,
 )
 from torchtitan.rl.rollout.types import Prompt
 from torchtitan.rl.routing.intra_generator import IntraGeneratorRouter
@@ -136,7 +136,7 @@ def _request(
     return EngineRequest(
         request_id=request_id,
         prompt=Prompt(token_ids=prompt_token_ids or [1, 2]),
-        sampling=SamplingConfig(stop_token_ids=[]),
+        sampling=RequestSampling(stop_token_ids=[], num_topk_logprobs=0, seed=None),
         group_id=group_id,
         routing_session_id=routing_session_id or request_id,
         arrival_time=0.0,
@@ -918,7 +918,7 @@ def test_load_runs_on_the_engine_thread(engine_thread, monkeypatch) -> None:
     asyncio.run(run())
 
 
-def test_generate_endpoint_queues_a_request_with_the_default_sampling(
+def test_generate_endpoint_queues_the_request_with_its_sampling(
     engine_thread,
 ) -> None:
     engine = _FakeEngine()
@@ -927,30 +927,23 @@ def test_generate_endpoint_queues_a_request_with_the_default_sampling(
         admitted.append(request),
         _FakeEngine.admit(engine, request),
     )
-    sampling = SamplingConfig(temperature=0.0, stop_token_ids=[9])
+    sampling = RequestSampling(
+        temperature=0.0, stop_token_ids=[9], num_topk_logprobs=0, seed=None
+    )
 
     async def run() -> None:
         # The generator's endpoints around the engine loop, without building vLLM.
         generator = object.__new__(Generator)
-        generator.config = SimpleNamespace(sampling=sampling)
         generator._engine_loop = engine_thread(engine)
         await generator.start_engine_loop()
         waiting = asyncio.create_task(generator.wait_engine_loop())
-        with pytest.raises(AssertionError, match="stop_token_ids must be set"):
-            await generator.generate(
-                Prompt(token_ids=[1, 2]),
-                request_id="r0",
-                group_id=4,
-                routing_session_id="s0",
-                sampling_config=SamplingConfig(),
-            )
-
         completion = await asyncio.wait_for(
             generator.generate(
                 Prompt(token_ids=[1, 2, 3]),
                 request_id="r1",
                 group_id=4,
                 routing_session_id="s1",
+                sampling_config=sampling,
             ),
             _TIMEOUT_S,
         )

@@ -28,7 +28,7 @@ from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.observability.metrics import compute_training_performance_metrics
 from torchtitan.rl.controller.metrics import combine_microbatch_metrics
-from torchtitan.rl.trainer.batcher import TrainingMicrobatch
+from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
 from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
     TensorShard,
@@ -82,7 +82,7 @@ class Trainer(Configurable):
         config: Trainer.Config with all model/optimizer/parallelism settings.
         precision: Parameter, compute, and gradient-reduction dtypes, from
             ``Controller.Config.precision``.
-        max_num_documents: Fixed varlen metadata capacity configured by the batcher.
+        max_num_documents: Fixed varlen metadata capacity configured by the training batch builder.
         hf_assets_path: Path to HF assets folder for checkpoint loading.
             Shared with the generator (both load from the same HF checkpoint).
     """
@@ -270,7 +270,7 @@ class Trainer(Configurable):
         """Run one optimizer step's forward/backward microbatches.
 
         Args:
-            microbatch_groups: This rank's column of the batcher's
+            microbatch_groups: This rank's column of the training batch builder's
                 `[num_groups][num_microbatches_per_group][dp_degree]` grid. Under PP, each group runs
                 as one pipeline step. `RDMAMicrobatch`es unless `rdma_min_tensor_bytes` is None. With
                 `preprocess_microbatch_groups_lazily`, they are read a few ahead of training.
@@ -298,7 +298,7 @@ class Trainer(Configurable):
         microbatches = [
             microbatch for group in microbatch_groups for microbatch in group
         ]
-        # The batcher pads every microbatch to the same token count.
+        # The training batch builder pads every microbatch to the same token count.
         self._step_num_tokens_per_dp_rank = (
             len(microbatches)
             * self.config.training.num_tokens_per_microbatch_per_dp_rank

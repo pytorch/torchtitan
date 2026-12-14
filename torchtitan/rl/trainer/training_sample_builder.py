@@ -33,8 +33,8 @@ class TrainingSample:
 
     Per-token fields are numpy arrays, like `RolloutTurn`'s:
     - not lists: a full GC walks every entry of a list, but doesn't track numpy arrays;
-    - not tensors: the turns are already numpy, so a sample is built with no conversion; the batcher
-      converts once, into the trainer's tensors.
+    - not tensors: the turns are already numpy, so a sample is built with no conversion; the
+      training batch builder converts once, into the trainer's tensors.
 
     Example:
         # Turn 0: prompt P0 -> assistant A0 -> env reply E0
@@ -71,7 +71,7 @@ class TrainingSample:
     """Where each of `images` sits in `token_ids` (see `Prompt.image_placeholders`)."""
     topk_token_ids: np.ndarray | None = None  # int32
     """[num_loss_tokens, k] generator top-k token ids, one row per True in loss_mask. None
-    unless `SamplingConfig.num_topk_logprobs` > 0."""
+    unless `RequestSampling.num_topk_logprobs` > 0."""
     topk_logprobs: np.ndarray | None = None  # float32
     """[num_loss_tokens, k] generator logprobs of `topk_token_ids`."""
 
@@ -190,7 +190,7 @@ class TrainingSampleBuilder(Configurable):
     """Build trainable samples and metrics the trainer consumes from rollout groups.
 
     Example:
-        builder = config.async_loop.batcher.training_sample_builder.build()
+        builder = config.async_loop.training_batch_builder.training_sample_builder.build()
         output: TrainingSampleGroup = builder.build_from_group(rollout_group=rollout_group)
     """
 

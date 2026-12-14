@@ -17,7 +17,6 @@ from torchtitan.distributed.local_compile import local_compile, LocalCompileConf
 from torchtitan.models.common.attention import FlexInnerAttention
 from torchtitan.models.common.attention.attention import _compiled_create_block_mask
 from torchtitan.models.common.moe.moe import _microbatch_load_balance_local_stats
-from torchtitan.models.common.vision_encoder import compiled_create_block_mask
 
 
 class CustomDeviceLocalCompileConfig(LocalCompileConfig):
@@ -222,7 +221,6 @@ def test_custom_config_controls_all_torchtitan_compile_boundaries(
 
     assert callable(FlexInnerAttention._compiled_flex_attn)
     assert callable(_compiled_create_block_mask)
-    assert callable(compiled_create_block_mask)
     expected = {"backend": "custom_device_backend"}
     assert (region.__wrapped__, {**expected, "fullgraph": True}) in compiled_calls
     assert (
@@ -230,4 +228,4 @@ def test_custom_config_controls_all_torchtitan_compile_boundaries(
         {**expected, "fullgraph": True, "recompile_limit": 16},
     ) in compiled_calls
     assert (create_block_mask, expected) in compiled_calls
-    assert sum(reference is create_block_mask for reference, _ in compiled_calls) == 2
+    assert sum(reference is create_block_mask for reference, _ in compiled_calls) == 1
