@@ -114,6 +114,11 @@ def _grouped_norm(dim, *, group_size, layout):
     )
 
 
+# Pad the fused [down | inject] rows to a multiple of 16 (125B-A6B: 320 + 4 = 324 -> 336).
+# cuBLAS runs the aligned GEMM ~5.3x faster (1.35 -> 0.25 ms fwd+bwd at T=16k, GB300).
+_GATED_RESIDUAL_PROJ_ALIGN = 16
+
+
 def _gated_residual(*, dim, num_streams, rank, enable_sp, use_combine=True):
     layout = residual_activation_placement(enable_sp=enable_sp)
     channels = dim * num_streams
@@ -126,13 +131,20 @@ def _gated_residual(*, dim, num_streams, rank, enable_sp, use_combine=True):
             sharding_config=unsharded_linear_sharding(layout),
         )
 
+    fused_rows = rank + num_streams
+    down_out_features = (
+        math.ceil(fused_rows / _GATED_RESIDUAL_PROJ_ALIGN) * _GATED_RESIDUAL_PROJ_ALIGN
+        if use_combine
+        else rank
+    )
+
     return GatedResidual.Config(
         dim=dim,
         num_streams=num_streams,
+        use_combine=use_combine,
         hc_norm=_grouped_norm(channels, group_size=dim, layout=layout),
-        input_mix_weight_down=linear(channels, rank),
+        input_mix_weight_down=linear(channels, down_out_features),
         input_mix_weight_up=linear(rank, channels),
-        block_inject_weight=linear(channels, num_streams) if use_combine else None,
         sharding_config=residual_mixer_sharding(
             enable_sp=enable_sp, use_combine=use_combine
         ),

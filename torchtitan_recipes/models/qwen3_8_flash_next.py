@@ -299,8 +299,8 @@ def qwen38_flash_next_125b_dist_moe() -> Trainer.Config:
         ),
     )
     config.training.disable_accelerator_graphs = False
-    # Triton hc_norm and one [down | inject] GEMM in every gated residual read;
-    # the QSA indexer teacher in one pass from gather_attn's log-sum-exp.
+    # Triton hc_norm in every gated residual read; the QSA indexer teacher in
+    # one pass from gather_attn's log-sum-exp.
     config.override.imports = [
         "torchtitan_recipes.overrides.flash_next_gated_residual.fused_gated_residual",
         "torchtitan_recipes.overrides.flash_next_qsa_teacher.fused_qsa_teacher",

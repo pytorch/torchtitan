@@ -48,7 +48,8 @@ from .row_sharded_embedding import (
 from .state_dict_adapter import Qwen38FlashNextStateDictAdapter
 
 # T = packed tokens, D = model dimension, S = residual streams, C = S * D.
-# E = experts, K = selected experts, R = gated residual mixing rank.
+# E = experts, K = selected experts, R = gated residual mixing rank,
+# P = aligned fused [down | inject] projection width.
 
 
 class GatedResidual(Module):
@@ -58,23 +59,34 @@ class GatedResidual(Module):
     class Config(Module.Config):
         dim: int
         num_streams: int
+        # True: forward also returns per-stream write gates. False: it returns only the read.
+        use_combine: bool
         hc_norm: GroupedOffsetRMSNorm.Config
+        # Rows: [down (R)], or with use_combine [down (R) | inject (S) | pad], so both run as one GEMM.
         input_mix_weight_down: Linear.Config
         input_mix_weight_up: Linear.Config
-        block_inject_weight: Linear.Config | None = None
+
+        def __post_init__(self) -> None:
+            mix_rank = self.input_mix_weight_up.in_features
+            required_rows = mix_rank + (self.num_streams if self.use_combine else 0)
+            if self.input_mix_weight_down.out_features < required_rows:
+                raise ValueError(
+                    "input_mix_weight_down.out_features "
+                    f"({self.input_mix_weight_down.out_features}) must be >= "
+                    f"{required_rows} (mix_rank={mix_rank}, "
+                    f"num_streams={self.num_streams}, "
+                    f"use_combine={self.use_combine})"
+                )
 
     def __init__(self, config: Config):
         super().__init__()
         self.dim = config.dim
         self.num_streams = config.num_streams
+        self.mix_rank = config.input_mix_weight_up.in_features
+        self.use_combine = config.use_combine
         self.hc_norm = config.hc_norm.build()
         self.input_mix_weight_down = config.input_mix_weight_down.build()
         self.input_mix_weight_up = config.input_mix_weight_up.build()
-        self.block_inject_weight = (
-            config.block_inject_weight.build()
-            if config.block_inject_weight is not None
-            else None
-        )
 
     @staticmethod
     @local_compile("gated_residual", batch_invariant=True)
@@ -102,19 +114,22 @@ class GatedResidual(Module):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         x_norm_TC = self.hc_norm(x_TC)
         remat.recompute_needs_tensor(x_norm_TC)
+
         # Bare ops read the projections below, so selective remat must keep
         # their outputs.
-        down_TR = self.input_mix_weight_down(x_norm_TC)
-        remat.recompute_needs_tensor(down_TR)
+        proj_TP = self.input_mix_weight_down(x_norm_TC)
+        remat.recompute_needs_tensor(proj_TP)
+        down_TR = proj_TP[..., : self.mix_rank]
         mix_TR = self.mix_activation(down_TR, self.num_streams)
         remat.recompute_needs_tensor(mix_TR)
         up_TC = self.input_mix_weight_up(mix_TR)
         remat.recompute_needs_tensor(up_TC)
+
         mixed_TD = self.read_streams(up_TC, x_norm_TC, self.num_streams)
-        if self.block_inject_weight is None:
+        if not self.use_combine:
             return mixed_TD
-        inject_TS = self.block_inject_weight(x_norm_TC)
-        remat.recompute_needs_tensor(inject_TS)
+
+        inject_TS = proj_TP[..., self.mix_rank : self.mix_rank + self.num_streams]
         write_TS = self.write_gates(inject_TS, self.num_streams)
         return mixed_TD, x_TC, write_TS
 
