@@ -39,12 +39,12 @@ _SEED_TIMEOUT_S = 1200
 def rl_generator_chaos_config() -> Controller.Config:
     """The CPU failure test's recipe with the random generator failures of the runner's seed."""
     config = rl_grpo_generator_failures_cpu()
-    fault_tolerance = config.generator_fault_tolerance
-    assert fault_tolerance is not None
+    scheduler_config = config.generator_scheduler
+    assert scheduler_config.min_healthy_generators is not None
     per_generator_world_size = compute_generator_world_size(
         config.generator.parallelism
     )
-    # A seed always gives the same failures: one on each generator the run can lose, at a random rank, point and kind.
+    # A seed always gives the same failures: one on each generator the run can lose, at a random rank, point, and kind.
     rng = random.Random(int(os.environ["TORCHTITAN_RL_CHAOS_SEED"]))
     failures = tuple(
         GeneratorFailure(
@@ -56,7 +56,7 @@ def rl_generator_chaos_config() -> Controller.Config:
         )
         for generator_name in rng.sample(
             generator_role_names(config.num_generators),
-            config.num_generators - fault_tolerance.min_healthy_generators,
+            config.num_generators - scheduler_config.min_healthy_generators,
         )
     )
     logger.info(f"Random generator failures: {failures}")

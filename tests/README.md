@@ -19,7 +19,7 @@ This directory contains tests for the torchtitan project, including unit tests a
 - `rl/integration_tests/`: RL end-to-end runs on CPU that inject generator
   failures, with a fake generation engine and trainer, run every 12h.
   `scripts/rl/generator_chaos.py` reruns their recipe with random failures
-  for each seed
+  for each seed.
 - `integration_tests/`: End-to-end tests, one module per suite. Each module
   holds the suite's run configurations next to the test definitions that name
   them, so adding a test edits one file.
