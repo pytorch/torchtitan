@@ -300,11 +300,19 @@ duplicate dispatch, communication, or arena mutation.
 
 The common routed-expert API can own an `output_postprocess` module that runs
 after W2 and before score-weighted top-k combine. TorchTitan keeps that module's
-parameter, optimizer, checkpoint, and FSDP ownership. At each forward the
-Dist-MoE adapter converts its current parameter to the annex's typed
-`RMSNormPostprocess` execution descriptor. Unsupported postprocessors fail
-during configuration instead of running after combine or falling back to an
-unfused callback.
+parameter, optimizer, checkpoint, and FSDP ownership. The Dist-MoE adapter
+passes the module itself to the annex as its eager callback, so it runs through
+`Module.__call__` with its hooks and ordinary autograd:
+
+```text
+stock MoE:  w2 -> output_postprocess(routes) -> score weighting -> top-k sum
+Dist-MoE:   annex(w2 -> output_postprocess(routes) -> score weighting -> top-k sum)
+```
+
+The module must preserve shape, device, and contiguity. The annex replays it in
+backward, so it must be deterministic and return the same dtype both times.
+Padded routes (expert `-1`) reach it as zero rows, so its output and gradients
+must be finite at zero input; an RMSNorm needs `eps > 0`.
 
 The postprocess runs on the token owner, so its gradient is partial over the
 dense token axes. `DistMoeTransform` declares its parameter replicated over DP,

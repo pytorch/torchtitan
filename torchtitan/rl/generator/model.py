@@ -102,6 +102,9 @@ def build_inference_model(
         ep=training_parallelism.expert_parallel_degree,
         world_size=dist.get_world_size(),
         enable_sequence_parallel=training_parallelism.enable_sequence_parallel,
+        # Decoder._apply_fsdp shards with the context's config, so it must carry
+        # the generator's options, e.g. reshard_after_forward="never".
+        storage_sharding=training_parallelism.storage_sharding,
     )
 
     # Build model on meta device to avoid allocating full model on every GPU.

@@ -177,7 +177,10 @@ keep advancing the request's own slot.
 
 A request with a cached prompt reuses the state at the prompt's last 64-token
 boundary, and a session's next turn resumes from the previous turn's last
-snapshot, at most 63 tokens before its end.
+snapshot, at most 63 tokens before its end. With FA4 on SM100/SM103 outside
+batch-invariant mode, the KV cache uses 128-token pages (so FA4 decodes on its
+SwapAB kernel) and SGLang needs the snapshot interval to be a page multiple:
+there, every 64 above is 128.
 
 In batch-invariant mode, a KDA state is the state after the last complete
 64-token chunk plus Attention Gym's replay state of the unfinished chunk, as in
@@ -327,8 +330,8 @@ SGLangEngine.Config(
   clears GPU and host memory, not the Store, so unsalted requests would read KV
   of earlier weights. SGLang never deletes Store keys; Mooncake evicts them when
   the Store is full.
-- With 1-token pages (see `_build_server_args`), the Store holds one object per
-  token, K and V, and TP rank.
+- The Store holds one object per KV page (see `kv_page_size`: 128 tokens with FA4
+  on SM100/SM103, 16 in batch-invariant mode, otherwise 1), K and V, and TP rank.
 
 Checked on H100, TP 2:
 

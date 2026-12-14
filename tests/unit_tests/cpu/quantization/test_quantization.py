@@ -469,6 +469,7 @@ def test_qwen3_recipes_resolve(monkeypatch, recipe):
             "rope",
             "fp32_to_bf16_split",
             "score_scale",
+            "residual_sum_and_norm",
         ]
 
 

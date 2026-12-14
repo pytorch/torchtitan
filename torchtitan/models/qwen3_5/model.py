@@ -52,6 +52,7 @@ from torchtitan.models.common.multimodal import (
     replicate_to_residual,
     scatter_vision_embeds,
 )
+from torchtitan.models.common.norm import residual_sum_and_norm
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
 
 from .rope import MRoPE
@@ -206,6 +207,8 @@ class Qwen35Attention(Attention):
         return (out_THV * torch.sigmoid(gate_THV)).reshape(out_THV.shape[0], -1)
 
     # TODO: consider moving this to rope directly.
+    # TODO: enable combo_kernels once Inductor checks its 51.2M-element limit at
+    # runtime instead of the compile-time size hint (dynamic T regresses prefill).
     @local_compile("partial_rope", batch_invariant=True)
     def _partial_rope(
         self,
@@ -267,9 +270,7 @@ class Qwen35TransformerBlock(TransformerBlock):
             h_TD = self.attention(h_TD, attention_metadata)
         # The residual add reads the attention output with bare ops.
         remat.recompute_needs_tensor(h_TD)
-        x_TD = x_TD + h_TD
-
-        h_TD = self.ffn_norm(x_TD)
+        x_TD, h_TD = residual_sum_and_norm(x_TD, h_TD, self.ffn_norm)
         if isinstance(self.feed_forward, MoE):
             h_TD = self.feed_forward(
                 h_TD,
@@ -328,6 +329,7 @@ class Qwen35Model(Decoder):
                     "attn_output_gate",
                     "gdn_gate",
                     "score_scale",
+                    "residual_sum_and_norm",
                 ]
             )
         )
