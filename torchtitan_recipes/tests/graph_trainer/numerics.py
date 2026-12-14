@@ -193,6 +193,44 @@ def llama3_graph_flex_shard_eager_reference_numerics():
     return _flex_shard(config)
 
 
+def llama3_eager_fsdp_gradient_accumulation_numerics():
+    config = _fsdp_only(llama3_eager_hsdp_gradient_accumulation_numerics(), dp_shard=4)
+    config.training.num_tokens_per_train_step = 98304
+    config.loss.num_chunks = 1
+    return config
+
+
+def llama3_graph_flex_shard_gradient_accumulation_numerics():
+    config = _flex_shard(
+        _fsdp_only(llama3_graph_hsdp_gradient_accumulation_numerics(), dp_shard=4)
+    )
+    config.training.num_tokens_per_train_step = 98304
+    # FlexShard traces one reduction per loss chunk; GA needs one head boundary.
+    config.loss.num_chunks = 1
+    return config
+
+
+def llama3_graph_flex_shard_gradient_accumulation_every_microbatch_numerics():
+    config = llama3_graph_flex_shard_gradient_accumulation_numerics()
+    accumulation = config.compile.spmd_gradient_accumulation
+    accumulation.fsdp_param_unshard_mode = "every_microbatch"
+    accumulation.fsdp_grad_reduce_mode = "every_microbatch"
+    return config
+
+
+def llama3_eager_fsdp_pp_numerics():
+    config = _fsdp_only(llama3_eager_hsdp_pp_numerics(), dp_shard=2)
+    config.loss.num_chunks = 1
+    return config
+
+
+def llama3_graph_flex_shard_pp_numerics():
+    config = _flex_shard(_fsdp_only(llama3_graph_hsdp_pp_numerics(), dp_shard=2))
+    # Keep the head reduction extractable, as in the GA comparison above.
+    config.loss.num_chunks = 1
+    return config
+
+
 def deepseek_v3_eager_numerics():
     config = deepseek_v3_debugmodel(
         seq_len=2048,

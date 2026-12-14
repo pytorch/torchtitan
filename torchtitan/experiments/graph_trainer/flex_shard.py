@@ -42,9 +42,11 @@ from torchtitan.experiments.graph_trainer.flex_shard_passes import (
     deduplicate_flex_shard_unshard_pass,
     flex_shard_fsdp_scheduling,
     flex_shard_save_nodes,
+    get_flex_shard_graph_regions,
     mark_flex_shard_unshard_recompute_regions_pass,
 )
 from torchtitan.experiments.graph_trainer.fsdp_strategy import FsdpGraphStrategy
+from torchtitan.experiments.graph_trainer.graph_pp.utils import graph_outputs
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.decoder import Decoder
@@ -139,7 +141,7 @@ _MEMORY_POLICIES = frozenset({"none", "default", "full", "eager", "min_cut"})
 class GraphTrainerFlexShardConfig(FlexShardConfig):
     """FlexShard sharding, initialization and clipping for traced training graphs.
 
-    It uses GraphTrainer's manual scheduling buckets and supports EP.
+    It uses GraphTrainer's manual scheduling buckets and supports EP and PP.
     Initialization and clipping are inherited from ``FlexShardConfig``.
     """
 
@@ -162,10 +164,17 @@ class GraphTrainerFlexShardConfig(FlexShardConfig):
                 ),
                 ("tensor_parallel_degree", parallelism.tensor_parallel_degree),
                 ("context_parallel_degree", parallelism.context_parallel_degree),
-                ("pipeline_parallel_degree", parallelism.pipeline_parallel_degree),
             )
             if degree != 1
         ]
+        if (
+            parallelism.pipeline_parallel_degree > 1
+            and parallelism.pipeline_parallel_schedule.lower() != "interleaved1f1b"
+        ):
+            unsupported.append(
+                "parallelism.pipeline_parallel_schedule="
+                f"{parallelism.pipeline_parallel_schedule!r}"
+            )
         if self.symm_mem_scope is not None:
             unsupported.append(
                 f"parallelism.storage_sharding.symm_mem_scope={self.symm_mem_scope!r}"
@@ -344,6 +353,26 @@ class FlexShardStrategy(FsdpGraphStrategy):
     def scheduling_pass(self, *, module_bucket_plans, state_fqns):
         return functools.partial(flex_shard_fsdp_scheduling)
 
+    def graph_regions(
+        self,
+        gm,
+        *,
+        param_input_names=None,
+        num_param_grads=0,
+        param_grad_output_start=0,
+        include_reduce_grad_inputs=True,
+    ):
+        return get_flex_shard_graph_regions(
+            gm,
+            param_input_names=param_input_names,
+            param_grad_outputs=tuple(
+                graph_outputs(gm.graph)[
+                    param_grad_output_start : param_grad_output_start + num_param_grads
+                ]
+            ),
+            include_reduce_grad_inputs=include_reduce_grad_inputs,
+        )
+
     def prepare_memory_policy(self, gm, *, policy_fn, parallelism, save_unshards):
         reshard_after_forward = get_fsdp_reshard_after_forward_policy(
             parallelism.storage_sharding.reshard_after_forward,
@@ -387,6 +416,19 @@ class FlexShardStrategy(FsdpGraphStrategy):
             if getattr(compile_config, name):
                 unsupported.append(f"compile.{name}")
         GraphTrainerFlexShardConfig._raise_if_unsupported(unsupported)
+
+    def post_metadata_inference_cleanup(self, model_parts):
+        def cleanup() -> None:
+            for model_part in model_parts:
+                # Eager PP metadata inference leaves FlexShard buckets gathered
+                # and iteration state populated. Reset every bucket before joint
+                # tracing sees full parameters as local shards. SimpleFSDP keeps
+                # parameters sharded and has no such eager bucket state.
+                model_part.reset_iter_state()
+                for parameter in model_part.parameters():
+                    parameter.grad = None
+
+        return cleanup
 
 
 FLEX_SHARD_STRATEGY = FlexShardStrategy()

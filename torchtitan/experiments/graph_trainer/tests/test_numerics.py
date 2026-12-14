@@ -289,6 +289,33 @@ def _run_hsdp_llama3_pp_loss_compare() -> bool:
         )
 
 
+def _run_flex_shard_llama3_loss_compare(
+    *,
+    baseline_config: str,
+    test_config: str,
+    ngpus: int,
+    bitwise: bool,
+    use_seed_checkpoint: bool = False,
+) -> bool:
+    """Compare an eager baseline with GraphTrainer's FlexShard backend.
+
+    GA sums stacked microbatch losses in GraphRuntime and adds them sequentially
+    in eager. Non-power-of-two microbatch counts can round differently in FP32.
+    The FSDP2 dense comparison also verifies model-only seed checkpoint loading.
+    """
+    run = run_loss_compare if bitwise else run_loss_compare_close
+    return run(
+        baseline_module=NUMERICS_CONFIG_MODULE,
+        baseline_config=baseline_config,
+        test_module=NUMERICS_CONFIG_MODULE,
+        test_config=test_config,
+        baseline_ngpus=ngpus,
+        test_ngpus=ngpus,
+        metrics=("loss", "grad_norm"),
+        use_seed_checkpoint=use_seed_checkpoint,
+    )
+
+
 def _run_deepseek_v3_loss_compare(
     *,
     baseline_config: str = "deepseek_v3_eager_numerics",
@@ -482,32 +509,61 @@ class TestGraphTrainerNumerics(unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec("flex_shard"), "needs flex_shard")
     def test_dense_llama3_flex_shard_vs_eager(self):
         self.assertTrue(
-            run_loss_compare(
-                baseline_module=NUMERICS_CONFIG_MODULE,
+            _run_flex_shard_llama3_loss_compare(
                 baseline_config="llama3_eager_flex_shard_numerics",
-                test_module=NUMERICS_CONFIG_MODULE,
                 test_config="llama3_graph_flex_shard_eager_reference_numerics",
-                baseline_ngpus=4,
-                test_ngpus=4,
-                metrics=("loss", "grad_norm"),
-                use_seed_checkpoint=False,
+                ngpus=4,
+                bitwise=True,
             )
         )
 
     @unittest.skipUnless(importlib.util.find_spec("flex_shard"), "needs flex_shard")
     def test_dense_llama3_flex_shard_vs_fsdp2(self):
         self.assertTrue(
-            run_loss_compare(
-                baseline_module=NUMERICS_CONFIG_MODULE,
+            _run_flex_shard_llama3_loss_compare(
                 baseline_config="llama3_eager_fsdp_numerics",
-                test_module=NUMERICS_CONFIG_MODULE,
                 test_config="llama3_graph_flex_shard_numerics",
-                baseline_ngpus=4,
-                test_ngpus=4,
-                metrics=("loss", "grad_norm"),
+                ngpus=4,
+                bitwise=True,
                 use_seed_checkpoint=True,
             )
         )
+
+    @unittest.skipUnless(importlib.util.find_spec("flex_shard"), "needs flex_shard")
+    def test_dense_llama3_flex_shard_gradient_accumulation_vs_eager(self):
+        self.assertTrue(
+            _run_flex_shard_llama3_loss_compare(
+                baseline_config="llama3_eager_fsdp_gradient_accumulation_numerics",
+                test_config="llama3_graph_flex_shard_gradient_accumulation_numerics",
+                ngpus=4,
+                bitwise=False,
+            )
+        )
+
+    @unittest.skipUnless(importlib.util.find_spec("flex_shard"), "needs flex_shard")
+    def test_dense_llama3_flex_shard_every_microbatch_vs_eager(self):
+        self.assertTrue(
+            _run_flex_shard_llama3_loss_compare(
+                baseline_config="llama3_eager_fsdp_gradient_accumulation_numerics",
+                test_config=(
+                    "llama3_graph_flex_shard_gradient_accumulation_every_microbatch_numerics"
+                ),
+                ngpus=4,
+                bitwise=False,
+            )
+        )
+
+    @unittest.skipUnless(importlib.util.find_spec("flex_shard"), "needs flex_shard")
+    def test_dense_llama3_flex_shard_graph_pp_vs_eager(self):
+        with _log_rank(2):
+            self.assertTrue(
+                _run_flex_shard_llama3_loss_compare(
+                    baseline_config="llama3_eager_fsdp_pp_numerics",
+                    test_config="llama3_graph_flex_shard_pp_numerics",
+                    ngpus=4,
+                    bitwise=True,
+                )
+            )
 
     @unittest.skip(
         "Disabled: flaky single-rank crash in DSv3 MoE EP all-to-all. Losses "
