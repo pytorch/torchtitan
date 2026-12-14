@@ -206,7 +206,7 @@ class TestDistMuon(DTensorTestBase):
                 ),
             }
             if moment_cpu_offload:
-                # Four parameters reuse both slots within the same step.
+                # Three offloaded shards reuse a slot, with one shard kept on CUDA.
                 for name, parameter in tuple(parameters.items()):
                     parameters[name + "_mirror"] = nn.Parameter(
                         parameter.detach().clone()
@@ -231,7 +231,9 @@ class TestDistMuon(DTensorTestBase):
                 momentum=0.8,
                 nesterov=True,
                 ns_steps=ns_steps,
-                moment_cpu_offload_fqns=tuple(parameters)
+                moment_cpu_offload_fqns=tuple(
+                    name for name in parameters if name != local_blocks_fqn
+                )
                 if moment_cpu_offload
                 else None,
             )
@@ -318,17 +320,25 @@ class TestDistMuon(DTensorTestBase):
             current_optimizer.step()
             reference_optimizer.step()
             if moment_cpu_offload:
+                torch.cuda.current_stream(device).synchronize()
                 for original, mirror in zip(originals, mirrors, strict=True):
                     torch.testing.assert_close(mirror, original, rtol=0, atol=0)
                     torch.testing.assert_close(
-                        current_optimizer.state[mirror]["momentum_buffer"],
-                        current_optimizer.state[original]["momentum_buffer"],
+                        current_optimizer.state[mirror]["momentum_buffer"]
+                        .to_local()
+                        .cpu(),
+                        current_optimizer.state[original]["momentum_buffer"]
+                        .to_local()
+                        .cpu(),
                         rtol=0,
                         atol=0,
                     )
-                for state in current_optimizer.state.values():
+                for param in (*originals, *mirrors):
                     self.assertEqual(
-                        state["momentum_buffer"].to_local().device.type, "cpu"
+                        current_optimizer.state[param]["momentum_buffer"]
+                        .to_local()
+                        .device.type,
+                        self.device_type if param is current_local_blocks else "cpu",
                     )
 
             rank = mesh.get_local_rank("dp_shard")

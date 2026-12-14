@@ -1,24 +1,28 @@
 ## CPU-Offloaded Optimizer Moments
 
-Adam, AdamW and DistMuon share `moment_cpu_offload_fraction` in [0, 1],
-defaulting to `0.0` (disabled); `1.0` offloads all local moments. Selection
-follows optimizer order by local moment bytes, rounded up to whole parameters.
-
 ### DistMuon
 
-Set `DistMuon.Config(..., moment_cpu_offload_fraction=0.5)` to offload
-approximately half the local momentum bytes to pinned CPU memory. TorchTitan
-selects the parameters and passes their names to FlexShard. The fraction targets
-memory savings. Parameters, gradients and computation remain on the accelerator.
-Two device buffers overlap momentum transfers with computation.
+Set `DistMuon.Config(..., moment_cpu_offload_fqns="all")` to keep every Muon
+parameter's momentum in pinned CPU memory. For partial offload, pass a tuple
+of exact parameter names, such as `("layers.0.attention.wo.weight",)`.
+`None` (the default) keeps all momentum on the accelerator.
+Parameters, gradients and computation remain on the accelerator.
 
 Requires contiguous accelerator shards and eager optimizer execution;
 FSDP parameter CPU offload is incompatible. The CUDA allocator check and NUMA
 guidance below also apply.
 
-Device staging was chosen because direct host-memory access took about twice
-as long for the Muon optimizer on the tested H800 and Ascend 910B3 workloads.
-See the
+With zero-copy, Muon's momentum kernels read and write host memory during
+execution. DistMuon prefetches momentum so these kernels access device memory
+and transfers can overlap Newton-Schulz work in another bucket. The overlap
+depends on the selected FQNs and matrix shapes. This costs two temporary
+device buffers, each as large as the largest selected local momentum shard.
+
+On the tested H800 and Ascend 910B3 workloads, zero-copy took about twice as
+long as staging for the Muon step with PyTorch kernels (1.58× on H800 with
+Triton kernels). Adam and AdamW use a fused pointwise update with no separate
+Newton-Schulz phase to overlap transfers. Zero-copy lets that update access
+both moments in place without staging buffers. See the
 [FlexShard pipeline](../../distributed/flex_shard/README.md#momentum-cpu-offload).
 
 ### Adam and AdamW
