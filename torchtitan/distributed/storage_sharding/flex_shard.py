@@ -10,8 +10,11 @@ FSDP2's ``fully_shard``.
 With ``parallelism.storage_sharding=FlexShardConfig()``, ``apply_to_decoder``
 gives FlexShard one ``fsdp2_compatible`` bucket for each unit FSDP2 would pass to
 ``fully_shard``, with the same placements, mixed precision and reshard policy.
-The buckets' collectives then match FSDP2's byte for byte, so training from the
-same parameters is bitwise identical.
+For unquantized units, the buckets' collectives match FSDP2's byte for byte, so
+training from the same parameters is bitwise identical. Units containing
+``MXFP8Linear`` weights partition those weights into 128-row-aligned block chunks
+and all-gather them in 32x32 MXFP8 (using ``MixedBucketPlacement`` when a unit
+mixes dense and MXFP8 parameters in one collective).
 
 With expert parallelism, ``fully_shard`` gives an MoE block one group per mesh,
 and the block gets one bucket per group: the parameters whose SPMD type has the
@@ -52,7 +55,7 @@ from torchtitan.distributed.storage_sharding.protocol import StorageShardingConf
 
 if TYPE_CHECKING:
     # pyrefly: ignore [missing-import]
-    from flex_shard import BucketSpec
+    from flex_shard import BucketSpec, Placement
     from spmd_types import SpmdType
     from torch.distributed.fsdp import DataParallelMeshDims
 
@@ -89,7 +92,13 @@ class FlexShardConfig(StorageShardingConfig):
         )
         from torchtitan.models.base.module import Module
         from torchtitan.models.common.decoder import Decoder
-        from torchtitan.quantization.utils import has_quantization
+        from torchtitan.quantization.mxfp8 import MXFP8Linear
+        from torchtitan.quantization.utils import (
+            has_mxfp8_grouped_linear,
+            has_mxfp8_linear,
+            has_nvfp4_quantization,
+            missing_mxfp8_cutedsl_packages,
+        )
 
         # TODO: Remove each rejection once FlexShard supports the feature.
         unsupported = [
@@ -157,10 +166,19 @@ class FlexShardConfig(StorageShardingConfig):
             unsupported.append(
                 "modules initialized by reset_parameters() (set param_init)"
             )
-        # FlexShard stores parameters as plain tensors, which would drop the
-        # quantized all-gather that MXFP8 and NVFP4 weights implement for FSDP2.
-        if has_quantization(model_config):
-            unsupported.append("MXFP8 and NVFP4 weights")
+        mxfp8_linear_enabled = has_mxfp8_linear(model_config)
+        if has_nvfp4_quantization(model_config):
+            unsupported.append("NVFP4 weights")
+        if has_mxfp8_grouped_linear(model_config):
+            unsupported.append("MXFP8 grouped linear weights")
+        if mxfp8_linear_enabled:
+            assert MXFP8Linear is not None
+            if (
+                isinstance(model_config, Decoder.Config)
+                and model_config.enable_weight_tying
+                and isinstance(model_config.lm_head, MXFP8Linear.Config)
+            ):
+                unsupported.append("MXFP8 lm_head with enable_weight_tying=True")
 
         if not training.disable_accelerator_graphs and accelerator_graphs_supported():
             unsupported.append(
@@ -178,6 +196,13 @@ class FlexShardConfig(StorageShardingConfig):
                 ".github/workflows/unit_test_gpu.yaml installs the commit torchtitan "
                 "is tested with."
             )
+        if mxfp8_linear_enabled:
+            missing_cutedsl = missing_mxfp8_cutedsl_packages()
+            if missing_cutedsl:
+                raise ImportError(
+                    "MXFP8Linear with parallelism.storage_sharding=FlexShardConfig() "
+                    f"needs {', '.join(missing_cutedsl)}."
+                )
 
     def validate_trainer(
         self,
@@ -248,10 +273,13 @@ class FlexShardConfig(StorageShardingConfig):
         Each bucket names the unit's modules, with its placements and reshard
         setting, and a root bucket takes the parameters left over, as
         ``fully_shard(model)`` does. Gradients are summed over ``dp_mesh`` without
-        division, as ``disable_fsdp_gradient_division`` makes FSDP2 do. The buckets'
-        collectives then match FSDP2's byte for byte. Each sharded parameter's
-        ``param_init`` function is wrapped with flex_shard's ``init_from_full``, so
-        the shards start as one device's initialization.
+        division, as ``disable_fsdp_gradient_division`` makes FSDP2 do. Unquantized
+        buckets match FSDP2's collectives byte for byte; buckets holding
+        ``MXFP8Linear`` weights use ``Mxfp8BucketedBlockShard`` (inside
+        ``MixedBucketPlacement`` when paired with dense parameters) so each rank
+        quantizes 128-row-aligned chunks to 32x32 MXFP8 before all-gather. Each
+        sharded parameter's ``param_init`` function is wrapped with flex_shard's
+        ``init_from_full``, so the shards start as one device's initialization.
 
         With expert parallelism, ``edp_mesh`` is the sparse mesh, with the
         ``edp_shard`` and ``ep`` axes. ``fully_shard`` splits an MoE block into one
@@ -277,6 +305,11 @@ class FlexShardConfig(StorageShardingConfig):
         dense_mesh, expert_mesh = self._resolve_meshes(
             dp_mesh=dp_mesh, edp_mesh=edp_mesh
         )
+        mxfp8_weights = self._unwrap_mxfp8_weights(model)
+        mp_policy = MixedPrecisionPolicy(
+            param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
+            reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
+        )
         embedding, norm_and_lm_head, blocks = decoder_storage_sharding_units(
             model,
             dp_mesh=dp_mesh,
@@ -296,10 +329,6 @@ class FlexShardConfig(StorageShardingConfig):
             self._declare_expert_parallelism(
                 model, expert_param_layouts, edp_mesh=edp_mesh
             )
-        mp_policy = MixedPrecisionPolicy(
-            param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
-            reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
-        )
         # Shard dims other than 0, which FSDP2 gets from shard_placement_fn.
         shard_dims = {
             param: placement.dim
@@ -307,56 +336,107 @@ class FlexShardConfig(StorageShardingConfig):
             for param, placement in unit.placements.items()
         }
 
-        def placement_fn(named_params, mesh):
+        def placement_fn(
+            named_params: list[tuple[str, torch.nn.Parameter]],
+            mesh: DeviceMesh,
+        ) -> "dict[str, tuple[Placement, ...]]":
             del mesh
             return {
                 fqn: (custom_placements.Shard(shard_dims.get(param, 0)),)
                 for fqn, param in named_params
             }
 
+        def mxfp8_placement_fn(
+            named_params: list[tuple[str, torch.nn.Parameter]],
+            mesh: DeviceMesh,
+        ) -> "dict[str, tuple[Placement, ...]]":
+            from torchtitan.quantization.mxfp8 import MXFP8Linear
+
+            assert MXFP8Linear is not None
+            world_size = mesh.size()
+            mxfp8_placement = custom_placements.Mxfp8BucketedBlockShard(
+                world_size=world_size,
+                weight_factory=MXFP8Linear.make_unsharded_weight,
+                scaling_mode=MXFP8Linear.SCALING_MODE,
+            )
+            if all(param in mxfp8_weights for _, param in named_params):
+                return {fqn: (mxfp8_placement,) for fqn, _ in named_params}
+            mixed = custom_placements.MixedBucketPlacement({})
+            mxfp8_member = mixed.blockwise_quant_bucketed_block_shard(mxfp8_placement)
+            placements: dict[str, tuple[Placement, ...]] = {}
+            for fqn, param in named_params:
+                if param in mxfp8_weights:
+                    placements[fqn] = (mxfp8_member,)
+                    continue
+                dim = shard_dims.get(param, 0)
+                if dim == 0:
+                    placements[fqn] = (mixed.shard0,)
+                else:
+                    placements[fqn] = (
+                        self._mixed_non_dim0_shard(mixed, param.shape, dim, world_size),
+                    )
+            return placements
+
         def bucket(
             patterns: list[str],
             reshard_after_forward: bool,
             mesh: DeviceMesh = dense_mesh,
+            *,
+            has_mxfp8: bool = False,
         ) -> BucketSpec:
             return BucketSpec(
                 patterns,
-                placement_fn=placement_fn,
+                placement_fn=mxfp8_placement_fn if has_mxfp8 else placement_fn,
                 mesh=mesh,
                 mp_policy=mp_policy,
                 gradient_divide_factor=1.0,
                 reshard_after_forward=reshard_after_forward,
-                fsdp2_compatible=True,
+                fsdp2_compatible=not has_mxfp8,
             )
 
         module_fqns = {module: fqn for fqn, module in model.named_modules()}
         param_fqns = {param: fqn for fqn, param in model.named_parameters()}
         unit_buckets: list[list[BucketSpec]] = []
         for unit in units:
+            unit_params = [
+                param for module in unit.modules for param in module.parameters()
+            ]
             if expert_mesh is None or unit.routed_experts is None:
                 patterns = [module_fqns[module] for module in unit.modules]
-                unit_buckets.append([bucket(patterns, unit.reshard_after_forward)])
+                unit_buckets.append(
+                    [
+                        bucket(
+                            patterns,
+                            unit.reshard_after_forward,
+                            has_mxfp8=any(p in mxfp8_weights for p in unit_params),
+                        )
+                    ]
+                )
                 continue
             # Each bucket hooks the deepest common module of the parameters it
             # names: the routed experts for the expert bucket, and the block for
             # the other.
-            unit_params = [
-                param for module in unit.modules for param in module.parameters()
+            expert_params = [
+                param for param in unit_params if param in expert_param_layouts
             ]
-            expert_fqns = [
-                param_fqns[param]
-                for param in unit_params
-                if param in expert_param_layouts
+            dense_params = [
+                param for param in unit_params if param not in expert_param_layouts
             ]
-            dense_fqns = [
-                param_fqns[param]
-                for param in unit_params
-                if param not in expert_param_layouts
-            ]
+            expert_fqns = [param_fqns[param] for param in expert_params]
+            dense_fqns = [param_fqns[param] for param in dense_params]
             unit_buckets.append(
                 [
-                    bucket(dense_fqns, unit.reshard_after_forward),
-                    bucket(expert_fqns, unit.reshard_after_forward, expert_mesh),
+                    bucket(
+                        dense_fqns,
+                        unit.reshard_after_forward,
+                        has_mxfp8=any(p in mxfp8_weights for p in dense_params),
+                    ),
+                    bucket(
+                        expert_fqns,
+                        unit.reshard_after_forward,
+                        expert_mesh,
+                        has_mxfp8=any(p in mxfp8_weights for p in expert_params),
+                    ),
                 ]
             )
         buckets = [spec for specs in unit_buckets for spec in specs]
@@ -368,13 +448,20 @@ class FlexShardConfig(StorageShardingConfig):
             for module in unit.modules
             for param in module.parameters()
         }
-        root_fqns = [
-            fqn
+        root_params = [
+            (fqn, param)
             for fqn, param in model.named_parameters()
             if param not in params_in_units
         ]
+        root_fqns = [fqn for fqn, _ in root_params]
         if root_fqns:
-            buckets.append(bucket(root_fqns, reshard_after_forward=False))
+            buckets.append(
+                bucket(
+                    root_fqns,
+                    reshard_after_forward=False,
+                    has_mxfp8=any(p in mxfp8_weights for _, p in root_params),
+                )
+            )
 
         flex_shard_module = flex_shard(model, buckets=buckets)
         self._wrap_param_inits(model)
@@ -453,6 +540,38 @@ class FlexShardConfig(StorageShardingConfig):
                 "parallelism.storage_sharding=FlexShardConfig() does not support "
                 f"{', '.join(unsupported)} yet."
             )
+
+    @staticmethod
+    def _unwrap_mxfp8_weights(model: torch.nn.Module) -> set[torch.Tensor]:
+        """Replace FSDP2 MXFP8 sharded wrappers with plain parameters before
+        ``flex_shard()`` and return the ``MXFP8Linear`` weight parameters."""
+        from torchtitan.quantization.mxfp8 import MXFP8Linear
+
+        if MXFP8Linear is None:
+            return set()
+        return {
+            module.unwrap_fsdp_weight_()
+            for module in model.modules()
+            if isinstance(module, MXFP8Linear)
+        }
+
+    @staticmethod
+    def _mixed_non_dim0_shard(
+        mixed: Any,
+        shape: torch.Size,
+        dim: int,
+        world_size: int,
+    ) -> "Placement":
+        """Shard a dense mixed-bucket parameter along ``dim`` as ``Shard(dim)``."""
+        dim_size = shape[dim]
+        if dim_size % world_size == 0:
+            return mixed.block_shard(blocks_per_rank=(1,) * world_size, dim=dim)
+        chunk_size = math.ceil(dim_size / world_size)
+        blocks_per_rank = tuple(
+            max(0, min(dim_size, (rank + 1) * chunk_size) - rank * chunk_size)
+            for rank in range(world_size)
+        )
+        return mixed.block_shard(blocks_per_rank=blocks_per_rank, dim=dim)
 
     @staticmethod
     def _resolve_meshes(
@@ -626,10 +745,18 @@ class FlexShardConfig(StorageShardingConfig):
         grads = [p.grad for p in params if p.grad is not None]
         replicated = [get_outer_layout(p) is None for p in params if p.grad is not None]
         # From flex_shard's examples/deepseek_v3/train.py.
-        if foreach is False:
-            norm_list = [torch.linalg.vector_norm(g, norm_type) for g in grads]
-        else:
-            norm_list = list(torch._foreach_norm(grads, norm_type))
+        nonempty_indices = [i for i, g in enumerate(grads) if g.numel() > 0]
+        norm_list = [g.new_zeros(()) for g in grads]
+        if nonempty_indices:
+            nonempty_grads = [grads[i] for i in nonempty_indices]
+            if foreach is False:
+                nonempty_norms = [
+                    torch.linalg.vector_norm(g, norm_type) for g in nonempty_grads
+                ]
+            else:
+                nonempty_norms = list(torch._foreach_norm(nonempty_grads, norm_type))
+            for idx, norm in zip(nonempty_indices, nonempty_norms, strict=True):
+                norm_list[idx] = norm
         copies = mesh.size() // bucket_mesh.size()
         # The infinity norm takes a max, which copies don't change.
         if copies > 1 and not math.isinf(norm_type):

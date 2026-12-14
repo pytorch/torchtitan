@@ -1072,3 +1072,94 @@ def test_deepseek_nvfp4_recipes_preserve_quantization_and_routing(
             assert routed.token_dispatcher.non_blocking_capacity_factor == (
                 0.1875 if recipe == "deepseek_v3_16b_nvfp4_ffn_mxfp8_attn" else 0.03125
             )
+
+
+@pytest.mark.skipif(MXFP8Linear is None, reason="MXFP8Linear requires torchao")
+def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from torchtitan.config.validation import validate_model_training_config
+    from torchtitan.distributed.storage_sharding import FlexShardConfig
+    from torchtitan.models.common.param_init import skip_param_init
+    from torchtitan_recipes.tests.models.deepseek_v3 import deepseek_v3_debugmodel
+    from torchtitan_recipes.tests.models.llama3 import (
+        llama3_debugmodel_mxfp8,
+        llama3_debugmodel_nvfp4,
+    )
+
+    monkeypatch.setattr(quantization_transform, "has_cuda_capability", lambda *_: True)
+    monkeypatch.setattr(
+        "torchtitan.distributed.storage_sharding.flex_shard.find_spec",
+        lambda *_: object(),
+    )
+
+    def validate(config) -> None:
+        config.parallelism.storage_sharding = FlexShardConfig()
+        config.training.disable_accelerator_graphs = True
+        validate_model_training_config(
+            config.model,
+            parallelism=config.parallelism,
+            training=config.training,
+            debug=config.debug,
+            activation_remat=config.activation_remat,
+            max_num_documents=config.dataloader.max_num_documents,
+        )
+
+    # Dense MXFP8Linear models pass validation under FlexShardConfig.
+    mxfp8_cfg = llama3_debugmodel_mxfp8()
+    validate(mxfp8_cfg)
+
+    # Missing CuTeDSL runtime packages fail at config validation time.
+    monkeypatch.setattr(
+        "torchtitan.quantization.utils.find_spec",
+        lambda _name: None,
+    )
+    with pytest.raises(ImportError, match="nvidia-cutlass-dsl"):
+        validate(llama3_debugmodel_mxfp8())
+    monkeypatch.setattr(
+        "torchtitan.quantization.utils.find_spec",
+        lambda _name: object(),
+    )
+
+    # Unwrapping replaces FSDP sharded parameter subclasses with plain parameters.
+    with torch.device("meta"):
+        model = mxfp8_cfg.model.build()
+    assert any(type(p) is not torch.nn.Parameter for p in model.parameters())
+    unwrapped = [
+        module.unwrap_fsdp_weight_()
+        for module in model.modules()
+        if isinstance(module, MXFP8Linear)
+    ]
+    assert unwrapped
+    assert all(type(p) is torch.nn.Parameter for p in model.parameters())
+
+    # Tied weights work when lm_head stays unquantized, and raise when lm_head is MXFP8.
+    tied_layers_only = llama3_debugmodel_mxfp8()
+    tied_layers_only.model.lm_head = Linear.Config(
+        in_features=tied_layers_only.model.lm_head.in_features,
+        out_features=tied_layers_only.model.lm_head.out_features,
+        param_init=tied_layers_only.model.lm_head.param_init,
+        sharding_config=tied_layers_only.model.lm_head.sharding_config,
+    )
+    tied_layers_only.model.enable_weight_tying = True
+    tied_layers_only.model.tok_embeddings.param_init = {"weight": skip_param_init}
+    validate(tied_layers_only)
+
+    tied_lm_head = llama3_debugmodel_mxfp8()
+    tied_lm_head.model.enable_weight_tying = True
+    tied_lm_head.model.tok_embeddings.param_init = {"weight": skip_param_init}
+    with pytest.raises(ValueError, match="MXFP8 lm_head with enable_weight_tying=True"):
+        validate(tied_lm_head)
+
+    # MXFP8 grouped linears and NVFP4 weights remain explicitly rejected.
+    moe_cfg = deepseek_v3_debugmodel()
+    moe_cfg.model = transform_model_config_(
+        moe_cfg.model, [MXFP8GroupedLinearTransform()]
+    )
+    with pytest.raises(ValueError, match="MXFP8 grouped linear weights"):
+        validate(moe_cfg)
+
+    if NVFP4Linear is not None:
+        nvfp4_cfg = llama3_debugmodel_nvfp4()
+        with pytest.raises(ValueError, match="NVFP4 weights"):
+            validate(nvfp4_cfg)

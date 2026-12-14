@@ -319,9 +319,14 @@ Training and model configurations for this run:
 For distributed training, MXFP8 is compatible with:
 - `torch.compile`
 - FSDP2/TP/EP/PP
+- `FlexShardConfig` (dense `MXFP8Linear` weights on `dp_shard`)
 - Full activation checkpointing
 
-All distributed communication for MXFP8 training is currently done in high precision.
+Under FSDP2, distributed communication runs in high precision. Under
+`parallelism.storage_sharding=FlexShardConfig()`, `MXFP8Linear` weights
+partition into 128-row-aligned block chunks and all-gather in 32x32 MXFP8
+(1 byte per element plus blocked E8M0 scales), while gradient reduce-scatter
+stays in high precision.
 
 ### Known Limitations
 - Currently in prototype stage - no BC guarantees.

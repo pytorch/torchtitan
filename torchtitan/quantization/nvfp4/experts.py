@@ -101,3 +101,11 @@ def _get_nvfp4_grouped_linear_cls(parent_cls: type) -> type:
     NVFP4GroupedLinear.__qualname__ = f"NVFP4{parent_cls.__name__}"
     _nvfp4_grouped_linear_cache[parent_cls] = NVFP4GroupedLinear
     return NVFP4GroupedLinear
+
+
+def nvfp4_grouped_linear_configs() -> tuple[type, ...]:
+    """Return ``Config`` classes registered for NVFP4 grouped linear modules."""
+    return tuple(
+        cls.Config  # type: ignore[attr-defined]
+        for cls in _nvfp4_grouped_linear_cache.values()
+    )

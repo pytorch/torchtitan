@@ -6,6 +6,7 @@
 
 import functools
 from dataclasses import dataclass
+from importlib.util import find_spec
 from typing import cast, TypeVar
 
 from torchtitan.models.common.linear import GroupedLinear, Linear
@@ -81,31 +82,62 @@ def swap_token_dispatcher(routed_experts_config, pad_multiple: int) -> None:
         )
 
 
-def has_quantization(model_config) -> bool:
-    """Check if any module in the model config has quantization applied."""
+def has_mxfp8_linear(model_config) -> bool:
+    """Return whether ``model_config`` contains any ``MXFP8Linear.Config``."""
     from .mxfp8 import MXFP8Linear
-    from .mxfp8.experts import _mxfp8_grouped_linear_cache
-    from .nvfp4 import _nvfp4_grouped_linear_cache, NVFP4Linear
 
-    quant_linear_types: list[type] = []
-    if MXFP8Linear is not None:
-        quant_linear_types.append(MXFP8Linear.Config)
-    if NVFP4Linear is not None:
-        quant_linear_types.append(NVFP4Linear.Config)
-
-    has_quant_linear = bool(quant_linear_types) and any(
-        isinstance(config, tuple(quant_linear_types))
+    return MXFP8Linear is not None and any(
+        isinstance(config, MXFP8Linear.Config)
         for _fqn, config, _parent, _attr in model_config.traverse(Linear.Config)
     )
-    quant_grouped_linear_types = tuple(
-        cls.Config  # type: ignore[attr-defined]
-        for cls in (
-            *_mxfp8_grouped_linear_cache.values(),
-            *_nvfp4_grouped_linear_cache.values(),
-        )
-    )
-    has_quant_moe = bool(quant_grouped_linear_types) and any(
-        isinstance(config, quant_grouped_linear_types)
+
+
+def has_mxfp8_grouped_linear(model_config) -> bool:
+    """Return whether ``model_config`` contains any MXFP8 ``GroupedLinear``."""
+    from .mxfp8.experts import mxfp8_grouped_linear_configs
+
+    grouped_types = mxfp8_grouped_linear_configs()
+    return bool(grouped_types) and any(
+        isinstance(config, grouped_types)
         for _fqn, config, _parent, _attr in model_config.traverse(GroupedLinear.Config)
     )
-    return has_quant_linear or has_quant_moe
+
+
+def has_nvfp4_quantization(model_config) -> bool:
+    """Return whether ``model_config`` contains any NVFP4 linear or grouped linear."""
+    from .nvfp4 import nvfp4_grouped_linear_configs, NVFP4Linear
+
+    has_linear = NVFP4Linear is not None and any(
+        isinstance(config, NVFP4Linear.Config)
+        for _fqn, config, _parent, _attr in model_config.traverse(Linear.Config)
+    )
+    grouped_types = nvfp4_grouped_linear_configs()
+    has_grouped = bool(grouped_types) and any(
+        isinstance(config, grouped_types)
+        for _fqn, config, _parent, _attr in model_config.traverse(GroupedLinear.Config)
+    )
+    return has_linear or has_grouped
+
+
+def has_quantization(model_config) -> bool:
+    """Check if any module in the model config has quantization applied."""
+    return (
+        has_mxfp8_linear(model_config)
+        or has_mxfp8_grouped_linear(model_config)
+        or has_nvfp4_quantization(model_config)
+    )
+
+
+# TODO: Replace with a public torchao CuTeDSL runtime-availability check once
+# torchao exports one (no upstream pytorch/ao issue filed yet).
+def missing_mxfp8_cutedsl_packages() -> tuple[str, ...]:
+    """Return missing runtime packages required by 3D CuTeDSL MXFP8 kernels."""
+    return tuple(
+        package
+        for module_name, package in (
+            ("cuda.bindings.driver", "cuda-python"),
+            ("cutlass.cute", "nvidia-cutlass-dsl"),
+            ("tvm_ffi", "apache-tvm-ffi"),
+        )
+        if find_spec(module_name) is None
+    )

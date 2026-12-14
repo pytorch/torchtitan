@@ -10,7 +10,11 @@ import pytest
 import torch
 from torch.distributed.tensor import DTensor
 
-from torchtitan.distributed.storage_sharding import FullyShardConfig, SymmMemScope
+from torchtitan.distributed.storage_sharding import (
+    FlexShardConfig,
+    FullyShardConfig,
+    SymmMemScope,
+)
 
 
 @pytest.mark.parametrize("scope", ["all", "dense"])
@@ -76,5 +80,40 @@ def test_clip_grad_norm_combines_gradients_on_different_meshes(
             torch.testing.assert_close(
                 cast(DTensor, param.grad).to_local(), grad * clip_coef
             )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("norm_type", [2.0, float("inf")])
+@pytest.mark.parametrize("foreach", [True, False])
+def test_flex_shard_grad_norm_handles_empty_local_shards(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, norm_type: float, foreach: bool
+) -> None:
+    flex_shard = pytest.importorskip("flex_shard")
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+
+    dist.init_process_group(
+        "gloo", init_method=f"file://{tmp_path}/rendezvous", rank=0, world_size=1
+    )
+    try:
+        mesh = init_device_mesh("cpu", (1,), mesh_dim_names=("dp_shard",))
+        monkeypatch.setattr(flex_shard, "get_mesh", lambda _p: mesh)
+        nonempty = torch.nn.Parameter(torch.zeros(96, 128))
+        empty = torch.nn.Parameter(torch.zeros(0, 128))
+        nonempty.grad = torch.randn(96, 128)
+        empty.grad = torch.empty(0, 128)
+
+        total_norm = FlexShardConfig().clip_grad_norm_(
+            [nonempty, empty],
+            max_norm=1e6,
+            norm_type=norm_type,
+            error_if_nonfinite=True,
+            foreach=foreach,
+            edp_mesh=None,
+            pp_mesh=None,
+        )
+        expected = torch.linalg.vector_norm(nonempty.grad, norm_type)
+        torch.testing.assert_close(total_norm, expected)
     finally:
         dist.destroy_process_group()
