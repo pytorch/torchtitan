@@ -474,16 +474,19 @@ class MuseGlimmerMultimodalModel(MuseGlimmerModel, MultimodalModel):
                 raise ValueError(
                     "pixel_values were provided but grid_thw was not provided."
                 )
-            if special_tokens is None or "image_id" not in special_tokens:
-                raise ValueError(
-                    "pixel_values were provided but special_tokens with an "
-                    "'image_id' entry was not provided."
-                )
-            if self.tok_embeddings is not None:
-                input_dict["image_vision_bank_indices_T"] = build_vision_bank_indices(
-                    input_dict["input"],
-                    placeholder_id=special_tokens["image_id"],
-                )
+            if "image_vision_bank_indices_T" not in input_dict:
+                if special_tokens is None or "image_id" not in special_tokens:
+                    raise ValueError(
+                        "pixel_values were provided without "
+                        "image_vision_bank_indices_T or special_tokens['image_id']."
+                    )
+                if self.tok_embeddings is not None:
+                    input_dict[
+                        "image_vision_bank_indices_T"
+                    ] = build_vision_bank_indices(
+                        input_dict["input"],
+                        placeholder_id=special_tokens["image_id"],
+                    )
         input_dict.pop("special_tokens", None)
 
         positions = input_dict.get("positions", None)
@@ -567,6 +570,31 @@ class MuseGlimmerMultimodalModel(MuseGlimmerModel, MultimodalModel):
             # Each rank selects vision rows for its own token shard.
             vision_embeds_VD = invariant_to_replicate(vision_embeds_VD, MeshAxisName.TP)
         return vision_embeds_VD
+
+    def get_vision_embeds(
+        self,
+        pixel_values: torch.Tensor,
+        *,
+        grid_thw: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run the vision tower, adapter, and projection; return packed embeddings.
+
+        Args:
+            pixel_values: Packed image patches ``[num_patches, patch_dim]``.
+            grid_thw: Per-image grid sizes ``[num_images, 3]``.
+
+        Returns:
+            ``(vision_embeds, num_tokens_per_item)`` where ``vision_embeds`` has
+            shape ``[num_visual_tokens, dim]`` and ``num_tokens_per_item`` has
+            shape ``[num_images]``.
+        """
+        if self.vision_encoder is None:
+            raise ValueError("Vision inputs were provided without a vision encoder.")
+        vision_embeds = self._get_vision_features(pixel_values, grid_thw)
+        num_tokens_per_item = (
+            grid_thw.prod(-1) // self.vision_encoder.downsample_factor**2
+        )
+        return vision_embeds, num_tokens_per_item
 
     def _prepare_multimodal_embeds(
         self,
