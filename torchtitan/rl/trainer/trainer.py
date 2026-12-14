@@ -25,6 +25,7 @@ from torchtitan.config import Configurable, PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.config.validation import validate_model_training_config
 from torchtitan.distributed import utils as dist_utils
 from torchtitan.models.base.model import BaseModel
+from torchtitan.models.common.attention import Attention
 from torchtitan.models.common.aux_loss import collect_aux_loss_metrics
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.observability import structured_logger as sl
@@ -128,14 +129,29 @@ class Trainer(Configurable):
                 raise ValueError(
                     "trainer.teacher does not support pipeline parallelism."
                 )
-            if (
-                not isinstance(self.model, Decoder.Config)
-                or self.model.vocab_size != self.teacher.model.vocab_size
-            ):
+            if not isinstance(self.model, Decoder.Config):
                 raise ValueError(
-                    "trainer.teacher must share the student's vocabulary: the student "
-                    "must be a Decoder with the teacher's vocab_size "
-                    f"({self.teacher.model.vocab_size})."
+                    "trainer.teacher needs a Decoder student, got "
+                    f"{type(self.model).__qualname__}."
+                )
+            # The teacher runs on the student's attention metadata, which holds one entry
+            # per inner-attention class (and one sliding window per class).
+            student_attention, teacher_attention = (
+                {
+                    (
+                        type(attention.inner_attention),
+                        getattr(attention.inner_attention, "sliding_window_size", None),
+                    )
+                    for layer in model.layers
+                    for _, attention, _, _ in layer.traverse(Attention.Config)
+                }
+                for model in (self.model, self.teacher.model)
+            )
+            if not teacher_attention <= student_attention:
+                raise ValueError(
+                    "trainer.teacher must use the student's attention backends: the teacher "
+                    f"has {sorted(t.__qualname__ for t, _ in teacher_attention - student_attention)}"
+                    ", which the student's attention metadata doesn't cover."
                 )
 
     def __init__(

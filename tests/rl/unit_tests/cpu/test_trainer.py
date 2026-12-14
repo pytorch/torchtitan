@@ -5,7 +5,10 @@
 # LICENSE file in the root directory of this source tree.
 
 import asyncio
+import json
+import shutil
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
@@ -18,9 +21,9 @@ from torchtitan.config import PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import LoRATransform
 from torchtitan.models.base.module import Module
-from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
+from torchtitan.models.qwen3 import build_model_config as build_qwen3_config
 from torchtitan.rl.trainer.losses import GRPOLoss, OnPolicyDistillation
 from torchtitan.rl.trainer.teacher import Teacher
 from torchtitan.rl.trainer.trainer import MirroredState, Trainer
@@ -30,6 +33,8 @@ from torchtitan.rl.transport.rdma_microbatch import (
     RDMAMicrobatchPrefetcher,
 )
 from torchtitan.training_engine import ForwardBackwardResult, TrainingEngine
+
+_TEST_TOKENIZER = "tests/assets/tokenizer"
 
 
 def test_mirrored_state_uses_a_fixed_opaque_template() -> None:
@@ -218,28 +223,29 @@ def test_rl_trainer_validates_model_training_config_before_initialization(
 
 def _distillation_trainer_config(
     *,
-    teacher_vocab_size: int | None = 128,
+    teacher_attn_backend: str | None = "varlen",
     distillation: bool = True,
     chunked: bool = True,
     pipeline_parallel_degree: int = 1,
 ) -> Trainer.Config:
+    parallelism = ParallelismConfig(pipeline_parallel_degree=pipeline_parallel_degree)
     policy_loss = GRPOLoss.Config(
         distillation=OnPolicyDistillation.Config(kl_coef=1.0, reward_advantage_coef=0.0)
         if distillation
         else None
     )
     return Trainer.Config(
-        model=MagicMock(spec=Decoder.Config, vocab_size=128),
+        model=build_qwen3_config("debugmodel", parallelism=parallelism),
         teacher=None
-        if teacher_vocab_size is None
+        if teacher_attn_backend is None
         else Teacher.Config(
-            model=MagicMock(spec=Decoder.Config, vocab_size=teacher_vocab_size),
+            model=build_qwen3_config(
+                "debugmodel", parallelism=parallelism, attn_backend=teacher_attn_backend
+            ),
             hf_assets_path="teacher",
         ),
         loss=ChunkedLossWrapper.Config(loss_fn=policy_loss) if chunked else policy_loss,
-        parallelism=ParallelismConfig(
-            pipeline_parallel_degree=pipeline_parallel_degree
-        ),
+        parallelism=parallelism,
     )
 
 
@@ -251,15 +257,35 @@ def test_trainer_config_accepts_on_policy_distillation() -> None:
     "kwargs, match",
     [
         ({"distillation": False}, "set both or neither"),
-        ({"teacher_vocab_size": None}, "set both or neither"),
+        ({"teacher_attn_backend": None}, "set both or neither"),
         ({"chunked": False}, "ChunkedLossWrapper"),
         ({"pipeline_parallel_degree": 2}, "pipeline parallelism"),
-        ({"teacher_vocab_size": 256}, "vocabulary"),
+        # The teacher would get no attention metadata for its flex layers.
+        ({"teacher_attn_backend": "flex"}, "attention backends"),
     ],
 )
 def test_trainer_config_rejects_unsupported_distillation(kwargs, match) -> None:
     with pytest.raises(ValueError, match=match):
         _distillation_trainer_config(**kwargs)
+
+
+def test_teacher_rejects_a_tokenizer_with_different_token_ids(tmp_path) -> None:
+    """Same vocabulary size, one token swapped: the teacher would score the wrong ids."""
+    tokenizer = json.loads(Path(_TEST_TOKENIZER, "tokenizer.json").read_text())
+    vocab = tokenizer["model"]["vocab"]
+    first, second = sorted(vocab, key=vocab.get)[:2]
+    vocab[first], vocab[second] = vocab[second], vocab[first]
+    (tmp_path / "tokenizer.json").write_text(json.dumps(tokenizer))
+    shutil.copy(Path(_TEST_TOKENIZER, "tokenizer_config.json"), tmp_path)
+    with pytest.raises(ValueError, match="maps 2 tokens to different ids"):
+        Teacher(
+            Teacher.Config(model=MagicMock(), hf_assets_path=str(tmp_path)),
+            student_hf_assets_path=_TEST_TOKENIZER,
+            parallelism_context=MagicMock(),
+            parallelism=MagicMock(),
+            precision=MagicMock(),
+            device=MagicMock(),
+        )
 
 
 def test_forward_backward_uses_global_token_count() -> None:

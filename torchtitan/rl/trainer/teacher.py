@@ -14,6 +14,7 @@ import torch
 import torch.distributed.checkpoint as dcp
 
 from torchtitan.components.loss import ChunkedLossWrapper, compute_logprobs
+from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.config import Configurable, PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext
@@ -50,11 +51,33 @@ class Teacher(Configurable):
         self,
         config: Config,
         *,
+        student_hf_assets_path: str,
         parallelism_context: ParallelismContext,
         parallelism: ParallelismConfig,
         precision: PrecisionConfig,
         device: torch.device,
     ) -> None:
+        # The teacher scores the student's token ids, so each id must name the same token
+        # for both. Equal vocab sizes don't imply that (e.g. Qwen2.5 vs Qwen3 differ only in
+        # added special tokens), so compare the full token -> id maps before loading weights.
+        student_vocab, teacher_vocab = (
+            HuggingFaceTokenizer(tokenizer_path=path).tokenizer.get_vocab(
+                with_added_tokens=True
+            )
+            for path in (student_hf_assets_path, config.hf_assets_path)
+        )
+        if student_vocab != teacher_vocab:
+            mismatched = sorted(
+                token
+                for token in student_vocab.keys() | teacher_vocab.keys()
+                if student_vocab.get(token) != teacher_vocab.get(token)
+            )
+            raise ValueError(
+                f"The teacher's tokenizer ({config.hf_assets_path}) maps "
+                f"{len(mismatched)} tokens to different ids than the student's "
+                f"({student_hf_assets_path}), e.g. {mismatched[:5]}; on-policy "
+                "distillation needs identical tokenizers."
+            )
         self.parallelism_context = parallelism_context
         self.vocab_size = config.model.vocab_size
         with (
@@ -156,9 +179,10 @@ class DistillationTrainingEngine(TrainingEngine):
         super().__init__(config, **kwargs)
         self.teacher_config = teacher
 
-    def _initialize_model(self, **kwargs) -> None:
-        super()._initialize_model(**kwargs)
+    def _initialize_model(self, *, hf_assets_path: str, **kwargs) -> None:
+        super()._initialize_model(hf_assets_path=hf_assets_path, **kwargs)
         self.teacher = self.teacher_config.build(
+            student_hf_assets_path=hf_assets_path,
             parallelism_context=self.parallelism_context,
             parallelism=self.config.parallelism,
             precision=self.precision,
