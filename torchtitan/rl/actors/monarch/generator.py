@@ -168,24 +168,17 @@ class GeneratorOwnerActor(Actor):
         )
         self._procs: ProcMesh | None = self._spawn_procs()
         self._stop: Future[None] | None = None
-        # The incarnation `_procs` and `_stop` belong to: 0 at setup, then each restart's.
-        self._incarnation = 0
 
     @concurrent_endpoint
     async def spawn_generator(
-        self, name: str, *, incarnation: int, config: Generator.Config, **kwargs: Any
+        self, name: str, *, config: Generator.Config, **kwargs: Any
     ) -> ServiceHandle:
-        """Set up torch elastic on the procs of ``incarnation``, spawned anew for a restart, and spawn the generator
-        there as ``name``. Raises if those procs are stopped or replaced before it spawns on them."""
-        if incarnation > self._incarnation:
+        """Set up torch elastic on the procs, spawned anew for a restart once the previous ones are stopped, and spawn
+        the generator there as ``name``. Raises if those procs are stopped or replaced before it spawns on them."""
+        if self._procs is None:
             # A restart, which follows the stop of its predecessor's procs.
-            self._incarnation, self._procs = incarnation, self._spawn_procs()
-            self._stop = None
+            self._procs, self._stop = self._spawn_procs(), None
         procs = self._procs
-        if incarnation != self._incarnation or procs is None:
-            raise RuntimeError(
-                f"Generator {name} was stopped or replaced before it spawned"
-            )
         await setup_torch_elastic_env(procs)
         if self._procs is not procs:
             raise RuntimeError(
@@ -197,21 +190,18 @@ class GeneratorOwnerActor(Actor):
         )
 
     @concurrent_endpoint
-    async def stop_procs(self, incarnation: int | None) -> bool:
-        """Stop the procs, even while ``spawn_generator`` waits on them, and return True, or False at once if a restart
-        newer than ``incarnation`` owns them. None stops whichever run. A repeat call shares the first stop's outcome."""
-        if incarnation is not None and incarnation < self._incarnation:
-            return False
+    async def stop_procs(self) -> None:
+        """Stop the procs, even while ``spawn_generator`` waits on them. A repeat call before the next restart shares
+        the first stop's outcome, success or error, waiting for it if it still runs."""
         if self._procs is not None:
             self._stop = self._procs.stop()
             self._procs = None
         assert self._stop is not None
         # A Monarch future gives every await its one outcome.
         await self._stop
-        return True
 
     def __supervise__(self, failure: MeshFailure) -> bool:
-        """Monarch calls this with any report that the generator's procs or an actor on them failed, which came 25s to
-        29s after a death in some of our 8-GPU runs. Absorbs it, since the router's watch and callers see it too."""
+        """Monarch calls this with any report that the generator's procs or an actor on them failed. It logs and absorbs
+        the report, and the router records the failures its calls or a turn observe."""
         logger.warning("Generator failure absorbed by its owner: %s", failure.report())
         return True
