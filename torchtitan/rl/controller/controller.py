@@ -434,6 +434,11 @@ class Controller(Configurable):
             self.generator.model = copy.deepcopy(self.generator.model)
             if self.override.imports:
                 apply_overrides(self.override, self)
+            if self.override.kernels:
+                # TODO: Run the trainer and generator actors inside override_kernels.
+                raise ValueError(
+                    "Kernel overrides (override.kernels) are not supported in RL yet."
+                )
 
         def maybe_log(self) -> None:
             debug = self.trainer.debug

@@ -32,6 +32,7 @@ from torchtitan.config import (
 from torchtitan.config.format import format_config
 from torchtitan.config.validation import validate_model_training_config
 from torchtitan.distributed import utils as dist_utils
+from torchtitan.distributed.kernel_override import override_kernels, resolve_kernels
 from torchtitan.models.base.model import BaseModel
 from torchtitan.models.common.aux_loss import collect_aux_loss_metrics
 from torchtitan.models.common.multimodal import MultimodalModel
@@ -155,6 +156,9 @@ class Trainer(Configurable):
         config.model = copy.deepcopy(config.model)
         if config.override.imports:
             apply_overrides(config.override, config)
+        # Fail on a bad kernel override before building anything; train()
+        # activates the kernels.
+        resolve_kernels(config.override.kernels)
         model_config = config.model
 
         self.engine = self.engine_cls(
@@ -522,43 +526,49 @@ class Trainer(Configurable):
 
         engine.start_profiler()
         try:
-            data_iterator = self.microbatch_generator(self.dataloader)
-            while self.should_continue_training():
-                current_step = engine.num_completed_steps + 1
-                sl.set_step(current_step, relative_step=current_step - loaded_step)
+            with override_kernels(config.override.kernels):
+                data_iterator = self.microbatch_generator(self.dataloader)
+                while self.should_continue_training():
+                    current_step = engine.num_completed_steps + 1
+                    sl.set_step(current_step, relative_step=current_step - loaded_step)
 
-                with sl.log_trace_span("step"):
-                    try:
-                        self.train_step(data_iterator)
-                    except DataloaderExhaustedError:
-                        logger.warning("Ran out of data; last step was canceled.")
-                        break
+                    with sl.log_trace_span("step"):
+                        try:
+                            self.train_step(data_iterator)
+                        except DataloaderExhaustedError:
+                            logger.warning("Ran out of data; last step was canceled.")
+                            break
 
-                    engine.save_checkpoint(
-                        last_step=(engine.num_completed_steps == config.training.steps)
-                    )
-
-                    if config.validator is not None and self.validator.should_validate(
-                        engine.num_completed_steps
-                    ):
-                        self.metrics_processor.flush()
-                        self.validator.validate(
-                            engine.model_parts, engine.num_completed_steps
+                        engine.save_checkpoint(
+                            last_step=(
+                                engine.num_completed_steps == config.training.steps
+                            )
                         )
 
-                    engine.step_profiler()
+                        if (
+                            config.validator is not None
+                            and self.validator.should_validate(
+                                engine.num_completed_steps
+                            )
+                        ):
+                            self.metrics_processor.flush()
+                            self.validator.validate(
+                                engine.model_parts, engine.num_completed_steps
+                            )
 
-                    # Reduce timeout after the first train step of THIS process
-                    # (assuming lazy init and compilation are finished). Use the
-                    # relative step so this fires on resumed runs too.
-                    if engine.num_completed_steps - loaded_step == 1:
-                        dist_utils.set_pg_timeouts(
-                            timeout=timedelta(
-                                seconds=config.comm.train_timeout_seconds
-                            ),
-                            parallelism_context=engine.parallelism_context,
-                        )
-            self.metrics_processor.flush()
+                        engine.step_profiler()
+
+                        # Reduce timeout after the first train step of THIS process
+                        # (assuming lazy init and compilation are finished). Use the
+                        # relative step so this fires on resumed runs too.
+                        if engine.num_completed_steps - loaded_step == 1:
+                            dist_utils.set_pg_timeouts(
+                                timeout=timedelta(
+                                    seconds=config.comm.train_timeout_seconds
+                                ),
+                                parallelism_context=engine.parallelism_context,
+                            )
+                self.metrics_processor.flush()
         except BaseException as e:
             # Pass the failure so an OOM writes the exit memory snapshot. The
             # entry point also calls close() for checkpoint and graph cleanup;

@@ -17,7 +17,7 @@ from typing import Any, get_args
 from torchtitan.config.configs import CommBackend
 from torchtitan.config.configurable import Configurable
 from torchtitan.config.format import format_config
-from torchtitan.config.override import OverrideConfig, parse_cli_imports
+from torchtitan.config.override import OverrideConfig, parse_cli_overrides
 
 
 logger = logging.getLogger(__name__)
@@ -47,7 +47,9 @@ class ConfigLoader:
                     "--override requires a recipe whose top-level config has an "
                     f"`override` field; {type(config).__qualname__} has none."
                 )
-            override_config.imports.extend(parse_cli_imports(namespace.override))
+            imports, kernels = parse_cli_overrides(namespace.override)
+            override_config.imports.extend(imports)
+            override_config.kernels.update(kernels)
 
         self._apply_launch_options(config, namespace)
         self._validate_assets_path(config)
@@ -79,10 +81,11 @@ class ConfigLoader:
             "--override",
             action="append",
             default=[],
-            metavar="TARGET[=JSON]",
+            metavar="TARGET[=JSON] | NAME:KERNEL",
             help=(
-                "Apply a registered config override. Repeat this flag to apply "
-                "multiple overrides."
+                "Apply a registered config override (module.function[=JSON]) "
+                "or a kernel override (name:module.attribute). Repeat this flag "
+                "to apply multiple overrides."
             ),
         )
         parser.add_argument(

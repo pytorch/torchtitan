@@ -86,29 +86,46 @@ class OverrideConfig:
     decorators it defines.
 
     On the CLI, repeat ``--override`` for each target; attach kwargs to a target
-    with ``target=<json-object>`` (see :func:`parse_cli_imports`), e.g. ``--override
+    with ``target=<json-object>`` (see :func:`parse_cli_overrides`), e.g. ``--override
     'my_pkg.triton_rope.triton_rope={"block_size": 256}'``.
 
     See ``torchtitan/config/OVERRIDE.md`` for details.
     """
 
+    kernels: dict[str, str] = field(default_factory=dict)
+    """
+    Kernel overrides to activate: a name declared with ``@kernel_override`` ->
+    the ``module.attribute`` path of the kernel that replaces it, e.g.
+    ``{"fused_binary_activation": "torchtitan_kernels.gpu.inductor.swiglu.swiglu"}``.
 
-def parse_cli_imports(tokens: list[str]) -> list[OverrideImport]:
-    """Parse ``--override`` CLI tokens into ``imports`` entries.
+    The trainer runs training inside ``override_kernels(kernels)``. On the CLI,
+    pass ``--override name:module.attribute``.
 
-    A target is a ``module.function`` path (see :class:`OverrideConfig`). Each
-    token is one of:
+    See the "Kernel overrides" section of ``torchtitan/config/OVERRIDE.md``.
+    """
 
-    - ``target=<json-object>`` -- a target whose kwargs follow it directly (one
-      token), e.g. ``my_pkg.triton_rope.triton_rope={"block_size": 256}``; or
-    - a plain target, or a comma-separated group of them (``a.b.f,c.d.g``), for
-      entries without kwargs.
 
-    So ``["a.b.f", 'my_pkg.triton_rope.triton_rope={"block_size": 256}']`` parses
-    to ``["a.b.f", ("my_pkg.triton_rope.triton_rope", {"block_size": 256})]``. A
-    token with kwargs must be a single shell token, so quote it.
+def parse_cli_overrides(
+    tokens: list[str],
+) -> tuple[list[OverrideImport], dict[str, str]]:
+    """Parse ``--override`` CLI tokens into ``imports`` and ``kernels`` entries.
+
+    Each token is one of:
+
+    - ``target=<json-object>`` -- a config override target whose kwargs follow
+      it directly (one token), e.g.
+      ``my_pkg.triton_rope.triton_rope={"block_size": 256}``; or
+    - a comma-separated group (``a.b.f,c.d.g``) of entries without kwargs, each
+      a config override target (``module.function``) or a kernel override
+      (``name:module.attribute``).
+
+    So ``["a.b.f,fused_binary_activation:k.swiglu", 'my_pkg.r.r={"x": 1}']``
+    parses to ``(["a.b.f", ("my_pkg.r.r", {"x": 1})],
+    {"fused_binary_activation": "k.swiglu"})``. A token with kwargs must be a
+    single shell token, so quote it.
     """
     entries: list[OverrideImport] = []
+    kernels: dict[str, str] = {}
     for token in tokens:
         target, sep, raw_kwargs = token.partition("=")
         if sep:
@@ -122,9 +139,20 @@ def parse_cli_imports(tokens: list[str]) -> list[OverrideImport]:
                     f"object, got {raw_kwargs!r}."
                 )
             entries.append((target, kwargs))
-        else:
-            entries.extend(part for part in token.split(",") if part)
-    return entries
+            continue
+        for part in filter(None, token.split(",")):
+            name, sep, kernel = part.partition(":")
+            if not sep:
+                entries.append(part)
+                continue
+            if not name or not kernel or ":" in kernel:
+                raise ValueError(
+                    f"Kernel override {part!r} must be 'name:module.attribute'."
+                )
+            if name in kernels:
+                raise ValueError(f"Kernel override {name!r} is given twice.")
+            kernels[name] = kernel
+    return entries, kernels
 
 
 @dataclass

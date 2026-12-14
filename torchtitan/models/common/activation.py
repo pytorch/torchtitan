@@ -13,6 +13,7 @@ import torch
 import torch.nn.functional as F
 
 from torchtitan.config.function import Function
+from torchtitan.distributed.kernel_override import kernel_override
 from torchtitan.distributed.local_compile import local_compile
 
 
@@ -33,6 +34,7 @@ class BinaryActivationFn(Function[torch.Tensor], ABC):
     # autotune_pointwise=False keeps Inductor's default vectorized 1D block config instead of letting
     # small-T warmup pick the half-block config (1.3-1.8x slower at large T), and keeps block choices
     # deterministic across runs.
+    @kernel_override("fused_binary_activation")
     @local_compile(
         "fused_binary_activation",
         is_batch_invariant=True,
