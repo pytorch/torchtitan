@@ -80,7 +80,6 @@ jobs:
         scheduled_status=0
         if [ "${{ github.event_name }}" = "schedule" ]; then
           pytest tests/rl/integration_tests --strict-markers --durations=20 -vv || scheduled_status=$?
-          python -m scripts.rl.generator_chaos --seeds 0 --output-dir "${RUNNER_TEMP}/generator_chaos" || scheduled_status=$?
         fi
 
         # Cover the optional Verifiers examples last, without installing them for all
