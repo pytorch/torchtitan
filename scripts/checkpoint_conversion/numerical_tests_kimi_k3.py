@@ -43,6 +43,7 @@ from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.common.activation import SiTUGLU
 from torchtitan.models.common.attention.kda import InnerKDA, KDA
 from torchtitan.models.common.feed_forward import DenseFeedForward
+from torchtitan.models.common.multimodal import build_vision_bank_indices
 from torchtitan.models.kimi_k3 import (
     build_model_config,
     KIMI_K3_VISION_PROCESSOR_KWARGS,
@@ -464,7 +465,9 @@ def run_tt(
         tokens,
         pixel_values=pixel_values,
         grid_thw=grid_thw,
-        special_tokens={"image_id": _MEDIA_TOKEN_ID},
+        vision_bank_indices_T=build_vision_bank_indices(
+            tokens, placeholder_id=_MEDIA_TOKEN_ID
+        ),
         positions=positions,
         attention_metadata=attention_metadata,
     )

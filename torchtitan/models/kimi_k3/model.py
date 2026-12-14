@@ -32,14 +32,11 @@ from torchtitan.models.common.decoder_sharding import (
 )
 from torchtitan.models.common.linear import maybe_gather_tp_input
 from torchtitan.models.common.multimodal import (
-    add_zero_vision_dependency,
     build_dummy_vision_inputs,
     build_vision_bank_indices,
     gather_vision_embeds,
-    get_vision_positions,
     MultimodalModel,
     replicate_to_residual,
-    scatter_vision_embeds,
 )
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
@@ -372,21 +369,9 @@ class KimiK3MultimodalModel(KimiK3Model, MultimodalModel):
                 max_num_documents=max_num_documents,
             )
 
-        pixel_values = input_dict.get("pixel_values")
-        if (
-            parallelism_context.cp_enabled
-            and pixel_values is not None
-            and self.tok_embeddings is not None
-        ):
-            special_tokens = input_dict.get("special_tokens")
-            if special_tokens is None or "image_id" not in special_tokens:
-                raise ValueError(
-                    "pixel_values require special_tokens with an 'image_id' entry."
-                )
-            input_dict["vision_bank_indices_T"] = build_vision_bank_indices(
-                input_dict["input"],
-                placeholder_id=special_tokens["image_id"],
-            )
+        special_tokens = input_dict.pop("special_tokens", None)
+        if self.vision_encoder is not None:
+            self._prepare_vision_inputs(input_dict, special_tokens=special_tokens)
 
         input_shardings = {
             **decoder_input_sharding(),
@@ -415,34 +400,93 @@ class KimiK3MultimodalModel(KimiK3Model, MultimodalModel):
         input_dict["aux_loss_denominators"] = global_routing_token_counts
         return inputs, labels, input_dict, loss_kwargs
 
-    def _prepare_multimodal_embeds(
+    def _prepare_vision_inputs(
         self,
-        tokens: torch.Tensor,
+        input_dict: dict[str, Any],
         *,
-        pixel_values: torch.Tensor | None,
-        grid_thw: torch.Tensor | None,
         special_tokens: dict[str, int] | None,
-        vision_bank_indices_T: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        embeddings_TD = self.tok_embeddings(tokens)
-        # The vision scatter writes arbitrary positions, so every TP rank
-        # needs the full sequence.
-        embeddings_TD = maybe_gather_tp_input(self.tok_embeddings, embeddings_TD)
-        if (pixel_values is None) != (grid_thw is None):
+    ) -> None:
+        """Add the first stage's vision inputs, so its forward has no branches.
+
+        A microbatch without images encodes one zero-patch dummy item, so every
+        rank runs the encoder (its FSDP collectives, zero gradients).
+        ``vision_bank_indices_T`` maps each image placeholder token to its row
+        of the packed encoder output; no token reads the dummy's row. The
+        placeholder runs are checked against grid_thw on the device, without a
+        host sync.
+        """
+        tokens_T = input_dict["input"]
+        grid_thw = input_dict.get("grid_thw")
+        if (input_dict.get("pixel_values") is None) != (grid_thw is None):
             raise ValueError(
                 "pixel_values and grid_thw must either both be provided or "
                 "both be omitted."
             )
-        is_dummy = pixel_values is None
-        if is_dummy:
-            kernel_h, kernel_w = self.vision_encoder.merge_kernel_size
-            pixel_values, grid_thw = build_dummy_vision_inputs(
+        kernel_h, kernel_w = self.vision_encoder.merge_kernel_size
+        if grid_thw is None:
+            (
+                input_dict["pixel_values"],
+                input_dict["grid_thw"],
+            ) = build_dummy_vision_inputs(
                 patch_dim=self.vision_encoder.patch_embed.in_features,
                 grid_thw=(1, kernel_h, kernel_w),
-                device=embeddings_TD.device,
+                device=tokens_T.device,
             )
-        assert grid_thw is not None
+            # The dummy item has no placeholder tokens.
+            num_vision_tokens_N = tokens_T.new_zeros(0)
+        elif special_tokens is None or "image_id" not in special_tokens:
+            raise ValueError(
+                "pixel_values require special_tokens with an 'image_id' entry."
+            )
+        else:
+            # MoonViT collapses time and merges spatially: (h/kh)*(w/kw) per item.
+            num_vision_tokens_N = (grid_thw[:, 1] // kernel_h) * (
+                grid_thw[:, 2] // kernel_w
+            )
+        if special_tokens is None:
+            input_dict["vision_bank_indices_T"] = torch.full_like(tokens_T, -1)
+            return
+        image_id = special_tokens["image_id"]
+        vision_bank_indices_T = build_vision_bank_indices(
+            tokens_T, placeholder_id=image_id
+        )
+        is_vision_T = vision_bank_indices_T >= 0
+        # TODO: torch._assert_async is private; switch to a public
+        # device-side assert once PyTorch has one.
+        torch._assert_async(
+            is_vision_T.sum() == num_vision_tokens_N.sum(),
+            "Multimodal misalignment: the number of image placeholder tokens "
+            "differs from the number of vision tokens in grid_thw.",
+        )
+        # Each contiguous placeholder run must hold exactly one item's tokens, in
+        # order: a placeholder's run index equals the item its bank row is in.
+        run_start_T = is_vision_T.clone()
+        run_start_T[1:] &= ~is_vision_T[:-1]
+        run_T = torch.cumsum(run_start_T, dim=0) - 1
+        item_T = torch.searchsorted(
+            torch.cumsum(num_vision_tokens_N, dim=0),
+            vision_bank_indices_T,
+            right=True,
+        )
+        torch._assert_async(
+            torch.where(is_vision_T, item_T == run_T, True).all(),
+            "Multimodal misalignment: an image placeholder run's length "
+            "differs from its image's number of vision tokens in grid_thw.",
+        )
+        input_dict["vision_bank_indices_T"] = vision_bank_indices_T
 
+    def _prepare_multimodal_embeds(
+        self,
+        tokens: torch.Tensor,
+        *,
+        pixel_values: torch.Tensor,
+        grid_thw: torch.Tensor,
+        vision_bank_indices_T: torch.Tensor,
+    ) -> torch.Tensor:
+        embeddings_TD = self.tok_embeddings(tokens)
+        # The vision gather writes arbitrary positions, so every TP rank
+        # needs the full sequence.
+        embeddings_TD = maybe_gather_tp_input(self.tok_embeddings, embeddings_TD)
         pixel_values = pixel_values.to(self.vision_encoder.patch_embed.weight.dtype)
         vision_embeds = self.vision_encoder(pixel_values, grid_thw=grid_thw)
         # The encoder output is TP- and CP-invariant; the decoder consumes it in
@@ -450,33 +494,10 @@ class KimiK3MultimodalModel(KimiK3Model, MultimodalModel):
         # across both. Converting TP first reduces CP first in backward.
         vision_embeds = invariant_to_replicate(vision_embeds, MeshAxisName.TP)
         vision_embeds = invariant_to_replicate(vision_embeds, MeshAxisName.CP)
-        if is_dummy:
-            return add_zero_vision_dependency(embeddings_TD, vision_embeds)
-
-        if vision_bank_indices_T is not None:
-            return gather_vision_embeds(
-                embeddings_TD,
-                vision_bank_VD=vision_embeds,
-                vision_bank_indices_T=vision_bank_indices_T,
-            )
-
-        if special_tokens is None:
-            raise ValueError("special_tokens are required for multimodal inputs.")
-        # MoonViT collapses time and merges spatially, so the text-side token
-        # count per item is (h/kh)*(w/kw), independent of t.
-        kernel_h, kernel_w = self.vision_encoder.merge_kernel_size
-        num_tokens_per_item = (grid_thw[:, 1] // kernel_h) * (
-            grid_thw[:, 2] // kernel_w
-        )
-        vision_positions = get_vision_positions(
-            tokens,
-            num_tokens_per_item,
-            special_tokens["image_id"],
-        )
-        return scatter_vision_embeds(
+        return gather_vision_embeds(
             embeddings_TD,
-            vision_embeds=vision_embeds,
-            vision_positions=vision_positions,
+            vision_bank_VD=vision_embeds,
+            vision_bank_indices_T=vision_bank_indices_T,
         )
 
     def forward(  # pyrefly: ignore[bad-param-name-override, bad-override]
@@ -488,7 +509,6 @@ class KimiK3MultimodalModel(KimiK3Model, MultimodalModel):
         grid_thw: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
         grid_thw_videos: torch.Tensor | None = None,
-        special_tokens: dict[str, int] | None = None,
         positions: torch.Tensor | None = None,
         attention_metadata: AttentionMetadataMap | None = None,
         padding_mask: torch.Tensor | None = None,
@@ -499,12 +519,20 @@ class KimiK3MultimodalModel(KimiK3Model, MultimodalModel):
             raise NotImplementedError("Kimi K3 v1 supports images but not videos.")
 
         if self.tok_embeddings is not None:
+            if (
+                pixel_values is None
+                or grid_thw is None
+                or vision_bank_indices_T is None
+            ):
+                raise ValueError(
+                    "The first stage needs pixel_values, grid_thw, and "
+                    "vision_bank_indices_T; preprocess_inputs adds them."
+                )
             with spmd_local_context("dp"):
                 h_TD = self._prepare_multimodal_embeds(
                     tokens,
                     pixel_values=pixel_values,
                     grid_thw=grid_thw,
-                    special_tokens=special_tokens,
                     vision_bank_indices_T=vision_bank_indices_T,
                 )
             if spmd.is_type_checking():

@@ -16,14 +16,17 @@ Shape suffixes:
 - M = merged tokens
 - K = merged feature dim (kh*kw*D)
 - C = two spatial coordinates (row, column)
+- A = bicubic taps along one axis
 """
 
+import functools
+import operator
 from dataclasses import dataclass, field
+from typing import Literal, NamedTuple
 
 import spmd_types as spmd
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from torchtitan.distributed.spmd_types import disable_dense_sp
 from torchtitan.models.base.model import FlopsEstimator
@@ -39,172 +42,267 @@ from torchtitan.models.common.vision_encoder import (
 )
 
 
+class _PatchCoordinates(NamedTuple):
+    """Per-patch coordinates in a packed stream of raster-order visual items.
+
+    Each field is a ``(T,)`` integer tensor: the patch's item, its
+    ``(frame, row, col)`` within the item, and the item's grid ``(t, h, w)``.
+    """
+
+    item: torch.Tensor
+    frame: torch.Tensor
+    row: torch.Tensor
+    col: torch.Tensor
+    num_frames: torch.Tensor
+    height: torch.Tensor
+    width: torch.Tensor
+
+
+def _packed_patch_coordinates(
+    grid_thw_N3: torch.Tensor, *, num_patches: int
+) -> _PatchCoordinates:
+    """Locate every packed patch: its item and ``(frame, row, col)`` within it.
+
+    Items are packed back to back, ``t * h * w`` patches each, in raster order
+    ``(t, h, w)``. The grid stays on the device and ``num_patches``
+    (``pixel_values.shape[0]``) sizes every output, so nothing syncs with the
+    host and no per-item loop fixes the trace to one image layout.
+    """
+    num_patches_N = grid_thw_N3.prod(dim=-1)
+    item_T = torch.repeat_interleave(num_patches_N, output_size=num_patches)
+    item_start_N = torch.cumsum(num_patches_N, dim=0) - num_patches_N
+    offset_T = torch.arange(num_patches, device=grid_thw_N3.device)
+    if spmd.is_type_checking():
+        offset_T = spmd.mutate_type(
+            offset_T,
+            src={"dp": spmd.R, "tp": spmd.R, "cp": spmd.R},
+            dst={"dp": spmd.V, "tp": spmd.I, "cp": spmd.I},
+        )
+    offset_T = offset_T - item_start_N[item_T]
+    num_frames_T, height_T, width_T = grid_thw_N3[item_T].unbind(-1)
+    frame_area_T = height_T * width_T
+    return _PatchCoordinates(
+        item=item_T,
+        frame=offset_T // frame_area_T,
+        row=offset_T % frame_area_T // width_T,
+        col=offset_T % width_T,
+        num_frames=num_frames_T,
+        height=height_T,
+        width=width_T,
+    )
+
+
 def _get_temporal_pos_embed(
-    num_frames: int,
+    frame_T: torch.Tensor,
     embed_dim: int,
     *,
     base: float = 10000.0,
-    device: torch.device | None = None,
 ) -> torch.Tensor:
-    """Fixed 1D sinusoidal embeddings for the temporal axis (video frames).
+    """Fixed 1D sinusoidal embeddings of video frame indices.
 
-    Returns ``(num_frames, embed_dim)`` float32; the standard 1D sincos formula
+    Returns ``(len(frame_T), embed_dim)`` float32; the standard 1D sincos formula
     over frame indices.
 
     Args:
-        num_frames: Number of video frames (temporal positions).
+        frame_T: Frame index per patch.
         embed_dim: Embedding width per frame.
         base: Sinusoid base (longest wavelength); the conventional PE constant.
-        device: Device for the returned tensor.
     """
-    grid = torch.arange(num_frames, dtype=torch.float32, device=device)
-    omega = torch.arange(embed_dim // 2, dtype=torch.float32, device=device) / (
+    omega = torch.arange(embed_dim // 2, dtype=torch.float32, device=frame_T.device) / (
         embed_dim / 2.0
     )
     omega = 1.0 / base**omega
-    out = torch.outer(grid, omega)
+    out = torch.outer(frame_T.float(), omega)
     return torch.cat([out.sin(), out.cos()], dim=1)
+
+
+def _source_coordinate(
+    dst_T: torch.Tensor, out_size_T: torch.Tensor, *, in_size: int
+) -> torch.Tensor:
+    """Source coordinate of output index ``dst_T`` in a resize ``in_size -> out_size_T``.
+
+    PyTorch's ``area_pixel_compute_source_index`` for ``align_corners=False``:
+    the output index's center mapped back to the input.
+    """
+    # One correctly rounded division, as the decompositions' float scale;
+    # ``in_size / tensor`` would round a reciprocal and then a product.
+    scale_T = torch.full_like(out_size_T, in_size, dtype=torch.float32) / out_size_T
+    return scale_T * (dst_T.float() + 0.5) - 0.5
+
+
+def _cubic_taps(
+    dst_T: torch.Tensor, out_size_T: torch.Tensor, *, in_size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The 4 border-clamped source indices and Keys cubic weights (``A = -0.75``)."""
+    a = -0.75
+
+    def near(x: torch.Tensor) -> torch.Tensor:  # |x| <= 1
+        return ((a + 2) * x - (a + 3)) * x * x + 1
+
+    def far(x: torch.Tensor) -> torch.Tensor:  # 1 < |x| < 2
+        return ((a * x - 5 * a) * x + 8 * a) * x - 4 * a
+
+    src_T = _source_coordinate(dst_T, out_size_T, in_size=in_size)
+    lower_T = src_T.floor()
+    t_T = src_T - lower_T
+    offsets_A = torch.arange(-1, 3, device=dst_T.device)
+    index_TA = (lower_T.long().unsqueeze(-1) + offsets_A).clamp(0, in_size - 1)
+    weight_TA = torch.stack(
+        (far(t_T + 1.0), near(t_T), near(1.0 - t_T), far(2.0 - t_T)), dim=-1
+    )
+    return index_TA, weight_TA
+
+
+def _interpolate_pos_embed(
+    pos_embed: torch.Tensor,
+    *,
+    row_T: torch.Tensor,
+    col_T: torch.Tensor,
+    height_T: torch.Tensor,
+    width_T: torch.Tensor,
+    mode: Literal["bilinear", "bicubic"],
+) -> torch.Tensor:
+    """``F.interpolate`` of the position table, read at each patch.
+
+    Computes ``F.interpolate(table, size=(h, w), mode=mode)[row, col]`` for each
+    patch's ``(h, w, row, col)`` without a per-resolution loop: each patch
+    gathers its own taps. It follows PyTorch's decompositions of
+    ``upsample_{bilinear,bicubic}2d`` (``torch._decomp``) op for op, so it is
+    bitwise equal to ``F.interpolate`` in deterministic mode and equal up to
+    float32 rounding to the CUDA kernels, which contract into FMAs.
+
+    Args:
+        pos_embed: ``(height, width, D)`` learnable table.
+        row_T, col_T: Patch coordinates within its frame.
+        height_T, width_T: The patch's item grid ``(h, w)``.
+        mode: ``"bilinear"`` or ``"bicubic"`` (``align_corners=False``).
+
+    Returns:
+        ``(T, D)`` float32 position embeddings.
+    """
+    height, width, _ = pos_embed.shape
+    table_HWD = pos_embed.float()
+    if mode == "bilinear":
+        corners = []
+        for dst_T, size_T, in_size in (
+            (row_T, height_T, height),
+            (col_T, width_T, width),
+        ):
+            src_T = _source_coordinate(dst_T, size_T, in_size=in_size).clamp(min=0)
+            lower_T = src_T.long()
+            upper_T = (lower_T + 1).clamp(max=in_size - 1)
+            corners.append((lower_T, upper_T, (src_T - lower_T).unsqueeze(-1)))
+        (top_T, bottom_T, row_frac_T1), (left_T, right_T, col_frac_T1) = corners
+
+        def lerp(
+            start: torch.Tensor, end: torch.Tensor, weight: torch.Tensor
+        ) -> torch.Tensor:
+            return start + (end - start) * weight
+
+        # Along the width first, then the height.
+        upper_TD = lerp(
+            table_HWD[top_T, left_T], table_HWD[top_T, right_T], col_frac_T1
+        )
+        lower_TD = lerp(
+            table_HWD[bottom_T, left_T], table_HWD[bottom_T, right_T], col_frac_T1
+        )
+        return lerp(upper_TD, lower_TD, row_frac_T1)
+
+    row_index_TA, row_weight_TA = _cubic_taps(row_T, height_T, in_size=height)
+    col_index_TA, col_weight_TA = _cubic_taps(col_T, width_T, in_size=width)
+    # Along the width first, then the height; each a left-to-right sum.
+    rows = [
+        functools.reduce(
+            operator.add,
+            (
+                table_HWD[row_index_TA[:, i], col_index_TA[:, j]]
+                * col_weight_TA[:, j, None]
+                for j in range(4)
+            ),
+        )
+        for i in range(4)
+    ]
+    return functools.reduce(
+        operator.add,
+        (row_TD * row_weight_TA[:, i, None] for i, row_TD in enumerate(rows)),
+    )
 
 
 def _compute_learned_pos_embeds(
     pos_embed: torch.Tensor,
-    grids: list[list[int]],
-    interpolation_mode: str,
+    coords: _PatchCoordinates,
+    interpolation_mode: Literal["bilinear", "bicubic"],
 ) -> torch.Tensor:
     """Interpolated learnable 2D spatial pos-emb + fixed sinusoidal temporal.
 
     The learnable ``(height, width, dim)`` spatial table is interpolated to each
-    item's ``(h, w)`` patch grid (raster order). For video (``t > 1``) the
-    spatial embedding is repeated per frame and summed with a fixed 1D sinusoidal
-    temporal embedding (``_get_temporal_pos_embed``; only video hits this path).
+    item's ``(h, w)`` patch grid. Video patches (``t > 1``) add a fixed 1D
+    sinusoidal embedding of their frame index (``_get_temporal_pos_embed``).
 
     Args:
         pos_embed: (height, width, dim) learnable spatial position table.
-        grids: per-item ``[t, h, w]`` patch counts as host ints (``grid_thw``
-            read to CPU once by the caller, so the per-item loop adds no syncs).
-        interpolation_mode: ``F.interpolate`` mode (e.g. ``"bicubic"``).
+        coords: From ``_packed_patch_coordinates``.
+        interpolation_mode: ``F.interpolate`` mode it reproduces.
 
     Returns:
-        ``(total_num_patches, dim)`` packed position embeddings.
+        ``(T, dim)`` packed position embeddings.
     """
-    height, width, dim = pos_embed.shape
-    pos: dict[int, torch.Tensor] = {}
-
-    # (dim, height, width) for F.interpolate; .float() for bicubic.
-    grid_table = pos_embed.permute(2, 0, 1).unsqueeze(0).float()
-
-    hw_to_indices: dict[tuple[int, int], list[int]] = {}
-    for i, (_, h, w) in enumerate(grids):
-        hw_to_indices.setdefault((h, w), []).append(i)
-
-    for (h, w), indices in hw_to_indices.items():
-        if (h, w) == (height, width):
-            pos_hw = pos_embed.flatten(end_dim=1)
-        else:
-            pos_hw = (
-                F.interpolate(grid_table, size=(h, w), mode=interpolation_mode)
-                .squeeze(0)
-                .permute(1, 2, 0)
-                .reshape(h * w, dim)
-                .to(pos_embed.dtype)
-            )
-        for i in indices:
-            t = grids[i][0]
-            if t == 1:
-                pos[i] = pos_hw
-            else:
-                # (t, 1, dim) to broadcast the per-frame term over h*w patches.
-                time_weight = _get_temporal_pos_embed(
-                    t, dim, device=pos_embed.device
-                ).unsqueeze(1)
-                frames = pos_hw.unsqueeze(0).repeat(t, 1, 1)
-                frames = frames + time_weight.to(frames.dtype)
-                pos[i] = frames.reshape(t * h * w, dim)
-
-    packed_pos = torch.cat([pos[i] for i in range(len(grids))], dim=0)
-    if spmd.is_type_checking():
-        # `packed_pos` is inferred as DP-replicated from `pos_embed`, but it varies
-        # across DP ranks because each rank has different `grids`.
-        packed_pos = spmd.mutate_type(packed_pos, "dp", src=spmd.R, dst=spmd.V)
-    return packed_pos
-
-
-def _compute_2d_positions(grids: list[list[int]], device: torch.device) -> torch.Tensor:
-    """Compute packed 2D RoPE coordinates in raster order.
-
-    Frames repeat the spatial pattern.
-
-    Args:
-        grids: per-item ``[t, h, w]`` patch counts as host ints (``grid_thw``
-            read to CPU once by the caller, so the per-item loop adds no syncs).
-        device: Device for the position indices.
-
-    Returns:
-        ``(total_num_patches, 2)`` row/column coordinates.
-    """
-    positions: dict[int, torch.Tensor] = {}
-    # Group by (h, w) so the per-resolution coordinate grid is built once.
-    hw_to_indices: dict[tuple[int, int], list[int]] = {}
-    for i, (_, h, w) in enumerate(grids):
-        hw_to_indices.setdefault((h, w), []).append(i)
-
-    for (h, w), indices in hw_to_indices.items():
-        # Raster order: position p -> (row = p // w, col = p % w).
-        flat_T = torch.arange(h * w, device=device)
-        if spmd.is_type_checking():
-            flat_T = spmd.mutate_type(flat_T, "tp", src=spmd.R, dst=spmd.I)
-            flat_T = spmd.mutate_type(flat_T, "cp", src=spmd.R, dst=spmd.I)
-        spatial_TC = torch.stack((flat_T // w, flat_T % w), dim=-1)
-        for i in indices:
-            positions[i] = spatial_TC.repeat(grids[i][0], 1)
-
-    positions_TC = torch.cat([positions[i] for i in range(len(grids))], dim=0)
-    if spmd.is_type_checking():
-        positions_TC = spmd.mutate_type(positions_TC, "dp", src=spmd.R, dst=spmd.V)
-    return positions_TC
+    pos_TD = _interpolate_pos_embed(
+        pos_embed,
+        row_T=coords.row,
+        col_T=coords.col,
+        height_T=coords.height,
+        width_T=coords.width,
+        mode=interpolation_mode,
+    ).to(pos_embed.dtype)
+    temporal_TD = _get_temporal_pos_embed(coords.frame, pos_embed.shape[-1])
+    is_video_T1 = (coords.num_frames > 1).unsqueeze(-1)
+    return pos_TD + torch.where(is_video_T1, temporal_TD, 0.0).to(pos_TD.dtype)
 
 
 def _tpool_patch_merger(
     hidden_TD: torch.Tensor,
-    grids: list[list[int]],
+    coords: _PatchCoordinates,
+    *,
+    grid_thw_N3: torch.Tensor,
     merge_kernel_size: tuple[int, int],
 ) -> torch.Tensor:
     """Temporal mean pooling + spatial merge over packed visual items.
 
-    For each item ``(t, h, w)``: reshape its valid patches to
-    ``(t, h, w, D)``, mean over the temporal axis, then group spatial
-    ``kh x kw`` neighbors and concatenate them along the feature axis, yielding
-    ``(h/kh * w/kw)`` merged tokens of dim ``kh*kw*D``.
+    Each patch adds into the slot ``merged token * kh * kw + its offset in the
+    kh x kw kernel``; merged tokens follow item order, raster order within an
+    item. Dividing a slot by its patch count, the item's frame count, gives the
+    temporal mean; viewing the slots as ``(T / (kh*kw), kh*kw*D)``
+    concatenates each merged token's ``kh x kw`` neighbors along the feature
+    axis.
 
     Args:
-        hidden_TD: ``(total_num_patches, D)`` packed patch features.
-        grids: per-item ``[t, h, w]`` patch counts as host ints (``grid_thw``
-            read to CPU once by the caller, so the per-item loop adds no syncs).
+        hidden_TD: ``(T, D)`` packed patch features.
+        coords: From ``_packed_patch_coordinates``.
+        grid_thw_N3: ``(N, 3)`` patch counts ``[t, h, w]`` per item.
         merge_kernel_size: ``(kh, kw)`` spatial merge factors.
 
     Returns:
-        Packed merged tokens with shape
-        ``(sum_i((h_i/kh)*(w_i/kw)), kh*kw*D)``. Each item's token count is
-        ``(h/kh) * (w/kw)``.
+        ``(T / (kh*kw), kh*kw*D)`` merged tokens, ``(h/kh) * (w/kw)`` per item.
+        Pooling ``t > 1`` frames leaves the trailing rows zero.
     """
-    d_model = hidden_TD.shape[-1]
+    num_patches, d_model = hidden_TD.shape
     kh, kw = merge_kernel_size
-    merged_dim = kh * kw * d_model
+    num_merged_N = (grid_thw_N3[:, 1] // kh) * (grid_thw_N3[:, 2] // kw)
+    merged_start_N = torch.cumsum(num_merged_N, dim=0) - num_merged_N
+    row_T, col_T = coords.row, coords.col
+    merged_token_T = (
+        merged_start_N[coords.item] + row_T // kh * (coords.width // kw) + col_T // kw
+    )
+    slot_T = merged_token_T * (kh * kw) + row_T % kh * kw + col_T % kw
 
-    merged: list[torch.Tensor] = []
-    offset = 0
-    for t, h, w in grids:
-        num_patches = t * h * w
-        seq = hidden_TD[offset : offset + num_patches]
-        offset += num_patches
-        new_h, new_w = h // kh, w // kw
-        # (t, new_h, kh, new_w, kw, D) -> mean over t -> group spatial kernel.
-        seq = seq.view(t, new_h, kh, new_w, kw, d_model)
-        seq = seq.permute(0, 1, 3, 2, 4, 5).mean(dim=0)
-        merged.append(seq.reshape(new_h * new_w, merged_dim))
-
-    packed_merged = torch.cat(merged, dim=0)
-    return packed_merged
+    hidden_fp32_TD = hidden_TD.float()
+    summed_TD = torch.zeros_like(hidden_fp32_TD).index_add(0, slot_T, hidden_fp32_TD)
+    num_frames_T = torch.zeros(
+        num_patches, dtype=torch.float32, device=hidden_TD.device
+    ).index_add(0, slot_T, torch.ones_like(slot_T, dtype=torch.float32))
+    pooled_TD = summed_TD / num_frames_T.clamp(min=1).unsqueeze(-1)
+    return pooled_TD.to(hidden_TD.dtype).view(-1, kh * kw * d_model)
 
 
 class VisionProjector(Module):
@@ -260,7 +358,7 @@ class MoonViTEncoder(Module):
         # Learnable 2D spatial position table, shape (height, width, dim).
         init_pos_emb_height: int
         init_pos_emb_width: int
-        interpolation_mode: str
+        interpolation_mode: Literal["bilinear", "bicubic"]
 
         # Sub-modules.
         patch_embed_proj: Linear.Config
@@ -268,10 +366,20 @@ class MoonViTEncoder(Module):
         final_norm: LayerNorm.Config | RMSNorm.Config
         projector: Module.Config
 
+        def __post_init__(self) -> None:
+            # Explicit parent: slots dataclasses can't use zero-arg super().
+            Module.Config.__post_init__(self)
+            if self.interpolation_mode not in ("bilinear", "bicubic"):
+                raise ValueError(
+                    "MoonViT interpolation_mode must be 'bilinear' or 'bicubic', "
+                    f"got {self.interpolation_mode!r}."
+                )
+
     def __init__(self, config: Config):
         super().__init__()
         self.config = config
-        self.merge_kernel_size = tuple(config.merge_kernel_size)
+        kernel_h, kernel_w = config.merge_kernel_size
+        self.merge_kernel_size = (kernel_h, kernel_w)
         self.interpolation_mode = config.interpolation_mode
 
         self.patch_embed = config.patch_embed_proj.build()
@@ -287,29 +395,6 @@ class MoonViTEncoder(Module):
         self.final_norm = config.final_norm.build()
         self.projector = config.projector.build()
 
-    def compute_position_embeddings(
-        self, grids: list[list[int]]
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute both position inputs for packed visual patches.
-
-        Delegates to two standalone helpers:
-        - ``_compute_learned_pos_embeds``: interpolated learnable spatial table
-          (plus a runtime sinusoidal temporal term for videos).
-        - ``_compute_2d_positions``: packed row/column coordinates for RoPE.
-
-        Args:
-            grids: per-item ``[t, h, w]`` patch counts as host ints (``grid_thw``
-                read to CPU once by ``forward``).
-        Returns:
-            learned_pos: ``(total_num_patches, dim)`` additive positions.
-            positions: ``(total_num_patches, 2)`` row/column coordinates.
-        """
-        learned_pos_TD = _compute_learned_pos_embeds(
-            self.pos_embed, grids, self.interpolation_mode
-        )
-        positions_TC = _compute_2d_positions(grids, self.pos_embed.device)
-        return learned_pos_TD, positions_TC
-
     # Vision activations are never sequence-sharded, so they stay TP-invariant.
     @disable_dense_sp()
     def forward(
@@ -321,44 +406,45 @@ class MoonViTEncoder(Module):
         """Encode packed image or video patches.
 
         Args:
-            pixel_values: ``(total_num_patches, patch_dim)`` packed patches.
+            pixel_values: ``(T, patch_dim)`` packed patches.
             grid_thw: ``(N, 3)`` patch counts ``[t, h, w]`` per item.
 
         Returns:
-            ``(total_num_merged, text_hidden_size)`` packed projected features.
+            ``(T / (kh*kw), text_hidden_size)`` projected merged tokens in item
+            order, ``(h/kh) * (w/kw)`` per item. With videos, the rows after the
+            last item's are unused (see ``_tpool_patch_merger``).
 
         Each item's ``(h, w)`` must be divisible by ``merge_kernel_size`` and its
         patches must arrive in raster order ``(t, h, w)`` (both contracts are
-        dataloader-guaranteed and checked below). The 2D RoPE / position
-        embeddings index ``row = p // w, col = p % w``.
+        dataloader-guaranteed and checked below). Every shape derives from
+        ``pixel_values.shape[0]``, and the grid stays on the device: no host
+        sync and no per-item loop, so one trace serves any image layout.
         """
-        # One host sync for the whole forward: read the (N, 3) grid to CPU ints.
-        grids = grid_thw.tolist()  # [[t, h, w], ...]
-
-        # Grid contract (dataloader-guaranteed); assert so a bad batch fails
-        # clearly instead of with a cryptic view/index error in the helpers.
         kh, kw = self.merge_kernel_size
-        for t, h, w in grids:
-            assert (
-                h % kh == 0 and w % kw == 0
-            ), f"grid {h}x{w} indivisible by {(kh, kw)}"
+        num_patches = pixel_values.shape[0]
+        # TODO: torch._assert_async is private; switch to a public
+        # device-side assert once PyTorch has one.
+        torch._assert_async(
+            grid_thw.prod(dim=-1).sum() == num_patches,
+            "pixel_values and grid_thw describe different patch counts",
+        )
+        torch._assert_async(
+            ((grid_thw[:, 1] % kh == 0) & (grid_thw[:, 2] % kw == 0)).all(),
+            f"grid_thw has a grid indivisible by merge_kernel_size {(kh, kw)}",
+        )
+        coords = _packed_patch_coordinates(grid_thw, num_patches=num_patches)
 
-        segment_lengths = grid_thw.prod(dim=-1)
-        total_tokens = pixel_values.shape[0]
-        expected_tokens = sum(t * h * w for t, h, w in grids)
-        if total_tokens != expected_tokens:
-            raise ValueError(
-                f"pixel_values contains {total_tokens} patches but grid_thw "
-                f"describes {expected_tokens}."
-            )
-
-        learned_pos_TD, positions_TC = self.compute_position_embeddings(grids)
+        learned_pos_TD = _compute_learned_pos_embeds(
+            self.pos_embed, coords, self.interpolation_mode
+        )
         x = self.patch_embed(pixel_values) + learned_pos_TD
+        positions_TC = torch.stack((coords.row, coords.col), dim=-1)
 
-        # Attention metadata creation is blackboxed from typechecking.
+        # Attention metadata creation is blackboxed from typechecking. The
+        # packed length bounds every item's, so it serves as the maximum.
         with spmd.no_typecheck():
             attention_mask = create_block_diagonal_varlen_metadata(
-                segment_lengths, max_segment_length=max(t * h * w for t, h, w in grids)
+                grid_thw.prod(dim=-1), max_segment_length=num_patches
             )
 
         for block in self.layers.values():
@@ -371,8 +457,12 @@ class MoonViTEncoder(Module):
         x = self.final_norm(x)
 
         # Temporal pool + spatial merge, then project to the LLM hidden size.
-        # pyrefly: ignore [bad-argument-type]
-        merged = _tpool_patch_merger(x, grids, self.merge_kernel_size)
+        merged = _tpool_patch_merger(
+            x,
+            coords,
+            grid_thw_N3=grid_thw,
+            merge_kernel_size=self.merge_kernel_size,
+        )
         return self.projector(merged)
 
 
@@ -392,7 +482,7 @@ class KimiK25VisionEncoder(MoonViTEncoder):
 
         init_pos_emb_height: int = 64
         init_pos_emb_width: int = 64
-        interpolation_mode: str = "bicubic"
+        interpolation_mode: Literal["bilinear", "bicubic"] = "bicubic"
 
         final_norm: LayerNorm.Config  # pyrefly: ignore [bad-override]
         projector: VisionProjector.Config  # pyrefly: ignore [bad-override]

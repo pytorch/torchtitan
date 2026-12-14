@@ -244,9 +244,11 @@ class KimiK25Model(MultimodalModel, KimiK2Model):
             tokens, num_tokens_per_item, placeholder_id
         )
         if vision_positions:
+            # Pooling video frames leaves the encoder's trailing rows unused.
+            num_vision_tokens = sum(n for _, _, n in vision_positions)
             inputs_embeds = scatter_vision_embeds(
                 inputs_embeds,
-                vision_embeds=vision_embeds,
+                vision_embeds=vision_embeds[:num_vision_tokens],
                 vision_positions=vision_positions,
             )
         return inputs_embeds

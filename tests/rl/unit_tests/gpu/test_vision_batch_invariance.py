@@ -73,9 +73,9 @@ def test_vision_features_do_not_depend_on_the_pack(
             torch.cat([pixel_values[name] for name in names]),
             grid_thw=torch.tensor([grids[name] for name in names], device="cuda"),
         )
-        return dict(
-            zip(names, merged.split([num_merged_tokens[name] for name in names]))
-        )
+        sizes = [num_merged_tokens[name] for name in names]
+        # Pooling video frames leaves the encoder's trailing rows unused.
+        return dict(zip(names, merged[: sum(sizes)].split(sizes)))
 
     with torch.no_grad(), set_batch_invariant_mode(True):
         alone = {name: encode([name])[name] for name in grids}
