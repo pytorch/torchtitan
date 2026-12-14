@@ -5,26 +5,39 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Compare the BF16 Small debug decoder with same-weight eager Transformers 5.25.0.
+"""Check Inkling 2 against same-weight eager Transformers 5.25.0.
 
-CPU uses the dense eager reference for both logits and gradients. Use
---device cuda to check compiled FlexAttention against HF on the same GPU.
+CI's Transformers predates Inkling 2, so these checks run offline:
+
+- decoder: BF16 logits and every parameter gradient of the debug decoder. CPU
+  uses the dense eager attention reference; --device cuda uses compiled
+  FlexAttention.
+- attention: one sliding and one full FP32 attention layer on packed
+  documents vs HF on each document, with all gradients (CPU).
+- checkpoint: HF import/export of every tensor, and conversion of a synthetic
+  checkpoint in the published NVFP4/MXFP8 format into one the unmodified HF
+  CausalLM loads (CPU).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import tempfile
 from contextlib import AbstractContextManager, nullcontext
+from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import torch
+import torch.distributed.checkpoint as dcp
 import torch.nn.functional as F
-import torch_remat as remat
+from safetensors.torch import save_file
 from torch.nn.attention.flex_attention import BlockMask, create_mask
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.models.inkling2 import build_model_config, MODEL_FLAVORS
+from torchtitan.models.inkling2 import attention, build_model_config, MODEL_FLAVORS
+from torchtitan.models.inkling2.state_dict_adapter import Inkling2StateDictAdapter
 from torchtitan.tools.utils import set_default_dtype
 
 if TYPE_CHECKING:
@@ -43,7 +56,6 @@ def eager_relative_attention(
     kernel_options: dict,
 ) -> torch.Tensor:
     """Dense test oracle: softmax over the keys and one extra zero-value sink."""
-    remat.recompute_needs_tensor(sinks)
     bias = r @ rel_proj
     tokens, heads, width = q.shape
     groups = heads // k.size(1)
@@ -75,7 +87,7 @@ def use_eager_reference_attention() -> AbstractContextManager:
     )
 
 
-def hf_config(flavor: str) -> PreTrainedConfig:
+def _hf_config(flavor: str) -> PreTrainedConfig:
     """Match the native flavor's dimensions; use Hugging Face's text decoder."""
     from transformers import AutoConfig
 
@@ -108,15 +120,13 @@ def hf_config(flavor: str) -> PreTrainedConfig:
     )
 
 
-def check_decoder_parity(
-    flavor: str, *, device: str = "cpu"
-) -> dict[str, float | int | str]:
+def _check_decoder_parity(flavor: str, *, device: str) -> dict[str, float | int | str]:
     from transformers import AutoModelForCausalLM
 
     config = build_model_config(flavor, parallelism=ParallelismConfig())
     torch.manual_seed(42)
     reference = AutoModelForCausalLM.from_config(
-        hf_config(flavor),
+        _hf_config(flavor),
         dtype=torch.bfloat16,
         attn_implementation="eager",
         experts_implementation="eager",
@@ -199,10 +209,257 @@ def check_decoder_parity(
     }
 
 
+def _check_packed_attention_parity(*, full: bool) -> dict[str, float | str]:
+    """Check uncompiled Flex and eager forwards, and test-only eager backward, vs HF."""
+    from transformers.models.inkling2 import modeling_inkling2 as hf
+
+    torch.manual_seed(17)
+    model_config = build_model_config("debug-small", parallelism=ParallelismConfig())
+    layer_id, layer = next(
+        (i, layer)
+        for i, layer in enumerate(model_config.layers)
+        if layer.attention.inner_attention.is_full_attention == full
+    )
+    # Exercise clipping and logarithmic position scaling at a tractable doc length.
+    c = replace(
+        layer.attention,
+        qk_l2_clip_threshold=1.0,
+        rel_l2_clip_threshold=1.0,
+        log_scaling_n_floor=2,
+    )
+    native = c.build()
+    width = c.wq.in_features
+    ref_config = hf.Inkling2TextConfig(
+        hidden_size=width,
+        num_hidden_layers=1,
+        layer_types=["hybrid" if full else "hybrid_sliding"],
+        num_attention_heads=c.n_heads,
+        swa_num_attention_heads=c.n_heads,
+        num_key_value_heads=c.n_kv_heads,
+        swa_num_key_value_heads=c.n_kv_heads,
+        head_dim=c.head_dim,
+        swa_head_dim=c.head_dim,
+        d_rel=c.d_rel,
+        rel_extent=c.rel_extent,
+        sliding_window_size=c.rel_extent,
+        qk_l2_clip_threshold=c.qk_l2_clip_threshold,
+        rel_l2_clip_threshold=c.rel_l2_clip_threshold,
+        log_scaling_n_floor=c.log_scaling_n_floor,
+        conv_kernel_size=c.conv_kernel_size,
+    )
+    ref_config._attn_implementation = "eager"
+    reference = (hf.Inkling2FullAttention if full else hf.Inkling2SlidingAttention)(
+        ref_config, layer_idx=0
+    )
+    with torch.no_grad():
+        for p in reference.parameters():
+            p.normal_(std=0.3)
+    adapter = Inkling2StateDictAdapter(model_config, hf_assets_path=None)
+    hf_prefix = f"model.layers.{layer_id}.self_attn."
+    native_prefix = f"layers.{layer_id}.attention."
+
+    def native_keys(tensors):
+        translated = adapter.from_hf({hf_prefix + key: t for key, t in tensors})
+        return {key.removeprefix(native_prefix): t for key, t in translated.items()}
+
+    native.load_state_dict(native_keys(reference.named_parameters()))
+    lengths = (c.rel_extent + 3, 1, c.conv_kernel_size - 1)
+    positions = torch.cat([torch.arange(length) for length in lengths])
+    inputs = [torch.randn(sum(lengths), width, requires_grad=True) for _ in range(3)]
+    ref_inputs = [t.detach().clone().requires_grad_() for t in inputs]
+    metadata = c.inner_attention.build_attention_metadata(positions)
+    # CPU Inductor doesn't return LSE: run public Flex without the outer compile.
+    with torch.no_grad(), patch.object(
+        attention,
+        "_compiled_projected_flex_attention",
+        attention._projected_flex_attention,
+    ):
+        flex_output = native(*inputs, positions, metadata)
+    with use_eager_reference_attention():
+        y = native(*inputs, positions, metadata)
+    expected = []
+    for q, k, v in zip(*(t.split(lengths) for t in ref_inputs), strict=True):
+        pos = torch.arange(len(q))
+        distance = hf.get_relative_distance(q.unsqueeze(0), None, not full)
+        mask = torch.zeros_like(distance, dtype=q.dtype)
+        mask.masked_fill_(distance < 0, -torch.inf)
+        if not full:
+            mask.masked_fill_(distance >= c.rel_extent, -torch.inf)
+        out, _ = reference(
+            hidden_states=q.unsqueeze(0),
+            key_hidden_states=k.unsqueeze(0),
+            value_hidden_states=v.unsqueeze(0),
+            attention_mask=mask,
+            relative_distance=distance,
+            position_ids=pos.unsqueeze(0),
+        )
+        expected.append(out.squeeze(0))
+    expected = torch.cat(expected)
+    probe = torch.randn_like(y)
+    expected.backward(probe)
+    y.backward(probe)
+    torch.testing.assert_close(flex_output, expected.detach())
+    torch.testing.assert_close(y, expected)
+    torch.testing.assert_close([x.grad for x in inputs], [x.grad for x in ref_inputs])
+    torch.testing.assert_close(
+        {key: p.grad for key, p in native.named_parameters()},
+        native_keys((key, p.grad) for key, p in reference.named_parameters()),
+    )
+    return {
+        "attention": "full" if full else "sliding",
+        "max_absolute_flex_output_diff": (flex_output - expected).abs().max().item(),
+        "max_absolute_eager_output_diff": (y - expected).abs().max().item(),
+    }
+
+
+def _check_hf_checkpoint_round_trip(flavor: str, directory: Path) -> dict[str, int]:
+    """Load a canonical HF checkpoint and export every tensor back bitwise."""
+    from transformers import AutoModelForCausalLM
+
+    hf = AutoModelForCausalLM.from_config(
+        _hf_config(flavor), dtype=torch.bfloat16
+    ).state_dict()
+    # Include values not representable in BF16 in every FP32 control, including
+    # the router correction buffer, which is normally initialized to zero.
+    for value in hf.values():
+        if value.dtype == torch.float32:
+            value.uniform_(-0.1, 0.1)
+    save_file(hf, directory / "model.safetensors")
+    config = build_model_config(flavor, parallelism=ParallelismConfig())
+    with set_default_dtype(torch.bfloat16):
+        model = config.build()
+    adapter = model.state_dict_adapter_cls(config, None)
+    dest = adapter.to_hf(model.state_dict())
+    assert dest.keys() == hf.keys()
+    dcp.load(
+        dest, storage_reader=adapter.get_hf_storage_reader(str(directory)), no_dist=True
+    )
+    model.load_state_dict(adapter.from_hf(dest), strict=True)
+    gate, up = model.layers["0"].feed_forward.routed_experts.w13.weight.unbind(1)
+    hf_gate, hf_up = hf["model.layers.0.mlp.experts.gate_up_proj"].chunk(2, dim=1)
+    torch.testing.assert_close(gate, hf_gate, rtol=0, atol=0)
+    torch.testing.assert_close(up, hf_up, rtol=0, atol=0)
+    torch.testing.assert_close(adapter.to_hf(model.state_dict()), hf, rtol=0, atol=0)
+    return {"hf_tensors": len(hf)}
+
+
+def _check_published_checkpoint_conversion(
+    flavor: str, directory: Path
+) -> dict[str, int]:
+    """Convert published scales and interleaved rows for the unmodified HF CausalLM."""
+    from scripts.checkpoint_conversion.convert_inkling2_checkpoint import (
+        convert_checkpoint,
+    )
+    from transformers import AutoModelForCausalLM
+    from transformers.core_model_loading import revert_weight_conversion
+
+    config = _hf_config(flavor)
+    raw, output = directory / "raw", directory / "text"
+    config.save_pretrained(raw)
+    model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16)
+    state = revert_weight_conversion(model, model.state_dict())
+    groups = {}
+    for key, value in list(state.items()):
+        if ".mlp.experts." not in key:
+            transform = "cast"
+            dtype = str(value.dtype).removeprefix("torch.")
+        elif key.endswith("w13_weight"):
+            # Distinct HF gate/up rows, negative high nibble, different FP4 block scales.
+            e, rows, d = value.shape
+            transform, dtype = "nvfp4_nearest", "uint8"
+            state[key] = torch.full((e, rows, d // 2), 0xD1, dtype=torch.uint8)
+            state[key][:, 1::2].fill_(0x3E)
+            scale = torch.full((e, rows, d // 16), 0.25)
+            scale[..., 1::2] = 0.5
+            state[key + "_scale"] = scale.to(torch.float8_e4m3fn)
+            state[key + "_amax"] = torch.arange(1, e + 1, dtype=torch.float32)
+            state[key + "_outer_scale_denominator"] = torch.tensor([8.0])
+        else:
+            transform, dtype = "mxfp8_nearest", "float8_e4m3fn"
+            e, rows, d = value.shape
+            state[key] = torch.full_like(value, -1.5, dtype=torch.float8_e4m3fn)
+            state[key + "_scale"] = (
+                torch.arange(e, dtype=torch.uint8)
+                .view(e, 1, 1)
+                .expand(e, rows, d // 32)
+                .contiguous()
+                + 126
+            )
+        group = groups.setdefault(
+            (transform, dtype),
+            {"tensors": [], "weight_transform": transform, "output_dtype": dtype},
+        )
+        group["tensors"].append(key)
+        if transform == "nvfp4_nearest":
+            group.update(
+                weight_scale_format="amax_denominator", weight_block_shape=[1, 16]
+            )
+        elif transform == "mxfp8_nearest":
+            group["weight_block_shape"] = [32, 32]
+    save_file(state, raw / "model.safetensors")
+    (raw / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(state, "model.safetensors")})
+    )
+    (raw / "hf_quant_config.json").write_text(
+        json.dumps({"model": {"parameter_groups": list(groups.values())}})
+    )
+    convert_checkpoint(raw, output)
+    trained, info = AutoModelForCausalLM.from_pretrained(
+        output, output_loading_info=True, dtype=torch.bfloat16
+    )
+    assert not any(info.values()), info
+    experts = trained.model.layers[0].mlp.experts
+    gate, up = experts.gate_up_proj.chunk(2, dim=1)
+    for expert in range(config.n_routed_experts):
+        outer = (expert + 1) / 8
+        for act, pair in [(gate, [0.5, -3]), (up, [-4, 1.5])]:
+            expected = torch.tensor(pair * 8) * outer
+            for block, inner in enumerate([0.25, 0.5]):
+                assert torch.equal(
+                    act[expert, 0, block * 16 : (block + 1) * 16],
+                    (inner * expected).bfloat16(),
+                )
+        assert (experts.down_proj[expert] == -1.5 * 2 ** (expert - 1)).all()
+    assert all(p.requires_grad for p in trained.parameters())
+    torch.testing.assert_close(
+        trained.lm_head.weight, model.lm_head.weight, rtol=0, atol=0
+    )
+
+    # A broadcastable outer scale would otherwise change many experts silently.
+    key = "model.llm.layers.0.mlp.experts.w13_weight_amax"
+    state[key] = state[key][:1].clone()
+    save_file(state, raw / "model.safetensors")
+    try:
+        convert_checkpoint(raw, directory / "corrupt")
+    except ValueError as error:
+        assert "Wrong storage shape" in str(error), error
+    else:
+        raise AssertionError("A broadcastable outer scale was accepted")
+    assert not (directory / "corrupt").exists()
+    return {"source_tensors": len(state)}
+
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--flavor", choices=("debug-small",), default="debug-small")
-    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument(
+        "--device",
+        choices=("cpu", "cuda"),
+        default="cpu",
+        help="Device for the decoder check; the other checks run on CPU.",
+    )
     args = parser.parse_args()
-    result = check_decoder_parity(args.flavor, device=args.device)
-    print(json.dumps({"flavor": args.flavor, **result}))
+    for full in (False, True):
+        result = _check_packed_attention_parity(full=full)
+        print(json.dumps({"check": "attention", **result}))
+    for name, check in (
+        ("checkpoint_round_trip", _check_hf_checkpoint_round_trip),
+        ("published_checkpoint", _check_published_checkpoint_conversion),
+    ):
+        with tempfile.TemporaryDirectory() as directory:
+            result = check(args.flavor, Path(directory))
+        print(json.dumps({"check": name, "flavor": args.flavor, **result}))
+    result = _check_decoder_parity(args.flavor, device=args.device)
+    print(json.dumps({"check": "decoder", "flavor": args.flavor, **result}))

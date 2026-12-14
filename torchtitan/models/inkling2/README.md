@@ -33,9 +33,11 @@ in FP32, the debug decoder matches HF to FP32 rounding. In BF16 on GB200, with t
 
 Most of the difference comes from Flex's BF16 softmax rounding (unnormalized
 exponentials rounded before the value matmul, sink applied afterwards); the block
-mix also sums snapshots in a different order than HF. Run
+mix also sums snapshots in a different order than HF. CI's Transformers predates
+Inkling 2, so the HF checks run offline:
 `python -m scripts.checkpoint_conversion.numerical_tests_inkling2 --device cuda`
-to check the debug decoder's logits and all parameter gradients against HF.
+checks the debug decoder's logits and all parameter gradients, each attention
+type on packed documents, and HF checkpoint import, export and conversion.
 
 ## Attention Memory
 
@@ -43,6 +45,11 @@ Compiled Flex stores no dense `[T, T]` scores; BlockMask index tables are O((T/1
 about 1.25 MiB per mask at 32K. The BF16 relative-bias table
 `[T, H, min(T, 1024)]` is rebuilt in backward from its rank-16 factors rather
 than saved.
+
+The training recipe lists the attention core, `attention.inner_attention`, in
+`recompute_regions`, so backward reruns FlexAttention and the sink scaling
+rather than retaining what they save for backward (e.g. the attention output
+and log-sum-exp) in every layer.
 
 ## Fine-tuning from HF weights
 
