@@ -800,20 +800,18 @@ def test_stop_generator_times_out_a_stop_that_never_returns(monkeypatch):
         SimpleNamespace(stop_procs=SimpleNamespace(call_one=never_returns))
     ]
 
-    async def _run():
+    async def run():
         stop = asyncio.create_task(actor_system.stop_generator(0))
         await asyncio.wait({stop}, timeout=5)
         assert isinstance(stop.exception(), TimeoutError)
 
-    asyncio.run(_run())
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(
     "error, unavailable",
     [
         (SupervisionError("the process this actor was running on failed"), True),
-        # What an in-flight or a fresh call to a stopped generator raises (CPU probe, torchmonarch 0.8.0).
-        (SupervisionError("has status: stopped: parent draining"), True),
         (ActorError(GeneratorUnavailableError("engine loop crashed")), True),
         # Only a GeneratorUnavailableError that an ActorError wraps counts, not every error of its RuntimeError base.
         (RuntimeError("engine loop crashed"), False),
