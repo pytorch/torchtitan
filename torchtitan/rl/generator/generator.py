@@ -72,12 +72,10 @@ class Generator(Configurable):
       `VLLMEngine` (`vllm/engine.py`) and `SGLangEngine` (`sglang/engine.py`) and selected by
       `Config.engine`.
 
-    `prefetch_model_state_dict` runs on the caller's event loop and fills the prefetch buffers a load
-    reads: the router awaits it before `load_model_state_dict` and sends the next prefetch only after
-    that load. With ``model_state_dict_load_mode="gpu_fetch"``, the prefetch is a no-op and the load
-    reads the StorageVolume snapshot directly into the engine's weights. The trainer's next push waits
-    for every rank's prefetch and load unless the router recorded this generator's failure, after
-    which the push may overwrite weights this generator still reads, corrupting only its own copy.
+    `prefetch_model_state_dict` runs on the caller's event loop and fills the prefetch buffers a load reads, and the
+    router awaits it before `load_model_state_dict`. With ``model_state_dict_load_mode="gpu_fetch"`` it is a no-op and
+    the load reads the StorageVolume snapshot into the engine's weights. The next push waits for every rank's prefetch
+    and load unless the router recorded this generator's failure, after which it may tear only this generator's copy.
 
     Args:
         config: Generator-specific configuration, including its model.
