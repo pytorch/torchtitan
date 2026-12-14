@@ -150,6 +150,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         tokenizer_config: HuggingFaceTokenizer.Config,
         renderer_config: RendererConfig,
         hf_assets_path: str,
+        max_context_length: int,
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
         """Start the local servers this worker's episodes use:
@@ -164,6 +165,9 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         `hf_assets_path`, so `tokenizer_config` is unused.
         """
         del tokenizer_config
+        # TODO: use max_context_length in place of GenerationServer.Config.max_rollout_tokens,
+        # which recipes set to the same value.
+        del max_context_length
         if vision_processor_config is not None:
             # TODO: pass the vision processor to the renderer this worker's train client builds.
             raise NotImplementedError(

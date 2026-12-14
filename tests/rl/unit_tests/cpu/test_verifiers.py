@@ -252,6 +252,7 @@ def test_setup_async_builds_the_train_client_and_bypasses_the_proxy(
             tokenizer_config=cast(HuggingFaceTokenizer.Config, None),
             renderer_config=config,
             hf_assets_path="muse-checkpoint",
+            max_context_length=4096,
         )
     )
 

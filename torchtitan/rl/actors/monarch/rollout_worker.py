@@ -56,6 +56,7 @@ class RolloutWorkerActor(Actor):
         tokenizer_config: HuggingFaceTokenizer.Config,
         renderer_config: RendererConfig,
         hf_assets_path: str,
+        max_context_length: int,
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
         self._worker = self._worker_config.build()
@@ -63,6 +64,7 @@ class RolloutWorkerActor(Actor):
             tokenizer_config=tokenizer_config,
             renderer_config=renderer_config,
             hf_assets_path=hf_assets_path,
+            max_context_length=max_context_length,
             vision_processor_config=vision_processor_config,
         )
 
