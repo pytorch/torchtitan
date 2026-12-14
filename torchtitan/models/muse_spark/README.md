@@ -137,7 +137,7 @@ FakePG on one GPU.
 
 | recipe | GPUs | seq len | global batch | DP / TP / CP | attention | Adam moments |
 | --- | ---: | ---: | ---: | --- | --- | --- |
-| `muse_spark_816b_a42b_dist_moe_bf16_spmd_64` | 64 | 32K | 64 | 8 / 1 / 8 | FA4 varlen, 64 documents | pinned host |
+| `muse_spark_816b_a42b_dist_moe_bf16_spmd_64` | 64 | 32K | 64 | 8 / 1 / 8 | FA4 varlen, 64 documents | pinned host, update overlapped with the next forward |
 | `muse_spark_816b_a42b_dist_moe_bf16_spmd_256` | 256 | 96K | 128 | 16 / 4 / 4 | Flex-Flash | device |
 | `muse_spark_816b_a42b_dist_moe_bf16_spmd_512` | 512 | 192K | 128 | 16 / 4 / 8 | Flex-Flash | device |
 
