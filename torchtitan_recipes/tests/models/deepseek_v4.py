@@ -374,9 +374,11 @@ def deepseek_v4_mtp_debugmodel(
         parallelism=parallelism,
     )
     return _DeepSeekV4TrainerConfig(
-        loss=MTPLossWrapper.Config(
-            loss_fn=CrossEntropyLoss.Config(
-                global_vocab_size=decoder_vocab_size(model_config),
+        loss=ChunkedLossWrapper.Config(
+            loss_fn=MTPLossWrapper.Config(
+                loss_fn=CrossEntropyLoss.Config(
+                    global_vocab_size=decoder_vocab_size(model_config),
+                ),
             ),
         ),
         metrics=MetricsProcessor.Config(log_freq=1),

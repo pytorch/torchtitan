@@ -256,6 +256,9 @@ class DistMuon(Optimizer):
         ns_device: Literal["accelerator"] | None = None,
     ) -> None:
         self._ns_device = self._resolve_ns_device(ns_device)
+        self._momentum_kernel = None
+        self._normalizer = None
+        self._update_kernel = None
         defaults = {
             "lr": lr,
             "weight_decay": weight_decay,
@@ -277,6 +280,18 @@ class DistMuon(Optimizer):
             bucket_configs=bucket_configs,
             transport_meshes=transport_meshes,
         )
+
+    def _set_kernels(self, backend: Literal["triton"]) -> None:
+        """Select local kernels before training; this interface is experimental."""
+        if backend != "triton":
+            raise ValueError(f"Unsupported local kernels: {backend!r}")
+
+        from .kernels.cuda.triton import muon
+
+        muon.check_supported(p for group in self.param_groups for p in group["params"])
+        self._momentum_kernel = muon.momentum_
+        self._normalizer = muon.normalize_
+        self._update_kernel = muon.decay_and_update_
 
     @staticmethod
     def _resolve_ns_device(ns_device: str | None) -> torch.device | None:
@@ -643,6 +658,7 @@ class DistMuon(Optimizer):
             momentum=group["momentum"],
             nesterov=group["nesterov"],
             out=out,
+            kernel=self._momentum_kernel,
         )
         torch.autograd.graph.increment_version(momentum_state)
 
@@ -671,6 +687,7 @@ class DistMuon(Optimizer):
             ns_coefficients=group["ns_coefficients"],
             ns_steps=group["ns_steps"],
             eps=group["eps"],
+            normalizer=self._normalizer,
         )
         if staged is not compute:
             compute.copy_(staged, non_blocking=False)
@@ -692,6 +709,7 @@ class DistMuon(Optimizer):
             weight_decay=group["weight_decay"],
             adjust_lr_fn=group["adjust_lr_fn"],
             compute_matrix_shape=compute_layout.lr_reference_shape,
+            kernel=self._update_kernel,
         )
         torch.autograd.graph.increment_version(compute_layout.param)
 
@@ -1781,8 +1799,19 @@ def _prepare_muon_input(
     momentum: float,
     nesterov: bool,
     out: Tensor,
+    kernel: Callable[..., None] | None = None,
 ) -> Tensor:
     """Update momentum and prepare the Tensor passed to Muon computation."""
+    if kernel is not None:
+        kernel(
+            gradient,
+            momentum_buffer,
+            out,
+            weight=1 - momentum,
+            momentum=momentum,
+            nesterov=nesterov,
+        )
+        return out
     momentum_buffer.lerp_(gradient, 1 - momentum)
     if nesterov:
         torch.lerp(
@@ -1805,6 +1834,7 @@ def _compute_muon_direction(
     ns_coefficients: _NSCoefficientSchedule,
     ns_steps: int,
     eps: float,
+    normalizer: Callable[[Tensor, Tensor, float], None] | None = None,
 ) -> Tensor:
     """Compute independent matrix directions with relative shape scaling."""
     reference_ratio = (
@@ -1820,6 +1850,7 @@ def _compute_muon_direction(
                 ns_coefficients=ns_coefficients,
                 ns_steps=ns_steps,
                 eps=eps,
+                normalizer=normalizer,
             )
         )
         if reference_ratio is None:
@@ -1894,6 +1925,7 @@ def _apply_muon_update(
     weight_decay: float,
     adjust_lr_fn: str | None,
     compute_matrix_shape: torch.Size | tuple[int, ...],
+    kernel: Callable[..., None] | None = None,
 ) -> Tensor:
     """Apply decoupled weight decay and a computed Muon direction."""
     adjusted_lr = _adjust_muon_learning_rate(
@@ -1901,6 +1933,9 @@ def _apply_muon_update(
         adjust_lr_fn,
         compute_matrix_shape,
     )
+    if kernel is not None:
+        kernel(parameter, direction, decay=1 - lr * weight_decay, alpha=-adjusted_lr)
+        return parameter
     parameter.mul_(1 - lr * weight_decay)
     parameter.add_(direction, alpha=-adjusted_lr)
     return parameter
@@ -1912,6 +1947,7 @@ def _zeropower_via_newtonschulz(
     ns_coefficients: _NSCoefficientSchedule,
     ns_steps: int,
     eps: float,
+    normalizer: Callable[[Tensor, Tensor, float], None] | None = None,
 ) -> Tensor:
     """Compute Muon's approximate polar factor without optimizer state."""
     coefficients_by_step = _ns_coefficients_by_step(ns_coefficients, ns_steps)
@@ -1919,7 +1955,12 @@ def _zeropower_via_newtonschulz(
     transposed = result.shape[-2] > result.shape[-1]
     if transposed:
         result = result.transpose(-2, -1)
-    result.div_(result.norm(dim=(-2, -1), keepdim=True).clamp_min(eps))
+    norm = result.norm(dim=(-2, -1), keepdim=True)
+    if normalizer is None:
+        result.div_(norm.clamp_min(eps))
+    else:
+        normalizer(result, norm, eps)
+    del norm
 
     if result.ndim == 2:
         for a, b, c in coefficients_by_step:

@@ -267,6 +267,14 @@ def run_single_test(
                     f"{test_name} sets golden_numerics_path, which only supports "
                     f"{DEFAULT_ENTRYPOINT}, but launches {entrypoint}"
                 )
+            if config.model.local_compile.regions:
+                raise ValueError(
+                    f"{test_name} is compared against a numerics golden, so its "
+                    "config must set model.local_compile.regions = [], but it "
+                    f"enables {config.model.local_compile.regions}. Inductor "
+                    "codegen changes in PyTorch would move the golden even "
+                    "when torchtitan's numerics don't change."
+                )
             # Reuse this integration run for numerics: loss_compare.py runs the
             # config once, extracts full-precision TensorBoard metrics, and
             # compares them with the mode-specific golden (or exports them).
@@ -374,6 +382,13 @@ def run_single_test(
             )
 
 
+def _parse_test_names(value: str) -> frozenset[str] | None:
+    """Return the names in a comma-separated ``--test_name``, or None for "all"."""
+    if value == "all":
+        return None
+    return frozenset(name.strip() for name in value.split(",") if name.strip())
+
+
 def _filter_tests(
     args, test_list: list[IntegrationTestDefinition]
 ) -> tuple[
@@ -390,6 +405,7 @@ def _filter_tests(
     exclude_set = set()
     if hasattr(args, "exclude") and args.exclude:
         exclude_set = {name.strip() for name in args.exclude.split(",")}
+    test_names = _parse_test_names(args.test_name)
 
     tests_to_skip = get_tests_to_skip_on_current_hardware()
 
@@ -397,7 +413,7 @@ def _filter_tests(
     skipped_ngpu: list[IntegrationTestDefinition] = []
     skipped_by_hardware: list[IntegrationTestDefinition] = []
     for test_flavor in test_list:
-        if args.test_name != "all" and test_flavor.test_name != args.test_name:
+        if test_names is not None and test_flavor.test_name not in test_names:
             continue
         execution_mode = getattr(args, "execution_mode", "real_pg")
         if execution_mode == "fake_pg" and test_flavor.use_real_pg:
@@ -594,7 +610,10 @@ def main():
     parser.add_argument(
         "--test_name",
         default="all",
-        help="Specific test name to run (e.g., 'tp_only', 'full_checkpoint'). Use 'all' to run all tests (default: all)",
+        help=(
+            "Comma-separated test names to run (e.g., 'tp_only,full_checkpoint'). "
+            "Use 'all' to run all tests (default: all)"
+        ),
     )
     parser.add_argument(
         "--ngpu", default=8, type=int, help="Maximum number of GPUs to use"
@@ -643,6 +662,18 @@ def main():
         parser.error(f"The {suites} suite(s) only support --execution_mode real_pg")
     if args.execution_mode == "fake_pg" and args.test_scope == "real_pg_required":
         parser.error("real_pg_required test scope requires --execution_mode real_pg")
+    test_lists = {suite: _build_test_list(suite) for suite in test_suites}
+    test_names = _parse_test_names(args.test_name)
+    if test_names is not None:
+        # Fail on a name no selected suite has (e.g. a renamed test): the run
+        # would otherwise skip it and pass.
+        known_names = {t.test_name for tests in test_lists.values() for t in tests}
+        unknown_names = sorted(test_names - known_names)
+        if unknown_names:
+            parser.error(
+                f"--test_name: no test named {', '.join(unknown_names)} in "
+                f"--test_suite {args.test_suite}"
+            )
     if not os.path.exists(args.output_dir):
         os.makedirs(args.output_dir)
     if os.listdir(args.output_dir):
@@ -655,8 +686,7 @@ def main():
             suite_args.output_dir = os.path.join(args.output_dir, test_suite)
             os.makedirs(suite_args.output_dir)
 
-        test_list = _build_test_list(test_suite)
-        run_tests(suite_args, test_list, parallel=suite_args.parallel)
+        run_tests(suite_args, test_lists[test_suite], parallel=suite_args.parallel)
 
 
 if __name__ == "__main__":

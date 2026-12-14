@@ -60,7 +60,8 @@ class GenerationServer(Configurable):
                                 <---- token ids + logprobs ----------  <-- Completion --
 
     Verifiers keeps each completion's tokens and logprobs in its trace, and, when its train client
-    asks for top logprobs (score centering or top-k/top-p sampling), each token's top-k head.
+    asks for top logprobs (score centering or top-k/top-p sampling), each token's sampler support:
+    its top-k head, or its kept set.
     This server keeps what a trace has no field for: each session's policy versions and
     generator metrics.
     """
@@ -98,6 +99,10 @@ class GenerationServer(Configurable):
         self.group_ids: dict[str, int] = {}
         # Each session's run sampling, which its calls must keep: see `start_session`.
         self.sampling_by_session: dict[str, SamplingConfig] = {}
+        # How many times each open session started: a retried agent starts it again.
+        self.session_start_counts: dict[str, int] = {}
+        # Each session's `generate_fn` calls still running, which `end_session` waits for.
+        self.calls_in_flight: dict[str, set[asyncio.Task[Completion | None]]] = {}
 
     @property
     def port(self) -> int:
@@ -150,21 +155,46 @@ class GenerationServer(Configurable):
         self.generation_metadata.clear()
         self.group_ids.clear()
         self.sampling_by_session.clear()
+        self.session_start_counts.clear()
+        self.calls_in_flight.clear()
 
     def start_session(
         self, *, session_id: str, group_id: int, sampling: SamplingConfig
     ) -> None:
         """Accept model calls for `session_id`, as calls of rollout group `group_id`. A call
-        whose temperature, top-k or top-p differ from `sampling` (an env's own) answers 422."""
+        whose temperature, top-k or top-p differ from `sampling` (an env's own) answers 422.
+        A repeat call for an open session starts its generation metadata over."""
         self.group_ids[session_id] = group_id
         self.sampling_by_session[session_id] = sampling
+        self.session_start_counts[session_id] = (
+            self.session_start_counts.get(session_id, 0) + 1
+        )
+        self.generation_metadata.pop(session_id, None)
 
-    def end_session(self, *, session_id: str) -> VerifiersGenerationMetadata | None:
-        """Refuse further calls for `session_id`, and return its generation metadata."""
+    async def end_session(
+        self, *, session_id: str
+    ) -> VerifiersGenerationMetadata | None:
+        """Refuse further calls for `session_id`, wait for its calls in flight, and return its
+        generation metadata.
+
+        Why wait: a call can outlive its client, and it uses its routing session until it returns:
+
+            an agent passes its deadline  -> Verifiers stops waiting for the call
+            aiohttp keeps the handler     -> the call still generates
+            the call returns or fails     -> `end_session` returns
+        """
         self.group_ids.pop(session_id, None)
         self.sampling_by_session.pop(session_id, None)
+        self.session_start_counts.pop(session_id, None)
         self.request_counts.pop(session_id, None)
-        return self.generation_metadata.pop(session_id, None)
+        generation_metadata = self.generation_metadata.pop(session_id, None)
+
+        # TODO: abort these calls instead of waiting: the rollout ends up to one generation
+        #   sooner. Needs an abort in `GenerateFn`.
+        calls = self.calls_in_flight.pop(session_id, set())
+        if calls:
+            await asyncio.wait(calls)
+        return generation_metadata
 
     async def _handle_health_request(self, request: web.Request) -> web.Response:
         del request
@@ -265,17 +295,25 @@ class GenerationServer(Configurable):
             )
 
         # ======== Generate ========
+        session_start_count = self.session_start_counts[session_id]
         request_index = self.request_counts.get(session_id, 0)
         self.request_counts[session_id] = request_index + 1
         request_id = f"{session_id}/request={request_index}"
-        try:
-            completion = await self.generate_fn(
+        # Joins the session's calls in flight before any await, so `end_session` waits for it.
+        call = asyncio.create_task(
+            self.generate_fn(
                 Prompt(token_ids=prompt_token_ids),
                 request_id=request_id,
                 group_id=group_id,
                 routing_session_id=session_id,
                 sampling_config=sampling,
             )
+        )
+        session_calls = self.calls_in_flight.setdefault(session_id, set())
+        session_calls.add(call)
+        call.add_done_callback(session_calls.discard)
+        try:
+            completion = await call
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -310,10 +348,9 @@ class GenerationServer(Configurable):
                 status=502,
             )
 
-        # The session may have ended during `generate_fn`: Verifiers stopped waiting for this call,
-        # so its tokens are not in the rollout. Skip its metadata (see the TODO in
-        # `VerifiersRolloutWorker._run_single_rollout`).
-        if session_id in self.group_ids:
+        # The session may have ended or restarted during `generate_fn`: Verifiers stopped waiting
+        # for this call, so its tokens are not in the rollout. Skip its metadata.
+        if self.session_start_counts.get(session_id) == session_start_count:
             previous = self.generation_metadata.get(session_id)
             self.generation_metadata[session_id] = VerifiersGenerationMetadata(
                 min_policy_version=(
@@ -345,8 +382,8 @@ class GenerationServer(Configurable):
                 )
             }
             if sampling.filters_vocab:
-                # The top-k rows are the kept sets (padded with -inf): `renderers` takes each
-                # token's head as its kept set and checks that its logprobs sum to 1.
+                # The top-k rows are the kept sets (padded with -inf). The mask marks them as
+                # kept sets for `renderers` (`renderers.client._parse_replayed_support`).
                 logprobs_field["sampling_mask"] = _packed_sampling_mask(completion)
         else:
             logprobs = np.asarray(completion.token_logprobs, dtype=np.float32)

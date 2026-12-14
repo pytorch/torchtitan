@@ -167,7 +167,7 @@ def convert_ema_to_hf(
     # plus the buffers named above, so the remaining tensors (unaveraged
     # buffers, frozen parameters) still come from the checkpoint, keeping the
     # export complete and loadable.
-    state_dict = ModelWrapper(model)._get_state_dict()
+    state_dict = ModelWrapper(model).snapshot_state_dict()
     dcp.load(
         {EMA: ema, **state_dict},
         checkpoint_id=input_dir,

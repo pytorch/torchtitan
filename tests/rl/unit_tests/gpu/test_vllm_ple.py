@@ -33,6 +33,7 @@ from torchtitan.models.qwen3_8_flash_next.row_sharded_embedding import (
     row_sharded_embedding,
 )
 from torchtitan.rl.generator.local_compile import INFERENCE_BATCH_INVARIANT_REGION
+from torchtitan.rl.generator.vllm.attention import linear_attention
 from torchtitan.rl.generator.vllm.attention.linear_attention import (
     LinearAttentionExecutionPath,
     TorchTitanLinearAttentionMetadata,
@@ -69,7 +70,8 @@ def test_ple_chunked_history_reordering_eos_and_page_reuse(monkeypatch, regions)
         LocalCompileConfig().apply()
 
 
-def _check_chunked_history(monkeypatch):
+def _build_cached_ple(monkeypatch, context):
+    """Build a trainer PLE layer and its vLLM copy reading ``context`` as attn_metadata."""
     config = SimpleNamespace(
         cache_config=SimpleNamespace(
             enable_prefix_caching=False, mamba_cache_mode="none"
@@ -80,12 +82,12 @@ def _check_chunked_history(monkeypatch):
         scheduler_config=SimpleNamespace(max_num_seqs=4),
     )
     monkeypatch.setattr(ple, "get_current_vllm_config", lambda: config)
-    context = {}
-    monkeypatch.setattr(
-        ple,
-        "get_forward_context",
-        lambda: SimpleNamespace(attn_metadata=context, dp_metadata=None),
-    )
+
+    def forward_context():
+        return SimpleNamespace(attn_metadata=context, dp_metadata=None)
+
+    monkeypatch.setattr(ple, "get_forward_context", forward_context)
+    monkeypatch.setattr(linear_attention, "get_forward_context", forward_context)
     torch.manual_seed(42)
     ple_config = (
         build_model_config("debugmodel", seq_len=64, parallelism=ParallelismConfig())
@@ -113,11 +115,33 @@ def _check_chunked_history(monkeypatch):
     cached.init_states()
     cached.load_state_dict(reference.state_dict(), strict=True)
     cached.requires_grad_(False)
-    channels = ple_config.dim * ple_config.num_streams
     config.compilation_config.static_forward_context[
         cached.state_metadata_prefix
     ] = SimpleNamespace(kv_cache=(torch.empty(6, 1, device="cuda"),))
     cached.allocate_request_states()
+    return reference, cached, ple_config.dim * ple_config.num_streams
+
+
+def test_ple_without_linear_attention_metadata_returns_zeros(monkeypatch):
+    """vLLM's kernel-autotune dummy runs build metadata for full attention only.
+
+    PLE then takes the no-request path, as the GDN layer it keys on does.
+    """
+    context = {"model.layers.3.attention.inner_attention.cache": object()}
+    _, cached, channels = _build_cached_ple(monkeypatch, context)
+    x = torch.randn(8, channels, device="cuda", dtype=torch.bfloat16)
+    with torch.inference_mode():
+        actual = cached(
+            x,
+            input_ids_T=torch.randint(0, 248320, (8,), device="cuda"),
+            document_positions_T=torch.arange(8, device="cuda"),
+        )
+    assert torch.equal(actual, torch.zeros_like(x))
+
+
+def _check_chunked_history(monkeypatch):
+    context = {}
+    reference, cached, channels = _build_cached_ple(monkeypatch, context)
     assert cached.conv_history_BWC is not None and cached.id_history_BI is not None
     cached.conv_history_BWC.copy_(torch.randn_like(cached.conv_history_BWC))
     cached.id_history_BI.random_(0, 248320)
