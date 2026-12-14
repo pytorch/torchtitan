@@ -452,7 +452,7 @@ class TestDistMoeNumerics(DTensorTestBase):
             ("output", "input", "score", "W13", "W2"), *results, strict=True
         ):
             with self.subTest(name=name):
-                torch.testing.assert_close(actual, expected, rtol=_TOL, atol=_TOL)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     @with_comms
     def test_mxfp8_mega_fused_inference_matches_stock(self) -> None:

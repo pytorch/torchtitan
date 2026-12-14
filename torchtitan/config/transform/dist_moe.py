@@ -122,7 +122,8 @@ class DistMoeTransform(ModelConfigTransform):
     Args:
         expert_precision: Expert compute precision. BF16 is the high-precision
             default; MXFP8 selects the annex's asynchronous block-scaled path;
-            ``"nvfp4_w4a16"`` runs the BF16 path on NVFP4 QDQ expert weights.
+            ``"nvfp4_w4a16"`` runs the BF16 path on NVFP4 QDQ expert weights
+            (or the fused W4A16 Mega kernel with ``mega_fused_inference=True``).
         inplace_wgrad_accum: Whether Dist-MoE writes W13/W2 gradients directly
             into existing standard ``parameter.grad`` buffers. This is enabled
             by default; Dist-MoE derives the owners from the logical expert
@@ -158,6 +159,15 @@ class DistMoeTransform(ModelConfigTransform):
             if self.block_scaled_config is not None:
                 raise ValueError(
                     "block_scaled_config requires expert_precision='mxfp8'"
+                )
+            if (
+                self.expert_precision == "nvfp4_w4a16"
+                and self.mega_fused_inference
+                and self.bf16_grouped_gemm_preset is not None
+            ):
+                raise ValueError(
+                    "bf16_grouped_gemm_preset is not used with "
+                    "mega_fused_inference=True"
                 )
         elif self.expert_precision == "mxfp8":
             if self.bf16_grouped_gemm_preset is not None:

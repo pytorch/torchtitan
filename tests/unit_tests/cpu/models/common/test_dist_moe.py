@@ -753,6 +753,60 @@ def test_mega_fused_inference_requires_quantized_mega() -> None:
         match="mega_fused_inference requires block_scaled_config",
     ):
         DistMoeTransform(expert_precision="mxfp8", mega_fused_inference=True)
+    with pytest.raises(ValueError, match="bf16_grouped_gemm_preset"):
+        DistMoeTransform(
+            expert_precision="nvfp4_w4a16",
+            mega_fused_inference=True,
+            bf16_grouped_gemm_preset="default",
+        )
+    with pytest.raises(ValueError, match="block_scaled_config"):
+        DistMoeTransform(
+            expert_precision="nvfp4_w4a16",
+            block_scaled_config=dist_moe.BlockScaledConfig(pipeline="mega"),
+        )
+
+
+def test_nvfp4_w4a16_transform_config_validation_and_wrappers() -> None:
+    """NVFP4 W4A16 transform validates precision/activation and wraps weights."""
+    from torchtitan.models.common.dist_moe.nvfp4_w4a16 import (
+        _NVFP4MegaShardedTensor,
+        _NVFP4QDQShardedTensor,
+        NVFP4W4A16DistMoeRoutedExperts,
+    )
+
+    trainer_cfg = DistMoeTransform(
+        expert_precision="nvfp4_w4a16",
+        bf16_grouped_gemm_preset="default",
+    ).transform(_stock_config())
+    assert isinstance(trainer_cfg, NVFP4W4A16DistMoeRoutedExperts.Config)
+    assert trainer_cfg.bf16_grouped_gemm_preset == "default"
+    trainer_mod = trainer_cfg.build()
+    assert isinstance(trainer_mod.w13.weight, _NVFP4QDQShardedTensor)
+    assert isinstance(trainer_mod.w2.weight, _NVFP4QDQShardedTensor)
+
+    mega_mod = (
+        DistMoeTransform(expert_precision="nvfp4_w4a16", mega_fused_inference=True)
+        .transform(_stock_config())
+        .build()
+    )
+    assert isinstance(mega_mod.w13.weight, _NVFP4MegaShardedTensor)
+    assert isinstance(mega_mod.w2.weight, _NVFP4MegaShardedTensor)
+
+    with pytest.raises(ValueError, match="SiTU-GLU"):
+        NVFP4W4A16DistMoeRoutedExperts.Config(
+            w13=trainer_cfg.w13,
+            w2=trainer_cfg.w2,
+            top_k=trainer_cfg.top_k,
+            activation="situ_glu",
+            situ_glu_gate_beta=4.0,
+            situ_glu_up_beta=25.0,
+        )
+    with pytest.raises(ValueError, match="divisible by 16"):
+        NVFP4W4A16DistMoeRoutedExperts.Config(
+            w13=replace(trainer_cfg.w13, in_features=24),
+            w2=replace(trainer_cfg.w2, out_features=24),
+            top_k=trainer_cfg.top_k,
+        )
 
 
 @pytest.mark.parametrize(

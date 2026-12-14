@@ -55,7 +55,8 @@ class _NVFP4QDQOperands:
 
     def prepared(self, source: torch.Tensor) -> dist_moe.PreparedWeight:
         """Return the annex facade of the QDQ weight for ``source`` [E, N, K]."""
-        # TODO: use a public dist_moe constructor once it has one; MXFP8 calls
+        # TODO(https://github.com/meta-pytorch/dist_moe/pull/14): use a public
+        # PreparedWeight constructor once dist_moe exposes one; MXFP8 calls
         # this private one too.
         return dist_moe.PreparedWeight._create(
             source=source,
@@ -78,7 +79,7 @@ class _NVFP4QDQShardedTensor(_ShardedFSDPTensor):
     def _build_operands(
         self, logical_tensor: torch.Tensor, out: _NVFP4QDQOperands | None = None
     ) -> _NVFP4QDQOperands:
-        weight_ENK = logical_tensor.flatten(1, -2)
+        weight_ENK = logical_tensor.flatten(1, -2).contiguous()
         prepared = dist_moe.prepare_block_scaled_weight(
             weight_ENK,
             _weight_only_nvfp4(),
@@ -88,7 +89,11 @@ class _NVFP4QDQShardedTensor(_ShardedFSDPTensor):
             return _NVFP4QDQOperands(prepared.fprop_data.view_as(logical_tensor))
         # FSDP checks that a refill keeps the operand objects, not that
         # dist_moe wrote into them; a refill elsewhere would leave stale weights.
-        if prepared.fprop_data.data_ptr() != out.weight.data_ptr():
+        if (
+            prepared.fprop_data.untyped_storage()._cdata
+            != out.weight.untyped_storage()._cdata
+            or prepared.fprop_data.storage_offset() != out.weight.storage_offset()
+        ):
             raise RuntimeError("dist_moe did not refill the retained QDQ weight")
         return out
 
@@ -106,7 +111,8 @@ class _NVFP4MegaOperands:
         self, source: torch.Tensor, *, gate_up: bool
     ) -> dist_moe.PreparedWeight:
         """Return the annex facade consumed by one Dist-MoE invocation."""
-        # TODO: use a public dist_moe constructor once it has one.
+        # TODO(https://github.com/meta-pytorch/dist_moe/pull/13): use a public
+        # PreparedWeight constructor once dist_moe exposes one.
         return dist_moe.PreparedWeight._create(
             source=source,
             format=dist_moe.BlockScaledFormat.NVFP4,
@@ -131,8 +137,10 @@ class _NVFP4MegaShardedTensor(_ShardedFSDPTensor):
     def _build_operands(
         self, logical_tensor: torch.Tensor, out: _NVFP4MegaOperands | None = None
     ) -> _NVFP4MegaOperands:
-        # TODO: refill in place once dist_moe's prepare_block_scaled_weight
-        # accepts out= for NVFP4 inference.
+        assert logical_tensor.ndim in (3, 4)
+        # TODO(https://github.com/meta-pytorch/dist_moe/pull/13): refill in
+        # place once dist_moe's prepare_block_scaled_weight accepts out= for
+        # NVFP4 inference.
         prepared = dist_moe.prepare_block_scaled_weight(
             logical_tensor.flatten(1, -2).contiguous(),
             _weight_only_nvfp4(),
