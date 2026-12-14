@@ -488,7 +488,7 @@ def __call__(self, gate_up, *, offsets=None): ...
 ```bash
 # The user: same --override flag; a `name:` entry is a kernel override.
 python -m torchtitan.train --module torchtitan_recipes.models.llama3 --config llama3_8b \
-    --override fused_binary_activation:torchtitan_kernels.gpu.swiglu.swiglu
+    --override fused_binary_activation:torchtitan_kernels.gpu.inductor.swiglu.swiglu
 ```
 
 `--override name:module.attribute` (or `config.override.kernels[name] = ...`
@@ -526,7 +526,7 @@ loss.backward()
   of the calling module.
 
 `torchtitan_kernels` (an external package) is an example kernel library: its
-`gpu.swiglu` kernel is Inductor's output for the `fused_binary_activation`
+`gpu.inductor.swiglu` kernel is Inductor's output for the `fused_binary_activation`
 region (compiled to match eager numerics), frozen with fixed launch configs. It
 is deterministic, batch invariant, and bitwise identical to eager SwiGLU, and
 compiles nothing at run time.

@@ -96,7 +96,7 @@ class OverrideConfig:
     """
     Kernel overrides to activate: a name declared with ``@kernel_override`` ->
     the ``module.attribute`` path of the kernel that replaces it, e.g.
-    ``{"fused_binary_activation": "torchtitan_kernels.gpu.swiglu.swiglu"}``.
+    ``{"fused_binary_activation": "torchtitan_kernels.gpu.inductor.swiglu.swiglu"}``.
 
     The trainer runs training inside ``override_kernels(kernels)``. On the CLI,
     pass ``--override name:module.attribute``.

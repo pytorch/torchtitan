@@ -17,7 +17,7 @@ manager::
     def __call__(self, gate_up): ...
 
     with override_kernels(
-        {"fused_binary_activation": "torchtitan_kernels.gpu.swiglu.swiglu"}
+        {"fused_binary_activation": "torchtitan_kernels.gpu.inductor.swiglu.swiglu"}
     ):
         loss = model(tokens)  # SwiGLU runs the kernel, forward and backward
 
