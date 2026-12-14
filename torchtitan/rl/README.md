@@ -98,6 +98,7 @@ The package is organized by responsibility and dependency boundary:
   `Completion`). Renderers are shared with SFT and live in core
   `torchtitan/components/renderer.py`.
 - `routing/` contains request routing across and within generators.
+- `scheduling/` contains `GeneratorScheduler`, which acts on the generator failures the router records.
 - `transport/` contains data movement between actors: `ModelStateDictTransport`
   (`model_state_dict.py`), which moves the trainer's model state dict to the
   generators, and `RDMAMicrobatch` (`rdma_microbatch.py`), which the
@@ -288,17 +289,18 @@ For background, see [train/inference mismatch in asynchronous RL](https://yichua
 
 ## Generator fault tolerance
 
-By default the first generator failure ends the run. With `generator_fault_tolerance` set, a generator that fails any call from the router leaves routing for good, `GeneratorFaultTolerance` stops it off the training path, and the run fails once fewer than `min_healthy_generators` generators are healthy, meaning in routing:
+By default the first generator failure ends the run. With `generator_scheduler.min_healthy_generators` set below `num_generators`, the run keeps training while at least that many generators are healthy, meaning in routing:
 
 ```python
-config.generator_fault_tolerance = GeneratorFaultTolerance.Config(min_healthy_generators=2)
+from torchtitan.rl.scheduling.generator_scheduler import GeneratorScheduler
+
+config.num_generators = 3
+config.generator_scheduler = GeneratorScheduler.Config(min_healthy_generators=2)
 ```
 
-It requires `model_state_dict_transport`, whose reads give up at a deadline.
-
-- A failed pull, load or other router call, or a crashed engine loop, takes that generator out while the others keep training, down to `min_healthy_generators`.
-- Monarch's report of a failed generator process, such as one that dies or freezes, still ends the run. Not every death brings one.
-- A stop that fails or runs past 60s ends the run if a reservation on that generator is still recorded 30s later, and otherwise leaves it out.
+- A crashed engine loop or a failed pull, load, or other router call takes that generator out of routing, and `GeneratorScheduler` stops it off the training path.
+- The run ends once fewer than `min_healthy_generators` generators are healthy, at Monarch's report of a failed generator process (not every death brings one), or, while it trains or validates, when a generator's stop fails or times out and a reservation on it is still recorded 30s later.
+- Fault tolerance requires `model_state_dict_transport` and `cpu_prefetch` loads.
 
 ## Observability
 

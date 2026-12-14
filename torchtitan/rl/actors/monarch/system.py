@@ -48,8 +48,7 @@ from torchtitan.rl.transport.model_state_dict import (
 
 logger = logging.getLogger(__name__)
 
-# About 3x the slowest stop on 8 GPUs, 21s for a frozen process that Monarch kills after two 10s
-# waits, so a stop past this means the generator's host is likely gone.
+# About 3x the slowest stop measured on 8 GPUs, 21s for a frozen process that Monarch kills after two 10s waits.
 _STOP_TIMEOUT_S = 60.0
 
 
@@ -273,6 +272,7 @@ class MonarchActorSystem(ActorSystem):
             )
             if mesh is not None
         }
+        # A generator stop the scheduler gave up on can still be in flight, and the owner's repeat stop waits on it.
         stops |= {
             f"generator {index}": self.stop_generator(index)
             for index in range(len(self._generator_owners))
