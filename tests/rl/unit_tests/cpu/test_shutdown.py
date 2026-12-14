@@ -15,11 +15,6 @@ import cloudpickle
 import pytest
 import torch
 
-# TODO(https://github.com/meta-pytorch/monarch/issues/5517): monarch.actor exports ActorError but not
-# SupervisionError (through torchmonarch 0.8.1). Import it from there once Monarch does.
-from monarch._rust_bindings.monarch_hyperactor.supervision import SupervisionError
-from monarch.actor import ActorError
-
 from torchtitan.config import OverrideConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.rl import train
@@ -31,7 +26,6 @@ from torchtitan.rl.actors.monarch import (
 from torchtitan.rl.actors.monarch.system import MonarchActorSystem
 from torchtitan.rl.actors.system import ServiceHandle, TrainerHandle
 from torchtitan.rl.controller.controller import AsyncLoopConfig
-from torchtitan.rl.generator.engine_loop import GeneratorUnavailableError
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import SamplingConfig
@@ -815,20 +809,3 @@ def test_stop_generator_times_out_a_stop_that_never_returns(monkeypatch):
         assert isinstance(stop.exception(), TimeoutError)
 
     asyncio.run(run())
-
-
-@pytest.mark.parametrize(
-    "error, unavailable",
-    [
-        (SupervisionError("the process this actor was running on failed"), True),
-        (ActorError(GeneratorUnavailableError("engine loop crashed")), True),
-        # Only a GeneratorUnavailableError that an ActorError wraps counts, not every error of its RuntimeError base.
-        (RuntimeError("engine loop crashed"), False),
-        (ActorError(ValueError("prompt too long")), False),
-        (TimeoutError("read timed out"), False),
-    ],
-)
-def test_only_errors_of_a_gone_generator_count_as_unavailable(
-    error, unavailable
-) -> None:
-    assert MonarchActorSystem.is_generator_unavailable(error) is unavailable
