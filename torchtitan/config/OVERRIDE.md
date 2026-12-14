@@ -487,7 +487,7 @@ def _apply_output_gate(out_THV, gate_THV): ...
 ```bash
 # The user: same --override flag; a `name:` entry is a kernel override.
 python -m torchtitan.train --module torchtitan_recipes.tests.models.qwen3_5 --config qwen35_debugmodel \
-    --override qwen3_5_attn_output_gate:torchtitan_kernels.gpu.inductor.qwen3_5_attn_output_gate.attn_output_gate
+    --override qwen3_5_attn_output_gate:torchtitan_kernels.interfaces.attn_output_gate.attn_output_gate
 ```
 
 `--override name:module.attribute` (or `config.override.kernels[name] = ...`
@@ -529,11 +529,14 @@ loss.backward()
   kernel library, is opt-in. Placed above `@local_compile`, an active kernel
   replaces the compiled region instead.
 
-`torchtitan_kernels` (an external package) is an example kernel library: its
-`gpu.inductor.qwen3_5_attn_output_gate` kernel is Inductor's output for
-`_apply_output_gate` (compiled to match eager numerics, with a symbolic token
-count), frozen with fixed launch configs. It is deterministic, batch invariant,
-and bitwise identical to the eager function, and compiles nothing at run time.
+`torchtitan_kernels` (an external package) is an example kernel library, laid
+out as one interface module per op (a native eager reference plus backends)
+and one subpackage per backend. Its `attn_output_gate` op implements
+`qwen3_5_attn_output_gate`; the default `inductor_triton` backend is
+Inductor's output for the native reference (compiled to match eager numerics,
+with a symbolic token count), frozen with fixed launch configs. It is
+deterministic, batch invariant, and bitwise identical to the eager function,
+and compiles nothing at run time.
 
 ## Composability Notes
 
