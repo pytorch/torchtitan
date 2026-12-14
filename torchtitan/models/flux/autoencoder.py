@@ -452,6 +452,11 @@ def load_ae(
     with torch.device(device):
         ae = autoencoder_config.build()
 
+    # The autoencoder only preprocesses images and is never trained. Freeze it
+    # like the text encoders in FluxEmbedder, so that encoding a training batch
+    # does not build an autograd graph through the VAE.
+    ae.eval().requires_grad_(False)
+
     if random_init:
         return ae.to(dtype=dtype)
 
