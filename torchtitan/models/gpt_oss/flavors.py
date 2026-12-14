@@ -333,7 +333,8 @@ def _debugmodel(
                 dim=64,
                 max_context_length=seq_len,
                 theta=150000.0,
-                # Fold YaRN's magnitude into softmax_scale (equivalent to scaling cos/sin on full RoPE).
+                # TODO: drop mscale/mscale_all_dim (not in HF config.json) so the RoPE
+                # cache carries YaRN's magnitude, and refresh the GPT-OSS loss goldens.
                 scaling=YaRNScalingConfig(
                     factor=32, truncate=False, mscale=1.0, mscale_all_dim=1.0
                 ),
@@ -390,7 +391,8 @@ def _20b(
                 dim=64,
                 max_context_length=seq_len,
                 theta=150000.0,
-                # Fold YaRN's magnitude into softmax_scale (equivalent to scaling cos/sin on full RoPE).
+                # TODO: drop mscale/mscale_all_dim (not in HF config.json) so the RoPE
+                # cache carries YaRN's magnitude, and refresh the GPT-OSS loss goldens.
                 scaling=YaRNScalingConfig(
                     factor=32, truncate=False, mscale=1.0, mscale_all_dim=1.0
                 ),
@@ -447,7 +449,8 @@ def _120b(
                 dim=64,
                 max_context_length=seq_len,
                 theta=150000.0,
-                # Fold YaRN's magnitude into softmax_scale (equivalent to scaling cos/sin on full RoPE).
+                # TODO: drop mscale/mscale_all_dim (not in HF config.json) so the RoPE
+                # cache carries YaRN's magnitude, and refresh the GPT-OSS loss goldens.
                 scaling=YaRNScalingConfig(
                     factor=32, truncate=False, mscale=1.0, mscale_all_dim=1.0
                 ),

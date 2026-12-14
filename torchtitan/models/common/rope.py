@@ -85,7 +85,11 @@ class YaRNScalingConfig:
     mscale: float | None = None
     """Coefficient for rotated-dim magnitude; paired with ``mscale_all_dim``."""
     mscale_all_dim: float | None = None
-    """Coefficient folded into attention ``softmax_scale`` across all head dims."""
+    """Coefficient whose squared YaRN magnitude is folded into ``softmax_scale``.
+
+    Only attentions that read ``RoPE.Config.softmax_scale_factor()`` apply it;
+    other RoPE consumers see only ``mscale / mscale_all_dim`` in the cache.
+    """
 
     def __post_init__(self) -> None:
         if (self.mscale is None) != (self.mscale_all_dim is None):

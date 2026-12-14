@@ -337,12 +337,17 @@ class DeepSeekV4Attention(Attention):
         def __post_init__(self) -> None:
             Attention.Config.__post_init__(self)
 
-            # forward un-rotates output with rope(..., inverse=True), which needs unit norm.
-            if self.rope.rope_magnitude() != 1.0:
+            # forward un-rotates output with rope(..., inverse=True) (needs unit norm)
+            # and does not fold softmax_scale_factor().
+            if (
+                self.rope.rope_magnitude() != 1.0
+                or self.rope.softmax_scale_factor() != 1.0
+            ):
                 raise ValueError(
-                    "DeepSeekV4Attention applies inverse RoPE; set "
-                    "YaRNScalingConfig(attention_factor=1.0) on rope, "
-                    f"got rope_magnitude={self.rope.rope_magnitude()}."
+                    "DeepSeekV4Attention supports YaRN frequencies only; set "
+                    "YaRNScalingConfig(attention_factor=1.0) on rope, got "
+                    f"rope_magnitude={self.rope.rope_magnitude()} and "
+                    f"softmax_scale_factor={self.rope.softmax_scale_factor()}."
                 )
 
         def flops(self, positions: torch.Tensor) -> int:
