@@ -751,28 +751,35 @@ class TestLoadBalanceLossSpmdTypes(DTensorTestBase):
 
 
 class TestAuxLossRegistryGC(_AuxLossTestCase):
-    def test_gc_cleans_up_group_registry(self):
-        import gc
+    def test_init_does_not_leak_and_hook_registers_stage_copies(self):
+        import copy
+        from unittest.mock import Mock
 
-        class DummyGcAuxLoss(AuxLoss):
+        from torchtitan.models.common.aux_loss import register_aux_loss_zero_hook
+
+        class DummyHookAuxLoss(AuxLoss):
             def __init__(self, reduce_mesh: str):
                 super().__init__(AuxLoss.Config(coeff=0.1, reduce_mesh=reduce_mesh))
 
-        key = ("dp", "dummy_gc_aux_loss")
-        loss_a = DummyGcAuxLoss("dp")
-        loss_b = DummyGcAuxLoss("dp")
-        AuxLoss.group_acc[key] = torch.tensor(1.0)
-        self.assertEqual(AuxLoss._group_counts[key], 2)
+        key = ("dp", "dummy_hook_aux_loss")
+        _clear_aux_loss_registry()
 
-        del loss_a
-        gc.collect()
-        self.assertEqual(AuxLoss._group_counts[key], 1)
-        self.assertIn(key, AuxLoss.group_acc)
-
-        del loss_b
-        gc.collect()
+        # Building a model must not leak entries into the class-level registry.
+        orig = DummyHookAuxLoss("dp")
         self.assertNotIn(key, AuxLoss._group_counts)
-        self.assertNotIn(key, AuxLoss.group_acc)
+
+        # Simulate PP split_module(): deepcopy stage modules and drop original.
+        stage_copy = copy.deepcopy(orig)
+        del orig
+
+        optimizers = Mock()
+        parallelism_context = Mock()
+        parallelism_context.get_optional_mesh.return_value = None
+
+        register_aux_loss_zero_hook(optimizers, [stage_copy], parallelism_context)
+        self.assertEqual(AuxLoss._group_counts[key], 1)
+        optimizers.register_step_pre_hook.assert_called_once()
+        _clear_aux_loss_registry()
 
 
 if __name__ == "__main__":

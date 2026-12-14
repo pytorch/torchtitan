@@ -23,7 +23,6 @@ reduced by ``collect_aux_loss_metrics``.
 from __future__ import annotations
 
 import re
-import weakref
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import ClassVar
@@ -133,20 +132,6 @@ class AuxLoss(Module):
         self.register_buffer(
             "instance_acc", torch.zeros((), dtype=torch.float32), persistent=False
         )
-        key = (self.reduce_mesh, self.metric_name)
-        AuxLoss._group_counts[key] += 1
-        weakref.finalize(self, AuxLoss._on_instance_gc, key)
-
-    @staticmethod
-    def _on_instance_gc(key: tuple[str, str]) -> None:
-        count = AuxLoss._group_counts.get(key)
-        if count is None:
-            return
-        if count <= 1:
-            AuxLoss._group_counts.pop(key, None)
-            AuxLoss.group_acc.pop(key, None)
-        else:
-            AuxLoss._group_counts[key] = count - 1
 
     def _reset_accumulators(self) -> None:
         self.instance_acc.zero_()
@@ -250,12 +235,24 @@ class AuxLoss(Module):
         return _AuxLossInjection.apply(carrier, injected)
 
 
+def _count_aux_losses(model_parts) -> dict[tuple[str, str], int]:
+    """Count ``AuxLoss`` instances per ``(reduce_mesh, metric_name)`` key."""
+    counts: dict[tuple[str, str], int] = defaultdict(int)
+    for part in model_parts:
+        for module in part.modules():
+            if isinstance(module, AuxLoss):
+                counts[(module.reduce_mesh, module.metric_name)] += 1
+    return counts
+
+
 def _zero_aux_losses(model_parts) -> None:
     """Roll per-instance ``instance_acc`` values into the ``group_acc``
     registers (once per metric group) and clear them.
 
     Optimizer step pre-hook; mirrors ``register_moe_load_balancing_hook``.
     """
+    if not AuxLoss._group_counts:
+        AuxLoss._group_counts.update(_count_aux_losses(model_parts))
     AuxLoss.group_acc.clear()
     for part in model_parts:
         for module in part.modules():
@@ -320,6 +317,20 @@ def register_aux_loss_zero_hook(
     Same pattern as ``register_moe_load_balancing_hook``
     (:func:`torchtitan.models.common.moe.moe.register_moe_load_balancing_hook`).
     """
+    AuxLoss._group_counts.clear()
+    AuxLoss.group_acc.clear()
+    local_counts = dict(_count_aux_losses(model_parts))
+    pp_mesh = parallelism_context.get_optional_mesh("pp")
+    if pp_mesh is not None:
+        pp_group = pp_mesh.get_group()
+        gathered: list[dict[tuple[str, str], int]] = [{} for _ in range(pp_mesh.size())]
+        torch.distributed.all_gather_object(gathered, local_counts, group=pp_group)
+        for rank_counts in gathered:
+            for key, count in rank_counts.items():
+                AuxLoss._group_counts[key] += count
+    else:
+        AuxLoss._group_counts.update(local_counts)
+
     optimizers.register_step_pre_hook(
         lambda *args, **kwargs: _zero_aux_losses(model_parts)
     )
