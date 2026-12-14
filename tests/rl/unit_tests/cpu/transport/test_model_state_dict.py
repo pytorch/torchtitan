@@ -7,7 +7,7 @@
 """Checks that staging, the read plan, the reads and the load move every
 element of a generator shard from the right trainer rank to the right place,
 across trainer FSDP/HSDP and generator TP shardings, over an in-process fake
-transport."""
+transport; one test runs the same path over the real Mooncake backend on TCP."""
 
 import asyncio
 import itertools
@@ -102,23 +102,28 @@ def _transfer(
     generator_index=0,
     transfer_dtype=None,
     preserve_dtype_keys=frozenset(),
+    backend=None,
 ):
     """Register and stage each trainer rank's ``{key: (local tensor, box)}``, then
     connect, read and load each generator rank's ``{key: (box, dtype)}``; returns
-    the generator ranks' loaded state dicts."""
+    the generator ranks' loaded state dicts. ``backend`` runs the transfer over
+    that real ``torch.distributed._transport`` backend instead of the fake one."""
     boxes = {}
     monkeypatch.setattr(
         m,
         "_global_offset_and_local_shape",
         lambda tensor: boxes[id(tensor)],
     )
-    config = ModelStateDictTransport.Config(backend="nixl", min_read_bytes_per_s=1e3)
+    config = ModelStateDictTransport.Config(
+        backend=backend or "nixl", min_read_bytes_per_s=1e3
+    )
 
     def new_transport(backend):
         assert backend == config.backend
         return _FakeTransport()
 
-    monkeypatch.setattr(m, "new_transport", new_transport)
+    if backend is None:
+        monkeypatch.setattr(m, "new_transport", new_transport)
 
     generator_sds = []
     for shards in generator_shards:
@@ -154,8 +159,11 @@ def _transfer(
             sd, sources=sources, rank=rank, generator_index=generator_index
         )
         asyncio.run(generator.read())
-        timeout = m._READ_TIMEOUT_BASE_S + rank_nbytes / config.min_read_bytes_per_s
-        assert generator._transport.batch_timeouts == ([timeout] if rank_nbytes else [])
+        if backend is None:
+            timeout = m._READ_TIMEOUT_BASE_S + rank_nbytes / config.min_read_bytes_per_s
+            assert generator._transport.batch_timeouts == (
+                [timeout] if rank_nbytes else []
+            )
         loaded = {key: torch.full_like(tensor, -1) for key, tensor in sd.items()}
         generator.copy_prefetched_(loaded)
         loaded_sds.append(loaded)
@@ -211,6 +219,24 @@ def test_stacked_pieces(monkeypatch, generator_tp, generator_dim):
         [(full[_index(*box)], box) for box in _boxes(full.shape, 4, 1)],
         generator_boxes,
         dtype=torch.float32,
+    )
+    for out, box in zip(outputs, generator_boxes):
+        torch.testing.assert_close(out, full[_index(*box)], rtol=0, atol=0)
+
+
+def test_stacked_pieces_over_mooncake_tcp(monkeypatch):
+    # The fake transport copies between tensors; this catches a regression in
+    # registration, connection, sliced remote reads or the backend itself.
+    # MC_FORCE_TCP: without RDMA devices Mooncake cannot read CPU memory.
+    monkeypatch.setenv("MC_FORCE_TCP", "1")
+    full = torch.arange(2 * 8 * 6, dtype=torch.float32).reshape(2, 8, 6)
+    generator_boxes = _boxes(full.shape, 2, 2)
+    outputs = _transfer_w(
+        monkeypatch,
+        [(full[_index(*box)], box) for box in _boxes(full.shape, 4, 1)],
+        generator_boxes,
+        dtype=torch.float32,
+        backend="mooncake",
     )
     for out, box in zip(outputs, generator_boxes):
         torch.testing.assert_close(out, full[_index(*box)], rtol=0, atol=0)
