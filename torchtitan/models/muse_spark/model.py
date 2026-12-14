@@ -287,10 +287,13 @@ class MuseSparkRMSNorm(RMSNorm):
     @dataclass(kw_only=True, slots=True)
     class Config(RMSNorm.Config):
         gain_center: float = 1.0
+        output_dtype: torch.dtype | None = None
+        """Output dtype; ``None`` preserves the input dtype."""
 
     def __init__(self, config: Config):
         super().__init__(config)
         self.gain_center = config.gain_center
+        self.output_dtype = config.output_dtype
         # Compiled code reads gain_center from this tensor, so every graph takes it as an
         # input and saves the same tensors. A float is baked into layer 0's graph, and remat
         # recompute of layer 0 can run layer 1's graph, which saves different tensors
@@ -330,7 +333,7 @@ class MuseSparkRMSNorm(RMSNorm):
             effective_weight_D,
             self.eps,
         )
-        return output_TD.to(input_dtype)
+        return output_TD.to(self.output_dtype or input_dtype)
 
 
 class MuseSparkRMSNormWithInputScale(MuseSparkRMSNorm):
@@ -347,7 +350,7 @@ class MuseSparkRMSNormWithInputScale(MuseSparkRMSNorm):
         if effective_weight_D is not None:
             input = effective_weight_D * input
         output_TD = F.rms_norm(input, self.normalized_shape, None, self.eps)
-        return output_TD.to(input_dtype)
+        return output_TD.to(self.output_dtype or input_dtype)
 
 
 class MuseSparkNormPreservingResidualConnection(Module):
@@ -382,6 +385,47 @@ class MuseSparkNormPreservingResidualConnection(Module):
         alpha_1D, beta_1D = self._coefficients(scaled_gate_1D)
         output_TD = alpha_1D * stream_TD + beta_1D * branch_TD.to(stream_TD.dtype)
         return output_TD.to(stream_TD.dtype)
+
+
+# Limit 32: both fused boundary helpers share this region across widths,
+# affine/non-affine post_ffn_norm, FSDP/plain params, and training vs. no-grad
+# passes (14 unique graphs total across both helpers on debugmodel RL LoRA with
+# train + no_grad and two microbatch lengths). Nested module calls trace through
+# forward_with_boundary_checks so SPMD typechecking stays intact and inner
+# @local_compile regions inline here.
+@local_compile(
+    "muse_spark_norm_residual_norm",
+    is_batch_invariant=False,
+    is_bitwise=False,
+    recompile_limit=32,
+)
+def _fused_post_norm_residual_next_norm(
+    stream_TD: torch.Tensor,
+    branch_TD: torch.Tensor,
+    post_norm: MuseSparkRMSNorm,
+    residual: MuseSparkNormPreservingResidualConnection,
+    next_norm: MuseSparkRMSNorm,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fuse post-branch norm, gated residual update, and next pre-norm."""
+    branch_norm_TD = post_norm(branch_TD)
+    new_stream_TD = residual(stream_TD, branch_norm_TD)
+    return new_stream_TD, next_norm(new_stream_TD)
+
+
+@local_compile(
+    "muse_spark_norm_residual_norm",
+    is_batch_invariant=False,
+    is_bitwise=False,
+    recompile_limit=32,
+)
+def _fused_post_norm_residual(
+    stream_TD: torch.Tensor,
+    branch_TD: torch.Tensor,
+    post_norm: MuseSparkRMSNorm,
+    residual: MuseSparkNormPreservingResidualConnection,
+) -> torch.Tensor:
+    """Fuse post-branch norm and gated residual update."""
+    return residual(stream_TD, post_norm(branch_TD))
 
 
 class MuseSparkEmbeddingWithNorm(Module):
@@ -441,11 +485,17 @@ class MuseSparkTransformerBlock(TransformerBlock):
     class Config(TransformerBlock.Config):
         # pyrefly: ignore [bad-override]
         attention: MuseSparkAttention.Config
+        # pyrefly: ignore [bad-override]
+        attention_norm: MuseSparkRMSNorm.Config
         post_attention_norm: MuseSparkRMSNorm.Config
         attention_residual: MuseSparkNormPreservingResidualConnection.Config
+        # pyrefly: ignore [bad-override]
+        ffn_norm: MuseSparkRMSNorm.Config
         post_ffn_norm: MuseSparkRMSNormWithInputScale.Config
         ffn_residual: MuseSparkNormPreservingResidualConnection.Config
-        branch_dtype: torch.dtype = torch.bfloat16
+
+    attention_norm: MuseSparkRMSNorm
+    ffn_norm: MuseSparkRMSNorm
 
     def __init__(self, config: Config) -> None:
         super().__init__()
@@ -456,7 +506,6 @@ class MuseSparkTransformerBlock(TransformerBlock):
         self.ffn_norm = config.ffn_norm.build()
         self.post_ffn_norm = config.post_ffn_norm.build()
         self.ffn_residual = config.ffn_residual.build()
-        self.branch_dtype = config.branch_dtype
 
         self.feed_forward = config.feed_forward.build()
 
@@ -469,17 +518,20 @@ class MuseSparkTransformerBlock(TransformerBlock):
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominator: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        attention_input_TD = self.attention_norm(x).to(self.branch_dtype)
+        attention_input_TD = self.attention_norm(x)
         attention_output_TD = self.attention(
             attention_input_TD,
             attention_metadata,
             positions,
         )
         remat.recompute_needs_tensor(attention_output_TD)
-        attention_branch_TD = self.post_attention_norm(attention_output_TD)
-        stream_TD = self.attention_residual(x, attention_branch_TD)
-
-        ffn_input_TD = self.ffn_norm(stream_TD).to(self.branch_dtype)
+        stream_TD, ffn_input_TD = _fused_post_norm_residual_next_norm(
+            x,
+            attention_output_TD,
+            self.post_attention_norm,
+            self.attention_residual,
+            self.ffn_norm,
+        )
         if isinstance(self.feed_forward, MoE):
             ffn_output_TD = self.feed_forward(
                 ffn_input_TD,
@@ -489,8 +541,12 @@ class MuseSparkTransformerBlock(TransformerBlock):
         else:
             ffn_output_TD = self.feed_forward(ffn_input_TD)
         remat.recompute_needs_tensor(ffn_output_TD)
-        ffn_branch_TD = self.post_ffn_norm(ffn_output_TD)
-        return self.ffn_residual(stream_TD, ffn_branch_TD)
+        return _fused_post_norm_residual(
+            stream_TD,
+            ffn_output_TD,
+            self.post_ffn_norm,
+            self.ffn_residual,
+        )
 
 
 class MuseSparkModel(Decoder):
@@ -524,6 +580,7 @@ class MuseSparkModel(Decoder):
                     "muse_spark_attention_qk",
                     "muse_spark_input_scaled_rmsnorm",
                     "muse_spark_logit_postprocess",
+                    "muse_spark_norm_residual_norm",
                     "muse_spark_residual",
                     "muse_spark_rmsnorm",
                 ]
