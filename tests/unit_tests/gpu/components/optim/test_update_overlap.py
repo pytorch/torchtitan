@@ -45,7 +45,11 @@ class _Model(nn.Module):
 
 
 def _optimizers(
-    model: nn.Module, fraction: float, *, overlap: bool
+    model: nn.Module,
+    fraction: float,
+    *,
+    overlap: bool,
+    persistent_gradients: bool = False,
 ) -> OptimizersContainer:
     config = OptimizersContainer.Config(
         optimizers=[
@@ -56,7 +60,11 @@ def _optimizers(
     )
     optimizers = config.build(model_parts=[model])
     if overlap:
-        update_overlap = UpdateOverlap(model, optimizers.optimizers)
+        update_overlap = UpdateOverlap(
+            model,
+            optimizers.optimizers,
+            persistent_gradients=persistent_gradients,
+        )
         optimizers.update_overlap = update_overlap
         for optimizer in optimizers.optimizers:
             # Runs on the update stream, before each unit's update.
@@ -201,7 +209,9 @@ def _check_graph_parity(fraction: float) -> None:
     """
     reference, captured = _build(), _build()
     reference_optimizers = _optimizers(reference, fraction, overlap=False)
-    optimizers = _optimizers(captured, fraction, overlap=True)
+    optimizers = _optimizers(
+        captured, fraction, overlap=True, persistent_gradients=True
+    )
     torch.manual_seed(1)
     inputs = [torch.randn(64, _DIM, device="cuda") for _ in range(_NUM_STEPS + 1)]
     static_x = inputs[0].clone()
@@ -275,22 +285,79 @@ def test_rejects_step_post_hooks() -> None:
         optimizers.step()
 
 
+def _adamw(params) -> AdamW:
+    return AdamW(AdamW.Config(pattern=r".*"), params=list(params))
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_rejects_parameters_the_units_miss() -> None:
     model = _build()
     # Not stepped by any unit: it would silently never update.
     stray = nn.Parameter(torch.zeros(1, device="cuda"))
     with pytest.raises(ValueError, match="belong to the model"):
-        UpdateOverlap(model, [torch.optim.AdamW([*model.parameters(), stray])])
+        UpdateOverlap(
+            model,
+            [_adamw([*model.parameters(), stray])],
+            persistent_gradients=False,
+        )
     dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
     try:
+        mesh = init_device_mesh("cuda", (1,))
         # Without fully_shard on the root, no forward pre-hook orders the
         # head's all-gather after its update.
-        fully_shard(model.head, mesh=init_device_mesh("cuda", (1,)))
+        fully_shard(model.head, mesh=mesh)
         with pytest.raises(ValueError, match="fully_shard on the model root"):
-            UpdateOverlap(model, [torch.optim.AdamW(model.parameters())])
+            UpdateOverlap(
+                model, [_adamw(model.parameters())], persistent_gradients=False
+            )
+        # An FSDP-ignored parameter is in no unit.
+        model = _build()
+        fully_shard(model, mesh=mesh, ignored_params={model.scale})
+        with pytest.raises(ValueError, match="scale is not: FSDP ignored_params"):
+            UpdateOverlap(
+                model, [_adamw(model.parameters())], persistent_gradients=False
+            )
+        # An explicit lm_head.unshard() (fsdp_partial_backwards) would skip the
+        # wait if lm_head were a unit of its own.
+        model = _build()
+        model.lm_head = model.head
+        fully_shard(model.lm_head, mesh=mesh)
+        fully_shard(model, mesh=mesh)
+        with pytest.raises(AssertionError, match="lm_head"):
+            UpdateOverlap(
+                model, [_adamw(model.parameters())], persistent_gradients=False
+            )
     finally:
         dist.destroy_process_group()
+
+
+class _LateRegistered(nn.Module):
+    """``second`` is registered after ``first`` but its forward runs first."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.first = nn.Linear(_DIM, _DIM)
+        self.second = nn.Linear(_DIM, _DIM)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.first(self.second(x))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_rejects_forward_out_of_registration_order() -> None:
+    model = _LateRegistered().cuda()
+    optimizers = OptimizersContainer.Config(
+        optimizers=[AdamW.Config(pattern=r".*")]
+    ).build(model_parts=[model])
+    optimizers.update_overlap = UpdateOverlap(
+        model, optimizers.optimizers, persistent_gradients=False
+    )
+    # Run twice, as activation recompute would: only the first run counts.
+    for _ in range(2):
+        output = model(torch.randn(2, _DIM, device="cuda")).sum()
+    output.backward()
+    with pytest.raises(ValueError, match="ran second before first"):
+        optimizers.step()
 
 
 def _build_fsdp(mesh) -> nn.Module:

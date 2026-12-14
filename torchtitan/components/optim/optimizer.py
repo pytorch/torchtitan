@@ -561,15 +561,23 @@ class OptimizersContainer(Optimizer, Stateful, Configurable):
     def zero_grad(self, set_to_none: bool = True) -> None:
         """Clear the gradients.
 
-        With ``update_overlap``, ``set_to_none=False`` (gradients that persist
-        across steps) leaves them to the update stream, which zeroes each unit's
-        gradients after its update reads them.
+        With ``update_overlap``, the update may still be reading the gradients.
+        ``set_to_none=True`` drops them; the update keeps its own references.
+        When gradients persist across steps (``persistent_gradients``), an
+        in-place zero here would race with the update, so the update stream
+        zeroes each unit's gradients after its update, and this call, which
+        must pass ``set_to_none=False``, does nothing.
         """
-        if self.update_overlap is not None and not set_to_none:
-            # An in-place zero on this stream would race with the update still
-            # reading the gradients; the update stream zeroes them after it.
-            self.update_overlap.zero_grads_after_update = True
-            return
+        if self.update_overlap is not None:
+            persistent = self.update_overlap.persistent_gradients
+            if set_to_none == persistent:
+                raise ValueError(
+                    f"zero_grad(set_to_none={set_to_none}) does not match the "
+                    "overlapped update, which was built with "
+                    f"persistent_gradients={persistent}."
+                )
+            if persistent:
+                return
         for optimizer in self.optimizers:
             optimizer.zero_grad(set_to_none=set_to_none)
 

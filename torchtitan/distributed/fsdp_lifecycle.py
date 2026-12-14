@@ -33,7 +33,7 @@ class _PartialBackwardHooks(NamedTuple):
 def fsdp_units(
     root: FSDPModule,
 ) -> list[tuple[list[nn.Module], list[nn.Parameter], list[int]]]:
-    """Return the FSDP units under ``root``, in module order.
+    """Return the FSDP units under ``root``, in module registration order.
 
     Each unit is ``(modules, params, prefetches)``: the modules that share one
     FSDP state (more than one for ``fully_shard([norm, lm_head])``), the sharded
@@ -158,6 +158,10 @@ def fsdp_partial_backwards(
             state_ctx.is_last_backward = False
         # Explicit unshard avoids leaving an eager all-gather event for the
         # next FSDP module when CUDA graph capture follows the warmup.
+        # It skips ``module``'s forward pre-hooks, including the wait for the
+        # overlapped optimizer update (optim.overlap_update_with_forward). That is
+        # safe only because ``module`` (lm_head) shares its FSDP unit with a module
+        # whose forward ran first; UpdateOverlap asserts it.
         with spmd.no_typecheck():
             module.unshard()
         yield _PartialBackwardHooks(before_last_forward, after_forward)

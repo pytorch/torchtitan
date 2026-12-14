@@ -4,10 +4,12 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from __future__ import annotations
+
 import functools
 import weakref
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -16,6 +18,9 @@ from torch.optim import Optimizer
 
 from torchtitan.distributed.fsdp_lifecycle import fsdp_units
 from torchtitan.distributed.utils import as_dtensor_like, get_local_tensor
+
+if TYPE_CHECKING:
+    from .optimizer import Adam, AdamW
 
 
 def _aligned(nbytes: int) -> int:
@@ -32,7 +37,7 @@ class _StagedMoment:
     """A moment kept in pinned host memory that the update stages on the device."""
 
     optimizer: Optimizer
-    param: nn.Parameter
+    param: torch.Tensor
     key: str
     # The CUDA view of the pinned memory that the optimizer state keeps.
     state: torch.Tensor
@@ -75,7 +80,7 @@ class _Unit:
 
 
 def _units(model: nn.Module) -> list[_Unit]:
-    """Split the model's parameters into units, in module (forward) order."""
+    """Split the model's parameters into units, in module registration order."""
     if isinstance(model, FSDPModule):
         return [
             _Unit(modules=modules, params=params, waits_for=[index, *prefetches])
@@ -112,12 +117,25 @@ class UpdateOverlap:
     """Run Adam/AdamW updates on a side stream, overlapping the next forward.
 
     ``issue`` launches the same optimizer steps ``OptimizersContainer.step``
-    would, one unit at a time in forward order, and records an event per unit.
-    A unit is an FSDP unit, or without FSDP a top-level child module. A forward
-    pre-hook on each unit makes the current stream and FSDP's all-gather copy-in
-    stream wait for the units its forward reads: itself and, under FSDP, the
-    units it prefetches. ``state_dict`` and ``load_state_dict`` of the model and
-    the optimizers first block until the whole update is done.
+    would, one unit at a time, and records an event per unit. A unit is an FSDP
+    unit, or without FSDP a top-level child module. A forward pre-hook on each
+    unit makes the current stream and FSDP's all-gather copy-in stream wait for
+    the units its forward reads: itself and, under FSDP, the units it
+    prefetches. So unit k's forward of the next step waits for unit k's update,
+    not for the whole update. ``state_dict`` and ``load_state_dict`` of the
+    model and the optimizers first block until the whole update is done.
+
+    The units are updated in module registration order. The first step checks
+    that the units' forwards first run in that order: a unit registered late
+    but run early (e.g. a vision encoder registered after the decoder) would
+    wait for most of the update.
+
+    Only a unit's forward pre-hook waits for its update. Code that reads a
+    unit's parameters before that hook runs, such as an explicit ``unshard()``,
+    must first run the forward of another module of the same unit: the
+    ``lm_head.unshard()`` in ``fsdp_partial_backwards`` (``ChunkedLossWrapper``)
+    is safe because ``lm_head`` shares its FSDP unit with the final norm (or the
+    embedding when weights are tied), whose forward runs first.
 
     Moments kept in pinned host memory are staged: a copy engine copies a
     unit's moments into one of two device slots, the update runs on them, and
@@ -128,18 +146,52 @@ class UpdateOverlap:
     Each parameter goes through the same fused kernel with the same inputs, so
     parameters and optimizer state are bitwise identical to the default step.
     Gradient clipping still finishes before the update starts.
+
+    Args:
+        model: The model the optimizers update.
+        optimizers: The Adam/AdamW optimizers.
+        persistent_gradients: Whether gradients persist across steps, as with
+            accelerator graphs per microbatch group, which zero them in place.
+            Then the update stream zeroes each unit's gradients after its update
+            reads them, and ``OptimizersContainer.zero_grad`` requires
+            ``set_to_none=False`` and leaves them alone.
     """
 
-    def __init__(self, model: nn.Module, optimizers: list[Optimizer]) -> None:
+    def __init__(
+        self,
+        model: nn.Module,
+        optimizers: list[Adam | AdamW],
+        *,
+        persistent_gradients: bool,
+    ) -> None:
         accelerator = torch.accelerator.current_accelerator()
         if accelerator is None:
             raise ValueError("overlap_update_with_forward requires an accelerator.")
         self.model = model
         self.units = _units(model)
-        unit_of = {param: unit for unit in self.units for param in unit.params}
+        if isinstance(model, FSDPModule):
+            lm_head = getattr(model, "lm_head", None)
+            # fsdp_partial_backwards unshards lm_head without its forward
+            # pre-hook (see the class docstring).
+            assert lm_head is None or all(
+                unit.modules != [lm_head] for unit in self.units
+            ), "overlap_update_with_forward requires lm_head to share its FSDP unit."
+        unit_of: dict[torch.Tensor, _Unit] = {
+            param: unit for unit in self.units for param in unit.params
+        }
+        model_params = {param: name for name, param in model.named_parameters()}
         for optimizer in optimizers:
             for group in optimizer.param_groups:
-                if any(param not in unit_of for param in group["params"]):
+                for param in group["params"]:
+                    if param in unit_of:
+                        continue
+                    if param in model_params:
+                        raise ValueError(
+                            "overlap_update_with_forward requires every optimized "
+                            "parameter to be managed by an FSDP unit, but "
+                            f"{model_params[param]} is not: FSDP ignored_params are "
+                            "not supported."
+                        )
                     raise ValueError(
                         "overlap_update_with_forward requires every optimized "
                         "parameter to belong to the model."
@@ -163,21 +215,21 @@ class UpdateOverlap:
         for unit in self.units:
             unit.event.record(self.stream)
         self.last_event: torch.Event | None = None
-        # Set when gradients persist across steps (accelerator graphs per
-        # microbatch group zero them in place): the update stream zeroes each
-        # unit's gradients after reading them, instead of ``zero_grad``.
-        self.zero_grads_after_update = False
+        self.persistent_gradients = persistent_gradients
+        # Units in the order their forward pre-hooks first run, until the first
+        # update checks it.
+        self._first_forward: list[int] | None = []
         self._init_staging(optimizers, unit_of, device)
         # The update's streams write parameters, moments and slots that the
         # caching allocator would hand out again once this object, the model
         # and the optimizers are freed. Wait for them first. Skipped at exit.
         weakref.finalize(self, torch.accelerator.synchronize, device).atexit = False
-        for unit in self.units:
+        for index, unit in enumerate(self.units):
             for module in unit.modules:
                 # prepend=True runs this before FSDP's pre-forward hook, which
                 # issues the unit's all-gather and its prefetches.
                 module.register_forward_pre_hook(
-                    functools.partial(self._wait_for_units, unit.waits_for),
+                    functools.partial(self._wait_for_units, index, unit.waits_for),
                     prepend=True,
                 )
         model.register_state_dict_pre_hook(lambda *args: self.wait())
@@ -191,14 +243,14 @@ class UpdateOverlap:
 
     def _init_staging(
         self,
-        optimizers: list[Optimizer],
-        unit_of: dict[nn.Parameter, _Unit],
+        optimizers: list[Adam | AdamW],
+        unit_of: dict[torch.Tensor, _Unit],
         device: torch.device,
     ) -> None:
         """Allocate two slots for the largest unit's pinned host moments."""
-        pinned: dict[int, list[tuple[Optimizer, nn.Parameter, str, torch.Tensor]]] = {}
+        pinned: dict[int, list[tuple[Optimizer, torch.Tensor, str, torch.Tensor]]] = {}
         for optimizer in optimizers:
-            for param, moments in getattr(optimizer, "cpu_moments", {}).items():
+            for param, moments in optimizer.cpu_moments.items():
                 for key, cpu_moment in moments.items():
                     pinned.setdefault(id(unit_of[param]), []).append(
                         (optimizer, param, key, get_local_tensor(cpu_moment))
@@ -261,8 +313,26 @@ class UpdateOverlap:
             self.slot_free[unit.slot].record(self.copy_out_stream)
             self.last_copy_out = self.slot_free[unit.slot]
 
+    def _check_forward_order(self, order: list[int]) -> None:
+        """Raise if the first forward ran the units out of registration order."""
+        for earlier, later in zip(order, order[1:]):
+            if later < earlier:
+                names = {m: name or "<root>" for name, m in self.model.named_modules()}
+
+                def label(index: int) -> str:
+                    return ", ".join(names[m] for m in self.units[index].modules)
+
+                raise ValueError(
+                    "overlap_update_with_forward updates the units in module "
+                    f"registration order, but the forward ran {label(earlier)} "
+                    f"before {label(later)}, which is registered before it."
+                )
+
     def issue(self) -> None:
         """Launch every optimizer's step, one unit at a time, on the side stream."""
+        if self._first_forward is not None:
+            self._check_forward_order(self._first_forward)
+            self._first_forward = None
         current = torch.accelerator.current_stream()
         for unit in self.units:
             if unit.pending:
@@ -297,7 +367,7 @@ class UpdateOverlap:
                 finally:
                     for moment in unit.staged:
                         moment.optimizer.state[moment.param][moment.key] = moment.state
-                if self.zero_grads_after_update:
+                if self.persistent_gradients:
                     for param in unit.params:
                         if param.grad is not None:
                             param.grad.zero_()
@@ -327,9 +397,17 @@ class UpdateOverlap:
         self.last_event = None
 
     def _wait_for_units(
-        self, waits_for: list[int], module: nn.Module, args: tuple[Any, ...]
+        self,
+        index: int,
+        waits_for: list[int],
+        module: nn.Module,
+        args: tuple[Any, ...],
     ) -> None:
         """Forward pre-hook: order the unit's reads after the updates they need."""
+        # Recompute in backward runs a unit's forward again; only the first
+        # run counts.
+        if self._first_forward is not None and index not in self._first_forward:
+            self._first_forward.append(index)
         # A captured forward is replayed every step, so it always waits; the
         # waits on external events become event-wait nodes of the graph.
         capturing = (

@@ -11,7 +11,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from torchtitan.components.optim import GradientClipper, Optim
+from torchtitan.components.optim import (
+    AdamW,
+    GradientClipper,
+    Optim,
+    OptimizersContainer,
+)
 from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.tools.utils import device_type
 
@@ -124,6 +129,7 @@ def test_optim_builds_owned_components(enable_accelerator_graph: bool) -> None:
             parallelism_context=parallelism_context,
             training_steps=10,
             pp_has_last_stage=True,
+            persistent_gradients=False,
         )
 
     optimizer_config.build.assert_called_once_with(
@@ -185,6 +191,7 @@ def test_optim_accelerator_graph_falls_back_for_unsupported_device(
             parallelism_context=parallelism_context,
             training_steps=10,
             pp_has_last_stage=True,
+            persistent_gradients=False,
         )
 
     optimizer_build.assert_called_once_with(
@@ -219,6 +226,7 @@ def test_optim_builds_configured_grad_clip() -> None:
         parallelism_context=MagicMock(),
         training_steps=10,
         pp_has_last_stage=True,
+        persistent_gradients=False,
     )
 
     assert isinstance(optim.gradient_clipper, _TestGradientClipper)
@@ -306,3 +314,30 @@ def test_optim_step_keeps_eager_state_outside_update(
         "lr_scheduler",
         "ema_4",
     ]
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_zero_grad_matches_the_overlapped_update(persistent: bool) -> None:
+    """zero_grad follows the mode the overlapped update was built with.
+
+    With persistent gradients the update stream zeroes them after reading them,
+    so zero_grad must leave them alone; otherwise it drops them. A call that
+    does not match the mode raises instead of racing with the update.
+    """
+    model = torch.nn.Linear(4, 4)
+    optimizers = OptimizersContainer.Config(
+        optimizers=[AdamW.Config(pattern=r".*")]
+    ).build(model_parts=[model])
+    # zero_grad reads only this field of the UpdateOverlap.
+    optimizers.update_overlap = SimpleNamespace(persistent_gradients=persistent)
+    model(torch.ones(1, 4)).sum().backward()
+    grads = [p.grad for p in model.parameters()]
+    with pytest.raises(ValueError, match="persistent_gradients"):
+        optimizers.zero_grad(set_to_none=persistent)
+    optimizers.zero_grad(set_to_none=not persistent)
+    if persistent:
+        # Left for the update stream to zero after it reads them.
+        assert [p.grad for p in model.parameters()] == grads
+        assert all(g.abs().sum() > 0 for g in grads)
+    else:
+        assert all(p.grad is None for p in model.parameters())

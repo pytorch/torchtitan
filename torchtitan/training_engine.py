@@ -95,6 +95,15 @@ LossAndMetrics: TypeAlias = tuple[torch.Tensor, list[list[dict[str, torch.Tensor
 _ForwardBackwardFn: TypeAlias = Callable[[list[Any], torch.Tensor], LossAndMetrics]
 
 
+def _per_microbatch_group_graphs_enabled(training: TrainingConfig) -> bool:
+    """Whether forward-backward runs as one accelerator graph per microbatch group."""
+    return (
+        training.accelerator_graph_per_microbatch_group
+        and not training.disable_accelerator_graphs
+        and accelerator_graphs_supported()
+    )
+
+
 class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Stateful):
     """Shared distributed training engine.
 
@@ -573,6 +582,10 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             parallelism_context=self.parallelism_context,
             training_steps=self.config.training.steps,
             pp_has_last_stage=self.pp_has_last_stage,
+            # Per-group graphs zero gradients in place (zero_grad(set_to_none=False)).
+            persistent_gradients=_per_microbatch_group_graphs_enabled(
+                self.config.training
+            ),
             cuda_graph_annotation_config=self.config.profiler.maybe_cuda_graph_annotation_config(),
         )
         self.model_cls._register_optimizer_hooks(
@@ -672,7 +685,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                     },
                 )
 
-        if self.config.training.accelerator_graph_per_microbatch_group:
+        if _per_microbatch_group_graphs_enabled(self.config.training):
             graph_group_runner = wrap_with_accelerator_graph(
                 eager_forward_backward_fn,
                 num_warmup_iterations=NUM_ACCELERATOR_GRAPH_WARMUP_STEPS,

@@ -130,6 +130,7 @@ class Optim(Configurable):
         parallelism_context: ParallelismContext,
         training_steps: int,
         pp_has_last_stage: bool,
+        persistent_gradients: bool,
         cuda_graph_annotation_config: dict[str, Any] | None = None,
     ) -> None:
         self.config = config
@@ -171,8 +172,13 @@ class Optim(Configurable):
         if config.overlap_update_with_forward:
             # TrainingEngine.Config rejects pipeline parallelism.
             assert len(model_parts) == 1
+            # persistent_gradients: gradients persist across steps and are zeroed
+            # in place (accelerator graphs per microbatch group), so the engine
+            # calls zero_grad(set_to_none=False).
             self.optimizers.update_overlap = UpdateOverlap(
-                model_parts[0], self.optimizers.optimizers
+                model_parts[0],
+                self.optimizers.optimizers,
+                persistent_gradients=persistent_gradients,
             )
 
         self._run_update = self._update
