@@ -495,7 +495,7 @@ class Controller(Configurable):
                     raise ValueError(
                         "generator_scheduler.min_healthy_generators requires "
                         'generator.model_state_dict_load_mode="cpu_prefetch", since rank '
-                        "0's 60s load stall check assumes a load reads no network."
+                        f"0's {_GENERATOR_STALL_TIMEOUT_S:g}s load stall check assumes a load reads no network."
                     )
             # The loss scores rollouts under softmax(logits / temperature), which is NaN at
             # 0, and a greedy group repeats one rollout, so all its advantages are 0.

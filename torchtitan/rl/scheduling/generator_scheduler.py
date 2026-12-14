@@ -35,16 +35,6 @@ class GeneratorScheduler(Configurable):
         """Fewest healthy generators (in routing) the run trains with,
         below ``num_generators``. Unset (the default), no generator may fail, so the first failure ends the run."""
 
-        def __post_init__(self) -> None:
-            if (
-                self.min_healthy_generators is not None
-                and self.min_healthy_generators < 1
-            ):
-                raise ValueError(
-                    "generator_scheduler.min_healthy_generators must be at least 1, "
-                    f"got {self.min_healthy_generators}"
-                )
-
     def __init__(
         self,
         config: Config,
