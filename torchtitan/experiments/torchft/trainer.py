@@ -173,6 +173,10 @@ class FaultTolerantTrainer(Configurable):
         config.model = copy.deepcopy(config.model)
         if config.override.imports:
             apply_overrides(config.override, config)
+        if config.override.kernels:
+            raise ValueError(
+                "Kernel overrides (override.kernels) are not supported by FaultTolerantTrainer yet."
+            )
         model_config = config.model
 
         self.engine = FaultTolerantTrainingEngine(

@@ -72,6 +72,10 @@ def generate() -> None:
     config = ConfigLoader().load(config_args)
     if config.override.imports:
         apply_overrides(config.override, config)
+    if config.override.kernels:
+        raise ValueError(
+            "Kernel overrides (override.kernels) are not supported in RL yet."
+        )
     gen_config = config.generator
     model_path = config.hf_assets_path
     # Recipes name local assets relative to the repo root, while

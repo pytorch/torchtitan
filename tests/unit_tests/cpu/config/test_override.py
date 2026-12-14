@@ -523,23 +523,27 @@ class TestOverrideKwargs(_IsolatedRegistryTestCase):
                 ParentComponent.Config(),
             )
 
-    def test_parse_cli_imports(self):
-        from torchtitan.config.override import parse_cli_imports
+    def test_parse_cli_overrides(self):
+        from torchtitan.config.override import parse_cli_overrides
 
-        # Plain modules (comma- or space-separated) and modules whose kwargs are
-        # attached to the name as ``module=<json>`` -- the CLI grammar backing
-        # ``--override``.
-        self.assertEqual(parse_cli_imports(["a.b,c.d"]), ["a.b", "c.d"])
+        # Plain modules (comma- or space-separated), modules whose kwargs are
+        # attached to the name as ``module=<json>``, and kernel overrides as
+        # ``name:module.attribute`` -- the CLI grammar backing ``--override``.
+        self.assertEqual(parse_cli_overrides(["a.b,c.d"]), (["a.b", "c.d"], {}))
         self.assertEqual(
-            parse_cli_imports(['mod={"block_size": 256, "flag": null}']),
-            [("mod", {"block_size": 256, "flag": None})],
+            parse_cli_overrides(['mod={"block_size": 256, "flag": null}']),
+            ([("mod", {"block_size": 256, "flag": None})], {}),
         )
         self.assertEqual(
-            parse_cli_imports(["plain", 'mod={"x": 1}']),
-            ["plain", ("mod", {"x": 1})],
+            parse_cli_overrides(["plain,swiglu:pkg.k.swiglu", 'mod={"x": 1}']),
+            (["plain", ("mod", {"x": 1})], {"swiglu": "pkg.k.swiglu"}),
         )
         with self.assertRaisesRegex(ValueError, "must be a JSON object"):
-            parse_cli_imports(["mod=123"])
+            parse_cli_overrides(["mod=123"])
+        with self.assertRaisesRegex(ValueError, "must be 'name:module.attribute'"):
+            parse_cli_overrides(["swiglu:"])
+        with self.assertRaisesRegex(ValueError, "given twice"):
+            parse_cli_overrides(["swiglu:pkg.a", "swiglu:pkg.b"])
 
 
 class TestDerive(unittest.TestCase):

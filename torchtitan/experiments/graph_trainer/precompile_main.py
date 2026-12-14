@@ -123,6 +123,11 @@ def _common_setup(config):
     config.model = copy.deepcopy(config.model)
     if config.override.imports:
         apply_overrides(config.override, config)
+    if config.override.kernels:
+        # TODO: Trace inside override_kernels so the kernels' custom ops are captured.
+        raise ValueError(
+            "Kernel overrides (override.kernels) are not supported by graph_trainer precompile yet."
+        )
     model_config = config.model
     logger.info(f"Building {type(model_config).__qualname__} on meta device")
     with (

@@ -49,7 +49,9 @@ the goals above:
 **Non-goals.** An operator-override API in TorchTitan. To replace or add an op,
 use PyTorch's custom-operator path and wrap the op in a `Module` — see
 [Custom kernels and `torch.compile`](#custom-kernels-and-torchcompile).
-TorchTitan does not provide an op-level override surface.
+TorchTitan does not provide an op-level override surface. The closest thing,
+[kernel overrides](#kernel-overrides), replaces whole functions that torchtitan
+itself declares replaceable, never arbitrary ops.
 
 ## Design Overview
 
@@ -467,6 +469,68 @@ and TorchTitan's mechanism keeps operating purely at the `Configurable` / Module
 level. See PyTorch's "Custom Operators" landing page and the Triton-op tutorial
 for the full recipe.
 
+## Kernel overrides
+
+A config override swaps a `Configurable`. A kernel override swaps a *function*:
+torchtitan declares a function that an external kernel may replace with
+`@kernel_override("name")`, and a user maps the name to a kernel. Use it for a
+fused kernel that replaces a region with no `Config` of its own, such as a
+`local_compile` region, without subclassing the module that calls it.
+
+```python
+# torchtitan: the declaration, above @local_compile so an active kernel
+# replaces the compiled region too.
+@kernel_override("fused_binary_activation")
+@local_compile("fused_binary_activation", batch_invariant=True, ...)
+def __call__(self, gate_up, *, offsets=None): ...
+```
+
+```bash
+# The user: same --override flag; a `name:` entry is a kernel override.
+python -m torchtitan.train --module torchtitan_recipes.models.llama3 --config llama3_8b \
+    --override fused_binary_activation:torchtitan_kernels.gpu.swiglu.swiglu
+```
+
+`--override name:module.attribute` (or `config.override.kernels[name] = ...`
+in a recipe) fills `OverrideConfig.kernels`, and `Trainer.train` runs inside
+`override_kernels(config.override.kernels)`. Scripts and tests use the context
+manager directly:
+
+```python
+from torchtitan.distributed.kernel_override import override_kernels
+
+with override_kernels({"fused_binary_activation": my_swiglu}):
+    loss = model(tokens).sum()
+loss.backward()
+```
+
+- **Contract.** The kernel takes the declared function's arguments (`self`
+  included for methods) and returns its outputs. It should compute with
+  `torch.library` custom ops with fake implementations (see
+  [Custom kernels and `torch.compile`](#custom-kernels-and-torchcompile)) so it
+  composes with `torch.compile`, graph tracing, and CUDA graphs, and raise
+  `ValueError` for inputs it does not support instead of falling back.
+- **Forward and backward.** The context decides which implementation runs when
+  the function is called. A kernel with its own backward (an
+  `autograd.Function` or a custom op with registered autograd) puts it in the
+  autograd graph then, so backward runs the kernel's backward even after the
+  block exits.
+- **Scope.** Active kernels are process-global, not thread-local: activation
+  recompute replays forward on autograd's backward thread and must see the same
+  kernels.
+- **Names.** Each name is declared once (a second declaration raises). An
+  undeclared name raises when the context is entered. An inner context overrides
+  an outer one for the names it lists.
+- **No per-instance targeting.** The override applies to every call of the
+  declared function; to swap a kernel on some layers only, use a config override
+  of the calling module.
+
+`torchtitan_kernels` (an external package) is an example kernel library: its
+`gpu.swiglu` kernel is Inductor's output for the `fused_binary_activation`
+region (compiled to match eager numerics), frozen with fixed launch configs. It
+is deterministic, batch invariant, and bitwise identical to eager SwiGLU, and
+compiles nothing at run time.
+
 ## Composability Notes
 
 - **Context parallelism** is applied on the Attention module. An override of the
@@ -504,10 +568,12 @@ shipped — but RoPE is a fully valid override target: each attention module own
 | `torchtitan/config/override.py` | The mechanism: `OverrideConfig`, `Override`, `override`, `derive`, `apply_overrides`, `clear_overrides`. |
 | `torchtitan/config/__init__.py` | Re-exports the override API. |
 | `torchtitan/models/base/model.py` | `BaseModel` owns the model-level lifecycle and its nested config participates directly in traversal. |
-| `torchtitan/trainer.py` | Holds the `override` config field and applies recipe-provided overrides before builds. |
+| `torchtitan/trainer.py` | Holds the `override` config field, applies recipe-provided overrides before builds, and trains inside `override_kernels(config.override.kernels)`. |
+| `torchtitan/distributed/kernel_override.py` | Kernel overrides: `kernel_override` (declare) and `override_kernels` (activate). |
 | `torchtitan/rl/controller/controller.py` | Holds the RL `override` field and applies it to the trainer and generator models before spawning actors. |
 | `torchtitan_recipes/overrides/` | In-repo example implementations (`fused_swiglu.py`). |
 | `tests/unit_tests/cpu/config/test_override.py` | Unit tests: registration, provenance, FQN / exact targeting, per-node conflicts, per-entry kwargs, `derive`. |
+| `tests/unit_tests/cpu/distributed/test_kernel_override.py` | Unit tests: kernel override activation, nesting, and errors. |
 
 Overriding a component requires no changes to a recipe or model package; that
 is the point of the design.

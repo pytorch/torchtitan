@@ -26,6 +26,7 @@ from torchtitan.components.data.types import (
     TrainingMicrobatch,
 )
 from torchtitan.components.optim import GradientClipper, Optim
+from torchtitan.config import OverrideConfig
 from torchtitan.distributed.accelerator_graph import wrap_with_accelerator_graph
 from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainingEngine
@@ -987,7 +988,7 @@ def test_train_passes_failure_to_profiler_close(failure_kind: str) -> None:
     trainer = cast(
         Trainer,
         SimpleNamespace(
-            config=SimpleNamespace(),
+            config=SimpleNamespace(override=OverrideConfig()),
             engine=engine,
             dataloader=object(),
             metrics_processor=MagicMock(),

@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from torchtitan.components.validator import Validator
+from torchtitan.config import OverrideConfig
 from torchtitan.distributed.accelerator_graph import (
     accelerator_graph_manager,
     accelerator_graph_teardown,
@@ -247,6 +248,7 @@ def test_trainer_keeps_scheduled_eval_during_warmup(
         checkpointer=object(),
         training=SimpleNamespace(steps=loaded_step + training_steps),
         comm=SimpleNamespace(train_timeout_seconds=30),
+        override=OverrideConfig(),
     )
 
     def train_step(*args):
