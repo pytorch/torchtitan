@@ -18,7 +18,7 @@ _REPO = Path(__file__).resolve().parents[3]
 def test_training_goes_on_through_each_injected_generator_failure(
     tmp_path: Path,
 ) -> None:
-    """A process death, a failed pull, an engine loop crash and a frozen process each fire and training finishes."""
+    """A process death, a failed pull, an engine loop crash, and a frozen process each fire and training finishes."""
     log = tmp_path / "run.log"
     with log.open("w") as out:
         try:

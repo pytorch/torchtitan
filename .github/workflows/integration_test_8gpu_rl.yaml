@@ -94,8 +94,7 @@ jobs:
           --import-result "$LOSS_FILE" \
           --assert-equal
 
-        # The generator fault tolerance entry takes minutes of failures and recovery, so only the
-        # 12-hour schedule runs it.
+        # The generator fault tolerance entry adds one more multi-minute RL run, so only the 12h schedule runs it.
         EXCLUDE=""
         if [ "${{ github.event_name }}" != "schedule" ]; then
           EXCLUDE="--exclude rl_grpo_generator_fault_tolerance"
