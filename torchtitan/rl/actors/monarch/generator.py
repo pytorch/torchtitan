@@ -167,6 +167,8 @@ class GeneratorOwnerActor(Actor):
         procs = self._procs
         assert procs is not None, "spawn the generator before stopping its procs"
         await setup_torch_elastic_env(procs)
+        if self._procs is not procs:
+            raise RuntimeError(f"Generator {name} was stopped while it spawned")
         generator = procs.spawn(name, GeneratorActor, config, **kwargs)
         return ServiceHandle(
             all_ranks=generator, rank0=generator.flatten("rank").slice(rank=0)

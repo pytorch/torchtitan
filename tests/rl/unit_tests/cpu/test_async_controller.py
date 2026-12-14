@@ -20,7 +20,6 @@ import pytest
 import torch
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.actors.system import ServiceHandle
-from torchtitan.rl.controller import controller as controller_module
 from torchtitan.rl.controller.controller import Controller, ValidationConfig
 from torchtitan.rl.controller.metrics import (
     compute_perf_ratio_metrics,
@@ -43,6 +42,7 @@ from torchtitan.rl.rollout.types import (
     RolloutTurnID,
 )
 from torchtitan.rl.routing.inter_generator import GeneratorHealth, InterGeneratorRouter
+from torchtitan.rl.scheduling import generator_scheduler as generator_scheduler_module
 
 from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
 from torchtitan.rl.trainer.training_sample_builder import (
@@ -1460,7 +1460,7 @@ def test_release_session_fn_logs_a_failed_release(caplog, monkeypatch) -> None:
 )
 def test_a_generator_lost_after_training_fails_the_run(lost_in, monkeypatch) -> None:
     """A generator lost in the last pull or the validation after training fails the run, even one that hangs."""
-    monkeypatch.setattr(controller_module, "_GENERATOR_POLL_INTERVAL_S", 0.01)
+    monkeypatch.setattr(generator_scheduler_module, "_GENERATOR_POLL_INTERVAL_S", 0.01)
     polled = asyncio.Event()
     lost = False
     validated_steps: list[int] = []
