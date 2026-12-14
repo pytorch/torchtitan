@@ -13,13 +13,12 @@ import shutil
 import sys
 from dataclasses import dataclass, field
 
-from monarch.actor import HostMesh
-
 from torchtitan.rl.actors.monarch.launcher.base import (
     LaunchPlan,
     Layout,
     MonarchLauncher,
 )
+from torchtitan.rl.actors.monarch.provisioning import HostMeshes
 
 logger = logging.getLogger(__name__)
 
@@ -44,10 +43,6 @@ class PBSLauncher(MonarchLauncher):
     relative paths and ``dump_folder`` must be on a filesystem shared by the
     submit host and the nodes.
     """
-
-    # PBS runs the batch script on the first `PBS_NODEFILE` host; `PBSJob` assigns the first nodes
-    # to the trainer mesh (`MonarchLauncher._layout` places it first).
-    controller_on_first_trainer_host = True
 
     @dataclass(kw_only=True, slots=True)
     class Config(MonarchLauncher.Config):
@@ -105,7 +100,8 @@ class PBSLauncher(MonarchLauncher):
         os.environ[_JOB_STATE_ENV] = state_path
         python_exe = self.config.python_exe or sys.executable
         job = PBSJob(
-            meshes=dict(plan.layout.mesh_nodes),
+            # One mesh for the whole job; `Layout.host_meshes` cuts it into role slices.
+            meshes={"hosts": sum(plan.layout.mesh_nodes.values())},
             python_exe=python_exe,
             # -V: PBS doesn't pass the submit environment (plan.env) on its own.
             pbs_args=["-V", *self.config.pbs_args],
@@ -130,8 +126,8 @@ class PBSLauncher(MonarchLauncher):
         # TODO: use a public Monarch API for the job id.
         return str(job._pbs_job_id)
 
-    async def acquire_hosts(self, layout: Layout) -> dict[str, HostMesh]:
+    async def acquire_hosts(self, layout: Layout) -> HostMeshes:
         from monarch.job import job_load
 
-        state = job_load(os.environ[_JOB_STATE_ENV]).state()
-        return {name: getattr(state, name) for name in layout.mesh_nodes}
+        job_hosts = job_load(os.environ[_JOB_STATE_ENV]).state().hosts
+        return layout.host_meshes(job_hosts)

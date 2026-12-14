@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.rl.generator.generator import Generator
     from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
-    from torchtitan.rl.rollout.rollouter import BaseRolloutWorker, RolloutWorkerRoles
+    from torchtitan.rl.rollout.rollouter import BaseRolloutWorker, RolloutWorkerHost
     from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
     from torchtitan.rl.trainer.trainer import Trainer
     from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
@@ -42,23 +42,6 @@ class TrainerHandle(ServiceHandle):
     by_dp_rank: list[Any]
     """``by_dp_rank[i]`` reaches the pp * cp * tp actors at DP rank ``i``, which train
     the training batch builder's column ``i``, e.g. ``by_dp_rank[i].forward_backward.call(...)``."""
-
-
-@dataclass(frozen=True, slots=True)
-class RolloutWorkersHandle:
-    """Handles to the rollout workers, grouped by host and one per worker.
-
-    Example, 5 workers on 3 hosts:
-
-        by_host   = [host A's 2 workers, host B's 2 workers, host C's 1 worker]
-        by_worker = [A0, A1, B0, B1, C0]
-    """
-
-    by_host: list[Any]
-    """``by_host[i]`` reaches every worker on host ``i``, e.g. ``by_host[i].sync_log_step.call(step=step)``."""
-
-    by_worker: list[Any]
-    """``by_worker[i]`` reaches worker ``i`` only, e.g. ``by_worker[i].run_group.call_one(...)``."""
 
 
 class ActorSystem(Configurable, abc.ABC):
@@ -140,10 +123,25 @@ class ActorSystem(Configurable, abc.ABC):
         *,
         num_workers: int,
         num_threads: int,
-        worker_roles: RolloutWorkerRoles,
-    ) -> RolloutWorkersHandle:
-        """Spawn ``num_workers`` rollout worker processes evenly across ``worker_roles`` hosts.
-        Each worker gets a ``num_threads``-thread pool for ``asyncio.to_thread``."""
+        colocate_with: tuple[RolloutWorkerHost, ...] = ("trainer", "generators"),
+        exclude_controller_node: bool = True,
+    ) -> Any:
+        """Spawn the rollout worker pool on the nodes ``colocate_with`` names.
+
+        Every node that runs workers runs the same number: at least ``num_workers`` in all,
+        and fewer than twice that. Each worker gets a ``num_threads``-thread pool for
+        ``asyncio.to_thread``. When ``exclude_controller_node`` is True and the job has more
+        than one node, the controller's node runs no workers.
+
+        Example: nodes h0..h5; h0 and h1 run the trainer, h2..h5 run the generators, and h0
+        also runs the controller::
+
+            colocate_with=("trainer", "generators"), exclude=True,  num_workers=5  -> h1..h5: 1 each
+            colocate_with=("trainer", "generators"), exclude=True,  num_workers=2  -> h4..h5: 1 each
+            colocate_with=("trainer", "generators"), exclude=False, num_workers=6  -> h0..h5: 1 each
+            colocate_with=("generators",),           exclude=True,  num_workers=5  -> h2..h5: 2 each
+            colocate_with=("trainer",),              exclude=True,  num_workers=2  -> h1: 2
+        """
 
     @abc.abstractmethod
     async def stop_rollout_workers(self) -> None:

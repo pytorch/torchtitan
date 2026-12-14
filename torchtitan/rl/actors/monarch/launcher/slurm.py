@@ -13,13 +13,12 @@ import shlex
 import sys
 from dataclasses import dataclass, field
 
-from monarch.actor import HostMesh
-
 from torchtitan.rl.actors.monarch.launcher.base import (
     LaunchPlan,
     Layout,
     MonarchLauncher,
 )
+from torchtitan.rl.actors.monarch.provisioning import HostMeshes
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +44,10 @@ _RESERVED_SBATCH_FLAGS = {
     "--chdir",
     "-D",
     "--export",
+    # sbatch(1): "The batch host is typically the first node in the allocation,
+    # but may be placed elsewhere due to the --batch option." Keep the controller
+    # on node 0 so rollout workers can exclude it by checking only host 0.
+    "--batch",
     "--parsable",
     "--quiet",
     "-Q",
@@ -65,10 +68,6 @@ class SlurmLauncher(MonarchLauncher):
     ``dump_folder`` must be shared between the submit host and the nodes, because
     the job reads the job state that ``submit`` writes there.
     """
-
-    # Slurm typically runs the batch script on the first allocated node; `SlurmJob` gives the
-    # first nodes to the trainer mesh (`MonarchLauncher._layout` places it first).
-    controller_on_first_trainer_host = True
 
     @dataclass(kw_only=True, slots=True)
     class Config(MonarchLauncher.Config):
@@ -134,7 +133,8 @@ class SlurmLauncher(MonarchLauncher):
         os.environ[_JOB_STATE_ENV] = os.path.join(state_dir, ".monarch/job_state.pkl")
         python_exe = self.config.python_exe or sys.executable
         job = SlurmJob(
-            meshes=dict(plan.layout.mesh_nodes),
+            # One mesh for the whole job; `Layout.host_meshes` cuts it into role slices.
+            meshes={"hosts": sum(plan.layout.mesh_nodes.values())},
             gpus_per_node=self.config.gpus_per_node,
             slurm_args=[f"--chdir={os.getcwd()}", *self.config.slurm_args],
             log_dir=log_dir,
@@ -153,8 +153,8 @@ class SlurmLauncher(MonarchLauncher):
         # TODO: use a public Monarch API for the job id.
         return str(job._slurm_job_id)
 
-    async def acquire_hosts(self, layout: Layout) -> dict[str, HostMesh]:
+    async def acquire_hosts(self, layout: Layout) -> HostMeshes:
         from monarch.job import job_load
 
-        state = job_load(os.environ[_JOB_STATE_ENV]).state()
-        return {name: getattr(state, name) for name in layout.mesh_nodes}
+        job_hosts = job_load(os.environ[_JOB_STATE_ENV]).state().hosts
+        return layout.host_meshes(job_hosts)

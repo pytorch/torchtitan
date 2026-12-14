@@ -4,33 +4,24 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Tests for the rollout workers: where they spawn, and how the Rollouter dispatches to them."""
+"""Tests for Rollouter's controller-side worker dispatch."""
 
 import asyncio
 import functools
 import gc
-import os
-import pathlib
-import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from types import SimpleNamespace
 
-import cloudpickle
 import pytest
-from monarch.actor import Actor, endpoint, this_host
-from monarch.job import ProcessJob
 
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.actors.monarch import (
     provisioning,
     rollout_worker as rollout_worker_module,
-    system as monarch_system,
 )
 from torchtitan.rl.actors.monarch.rollout_worker import RolloutWorkerActor
 from torchtitan.rl.actors.monarch.system import MonarchActorSystem
-from torchtitan.rl.actors.system import RolloutWorkersHandle
 from torchtitan.rl.observability import metrics as m
 
 from torchtitan.rl.rollout import RolloutGroup
@@ -38,11 +29,10 @@ from torchtitan.rl.rollout.rollouter import (
     BaseRolloutWorker,
     MessageEnvRolloutWorker,
     Rollouter,
-    RolloutWorkerRoles,
 )
 
 
-class _RunGroupEndpoint:
+class _ChooseRunGroupEndpoint:
     def __init__(self) -> None:
         self.calls: list[dict] = []
         self.started = asyncio.Event()
@@ -50,7 +40,7 @@ class _RunGroupEndpoint:
         self.cancelled = asyncio.Event()
         self.error: Exception | None = None
 
-    def call_one(self, **kwargs) -> asyncio.Future[RolloutGroup]:
+    def choose(self, **kwargs) -> asyncio.Future[RolloutGroup]:
         self.calls.append(kwargs)
         self.started.set()
         return asyncio.create_task(self._execute(kwargs))
@@ -86,11 +76,9 @@ def test_rollout_worker_actor_inits_its_logger_and_builds_its_worker_at_setup(
             structured_logger_init_fn=functools.partial(
                 lambda **kwargs: init_calls.append(kwargs), source="rl", rank=0
             ),
-            first_worker_index=3,
         )
 
-        # Local rank 2 + host offset 3 -> global log rank 5.
-        assert init_calls == [{"source": "rl_rollout_worker", "rank": 5}]
+        assert init_calls == [{"source": "rl_rollout_worker", "rank": 2}]
         # Built in `setup_async`, so a build error reaches the caller as an endpoint error.
         assert actor._worker is None
         setup_async = RolloutWorkerActor.setup_async._method.__wrapped__
@@ -204,7 +192,7 @@ def test_rollout_worker_reports_its_metrics() -> None:
 
 
 class _CallEndpoint:
-    """Records each `.call(...)`."""
+    """An endpoint called on every worker of the mesh with `.call`."""
 
     def __init__(self) -> None:
         self.calls: list[dict] = []
@@ -213,33 +201,14 @@ class _CallEndpoint:
         self.calls.append(kwargs)
 
 
-class _Worker:
-    """One worker's handle: `run_group.call_one` reaches this worker only."""
-
-    def __init__(self) -> None:
-        self.run_group = _RunGroupEndpoint()
-
-
 class _WorkerActorMesh:
-    """One host's workers, as `spawn` returns them: `flatten("rank").slice(rank=r)` is worker r."""
-
-    def __init__(self, num_workers: int) -> None:
+    def __init__(self) -> None:
         self.setup_async = _CallEndpoint()
-        self.sync_log_step = _CallEndpoint()
+        self.run_group = _ChooseRunGroupEndpoint()
         self.close = _CallEndpoint()
-        self.workers = [_Worker() for _ in range(num_workers)]
         self.stopped = False
         # How many times `close` ran when the workers stopped.
         self.close_calls_at_stop: int | None = None
-
-    def __len__(self) -> int:
-        return len(self.workers)
-
-    def flatten(self, name: str) -> "_WorkerActorMesh":
-        return self
-
-    def slice(self, *, rank: int) -> _Worker:
-        return self.workers[rank]
 
     async def stop(self) -> None:
         self.stopped = True
@@ -266,6 +235,9 @@ class _ControllerHost:
         self.worker_mesh = worker_mesh
         self.spawn_kwargs = None
 
+    def __len__(self) -> int:
+        return 1
+
     def spawn_procs(self, **kwargs) -> _WorkerMesh:
         self.spawn_kwargs = kwargs
         return self.worker_mesh
@@ -283,11 +255,12 @@ def _rollouter_without_datasets() -> Rollouter:
         rollouts_per_thread=4,
         run_group_drain_timeout_s=30.0,
         worker_close_timeout_s=60.0,
-        worker_roles=RolloutWorkerRoles(),
+        colocate_workers_with=("trainer", "generators"),
+        exclude_controller_node=True,
     )
     # 20 training rollouts in flight / 7 per worker -> 3 workers
     rollouter._max_rollouts_in_flight = 20
-    rollouter._workers = None
+    rollouter._worker_actors = None
     rollouter._actor_system = None
     rollouter._inflight_run_group_calls = set()
     return rollouter
@@ -297,17 +270,12 @@ async def _setup(
     rollouter: Rollouter,
     actor_mesh: _WorkerActorMesh,
     monkeypatch,
-    actor_system: MonarchActorSystem | None = None,
 ) -> _WorkerMesh:
     worker_mesh = _WorkerMesh(actor_mesh)
     host = _ControllerHost(worker_mesh)
     monkeypatch.setattr(provisioning, "this_host", lambda: host)
-    # Size `max_rollouts_in_flight` so `Rollouter` requests `len(actor_mesh)` workers.
-    rollouter._max_rollouts_in_flight = rollouter._config.rollouts_per_worker * len(
-        actor_mesh
-    )
     await rollouter.setup_async(
-        actor_system=actor_system or MonarchActorSystem(MonarchActorSystem.Config()),
+        actor_system=MonarchActorSystem(MonarchActorSystem.Config()),
         tokenizer_config="tokenizer_config",
         renderer_config="renderer_config",
         hf_assets_path="hf_assets_path",
@@ -315,27 +283,9 @@ async def _setup(
     return worker_mesh
 
 
-def test_setup_raises_when_one_host_would_run_too_many_rollout_workers(
-    monkeypatch,
-) -> None:
-    actor_system = MonarchActorSystem(
-        MonarchActorSystem.Config(max_rollout_workers_per_host=1)
-    )
-    # No launcher, so all 3 workers would run on the controller's host.
-    with pytest.raises(ValueError, match="max_rollout_workers_per_host"):
-        asyncio.run(
-            _setup(
-                _rollouter_without_datasets(),
-                _WorkerActorMesh(num_workers=3),
-                monkeypatch,
-                actor_system=actor_system,
-            )
-        )
-
-
 def test_setup_spawns_worker_pool_on_controller_host(monkeypatch) -> None:
     async def run() -> None:
-        worker_mesh = _WorkerMesh(_WorkerActorMesh(num_workers=3))
+        worker_mesh = _WorkerMesh(_WorkerActorMesh())
         host = _ControllerHost(worker_mesh)
         monkeypatch.setattr(provisioning, "this_host", lambda: host)
         structured_logger_init_fn = object()
@@ -345,19 +295,9 @@ def test_setup_spawns_worker_pool_on_controller_host(monkeypatch) -> None:
             lambda: structured_logger_init_fn,
         )
         rollouter = _rollouter_without_datasets()
-        # A launcher's hosts. Its controller runs outside them, so the default `worker_roles`
-        # (the controller's host only) puts every worker on `this_host()`.
-        launcher_hosts = provisioning.HostMeshes(
-            trainer=_FakeHostMesh(num_hosts=1, name="t"),
-            generators=[_FakeHostMesh(num_hosts=1, name="g")],
-            gpus_per_node=4,
-            controller_on_first_trainer_host=False,
-        )
 
         await rollouter.setup_async(
-            actor_system=MonarchActorSystem(
-                MonarchActorSystem.Config(), host_meshes=launcher_hosts
-            ),
+            actor_system=MonarchActorSystem(MonarchActorSystem.Config()),
             tokenizer_config="tokenizer_config",
             renderer_config="renderer_config",
             hf_assets_path="hf_assets_path",
@@ -372,10 +312,7 @@ def test_setup_spawns_worker_pool_on_controller_host(monkeypatch) -> None:
             "worker_config": rollouter._config.worker,
             "num_threads": 2,
             "structured_logger_init_fn": structured_logger_init_fn,
-            "first_worker_index": 0,
         }
-        assert rollouter._workers.by_host == [worker_mesh.actor_mesh]
-        assert rollouter._workers.by_worker == worker_mesh.actor_mesh.workers
         assert worker_mesh.actor_mesh.setup_async.calls == [
             {
                 "tokenizer_config": "tokenizer_config",
@@ -392,335 +329,9 @@ def test_setup_spawns_worker_pool_on_controller_host(monkeypatch) -> None:
     asyncio.run(run())
 
 
-def test_setup_and_sync_log_step_reach_the_workers_on_every_host() -> None:
-    host_meshes = [_WorkerActorMesh(num_workers=2), _WorkerActorMesh(num_workers=1)]
-
-    class _ActorSystem:
-        async def spawn_rollout_workers(self, config, **kwargs) -> RolloutWorkersHandle:
-            self.spawn_kwargs = kwargs
-            return RolloutWorkersHandle(
-                by_host=host_meshes,
-                by_worker=[worker for mesh in host_meshes for worker in mesh.workers],
-            )
-
+def test_rollout_group_dispatch_uses_choose(monkeypatch) -> None:
     async def run() -> None:
-        actor_system = _ActorSystem()
-        rollouter = _rollouter_without_datasets()
-        await rollouter.setup_async(
-            actor_system=actor_system,
-            tokenizer_config="tokenizer_config",
-            renderer_config="renderer_config",
-            hf_assets_path="hf_assets_path",
-        )
-        await rollouter.sync_log_step(step=7)
-
-        assert actor_system.spawn_kwargs["worker_roles"] == RolloutWorkerRoles()
-        assert [len(mesh.setup_async.calls) for mesh in host_meshes] == [1, 1]
-        assert [mesh.sync_log_step.calls for mesh in host_meshes] == [
-            [{"step": 7}],
-            [{"step": 7}],
-        ]
-
-    asyncio.run(run())
-
-
-class _FakeHostMesh:
-    """A launcher's host mesh of `num_hosts` hosts: host i of a mesh named "g" is "g{i}"."""
-
-    def __init__(self, *, num_hosts: int, name: str) -> None:
-        self.num_hosts = num_hosts
-        self.name = name
-
-    def __len__(self) -> int:
-        return self.num_hosts
-
-    def flatten(self, name: str) -> "_FakeHostMesh":
-        return self
-
-    def slice(self, *, hosts: int) -> str:
-        return f"{self.name}{hosts}"
-
-
-def _host_meshes(
-    trainer, generators, controller_on_first_trainer_host
-) -> provisioning.HostMeshes | None:
-    """Mesh "g*2" is 2 hosts, g0 and g1. Generators that name the same mesh share it."""
-    if trainer is None:
-        return None
-    meshes = {
-        spec: _FakeHostMesh(num_hosts=int(spec.split("*")[1]), name=spec.split("*")[0])
-        for spec in [trainer, *generators]
-    }
-    return provisioning.HostMeshes(
-        trainer=meshes[trainer],
-        generators=[meshes[spec] for spec in generators],
-        gpus_per_node=4,
-        controller_on_first_trainer_host=controller_on_first_trainer_host,
-    )
-
-
-def _worker_roles(roles: dict[str, bool]) -> RolloutWorkerRoles:
-    """Example: {"trainer": True, "controller": False}
-    -> RolloutWorkerRoles(trainer=True, generator=None, controller=False)."""
-    return RolloutWorkerRoles(
-        **{"trainer": None, "generator": None, "controller": None, **roles}
-    )
-
-
-@pytest.mark.parametrize(
-    "roles, trainer, generators, controller_on_first_trainer_host, expected",
-    [
-        # No launcher: the job is this host alone.
-        ({"trainer": True, "generator": True}, None, [], False, ["this_host"]),
-        # One host for every role, which runs the controller: listed once.
-        (
-            {"trainer": True, "generator": True, "controller": True},
-            "t*1",
-            ["t*1"],
-            True,
-            ["this_host"],
-        ),
-        # A generator on the trainer's node, which runs the controller: listed once.
-        ({"generator": True, "controller": True}, "t*1", ["t*1"], True, ["this_host"]),
-        # 4 hosts: trainer t0, t1 and two generators that share mesh g. The controller on t0, so
-        # t0 is listed as `this_host()`.
-        # Generator hosts:
-        ({"generator": True}, "t*2", ["g*2", "g*2"], True, ["g0", "g1"]),
-        # Every host but the controller's:
-        (
-            {"trainer": True, "generator": True, "controller": False},
-            "t*2",
-            ["g*2", "g*2"],
-            True,
-            ["t1", "g0", "g1"],
-        ),
-        # Every host:
-        (
-            {"trainer": True, "generator": True},
-            "t*2",
-            ["g*2", "g*2"],
-            True,
-            ["this_host", "t1", "g0", "g1"],
-        ),
-        # The controller's host only:
-        ({"controller": True}, "t*2", ["g*2", "g*2"], True, ["this_host"]),
-        # The controller's host and another role's hosts: the controller's host counts once.
-        (
-            {"trainer": True, "controller": True},
-            "t*2",
-            ["g*2", "g*2"],
-            True,
-            ["this_host", "t1"],
-        ),
-        (
-            {"generator": True, "controller": True},
-            "t*2",
-            ["g*2", "g*2"],
-            True,
-            ["this_host", "g0", "g1"],
-        ),
-        # The same hosts, the controller outside the job.
-        ({"controller": True}, "t*2", ["g*2", "g*2"], False, ["this_host"]),
-        (
-            {"trainer": True, "controller": True},
-            "t*2",
-            ["g*2", "g*2"],
-            False,
-            ["t0", "t1", "this_host"],
-        ),
-        (
-            {"trainer": True, "controller": False},
-            "t*2",
-            ["g*2", "g*2"],
-            False,
-            ["t0", "t1"],
-        ),
-        # t0 runs the trainer and a generator: generator=False vetoes it.
-        (
-            {"trainer": True, "generator": False, "controller": True},
-            "t*1",
-            ["t*1", "g*1"],
-            False,
-            ["this_host"],
-        ),
-    ],
-)
-def test_rollout_worker_hosts(
-    monkeypatch, roles, trainer, generators, controller_on_first_trainer_host, expected
-):
-    monkeypatch.setattr(provisioning, "this_host", lambda: "this_host")
-    hosts = provisioning.rollout_worker_hosts(
-        host_meshes=_host_meshes(trainer, generators, controller_on_first_trainer_host),
-        worker_roles=_worker_roles(roles),
-    )
-    assert hosts == expected
-
-
-def test_rollout_worker_hosts_raises_when_every_host_is_vetoed(monkeypatch) -> None:
-    # Patch `this_host()`: calling real `this_host()` outside asyncio leaves Monarch's thread
-    # context active, prefixing later log lines and breaking `test_shutdown.py`'s log checks.
-    monkeypatch.setattr(provisioning, "this_host", lambda: "this_host")
-    # One host runs the trainer, the generator and the controller: generator=False vetoes it.
-    with pytest.raises(ValueError, match="picks no host"):
-        provisioning.rollout_worker_hosts(
-            host_meshes=_host_meshes("t*1", ["t*1"], True),
-            worker_roles=_worker_roles({"generator": False, "controller": True}),
-        )
-
-
-def test_rollout_worker_hosts_uses_the_default_of_an_unset_role(monkeypatch) -> None:
-    # `controller` defaults to True, so `generator=True` alone adds the generator hosts and keeps
-    # the controller's host.
-    monkeypatch.setattr(provisioning, "this_host", lambda: "this_host")
-    hosts = provisioning.rollout_worker_hosts(
-        host_meshes=_host_meshes("t*2", ["g*2", "g*2"], True),
-        worker_roles=RolloutWorkerRoles(generator=True),
-    )
-    assert hosts == ["this_host", "g0", "g1"]
-
-
-def _simulated_host() -> str:
-    """The host this process runs on, as `ProcessJob` names it, e.g. "trainer_1"."""
-    # TODO: use a public Monarch API once one exposes `ProcessJob` host names (all simulated hosts
-    #   share one OS hostname). Format: "anon-0 @ trainer_1".
-    return os.environ["HYPERACTOR_PROCESS_NAME"].split("@")[-1].strip()
-
-
-def _record_log_rank(marker_dir: str, *, source: str, rank: int) -> None:
-    """Stub for structured-logger init: creates one `<rank>-<host>` marker file per worker."""
-    pathlib.Path(marker_dir, f"{rank}-{_simulated_host()}").touch()
-
-
-class _EchoActor(Actor):
-    """Stands in for the generator router: an actor on the controller's host."""
-
-    @endpoint
-    async def times_ten(self, value: int) -> int:
-        return value * 10
-
-    @endpoint
-    async def host(self) -> str:
-        return _simulated_host()
-
-
-async def _ask_echo(echo, *, group_id: int) -> int:
-    return await echo.times_ten.call_one(group_id)
-
-
-class _SpreadWorker(BaseRolloutWorker):
-    """Runs a group by calling `generate_fn`, and leaves a file naming the group and its host."""
-
-    def __init__(self, marker_dir: str) -> None:
-        # No rubric or advantage estimator: this worker never scores.
-        self.marker_dir = marker_dir
-
-    async def setup_async(self, **kwargs) -> None:
-        pass
-
-    async def run_group(self, *, generate_fn, group_id, **kwargs) -> RolloutGroup:
-        pathlib.Path(self.marker_dir, f"ran-{group_id}-{_simulated_host()}").touch()
-        return RolloutGroup(group_id=await generate_fn(group_id=group_id), rollouts=[])
-
-
-@dataclass
-class _SpreadWorkerConfig:
-    marker_dir: str
-
-    def build(self) -> _SpreadWorker:
-        return _SpreadWorker(self.marker_dir)
-
-
-def test_rollout_workers_spread_over_the_hosts_of_a_job(tmp_path, monkeypatch):
-    """4-host `ProcessJob` with controller on trainer host 0 and all roles True: t0 counts once
-    via `this_host()`, and 5 workers spread 2, 1, 1, 1 across the 4 hosts with log ranks 0-4."""
-    monkeypatch.setattr(
-        monarch_system.sl,
-        "get_structured_logger_subprocess_init_fn",
-        lambda: functools.partial(_record_log_rank, str(tmp_path)),
-    )
-
-    async def run() -> tuple[list[int], str]:
-        # ======== Start a 4-host job simulated on this machine ========
-        # One host mesh per role, as `Layout.host_meshes` builds them.
-        job = ProcessJob({"trainer": 2, "generator_0": 1, "generator_1": 1})
-        state = job.state(cached_path=None)
-        echo_procs = this_host().spawn_procs(per_host={"cpus": 1})
-        system = MonarchActorSystem(
-            MonarchActorSystem.Config(),
-            host_meshes=provisioning.HostMeshes(
-                trainer=state.trainer,
-                generators=[state.generator_0, state.generator_1],
-                gpus_per_node=4,
-                controller_on_first_trainer_host=True,
-            ),
-        )
-        # The worker processes can't import this test module, so ship the fakes by value.
-        cloudpickle.register_pickle_by_value(sys.modules[__name__])
-        try:
-            # ======== Spawn 5 workers and run one group on each ========
-            echo = echo_procs.spawn("echo", _EchoActor)
-            workers = await system.spawn_rollout_workers(
-                _SpreadWorkerConfig(str(tmp_path)),
-                num_workers=5,
-                num_threads=1,
-                worker_roles=RolloutWorkerRoles(
-                    trainer=True, generator=True, controller=True
-                ),
-            )
-            # The Rollouter's calls: `.call()` on each host's workers, `call_one` on one worker.
-            await asyncio.gather(
-                *(
-                    host_workers.setup_async.call(
-                        tokenizer_config=None, renderer_config=None, hf_assets_path=""
-                    )
-                    for host_workers in workers.by_host
-                )
-            )
-            await asyncio.gather(
-                *(
-                    host_workers.sync_log_step.call(step=1)
-                    for host_workers in workers.by_host
-                )
-            )
-            groups = await asyncio.gather(
-                *(
-                    worker.run_group.call_one(
-                        generate_fn=functools.partial(_ask_echo, echo),
-                        release_session_fn=None,
-                        sample=None,
-                        group_id=group_id,
-                        group_size=1,
-                        sampling=None,
-                    )
-                    for group_id, worker in enumerate(workers.by_worker)
-                )
-            )
-            await system.stop_rollout_workers()
-            return [group.group_id for group in groups], await echo.host.call_one()
-        finally:
-            cloudpickle.unregister_pickle_by_value(sys.modules[__name__])
-            await echo_procs.stop()
-            job.kill()
-
-    group_ids, controller_host = asyncio.run(run())
-    # All 5 workers called `_EchoActor` across meshes, exercising the cross-host RPC path.
-    assert group_ids == [0, 10, 20, 30, 40]
-    host_by_worker = [
-        controller_host,
-        controller_host,
-        "trainer_1",
-        "generator_0_0",
-        "generator_1_0",
-    ]
-    assert sorted(path.name for path in tmp_path.iterdir()) == sorted(
-        [f"{rank}-{host}" for rank, host in enumerate(host_by_worker)]
-        + [f"ran-{rank}-{host}" for rank, host in enumerate(host_by_worker)]
-    )
-
-
-def test_a_group_goes_to_one_worker(monkeypatch) -> None:
-    async def run() -> None:
-        actor_mesh = _WorkerActorMesh(num_workers=3)
+        actor_mesh = _WorkerActorMesh()
         rollouter = _rollouter_without_datasets()
         await _setup(rollouter, actor_mesh, monkeypatch)
 
@@ -734,26 +345,19 @@ def test_a_group_goes_to_one_worker(monkeypatch) -> None:
                 sampling="sampling",
             )
         )
-        # Yield once so `run_group_rollouts` dispatches `call_one` and blocks on the worker.
-        await asyncio.sleep(0)
-        calls = [worker.run_group.calls for worker in actor_mesh.workers]
-        assert sorted(calls, key=len) == [
-            [],
-            [],
-            [
-                {
-                    "generate_fn": "generate_fn",
-                    "release_session_fn": "release_session_fn",
-                    "sample": "sample",
-                    "group_id": 1,
-                    "group_size": 2,
-                    "sampling": "sampling",
-                }
-            ],
+        await actor_mesh.run_group.started.wait()
+        assert actor_mesh.run_group.calls == [
+            {
+                "generate_fn": "generate_fn",
+                "release_session_fn": "release_session_fn",
+                "sample": "sample",
+                "group_id": 1,
+                "group_size": 2,
+                "sampling": "sampling",
+            }
         ]
 
-        for worker in actor_mesh.workers:
-            worker.run_group.release.set()
+        actor_mesh.run_group.release.set()
         assert (await dispatch).group_id == 1
         await rollouter.close()
         assert actor_mesh.stopped
@@ -761,7 +365,9 @@ def test_a_group_goes_to_one_worker(monkeypatch) -> None:
     asyncio.run(run())
 
 
-async def _dispatch_then_cancel_caller(rollouter: Rollouter, worker: _Worker) -> None:
+async def _dispatch_then_cancel_caller(
+    rollouter: Rollouter, actor_mesh: _WorkerActorMesh
+) -> None:
     """Start one `run_group` call, then cancel its caller as `Controller.run` does at the end."""
     dispatch = asyncio.create_task(
         rollouter.run_group_rollouts(
@@ -773,7 +379,7 @@ async def _dispatch_then_cancel_caller(rollouter: Rollouter, worker: _Worker) ->
             sampling="sampling",
         )
     )
-    await worker.run_group.started.wait()
+    await actor_mesh.run_group.started.wait()
     dispatch.cancel()
     await asyncio.gather(dispatch, return_exceptions=True)
 
@@ -784,11 +390,10 @@ def test_close_waits_for_run_group_of_cancelled_caller(monkeypatch) -> None:
         asyncio.get_running_loop().set_exception_handler(
             lambda loop, context: loop_errors.append(context["message"])
         )
-        actor_mesh = _WorkerActorMesh(num_workers=1)
-        (worker,) = actor_mesh.workers
+        actor_mesh = _WorkerActorMesh()
         rollouter = _rollouter_without_datasets()
         worker_mesh = await _setup(rollouter, actor_mesh, monkeypatch)
-        await _dispatch_then_cancel_caller(rollouter, worker)
+        await _dispatch_then_cancel_caller(rollouter, actor_mesh)
 
         close = asyncio.create_task(rollouter.close())
         await asyncio.sleep(0)
@@ -796,11 +401,11 @@ def test_close_waits_for_run_group_of_cancelled_caller(monkeypatch) -> None:
         assert not worker_mesh.stopped
 
         # Each rollout catches its own errors, but scoring can still make run_group raise.
-        worker.run_group.error = RuntimeError("scoring failed")
-        worker.run_group.release.set()
+        actor_mesh.run_group.error = RuntimeError("scoring failed")
+        actor_mesh.run_group.release.set()
         await close
         assert worker_mesh.stopped
-        assert not worker.run_group.cancelled.is_set()
+        assert not actor_mesh.run_group.cancelled.is_set()
         # The cancelled caller never reads the error; the done callback must, or asyncio logs it here.
         gc.collect()
         assert loop_errors == []
@@ -810,11 +415,11 @@ def test_close_waits_for_run_group_of_cancelled_caller(monkeypatch) -> None:
 
 def test_close_stops_waiting_after_drain_timeout(monkeypatch) -> None:
     async def run() -> None:
-        actor_mesh = _WorkerActorMesh(num_workers=1)
+        actor_mesh = _WorkerActorMesh()
         rollouter = _rollouter_without_datasets()
         rollouter._config.run_group_drain_timeout_s = 0.0
         worker_mesh = await _setup(rollouter, actor_mesh, monkeypatch)
-        await _dispatch_then_cancel_caller(rollouter, actor_mesh.workers[0])
+        await _dispatch_then_cancel_caller(rollouter, actor_mesh)
 
         await rollouter.close()
 
@@ -833,87 +438,31 @@ class _HangingCallEndpoint(_CallEndpoint):
 
 
 @pytest.mark.parametrize("close_ends_with", ["return", "hang"])
-def test_close_closes_the_workers_on_every_host_then_stops_them(
-    close_ends_with, caplog
+def test_close_closes_the_workers_then_stops_them(
+    close_ends_with, monkeypatch, caplog
 ) -> None:
-    """Both hosts receive `close` under one shared `worker_close_timeout_s`, and still stop if
-    both hang."""
-    host_meshes = [_WorkerActorMesh(num_workers=1), _WorkerActorMesh(num_workers=1)]
-    if close_ends_with == "hang":
-        for mesh in host_meshes:
-            mesh.close = _HangingCallEndpoint()
-    stopped_after_close_calls = []
+    """The workers get `close`. If it hangs, `close` waits `worker_close_timeout_s`, then stops
+    the workers anyway."""
 
-    async def stop_rollout_workers() -> None:
-        stopped_after_close_calls.append(
-            [len(mesh.close.calls) for mesh in host_meshes]
-        )
-
-    async def run() -> None:
+    async def run() -> _WorkerMesh:
+        actor_mesh = _WorkerActorMesh()
+        if close_ends_with == "hang":
+            actor_mesh.close = _HangingCallEndpoint()
         rollouter = _rollouter_without_datasets()
         rollouter._config.worker_close_timeout_s = 0.05
-        rollouter._workers = RolloutWorkersHandle(by_host=host_meshes, by_worker=[])
-        rollouter._actor_system = SimpleNamespace(
-            stop_rollout_workers=stop_rollout_workers
-        )
+        worker_mesh = await _setup(rollouter, actor_mesh, monkeypatch)
         await rollouter.close()
+        return worker_mesh
 
-    asyncio.run(run())
-    # The workers stop once, after every host's close was called.
-    assert stopped_after_close_calls == [[1, 1]]
-    # Single shared timeout -> 1 warning when both hosts hang (per-host timeouts would log 2).
-    expected_warnings = 1 if close_ends_with == "hang" else 0
-    assert caplog.text.count("still closing after") == expected_warnings
-
-
-class _RaisingCallEndpoint(_CallEndpoint):
-    """Records each `.call(...)`, then raises, as a dead worker's endpoint does."""
-
-    async def call(self, **kwargs) -> None:
-        self.calls.append(kwargs)
-        raise RuntimeError("worker died")
+    worker_mesh = asyncio.run(run())
+    # The workers stop once, after their close was called.
+    assert worker_mesh.actor_mesh.close_calls_at_stop == 1
+    assert worker_mesh.stopped
+    assert ("still closing after" in caplog.text) == (close_ends_with == "hang")
 
 
-class _SlowCallEndpoint(_CallEndpoint):
-    """Records each `.call(...)`, which returns after a short wait."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.finished = False
-
-    async def call(self, **kwargs) -> None:
-        self.calls.append(kwargs)
-        await asyncio.sleep(0.05)
-        self.finished = True
-
-
-def test_one_host_failing_to_close_doesnt_cut_the_other_hosts_short(caplog) -> None:
-    dead_host = _WorkerActorMesh(num_workers=1)
-    slow_host = _WorkerActorMesh(num_workers=1)
-    dead_host.close = _RaisingCallEndpoint()
-    slow_host.close = _SlowCallEndpoint()
-    slow_host_finished_at_stop = []
-
-    async def stop_rollout_workers() -> None:
-        slow_host_finished_at_stop.append(slow_host.close.finished)
-
-    async def run() -> None:
-        rollouter = _rollouter_without_datasets()
-        rollouter._workers = RolloutWorkersHandle(
-            by_host=[dead_host, slow_host], by_worker=[]
-        )
-        rollouter._actor_system = SimpleNamespace(
-            stop_rollout_workers=stop_rollout_workers
-        )
-        await rollouter.close()
-
-    asyncio.run(run())
-    assert slow_host_finished_at_stop == [True]
-    assert "rollout workers on host 0 failed to close" in caplog.text
-
-
-def test_close_stops_the_workers_of_a_spawn_that_failed_partway() -> None:
-    """A partial spawn leaves `_workers=None`, yet `Rollouter.close` still stops started hosts."""
+def test_close_stops_the_pool_of_a_spawn_that_failed() -> None:
+    """`spawn_rollout_workers` raised: no worker handle, but the pool still stops."""
     stop_calls = []
 
     async def stop_rollout_workers() -> None:
@@ -928,3 +477,303 @@ def test_close_stops_the_workers_of_a_spawn_that_failed_partway() -> None:
 
     asyncio.run(run())
     assert stop_calls == [True]
+
+
+class _FakeSliceableHostMesh:
+    """Sliceable stand-in for Monarch ``HostMesh`` in host-selection tests."""
+
+    def __init__(self, hosts: tuple[str, ...]) -> None:
+        self.hosts = hosts
+
+    def __len__(self) -> int:
+        return len(self.hosts)
+
+    def flatten(self, axis: str) -> "_FakeSliceableHostMesh":
+        assert axis == "hosts"
+        return self
+
+    def slice(self, *, hosts: slice) -> "_FakeSliceableHostMesh":
+        return _FakeSliceableHostMesh(self.hosts[hosts])
+
+
+def _make_host_meshes(
+    *, trainer_hosts: tuple[str, ...], generator_hosts: tuple[str, ...]
+) -> provisioning.HostMeshes:
+    all_names = tuple(dict.fromkeys([*trainer_hosts, *generator_hosts]))
+    return provisioning.HostMeshes(
+        trainer=_FakeSliceableHostMesh(trainer_hosts),
+        generators=[_FakeSliceableHostMesh((h,)) for h in generator_hosts],
+        gpus_per_node=8,
+        generator_hosts=_FakeSliceableHostMesh(generator_hosts),
+        all_hosts=_FakeSliceableHostMesh(all_names),
+    )
+
+
+@pytest.mark.parametrize(
+    "trainer_hosts, generator_hosts, colocate_with, exclude, num_workers, controller_on_h0, expected, expect_probe",
+    [
+        # 6-node cluster (h0..h1 trainer, h2..h5 generators, controller on h0)
+        (
+            ("h0", "h1"),
+            ("h2", "h3", "h4", "h5"),
+            ("trainer", "generators"),
+            True,
+            5,
+            True,
+            ("h1", "h2", "h3", "h4", "h5"),
+            False,
+        ),
+        (
+            ("h0", "h1"),
+            ("h2", "h3", "h4", "h5"),
+            ("trainer", "generators"),
+            True,
+            6,
+            True,
+            ("h1", "h2", "h3", "h4", "h5"),
+            True,
+        ),
+        (
+            ("h0", "h1"),
+            ("h2", "h3", "h4", "h5"),
+            ("trainer", "generators"),
+            True,
+            2,
+            True,
+            ("h4", "h5"),
+            False,
+        ),
+        (
+            ("h0", "h1"),
+            ("h2", "h3", "h4", "h5"),
+            ("trainer", "generators"),
+            False,
+            6,
+            True,
+            ("h0", "h1", "h2", "h3", "h4", "h5"),
+            False,
+        ),
+        # External controller (boot id does not match h0): h0 stays eligible.
+        (
+            ("h0", "h1"),
+            ("h2", "h3", "h4", "h5"),
+            ("trainer", "generators"),
+            True,
+            6,
+            False,
+            ("h0", "h1", "h2", "h3", "h4", "h5"),
+            True,
+        ),
+        # Generators only on non-packed job: h0 is never in the slice, so boot id is not queried.
+        (
+            ("h0", "h1"),
+            ("h2", "h3", "h4", "h5"),
+            ("generators",),
+            True,
+            6,
+            True,
+            ("h2", "h3", "h4", "h5"),
+            False,
+        ),
+        # Trainer only: skips controller host h0.
+        (
+            ("h0", "h1"),
+            ("h2", "h3", "h4", "h5"),
+            ("trainer",),
+            True,
+            2,
+            True,
+            ("h1",),
+            True,
+        ),
+        # Packed 2-node job (trainer + g0 + controller on h0, g1..g2 on h1).
+        (("h0",), ("h0", "h1"), ("generators",), True, 5, True, ("h1",), True),
+        (("h0",), ("h0", "h1"), ("trainer",), False, 5, True, ("h0",), False),
+        # Single-node launcher job (e.g. 4+4 or 1+1 GPUs on h0): naturally runs on h0.
+        (("h0",), ("h0",), ("trainer", "generators"), True, 3, True, ("h0",), False),
+    ],
+)
+def test_rollout_worker_hosts(
+    monkeypatch,
+    trainer_hosts,
+    generator_hosts,
+    colocate_with,
+    exclude,
+    num_workers,
+    controller_on_h0,
+    expected,
+    expect_probe,
+) -> None:
+    probed: list[tuple[str, ...]] = []
+
+    async def fake_is_this_machine(host) -> bool:
+        probed.append(host.hosts)
+        return controller_on_h0
+
+    monkeypatch.setattr(provisioning, "is_this_machine", fake_is_this_machine)
+    host_meshes = _make_host_meshes(
+        trainer_hosts=trainer_hosts, generator_hosts=generator_hosts
+    )
+
+    picked = asyncio.run(
+        provisioning.rollout_worker_hosts(
+            host_meshes=host_meshes,
+            colocate_with=colocate_with,
+            exclude_controller_node=exclude,
+            num_workers=num_workers,
+        )
+    )
+
+    assert picked.hosts == expected
+    assert bool(probed) is expect_probe
+
+
+def test_rollout_worker_hosts_raises_when_excluding_controller_leaves_no_host(
+    monkeypatch,
+) -> None:
+    """On a multi-node job where a pool lives only on the controller's node, excluding
+    the controller leaves no host and fails loudly."""
+
+    async def always_this_machine(host) -> bool:
+        return True
+
+    monkeypatch.setattr(provisioning, "is_this_machine", always_this_machine)
+    host_meshes = _make_host_meshes(trainer_hosts=("h0",), generator_hosts=("h0", "h1"))
+
+    with pytest.raises(ValueError, match="leaves no node"):
+        asyncio.run(
+            provisioning.rollout_worker_hosts(
+                host_meshes=host_meshes,
+                colocate_with=("trainer",),
+                exclude_controller_node=True,
+                num_workers=2,
+            )
+        )
+
+
+def test_empty_colocate_workers_with_raises() -> None:
+    with pytest.raises(ValueError, match="colocate_workers_with"):
+        Rollouter.Config(
+            training_dataloader=SimpleNamespace(),
+            validation_dataset=SimpleNamespace(),
+            worker=SimpleNamespace(),
+            colocate_workers_with=(),
+        )
+
+
+class _HostProbeWorker(BaseRolloutWorker):
+    """Returns its Monarch rank and simulated ProcessJob host name."""
+
+    def __init__(self) -> None:
+        pass
+
+    async def setup_async(self, **kwargs) -> None:
+        pass
+
+    async def run_group(self, *, group_id: int, **kwargs) -> RolloutGroup:
+        import os
+
+        # TODO: read a public ProcessJob host identifier once Monarch exposes one.
+        host_name = os.environ.get("HYPERACTOR_PROCESS_NAME", "unknown")
+        return RolloutGroup(
+            group_id=group_id,
+            rollouts=[],
+            metrics={"host_index": float(host_name.rsplit("_", 1)[-1])},
+        )
+
+    async def close(self) -> None:
+        pass
+
+
+class _HostProbeWorkerConfig:
+    def build(self) -> _HostProbeWorker:
+        return _HostProbeWorker()
+
+
+def test_rollout_workers_spread_across_hosts_as_one_mesh() -> None:
+    """Real Monarch ProcessJob (4 simulated hosts): default config checks h0's boot id,
+    skips h0, and spawns one ProcMesh across h1..h3; exclude_controller_node=False uses h0..h3."""
+    import sys
+
+    import cloudpickle
+    from monarch.job import ProcessJob
+    from torchtitan.rl.actors.monarch.launcher.base import Layout
+
+    async def run() -> None:
+        job = ProcessJob({"hosts": 4})
+        state = job.state(cached_path=None)
+        layout = Layout(
+            gpus_per_node=8,
+            mesh_nodes={"trainer": 2, "generator_0": 1, "generator_1": 1},
+            role_mesh={
+                "trainer": "trainer",
+                "generator_0": "generator_0",
+                "generator_1": "generator_1",
+            },
+        )
+        host_meshes = layout.host_meshes(state.hosts)
+        cloudpickle.register_pickle_by_value(sys.modules[__name__])
+        try:
+            # 4 workers on 4 hosts with exclude_controller_node=True: real boot_id check
+            # matches this machine on h0, so workers spawn on h1..h3 (ceil(4/3) = 2 each).
+            system = MonarchActorSystem(
+                MonarchActorSystem.Config(), host_meshes=host_meshes
+            )
+            workers = await system.spawn_rollout_workers(
+                _HostProbeWorkerConfig(),
+                num_workers=4,
+                num_threads=1,
+                colocate_with=("trainer", "generators"),
+                exclude_controller_node=True,
+            )
+            await workers.setup_async.call(
+                tokenizer_config=None, renderer_config=None, hf_assets_path=""
+            )
+            results = await workers.run_group.call(
+                generate_fn=None,
+                release_session_fn=None,
+                sample=None,
+                group_id=0,
+                group_size=1,
+                sampling=None,
+            )
+            host_indices = [
+                int(group.metrics["host_index"]) for _, group in results.items()
+            ]
+            assert len(host_indices) == 6
+            assert set(host_indices) == {1, 2, 3}
+            await system.stop_rollout_workers()
+
+            # exclude_controller_node=False uses all 4 hosts (1 worker each).
+            workers_all = await system.spawn_rollout_workers(
+                _HostProbeWorkerConfig(),
+                num_workers=4,
+                num_threads=1,
+                colocate_with=("trainer", "generators"),
+                exclude_controller_node=False,
+            )
+            await workers_all.setup_async.call(
+                tokenizer_config=None, renderer_config=None, hf_assets_path=""
+            )
+            results_all = await workers_all.run_group.call(
+                generate_fn=None,
+                release_session_fn=None,
+                sample=None,
+                group_id=1,
+                group_size=1,
+                sampling=None,
+            )
+            assert {
+                int(group.metrics["host_index"]) for _, group in results_all.items()
+            } == {
+                0,
+                1,
+                2,
+                3,
+            }
+            await system.stop_rollout_workers()
+        finally:
+            cloudpickle.unregister_pickle_by_value(sys.modules[__name__])
+            job.kill()
+
+    asyncio.run(run())

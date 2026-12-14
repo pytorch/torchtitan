@@ -4,12 +4,13 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""The Monarch actor system: the RL services as Monarch actors on this host."""
+"""The Monarch actor system: the RL services as Monarch actors."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,6 +25,7 @@ from torchtitan.rl.actors.monarch.provisioning import (
     compute_trainer_world_size,
     generator_role_names,
     HostMeshes,
+    rollout_worker_hosts,
     shutdown,
     spawn_cpu_procs,
     spawn_proc_mesh,
@@ -38,7 +40,7 @@ from torchtitan.rl.actors.monarch.training_batch_builder import (
 from torchtitan.rl.actors.system import ActorSystem, ServiceHandle, TrainerHandle
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
-from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
+from torchtitan.rl.rollout.rollouter import BaseRolloutWorker, RolloutWorkerHost
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 from torchtitan.rl.trainer.trainer import Trainer
 from torchtitan.rl.transport.model_state_dict import (
@@ -55,8 +57,9 @@ class MonarchActorSystem(ActorSystem):
     The trainer and each generator get their own GPU proc mesh: on this host,
     partitioned with ``CUDA_VISIBLE_DEVICES``, or on the ``host_meshes`` a
     launcher passes in (e.g. ``MonarchControllerWithLauncher`` in
-    ``launcher/base.py``, with the hosts of a submitted job). The router, the
-    training batch builder and the rollout worker pool get CPU procs on this host.
+    ``launcher/base.py``, with the hosts of a submitted job). The router and
+    training batch builder get CPU procs on this host; rollout workers spread
+    over the hosts selected by ``spawn_rollout_workers``.
 
     Example: a ``Controller`` subclass that allocated its hosts as
     ``self.host_meshes``::
@@ -187,8 +190,31 @@ class MonarchActorSystem(ActorSystem):
         *,
         num_workers: int,
         num_threads: int,
+        colocate_with: tuple[RolloutWorkerHost, ...] = ("trainer", "generators"),
+        exclude_controller_node: bool = True,
     ) -> Any:
-        self._rollout_worker_mesh = spawn_cpu_procs(num_workers)
+        hosts = await rollout_worker_hosts(
+            host_meshes=self._host_meshes,
+            colocate_with=colocate_with,
+            exclude_controller_node=exclude_controller_node,
+            num_workers=num_workers,
+        )
+        # Monarch spawns the same number of procs on every host of a mesh, so round up:
+        # 5 workers on 4 hosts -> 2 on each.
+        workers_per_host = math.ceil(num_workers / len(hosts))
+        logger.info(
+            "%d rollout worker(s) on each of %d host(s)",
+            workers_per_host,
+            len(hosts),
+        )
+
+        # A worker process that dies is not replaced: its in-flight groups fail, and the
+        # next mesh-wide `.call()` (`sync_log_step`) ends the run.
+        # TODO: respawn a dead worker via Monarch supervision; needs the actor system to
+        #   detect which worker rank failed and replace it in the pool.
+        self._rollout_worker_mesh = hosts.spawn_procs(
+            per_host={"cpus": workers_per_host}
+        )
         return self._rollout_worker_mesh.spawn(
             "rollout_worker",
             RolloutWorkerActor,
