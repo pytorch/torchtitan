@@ -137,9 +137,7 @@ def test_load_model_state_dict_leaves_out_only_frozen_params(
 
 
 @pytest.mark.parametrize("loads_checkpoint", [False, True])
-def test_receive_buffers_skip_frozen_params(
-    tmp_path, monkeypatch, loads_checkpoint: bool
-) -> None:
+def test_receive_buffers_skip_frozen_params(tmp_path, loads_checkpoint: bool) -> None:
     """A generator receives only the trainable parameters (e.g. LoRA adapters) and the
     buffers, so it keeps cpu_prefetch receive buffers for those only. Without frozen
     parameters (and so without a checkpoint load) it receives the whole model."""
@@ -154,12 +152,10 @@ def test_receive_buffers_skip_frozen_params(
         frozen = frozenset({"base.weight", "base.bias"} if loads_checkpoint else ())
         fully_shard(model, mesh=init_device_mesh("cpu", (1,)))
         model.set_keep_unsharded_storage(True)
-        # Pinned host memory needs a GPU; keep the receive buffers' state dict as is.
-        monkeypatch.setattr(
-            generator_model,
-            "_create_cpu_state_dict",
-            lambda state_dict, pin_memory: dict(state_dict),
-        )
+        sharded = {
+            key: (type(value), value.shape, value.dtype)
+            for key, value in model.state_dict().items()
+        }
         loader = _build_loader(
             model,
             loads_checkpoint=loads_checkpoint,
@@ -167,10 +163,13 @@ def test_receive_buffers_skip_frozen_params(
             model_state_dict_load_mode="cpu_prefetch",
         )
 
-        assert loader.prefetched_model_state_dict is not None
-        assert set(loader.prefetched_model_state_dict) == (
+        buffers = loader.prefetched_model_state_dict
+        assert buffers is not None
+        assert set(buffers) == (
             {"base.weight", "base.bias", "lora_a.weight", "scale"} - frozen
         )
+        for key, buffer in buffers.items():
+            assert (type(buffer), buffer.shape, buffer.dtype) == sharded[key], key
     finally:
         dist.destroy_process_group()
 
