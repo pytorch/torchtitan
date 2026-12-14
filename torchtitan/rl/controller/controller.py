@@ -560,6 +560,13 @@ class Controller(Configurable):
                         "PolicyGradientLoss, which replays each token's kept set; got "
                         f"{type(loss).__qualname__}."
                     )
+                if loss.distillation is not None:
+                    # The loss renormalizes the student's logprobs over each kept set, but
+                    # the teacher's are over the full vocabulary.
+                    raise ValueError(
+                        "On-policy distillation does not support top-k/top-p sampling: set "
+                        "generator.sampling.top_k=None and top_p=1.0."
+                    )
 
             top_k = self.generator.sampling.top_k
             vocab_size = self.generator.model.vocab_size

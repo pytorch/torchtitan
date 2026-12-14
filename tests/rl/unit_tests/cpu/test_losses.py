@@ -4,15 +4,19 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from dataclasses import replace
+
 import pytest
 import torch
 
+from torchtitan.components.loss import compute_logprobs
 from torchtitan.rl.trainer.losses import (
     CISPOLoss,
     DAPOLoss,
     DPPOLoss,
     GRPOLoss,
     IcePopLoss,
+    OnPolicyDistillation,
 )
 from torchtitan.rl.trainer.losses.policy_gradient import (
     _normalize,
@@ -193,3 +197,61 @@ def test_dppo_skips_non_finite_generator_logprobs() -> None:
     assert has_grad.tolist() == [False, False, True]
     assert metrics["loss/trust_region_dropped_frac"] == 0
     assert all(torch.isfinite(value) for value in metrics.values())
+
+
+@pytest.mark.parametrize(
+    "loss_config",
+    [
+        DAPOLoss.Config(),
+        GRPOLoss.Config(),
+        CISPOLoss.Config(),
+        IcePopLoss.Config(),
+        DPPOLoss.Config(),
+    ],
+)
+def test_distillation_adds_teacher_reverse_kl_to_the_advantage(loss_config) -> None:
+    """On-policy (generator == trainer logprobs), the gradient is that of
+    -sum_t A_t * log p_S(y_t) over loss tokens, with
+    A_t = kl_coef * (log p_T - sg(log p_S)) + reward_advantage_coef * A_reward_t."""
+    kl_coef, reward_advantage_coef = 0.5, 2.0
+    num_tokens = 32
+    temperature = torch.full((num_tokens,), 0.7)
+    loss_mask = torch.arange(num_tokens) % 4 != 0
+    torch.manual_seed(0)
+    logits = torch.randn(num_tokens, 16, requires_grad=True)
+    labels = torch.randint(0, 16, (num_tokens,))
+    teacher_logprobs = torch.log(torch.rand(num_tokens).clamp_min(1e-3))
+    advantages = torch.where(loss_mask, torch.randn(num_tokens), 0.0)
+    student_logprobs = compute_logprobs(
+        logits, labels, vocab_parallel_group=None, temperature=temperature
+    )
+
+    loss, metrics = replace(
+        loss_config,
+        distillation=OnPolicyDistillation.Config(
+            kl_coef=kl_coef, reward_advantage_coef=reward_advantage_coef
+        ),
+    ).build()(
+        logits,
+        labels,
+        torch.tensor(num_tokens),
+        generator_logprobs=student_logprobs.detach(),
+        temperature=temperature,
+        advantages=advantages,
+        loss_mask=loss_mask,
+        teacher_logprobs=teacher_logprobs,
+    )
+    (grad,) = torch.autograd.grad(loss, logits)
+
+    expected_advantages = (
+        kl_coef * (teacher_logprobs - student_logprobs.detach())
+        + reward_advantage_coef * advantages
+    )
+    expected_loss = (
+        -(expected_advantages * student_logprobs)[loss_mask].sum() / num_tokens
+    )
+    torch.testing.assert_close(grad, torch.autograd.grad(expected_loss, logits)[0])
+    torch.testing.assert_close(
+        metrics["distill/reverse_kl_mean"],
+        (student_logprobs.detach() - teacher_logprobs)[loss_mask].sum() / num_tokens,
+    )

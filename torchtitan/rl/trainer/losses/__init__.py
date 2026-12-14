@@ -9,6 +9,7 @@ from torchtitan.rl.trainer.losses.dapo import DAPOLoss
 from torchtitan.rl.trainer.losses.dppo import DPPOLoss
 from torchtitan.rl.trainer.losses.grpo import GRPOLoss
 from torchtitan.rl.trainer.losses.icepop import IcePopLoss
+from torchtitan.rl.trainer.losses.on_policy_distillation import OnPolicyDistillation
 from torchtitan.rl.trainer.losses.policy_gradient import PolicyGradientLoss
 from torchtitan.rl.trainer.losses.score_centering import ScoreCentering
 
@@ -18,6 +19,7 @@ __all__ = [
     "DPPOLoss",
     "GRPOLoss",
     "IcePopLoss",
+    "OnPolicyDistillation",
     "PolicyGradientLoss",
     "ScoreCentering",
 ]

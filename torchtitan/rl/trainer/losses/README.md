@@ -149,3 +149,40 @@ What to set in each mode (the controller's `__post_init__` raises on any other c
 
 Leave `generator.sampling.num_topk_logprobs` at 0 in recipes: the controller sets it on each
 training request to the last column's value, and validation requests ask for 0.
+
+## On-policy distillation
+
+`OnPolicyDistillation` (https://thinkingmachines.ai/blog/on-policy-distillation/) trains the
+student on its own rollouts against a frozen teacher with the same tokenizer. The trainer's
+`Teacher` scores each packed microbatch and the loss adds the teacher's per-token reverse KL to
+the advantage of each loss token:
+
+```
+A_t = reward_advantage_coef * A_reward_t + kl_coef * (log p_T(y_t) - sg(log p_S(y_t)))
+```
+
+It composes with every `PolicyGradientLoss` and with score centering. `kl_coef=1,
+reward_advantage_coef=0` is pure distillation; set both to mix in the task reward:
+
+```python
+trainer=Trainer.Config(
+    model=student_model,
+    teacher=Teacher.Config(model=teacher_model, hf_assets_path="./assets/hf/Qwen3-8B"),
+    loss=ChunkedLossWrapper.Config(
+        loss_fn=GRPOLoss.Config(
+            global_vocab_size=decoder_vocab_size(student_model),
+            distillation=OnPolicyDistillation.Config(kl_coef=1.0, reward_advantage_coef=0.0),
+        ),
+    ),
+    ...
+)
+```
+
+`teacher_model` is built like the student's model config (trainer parallelism, same
+transforms such as `LMHeadFP32OutputTransform`). The teacher runs a no-grad forward on the
+student's preprocessed microbatch, so it needs the student's attention backend. Not supported:
+pipeline parallelism, top-k/top-p sampling (the student's logprobs would be renormalized over
+each kept set, the teacher's would not).
+
+Metrics: `distill/reverse_kl_mean` (the k1 estimate of `KL(p_S || p_T)` over loss tokens) and
+`distill/advantage_mean`.

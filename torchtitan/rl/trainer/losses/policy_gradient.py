@@ -21,6 +21,7 @@ from torchtitan.components.loss import (
 )
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.spmd_types import spmd_mesh_group
+from torchtitan.rl.trainer.losses.on_policy_distillation import OnPolicyDistillation
 from torchtitan.rl.trainer.losses.score_centering import ScoreCentering
 
 # Clamp |log(pi_theta/pi_old)| before exp() so a large generator/trainer
@@ -92,10 +93,16 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
         """Score centering (arXiv 2609.20807); None disables it. It needs the generator's
         top-k logprobs, which the controller then requests on every training rollout."""
 
+        distillation: OnPolicyDistillation.Config | None = None
+        """On-policy distillation from the trainer's ``teacher``; None disables it."""
+
     def __init__(self, config: Config) -> None:
         self.global_vocab_size = config.global_vocab_size
         self.score_centering = (
             None if config.score_centering is None else config.score_centering.build()
+        )
+        self.distillation = (
+            None if config.distillation is None else config.distillation.build()
         )
 
     @abstractmethod
@@ -144,6 +151,7 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
         generator_topk_logprobs: torch.Tensor | None = None,
         generator_kept_token_ids: torch.Tensor | None = None,
         generator_kept_logprobs: torch.Tensor | None = None,
+        teacher_logprobs: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Compute the policy-gradient loss.
 
@@ -164,6 +172,8 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
                 are renormalized over it, and it is score centering's head.
             generator_kept_logprobs: [T, top_k] the generator's logprobs of those ids,
                 renormalized over each kept set; -inf on padding.
+            teacher_logprobs: [T] the teacher's logprobs of ``labels``; with
+                ``distillation`` only.
 
         Returns:
             (loss, metrics) where loss is a scalar tensor and metrics is a dict of
@@ -212,6 +222,15 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
         )
         log_ratio = torch.clamp(masked_log_ratio, -MAX_LOG_RATIO, MAX_LOG_RATIO)
         ratio = torch.exp(log_ratio)
+        distillation_metrics = {}
+        if self.distillation is not None:
+            assert teacher_logprobs is not None, "distillation needs teacher_logprobs"
+            advantages, distillation_metrics = self.distillation(
+                advantages=advantages,
+                trainer_logprobs=trainer_logprobs,
+                teacher_logprobs=teacher_logprobs,
+                loss_mask=effective_loss_mask,
+            )
         tokens = ScoredTokens(
             trainer_logprobs=trainer_logprobs,
             generator_logprobs=torch.where(
@@ -274,7 +293,9 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
                         (value * effective_loss_mask).sum(), global_loss_token_counts
                     )
                     for key, value in (
-                        self.token_metrics(tokens) | score_centering_metrics
+                        self.token_metrics(tokens)
+                        | score_centering_metrics
+                        | distillation_metrics
                     ).items()
                 },
                 # Mean per-token log-ratio (log p_trainer - log q_generator) over

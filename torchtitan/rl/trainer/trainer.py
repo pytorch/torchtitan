@@ -11,6 +11,7 @@ import pickle
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import torch
@@ -19,15 +20,19 @@ from torch.distributed.checkpoint.stateful import Stateful
 from torchstore import RankRole
 
 from torchtitan.components.checkpointer.utils import canonical_fqn
+from torchtitan.components.loss import ChunkedLossWrapper
 from torchtitan.config import Configurable, PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.config.validation import validate_model_training_config
 from torchtitan.distributed import utils as dist_utils
 from torchtitan.models.base.model import BaseModel
 from torchtitan.models.common.aux_loss import collect_aux_loss_metrics
+from torchtitan.models.common.decoder import Decoder
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.observability.metrics import compute_training_performance_metrics
 from torchtitan.rl.controller.metrics import combine_microbatch_metrics
+from torchtitan.rl.trainer.losses import PolicyGradientLoss
+from torchtitan.rl.trainer.teacher import DistillationTrainingEngine, Teacher
 from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
 from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
@@ -94,6 +99,45 @@ class Trainer(Configurable):
         model: BaseModel.Config
         """Trainer model config, built for ``parallelism``."""
 
+        teacher: Teacher.Config | None = None
+        """Frozen teacher for on-policy distillation; None disables it."""
+
+        def __post_init__(self) -> None:
+            super(Trainer.Config, self).__post_init__()
+            loss = self.loss
+            if isinstance(loss, ChunkedLossWrapper.Config):
+                loss = loss.loss_fn
+            distillation = (
+                loss.distillation
+                if isinstance(loss, PolicyGradientLoss.Config)
+                else None
+            )
+            if (self.teacher is None) != (distillation is None):
+                raise ValueError(
+                    "On-policy distillation needs both trainer.teacher and the policy "
+                    "loss's distillation config: set both or neither."
+                )
+            if self.teacher is None:
+                return
+            if not isinstance(self.loss, ChunkedLossWrapper.Config):
+                raise ValueError(
+                    "trainer.teacher needs a ChunkedLossWrapper loss: the teacher computes "
+                    "its logits in the same chunks."
+                )
+            if self.parallelism.pipeline_parallel_degree > 1:
+                raise ValueError(
+                    "trainer.teacher does not support pipeline parallelism."
+                )
+            if (
+                not isinstance(self.model, Decoder.Config)
+                or self.model.vocab_size != self.teacher.model.vocab_size
+            ):
+                raise ValueError(
+                    "trainer.teacher must share the student's vocabulary: the student "
+                    "must be a Decoder with the teacher's vocab_size "
+                    f"({self.teacher.model.vocab_size})."
+                )
+
     def __init__(
         self,
         config: Config,
@@ -124,7 +168,12 @@ class Trainer(Configurable):
             max_num_documents=max_num_documents,
         )
 
-        self.engine = TrainingEngine(
+        engine_cls = (
+            TrainingEngine
+            if config.teacher is None
+            else partial(DistillationTrainingEngine, teacher=config.teacher)
+        )
+        self.engine = engine_cls(
             config,
             model_config=config.model,
             precision=precision,
