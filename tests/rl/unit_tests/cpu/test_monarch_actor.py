@@ -371,11 +371,13 @@ def test_a_generator_owner_absorbs_the_report_of_its_dead_proc_then_respawns_it(
                 != killed_pid
             )
         finally:
-            await asyncio.wait_for(
-                asyncio.gather(owner.stop_procs.call_one(), return_exceptions=True),
-                timeout=10,
-            )
-            await asyncio.wait_for(owner.stop(), timeout=10)
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(owner.stop_procs.call_one(), return_exceptions=True),
+                    timeout=10,
+                )
+            finally:
+                await asyncio.wait_for(owner.stop(), timeout=10)
 
     # Monarch reports a dead proc after this long without its keepalives (30s by default).
     with caplog.at_level(logging.WARNING), configured(data_supervision_timeout="2s"):
