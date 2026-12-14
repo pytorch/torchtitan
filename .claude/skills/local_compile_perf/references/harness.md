@@ -3,7 +3,7 @@
 ## Where regions live
 
 - Declare: `@local_compile("name", is_batch_invariant=..., is_bitwise=..., options={...})` on a function (`torchtitan/distributed/local_compile.py`). `grep -rn "@local_compile(" torchtitan/` lists existing names.
-- `is_bitwise=True` promises compiled outputs and input grads equal eager bit for bit; `LocalCompileConfig.bitwise_only` compiles only those. Declare it only after adding a case to `tests/unit_tests/gpu/distributed/test_local_compile_bitwise.py` (the test fails on a declaration without a case).
+- `is_bitwise=True` promises compiled outputs and input grads equal eager bit for bit; `LocalCompileConfig.bitwise_only` compiles only those. Declare it only after checking a range of shapes (e.g. token counts from 1 to 16k, powers of two and odd), forward and backward, and adding a case to `tests/unit_tests/gpu/distributed/test_local_compile_bitwise.py` (the test fails on a declaration without a case).
 - Enable: the model config's `local_compile.regions` list (e.g. `["loss", "fused_binary_activation"]`), set in the model's config builder or appended in a recipe (`config.model.local_compile.regions.append("router")`).
 - Bind: `LocalCompileConfig(regions=regions).apply()` (the trainer calls the configured object's `apply()` method); in a harness call it yourself after building the model.
 
