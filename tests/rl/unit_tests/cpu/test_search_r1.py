@@ -195,13 +195,14 @@ def test_reward_no_search_penalty_anti_closed_book():
 
 
 def test_check_worker_host_fails_loudly_when_retriever_unreachable():
+    host = "127.0.0.1"
     # Reserve and close a localhost port so nothing listens on it.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
+        sock.bind((host, 0))
         unused_port = sock.getsockname()[1]
 
     config = SearchR1Env.Config(
-        search_url=f"http://127.0.0.1:{unused_port}/retrieve", timeout_s=2.0
+        search_url=f"http://{host}:{unused_port}/retrieve", timeout_s=2.0
     )
     with pytest.raises(RuntimeError, match="message_env.search_url"):
         asyncio.run(config.check_worker_host())
@@ -219,13 +220,14 @@ def test_check_worker_host_passes_when_retriever_responds():
         def log_message(self, format, *args):
             pass
 
-    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    host = "127.0.0.1"
+    server = HTTPServer((host, 0), _Handler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         config = SearchR1Env.Config(
-            search_url=f"http://127.0.0.1:{port}/retrieve", timeout_s=2.0
+            search_url=f"http://{host}:{port}/retrieve", timeout_s=2.0
         )
         asyncio.run(config.check_worker_host())
     finally:
