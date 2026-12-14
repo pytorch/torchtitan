@@ -346,7 +346,7 @@ def rl_grpo_qwen3_0_6b_flex_batch_invariant() -> Controller.Config:
         generator_parallelism=config.generator.parallelism,
         transforms=[BatchInvariantFlexTransform()],
     )
-    # Local compile regions do not support batch-invariant mode.
+    # Compile no regions: not validated end to end in batch-invariant mode for this model.
     for model_config in (config.trainer.model, config.generator.model):
         model_config.local_compile.regions = []
     inner_attention = config.trainer.model.layers[0].attention.inner_attention
@@ -720,7 +720,7 @@ def rl_grpo_qwen3_0_6b_varlen_batch_invariant(
         trainer_parallelism=trainer_parallelism,
         generator_parallelism=generator_parallelism,
     )
-    # Local compile regions do not support batch-invariant mode.
+    # Compile no regions: not validated end to end in batch-invariant mode for this model.
     for model_config in (trainer_model, generator_model):
         model_config.local_compile.regions = []
     return Controller.Config(
@@ -903,7 +903,7 @@ def rl_grpo_qwen3_5_9b_varlen_batch_invariant() -> Controller.Config:
         trainer_parallelism=config.trainer.parallelism,
         generator_parallelism=config.generator.parallelism,
     )
-    # Local compile regions do not support batch-invariant mode.
+    # Compile no regions: not validated end to end in batch-invariant mode for this model.
     for model_config in (config.trainer.model, config.generator.model):
         model_config.local_compile.regions = []
     return config

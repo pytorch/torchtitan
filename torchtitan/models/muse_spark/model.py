@@ -264,7 +264,7 @@ class MuseSparkAttention(GQAttention):
             query_TNH, key_TKH = self.rope(query_TNH, key_TKH, positions)
         return query_TNH, key_TKH, value_TKH
 
-    @local_compile("muse_spark_attention_output", batch_invariant=False)
+    @local_compile("muse_spark_attention_output", batch_invariant=True)
     def _flatten_attention_output(
         self,
         output_TNH: torch.Tensor,
@@ -308,7 +308,7 @@ class MuseSparkRMSNorm(RMSNorm):
     # graphs (weight or none, 8192- or 4096-wide weight, FSDP-wrapped or plain). An RL trainer adds a
     # no_grad log-prob pass and micro-batches of varying token counts: 22 graphs measured on Muse Spark
     # with the dapo_math recipe's LoRA setup, so 16 fails the first training step (fullgraph=True).
-    @local_compile("muse_spark_rmsnorm", batch_invariant=False, recompile_limit=32)
+    @local_compile("muse_spark_rmsnorm", batch_invariant=True, recompile_limit=32)
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         input_dtype = input.dtype
         effective_weight_D = self._get_effective_weight()
@@ -330,7 +330,7 @@ class MuseSparkRMSNormWithInputScale(MuseSparkRMSNorm):
     class Config(MuseSparkRMSNorm.Config):
         pass
 
-    @local_compile("muse_spark_input_scaled_rmsnorm", batch_invariant=False)
+    @local_compile("muse_spark_input_scaled_rmsnorm", batch_invariant=True)
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         input_dtype = input.dtype
         effective_weight_D = self._get_effective_weight()
