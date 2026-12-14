@@ -136,6 +136,7 @@ from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
 from torchtitan.rl.rollout.rollouter import Rollouter
 from torchtitan.rl.rollout.types import Completion, GenerateFn, Prompt, ReleaseSessionFn
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
+from torchtitan.rl.scheduling.generator_scheduler import GeneratorScheduler
 from torchtitan.rl.trainer.losses import PolicyGradientLoss, ScoreCentering
 from torchtitan.rl.trainer.trainer import Trainer
 from torchtitan.rl.trainer.training_batch_builder import (
@@ -147,10 +148,6 @@ from torchtitan.tools.garbage_collector import GarbageCollector
 from torchtitan.tools.utils import flash_attention_accepts_num_splits
 
 logger = logging.getLogger(__name__)
-
-# A scan of the router's record is one cheap call, and the next starts 1s after the last returns, so a
-# generator failure ends the run at the next scan.
-_GENERATOR_POLL_INTERVAL_S = 1.0
 
 
 @dataclass(kw_only=True, slots=True)
@@ -1117,9 +1114,9 @@ class Controller(Configurable):
         """Start every async loop and run until training completes or a stage crashes.
 
         Producers (_data_input_loop, _rollout_loop[N], _training_batch_builder_loop) loop forever,
-        and so does _generator_loop, which raises at the first generator failure.
+        and so does the generator loop, which raises at the first generator failure.
         _trainer_loop is the only finite loop -- it runs num_training_steps, then returns, which
-        drives shutdown. _generator_loop runs until the validation after training ends, and a
+        drives shutdown. The generator loop runs until the validation after training ends, and a
         check after _trainer_loop returns and another after that validation catch a generator
         lost in their last second.
 
@@ -1127,7 +1124,7 @@ class Controller(Configurable):
           group_buffer.close()  (wakes _data_input_loop / _rollout_loop / _training_batch_builder_loop blocked on the buffer)
           -> task.cancel()      (wakes anything blocked on training_batch_queue.put/get; close does NOT wake these)
           -> gather(..., return_exceptions=True)
-          -> _maybe_validate_after_training() raced against _generator_loop, one more check, then _generator_loop is cancelled
+          -> _maybe_validate_after_training() raced against the generator loop, one more check, then the generator loop is cancelled
         Shutdown (crash):    any loop raises -> appears in `done` -> run() re-raises -> same finally.
         """
         # Setup objects (modules, configs, dataset, actor handles) live until exit. Freeze them
@@ -1207,10 +1204,11 @@ class Controller(Configurable):
             name="trainer",
         )
 
+        generator_scheduler = GeneratorScheduler(generator_router=self.generator_router)
         # Raises at the first generator failure, until the validation after training ends. run() waits on
         # it with the training tasks and through that validation, and re-raises its error.
         generator_task = asyncio.create_task(
-            self._generator_loop(), name="generator_loop"
+            generator_scheduler.run(), name="generator_loop"
         )
 
         # run everything until trainer finishes its number of steps
@@ -1242,7 +1240,7 @@ class Controller(Configurable):
                 if trainer_task in done:
                     await trainer_task
                     # The poll may not have seen a failure since its last scan, such as one in the last pull.
-                    await self._check_generators()
+                    await generator_scheduler.check()
             finally:
                 # Graceful first: buffer.close() (awaited) wakes loops blocked on the buffer so they return.
                 # Then cancel covers anything blocked on the queue (which close does not wake); gather awaits all.
@@ -1281,7 +1279,7 @@ class Controller(Configurable):
                 await generator_task
             await validation
             # The poll may not have seen a failure since its last scan in that validation.
-            await self._check_generators()
+            await generator_scheduler.check()
         finally:
             tasks = (
                 [generator_task] if validation is None else [generator_task, validation]
@@ -1289,21 +1287,6 @@ class Controller(Configurable):
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-
-    async def _generator_loop(self) -> None:
-        """Raise at the first generator failure the router records, with 1s between scans of its record."""
-        while True:
-            await self._check_generators()
-            await asyncio.sleep(_GENERATOR_POLL_INTERVAL_S)
-
-    async def _check_generators(self) -> None:
-        """Raise if the router recorded a generator failure, chained from the lowest-numbered one."""
-        health = await self.generator_router.generator_health.call_one()
-        failures = {g.index: g.failure for g in health if g.failure is not None}
-        if failures:
-            raise RuntimeError(f"Generators {sorted(failures)} failed") from failures[
-                min(failures)
-            ]
 
     def _should_validate(self, step: int) -> bool:
         """Whether a validation comes due at `step`: step 0 if `validate_at_step_0`, else each multiple

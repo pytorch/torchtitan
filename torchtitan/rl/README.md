@@ -98,6 +98,7 @@ The package is organized by responsibility and dependency boundary:
   `Completion`). Renderers are shared with SFT and live in core
   `torchtitan/components/renderer.py`.
 - `routing/` contains request routing across and within generators.
+- `scheduling/` contains `GeneratorScheduler`, which acts on the generator failures the router records.
 - `transport/` contains data movement between actors: `ModelStateDictTransport`
   (`model_state_dict.py`), which moves the trainer's model state dict to the
   generators, and `RDMAMicrobatch` (`rdma_microbatch.py`), which the
