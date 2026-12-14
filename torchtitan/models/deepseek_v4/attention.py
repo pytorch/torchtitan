@@ -338,11 +338,11 @@ class DeepSeekV4Attention(Attention):
             Attention.Config.__post_init__(self)
 
             # forward un-rotates output with rope(..., inverse=True), which needs unit norm.
-            if self.rope.cache_scale() != 1.0:
+            if self.rope.rope_magnitude() != 1.0:
                 raise ValueError(
                     "DeepSeekV4Attention applies inverse RoPE; set "
                     "YaRNScalingConfig(attention_factor=1.0) on rope, "
-                    f"got cache_scale={self.rope.cache_scale()}."
+                    f"got rope_magnitude={self.rope.rope_magnitude()}."
                 )
 
         def flops(self, positions: torch.Tensor) -> int:

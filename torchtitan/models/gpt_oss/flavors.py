@@ -333,8 +333,9 @@ def _debugmodel(
                 dim=64,
                 max_context_length=seq_len,
                 theta=150000.0,
+                # Fold YaRN's magnitude into softmax_scale (equivalent to scaling cos/sin on full RoPE).
                 scaling=YaRNScalingConfig(
-                    factor=32, truncate=False, attention_factor=1.0
+                    factor=32, truncate=False, mscale=1.0, mscale_all_dim=1.0
                 ),
             ),
             enable_sp=parallelism.enable_sequence_parallel,
@@ -389,8 +390,9 @@ def _20b(
                 dim=64,
                 max_context_length=seq_len,
                 theta=150000.0,
+                # Fold YaRN's magnitude into softmax_scale (equivalent to scaling cos/sin on full RoPE).
                 scaling=YaRNScalingConfig(
-                    factor=32, truncate=False, attention_factor=1.0
+                    factor=32, truncate=False, mscale=1.0, mscale_all_dim=1.0
                 ),
             ),
             enable_sp=parallelism.enable_sequence_parallel,
@@ -445,8 +447,9 @@ def _120b(
                 dim=64,
                 max_context_length=seq_len,
                 theta=150000.0,
+                # Fold YaRN's magnitude into softmax_scale (equivalent to scaling cos/sin on full RoPE).
                 scaling=YaRNScalingConfig(
-                    factor=32, truncate=False, attention_factor=1.0
+                    factor=32, truncate=False, mscale=1.0, mscale_all_dim=1.0
                 ),
             ),
             enable_sp=parallelism.enable_sequence_parallel,

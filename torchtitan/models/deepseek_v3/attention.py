@@ -46,16 +46,12 @@ class DeepSeekMLAAttention(Attention):
         v_head_dim: int = 128
         rope: RoPE.Config
         inner_attention: MLAAttention.Config  # pyrefly: ignore[bad-override]
-        mscale: float = 1.0
 
         @property
         def softmax_scale(self) -> float:
             qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
-            scale = qk_head_dim**-0.5
-
-            # DeepSeek MLA scales nope and rope dims together, so YaRN's magnitude goes here.
-            mscale = self.rope.mscale(coefficient=self.mscale)
-            return scale * mscale * mscale
+            # DeepSeek MLA folds YaRN's magnitude across all nope + rope dims together.
+            return qk_head_dim**-0.5 * self.rope.softmax_scale_factor()
 
         def __post_init__(self) -> None:
             Attention.Config.__post_init__(self)
@@ -66,11 +62,11 @@ class DeepSeekMLAAttention(Attention):
                     f"but got {type(self.inner_attention).__qualname__}."
                 )
 
-            if self.rope.cache_scale() != 1.0:
+            if self.rope.rope_magnitude() != 1.0:
                 raise ValueError(
-                    "DeepSeekMLAAttention folds YaRN mscale into softmax_scale; "
-                    "set YaRNScalingConfig(attention_factor=1.0) on rope, "
-                    f"got cache_scale={self.rope.cache_scale()}."
+                    "DeepSeekMLAAttention folds YaRN magnitude into softmax_scale; "
+                    "set equal YaRNScalingConfig(mscale=..., mscale_all_dim=...) on "
+                    f"rope, got rope_magnitude={self.rope.rope_magnitude()}."
                 )
 
         def flops(self, positions: torch.Tensor) -> int:

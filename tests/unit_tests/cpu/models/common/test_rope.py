@@ -335,9 +335,10 @@ class TestYaRNScaling(unittest.TestCase):
         )
         attention = attention_config.build()
 
+        assert attention_config.rope.scaling.mscale_all_dim is not None
         expected_mscale = (
             0.1
-            * attention_config.mscale
+            * attention_config.rope.scaling.mscale_all_dim
             * math.log(attention_config.rope.scaling.factor)
             + 1.0
         )
@@ -346,23 +347,29 @@ class TestYaRNScaling(unittest.TestCase):
         )
         self.assertEqual(attention.softmax_scale, expected_softmax_scale)
 
-    def test_rope_cache_scales_by_attention_factor(self):
+    def test_yarn_rope_magnitude_and_softmax_scale_factor(self):
         factor = 4.0
-        default_scale = 0.1 * math.log(factor) + 1.0
+        default_mag = 0.1 * math.log(factor) + 1.0
+        dsv3_mag = 0.1 * 0.70 * math.log(factor) + 1.0
         cases = (
-            (YaRNScalingConfig(factor=factor), default_scale),
-            (YaRNScalingConfig(factor=factor, attention_factor=1.0), 1.0),
-            (YaRNScalingConfig(factor=factor, attention_factor=1.25), 1.25),
+            (YaRNScalingConfig(factor=factor), default_mag, 1.0),
+            (YaRNScalingConfig(factor=factor, attention_factor=1.0), 1.0, 1.0),
+            (YaRNScalingConfig(factor=factor, attention_factor=1.25), 1.25, 1.0),
+            (
+                YaRNScalingConfig(factor=factor, mscale=0.70, mscale_all_dim=0.70),
+                1.0,
+                dsv3_mag * dsv3_mag,
+            ),
         )
 
         for rope_cls in (ComplexRoPE, CosSinRoPE):
-            for scaling, expected_scale in cases:
-                with self.subTest(
-                    rope=rope_cls.__name__, attention_factor=scaling.attention_factor
-                ):
-                    rope = rope_cls.Config(
-                        dim=8, max_context_length=16, scaling=scaling
-                    ).build()
+            for scaling, expected_mag, expected_softmax in cases:
+                with self.subTest(rope=rope_cls.__name__, scaling=scaling):
+                    cfg = rope_cls.Config(dim=8, max_context_length=16, scaling=scaling)
+                    self.assertAlmostEqual(
+                        cfg.softmax_scale_factor(), expected_softmax, places=12
+                    )
+                    rope = cfg.build()
 
                     if rope_cls is ComplexRoPE:
                         magnitudes = rope.cache.abs()
@@ -372,16 +379,32 @@ class TestYaRNScaling(unittest.TestCase):
 
                     torch.testing.assert_close(
                         magnitudes,
-                        torch.full_like(magnitudes, expected_scale),
+                        torch.full_like(magnitudes, expected_mag),
                         rtol=1e-6,
                         atol=1e-6,
                     )
 
-        for bad_factor in (0.0, -1.0):
-            with self.assertRaisesRegex(
-                ValueError, "attention_factor must be positive"
-            ):
-                YaRNScalingConfig(factor=factor, attention_factor=bad_factor)
+        for bad_kwargs, pattern in (
+            ({"attention_factor": 0.0}, "attention_factor must be positive"),
+            ({"attention_factor": -1.0}, "attention_factor must be positive"),
+            ({"mscale": 0.70}, "mscale and mscale_all_dim must be set together"),
+            (
+                {"mscale_all_dim": 0.70},
+                "mscale and mscale_all_dim must be set together",
+            ),
+            (
+                {"attention_factor": 1.0, "mscale": 0.70, "mscale_all_dim": 0.70},
+                "either YaRN attention_factor or",
+            ),
+            ({"mscale": 0.0, "mscale_all_dim": 0.70}, "mscale must be positive"),
+            (
+                {"mscale": 0.70, "mscale_all_dim": -1.0},
+                "mscale_all_dim must be positive",
+            ),
+        ):
+            with self.subTest(bad_kwargs=bad_kwargs):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    YaRNScalingConfig(factor=factor, **bad_kwargs)
 
 
 class TestPerLayerRoPECache(unittest.TestCase):
