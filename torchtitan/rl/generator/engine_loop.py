@@ -140,8 +140,8 @@ class EngineLoop:
         reset_kv_cache_on_model_state_dict_load: ``Generator.Config``'s field.
         fetch_model_state_dict: Fills the given model state dict tensors in place with the new
             weights and returns the keys it filled.
-        stall_timeout_s: How long rank 0's busy loop may go with no decision or finished step, and how long a
-            model state dict load may run, or None for no stall check.
+        stall_timeout_s: How long rank 0's busy loop may go with no decision or finished step once its first step
+            returns, and how long a model state dict load may run, or None for no stall check.
     """
 
     def __init__(
@@ -329,6 +329,8 @@ class EngineLoop:
         # The last all-rank step check. A burst ending after a step stays awake
         # until the next check confirms that requests and cleanup have drained.
         has_unfinished_requests = False
+        # Rank 0's step deadline arms once a first step returns, since that step can compile or autotune past it.
+        stepped = False
         try:
             # One-time dispatcher setup before the loop starts. It waits on every rank when DP>1, so
             # it gets the stall deadline too, which the first idle decision clears.
@@ -427,7 +429,10 @@ class EngineLoop:
                         has_unfinished_requests = self._engine.has_unfinished_requests()
                         if not has_unfinished_requests:
                             break
+                        if not stepped:
+                            self._rank0_stall_deadline_s = None
                         finished_requests = self._engine.step()
+                        stepped = True
                         self._rank0_stall_deadline_s = _deadline_s(
                             self._rank0_stall_timeout_s
                         )
