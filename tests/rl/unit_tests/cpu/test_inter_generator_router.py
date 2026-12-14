@@ -566,6 +566,47 @@ def test_a_generators_first_failure_is_logged_once_and_ends_its_watch(caplog):
     ] == [("Generator 0 failed to load policy version 4", True)]
 
 
+def test_a_watch_and_a_pull_failing_together_keep_the_first_error_and_log_the_second_at_info_without_a_traceback(
+    caplog,
+):
+    """gen0's watch and prefetch fail with different errors before either waiter resumes, and only the first counts."""
+    crash = RuntimeError("engine loop crashed")
+
+    async def _run():
+        both_fail = asyncio.Event()
+
+        async def crashes():
+            await both_fail.wait()
+            raise crash
+
+        actors = [
+            _Actor("gen0", wait_prefetch=True, raises_prefetch=True),
+            _Actor("gen1"),
+        ]
+        actors[0].wait_engine_loop = _StreamEndpoint(crashes)
+        router = _router(actors)
+        await router.start_engine_loop()
+        pull = asyncio.create_task(router.pull_model_state_dict(4))
+        await asyncio.wait_for(
+            actors[0].prefetch_model_state_dict.started.wait(), timeout=5.0
+        )
+
+        both_fail.set()
+        actors[0].prefetch_model_state_dict.release.set()
+        await asyncio.wait_for(pull, timeout=5.0)
+        await asyncio.wait_for(router._generators[0].watch, timeout=5.0)
+
+        assert router._generators[0].failure is crash
+
+    with caplog.at_level(logging.INFO, logger="torchtitan.rl.routing.inter_generator"):
+        asyncio.run(_run())
+    assert [
+        (record.levelno, record.exc_info[1] if record.exc_info else None)
+        for record in caplog.records
+        if record.name == inter_generator.__name__
+    ] == [(logging.ERROR, crash), (logging.INFO, None)]
+
+
 _WAITING_CALLS = {
     "prefetch_model_state_dict": lambda router: router.pull_model_state_dict(4),
     "load_model_state_dict": lambda router: router.pull_model_state_dict(4),

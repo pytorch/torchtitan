@@ -18,9 +18,9 @@ import torch
 
 from torchtitan.config import derive
 from torchtitan.rl.controller.controller import Controller, ValidationConfig
-from torchtitan.rl.controller.generator_fault_tolerance import GeneratorFaultTolerance
 from torchtitan.rl.generator.types import FinishedRequest
 from torchtitan.rl.generator.vllm.engine import VLLMEngine
+from torchtitan.rl.scheduling.generator_scheduler import GeneratorScheduler
 
 from torchtitan_recipes.tests.rl.alphabet_sort import rl_grpo_fsdp2_gen_tp2_no_compile
 
@@ -176,8 +176,7 @@ class FailureInjectionController(Controller):
 
 
 def rl_grpo_generator_fault_tolerance() -> FailureInjectionController.Config:
-    """Three TP=2 generators, one of them required, that lose a TP peer's engine loop and a TP peer's
-    process, the failures only GPUs show."""
+    """Exercises a vLLM TP peer crash and a process kill on GPUs across three TP=2 generators, one required."""
     config = derive(
         rl_grpo_fsdp2_gen_tp2_no_compile(), FailureInjectionController.Config
     )
@@ -204,11 +203,9 @@ def rl_grpo_generator_fault_tolerance() -> FailureInjectionController.Config:
             ),
         ),
     )
-    config.generator_fault_tolerance = GeneratorFaultTolerance.Config(
-        min_healthy_generators=1
-    )
-    # Long enough for the owner to absorb Monarch's report of the killed process while the run trains. In our runs a
-    # report, when one came, arrived 25s to 29s after the kill, and the last step ran 35s to 39s after the kill.
+    config.generator_scheduler = GeneratorScheduler.Config(min_healthy_generators=1)
+    # Long enough after the kill for Monarch's report, when one comes, to land while the run trains. The entry passes
+    # either way, and the real-Monarch owner unit test pins the absorb.
     config.async_loop.num_training_steps = 50
     # Skip validation and save only after the last step, so the steps keep that pace.
     config.async_loop.validation = ValidationConfig(steps=0)

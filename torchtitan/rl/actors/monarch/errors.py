@@ -17,7 +17,7 @@ from torchtitan.rl.generator.engine_loop import GeneratorUnavailableError
 def is_generator_unavailable(error: Exception) -> bool:
     """Whether ``error`` means its generator is gone: a ``SupervisionError``, or an ``ActorError`` that wraps a
     ``GeneratorUnavailableError``."""
-    # Monarch raises SupervisionError for a call to a process that died, froze or was stopped.
+    # Monarch raises SupervisionError for a call to a process that died, froze, or was stopped.
     return isinstance(error, SupervisionError) or (
         isinstance(error, ActorError)
         and isinstance(error.exception, GeneratorUnavailableError)
