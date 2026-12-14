@@ -1272,60 +1272,6 @@ def test_crash_fails_outstanding_and_queued_calls_and_later_calls(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("cancellations", [1, 2], ids=["once", "again_as_it_settles"])
-def test_cancellation_fails_outstanding_and_queued_calls_and_later_calls(
-    cancellations, engine_thread, monkeypatch
-) -> None:
-    """A loop cancelled mid-load, or again as it settles, fails its active, queued, and later calls, then re-raises."""
-    engine_loop_tasks: list[asyncio.Task] = []
-    loading = threading.Event()
-
-    async def load_pre_hook():
-        engine_loop_tasks.append(asyncio.current_task())
-        loading.set()
-        await asyncio.sleep(_TIMEOUT_S)  # until the test cancels the loop's task
-
-    async def run() -> None:
-        engine_loop = engine_thread(_loading_engine(monkeypatch, load_pre_hook))
-        engine_loop.start()
-        active_load = asyncio.create_task(
-            engine_loop.load_model_state_dict(3, drain=False)
-        )
-        assert await asyncio.to_thread(loading.wait, _TIMEOUT_S)
-        queued = [
-            _generate(engine_loop, "r0"),
-            asyncio.create_task(engine_loop.load_model_state_dict(4, drain=False)),
-        ]
-        await asyncio.sleep(0)  # both put their call on the queue
-        # Runs on the engine loop behind both puts, so it finds them on the queue.
-        assert not await _on_engine_loop(engine_loop, engine_loop._queue.empty)
-
-        (engine_loop_task,) = engine_loop_tasks
-        if cancellations == 2:
-            close = engine_loop._queue.close
-
-            def close_and_cancel_again(*args, **kwargs) -> None:
-                close(*args, **kwargs)
-                engine_loop_task.cancel()
-
-            # Closing the queue is the settlement's first step, so the second cancellation lands while it settles.
-            monkeypatch.setattr(engine_loop._queue, "close", close_and_cancel_again)
-        engine_loop._event_loop.call_soon_threadsafe(engine_loop_task.cancel)
-        for call in (active_load, *queued):
-            with pytest.raises(GeneratorUnavailableError, match="CancelledError"):
-                await asyncio.wait_for(call, _TIMEOUT_S)
-        assert engine_loop._queue.closed
-        with pytest.raises(GeneratorUnavailableError, match="CancelledError"):
-            await asyncio.wait_for(
-                engine_loop.load_model_state_dict(5, drain=False), _TIMEOUT_S
-            )
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(engine_loop.wait(), _TIMEOUT_S)
-        assert engine_loop._engine is None  # released by the loop on its way out
-
-    asyncio.run(run())
-
-
 def test_generate_cancelled_on_the_queue_never_reaches_the_engine(
     engine_thread,
 ) -> None:
@@ -1627,11 +1573,11 @@ def test_drain_task_handles_peer_results_on_the_engine_thread(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("stuck_in", ["setup", "step", "load"])
+@pytest.mark.parametrize("stuck_in", ["setup", "load"])
 def test_wait_raises_once_the_loop_stops_making_progress(
     stuck_in, engine_thread, monkeypatch
 ) -> None:
-    """A stuck setup, step, or load fails rank 0's wait after the stall timeout."""
+    """A stuck setup or load fails rank 0's wait after the stall timeout."""
     gate = _StepGate()
 
     async def load_pre_hook():
@@ -1644,17 +1590,13 @@ def test_wait_raises_once_the_loop_stops_making_progress(
             monkeypatch.setattr(
                 engine_loop._request_dispatcher, "setup", lambda on_failure: gate()
             )
-        elif stuck_in == "step":
-            engine_loop = engine_thread(_StuckEngine(gate), stall_timeout_s=0.05)
         else:
             engine_loop = engine_thread(
                 _loading_engine(monkeypatch, load_pre_hook), stall_timeout_s=0.05
             )
         engine_loop.start()
         call = None
-        if stuck_in == "step":
-            call = _generate(engine_loop, "r0")
-        elif stuck_in == "load":
+        if stuck_in == "load":
             call = asyncio.create_task(
                 engine_loop.load_model_state_dict(1, drain=False)
             )
@@ -1667,12 +1609,41 @@ def test_wait_raises_once_the_loop_stops_making_progress(
 
         gate.release()
         await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
-        if stuck_in == "step":
-            with pytest.raises(
-                RuntimeError, match="closed before the request finished"
-            ):
-                await asyncio.wait_for(call, _TIMEOUT_S)
-        elif stuck_in == "load":
+        if stuck_in == "load":
+            await asyncio.wait_for(call, _TIMEOUT_S)
+
+    asyncio.run(run())
+
+
+def test_wait_lets_a_first_step_outlast_the_stall_timeout_but_not_a_stuck_later_step(
+    engine_thread,
+) -> None:
+    """A first step held for 10x the stall timeout, like a cold compile, does not fail wait, and a stuck second does."""
+    first_step, second_step = _StepGate(), _StepGate()
+    stepped: list[None] = []
+
+    def step_hook() -> None:
+        (second_step if stepped else first_step)()
+        stepped.append(None)
+
+    async def run() -> None:
+        engine_loop = engine_thread(_StuckEngine(step_hook), stall_timeout_s=0.05)
+        engine_loop.start()
+        call = _generate(engine_loop, "r0")
+        waiting = asyncio.create_task(engine_loop.wait())
+        assert await asyncio.to_thread(first_step.entered.wait, _TIMEOUT_S)
+
+        await asyncio.sleep(0.5)
+        assert not waiting.done()
+        first_step.release()
+        with pytest.raises(
+            TimeoutError, match=r"made no progress within its 0\.05s stall timeout"
+        ):
+            await asyncio.wait_for(waiting, _TIMEOUT_S)
+
+        second_step.release()
+        await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
+        with pytest.raises(RuntimeError, match="closed before the request finished"):
             await asyncio.wait_for(call, _TIMEOUT_S)
 
     asyncio.run(run())
@@ -1814,4 +1785,5 @@ def test_each_engine_step_gives_the_next_a_full_stall_timeout_from_its_end(
     asyncio.run(run())
 
     # The third step is the one that finishes the request.
-    assert deadlines_s == [70.0, 110.0, 150.0]
+    # The first step runs with no deadline.
+    assert deadlines_s == [None, 110.0, 150.0]

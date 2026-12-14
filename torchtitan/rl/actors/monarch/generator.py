@@ -177,7 +177,7 @@ class GeneratorOwnerActor(Actor):
         the generator there as ``name``. Raises if those procs are stopped or replaced before it spawns on them."""
         if self._procs is None:
             # A restart, which follows the stop of its predecessor's procs.
-            self._procs, self._stop = self._spawn_procs(), None
+            self._procs = self._spawn_procs()
         procs = self._procs
         await setup_torch_elastic_env(procs)
         if self._procs is not procs:
