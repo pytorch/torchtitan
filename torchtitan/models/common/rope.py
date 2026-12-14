@@ -63,6 +63,14 @@ class Llama3ScalingConfig:
         )
         return torch.where(medium_F, scaled_F, inv_freq_F)
 
+    def rope_magnitude(self) -> float:
+        """Llama 3 scaling changes frequencies only."""
+        return 1.0
+
+    def softmax_scale_factor(self) -> float:
+        """Llama 3 scaling changes frequencies only."""
+        return 1.0
+
 
 def _yarn_mscale(factor: float, coefficient: float = 1.0) -> float:
     """YaRN magnitude ``0.1 * coefficient * ln(factor) + 1``; ``1.0`` when ``factor <= 1``."""
@@ -83,12 +91,12 @@ class YaRNScalingConfig:
     attention_factor: float | None = None
     """Fixed q/k magnitude applied to RoPE cos/sin; ``1.0`` keeps a pure rotation."""
     mscale: float | None = None
-    """Coefficient for rotated-dim magnitude; paired with ``mscale_all_dim``."""
+    """Magnitude coefficient for rotated dims; RoPE gets ``m(mscale) / m(mscale_all_dim)``."""
     mscale_all_dim: float | None = None
-    """Coefficient whose squared YaRN magnitude is folded into ``softmax_scale``.
+    """Magnitude coefficient for all head dims, folded squared into ``softmax_scale``.
 
-    Only attentions that read ``RoPE.Config.softmax_scale_factor()`` apply it;
-    other RoPE consumers see only ``mscale / mscale_all_dim`` in the cache.
+    Only attentions reading ``RoPE.Config.softmax_scale_factor()`` apply it.
+    Equal ``mscale`` and ``mscale_all_dim`` cancel in RoPE, leaving a pure rotation.
     """
 
     def __post_init__(self) -> None:
@@ -232,15 +240,15 @@ class RoPE(Module):
 
         def rope_magnitude(self) -> float:
             """Return the magnitude applied to RoPE cos/sin entries."""
-            if isinstance(self.scaling, YaRNScalingConfig):
-                return self.scaling.rope_magnitude()
-            return 1.0
+            if self.scaling is None:
+                return 1.0
+            return self.scaling.rope_magnitude()
 
         def softmax_scale_factor(self) -> float:
             """Return the squared magnitude multiplier for attention ``softmax_scale``."""
-            if isinstance(self.scaling, YaRNScalingConfig):
-                return self.scaling.softmax_scale_factor()
-            return 1.0
+            if self.scaling is None:
+                return 1.0
+            return self.scaling.softmax_scale_factor()
 
     def __init__(self, config: Config):
         super().__init__()
