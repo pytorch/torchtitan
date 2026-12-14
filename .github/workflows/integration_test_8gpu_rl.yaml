@@ -96,9 +96,7 @@ jobs:
 
         # The generator fault tolerance entry adds one more multi-minute RL run, so only the 12h schedule runs it.
         EXCLUDE=""
-        if [ "${{ github.event_name }}" != "schedule" ]; then
-          EXCLUDE="--exclude rl_grpo_generator_fault_tolerance"
-        fi
+        # Throwaway timing run: the fault tolerance entry runs here as it does on the 12h schedule.
 
         # Run E2E RL integration tests (up to 8 GPUs): includes the MoE TP=4 EP=4
         # random-init test and the batch-invariant debug tests (both need 8 GPUs).
