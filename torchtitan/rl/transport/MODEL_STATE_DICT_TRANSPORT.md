@@ -78,6 +78,17 @@ generator ranks are spread across them round-robin. Init raises if the trainer
 does not cover every element of a generator shard, or on `Partial` and uneven
 `_StridedShard` placements.
 
+## Checksums
+
+`stage` sums each piece's bytes, as the widest integers up to 8 bytes that
+divide a row, into a wrapping int64 on the trainer's device and stages the sums
+after the pieces; `copy_prefetched_` sums each loaded piece on its device and
+raises on a mismatch. This catches a transport bug, a flipped bit, a read that
+never lands or a wrong copy on the generator. It misses a wrong read plan, which
+both sides follow; changes that cancel out in the sum, such as words reordered
+within a piece; and an older push still in the staging buffer, since the sums
+carry no push index. Not `torch.hash_tensor`: its XOR cancels equal pairs.
+
 ## Lifecycle
 
 1. Init (`ActorSystem.initialize_model_state_dict_transport`): every generator
@@ -86,15 +97,15 @@ does not cover every element of a generator shard, or on `Partial` and uneven
    staging buffer (`register_trainer_source`); every generator rank registers
    its prefetch buffers, connects to every trainer rank and plans its reads
    (`connect_generator`).
-2. Push: the trainer casts its shards and copies them into the staging buffer
-   (`stage`), with no collectives.
+2. Push: the trainer casts its shards and copies them, and their checksums,
+   into the staging buffer (`stage`), with no collectives.
 3. Pull: each generator rank submits its planned reads in one
    `read_batch_async` call. NIXL groups ranges by trainer, local memory type
    and remote memory type. The deadline is 60s plus the time this rank's bytes
    take at `min_read_bytes_per_s`. A timeout or cancellation can leave reads
    in flight. Restart the job.
 4. Load: the generator copies its weights from the prefetch buffers, unpacking
-   packed keys (`copy_prefetched_`).
+   packed keys, and checks them against the checksums (`copy_prefetched_`).
 
 The controller finishes pull N before push N+1, so a single staging buffer is
 enough.
