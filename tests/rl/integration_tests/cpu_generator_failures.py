@@ -240,8 +240,6 @@ def cpu_run_env(output_dir: str) -> dict[str, str]:
     # The dataset is a local file: cache it under the run and never reach the Hub.
     env["HF_DATASETS_CACHE"] = os.path.join(output_dir, "datasets_cache")
     env["HF_HUB_OFFLINE"] = "1"
-    # The chaos recipe's seed, 0 unless set, so the scheduled run draws the same failures each time.
-    env.setdefault("TORCHTITAN_RL_CHAOS_SEED", "0")
     return env
 
 
@@ -302,8 +300,9 @@ def rl_grpo_generator_failures_cpu() -> FailureInjectionController.Config:
     return config
 
 
-def rl_generator_chaos_config() -> FailureInjectionController.Config:
-    """:func:`rl_grpo_generator_failures_cpu` with random failures drawn from ``TORCHTITAN_RL_CHAOS_SEED``."""
+def rl_grpo_random_generator_failures_cpu() -> FailureInjectionController.Config:
+    """:func:`rl_grpo_generator_failures_cpu` with random failures, drawn from the seed in
+    ``TORCHTITAN_RL_GENERATOR_FAILURE_SEED`` (0 by default)."""
     config = rl_grpo_generator_failures_cpu()
     scheduler_config = config.generator_scheduler
     assert scheduler_config.min_healthy_generators is not None
@@ -311,7 +310,9 @@ def rl_generator_chaos_config() -> FailureInjectionController.Config:
         config.generator.parallelism
     )
     # A seed always gives the same failures: one on each generator the run can lose, at a random rank, point, and kind.
-    rng = random.Random(int(os.environ["TORCHTITAN_RL_CHAOS_SEED"]))
+    rng = random.Random(
+        int(os.environ.get("TORCHTITAN_RL_GENERATOR_FAILURE_SEED", "0"))
+    )
     failures = tuple(
         GeneratorFailure(
             generator_name=generator_name,
