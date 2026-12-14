@@ -130,6 +130,24 @@ With the default memory policy and `reshard_after_forward="always"`, eligible
 transformer-layer unshards are recomputed. Embedding, final norm and head
 unshards stay saved outside the transformer-layer recomputation regions.
 
+For dense MXFP8 linears with optional Dist-MoE experts, configure block storage
+before returning the config:
+
+```python
+from torchtitan.experiments.graph_trainer.flex_shard_mxfp8 import configure_flex_shard_mxfp8_blocks
+from torchtitan.quantization.mxfp8 import MXFP8Linear
+
+for _, linear, _, _ in config.model.traverse(MXFP8Linear.Config):
+    linear.input_activation_format_for_backward = "bf16"
+config = configure_flex_shard_mxfp8_blocks(config)
+```
+
+Block placements let FlexShard store MXFP8 linear weights in quantized blocks;
+SimpleFSDP's parameter-shard representation does not provide this storage layout.
+The helper returns a validated config with converted linears, preserving the
+caller's config and its storage-sharding options, including the reshard policy.
+MXFP8 kernels require Blackwell hardware; BF16 is the H100 testing path.
+
 ### GraphPP Pipeline Parallelism
 
 GraphPP is the pipeline-parallel path for GraphTrainer models.

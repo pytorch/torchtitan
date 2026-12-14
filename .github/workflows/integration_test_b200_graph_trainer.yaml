@@ -78,7 +78,7 @@ jobs:
 
           NCCL_NVLS_ENABLE=0 pytest \
             torchtitan/experiments/graph_trainer/tests/test_flex_shard.py \
-            -v -k "dist_moe"
+            -v -k "mxfp8 or dist_moe"
 
           rm -rf "$RUNNER_TEMP/artifacts-to-be-uploaded/graph_trainer_b200"/*/checkpoint
 
