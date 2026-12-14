@@ -168,6 +168,11 @@ def _make_split_into_bf16_pieces(generator) -> list[_Call]:
             (8192, 256, 3, 1),
             (4093, 256, 2, 1),
             (512, 896, 3, 1),
+            # Every pieces x dim combination at one small shape.
+            (64, 1024, 2, 0),
+            (64, 1024, 3, 0),
+            (64, 1024, 2, 1),
+            (64, 1024, 3, 1),
         )
     ]
 
@@ -182,6 +187,12 @@ def _make_mask_padded_routes(generator) -> list[_Call]:
         (512, 256, 8, torch.float32),
         (1, 256, 8, torch.bfloat16),
         (8192, 896, 16, torch.float32),
+        # Small token counts, both score dtypes.
+        (64, 64, 8, torch.float32),
+        (64, 64, 8, torch.bfloat16),
+        (37, 64, 8, torch.float32),
+        (37, 64, 8, torch.bfloat16),
+        (1, 64, 8, torch.float32),
     ):
         padding_mask = torch.rand(num_tokens, device="cuda", generator=generator) < 0.3
         padding_mask[-1] = True
