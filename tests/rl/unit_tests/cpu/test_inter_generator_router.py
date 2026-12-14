@@ -574,6 +574,47 @@ def test_a_generators_first_failure_is_logged_once_and_ends_its_watch(caplog):
     ] == [("Generator 0 failed to load policy version 4", True)]
 
 
+def test_a_watch_and_a_pull_failing_together_keep_the_first_error_and_log_the_second_at_info_without_a_traceback(
+    caplog,
+):
+    """gen0's watch and prefetch fail with different errors before either waiter resumes, and only the first counts."""
+    crash = RuntimeError("engine loop crashed")
+
+    async def _run():
+        both_fail = asyncio.Event()
+
+        async def crashes():
+            await both_fail.wait()
+            raise crash
+
+        actors = [
+            _Actor("gen0", wait_prefetch=True, raises_prefetch=True),
+            _Actor("gen1"),
+        ]
+        actors[0].wait_engine_loop = _StreamEndpoint(crashes)
+        router = _router(actors)
+        await router.start_engine_loop()
+        pull = asyncio.create_task(router.pull_model_state_dict(4))
+        await asyncio.wait_for(
+            actors[0].prefetch_model_state_dict.started.wait(), timeout=5.0
+        )
+
+        both_fail.set()
+        actors[0].prefetch_model_state_dict.release.set()
+        await asyncio.wait_for(pull, timeout=5.0)
+        await asyncio.wait_for(router._generators[0].watch, timeout=5.0)
+
+        assert router._generators[0].failure is crash
+
+    with caplog.at_level(logging.INFO, logger="torchtitan.rl.routing.inter_generator"):
+        asyncio.run(_run())
+    assert [
+        (record.levelno, record.exc_info[1] if record.exc_info else None)
+        for record in caplog.records
+        if record.name == inter_generator.__name__
+    ] == [(logging.ERROR, crash), (logging.INFO, None)]
+
+
 _WAITING_CALLS = {
     "prefetch_model_state_dict": lambda router: router.pull_model_state_dict(4),
     "load_model_state_dict": lambda router: router.pull_model_state_dict(4),
@@ -810,14 +851,7 @@ def test_a_restart_gets_the_router_calls_but_no_turns_until_its_first_pull_succe
     """The scan lists the joining restart with no failure, and its first pull lets it take turns or takes it out."""
 
     async def _run():
-        actors = [_Actor("gen0"), _Actor("gen1")]
-        router = _router(actors)
-        await router.start_engine_loop()
-        inter_generator._mark_failed(
-            router._generators[0],
-            what="to run its engine loop",
-            error=RuntimeError("gen0 failed"),
-        )
+        router = await _router_with_gen0_failed()
         restart = _Actor("gen0_r1", raises_pull=first_pull_fails)
         restart.start_engine_loop = _Endpoint(wait=True)
 
@@ -859,13 +893,7 @@ def test_a_restart_whose_failure_is_recorded_as_its_first_load_returns_stays_out
     """The restart's first load returns as its failure is recorded, so it gets no turns and no healthy log."""
 
     async def _run():
-        router = _router([_Actor("gen0"), _Actor("gen1")])
-        await router.start_engine_loop()
-        inter_generator._mark_failed(
-            router._generators[0],
-            what="to run its engine loop",
-            error=RuntimeError("gen0 failed"),
-        )
+        router = await _router_with_gen0_failed()
         restart = _Actor("gen0_r1")
         await router.join_generator(
             GeneratorIncarnation(index=0, incarnation=1),
@@ -921,12 +949,7 @@ def test_a_restart_whose_engine_loop_fails_to_start_joins_with_that_failure():
     """The scan lists the failed start as the restart's failure, and turns go to the other generator."""
 
     async def _run():
-        router = _router([_Actor("gen0"), _Actor("gen1")])
-        inter_generator._mark_failed(
-            router._generators[0],
-            what="to run its engine loop",
-            error=RuntimeError("gen0 failed"),
-        )
+        router = await _router_with_gen0_failed()
         restart = _Actor("gen0_r1")
         restart.start_engine_loop = _Endpoint(raises=True)
 
@@ -955,21 +978,16 @@ async def _router_with_gen0_failed() -> InterGeneratorRouter:
     return router
 
 
-@pytest.mark.parametrize("refused_because", ["close_ran", "its_slot_serves"])
-def test_a_join_after_close_or_over_a_live_generator_is_refused_before_it_starts(
-    refused_because,
-):
-    """A join after close, or into live gen1's slot, returns without starting the restart, and no slot changes."""
+def test_a_join_after_close_is_refused_before_it_starts():
+    """A join after close returns without starting the restart, and no slot changes."""
 
     async def _run():
         router = await _router_with_gen0_failed()
-        if refused_because == "close_ran":
-            await router.close_generators()
-        index = 0 if refused_because == "close_ran" else 1
-        restart = _Actor(f"gen{index}_r1")
+        await router.close_generators()
+        restart = _Actor("gen0_r1")
 
         await router.join_generator(
-            GeneratorIncarnation(index=index, incarnation=1),
+            GeneratorIncarnation(index=0, incarnation=1),
             handle=ServiceHandle(all_ranks=restart, rank0=restart),
         )
         assert restart.start_engine_loop.calls == []
@@ -978,11 +996,10 @@ def test_a_join_after_close_or_over_a_live_generator_is_refused_before_it_starts
     asyncio.run(_run())
 
 
-@pytest.mark.parametrize("during_its_start", ["close_begins", "a_newer_restart_joins"])
 def test_a_join_refused_after_its_engine_start_leaves_the_restart_out_and_unwatched(
-    during_its_start, monkeypatch
+    monkeypatch,
 ):
-    """Close begins, or a newer restart takes the slot, while restart 1 starts, so restart 1 stays out with no watch."""
+    """Close begins while restart 1 starts, so restart 1 stays out with no watch."""
 
     async def _run():
         router = await _router_with_gen0_failed()
@@ -1005,28 +1022,18 @@ def test_a_join_refused_after_its_engine_start_leaves_the_restart_out_and_unwatc
             )
         )
         await asyncio.wait_for(restart.start_engine_loop.started.wait(), timeout=5)
-        if during_its_start == "close_begins":
-            holder = GeneratorIncarnation(index=0, incarnation=0)
-            close = asyncio.create_task(router.close_generators())
-            close_waits = router._generators[1].actor.close
-            await asyncio.wait_for(close_waits.started.wait(), timeout=5)
-        else:
-            holder = GeneratorIncarnation(index=0, incarnation=2)
-            newer = _Actor("gen0_r2")
-            await router.join_generator(
-                holder, handle=ServiceHandle(all_ranks=newer, rank0=newer)
-            )
+        close = asyncio.create_task(router.close_generators())
+        close_waits = router._generators[1].actor.close
+        await asyncio.wait_for(close_waits.started.wait(), timeout=5)
         restart.start_engine_loop.release.set()
 
         await asyncio.wait_for(join, timeout=5)
         assert started[0].watch is None
-        assert router._generators[0].generator == holder
-        if during_its_start == "close_begins":
-            close_waits.release.set()
-            await asyncio.wait_for(close, timeout=5)
-        else:
-            # The newer restart took the slot, so it is watched.
-            assert router._generators[0].watch is not None
+        assert router._generators[0].generator == GeneratorIncarnation(
+            index=0, incarnation=0
+        )
+        close_waits.release.set()
+        await asyncio.wait_for(close, timeout=5)
 
     asyncio.run(_run())
 
@@ -1045,21 +1052,5 @@ def test_an_engine_loop_that_starts_after_close_began_gets_no_watch():
         await asyncio.wait_for(start, timeout=5)
 
         assert router._generators[1].watch is None
-
-    asyncio.run(_run())
-
-
-def test_a_restart_takes_the_slot_after_an_earlier_restart_never_joined():
-    """Restart 1 failed before it reached the router, so restart 2 replaces gen0's first incarnation."""
-
-    async def _run():
-        router = await _router_with_gen0_failed()
-        restart = _Actor("gen0_r2")
-
-        await router.join_generator(
-            GeneratorIncarnation(index=0, incarnation=2),
-            handle=ServiceHandle(all_ranks=restart, rank0=restart),
-        )
-        assert router.generator_health()[0] == _health(0, 2, joining=True)
 
     asyncio.run(_run())

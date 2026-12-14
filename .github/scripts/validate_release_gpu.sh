@@ -150,6 +150,7 @@ cp "${REPO_ROOT}/scripts/_checkpoint_test_config.py" "${VALIDATION_ROOT}/scripts
 if [[ "${VALIDATION_SUITE}" == rl* ]]; then
   mkdir -p "${VALIDATION_ROOT}/scripts/rl"
   cp "${REPO_ROOT}/scripts/rl/loss_compare.py" "${VALIDATION_ROOT}/scripts/rl/loss_compare.py"
+  cp "${REPO_ROOT}/scripts/rl/generator_chaos.py" "${VALIDATION_ROOT}/scripts/rl/generator_chaos.py"
 fi
 cp -R "${REPO_ROOT}/tests" "${VALIDATION_ROOT}/tests"
 cp "${REPO_ROOT}/pyproject.toml" "${VALIDATION_ROOT}/pyproject.toml"
