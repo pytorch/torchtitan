@@ -17,7 +17,7 @@ from typing import Any, Literal
 import torch
 
 from torchtitan.config import derive
-from torchtitan.rl.controller.controller import Controller, ValidationConfig
+from torchtitan.rl.controller.controller import Controller
 from torchtitan.rl.generator.types import FinishedRequest
 from torchtitan.rl.generator.vllm.engine import VLLMEngine
 from torchtitan.rl.scheduling.generator_scheduler import GeneratorScheduler
@@ -208,11 +208,7 @@ def rl_grpo_generator_fault_tolerance() -> FailureInjectionController.Config:
         ),
     )
     config.generator_scheduler = GeneratorScheduler.Config(min_healthy_generators=1)
-    # Long enough after the kill for Monarch's report, when one comes, to land while the run trains. The entry passes
-    # either way, and the real-Monarch owner unit test pins the absorb.
-    config.async_loop.num_training_steps = 50
-    # Skip validation and save only after the last step, so the steps keep that pace.
-    config.async_loop.validation = ValidationConfig(steps=0)
-    assert config.trainer.checkpointer is not None
-    config.trainer.checkpointer.interval = config.async_loop.num_training_steps
+    # Both failures fire by policy version 2's load, and the run trains to step 10 with the base recipe's validations.
+    # A real-Monarch unit test, not this entry, checks that the generator's owner absorbs Monarch's report of the kill.
+    config.async_loop.num_training_steps = 10
     return config

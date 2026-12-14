@@ -144,8 +144,8 @@ class EngineLoop:
         reset_kv_cache_on_model_state_dict_load: ``Generator.Config``'s field.
         fetch_model_state_dict: Fills the given model state dict tensors in place with the new
             weights and returns the keys it filled.
-        stall_timeout_s: How long rank 0's busy loop may go with no decision or finished step, and how long a
-            model state dict load may run, or None for no stall check.
+        stall_timeout_s: How long rank 0's busy loop may go with no decision or finished step once its first step
+            returns, and how long a model state dict load may run, or None for no stall check.
     """
 
     def __init__(
@@ -310,8 +310,8 @@ class EngineLoop:
         """Non-stop loop running on all ranks to produce new tokens.
 
         Rank 0 decides a `LoopDecision` and broadcasts it; ALL ranks apply it in
-        lockstep until `LoopAction.CLOSE`. On crash or cancellation, fail every outstanding reply so callers don't
-        hang. On exit, release the dispatcher and the engine.
+        lockstep until `LoopAction.CLOSE`. On crash, fail every outstanding reply so callers don't hang. On exit,
+        release the dispatcher and the engine.
 
         `_decide_next_action` is consulted once every `max_engine_steps_between_decisions` steps (a burst),
         so new requests buffer and prefill together instead of on every step.
@@ -333,6 +333,8 @@ class EngineLoop:
         # The last all-rank step check. A burst ending after a step stays awake
         # until the next check confirms that requests and cleanup have drained.
         has_unfinished_requests = False
+        # Rank 0's step deadline arms once a first step returns, since that step can compile or autotune past it.
+        stepped = False
         try:
             # One-time dispatcher setup before the loop starts. It waits on every rank when DP>1, so
             # it gets the stall deadline too, which the first idle decision clears.
@@ -431,7 +433,10 @@ class EngineLoop:
                         has_unfinished_requests = self._engine.has_unfinished_requests()
                         if not has_unfinished_requests:
                             break
+                        if not stepped:
+                            self._rank0_stall_deadline_s = None
                         finished_requests = self._engine.step()
+                        stepped = True
                         self._rank0_stall_deadline_s = _deadline_s(
                             self._rank0_stall_timeout_s
                         )
@@ -440,7 +445,7 @@ class EngineLoop:
                         )
                         await asyncio.sleep(0)  # let pending generate() calls enqueue
 
-        except BaseException as exc:
+        except Exception as exc:
             logger.exception("engine loop crashed; failing all outstanding replies")
             if self._rank == 0:
                 # Pickling drops `__cause__`, so the message names the crash for the caller.
@@ -448,12 +453,8 @@ class EngineLoop:
                     f"generator's engine loop crashed: {exc!r}"
                 )
                 self._request_dispatcher.fail_outstanding_generations(error)
-                # Loads get the crash itself, but a cancellation set on a reply would look like its caller's own.
-                _fail_loads(
-                    pending_load_messages, exc if isinstance(exc, Exception) else error
-                )
-                # Shielded, so a second cancellation cannot skip failing the queued calls.
-                await asyncio.shield(self._rank0_close_and_fail_queue(error))
+                _fail_loads(pending_load_messages, exc)
+                await self._rank0_close_and_fail_queue(error)
             raise
         finally:
             await self._release_resources()
