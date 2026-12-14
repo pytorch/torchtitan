@@ -18,7 +18,8 @@ _REPO = Path(__file__).resolve().parents[3]
 
 
 @pytest.mark.parametrize(
-    "config", ["rl_grpo_generator_failures_cpu", "rl_generator_chaos_config"]
+    "config",
+    ["rl_grpo_generator_failures_cpu", "rl_grpo_random_generator_failures_cpu"],
 )
 def test_training_goes_on_through_each_injected_generator_failure(
     config: str, tmp_path: Path
