@@ -58,10 +58,9 @@ class KimiK2Model(DeepSeekV3Model):
     def _register_optimizer_hooks(
         cls, optimizers, model_parts, parallelism_context
     ) -> None:
-        from torchtitan.models.common.moe import register_moe_load_balancing_hook
         from torchtitan.models.kimi_k2_7.qk_clip import register_qk_clip_hook
 
-        register_moe_load_balancing_hook(optimizers, model_parts, parallelism_context)
+        super()._register_optimizer_hooks(optimizers, model_parts, parallelism_context)
         register_qk_clip_hook(optimizers, model_parts, parallelism_context)
 
     @dataclass(kw_only=True, slots=True)

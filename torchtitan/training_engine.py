@@ -453,10 +453,6 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             model, seq_len=self.model_config.max_context_length
         )
         config = self.config
-        from torchtitan.models.common.aux_loss import AuxLoss
-
-        AuxLoss._group_counts.clear()
-        AuxLoss.group_acc.clear()
         if self.parallelism_context.pp_enabled:
             (
                 self.pp_schedule,

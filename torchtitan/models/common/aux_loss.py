@@ -86,9 +86,10 @@ class AuxLoss(Module):
     ``torch_remat``-based checkpointing never re-runs the accumulation.
     """
 
-    # Metric groups are populated during model build, before PP splitting, so
-    # every pipeline stage participates with its own (zero) accumulators and
-    # every rank holds the same count.  That count is also the divisor in
+    # Metric groups are populated when optimizer hooks register on the
+    # post-split ``model_parts`` (and summed across PP stages via
+    # ``all_gather_object``), so every rank holds the same global count even
+    # when a stage hosts no local instances.  That count is also the divisor in
     # ``collect_aux_loss_metrics``: the per-rank sums are summed over the
     # reduce mesh and the pipeline stages, then divided by it, giving the mean
     # over all layers of the model.
@@ -251,8 +252,6 @@ def _zero_aux_losses(model_parts) -> None:
 
     Optimizer step pre-hook; mirrors ``register_moe_load_balancing_hook``.
     """
-    if not AuxLoss._group_counts:
-        AuxLoss._group_counts.update(_count_aux_losses(model_parts))
     AuxLoss.group_acc.clear()
     for part in model_parts:
         for module in part.modules():
@@ -331,6 +330,7 @@ def register_aux_loss_zero_hook(
     else:
         AuxLoss._group_counts.update(local_counts)
 
-    optimizers.register_step_pre_hook(
-        lambda *args, **kwargs: _zero_aux_losses(model_parts)
-    )
+    if AuxLoss._group_counts:
+        optimizers.register_step_pre_hook(
+            lambda *args, **kwargs: _zero_aux_losses(model_parts)
+        )

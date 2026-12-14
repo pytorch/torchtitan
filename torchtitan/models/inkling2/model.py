@@ -278,4 +278,5 @@ class Inkling2(Decoder):
     def _register_optimizer_hooks(
         cls, optimizers, model_parts, parallelism_context
     ) -> None:
+        super()._register_optimizer_hooks(optimizers, model_parts, parallelism_context)
         register_moe_load_balancing_hook(optimizers, model_parts, parallelism_context)
