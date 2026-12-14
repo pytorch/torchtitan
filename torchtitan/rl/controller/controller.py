@@ -117,10 +117,6 @@ from torchtitan.config.format import format_config
 from torchtitan.models.common.multimodal import MultimodalModel
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.actors.system import ActorSystem, TrainerHandle
-from torchtitan.rl.controller.generator_fault_tolerance import (
-    GENERATOR_POLL_INTERVAL_S,
-    GeneratorFaultTolerance,
-)
 from torchtitan.rl.controller.metrics import (
     compute_perf_ratio_metrics,
     compute_policy_age_metrics,
@@ -140,6 +136,7 @@ from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
 from torchtitan.rl.rollout.rollouter import Rollouter
 from torchtitan.rl.rollout.types import Completion, GenerateFn, Prompt, ReleaseSessionFn
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
+from torchtitan.rl.scheduling.generator_scheduler import GeneratorScheduler
 from torchtitan.rl.trainer.losses import PolicyGradientLoss, ScoreCentering
 from torchtitan.rl.trainer.trainer import Trainer
 from torchtitan.rl.trainer.training_batch_builder import (
@@ -152,8 +149,8 @@ from torchtitan.tools.utils import flash_attention_accepts_num_splits
 
 logger = logging.getLogger(__name__)
 
-# With fault tolerance, a busy engine loop with no decision or step, or a pinned weight load, this long fails its
-# generator: a step forwards a capped number of tokens over a capped context, and a pinned load reads no network.
+# With fault tolerance, rank 0's busy engine loop fails its generator after this long with no decision, finished step
+# or finished load. A step is capped in tokens and context, and a load copies one GPU's weights from pinned host memory.
 _GENERATOR_STALL_TIMEOUT_S = 60.0
 
 
@@ -406,9 +403,11 @@ class Controller(Configurable):
         )
         """Generator routing strategy configuration."""
 
-        generator_fault_tolerance: GeneratorFaultTolerance.Config | None = None
-        """Keeps training on the other generators when one fails, down to `min_healthy_generators`.
-        None disables it, so the first generator failure ends the run."""
+        generator_scheduler: GeneratorScheduler.Config = field(
+            default_factory=GeneratorScheduler.Config
+        )
+        """Polls the router's record of failed generators and ends the run at the first failure, or with
+        `min_healthy_generators` set keeps training on the other generators down to that minimum."""
 
         actor_system: ActorSystem.Config = field(
             default_factory=_default_actor_system_config
@@ -472,22 +471,32 @@ class Controller(Configurable):
                 raise ValueError(
                     f"num_generators must be at least 1, got {self.num_generators}"
                 )
-            fault_tolerance = self.generator_fault_tolerance
-            if (
-                fault_tolerance is not None
-                and fault_tolerance.min_healthy_generators >= self.num_generators
-            ):
-                raise ValueError(
-                    "generator_fault_tolerance.min_healthy_generators "
-                    f"({fault_tolerance.min_healthy_generators}) must be below num_generators "
-                    f"({self.num_generators}). Set generator_fault_tolerance=None to require "
-                    "every generator."
-                )
-            if fault_tolerance is not None and self.model_state_dict_transport is None:
-                raise ValueError(
-                    "generator_fault_tolerance requires model_state_dict_transport, whose weight reads "
-                    "have a deadline."
-                )
+            scheduler_config = self.generator_scheduler
+            if scheduler_config.min_healthy_generators is not None:
+                if scheduler_config.min_healthy_generators < 1:
+                    raise ValueError(
+                        "generator_scheduler.min_healthy_generators must be at least 1, "
+                        f"got {scheduler_config.min_healthy_generators}"
+                    )
+                if scheduler_config.min_healthy_generators >= self.num_generators:
+                    raise ValueError(
+                        "generator_scheduler.min_healthy_generators "
+                        f"({scheduler_config.min_healthy_generators}) must be below num_generators "
+                        f"({self.num_generators}). Leave generator_scheduler.min_healthy_generators "
+                        "unset to require every generator."
+                    )
+                if self.model_state_dict_transport is None:
+                    raise ValueError(
+                        "generator_scheduler.min_healthy_generators requires "
+                        "model_state_dict_transport, whose weight reads have a deadline."
+                    )
+                # The transport check below would send this run to TorchStore, which fault tolerance rejects.
+                if self.generator.model_state_dict_load_mode != "cpu_prefetch":
+                    raise ValueError(
+                        "generator_scheduler.min_healthy_generators requires "
+                        'generator.model_state_dict_load_mode="cpu_prefetch", since rank '
+                        "0's 60s load stall check assumes a load reads no network."
+                    )
             # The loss scores rollouts under softmax(logits / temperature), which is NaN at
             # 0, and a greedy group repeats one rollout, so all its advantages are 0.
             training_temperature = self.generator.sampling.temperature
@@ -821,9 +830,8 @@ class Controller(Configurable):
             routing_session_id: str | None = None,
             sampling_config: RequestSampling,
         ) -> Completion | None:
-            # TODO: abort the generator's call once generators can abort a request. A custom rollout worker can cancel
-            #   a turn, which then releases while its generator still runs the call. A caller that dies never
-            #   releases, which is moot while a dead rollout worker fails the run.
+            # TODO: abort the call once generators can abort a request, since a cancelled turn releases while its
+            #   generator still runs the call. A caller that dies never releases, moot while its death fails the run.
             try:
                 generator = await generator_router.reserve.call_one(
                     request_id, routing_session_id=routing_session_id
@@ -932,9 +940,9 @@ class Controller(Configurable):
                 mooncake_master_address=mooncake_master_address,
                 # The stall check fails a generator, which only fault tolerance survives.
                 stall_timeout_s=(
-                    _GENERATOR_STALL_TIMEOUT_S
-                    if config.generator_fault_tolerance is not None
-                    else None
+                    None
+                    if config.generator_scheduler.min_healthy_generators is None
+                    else _GENERATOR_STALL_TIMEOUT_S
                 ),
             )
             self.training_batch_builder = await actor_system.spawn_training_batch_builder(
@@ -1150,14 +1158,15 @@ class Controller(Configurable):
         Producers (_data_input_loop, _rollout_loop[N], _training_batch_builder_loop) loop forever,
         and so does the generator loop, which raises when a generator failure has to end the run.
         _trainer_loop is the only finite loop -- it runs num_training_steps, then returns, which
-        drives shutdown.
+        drives shutdown. The generator loop runs until the validation after training ends, and a
+        check after _trainer_loop returns and another after that validation see a failure in their
+        last second.
 
         Shutdown (healthy):  _trainer_loop finishes N steps -> run() finally ->
           group_buffer.close()  (wakes _data_input_loop / _rollout_loop / _training_batch_builder_loop blocked on the buffer)
           -> task.cancel()      (wakes anything blocked on training_batch_queue.put/get; close does NOT wake these)
           -> gather(..., return_exceptions=True)
-          -> _maybe_validate_after_training()  (logs ended validations; runs the one after training)
-          -> a generator check, as after _trainer_loop, then the generator loop is cancelled
+          -> _maybe_validate_after_training() raced against the generator loop, one more check, then the generator loop is cancelled
         Shutdown (crash):    any loop raises -> appears in `done` -> run() re-raises -> same finally.
         """
         # Setup objects (modules, configs, dataset, actor handles) live until exit. Freeze them
@@ -1237,18 +1246,14 @@ class Controller(Configurable):
             name="trainer",
         )
 
-        self._generator_fault_tolerance = (
-            self.config.generator_fault_tolerance.build(
-                generator_router=self.generator_router,
-                actor_system=self.actor_system,
-            )
-            if self.config.generator_fault_tolerance is not None
-            else None
+        generator_scheduler = self.config.generator_scheduler.build(
+            generator_router=self.generator_router,
+            actor_system=self.actor_system,
         )
         # Raises when a generator failure has to end the run, until the validation after training ends. run() waits on
         # it with the training tasks and through that validation, and re-raises its error.
         generator_task = asyncio.create_task(
-            self._generator_loop(), name="generator_loop"
+            generator_scheduler.run(), name="generator_loop"
         )
 
         # run everything until trainer finishes its number of steps
@@ -1280,7 +1285,7 @@ class Controller(Configurable):
                 if trainer_task in done:
                     await trainer_task
                     # The poll may not have seen a failure since its last scan, such as one in the last pull.
-                    await self._check_generators()
+                    await generator_scheduler.check()
             finally:
                 # Graceful first: buffer.close() (awaited) wakes loops blocked on the buffer so they return.
                 # Then cancel covers anything blocked on the queue (which close does not wake); gather awaits all.
@@ -1319,7 +1324,7 @@ class Controller(Configurable):
                 await generator_task
             await validation
             # The poll may not have seen a failure since its last scan in that validation.
-            await self._check_generators()
+            await generator_scheduler.check()
         finally:
             tasks = (
                 [generator_task] if validation is None else [generator_task, validation]
@@ -1327,29 +1332,6 @@ class Controller(Configurable):
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-
-    async def _generator_loop(self) -> None:
-        """Run `_check_generators` with 1s between scans of the router's record, and close fault tolerance when
-        the loop ends."""
-        try:
-            while True:
-                await self._check_generators()
-                await asyncio.sleep(GENERATOR_POLL_INTERVAL_S)
-        finally:
-            if self._generator_fault_tolerance is not None:
-                await self._generator_fault_tolerance.close()
-
-    async def _check_generators(self) -> None:
-        """Hand a scan of the router's record to fault tolerance when it is on, else raise if the scan lists a
-        generator failure, chained from the lowest-numbered one."""
-        health = await self.generator_router.generator_health.call_one()
-        failures = {g.index: g.failure for g in health if g.failure is not None}
-        if self._generator_fault_tolerance is not None:
-            self._generator_fault_tolerance.handle_scan(health)
-        elif failures:
-            raise RuntimeError(f"Generators {sorted(failures)} failed") from failures[
-                min(failures)
-            ]
 
     def _should_validate(self, step: int) -> bool:
         """Whether a validation comes due at `step`: step 0 if `validate_at_step_0`, else each multiple
