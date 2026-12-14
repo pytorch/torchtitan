@@ -21,6 +21,7 @@ from torchtitan.distributed.activation_remat import (
     FullActivationRematConfig,
 )
 from torchtitan.models.base.module import Module, ModuleDict
+from torchtitan.models.common.rope import YaRNScalingConfig
 from torchtitan.models.qwen3_8_flash_next import attention as qsa, build_model_config
 from torchtitan.models.qwen3_8_flash_next.attention import (
     QSAIndexerLoss,
@@ -29,6 +30,11 @@ from torchtitan.models.qwen3_8_flash_next.attention import (
 from torchtitan.models.qwen3_8_flash_next.model import Qwen38FlashNextBlock
 from torchtitan.models.qwen3_8_flash_next.state_dict_adapter import (
     Qwen38FlashNextStateDictAdapter,
+)
+from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+from transformers.models.qwen3_5.modeling_qwen3_5 import (
+    apply_rotary_pos_emb,
+    Qwen3_5TextRotaryEmbedding,
 )
 
 
@@ -584,3 +590,51 @@ def test_qsa_teacher_sums_tp_head_shards_and_scales_indexer_gradient():
     (gradient,) = torch.autograd.grad(captured[0], scores)
     (expected_gradient,) = torch.autograd.grad(expected_raw_sum / 2, oracle_scores)
     torch.testing.assert_close(gradient, expected_gradient, atol=0, rtol=0)
+
+
+def test_qsa_indexer_rotate_matches_hf_yarn(config):
+    """QSAIndexer._rotate matches HF partial-RoPE YaRN scaling on rotated dims."""
+    torch.manual_seed(0)
+    qsa_config = next(
+        layer.attention
+        for layer in config.layers
+        if isinstance(layer.attention, qsa.QSAAttention.Config)
+    )
+    yarn_scaling = YaRNScalingConfig(factor=4.0, original_seq_len=32768)
+    yarn_rope = replace(qsa_config.indexer.rope, scaling=yarn_scaling)
+    indexer = replace(qsa_config.indexer, rope=yarn_rope).build().float()
+
+    num_tokens = 16
+    x_THK = torch.randn(num_tokens, indexer.num_heads, indexer.head_dim)
+    positions_T = torch.arange(num_tokens, dtype=torch.long)
+
+    hf_config = Qwen3_5TextConfig(
+        hidden_size=config.dim,
+        num_attention_heads=indexer.num_heads,
+        num_key_value_heads=1,
+        head_dim=indexer.head_dim,
+        partial_rotary_factor=indexer.rotary_dim / indexer.head_dim,
+        rope_parameters={
+            "rope_type": "yarn",
+            "rope_theta": yarn_rope.theta,
+            "factor": yarn_scaling.factor,
+            "beta_fast": yarn_scaling.beta_fast,
+            "beta_slow": yarn_scaling.beta_slow,
+            "original_max_position_embeddings": yarn_scaling.original_seq_len,
+            "truncate": yarn_scaling.truncate,
+            "partial_rotary_factor": indexer.rotary_dim / indexer.head_dim,
+            "mrope_section": yarn_rope.mrope_section,
+        },
+    )
+    hf_rope = Qwen3_5TextRotaryEmbedding(hf_config)
+    cos, sin = hf_rope(x_THK.unsqueeze(0), positions_T.unsqueeze(0))
+    hf_rotated_1HTK, _ = apply_rotary_pos_emb(
+        x_THK.transpose(0, 1).unsqueeze(0),
+        x_THK.transpose(0, 1).unsqueeze(0),
+        cos,
+        sin,
+    )
+    hf_rotated_THK = hf_rotated_1HTK.squeeze(0).transpose(0, 1)
+
+    titan_rotated_THK = indexer._rotate(x_THK, positions_T)
+    torch.testing.assert_close(titan_rotated_THK, hf_rotated_THK, atol=1e-5, rtol=1e-5)

@@ -63,8 +63,8 @@ class Llama3ScalingConfig:
         )
         return torch.where(medium_F, scaled_F, inv_freq_F)
 
-    def attention_factor(self, *, mscale: float = 1.0) -> float:
-        """Llama 3 scaling does not change the attention score magnitude."""
+    def cache_scale(self) -> float:
+        """Llama 3 scaling keeps a unit-norm RoPE cache."""
         return 1.0
 
 
@@ -77,6 +77,14 @@ class YaRNScalingConfig:
     beta_slow: float = 1.0
     original_seq_len: int = 4096
     truncate: bool = True
+    attention_factor: float | None = None
+    """Magnitude baked into the RoPE cache; ``None`` uses ``0.1 * ln(factor) + 1.0``, ``1.0`` keeps pure rotation."""
+
+    def __post_init__(self) -> None:
+        if self.attention_factor is not None and self.attention_factor <= 0.0:
+            raise ValueError(
+                f"YaRN attention_factor must be positive, got {self.attention_factor}."
+            )
 
     def inv_freq(self, dim: int, theta: float) -> torch.Tensor:
         """YaRN inverse frequencies; ``factor <= 1`` keeps the default ones."""
@@ -92,11 +100,21 @@ class YaRNScalingConfig:
             self.truncate,
         )
 
-    def attention_factor(self, *, mscale: float = 1.0) -> float:
-        """Per-Q/K magnitude factor applied by attention, not RoPE."""
+    def cache_scale(self) -> float:
+        """Return the magnitude baked into the RoPE cache.
+
+        Cases:
+            attention_factor=1.0              -> 1.0 (pure rotation)
+            attention_factor=None, factor<=1  -> 1.0
+            attention_factor=None, factor=4   -> 0.1 * ln(4) + 1.0 = 1.1386
+        """
+        if self.attention_factor is not None:
+            return self.attention_factor
+
         if self.factor <= 1.0:
             return 1.0
-        return 0.1 * mscale * math.log(self.factor) + 1.0
+
+        return 0.1 * math.log(self.factor) + 1.0
 
 
 RoPEScalingConfig = Llama3ScalingConfig | YaRNScalingConfig
@@ -134,9 +152,8 @@ def _yarn_inv_freq(
     convention: ``low <- beta_fast`` (extrapolation boundary), ``high <-
     beta_slow`` (interpolation boundary). ``truncate`` floors/ceils the cutoffs
     (DeepSeek style); ``truncate=False`` keeps fractional cutoffs (gpt-oss
-    style). The range is always clamped to ``[0, dim - 1]``. The YaRN
-    attention "mscale" is intentionally NOT applied here -- the rope stays a
-    pure rotation and the model folds mscale into its softmax scale.
+    style). The range is always clamped to ``[0, dim - 1]``. YaRN's magnitude
+    factor is applied when precomputing the RoPE cache (``cache_scale``).
     """
     inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2)[: (dim // 2)].float() / dim))
 
@@ -186,11 +203,11 @@ class RoPE(Module):
                 return _default_inv_freq(self.dim, self.theta)
             return self.scaling.inv_freq(self.dim, self.theta)
 
-        def attention_factor(self, *, mscale: float = 1.0) -> float:
-            """Return the magnitude factor used to scale attention scores."""
+        def cache_scale(self) -> float:
+            """Return the magnitude multiplier baked into the RoPE cache."""
             if self.scaling is None:
                 return 1.0
-            return self.scaling.attention_factor(mscale=mscale)
+            return self.scaling.cache_scale()
 
     def __init__(self, config: Config):
         super().__init__()
@@ -254,6 +271,12 @@ class RoPE(Module):
         inverse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Apply rotary embeddings to query and optional key tensors."""
+        if inverse and self.config.cache_scale() != 1.0:
+            raise ValueError(
+                "Inverse RoPE requires a unit-norm cache (attention_factor=1.0), "
+                f"got cache_scale={self.config.cache_scale()}."
+            )
+
         reshaped_cache = self._reshape_cache(query, positions)
         return self.apply_rotary_emb(query, key, reshaped_cache, inverse=inverse)
 
@@ -312,7 +335,8 @@ class ComplexRoPE(RoPE):
         inv_freq_F = cfg.inv_freq()
         positions_P = torch.arange(cfg.max_context_length, device=inv_freq_F.device)
         angles_PF = torch.outer(positions_P, inv_freq_F).float()
-        return torch.polar(torch.ones_like(angles_PF), angles_PF)  # complex64
+        magnitude_PF = torch.full_like(angles_PF, cfg.cache_scale())
+        return torch.polar(magnitude_PF, angles_PF)  # complex64
 
     def _reshape_cache(
         self,
@@ -534,7 +558,13 @@ class CosSinRoPE(RoPE):
         )
         angles_PF = torch.outer(positions_P, inv_freq_F).float()
         angles_PD = torch.cat([angles_PF, angles_PF], dim=-1)
-        return torch.cat([angles_PD.cos(), angles_PD.sin()], dim=-1)
+        cache_P2D = torch.cat([angles_PD.cos(), angles_PD.sin()], dim=-1)
+
+        scale = cfg.cache_scale()
+        if scale != 1.0:
+            cache_P2D = cache_P2D * scale
+
+        return cache_P2D
 
     def _reshape_cache(
         self,

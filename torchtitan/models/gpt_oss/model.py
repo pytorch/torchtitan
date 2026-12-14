@@ -32,7 +32,7 @@ from torchtitan.models.common.decoder import Decoder, TransformerBlock
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.norm import residual_sum_and_norm
-from torchtitan.models.common.rope import RoPE
+from torchtitan.models.common.rope import RoPE, YaRNScalingConfig
 
 from .state_dict_adapter import GptOssStateDictAdapter
 
@@ -66,12 +66,29 @@ class GptOssAttention(Attention):
         """Per-layer causal sliding-window size"""
         rope: RoPE.Config
 
+        def __post_init__(self) -> None:
+            Attention.Config.__post_init__(self)
+
+            if self.rope.cache_scale() != 1.0:
+                raise ValueError(
+                    "GptOssAttention folds YaRN mscale into softmax_scale; "
+                    "set YaRNScalingConfig(attention_factor=1.0) on rope, "
+                    f"got cache_scale={self.rope.cache_scale()}."
+                )
+
         @property
         def softmax_scale(self) -> float:
             scale = 1.0 / math.sqrt(self.head_dim)
-            # RoPE is a pure rotation; apply YaRN's Q/K magnitude here.
-            mscale = self.rope.attention_factor()
-            scale *= mscale * mscale
+
+            # Fold YaRN's mscale^2 into softmax_scale (rope stays unit-norm via
+            # attention_factor=1.0).
+            if (
+                isinstance(self.rope.scaling, YaRNScalingConfig)
+                and self.rope.scaling.factor > 1.0
+            ):
+                mscale = 0.1 * math.log(self.rope.scaling.factor) + 1.0
+                scale *= mscale * mscale
+
             return scale
 
         def flops(self, positions: torch.Tensor) -> int:
