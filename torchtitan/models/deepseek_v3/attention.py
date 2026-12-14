@@ -6,7 +6,6 @@
 
 """DeepSeek V3 multi-head latent attention."""
 
-import math
 from dataclasses import dataclass
 
 import spmd_types as spmd
@@ -60,11 +59,8 @@ class DeepSeekMLAAttention(Attention):
             scale = qk_head_dim**-0.5
 
             # DeepSeek MLA folds YaRN's mscale^2 across all nope + rope dims together.
-            if (
-                isinstance(self.rope.scaling, YaRNScalingConfig)
-                and self.rope.scaling.factor > 1.0
-            ):
-                mscale = 0.1 * self.mscale * math.log(self.rope.scaling.factor) + 1.0
+            if isinstance(self.rope.scaling, YaRNScalingConfig):
+                mscale = self.rope.scaling.mscale(coefficient=self.mscale)
                 return scale * mscale * mscale
 
             return scale

@@ -82,11 +82,8 @@ class GptOssAttention(Attention):
 
             # Fold YaRN's mscale^2 into softmax_scale (rope stays unit-norm via
             # attention_factor=1.0).
-            if (
-                isinstance(self.rope.scaling, YaRNScalingConfig)
-                and self.rope.scaling.factor > 1.0
-            ):
-                mscale = 0.1 * math.log(self.rope.scaling.factor) + 1.0
+            if isinstance(self.rope.scaling, YaRNScalingConfig):
+                mscale = self.rope.scaling.mscale()
                 scale *= mscale * mscale
 
             return scale

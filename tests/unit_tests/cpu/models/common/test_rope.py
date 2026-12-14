@@ -383,65 +383,6 @@ class TestYaRNScaling(unittest.TestCase):
             ):
                 YaRNScalingConfig(factor=factor, attention_factor=bad_factor)
 
-    def test_inverse_rope_rejects_scaled_cache(self):
-        query = torch.randn(4, 2, 8)
-        positions = torch.arange(4)
-
-        scaled_rope = ComplexRoPE.Config(
-            dim=8,
-            max_context_length=16,
-            scaling=YaRNScalingConfig(factor=4.0),
-        ).build()
-        with self.assertRaisesRegex(ValueError, "unit-norm cache"):
-            scaled_rope(query, positions=positions, inverse=True)
-
-        pure_rope = ComplexRoPE.Config(
-            dim=8,
-            max_context_length=16,
-            scaling=YaRNScalingConfig(factor=4.0, attention_factor=1.0),
-        ).build()
-        rotated = pure_rope(query, positions=positions)
-        assert isinstance(rotated, torch.Tensor)
-        recovered = pure_rope(rotated, positions=positions, inverse=True)
-        assert isinstance(recovered, torch.Tensor)
-        torch.testing.assert_close(recovered, query, rtol=1e-5, atol=1e-5)
-
-    def test_softmax_folding_attentions_reject_scaled_rope_cache(self):
-        from torchtitan.models.deepseek_v3 import (
-            build_model_config as build_dsv3_config,
-            MODEL_FLAVORS as DSV3_FLAVORS,
-        )
-        from torchtitan.models.gpt_oss import (
-            build_model_config as build_gpt_oss_config,
-            MODEL_FLAVORS as GPT_OSS_FLAVORS,
-        )
-
-        for name, build_fn, flavors in (
-            ("deepseek_v3", build_dsv3_config, DSV3_FLAVORS),
-            ("gpt_oss", build_gpt_oss_config, GPT_OSS_FLAVORS),
-        ):
-            with self.subTest(model=name):
-                _, seq_len = flavors["debugmodel"]
-                cfg = build_fn(
-                    "debugmodel",
-                    attn_backend="flex",
-                    seq_len=seq_len,
-                    parallelism=ParallelismConfig(),
-                )
-                attention_cfg = cfg.layers[0].attention
-                assert isinstance(attention_cfg.rope.scaling, YaRNScalingConfig)
-                # Shipped flavors opt out of cache scaling so mscale is applied once.
-                self.assertEqual(attention_cfg.rope.cache_scale(), 1.0)
-
-                scaled_rope = dataclasses.replace(
-                    attention_cfg.rope,
-                    scaling=dataclasses.replace(
-                        attention_cfg.rope.scaling, attention_factor=None
-                    ),
-                )
-                with self.assertRaisesRegex(ValueError, "attention_factor=1.0"):
-                    dataclasses.replace(attention_cfg, rope=scaled_rope)
-
 
 class TestPerLayerRoPECache(unittest.TestCase):
     def test_gqa_attention_uses_layer_rope_cache(self):

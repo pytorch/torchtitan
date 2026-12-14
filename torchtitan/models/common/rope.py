@@ -78,7 +78,11 @@ class YaRNScalingConfig:
     original_seq_len: int = 4096
     truncate: bool = True
     attention_factor: float | None = None
-    """Magnitude baked into the RoPE cache; ``None`` uses ``0.1 * ln(factor) + 1.0``, ``1.0`` keeps pure rotation."""
+    """Magnitude baked into the RoPE cache; ``None`` uses ``mscale()``.
+
+    ``1.0`` keeps a unit-norm rotation, required by attentions that fold
+    ``mscale^2`` into ``softmax_scale`` or apply inverse RoPE.
+    """
 
     def __post_init__(self) -> None:
         if self.attention_factor is not None and self.attention_factor <= 0.0:
@@ -100,6 +104,12 @@ class YaRNScalingConfig:
             self.truncate,
         )
 
+    def mscale(self, *, coefficient: float = 1.0) -> float:
+        """YaRN magnitude ``0.1 * coefficient * ln(factor) + 1``; ``1.0`` when ``factor <= 1``."""
+        if self.factor <= 1.0:
+            return 1.0
+        return 0.1 * coefficient * math.log(self.factor) + 1.0
+
     def cache_scale(self) -> float:
         """Return the magnitude baked into the RoPE cache.
 
@@ -110,11 +120,7 @@ class YaRNScalingConfig:
         """
         if self.attention_factor is not None:
             return self.attention_factor
-
-        if self.factor <= 1.0:
-            return 1.0
-
-        return 0.1 * math.log(self.factor) + 1.0
+        return self.mscale()
 
 
 RoPEScalingConfig = Llama3ScalingConfig | YaRNScalingConfig
@@ -271,12 +277,6 @@ class RoPE(Module):
         inverse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Apply rotary embeddings to query and optional key tensors."""
-        if inverse and self.config.cache_scale() != 1.0:
-            raise ValueError(
-                "Inverse RoPE requires a unit-norm cache (attention_factor=1.0), "
-                f"got cache_scale={self.config.cache_scale()}."
-            )
-
         reshaped_cache = self._reshape_cache(query, positions)
         return self.apply_rotary_emb(query, key, reshaped_cache, inverse=inverse)
 

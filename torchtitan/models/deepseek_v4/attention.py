@@ -334,6 +334,17 @@ class DeepSeekV4Attention(Attention):
         compressor_128: Compressor.Config | None = None
         indexer: Indexer.Config | None = None
 
+        def __post_init__(self) -> None:
+            Attention.Config.__post_init__(self)
+
+            # forward un-rotates output with rope(..., inverse=True), which needs unit norm.
+            if self.rope.cache_scale() != 1.0:
+                raise ValueError(
+                    "DeepSeekV4Attention applies inverse RoPE; set "
+                    "YaRNScalingConfig(attention_factor=1.0) on rope, "
+                    f"got cache_scale={self.rope.cache_scale()}."
+                )
+
         def flops(self, positions: torch.Tensor) -> int:
             from torchtitan.models.common.flops import quadratic_attention_flops
 
