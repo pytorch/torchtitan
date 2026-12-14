@@ -18,7 +18,8 @@ This directory contains tests for the torchtitan project, including unit tests a
   `multi_gpu` pytest marker and each runs under its own `torchrun` launch
 - `rl/integration_tests/`: RL end-to-end runs on CPU that inject generator
   failures, with a fake generation engine and trainer, run every 12h. One run
-  draws random failures from `TORCHTITAN_RL_CHAOS_SEED`, 0 by default.
+  draws random failures from `TORCHTITAN_RL_GENERATOR_FAILURE_SEED`, 0 by
+  default.
 - `integration_tests/`: End-to-end tests, one module per suite. Each module
   holds the suite's run configurations next to the test definitions that name
   them, so adding a test edits one file.
