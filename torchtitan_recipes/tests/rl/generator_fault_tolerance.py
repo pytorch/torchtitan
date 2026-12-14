@@ -18,9 +18,9 @@ import torch
 
 from torchtitan.config import derive
 from torchtitan.rl.controller.controller import Controller, ValidationConfig
-from torchtitan.rl.controller.generator_fault_tolerance import GeneratorFaultTolerance
 from torchtitan.rl.generator.types import FinishedRequest
 from torchtitan.rl.generator.vllm.engine import VLLMEngine
+from torchtitan.rl.scheduling.generator_scheduler import GeneratorScheduler
 
 from torchtitan_recipes.tests.rl.alphabet_sort import rl_grpo_fsdp2_gen_tp2_no_compile
 
@@ -154,7 +154,7 @@ class _FailureInjectingVLLMEngine(VLLMEngine):
 
 class FailureInjectionController(Controller):
     """Fails the run, once training ends, if it stopped before its last step, a scheduled failure never fired, or
-    the restart of a generator it took down, with restarts left, never had its engine finish a request."""
+    the restart of a generator it took down never had its engine finish a request."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(Controller.Config):
@@ -182,15 +182,9 @@ class FailureInjectionController(Controller):
             for index, failure in enumerate(failures)
             if not os.path.exists(os.path.join(markers_dir, f"failure_{index}.fired"))
         ]
-        fault_tolerance = self.config.generator_fault_tolerance
-        max_restarts = (
-            0 if fault_tolerance is None else fault_tolerance.max_restarts_per_generator
-        )
         for failure in failures:
             restart = f"{failure.generator_name}_r1"
-            if max_restarts > 0 and not os.path.exists(
-                os.path.join(markers_dir, f"{restart}.served")
-            ):
+            if not os.path.exists(os.path.join(markers_dir, f"{restart}.served")):
                 missing.append(f"{restart} never finished a request")
         if missing:
             raise AssertionError(
@@ -198,13 +192,13 @@ class FailureInjectionController(Controller):
             )
         logger.info(
             f"All {len(failures)} scheduled generator failures fired, and each generator they took "
-            "down finished a request again while it had restarts left"
+            "down finished a request again"
         )
 
 
 def rl_grpo_generator_fault_tolerance() -> FailureInjectionController.Config:
-    """Three TP=2 generators, one of them required, that lose a TP peer's engine loop and a TP peer's
-    process, the failures only GPUs show, and restart each in place."""
+    """Exercises a vLLM TP peer crash and a process kill on GPUs across three TP=2 generators, one required, restarting
+    each in place. The CPU test covers real Monarch and controller behavior with a fake engine and trainer."""
     config = derive(
         rl_grpo_fsdp2_gen_tp2_no_compile(), FailureInjectionController.Config
     )
@@ -231,7 +225,7 @@ def rl_grpo_generator_fault_tolerance() -> FailureInjectionController.Config:
             ),
         ),
     )
-    config.generator_fault_tolerance = GeneratorFaultTolerance.Config(
+    config.generator_scheduler = GeneratorScheduler.Config(
         min_healthy_generators=1, max_restarts_per_generator=1
     )
     # On 8 A100s both restarts' engines finished a request before step 100, so 150 steps

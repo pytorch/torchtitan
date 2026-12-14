@@ -490,8 +490,9 @@ class ModelStateDictTransport(Configurable):
     async def read(self) -> None:
         """Fill the prefetch buffers from the trainer's staging buffers.
 
-        A timeout leaves the transfers in flight: the prefetch buffers are
-        undefined and the job must restart.
+        A timeout can leave transfers in flight. Treat the destination buffers
+        as undefined. The caller decides whether to discard this reader or
+        restart the job.
         """
         assert self._reads is not None, "connect_generator must be called first"
         if not self._reads:

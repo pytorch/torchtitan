@@ -98,6 +98,7 @@ The package is organized by responsibility and dependency boundary:
   `Completion`). Renderers are shared with SFT and live in core
   `torchtitan/components/renderer.py`.
 - `routing/` contains request routing across and within generators.
+- `scheduling/` contains `GeneratorScheduler`, which acts on the generator failures the router records.
 - `transport/` contains data movement between actors: `ModelStateDictTransport`
   (`model_state_dict.py`), which moves the trainer's model state dict to the
   generators, and `RDMAMicrobatch` (`rdma_microbatch.py`), which the
@@ -288,22 +289,20 @@ For background, see [train/inference mismatch in asynchronous RL](https://yichua
 
 ## Generator fault tolerance
 
-By default the first generator failure ends the run. With `generator_fault_tolerance` set, a generator that fails any call from the router leaves routing, `GeneratorFaultTolerance` stops it off the training path, and the run fails once fewer than `min_healthy_generators` generators are healthy, meaning in routing and holding the trainer's weights. It requires `model_state_dict_transport`, whose reads give up at a deadline, and a minimum below `num_generators`:
+By default the first generator failure ends the run. With `generator_scheduler.min_healthy_generators` set below `num_generators`, the run keeps training while at least that many generators are healthy, meaning taking turns:
 
 ```python
-from torchtitan.rl.controller.generator_fault_tolerance import GeneratorFaultTolerance
+from torchtitan.rl.scheduling.generator_scheduler import GeneratorScheduler
 
 config.num_generators = 3
-config.generator_fault_tolerance = GeneratorFaultTolerance.Config(min_healthy_generators=2)
+config.generator_scheduler = GeneratorScheduler.Config(min_healthy_generators=2)
 ```
 
-- A failed pull, load or other router call, or a crashed engine loop, takes that generator out while the others keep training, down to `min_healthy_generators`.
-- An engine loop that is busy but makes no progress for 60s, or a weight load from pinned CPU memory that runs past 60s, takes its generator out of routing like a crash. This stall check runs only with fault tolerance on.
+- A crashed engine loop, one busy for 60s without progress (checked only with fault tolerance on), a generator process that dies or freezes, or a failed pull, load, or other router call takes that generator out of routing, and `GeneratorScheduler` stops it off the training path.
 - A turn whose generator is gone gets one more attempt with the same inputs, as a new sample, if another generator is healthy. A request's own error fails its turn without taking the generator out.
-- A generator process that dies leaves routing like a crash, and its owner actor absorbs Monarch's report of the death.
-- A stop that fails or runs past 60s leaves the generator out for the rest of the run, and ends the run if a reservation on it is still recorded 30s after the stop failed.
-- With `max_restarts_per_generator` above 0, a stopped generator restarts on its own GPUs and takes turns again once its first pull succeeds. That pull is the one the other generators run too, so the trainer's next push and new groups wait for it. Each rank's prefetch has the transport's read deadline, and the load decision's broadcast and the active pinned load each have 60s. Work queued ahead of the load can add delay.
-- A restart attempt whose spawn and transport connect run past the larger of 60s and three times what that generator took from spawn to connect at setup fails and spends one restart.
+- With `generator_scheduler.max_restarts_per_generator` above 0, a stopped generator restarts on its own GPUs and takes turns again once its first pull succeeds, a pull the trainer's next push and new groups wait for.
+- The run ends once fewer than `min_healthy_generators` generators are healthy or, while it trains or validates, when a generator's stop fails or times out and a reservation on it is still recorded 30s later.
+- Fault tolerance requires `model_state_dict_transport` and `cpu_prefetch` loads.
 
 ## Observability
 

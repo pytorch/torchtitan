@@ -29,8 +29,7 @@ logger = logging.getLogger(__name__)
 # this the close gives up and leaves that generator to the actor system's stop.
 _CLOSE_TIMEOUT_S = 60.0
 
-# Starting only schedules the engine loop on its thread, so a start still pending after this means
-# the actor's event loop is blocked.
+# Starting only schedules the engine loop. The router stops waiting if any rank has not replied after 60s.
 _START_TIMEOUT_S = 60.0
 
 
@@ -49,7 +48,7 @@ class GeneratorHealth:
 
     @property
     def healthy(self) -> bool:
-        """In routing and holding the trainer's weights, so it takes turns."""
+        """Has no recorded failure and, if it is a restart, has finished its first pull, so it takes turns."""
         return self.failure is None and not self.joining
 
 
@@ -109,7 +108,7 @@ def _mark_failed(h: _GeneratorHandle, *, what: str, error: BaseException) -> Non
 
 
 async def _call(h: _GeneratorHandle, *, action: str, call: Awaitable[object]) -> bool:
-    """Await ``call`` on generator ``h``, record its error as ``h``'s failure and return whether it succeeded.
+    """Await ``call`` on generator ``h``, record its error as ``h``'s failure, and return whether it succeeded.
     Stop waiting once ``h``'s failure is recorded, since a call to a failed generator can wait forever."""
     pending = asyncio.ensure_future(call)
     failed = asyncio.ensure_future(h.failed.wait())
@@ -186,7 +185,8 @@ class InterGeneratorRouter(Configurable):
        the singleton.
 
     Failures:
-        A generator's first failure, from a call to it or a turn's ``mark_failed``, takes it out of routing.
+        The first failure of a generator, from any call to it or from a turn's ``mark_failed``, takes
+        it out of routing, and ``GeneratorScheduler`` polls ``generator_health`` for that failure.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -275,7 +275,7 @@ class InterGeneratorRouter(Configurable):
 
     def release_reservation(self, request_id: str) -> None:
         """Free the load unit ``reserve`` placed for ``request_id``, if any, so a repeat call changes nothing.
-        Routing bookkeeping only; unlike ``release_session``, it doesn't call a generator."""
+        Only updates the router's reservation record."""
         if (h := self._reservations.pop(request_id, None)) is not None:
             h.reserved_load -= 1
 
@@ -297,10 +297,9 @@ class InterGeneratorRouter(Configurable):
     async def join_generator(
         self, generator: GeneratorIncarnation, *, handle: ServiceHandle
     ) -> None:
-        """Put ``handle``, the restart ``generator``, in its failed predecessor's slot once its engine loop starts or
-        fails to, unless close began or another generator holds that slot."""
-        predecessor = self._generators[generator.index]
-        if self._closing or predecessor.failure is None:
+        """Put ``handle``, the restart ``generator``, in its slot once its engine loop starts or fails to, unless close
+        began. The caller joins each restart once, into the slot of its stopped predecessor."""
+        if self._closing:
             return
         h = _GeneratorHandle(
             generator=generator,
@@ -310,7 +309,7 @@ class InterGeneratorRouter(Configurable):
         )
         # Before the swap, so no fan-out reaches it first. A failed start is recorded as h's failure.
         started = await _start_engine_loop(h)
-        if self._closing or self._generators[generator.index] is not predecessor:
+        if self._closing:
             # Nothing in the router runs for h yet, and the actor system stops h's processes.
             return
         self._generators[generator.index] = h
@@ -365,9 +364,8 @@ class InterGeneratorRouter(Configurable):
         # TODO(perf): stagger the per-generator fetches when num_generators is large so they don't
         #   all read the trainer's CPU-staged weights at once -- bounds trainer host RAM. Matters for
         #   big models / many generators, not at small scale.
-        # No timeout here: reads through `model_state_dict_transport` have a deadline once issued, and a recorded
-        # failure ends its generator's wait. A failed generator may still read or load into its own buffers during
-        # the next push.
+        # No timeout: transport reads have a deadline and a recorded failure ends that generator's wait. The load waits
+        # on the engine loop as on main, and the loop's stall check bounds it with fault tolerance on.
         await self._fanout(pull)
 
     async def start_engine_loop(self) -> None:

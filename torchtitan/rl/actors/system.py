@@ -69,8 +69,8 @@ class ActorSystem(Configurable, abc.ABC):
     ``Controller.Config.actor_system`` (or takes one its launcher built) and
     drives it: ``provision`` once, then a ``spawn_*`` call per service, and
     ``stop`` on close. The rollouter spawns and stops its worker pool through it.
-    With fault tolerance on, ``GeneratorFaultTolerance`` also stops and restarts
-    failed generators mid-run.
+    With fault tolerance on, ``GeneratorScheduler`` also stops failed generators
+    mid-run and restarts them while restarts are left.
 
     The name follows Akka/Pekko, where an actor system is the container that
     creates actors, places them and stops them
@@ -172,14 +172,14 @@ class ActorSystem(Configurable, abc.ABC):
         ``GenerateFn`` carries it by reference."""
 
     @abc.abstractmethod
-    async def stop_generator(self, generator: GeneratorIncarnation) -> bool:
-        """Stop ``generator``'s processes and return True, or False at once if a restart replaced them. A repeat call
-        shares the first stop's outcome, and a stop so slow that its host is likely gone raises ``TimeoutError``."""
+    async def stop_generator(self, index: int) -> None:
+        """Stop generator ``index``'s processes, given one stop or restart per generator at a time. A repeat stop shares
+        the first one's outcome. A stop raises ``TimeoutError`` after about 3x the slowest stop measured on 8 GPUs."""
 
     @abc.abstractmethod
     async def restart_generator(self, generator: GeneratorIncarnation) -> ServiceHandle:
-        """Spawn ``generator``, a restart of a stopped generator, on its hosts with setup's generator config and
-        model state dict sources, raising ``TimeoutError`` once it runs well past what setup took."""
+        """Spawn the restart ``generator`` on its hosts with setup's config and model state dict sources, once its
+        predecessor's stop returned. A raise, ``TimeoutError`` included, can leave procs for the caller to stop."""
 
     @abc.abstractmethod
     async def stop(self) -> None:

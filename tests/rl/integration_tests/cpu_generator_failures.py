@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""The real RL controller, router and Monarch processes on CPU, with a fake engine and trainer, for
+"""The real RL controller, router, and Monarch processes on CPU, with a fake engine and trainer, for
 injecting generator failures without GPUs."""
 
 import os
@@ -21,7 +21,6 @@ from torchtitan.rl.actors.monarch.actor import Actor
 from torchtitan.rl.actors.monarch.system import MonarchActorSystem
 from torchtitan.rl.actors.system import TrainerHandle
 from torchtitan.rl.controller.controller import ValidationConfig
-from torchtitan.rl.controller.generator_fault_tolerance import GeneratorFaultTolerance
 from torchtitan.rl.examples.alphabet_sort import AlphabetSortDataset
 from torchtitan.rl.generator.engine import GenerationEngine
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
@@ -30,6 +29,7 @@ from torchtitan.rl.generator.types import (
     FinishedRequest,
     RequestMetricsInputs,
 )
+from torchtitan.rl.scheduling.generator_scheduler import GeneratorScheduler
 from torchtitan.rl.trainer.trainer import OptimizerStepOutput, Trainer
 from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
@@ -237,7 +237,7 @@ def cpu_run_env(output_dir: str) -> dict[str, str]:
 
 
 def rl_grpo_generator_failures_cpu() -> FailureInjectionController.Config:
-    """Five TP=2 CPU generators, one of them required, that lose a process, a pull, an engine loop and a
+    """Five TP=2 CPU generators, one of them required, that lose a process, a pull, an engine loop, and a
     frozen process while training goes on with the fifth, and restart each in place."""
     config = derive(
         rl_grpo_fsdp2_gen_tp2_no_compile(), FailureInjectionController.Config
@@ -280,14 +280,14 @@ def rl_grpo_generator_failures_cpu() -> FailureInjectionController.Config:
             ),
         )
     )
-    config.generator_fault_tolerance = GeneratorFaultTolerance.Config(
+    config.generator_scheduler = GeneratorScheduler.Config(
         min_healthy_generators=1, max_restarts_per_generator=1
     )
     config.rollouter.training_dataloader.dataset = AlphabetSortDataset.Config(
         seed=42, hf_dataset=os.path.join(_ASSETS, "alphabet_sort_test")
     )
     config.async_loop.validation = ValidationConfig(steps=0)
-    # The fake trainer reads microbatches from the RPC message, not through RDMA buffers.
+    # The fake trainer never reads microbatches, so the builder needs no RDMA owner.
     config.async_loop.training_batch_builder.rdma_min_tensor_bytes = None
     # Long enough for the owners to absorb Monarch's reports of the dead and frozen processes and for each restart to
     # finish a request while the run trains: in our runs both happened at least 20s before the last step.

@@ -56,8 +56,7 @@ from torchtitan.rl.transport.model_state_dict import (
 
 logger = logging.getLogger(__name__)
 
-# About 3x the slowest stop on 8 GPUs, 21s for a frozen process that Monarch kills after two 10s
-# waits, so a stop past this means the generator's host is likely gone.
+# About 3x the slowest stop measured on 8 GPUs, 21s for a frozen process that Monarch kills after two 10s waits.
 _STOP_TIMEOUT_S = 60.0
 
 # A restart repeats its generator's spawn and connect, so it gets 3x setup's time from starting the generator spawns to
@@ -185,10 +184,7 @@ class MonarchActorSystem(ActorSystem):
             await asyncio.gather(
                 *(
                     owner.spawn_generator.call_one(
-                        actor_name,
-                        incarnation=0,
-                        config=generator_config,
-                        **generator_kwargs,
+                        actor_name, config=generator_config, **generator_kwargs
                     )
                     for actor_name, owner in zip(actor_names, self._generator_owners)
                 )
@@ -294,11 +290,9 @@ class MonarchActorSystem(ActorSystem):
     # The function itself, not a wrapper, so a shipped `GenerateFn` pickles a reference to errors.py.
     is_generator_unavailable = staticmethod(is_generator_unavailable)
 
-    async def stop_generator(self, generator: GeneratorIncarnation) -> bool:
+    async def stop_generator(self, index: int) -> None:
         async with asyncio.timeout(_STOP_TIMEOUT_S):
-            return await self._generator_owners[generator.index].stop_procs.call_one(
-                generator.incarnation
-            )
+            await self._generator_owners[index].stop_procs.call_one()
 
     async def restart_generator(self, generator: GeneratorIncarnation) -> ServiceHandle:
         assert (
@@ -313,7 +307,6 @@ class MonarchActorSystem(ActorSystem):
         async with asyncio.timeout(timeout_s):
             handle = await owner.spawn_generator.call_one(
                 f"{base_name}_r{generator.incarnation}",
-                incarnation=generator.incarnation,
                 config=self._generator_config,
                 **self._generator_kwargs,
             )
@@ -335,12 +328,10 @@ class MonarchActorSystem(ActorSystem):
             )
             if mesh is not None
         }
-        # None: whatever each owner runs, a restart it is still spawning included.
+        # A generator stop the scheduler gave up on can still be in flight, and the owner's repeat stop waits on it.
         stops |= {
-            f"generator {index}": asyncio.wait_for(
-                owner.stop_procs.call_one(None), _STOP_TIMEOUT_S
-            )
-            for index, owner in enumerate(self._generator_owners)
+            f"generator {index}": self.stop_generator(index)
+            for index in range(len(self._generator_owners))
         }
         self._router_mesh, self._training_batch_builder_mesh = None, None
         self._trainer_mesh = None
