@@ -448,3 +448,61 @@ class TestLoadModelStateDictTwoRanks(DTensorTestBase):
                 for p in group.fsdp_params
             )
         )
+
+
+def test_route_tp_all_reduce_routes_ar_and_tp_all_gather() -> None:
+    """route_tp_all_reduce routes P->R/I all-reduces and TP S(0)->R/I all-gathers in
+    inference while passing non-TP groups and grad-enabled calls to original redistribute."""
+    import spmd_types as spmd
+
+    calls: list[str] = []
+    tp_group = object()
+    other_group = object()
+
+    def fake_ar(x: torch.Tensor) -> torch.Tensor:
+        calls.append("ar")
+        return x + 1
+
+    def fake_ag(x: torch.Tensor) -> torch.Tensor:
+        calls.append("ag")
+        return torch.cat([x, x], dim=0)
+
+    def fake_orig_redist(x, group, *, src, dst, **kwargs):
+        calls.append(f"orig:{src}:{dst}:{group is tp_group}")
+        return x
+
+    orig_redist = spmd.redistribute
+    orig_c10d_ar = torch.ops._c10d_functional.all_reduce
+    try:
+        spmd.redistribute = fake_orig_redist
+        generator_model._tp_all_reduce = None
+        generator_model._tp_all_gather = None
+        generator_model.route_tp_all_reduce(fake_ar, all_gather=fake_ag)
+        x = torch.ones(2, 4)
+        with mock.patch.object(
+            generator_model, "spmd_mesh_group", return_value=tp_group
+        ):
+            with torch.inference_mode():
+                assert torch.equal(
+                    spmd.redistribute(x, tp_group, src=spmd.P, dst=spmd.I), x + 1
+                )
+                out = spmd.redistribute(x, tp_group, src=spmd.S(0), dst=spmd.I)
+                assert out.shape == (4, 4)
+                # Non-TP group falls through to original redistribute.
+                spmd.redistribute(x, other_group, src=spmd.S(0), dst=spmd.I)
+            # Grad-enabled training falls through.
+            with torch.enable_grad():
+                spmd.redistribute(x, tp_group, src=spmd.P, dst=spmd.I)
+                spmd.redistribute(x, tp_group, src=spmd.S(0), dst=spmd.I)
+        assert calls == [
+            "ar",
+            "ag",
+            f"orig:{spmd.S(0)}:{spmd.I}:False",
+            f"orig:{spmd.P}:{spmd.I}:True",
+            f"orig:{spmd.S(0)}:{spmd.I}:True",
+        ]
+    finally:
+        spmd.redistribute = orig_redist
+        torch.ops._c10d_functional.all_reduce = orig_c10d_ar
+        generator_model._tp_all_reduce = None
+        generator_model._tp_all_gather = None
