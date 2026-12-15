@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -110,16 +110,12 @@ async def _wait_engine_loop(h: _GeneratorHandle) -> None:
 
 
 async def _start_engine_loop(h: _GeneratorHandle) -> None:
-    """Start ``h``'s engine loop on every rank and, if it starts, watch it until close or its failure."""
-    if await _call(
-        h,
-        action="start its engine loop",
-        call=asyncio.wait_for(h.actor.start_engine_loop.call(), _START_TIMEOUT_S),
-    ):
-        # Whatever ends the wait before close, a bug included, is recorded as h's failure.
-        h.watch = asyncio.create_task(
-            _call(h, action="run its engine loop", call=_wait_engine_loop(h))
-        )
+    """Start ``h``'s engine loop on every rank and watch it until close or its failure."""
+    await asyncio.wait_for(h.actor.start_engine_loop.call(), _START_TIMEOUT_S)
+    # Whatever ends the wait before close, a bug included, is recorded as h's failure.
+    h.watch = asyncio.create_task(
+        _call(h, action="run its engine loop", call=_wait_engine_loop(h))
+    )
 
 
 class InterGeneratorRouter(Configurable):
@@ -252,38 +248,31 @@ class InterGeneratorRouter(Configurable):
         ]
 
     async def _fanout(
-        self, call: Callable[[_GeneratorHandle], Coroutine[Any, Any, object]]
+        self, action: str, call: Callable[[_GeneratorHandle], Awaitable[object]]
     ) -> None:
-        """Run ``call`` at once on every generator with no recorded failure. Only a bug raises, which cancels
-        the other calls."""
+        """Run ``call`` at once on every generator with no recorded failure and record each one's error as its
+        failure (``_call``). Only a bug in building a call raises, which cancels the other calls."""
         async with asyncio.TaskGroup() as calls:
             for h in self._generators:
                 if h.failure is None:
-                    calls.create_task(call(h))
+                    calls.create_task(_call(h, action=action, call=call(h)))
 
     async def pull_model_state_dict(self, policy_version: int) -> None:
         """Pull the given policy version's state dict into every generator with no recorded failure. A
         generator whose pull fails is logged and leaves routing while the others finish."""
-        action = f"load policy version {policy_version}"
 
         async def pull(h: _GeneratorHandle) -> None:
             # Transfer over RDMA while the generator remains available. A no-op
             # with model_state_dict_load_mode="gpu_fetch", where the load does it.
-            prefetched = await _call(
-                h, action=action, call=h.actor.prefetch_model_state_dict.call()
-            )
+            await h.actor.prefetch_model_state_dict.call()
             # A failure recorded meanwhile skips the load.
-            if not prefetched or h.failure is not None:
+            if h.failure is not None:
                 return
             drain = not self._config.hot_swap
             h.draining = drain
             try:
-                await _call(
-                    h,
-                    action=action,
-                    call=h.rank0_actor.load_model_state_dict.call_one(
-                        policy_version, drain=drain
-                    ),
+                await h.rank0_actor.load_model_state_dict.call_one(
+                    policy_version, drain=drain
                 )
             finally:
                 h.draining = False
@@ -296,19 +285,17 @@ class InterGeneratorRouter(Configurable):
         #   big models / many generators, not at small scale.
         # No timeout: transport reads have a deadline, a recorded failure ends that generator's wait, and the load waits
         # on the engine loop. A failed generator may still read into its own buffers during the next push.
-        await self._fanout(pull)
+        await self._fanout(f"load policy version {policy_version}", pull)
 
     async def start_engine_loop(self) -> None:
         """Start the engine loop on every rank of every generator, and watch each one that starts."""
-        await self._fanout(_start_engine_loop)
+        await self._fanout("start its engine loop", _start_engine_loop)
 
     async def sync_log_step(self, step: int) -> None:
         """Set the step counter in this process and in every generator rank."""
         sl.set_step(step)
         await self._fanout(
-            lambda h: _call(
-                h, action="sync its log step", call=h.actor.sync_log_step.call(step)
-            )
+            "sync its log step", lambda h: h.actor.sync_log_step.call(step)
         )
 
     async def release_session(self, routing_session_id: str) -> None:
@@ -335,9 +322,7 @@ class InterGeneratorRouter(Configurable):
         #     (`Generator.release_groups`);
         #   - free the held KV under non-sticky routing (see `release_session`).
         await self._fanout(
-            lambda h: _call(
-                h, action="release groups", call=h.actor.release_groups.call(group_ids)
-            )
+            "release groups", lambda h: h.actor.release_groups.call(group_ids)
         )
 
     async def close_generators(self) -> None:
@@ -348,9 +333,5 @@ class InterGeneratorRouter(Configurable):
             watch.cancel()
         await asyncio.gather(*watches, return_exceptions=True)
         await self._fanout(
-            lambda h: _call(
-                h,
-                action="close",
-                call=asyncio.wait_for(h.actor.close.call(), _CLOSE_TIMEOUT_S),
-            )
+            "close", lambda h: asyncio.wait_for(h.actor.close.call(), _CLOSE_TIMEOUT_S)
         )
