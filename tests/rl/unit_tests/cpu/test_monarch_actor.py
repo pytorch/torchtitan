@@ -136,9 +136,10 @@ class _StandInProcs:
         return _StandInMesh()
 
 
-async def _gated_torch_elastic_setup(procs: _StandInProcs) -> None:
+async def _gated_torch_elastic_setup(procs: _StandInProcs) -> str:
     procs.setting_up.set()
     await procs.may_finish_setup.wait()
+    return "rank-0-host"
 
 
 class _StandInOwner(GeneratorOwnerActor):
@@ -169,6 +170,26 @@ class _StandInOwner(GeneratorOwnerActor):
     @concurrent_endpoint
     async def finish_setup(self) -> None:
         self._spawned_procs[-1].may_finish_setup.set()
+
+
+def test_a_spawn_returns_rank_0s_hostname_from_torch_elastic_setup(monkeypatch) -> None:
+    """The spawn returns the generator's handles with the hostname torch elastic setup found for rank 0."""
+    monkeypatch.setattr(
+        monarch_generator, "setup_torch_elastic_env", _gated_torch_elastic_setup
+    )
+
+    async def run() -> None:
+        owner = this_proc().spawn("spawning_owner", _StandInOwner)
+        try:
+            await asyncio.wait_for(owner.finish_setup.call_one(), timeout=5)
+            _, rank0_host = await asyncio.wait_for(
+                owner.spawn_generator.call_one("generator_0", config=None), timeout=5
+            )
+            assert rank0_host == "rank-0-host"
+        finally:
+            await asyncio.wait_for(owner.stop(), timeout=10)
+
+    asyncio.run(run())
 
 
 def test_a_stop_while_the_spawn_sets_up_torch_elastic_fails_that_spawn(
@@ -293,6 +314,30 @@ def _record_pid() -> None:
 async def _wait_until(condition) -> None:
     while not condition():
         await asyncio.sleep(0.1)
+
+
+@pytest.mark.parametrize(
+    "rank0_host, absorbed",
+    [
+        (
+            "rank-0-host",
+            "Generator failure absorbed by its owner (rank 0 on rank-0-host): proc died",
+        ),
+        (None, "Generator failure absorbed by its owner: proc died"),
+    ],
+    ids=["after_setup", "before_setup"],
+)
+def test_the_owner_names_rank_0s_host_in_each_failure_it_absorbs(
+    rank0_host, absorbed, caplog
+) -> None:
+    """A report comes after the procs it names died, so the owner names the host it kept from torch elastic setup."""
+    owner = object.__new__(GeneratorOwnerActor)
+    owner._rank0_host = rank0_host
+
+    with caplog.at_level(logging.WARNING):
+        assert owner.__supervise__(SimpleNamespace(report=lambda: "proc died"))
+
+    assert caplog.messages == [absorbed]
 
 
 def test_a_generator_owner_absorbs_the_report_of_its_dead_proc(
