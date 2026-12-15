@@ -862,6 +862,8 @@ def test_optim_update_clips_before_parameter_update() -> None:
         pp_enabled=False,
         ep_enabled=False,
         get_optional_mesh=lambda name: None,
+        # One rank, which resolve_fsdp_mesh returns without data-parallel dims.
+        get_activated_mesh=lambda axes: MagicMock(size=MagicMock(return_value=1)),
         storage_sharding=FullyShardConfig(),
     )
     optim.parameters = []
