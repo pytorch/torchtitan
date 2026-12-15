@@ -36,6 +36,7 @@ True
 """
 
 import os
+import pathlib
 import platform
 
 import torch
@@ -99,12 +100,42 @@ def _push_bidir(
     )
 
 
+def detect_host_dram_bytes() -> int:
+    """Measure effective host DRAM budget respecting Linux `/proc/meminfo` and container cgroups."""
+    mem_candidates: list[int] = []
+
+    proc_meminfo = pathlib.Path("/proc/meminfo")
+    if proc_meminfo.is_file():
+        for line in proc_meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("MemTotal:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    mem_candidates.append(int(parts[1]) * 1024)
+                break
+
+    for cgroup_path in (
+        pathlib.Path("/sys/fs/cgroup/memory.max"),
+        pathlib.Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+    ):
+        if cgroup_path.is_file():
+            raw = cgroup_path.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw.isdigit():
+                val = int(raw)
+                # Ignore sentinel "unlimited" values (>= 1 PiB).
+                if 0 < val < (1 << 50):
+                    mem_candidates.append(val)
+
+    if mem_candidates:
+        return min(mem_candidates)
+    return 1024 * (1 << 30)
+
+
 def discover_cluster_topology(
     *,
     world_size: int,
     gpus_per_node: int | None = None,
     gpu_hbm_bytes: int | None = None,
-    host_dram_bytes: int = 1024 * (1 << 30),
+    host_dram_bytes: int | None = None,
     spine_oversubscription: float = 2.0,
 ) -> ClusterTopology:
     """Construct a physical `ClusterTopology` matching the active single- or multi-node cluster."""
@@ -127,6 +158,8 @@ def discover_cluster_topology(
             gpu_hbm_bytes = int(torch.cuda.get_device_properties(0).total_memory)
         else:
             gpu_hbm_bytes = 80 * (1 << 30)
+    if host_dram_bytes is None:
+        host_dram_bytes = detect_host_dram_bytes()
 
     num_nodes = world_size // gpus_per_node
     nodes: list[TopologyNode] = []

@@ -52,6 +52,7 @@ from torchtitan.distributed.execution_plan.plan_cache import (
     StaticPlanCacheKey,
 )
 from torchtitan.distributed.execution_plan.topology_discovery import (
+    detect_host_dram_bytes,
     discover_cluster_topology,
     static_hardware_identity,
 )
@@ -214,9 +215,14 @@ def test_streaming_activation_capture_and_batch_lazy_oracle(tmp_path: Path) -> N
 
 
 def test_cluster_topology_discovery_single_and_multinode() -> None:
+    detected_dram = detect_host_dram_bytes()
+    assert detected_dram >= 256 * (1 << 20)
+
     single = discover_cluster_topology(world_size=8, gpus_per_node=8, gpu_hbm_bytes=141 * (1 << 30))
     assert len(single.domains) == 1
     assert len(single.device_to_node) == 9  # 8 GPUs + 1 HostCpu
+    host_nodes = [n for n in single.nodes if n.kind == "HostCpu"]
+    assert len(host_nodes) == 1 and host_nodes[0].mem_capacity_bytes == detected_dram
 
     multi = discover_cluster_topology(world_size=16, gpus_per_node=8, gpu_hbm_bytes=141 * (1 << 30))
     assert len(multi.domains) == 3  # cluster_spine + node0 + node1

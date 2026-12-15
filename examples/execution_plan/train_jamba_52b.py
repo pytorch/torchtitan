@@ -10,6 +10,8 @@ Run on 8xH200:
     torchrun --standalone --nproc_per_node=8 examples/execution_plan/train_jamba_52b.py
 """
 
+import os
+
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
@@ -22,8 +24,9 @@ from torchtitan.distributed.execution_plan import auto_plan_and_compile
 def main() -> None:
     dist.init_process_group(backend="nccl")
     rank = dist.get_rank()
-    device = torch.device("cuda", rank)
-    torch.cuda.set_device(rank)
+    local_rank = int(os.environ.get("LOCAL_RANK", str(rank % torch.cuda.device_count())))
+    device = torch.device("cuda", local_rank)
+    torch.cuda.set_device(local_rank)
 
     torch.set_default_dtype(torch.bfloat16)
     with torch.device("meta"):

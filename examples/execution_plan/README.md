@@ -22,7 +22,9 @@ selected residency (GPU sharded, pipeline-stage resident, or CPU-offloaded).
 | `train_mixtral_8x7b.py` | `hf_models/modeling_mixtral.py` | 46.70B (32L, 8E, top-2) | Sparse MoE (`grouped_mm`) |
 | `train_jamba_52b.py` | `hf_models/modeling_jamba.py` | 51.57B (32L, 16E) | Hybrid Mamba SSM + Attention + MoE |
 | `train_llama3_70b.py` | `hf_models/modeling_llama.py` | 70.55B (80L) | Extreme 8xH200 Full-Param Dense |
+| `train_qwen3_235b_a22b.py` | `hf_models/modeling_qwen3_moe.py` | 231.74B (94L, 128E, top-8) | Extreme 8xH200 Pure-HBM Full-Param MoE |
 | `train_deepseek_v4_flash_284b.py` | `hf_models/modeling_deepseek_v4.py` | 284.33B (43L, 256E, top-6) | Extreme 8xH200 Full-Param mHC + CSA/HCA + Hash-MoE |
+| `train_deepseek_v3_671b.py` | `hf_models/modeling_deepseek_v3.py` | 671.03B (61L, 256E, top-8) | Extreme 16x/32xH200 Full-Param MLA + Sparse MoE |
 
 ## Running Any Example
 
