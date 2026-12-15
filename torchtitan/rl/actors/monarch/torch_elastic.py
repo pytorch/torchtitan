@@ -15,7 +15,7 @@ from torch.distributed import TCPStore
 from torchtitan.rl.actors.monarch.actor import Actor
 
 
-async def setup_torch_elastic_env(mesh: ProcMesh) -> None:
+async def setup_torch_elastic_env(mesh: ProcMesh) -> str:
     """Set the torch elastic env vars (``RANK``, ``MASTER_PORT``, ...) on every proc of ``mesh``.
 
     Unlike Monarch's ``setup_torch_elastic_env_async(mesh)``, ``MASTER_PORT`` is never released:
@@ -27,11 +27,15 @@ async def setup_torch_elastic_env(mesh: ProcMesh) -> None:
 
     Args:
         mesh: Proc mesh that will call ``init_process_group(init_method="env://")``.
+
+    Returns:
+        Rank 0's hostname, which every proc gets as ``MASTER_ADDR``.
     """
     rank_0_mesh = mesh.flatten("rank").slice(rank=0)
     store_actor = rank_0_mesh.spawn("_rendezvous_store", _RendezvousStoreActor)
     master_addr, master_port = await store_actor.start.call_one()
     await setup_torch_elastic_env_async(mesh, master_addr, master_port)
+    return master_addr
 
 
 class _RendezvousStoreActor(Actor):
