@@ -132,9 +132,10 @@ class _StandInProcs:
         return _StandInMesh()
 
 
-async def _gated_torch_elastic_setup(procs: _StandInProcs) -> None:
+async def _gated_torch_elastic_setup(procs: _StandInProcs) -> str:
     procs.setting_up.set()
     await procs.may_finish_setup.wait()
+    return "rank-0-host"
 
 
 class _StandInOwner(GeneratorOwnerActor):
@@ -165,6 +166,26 @@ class _StandInOwner(GeneratorOwnerActor):
     @concurrent_endpoint
     async def finish_setup(self) -> None:
         self._spawned_procs[-1].may_finish_setup.set()
+
+
+def test_a_spawn_returns_rank_0s_hostname_from_torch_elastic_setup(monkeypatch) -> None:
+    """The spawn returns the generator's handles with the hostname torch elastic setup found for rank 0."""
+    monkeypatch.setattr(
+        monarch_generator, "setup_torch_elastic_env", _gated_torch_elastic_setup
+    )
+
+    async def run() -> None:
+        owner = this_proc().spawn("spawning_owner", _StandInOwner)
+        try:
+            await asyncio.wait_for(owner.finish_setup.call_one(), timeout=5)
+            _, rank0_host = await asyncio.wait_for(
+                owner.spawn_generator.call_one("generator_0", config=None), timeout=5
+            )
+            assert rank0_host == "rank-0-host"
+        finally:
+            await asyncio.wait_for(owner.stop(), timeout=10)
+
+    asyncio.run(run())
 
 
 def test_a_stop_while_the_spawn_sets_up_torch_elastic_fails_that_spawn(

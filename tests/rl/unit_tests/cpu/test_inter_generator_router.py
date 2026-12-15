@@ -465,8 +465,9 @@ def test_pull_logs_a_failure_while_a_slow_generator_still_loads(caplog):
         router = _router(actors)
         await router.start_engine_loop()
         pull = asyncio.create_task(router.pull_model_state_dict(4))
-        await actors[1].load_model_state_dict.started.wait()
+        await asyncio.wait_for(router._generators[0].failed.wait(), timeout=5.0)
 
+        assert not pull.done()
         assert [record.getMessage() for record in caplog.records] == [
             "Generator 0 failed to load policy version 4"
         ]
