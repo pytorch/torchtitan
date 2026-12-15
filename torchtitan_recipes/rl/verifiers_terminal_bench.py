@@ -121,6 +121,14 @@ def _terminal_bench_rollouter_config(
                     # history when 16K tokens of context remain (at half the context up to 32K).
                     # TODO: compare reward and `bit_wise/logprob_diff/mean` with a run with
                     #   `compaction=None`, and set `compaction=None` here if compaction is worse.
+                    # TODO: the bash harness has three gaps Terminus-2 didn't (README "Known issues");
+                    #   drop each note when Verifiers fixes it:
+                    #   - background-job output closes before scoring:
+                    #     https://github.com/PrimeIntellect-ai/verifiers/issues/3507
+                    #   - a command that never exits blocks the agent for an hour:
+                    #     https://github.com/PrimeIntellect-ai/verifiers/issues/3508
+                    #   - `pkill -f api` kills the harness:
+                    #     https://github.com/PrimeIntellect-ai/verifiers/issues/3509
                     harness=BashHarnessConfig(),
                     # TODO: set `Rollouter.Config.worker_close_timeout_s` from a measured Docker
                     #   teardown at worker close (each worker stops its containers on its threads).
