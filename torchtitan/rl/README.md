@@ -282,9 +282,9 @@ environment: expandable segments invalidate the memory oneCCL registers.
 
 ## Rollout workers on more than one node
 
-With a launcher, rollout workers run on the trainer's and the generators' nodes
-([Launchers](./actors/monarch/README.md#launchers)). Each worker runs its envs on its own node, so
-every such node needs what the env uses:
+With a launcher, rollout workers run on the trainer's and the generators' nodes by default
+(`rollouter.colocate_workers_with`; see [Launchers](./actors/monarch/README.md#launchers)). Each
+worker runs its envs on its own node, so every such node needs what the env uses:
 
 | The env uses | Every worker node needs | Examples |
 | --- | --- | --- |

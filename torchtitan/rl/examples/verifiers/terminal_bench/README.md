@@ -98,7 +98,7 @@ and their containers run on the trainer's and the generators' nodes. Each node t
 needs:
 
 1. The Harbor cache (`~/.cache/harbor`) at the same path as on the controller's node, e.g. on a
-   shared filesystem. A worker reads each task's `tests/` and `environment/` there; a missing
+   shared filesystem. A worker reads each task's `tests/` and `environment/` there. A missing
    `tests/` fails that group before any sandbox starts.
 2. A Docker daemon the job's OS user can run, with access to the tasks' image registry.
 

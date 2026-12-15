@@ -49,9 +49,7 @@ class TerminalTask(HarborTask):
     def __init__(
         self, data: HarborData, config: HarborTaskConfig | None = None
     ) -> None:
-        # Grading tars this directory (`HarborTask.stage_tests`). Without this check, a missing
-        # `tests/` raises inside Verifiers' scoring boundary as a `TaskError`, which scores 0.0
-        # after running a full agent episode.
+        # Grading reads this directory after the agent has run (`HarborTask.stage_tests`).
         # TODO: drop this class once Verifiers checks `task_dir` before the agent starts.
         tests_dir = Path(data.task_dir) / "tests"
         if data.verifier_image is None and not tests_dir.is_dir():
@@ -59,6 +57,7 @@ class TerminalTask(HarborTask):
                 f"{tests_dir} is missing on host {socket.gethostname()}. Every node that runs "
                 "rollout workers needs the Harbor cache at the path the controller loaded it from."
             )
+
         super().__init__(data, config)
 
 

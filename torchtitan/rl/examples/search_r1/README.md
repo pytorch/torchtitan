@@ -51,9 +51,10 @@ python <search-r1>/search_r1/search/retrieval_server.py \
   --topk 3 --retriever_name e5 --retriever_model intfloat/e5-base-v2 --faiss_gpu
 ```
 
-On more than one node, rollout workers run on other nodes than `127.0.0.1` and check
-`search_url` at startup. The server binds all interfaces (`0.0.0.0`), so point
-`message_env.search_url` at a reachable address in a derived recipe:
+Override `message_env.topk` in the config if needed. On more than one node, rollout workers run
+on other nodes than the retriever, so `127.0.0.1` misses it. Each worker checks `search_url` at
+startup. The server binds all interfaces (`0.0.0.0`), so point `message_env.search_url` at a
+reachable address in a derived recipe:
 
 ```python
 def my_search_r1() -> Controller.Config:

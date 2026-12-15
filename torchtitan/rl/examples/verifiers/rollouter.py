@@ -191,6 +191,7 @@ class VerifiersRolloutWorker(BaseRolloutWorker):
         # Verifiers' train client runs in this process, so it calls this server on the loopback
         # address.
         await self._generation_server.start()
+
         # TODO: fail here when this node can't start the agents' sandbox runtime (e.g. no Docker
         #   daemon). Today each rollout on this node fails at sandbox start and ends ERROR_INFRA.
         #   Needs a per-runtime host check in Verifiers that `env.serving()` runs.
