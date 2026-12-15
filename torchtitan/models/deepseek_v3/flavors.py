@@ -55,7 +55,7 @@ from torchtitan.models.common.moe.sharding import (
     router_sharding_config,
 )
 from torchtitan.models.common.param_init import depth_scaled_std
-from torchtitan.models.common.rope import DeepSeekYaRNScalingConfig
+from torchtitan.models.common.rope import yarn_get_mscale, YaRNScalingConfig
 
 from .attention import DeepSeekMLAAttention
 from .model import DeepSeekV3Model, DeepSeekV3TransformerBlock
@@ -150,6 +150,7 @@ def make_mla_attention_config(
     qk_nope_head_dim: int,
     qk_rope_head_dim: int,
     v_head_dim: int,
+    attention_factor: float = 1.0,
     attn_backend: str,
     linear_init: dict[str, Callable],
     norm_init: dict[str, Callable],
@@ -250,6 +251,7 @@ def make_mla_attention_config(
             ),
         ),
         inner_attention=inner_attention,
+        attention_factor=attention_factor,
         rope=dataclasses.replace(rope, sharding_config=rope_cache_sharding_config()),
         sharding_config=mla_attention_sharding_config(enable_sp=enable_sp),
     )
@@ -266,6 +268,7 @@ def build_mla_moe_layers(
     qk_nope_head_dim: int,
     qk_rope_head_dim: int,
     v_head_dim: int,
+    attention_factor: float = 1.0,
     dense_hidden_dim: int,
     moe_hidden_dim: int,
     num_experts: int,
@@ -315,6 +318,7 @@ def build_mla_moe_layers(
             qk_nope_head_dim=qk_nope_head_dim,
             qk_rope_head_dim=qk_rope_head_dim,
             v_head_dim=v_head_dim,
+            attention_factor=attention_factor,
             attn_backend=attn_backend,
             linear_init=linear_init,
             norm_init=norm_init,
@@ -484,12 +488,13 @@ def _debugmodel(
         router_score_func=Sigmoid.Config(),
         router_route_norm=True,
         aux_loss_coeff=1e-3,
+        attention_factor=yarn_get_mscale(40.0, 0.70),
         attn_backend=attn_backend,
         rope=ComplexRoPE.Config(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling=DeepSeekYaRNScalingConfig(factor=40.0, mscale_all_dim=0.70),
+            scaling=YaRNScalingConfig(factor=40.0, attention_factor=1.0),
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
@@ -563,12 +568,13 @@ def _16b(
         router_score_func=Sigmoid.Config(),
         router_route_norm=True,
         aux_loss_coeff=1e-3,
+        attention_factor=yarn_get_mscale(40.0, 0.70),
         attn_backend=attn_backend,
         rope=ComplexRoPE.Config(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling=DeepSeekYaRNScalingConfig(factor=40.0, mscale_all_dim=0.70),
+            scaling=YaRNScalingConfig(factor=40.0, attention_factor=1.0),
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
@@ -645,12 +651,13 @@ def _236b(
         router_num_limited_groups=3,
         router_route_scale=16.0,
         aux_loss_coeff=1e-3,
+        attention_factor=yarn_get_mscale(40.0),
         attn_backend=attn_backend,
         rope=ComplexRoPE.Config(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling=DeepSeekYaRNScalingConfig(factor=40.0, mscale_all_dim=1.0),
+            scaling=YaRNScalingConfig(factor=40.0, attention_factor=1.0),
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
@@ -728,12 +735,13 @@ def _671b(
         router_route_scale=2.5,
         router_route_norm=True,
         aux_loss_coeff=1e-3,
+        attention_factor=yarn_get_mscale(40.0),
         attn_backend=attn_backend,
         rope=ComplexRoPE.Config(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling=DeepSeekYaRNScalingConfig(factor=40.0, mscale_all_dim=1.0),
+            scaling=YaRNScalingConfig(factor=40.0, attention_factor=1.0),
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,

@@ -46,12 +46,14 @@ class DeepSeekMLAAttention(Attention):
         v_head_dim: int = 128
         rope: RoPE.Config
         inner_attention: MLAAttention.Config  # pyrefly: ignore[bad-override]
+        attention_factor: float = 1.0
+        """Per-q/k magnitude over all head dims; ``softmax_scale`` scales by its square."""
 
         @property
         def softmax_scale(self) -> float:
             qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
-            # DeepSeek MLA folds YaRN's magnitude across all nope + rope dims together.
-            return qk_head_dim**-0.5 * self.rope.softmax_scale_factor()
+            scale = qk_head_dim**-0.5
+            return scale * self.attention_factor * self.attention_factor
 
         def __post_init__(self) -> None:
             Attention.Config.__post_init__(self)

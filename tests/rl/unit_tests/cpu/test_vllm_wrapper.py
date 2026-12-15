@@ -40,7 +40,7 @@ from vllm.model_executor.layers.attention import MLAAttention as VLLMNativeMLAAt
 @pytest.mark.parametrize(
     "model_name, expected_scale",
     [
-        ("gpt_oss", 0.125),
+        ("gpt_oss", 0.22665755425493697),
         ("qwen3", None),
     ],
 )

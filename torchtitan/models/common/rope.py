@@ -23,17 +23,17 @@ __all__ = [
     "ComplexVisionRoPE",
     "CosSinRoPE",
     "CosSinVisionRoPE",
-    "DeepSeekYaRNScalingConfig",
     "Llama3ScalingConfig",
     "RoPE",
     "RoPEScalingConfig",
     "YaRNScalingConfig",
+    "yarn_get_mscale",
 ]
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class RoPEScalingConfig:
-    """Base for RoPE frequency scalings; frequency-only scalings keep the 1.0 defaults."""
+    """Base for RoPE frequency scalings; frequency-only scalings keep the 1.0 default."""
 
     def inv_freq(self, dim: int, theta: float) -> torch.Tensor:
         """Return FP32 inverse frequencies for ``dim`` and ``theta``."""
@@ -41,10 +41,6 @@ class RoPEScalingConfig:
 
     def attention_scaling(self) -> float:
         """Return the multiplier applied to RoPE cos/sin cache entries."""
-        return 1.0
-
-    def softmax_scale_factor(self) -> float:
-        """Return the squared magnitude multiplier for attention ``softmax_scale``."""
         return 1.0
 
 
@@ -82,7 +78,7 @@ class Llama3ScalingConfig(RoPEScalingConfig):
         return torch.where(medium_F, scaled_F, inv_freq_F)
 
 
-def _yarn_get_mscale(factor: float, mscale: float = 1.0) -> float:
+def yarn_get_mscale(factor: float, mscale: float = 1.0) -> float:
     """YaRN magnitude ``0.1 * mscale * ln(factor) + 1``; ``1.0`` when ``factor <= 1``."""
     if factor <= 1.0:
         return 1.0
@@ -90,14 +86,22 @@ def _yarn_get_mscale(factor: float, mscale: float = 1.0) -> float:
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class _YaRNFrequencyScaling(RoPEScalingConfig):
-    """Shared YaRN ("NTK-by-parts") frequency scaling parameters."""
+class YaRNScalingConfig(RoPEScalingConfig):
+    """YaRN frequency scaling; the RoPE cos/sin cache carries its magnitude."""
 
     factor: float = 1.0
     beta_fast: float = 32.0
     beta_slow: float = 1.0
     original_seq_len: int = 4096
     truncate: bool = True
+    attention_factor: float | None = None
+    """Fixed cos/sin multiplier; ``1.0`` keeps a pure rotation."""
+
+    def __post_init__(self) -> None:
+        if self.attention_factor is not None and self.attention_factor <= 0.0:
+            raise ValueError(
+                f"YaRN attention_factor must be positive, got {self.attention_factor}."
+            )
 
     def inv_freq(self, dim: int, theta: float) -> torch.Tensor:
         """YaRN inverse frequencies; ``factor <= 1`` keeps the default ones."""
@@ -113,67 +117,16 @@ class _YaRNFrequencyScaling(RoPEScalingConfig):
             self.truncate,
         )
 
-
-@dataclass(frozen=True, kw_only=True, slots=True)
-class YaRNScalingConfig(_YaRNFrequencyScaling):
-    """YaRN scaling where the RoPE cos/sin cache carries the magnitude."""
-
-    attention_factor: float | None = None
-    """Fixed cos/sin multiplier; ``1.0`` keeps a pure rotation."""
-
-    def __post_init__(self) -> None:
-        if self.attention_factor is not None and self.attention_factor <= 0.0:
-            raise ValueError(
-                f"YaRN attention_factor must be positive, got {self.attention_factor}."
-            )
-
     def attention_scaling(self) -> float:
         """Return the multiplier applied to RoPE cos/sin entries.
 
         Cases:
-            factor=4                      -> 0.1 * ln(4) + 1 = 1.1386
+            factor=4                       -> 0.1 * ln(4) + 1 = 1.1386
             factor=4, attention_factor=1.0 -> 1.0 (pure rotation)
         """
         if self.attention_factor is not None:
             return self.attention_factor
-        return _yarn_get_mscale(self.factor)
-
-
-@dataclass(frozen=True, kw_only=True, slots=True)
-class DeepSeekYaRNScalingConfig(_YaRNFrequencyScaling):
-    """DeepSeek YaRN scaling (``deepseek_yarn``): folds magnitude into ``softmax_scale``.
-
-    Requires an attention that reads ``RoPE.Config.softmax_scale_factor()``; with
-    one, scores scale by head dimension:
-        rotated dims:    ``_yarn_get_mscale(factor, mscale)**2``
-        unrotated dims:  ``_yarn_get_mscale(factor, mscale_all_dim)**2``
-    """
-
-    mscale_all_dim: float
-    """Magnitude coefficient for all head dims, applied squared to ``softmax_scale``."""
-    mscale: float | None = None
-    """Magnitude coefficient for rotated dims; ``None`` means equal to ``mscale_all_dim``."""
-
-    def __post_init__(self) -> None:
-        if self.mscale_all_dim <= 0.0:
-            raise ValueError(
-                f"YaRN mscale_all_dim must be positive, got {self.mscale_all_dim}."
-            )
-        if self.mscale is not None and self.mscale <= 0.0:
-            raise ValueError(f"YaRN mscale must be positive, got {self.mscale}.")
-
-    def attention_scaling(self) -> float:
-        """Return the residual cos/sin multiplier; ``1.0`` when ``mscale`` is omitted or equal."""
-        if self.mscale is None:
-            return 1.0
-        return _yarn_get_mscale(self.factor, self.mscale) / _yarn_get_mscale(
-            self.factor, self.mscale_all_dim
-        )
-
-    def softmax_scale_factor(self) -> float:
-        """Return ``_yarn_get_mscale(factor, mscale_all_dim)**2`` for ``softmax_scale``."""
-        magnitude = _yarn_get_mscale(self.factor, self.mscale_all_dim)
-        return magnitude * magnitude
+        return yarn_get_mscale(self.factor)
 
 
 @spmd.no_typecheck()
@@ -264,12 +217,6 @@ class RoPE(Module):
             if self.scaling is None:
                 return 1.0
             return self.scaling.attention_scaling()
-
-        def softmax_scale_factor(self) -> float:
-            """Return the squared magnitude multiplier for attention ``softmax_scale``."""
-            if self.scaling is None:
-                return 1.0
-            return self.scaling.softmax_scale_factor()
 
     def __init__(self, config: Config):
         super().__init__()
