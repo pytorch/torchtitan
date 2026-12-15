@@ -65,13 +65,21 @@ class GptOssAttention(Attention):
         sliding_window_size: int | None = None
         """Per-layer causal sliding-window size"""
         rope: RoPE.Config
-        attention_factor: float = 1.0
-        """Per-q/k magnitude; ``softmax_scale`` scales by its square."""
+        yarn_factor: float = 1.0
+        """``factor`` of the YaRN scaling on ``rope``; ``1.0`` without YaRN."""
 
         @property
         def softmax_scale(self) -> float:
             scale = 1.0 / math.sqrt(self.head_dim)
-            return scale * self.attention_factor * self.attention_factor
+            attention_factor = 0.1 * math.log(self.yarn_factor) + 1.0
+            return scale * attention_factor * attention_factor
+
+        def __post_init__(self) -> None:
+            Attention.Config.__post_init__(self)
+            if self.yarn_factor < 1.0:
+                raise ValueError(
+                    f"GptOssAttention yarn_factor must be >= 1, got {self.yarn_factor}."
+                )
 
         def flops(self, positions: torch.Tensor) -> int:
             from torchtitan.models.common.flops import quadratic_attention_flops

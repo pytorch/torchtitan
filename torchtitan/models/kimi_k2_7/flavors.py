@@ -34,11 +34,7 @@ from torchtitan.models.common.decoder_sharding import (
 )
 from torchtitan.models.common.nn_modules import LayerNorm
 from torchtitan.models.common.param_init import depth_scaled_std
-from torchtitan.models.common.rope import (
-    ComplexVisionRoPE,
-    yarn_get_mscale,
-    YaRNScalingConfig,
-)
+from torchtitan.models.common.rope import ComplexVisionRoPE, YaRNScalingConfig
 from torchtitan.models.common.vision_encoder import (
     VisionAttention,
     VisionMLP,
@@ -308,7 +304,7 @@ def _debugmodel(
     num_experts = 8
     n_dense_layers = 1
     enable_sp = parallelism.enable_sequence_parallel
-    yarn = YaRNScalingConfig(factor=40.0, attention_factor=1.0)
+    yarn = YaRNScalingConfig(factor=40.0, attention_factor_override=1.0)
 
     layers = _build_kimi_layers(
         n_layers=n_layers,
@@ -320,13 +316,14 @@ def _debugmodel(
         qk_nope_head_dim=128,
         qk_rope_head_dim=rope_dim,
         v_head_dim=128,
+        mscale=0.70,
+        yarn_factor=yarn.factor,
         dense_hidden_dim=dense_hidden_dim,
         moe_hidden_dim=moe_hidden_dim,
         num_experts=num_experts,
         num_shared_experts=num_shared_experts,
         router_top_k=3,
         router_score_func=Softmax.Config(),
-        attention_factor=yarn_get_mscale(yarn.factor, 0.70),
         attn_backend=attn_backend,
         rope=ComplexRoPE.Config(
             dim=rope_dim,
@@ -400,6 +397,8 @@ def _moonlight_16b_a3b_config(
         qk_nope_head_dim=128,
         qk_rope_head_dim=64,
         v_head_dim=128,
+        mscale=1.0,
+        yarn_factor=1.0,
         dense_hidden_dim=11264,
         moe_hidden_dim=1408,
         num_experts=64,
@@ -408,7 +407,6 @@ def _moonlight_16b_a3b_config(
         router_score_func=Sigmoid.Config(),
         router_route_scale=2.446,
         router_route_norm=True,
-        attention_factor=1.0,
         attn_backend=attn_backend,
         rope=ComplexRoPE.Config(
             dim=64,
@@ -520,7 +518,7 @@ def _kimi_k2_5(
     num_experts = 384
     n_dense_layers = 1
     enable_sp = parallelism.enable_sequence_parallel
-    yarn = YaRNScalingConfig(factor=64.0, attention_factor=1.0)
+    yarn = YaRNScalingConfig(factor=64.0, attention_factor_override=1.0)
 
     layers = _build_kimi_layers(
         n_layers=n_layers,
@@ -532,6 +530,8 @@ def _kimi_k2_5(
         qk_nope_head_dim=128,
         qk_rope_head_dim=rope_dim,
         v_head_dim=128,
+        mscale=1.0,
+        yarn_factor=yarn.factor,
         dense_hidden_dim=dense_hidden_dim,
         moe_hidden_dim=moe_hidden_dim,
         num_experts=num_experts,
@@ -540,7 +540,6 @@ def _kimi_k2_5(
         router_score_func=Sigmoid.Config(),
         router_route_scale=2.827,
         router_route_norm=True,
-        attention_factor=yarn_get_mscale(yarn.factor),
         attn_backend=attn_backend,
         rope=ComplexRoPE.Config(
             dim=rope_dim,

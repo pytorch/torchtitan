@@ -780,7 +780,9 @@ def _debugmodel(
         max_context_length=seq_len,
         theta=compress_rope_theta,
         scaling=YaRNScalingConfig(
-            factor=4.0, original_seq_len=original_seq_len, attention_factor=1.0
+            factor=4.0,
+            original_seq_len=original_seq_len,
+            attention_factor_override=1.0,
         ),
     )
 
@@ -924,7 +926,9 @@ def _deepseek_v4_flash(
         max_context_length=seq_len,
         theta=compress_rope_theta,
         scaling=YaRNScalingConfig(
-            factor=16.0, original_seq_len=original_seq_len, attention_factor=1.0
+            factor=16.0,
+            original_seq_len=original_seq_len,
+            attention_factor_override=1.0,
         ),
     )
 
@@ -1069,7 +1073,9 @@ def _deepseek_v4_pro(
         max_context_length=seq_len,
         theta=compress_rope_theta,
         scaling=YaRNScalingConfig(
-            factor=16.0, original_seq_len=original_seq_len, attention_factor=1.0
+            factor=16.0,
+            original_seq_len=original_seq_len,
+            attention_factor_override=1.0,
         ),
     )
 

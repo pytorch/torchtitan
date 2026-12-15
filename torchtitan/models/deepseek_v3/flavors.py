@@ -55,7 +55,7 @@ from torchtitan.models.common.moe.sharding import (
     router_sharding_config,
 )
 from torchtitan.models.common.param_init import depth_scaled_std
-from torchtitan.models.common.rope import yarn_get_mscale, YaRNScalingConfig
+from torchtitan.models.common.rope import YaRNScalingConfig
 
 from .attention import DeepSeekMLAAttention
 from .model import DeepSeekV3Model, DeepSeekV3TransformerBlock
@@ -150,7 +150,8 @@ def make_mla_attention_config(
     qk_nope_head_dim: int,
     qk_rope_head_dim: int,
     v_head_dim: int,
-    attention_factor: float,
+    mscale: float = 1.0,
+    yarn_factor: float,
     attn_backend: str,
     linear_init: dict[str, Callable],
     norm_init: dict[str, Callable],
@@ -226,6 +227,8 @@ def make_mla_attention_config(
         qk_nope_head_dim=qk_nope_head_dim,
         qk_rope_head_dim=qk_rope_head_dim,
         v_head_dim=v_head_dim,
+        mscale=mscale,
+        yarn_factor=yarn_factor,
         wq=wq,
         wq_a=wq_a,
         wq_b=wq_b,
@@ -251,7 +254,6 @@ def make_mla_attention_config(
             ),
         ),
         inner_attention=inner_attention,
-        attention_factor=attention_factor,
         rope=dataclasses.replace(rope, sharding_config=rope_cache_sharding_config()),
         sharding_config=mla_attention_sharding_config(enable_sp=enable_sp),
     )
@@ -268,7 +270,8 @@ def build_mla_moe_layers(
     qk_nope_head_dim: int,
     qk_rope_head_dim: int,
     v_head_dim: int,
-    attention_factor: float,
+    mscale: float,
+    yarn_factor: float,
     dense_hidden_dim: int,
     moe_hidden_dim: int,
     num_experts: int,
@@ -318,7 +321,8 @@ def build_mla_moe_layers(
             qk_nope_head_dim=qk_nope_head_dim,
             qk_rope_head_dim=qk_rope_head_dim,
             v_head_dim=v_head_dim,
-            attention_factor=attention_factor,
+            mscale=mscale,
+            yarn_factor=yarn_factor,
             attn_backend=attn_backend,
             linear_init=linear_init,
             norm_init=norm_init,
@@ -470,7 +474,7 @@ def _debugmodel(
     n_dense_layers = 1
 
     enable_sp = parallelism.enable_sequence_parallel
-    yarn = YaRNScalingConfig(factor=40.0, attention_factor=1.0)
+    yarn = YaRNScalingConfig(factor=40.0, attention_factor_override=1.0)
     layers = _build_dsv3_layers(
         n_layers=n_layers,
         n_dense_layers=n_dense_layers,
@@ -481,6 +485,8 @@ def _debugmodel(
         qk_nope_head_dim=128,
         qk_rope_head_dim=rope_dim,
         v_head_dim=128,
+        mscale=0.70,
+        yarn_factor=yarn.factor,
         dense_hidden_dim=dense_hidden_dim,
         moe_hidden_dim=moe_hidden_dim,
         num_experts=num_experts,
@@ -489,7 +495,6 @@ def _debugmodel(
         router_score_func=Sigmoid.Config(),
         router_route_norm=True,
         aux_loss_coeff=1e-3,
-        attention_factor=yarn_get_mscale(yarn.factor, 0.70),
         attn_backend=attn_backend,
         rope=ComplexRoPE.Config(
             dim=rope_dim,
@@ -551,7 +556,7 @@ def _16b(
     n_dense_layers = 1
 
     enable_sp = parallelism.enable_sequence_parallel
-    yarn = YaRNScalingConfig(factor=40.0, attention_factor=1.0)
+    yarn = YaRNScalingConfig(factor=40.0, attention_factor_override=1.0)
     layers = _build_dsv3_layers(
         n_layers=n_layers,
         n_dense_layers=n_dense_layers,
@@ -562,6 +567,8 @@ def _16b(
         qk_nope_head_dim=128,
         qk_rope_head_dim=rope_dim,
         v_head_dim=128,
+        mscale=0.70,
+        yarn_factor=yarn.factor,
         dense_hidden_dim=dense_hidden_dim,
         moe_hidden_dim=moe_hidden_dim,
         num_experts=num_experts,
@@ -570,7 +577,6 @@ def _16b(
         router_score_func=Sigmoid.Config(),
         router_route_norm=True,
         aux_loss_coeff=1e-3,
-        attention_factor=yarn_get_mscale(yarn.factor, 0.70),
         attn_backend=attn_backend,
         rope=ComplexRoPE.Config(
             dim=rope_dim,
@@ -633,7 +639,7 @@ def _236b(
     n_dense_layers = 1
 
     enable_sp = parallelism.enable_sequence_parallel
-    yarn = YaRNScalingConfig(factor=40.0, attention_factor=1.0)
+    yarn = YaRNScalingConfig(factor=40.0, attention_factor_override=1.0)
     layers = _build_dsv3_layers(
         n_layers=n_layers,
         n_dense_layers=n_dense_layers,
@@ -644,6 +650,8 @@ def _236b(
         qk_nope_head_dim=128,
         qk_rope_head_dim=rope_dim,
         v_head_dim=128,
+        mscale=1.0,
+        yarn_factor=yarn.factor,
         dense_hidden_dim=dense_hidden_dim,
         moe_hidden_dim=moe_hidden_dim,
         num_experts=num_experts,
@@ -654,7 +662,6 @@ def _236b(
         router_num_limited_groups=3,
         router_route_scale=16.0,
         aux_loss_coeff=1e-3,
-        attention_factor=yarn_get_mscale(yarn.factor),
         attn_backend=attn_backend,
         rope=ComplexRoPE.Config(
             dim=rope_dim,
@@ -717,7 +724,7 @@ def _671b(
     n_dense_layers = 3
 
     enable_sp = parallelism.enable_sequence_parallel
-    yarn = YaRNScalingConfig(factor=40.0, attention_factor=1.0)
+    yarn = YaRNScalingConfig(factor=40.0, attention_factor_override=1.0)
     layers = _build_dsv3_layers(
         n_layers=n_layers,
         n_dense_layers=n_dense_layers,
@@ -728,6 +735,8 @@ def _671b(
         qk_nope_head_dim=128,
         qk_rope_head_dim=rope_dim,
         v_head_dim=128,
+        mscale=1.0,
+        yarn_factor=yarn.factor,
         dense_hidden_dim=dense_hidden_dim,
         moe_hidden_dim=moe_hidden_dim,
         num_experts=num_experts,
@@ -739,7 +748,6 @@ def _671b(
         router_route_scale=2.5,
         router_route_norm=True,
         aux_loss_coeff=1e-3,
-        attention_factor=yarn_get_mscale(yarn.factor),
         attn_backend=attn_backend,
         rope=ComplexRoPE.Config(
             dim=rope_dim,

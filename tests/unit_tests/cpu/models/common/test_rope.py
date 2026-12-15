@@ -342,41 +342,111 @@ class TestYaRNScaling(unittest.TestCase):
         )
         self.assertEqual(attention.softmax_scale, expected_softmax_scale)
 
-    def test_yarn_attention_scaling(self):
+    def test_yarn_attention_factor(self):
         factor = 4.0
-        default_mag = 0.1 * math.log(factor) + 1.0
+        default_scale = 0.1 * math.log(factor) + 1.0
         cases = (
-            (YaRNScalingConfig(factor=factor), default_mag),
-            (YaRNScalingConfig(factor=factor, attention_factor=1.0), 1.0),
-            (YaRNScalingConfig(factor=factor, attention_factor=1.25), 1.25),
+            (YaRNScalingConfig(factor=factor), default_scale),
+            (YaRNScalingConfig(factor=factor, attention_factor_override=1.0), 1.0),
+            (YaRNScalingConfig(factor=factor, attention_factor_override=1.25), 1.25),
         )
 
         for rope_cls in (ComplexRoPE, CosSinRoPE):
-            for scaling, expected_mag in cases:
+            for scaling, expected_scale in cases:
                 with self.subTest(rope=rope_cls.__name__, scaling=scaling):
                     rope = rope_cls.Config(
                         dim=8, max_context_length=16, scaling=scaling
                     ).build()
 
                     if rope_cls is ComplexRoPE:
-                        magnitudes = rope.cache.abs()
+                        scales = rope.cache.abs()
                     else:
                         cos, sin = rope.cache.chunk(2, dim=-1)
-                        magnitudes = torch.hypot(cos, sin)
+                        scales = torch.hypot(cos, sin)
 
                     torch.testing.assert_close(
-                        magnitudes,
-                        torch.full_like(magnitudes, expected_mag),
+                        scales,
+                        torch.full_like(scales, expected_scale),
                         rtol=1e-6,
                         atol=1e-6,
                     )
 
-        for bad_factor in (0.0, -1.0):
+        for bad_factor in (0.5, 0.0, -1.0):
             with self.subTest(bad_factor=bad_factor):
+                with self.assertRaisesRegex(ValueError, "factor must be >= 1"):
+                    YaRNScalingConfig(factor=bad_factor)
+
+        for bad_override in (0.0, -1.0):
+            with self.subTest(bad_override=bad_override):
                 with self.assertRaisesRegex(
-                    ValueError, "attention_factor must be positive"
+                    ValueError, "attention_factor_override must be positive"
                 ):
-                    YaRNScalingConfig(factor=factor, attention_factor=bad_factor)
+                    YaRNScalingConfig(
+                        factor=factor, attention_factor_override=bad_override
+                    )
+
+    def test_shipped_yarn_flavors_preserve_softmax_scale_and_unit_rope(self):
+        from torchtitan.models import deepseek_v3, deepseek_v4, gpt_oss, kimi_k2_7
+
+        def expected_scale(head_dim: int, factor: float, mscale: float = 1.0) -> float:
+            attention_factor = 0.1 * mscale * math.log(factor) + 1.0
+            return (head_dim**-0.5) * attention_factor * attention_factor
+
+        folding_cases = (
+            (deepseek_v3, "debugmodel", expected_scale(192, 40.0, 0.70)),
+            (deepseek_v3, "16B", expected_scale(192, 40.0, 0.70)),
+            (deepseek_v3, "236B", expected_scale(192, 40.0, 1.0)),
+            (deepseek_v3, "671B", expected_scale(192, 40.0, 1.0)),
+            (kimi_k2_7, "debugmodel", expected_scale(192, 40.0, 0.70)),
+            (kimi_k2_7, "moonlight-16B-A3B", 192**-0.5),
+            (kimi_k2_7, "Kimi-VL-A3B", 192**-0.5),
+            (kimi_k2_7, "Kimi-K2.5", expected_scale(192, 64.0, 1.0)),
+            (gpt_oss, "debugmodel", expected_scale(64, 32.0, 1.0)),
+            (gpt_oss, "20b", expected_scale(64, 32.0, 1.0)),
+            (gpt_oss, "120b", expected_scale(64, 32.0, 1.0)),
+        )
+        for mod, flavor, expected_softmax_scale in folding_cases:
+            with self.subTest(model=mod.__name__, flavor=flavor):
+                cfg = mod.build_model_config(
+                    flavor,
+                    attn_backend="flex",
+                    seq_len=512,
+                    parallelism=ParallelismConfig(),
+                )
+                layers = (
+                    cfg.layers if hasattr(cfg, "layers") else cfg.language_model.layers
+                )
+                for layer in layers:
+                    attn = layer.attention
+                    self.assertEqual(attn.rope.attention_factor(), 1.0)
+                    self.assertEqual(attn.softmax_scale, expected_softmax_scale)
+                    if isinstance(attn.rope.scaling, YaRNScalingConfig):
+                        self.assertEqual(attn.yarn_factor, attn.rope.scaling.factor)
+                    else:
+                        self.assertEqual(attn.yarn_factor, 1.0)
+
+        for flavor in deepseek_v4.MODEL_FLAVORS:
+            with self.subTest(model="deepseek_v4", flavor=flavor):
+                cfg = deepseek_v4.build_model_config(
+                    flavor, seq_len=512, parallelism=ParallelismConfig()
+                )
+                for layer in cfg.layers:
+                    self.assertEqual(layer.attention.rope.attention_factor(), 1.0)
+
+        # DeepSeekV4Attention un-rotates with inverse=True and must reject scaled RoPE.
+        v4_cfg = deepseek_v4.build_model_config(
+            "debugmodel", seq_len=512, parallelism=ParallelismConfig()
+        )
+        v4_attn = next(
+            layer.attention
+            for layer in v4_cfg.layers
+            if isinstance(layer.attention.rope.scaling, YaRNScalingConfig)
+        )
+        scaled_rope = dataclasses.replace(
+            v4_attn.rope, scaling=YaRNScalingConfig(factor=4.0)
+        )
+        with self.assertRaisesRegex(ValueError, "requires unit-norm RoPE"):
+            dataclasses.replace(v4_attn, rope=scaled_rope)
 
 
 class TestPerLayerRoPECache(unittest.TestCase):

@@ -27,7 +27,6 @@ __all__ = [
     "RoPE",
     "RoPEScalingConfig",
     "YaRNScalingConfig",
-    "yarn_get_mscale",
 ]
 
 
@@ -39,7 +38,7 @@ class RoPEScalingConfig:
         """Return FP32 inverse frequencies for ``dim`` and ``theta``."""
         raise NotImplementedError
 
-    def attention_scaling(self) -> float:
+    def attention_factor(self) -> float:
         """Return the multiplier applied to RoPE cos/sin cache entries."""
         return 1.0
 
@@ -78,34 +77,33 @@ class Llama3ScalingConfig(RoPEScalingConfig):
         return torch.where(medium_F, scaled_F, inv_freq_F)
 
 
-def yarn_get_mscale(factor: float, mscale: float = 1.0) -> float:
-    """YaRN magnitude ``0.1 * mscale * ln(factor) + 1``; ``1.0`` when ``factor <= 1``."""
-    if factor <= 1.0:
-        return 1.0
-    return 0.1 * mscale * math.log(factor) + 1.0
-
-
 @dataclass(frozen=True, kw_only=True, slots=True)
 class YaRNScalingConfig(RoPEScalingConfig):
-    """YaRN frequency scaling; the RoPE cos/sin cache carries its magnitude."""
+    """YaRN frequency scaling; the RoPE cos/sin cache carries its attention factor."""
 
     factor: float = 1.0
     beta_fast: float = 32.0
     beta_slow: float = 1.0
     original_seq_len: int = 4096
     truncate: bool = True
-    attention_factor: float | None = None
-    """Fixed cos/sin multiplier; ``1.0`` keeps a pure rotation."""
+    attention_factor_override: float | None = None
+    """Hugging Face's ``attention_factor``; replaces ``attention_factor()``; ``1.0`` keeps a pure rotation."""
 
     def __post_init__(self) -> None:
-        if self.attention_factor is not None and self.attention_factor <= 0.0:
+        if self.factor < 1.0:
+            raise ValueError(f"YaRN factor must be >= 1, got {self.factor}.")
+        if (
+            self.attention_factor_override is not None
+            and self.attention_factor_override <= 0.0
+        ):
             raise ValueError(
-                f"YaRN attention_factor must be positive, got {self.attention_factor}."
+                "YaRN attention_factor_override must be positive, "
+                f"got {self.attention_factor_override}."
             )
 
     def inv_freq(self, dim: int, theta: float) -> torch.Tensor:
-        """YaRN inverse frequencies; ``factor <= 1`` keeps the default ones."""
-        if self.factor <= 1.0:
+        """YaRN inverse frequencies; ``factor == 1`` keeps the default ones."""
+        if self.factor == 1.0:
             return _default_inv_freq(dim, theta)
         return _yarn_inv_freq(
             dim,
@@ -117,16 +115,16 @@ class YaRNScalingConfig(RoPEScalingConfig):
             self.truncate,
         )
 
-    def attention_scaling(self) -> float:
+    def attention_factor(self) -> float:
         """Return the multiplier applied to RoPE cos/sin entries.
 
         Cases:
-            factor=4                       -> 0.1 * ln(4) + 1 = 1.1386
-            factor=4, attention_factor=1.0 -> 1.0 (pure rotation)
+            factor=4                                -> 0.1 * ln(4) + 1 = 1.1386
+            factor=4, attention_factor_override=1.0 -> 1.0 (pure rotation)
         """
-        if self.attention_factor is not None:
-            return self.attention_factor
-        return yarn_get_mscale(self.factor)
+        if self.attention_factor_override is not None:
+            return self.attention_factor_override
+        return 0.1 * math.log(self.factor) + 1.0
 
 
 @spmd.no_typecheck()
@@ -161,8 +159,8 @@ def _yarn_inv_freq(
     convention: ``low <- beta_fast`` (extrapolation boundary), ``high <-
     beta_slow`` (interpolation boundary). ``truncate`` floors/ceils the cutoffs
     (DeepSeek style); ``truncate=False`` keeps fractional cutoffs (gpt-oss
-    style). The range is always clamped to ``[0, dim - 1]``. YaRN's magnitude
-    factor is applied when precomputing the RoPE cache (``attention_scaling``).
+    style). The range is always clamped to ``[0, dim - 1]``. YaRN's
+    ``attention_factor()`` is applied when precomputing the RoPE cache.
     """
     inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2)[: (dim // 2)].float() / dim))
 
@@ -212,11 +210,11 @@ class RoPE(Module):
                 return _default_inv_freq(self.dim, self.theta)
             return self.scaling.inv_freq(self.dim, self.theta)
 
-        def attention_scaling(self) -> float:
+        def attention_factor(self) -> float:
             """Return the multiplier applied to RoPE cos/sin entries."""
             if self.scaling is None:
                 return 1.0
-            return self.scaling.attention_scaling()
+            return self.scaling.attention_factor()
 
     def __init__(self, config: Config):
         super().__init__()
@@ -338,8 +336,8 @@ class ComplexRoPE(RoPE):
         inv_freq_F = cfg.inv_freq()
         positions_P = torch.arange(cfg.max_context_length, device=inv_freq_F.device)
         angles_PF = torch.outer(positions_P, inv_freq_F).float()
-        magnitude_PF = torch.full_like(angles_PF, cfg.attention_scaling())
-        return torch.polar(magnitude_PF, angles_PF)  # complex64
+        scale_PF = torch.full_like(angles_PF, cfg.attention_factor())
+        return torch.polar(scale_PF, angles_PF)  # complex64
 
     def _reshape_cache(
         self,
@@ -563,9 +561,9 @@ class CosSinRoPE(RoPE):
         angles_PD = torch.cat([angles_PF, angles_PF], dim=-1)
         cache_P2D = torch.cat([angles_PD.cos(), angles_PD.sin()], dim=-1)
 
-        magnitude = cfg.attention_scaling()
-        if magnitude != 1.0:
-            cache_P2D = cache_P2D * magnitude
+        scale = cfg.attention_factor()
+        if scale != 1.0:
+            cache_P2D = cache_P2D * scale
 
         return cache_P2D
 

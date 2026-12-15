@@ -104,7 +104,7 @@ class TestQwen35YaRNAttentionParity(unittest.TestCase):
                     rope_config.inv_freq(), hf_rope.inv_freq, rtol=1e-5, atol=0
                 )
                 self.assertAlmostEqual(
-                    rope_config.attention_scaling(),
+                    rope_config.attention_factor(),
                     hf_rope.attention_scaling,
                     places=7,
                 )
