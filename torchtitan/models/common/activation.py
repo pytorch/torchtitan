@@ -35,7 +35,8 @@ class BinaryActivationFn(Function[torch.Tensor], ABC):
     # deterministic across runs.
     @local_compile(
         "fused_binary_activation",
-        batch_invariant=True,
+        is_batch_invariant=True,
+        is_bitwise=False,
         recompile_limit=16,
         options={
             "max_pointwise_cat_inputs": 0,

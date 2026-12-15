@@ -87,6 +87,9 @@ jobs:
 
         # Run the graph passes unit tests
         pytest torchtitan/experiments/graph_trainer/tests/test_passes.py -v
+        # Run the separate GraphPP and accumulation regression suites.
+        # Disable CUDA to exercise their CPU coverage and skip GPU-only cases.
+        CUDA_VISIBLE_DEVICES="" pytest torchtitan/experiments/graph_trainer/tests/test_graph_pp_passes.py torchtitan/experiments/graph_trainer/tests/test_graph_pp_runner.py torchtitan/experiments/graph_trainer/tests/test_grad_accumulation.py -v
 
         # Run kernel annotation profiler tests (skips if cuda-compat < 13.1)
         pytest torchtitan/experiments/graph_trainer/tests/test_profiler.py -v

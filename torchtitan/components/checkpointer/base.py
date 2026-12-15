@@ -22,6 +22,7 @@ from typing import Any, cast, Literal, Protocol, runtime_checkable
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from torch.distributed.checkpoint import CheckpointableTensor
 from torch.distributed.checkpoint.stateful import Stateful
 from torch.distributed.tensor import DTensor
 from torchtitan.components.checkpointer.utils import canonical_fqn
@@ -153,9 +154,14 @@ class ModelWrapper(Stateful):
     ) -> None:
         self.model = [model] if isinstance(model, nn.Module) else model
         self.state_dict_key_filter = state_dict_key_filter
-        self.cached_state_dict = self._get_state_dict()
+        self.cached_state_dict = self.snapshot_state_dict()
 
-    def _get_state_dict(self) -> dict[str, Any]:
+    def snapshot_state_dict(self) -> dict[str, Any]:
+        """Return a new flattened state dict of the current model state.
+
+        Unlike ``state_dict()``, it leaves ``cached_state_dict`` untouched, so
+        it never writes to tensors an async checkpoint may be staging.
+        """
         # TorchTitan already makes model state_dict keys canonical.
         return {
             k: v
@@ -167,7 +173,7 @@ class ModelWrapper(Stateful):
     def state_dict(self) -> dict[str, Any]:
         # Recompute the state dict so hook-produced tensors reflect the current
         # parameters, then merge into the cache without changing storage objects.
-        for key, value in self._get_state_dict().items():
+        for key, value in self.snapshot_state_dict().items():
             cached = self.cached_state_dict.get(key)
             if (
                 cached is None
@@ -185,7 +191,7 @@ class ModelWrapper(Stateful):
         for model in self.model:
             model.load_state_dict(state_dict, strict=False)
         # Refresh the cache so state_dict() reflects the freshly loaded values.
-        self.cached_state_dict = self._get_state_dict()
+        self.cached_state_dict = self.snapshot_state_dict()
 
 
 def export_state_dict(
@@ -195,6 +201,8 @@ def export_state_dict(
 
     Parameters of ``model_parts`` listed in ``preserve_dtype_params`` are never
     cast to a lower precision. Model parts that are not a ``Module`` list none.
+    A local shard keeps the layout it declares to DCP (``CheckpointableTensor``),
+    which a cast would drop.
     """
     preserve_dtype_keys = {
         canonical_fqn(key)
@@ -205,11 +213,20 @@ def export_state_dict(
     exported = {}
     for key, value in state_dict.items():
         if isinstance(value, torch.Tensor) and value.is_floating_point():
-            value = value.to(
+            cast = value.to(
                 torch.promote_types(value.dtype, dtype)
                 if key in preserve_dtype_keys
                 else dtype
             )
+            if isinstance(value, CheckpointableTensor):
+                for name in (
+                    "global_shape",
+                    "global_offsets",
+                    "local_offsets",
+                    "local_sizes",
+                ):
+                    setattr(cast, name, getattr(value, name))
+            value = cast
         exported[key] = value
     return exported
 

@@ -1,0 +1,598 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Record encoding and decoding for sparse XOR model state dict deltas."""
+
+from __future__ import annotations
+
+import asyncio
+from abc import ABC, abstractmethod
+from collections import defaultdict
+from collections.abc import Callable, Collection, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from dataclasses import dataclass
+from typing import NamedTuple, Protocol
+
+import numpy as np
+import torch
+
+from torchtitan.config import Configurable
+from torchtitan.rl.transport.model_state_dict import StagingCopy
+
+__all__ = ["DeltaRecordCodec", "SparseXorRecordCodec"]
+
+_WORD_NBYTES = torch.int16.itemsize
+_WINDOW_NBYTES = 64 * 1024 * 1024  # 64 MiB
+
+
+def _validate_word_range(key: str, byte_offset: int, nbytes: int) -> None:
+    # The codec treats tensor data as 2-byte words. bf16 and fp32 pieces have
+    # even byte lengths; bool and uint8 pieces must have an even element count.
+    if byte_offset % _WORD_NBYTES or nbytes % _WORD_NBYTES:
+        raise ValueError(
+            f"{key}: delta sync requires whole 2-byte words, got "
+            f"{nbytes} bytes at offset {byte_offset}"
+        )
+
+
+def _capacity(nbytes: int, divisor: int) -> int:
+    """Cap changed words at 1 / divisor of this region's 16-bit words, rounded up."""
+    return -(-nbytes // _WORD_NBYTES // divisor)
+
+
+def _deltas_nbytes(num_changes: int) -> int:
+    """Budget four bytes per change: a 16-bit gap and a 16-bit XOR."""
+    return 4 * num_changes
+
+
+def _diff_tensor(
+    original: torch.Tensor,
+    new: torch.Tensor,
+    *,
+    count_out: torch.Tensor,
+    positions_out: torch.Tensor,
+    xors_out: torch.Tensor,
+) -> None:
+    """Find changed words in two int16 vectors without synchronizing the host.
+
+    If ``count_out`` fits in the output buffers, it gives the number of valid
+    positions and XORs. Otherwise it is one more than the buffer capacity.
+    """
+    # TODO: Use a device-side branch (e.g. in a fused kernel) to report overflow
+    # and skip XORs and sparse output copies without a host sync.
+
+    # Request one more index than the output can hold. If the extra slot is
+    # not -1, at least one changed word won't fit.
+    positions = torch.nonzero_static(
+        new != original, size=positions_out.numel() + 1, fill_value=-1
+    ).view(-1)
+    count_out.copy_((positions >= 0).sum(dtype=torch.int32))
+    positions = positions[:-1].clamp_min_(0)
+    # Cast on-device to avoid a pageable temporary in a casting D2H copy.
+    positions_out.copy_(positions.int(), non_blocking=True)
+    xors_out.copy_(
+        new.index_select(0, positions).bitwise_xor_(
+            original.index_select(0, positions)
+        ),
+        non_blocking=True,
+    )
+
+
+def _encode_record(positions: list[np.ndarray], xors: list[np.ndarray]) -> np.ndarray:
+    """Pack one changed piece's sorted word positions and matching XORs.
+
+    For example, positions [2, 3, 7] and XORs [1, 4, 8] produce gaps
+    [2, 0, 3]. The record stores the gap width (2 bytes per gap here),
+    then the gaps, then the XORs.
+    """
+    # Count the unchanged words before each change, starting at the piece's beginning.
+    gaps = np.diff(np.concatenate(positions), prepend=-1) - 1
+    gaps = gaps.astype(np.uint16 if gaps.max() < 1 << 16 else np.uint32)
+    gap_width = np.array([gaps.itemsize], dtype=np.uint8)
+    return np.concatenate(
+        [gap_width, gaps.view(np.uint8), *(x.view(np.uint8) for x in xors)]
+    )
+
+
+def _decode_record(record: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Split a record into its gaps and XORs without copying."""
+    if not record.size or record[0] not in (2, 4):
+        raise ValueError("invalid sparse XOR record")
+    gap_itemsize = int(record[0])
+    payload = record[1:]
+    num_changes, remainder = divmod(payload.size, gap_itemsize + _WORD_NBYTES)
+    if not num_changes or remainder:
+        raise ValueError("invalid sparse XOR record")
+    split = num_changes * gap_itemsize
+    gaps = payload[:split].view(np.uint16 if gap_itemsize == 2 else np.uint32)
+    return gaps, payload[split:].view(np.int16)
+
+
+class _Window(NamedTuple):
+    """A ``[start, end)`` byte range in the trainer's staging buffer.
+
+    ``pieces`` lists every staged piece that overlaps the range. The host
+    buffers hold window-relative int32 word positions and their int16 XORs,
+    up to this window's change capacity.
+    """
+
+    start: int
+    end: int
+    pieces: list[StagingCopy]
+    positions: torch.Tensor
+    xors: torch.Tensor
+
+
+class _WindowDiff:
+    """Stage a sparse diff against the previous model state one window at a time.
+
+    The caller retains the current full buffer for fallback. ``allocate`` takes a
+    number of elements and a dtype and returns an owning (optionally pinned) CPU
+    tensor. Keep those owners alive across asynchronous copies.
+    """
+
+    def __init__(
+        self,
+        staging: torch.Tensor,
+        pieces: list[StagingCopy],
+        *,
+        capacity_divisor: int,
+        allocate: Callable[..., torch.Tensor],
+    ) -> None:
+        # Full CPU snapshot: read the previous values, then overwrite them.
+        self._staging = staging
+        # Copies that fill the staging buffer, in byte-offset order.
+        self.pieces = sorted(pieces, key=lambda piece: piece.byte_offset)
+        for piece in self.pieces:
+            _validate_word_range(piece.key, piece.byte_offset, piece.view.nbytes)
+
+        # If there's nothing to send, the buffer holds only a dummy byte.
+        staging_nbytes = staging.numel() if pieces else 0
+
+        # Split the buffer into 64 MiB windows; the last one can be smaller.
+        bounds = [
+            (start, min(start + _WINDOW_NBYTES, staging_nbytes))
+            for start in range(0, staging_nbytes, _WINDOW_NBYTES)
+        ]
+        # List the pieces each window needs to copy. A piece that crosses a
+        # window boundary appears in both lists.
+        window_pieces: list[list[StagingCopy]] = [[] for _ in bounds]
+        for piece in self.pieces:
+            for index in self._windows_of(piece):
+                window_pieces[index].append(piece)
+
+        # Give each window room to store the positions and XORs of up to
+        # 1 / capacity_divisor of its words, rounded up.
+        self._windows = []
+        for (start, end), members in zip(bounds, window_pieces, strict=True):
+            capacity = _capacity(end - start, capacity_divisor)
+            self._windows.append(
+                _Window(
+                    start,
+                    end,
+                    members,
+                    allocate(capacity, dtype=torch.int32),
+                    allocate(capacity, dtype=torch.int16),
+                )
+            )
+
+        # CPU buffer with one changed-word count per window for the current push.
+        self._counts = allocate(max(len(bounds), 1), dtype=torch.int32)
+        # Total byte budget for sending this rank's delta records.
+        self.capacity_nbytes = _deltas_nbytes(
+            sum(window.positions.numel() for window in self._windows)
+        )
+
+    @staticmethod
+    def _windows_of(piece: StagingCopy) -> range:
+        """Return the indices of all windows that overlap the piece's bytes.
+
+        If the piece ends exactly at a window boundary, the next window is
+        not included.
+        """
+        return range(
+            piece.byte_offset // _WINDOW_NBYTES,
+            -(-(piece.byte_offset + piece.view.nbytes) // _WINDOW_NBYTES),
+        )
+
+    def stage(self, local_tensors: dict[str, torch.Tensor]) -> None:
+        """Diff each window before replacing it with the new values.
+
+        ``local_tensors`` holds the new trainer-local tensors by state dict key.
+        Slice each piece before casting it to the staging view's dtype.
+        """
+        if not self.pieces:
+            return
+
+        device = local_tensors[self.pieces[0].key].device
+        if any(tensor.device != device for tensor in local_tensors.values()):
+            raise ValueError(
+                "delta staging requires all local tensors on the same device"
+            )
+        counts = torch.empty(len(self._windows), dtype=torch.int32, device=device)
+
+        # Record changed-word positions and XORs, then save the new window.
+        for index, window in enumerate(self._windows):
+            staged = self._staging[window.start : window.end]
+            original = staged.to(device, non_blocking=True)
+            new = original.clone()  # Preserve padding between pieces.
+            # Fill this window with new values from the pieces that overlap it.
+            for piece in window.pieces:
+                local_slice = local_tensors[piece.key][piece.local_index]
+                data = (
+                    local_slice.to(piece.view.dtype)
+                    .contiguous()
+                    .view(-1)
+                    .view(torch.uint8)
+                )
+                lo = max(window.start, piece.byte_offset)
+                hi = min(window.end, piece.byte_offset + piece.view.nbytes)
+                new[lo - window.start : hi - window.start].copy_(
+                    data[lo - piece.byte_offset : hi - piece.byte_offset]
+                )
+            _diff_tensor(
+                original.view(torch.int16),
+                new.view(torch.int16),
+                count_out=counts[index],
+                positions_out=window.positions,
+                xors_out=window.xors,
+            )
+            staged.copy_(new, non_blocking=True)
+
+        self._counts[: counts.numel()].copy_(counts, non_blocking=True)
+
+    def change_counts(self) -> list[int] | None:
+        """Return the count per window, or None if any window exceeds capacity."""
+        counts = self._counts[: len(self._windows)].tolist()
+        if any(
+            count > window.positions.numel()
+            for count, window in zip(counts, self._windows, strict=True)
+        ):
+            return None
+        return counts
+
+    def changes_for_piece(
+        self, piece: StagingCopy, counts: list[int]
+    ) -> tuple[list[np.ndarray], list[np.ndarray]] | None:
+        """Return this piece's changed positions and XORs, or None if unchanged."""
+        positions: list[np.ndarray] = []
+        xors: list[np.ndarray] = []
+        # Gather this piece's changed positions and XORs from every window it overlaps.
+        for index in self._windows_of(piece):
+            window = self._windows[index]
+            # Keep only real changes; unused slots were filled with zeros
+            window_positions = window.positions[: counts[index]].numpy()
+            # Find the start and exclusive end in the change list. For example,
+            # if only 7 belongs to this piece in [2, 7, 12], take [1:2].
+            first_change, end_change = np.searchsorted(
+                window_positions,
+                [
+                    (max(piece.byte_offset, window.start) - window.start)
+                    // _WORD_NBYTES,
+                    (
+                        min(piece.byte_offset + piece.view.nbytes, window.end)
+                        - window.start
+                    )
+                    // _WORD_NBYTES,
+                ],
+            )
+            # If the slice is nonempty, save its XORs and positions
+            if first_change != end_change:
+                positions.append(
+                    window_positions[first_change:end_change].astype(np.int64)
+                    + (window.start - piece.byte_offset) // _WORD_NBYTES
+                )
+                xors.append(window.xors[first_change:end_change].numpy())
+
+        return (positions, xors) if positions else None
+
+
+@dataclass(slots=True, eq=False)
+class _SparseXorBatch:
+    """Changes for one load group, packed by key for one cumulative sum."""
+
+    gaps: torch.Tensor
+    """One 32-bit gap per change, stored in an int32 tensor."""
+    xors: torch.Tensor
+    """One int16 XOR per change, in the same order as the gaps."""
+    starts: torch.Tensor
+    """Index of each piece's first change in the packed arrays."""
+    shifts: torch.Tensor
+    """Corrections that restart the running sum at each piece's offset in its key."""
+    keys: dict[str, tuple[int, int]]
+    """The half-open slice of gaps and XORs for each state dict key."""
+    has_unsigned_gaps: bool
+    """Whether any gap exceeds the signed int32 range."""
+
+    @classmethod
+    def pack(
+        cls,
+        changes: list[tuple[str, int, np.ndarray, np.ndarray]],
+        *,
+        allocate: Callable[..., torch.Tensor],
+    ) -> _SparseXorBatch:
+        """Pack the changes for one load group, grouped by state dict key.
+
+        Args:
+            changes: One entry per changed piece: its key, its word offset
+                within that key, its gaps (uint16 or uint32), and its XORs (int16).
+            allocate: Allocator for the batch's CPU buffers.
+        """
+        num_changes = sum(gaps.size for _, _, gaps, _ in changes)
+        gaps = allocate(num_changes, dtype=torch.int32)
+        xors = allocate(num_changes, dtype=torch.int16)
+        gaps_np, xors_np = gaps.numpy().view(np.uint32), xors.numpy()
+        starts, shifts, keys = [], [], {}
+        start = previous_end = 0
+        has_unsigned_gaps = False
+        for key, offset, piece_gaps, piece_xors in sorted(changes, key=lambda c: c[0]):
+            end = start + piece_gaps.size
+            gaps_np[start:end] = piece_gaps
+            xors_np[start:end] = piece_xors
+            if piece_gaps.dtype == np.uint32 and int(piece_gaps.max()) >= 1 << 31:
+                has_unsigned_gaps = True
+            # Shift at the first change so the running sum restarts at this
+            # piece's offset rather than continuing from the preceding piece.
+            starts.append(start)
+            shifts.append(offset - previous_end)
+            previous_end = offset + int(piece_gaps.sum(dtype=np.int64)) + (end - start)
+            first, _ = keys.get(key, (start, end))
+            keys[key] = (first, end)
+            start = end
+        starts_tensor = allocate(len(starts), dtype=torch.long)
+        shifts_tensor = allocate(len(shifts), dtype=torch.long)
+        starts_tensor.numpy()[:] = starts
+        shifts_tensor.numpy()[:] = shifts
+        return cls(
+            gaps,
+            xors,
+            starts_tensor,
+            shifts_tensor,
+            keys,
+            has_unsigned_gaps,
+        )
+
+    def on_device(self, device: torch.device) -> Callable[[str, torch.Tensor], None]:
+        """Reconstruct positions once and return an in-place updater for this device."""
+        non_blocking = device.type != "cpu"
+        positions = self.gaps.to(device, non_blocking=non_blocking).long()
+        if self.has_unsigned_gaps:
+            positions.bitwise_and_(0xFFFFFFFF)
+        positions.add_(1).index_add_(
+            0,
+            self.starts.to(device, non_blocking=non_blocking),
+            self.shifts.to(device, non_blocking=non_blocking),
+        )
+        positions.cumsum_(0).sub_(1)
+        xors = self.xors.to(device, non_blocking=non_blocking)
+
+        def apply_(key: str, tensor: torch.Tensor) -> None:
+            start, end = self.keys[key]
+            words = tensor.view(-1).view(torch.int16)
+            words[positions[start:end]] ^= xors[start:end]
+
+        return apply_
+
+
+class DeltaRecordCodec(Configurable, ABC):
+    """Stage, encode, and decode model state dict deltas.
+
+    Trainer:
+        register_trainer() -> send buffer size
+        Local weights -> encode() [stage -> wait -> encode] -> delta records
+
+    Generator:
+        receive_capacity_nbytes() -> receive buffer size
+        Delta records -> decode() -> batches -> on_device() -> apply by key
+    """
+
+    class Batch(Protocol):
+        """A load group's updates, independent of their encoding."""
+
+        @property
+        def keys(self) -> Collection[str]:
+            """The state dict keys that have changes."""
+
+        def on_device(
+            self, device: torch.device
+        ) -> Callable[[str, torch.Tensor], None]:
+            """Prepare the batch once and return an in-place updater by key."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Configurable.Config):
+        pass
+
+    # Trainer: set up staging and encode records.
+
+    @abstractmethod
+    def register_trainer(
+        self,
+        staging: torch.Tensor,
+        pieces: list[StagingCopy],
+        *,
+        allocate: Callable[..., torch.Tensor],
+    ) -> int:
+        """Set up trainer staging and return the send buffer budget in bytes."""
+
+    @abstractmethod
+    async def encode(
+        self,
+        local_tensors: dict[str, torch.Tensor],
+        *,
+        executor: ThreadPoolExecutor,
+        compress: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        stream: torch.Stream | None = None,
+    ) -> Iterator[tuple[int, torch.Tensor] | None] | None:
+        """Stage new values and return their delta records.
+
+        Pass the staging stream for accelerator tensors, or None for CPU tensors.
+        Items are (staging byte offset, record passed through ``compress``, or as
+        is if None), or None for unchanged pieces. Return None instead of an iterator if the push needs a full read.
+        Consume the iterator before encoding another push.
+        """
+
+    # Generator: size the receive buffer and decode records into batches.
+
+    @abstractmethod
+    def receive_capacity_nbytes(self, pieces: Iterable[tuple[str, int, int]]) -> int:
+        """Budget receive bytes for (key, byte offset within key, byte size) entries."""
+
+    @abstractmethod
+    def decode(
+        self,
+        records: Iterable[tuple[int, str, int, torch.Tensor]],
+        *,
+        executor: ThreadPoolExecutor,
+        allocate: Callable[..., torch.Tensor],
+        decompress: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> dict[int, Batch]:
+        """Decode received records into one batch of updates per load group.
+
+        Each entry in ``records`` is one piece's record:
+
+        - group: the load group of the piece's key, i.e. which weight load
+          applies it;
+        - key: the state dict key the piece is part of;
+        - byte offset within key: where the piece starts in this generator
+          rank's shard of the key;
+        - payload: the record's bytes as received, still compressed if the
+          trainer compressed them.
+
+        E.g. ``wq`` in load group 0, and ``wk`` in load group 1 split across two
+        trainer ranks, so it has two pieces::
+
+            records:  [(0, "wq", 0, wq_record),
+                       (1, "wk", 0, wk_record_from_trainer_1),
+                       (1, "wk", 64, wk_record_from_trainer_0)]
+            returns:  {0: Batch(keys={"wq"}), 1: Batch(keys={"wk"})}
+
+        ``decompress`` undoes the trainer's compression (None if records are
+        uncompressed), and ``allocate`` makes the batches' buffers. Batches own their data, so the received bytes can be
+        reused once this returns.
+        """
+
+
+class SparseXorRecordCodec(DeltaRecordCodec):
+    """Encode and prepare sparse XOR updates for application."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(DeltaRecordCodec.Config):
+        capacity_divisor: int = 16
+        """Cap each 64 MiB window at 1 / divisor changed words, else read the push
+        whole. At 16, the record buffers budget 8 MiB per 64 MiB covered (four bytes
+        per allowed 2-byte word). This gives headroom over the roughly 2% change
+        rate measured on Qwen3.5-27B without provisioning for a dense update. The
+        trainer and generator must use the same value."""
+
+        def __post_init__(self) -> None:
+            if self.capacity_divisor < 1:
+                raise ValueError(
+                    f"capacity_divisor must be at least 1, got {self.capacity_divisor}"
+                )
+
+    def __init__(self, config: Config):
+        self._capacity_divisor = config.capacity_divisor
+        self._window_diff: _WindowDiff | None = None
+
+    def register_trainer(
+        self,
+        staging: torch.Tensor,
+        pieces: list[StagingCopy],
+        *,
+        allocate: Callable[..., torch.Tensor],
+    ) -> int:
+        """Set up the trainer's diff buffers and return the record byte budget."""
+        self._window_diff = _WindowDiff(
+            staging,
+            pieces,
+            capacity_divisor=self._capacity_divisor,
+            allocate=allocate,
+        )
+        return self._window_diff.capacity_nbytes
+
+    def receive_capacity_nbytes(self, pieces: Iterable[tuple[str, int, int]]) -> int:
+        """Budget for pieces given as (key, byte offset in the key, byte size)."""
+        capacity = 0
+        for key, byte_offset, nbytes in pieces:
+            _validate_word_range(key, byte_offset, nbytes)
+            capacity += _capacity(nbytes, self._capacity_divisor)
+        return _deltas_nbytes(capacity)
+
+    async def encode(
+        self,
+        local_tensors: dict[str, torch.Tensor],
+        *,
+        executor: ThreadPoolExecutor,
+        compress: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        stream: torch.Stream | None = None,
+    ) -> Iterator[tuple[int, torch.Tensor] | None] | None:
+        """Stage and encode changes, or return None if a window exceeds capacity."""
+        window_diff = self._window_diff
+        assert window_diff is not None
+        with stream if stream is not None else nullcontext(), torch.no_grad():
+            window_diff.stage(local_tensors)
+        return await asyncio.to_thread(self._encode_staged, executor, compress, stream)
+
+    def _encode_staged(
+        self,
+        executor: ThreadPoolExecutor,
+        compress: Callable[[torch.Tensor], torch.Tensor] | None,
+        stream: torch.Stream | None,
+    ) -> Iterator[tuple[int, torch.Tensor] | None] | None:
+        window_diff = self._window_diff
+        assert window_diff is not None
+        # The counts and sparse outputs must reach CPU before workers read them.
+        if stream is not None:
+            stream.synchronize()
+        counts = window_diff.change_counts()
+        if counts is None:
+            return None
+
+        def encode_piece(piece: StagingCopy) -> tuple[int, torch.Tensor] | None:
+            changes = window_diff.changes_for_piece(piece, counts)
+            if changes is None:
+                return None
+            record = torch.from_numpy(_encode_record(*changes))
+            return piece.byte_offset, record if compress is None else compress(record)
+
+        return executor.map(encode_piece, window_diff.pieces)
+
+    def decode(
+        self,
+        records: Iterable[tuple[int, str, int, torch.Tensor]],
+        *,
+        executor: ThreadPoolExecutor,
+        allocate: Callable[..., torch.Tensor],
+        decompress: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> dict[int, DeltaRecordCodec.Batch]:
+        """Decode records into one batch per load group (see
+        ``DeltaRecordCodec.decode``).
+        """
+
+        def decode_piece(
+            record: tuple[int, str, int, torch.Tensor],
+        ) -> tuple[int, str, int, np.ndarray, np.ndarray]:
+            group, key, byte_offset, payload = record
+            if decompress is not None:
+                payload = decompress(payload)
+            gaps, xors = _decode_record(payload.numpy())
+            return group, key, byte_offset // _WORD_NBYTES, gaps, xors
+
+        # Two passes on the thread pool, one after the other; each runs its tasks in
+        # parallel. First decompress and split every record (one task per piece).
+        # Once all are done, pack each load group's pieces into one batch (one task
+        # per group), since a group needs all its pieces. E.g. 3 records in groups
+        # [0, 1, 1] run 3 decode tasks, then 2 pack tasks: group 0's one piece and
+        # group 1's two pieces.
+        groups = defaultdict(list)
+        for group, key, word_offset, gaps, xors in executor.map(decode_piece, records):
+            groups[group].append((key, word_offset, gaps, xors))
+        batches = executor.map(
+            lambda group: _SparseXorBatch.pack(group, allocate=allocate),
+            groups.values(),
+        )
+        return dict(zip(groups, batches, strict=True))

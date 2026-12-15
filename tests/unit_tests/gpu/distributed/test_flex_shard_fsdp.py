@@ -6,22 +6,37 @@
 
 """``parallelism.storage_sharding=FlexShardConfig()`` against FSDP2, bit for bit."""
 
+import os
+from contextlib import nullcontext
 from itertools import product
+from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
 import spmd_types as spmd
 import torch
-import torch.nn.functional as F
+import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
+from torch.distributed.checkpoint.format_utils import dcp_to_torch_save
+from torch.distributed.checkpoint.metadata import TensorStorageMetadata
 from torch.distributed.tensor import DTensor
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+)
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     with_comms,
 )
+from torch.testing._internal.distributed.checkpoint_utils import with_temp_dir
 
-from torchtitan.components.optim import GradientClipper
+from torchtitan.components.checkpointer import CheckpointManager
+from torchtitan.components.loss import CrossEntropyLoss
+from torchtitan.components.optim import AdamW, GradientClipper, OptimizersContainer
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.configs import DebugConfig
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.config.transform import ContextParallelTransform
 from torchtitan.distributed import utils as dist_utils
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
@@ -29,6 +44,10 @@ from torchtitan.distributed.storage_sharding import (
     FlexShardConfig,
     FullyShardConfig,
     StorageShardingConfig,
+)
+from torchtitan.models.common.attention import FlexInnerAttention
+from torchtitan.models.common.attention.cp_attention import (
+    AllGatherKVFlexInnerAttention,
 )
 from torchtitan.models.common.param_init import skip_param_init
 from torchtitan.models.llama3 import build_model_config as build_llama3_config
@@ -39,6 +58,7 @@ flex_shard = pytest.importorskip("flex_shard")
 
 pytestmark = pytest.mark.multi_gpu
 
+# Tokens per cp rank: CP's flex attention needs a 128-token block on each.
 _SEQ_LEN = 128
 
 
@@ -65,6 +85,7 @@ def _local(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.to_local() if isinstance(tensor, DTensor) else tensor
 
 
+@instantiate_parametrized_tests
 class TestFlexShardDecoder(DTensorTestBase):
     @property
     def world_size(self) -> int:
@@ -79,16 +100,24 @@ class TestFlexShardDecoder(DTensorTestBase):
         parallelism_context: ParallelismContext,
     ):
         parallelism = ParallelismConfig(
-            data_parallel_shard_degree=self.world_size,
+            data_parallel_shard_degree=parallelism_context.dp_shard,
+            tensor_parallel_degree=parallelism_context.tp,
+            enable_sequence_parallel=parallelism_context.enable_sequence_parallel,
+            context_parallel_degree=parallelism_context.cp,
             expert_parallel_degree=parallelism_context.ep,
             storage_sharding=storage_sharding,
         )
         model_config = build_config(
             flavor,
             parallelism=parallelism,
-            seq_len=_SEQ_LEN,
+            seq_len=_SEQ_LEN * parallelism_context.cp,
             attn_backend="flex",
         )
+        if parallelism_context.cp_enabled:
+            # As the CP recipes convert it.
+            model_config = ContextParallelTransform(
+                inner_attention_map={FlexInnerAttention: AllGatherKVFlexInnerAttention}
+            ).transform(model_config)
         _use_storage_sharding(parallelism, parallelism_context)
         with parallelism_context.activate_spmd(), torch.device("meta"):
             model = model_config.build()
@@ -130,10 +159,13 @@ class TestFlexShardDecoder(DTensorTestBase):
             with torch.no_grad():
                 reference.init_weights(buffer_device=None)
         full_params = dict(reference.named_parameters())
+        # Ranks are laid out (dp_shard, cp, tp), and the buckets shard over
+        # dp_shard and cp flattened.
+        tp = parallelism_context.tp
+        tp_rank, bucket_rank = self.rank % tp, self.rank // tp
         for fqn, param in model.named_parameters():
             (placement,) = flex_shard.get_placements(param)
             expected = full_params[fqn]
-            mesh = parallelism_context.get_mesh("dp_shard")
             if parallelism_context.ep > 1 and ".routed_experts." in fqn:
                 # EP splits the experts, and edp_shard shards each EP rank's part.
                 # A parameter all experts share, e.g. output_postprocess's, is
@@ -141,47 +173,74 @@ class TestFlexShardDecoder(DTensorTestBase):
                 if ".output_postprocess." not in fqn:
                     ep_mesh = parallelism_context.get_mesh("ep")
                     expected = expected.chunk(ep_mesh.size())[ep_mesh.get_local_rank()]
-                mesh = parallelism_context.get_mesh("edp_shard")
-            expected = expected.chunk(mesh.size(), placement.dim)
-            self.assertTrue(
-                torch.equal(param, expected[mesh.get_local_rank()]),
-                msg=f"{context} init {fqn}",
-            )
+                edp_shard = parallelism_context.get_mesh("edp_shard")
+                expected = expected.chunk(edp_shard.size(), placement.dim)
+                expected = expected[edp_shard.get_local_rank()]
+            else:
+                # TP splits a parameter in the dim where its tp rank's shape
+                # differs, and the bucket shards that shard.
+                for dim, (full, local) in enumerate(
+                    zip(expected.shape, flex_shard.get_global_shape(param))
+                ):
+                    if full != local:
+                        expected = expected.chunk(tp, dim)[tp_rank]
+                expected = expected.chunk(self.world_size // tp, placement.dim)
+                expected = expected[bucket_rank]
+            self.assertTrue(torch.equal(param, expected), msg=f"{context} init {fqn}")
 
     def _train(
-        self, model, model_config, parallelism, parallelism_context, microbatches
+        self,
+        model,
+        model_config,
+        parallelism,
+        parallelism_context,
+        microbatches,
+        *,
+        optim=None,
     ):
         _use_storage_sharding(parallelism, parallelism_context)
         gradient_clipper = GradientClipper.Config().build()
-        optim = torch.optim.AdamW(model.parameters(), lr=1e-3, foreach=True)
-        # One packed sequence per microbatch, as the data loader produces.
-        positions = torch.arange(_SEQ_LEN, device=self.device_type)
+        if optim is None:
+            optim = torch.optim.AdamW(model.parameters(), lr=1e-3, foreach=True)
+        # Vocab-parallel under TP, as in the recipes.
+        loss_config = CrossEntropyLoss.Config(global_vocab_size=model_config.vocab_size)
+        loss_fn = loss_config.build()
+        # One packed sequence per microbatch, as the data loader produces. CP
+        # shards it, and the tp and cp ranks of a data-parallel rank share it.
+        seq_len = _SEQ_LEN * parallelism_context.cp
+        positions = torch.arange(seq_len, device=self.device_type)
+        dp_rank = self.rank // (parallelism_context.cp * parallelism_context.tp)
         history = []
         for step in range(3):
             losses = []
             for microbatch in range(microbatches):
                 generator = torch.Generator().manual_seed(
-                    1000 * step + 10 * microbatch + self.rank
+                    1000 * step + 10 * microbatch + dp_rank
                 )
                 tokens, labels = (
                     torch.randint(
-                        model_config.vocab_size, (_SEQ_LEN,), generator=generator
+                        model_config.vocab_size, (seq_len,), generator=generator
                     ).to(self.device_type)
                     for _ in range(2)
                 )
-                inputs, labels, model_kwargs, _ = model.preprocess_inputs(
-                    {"input": tokens, "labels": labels, "positions": positions},
-                    parallelism_context=parallelism_context,
-                    parallelism=parallelism,
-                    # The trainer's count for MoE load balancing, without padding.
-                    global_routing_token_counts=torch.tensor(
-                        [_SEQ_LEN * self.world_size * microbatches],
-                        device=self.device_type,
-                    ),
-                )
+                # In the SPMD context, as the trainer does, so that CP shards
+                # the inputs.
                 with parallelism_context.activate_spmd():
-                    logits = model(inputs, **model_kwargs)
-                    loss = F.cross_entropy(logits.float(), labels)
+                    inputs, labels, model_kwargs, _ = model.preprocess_inputs(
+                        {"input": tokens, "labels": labels, "positions": positions},
+                        parallelism_context=parallelism_context,
+                        parallelism=parallelism,
+                        # The trainer's count for MoE load balancing, without
+                        # padding.
+                        global_routing_token_counts=torch.tensor(
+                            [seq_len * parallelism_context.dp_shard * microbatches],
+                            device=self.device_type,
+                        ),
+                    )
+                    output = model(inputs, **model_kwargs)
+                    loss, _ = loss_fn(
+                        output, labels, torch.tensor(_SEQ_LEN, device=self.device_type)
+                    )
                     with spmd.no_typecheck():
                         loss.backward()
                 losses.append(loss.detach())
@@ -211,17 +270,25 @@ class TestFlexShardDecoder(DTensorTestBase):
                 torch.equal(expected_tensor, actual[fqn]), msg=f"{context} {fqn}"
             )
 
-    def _check_matches_fsdp2(self, *, ep: int, cases) -> None:
+    def _check_matches_fsdp2(
+        self,
+        *,
+        ep: int,
+        cases,
+        tp: int = 1,
+        cp: int = 1,
+        sequence_parallel: bool = False,
+    ) -> None:
         # One context, as in training: both backends shard over its meshes.
         parallelism_context = ParallelismContext(
             dp_replicate=1,
-            dp_shard=self.world_size,
-            cp=1,
-            tp=1,
+            dp_shard=self.world_size // (tp * cp),
+            cp=cp,
+            tp=tp,
             pp=1,
             ep=ep,
             world_size=self.world_size,
-            enable_sequence_parallel=False,
+            enable_sequence_parallel=sequence_parallel,
         )
         for (build_config, flavor), reshard_after_forward, microbatches in cases:
             context = (
@@ -308,3 +375,358 @@ class TestFlexShardDecoder(DTensorTestBase):
                 [(build_muse_spark_config, "debugmodel")], ["default"], (1, 2)
             ),
         )
+
+    @with_comms
+    def test_matches_fsdp2_with_tensor_parallelism(self):
+        # TP splits a parameter in one dim, which the bucket shards within each
+        # tp rank's shard when it is the bucket's dim too. Under sequence
+        # parallelism, the norm weights are typed R on tp, as are Qwen3's QK
+        # norms and router: each tp rank's grad is partial, and both backends
+        # all-reduce it over tp before the reduce-scatter. The grad norm reduces
+        # over dp_shard, then tp. Qwen3 MoE needs ep >= tp, and the experts'
+        # norm reduces over edp_shard, then ep.
+        self._check_matches_fsdp2(
+            ep=2,
+            tp=2,
+            sequence_parallel=True,
+            cases=product(
+                (
+                    (build_llama3_config, "debugmodel"),
+                    (build_qwen3_config, "debugmodel_moe"),
+                ),
+                ("default",),
+                (1, 2),
+            ),
+        )
+
+    @with_comms
+    def test_matches_fsdp2_with_tensor_parallelism_without_sequence_parallelism(
+        self,
+    ):
+        # Without sequence parallelism, the norm weights are typed I on tp: each
+        # tp rank computes their whole grad, so neither backend all-reduces it.
+        self._check_matches_fsdp2(
+            ep=1,
+            tp=2,
+            cases=product([(build_llama3_config, "debugmodel")], ("default",), (1, 2)),
+        )
+
+    @with_comms
+    def test_matches_fsdp2_with_tensor_and_context_parallelism(self):
+        # Needs 4 ranks. The buckets shard over dp_shard and cp, flattened, and
+        # the grad norm of the dense parameters reduces over that mesh, then tp.
+        self._check_matches_fsdp2(
+            ep=1,
+            tp=2,
+            cp=2,
+            cases=product([(build_llama3_config, "debugmodel")], ("default",), (1,)),
+        )
+
+    @with_comms
+    def test_matches_fsdp2_with_context_parallelism(self):
+        # Each cp rank's grads cover its own tokens. FSDP2 sums them in its
+        # reduce-scatter over dp_shard and cp, flattened into one axis, and so
+        # do FlexShard's buckets. Qwen3's routed experts shard over it too.
+        self._check_matches_fsdp2(
+            ep=1,
+            cp=2,
+            cases=product(
+                (
+                    (build_llama3_config, "debugmodel"),
+                    (build_qwen3_config, "debugmodel_moe"),
+                ),
+                ("default",),
+                (1, 2),
+            ),
+        )
+
+    @with_comms
+    @with_temp_dir
+    @parametrize("tp", [1, 2])
+    def test_checkpoints_match_fsdp2(self, tp: int):
+        # FlexShard loads FSDP2's checkpoint of the model and its AdamW states,
+        # and saves it again chunk for chunk and bit for bit, also as a bf16
+        # export. With ep=2, the routed experts are split over ep, then over
+        # edp_shard. With tp=2, TP splits the dense parameters in dim 0 or 1,
+        # and the buckets shard each tp rank's part. Under sequence
+        # parallelism, the norm weights are replicated over tp, so both
+        # backends save each of their chunks once.
+        parallelism_context = ParallelismContext(
+            dp_replicate=1,
+            dp_shard=self.world_size // tp,
+            cp=1,
+            tp=tp,
+            pp=1,
+            ep=2,
+            world_size=self.world_size,
+            enable_sequence_parallel=tp > 1,
+        )
+
+        def build(storage_sharding, folder, **config):
+            model, *setup = self._build(
+                build_qwen3_config,
+                "debugmodel_moe",
+                storage_sharding,
+                parallelism_context,
+            )
+            optimizers = OptimizersContainer(
+                OptimizersContainer.Config(
+                    optimizers=[AdamW.Config(pattern=".*", lr=1e-3)]
+                ),
+                model_parts=[model],
+            )
+            # As Optim does.
+            storage_sharding.declare_optimizer_state_layouts(
+                optimizers.optimizers, model_parts=[model]
+            )
+            checkpointer = CheckpointManager(
+                CheckpointManager.Config(
+                    folder=folder,
+                    interval=1,
+                    keep_latest_k=0,
+                    export_dtype="bfloat16",
+                    **config,
+                ),
+                model_parts=[model],
+                optimizers=optimizers,
+                lr_schedulers=cast(Any, None),
+                ema=None,
+                extra_states={},
+                sd_adapter=None,
+                base_folder=self.temp_dir,
+            )
+            return model, setup, optimizers, checkpointer
+
+        model, setup, optimizers, checkpointer = build(FullyShardConfig(), "fsdp2")
+        self._train(model, *setup, 1, optim=optimizers)
+        checkpointer.save(3)
+        checkpointer.save(3, last_step=True)
+        checkpointer.close()
+
+        # FlexShard's own initialization differs from FSDP2's, so only a load
+        # gives it FSDP2's values.
+        flex, _, flex_optimizers, checkpointer = build(
+            FlexShardConfig(),
+            "flex",
+            initial_load_path=os.path.join(self.temp_dir, "fsdp2", "step-3"),
+            initial_load_model_only=False,
+        )
+        self.assertTrue(checkpointer.load())
+        # Saving again gives the same checkpoint even if ranks swapped their
+        # shards, so check that each rank loaded FSDP2's.
+        self._assert_equal_tensors(
+            self._local_params(model), self._local_params(flex), "loaded param"
+        )
+        self._assert_equal_tensors(
+            self._optimizer_states(model, optimizers),
+            self._optimizer_states(flex, flex_optimizers),
+            "loaded AdamW state",
+        )
+        checkpointer.save(3)
+        checkpointer.save(3, last_step=True)
+        checkpointer.close()
+        for checkpoint in ("step-3", os.path.join("exports", "step-3")):
+            self._assert_equal_checkpoints(
+                os.path.join(self.temp_dir, "fsdp2", checkpoint),
+                os.path.join(self.temp_dir, "flex", checkpoint),
+            )
+
+    def _optimizer_states(self, model, optimizers) -> dict[str, torch.Tensor]:
+        states = {p: s for o in optimizers.optimizers for p, s in o.state.items()}
+        return {
+            f"{fqn} {name}": _local(value)
+            for fqn, param in model.named_parameters()
+            for name, value in states[param].items()
+        }
+
+    def _check_hf_loads_match_fsdp2(self, *, ep: int, cases, tp: int = 1) -> None:
+        # For each case, FSDP2 trains three steps and exports a Hugging Face
+        # checkpoint. A fresh FlexShard model, from its own initialization,
+        # loads it, with groups of at most group_bytes (None: the default), and
+        # each shard must equal its box of the exported parameters.
+        parallelism_context = ParallelismContext(
+            dp_replicate=1,
+            dp_shard=self.world_size // tp,
+            cp=1,
+            tp=tp,
+            pp=1,
+            ep=ep,
+            world_size=self.world_size,
+            enable_sequence_parallel=tp > 1,
+        )
+
+        def build(build_config, flavor, storage_sharding, folder, **config):
+            model, *setup = self._build(
+                build_config, flavor, storage_sharding, parallelism_context
+            )
+            checkpointer = CheckpointManager(
+                CheckpointManager.Config(folder=os.path.join(flavor, folder), **config),
+                model_parts=[model],
+                optimizers=cast(Any, None),
+                lr_schedulers=cast(Any, None),
+                ema=None,
+                extra_states={},
+                sd_adapter=type(model).state_dict_adapter_cls(model.config, None),
+                base_folder=self.temp_dir,
+            )
+            return model, setup, checkpointer
+
+        for (build_config, flavor), group_bytes in cases:
+            fsdp2, setup, export = build(
+                build_config,
+                flavor,
+                FullyShardConfig(),
+                "fsdp2",
+                last_save_in_hf=True,
+            )
+            self._train(fsdp2, *setup, 1)
+            export.save(3, last_step=True)
+            export.close()
+            flex, _, checkpointer = build(
+                build_config,
+                flavor,
+                FlexShardConfig(),
+                "flex",
+                initial_load_path=os.path.join(
+                    self.temp_dir, flavor, "fsdp2", "exports", "step-3"
+                ),
+                initial_load_in_hf=True,
+            )
+            with (
+                patch(
+                    "torchtitan.components.checkpointer.local_shards._HF_LOAD_GROUP_BYTES",
+                    group_bytes,
+                )
+                if group_bytes is not None
+                else nullcontext(),
+                patch.object(dcp, "load", wraps=dcp.load) as load,
+            ):
+                self.assertTrue(checkpointer.load())
+            checkpointer.close()
+            # One rank reads each Hugging Face tensor.
+            reads: list[Any] = [None] * self.world_size
+            dist.all_gather_object(
+                reads, [key for call in load.call_args_list for key in call.args[0]]
+            )
+            read_keys = [key for keys in reads for key in keys]
+            self.assertEqual(len(read_keys), len(set(read_keys)), msg=f"{flavor} reads")
+            exported = {
+                fqn: cast(DTensor, param).full_tensor()
+                for fqn, param in fsdp2.named_parameters()
+            }
+            layouts = flex_shard.get_flex_shard_global_layouts(flex)
+            mismatches = [
+                fqn
+                for fqn, param in flex.named_parameters()
+                if not all(
+                    torch.equal(
+                        param[_box(local_offset, size)],
+                        exported[fqn][_box(global_offset, size)],
+                    )
+                    for global_offset, local_offset, size in zip(
+                        layouts[fqn].global_offsets,
+                        layouts[fqn].local_offsets,
+                        layouts[fqn].local_sizes,
+                        strict=True,
+                    )
+                )
+            ]
+            # Fail on every rank together. Otherwise a rank whose shards match
+            # would wait in the next case's collectives for one that failed.
+            all_mismatches: list[Any] = [None] * self.world_size
+            dist.all_gather_object(all_mismatches, mismatches)
+            self.assertFalse(
+                any(all_mismatches),
+                msg=f"{flavor} FlexShard shards, by rank: {all_mismatches}",
+            )
+
+    @with_comms
+    @with_temp_dir
+    @parametrize("tp", [1, 2])
+    def test_hf_loads_match_fsdp2(self, tp: int):
+        # Llama 3 splits the packed QKV and the stacked w13, and permutes the
+        # query and key rows for rotary embeddings. The plain debug model loads
+        # in one group. With tied weights, to_hf gives no tensor for lm_head's
+        # weight, whose shard tok_embeddings' Hugging Face tensor fills. Each of
+        # its parameters loads alone, so a conversion that needs another
+        # parameter fails, as it would across the groups of a larger model. TP
+        # splits wo and w2 in their last dim, so each shard holds columns of its
+        # rows of o_proj and down_proj, and the other weights in a leading dim.
+        # The buckets then shard each tp rank's part.
+        cases = [((build_llama3_config, "debugmodel"), None if tp == 1 else 1)]
+        if tp == 1:
+            cases.append(((_build_tied_llama3_config, "debugmodel_tied"), 1))
+        self._check_hf_loads_match_fsdp2(ep=1, cases=cases, tp=tp)
+
+    @with_comms
+    @with_temp_dir
+    def test_hf_loads_match_fsdp2_with_expert_parallelism(self):
+        # Qwen3 splits the routed experts into one tensor per expert, which
+        # ep=2 splits over EP ranks, then edp_shard. Each parameter loads alone.
+        self._check_hf_loads_match_fsdp2(
+            ep=2, cases=[((build_qwen3_config, "debugmodel_moe"), 1)]
+        )
+
+    def _assert_equal_checkpoints(self, expected_dir: str, actual_dir: str) -> None:
+        """Assert that two DCP checkpoints hold the same keys, the same chunks
+        of full tensors of the same shapes and dtypes, and the same values.
+
+        Rank 0 compares and shares the outcome, so a mismatch fails every rank
+        at once instead of leaving the others in a collective.
+        """
+        error: list[Exception | None] = [None]
+        if self.rank == 0:
+            key = "keys"
+            try:
+                metadata = [
+                    dcp.FileSystemReader(path).read_metadata().state_dict_metadata
+                    for path in (expected_dir, actual_dir)
+                ]
+                self.assertEqual(sorted(metadata[0]), sorted(metadata[1]))
+                for key, expected in metadata[0].items():
+                    actual = metadata[1][key]
+                    self.assertIs(type(actual), type(expected))
+                    if isinstance(expected, TensorStorageMetadata):
+                        self.assertEqual(
+                            (actual.size, actual.properties.dtype, _chunks(actual)),
+                            (
+                                expected.size,
+                                expected.properties.dtype,
+                                _chunks(expected),
+                            ),
+                        )
+                states = []
+                for path in (expected_dir, actual_dir):
+                    dcp_to_torch_save(path, f"{path}.pt")
+                    states.append(torch.load(f"{path}.pt", weights_only=False))
+                for key, expected in states[0].items():
+                    if isinstance(expected, torch.Tensor):
+                        self.assertTrue(torch.equal(expected, states[1][key]))
+                    else:
+                        self.assertEqual(expected, states[1][key])
+            except Exception as e:
+                error = [AssertionError(f"{actual_dir} vs {expected_dir}, {key}: {e}")]
+        dist.broadcast_object_list(error)
+        if error[0] is not None:
+            raise error[0]
+
+
+def _box(offsets, sizes) -> tuple[slice, ...]:
+    return tuple(
+        slice(offset, offset + size)
+        for offset, size in zip(offsets, sizes, strict=True)
+    )
+
+
+def _chunks(
+    metadata: TensorStorageMetadata,
+) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
+    """A checkpointed tensor's non-empty chunks as (offsets, sizes) pairs.
+
+    FSDP2 also saves an empty chunk for each rank without data.
+    """
+    return sorted(
+        (tuple(chunk.offsets), tuple(chunk.sizes))
+        for chunk in metadata.chunks
+        if all(chunk.sizes)
+    )
