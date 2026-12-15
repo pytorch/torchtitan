@@ -136,6 +136,10 @@ def _terminal_bench_rollouter_config(
                     max_turns=max_turns,
                     timeout=AgentTimeoutConfig(
                         setup=600,
+                        # Bash-harness rollouts that finished normally ran up to 85 min of agent
+                        # time in a 3-step A/B, so 5400 s would cut some. A command that never exits
+                        # (verifiers#3508) holds one group slot until this timeout; with
+                        # target_offpolicy_steps > 0 the trainer keeps training on other groups.
                         rollout=7200,
                         scoring=12000,
                     ),
