@@ -40,9 +40,9 @@ def _privatize_custom_meta(node: fx.Node) -> None:
         node.meta["custom"] = dict(custom)
 
 
-# Module FQNs whose backward is not an activation-checkpoint region. In a
+# Module FQNs whose initial backward is not an activation-checkpoint region. In a
 # forward-loss-backward graph the backward runs in reverse module order, so the
-# loss / lm_head backward always precedes the model-layer backward. A
+# initial loss / lm_head backward precedes the model-layer backward. A
 # chunked-loss / lm_head backward can *consume* must_recompute forward nodes
 # (the tied embedding weight and shared rope buffers flow into the loss
 # backward), but recompute belongs to the model-layer backward. These FQNs mark
@@ -55,12 +55,13 @@ def _collect_backward_regions(
 ) -> list[tuple[int, int, bool]]:
     """Returns (bwd_start, bwd_end, needs_remat) for each model-layer backward region.
 
-    Relies on the forward-loss-backward structure: the loss / lm_head backward
-    always precedes the model-layer backward. We find the last loss / lm_head
-    node and collect backward regions only from there on, so chunked-loss
+    Relies on the forward-loss-backward structure: the initial loss / lm_head
+    backward precedes the model-layer backward. We find the first model-layer
+    backward node and collect backward regions only from there on, so chunked-loss
     backward chunks are never counted as remat regions -- only the model-layer
     backward that follows is. When there are no loss / lm_head nodes (e.g. a
-    synthetic unit-test graph) collection starts at the beginning.
+    synthetic unit-test graph) collection starts at the beginning. Without a
+    layer annotation, collection starts after the last loss / lm_head node.
 
     Regions are maximal contiguous runs of backward nodes, as [start, end)
     indices into the graph node list. ``needs_remat`` is True when a backward
@@ -68,9 +69,12 @@ def _collect_backward_regions(
     """
     all_nodes = list(gm.graph.nodes)
 
-    # Skip everything up to and including the last loss / lm_head node.
+    # Skip everything up to and including the initial loss / lm_head backward.
+    # Later tied-weight head gradients must not move the model-layer boundary.
     start_idx = 0
     for idx, node in enumerate(all_nodes):
+        if _is_backward_node(node) and _get_module_fqn(node).startswith("layers."):
+            break
         if _get_module_fqn(node) in _NON_AC_MODULE_FQNS:
             start_idx = idx + 1
 
@@ -119,7 +123,7 @@ def selective_activation_remat_pass(
     non-strict ``make_fx`` tracing when tracing ``torch.autograd.grad``.
 
     The graph may contain multiple disjoint backward regions (e.g. one per
-    chunk of a chunked loss). ``_collect_backward_regions`` excludes loss /
+    chunk of a chunked loss). ``_collect_backward_regions`` excludes initial loss /
     lm_head regions from remat even when they consume must_recompute forward
     nodes, so recompute is driven only by the model-layer backward. Exactly one
     remat region is expected; more than one is an error.
@@ -138,7 +142,7 @@ def selective_activation_remat_pass(
     if not regions:
         return gm
 
-    # Loss / lm_head backward regions are already filtered out by
+    # Initial loss / lm_head backward regions are already filtered out by
     # _collect_backward_regions, so the remaining needs-remat regions are the
     # model-layer AC regions; exactly one is expected.
     remat_regions = [(s, e) for s, e, needs in regions if needs]
@@ -372,7 +376,7 @@ def selective_activation_remat_pass(
             "Recomputing %s before backward node %s", fwd_node.name, bwd_target.name
         )
 
-    # Redirect every direct backward consumer of a recomputed forward node
+    # Redirect every direct backward consumer in the selected remat region
     # to read from the dup. Backward consumers of offloaded forward nodes
     # were already redirected to their reload chain by the CPU offload
     # pass, so the offload branch of remat_input is a no-op here.
@@ -382,7 +386,9 @@ def selective_activation_remat_pass(
         for user in fwd_node.users
         if _is_backward_node(user)
     }
-    for bwd_node in direct_bwd_consumers:
+    # Earlier loss/head backward nodes run before recomputed values exist.
+    # Redirect only consumers inside the selected backward region.
+    for bwd_node in direct_bwd_consumers.intersection(bwd_nodes):
         bwd_node.args = torch.fx.map_arg(bwd_node.args, remat_input)
         bwd_node.kwargs = torch.fx.map_arg(bwd_node.kwargs, remat_input)
 

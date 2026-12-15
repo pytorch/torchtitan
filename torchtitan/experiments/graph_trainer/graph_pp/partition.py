@@ -263,11 +263,14 @@ def _saved_values_for_backward(
     """
     forward_nodes = node_closure(fwd_outputs)
     backward_nodes = node_closure(bwd_outputs)
+    backward_output_nodes = {v for v in bwd_outputs if isinstance(v, fx.Node)}
     saved: list[fx.Node] = []
     for node in joint.graph.nodes:
         if node not in forward_nodes or node.name in backward_only_names:
             continue
-        if any(
+        # A forward value returned directly by backward also needs saving.
+        # It may have no backward compute user for the user-based check to find.
+        if node in backward_output_nodes or any(
             user in backward_nodes and user not in forward_nodes for user in node.users
         ):
             saved.append(node)

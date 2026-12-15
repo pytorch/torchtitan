@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import dataclasses
+import importlib.util
 import types
 import unittest
 from typing import Any, cast
@@ -714,6 +715,7 @@ class GraphRuntimeTraceTest(unittest.TestCase):
         info = forward_context.resolve_activation_slot.call_args.args[0]
         self.assertEqual((info.stage_index, info.microbatch_index), (0, 0))
 
+    @unittest.skipUnless(importlib.util.find_spec("dist_moe"), "needs dist_moe")
     def test_dist_moe_slot_is_an_explicit_stage_graph_input(self) -> None:
         """The exact BF16 and MXFP8 forward schemas consume one slot input."""
         for op, slot_index in _dist_moe_forward_slot_arguments():
@@ -1120,6 +1122,7 @@ class GraphRuntimeTraceTest(unittest.TestCase):
         run_traced_mock.assert_called_once_with(
             traced,
             module=module,
+            optimizers=(),
             precompile_meshes=runtime_meshes,
         )
 
@@ -1159,6 +1162,7 @@ class GraphRuntimeTraceTest(unittest.TestCase):
                 loss_fn=loss_fn,
                 trainer_config=trainer_config,
                 parallelism_context=types.SimpleNamespace(),
+                optimizer_step=None,
             )
 
         self.assertIsInstance(stage.graphs, GraphTrainerJointStageGraphs)
@@ -1321,6 +1325,7 @@ class GraphRuntimeTraceTest(unittest.TestCase):
                         trainer_config=cast(Any, trainer_config),
                         loss_fn=mock.Mock(),
                         parallelism_context=mock.Mock(),
+                        optimizer_step=None,
                     )
                 config = register_mock.call_args.kwargs["config"]
                 self.assertEqual(
