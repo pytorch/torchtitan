@@ -702,3 +702,15 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
         device_memory_monitor.reset_peak_stats.assert_called_once_with()
 
     asyncio.run(run())
+
+
+def test_distillation_recipe_keeps_equal_reward_groups() -> None:
+    """Dropping zero-std reward groups would discard the teacher's signal on them."""
+    from torchtitan_recipes.tests.rl.alphabet_sort import rl_opd_qwen3_0_6b_varlen
+
+    config = rl_opd_qwen3_0_6b_varlen()
+    config.async_loop.training_batch_builder.training_sample_builder.drop_zero_std_reward_groups = (
+        True
+    )
+    with pytest.raises(ValueError, match="drop_zero_std_reward_groups=False"):
+        config.__post_init__()

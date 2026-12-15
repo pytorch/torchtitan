@@ -62,8 +62,10 @@ from torchtitan.rl.trainer.losses import (
     DPPOLoss,
     GRPOLoss,
     IcePopLoss,
+    OnPolicyDistillation,
     ScoreCentering,
 )
+from torchtitan.rl.trainer.teacher import Teacher
 from torchtitan.rl.trainer.trainer import Trainer
 from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
 from torchtitan.rl.trainer.training_sample_builder import TrainingSampleBuilder
@@ -87,6 +89,41 @@ def rl_grpo_qwen3_0_6b_varlen_checkpoint_test(
     assert config.trainer.checkpointer is not None
     config.trainer.checkpointer.interval = 2
     config.trainer.optim.lr_scheduler.total_steps = 4
+    return config
+
+
+def rl_opd_qwen3_0_6b_varlen(*, seq_len: int = 2048) -> Controller.Config:
+    """``rl_grpo_qwen3_0_6b_varlen`` with on-policy distillation from a frozen Qwen3-1.7B
+    teacher on the trainer GPUs (6 GPUs: 4 gen + 2 train)."""
+    config = rl_grpo_qwen3_0_6b_varlen(seq_len=seq_len)
+    teacher_model, _ = build_rl_model_configs(
+        build_model_config,
+        "1.7B",
+        seq_len=seq_len,
+        attn_backend="varlen",
+        trainer_parallelism=config.trainer.parallelism,
+        generator_parallelism=config.generator.parallelism,
+    )
+    config.trainer = dataclasses.replace(
+        config.trainer,
+        teacher=Teacher.Config(
+            model=teacher_model, hf_assets_path="./assets/hf/Qwen3-1.7B"
+        ),
+        loss=dataclasses.replace(
+            config.trainer.loss,
+            loss_fn=dataclasses.replace(
+                config.trainer.loss.loss_fn,
+                distillation=OnPolicyDistillation.Config(
+                    kl_coef=1.0, reward_advantage_coef=0.0
+                ),
+            ),
+        ),
+    )
+    builder = config.async_loop.training_batch_builder
+    builder.training_sample_builder = dataclasses.replace(
+        builder.training_sample_builder, drop_zero_std_reward_groups=False
+    )
+    config.__post_init__()
     return config
 
 

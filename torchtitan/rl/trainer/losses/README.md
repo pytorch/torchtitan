@@ -178,11 +178,25 @@ trainer=Trainer.Config(
 )
 ```
 
+Groups whose rollouts all get the same reward have zero reward advantage but still carry the
+teacher's per-token signal, so keep them (the controller raises otherwise):
+
+```python
+async_loop=AsyncLoopConfig(
+    training_batch_builder=TrainingBatchBuilder.Config(
+        training_sample_builder=TrainingSampleBuilder.Config(drop_zero_std_reward_groups=False)
+    ),
+    ...
+)
+```
+
 `teacher_model` is built like the student's model config (trainer parallelism, same
 transforms such as `LMHeadFP32OutputTransform`). The teacher runs a no-grad forward on the
-student's preprocessed microbatch, so it needs the student's attention backend. Not supported:
-pipeline parallelism, top-k/top-p sampling (the student's logprobs would be renormalized over
-each kept set, the teacher's would not).
+student's preprocessed microbatch, so it must use the student's tokenizer (identical token ids,
+checked when the teacher is built) and attention backends (checked at config time). Not
+supported: pipeline parallelism, top-k/top-p sampling (the student's logprobs would be
+renormalized over each kept set, the teacher's would not). Example recipe:
+`rl_opd_qwen3_0_6b_varlen` in `torchtitan_recipes/tests/rl/alphabet_sort.py`.
 
 Metrics: `distill/reverse_kl_mean` (the k1 estimate of `KL(p_S || p_T)` over loss tokens) and
 `distill/advantage_mean`.

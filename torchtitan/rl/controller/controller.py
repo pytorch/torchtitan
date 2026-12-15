@@ -568,6 +568,18 @@ class Controller(Configurable):
                         "generator.sampling.top_k=None and top_p=1.0."
                     )
 
+            if (
+                self.trainer.teacher is not None
+                and self.async_loop.training_batch_builder.training_sample_builder.drop_zero_std_reward_groups
+            ):
+                # Equal-reward groups have zero reward advantage but still carry the
+                # teacher's per-token signal; early in training they are most groups.
+                raise ValueError(
+                    "On-policy distillation needs async_loop.training_batch_builder."
+                    "training_sample_builder.drop_zero_std_reward_groups=False: groups "
+                    "whose rollouts all score the same still carry the teacher's signal."
+                )
+
             top_k = self.generator.sampling.top_k
             vocab_size = self.generator.model.vocab_size
             if top_k is not None and top_k >= vocab_size:
