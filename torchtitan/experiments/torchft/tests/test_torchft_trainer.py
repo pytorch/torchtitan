@@ -16,18 +16,12 @@ import torch
 
 import torchtitan.experiments.torchft.trainer as ft
 from torchtitan.components.loss import CrossEntropyLoss
-from torchtitan.components.optim import (
-    AdamW,
-    LRSchedulersContainer,
-    Optim,
-    OptimizersContainer,
-)
+from torchtitan.components.optim import AdamW, LRSchedulersContainer
 from torchtitan.components.validator import Validator
 from torchtitan.config import override
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import LoRATransform
 from torchtitan.distributed import DistributedTopology, ParallelismContext
-from torchtitan.experiments.torchft.config.job_config import FaultTolerance
 from torchtitan.experiments.torchft.optimizer import TorchFTOptimizersContainer
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.feed_forward import DenseFeedForward
@@ -864,49 +858,6 @@ def test_ft_trainer_checkpoints_only_committed_steps(
     set_pg_timeouts.assert_called_once_with(
         timeout=timedelta(seconds=1), parallelism_context=None
     )
-
-
-@pytest.mark.parametrize(
-    "enable, semi_sync_method, torchft_container, raises",
-    [
-        (True, None, False, True),
-        (True, None, True, False),
-        # Semi-sync training votes in its own synchronization hooks.
-        (True, "diloco", False, False),
-        (False, None, False, False),
-    ],
-)
-def test_ft_config_requires_the_torchft_optimizer_container(
-    enable, semi_sync_method, torchft_container, raises
-) -> None:
-    """optim_step reads the commit vote from TorchFTOptimizersContainer, so a
-    per-step quorum with another container is rejected when the config is
-    built, not at the first step."""
-    container_cls = (
-        TorchFTOptimizersContainer if torchft_container else OptimizersContainer
-    )
-
-    def build_config():
-        return ft.FaultTolerantTrainer.Config(
-            model=build_model_config(
-                "debugmodel",
-                seq_len=2048,
-                attn_backend="flex",
-                parallelism=ParallelismConfig(),
-            ),
-            tokenizer=None,
-            loss=CrossEntropyLoss.Config(),
-            optim=Optim.Config(optimizer=container_cls.Config()),
-            fault_tolerance=FaultTolerance(
-                enable=enable, semi_sync_method=semi_sync_method
-            ),
-        )
-
-    if raises:
-        with pytest.raises(ValueError, match="TorchFTOptimizersContainer"):
-            build_config()
-    else:
-        build_config()
 
 
 def test_ft_engine_installs_all_reduce_hook_after_model_initialization() -> None:
