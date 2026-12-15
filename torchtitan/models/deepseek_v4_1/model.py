@@ -18,8 +18,10 @@ import torch
 import torch_remat as remat
 
 from torchtitan.distributed.local_compile import LocalCompileConfig
+from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import (
     annotate_input_spmd_types,
+    invariant_to_replicate,
     spmd_local_context,
 )
 from torchtitan.models.base.module import ModuleDict
@@ -33,6 +35,7 @@ from torchtitan.models.common.multimodal import (
     build_vision_bank_indices,
     gather_vision_embeds,
     MultimodalModel,
+    replicate_to_residual,
 )
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.row_sharded_embedding import (
@@ -499,7 +502,9 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model, MultimodalModel):
                 grid_thw=(1, 3, 3),
                 device=hidden_TD.device,
             )
-            features_VD = self.vision(pixel_values, grid_hw=((3, 3),))
+            features_VD = invariant_to_replicate(
+                self.vision(pixel_values, grid_hw=((3, 3),)), MeshAxisName.TP
+            )
             hidden_TD = add_zero_vision_dependency(hidden_TD, features_VD)
             # The marker table also needs a (zero) gradient for FSDP.
             with spmd.local():
@@ -518,8 +523,14 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model, MultimodalModel):
                 f"V4.1 vision supports image grids up to {max_coordinate} patches "
                 "per side."
             )
-        features_VD = self.vision(
-            pixel_values, grid_hw=tuple((height, width) for _, height, width in grids)
+        # The encoder output is TP-invariant, but the merged stream's gradient
+        # is TP-partial.
+        features_VD = invariant_to_replicate(
+            self.vision(
+                pixel_values,
+                grid_hw=tuple((height, width) for _, height, width in grids),
+            ),
+            MeshAxisName.TP,
         )
         if not torch.compiler.is_compiling():
             torch._assert_async(
@@ -533,6 +544,8 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model, MultimodalModel):
                 token_types, placeholder_id=1
             ),
         )
+        # The marker table is TP-Replicate like the merged stream; FSDP sums
+        # its TP-partial gradient.
         markers_MD = self.image_embeddings.weight.to(hidden_TD.dtype)
         for token_type, row in ((0, 0), (2, 1), (3, 2)):
             with spmd.local():
@@ -559,14 +572,19 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model, MultimodalModel):
         grid_thw=None,
     ):
         with spmd_local_context("dp"):
+            # The image merge writes arbitrary positions, so every TP rank
+            # needs the full sequence.
+            hidden_TD = maybe_gather_tp_input(
+                self.tok_embeddings, self.tok_embeddings(tokens)
+            )
             hidden_TD = self._merge_images(
-                self.tok_embeddings(tokens),
+                hidden_TD,
                 pixel_values=pixel_values,
                 grid_thw=grid_thw,
                 token_types=token_types,
             )
         return self._forward_backbone(
-            hidden_TD,
+            replicate_to_residual(hidden_TD),
             tokens,
             positions=positions,
             attention_metadata=attention_metadata,

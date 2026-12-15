@@ -16,6 +16,7 @@ import spmd_types as spmd
 import torch
 import torch_remat as remat
 
+from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.common.activation import LimitedSwiGLU
 from torchtitan.models.common.moe import MoE, TokenChoiceTopKRouter
 
@@ -138,6 +139,12 @@ class ModalityMoE(MoE):
         image_mask_T=None,
         **router_kwargs
     ):
+        tp_group = spmd_mesh_group("tp")
+        if image_mask_T is not None and tp_group is not None:
+            # Follow the token shard used by the common MoE's routed branch.
+            image_mask_T = spmd.redistribute(
+                image_mask_T, tp_group, src=spmd.R, dst=spmd.S(0)
+            )
         return super().forward(
             x_TD,
             padding_mask_T=padding_mask_T,
@@ -159,6 +166,10 @@ def update_image_expert_bias(model_parts, parallelism_context):
     if not moes:
         return
     counts_LE = torch.vstack([moe.router.image_tokens_per_expert_E for moe in moes])
+    if parallelism_context.ep_enabled and parallelism_context.tp > 1:
+        torch.distributed.all_reduce(
+            counts_LE, group=parallelism_context.get_dense_tp_mesh().get_group()
+        )
     loss_mesh = parallelism_context.get_optional_mesh("loss")
     if loss_mesh is not None:
         torch.distributed.all_reduce(counts_LE, group=loss_mesh.get_group())

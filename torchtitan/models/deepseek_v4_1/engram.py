@@ -15,9 +15,11 @@ from math import isqrt
 
 import numpy as np
 
+import spmd_types as spmd
 import torch
 import torch_remat as remat
 
+from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.row_sharded_embedding import (
@@ -240,6 +242,17 @@ class Engram(Module):
     ):
         # The residual's dtype matches FSDP's BF16 cast of an ordinary table.
         features_TQE = self.embed(hashes_TQ, routing=routing, dtype=x_TCD.dtype)
+        if (tp_group := spmd_mesh_group("tp")) is not None:
+            # The table shards features over TP; regroup the looked-up vectors
+            # to the residual's token layout: sequence shards under SP, else
+            # invariant (every TP rank computes the full Engram update).
+            features_TQE = spmd.redistribute(
+                features_TQE,
+                tp_group,
+                src=spmd.S(2),
+                dst=spmd.S(0) if spmd_dense_sp_enabled() else spmd.I,
+                backward_options={"op_dtype": features_TQE.dtype},
+            )
         if self.quantize:
             features_TQE = fp8_activation(features_TQE)
         kv_TD = self.wkv(features_TQE.flatten(-2))
@@ -256,6 +269,11 @@ class Engram(Module):
             torch.copysign(dot_TC.abs().clamp_min(1e-6).sqrt(), dot_TC)
         )
         if token_mask_T is not None:
+            tp_group = spmd_mesh_group("tp")
+            if tp_group is not None and spmd_dense_sp_enabled():
+                token_mask_T = spmd.redistribute(
+                    token_mask_T, tp_group, src=spmd.R, dst=spmd.S(0)
+                )
             gate_TC = gate_TC.masked_fill(~token_mask_T.unsqueeze(-1), 0)
         return (h_TCD + gate_TC.unsqueeze(-1) * value_TD.float().unsqueeze(-2)).to(
             x_TCD.dtype

@@ -16,6 +16,7 @@ from torch import nn
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.common import (
+    ColumnParallelLinear,
     ComplexRoPE,
     HiMidLoLinear,
     Linear,
@@ -82,6 +83,7 @@ from .sharding import (
     indexer_sharding_config,
     modality_moe_sharding_config,
     modality_router_sharding_config,
+    residual_state_sharding_config,
     shared_attention_sharding_config,
     vision_gate_up_sharding_config,
 )
@@ -194,7 +196,7 @@ def _vision_configs(*, dim, released, attention_backend):
                     ),
                 ),
                 mlp=DenseFeedForward.Config(
-                    w13=Linear.Config(
+                    w13=ColumnParallelLinear.Config(
                         in_features=vision_dim,
                         out_features=intermediate,
                         num_linears=2,
@@ -249,16 +251,17 @@ def _make_config(
     multimodal,
     attention_backend,
 ):
-    if (
-        parallelism.tensor_parallel_degree > 1
-        or parallelism.pipeline_parallel_degree > 1
-    ):
-        raise ValueError("V4.1 currently supports FSDP and EP with TP=PP=1.")
+    if parallelism.pipeline_parallel_degree > 1:
+        raise ValueError("V4.1 currently supports FSDP, TP and EP with PP=1.")
     enable_sp = parallelism.enable_sequence_parallel
     enable_ep = parallelism.expert_parallel_degree > 1
     if parallelism.context_parallel_degree > 1:
         raise ValueError(
             "CSA2 shared pools currently require context_parallel_degree=1."
+        )
+    if parallelism.tensor_parallel_degree > parallelism.expert_parallel_degree:
+        raise ValueError(
+            "V4.1 requires expert_parallel_degree >= tensor_parallel_degree."
         )
     dim, vocab_size = (5120, 129280) if released else (128, 2048)
     num_layers, num_encoder_layers = (40, 20) if released else (12, 8)
@@ -281,6 +284,13 @@ def _make_config(
         (8, 256, 16000000) if released else (2, 32, 128)
     )
     hc_mult, norm_eps = 4, 1e-20
+    if (
+        num_heads % parallelism.tensor_parallel_degree
+        or num_groups % parallelism.tensor_parallel_degree
+    ):
+        raise ValueError(
+            "Tensor parallel degree must divide attention heads and output groups."
+        )
     primes = hash_primes(
         num_layers=len(engram_layers),
         max_ngram_size=4,
@@ -500,13 +510,18 @@ def _make_config(
                     param_init={"weight": partial(nn.init.normal_, std=0.02)},
                     sharding_config=row_sharded_embedding_sharding_config(),
                 ),
-                wkv=_replicated_linear(
-                    3 * engram_heads * engram_dim, (hc_mult + 1) * dim
+                wkv=replace(
+                    _replicated_linear(
+                        3 * engram_heads * engram_dim, (hc_mult + 1) * dim
+                    ),
+                    sharding_config=residual_state_sharding_config(
+                        "weight", enable_sp=enable_sp
+                    ),
                 ),
                 quantize=quantize,
                 param_init={"q_weight": nn.init.ones_, "k_weight": nn.init.ones_},
-                sharding_config=replicated_state_sharding_config(
-                    "q_weight", "k_weight"
+                sharding_config=residual_state_sharding_config(
+                    "q_weight", "k_weight", enable_sp=enable_sp
                 ),
             )
         layers.append(

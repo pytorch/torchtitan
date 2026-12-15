@@ -26,11 +26,28 @@ from torchtitan.models.common.vision_encoder_sharding import (
 from torchtitan.models.deepseek_v4.sharding import hc_pre_sharding_config
 
 
+def residual_state_sharding_config(*names: str, enable_sp: bool) -> ShardingConfig:
+    """States applied to the residual stream, unsharded over TP.
+
+    With SP each TP rank sees a token shard, so the gradient is TP-partial (R,
+    reduced by FSDP). Without SP every TP rank computes the full gradient (I).
+    """
+    return ShardingConfig(
+        state_shardings={
+            name: dense_param_placement(tp=spmd.R if enable_sp else spmd.I)
+            for name in names
+        }
+    )
+
+
 def hc_coefficients_sharding_config(*, enable_sp: bool):
     config = hc_pre_sharding_config(enable_sp=enable_sp)
     assert isinstance(config.output_shardings, tuple)
     _, post, comb = config.output_shardings
     config.output_shardings = (post, post, comb)
+    config.state_shardings = residual_state_sharding_config(
+        *config.state_shardings, enable_sp=enable_sp
+    ).state_shardings
     return config
 
 
