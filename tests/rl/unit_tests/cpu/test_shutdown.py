@@ -8,6 +8,7 @@ import asyncio
 import logging
 import os
 import pathlib
+import re
 import sys
 from types import SimpleNamespace
 
@@ -297,6 +298,8 @@ def _actor_system(
     meshes = [_StubMesh(name, events) for name in mesh_names]
     actor_system._router_mesh, actor_system._trainer_mesh = meshes[0], meshes[1]
     actor_system._generator_owners = [_StubOwner(mesh) for mesh in meshes[2:]]
+    actor_system._generator_names = provisioning.generator_role_names(len(meshes) - 2)
+    actor_system._generator_hosts = [None] * (len(meshes) - 2)
     if training_batch_builder_mesh_name is not None:
         actor_system._training_batch_builder_mesh = _StubMesh(
             training_batch_builder_mesh_name, events
@@ -741,6 +744,71 @@ def test_monarch_actor_system_rejects_a_trainer_not_laid_out_as_dp_cp_tp():
         _spawn_trainer(_FakeTrainerRanks([0, 1, 0, 1]), dp_degree=2)
 
 
+def _without_times(messages) -> list[str]:
+    """``messages`` with each one's trailing time, such as ``in 0.0s``, as ``<t>``."""
+    return [re.sub(r"\d+\.\ds$", "<t>", message) for message in messages]
+
+
+def test_stop_logs_name_each_gpu_mesh_by_the_rank_0_host_its_setup_returned(
+    monkeypatch, caplog
+):
+    """Each generator's spawn and stop name the host its spawn returned, and the trainer's the host its setup did."""
+    events: list[str] = []
+    router_mesh = _StubMesh("router", events)
+    router_mesh.spawn = lambda *args, **kwargs: None
+    cpu_meshes = iter([router_mesh, _StubMesh("training batch builder", events)])
+    owners = [_StubOwner(_StubMesh(f"generator[{i}]", events)) for i in range(2)]
+
+    def spawn_on(rank0_host):
+        async def spawn_generator(name, *, config):
+            return ServiceHandle(all_ranks=name, rank0=name), rank0_host
+
+        return SimpleNamespace(call_one=spawn_generator)
+
+    for index, owner in enumerate(owners):
+        owner.spawn_generator = spawn_on(f"host-{index}")
+
+    async def setup_torch_elastic_env(mesh):
+        return "host-t"
+
+    monkeypatch.setattr(
+        monarch_system,
+        "spawn_proc_mesh",
+        lambda *args, **kwargs: (_StubMesh("trainer", events), owners),
+    )
+    monkeypatch.setattr(
+        monarch_system, "spawn_cpu_procs", lambda num_procs: next(cpu_meshes)
+    )
+    monkeypatch.setattr(
+        monarch_system, "setup_torch_elastic_env", setup_torch_elastic_env
+    )
+    actor_system = MonarchActorSystem(MonarchActorSystem.Config())
+
+    async def run():
+        await actor_system.provision(
+            trainer_parallelism=ParallelismConfig(),
+            generator_parallelism=InferenceParallelismConfig(),
+            num_generators=2,
+        )
+        await actor_system.spawn_generator_router(
+            InterGeneratorRouter.Config(), generator_config=None
+        )
+        await actor_system.stop()
+
+    with caplog.at_level(logging.INFO, logger="torchtitan.rl.actors.monarch.system"):
+        asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+    assert _without_times(caplog.messages) == [
+        "Spawned generator_0 (rank 0 on host-0) in <t>",
+        "Spawned generator_1 (rank 0 on host-1) in <t>",
+        "Stopped router in <t>",
+        "Stopped training batch builder in <t>",
+        "Stopped trainer (rank 0 on host-t) in <t>",
+        "Stopped generator_0 (rank 0 on host-0) in <t>",
+        "Stopped generator_1 (rank 0 on host-1) in <t>",
+    ]
+
+
 def test_stop_stops_everything_at_once_and_logs_each_failure_as_it_happens(caplog):
     """Generator 1's failure logs while the trainer's stop waits on it, and generator 2's cancel ends no other stop."""
     events: list[str] = []
@@ -771,6 +839,8 @@ def test_stop_stops_everything_at_once_and_logs_each_failure_as_it_happens(caplo
         SimpleNamespace(stop_procs=SimpleNamespace(call_one=stop))
         for stop in (first_stop, second_stop, cancelled_stop)
     ]
+    actor_system._generator_names = ["generator_0", "generator_1", "generator_2"]
+    actor_system._generator_hosts = [None, None, None]
     # Teardown stops each generator through `stop_generator`, whose timeout bounds it.
     stop_generator, stopped = actor_system.stop_generator, []
 
@@ -780,19 +850,28 @@ def test_stop_stops_everything_at_once_and_logs_each_failure_as_it_happens(caplo
 
     actor_system.stop_generator = record_stop
 
-    with caplog.at_level(logging.ERROR, logger="torchtitan.rl.actors.monarch.system"):
+    with caplog.at_level(logging.INFO, logger="torchtitan.rl.actors.monarch.system"):
         asyncio.run(asyncio.wait_for(actor_system.stop(), timeout=5))
 
     assert stopped == [0, 1, 2]
     assert events == ["mesh.stop[router]", "generator[0] stopped"]
-    assert logged_before_the_trainer_stopped == ["Stopping generator 1 failed"]
-    assert [record.getMessage() for record in caplog.records] == [
-        "Stopping generator 1 failed",
-        "Stopping the trainer failed",
+    assert _without_times(logged_before_the_trainer_stopped) == [
+        "Stopped router in <t>",
+        "Stopped generator_0 in <t>",
+        "Stopping generator_1 failed after <t>",
+        "Stopping generator_2 cancelled after <t>",
+    ]
+    assert _without_times(caplog.messages) == [
+        "Stopped router in <t>",
+        "Stopped generator_0 in <t>",
+        "Stopping generator_1 failed after <t>",
+        "Stopping generator_2 cancelled after <t>",
+        "Stopping trainer failed after <t>",
     ]
 
 
-def test_stop_generator_times_out_a_stop_that_never_returns(monkeypatch):
+def test_stop_generator_times_out_a_stop_that_never_returns(monkeypatch, caplog):
+    """The stop fails at its bound, 0.01s here, and logs that failure with its time once."""
     monkeypatch.setattr(monarch_system, "_STOP_TIMEOUT_S", 0.01)
     actor_system = MonarchActorSystem(MonarchActorSystem.Config())
 
@@ -802,10 +881,13 @@ def test_stop_generator_times_out_a_stop_that_never_returns(monkeypatch):
     actor_system._generator_owners = [
         SimpleNamespace(stop_procs=SimpleNamespace(call_one=never_returns))
     ]
+    actor_system._generator_names, actor_system._generator_hosts = ["generator"], [None]
 
     async def run():
         stop = asyncio.create_task(actor_system.stop_generator(0))
         await asyncio.wait({stop}, timeout=5)
         assert isinstance(stop.exception(), TimeoutError)
 
-    asyncio.run(run())
+    with caplog.at_level(logging.INFO, logger="torchtitan.rl.actors.monarch.system"):
+        asyncio.run(run())
+    assert _without_times(caplog.messages) == ["Stopping generator failed after <t>"]
