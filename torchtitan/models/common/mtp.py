@@ -30,6 +30,7 @@ from torchtitan.models.common.decoder_sharding import (
     decoder_input_sharding,
     loss_kwarg_sharding,
 )
+from torchtitan.models.common.linear import maybe_gather_tp_input
 
 
 def roll_mtp_sequence(
@@ -155,6 +156,20 @@ class MTPDecoder(Decoder):
         if not self.mtp_layers:
             return super()._remat_block_container_fqns()
         return [*super()._remat_block_container_fqns(), "mtp_layers"]
+
+    def _maybe_apply_lm_head_to_outputs(
+        self, outputs: tuple[torch.Tensor, ...]
+    ) -> tuple[torch.Tensor, ...]:
+        """Apply ``lm_head`` to the main and MTP outputs. Return ``outputs``
+        unchanged if the ``lm_head`` is skipped or absent."""
+        if self._skip_lm_head or self.lm_head is None:
+            return outputs
+        # One lm_head call for all outputs: FSDP reshards the norm/lm_head unit
+        # after the backward of its first call, so one call per output would
+        # all-gather it again in backward. Each output is gathered over TP
+        # before the concat, so its tokens stay contiguous.
+        gathered = [maybe_gather_tp_input(self.lm_head, output) for output in outputs]
+        return self.lm_head(torch.cat(gathered)).split(gathered[0].shape[0])
 
     def _apply_fsdp(
         self,

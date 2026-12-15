@@ -339,13 +339,7 @@ class MuseGlimmerModel(Decoder):
                 positions,
             )
 
-        h_TD = self._pre_lm_head_norm_and_gather(h_TD)
-
-        # _skip_lm_head is an attribute (not a kwarg) because PP backward calls
-        # .requires_grad on all stage inputs, which fails on bool kwargs.
-        if self._skip_lm_head:
-            return h_TD
-        return self.lm_head(h_TD) if self.lm_head is not None else h_TD
+        return self._maybe_apply_lm_head(self._pre_lm_head_norm(h_TD))
 
 
 class MuseGlimmerMultimodalModel(MuseGlimmerModel, MultimodalModel):

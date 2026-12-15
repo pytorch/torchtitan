@@ -813,7 +813,9 @@ def build_decoder_stage_io(
 
     hidden = example(hidden_tokens, model_config.dim).requires_grad_()
     if lm_head_in_loss:
-        decoder_output = example(num_tokens, model_config.dim)
+        # The loss gathers the hidden states over TP, so the stage returns them
+        # in the decoder residual layout.
+        decoder_output = example(hidden_tokens, model_config.dim)
     else:
         local_vocab_size = model_config.vocab_size
         if parallelism_context.tp_enabled:

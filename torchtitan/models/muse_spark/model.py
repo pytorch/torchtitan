@@ -571,16 +571,13 @@ class MuseSparkModel(Decoder):
                 if self.final_norm_input_dtype is not None
                 else torch.bfloat16
             )
-            hidden_TD = self._pre_lm_head_norm_and_gather(
-                hidden_TD.to(final_norm_input_dtype)
-            ).to(torch.bfloat16)
+            hidden_TD = self._pre_lm_head_norm(hidden_TD.to(final_norm_input_dtype)).to(
+                torch.bfloat16
+            )
 
-        if self._skip_lm_head:
-            return hidden_TD
-        lm_head = self.lm_head
-        if lm_head is None:
-            return hidden_TD
-        return lm_head(hidden_TD.to(lm_head.weight.dtype))
+        if not self._skip_lm_head and self.lm_head is not None:
+            hidden_TD = hidden_TD.to(self.lm_head.weight.dtype)
+        return self._maybe_apply_lm_head(hidden_TD)
 
 
 class MuseSparkMultimodalModel(MuseSparkModel, MultimodalModel):

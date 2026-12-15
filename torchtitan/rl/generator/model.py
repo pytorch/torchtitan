@@ -32,6 +32,7 @@ from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.distributed.spmd_types import current_spmd_mesh
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.dist_moe import DistMoeRoutedExperts, DistMoeRuntime
+from torchtitan.models.common.linear import maybe_gather_tp_input
 from torchtitan.models.common.moe.token_dispatcher import (
     BaseEPTokenDispatcher,
     DeepEPTokenDispatcher,
@@ -172,7 +173,7 @@ def compute_logits(
     """Full-vocabulary logits of ``hidden_states`` on every rank: the model's lm_head,
     gathered over TP (lm_head returns vocab-sharded logits under TP)."""
     with parallelism_context.activate_spmd():
-        logits = model.lm_head(hidden_states)
+        logits = model.lm_head(maybe_gather_tp_input(model.lm_head, hidden_states))
         if parallelism_context.tp_enabled:
             mesh = current_spmd_mesh()
             assert mesh is not None

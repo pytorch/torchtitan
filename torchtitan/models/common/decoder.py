@@ -420,32 +420,29 @@ class Decoder(BaseModel):
                 aux_loss_denominator=aux_loss_denominator,
             )
 
-        h = self._pre_lm_head_norm_and_gather(h)
+        return self._maybe_apply_lm_head(self._pre_lm_head_norm(h))
 
-        # _skip_lm_head is an attribute rather than a forward kwarg because PP backward
-        # calls .requires_grad on all stage inputs, which fails on bool kwargs.
-        # TODO: fix PP backward upstream to skip non-tensor inputs
-        if self._skip_lm_head:
-            return h
-        output = self.lm_head(h) if self.lm_head is not None else h
-        return output
+    def _pre_lm_head_norm(self, h: torch.Tensor) -> torch.Tensor:
+        """Apply the root norm. Pipeline stages without it return ``h`` unchanged.
 
-    def _pre_lm_head_norm_and_gather(self, h: torch.Tensor) -> torch.Tensor:
-        """Apply the root norm and gather its output to TP-``Replicate``.
-
-        The vocab-sharded ``lm_head`` needs the full hidden states on every TP
-        rank. The gather runs once here, after the norm, rather than inside
-        ``lm_head``, which ``ChunkedLossWrapper`` calls once per chunk.
-        Pipeline stages without the root norm return ``h`` unchanged.
-
-        TODO: issue the gather from its consumer instead: inside ``lm_head``
-        (a column-parallel linear), with ``ChunkedLossWrapper`` gathering once
-        before it chunks, in the same place as its CP gather for a CP-sharded
-        vocab, so that TP and CP share one gather.
+        The output stays in the decoder residual layout. The vocab-sharded
+        ``lm_head`` reads TP-``Replicate`` hidden states, so its caller gathers
+        them first: ``_maybe_apply_lm_head``, or ``ChunkedLossWrapper`` once
+        before it chunks.
         """
         if self.norm is None:
             return h
-        return maybe_gather_tp_input(self.norm, self.norm(h))
+        return self.norm(h)
+
+    def _maybe_apply_lm_head(self, h: torch.Tensor):
+        """Gather ``h`` over TP and apply ``lm_head``. Return ``h`` unchanged if
+        the ``lm_head`` is skipped or absent."""
+        # _skip_lm_head is an attribute rather than a forward kwarg because PP backward
+        # calls .requires_grad on all stage inputs, which fails on bool kwargs.
+        # TODO: fix PP backward upstream to skip non-tensor inputs
+        if self._skip_lm_head or self.lm_head is None:
+            return h
+        return self.lm_head(maybe_gather_tp_input(self.lm_head, h))
 
     def preprocess_inputs(
         self,

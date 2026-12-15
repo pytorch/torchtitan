@@ -158,10 +158,7 @@ class DeepSeekV3Model(MTPDecoder):
                 padding_mask=padding_mask,
                 aux_loss_denominators=aux_loss_denominators,
             )
-            h = self._pre_lm_head_norm_and_gather(h)
-            if self._skip_lm_head or self.lm_head is None:
-                return h
-            return self.lm_head(h)
+            return self._maybe_apply_lm_head(self._pre_lm_head_norm(h))
         if self.tok_embeddings is None:
             raise ValueError("MTP decoder forward requires token embeddings.")
         if not isinstance(tokens, tuple) or len(tokens) != len(self.mtp_layers) + 1:
@@ -225,16 +222,8 @@ class DeepSeekV3Model(MTPDecoder):
             )
             mtp_outputs.append(mtp_output)
 
-        h = self._pre_lm_head_norm_and_gather(h)
-        outputs = (h, *mtp_outputs)
-        if self._skip_lm_head or self.lm_head is None:
-            predictions = outputs
-        else:
-            # One lm_head call for all outputs: FSDP reshards the norm/lm_head
-            # unit after the backward of its first call, so one call per output
-            # would all-gather it again in backward.
-            predictions = self.lm_head(torch.cat(outputs)).split(outputs[0].shape[0])
-        return predictions
+        h = self._pre_lm_head_norm(h)
+        return self._maybe_apply_lm_head_to_outputs((h, *mtp_outputs))
 
     @classmethod
     def _register_optimizer_hooks(
