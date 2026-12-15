@@ -84,12 +84,14 @@ class _Manager(mock.MagicMock):
     state_dict() only if its class defines state_dict and load_state_dict."""
 
     step = 0
+    batches_committed = 0
 
     def state_dict(self):
-        return {"step": self.step, "batches_committed": 2 * self.step}
+        return {"step": self.step, "batches_committed": self.batches_committed}
 
     def load_state_dict(self, state_dict):
         self.step = state_dict["step"]
+        self.batches_committed = state_dict["batches_committed"]
 
 
 class DummyFTManager:
@@ -394,6 +396,7 @@ class TestFTCheckpointManager(unittest.TestCase):
         recovery state_dict() leaves it out: TorchFT sends its own."""
         saved = self._build_replica(replica_id=0, train_state=_TrainState(step=16))
         saved.manager.step = 16
+        saved.manager.batches_committed = 32
         self.assertTrue(saved.checkpoint.save(curr_step=16))
         self.assertNotIn("torchft", saved.state_dict())
 
@@ -401,6 +404,7 @@ class TestFTCheckpointManager(unittest.TestCase):
         resumed = self._build_replica(replica_id=0, train_state=train_state)
         self.assertTrue(resumed.checkpoint.load())
         self.assertEqual(resumed.manager.step, 16)
+        self.assertEqual(resumed.manager.batches_committed, 32)
         self.assertEqual(train_state.step, 16)
 
     def test_optimizer_cache_metadata_changes_only_after_explicit_refresh(self):
