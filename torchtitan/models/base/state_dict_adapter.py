@@ -228,10 +228,10 @@ class StateDictAdapter(BaseStateDictAdapter):
         *,
         prefix: str,
         head_dim: int,
-        heads_per_kv: int,
+        logical_groups: tuple[tuple[str, int], ...],
     ) -> None:
-        """Expose a native packed QKV parameter as logical Q/K/V projections."""
-        qkv_group_size = heads_per_kv + 2
+        """Expose a native packed QKV parameter as its logical projections."""
+        qkv_group_size = sum(count for _, count in logical_groups)
         for param_name in ("weight", "bias"):
             fused_key = f"{prefix}wqkv.{param_name}"
             if fused_key not in state_dict:
@@ -256,15 +256,12 @@ class StateDictAdapter(BaseStateDictAdapter):
                 head_dim,
                 *tail,
             )
-            state_dict[f"{prefix}wq.{param_name}"] = (
-                packed[:, :heads_per_kv].reshape(-1, *tail).contiguous()
-            )
-            state_dict[f"{prefix}wk.{param_name}"] = (
-                packed[:, heads_per_kv].reshape(-1, *tail).contiguous()
-            )
-            state_dict[f"{prefix}wv.{param_name}"] = (
-                packed[:, heads_per_kv + 1].reshape(-1, *tail).contiguous()
-            )
+            offset = 0
+            for projection, count in logical_groups:
+                state_dict[f"{prefix}{projection}.{param_name}"] = (
+                    packed[:, offset : offset + count].reshape(-1, *tail).contiguous()
+                )
+                offset += count
 
     def _merge_qkv_linear(
         self,
@@ -272,35 +269,36 @@ class StateDictAdapter(BaseStateDictAdapter):
         *,
         prefix: str,
         head_dim: int,
-        heads_per_kv: int,
+        logical_groups: tuple[tuple[str, int], ...],
     ) -> None:
-        """Pack logical Q/K/V projections into one native QKV parameter."""
+        """Pack logical QKV projections into one native QKV parameter."""
         for param_name in ("weight", "bias"):
             logical_keys = tuple(
-                f"{prefix}{projection}.{param_name}"
-                for projection in ("wq", "wk", "wv")
+                f"{prefix}{projection}.{param_name}" for projection, _ in logical_groups
             )
             if not all(key in state_dict for key in logical_keys):
                 continue
-            wq, wk, wv = (state_dict.pop(key) for key in logical_keys)
+            tensors = [state_dict.pop(key) for key in logical_keys]
             # Loading may provide dim-0-sharded DTensors whose local shapes
             # cannot express whole QKV groups. Rebuild from replicated inputs,
             # then restore the native placement captured before HF loading.
-            if isinstance(wq, DTensor):
-                wq, wk, wv = (
+            if isinstance(tensors[0], DTensor):
+                tensors = [
                     tensor.redistribute(
                         tensor.device_mesh,
                         [Replicate()] * tensor.device_mesh.ndim,
                     )
-                    for tensor in (wq, wk, wv)
-                )
-            num_kv_heads = wk.shape[0] // head_dim
-            tail = wq.shape[1:]
-            q = wq.reshape(num_kv_heads, heads_per_kv, head_dim, *tail)
-            k = wk.reshape(num_kv_heads, 1, head_dim, *tail)
-            v = wv.reshape(num_kv_heads, 1, head_dim, *tail)
+                    for tensor in tensors
+                ]
+            first_count = logical_groups[0][1]
+            num_kv_heads = tensors[0].shape[0] // (first_count * head_dim)
+            tail = tensors[0].shape[1:]
+            parts = [
+                tensor.reshape(num_kv_heads, count, head_dim, *tail)
+                for tensor, (_, count) in zip(tensors, logical_groups, strict=True)
+            ]
             fused_key = f"{prefix}wqkv.{param_name}"
-            fused = torch.cat([q, k, v], dim=1).reshape(-1, *tail)
+            fused = torch.cat(parts, dim=1).reshape(-1, *tail)
             if fused_key in self._qkv_linear_sharding:
                 assert isinstance(fused, DTensor)
                 mesh, placements = self._qkv_linear_sharding[fused_key]
@@ -417,7 +415,7 @@ class StateDictAdapter(BaseStateDictAdapter):
                 result,
                 prefix=prefix,
                 head_dim=config.head_dim,
-                heads_per_kv=config.n_heads // config.n_kv_heads,
+                logical_groups=config.logical_groups,
             )
 
         for fqn, config, _parent, _ in self.model_config.traverse(GDN.Config):
@@ -487,7 +485,7 @@ class StateDictAdapter(BaseStateDictAdapter):
                 result,
                 prefix=prefix,
                 head_dim=config.head_dim,
-                heads_per_kv=config.n_heads // config.n_kv_heads,
+                logical_groups=config.logical_groups,
             )
 
         for fqn, config, _parent, _ in self.model_config.traverse(GDN.Config):

@@ -150,6 +150,12 @@ class QKVLinear(Module):
         n_kv_heads: int
         wqkv: Linear.Config
 
+        @property
+        def logical_groups(self) -> tuple[tuple[str, int], ...]:
+            """Per-KV-head-group logical projection names and head counts."""
+            heads_per_kv = self.n_heads // self.n_kv_heads
+            return (("wq", heads_per_kv), ("wk", 1), ("wv", 1))
+
     def __init__(self, config: Config):
         super().__init__()
         self.head_dim = config.head_dim

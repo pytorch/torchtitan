@@ -63,6 +63,7 @@ from torchtitan.models.muse_spark.vision_encoder import (
 # Shape suffix legend:
 # T = token or patch rows, D = model dimension, N = query heads, K = KV heads,
 # H = head dimension, O = flattened attention output dimension,
+# G = packed Q/K/V/gate heads per KV group, Q = packed QKV+gate projection dim,
 # V = perception bank rows, P = flattened patch features, I = visual items,
 # S = waveform samples, C = audio channels.
 
@@ -85,27 +86,43 @@ def build_dummy_audio_inputs(
 
 
 class MuseSparkQKVLinear(Module):
-    """Fused q/k/v projection that returns the packed ``wqkv`` output.
+    """Fused q/k/v/output_gate projection packed per KV head group.
 
-    ``MuseSparkAttention`` splits it inside its compiled q/k region, so the head copies fuse
-    into the q/k norms. The Config subclasses ``QKVLinear.Config``: the HF state-dict adapter
-    and the quantization transform find fused projections by that type.
+    ``MuseSparkAttention`` splits ``[Q, K, V, gate]`` inside its compiled q/k region so
+    the head copies fuse into the q/k norms. Subclasses ``QKVLinear.Config`` so the HF
+    state-dict adapter and quantization transforms discover it by type.
     """
 
     @dataclass(kw_only=True, slots=True)
     class Config(QKVLinear.Config):
-        pass
+        def __post_init__(self) -> None:
+            if self.n_heads % self.n_kv_heads != 0:
+                raise ValueError(
+                    f"n_heads ({self.n_heads}) must be divisible by "
+                    f"n_kv_heads ({self.n_kv_heads}) for fused QKV+gate"
+                )
+            expected_out = (2 * self.n_heads + 2 * self.n_kv_heads) * self.head_dim
+            if self.wqkv.out_features != expected_out:
+                raise ValueError(
+                    f"MuseSparkQKVLinear wqkv.out_features ({self.wqkv.out_features}) "
+                    f"must equal (2 * n_heads + 2 * n_kv_heads) * head_dim ({expected_out})"
+                )
+
+        @property
+        def logical_groups(self) -> tuple[tuple[str, int], ...]:
+            heads_per_kv = self.n_heads // self.n_kv_heads
+            return (
+                ("wq", heads_per_kv),
+                ("wk", 1),
+                ("wv", 1),
+                ("wgate", heads_per_kv),
+            )
 
     def __init__(self, config: Config):
         super().__init__()
-        if config.n_heads % config.n_kv_heads != 0:
-            raise ValueError(
-                f"n_heads ({config.n_heads}) must be divisible by "
-                f"n_kv_heads ({config.n_kv_heads}) for fused QKV"
-            )
         self.wqkv = config.wqkv.build()
         self.head_dim = config.head_dim
-        self.heads_per_kv = config.n_heads // config.n_kv_heads
+        self.group_counts = tuple(count for _, count in config.logical_groups)
 
     def forward(self, x_TD: torch.Tensor) -> torch.Tensor:
         qkv = self.wqkv(x_TD)
@@ -115,37 +132,50 @@ class MuseSparkQKVLinear(Module):
 
 
 @spmd.local_map(
-    out_types=(
+    in_types=(
         (
             {"dp": spmd.V, "cp": spmd.V, "tp": spmd.V},
-            spmd.PartitionSpec(("dp", "cp"), "tp", None),
+            spmd.PartitionSpec(("dp", "cp"), "tp"),
         ),
-    )
-    * 3
+    ),
+    out_types=(
+        *(
+            (
+                {"dp": spmd.V, "cp": spmd.V, "tp": spmd.V},
+                spmd.PartitionSpec(("dp", "cp"), "tp", None),
+            ),
+        )
+        * 3,
+        (
+            {"dp": spmd.V, "cp": spmd.V, "tp": spmd.V},
+            spmd.PartitionSpec(("dp", "cp"), "tp"),
+        ),
+    ),
 )
-def _split_qkv(
-    qkv: torch.Tensor, *, heads_per_kv: int, head_dim: int
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Split the packed ``wqkv`` output into contiguous q, k and v, as ``QKVLinear`` does."""
-    # [T, n_kv_heads * R * head_dim] -> [T, n_kv_heads, R, head_dim], R = heads_per_kv + 2.
+def _split_qkv_and_gate(
+    qkv_gate_TQ: torch.Tensor, *, group_counts: tuple[int, ...], head_dim: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Split packed ``[Q, K, V, gate]`` per KV head group into contiguous Q, K, V, and output_gate."""
+    # [T, n_kv_heads * G * head_dim] -> [T, n_kv_heads, G, head_dim], G = sum(group_counts).
     # Use -1 for n_kv_heads so TP sharding is handled automatically.
-    num_tokens = qkv.shape[0]
+    num_tokens = qkv_gate_TQ.shape[0]
     with spmd.local():  # TODO(pianpwk): same QKV:S(1) unflatten case handled by even sharding
-        qkv = qkv.view(num_tokens, -1, heads_per_kv + 2, head_dim)
+        qkv_gate_TKGH = qkv_gate_TQ.view(num_tokens, -1, sum(group_counts), head_dim)
         if spmd.is_type_checking():
             spmd.assert_type(
-                qkv,
+                qkv_gate_TKGH,
                 spmd.V,
                 spmd.PartitionSpec(("dp", "cp"), "tp", None, None),
             )
 
-    local_num_tokens = qkv.shape[0]
-    xq, xk, xv = torch.split(qkv, [heads_per_kv, 1, 1], dim=-2)
+    local_num_tokens = qkv_gate_TKGH.shape[0]
+    xq, xk, xv, xgate = torch.split(qkv_gate_TKGH, list(group_counts), dim=-2)
     # vLLM attention/KV-cache kernels read contiguous head-major memory.
     return (
         xq.reshape(local_num_tokens, -1, head_dim).contiguous(),
         xk.reshape(local_num_tokens, -1, head_dim).contiguous(),
         xv.reshape(local_num_tokens, -1, head_dim).contiguous(),
+        xgate.reshape(local_num_tokens, -1).contiguous(),
     )
 
 
@@ -158,7 +188,6 @@ class MuseSparkAttention(GQAttention):
         position_temperature_floor_scale: float | None = None
         position_temperature_query_scale: float | None = None
         output_norm: RMSNorm.Config | None = None
-        output_gate: Linear.Config | None = None
 
         @property
         def sliding_window_size(self) -> int | None:
@@ -176,9 +205,6 @@ class MuseSparkAttention(GQAttention):
         self.output_norm = (
             config.output_norm.build() if config.output_norm is not None else None
         )
-        self.output_gate = (
-            config.output_gate.build() if config.output_gate is not None else None
-        )
 
     def forward(
         self,
@@ -186,12 +212,10 @@ class MuseSparkAttention(GQAttention):
         attention_metadata: FlexAttentionMetadata | VarlenAttentionMetadata | None,
         positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        qkv = self.qkv_linear(x_TD)
-        output_gate_TO = None
-        if self.output_gate is not None:
-            output_gate_TO = self.output_gate(x_TD)
-
-        query_TNH, key_TKH, value_TKH = self._prepare_query_key_value(qkv, positions)
+        qkv_TQ = self.qkv_linear(x_TD)
+        query_TNH, key_TKH, value_TKH, output_gate_TO = self._prepare_query_key_value(
+            qkv_TQ, positions
+        )
 
         output_TNH = remat.region(
             self.inner_attention,
@@ -205,9 +229,7 @@ class MuseSparkAttention(GQAttention):
             scale=self.scaling,
             enable_gqa=self.enable_gqa,
         )
-        remat.recompute_needs_tensor(output_TNH)
-        if output_gate_TO is not None:
-            remat.recompute_needs_tensor(output_gate_TO)
+        remat.recompute_needs_tensor(output_TNH, output_gate_TO)
         output_TO = self._flatten_attention_output(output_TNH, output_gate_TO)
         # Not in the compiled region: wo runs the TP reduce and its own remat regions.
         output_TD = self.wo(output_TO)
@@ -215,7 +237,7 @@ class MuseSparkAttention(GQAttention):
 
     # Limit 16: RoPE and no-RoPE layers share this region and use 8 graphs, exactly the default limit.
     # No pointwise autotuning, as in ComplexRoPE.forward: RoPE is inlined here, so this region's options apply.
-    # combo_kernels launches the independent q-norm, k-norm and v-copy kernels together.
+    # combo_kernels launches the independent q-norm, k-norm, v-copy and gate-copy kernels together.
     @local_compile(
         "muse_spark_attention_qk",
         batch_invariant=False,
@@ -224,20 +246,21 @@ class MuseSparkAttention(GQAttention):
     )
     def _prepare_query_key_value(
         self,
-        qkv: torch.Tensor,
+        qkv_TQ: torch.Tensor,
         positions: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Split qkv and return q, k, v as attention reads them. Steps after the split run only if configured.
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Split packed ``[Q, K, V, gate]`` and return q, k, v, and output_gate.
 
         query: split -> q_norm -> * scale_query_by -> * position temperature -> RoPE
         key:   split -> k_norm -> RoPE
         value: split
+        gate:  split
         """
         # The q/k copies fuse into the norms, and the norm backward writes the qkv grad
         # directly.
-        query_TNH, key_TKH, value_TKH = _split_qkv(
-            qkv,
-            heads_per_kv=self.qkv_linear.heads_per_kv,
+        query_TNH, key_TKH, value_TKH, output_gate_TO = _split_qkv_and_gate(
+            qkv_TQ,
+            group_counts=self.qkv_linear.group_counts,
             head_dim=self.qkv_linear.head_dim,
         )
         if self.q_norm is not None or self.k_norm is not None:
@@ -262,22 +285,20 @@ class MuseSparkAttention(GQAttention):
 
         if self.rope is not None:
             query_TNH, key_TKH = self.rope(query_TNH, key_TKH, positions)
-        return query_TNH, key_TKH, value_TKH
+        return query_TNH, key_TKH, value_TKH, output_gate_TO
 
     @local_compile("muse_spark_attention_output", batch_invariant=False)
     def _flatten_attention_output(
         self,
         output_TNH: torch.Tensor,
-        output_gate_TO: torch.Tensor | None,
+        output_gate_TO: torch.Tensor,
     ) -> torch.Tensor:
         """Flatten the heads, applying the configured per-head norm and sigmoid gate."""
         output_TNH = output_TNH.contiguous()
         if self.output_norm is not None:
             output_TNH = self.output_norm(output_TNH)
         output_TO = output_TNH.reshape(output_TNH.shape[0], -1)
-        if output_gate_TO is not None:
-            output_TO = output_TO * torch.sigmoid(output_gate_TO)
-        return output_TO
+        return output_TO * torch.sigmoid(output_gate_TO)
 
 
 class MuseSparkRMSNorm(RMSNorm):
