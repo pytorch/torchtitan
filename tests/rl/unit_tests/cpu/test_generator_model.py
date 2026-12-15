@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from dataclasses import dataclass
 from unittest import mock
 
 import pytest
@@ -12,16 +13,42 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
-from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
+from torch.distributed.fsdp._fully_shard._fsdp_common import (
+    ShardPlacementResult,
+    TrainingState,
+)
+from torch.distributed.fsdp._fully_shard._fsdp_init import _get_mesh_info
+from torch.distributed.tensor import Shard
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     with_comms,
 )
 
 from torchtitan.components.checkpointer import CheckpointManager
+from torchtitan.quantization._fsdp_tensor import (
+    _ShardedFSDPTensor,
+    _UnshardedFSDPTensor,
+)
 from torchtitan.rl.generator import model as generator_model
 from torchtitan.rl.generator.engine import ModelStateDictLoadMode
 from torchtitan.rl.generator.model import ModelStateDictLoader
+
+
+@dataclass(frozen=True)
+class _QuantizedOperands:
+    value: torch.Tensor
+
+
+class _TestShardedFSDPTensor(_ShardedFSDPTensor):
+    def _build_operands(
+        self,
+        logical_tensor: torch.Tensor,
+        out: _QuantizedOperands | None = None,
+    ) -> _QuantizedOperands:
+        if out is None:
+            return _QuantizedOperands(logical_tensor.clone())
+        out.value.copy_(logical_tensor)
+        return out
 
 
 def _copy_from(new_state_dict: dict[str, torch.Tensor]):
@@ -448,3 +475,206 @@ class TestLoadModelStateDictTwoRanks(DTensorTestBase):
                 for p in group.fsdp_params
             )
         )
+
+    @with_comms
+    def test_skips_frozen_quantized_sibling_param_group(self) -> None:
+        """A frozen quantized FSDPParamGroup on the same FSDPModule (e.g. LoRA-frozen
+        MXFP8 routed experts on edp_mesh alongside trainable LoRA adapters and frozen
+        dense base weights on dp_mesh) is skipped on every load, excluded from
+        cpu_prefetch buffers, and keeps its unsharded operands in place. When every
+        param group on a module is trainable, the module still loads in one fetch()."""
+
+        class _Block(nn.Module):
+            def __init__(self, initial_experts: torch.Tensor) -> None:
+                super().__init__()
+                self.base = nn.Linear(16, 16, bias=False)
+                self.lora = nn.Linear(16, 16, bias=False)
+                self.experts = nn.Parameter(
+                    _TestShardedFSDPTensor(initial_experts.clone())
+                )
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.base(x) + self.lora(x)
+
+        class _Model(nn.Module):
+            def __init__(self, block: nn.Module) -> None:
+                super().__init__()
+                self.layers = nn.ModuleList([block])
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.layers[0](x)
+
+        initial_experts = torch.arange(16 * 16, dtype=torch.float32).reshape(16, 16)
+        block = _Block(initial_experts)
+        model = _Model(block)
+
+        mesh_2d = init_device_mesh(
+            "cpu", (1, self.world_size), mesh_dim_names=("edp", "dp")
+        )
+        dp_mesh = mesh_2d["dp"]
+        edp_mesh = mesh_2d["edp"]
+        dp_mesh_info = _get_mesh_info(dp_mesh, None)
+        edp_mesh_info = _get_mesh_info(edp_mesh, None)
+
+        def shard_placement_fn(param: nn.Parameter) -> ShardPlacementResult:
+            return ShardPlacementResult(
+                placement=Shard(0),
+                mesh_info=edp_mesh_info if param is block.experts else dp_mesh_info,
+            )
+
+        fully_shard(
+            block,
+            mesh=dp_mesh,
+            reshard_after_forward=False,
+            shard_placement_fn=shard_placement_fn,
+        )
+        fully_shard(model, mesh=dp_mesh, reshard_after_forward=False)
+        model.set_keep_unsharded_storage(True)
+
+        initial_state_dict = {
+            k: v.detach().clone()
+            for k, v in model.state_dict().items()
+            if k in {"layers.0.base.weight", "layers.0.lora.weight"}
+        }
+        orig_create_cpu_sd = generator_model._create_cpu_state_dict
+        with mock.patch.object(
+            generator_model,
+            "_create_cpu_state_dict",
+            side_effect=lambda sd, pin_memory=False: orig_create_cpu_sd(
+                sd, pin_memory=False
+            ),
+        ):
+            loader = _build_loader(
+                model,
+                loads_checkpoint=True,
+                frozen=frozenset({"layers.0.base.weight", "layers.0.experts"}),
+                model_state_dict_load_mode="cpu_prefetch",
+            )
+        self.assertIsNotNone(loader.prefetched_model_state_dict)
+        self.assertEqual(
+            sorted(loader.prefetched_model_state_dict), ["layers.0.lora.weight"]
+        )
+        param_groups = block._get_fsdp_state()._fsdp_param_groups
+        self.assertEqual(len(param_groups), 2)
+        experts_group = next(g for g in param_groups if g.mesh_info is edp_mesh_info)
+        self.assertIsInstance(block.experts, _UnshardedFSDPTensor)
+        experts_data_ptr = block.experts.operands.value.data_ptr()
+        lora_data_ptr = block.lora.weight.data_ptr()
+        base_data_ptr = block.base.weight.data_ptr()
+        x = torch.ones(2, 16)
+
+        for version in (1, 2):
+            updated = {
+                "layers.0.lora.weight": initial_state_dict["layers.0.lora.weight"]
+                + version
+            }
+            copy = _copy_from(updated)
+            fetched_keys: list[list[str]] = []
+
+            def fetch(state_dict: dict[str, torch.Tensor]) -> list[str]:
+                fetched_keys.append(sorted(state_dict))
+                self.assertTrue(experts_group.is_unsharded)
+                self.assertTrue(
+                    all(
+                        p._sharded_param_data._tensor.untyped_storage().size() == 0
+                        for p in experts_group.fsdp_params
+                    )
+                )
+                return copy(state_dict)
+
+            loader.load(fetch)
+            self.assertEqual(fetched_keys, [["layers.0.lora.weight"]])
+            self.assertEqual(
+                block.lora.weight, updated["layers.0.lora.weight"].full_tensor()
+            )
+            self.assertEqual(
+                block.base.weight,
+                initial_state_dict["layers.0.base.weight"].full_tensor(),
+            )
+            self.assertEqual(block.lora.weight.data_ptr(), lora_data_ptr)
+            self.assertEqual(block.base.weight.data_ptr(), base_data_ptr)
+            self.assertEqual(block.experts.operands.value, initial_experts)
+            self.assertEqual(block.experts.operands.value.data_ptr(), experts_data_ptr)
+            with torch.no_grad():
+                out = model(x)
+                expected_out = (
+                    x @ initial_state_dict["layers.0.base.weight"].full_tensor().T
+                    + x @ updated["layers.0.lora.weight"].full_tensor().T
+                )
+                self.assertEqual(out, expected_out)
+
+        # Full fine-tuning (all param groups trainable) still uses one fetch() per block.
+        full_block = nn.Module()
+        full_block.attn = nn.Linear(16, 16, bias=False)
+        full_block.experts = nn.Linear(16, 16, bias=False)
+        full_model = nn.Module()
+        full_model.layers = nn.ModuleList([full_block])
+
+        def full_placement_fn(param: nn.Parameter) -> ShardPlacementResult:
+            return ShardPlacementResult(
+                placement=Shard(0),
+                mesh_info=(
+                    edp_mesh_info
+                    if param is full_block.experts.weight
+                    else dp_mesh_info
+                ),
+            )
+
+        fully_shard(
+            full_block,
+            mesh=dp_mesh,
+            reshard_after_forward=False,
+            shard_placement_fn=full_placement_fn,
+        )
+        fully_shard(full_model, mesh=dp_mesh, reshard_after_forward=False)
+        full_model.set_keep_unsharded_storage(True)
+        full_sd = {
+            k: v.detach().clone() + 1 for k, v in full_model.state_dict().items()
+        }
+        full_loader = _build_loader(full_model, loads_checkpoint=False)
+        full_fetched: list[list[str]] = []
+        full_copy = _copy_from(full_sd)
+
+        def full_fetch(state_dict: dict[str, torch.Tensor]) -> list[str]:
+            full_fetched.append(sorted(state_dict))
+            return full_copy(state_dict)
+
+        full_loader.load(full_fetch)
+        self.assertEqual(
+            full_fetched, [["layers.0.attn.weight", "layers.0.experts.weight"]]
+        )
+
+
+def test_rejects_frozen_quantized_param_in_trainable_group(tmp_path) -> None:
+    """A frozen quantized parameter sharing an FSDPParamGroup with a trainable
+    parameter fails fast because resharding that group cannot refill it."""
+    dist.init_process_group(
+        "gloo", init_method=f"file://{tmp_path / 'store'}", rank=0, world_size=1
+    )
+    try:
+        mesh = init_device_mesh("cpu", (1,))
+        model = nn.Module()
+        block = nn.Module()
+        block.attn = nn.Linear(16, 16, bias=False)
+        block.frozen_q = nn.Parameter(
+            _TestShardedFSDPTensor(torch.ones(16, 16, dtype=torch.float32))
+        )
+        model.layers = nn.ModuleList([block])
+        fully_shard(block, mesh=mesh, reshard_after_forward=False)
+        fully_shard(model, mesh=mesh, reshard_after_forward=False)
+        model.set_keep_unsharded_storage(True)
+
+        with pytest.raises(
+            ValueError,
+            match=(
+                "layers.0.frozen_q cannot be quantized in the generator "
+                "because it shares an FSDP parameter group with trainable parameters"
+            ),
+        ):
+            _build_loader(
+                model,
+                loads_checkpoint=True,
+                frozen=frozenset({"layers.0.frozen_q"}),
+            )
+    finally:
+        dist.destroy_process_group()

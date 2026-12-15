@@ -10,7 +10,7 @@ wrapper; the wrappers replace the attention layers before the build."""
 
 import logging
 from collections.abc import Callable, Iterable, Iterator
-from typing import Any
+from typing import Any, NamedTuple, TYPE_CHECKING
 
 import spmd_types as spmd
 import torch
@@ -27,7 +27,10 @@ from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.components.checkpointer.utils import canonical_fqn
 from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.distributed.fsdp import maybe_store_frozen_params_in_param_dtype_
-from torchtitan.distributed.fsdp_lifecycle import complete_fsdp_grouped_forward
+from torchtitan.distributed.fsdp_lifecycle import (
+    reshard_fsdp_param_groups,
+    unshard_fsdp_param_groups,
+)
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.distributed.spmd_types import current_spmd_mesh
 from torchtitan.models.common.decoder import Decoder
@@ -41,6 +44,9 @@ from torchtitan.quantization._fsdp_tensor import _ShardedFSDPTensor
 from torchtitan.rl.generator.engine import ModelStateDictLoadMode
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.tools.utils import set_default_dtype
+
+if TYPE_CHECKING:
+    from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
 
 logger = logging.getLogger(__name__)
 
@@ -485,8 +491,8 @@ class ModelStateDictLoader:
         if model_state_dict_load_mode == "gpu_fetch":
             # gpu_fetch writes into the sharded parameter itself, not a quantized
             # parameter's high-precision _tensor.
-            for _, trainable_params, _ in self._fsdp_load_groups:
-                for key, fsdp_param in trainable_params:
+            for load_group in self._fsdp_load_groups:
+                for key, fsdp_param in load_group.trainable_params:
                     if isinstance(fsdp_param._sharded_param_data, _ShardedFSDPTensor):
                         raise ValueError(
                             "model_state_dict_load_mode='gpu_fetch' does not support "
@@ -515,7 +521,9 @@ class ModelStateDictLoader:
 
         for module in model.modules():
             if isinstance(module, FSDPModule):
-                _unshard_and_free_sharded_params(module)
+                _unshard_and_free_sharded_params(
+                    module._get_fsdp_state()._fsdp_param_groups
+                )
 
     def load(self, fetch: Callable[[dict[str, torch.Tensor]], Iterable[str]]) -> None:
         """Fetch new weights into the model, allocating one FSDP group's sharded buffers at a time.
@@ -550,11 +558,13 @@ class ModelStateDictLoader:
                 for queued device work, and must finish writing before it returns.
         """
         error = None
-        for module, trainable_params, frozen_params in self._fsdp_load_groups:
+        for load_group in self._fsdp_load_groups:
             # unshard() is a no-op while the group is unsharded. Resharding registers
             # the sharded parameters and keeps the unsharded storage CUDA graphs read.
-            _reshard(module)
-            _restore_sharded_params(module, frozen_params=frozen_params)
+            _reshard(load_group.module, load_group.param_groups)
+            _restore_sharded_params(
+                load_group.param_groups, frozen_params=load_group.frozen_params
+            )
             # After a failed fetch, keep unsharding the remaining groups: unshard()
             # all-gathers across the FSDP group and the other ranks are still loading.
             if error is None:
@@ -563,7 +573,7 @@ class ModelStateDictLoader:
                     # holds it in, so fetch fills the sharded parameters in place.
                     params = {
                         key: fsdp_param.sharded_param
-                        for key, fsdp_param in trainable_params
+                        for key, fsdp_param in load_group.trainable_params
                     }
                     # An unfilled parameter would load its just-reallocated,
                     # uninitialized storage.
@@ -575,7 +585,7 @@ class ModelStateDictLoader:
                         )
                 except Exception as e:
                     error = e
-            _unshard_and_free_sharded_params(module)
+            _unshard_and_free_sharded_params(load_group.param_groups)
         if error is not None:
             raise error
         # Parameters that no FSDP group manages already own persistent storage
@@ -596,9 +606,18 @@ class ModelStateDictLoader:
             fetch({key: self._model.get_buffer(key) for key in self._buffer_keys})
 
 
-def _sharded_param_storages(module: FSDPModule) -> Iterator[torch.Tensor]:
-    """Yield the sharded parameter tensors of ``module``'s FSDP group."""
-    for param_group in module._get_fsdp_state()._fsdp_param_groups:
+class _FSDPLoadGroup(NamedTuple):
+    module: FSDPModule
+    param_groups: list["FSDPParamGroup"]
+    trainable_params: list[tuple[str, Any]]
+    frozen_params: list[Any]
+
+
+def _sharded_param_storages(
+    param_groups: Iterable["FSDPParamGroup"],
+) -> Iterator[torch.Tensor]:
+    """Yield the sharded parameter tensors of ``param_groups``."""
+    for param_group in param_groups:
         for param in param_group.fsdp_params:
             sharded_data = param._sharded_param_data
             if isinstance(sharded_data, _ShardedFSDPTensor):
@@ -606,26 +625,25 @@ def _sharded_param_storages(module: FSDPModule) -> Iterator[torch.Tensor]:
             yield sharded_data
 
 
-def _reshard(module: FSDPModule) -> None:
-    """Reshard ``module``'s FSDP group, first finishing a forward it was left in.
+def _reshard(module: FSDPModule, param_groups: Iterable["FSDPParamGroup"]) -> None:
+    """Reshard ``param_groups`` of ``module``, first finishing a forward it was left in.
 
     The engine computes logits with lm_head alone, so the [norm, lm_head] group (or the
     tied [tok_embeddings, norm, lm_head] one) stays in the FORWARD state: norm runs in
     CUDA graph replays, without FSDP hooks. In that state:
-    - ``module.reshard()`` is a no-op (reshard_after_forward=False);
-    - ``module.unshard()`` copies the shards in and all-gathers on FSDP's prefetch
+    - ``reshard()`` is a no-op (reshard_after_forward=False);
+    - ``unshard()`` copies the shards in and all-gathers on FSDP's prefetch
       streams, which wait for the current stream only in the root's pre-forward, so
       the load's all-gather would not wait for device work the load queued on the
       current stream to fill the group's sharded buffers.
     """
-    complete_fsdp_grouped_forward(module, None)
-    module.reshard()
+    reshard_fsdp_param_groups(module, param_groups=param_groups)
 
 
 def _restore_sharded_params(
-    module: FSDPModule, *, frozen_params: Iterable[Any] = ()
+    param_groups: Iterable["FSDPParamGroup"], *, frozen_params: Iterable[Any] = ()
 ) -> None:
-    """Re-allocate the sharded storage of `module`'s FSDP group before a load fills it.
+    """Re-allocate the sharded storage of ``param_groups`` before a load fills it.
 
     Between loads the generator keeps only the unsharded storage, which CUDA graphs
     read; keeping the sharded storage too would hold a second copy of the weights. A
@@ -650,7 +668,7 @@ def _restore_sharded_params(
     # TODO: replace this with FSDPModule._restore_sharded_params(), and the refill below
     # with an FSDP reshard that keeps the data (fills each shard from the unsharded
     # parameter); the refill reads private FSDPParam fields and repeats FSDP's chunking.
-    for sharded_data in _sharded_param_storages(module):
+    for sharded_data in _sharded_param_storages(param_groups):
         alloc_storage(sharded_data)
     # TODO: each load still refills and all-gathers the frozen parameters of a group
     # that also has trainable ones (e.g. a decoder layer under LoRA). This rewrites
@@ -671,8 +689,10 @@ def _restore_sharded_params(
                 sharded.copy_(chunks[mesh_info.shard_mesh_rank])
 
 
-def _unshard_and_free_sharded_params(module: FSDPModule) -> None:
-    """Unshard `module`'s FSDP group into its unsharded buffers, then free its sharded ones.
+def _unshard_and_free_sharded_params(
+    param_groups: Iterable["FSDPParamGroup"],
+) -> None:
+    """Unshard ``param_groups`` into their unsharded buffers, then free their sharded ones.
 
         before:  sharded: new weights   unsharded: old weights
         after:   sharded: freed         unsharded: new weights (what CUDA graphs read)
@@ -681,19 +701,18 @@ def _unshard_and_free_sharded_params(module: FSDPModule) -> None:
     """
     from torch.distributed.fsdp._fully_shard._fsdp_param import free_storage
 
+    groups = tuple(param_groups)
     with torch.inference_mode():
-        module.unshard()
+        unshard_fsdp_param_groups(groups)
         # TODO: replace this with FSDPModule._free_sharded_params()
-        for sharded_data in _sharded_param_storages(module):
+        for sharded_data in _sharded_param_storages(groups):
             free_storage(sharded_data)
 
 
 def _fsdp_load_groups(
     model: nn.Module, *, frozen_param_keys: frozenset[str] = frozenset()
-) -> tuple[
-    list[tuple[FSDPModule, list[tuple[str, Any]], list[Any]]], list[str], list[str]
-]:
-    """Group ``model.state_dict()`` keys by the FSDP group whose sharded parameters hold them.
+) -> tuple[list[_FSDPLoadGroup], list[str], list[str]]:
+    """Group ``model.state_dict()`` keys by the FSDP module whose sharded parameters hold them.
 
     Must run while every group is sharded, so the state dict holds the sharded
     parameters. Tied parameters list each of their keys under the same group.
@@ -703,41 +722,47 @@ def _fsdp_load_groups(
             out. `_restore_sharded_params` refills them.
 
     Returns:
-        ``(groups, persistent_param_keys, buffer_keys)``: one ``(module, trainable_params, frozen_params)``
-        per FSDP group that loads fill, in module order, where ``module`` is the
-        group's first module, ``trainable_params`` the ``(key, fsdp_param)`` pairs
-        loads fill, and ``frozen_params`` the FSDP parameters of ``frozen_param_keys``;
-        the keys of the trainable parameters that no FSDP group manages, which loads
-        fill in place; and the keys of the buffers. Groups of only frozen parameters are not listed:
-        no load reshards them, so they stay unsharded from setup on (nothing calls the
-        model's ``state_dict()`` after setup, whose pre-hook would mark them sharded).
+        ``(groups, persistent_param_keys, buffer_keys)``: one ``_FSDPLoadGroup`` per
+        FSDP module that loads fill, in module order, listing only its ``FSDPParamGroup``s
+        that contain trainable parameters; the keys of the trainable parameters that no
+        FSDP group manages, which loads fill in place; and the keys of the buffers.
+        Frozen-only param groups (e.g. LoRA-frozen quantized routed experts on ``edp_mesh``)
+        are omitted so no load reshards them and they stay unsharded from setup on
+        (nothing calls the model's ``state_dict()`` after setup, whose pre-hook would
+        mark them sharded).
     """
-    sharded_param_to_group: dict[int, tuple[FSDPModule, Any]] = {}
-    group_modules: dict[Any, FSDPModule] = {}
+    sharded_param_to_group: dict[int, tuple[Any, Any]] = {}
+    state_modules: dict[Any, FSDPModule] = {}
+    param_groups_by_module: dict[FSDPModule, list[Any]] = {}
     for module in model.modules():
         if not isinstance(module, FSDPModule):
             continue
         state = module._get_fsdp_state()
-        if state in group_modules:
+        if state in state_modules:
             continue
-        group_modules[state] = module
+        state_modules[state] = module
+        param_groups_by_module[module] = list(state._fsdp_param_groups)
         for param_group in state._fsdp_param_groups:
             for fsdp_param in param_group.fsdp_params:
                 sharded_param_to_group[id(fsdp_param.sharded_param)] = (
-                    module,
+                    param_group,
                     fsdp_param,
                 )
 
-    trainable_by_module: dict[FSDPModule, list[tuple[str, Any]]] = {
-        module: [] for module in group_modules.values()
+    trainable_by_group: dict[Any, list[tuple[str, Any]]] = {
+        param_group: []
+        for param_groups in param_groups_by_module.values()
+        for param_group in param_groups
     }
-    frozen_by_module: dict[FSDPModule, dict[Any, str]] = {
-        module: {} for module in group_modules.values()
+    frozen_by_group: dict[Any, dict[Any, str]] = {
+        param_group: {}
+        for param_groups in param_groups_by_module.values()
+        for param_group in param_groups
     }
     buffers = {id(buffer) for buffer in model.buffers()}
     parameters = {id(parameter) for parameter in model.parameters()}
-    persistent_param_keys = []
-    buffer_keys = []
+    persistent_param_keys: list[str] = []
+    buffer_keys: list[str] = []
     for key, value in model.state_dict(keep_vars=True).items():
         group = sharded_param_to_group.get(id(value))
         if group is None:
@@ -750,21 +775,40 @@ def _fsdp_load_groups(
                 ), f"{key} is neither a parameter nor a buffer"
                 buffer_keys.append(key)
             continue
-        module, fsdp_param = group
+        param_group, fsdp_param = group
         if canonical_fqn(key) not in frozen_param_keys:
-            trainable_by_module[module].append((key, fsdp_param))
+            trainable_by_group[param_group].append((key, fsdp_param))
         else:  # tied keys: one refill
-            frozen_by_module[module].setdefault(fsdp_param, key)
-    groups = []
-    for module, trainable in trainable_by_module.items():
-        if not trainable:
+            frozen_by_group[param_group].setdefault(fsdp_param, key)
+
+    groups: list[_FSDPLoadGroup] = []
+    for module, param_groups in param_groups_by_module.items():
+        trainable_groups = [g for g in param_groups if trainable_by_group[g]]
+        if not trainable_groups:
             continue
-        for fsdp_param, key in frozen_by_module[module].items():
-            if isinstance(fsdp_param._sharded_param_data, _ShardedFSDPTensor):
-                raise ValueError(
-                    f"Frozen parameter {key} cannot be quantized in the generator: "
-                    "weight syncs leave it out, and its shard cannot be refilled from "
-                    "its quantized unsharded weight."
-                )
-        groups.append((module, trainable, list(frozen_by_module[module])))
+        for param_group in trainable_groups:
+            trainable = trainable_by_group[param_group]
+            for fsdp_param, key in frozen_by_group[param_group].items():
+                if isinstance(fsdp_param._sharded_param_data, _ShardedFSDPTensor):
+                    raise ValueError(
+                        f"Frozen parameter {key} cannot be quantized in the generator "
+                        "because it shares an FSDP parameter group with trainable "
+                        f"parameters (e.g. {trainable[0][0]}): weight syncs leave it "
+                        "out, and its shard cannot be refilled from its quantized "
+                        "unsharded weight."
+                    )
+        groups.append(
+            _FSDPLoadGroup(
+                module=module,
+                param_groups=trainable_groups,
+                trainable_params=[
+                    item for g in trainable_groups for item in trainable_by_group[g]
+                ],
+                frozen_params=[
+                    fsdp_param
+                    for g in trainable_groups
+                    for fsdp_param in frozen_by_group[g]
+                ],
+            )
+        )
     return groups, persistent_param_keys, buffer_keys
