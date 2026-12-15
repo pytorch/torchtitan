@@ -510,8 +510,10 @@ class FaultTolerantTrainer(Configurable):
         self._local_num_flops_since_last_log += forward_backward_result.num_flops
 
         # log metrics
-        # A recovery moves the step forward or backward; shift the window by
-        # that so it covers only the committed attempts this group ran.
+        # A recovery moves the step forward or backward; shift the window's
+        # start by that so its step count is the committed steps this group
+        # ran. The time, flops and tokens of voted-out attempts stay in the
+        # window; only the step divisor leaves them out.
         expected_step = current_step if engine.step_committed else current_step - 1
         if engine.num_completed_steps != expected_step:
             assert self.metrics_processor.step_last_log is not None
