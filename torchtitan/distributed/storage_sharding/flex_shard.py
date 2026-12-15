@@ -434,14 +434,12 @@ class FlexShardConfig(StorageShardingConfig):
             )
             for mesh, params in params_by_mesh.items()
         ]
-        # A rank without grads, e.g. a PP rank, contributes a norm of 0.
-        if not norms:
-            norms = [torch.nn.utils.get_total_norm([], norm_type, foreach=foreach)]
         return self._clip_grads_with_mesh_norms_(
             list(params_by_mesh.values()),
             norms,
             max_norm=max_norm,
             norm_type=norm_type,
+            error_if_nonfinite=error_if_nonfinite,
             foreach=foreach,
             pp_mesh=pp_mesh,
         )
@@ -640,17 +638,12 @@ class FlexShardConfig(StorageShardingConfig):
             ]
         norms = torch.stack(norm_list)
         if math.isinf(norm_type):
+            if error_if_nonfinite and norm_type == math.inf:
+                # A MAX collective can drop a NaN on one shard.
+                norms.masked_fill_(norms.isnan(), math.inf)
             dist.all_reduce(norms, op=dist.ReduceOp.MAX, group=mesh.get_group())
         else:
             norms **= norm_type
             dist.all_reduce(norms, group=mesh.get_group())
             norms **= 1.0 / norm_type
-        total_norm = torch.linalg.vector_norm(norms, norm_type)
-        if error_if_nonfinite and not torch.isfinite(total_norm):
-            raise RuntimeError(
-                f"The total norm of order {norm_type} for gradients from `parameters` "
-                "is non-finite, so it cannot be clipped. To disable this error and "
-                "scale the gradients by the non-finite norm anyway, set "
-                "`error_if_nonfinite=False`"
-            )
-        return total_norm
+        return torch.linalg.vector_norm(norms, norm_type)

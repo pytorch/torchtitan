@@ -78,3 +78,89 @@ def test_clip_grad_norm_combines_gradients_on_different_meshes(
             )
     finally:
         dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("device", ["cpu", "meta"])
+def test_empty_grad_norm_without_pipeline_uses_default_device(device: str) -> None:
+    with torch.device(device):
+        norm = FullyShardConfig().clip_grad_norm_(
+            [],
+            2.0,
+            error_if_nonfinite=True,
+            foreach=True,
+            edp_mesh=None,
+            pp_mesh=None,
+        )
+        torch.testing.assert_close(norm, torch.nn.utils.get_total_norm([]))
+
+
+@pytest.mark.parametrize("value,norm_type", [(100.0, 20.0), (1e20, 2.0)])
+def test_pipeline_grad_norm_preserves_double_precision(
+    tmp_path, value: float, norm_type: float
+) -> None:
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+
+    dist.init_process_group(
+        "gloo", init_method=f"file://{tmp_path}/rendezvous", rank=0, world_size=1
+    )
+    try:
+        param = torch.nn.Parameter(torch.zeros(1, dtype=torch.float64))
+        param.grad = param.new_tensor([value])
+        norm = FullyShardConfig().clip_grad_norm_(
+            [param],
+            2.0,
+            norm_type=norm_type,
+            error_if_nonfinite=True,
+            foreach=True,
+            edp_mesh=None,
+            pp_mesh=init_device_mesh("cpu", (1,), mesh_dim_names=("pp",)),
+        )
+        torch.testing.assert_close(norm, param.new_tensor(value))
+        torch.testing.assert_close(param.grad, param.new_tensor([2.0]))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("norm_type", [float("-inf"), float("inf"), 2.0])
+@pytest.mark.parametrize("foreach", [True, False, None])
+def test_flex_shard_rejects_nan_before_clipping(
+    tmp_path, norm_type: float, foreach: bool | None
+) -> None:
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+
+    from torchtitan.distributed.storage_sharding import FlexShardConfig
+
+    pytest.importorskip("flex_shard")
+    # pyrefly: ignore [missing-import]
+    from flex_shard.flex_shard.sharded_param import set_sharding_info
+
+    dist.init_process_group(
+        "gloo", init_method=f"file://{tmp_path}/rendezvous", rank=0, world_size=1
+    )
+    try:
+        mesh = init_device_mesh("cpu", (1,), mesh_dim_names=("dp",))
+        # Replacing NaN with +inf would let the -inf norm pick the finite grad.
+        grads = [torch.tensor([float("nan")]), torch.tensor([3.0])]
+        params = []
+        for grad in grads:
+            param = torch.nn.Parameter(torch.zeros_like(grad))
+            param.grad = grad.clone()
+            set_sharding_info(param, (), param.shape, param.stride(), mesh)
+            params.append(param)
+
+        with pytest.raises(RuntimeError, match="non-finite"):
+            FlexShardConfig().clip_grad_norm_(
+                params,
+                1.0,
+                norm_type=norm_type,
+                error_if_nonfinite=True,
+                foreach=foreach,
+                edp_mesh=None,
+                pp_mesh=None,
+            )
+        for param, grad in zip(params, grads, strict=True):
+            torch.testing.assert_close(param.grad, grad, rtol=0, atol=0, equal_nan=True)
+    finally:
+        dist.destroy_process_group()
