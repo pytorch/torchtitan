@@ -31,8 +31,8 @@ def kimi_k3_debugmodel_text(
 
     GraphTrainer traces one static-shape step, which a vision encoder's
     per-batch image grids cannot provide, so this uses the text-only flavor.
-    SimpleFSDP parameters do not carry the FlexShard layouts DistMuon reads, so
-    AdamW trains every parameter.
+    The multi-GPU numerics configs replace AdamW with DistMuon once they set
+    their parallel degrees (``_kimi_k3_numerics``).
 
     Parameters stay in FP32 with BF16 compute. With BF16 parameters,
     SimpleFSDP rounds each loss chunk's lm_head gradient to BF16 before

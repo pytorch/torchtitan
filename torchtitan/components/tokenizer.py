@@ -8,6 +8,7 @@
 import json
 import logging
 import os
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -15,6 +16,9 @@ from typing import Any, ClassVar
 
 from tokenizers import AddedToken, Tokenizer
 from torchtitan.config import Configurable
+
+# HF's `{% generation %}` / `{% endgeneration %}` chat-template tags, e.g. in Qwen3.8 and SmolLM3.
+_GENERATION_TAG = re.compile(r"(\{%[-+]?\s*)(end)?generation(\s*[-+]?%\})")
 
 
 logger = logging.getLogger(__name__)
@@ -79,6 +83,13 @@ class BaseTokenizer(ABC, Configurable):
         env.globals["raise_exception"] = raise_exception
         env.globals["strftime_now"] = strftime_now
         env.filters["tojson"] = tojson
+
+        # transformers uses {% generation %} tags to build assistant masks (see
+        # transformers.utils.chat_template_utils.AssistantTracker), which are not
+        # built here, so the tagged block is rendered as a plain with-block.
+        template = _GENERATION_TAG.sub(
+            lambda m: m[1] + ("endwith" if m[2] else "with") + m[3], template
+        )
         self._chat_template = env.from_string(template)
 
     def apply_chat_template(

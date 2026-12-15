@@ -16,7 +16,6 @@ from torchtitan.distributed.accelerator_graph import (
     accelerator_graph_manager,
     accelerator_graph_teardown,
 )
-from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.experiments.graph_trainer.graph_pp.runner import GraphRuntime
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainingEngine
 from torchtitan.trainer import Trainer
@@ -87,9 +86,7 @@ def test_graph_trainer_preserves_eager_pp_validation(monkeypatch):
     runtime.is_spmd = False
     validator = object.__new__(Validator)
     validator.parallelism_context = SimpleNamespace(
-        pp_enabled=True,
-        activate_spmd=lambda: nullcontext(),
-        storage_sharding=FullyShardConfig(),
+        pp_enabled=True, activate_spmd=lambda: nullcontext()
     )
     validator.pp_schedule = runtime
     validator.pp_has_first_stage = True

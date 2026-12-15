@@ -1,5 +1,5 @@
 ---
-name: torch_bisect
+name: torch-bisect
 description: Bisect PyTorch commits to find the regression that breaks TorchTitan. Use when the user wants to bisect PyTorch or invokes /torch_bisect.
 disable-model-invocation: true
 ---

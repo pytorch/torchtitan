@@ -15,6 +15,17 @@
 * @tianyu-l @fegin @wwwjn @shuhuayu @acisseJZhong @felipemello1
 
 
+# RL: core owners or RL owners.
+/torchtitan/rl/ @tianyu-l @fegin @wwwjn @shuhuayu @acisseJZhong @felipemello1 @d4l3k
+/torchtitan_recipes/rl/ @tianyu-l @fegin @wwwjn @shuhuayu @acisseJZhong @felipemello1 @d4l3k
+/scripts/rl/ @tianyu-l @fegin @wwwjn @shuhuayu @acisseJZhong @felipemello1 @d4l3k
+
+
+# Tests: core owners or test owners.
+/tests/ @tianyu-l @fegin @wwwjn @shuhuayu @acisseJZhong @felipemello1 @d4l3k
+/torchtitan_recipes/tests/ @tianyu-l @fegin @wwwjn @shuhuayu @acisseJZhong @felipemello1 @d4l3k
+
+
 # Graph trainer: core owners or graph trainer owners.
 /torchtitan/experiments/graph_trainer/ @tianyu-l @fegin @wwwjn @shuhuayu @acisseJZhong @felipemello1 @SherlockNoMad @aditvenk @sanketpurandare @ydwu4 @IvanKobzarev
 /torchtitan_recipes/graph_trainer/ @tianyu-l @fegin @wwwjn @shuhuayu @acisseJZhong @felipemello1 @SherlockNoMad @aditvenk @sanketpurandare @ydwu4 @IvanKobzarev
@@ -24,4 +35,3 @@
 # TorchFT: core owners or the TorchFT owner.
 /torchtitan/experiments/torchft/ @tianyu-l @fegin @wwwjn @shuhuayu @acisseJZhong @felipemello1 @d4l3k
 /torchtitan_recipes/torchft/ @tianyu-l @fegin @wwwjn @shuhuayu @acisseJZhong @felipemello1 @d4l3k
-/torchtitan_recipes/tests/torchft/ @tianyu-l @fegin @wwwjn @shuhuayu @acisseJZhong @felipemello1 @d4l3k
