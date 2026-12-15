@@ -278,7 +278,11 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
             get_optional_mesh=Mock(side_effect=meshes.__getitem__),
         ),
         ft_manager=Mock(loss_sync_pg=ft_pg, group_size=4),
-        optim=Mock(lr_schedulers=Mock(schedulers=[Mock(get_last_lr=lambda: [0.1])])),
+        optim=Mock(
+            lr_schedulers=Mock(
+                schedulers=[SimpleNamespace(base_lrs=[0.1], lr_lambdas=[lambda _: 1.0])]
+            )
+        ),
         num_completed_steps=1,
         ntokens_seen=4,
         model_config=SimpleNamespace(mtp_layers=None),

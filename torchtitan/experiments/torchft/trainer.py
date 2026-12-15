@@ -429,8 +429,6 @@ class FaultTolerantTrainer(Configurable):
     def train_step(self, data_iterator: Iterator[TrainingMicrobatch]):
         engine = self.engine
         current_step = engine.num_completed_steps + 1
-        # Save the current step learning rate for logging
-        lr = engine.optim.lr_schedulers.schedulers[0].get_last_lr()[0]
         should_log = self.metrics_processor.should_log(current_step)
         # Start a new metrics window on the first step after loading and right
         # after the last log or validation, so it leaves out a checkpoint saved
@@ -538,14 +536,14 @@ class FaultTolerantTrainer(Configurable):
             # it: the reduction on the others then times out on TorchFT's
             # managed process group, for that step only.)
             should_log = self.metrics_processor.should_log(engine.num_completed_steps)
-            # The optimizer stepped with the learning rate loaded in the
-            # recovery: the schedule's at the step before the committed one.
-            scheduler = engine.optim.lr_schedulers.schedulers[0]
-            lr = scheduler.base_lrs[0] * scheduler.lr_lambdas[0](
-                engine.num_completed_steps - 1
-            )
         if not should_log:
             return
+        # The learning rate the optimizer stepped with, also after a recovery:
+        # the schedule's at the step before the committed one.
+        scheduler = engine.optim.lr_schedulers.schedulers[0]
+        lr = scheduler.base_lrs[0] * scheduler.lr_lambdas[0](
+            engine.num_completed_steps - 1
+        )
 
         accumulated_loss = forward_backward_result.loss
         mean_num_flops = self._local_num_flops_since_last_log
