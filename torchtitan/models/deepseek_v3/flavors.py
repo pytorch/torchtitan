@@ -150,7 +150,7 @@ def make_mla_attention_config(
     qk_nope_head_dim: int,
     qk_rope_head_dim: int,
     v_head_dim: int,
-    attention_factor: float = 1.0,
+    attention_factor: float,
     attn_backend: str,
     linear_init: dict[str, Callable],
     norm_init: dict[str, Callable],
@@ -268,7 +268,7 @@ def build_mla_moe_layers(
     qk_nope_head_dim: int,
     qk_rope_head_dim: int,
     v_head_dim: int,
-    attention_factor: float = 1.0,
+    attention_factor: float,
     dense_hidden_dim: int,
     moe_hidden_dim: int,
     num_experts: int,
@@ -470,6 +470,7 @@ def _debugmodel(
     n_dense_layers = 1
 
     enable_sp = parallelism.enable_sequence_parallel
+    yarn = YaRNScalingConfig(factor=40.0, attention_factor=1.0)
     layers = _build_dsv3_layers(
         n_layers=n_layers,
         n_dense_layers=n_dense_layers,
@@ -488,13 +489,13 @@ def _debugmodel(
         router_score_func=Sigmoid.Config(),
         router_route_norm=True,
         aux_loss_coeff=1e-3,
-        attention_factor=yarn_get_mscale(40.0, 0.70),
+        attention_factor=yarn_get_mscale(yarn.factor, 0.70),
         attn_backend=attn_backend,
         rope=ComplexRoPE.Config(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling=YaRNScalingConfig(factor=40.0, attention_factor=1.0),
+            scaling=yarn,
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
@@ -550,6 +551,7 @@ def _16b(
     n_dense_layers = 1
 
     enable_sp = parallelism.enable_sequence_parallel
+    yarn = YaRNScalingConfig(factor=40.0, attention_factor=1.0)
     layers = _build_dsv3_layers(
         n_layers=n_layers,
         n_dense_layers=n_dense_layers,
@@ -568,13 +570,13 @@ def _16b(
         router_score_func=Sigmoid.Config(),
         router_route_norm=True,
         aux_loss_coeff=1e-3,
-        attention_factor=yarn_get_mscale(40.0, 0.70),
+        attention_factor=yarn_get_mscale(yarn.factor, 0.70),
         attn_backend=attn_backend,
         rope=ComplexRoPE.Config(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling=YaRNScalingConfig(factor=40.0, attention_factor=1.0),
+            scaling=yarn,
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
@@ -631,6 +633,7 @@ def _236b(
     n_dense_layers = 1
 
     enable_sp = parallelism.enable_sequence_parallel
+    yarn = YaRNScalingConfig(factor=40.0, attention_factor=1.0)
     layers = _build_dsv3_layers(
         n_layers=n_layers,
         n_dense_layers=n_dense_layers,
@@ -651,13 +654,13 @@ def _236b(
         router_num_limited_groups=3,
         router_route_scale=16.0,
         aux_loss_coeff=1e-3,
-        attention_factor=yarn_get_mscale(40.0),
+        attention_factor=yarn_get_mscale(yarn.factor),
         attn_backend=attn_backend,
         rope=ComplexRoPE.Config(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling=YaRNScalingConfig(factor=40.0, attention_factor=1.0),
+            scaling=yarn,
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
@@ -714,6 +717,7 @@ def _671b(
     n_dense_layers = 3
 
     enable_sp = parallelism.enable_sequence_parallel
+    yarn = YaRNScalingConfig(factor=40.0, attention_factor=1.0)
     layers = _build_dsv3_layers(
         n_layers=n_layers,
         n_dense_layers=n_dense_layers,
@@ -735,13 +739,13 @@ def _671b(
         router_route_scale=2.5,
         router_route_norm=True,
         aux_loss_coeff=1e-3,
-        attention_factor=yarn_get_mscale(40.0),
+        attention_factor=yarn_get_mscale(yarn.factor),
         attn_backend=attn_backend,
         rope=ComplexRoPE.Config(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling=YaRNScalingConfig(factor=40.0, attention_factor=1.0),
+            scaling=yarn,
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,

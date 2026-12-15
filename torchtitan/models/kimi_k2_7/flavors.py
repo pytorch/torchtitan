@@ -308,6 +308,7 @@ def _debugmodel(
     num_experts = 8
     n_dense_layers = 1
     enable_sp = parallelism.enable_sequence_parallel
+    yarn = YaRNScalingConfig(factor=40.0, attention_factor=1.0)
 
     layers = _build_kimi_layers(
         n_layers=n_layers,
@@ -325,13 +326,13 @@ def _debugmodel(
         num_shared_experts=num_shared_experts,
         router_top_k=3,
         router_score_func=Softmax.Config(),
-        attention_factor=yarn_get_mscale(40.0, 0.70),
+        attention_factor=yarn_get_mscale(yarn.factor, 0.70),
         attn_backend=attn_backend,
         rope=ComplexRoPE.Config(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling=YaRNScalingConfig(factor=40.0, attention_factor=1.0),
+            scaling=yarn,
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
@@ -407,6 +408,7 @@ def _moonlight_16b_a3b_config(
         router_score_func=Sigmoid.Config(),
         router_route_scale=2.446,
         router_route_norm=True,
+        attention_factor=1.0,
         attn_backend=attn_backend,
         rope=ComplexRoPE.Config(
             dim=64,
@@ -518,6 +520,7 @@ def _kimi_k2_5(
     num_experts = 384
     n_dense_layers = 1
     enable_sp = parallelism.enable_sequence_parallel
+    yarn = YaRNScalingConfig(factor=64.0, attention_factor=1.0)
 
     layers = _build_kimi_layers(
         n_layers=n_layers,
@@ -537,13 +540,13 @@ def _kimi_k2_5(
         router_score_func=Sigmoid.Config(),
         router_route_scale=2.827,
         router_route_norm=True,
-        attention_factor=yarn_get_mscale(64.0),
+        attention_factor=yarn_get_mscale(yarn.factor),
         attn_backend=attn_backend,
         rope=ComplexRoPE.Config(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=50000.0,
-            scaling=YaRNScalingConfig(factor=64.0, attention_factor=1.0),
+            scaling=yarn,
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
