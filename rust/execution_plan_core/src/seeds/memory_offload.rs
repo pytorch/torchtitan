@@ -177,7 +177,8 @@ impl SeedGenerator for PipeOffloadSeed {
         let dp = (gpus.len() / pp) as u32;
         let groups = partition_stage_groups(&gpus, pp);
         let per = max_layer.div_ceil(pp);
-        build_pipeline_plan(
+        let mut out = Vec::new();
+        if let Some(p) = build_pipeline_plan(
             &format!("pipe_offload_pp{pp}"),
             graph,
             &groups,
@@ -203,9 +204,28 @@ impl SeedGenerator for PipeOffloadSeed {
             pp as u32,
             false,
             true,
-        )
-        .into_iter()
-        .collect()
+        ) {
+            out.push(p);
+        }
+        // Extreme small-cluster full-parameter training (e.g. 284B MoE on 8xH200):
+        // partition stages across PP=pp with layer-wise CPU state offload + full recompute.
+        if let Some(p) = build_pipeline_plan(
+            &format!("pipe_cpu_offload_pp{pp}"),
+            graph,
+            &groups,
+            &|l, _| (l as usize / per).min(pp - 1),
+            BlockParallelSpec::new(dp, 1, 1, 1, 1, 1),
+            true,
+            true,
+            &|_, _| ValueLifecycle::Recompute,
+            false,
+            graph.wave.num_microbatches.min(pp as u32),
+            false,
+            false,
+        ) {
+            out.push(p);
+        }
+        out
     }
 }
 

@@ -60,6 +60,11 @@ import torch.nn as nn
 
 from torchtitan.distributed.execution_plan.capture import CapturedModelGraph
 from torchtitan.distributed.execution_plan.ir import BlockParallelSpec
+from torchtitan.distributed.execution_plan.meta_init import (
+    dematerialize_to_meta_,
+    has_meta_tensors,
+    materialize_meta_module_,
+)
 
 
 @dataclass(slots=True)
@@ -156,10 +161,24 @@ class ActivationSnapshotStore:
         out: list[torch.Tensor] = []
         for t in raw_inputs:
             cur = t
-            if seq_shard_factor > 1 and cur.ndim >= 2 and cur.shape[1] >= seq_shard_factor:
-                chunk = cur.shape[1] // seq_shard_factor
-                start = (rank_in_group % seq_shard_factor) * chunk
-                cur = cur[:, start : start + chunk].contiguous()
+            if seq_shard_factor > 1:
+                if (
+                    cur.ndim == 4
+                    and cur.shape[2] == cur.shape[3]
+                    and cur.shape[2] >= seq_shard_factor
+                    and cur.shape[2] % seq_shard_factor == 0
+                ):
+                    chunk = cur.shape[2] // seq_shard_factor
+                    start = (rank_in_group % seq_shard_factor) * chunk
+                    cur = cur[:, :, start : start + chunk, start : start + chunk].contiguous()
+                elif (
+                    cur.ndim >= 2
+                    and cur.shape[1] >= seq_shard_factor
+                    and cur.shape[1] % seq_shard_factor == 0
+                ):
+                    chunk = cur.shape[1] // seq_shard_factor
+                    start = (rank_in_group % seq_shard_factor) * chunk
+                    cur = cur[:, start : start + chunk].contiguous()
             out.append(cur.to(device=device, non_blocking=False))
         return out
 
@@ -213,31 +232,42 @@ def stream_capture_real_activations(
                     )
 
                 mod = step.module
-                orig_dev = next((p.device for p in mod.parameters(recurse=True)), torch.device("cpu"))
+                was_meta = has_meta_tensors(mod)
+                orig_dev = next(
+                    (p.device for p in mod.parameters(recurse=True)),
+                    next((b.device for b in mod.buffers(recurse=True)), torch.device("cpu")),
+                )
                 moved = False
-                if orig_dev.type == "meta":
-                    raise ValueError(
-                        f"Module {step.fqn!r} is on meta device; materialize weights or use "
-                        "per-layer initialization before streaming activation capture."
-                    )
-                if orig_dev != device:
+                if was_meta:
+                    materialize_meta_module_(mod, device, seed=42 + step.step_idx)
+                elif orig_dev != device:
                     mod.to(device)
                     moved = True
 
-                dev_inputs = [t.to(device) for t in inputs_cpu]
-                out = mod(*dev_inputs)
+                dev_inputs = tuple(t.to(device) for t in inputs_cpu)
+                if step.call_adapter is not None:
+                    out = step.call_adapter.invoke(mod, dev_inputs)
+                else:
+                    out = mod(*dev_inputs)
                 moe_counts = _extract_moe_counts(mod)
                 if moe_counts is not None and step.step_idx in rep_steps:
                     snaps = store._by_archetype.get(step.archetype_id, [])
                     if snaps:
                         snaps[-1].moe_expert_counts = moe_counts
 
-                out_tensor = out[0] if isinstance(out, (tuple, list)) else out
-                if isinstance(out_tensor, torch.Tensor) and step.output_value_ids:
-                    val_cpu[step.output_value_ids[0]] = out_tensor.detach().to("cpu")
+                if isinstance(out, torch.Tensor):
+                    out_tensors = [out]
+                elif isinstance(out, (tuple, list)):
+                    out_tensors = [o for o in out if isinstance(o, torch.Tensor)]
+                else:
+                    out_tensors = []
+                for vid, o_t in zip(step.output_value_ids, out_tensors):
+                    val_cpu[vid] = o_t.detach().to("cpu")
 
-                del dev_inputs, out, out_tensor
-                if moved:
+                del dev_inputs, out, out_tensors
+                if was_meta:
+                    dematerialize_to_meta_(mod)
+                elif moved:
                     mod.to(orig_dev)
                 if device.type == "cuda":
                     torch.cuda.empty_cache()

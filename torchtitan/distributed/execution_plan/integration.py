@@ -160,17 +160,24 @@ class ExecutionPlanEngineBridge:
         optimizer_cls: type[torch.optim.Optimizer],
         **kwargs: Any,
     ) -> torch.optim.Optimizer:
-        """Build an optimizer splitting DTensor and plain Tensor params into homogeneous groups."""
+        """Build an optimizer splitting DTensor, GPU Tensor, and CPU-offloaded params cleanly."""
         params = self.local_trainable_parameters()
         dt_params = [p for p in params if hasattr(p, "to_local")]
         plain_params = [p for p in params if not hasattr(p, "to_local")]
+        cpu_params: list[nn.Parameter] = []
+        if self.planned.runtime is not None:
+            for slot in self.planned.runtime.materialized.cpu_state_offload.slots.values():
+                for p in slot.cpu_params:
+                    if p.requires_grad:
+                        cpu_params.append(p)
         groups = []
         if dt_params:
             groups.append({"params": dt_params})
         if plain_params:
             groups.append({"params": plain_params})
+        if cpu_params:
+            groups.append({"params": cpu_params})
         if not groups:
-            # Dummy empty group fallback only if all states are CPU-offloaded.
             return optimizer_cls([torch.zeros(1, requires_grad=True)], **kwargs)
         return optimizer_cls(groups, **kwargs)
 

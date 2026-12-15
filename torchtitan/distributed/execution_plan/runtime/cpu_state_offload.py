@@ -84,11 +84,12 @@ class CpuStateOffloadManager:
         lr: float = 1e-4,
         weight_decay: float = 0.0,
     ) -> OffloadedStateSlot:
-        """Bind `module`'s parameters to pinned CPU master storage and a CPU AdamW optimizer."""
+        """Bind `module`'s parameters to host CPU storage and move tiny buffers onto `self.device`."""
         cpu_params: list[nn.Parameter] = []
+        pin_limit_bytes = 64 * 1024 * 1024
         for param in module.parameters():
-            host_data = param.detach().to(device="cpu", dtype=torch.float32)
-            if self.is_cuda:
+            host_data = param.detach().to(device="cpu", dtype=param.dtype)
+            if self.is_cuda and host_data.nbytes <= pin_limit_bytes:
                 host_data = host_data.pin_memory()
             cpu_p = nn.Parameter(host_data, requires_grad=param.requires_grad)
             cpu_params.append(cpu_p)
@@ -96,7 +97,12 @@ class CpuStateOffloadManager:
                 # Release persistent GPU storage until prefetched.
                 param.data = torch.empty(0, dtype=param.dtype, device=self.device)
 
-        opt = torch.optim.AdamW(cpu_params, lr=lr, weight_decay=weight_decay)
+        if self.is_cuda:
+            for buf in module.buffers():
+                if buf.device != self.device:
+                    buf.data = buf.data.to(device=self.device)
+
+        opt = torch.optim.SGD(cpu_params, lr=lr, weight_decay=weight_decay)
         slot = OffloadedStateSlot(
             state_id=state_id,
             module=module,
@@ -141,12 +147,35 @@ class CpuStateOffloadManager:
             stream = compute_stream or torch.cuda.current_stream(self.device)
             stream.wait_event(slot.h2d_event)
 
-    def offload_grads_and_release_gpu(
+    def release_gpu_weights(
         self,
         state_id: int,
         compute_stream: torch.cuda.Stream | None = None,
     ) -> None:
-        """Copy GPU gradients for `state_id` back to CPU buffers and release GPU parameter buffers."""
+        """Release transient GPU weight buffers after forward while keeping CPU masters intact."""
+        slot = self.slots[state_id]
+        if not slot.resident_on_gpu:
+            return
+        if self.is_cuda:
+            stream = compute_stream or torch.cuda.current_stream(self.device)
+            stream.synchronize()
+            for gpu_p in slot.module.parameters():
+                gpu_p.data = torch.empty(0, dtype=gpu_p.dtype, device=self.device)
+        slot.resident_on_gpu = False
+
+    def offload_grads_and_release_gpu(
+        self,
+        state_id: int,
+        compute_stream: torch.cuda.Stream | None = None,
+        *,
+        step_layer_now: bool = False,
+    ) -> None:
+        """Copy GPU gradients for `state_id` back to CPU buffers and release GPU parameter buffers.
+
+        When ``step_layer_now`` is True (streaming single-microbatch layer-wise optimizer update),
+        the CPU optimizer step runs immediately for this layer and frees its CPU gradient buffers
+        so host DRAM only holds O(1) active gradient buffers instead of O(L).
+        """
         slot = self.slots[state_id]
         if not slot.resident_on_gpu:
             return
@@ -154,12 +183,15 @@ class CpuStateOffloadManager:
         if not self.is_cuda:
             for gpu_p, cpu_p in zip(slot.module.parameters(), slot.cpu_params, strict=True):
                 if gpu_p.grad is not None:
-                    g_fp32 = gpu_p.grad.detach().to(device="cpu", dtype=torch.float32)
+                    g_cpu = gpu_p.grad.detach().to(device="cpu", dtype=cpu_p.dtype)
                     if cpu_p.grad is None:
-                        cpu_p.grad = g_fp32.clone()
+                        cpu_p.grad = g_cpu.clone()
                     else:
-                        cpu_p.grad.add_(g_fp32)
+                        cpu_p.grad.add_(g_cpu)
                     gpu_p.grad = None
+            if step_layer_now:
+                slot.optimizer.step()
+                slot.optimizer.zero_grad(set_to_none=True)
             slot.resident_on_gpu = False
             return
 
@@ -168,33 +200,41 @@ class CpuStateOffloadManager:
         done_ev = torch.cuda.Event()
         done_ev.record(prod_stream)
         self.d2h_stream.wait_event(done_ev)
+        pin_limit_bytes = 64 * 1024 * 1024
         with torch.cuda.stream(self.d2h_stream):
             for gpu_p, cpu_p in zip(slot.module.parameters(), slot.cpu_params, strict=True):
                 if gpu_p.grad is not None:
+                    use_pin = (gpu_p.grad.nbytes <= pin_limit_bytes)
                     g_host = torch.empty(
                         gpu_p.grad.shape,
                         dtype=gpu_p.grad.dtype,
                         device="cpu",
-                        pin_memory=True,
+                        pin_memory=use_pin,
                     )
-                    g_host.copy_(gpu_p.grad, non_blocking=True)
+                    g_host.copy_(gpu_p.grad, non_blocking=use_pin)
                     gpu_p.grad = None
                     self.d2h_stream.synchronize()
-                    g_fp32 = g_host.to(dtype=torch.float32)
+                    g_typed = g_host.to(dtype=cpu_p.dtype)
                     if cpu_p.grad is None:
-                        cpu_p.grad = g_fp32
+                        cpu_p.grad = g_typed
                     else:
-                        cpu_p.grad.add_(g_fp32)
+                        cpu_p.grad.add_(g_typed)
                 gpu_p.data = torch.empty(0, dtype=gpu_p.dtype, device=self.device)
             ev = torch.cuda.Event()
             ev.record(self.d2h_stream)
             slot.d2h_event = ev
-        slot.resident_on_gpu = False
-
-    def step_cpu_optimizers(self) -> None:
-        """Run CPU optimizer steps for all registered offloaded states and clear CPU grads."""
-        for slot in self.slots.values():
-            if self.is_cuda and slot.d2h_event is not None:
+        if step_layer_now:
+            if slot.d2h_event is not None:
                 slot.d2h_event.synchronize()
             slot.optimizer.step()
             slot.optimizer.zero_grad(set_to_none=True)
+        slot.resident_on_gpu = False
+
+    def step_cpu_optimizers(self) -> None:
+        """Run CPU optimizer steps for any offloaded states with pending CPU gradients."""
+        for slot in self.slots.values():
+            if self.is_cuda and slot.d2h_event is not None:
+                slot.d2h_event.synchronize()
+            if any(p.grad is not None for p in slot.cpu_params):
+                slot.optimizer.step()
+                slot.optimizer.zero_grad(set_to_none=True)

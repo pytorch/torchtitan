@@ -51,6 +51,11 @@ from torchtitan.distributed.execution_plan.ir import (
     EmpiricalDistribution,
     ProbeRecord,
 )
+from torchtitan.distributed.execution_plan.meta_init import (
+    dematerialize_to_meta_,
+    has_meta_tensors,
+    materialize_meta_module_,
+)
 from torchtitan.distributed.execution_plan.oracle.probes import ProbeContext, ProbeExecutor
 
 
@@ -68,10 +73,10 @@ def _first_tensor(obj: Any) -> torch.Tensor:
     raise ValueError(f"Expected Tensor output from block forward, got {type(obj)!r}.")
 
 
-def _find_archetype_module(ctx: ProbeContext, archetype_id: int) -> nn.Module:
+def _find_archetype_step(ctx: ProbeContext, archetype_id: int) -> Any:
     for step in ctx.captured.steps:
         if step.archetype_id == archetype_id:
-            return step.module
+            return step
     raise KeyError(f"No CapturedStep found for archetype_id={archetype_id}.")
 
 
@@ -140,24 +145,39 @@ class BlockExecProbeExecutor(ProbeExecutor):
             ep=int(p_raw.get("ep", 1)),
         )
 
-        mod = _find_archetype_module(ctx, archetype_id)
-        orig_dev = next((p.device for p in mod.parameters(recurse=True)), ctx.device)
+        step = _find_archetype_step(ctx, archetype_id)
+        mod = step.module
+        adapter = step.call_adapter
+        was_meta = has_meta_tensors(mod)
+        orig_dev = next(
+            (p.device for p in mod.parameters(recurse=True)),
+            next((b.device for b in mod.buffers(recurse=True)), ctx.device),
+        )
         moved = False
-        if orig_dev != ctx.device:
+        if was_meta:
+            materialize_meta_module_(mod, ctx.device, seed=42 + archetype_id)
+        elif orig_dev != ctx.device:
             mod.to(ctx.device)
             moved = True
 
-        inputs = ctx.activations.slice_inputs_for_parallel(
-            archetype_id,
-            parallel,
-            ctx.device,
+        inputs = tuple(
+            ctx.activations.slice_inputs_for_parallel(
+                archetype_id,
+                parallel,
+                ctx.device,
+            )
         )
+
+        def _call_mod(*flat_args: torch.Tensor) -> Any:
+            if adapter is not None:
+                return adapter.invoke(mod, flat_args)
+            return mod(*flat_args)
 
         try:
             if kind in ("Forward", "Glue"):
                 def _run_fwd() -> None:
                     with torch.no_grad():
-                        _ = mod(*inputs)
+                        _ = _call_mod(*inputs)
 
                 samples, peak_b, steady_b = _time_callable_us(
                     _run_fwd,
@@ -174,12 +194,13 @@ class BlockExecProbeExecutor(ProbeExecutor):
                     ]
                     if use_ckpt:
                         out = _first_tensor(
-                            torch_checkpoint(mod, *req_in, use_reentrant=False)
+                            torch_checkpoint(_call_mod, *req_in, use_reentrant=False)
                         )
                     else:
-                        out = _first_tensor(mod(*req_in))
-                    grad_out = torch.ones_like(out)
-                    out.backward(grad_out)
+                        out = _first_tensor(_call_mod(*req_in))
+                    if out.requires_grad:
+                        grad_out = torch.ones_like(out)
+                        out.backward(grad_out)
                     mod.zero_grad(set_to_none=True)
 
                 samples, peak_b, steady_b = _time_callable_us(
@@ -189,7 +210,11 @@ class BlockExecProbeExecutor(ProbeExecutor):
                     ctx.config.num_profile_samples,
                 )
         finally:
-            if moved:
+            if was_meta:
+                dematerialize_to_meta_(mod)
+                if ctx.device.type == "cuda":
+                    torch.cuda.empty_cache()
+            elif moved:
                 mod.to(orig_dev)
                 if ctx.device.type == "cuda":
                     torch.cuda.empty_cache()

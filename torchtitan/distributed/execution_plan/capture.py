@@ -4,42 +4,49 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Meta FX region capture of arbitrary PyTorch models into a symbolic TaskGraph.
+"""Zero-GPU Meta/FakeTensor region capture of arbitrary PyTorch and HuggingFace models.
 
 Purpose and Design Rationale
 ----------------------------
-Traces any PyTorch ``nn.Module`` on ``meta`` (zero GPU memory) using a specialized
-``torch.fx.Tracer`` (``AtomicRegionTracer``) that stops at user-configured atomic module
-boundaries (``TransformerBlock``, ``Attention``, ``FeedForward``, ``MoE``, plus leaf
-parameterized modules such as ``Embedding`` or ``Linear``) while tracing through all
-inter-block Python control glue (residual additions, ``torch.cat`` multimodal fusion,
-rotary indexing, activations). Consecutive inter-block functional FX nodes are wrapped
-into executable ``GlueRegionModule`` units so no inter-block operator is dropped.
+Captures any PyTorch or HuggingFace ``nn.Module`` into a parallelism-agnostic symbolic
+``TaskGraph`` with zero GPU memory allocation:
 
-All non-produced tensor arguments (``attention_mask``, ``freqs_cis``, ``cu_seqlens``)
-are explicitly tagged as ``ValueKind = "AuxInput"``. Persistent state footprints inspect
-the actual optimizer specification rather than hardcoding AdamW byte multipliers.
+1. **Static FX Region Capture (``AtomicRegionTracer``)**: Traces standard FX-traceable
+   PyTorch and TorchTitan models on ``meta`` while treating configured atomic modules and
+   parameterized leaves as leaf calls and packing inter-block functional operators into
+   executable ``GlueRegionModule`` units.
+2. **Dispatch-Level Atomic Region Capture (``AtomicDispatchTracer``)**: Traces dynamic or
+   decorator-wrapped models (including HuggingFace Transformers v5 ``ForCausalLM`` models
+   such as Qwen3, Llama-3, Qwen3-MoE, Mixtral, DeepSeek-V4 with mHC Hyper-Connections, and
+   Jamba) under ``FakeTensorMode`` with zero GPU/CPU parameter allocation. Records every
+   atomic module call with exact ``StepCallAdapter`` argument/keyword reconstruction,
+   coalesces inter-block ATen glue into minimal ``GlueRegionModule``s, eliminates dead code,
+   and derives exact differentiability directly from ``FakeTensor`` autograd metadata.
+
+All non-produced user tensor arguments are tagged as ``ValueKind = "AuxInput"``. Persistent
+state footprints inspect the concrete ``OptimizerSpec`` rather than hardcoding multipliers.
 
 Academic Background and Formal Definitions
 ------------------------------------------
 - **Symbolic Single-Microbatch DAG (`G = (V, E, S, Phi, M)`)**: Captures the logical
   forward DAG once, deduplicates structurally identical modules into archetypes
   `alpha: V -> A`, aliases shared physical parameters onto a single canonical ``StateId``
-  (supporting Looped Transformers and tied embeddings), and emits template `Forward`
-  plus graph-splittable `BackwardInput` (`B_x`) and `BackwardWeight` (`B_w`) units
-  paired with a symbolic ``WaveTemplate`` avoiding `O(L * M)` IR expansion.
+  (supporting Looped Transformers and tied embeddings), and emits template ``Forward`` plus
+  graph-splittable ``BackwardInput`` (`B_x`) and ``BackwardWeight`` (`B_w`) units paired
+  with a symbolic ``WaveTemplate`` avoiding `O(L * M)` IR expansion.
 
 Public API Overview
 -------------------
 - ``OptimizerSpec``: Exact per-parameter optimizer state byte multiplier specification.
   - ``from_optimizer(optimizer)``: inspect a live ``torch.optim.Optimizer`` instance.
-- ``GlueRegionModule``: Executable ``nn.Module`` wrapping one or more inter-block FX
-  functional nodes so the runtime can execute and compile functional glue seamlessly.
+- ``StepCallAdapter``: Reconstructs positional and keyword arguments for multi-input atomic
+  modules (e.g., ``attention_mask``, ``position_embeddings=(cos, sin)``, ``use_cache=False``).
+- ``GlueRegionModule``: Executable FX ``GraphModule`` wrapping coalesced inter-block glue.
 - ``CapturedStep``: One forward execution node in the captured single-microbatch DAG.
 - ``CapturedModelGraph``: Complete captured topology linking ``CapturedStep``s, executable
   modules, ``StateSpec``s, ``ArchetypeSpec``s, and terminal outputs.
 - ``AtomicRegionTracer``: ``torch.fx.Tracer`` subclass preserving atomic module boundaries.
-- ``capture_model_graph(...)``: Trace a model with sample inputs and return
+- ``capture_model_graph(...)``: Capture a PyTorch or HuggingFace model into
   ``CapturedModelGraph``.
 - ``build_task_graph(...)``: Lower ``CapturedModelGraph`` into a parallelism-agnostic
   symbolic ``TaskGraph`` ready for Rust verification and optimization.
@@ -66,13 +73,17 @@ References
 """
 
 import hashlib
+import operator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 import torch
 import torch.fx as fx
 import torch.nn as nn
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.passes.shape_prop import ShapeProp
+from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils._pytree import tree_flatten, tree_map
 
 from torchtitan.distributed.execution_plan.ir import (
     ArchetypeSpec,
@@ -83,6 +94,7 @@ from torchtitan.distributed.execution_plan.ir import (
     ValueSpec,
     WaveTemplate,
 )
+from torchtitan.distributed.execution_plan.meta_init import has_meta_tensors
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,8 +123,39 @@ class OptimizerSpec:
         return cls(kind=name, bytes_per_param=8)
 
 
+@dataclass(frozen=True, slots=True)
+class _ArgSlot:
+    """Placeholder pointing to index `idx` inside a step's flat positional input tuple."""
+
+    idx: int
+
+
+@dataclass(slots=True)
+class StepCallAdapter:
+    """Reconstructs structured `(*args, **kwargs)` from flat positional ValueId tensors."""
+
+    args_template: tuple[Any, ...]
+    kwargs_template: dict[str, Any]
+
+    def build_call(self, flat_inputs: tuple[Any, ...]) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        """Substitute `_ArgSlot` markers with tensors from `flat_inputs`."""
+        def _resolve(obj: Any) -> Any:
+            if isinstance(obj, _ArgSlot):
+                return flat_inputs[obj.idx]
+            return obj
+
+        args = tree_map(_resolve, self.args_template)
+        kwargs = tree_map(_resolve, self.kwargs_template)
+        return tuple(args), dict(kwargs)
+
+    def invoke(self, fn: Callable[..., Any], flat_inputs: tuple[Any, ...]) -> Any:
+        """Invoke `fn` with reconstructed `(*args, **kwargs)`."""
+        args, kwargs = self.build_call(flat_inputs)
+        return fn(*args, **kwargs)
+
+
 class GlueRegionModule(nn.Module):
-    """Executable FX GraphModule wrapping inter-block functional glue operators."""
+    """Executable FX GraphModule wrapping one or more coalesced inter-block glue operators."""
 
     def __init__(self, graph_module: fx.GraphModule, region_name: str) -> None:
         super().__init__()
@@ -138,6 +181,8 @@ class CapturedStep:
     output_value_ids: list[int]
     precision: PrecisionSpec
     non_exportable: bool = False
+    call_adapter: StepCallAdapter | None = None
+    needs_backward: bool = True
 
 
 @dataclass(slots=True)
@@ -155,6 +200,7 @@ class CapturedModelGraph:
     shape_bucket_key: str
     optimizer_spec: OptimizerSpec
     numeric_equiv: str = "StrictLossless"
+    differentiable_value_ids: set[int] = field(default_factory=set)
 
 
 _ATOMIC_CLASS_SUFFIXES = (
@@ -168,6 +214,25 @@ _ATOMIC_CLASS_SUFFIXES = (
 )
 
 
+def _is_atomic_boundary(
+    module: nn.Module,
+    atomic_types: frozenset[str],
+    no_split_types: frozenset[str],
+) -> bool:
+    cls_name = type(module).__name__
+    if (
+        cls_name in atomic_types
+        or cls_name in no_split_types
+        or cls_name.endswith(_ATOMIC_CLASS_SUFFIXES)
+    ):
+        return True
+    if len(list(module.children())) == 0:
+        return True
+    if len(list(module.parameters(recurse=False))) > 0:
+        return True
+    return False
+
+
 class AtomicRegionTracer(fx.Tracer):
     """FX tracer that treats matching atomic modules and parameterized leaves as leaf calls."""
 
@@ -178,12 +243,71 @@ class AtomicRegionTracer(fx.Tracer):
     def is_leaf_module(self, m: nn.Module, module_qualified_name: str) -> bool:
         if not module_qualified_name:
             return False
-        cls_name = type(m).__name__
-        if cls_name in self._atomic_types or cls_name.endswith(_ATOMIC_CLASS_SUFFIXES):
-            return True
-        if len(list(m.children())) == 0:
+        if _is_atomic_boundary(m, self._atomic_types, frozenset()):
             return True
         return super().is_leaf_module(m, module_qualified_name)
+
+
+@dataclass(slots=True)
+class _TracedTensorInfo:
+    shape: list[int]
+    dtype: torch.dtype
+    requires_grad: bool
+
+
+class _AtomicDispatchTracer(TorchDispatchMode):
+    """Records inter-block ATen ops into an FX Graph while pausing inside atomic modules."""
+
+    def __init__(self, dev_node: fx.Node) -> None:
+        super().__init__()
+        self.depth = 0
+        self.graph = dev_node.graph
+        self.dev_node = dev_node
+        self.tensor_to_node: dict[int, fx.Node] = {}
+        self.node_tensor_info: dict[fx.Node, list[_TracedTensorInfo]] = {}
+        self.keepalive: list[torch.Tensor] = []
+
+    def register_tensor(self, tensor: torch.Tensor, node: fx.Node) -> None:
+        self.keepalive.append(tensor)
+        self.tensor_to_node[id(tensor)] = node
+        self.node_tensor_info.setdefault(node, []).append(
+            _TracedTensorInfo(
+                shape=[int(d) for d in tensor.shape],
+                dtype=tensor.dtype,
+                requires_grad=bool(tensor.requires_grad),
+            )
+        )
+
+    def map_arg(self, obj: Any) -> Any:
+        if isinstance(obj, torch.Tensor) and id(obj) in self.tensor_to_node:
+            return self.tensor_to_node[id(obj)]
+        return obj
+
+    def __torch_dispatch__(
+        self,
+        func: Any,
+        types: Any,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        kw = kwargs or {}
+        out = func(*args, **kw)
+        if self.depth > 0:
+            return out
+        fx_args = tree_map(self.map_arg, args)
+        fx_kwargs = tree_map(self.map_arg, kw)
+        if "device" in fx_kwargs and fx_kwargs["device"] is not None:
+            fx_kwargs = dict(fx_kwargs)
+            fx_kwargs["device"] = self.dev_node
+        node = self.graph.call_function(func, args=fx_args, kwargs=fx_kwargs)
+        tensors = [t for t in tree_flatten(out)[0] if isinstance(t, torch.Tensor)]
+        if len(tensors) == 1:
+            self.register_tensor(tensors[0], node)
+        elif len(tensors) > 1:
+            for idx, t in enumerate(tensors):
+                gi = self.graph.call_function(operator.getitem, args=(node, idx))
+                self.register_tensor(t, gi)
+        return out
 
 
 def _dtype_to_precision(dtype: torch.dtype, opt_in_low_precision: bool = False) -> PrecisionSpec:
@@ -205,14 +329,31 @@ def _module_precision(mod: nn.Module) -> PrecisionSpec:
 
 
 def _detect_moe_metadata(mod: nn.Module) -> tuple[bool, int, int]:
-    experts = getattr(mod, "experts", None)
-    if isinstance(experts, nn.ModuleList) and len(experts) > 1:
-        top_k = int(getattr(mod, "top_k", getattr(mod, "num_experts_per_tok", 2)))
-        return True, len(experts), min(top_k, len(experts))
-    w1 = getattr(mod, "w1_3d", None)
-    if isinstance(w1, torch.Tensor) and w1.ndim == 3 and w1.shape[0] > 1:
-        top_k = int(getattr(mod, "top_k", 2))
-        return True, int(w1.shape[0]), min(top_k, int(w1.shape[0]))
+    """Detect MoE modules across TorchTitan native 3D weights and HuggingFace Transformers v5."""
+    candidates = [mod]
+    for attr in ("mlp", "feed_forward", "block_sparse_moe"):
+        sub = getattr(mod, attr, None)
+        if isinstance(sub, nn.Module):
+            candidates.append(sub)
+
+    for cand in candidates:
+        experts = getattr(cand, "experts", None)
+        if isinstance(experts, nn.ModuleList) and len(experts) > 1:
+            top_k = int(getattr(cand, "top_k", getattr(cand, "num_experts_per_tok", 2)))
+            return True, len(experts), min(top_k, len(experts))
+        if isinstance(experts, nn.Module):
+            n_exp = getattr(experts, "num_experts", None)
+            if isinstance(n_exp, int) and n_exp > 1:
+                top_k = int(getattr(cand, "top_k", getattr(cand, "num_experts_per_tok", 2)))
+                return True, n_exp, min(top_k, n_exp)
+            for p in experts.parameters(recurse=False):
+                if p.ndim == 3 and p.shape[0] > 1:
+                    top_k = int(getattr(cand, "top_k", getattr(cand, "num_experts_per_tok", 2)))
+                    return True, int(p.shape[0]), min(top_k, int(p.shape[0]))
+        w1 = getattr(cand, "w1_3d", None)
+        if isinstance(w1, torch.Tensor) and w1.ndim == 3 and w1.shape[0] > 1:
+            top_k = int(getattr(cand, "top_k", 2))
+            return True, int(w1.shape[0]), min(top_k, int(w1.shape[0]))
     return False, 0, 0
 
 
@@ -242,6 +383,40 @@ def _build_glue_module(
     return GlueRegionModule(sub_gm, region_name)
 
 
+def _build_coalesced_glue_module(
+    root_gm: fx.GraphModule,
+    run_nodes: list[fx.Node],
+    input_nodes: list[fx.Node],
+    output_nodes: list[fx.Node],
+    dev_node: fx.Node,
+    region_name: str,
+) -> GlueRegionModule:
+    """Pack a contiguous run of inter-block FX nodes into a single `GlueRegionModule`."""
+    sub_graph = fx.Graph()
+    env: dict[fx.Node, fx.Node] = {}
+    first_ph: fx.Node | None = None
+    for idx, inp in enumerate(input_nodes):
+        ph = sub_graph.placeholder(f"in_{idx}")
+        env[inp] = ph
+        if first_ph is None:
+            first_ph = ph
+
+    # Re-derive target device dynamically from the first tensor input inside this glue region.
+    if dev_node not in env and first_ph is not None:
+        env[dev_node] = sub_graph.call_function(getattr, args=(first_ph, "device"))
+
+    for n in run_nodes:
+        env[n] = sub_graph.node_copy(n, lambda orig: env[orig])
+
+    if len(output_nodes) == 1:
+        sub_graph.output(env[output_nodes[0]])
+    else:
+        sub_graph.output(tuple(env[o] for o in output_nodes))
+
+    sub_gm = fx.GraphModule(root_gm, sub_graph)
+    return GlueRegionModule(sub_gm, region_name)
+
+
 def _compute_shape_bucket_key(sample_args: tuple[Any, ...], sample_kwargs: dict[str, Any]) -> str:
     parts: list[str] = []
     for idx, arg in enumerate(sample_args):
@@ -254,6 +429,542 @@ def _compute_shape_bucket_key(sample_args: tuple[Any, ...], sample_kwargs: dict[
             dims = "x".join(str(int(d)) for d in val.shape)
             parts.append(f"{key}:{dims}:{str(val.dtype).replace('torch.', '')}")
     return "|".join(parts) if parts else "scalar"
+
+
+def _build_call_adapter(
+    node: fx.Node,
+    input_nodes: list[fx.Node],
+) -> StepCallAdapter | None:
+    """Create a `StepCallAdapter` if `node` uses kwargs, nested containers, or constants."""
+    node_to_idx = {n: idx for idx, n in enumerate(input_nodes)}
+    is_trivial = (
+        not node.kwargs
+        and len(node.args) == len(input_nodes)
+        and all(a is inp for a, inp in zip(node.args, input_nodes, strict=True))
+    )
+    if is_trivial:
+        return None
+
+    def _to_template(obj: Any) -> Any:
+        if isinstance(obj, fx.Node) and obj in node_to_idx:
+            return _ArgSlot(node_to_idx[obj])
+        return obj
+
+    args_t = tuple(tree_map(_to_template, node.args))
+    kwargs_t = dict(tree_map(_to_template, node.kwargs))
+    return StepCallAdapter(args_template=args_t, kwargs_template=kwargs_t)
+
+
+def _should_use_dispatch_capture(model: nn.Module, capture_mode: str) -> bool:
+    if capture_mode == "dispatch":
+        return True
+    if capture_mode == "fx":
+        return False
+    if capture_mode != "auto":
+        raise ValueError(
+            f"Unsupported capture_mode {capture_mode!r}; expected 'auto', 'fx', or 'dispatch'."
+        )
+    # Deterministic selection for HuggingFace PreTrainedModel or meta-initialized architectures.
+    return bool(
+        hasattr(model, "_no_split_modules")
+        or hasattr(model, "base_model_prefix")
+        or hasattr(model, "config")
+    )
+
+
+def _capture_via_atomic_dispatch(
+    model: nn.Module,
+    sample_args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    *,
+    atomic_type_names: tuple[str, ...],
+    opt_spec: OptimizerSpec,
+    non_export_set: frozenset[str],
+    numeric_equiv: str,
+) -> CapturedModelGraph:
+    """Zero-GPU dispatch-level capture supporting arbitrary dynamic HuggingFace models."""
+    atomic_types = frozenset(atomic_type_names)
+    no_split_types = frozenset(getattr(model, "_no_split_modules", None) or ())
+
+    atomic_modules: dict[str, nn.Module] = {}
+
+    def _walk(mod: nn.Module, prefix: str = "") -> None:
+        for cname, child in mod.named_children():
+            fqn = f"{prefix}.{cname}" if prefix else cname
+            if _is_atomic_boundary(child, atomic_types, no_split_types):
+                atomic_modules[fqn] = child
+            else:
+                _walk(child, fqn)
+
+    _walk(model)
+
+    fx_graph = fx.Graph()
+    placeholders: list[fx.Node] = []
+    first_tensor_ph: fx.Node | None = None
+    for idx, arg in enumerate(sample_args):
+        ph = fx_graph.placeholder(f"arg_{idx}")
+        placeholders.append(ph)
+        if isinstance(arg, torch.Tensor) and first_tensor_ph is None:
+            first_tensor_ph = ph
+    if first_tensor_ph is None:
+        raise ValueError("capture_model_graph requires at least one Tensor in sample_args.")
+
+    dev_node = fx_graph.call_function(getattr, args=(first_tensor_ph, "device"))
+    tracer = _AtomicDispatchTracer(dev_node)
+
+    # Track multi-output call_module -> list[getitem_node] so we avoid redundant getitem glue.
+    multi_out_map: dict[fx.Node, tuple[fx.Node, int]] = {}
+    hooks: list[Any] = []
+    for fqn, child in atomic_modules.items():
+        def _make_pre() -> Callable[..., None]:
+            def _pre(_mod: nn.Module, _args: Any, _kw: Any) -> None:
+                tracer.depth += 1
+
+            return _pre
+
+        def _make_post(mod_fqn: str) -> Callable[..., None]:
+            def _post(_mod: nn.Module, args: Any, kw: Any, out: Any) -> None:
+                tracer.depth -= 1
+                if tracer.depth == 0:
+                    fx_args = tree_map(tracer.map_arg, args)
+                    fx_kw = tree_map(tracer.map_arg, kw)
+                    node = tracer.graph.call_module(mod_fqn, args=fx_args, kwargs=fx_kw)
+                    tensors = [o for o in tree_flatten(out)[0] if isinstance(o, torch.Tensor)]
+                    if len(tensors) == 1:
+                        tracer.register_tensor(tensors[0], node)
+                    elif len(tensors) > 1:
+                        for out_idx, o in enumerate(tensors):
+                            tracer.register_tensor(o, node)
+                            gi = tracer.graph.call_function(
+                                operator.getitem, args=(node, out_idx)
+                            )
+                            tracer.register_tensor(o, gi)
+                            multi_out_map[gi] = (node, out_idx)
+
+            return _post
+
+        hooks.append(child.register_forward_pre_hook(_make_pre(), with_kwargs=True))
+        hooks.append(child.register_forward_hook(_make_post(fqn), with_kwargs=True))
+
+    # Convert meta parameters/buffers temporarily into FakeTensors so 70B-280B models trace in 0B.
+    saved_meta_params: list[tuple[nn.Module, str, nn.Parameter]] = []
+    saved_meta_buffers: list[tuple[nn.Module, str, torch.Tensor]] = []
+    orig_training = model.training
+
+    try:
+        with FakeTensorMode(allow_non_fake_inputs=True) as fm:
+            fake_dev = next(
+                (a.device for a in sample_args if isinstance(a, torch.Tensor)),
+                torch.device("cpu"),
+            )
+            if has_meta_tensors(model):
+                for sub in model.modules():
+                    for p_name, p in list(sub._parameters.items()):
+                        if p is not None and p.is_meta:
+                            saved_meta_params.append((sub, p_name, p))
+                            ft = torch.empty(p.shape, dtype=p.dtype, device=fake_dev)
+                            sub._parameters[p_name] = nn.Parameter(
+                                ft, requires_grad=p.requires_grad
+                            )
+                    for b_name, b in list(sub._buffers.items()):
+                        if b is not None and b.is_meta:
+                            saved_meta_buffers.append((sub, b_name, b))
+                            sub._buffers[b_name] = torch.empty(
+                                b.shape, dtype=b.dtype, device=fake_dev
+                            )
+
+            fake_args_list: list[Any] = []
+            for arg, ph in zip(sample_args, placeholders, strict=True):
+                if isinstance(arg, torch.Tensor):
+                    ft = fm.from_tensor(arg)
+                    if ft.is_floating_point():
+                        ft = ft.detach().requires_grad_(True)
+                    tracer.register_tensor(ft, ph)
+                    fake_args_list.append(ft)
+                else:
+                    fake_args_list.append(arg)
+
+            fake_kwargs = dict(kwargs)
+            if hasattr(model, "config") and "use_cache" not in fake_kwargs:
+                fake_kwargs["use_cache"] = False
+
+            with tracer, torch.enable_grad():
+                out = model(*fake_args_list, **fake_kwargs)
+
+            logits = getattr(out, "logits", None)
+            if isinstance(logits, torch.Tensor) and id(logits) in tracer.tensor_to_node:
+                out_nodes: list[fx.Node] = [tracer.tensor_to_node[id(logits)]]
+            else:
+                out_nodes = [
+                    tracer.tensor_to_node[id(t)]
+                    for t in tree_flatten(out)[0]
+                    if isinstance(t, torch.Tensor) and id(t) in tracer.tensor_to_node
+                ]
+            if not out_nodes:
+                raise ValueError(
+                    "capture_model_graph could not locate any Tensor output from model.forward()."
+                )
+            fx_graph.output(out_nodes[0] if len(out_nodes) == 1 else tuple(out_nodes))
+    finally:
+        for h in hooks:
+            h.remove()
+        for sub, p_name, orig_p in saved_meta_params:
+            sub._parameters[p_name] = orig_p
+        for sub, b_name, orig_b in saved_meta_buffers:
+            sub._buffers[b_name] = orig_b
+        model.train(orig_training)
+
+    gm = fx.GraphModule(model, fx_graph)
+    gm.graph.eliminate_dead_code()
+    gm.recompile()
+
+    # Lower the DCE'd FX graph with coalesced glue regions into CapturedModelGraph.
+    values: list[ValueSpec] = []
+    node_to_val_id: dict[fx.Node, int] = {}
+    aux_input_value_ids: list[int] = []
+    terminal_output_value_ids: list[int] = []
+    differentiable_value_ids: set[int] = set()
+
+    states: list[StateSpec] = []
+    param_sig_to_state_id: dict[tuple[int, ...], int] = {}
+    state_id_to_fqns: list[list[str]] = []
+    state_loop_counts: dict[int, int] = {}
+
+    archetypes: list[ArchetypeSpec] = []
+    arch_sig_to_id: dict[str, int] = {}
+
+    steps: list[CapturedStep] = []
+    fqn_to_module: dict[str, nn.Module] = {}
+
+    def _add_value(
+        name: str,
+        kind: str,
+        producer: int | None,
+        info: _TracedTensorInfo,
+        opt_in_lp: bool = False,
+    ) -> int:
+        prec = _dtype_to_precision(info.dtype, opt_in_low_precision=opt_in_lp)
+        numel = 1
+        for d in info.shape:
+            numel *= d
+        vid = len(values)
+        values.append(
+            ValueSpec(
+                id=vid,
+                name=name,
+                kind=kind,
+                producer=producer,
+                consumers=[],
+                shape=list(info.shape),
+                dtype_bytes=prec.element_bytes,
+                nbytes=numel * prec.element_bytes,
+                is_dynamic_shape=False,
+                precision=prec,
+            )
+        )
+        if info.requires_grad:
+            differentiable_value_ids.add(vid)
+        return vid
+
+    all_nodes = list(gm.graph.nodes)
+    idx_n = 0
+    while idx_n < len(all_nodes):
+        node = all_nodes[idx_n]
+
+        if node.op == "placeholder":
+            infos = tracer.node_tensor_info.get(node)
+            info = (
+                infos[0]
+                if infos
+                else _TracedTensorInfo(shape=[1], dtype=torch.bfloat16, requires_grad=False)
+            )
+            vid = _add_value(str(node.name), "AuxInput", None, info)
+            node_to_val_id[node] = vid
+            aux_input_value_ids.append(vid)
+            idx_n += 1
+            continue
+
+        if node is dev_node:
+            idx_n += 1
+            continue
+
+        if node.op == "output":
+            for arg in node.all_input_nodes:
+                if arg in node_to_val_id:
+                    terminal_output_value_ids.append(node_to_val_id[arg])
+            idx_n += 1
+            continue
+
+        if node in multi_out_map:
+            # Pure unpack of a multi-output call_module; already registered during call_module.
+            idx_n += 1
+            continue
+
+        if node.op == "call_module":
+            step_idx = len(steps)
+            input_nodes = [n for n in node.all_input_nodes if n in node_to_val_id]
+            input_vids = [node_to_val_id[n] for n in input_nodes]
+            fqn = str(node.target)
+            submod = gm.get_submodule(fqn)
+            prec = _module_precision(submod)
+            params = list(submod.parameters(recurse=True))
+            if params:
+                param_sig = tuple(sorted(id(p) for p in params))
+                if param_sig in param_sig_to_state_id:
+                    sid: int | None = param_sig_to_state_id[param_sig]
+                    if fqn not in state_id_to_fqns[sid]:
+                        state_id_to_fqns[sid].append(fqn)
+                else:
+                    sid = len(states)
+                    param_sig_to_state_id[param_sig] = sid
+                    p_bytes = sum(int(p.numel()) * int(p.element_size()) for p in params)
+                    g_bytes = sum(
+                        int(p.numel()) * int(p.element_size())
+                        for p in params
+                        if p.requires_grad
+                    )
+                    o_bytes = sum(
+                        int(p.numel()) * opt_spec.bytes_per_param
+                        for p in params
+                        if p.requires_grad
+                    )
+                    states.append(
+                        StateSpec(
+                            id=sid,
+                            name=fqn,
+                            param_bytes=p_bytes,
+                            grad_bytes=g_bytes,
+                            opt_bytes=o_bytes,
+                            optimizer_kind=opt_spec.kind,
+                            can_shard=p_bytes > 0,
+                            can_offload_cpu=True,
+                            tied_unit_ids=[],
+                        )
+                    )
+                    state_id_to_fqns.append([fqn])
+                loop_iter = state_loop_counts.get(sid, 0)
+                state_loop_counts[sid] = loop_iter + 1
+            else:
+                sid = None
+                loop_iter = 0
+
+            # Register one or multiple output ValueSpecs for this atomic module.
+            out_infos = tracer.node_tensor_info.get(node) or [
+                _TracedTensorInfo(shape=[1], dtype=torch.bfloat16, requires_grad=False)
+            ]
+            out_vids: list[int] = []
+            if len(out_infos) == 1:
+                ov = _add_value(
+                    f"{fqn}.out",
+                    "Transient",
+                    step_idx,
+                    out_infos[0],
+                    opt_in_lp=prec.is_user_opt_in_low_precision,
+                )
+                node_to_val_id[node] = ov
+                out_vids.append(ov)
+            else:
+                # Bind each getitem consumer of this multi-output call_module directly.
+                for gi_node, (parent_n, out_slot) in multi_out_map.items():
+                    if parent_n is node:
+                        gi_info = (
+                            out_infos[out_slot]
+                            if out_slot < len(out_infos)
+                            else out_infos[0]
+                        )
+                        ov = _add_value(
+                            f"{fqn}.out_{out_slot}",
+                            "Transient",
+                            step_idx,
+                            gi_info,
+                            opt_in_lp=prec.is_user_opt_in_low_precision,
+                        )
+                        node_to_val_id[gi_node] = ov
+                        out_vids.append(ov)
+                if not out_vids:
+                    for out_slot, oi in enumerate(out_infos):
+                        ov = _add_value(
+                            f"{fqn}.out_{out_slot}",
+                            "Transient",
+                            step_idx,
+                            oi,
+                            opt_in_lp=prec.is_user_opt_in_low_precision,
+                        )
+                        out_vids.append(ov)
+                node_to_val_id[node] = out_vids[0]
+
+            is_moe, num_experts, top_k = _detect_moe_metadata(submod)
+            param_shapes = tuple(
+                tuple(int(d) for d in p.shape) for p in submod.parameters(recurse=True)
+            )
+            in_shapes = tuple(tuple(values[v].shape) for v in input_vids)
+            out_shapes = tuple(tuple(values[v].shape) for v in out_vids)
+            arch_raw = (
+                f"{type(submod).__name__}|False|{param_shapes}|{in_shapes}|"
+                f"{out_shapes}|{prec.dtype_name}|{is_moe}|{num_experts}"
+            )
+            arch_hash = hashlib.sha256(arch_raw.encode("utf-8")).hexdigest()[:16]
+            if arch_hash in arch_sig_to_id:
+                aid = arch_sig_to_id[arch_hash]
+            else:
+                aid = len(archetypes)
+                arch_sig_to_id[arch_hash] = aid
+                archetypes.append(
+                    ArchetypeSpec(
+                        id=aid,
+                        name=f"{type(submod).__name__}_{aid}",
+                        is_moe=is_moe,
+                        num_experts=num_experts,
+                        top_k=top_k,
+                        remat_modes=["none", "full", "attn_only", "ffn_only"],
+                        precision=prec,
+                    )
+                )
+
+            call_adapter = _build_call_adapter(node, input_nodes)
+            needs_bwd = any(v in differentiable_value_ids for v in out_vids)
+            fqn_to_module[fqn] = submod
+            steps.append(
+                CapturedStep(
+                    step_idx=step_idx,
+                    fqn=fqn,
+                    module=submod,
+                    is_glue=False,
+                    state_id=sid,
+                    archetype_id=aid,
+                    loop_iter=loop_iter,
+                    input_value_ids=input_vids,
+                    output_value_ids=out_vids,
+                    precision=prec,
+                    non_exportable=(fqn in non_export_set),
+                    call_adapter=call_adapter,
+                    needs_backward=needs_bwd,
+                )
+            )
+            idx_n += 1
+            continue
+
+        # Coalesce maximal contiguous run of inter-block functional glue nodes into 1 GlueRegion.
+        run_nodes: list[fx.Node] = []
+        while idx_n < len(all_nodes):
+            cand = all_nodes[idx_n]
+            if (
+                cand.op in ("placeholder", "output", "call_module")
+                or cand is dev_node
+                or cand in multi_out_map
+            ):
+                break
+            run_nodes.append(cand)
+            idx_n += 1
+
+        run_set = set(run_nodes)
+        ext_in_nodes: list[fx.Node] = []
+        seen_in: set[fx.Node] = set()
+        for rn in run_nodes:
+            for inp in rn.all_input_nodes:
+                if inp not in run_set and inp in node_to_val_id and inp not in seen_in:
+                    seen_in.add(inp)
+                    ext_in_nodes.append(inp)
+        # Ensure every glue region has at least one tensor input to derive target device.
+        if not ext_in_nodes and placeholders:
+            ext_in_nodes.append(placeholders[0])
+
+        ext_out_nodes: list[fx.Node] = []
+        for rn in run_nodes:
+            if any(user not in run_set for user in rn.users):
+                ext_out_nodes.append(rn)
+        if not ext_out_nodes:
+            continue
+
+        step_idx = len(steps)
+        fqn = f"__glue_{step_idx}"
+        glue_mod = _build_coalesced_glue_module(
+            gm, run_nodes, ext_in_nodes, ext_out_nodes, dev_node, fqn
+        )
+        input_vids = [node_to_val_id[n] for n in ext_in_nodes]
+        has_diff_input = any(v in differentiable_value_ids for v in input_vids)
+        out_vids = []
+        for slot, on in enumerate(ext_out_nodes):
+            o_infos = tracer.node_tensor_info.get(on)
+            o_info = (
+                o_infos[0]
+                if o_infos
+                else _TracedTensorInfo(shape=[1], dtype=torch.bfloat16, requires_grad=False)
+            )
+            # TorchDispatchMode runs below Autograd; propagate differentiability from inputs.
+            if has_diff_input and o_info.dtype.is_floating_point:
+                o_info = _TracedTensorInfo(
+                    shape=o_info.shape,
+                    dtype=o_info.dtype,
+                    requires_grad=True,
+                )
+            ov = _add_value(f"{fqn}.out_{slot}", "Transient", step_idx, o_info)
+            node_to_val_id[on] = ov
+            out_vids.append(ov)
+
+        prec = values[out_vids[0]].precision
+        in_shapes = tuple(tuple(values[v].shape) for v in input_vids)
+        out_shapes = tuple(tuple(values[v].shape) for v in out_vids)
+        arch_raw = f"GlueRegion|True|{len(run_nodes)}|{in_shapes}|{out_shapes}|{prec.dtype_name}"
+        arch_hash = hashlib.sha256(arch_raw.encode("utf-8")).hexdigest()[:16]
+        if arch_hash in arch_sig_to_id:
+            aid = arch_sig_to_id[arch_hash]
+        else:
+            aid = len(archetypes)
+            arch_sig_to_id[arch_hash] = aid
+            archetypes.append(
+                ArchetypeSpec(
+                    id=aid,
+                    name=f"GlueRegionModule_{aid}",
+                    is_moe=False,
+                    num_experts=0,
+                    top_k=0,
+                    remat_modes=["none"],
+                    precision=prec,
+                )
+            )
+
+        needs_bwd = any(v in differentiable_value_ids for v in out_vids)
+        fqn_to_module[fqn] = glue_mod
+        steps.append(
+            CapturedStep(
+                step_idx=step_idx,
+                fqn=fqn,
+                module=glue_mod,
+                is_glue=True,
+                state_id=None,
+                archetype_id=aid,
+                loop_iter=0,
+                input_value_ids=input_vids,
+                output_value_ids=out_vids,
+                precision=prec,
+                non_exportable=True,
+                call_adapter=None,
+                needs_backward=needs_bwd,
+            )
+        )
+
+    if not steps:
+        raise ValueError("capture_model_graph found zero executable steps in model.forward().")
+
+    for step in steps:
+        for vid in step.input_value_ids:
+            values[vid].consumers.append(step.step_idx)
+
+    return CapturedModelGraph(
+        steps=steps,
+        values=values,
+        states=states,
+        archetypes=archetypes,
+        fqn_to_module=fqn_to_module,
+        state_id_to_fqns=state_id_to_fqns,
+        aux_input_value_ids=aux_input_value_ids,
+        terminal_output_value_ids=terminal_output_value_ids,
+        shape_bucket_key=_compute_shape_bucket_key(sample_args, kwargs),
+        optimizer_spec=opt_spec,
+        numeric_equiv=numeric_equiv,
+        differentiable_value_ids=differentiable_value_ids,
+    )
 
 
 def capture_model_graph(
@@ -270,11 +981,23 @@ def capture_model_graph(
     optimizer_spec: OptimizerSpec | None = None,
     non_exportable_fqns: tuple[str, ...] = (),
     numeric_equiv: str = "StrictLossless",
+    capture_mode: str = "auto",
 ) -> CapturedModelGraph:
-    """Trace `model` via `AtomicRegionTracer` and `ShapeProp` into a `CapturedModelGraph`."""
+    """Capture `model` with zero GPU memory into a symbolic `CapturedModelGraph`."""
     kwargs = sample_kwargs or {}
     opt_spec = optimizer_spec or OptimizerSpec(kind="AdamW", bytes_per_param=8)
     non_export_set = frozenset(non_exportable_fqns)
+
+    if _should_use_dispatch_capture(model, capture_mode):
+        return _capture_via_atomic_dispatch(
+            model,
+            sample_args,
+            kwargs,
+            atomic_type_names=atomic_type_names,
+            opt_spec=opt_spec,
+            non_export_set=non_export_set,
+            numeric_equiv=numeric_equiv,
+        )
 
     tracer = AtomicRegionTracer(atomic_type_names)
     fx_graph = tracer.trace(model)
@@ -285,6 +1008,7 @@ def capture_model_graph(
     node_to_val_id: dict[fx.Node, int] = {}
     aux_input_value_ids: list[int] = []
     terminal_output_value_ids: list[int] = []
+    differentiable_value_ids: set[int] = set()
 
     states: list[StateSpec] = []
     param_sig_to_state_id: dict[tuple[int, ...], int] = {}
@@ -320,6 +1044,8 @@ def capture_model_graph(
                     precision=prec,
                 )
             )
+            if dtype.is_floating_point:
+                differentiable_value_ids.add(vid)
             node_to_val_id[node] = vid
             aux_input_value_ids.append(vid)
             continue
@@ -368,7 +1094,7 @@ def capture_model_graph(
             if params:
                 param_sig = tuple(sorted(id(p) for p in params))
                 if param_sig in param_sig_to_state_id:
-                    sid = param_sig_to_state_id[param_sig]
+                    sid: int | None = param_sig_to_state_id[param_sig]
                     if fqn not in state_id_to_fqns[sid]:
                         state_id_to_fqns[sid].append(fqn)
                 else:
@@ -416,7 +1142,9 @@ def capture_model_graph(
 
         meta = node.meta.get("tensor_meta")
         out_shape, out_dtype = _tensor_meta_to_shape_dtype(meta)
-        out_prec = _dtype_to_precision(out_dtype, opt_in_low_precision=prec.is_user_opt_in_low_precision)
+        out_prec = _dtype_to_precision(
+            out_dtype, opt_in_low_precision=prec.is_user_opt_in_low_precision
+        )
         out_numel = 1
         for d in out_shape:
             out_numel *= d
@@ -435,9 +1163,10 @@ def capture_model_graph(
                 precision=out_prec,
             )
         )
+        if out_dtype.is_floating_point:
+            differentiable_value_ids.add(out_vid)
         node_to_val_id[node] = out_vid
 
-        # Deduplicate module archetypes by structural class + param shapes + I/O shapes + precision.
         is_moe, num_experts, top_k = _detect_moe_metadata(submod)
         param_shapes = tuple(tuple(int(d) for d in p.shape) for p in submod.parameters(recurse=True))
         in_shapes = tuple(tuple(values[v].shape) for v in input_vids)
@@ -478,13 +1207,14 @@ def capture_model_graph(
                 output_value_ids=[out_vid],
                 precision=prec,
                 non_exportable=(fqn in non_export_set),
+                call_adapter=_build_call_adapter(node, input_nodes) if not is_glue else None,
+                needs_backward=out_dtype.is_floating_point,
             )
         )
 
     if not steps:
         raise ValueError("capture_model_graph found zero executable steps in model.forward().")
 
-    # Populate consumer lists on ValueSpecs.
     for step in steps:
         for vid in step.input_value_ids:
             values[vid].consumers.append(step.step_idx)
@@ -501,6 +1231,7 @@ def capture_model_graph(
         shape_bucket_key=_compute_shape_bucket_key(sample_args, kwargs),
         optimizer_spec=opt_spec,
         numeric_equiv=numeric_equiv,
+        differentiable_value_ids=differentiable_value_ids,
     )
 
 
@@ -542,6 +1273,7 @@ def build_task_graph(
         )
         for s in captured.states
     ]
+    diff_vids = captured.differentiable_value_ids
 
     # 1. Forward (and Glue) units.
     for step in captured.steps:
@@ -559,7 +1291,9 @@ def build_task_graph(
                 inputs=list(step.input_value_ids),
                 outputs=list(step.output_value_ids),
                 allow_cpu=False,
-                can_split_bw=(split_bw and not step.is_glue and step.state_id is not None),
+                can_split_bw=(
+                    split_bw and not step.is_glue and step.state_id is not None and step.needs_backward
+                ),
                 precision=step.precision,
                 non_exportable=step.non_exportable,
             )
@@ -567,9 +1301,11 @@ def build_task_graph(
         if step.state_id is not None:
             states[step.state_id].tied_unit_ids.append(step.step_idx)
 
-    # 2. Reverse-mode BackwardInput (B_x) and BackwardWeight (B_w) template units.
+    # 2. Reverse-mode BackwardInput (B_x) and BackwardWeight (B_w) units for differentiable steps.
     prev_grad_vid: dict[int, int] = {}
     for step in reversed(captured.steps):
+        if not step.needs_backward:
+            continue
         fwd_uid = step.step_idx
         bwd_inputs: list[int] = list(step.output_value_ids)
         for out_vid in step.output_value_ids:
@@ -581,6 +1317,8 @@ def build_task_graph(
         for in_vid in step.input_value_ids:
             src_val = values[in_vid]
             if src_val.kind == "AuxInput":
+                continue
+            if diff_vids and in_vid not in diff_vids:
                 continue
             grad_vid = len(values)
             values.append(

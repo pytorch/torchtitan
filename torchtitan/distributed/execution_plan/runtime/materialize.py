@@ -65,6 +65,10 @@ from torchtitan.distributed.execution_plan.config import (
     MemoryPoolConfig,
 )
 from torchtitan.distributed.execution_plan.ir import BlockParallelSpec, StateResidency
+from torchtitan.distributed.execution_plan.meta_init import (
+    has_meta_tensors,
+    materialize_meta_module_,
+)
 from torchtitan.distributed.execution_plan.runtime.cpu_state_offload import (
     CpuStateOffloadManager,
 )
@@ -238,6 +242,8 @@ class _CpuOffloadStateHandler:
         is_member = local_rank in residency.devices
         dp_group = mesh_cache.get_group(residency.devices) if len(residency.devices) > 1 else None
         if is_member:
+            if has_meta_tensors(module):
+                materialize_meta_module_(module, torch.device("cpu"), seed=42 + state_id)
             cpu_offload_mgr.register_state(state_id, module)
         return MaterializedStateHandle(
             state_id=state_id,
@@ -300,7 +306,10 @@ class _Fsdp2AndHsdpStateHandler:
 
         fsdp_mod: nn.Module | None = None
         if is_member:
-            module.to(device=device)
+            if has_meta_tensors(module):
+                materialize_meta_module_(module, device, seed=42 + state_id)
+            else:
+                module.to(device=device)
             fully_shard(
                 module,
                 mesh=mesh,
@@ -345,7 +354,10 @@ class _DdpStateHandler:
         is_member = local_rank in residency.devices
         dp_group = mesh_cache.get_group(residency.devices)
         if is_member:
-            module.to(device=device)
+            if has_meta_tensors(module):
+                materialize_meta_module_(module, device, seed=42 + state_id)
+            else:
+                module.to(device=device)
         return MaterializedStateHandle(
             state_id=state_id,
             fqns=fqns,
@@ -378,7 +390,10 @@ class _SingleResidentStateHandler:
         del mesh_cache, cpu_offload_mgr
         is_member = local_rank in residency.devices
         if is_member:
-            module.to(device=device)
+            if has_meta_tensors(module):
+                materialize_meta_module_(module, device, seed=42 + state_id)
+            else:
+                module.to(device=device)
         return MaterializedStateHandle(
             state_id=state_id,
             fqns=fqns,
@@ -675,19 +690,29 @@ def materialize_plan(
                 value_lifecycles,
             )
         )
-        # Keep non-state glue modules on local device.
+        # Keep non-state modules (e.g. rotary_emb, glue) materialized on local device.
         if step.state_id is None:
-            step.module.to(device=device)
+            if has_meta_tensors(step.module):
+                materialize_meta_module_(step.module, device, seed=42 + step.step_idx)
+            else:
+                step.module.to(device=device)
         compiled_fn = block_compiler.compile_block(
             step.fqn,
             step.module,
             compile_mode,
-            non_exportable=step.non_exportable or step.is_glue,
+            non_exportable=step.non_exportable or step.is_glue or (step.call_adapter is not None),
+        )
+        diff_mask = (
+            tuple(vid in captured.differentiable_value_ids for vid in step.input_value_ids)
+            if captured.differentiable_value_ids
+            else None
         )
         unit_runners[step.step_idx] = SplitBlockRunner(
             step.module,
             remat_mode=remat_mode,
             compiled_callable=compiled_fn,
+            call_adapter=step.call_adapter,
+            diff_input_mask=diff_mask,
         )
 
     # 4. Initialize the unified lifetime-scoped GPU memory pool on CUDA devices.

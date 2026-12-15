@@ -128,6 +128,8 @@ class SplitBlockRunner:
         *,
         remat_mode: str = "none",
         compiled_callable: Callable[..., Any] | None = None,
+        call_adapter: Any | None = None,
+        diff_input_mask: tuple[bool, ...] | None = None,
     ) -> None:
         if remat_mode not in _VALID_REMAT_MODES:
             raise ValueError(
@@ -136,9 +138,16 @@ class SplitBlockRunner:
         self.module = module
         self.remat_mode = remat_mode
         self._callable: Callable[..., Any] = compiled_callable if compiled_callable is not None else module
+        self._call_adapter = call_adapter
+        self._diff_input_mask = diff_input_mask
 
     def _trainable_params(self) -> tuple[nn.Parameter, ...]:
         return tuple(p for p in self.module.parameters() if p.requires_grad)
+
+    def _call_adapted(self, *args: Any) -> Any:
+        if self._call_adapter is not None:
+            return self._call_adapter.invoke(self._callable, args)
+        return self._callable(*args)
 
     def _invoke_module(self, args: tuple[Any, ...]) -> tuple[torch.Tensor, ...]:
         if self.remat_mode in ("attn_only", "ffn_only"):
@@ -147,13 +156,13 @@ class SplitBlockRunner:
                 self.module.unshard()
             policy_fn = _selective_checkpoint_policy(self.remat_mode)
             raw = activation_checkpoint(
-                self._callable,
+                self._call_adapted,
                 *args,
                 use_reentrant=False,
                 context_fn=lambda: create_selective_checkpoint_contexts(policy_fn),
             )
             return _flatten_tensor_outputs(raw)
-        raw = self._callable(*args)
+        raw = self._call_adapted(*args)
         return _flatten_tensor_outputs(raw)
 
     def run_forward(
@@ -165,9 +174,12 @@ class SplitBlockRunner:
         """Run `Forward` (`F`), detaching leaf inputs for clean `B_x` / `B_w` graph splitting."""
         leaf_inputs: list[Any] = []
         raw_inputs: list[Any] = []
-        for item in inputs:
+        for idx, item in enumerate(inputs):
             if isinstance(item, torch.Tensor):
-                req = item.requires_grad or torch.is_floating_point(item)
+                if self._diff_input_mask is not None and idx < len(self._diff_input_mask):
+                    req = bool(self._diff_input_mask[idx]) and torch.is_floating_point(item)
+                else:
+                    req = item.requires_grad or torch.is_floating_point(item)
                 leaf = item.detach().requires_grad_(req)
                 leaf_inputs.append(leaf)
                 raw_inputs.append(item.detach())
@@ -217,14 +229,14 @@ class SplitBlockRunner:
     def run_backward_input(
         self,
         ctx: SplitBackwardContext,
-        grad_outputs: tuple[torch.Tensor, ...],
+        grad_outputs: tuple[torch.Tensor | None, ...],
     ) -> tuple[torch.Tensor | None, ...]:
         """Run `BackwardInput` (`B_x`), computing only input gradients while retaining graph for `B_w`."""
         outputs = self._materialize_for_backward(ctx)
         diff_pairs = [
             (out, go)
             for out, go in zip(outputs, grad_outputs, strict=True)
-            if out.requires_grad
+            if out.requires_grad and go is not None
         ]
         req_input_indices = [
             idx
@@ -261,7 +273,7 @@ class SplitBlockRunner:
     def run_backward_weight(
         self,
         ctx: SplitBackwardContext,
-        grad_outputs: tuple[torch.Tensor, ...],
+        grad_outputs: tuple[torch.Tensor | None, ...],
     ) -> None:
         """Run `BackwardWeight` (`B_w`), accumulating parameter gradients and freeing saved graph state."""
         params = self._trainable_params()
@@ -280,14 +292,14 @@ class SplitBlockRunner:
                 else:
                     rebuilt_leaves.append(raw)
             ctx.leaf_inputs = tuple(rebuilt_leaves)
-            ctx.outputs = _flatten_tensor_outputs(self._callable(*ctx.leaf_inputs))
+            ctx.outputs = _flatten_tensor_outputs(self._call_adapted(*ctx.leaf_inputs))
             ctx.sac_consumed = False
 
         outputs = self._materialize_for_backward(ctx)
         diff_pairs = [
             (out, go)
             for out, go in zip(outputs, grad_outputs, strict=True)
-            if out.requires_grad
+            if out.requires_grad and go is not None
         ]
         if diff_pairs:
             out_tensors = tuple(p[0] for p in diff_pairs)
@@ -321,7 +333,7 @@ class SplitBlockRunner:
     def run_backward_combined(
         self,
         ctx: SplitBackwardContext,
-        grad_outputs: tuple[torch.Tensor, ...],
+        grad_outputs: tuple[torch.Tensor | None, ...],
     ) -> tuple[torch.Tensor | None, ...]:
         """Run combined `B_x + B_w` in a single autograd pass (for non-split blocks)."""
         outputs = self._materialize_for_backward(ctx)
@@ -334,7 +346,7 @@ class SplitBlockRunner:
         diff_pairs = [
             (out, go)
             for out, go in zip(outputs, grad_outputs, strict=True)
-            if out.requires_grad
+            if out.requires_grad and go is not None
         ]
         grad_inputs: list[torch.Tensor | None] = [None] * len(ctx.leaf_inputs)
         if diff_pairs and (req_input_indices or params):

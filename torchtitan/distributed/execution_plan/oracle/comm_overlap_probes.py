@@ -46,6 +46,11 @@ from torchtitan.distributed.execution_plan.ir import (
     EmpiricalDistribution,
     ProbeRecord,
 )
+from torchtitan.distributed.execution_plan.meta_init import (
+    dematerialize_to_meta_,
+    has_meta_tensors,
+    materialize_meta_module_,
+)
 from torchtitan.distributed.execution_plan.oracle.probes import ProbeContext, ProbeExecutor
 
 _PHASE_FRACTION: dict[str, float] = {
@@ -270,18 +275,27 @@ class CoRunInterferenceProbeExecutor(ProbeExecutor):
         offset_bucket = str(payload.get("offset_bucket", "Phase0"))
         frac = _PHASE_FRACTION.get(offset_bucket, 0.0)
 
-        mod = next(
-            step.module
-            for step in ctx.captured.steps
-            if step.archetype_id == archetype_id
+        step = next(
+            s
+            for s in ctx.captured.steps
+            if s.archetype_id == archetype_id
         )
-        inputs = ctx.activations.slice_inputs_for_parallel(
-            archetype_id,
-            BlockParallelSpec(),
-            ctx.device,
+        mod = step.module
+        adapter = step.call_adapter
+        inputs = tuple(
+            ctx.activations.slice_inputs_for_parallel(
+                archetype_id,
+                BlockParallelSpec(),
+                ctx.device,
+            )
         )
         nbytes = max(64 * 1024, sum(int(t.numel()) * int(t.element_size()) for t in inputs))
         comm_buf = torch.empty(max(1, nbytes // 2), dtype=torch.bfloat16, device=ctx.device)
+
+        def _call_mod() -> Any:
+            if adapter is not None:
+                return adapter.invoke(mod, inputs)
+            return mod(*inputs)
 
         def _comm_op() -> None:
             if dist.is_initialized() and ctx.group is not None and dist.get_world_size(ctx.group) > 1:
@@ -290,7 +304,7 @@ class CoRunInterferenceProbeExecutor(ProbeExecutor):
                 comm_buf.mul_(1.0)
 
         if ctx.device.type != "cuda":
-            solo_comp = _time_op_us(lambda: mod(*inputs), ctx.device, 1, 3)
+            solo_comp = _time_op_us(_call_mod, ctx.device, 1, 3)
             self.last_slowdown_pair = (1.0, 1.0)
             return ProbeRecord(
                 key=key,
@@ -300,9 +314,15 @@ class CoRunInterferenceProbeExecutor(ProbeExecutor):
                 status="Ok",
             )
 
-        orig_dev = next((p.device for p in mod.parameters(recurse=True)), ctx.device)
+        was_meta = has_meta_tensors(mod)
+        orig_dev = next(
+            (p.device for p in mod.parameters(recurse=True)),
+            next((b.device for b in mod.buffers(recurse=True)), ctx.device),
+        )
         moved = False
-        if orig_dev != ctx.device:
+        if was_meta:
+            materialize_meta_module_(mod, ctx.device, seed=42 + archetype_id)
+        elif orig_dev != ctx.device:
             mod.to(ctx.device)
             moved = True
 
@@ -311,7 +331,7 @@ class CoRunInterferenceProbeExecutor(ProbeExecutor):
                 self._cycles_per_us = _calibrate_sleep_cycles_per_us(ctx.device)
 
             solo_comp = _time_op_us(
-                lambda: mod(*inputs),
+                _call_mod,
                 ctx.device,
                 ctx.config.num_warmup_iters,
                 ctx.config.num_profile_samples,
@@ -341,7 +361,7 @@ class CoRunInterferenceProbeExecutor(ProbeExecutor):
                 with torch.cuda.stream(s_comp):
                     ev_start.record(s_comp)
                     with torch.no_grad():
-                        _ = mod(*inputs)
+                        _ = _call_mod()
                     ev_comp_end.record(s_comp)
 
                 with torch.cuda.stream(s_comm):
@@ -362,7 +382,10 @@ class CoRunInterferenceProbeExecutor(ProbeExecutor):
             comm_slow = max(1.0, co_comm_mean / max(solo_comm_mean, 1e-6))
             self.last_slowdown_pair = (comp_slow, comm_slow)
         finally:
-            if moved:
+            if was_meta:
+                dematerialize_to_meta_(mod)
+                torch.cuda.empty_cache()
+            elif moved:
                 mod.to(orig_dev)
                 torch.cuda.empty_cache()
 

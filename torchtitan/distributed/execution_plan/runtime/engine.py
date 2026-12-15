@@ -277,6 +277,9 @@ class ExecutionRuntime:
             "fp32": torch.float32,
             "int64": torch.int64,
             "long": torch.int64,
+            "int32": torch.int32,
+            "uint8": torch.uint8,
+            "bool": torch.bool,
         }
         return mapping.get(dtype_name, torch.bfloat16)
 
@@ -289,21 +292,24 @@ class ExecutionRuntime:
                 self.materialized.cpu_state_offload.wait_gpu_ready(unit.state_id)
             inputs = tuple(self._values[(vid, mb)] for vid in unit.inputs)
             outs, ctx = runner.run_forward(inputs, is_recompute=is_recompute)
+            if unit.state_id is not None and unit.state_id in self.materialized.cpu_state_offload.slots:
+                self.materialized.cpu_state_offload.release_gpu_weights(unit.state_id)
             self._bwd_ctxs[(unit_id, mb)] = ctx
             for vid, tensor in zip(unit.outputs, outs, strict=True):
                 self._values[(vid, mb)] = tensor
 
             # Compute microbatch loss and seed output gradient immediately when a terminal value is produced.
-            if self._loss_fn is not None and any(vid in self._terminal_vids for vid in unit.outputs):
+            term_vids = [vid for vid in unit.outputs if vid in self._terminal_vids]
+            if self._loss_fn is not None and term_vids:
                 loss_inputs = tuple(
                     self._values[(vid, mb)].detach().requires_grad_(True)
-                    for vid in unit.outputs
+                    for vid in term_vids
                 )
                 loss_val = self._loss_fn(loss_inputs, mb) / float(self._num_microbatches)
                 self._terminal_losses.append(loss_val.detach())
                 if loss_val.requires_grad:
                     grads = torch.autograd.grad(loss_val, loss_inputs, retain_graph=False)
-                    for vid, g in zip(unit.outputs, grads, strict=True):
+                    for vid, g in zip(term_vids, grads, strict=True):
                         self._values[(f"grad_out_{vid}", mb)] = g
             return
 
@@ -319,20 +325,30 @@ class ExecutionRuntime:
         if unit.state_id is not None and unit.state_id in self.materialized.cpu_state_offload.slots:
             self.materialized.cpu_state_offload.wait_gpu_ready(unit.state_id)
 
-        grad_outputs: list[torch.Tensor] = []
+        diff_vids = self.materialized.captured.differentiable_value_ids
+        grad_outputs: list[torch.Tensor | None] = []
         for out_vid in fwd_unit.outputs:
+            if diff_vids and out_vid not in diff_vids:
+                grad_outputs.append(None)
+                continue
             g_key = (f"grad_out_{out_vid}", mb)
             if g_key in self._values:
                 grad_outputs.append(self._values[g_key])
             else:
-                # Locate matching Grad ValueId in unit.inputs produced by downstream backward unit.
+                out_name = self._value_by_id[out_vid].name
                 matched: torch.Tensor | None = None
                 for in_vid in unit.inputs:
                     if in_vid != out_vid and (in_vid, mb) in self._values:
                         v_spec = self._value_by_id[in_vid]
-                        if v_spec.kind == "Grad":
+                        if v_spec.kind == "Grad" and v_spec.name == f"grad_{out_name}":
                             matched = self._values[(in_vid, mb)]
                             break
+                if matched is None:
+                    for in_vid in unit.inputs:
+                        if in_vid != out_vid and (in_vid, mb) in self._values:
+                            if self._value_by_id[in_vid].kind == "Grad":
+                                matched = self._values[(in_vid, mb)]
+                                break
                 if matched is None:
                     raise KeyError(
                         f"Missing incoming gradient for unit {unit_id} (fwd {paired_fwd}, mb {mb})."
@@ -374,6 +390,22 @@ class ExecutionRuntime:
         else:
             raise ValueError(f"Unsupported ExecUnitKind {kind!r} for unit {unit_id}.")
 
+        if (
+            kind in ("BackwardCombined", "BackwardWeight")
+            or (kind == "BackwardInput" and not self._defer_bw)
+        ) and unit.state_id is not None and unit.state_id in self.materialized.cpu_state_offload.slots:
+            st_handle = self.materialized.state_handles.get(unit.state_id)
+            stream_step = (
+                is_last_mb
+                and self._num_microbatches <= 1
+                and st_handle is not None
+                and st_handle.dp_group is None
+            )
+            self.materialized.cpu_state_offload.offload_grads_and_release_gpu(
+                unit.state_id,
+                step_layer_now=stream_step,
+            )
+
     def _store_grad_inputs(
         self,
         bwd_unit: Any,
@@ -381,12 +413,13 @@ class ExecutionRuntime:
         mb: int,
         grad_inputs: tuple[torch.Tensor | None, ...],
     ) -> None:
-        out_iter = iter(bwd_unit.outputs)
+        grad_vid_by_name = {self._value_by_id[gvid].name: gvid for gvid in bwd_unit.outputs}
         for in_vid, g in zip(fwd_unit.inputs, grad_inputs, strict=True):
-            if self._value_by_id[in_vid].kind == "AuxInput":
+            in_spec = self._value_by_id[in_vid]
+            if in_spec.kind == "AuxInput" or g is None:
                 continue
-            grad_vid = next(out_iter, None)
-            if grad_vid is not None and g is not None:
+            grad_vid = grad_vid_by_name.get(f"grad_{in_spec.name}")
+            if grad_vid is not None:
                 self._values[(grad_vid, mb)] = g
                 self._values[(f"grad_out_{in_vid}", mb)] = g
 
@@ -404,21 +437,27 @@ class ExecutionRuntime:
         v_spec = self._value_by_id[value_id]
         dtype = self._dtype_from_precision(v_spec.precision.dtype_name)
 
+        wire_dtype = torch.uint8 if dtype == torch.bool else dtype
         for src_dev, dst_dev in pairs:
             if src_dev == dst_dev:
                 continue
             pg = self.materialized.p2p_channels.group_for_direction(src_dev, dst_dev)
             if self.rank == src_dev:
                 tensor = self._values[(value_id, mb)].contiguous()
+                if dtype == torch.bool:
+                    tensor = tensor.to(torch.uint8)
                 dist.send(tensor, dst=dst_dev, group=pg)
             elif self.rank == dst_dev:
-                buf = torch.empty(v_spec.shape, dtype=dtype, device=self.device)
+                buf = torch.empty(v_spec.shape, dtype=wire_dtype, device=self.device)
                 dist.recv(buf, src=src_dev, group=pg)
+                if dtype == torch.bool:
+                    buf = buf.to(torch.bool)
                 self._values[(value_id, mb)] = buf
                 if v_spec.kind == "Grad":
                     for step in self.materialized.captured.steps:
-                        if v_spec.name == f"grad_{self._value_by_id[step.output_value_ids[0]].name}":
-                            self._values[(f"grad_out_{step.output_value_ids[0]}", mb)] = buf
+                        for out_vid in step.output_value_ids:
+                            if v_spec.name == f"grad_{self._value_by_id[out_vid].name}":
+                                self._values[(f"grad_out_{out_vid}", mb)] = buf
 
     def _launch_coalesced_ddp_allreduce(self, state_id: int, handle: Any) -> None:
         if state_id in self._ddp_reduced_states or handle.dp_group is None:
@@ -457,6 +496,8 @@ class ExecutionRuntime:
                         self._values[(value_id, mb)] = redist_fn(self._values[(value_id, mb)])
 
     def _exec_host_offload(self, op_id: int, comm_kind_id: int, value_id: int) -> None:
+        if value_id < 0:
+            return
         op_dict = self._timeline_by_op_id[op_id]
         mb = self._infer_comm_microbatch(op_dict)
         key = (value_id, mb)

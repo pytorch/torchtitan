@@ -218,6 +218,7 @@ pub fn verify_and_pack_unified_memory(
     let mut static_state_by_dev = vec![0u64; max_dev];
     let mut static_grad_by_dev = vec![0u64; max_dev];
     let mut host_offload_peak_by_dev = vec![0u64; max_dev];
+    let mut host_streaming_grad_peak_by_dev = vec![0u64; max_dev];
     let mut all_offsets: Vec<MemoryOffset> = Vec::new();
     let last_op = timeline.len().saturating_sub(1) as u32;
 
@@ -229,9 +230,20 @@ pub fn verify_and_pack_unified_memory(
             let d = dev as usize;
             if res.cpu_offload {
                 if let Some(host) = topology.host_cpu_for_gpu(dev) {
-                    host_offload_peak_by_dev[host as usize] = host_offload_peak_by_dev
-                        [host as usize]
-                        .saturating_add(state.total_bytes() / shard_n);
+                    let h = host as usize;
+                    // Each owning rank holds unsharded CPU master weights + optimizer state.
+                    let persistent_host = state.param_bytes.saturating_add(state.opt_bytes);
+                    host_offload_peak_by_dev[h] =
+                        host_offload_peak_by_dev[h].saturating_add(persistent_host);
+                    // Single-microbatch exclusive stages apply layer-wise CPU updates in place
+                    // (streaming O(1) active gradient buffer); multi-microbatch stages accumulate.
+                    if graph.wave.num_microbatches <= 1 && res.devices.len() == 1 {
+                        host_streaming_grad_peak_by_dev[h] =
+                            host_streaming_grad_peak_by_dev[h].max(state.grad_bytes);
+                    } else {
+                        host_offload_peak_by_dev[h] =
+                            host_offload_peak_by_dev[h].saturating_add(state.grad_bytes);
+                    }
                 }
                 continue;
             }
@@ -328,11 +340,27 @@ pub fn verify_and_pack_unified_memory(
                             .map(|&vid| graph.values[vid as usize].nbytes)
                             .sum::<u64>()
                     });
-                let ws_bytes = if arch.is_moe {
+                let mut ws_bytes = if arch.is_moe {
                     ((raw_ws as f64) * moe_skew_bound).ceil() as u64
                 } else {
                     raw_ws
                 };
+                // Account for O(1) active-layer GPU parameter (+ gradient) staging during CPU offload.
+                if let Some(sid) = u.state_id {
+                    let res = &plan.state_residencies[sid as usize];
+                    if res.cpu_offload {
+                        let st = &graph.states[sid as usize];
+                        ws_bytes = ws_bytes.saturating_add(align_up(st.param_bytes));
+                        if matches!(
+                            u.kind,
+                            crate::ir::ExecUnitKind::BackwardInput
+                                | crate::ir::ExecUnitKind::BackwardWeight
+                                | crate::ir::ExecUnitKind::BackwardCombined
+                        ) {
+                            ws_bytes = ws_bytes.saturating_add(align_up(st.grad_bytes));
+                        }
+                    }
+                }
                 for &dev in &op.devices {
                     let evs = sweep_events_by_dev.entry(dev).or_default();
                     evs.push((pos, 0, 0, 0, ws_bytes as i64));
@@ -342,6 +370,7 @@ pub fn verify_and_pack_unified_memory(
             OpKind::Comm {
                 kind,
                 value_id,
+                state_id,
                 src_devices,
                 dst_devices,
                 nbytes,
@@ -355,15 +384,18 @@ pub fn verify_and_pack_unified_memory(
                         }
                     }
                 }
-                // Transient communication buffer footprint during transfer.
-                if *nbytes > 0 {
+                // Transient communication buffer footprint during transfer (state CPU offload
+                // staging is already accounted in the owning ExecUnit's GPU workspace).
+                let is_state_host_xfer = state_id.is_some()
+                    && matches!(kind, CommKind::HostD2h | CommKind::HostH2d);
+                if *nbytes > 0 && !is_state_host_xfer {
                     for &dev in &op.devices {
                         let evs = sweep_events_by_dev.entry(dev).or_default();
                         evs.push((pos, 0, 0, *nbytes as i64, 0));
                         evs.push((pos, 1, 0, -(*nbytes as i64), 0));
                     }
                 }
-                if *kind == CommKind::HostD2h {
+                if *kind == CommKind::HostD2h && value_id.is_some() {
                     for &h in dst_devices {
                         host_offload_peak_by_dev[h as usize] =
                             host_offload_peak_by_dev[h as usize].saturating_add(*nbytes);
@@ -518,7 +550,8 @@ pub fn verify_and_pack_unified_memory(
         let Some(dev) = node.device_id else {
             continue;
         };
-        let used = host_offload_peak_by_dev[dev as usize];
+        let used = host_offload_peak_by_dev[dev as usize]
+            .saturating_add(host_streaming_grad_peak_by_dev[dev as usize]);
         per_device_peak_bytes[dev as usize] = used;
         if used > node.mem_capacity_bytes {
             return Err(PlanError::MemoryExceeded {

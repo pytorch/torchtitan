@@ -1,0 +1,71 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Zero-boilerplate 8B distributed training of unmodified HuggingFace Qwen3-8B.
+
+Run on 8xH200:
+    torchrun --standalone --nproc_per_node=8 examples/execution_plan/train_qwen3_8b.py
+"""
+
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+
+from hf_models.configuration_qwen3 import Qwen3Config
+from hf_models.modeling_qwen3 import Qwen3ForCausalLM
+from torchtitan.distributed.execution_plan import auto_plan_and_compile
+
+
+def main() -> None:
+    dist.init_process_group(backend="nccl")
+    rank = dist.get_rank()
+    device = torch.device("cuda", rank)
+    torch.cuda.set_device(rank)
+
+    torch.set_default_dtype(torch.bfloat16)
+    with torch.device("meta"):
+        model = Qwen3ForCausalLM(
+            Qwen3Config(
+                num_hidden_layers=36,
+                hidden_size=4096,
+                intermediate_size=12288,
+                num_attention_heads=32,
+                num_key_value_heads=8,
+                vocab_size=151936,
+            )
+        )
+
+    input_ids = torch.randint(0, 151936, (4, 1024), device=device)
+    targets = torch.randint(0, 151936, (4, 1024), device=device)
+
+    bridge = auto_plan_and_compile(
+        model, input_ids[:2], num_microbatches=2, device=device, enable_unified_pool=False
+    )
+    optimizer = bridge.build_optimizer(torch.optim.AdamW, lr=1e-4)
+
+    for step in range(5):
+        res = bridge.train_step(
+            (input_ids, targets),
+            num_microbatches=2,
+            loss_fn=lambda logits, tgt: F.cross_entropy(
+                logits.float().reshape(-1, logits.shape[-1]), tgt.reshape(-1)
+            ),
+            optimizer=optimizer,
+            enable_cuda_graphs=False,
+        )
+        if rank == 0 and res.loss is not None:
+            print(
+                f"[Qwen3-8B] step={step} winner={bridge.planned.search_summary.get('seed_name')} "
+                f"loss={res.loss.item():.4f} step_ms={res.wall_step_us / 1e3:.1f}",
+                flush=True,
+            )
+
+    bridge.close()
+    dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()
