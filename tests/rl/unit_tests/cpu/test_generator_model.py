@@ -448,3 +448,101 @@ class TestLoadModelStateDictTwoRanks(DTensorTestBase):
                 for p in group.fsdp_params
             )
         )
+
+
+def test_merges_dense_lora_linears_in_place_across_loads(tmp_path) -> None:
+    """Dense LoRA projections (both unstacked and stacked num_linears=3) merge into
+    their frozen base weight in place on init and every load, matching unmerged
+    LoRA output with zero drift and fixed weight storage addresses for CUDA graphs."""
+    from torchtitan.models.common.linear import Linear
+    from torchtitan.models.common.lora import get_lora_linear
+
+    dist.init_process_group(
+        "gloo", init_method=f"file://{tmp_path / 'store'}", rank=0, world_size=1
+    )
+    try:
+        mesh = init_device_mesh("cpu", (1,))
+        lora_cls = get_lora_linear(Linear)
+
+        class _Block(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.qkv = lora_cls.Config(
+                    in_features=16,
+                    out_features=8,
+                    num_linears=3,
+                    inplace_wgrad_accum=False,
+                    rank=4,
+                    alpha=8.0,
+                ).build()
+                self.wo = lora_cls.Config(
+                    in_features=16,
+                    out_features=16,
+                    num_linears=1,
+                    inplace_wgrad_accum=False,
+                    rank=4,
+                    alpha=8.0,
+                ).build()
+
+        block = _Block()
+        model = nn.Module()
+        model.layers = nn.ModuleList([block])
+        frozen = frozenset(
+            name for name, p in model.named_parameters() if not p.requires_grad
+        )
+        assert frozen == frozenset({"layers.0.qkv.weight", "layers.0.wo.weight"})
+        model.requires_grad_(False)
+        fully_shard(block, mesh=mesh, reshard_after_forward=False)
+        fully_shard(model, mesh=mesh, reshard_after_forward=False)
+        model.set_keep_unsharded_storage(True)
+
+        base_qkv = block.qkv.weight.full_tensor().detach().clone()
+        base_wo = block.wo.weight.full_tensor().detach().clone()
+        loader = _build_loader(model, loads_checkpoint=True, frozen=frozen)
+        qkv_ptr = block.qkv.weight.data_ptr()
+        wo_ptr = block.wo.weight.data_ptr()
+        # Verify merged forward skips lora_a / lora_b completely.
+        for proj in (block.qkv, block.wo):
+            proj.lora_a._linear = lambda *_a, **_kw: (_ for _ in ()).throw(
+                AssertionError("lora_a should be skipped after merge")
+            )
+            proj.lora_b._linear = lambda *_a, **_kw: (_ for _ in ()).throw(
+                AssertionError("lora_b should be skipped after merge")
+            )
+        x = torch.randn(3, 16)
+
+        for step in (1, 2, 3):
+            rng = torch.Generator().manual_seed(100 + step)
+            a_qkv = torch.randn(4, 16, generator=rng) * 0.1
+            b_qkv = torch.randn(3, 8, 4, generator=rng) * 0.1
+            a_wo = torch.randn(4, 16, generator=rng) * 0.1
+            b_wo = torch.randn(16, 4, generator=rng) * 0.1
+            updates = {
+                "layers.0.qkv.lora_a.weight": a_qkv,
+                "layers.0.qkv.lora_b.weight": b_qkv,
+                "layers.0.wo.lora_a.weight": a_wo,
+                "layers.0.wo.lora_b.weight": b_wo,
+            }
+
+            def fetch(sd: dict[str, torch.Tensor]) -> list[str]:
+                with torch.no_grad():
+                    for k, v in sd.items():
+                        v.to_local().copy_(updates[k])
+                return list(sd)
+
+            loader.load(fetch)
+            assert block.qkv.weight.data_ptr() == qkv_ptr
+            assert block.wo.weight.data_ptr() == wo_ptr
+            with torch.no_grad():
+                out_qkv = block.qkv(x)
+                ref_qkv = (
+                    x @ base_qkv.flatten(0, -2).T
+                    + 2.0 * (x @ a_qkv.T) @ b_qkv.flatten(0, -2).T
+                ).unflatten(-1, (3, 8))
+                torch.testing.assert_close(out_qkv, ref_qkv, rtol=1e-5, atol=1e-5)
+
+                out_wo = block.wo(x)
+                ref_wo = x @ base_wo.T + 2.0 * (x @ a_wo.T) @ b_wo.T
+                torch.testing.assert_close(out_wo, ref_wo, rtol=1e-5, atol=1e-5)
+    finally:
+        dist.destroy_process_group()
