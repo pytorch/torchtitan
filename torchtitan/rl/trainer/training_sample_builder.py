@@ -4,10 +4,14 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Converts one generated rollout group into trainable training_samples.
+"""Converts one generated rollout group into trainable training_samples, in the training batch
+planner (`TrainingBatchPlanner.add_group`).
 
 RolloutGroup -> rollout filter -> group filters -> rollout_to_training_samples -> sample filters
     -> TrainingSampleGroup
+
+Each sample carries its token counts, counted once as it is built (`get_sample_token_counts`).
+The planner keeps the samples and plans from their specs (`TrainingSample.spec`).
 """
 
 import logging
@@ -17,9 +21,11 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 import numpy as np
+import torch
 from renderers import PlaceholderRange
 
 from torchtitan.config import Configurable
+from torchtitan.models.common.mtp import get_mtp_token_counts
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import Rollout, RolloutGroup
 from torchtitan.rl.rollout.types import PromptImage, RolloutTurnID
@@ -33,8 +39,9 @@ class TrainingSample:
 
     Per-token fields are numpy arrays, like `RolloutTurn`'s:
     - not lists: a full GC walks every entry of a list, but doesn't track numpy arrays;
-    - not tensors: the turns are already numpy, so a sample is built with no conversion; the
-      training batch builder converts once, into the trainer's tensors.
+    - not tensors: the turns are already numpy, so a sample is built with no conversion; a
+      trainer DP replica's leader converts once, when it packs the microbatch
+      (`MicrobatchPacker.pack`).
 
     Example:
         # Turn 0: prompt P0 -> assistant A0 -> env reply E0
@@ -47,6 +54,8 @@ class TrainingSample:
             loss_mask=np.array([False]*len(P0) + [True]*len(A0) + [False]*len(E0) + [True]*len(A1)),
             logprobs=np.array([0.0]*len(P0) + logprobs_A0 + [0.0]*len(E0) + logprobs_A1, dtype=np.float32),
             advantage=np.array([0.0]*len(P0) + [adv]*len(A0) + [0.0]*len(E0) + [adv]*len(A1), dtype=np.float32),
+            loss_token_counts=(len(A0) + len(A1),),  # without MTP layers or NaN logprobs
+            routing_token_counts=(len(P0 + A0 + E0 + A1) - 1,),
         )
     """
 
@@ -64,6 +73,10 @@ class TrainingSample:
     """[L] generator logprobs; 0.0 where loss_mask is False."""
     advantage: np.ndarray  # float32
     """[L] advantage on assistant tokens, 0.0 elsewhere."""
+    loss_token_counts: tuple[int, ...]
+    """[1 + num_mtp_layers] loss tokens at each MTP depth (`get_sample_token_counts`)."""
+    routing_token_counts: tuple[int, ...]
+    """[1 + num_mtp_layers] non-padding tokens at each MTP depth (`get_sample_token_counts`)."""
     images: tuple[PromptImage, ...] = ()
     """Every image in `token_ids`: the last turn's prompt images (images only appear in
     prompts, and that prompt is a prefix of `token_ids`)."""
@@ -74,6 +87,26 @@ class TrainingSample:
     unless `RequestSampling.num_topk_logprobs` > 0."""
     topk_logprobs: np.ndarray | None = None  # float32
     """[num_loss_tokens, k] generator logprobs of `topk_token_ids`."""
+
+    @property
+    def num_tokens(self) -> int:
+        return len(self.token_ids)
+
+    @property
+    def image_hash_values(self) -> tuple[str, ...]:
+        return tuple(image.hash_value for image in self.images)
+
+    def spec(self) -> "TrainingSampleSpec":
+        """What the training batch planner plans from, without the arrays."""
+        return TrainingSampleSpec(
+            rollout_id=self.rollout_id,
+            num_tokens=self.num_tokens,
+            loss_token_counts=self.loss_token_counts,
+            routing_token_counts=self.routing_token_counts,
+            num_response_tokens=int(self.loss_mask[1:].sum()),
+            min_policy_version=self.min_policy_version,
+            image_hash_values=self.image_hash_values,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +121,79 @@ class TrainingSampleGroup:
     group_id: int
     training_samples: list[TrainingSample]
     metrics: list[m.Metric]
+
+
+def get_sample_token_counts(
+    loss_mask: np.ndarray, logprobs: np.ndarray, *, num_mtp_layers: int
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """[1 + num_mtp_layers] loss and routing token counts of one sample (`TrainingSample`'s
+    `loss_mask` and `logprobs`), as `MicrobatchPacker.pack` counts a packed microbatch with
+    `get_mtp_token_counts`. A microbatch's counts are its samples' counts summed: MTP shifts stay
+    within a sample.
+
+    The loss trains on a label (`token_ids[1:]`) in a completion whose generator logprob is
+    finite (`loss_mask & isfinite(logprobs)`).
+
+    Example:
+        # The single-turn sample prompt [1, 2] -> completion [3, 4, 5], logprob of 4 NaN:
+        get_sample_token_counts(loss_mask, logprobs, num_mtp_layers=0)
+        # -> ((2,), (4,)): loss labels 3 and 5; routing labels 2, 3, 4, 5
+    """
+    num_labels = len(loss_mask) - 1
+    # Padding (never counted) after a sample of fewer labels than MTP layers, so that
+    # `get_mtp_token_counts` can shift by every depth, as within a packed microbatch.
+    num_positions = max(num_labels, num_mtp_layers)
+    target_mask = torch.zeros(num_positions, dtype=torch.bool)
+    target_mask[:num_labels] = torch.from_numpy(
+        loss_mask[1:] & np.isfinite(logprobs[1:])
+    )
+    loss_token_counts, routing_token_counts = get_mtp_token_counts(
+        target_mask=target_mask,
+        positions=torch.arange(num_positions),
+        padding_mask=torch.arange(num_positions) >= num_labels,
+        num_mtp_layers=num_mtp_layers,
+    )
+    # The loss count is a scalar without MTP layers (`get_mtp_token_counts`).
+    return (
+        tuple(loss_token_counts.reshape(-1).tolist()),
+        tuple(routing_token_counts.tolist()),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class TrainingSampleSpec:
+    """What the training batch planner reads of a `TrainingSample` (`TrainingSample.spec`): its
+    length, token counts, oldest policy version and images. The planner plans bins and global
+    token counts from specs alone, without the arrays.
+
+    Example:
+        # The single-turn sample prompt [1, 2] -> completion [3, 4, 5], logprob of 4 NaN:
+        TrainingSampleSpec(
+            rollout_id=RolloutTurnID(group_id=3, rollout_id=1, turn_id=0),
+            num_tokens=5,                 # len(token_ids)
+            loss_token_counts=(2,),       # labels 3 and 5: completion, finite logprob
+            routing_token_counts=(4,),    # labels 2, 3, 4, 5
+            num_response_tokens=3,        # labels 3, 4, 5
+            min_policy_version=7,
+        )
+    """
+
+    rollout_id: RolloutTurnID
+    """The sample's id, `TrainingSample.rollout_id`: its rollout and the turn it begins at."""
+    num_tokens: int
+    """`TrainingSample.num_tokens`."""
+    loss_token_counts: tuple[int, ...]
+    """`TrainingSample.loss_token_counts`."""
+    routing_token_counts: tuple[int, ...]
+    """`TrainingSample.routing_token_counts`."""
+    num_response_tokens: int
+    """Completion labels, finite logprob or not; only the planner's
+    `loss/generator_logprob_nan_frac` reads it."""
+    min_policy_version: int
+    """`TrainingSample.min_policy_version`."""
+    image_hash_values: tuple[str, ...] = ()
+    """`TrainingSample.image_hash_values`, by which the planner puts samples that show the same
+    image into one microbatch."""
 
 
 def _select_rollouts_to_train(
@@ -143,12 +249,6 @@ def _select_rollouts_to_train(
     return rollouts_to_train, metrics
 
 
-def _has_valid_loss_token(training_sample: TrainingSample) -> bool:
-    """Return whether the shifted sample has a token usable by the RL loss."""
-    loss_mask, logprobs = training_sample.loss_mask[1:], training_sample.logprobs[1:]
-    return bool((loss_mask & np.isfinite(logprobs)).any())
-
-
 @dataclass(kw_only=True, slots=True)
 class _SampleInProgress:
     """A training_sample being built: per field, a list of chunks that `to_training_sample` concatenates
@@ -166,15 +266,22 @@ class _SampleInProgress:
     topk_token_ids: list[np.ndarray] = field(default_factory=list)
     topk_logprobs: list[np.ndarray] = field(default_factory=list)
 
-    def to_training_sample(self) -> TrainingSample:
+    def to_training_sample(self, *, num_mtp_layers: int) -> TrainingSample:
+        loss_mask = np.concatenate(self.loss_mask)
+        logprobs = np.concatenate(self.logprobs, dtype=np.float32)
+        loss_token_counts, routing_token_counts = get_sample_token_counts(
+            loss_mask, logprobs, num_mtp_layers=num_mtp_layers
+        )
         return TrainingSample(
             rollout_id=self.rollout_id,
             min_policy_version=self.min_policy_version,
             max_policy_version=self.max_policy_version,
             token_ids=np.concatenate(self.token_ids, dtype=np.int64),
-            loss_mask=np.concatenate(self.loss_mask),
-            logprobs=np.concatenate(self.logprobs, dtype=np.float32),
+            loss_mask=loss_mask,
+            logprobs=logprobs,
             advantage=np.concatenate(self.advantage),
+            loss_token_counts=loss_token_counts,
+            routing_token_counts=routing_token_counts,
             images=self.images,
             image_placeholders=self.image_placeholders,
             topk_token_ids=(
@@ -187,10 +294,16 @@ class _SampleInProgress:
 
 
 class TrainingSampleBuilder(Configurable):
-    """Build trainable samples and metrics the trainer consumes from rollout groups.
+    """Build trainable samples and metrics the trainer consumes from rollout groups, in the training
+    batch planner.
+
+    `num_mtp_layers` is the trainer's (`MicrobatchPacker.Config.num_mtp_layers`): each sample's
+    token counts cover every MTP depth (`get_sample_token_counts`).
 
     Example:
-        builder = config.async_loop.training_batch_builder.training_sample_builder.build()
+        builder = config.async_loop.training_batch_planner.training_sample_builder.build(
+            num_mtp_layers=0
+        )
         output: TrainingSampleGroup = builder.build_from_group(rollout_group=rollout_group)
     """
 
@@ -201,8 +314,9 @@ class TrainingSampleBuilder(Configurable):
         drop_zero_std_reward_groups: bool = True
         """Drop zero-reward-variance groups;"""
 
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, *, num_mtp_layers: int) -> None:
         self.config = config
+        self._num_mtp_layers = num_mtp_layers
 
     def build_from_group(self, *, rollout_group: RolloutGroup) -> TrainingSampleGroup:
         """Apply data-validity filters and convert surviving rollouts to training_samples.
@@ -257,16 +371,25 @@ class TrainingSampleBuilder(Configurable):
         training_samples: list[TrainingSample] = []
         branches_per_rollout: list[float] = []
         num_samples_dropped_no_valid_tokens = 0
+        # Siblings show the same prompt images, each rollout with its own copy of the image
+        # file's bytes. The samples share one copy per image, so a reply carrying many of them
+        # pickles each image once (pickle writes an object it already wrote as a reference).
+        images_by_hash: dict[str, PromptImage] = {}
         for rollout in rollouts_to_train:
             rollout_training_samples = self.rollout_to_training_samples(rollout)
             kept = [
                 training_sample
                 for training_sample in rollout_training_samples
-                if _has_valid_loss_token(training_sample)
+                if training_sample.loss_token_counts[0]
             ]
             num_samples_dropped_no_valid_tokens += len(rollout_training_samples) - len(
                 kept
             )
+            for training_sample in kept:
+                training_sample.images = tuple(
+                    images_by_hash.setdefault(image.hash_value, image)
+                    for image in training_sample.images
+                )
             training_samples.extend(kept)
             branches_per_rollout.append(float(len(rollout_training_samples)))
 
@@ -353,6 +476,9 @@ class TrainingSampleBuilder(Configurable):
             #              rollout_id.turn_id=0, min_policy_version=5, max_policy_version=6
             #    training_sample 1: token_ids=[P2,C4,E4,C5],        loss_mask=[0,1,0,1]
             #              rollout_id.turn_id=3, min_policy_version=6, max_policy_version=7
+
+        An override builds each sample's token counts with `get_sample_token_counts`, as
+        `_SampleInProgress.to_training_sample` does.
         """
         rollout_advantage = rollout.advantage
         if rollout_advantage is None:
@@ -413,7 +539,11 @@ class TrainingSampleBuilder(Configurable):
             # False when the env edited history -> open a new training_sample (branch).
             extends_prev = prompt_prefix_len == prev_len
             if sample_in_progress is not None and not extends_prev:
-                training_samples.append(sample_in_progress.to_training_sample())
+                training_samples.append(
+                    sample_in_progress.to_training_sample(
+                        num_mtp_layers=self._num_mtp_layers
+                    )
+                )
                 sample_in_progress = None
 
             if sample_in_progress is None:
@@ -507,5 +637,9 @@ class TrainingSampleBuilder(Configurable):
             prev_images, prev_image_placeholders = images, image_placeholders
 
         if sample_in_progress is not None:
-            training_samples.append(sample_in_progress.to_training_sample())
+            training_samples.append(
+                sample_in_progress.to_training_sample(
+                    num_mtp_layers=self._num_mtp_layers
+                )
+            )
         return training_samples

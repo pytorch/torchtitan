@@ -41,14 +41,20 @@ class TrainerHandle(ServiceHandle):
 
     by_dp_rank: list[Any]
     """``by_dp_rank[i]`` reaches the pp * cp * tp actors at DP rank ``i``, which train
-    the training batch builder's column ``i``, e.g. ``by_dp_rank[i].forward_backward.call(...)``."""
+    DP rank ``i``'s part of the plan, e.g. ``by_dp_rank[i].forward_backward.call(...)``."""
+
+    leader_by_dp_rank: list[Any]
+    """``leader_by_dp_rank[i]`` reaches the one actor of DP rank ``i`` (pipeline stage 0, CP and
+    TP rank 0) that receives the replica's batch plan, reads the training samples in it from the
+    training batch planner, packs them and broadcasts the packed microbatches to the replica's
+    other ranks, e.g. ``leader_by_dp_rank[i].receive_dp_replica_batch_plan.call_one(...)``."""
 
 
 class ActorSystem(Configurable, abc.ABC):
     """Places the RL services on processes and returns handles to them.
 
     The services (``Trainer``, ``Generator``, ``InterGeneratorRouter``,
-    ``TrainingBatchBuilder``, ``BaseRolloutWorker``) are framework-free classes; an actor system
+    ``TrainingBatchPlanner``, ``BaseRolloutWorker``) are framework-free classes; an actor system
     runs each in its framework's actors. The controller builds it from
     ``Controller.Config.actor_system`` (or takes one its launcher built) and
     drives it: ``provision`` once, then a ``spawn_*`` call per service, and
@@ -88,7 +94,7 @@ class ActorSystem(Configurable, abc.ABC):
         num_generators: int,
     ) -> None:
         """Reserve the processes for the trainer, ``num_generators`` generators, the
-        generator router and the training batch builder, before any of them is spawned."""
+        generator router and the training batch planner, before any of them is spawned."""
 
     @abc.abstractmethod
     async def spawn_trainer(
@@ -110,11 +116,11 @@ class ActorSystem(Configurable, abc.ABC):
         generators. ``generator_kwargs`` go to ``Generator``'s constructor."""
 
     @abc.abstractmethod
-    async def spawn_training_batch_builder(
-        self, config: TrainingBatchBuilder.Config, **kwargs: Any
+    async def spawn_training_batch_planner(
+        self, config: TrainingBatchPlanner.Config, **kwargs: Any
     ) -> Any:
-        """Spawn the training batch builder in its own process; returns a single-actor handle.
-        ``kwargs`` go to ``TrainingBatchBuilder``'s constructor."""
+        """Spawn the training batch planner in its own process; returns a single-actor handle.
+        ``kwargs`` go to ``TrainingBatchPlanner``'s constructor."""
 
     @abc.abstractmethod
     async def spawn_rollout_workers(

@@ -10,10 +10,12 @@ import os
 import pickle
 import time
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any
 
 import torch
+import torch.distributed as dist
 import torchstore as ts
 from torch.distributed.checkpoint.stateful import Stateful
 from torchstore import RankRole
@@ -22,21 +24,23 @@ from torchtitan.components.checkpointer.utils import canonical_fqn
 from torchtitan.config import Configurable, PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.config.validation import validate_model_training_config
 from torchtitan.distributed import utils as dist_utils
+from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.base.model import BaseModel
 from torchtitan.models.common.aux_loss import collect_aux_loss_metrics
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.observability.metrics import compute_training_performance_metrics
 from torchtitan.rl.controller.metrics import combine_microbatch_metrics
-from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
+from torchtitan.rl.trainer.training_batch_builder import (
+    MicrobatchGroups,
+    MicrobatchPacker,
+    read_training_samples,
+)
+from torchtitan.rl.trainer.training_sample_builder import TrainingSampleSpec
 from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
     TensorShard,
     TrainerSource,
-)
-from torchtitan.rl.transport.rdma_microbatch import (
-    RDMAMicrobatch,
-    RDMAMicrobatchPrefetcher,
 )
 from torchtitan.tools import utils
 from torchtitan.training_engine import TrainingEngine
@@ -64,6 +68,44 @@ class MirroredState(Stateful):
         self.loaded = pickle.loads(state_dict["state"])
 
 
+def build_dp_replica_group(
+    parallelism_context: ParallelismContext, *, timeout: timedelta
+) -> tuple[dist.ProcessGroup | None, bool]:
+    """This rank's DP replica group, and whether this rank leads it. Every trainer rank calls
+    it (`new_subgroups_by_enumeration` is collective).
+
+    A DP replica is the pp * cp * tp ranks at one DP rank of the dense mesh (the DP rank folds
+    `dp_replicate` and `dp_shard`, so it is not HSDP's replicate axis): they train the same
+    microbatches, which the replica's leader packs and broadcasts (`MicrobatchGroups`).
+    The leader is the group's rank 0, the broadcast source: pipeline stage 0, CP and TP rank 0,
+    the same actor the actor system sends the batch plan to. The group has the default backend
+    (NCCL in GPU runs). A replica of one rank has no group.
+
+    Example:
+        # pp=2, dp=2, tp=2: ranks by DP rank [[0, 1, 4, 5], [2, 3, 6, 7]]
+        build_dp_replica_group(parallelism_context, timeout=timeout)
+        # on rank 4 -> (the group of ranks 0, 1, 4, 5, False); on rank 0 -> (that group, True)
+    """
+    dense_mesh = parallelism_context.get_optional_mesh(
+        ["pp", "dp_replicate", "dp_shard", "cp", "tp"], include_singleton_axes=True
+    )
+    assert dense_mesh is not None
+    # [dp_replicate * dp_shard][pp * cp * tp] global ranks: the DP rank folds dp_replicate
+    # and dp_shard, and each row is in (pp, cp, tp) order.
+    ranks_by_dp_rank = (
+        dense_mesh.mesh.permute(1, 2, 0, 3, 4)
+        .reshape(parallelism_context.dp_replicate * parallelism_context.dp_shard, -1)
+        .tolist()
+    )
+    [replica_ranks] = [ranks for ranks in ranks_by_dp_rank if dist.get_rank() in ranks]
+    if len(replica_ranks) == 1:
+        return None, True
+    replica_group, _ = dist.new_subgroups_by_enumeration(
+        ranks_by_dp_rank, timeout=timeout
+    )
+    return replica_group, dist.get_group_rank(replica_group, dist.get_rank()) == 0
+
+
 @dataclass(frozen=True, slots=True)
 class OptimizerStepOutput:
     """Result returned by `Trainer.optim_step` to the controller."""
@@ -78,13 +120,20 @@ class Trainer(Configurable):
     Exposes separate `forward_backward` and `optim_step` endpoints, called
     explicitly by the controller.
 
+    Each DP replica's leader (its first rank) reads the training samples in its batch plan from
+    the training batch planner (`read_training_samples`), packs the replica's microbatches and
+    broadcasts them to the replica's other ranks (`MicrobatchGroups`).
+
     Args:
         config: Trainer.Config with all model/optimizer/parallelism settings.
         precision: Parameter, compute, and gradient-reduction dtypes, from
             ``Controller.Config.precision``.
-        max_num_documents: Fixed varlen metadata capacity configured by the training batch builder.
+        max_num_documents: Fixed varlen metadata capacity configured by the training batch planner.
         hf_assets_path: Path to HF assets folder for checkpoint loading.
             Shared with the generator (both load from the same HF checkpoint).
+        microbatch_packer: Packs each DP replica's microbatches on its leader, built by the
+            controller from ``Trainer.Config.microbatch_packer`` and the run's padding token,
+            sampling temperature, top-k logprobs and vision processor.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -94,6 +143,13 @@ class Trainer(Configurable):
         model: BaseModel.Config
         """Trainer model config, built for ``parallelism``."""
 
+        microbatch_packer: MicrobatchPacker.Config = field(
+            default_factory=MicrobatchPacker.Config
+        )
+        """How each DP replica's leader packs its microbatches; the controller builds it and
+        passes it to the trainer. The training batch planner plans with the same padding and MTP
+        depth, and counts each training sample's tokens at that MTP depth (`TrainingSampleSpec`)."""
+
     def __init__(
         self,
         config: Config,
@@ -102,6 +158,7 @@ class Trainer(Configurable):
         max_num_documents: int | None,
         hf_assets_path: str = "",
         output_dir: str,
+        microbatch_packer: MicrobatchPacker,
     ):
         init_logger()
         # Quiet torchstore's per-op transport-resolve INFO spam (very noisy in CI).
@@ -184,8 +241,27 @@ class Trainer(Configurable):
         else:
             self.dp_size = 1
             self.dp_rank = 0
-        # Batches read over RDMA so far; the next batch's `batch_index` must equal it.
-        self._num_rdma_batches_read = 0
+
+        # Every broadcast on this group waits up to `train_timeout_seconds`. Before its first
+        # broadcast of a step, the leader reads every training sample of its batch plan from the
+        # training batch planner (`forward_backward`), and the other ranks wait for that read
+        # too: it must finish within this timeout.
+        self._replica_group, self._is_replica_leader = build_dp_replica_group(
+            engine.parallelism_context,
+            timeout=timedelta(seconds=config.comm.train_timeout_seconds),
+        )
+        parallelism = config.parallelism
+        self._num_microbatches_per_group = (
+            parallelism.num_pp_microbatches
+            if parallelism.pipeline_parallel_degree > 1
+            else 1
+        )
+        self._microbatch_packer = microbatch_packer
+        # The training batch planner's handle, which the leader reads its training samples from;
+        # set on the leader at setup (`receive_training_batch_planner`).
+        self._training_batch_planner: Any | None = None
+        # Set on the leader by `receive_dp_replica_batch_plan` before each `forward_backward`.
+        self._replica_batch_plan: list[list[list[TrainingSampleSpec]]] | None = None
 
     @property
     def policy_version(self) -> int:
@@ -258,22 +334,69 @@ class Trainer(Configurable):
         )
         return out
 
+    async def receive_training_batch_planner(self, training_batch_planner: Any) -> None:
+        """Keep the training batch planner's handle, to read training samples from. Called once
+        at setup, on each DP replica's leader."""
+        assert self._is_replica_leader and self._training_batch_planner is None
+        self._training_batch_planner = training_batch_planner
+
+    async def receive_dp_replica_batch_plan(
+        self, batch_plan: list[list[list[TrainingSampleSpec]]]
+    ) -> None:
+        """Keep this DP replica's part of the next step's plan
+        (`TrainingBatchPlan.microbatch_groups_for_dp_rank`) for the next `forward_backward` to
+        read and pack. Called on each DP replica's leader before every step."""
+        assert self._is_replica_leader and self._replica_batch_plan is None
+        self._replica_batch_plan = batch_plan
+
+    async def _build_microbatch_groups(
+        self,
+        batch_plan: list[list[list[TrainingSampleSpec]]] | None,
+        *,
+        num_microbatch_groups: int,
+    ) -> MicrobatchGroups:
+        """This rank's microbatch groups for a step, built as the engine takes them
+        (`MicrobatchGroups`); on the leader, after reading the samples of `batch_plan`. A failed
+        read is passed on, so that every rank of the replica raises it at the first group."""
+        training_samples, read_error, read_s = None, None, 0.0
+        if batch_plan is not None:
+            start = time.perf_counter()
+            try:
+                training_samples = await read_training_samples(
+                    self._training_batch_planner, batch_plan
+                )
+            except Exception as error:
+                read_error = error
+            read_s = time.perf_counter() - start
+        return MicrobatchGroups(
+            training_samples,
+            num_microbatch_groups=num_microbatch_groups,
+            microbatch_packer=self._microbatch_packer,
+            replica_group=self._replica_group,
+            device=self.engine.device,
+            read_s=read_s,
+            read_error=read_error,
+        )
+
     @sl.log_trace_span("forward_backward")
     async def forward_backward(
         self,
-        microbatch_groups: (
-            list[list[TrainingMicrobatch]] | list[list[RDMAMicrobatch]]
-        ),
+        *,
+        num_microbatch_groups: int,
         global_loss_token_counts: torch.Tensor,
         global_routing_token_counts: torch.Tensor,
     ) -> dict[str, float] | None:
         """Run one optimizer step's forward/backward microbatches.
 
+        The replica's leader reads the training samples in its batch plan (from
+        `receive_dp_replica_batch_plan`), then packs each microbatch group and broadcasts it to the
+        replica's other ranks as the engine takes it (`MicrobatchGroups`): with lazy groups,
+        building group i + 1 overlaps group i's forward/backward on the GPU.
+
         Args:
-            microbatch_groups: This rank's column of the training batch builder's
-                `[num_groups][num_microbatches_per_group][dp_degree]` grid. Under PP, each group runs
-                as one pipeline step. `RDMAMicrobatch`es unless `rdma_min_tensor_bytes` is None. With
-                `preprocess_microbatch_groups_lazily`, they are read a few ahead of training.
+            num_microbatch_groups: Microbatch groups in this step's batch plan, the same on
+                every DP replica. Only the leader has the plan, so the other ranks get the
+                count here. Under PP, each group runs as one pipeline step.
             global_loss_token_counts: Per-objective loss-token counts across the
                 global batch.
             global_routing_token_counts: Per-depth non-padding routing-token
@@ -284,10 +407,10 @@ class Trainer(Configurable):
                 ranks without the last pipeline stage, which compute no loss.
 
         Example:
-            # dp_degree=2, tp=2, one microbatch per group,
-            # grid = [[[mb_00, mb_01]], [[mb_10, mb_11]]]
-            # ranks 0, 1 (DP rank 0) get microbatch_groups = [[mb_00], [mb_10]]
-            # ranks 2, 3 (DP rank 1) get microbatch_groups = [[mb_01], [mb_11]]
+            # dp_degree=2, tp=2, one microbatch per group, plan grid
+            #   [[[specs_00, specs_01]], [[specs_10, specs_11]]]
+            # rank 0 (leader of DP rank 0) packs [[mb_00], [mb_10]] and sends them to rank 1;
+            # rank 2 (leader of DP rank 1) packs [[mb_01], [mb_11]] and sends them to rank 3
         """
         logger.debug(
             f"{os.getpid()=} Trainer forward_backward "
@@ -295,45 +418,27 @@ class Trainer(Configurable):
         )
         engine = self.engine
         self._step_compute_start = time.perf_counter()
-        microbatches = [
-            microbatch for group in microbatch_groups for microbatch in group
-        ]
-        # The training batch builder pads every microbatch to the same token count.
+        batch_plan, self._replica_batch_plan = self._replica_batch_plan, None
+        # The controller sends each leader its batch plan before every forward_backward.
+        assert (batch_plan is not None) == self._is_replica_leader
+        assert batch_plan is None or len(batch_plan) == num_microbatch_groups
+        microbatch_groups = await self._build_microbatch_groups(
+            batch_plan, num_microbatch_groups=num_microbatch_groups
+        )
+        # The packer pads every microbatch to the same token count.
         self._step_num_tokens_per_dp_rank = (
-            len(microbatches)
+            num_microbatch_groups
+            * self._num_microbatches_per_group
             * self.config.training.num_tokens_per_microbatch_per_dp_rank
         )
-        uses_rdma = bool(microbatches) and isinstance(microbatches[0], RDMAMicrobatch)
-        if uses_rdma:
-            # A wrong column, or a batch read twice or out of order, fails here instead of training.
-            # Both counters start at 0 in their own process, and every registered batch trains in order.
-            for microbatch_index, microbatch in enumerate(microbatches):
-                identity = (
-                    microbatch.batch_index,
-                    microbatch.dp_rank,
-                    microbatch.microbatch_index,
-                )
-                expected = (self._num_rdma_batches_read, self.dp_rank, microbatch_index)
-                if identity != expected:
-                    raise ValueError(
-                        "RDMA microbatch (batch_index, dp_rank, microbatch_index) is "
-                        f"{identity}, expected {expected}."
-                    )
-            self._num_rdma_batches_read += 1
-            # TODO: the cp * tp ranks of a DP replica read the same column. Read it once per replica
-            # and broadcast it, to cut the trainer's reads by cp * tp. Needs a per-replica group.
-            # The controller rejects RDMA with PP, so every group holds one microbatch.
-            microbatch_groups = RDMAMicrobatchPrefetcher(microbatches)
-        else:
-            microbatch_groups = [
-                [microbatch.preprocess_images() for microbatch in group]
-                for group in microbatch_groups
-            ]
         result = engine.forward_backward(
             microbatch_groups=microbatch_groups,
             global_loss_token_counts=global_loss_token_counts,
             global_routing_token_counts=global_routing_token_counts,
         )
+        # Set once the engine's pass over the groups ended.
+        times = microbatch_groups.times
+        assert times is not None
         self._num_flops = result.num_flops
         if not engine.pp_has_last_stage:
             return None
@@ -356,19 +461,17 @@ class Trainer(Configurable):
                 )
 
         metrics = combine_microbatch_metrics(microbatch_metrics)
-        if uses_rdma:
-            # The slowest rank's total read time this step, hidden or not (max over the loss mesh).
-            read_microbatches_s = torch.tensor(
-                microbatch_groups.read_s, device=engine.device
+        # Max over the loss mesh of the DP replica leaders' seconds this step, which every rank
+        # of a replica has (`MicrobatchGroups.times`).
+        max_reduced_timing = {
+            f"timing/trainer/{name}/max": torch.tensor(seconds, device=engine.device)
+            for name, seconds in times.items()
+        }
+        metrics.update(
+            self._reduce_forward_backward_metrics(
+                sum_reduced_metrics={}, max_reduced_metrics=max_reduced_timing
             )
-            metrics.update(
-                self._reduce_forward_backward_metrics(
-                    sum_reduced_metrics={},
-                    max_reduced_metrics={
-                        "timing/trainer/read_microbatches/max": read_microbatches_s
-                    },
-                )
-            )
+        )
         return metrics
 
     @sl.log_trace_span("optim_step")

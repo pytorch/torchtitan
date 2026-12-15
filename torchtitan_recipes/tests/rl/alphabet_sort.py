@@ -65,7 +65,7 @@ from torchtitan.rl.trainer.losses import (
     ScoreCentering,
 )
 from torchtitan.rl.trainer.trainer import Trainer
-from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
+from torchtitan.rl.trainer.training_batch_planner import TrainingBatchPlanner
 from torchtitan.rl.trainer.training_sample_builder import TrainingSampleBuilder
 
 from torchtitan_recipes.rl.alphabet_sort import (
@@ -211,7 +211,7 @@ def rl_grpo_gpt_oss_debug_varlen(*, seq_len: int = 2048) -> Controller.Config:
             num_prompts_per_train_step=5,
             num_samples_per_prompt=num_samples_per_prompt,
             validation=ValidationConfig(steps=20),
-            training_batch_builder=TrainingBatchBuilder.Config(
+            training_batch_planner=TrainingBatchPlanner.Config(
                 training_sample_builder=TrainingSampleBuilder.Config(
                     drop_zero_std_reward_groups=False,
                 ),
@@ -314,7 +314,7 @@ def rl_grpo_gpt_oss_debug_varlen_batch_invariant() -> Controller.Config:
             num_prompts_per_train_step=5,
             num_samples_per_prompt=num_samples_per_prompt,
             validation=ValidationConfig(steps=20),
-            training_batch_builder=TrainingBatchBuilder.Config(
+            training_batch_planner=TrainingBatchPlanner.Config(
                 training_sample_builder=TrainingSampleBuilder.Config(
                     drop_zero_std_reward_groups=False,
                 ),
@@ -406,7 +406,7 @@ def rl_grpo_qwen3_moe_debug_varlen() -> Controller.Config:
             num_prompts_per_train_step=8,
             num_samples_per_prompt=num_samples_per_prompt,
             validation=ValidationConfig(steps=20),
-            training_batch_builder=TrainingBatchBuilder.Config(
+            training_batch_planner=TrainingBatchPlanner.Config(
                 training_sample_builder=TrainingSampleBuilder.Config(
                     drop_zero_std_reward_groups=False,
                 ),
@@ -562,7 +562,7 @@ def rl_grpo_qwen3_moe_debug_varlen_batch_invariant(
             num_prompts_per_train_step=8,
             num_samples_per_prompt=num_samples_per_prompt,
             validation=ValidationConfig(steps=20),
-            training_batch_builder=TrainingBatchBuilder.Config(
+            training_batch_planner=TrainingBatchPlanner.Config(
                 training_sample_builder=TrainingSampleBuilder.Config(
                     drop_zero_std_reward_groups=False,
                 ),
@@ -640,7 +640,7 @@ def rl_grpo_qwen3_5_debug_varlen(*, seq_len: int = 2048) -> Controller.Config:
             num_prompts_per_train_step=8,
             num_samples_per_prompt=num_samples_per_prompt,
             validation=ValidationConfig(steps=20),
-            training_batch_builder=TrainingBatchBuilder.Config(
+            training_batch_planner=TrainingBatchPlanner.Config(
                 training_sample_builder=TrainingSampleBuilder.Config(
                     drop_zero_std_reward_groups=False,
                 ),
@@ -768,7 +768,7 @@ def rl_grpo_kimi_k3_debug_varlen(*, seq_len: int = 2048) -> Controller.Config:
             num_training_steps=5,
             num_prompts_per_train_step=8,
             num_samples_per_prompt=8,
-            training_batch_builder=TrainingBatchBuilder.Config(
+            training_batch_planner=TrainingBatchPlanner.Config(
                 max_num_documents=32,
                 training_sample_builder=TrainingSampleBuilder.Config(
                     drop_zero_std_reward_groups=False,
@@ -881,7 +881,7 @@ def rl_grpo_deepseek_v3_debug_varlen(*, seq_len: int = 2048) -> Controller.Confi
             num_training_steps=5,
             num_prompts_per_train_step=8,
             num_samples_per_prompt=8,
-            training_batch_builder=TrainingBatchBuilder.Config(
+            training_batch_planner=TrainingBatchPlanner.Config(
                 training_sample_builder=TrainingSampleBuilder.Config(
                     drop_zero_std_reward_groups=False,
                 ),
@@ -941,7 +941,7 @@ def _configure_ci(
 ) -> Controller.Config:
     config.async_loop.num_training_steps = steps
     config.async_loop.num_samples_per_prompt = 2
-    config.async_loop.training_batch_builder.training_sample_builder.drop_zero_std_reward_groups = (
+    config.async_loop.training_batch_planner.training_sample_builder.drop_zero_std_reward_groups = (
         False
     )
     config.trainer.training.num_tokens_per_microbatch_per_dp_rank = (
@@ -1026,8 +1026,6 @@ def rl_grpo_pp2_interleaved1f1b_fsdp2_gen_tp2() -> Controller.Config:
     config.trainer.parallelism.data_parallel_shard_degree = 2
     config.trainer.parallelism.tensor_parallel_degree = 1
     config.generator.parallelism.tensor_parallel_degree = 2
-    # TODO: drop once trainer ranks read RDMA microbatches in pipeline-step groups.
-    config.async_loop.training_batch_builder.rdma_min_tensor_bytes = None
     # Tied embeddings cannot be split across pipeline stages, and the generator
     # must hold the same untied weights as the trainer.
     for model_config in (config.trainer.model, config.generator.model):

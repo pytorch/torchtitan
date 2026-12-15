@@ -215,7 +215,7 @@ def test_rollout_keeps_each_image_on_its_placeholders(
 
     samples = (
         TrainingSampleBuilder.Config()
-        .build()
+        .build(num_mtp_layers=0)
         .rollout_to_training_samples(
             dataclasses.replace(rollout, reward=1.0, advantage=0.5)
         )

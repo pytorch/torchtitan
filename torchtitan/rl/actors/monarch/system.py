@@ -32,8 +32,8 @@ from torchtitan.rl.actors.monarch.rollout_worker import RolloutWorkerActor
 from torchtitan.rl.actors.monarch.router import InterGeneratorRouterActor
 from torchtitan.rl.actors.monarch.torch_elastic import setup_torch_elastic_env
 from torchtitan.rl.actors.monarch.trainer import TrainerActor
-from torchtitan.rl.actors.monarch.training_batch_builder import (
-    TrainingBatchBuilderActor,
+from torchtitan.rl.actors.monarch.training_batch_planner import (
+    TrainingBatchPlannerActor,
 )
 from torchtitan.rl.actors.system import ActorSystem, ServiceHandle, TrainerHandle
 from torchtitan.rl.generator.generator import Generator
@@ -56,7 +56,7 @@ class MonarchActorSystem(ActorSystem):
     partitioned with ``CUDA_VISIBLE_DEVICES``, or on the ``host_meshes`` a
     launcher passes in (e.g. ``MonarchControllerWithLauncher`` in
     ``launcher/base.py``, with the hosts of a submitted job). The router, the
-    training batch builder and the rollout worker pool get CPU procs on this host.
+    training batch planner and the rollout worker pool get CPU procs on this host.
 
     Example: a ``Controller`` subclass that allocated its hosts as
     ``self.host_meshes``::
@@ -80,7 +80,7 @@ class MonarchActorSystem(ActorSystem):
         self._trainer_mesh: ProcMesh | None = None
         self._generator_meshes: list[ProcMesh] = []
         self._router_mesh: ProcMesh | None = None
-        self._training_batch_builder_mesh: ProcMesh | None = None
+        self._training_batch_planner_mesh: ProcMesh | None = None
         self._rollout_worker_mesh: ProcMesh | None = None
         self._trainer: Any | None = None
         self._generators: list[ServiceHandle] = []
@@ -103,9 +103,10 @@ class MonarchActorSystem(ActorSystem):
         # controller's process so routing does not contend with the training
         # loop for the controller's GIL.
         self._router_mesh = spawn_cpu_procs(1)
-        # Same for the training batch builder: build + pack would contend for the controller's GIL.
-        # It drops its own buffers (maybe_release_oldest_batch): the owner pool lives in that process.
-        self._training_batch_builder_mesh = spawn_cpu_procs(1)
+        # Same for the training batch planner: building training samples and planning would
+        # contend for the controller's GIL. It drops its own samples' RDMA objects
+        # (release_groups): the owner pool lives in that process.
+        self._training_batch_planner_mesh = spawn_cpu_procs(1)
 
         await setup_torch_elastic_env(self._trainer_mesh)
         for generator_mesh in self._generator_meshes:
@@ -128,7 +129,8 @@ class MonarchActorSystem(ActorSystem):
         trainer_by_dp_rank = [
             trainer_pp_dp_cp_tp.slice(dp=dp_rank) for dp_rank in range(dp_degree)
         ]
-        # Check that layout once: if it drifts, one TP group's ranks get different columns.
+        # Check that layout once: if it drifts, by_dp_rank[i] and leader_by_dp_rank[i]
+        # reach ranks of another DP replica.
         for dp_rank, trainer_at_dp_rank in enumerate(trainer_by_dp_rank):
             reported_dp_ranks = list(
                 (await trainer_at_dp_rank.get_dp_rank.call()).values()
@@ -143,6 +145,11 @@ class MonarchActorSystem(ActorSystem):
             all_ranks=trainer,
             rank0=trainer.flatten("rank").slice(rank=0),
             by_dp_rank=trainer_by_dp_rank,
+            # The first rank of each DP replica: pipeline stage 0, CP and TP rank 0.
+            leader_by_dp_rank=[
+                trainer_pp_dp_cp_tp.slice(pp=0, dp=dp_rank, cp_tp=0)
+                for dp_rank in range(dp_degree)
+            ],
         )
 
     async def spawn_generator_router(
@@ -171,14 +178,14 @@ class MonarchActorSystem(ActorSystem):
             generators=self._generators,
         )
 
-    async def spawn_training_batch_builder(
-        self, config: TrainingBatchBuilder.Config, **kwargs: Any
+    async def spawn_training_batch_planner(
+        self, config: TrainingBatchPlanner.Config, **kwargs: Any
     ) -> Any:
         assert (
-            self._training_batch_builder_mesh is not None
+            self._training_batch_planner_mesh is not None
         ), "provision before spawning"
-        return self._training_batch_builder_mesh.spawn(
-            "training_batch_builder", TrainingBatchBuilderActor, config, **kwargs
+        return self._training_batch_planner_mesh.spawn(
+            "training_batch_planner", TrainingBatchPlannerActor, config, **kwargs
         )
 
     async def spawn_rollout_workers(
@@ -263,13 +270,13 @@ class MonarchActorSystem(ActorSystem):
             mesh
             for mesh in (
                 self._router_mesh,
-                self._training_batch_builder_mesh,
+                self._training_batch_planner_mesh,
                 self._trainer_mesh,
                 *self._generator_meshes,
             )
             if mesh is not None
         ]
-        self._router_mesh, self._training_batch_builder_mesh = None, None
+        self._router_mesh, self._training_batch_planner_mesh = None, None
         self._trainer_mesh, self._generator_meshes = None, []
         self._trainer, self._generators = None, []
         for i, mesh in enumerate(meshes):
