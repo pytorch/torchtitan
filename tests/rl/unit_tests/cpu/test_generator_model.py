@@ -170,6 +170,12 @@ def test_receive_buffers_skip_frozen_params(tmp_path, loads_checkpoint: bool) ->
         )
         for key, buffer in buffers.items():
             assert (type(buffer), buffer.shape, buffer.dtype) == sharded[key], key
+        # The load groups are the subsets loads fetch: the FSDP group, then the
+        # buffers. Delta sync relies on them covering every prefetched key.
+        assert [set(keys) for keys in loader.model_state_dict_load_groups] == [
+            {"base.weight", "base.bias", "lora_a.weight"} - frozen,
+            {"scale"},
+        ]
     finally:
         dist.destroy_process_group()
 
@@ -204,6 +210,9 @@ def test_load_persistent_parameter_preserves_storage(tmp_path, frozen_table):
             model,
             loads_checkpoint=frozen_table,
             frozen=frozenset({"table.weight"}) if frozen_table else frozenset(),
+        )
+        assert (["table.weight"] in loader.model_state_dict_load_groups) == (
+            not frozen_table
         )
         updated = {key: value + 1 for key, value in initial.items()}
         keys = set(updated) - ({"table.weight"} if frozen_table else set())

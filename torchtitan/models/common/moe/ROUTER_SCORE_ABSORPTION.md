@@ -79,6 +79,18 @@ The algebra above holds in exact arithmetic. Casting the scaled input before
 W2 changes rounding relative to scoring W2's output; FP32 multiplication does
 not guarantee identical BF16 outputs, losses, or gradients.
 
+## Compiling score multiplication
+
+MoE model defaults include `score_scale` in `model.local_compile.regions`. Local and all-to-all dispatchers, including the TorchAO variants, use it to weight expert outputs during combine. When `output_postprocess` is absent, DeepEP and HybridEP use it to scale W2's input in `GroupedLinear`. Otherwise, they scale the postprocessed expert output.
+
+Dist-MoE uses its own scoring kernel. GPT-OSS scales its expert bias outside this region.
+
+With BF16 activations, eager execution writes an FP32 product before the cast. At 262,144 rows and 2,048 features, that temporary alone is 2 GiB. Inductor can fuse the multiply and cast in forward and avoid storing an FP32 matrix in backward. Peak memory may stay the same if another operation sets the peak. For small tensors, the compiled call can be slower.
+
+The score gradient is the FP32 dot product of the unscaled row and the gradient of the scaled row. Inductor's summation order can differ from eager execution and vary with the row count. If scores are close at the top-k cutoff, even a small difference in the score gradient can change expert selection and loss after a router update. To run score multiplication eagerly or use batch-invariant mode, remove `score_scale` from `model.local_compile.regions`.
+
+`score_scale` has no independent [remat policy](../../../distributed/ACTIVATION_REMAT.md). Local, DeepEP and HybridEP scoring replay with the block even when W2's `grouped_mm` is saved. With all-to-all expert parallelism, scoring runs inside the dispatcher's `combine` region. The default policy saves that region and full remat recomputes it.
+
 ## Checkpoint dependencies
 
 Post-W2 scoring needs the unscaled expert output for the score gradient.
