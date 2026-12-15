@@ -63,6 +63,10 @@ class TorchFTOptimizersContainer(OptimizersContainer):
         self.cache_state_dict: dict[str, Any] = {}
         self._quorum_manager = None
         self._pre_quorum_hooks: list[Callable[[], None]] = []
+        # What the last step's should_commit() returned. It is the same on every
+        # rank of a replica group, unlike the Manager's step after a recovery
+        # that worked on some ranks only.
+        self.step_committed = True
 
     def configure_fault_tolerance(self, ft_manager: "TorchFTManager") -> None:
         """Configure quorum handling after the optimizer is built."""
@@ -111,11 +115,11 @@ class TorchFTOptimizersContainer(OptimizersContainer):
 
     def step(self, closure: Callable[[], float] | None = None) -> float | None:
         assert closure is None, "OptimizersContainer does not support closures"
-        if (
-            self._quorum_manager is not None
-            and not self._quorum_manager.should_commit()
-        ):
-            return None
+        if self._quorum_manager is not None:
+            # should_commit() votes, so it is called once per step.
+            self.step_committed = self._quorum_manager.should_commit()
+            if not self.step_committed:
+                return None
         # Call inner optimizers directly to avoid re-entering container hooks.
         for optimizer in self.optimizers:
             optimizer.step()

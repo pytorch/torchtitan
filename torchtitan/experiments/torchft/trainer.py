@@ -45,6 +45,11 @@ logger = logging.getLogger(__name__)
 class FaultTolerantTrainingEngine(TrainingEngine):
     """Training engine with TorchFT process groups and component adapters."""
 
+    # TorchTitan's step minus TorchFT's, from the last train state loaded. It
+    # keeps a resumed run's step and LR schedule, while TorchFT's step starts
+    # at 0 in every process.
+    _step_offset: int = 0
+
     def __init__(
         self,
         config: TrainingEngine.Config,
@@ -139,6 +144,56 @@ class FaultTolerantTrainingEngine(TrainingEngine):
         if isinstance(self.optim.optimizers, TorchFTOptimizersContainer):
             self.optim.optimizers.configure_fault_tolerance(self.ft_manager)
 
+    @property
+    def step_committed(self) -> bool:
+        """Whether TorchFT committed the last optim_step (the replica group's
+        vote, the same on every rank of the group)."""
+        optimizers = self.optim.optimizers
+        return (
+            not isinstance(optimizers, TorchFTOptimizersContainer)
+            or optimizers.step_committed
+        )
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        super().load_state_dict(state_dict)
+        # use_async_quorum is True for every per-step quorum, async or not.
+        if self.ft_manager.enabled and self.ft_manager.use_async_quorum:
+            # A checkpoint load (the Manager is at step 0 in every process) and
+            # a recovery (the Manager is at the source's step) both bring a
+            # train state. The Manager's step stays as it is, so a relaunched
+            # replica group is behind the live ones and heals from one.
+            self._step_offset = (
+                self.num_completed_steps - self.ft_manager.manager.current_step()
+            )
+
+    def optim_step(self) -> torch.Tensor:
+        """Run the base optim_step, then, with a per-step quorum, set the step,
+        the LR schedule and the learning rate to TorchFT's committed step plus
+        the offset of the train state loaded last.
+
+        The base engine advances them on every attempt, committed or not, and
+        would overwrite the step that a recovery in should_commit loads.
+        TorchFT's committed step is the same on every replica group that
+        commits the step.
+        """
+        grad_norm = super().optim_step()
+        if self.ft_manager.enabled and self.ft_manager.use_async_quorum:
+            assert isinstance(self.optim.optimizers, TorchFTOptimizersContainer)
+            # Also when the vote failed: a recovery in should_commit moved
+            # TorchFT's step and loaded the source's state, which stay.
+            step = self.ft_manager.manager.current_step() + self._step_offset
+            self.num_completed_steps = step
+            lr_schedulers = self.optim.lr_schedulers
+            lr_schedulers.load_state_dict({"last_epoch": step})
+            for scheduler in lr_schedulers.schedulers:
+                for group, lr in zip(
+                    scheduler.optimizer.param_groups,
+                    scheduler.get_last_lr(),
+                    strict=True,
+                ):
+                    group["lr"] = lr
+        return grad_norm
+
     def _initialize_checkpointer(
         self,
         *,
@@ -165,6 +220,23 @@ class FaultTolerantTrainer(Configurable):
     class Config(Trainer.Config):
         checkpointer: TorchFTCheckpointManager.Config | None = None
         fault_tolerance: FaultTolerance = field(default_factory=FaultTolerance)
+
+        def __post_init__(self):
+            Trainer.Config.__post_init__(self)
+            # optim_step reads the commit vote of a per-step quorum from the
+            # TorchFT optimizer container.
+            if (
+                self.fault_tolerance.enable
+                and self.fault_tolerance.semi_sync_method is None
+                and not isinstance(
+                    self.optim.optimizer, TorchFTOptimizersContainer.Config
+                )
+            ):
+                raise ValueError(
+                    "Fault tolerance with a per-step quorum needs "
+                    "optim.optimizer to be a TorchFTOptimizersContainer.Config, "
+                    f"not {type(self.optim.optimizer).__name__}."
+                )
 
     engine: FaultTolerantTrainingEngine
 
@@ -371,8 +443,14 @@ class FaultTolerantTrainer(Configurable):
         # Start a new metrics window on the first step after loading and right
         # after the last log or validation, so it leaves out a checkpoint saved
         # or a validation run at that step. should_log() above initializes
-        # step_last_log on the first step, so keep this check after it.
-        if self.metrics_processor.step_last_log == engine.num_completed_steps:
+        # step_last_log on the first step, so keep this check after it. A retry
+        # of a step that TorchFT did not commit continues the window, so the
+        # failed attempt's time and tokens count, as for a failed attempt later
+        # in the window.
+        if (
+            self.metrics_processor.step_last_log == engine.num_completed_steps
+            and engine.step_committed
+        ):
             self.metrics_processor.reset()
             self._local_num_flops_since_last_log = 0
 
@@ -444,6 +522,36 @@ class FaultTolerantTrainer(Configurable):
         self._local_num_flops_since_last_log += forward_backward_result.num_flops
 
         # log metrics
+        # Without a recovery, the step is current_step if TorchFT committed it
+        # and stays one behind if not. A recovery in should_commit moves it to
+        # the healthy replica's step, forward or backward, whether the vote
+        # then passes or not. The metrics window covers the committed attempts
+        # this replica group ran, not the steps the recovery moved it by.
+        expected_step = current_step if engine.step_committed else current_step - 1
+        if engine.num_completed_steps != expected_step:
+            assert self.metrics_processor.step_last_log is not None
+            self.metrics_processor.step_last_log += (
+                engine.num_completed_steps - expected_step
+            )
+        if not engine.step_committed:
+            # TorchFT did not commit the step: it runs again as the same step,
+            # unlogged.
+            should_log = False
+        elif engine.num_completed_steps != current_step:
+            # A recovery moved the step to the healthy replica's. Decide by
+            # TorchFT's committed step: after should_commit, the replica groups
+            # that committed the step have the same one, including one that
+            # just healed, so they agree on whether to run the reduction over
+            # loss_sync_pg below. (A replica group whose commit failed skips
+            # it: the reduction on the others then times out on TorchFT's
+            # managed process group, for that step only.)
+            should_log = self.metrics_processor.should_log(engine.num_completed_steps)
+            # The optimizer stepped with the learning rate loaded in the
+            # recovery: the schedule's at the step before the committed one.
+            scheduler = engine.optim.lr_schedulers.schedulers[0]
+            lr = scheduler.base_lrs[0] * scheduler.lr_lambdas[0](
+                engine.num_completed_steps - 1
+            )
         if not should_log:
             return
 
@@ -554,12 +662,18 @@ class FaultTolerantTrainer(Configurable):
             ),
         ):
             data_iterator = self.microbatch_generator(self.dataloader)
+            train_timeouts_set = False
             while self.should_continue_training():
                 try:
                     self.train_step(data_iterator)
                 except DataloaderExhaustedError:
                     logger.warning("Ran out of data; last step was canceled.")
                     break
+                # A step TorchFT did not commit runs again as the same step;
+                # checkpoint and validate it once, when it commits.
+                # fault_tolerance.max_retries bounds the retries.
+                if not engine.step_committed:
+                    continue
 
                 engine.save_checkpoint(
                     last_step=(engine.num_completed_steps == config.training.steps),
@@ -578,9 +692,11 @@ class FaultTolerantTrainer(Configurable):
                 # signal the profiler that the next profiling step has started
                 profiler.step()
 
-                # reduce timeout after first train step for faster signal
-                # (assuming lazy init and compilation are finished)
-                if engine.num_completed_steps == 1:
+                # reduce timeout after the first committed step for faster
+                # signal (assuming lazy init and compilation are finished); a
+                # recovery can move the step past 1
+                if not train_timeouts_set:
+                    train_timeouts_set = True
                     dist_utils.set_pg_timeouts(
                         timeout=timedelta(seconds=config.comm.train_timeout_seconds),
                         parallelism_context=engine.parallelism_context,

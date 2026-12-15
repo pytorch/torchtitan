@@ -154,7 +154,34 @@ class TorchFTCheckpointManager(CheckpointManager):
                 return ret
 
             def load_state_dict(state_dict):
+                # TorchFT's recovery; the checkpoint load at startup goes
+                # through load() instead.
                 assert state_dict is not None
+                assert ft_manager is not None
+                # TODO(meta-pytorch/torchft#421): TorchFT's step-0 init_sync
+                # recovers each rank of a replica group from a primary that it
+                # picks per rank, so replica groups started from checkpoints of
+                # different steps would leave the ranks of a group at different
+                # steps, and the group would hang at its first step-dependent
+                # collective. Raise before loading anything. Not checked with
+                # LocalSGD/DiLoCo, whose TorchTitan step also advances on inner
+                # steps, nor for a later recovery (a relaunched group healing
+                # from live ones). Checkpoints of the same step with different
+                # weights are not detected.
+                loaded_step = self.states[TRAIN_STATE].state_dict()["step"]
+                recovered_step = state_dict[TRAIN_STATE]["step"]
+                if (
+                    ft_manager.use_async_quorum
+                    and ft_manager.manager.current_step() == 0
+                    and recovered_step != loaded_step
+                ):
+                    raise RuntimeError(
+                        "TorchFT's step-0 sync recovered the train state of step "
+                        f"{recovered_step} into this rank, which loaded step "
+                        f"{loaded_step}: the replica groups started from "
+                        "different checkpoints. Start every replica group from "
+                        "the same checkpoint."
+                    )
                 for k, v in state_dict.items():
                     self.states[k].load_state_dict(v)
 

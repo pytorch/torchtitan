@@ -68,6 +68,17 @@ def fake_async_save(*args, **kwargs):
     return DummyFuture()
 
 
+class _TrainState:
+    def __init__(self, step):
+        self.step = step
+
+    def state_dict(self):
+        return {"step": self.step}
+
+    def load_state_dict(self, sd: dict):
+        self.step = sd["step"]
+
+
 class DummyFTManager:
     """Mimics TorchFTManager for testing without requiring torchft."""
 
@@ -304,10 +315,12 @@ class TestFTCheckpointManager(unittest.TestCase):
         self.assertNotIn("dataloader", loads[0][1])
         manager.close()
 
-    def _build_replica(self, replica_id, *, with_ema=False):
+    def _build_replica(
+        self, replica_id, *, with_ema=False, train_state=None, use_async_quorum=True
+    ):
         model = nn.Linear(1, 1, bias=False)
         ft_manager = DummyFTManager(replica_id=replica_id)
-        ft_manager.use_async_quorum = True
+        ft_manager.use_async_quorum = use_async_quorum
         ft_manager.manager.should_commit.return_value = True
         optimizers = TorchFTOptimizersContainer(
             TorchFTOptimizersContainer.Config(
@@ -342,7 +355,7 @@ class TestFTCheckpointManager(unittest.TestCase):
             optimizers=optimizers,
             lr_schedulers=schedulers,
             ema=ema,
-            extra_states={},
+            extra_states={"train_state": train_state or _TrainState(step=0)},
             sd_adapter=None,
             ft_manager=ft_manager,
         )
@@ -358,7 +371,51 @@ class TestFTCheckpointManager(unittest.TestCase):
             ema=ema,
             state_dict=state_dict,
             load_state_dict=load_state_dict,
+            manager=ft_manager.manager,
         )
+
+    def test_step_0_recovery_of_another_step_raises(self):
+        """The recovery closure raises when TorchFT's step-0 sync brings a
+        train state of another step than the one this process loaded (the
+        replica groups started from different checkpoints). It loads a
+        recovery at TorchFT's step 0 of the same step, and a recovery at a
+        later TorchFT step (a relaunched group healing from a live one). With
+        LocalSGD/DiLoCo (no per-step quorum, use_async_quorum False on the
+        TorchFTManager), TorchTitan's step also advances on inner steps, so
+        another step at TorchFT's step 0 loads too."""
+        for torchft_step, recovered_step, per_step_quorum, raises in [
+            (0, 15, True, True),
+            (0, 16, True, False),
+            (1, 15, True, False),
+            (0, 15, False, False),
+        ]:
+            with self.subTest(
+                torchft_step=torchft_step,
+                recovered=recovered_step,
+                per_step_quorum=per_step_quorum,
+            ):
+                train_state = _TrainState(step=16)
+                healthy = self._build_replica(replica_id=0)
+                joining = self._build_replica(
+                    replica_id=1,
+                    train_state=train_state,
+                    use_async_quorum=per_step_quorum,
+                )
+                joining.manager.current_step.return_value = torchft_step
+                payload = copy.deepcopy(healthy.state_dict())
+                payload["train_state"] = {"step": recovered_step}
+                weight = joining.model.weight.detach().clone()
+                if raises:
+                    with self.assertRaisesRegex(
+                        RuntimeError, "started from different checkpoints"
+                    ):
+                        joining.load_state_dict(payload)
+                    # Nothing was loaded.
+                    self.assertEqual(train_state.step, 16)
+                    torch.testing.assert_close(joining.model.weight, weight)
+                else:
+                    joining.load_state_dict(payload)
+                    self.assertEqual(train_state.step, recovered_step)
 
     def test_optimizer_cache_metadata_changes_only_after_explicit_refresh(self):
         replica = self._build_replica(replica_id=0)

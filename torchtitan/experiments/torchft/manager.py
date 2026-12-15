@@ -82,6 +82,14 @@ class TorchFTManager(Configurable):
         min_replica_size: int = 1
         """The minimum number of FT replica for each step."""
 
+        max_retries: int = 10
+        """
+        TorchFT's Manager raises on the (max_retries + 1)th failed commit vote
+        in a row, so a replica group that cannot commit exits instead of
+        retrying forever. The default matches
+        TorchFTOptim.MAX_CONSECUTIVE_NON_FINITE_STEPS.
+        """
+
         semi_sync_method: str | None = None
         """
         The algorithm to use for semi-sync training. Currently, only "local_sgd" and "diloco" from
@@ -127,6 +135,7 @@ class TorchFTManager(Configurable):
         self._manager = torchft.Manager(
             pg=pg,
             min_replica_size=config.min_replica_size,
+            max_retries=config.max_retries,
             load_state_dict=None,
             state_dict=None,
             use_async_quorum=config.use_async_quorum and self.use_async_quorum,
