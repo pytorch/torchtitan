@@ -39,6 +39,7 @@ class GenerationEngine(Configurable, abc.ABC):
         model_path: Path to the HF model checkpoint (tokenizer assets and, with a
             ``checkpointer``, initial weights).
         max_num_seqs: Upper bound on concurrently scheduled sequences.
+        max_num_topk_logprobs: Upper bound on a request's ``RequestSampling.num_topk_logprobs``.
         precision: The trainer's parameter and compute dtypes, which the engine's model
             mirrors: it computes in ``param_dtype`` and receives the trainer's weights
             in the dtypes the trainer sends them.
@@ -88,6 +89,11 @@ class GenerationEngine(Configurable, abc.ABC):
         """The pinned CPU buffers a model state dict is prefetched into, and loaded from by
         a model state dict load. Safe to fill from any thread while no load runs. None with
         ``model_state_dict_load_mode="gpu_fetch"``."""
+
+    @property
+    @abc.abstractmethod
+    def model_state_dict_load_groups(self) -> list[list[str]]:
+        """The keys of each ``fetch`` call of a load that fills every key, in load order."""
 
     @abc.abstractmethod
     def add_requests(

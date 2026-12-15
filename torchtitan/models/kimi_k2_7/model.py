@@ -28,7 +28,10 @@ from torchtitan.distributed.spmd_types import (
     spmd_mesh_size,
 )
 from torchtitan.models.common.attention import AttentionMetadataMap
-from torchtitan.models.common.decoder_sharding import decoder_input_sharding
+from torchtitan.models.common.decoder_sharding import (
+    decoder_input_sharding,
+    loss_kwarg_sharding,
+)
 from torchtitan.models.common.linear import maybe_gather_tp_input
 from torchtitan.models.common.multimodal import (
     add_zero_vision_dependency,
@@ -43,6 +46,12 @@ from torchtitan.models.deepseek_v3.model import DeepSeekV3Model
 
 from .state_dict_adapter import KimiK25StateDictAdapter
 from .vision_encoder import KimiK25VisionEncoder
+
+
+def _local_compile_config() -> LocalCompileConfig:
+    # TODO: Check Moonlight and Kimi K2.5 numerics before enabling the other
+    # DeepSeek-V3 compile regions.
+    return LocalCompileConfig(regions=["score_scale"])
 
 
 class KimiK2Model(DeepSeekV3Model):
@@ -63,11 +72,7 @@ class KimiK2Model(DeepSeekV3Model):
 
     @dataclass(kw_only=True, slots=True)
     class Config(DeepSeekV3Model.Config):
-        # TODO: KimiK25Model.Config lists MultimodalModel.Config first, so the base
-        # defaults it inherits replace DeepSeekV3Model.Config's local_compile
-        # regions and Kimi K2.5 compiles none. Matched here so Moonlight keeps its
-        # numerics; fix both together.
-        local_compile: LocalCompileConfig = field(default_factory=LocalCompileConfig)
+        local_compile: LocalCompileConfig = field(default_factory=_local_compile_config)
 
 
 class KimiK25Model(MultimodalModel, KimiK2Model):
@@ -90,6 +95,8 @@ class KimiK25Model(MultimodalModel, KimiK2Model):
     @dataclass(kw_only=True, slots=True)
     class Config(MultimodalModel.Config, KimiK2Model.Config):
         vision_encoder: KimiK25VisionEncoder.Config
+        # MultimodalModel.Config otherwise overrides the KimiK2Model default.
+        local_compile: LocalCompileConfig = field(default_factory=_local_compile_config)
 
     def __init__(self, config: Config):
         tp = spmd_mesh_size("tp")
@@ -152,7 +159,9 @@ class KimiK25Model(MultimodalModel, KimiK2Model):
             **decoder_input_sharding(),
             **multimodal_input_sharding(),
         }
-        input_shardings.update(dict.fromkeys(loss_kwargs, input_shardings["labels"]))
+        input_shardings.update(
+            loss_kwarg_sharding(loss_kwargs, input_shardings["labels"])
+        )
         input_dict.update(loss_kwargs)
         if parallelism_context.cp_enabled:
             input_dict = self._cp_shard(

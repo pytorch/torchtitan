@@ -18,8 +18,9 @@ from torchtitan.config.transform import LoRATransform
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
-from torchtitan.rl.trainer.batcher import TrainingMicrobatch
 from torchtitan.rl.trainer.trainer import MirroredState, Trainer
+from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
+from torchtitan.rl.transport.model_state_dict import ModelStateDictTransport
 from torchtitan.rl.transport.rdma_microbatch import (
     RDMAMicrobatch,
     RDMAMicrobatchPrefetcher,
@@ -165,9 +166,10 @@ def test_push_model_state_dict_stages_on_push_stream() -> None:
         stream.synchronize.side_effect = lambda: sync_thread_ids.append(
             threading.get_ident()
         )
-        trainer._model_state_dict_transport = SimpleNamespace(stage=stage)
-
-        await trainer.push_model_state_dict()
+        transport = object.__new__(ModelStateDictTransport)
+        trainer._model_state_dict_transport = transport
+        with patch.object(transport, "_stage", side_effect=stage):
+            await trainer.push_model_state_dict()
         assert len(staged) == 1
         assert staged[0]["weight"].data_ptr() == weight_part.weight.data_ptr()
         stream.__exit__.assert_called_once()
@@ -223,8 +225,10 @@ def test_forward_backward_uses_global_token_count() -> None:
                 preprocess_microbatch_groups_lazily=False,
             ),
             parallelism=SimpleNamespace(
-                fsdp_defer_gradient_reduction=False,
-                fsdp_reshard_after_forward="default",
+                storage_sharding=SimpleNamespace(
+                    defer_gradient_reduction=False,
+                    reshard_after_forward="default",
+                ),
             ),
         ),
         parallelism_context=SimpleNamespace(
@@ -265,9 +269,12 @@ def test_close_stops_training_engine() -> None:
         )
         trainer.engine = engine
         trainer._resume_state = MirroredState()
+        transport = SimpleNamespace(close=AsyncMock())
+        trainer._model_state_dict_transport = transport
 
         await Trainer.close(trainer)
 
+        transport.close.assert_awaited_once_with()
         engine.close.assert_called_once_with()
 
     asyncio.run(run())
@@ -571,7 +578,7 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             patch("torchtitan.rl.trainer.trainer.time.perf_counter", return_value=2.0),
             patch(
                 "torchtitan.rl.trainer.trainer.collect_aux_loss_metrics",
-                return_value={"aux_loss/mean": 0.5},
+                return_value={"aux_loss/mean": torch.tensor(0.5)},
             ),
             patch(
                 "torchtitan.rl.trainer.trainer.compute_training_performance_metrics",

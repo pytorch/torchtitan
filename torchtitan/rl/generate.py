@@ -34,7 +34,7 @@ from torch.distributed.elastic.multiprocessing.errors import record
 from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.config import apply_overrides, ConfigLoader
 from torchtitan.distributed.batch_invariant import set_batch_invariance
-from torchtitan.rl.generator.types import EngineRequest, SamplingConfig
+from torchtitan.rl.generator.types import EngineRequest, RequestSampling
 from torchtitan.rl.rollout.types import Prompt
 from torchtitan.tools import filesystem
 
@@ -86,6 +86,7 @@ def generate() -> None:
         parallelism=gen_config.parallelism,
         model_path=model_path,
         max_num_seqs=args.max_num_seqs,
+        max_num_topk_logprobs=0,
         precision=config.precision,
         gpu_memory_limit=gen_config.gpu_memory_limit,
         max_num_batched_tokens=gen_config.max_num_batched_tokens,
@@ -118,7 +119,7 @@ def generate() -> None:
         request = EngineRequest(
             request_id="0",
             prompt=Prompt(token_ids=prompt_token_ids),
-            sampling=SamplingConfig(
+            sampling=RequestSampling(
                 temperature=(
                     sampling.temperature
                     if args.temperature is None
@@ -127,9 +128,10 @@ def generate() -> None:
                 max_tokens=(
                     sampling.max_tokens if args.max_tokens is None else args.max_tokens
                 ),
-                seed=gen_config.debug.seed,
                 # Stop only on the renderer's ids, as the RL generator does.
                 stop_token_ids=stop_token_ids,
+                num_topk_logprobs=0,
+                seed=gen_config.debug.seed,
             ),
             group_id=0,
             routing_session_id="0",

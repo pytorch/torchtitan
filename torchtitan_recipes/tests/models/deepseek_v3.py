@@ -31,7 +31,7 @@ from torchtitan.models.common.config_utils import (
     DEFAULT_DEBUG_MODEL_SEQ_LEN,
 )
 from torchtitan.models.common.moe.token_dispatcher import HybridEPTokenDispatcher
-from torchtitan.models.common.mtp import MTPCrossEntropyLoss
+from torchtitan.models.common.mtp import MTPLossWrapper
 
 from torchtitan.models.deepseek_v3 import build_model_config
 from torchtitan.observability.metrics import MetricsProcessor
@@ -119,8 +119,10 @@ def deepseek_v3_debugmodel_mtp(
     )
     config.dataloader.num_mtp_layers = num_mtp_layers
     config.loss = ChunkedLossWrapper.Config(
-        loss_fn=MTPCrossEntropyLoss.Config(
-            global_vocab_size=decoder_vocab_size(config.model),
+        loss_fn=MTPLossWrapper.Config(
+            loss_fn=CrossEntropyLoss.Config(
+                global_vocab_size=decoder_vocab_size(config.model),
+            ),
         ),
     )
     return config

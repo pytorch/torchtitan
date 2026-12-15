@@ -33,7 +33,6 @@ class RolloutWorkerActor(Actor):
         self,
         *,
         worker_config: BaseRolloutWorker.Config,
-        worker_kwargs: dict[str, Any],
         num_threads: int,
         structured_logger_init_fn: functools.partial[None] | None,
     ) -> None:
@@ -44,7 +43,11 @@ class RolloutWorkerActor(Actor):
         asyncio.get_running_loop().set_default_executor(
             ThreadPoolExecutor(max_workers=num_threads)
         )
-        self._worker = worker_config.build(**worker_kwargs)
+
+        # Built in `setup_async`: on Monarch, an error in an actor's `__init__` kills the actor and
+        # can interrupt the controller. Raised in an endpoint, it reaches the caller with its message.
+        self._worker_config = worker_config
+        self._worker: BaseRolloutWorker | None = None
 
     @concurrent_endpoint
     async def setup_async(
@@ -55,6 +58,7 @@ class RolloutWorkerActor(Actor):
         hf_assets_path: str,
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
+        self._worker = self._worker_config.build()
         await self._worker.setup_async(
             tokenizer_config=tokenizer_config,
             renderer_config=renderer_config,
@@ -81,6 +85,12 @@ class RolloutWorkerActor(Actor):
             group_size=group_size,
             sampling=sampling,
         )
+
+    @concurrent_endpoint
+    async def close(self) -> None:
+        # `Rollouter.close` closes every worker, also one that `setup_async` never built.
+        if self._worker is not None:
+            await self._worker.close()
 
     @concurrent_endpoint
     async def sync_log_step(self, step: int) -> None:

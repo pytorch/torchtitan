@@ -67,7 +67,7 @@ Rejected with `ValueError` when the fraction is above 0:
 
 - `fused=False` (config time). Other Adam implementations pass over the moments several times.
 - An accelerator other than CUDA, including ROCm (config time).
-- Offloaded parameters not on CUDA (optimizer construction). This includes `parallelism.fsdp_enable_cpu_offloading` and `create_seed_checkpoint` runs, which need `moment_cpu_offload_fraction=0`. A seed checkpoint is model-only, so the training run can still offload.
+- Offloaded parameters not on CUDA (optimizer construction). This includes `parallelism.storage_sharding.enable_cpu_offloading` and `create_seed_checkpoint` runs, which need `moment_cpu_offload_fraction=0`. A seed checkpoint is model-only, so the training run can still offload.
 - Non-contiguous local shards of offloaded parameters (optimizer construction).
 - Pinned memory rounded up by more than 1 GiB (optimizer construction). See [Allocator setting](#allocator-setting).
 - TorchFT (config time). Replica recovery would replace the pinned moments with device tensors.

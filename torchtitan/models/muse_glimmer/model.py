@@ -34,7 +34,10 @@ from torchtitan.models.common.attention import (
     VarlenAttentionMetadata,
 )
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
-from torchtitan.models.common.decoder_sharding import decoder_input_sharding
+from torchtitan.models.common.decoder_sharding import (
+    decoder_input_sharding,
+    loss_kwarg_sharding,
+)
 from torchtitan.models.common.embedding import VocabParallelEmbedding
 from torchtitan.models.common.feed_forward import DenseFeedForward
 from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
@@ -224,7 +227,9 @@ class SoftCappedLinear(Linear):
     # dz * temp * (1 - tanh^2) * (1/temp) * mult (4 fp32 roundings). A custom
     # autograd.Function bwd (recompute tanh from the saved bf16 logits) can cancel
     # temp * (1/temp) into dz * mult * (1 - tanh^2) (2 roundings).
-    @local_compile("muse_glimmer_logit_postprocess", batch_invariant=True)
+    @local_compile(
+        "muse_glimmer_logit_postprocess", is_batch_invariant=True, is_bitwise=False
+    )
     def postprocess_logits(self, logits: torch.Tensor) -> torch.Tensor:
         logits = logits.float()
         if self.output_soft_cap_temp is not None:
@@ -477,7 +482,7 @@ class MuseGlimmerMultimodalModel(MuseGlimmerModel, MultimodalModel):
                     "'image_id' entry was not provided."
                 )
             if self.tok_embeddings is not None:
-                input_dict["vision_bank_indices_T"] = build_vision_bank_indices(
+                input_dict["image_vision_bank_indices_T"] = build_vision_bank_indices(
                     input_dict["input"],
                     placeholder_id=special_tokens["image_id"],
                 )
@@ -496,10 +501,12 @@ class MuseGlimmerMultimodalModel(MuseGlimmerModel, MultimodalModel):
             **decoder_input_sharding(),
             **multimodal_input_sharding(),
         }
-        input_shardings["vision_bank_indices_T"] = vision_bank_indices_placement(
+        input_shardings["image_vision_bank_indices_T"] = vision_bank_indices_placement(
             enable_sp=parallelism.enable_sequence_parallel
         )
-        input_shardings.update(dict.fromkeys(loss_kwargs, input_shardings["labels"]))
+        input_shardings.update(
+            loss_kwarg_sharding(loss_kwargs, input_shardings["labels"])
+        )
         input_dict.update(loss_kwargs)
         if parallelism_context.cp_enabled:
             input_dict = self._cp_shard(
@@ -511,10 +518,10 @@ class MuseGlimmerMultimodalModel(MuseGlimmerModel, MultimodalModel):
         if (
             parallelism.enable_sequence_parallel
             and parallelism_context.tp_enabled
-            and "vision_bank_indices_T" in input_dict
+            and "image_vision_bank_indices_T" in input_dict
         ):
-            input_dict["vision_bank_indices_T"] = spmd.shard(
-                input_dict["vision_bank_indices_T"],
+            input_dict["image_vision_bank_indices_T"] = spmd.shard(
+                input_dict["image_vision_bank_indices_T"],
                 parallelism_context.get_dense_tp_mesh().get_group(),
                 src=spmd.I,
                 dst=spmd.S(0),
@@ -569,7 +576,7 @@ class MuseGlimmerMultimodalModel(MuseGlimmerModel, MultimodalModel):
         *,
         pixel_values: torch.Tensor | None,
         grid_thw: torch.Tensor | None,
-        vision_bank_indices_T: torch.Tensor | None,
+        image_vision_bank_indices_T: torch.Tensor | None,
     ) -> torch.Tensor:
         """Build and inject image embeddings on the embedding pipeline stage."""
         image_is_dummy = pixel_values is None
@@ -585,12 +592,12 @@ class MuseGlimmerMultimodalModel(MuseGlimmerModel, MultimodalModel):
             return add_zero_vision_dependency(h_TD, vision_bank_VD)
 
         assert grid_thw is not None
-        if vision_bank_indices_T is None:
-            raise ValueError("vision_bank_indices_T is required for image inputs")
+        if image_vision_bank_indices_T is None:
+            raise ValueError("image_vision_bank_indices_T is required for image inputs")
         return gather_vision_embeds(
             h_TD,
             vision_bank_VD=vision_bank_VD,
-            vision_bank_indices_T=vision_bank_indices_T,
+            vision_bank_indices_T=image_vision_bank_indices_T,
         )
 
     def forward(
@@ -605,7 +612,7 @@ class MuseGlimmerMultimodalModel(MuseGlimmerModel, MultimodalModel):
         grid_thw: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
         grid_thw_videos: torch.Tensor | None = None,
-        vision_bank_indices_T: torch.Tensor | None = None,
+        image_vision_bank_indices_T: torch.Tensor | None = None,
     ):
         # Video inputs are rejected by preprocess_inputs.
         del pixel_values_videos, grid_thw_videos
@@ -621,7 +628,7 @@ class MuseGlimmerMultimodalModel(MuseGlimmerModel, MultimodalModel):
                     h_TD,
                     pixel_values=pixel_values,
                     grid_thw=grid_thw,
-                    vision_bank_indices_T=vision_bank_indices_T,
+                    image_vision_bank_indices_T=image_vision_bank_indices_T,
                 )
         else:
             h_TD = tokens

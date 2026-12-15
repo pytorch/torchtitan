@@ -28,7 +28,7 @@ from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.observability.metrics import compute_training_performance_metrics
 from torchtitan.rl.controller.metrics import combine_microbatch_metrics
-from torchtitan.rl.trainer.batcher import TrainingMicrobatch
+from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
 from torchtitan.rl.transport.model_state_dict import (
     ModelStateDictTransport,
     TensorShard,
@@ -82,7 +82,7 @@ class Trainer(Configurable):
         config: Trainer.Config with all model/optimizer/parallelism settings.
         precision: Parameter, compute, and gradient-reduction dtypes, from
             ``Controller.Config.precision``.
-        max_num_documents: Fixed varlen metadata capacity configured by the batcher.
+        max_num_documents: Fixed varlen metadata capacity configured by the training batch builder.
         hf_assets_path: Path to HF assets folder for checkpoint loading.
             Shared with the generator (both load from the same HF checkpoint).
     """
@@ -217,7 +217,11 @@ class Trainer(Configurable):
         the final teardown. Destroying it from this endpoint can race with mesh
         shutdown and hang at process exit.
         """
-        self.engine.close()
+        try:
+            if self._model_state_dict_transport is not None:
+                await self._model_state_dict_transport.close()
+        finally:
+            self.engine.close()
         logger.debug("Trainer close requested; ProcMesh.stop owns PG teardown.")
 
     async def sync_log_step(self, step: int, relative_step: int | None = None) -> None:
@@ -270,7 +274,7 @@ class Trainer(Configurable):
         """Run one optimizer step's forward/backward microbatches.
 
         Args:
-            microbatch_groups: This rank's column of the batcher's
+            microbatch_groups: This rank's column of the training batch builder's
                 `[num_groups][num_microbatches_per_group][dp_degree]` grid. Under PP, each group runs
                 as one pipeline step. `RDMAMicrobatch`es unless `rdma_min_tensor_bytes` is None. With
                 `preprocess_microbatch_groups_lazily`, they are read a few ahead of training.
@@ -298,7 +302,7 @@ class Trainer(Configurable):
         microbatches = [
             microbatch for group in microbatch_groups for microbatch in group
         ]
-        # The batcher pads every microbatch to the same token count.
+        # The training batch builder pads every microbatch to the same token count.
         self._step_num_tokens_per_dp_rank = (
             len(microbatches)
             * self.config.training.num_tokens_per_microbatch_per_dp_rank
@@ -392,10 +396,10 @@ class Trainer(Configurable):
         # trainer metrics interface while preserving controller-side aggregation.
         mean_num_flops = self._num_flops
         if engine.parallelism_context.dp_enabled:
-            mean_num_flops = dist_utils.dist_mean(
+            mean_num_flops = dist_utils.dist_mean_tensor(
                 torch.tensor(mean_num_flops, dtype=torch.float64, device=engine.device),
                 engine.parallelism_context.get_mesh("dp"),
-            )
+            ).item()
 
         performance = compute_training_performance_metrics(
             num_tokens=self._step_num_tokens_per_dp_rank,
@@ -434,7 +438,12 @@ class Trainer(Configurable):
                     device_mem_stats.num_alloc_retries
                 ),
                 "trainer/memory/num_ooms": float(device_mem_stats.num_ooms),
-                **collect_aux_loss_metrics(engine.parallelism_context),
+                **{
+                    key: value.item()
+                    for key, value in collect_aux_loss_metrics(
+                        engine.parallelism_context
+                    ).items()
+                },
                 **(
                     {"trainer/mfu_percent": performance["mfu_percent"]}
                     if "mfu_percent" in performance
@@ -468,18 +477,18 @@ class Trainer(Configurable):
 
         With a ``ModelStateDictTransport``, the push instead stages the tensors in
         its pinned staging buffer, which generators read directly; the same
-        ordering applies, and the next push overwrites the staging buffer.
-        Staging enqueues its copies on the push stream from this thread; only
-        the wait for them is off the event loop.
+        ordering applies, and the next push overwrites the staging buffer. With
+        ``ModelStateDictDeltaTransport``, later pushes also stage the words that
+        changed since the preceding push, which generators read instead and apply
+        when they load. The transport stages on the push stream and waits off the
+        event loop.
         """
         transport = self._model_state_dict_transport
         if transport is not None:
-            stream = self._push_model_state_dict_stream
-            with stream if stream is not None else nullcontext():
-                transport.stage(self._trainable_model_state_dict())
-            # Generators read the staging buffer outside stream order.
-            if stream is not None:
-                await asyncio.to_thread(stream.synchronize)
+            await transport.prepare_transfer(
+                self._trainable_model_state_dict(),
+                stream=self._push_model_state_dict_stream,
+            )
             return
         model_state_dict = self._trainable_model_state_dict()
         await asyncio.to_thread(
