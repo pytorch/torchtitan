@@ -431,11 +431,8 @@ class ModelStateDictTransport(Configurable):
         self._staging = staging
         return TrainerSource(pieces, memory.to_remote_buffer(), self._transport.bind())
 
-    def stage(self, model_state_dict: dict[str, torch.Tensor]) -> None:
-        """Copy this rank's shards into the staging buffer on the current stream.
-
-        Synchronize the stream before generators read the buffer.
-        """
+    def _stage(self, model_state_dict: dict[str, torch.Tensor]) -> None:
+        """Cast this trainer rank's shards and copy them into the staging buffer."""
         with torch.no_grad():
             for key, (dtype, copies) in self._staging_plan.items():
                 # Cast on the device: a casting device-to-host copy_ goes through
@@ -452,7 +449,7 @@ class ModelStateDictTransport(Configurable):
     ) -> None:
         """Stage the shards, and return once the copies finish."""
         with stream if stream is not None else nullcontext():
-            self.stage(model_state_dict)
+            self._stage(model_state_dict)
         if stream is not None:
             await asyncio.to_thread(stream.synchronize)
 
@@ -460,7 +457,7 @@ class ModelStateDictTransport(Configurable):
         self,
         prefetched_model_state_dict: dict[str, torch.Tensor],
         *,
-        load_groups: list[list[str]] | None = None,
+        load_groups: list[list[str]],
         sources: list[TrainerSource],
         rank: int,
         generator_index: int,
