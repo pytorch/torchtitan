@@ -13,14 +13,14 @@ from unittest.mock import patch
 
 import torch
 
+from torchtitan.models.common.attention.sparse_indexer import (
+    InnerIndexer,
+    packed_gather_indices,
+)
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.deepseek_v4.attention import (
     CompressedSparseAttention,
     DeepSeekV4CompressedSparseAttentionMetadata,
-)
-from torchtitan.models.deepseek_v4.compressor import (
-    compressed_gather_indices,
-    InnerIndexer,
 )
 from torchtitan_recipes.tests.models import deepseek_v4 as config_registry
 
@@ -170,7 +170,7 @@ class TestDSVPackedDocuments(unittest.TestCase):
                         )
                     torch.testing.assert_close(packed, torch.cat(docs))
 
-    def test_compressed_gather_indices_preserves_int32(self):
+    def test_packed_gather_indices_preserves_int32(self):
         # Docs of 8 (2 comp), 3 (0 comp), 12 (3 comp), and 3 trailing (0 comp).
         positions = torch.cat(
             [torch.arange(8), torch.arange(3), torch.arange(12), torch.arange(3)]
@@ -187,7 +187,7 @@ class TestDSVPackedDocuments(unittest.TestCase):
         )
         topk_before = topk.clone()
 
-        got = compressed_gather_indices(topk, metadata, ratio=4)
+        got = packed_gather_indices(topk, metadata)
 
         expected = torch.tensor(
             [[0, 0, 1]] * 8 + [[0, 0, 0]] * 3 + [[2, 4, 0]] * 12 + [[0, 0, 0]] * 3,
