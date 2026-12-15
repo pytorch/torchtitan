@@ -5,3 +5,5 @@ pre-commit
 pyrefly==0.45.1
 transformers
 numpy
+# ZstdDeltaCompression tests (opt-in delta record compression).
+zstandard==0.25.0
