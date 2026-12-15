@@ -143,7 +143,8 @@ class YaRNScalingConfig(_YaRNFrequencyScaling):
 class DeepSeekYaRNScalingConfig(_YaRNFrequencyScaling):
     """DeepSeek YaRN scaling (``deepseek_yarn``): folds magnitude into ``softmax_scale``.
 
-    Score scaling by head dimension:
+    Requires an attention that reads ``RoPE.Config.softmax_scale_factor()``; with
+    one, scores scale by head dimension:
         rotated dims:    ``_yarn_get_mscale(factor, mscale)**2``
         unrotated dims:  ``_yarn_get_mscale(factor, mscale_all_dim)**2``
     """
