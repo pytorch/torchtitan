@@ -41,6 +41,7 @@ from torchtitan.rl.trainer.training_sample_builder import (
     TrainingSampleBuilder,
     TrainingSampleGroup,
 )
+from torchtitan.rl.transport import rdma_object
 from torchtitan.rl.transport.rdma_microbatch import RDMAMicrobatch
 from torchtitan.tools.utils import round_up
 
@@ -390,7 +391,7 @@ class TrainingBatchBuilder(Configurable):
         self._num_consecutive_zero_output_groups = 0
         self._rdma_min_tensor_bytes = config.rdma_min_tensor_bytes
         if self._rdma_min_tensor_bytes is not None:
-            RDMAMicrobatch.start_owner()
+            rdma_object.start_owner()
         # Batches that trainer ranks may still read, oldest first; their pool ranges are reused only after drop().
         self._batches_being_read: deque[list[list[list[RDMAMicrobatch]]]] = deque()
         self._num_batches_registered = 0
