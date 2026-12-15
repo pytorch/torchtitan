@@ -154,24 +154,17 @@ class TorchFTCheckpointManager(CheckpointManager):
                 return ret
 
             def load_state_dict(state_dict):
-                # TorchFT's recovery; the checkpoint load at startup goes
-                # through load() instead.
+                # TorchFT's recovery; the startup checkpoint load uses load().
                 assert state_dict is not None
                 assert ft_manager is not None
-                # TODO(meta-pytorch/torchft#421): TorchFT's step-0 init_sync
-                # recovers each rank of a replica group from a primary that it
-                # picks per rank, so replica groups started from checkpoints of
+                # TODO(meta-pytorch/torchft#421): the step-0 init_sync picks a
+                # source per rank, so groups started from checkpoints of
                 # different steps would leave the ranks of a group at different
-                # steps, and the group would hang at its first step-dependent
-                # collective. Raise before loading anything. Not checked with
-                # LocalSGD/DiLoCo, whose TorchTitan step also advances on inner
-                # steps, nor for a later recovery (a relaunched group healing
-                # from live ones). Checkpoints of the same step with different
-                # weights are not detected. current_step() is the quorum's max
-                # step here: TorchFT sets it on its quorum thread and calls this
-                # function after waiting for that thread.
-                # TODO: TorchFT does not document this order; link the TorchFT
-                # issue that asks for it once it is filed.
+                # steps and hang. Per-step quorum only: with LocalSGD/DiLoCo the
+                # step also advances on inner steps.
+                # TODO: this relies on TorchFT setting current_step() to the
+                # quorum's max step before it calls this function, an order
+                # TorchFT does not document.
                 loaded_step = self.states[TRAIN_STATE].state_dict()["step"]
                 recovered_step = state_dict[TRAIN_STATE]["step"]
                 if (

@@ -434,9 +434,7 @@ class FaultTolerantTrainer(Configurable):
         # after the last log or validation, so it leaves out a checkpoint saved
         # or a validation run at that step. should_log() above initializes
         # step_last_log on the first step, so keep this check after it. A retry
-        # of a step that TorchFT did not commit continues the window, so the
-        # failed attempt's time and tokens count, as for a failed attempt later
-        # in the window.
+        # of a voted-out step continues the window.
         if (
             self.metrics_processor.step_last_log == engine.num_completed_steps
             and engine.step_committed
@@ -512,34 +510,26 @@ class FaultTolerantTrainer(Configurable):
         self._local_num_flops_since_last_log += forward_backward_result.num_flops
 
         # log metrics
-        # Without a recovery, the step is current_step if TorchFT committed it
-        # and stays one behind if not. A recovery in should_commit moves it to
-        # the healthy replica's step, forward or backward, whether the vote
-        # then passes or not. The metrics window covers the committed attempts
-        # this replica group ran, not the steps the recovery moved it by.
+        # A recovery moves the step forward or backward; shift the window by
+        # that so it covers only the committed attempts this group ran.
         expected_step = current_step if engine.step_committed else current_step - 1
         if engine.num_completed_steps != expected_step:
             assert self.metrics_processor.step_last_log is not None
+            # Adjusted here because experiments don't change the core MetricsProcessor.
             self.metrics_processor.step_last_log += (
                 engine.num_completed_steps - expected_step
             )
         if not engine.step_committed:
-            # TorchFT did not commit the step: it runs again as the same step,
-            # unlogged.
+            # A voted-out step runs again as the same step, unlogged.
             should_log = False
         elif engine.num_completed_steps != current_step:
-            # A recovery moved the step to the healthy replica's. Decide by
-            # TorchFT's committed step: after should_commit, the replica groups
-            # that committed the step have the same one, including one that
-            # just healed, so they agree on whether to run the reduction over
-            # loss_sync_pg below. (A replica group whose commit failed skips
-            # it: the reduction on the others then times out on TorchFT's
-            # managed process group, for that step only.)
+            # After a recovery, decide on the committed step, which all groups
+            # that committed share, so they agree on the loss_sync_pg reduction.
             should_log = self.metrics_processor.should_log(engine.num_completed_steps)
         if not should_log:
             return
-        # The learning rate the optimizer stepped with, also after a recovery:
-        # the schedule's at the step before the committed one.
+        # The LR the optimizer stepped with. Not get_last_lr(): by now it is the
+        # next step's, and a recovery during the step replaced the one read before.
         scheduler = engine.optim.lr_schedulers.schedulers[0]
         lr = scheduler.base_lrs[0] * scheduler.lr_lambdas[0](
             engine.num_completed_steps - 1
