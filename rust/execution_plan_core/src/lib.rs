@@ -24,6 +24,9 @@
 //! - [`eval`]: Shared-link discrete-event flow simulator, structured bottleneck extractor,
 //!   Tier-1 deterministic evaluator, and Tier-2 empirical joint-bootstrap CRN evaluator.
 //! - [`codegen`]: Native executable code generation backends (`CppAotCodegenBackend`).
+//! - [`engine`]: Multi-fidelity Batch-Lazy optimization funnel and online residual calibrator.
+//! - [`seeds`], [`moves`], [`solvers`]: Open-closed strategy plugin ecosystem (26 seeds,
+//!   12 bottleneck-guided moves, and 9 exact/DP subproblem solvers).
 //!
 //! # Example
 //! ```rust
@@ -35,10 +38,14 @@
 //! ```
 
 pub mod codegen;
+pub mod engine;
 pub mod eval;
 pub mod ir;
+pub mod moves;
 #[cfg(feature = "python")]
 mod pybindings;
+pub mod seeds;
+pub mod solvers;
 pub mod traits;
 pub mod verify;
 
@@ -579,5 +586,151 @@ mod tests {
             Err(PlanError::CodegenUnrealizable(_))
         ));
         plan.seed_name.clear();
+    }
+
+    #[test]
+    fn test_phase4_default_registry_batch_lazy_optimizer_and_online_calibrator() {
+        use crate::engine::calibrate::{calibrate_oracle_from_samples, CalibrationSample};
+        use crate::engine::{
+            build_default_registry, collect_seed_missing_probes, optimize_plan_batch_lazy,
+            SearchOptions,
+        };
+
+        let reg = build_default_registry();
+        assert_eq!(reg.seeds.len(), 26);
+        assert_eq!(reg.moves.len(), 12);
+        assert_eq!(reg.solvers.len(), 9);
+
+        // Build an 8-layer heterogeneous graph (with 1 MoE layer) on 8xH200 NVSwitch topology.
+        let mut g = sample_two_layer_graph(8);
+        g.archetypes.push(ArchetypeSpec {
+            id: 1,
+            name: "MoEBlock".to_string(),
+            is_moe: true,
+            num_experts: 8,
+            top_k: 2,
+            remat_modes: vec!["none".to_string(), "full".to_string()],
+            precision: PrecisionSpec::bf16(),
+        });
+        g.units.clear();
+        g.values.clear();
+        g.states.clear();
+        for l in 0..8u32 {
+            let is_moe = l % 2 == 1;
+            let in_vids = if l == 0 { vec![] } else { vec![l - 1] };
+            g.units.push(ExecUnit {
+                id: l,
+                archetype_id: if is_moe { 1 } else { 0 },
+                fqn: format!("layers.{l}"),
+                kind: ExecUnitKind::Forward,
+                layer_id: l,
+                loop_iter: 0,
+                state_id: Some(l),
+                paired_forward: None,
+                inputs: in_vids,
+                outputs: vec![l],
+                allow_cpu: false,
+                can_split_bw: true,
+                precision: PrecisionSpec::bf16(),
+                non_exportable: false,
+            });
+            g.values.push(ValueSpec {
+                id: l,
+                name: format!("h{l}"),
+                kind: ValueKind::Transient,
+                producer: Some(l),
+                consumers: if l + 1 < 8 { vec![l + 1] } else { vec![] },
+                shape: vec![2, 1024, 1024],
+                dtype_bytes: 2,
+                nbytes: 4_194_304,
+                is_dynamic_shape: false,
+                precision: PrecisionSpec::bf16(),
+            });
+            g.states.push(StateSpec {
+                id: l,
+                name: format!("layers.{l}"),
+                param_bytes: 100_000_000,
+                grad_bytes: 100_000_000,
+                opt_bytes: 400_000_000,
+                optimizer_kind: "AdamW".to_string(),
+                can_shard: true,
+                can_offload_cpu: true,
+                tied_unit_ids: vec![l],
+            });
+        }
+        assert!(g.validate().is_ok());
+
+        let topo = ClusterTopology::single_node_nvswitch(8, 141 * (1u64 << 30));
+        let mut oracle = OracleTable::new();
+        let missing = collect_seed_missing_probes(&g, &topo, &oracle, &reg, 0.05).unwrap();
+        assert!(!missing.is_empty());
+
+        let opts = SearchOptions {
+            num_iterations: 3,
+            beam_width: 6,
+            tier2_pool_size: 10,
+            tier2_mc_trials: 16,
+            top_k: 4,
+            cvar_weight: 0.15,
+            subproblem_budget_ms: 15,
+            compile_budget_ms: 5_000,
+            random_seed: 7,
+            fragmentation_margin: 0.05,
+        };
+        let res = optimize_plan_batch_lazy(&g, &topo, &oracle, &reg, &opts).unwrap();
+        assert!(!res.top_plans.is_empty());
+        assert!(res.feasible_candidates_found >= 4);
+        assert!(res.total_candidates_evaluated >= 15);
+        // Verify top_plans are sorted ascending by stochastic CVaR objective.
+        for pair in res.top_plans.windows(2) {
+            assert!(pair[0].metrics.objective_us <= pair[1].metrics.objective_us + 1e-6);
+        }
+
+        // Verify online residual calibrator reduces MAPE and populates JointStepSnapshots.
+        let samples = vec![
+            CalibrationSample {
+                predicted_us: 1000.0,
+                actual_us: 1120.0,
+                moe_layer_skew_ratios: BTreeMap::new(),
+            },
+            CalibrationSample {
+                predicted_us: 2000.0,
+                actual_us: 2220.0,
+                moe_layer_skew_ratios: BTreeMap::new(),
+            },
+            CalibrationSample {
+                predicted_us: 1500.0,
+                actual_us: 1680.0,
+                moe_layer_skew_ratios: BTreeMap::new(),
+            },
+        ];
+        let summary = calibrate_oracle_from_samples(&mut oracle, &samples);
+        assert_eq!(summary.num_samples, 3);
+        assert!(summary.calibrated_mape < summary.raw_mape);
+        assert_eq!(oracle.joint_snapshots.len(), 3);
+    }
+
+    #[test]
+    fn test_phase4_multinode_64gpu_fat_tree_optimization() {
+        use crate::engine::{build_default_registry, optimize_plan_batch_lazy, SearchOptions};
+
+        let g = sample_two_layer_graph(16);
+        let topo = ClusterTopology::rail_optimized_fat_tree(8, 8, 141 * (1u64 << 30), 2.0);
+        let reg = build_default_registry();
+        let opts = SearchOptions {
+            num_iterations: 2,
+            beam_width: 4,
+            tier2_pool_size: 6,
+            tier2_mc_trials: 8,
+            top_k: 3,
+            cvar_weight: 0.15,
+            subproblem_budget_ms: 15,
+            compile_budget_ms: 4_000,
+            random_seed: 11,
+            fragmentation_margin: 0.05,
+        };
+        let res = optimize_plan_batch_lazy(&g, &topo, &OracleTable::new(), &reg, &opts).unwrap();
+        assert!(!res.top_plans.is_empty());
+        assert!(res.top_plans[0].metrics.feasible);
     }
 }

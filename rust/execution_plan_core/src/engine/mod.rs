@@ -1,0 +1,411 @@
+// Copyright (c) Meta Platforms, Inc. and affiliates.
+// All rights reserved.
+//
+// This source code is licensed under the BSD-style license found in the
+// LICENSE file in the root directory of this source tree.
+
+//! Multi-fidelity Batch-Lazy optimization engine (`optimize_plan_batch_lazy`).
+//!
+//! # Purpose and Design Rationale
+//! Orchestrates the complete open-closed Rust search funnel over [`StrategyRegistry`]:
+//! 1. **Parallel Seed Generation**: Invokes all registered [`SeedGenerator`] plugins
+//!    (26 built-in paradigms) across Rayon worker threads and deduplicates structurally
+//!    identical [`PlanState`] candidates.
+//! 2. **Tier-1 Deterministic Screening & Batch-Lazy Probe Discovery**: Evaluates every
+//!    candidate via [`evaluate_tier1`], enforcing formal verification (semantics, two-level
+//!    deadlock, unified-pool 2D strip packing) and collecting the deduplicated set of
+//!    unmeasured [`ProbeKey`]s needed by top candidates so Python's `MeasurementOracle`
+//!    can measure them in a single batched GPU pass.
+//! 3. **ALNS Bottleneck-Guided Beam Search + Exact Subproblem Solvers**: Iteratively
+//!    applies adaptive-weight [`MoveOperator`]s (12 moves) and budgeted
+//!    [`SubproblemSolver`] passes (9 solvers, including `LayoutDpSolver` and
+//!    `WaterfillMemorySolver`) within a strict `compile_budget_ms` wall-clock guard.
+//! 4. **Tier-2 CRN Empirical Joint-Bootstrap Risk Scoring**: Evaluates the top
+//!    `tier2_pool_size` feasible candidates via [`evaluate_tier2_crn`] using
+//!    `J(x) = E[T_step] + cvar_weight * CVaR_95(T_step)` and emits the top-`top_k`
+//!    immutable [`CompiledPlan`] artifacts with deterministic fingerprints.
+//!
+//! # Academic Background and Formal Definitions
+//! - **Multi-Fidelity Adaptive Large Neighborhood Search (ALNS)**: Combines fast
+//!   deterministic Tier-1 filtering with adaptive operator weights `w_m <- (1 - rho) w_m +
+//!   rho * reward_m` and CRN variance-reduced Tier-2 Monte Carlo CVaR ranking, guaranteeing
+//!   high-probability selection of risk-optimal execution plans under tight compile-time
+//!   budgets.
+//!
+//! # Public API Overview
+//! - [`calibrate`]: Topology-generic online mean and variance residual calibrator.
+//! - [`SearchOptions`]: Tunable funnel parameters (iterations, beam width, CRN trials,
+//!   CVaR weight, compile budget, fragmentation margin).
+//! - [`OptimizationResult`]: Top-K verified [`CompiledPlan`]s, deduplicated missing
+//!   [`ProbeKey`]s for Batch-Lazy probing, and search telemetry.
+//! - [`build_default_registry`]: Assemble the default 26-seed / 12-move / 9-solver registry.
+//! - [`collect_seed_missing_probes`]: Fast pass returning all `ProbeKey`s required by initial seeds.
+//! - [`optimize_plan_batch_lazy`]: Run the full multi-fidelity Rust optimization funnel.
+//!
+//! # Example
+//! ```rust
+//! use execution_plan_core::engine::build_default_registry;
+//!
+//! let reg = build_default_registry();
+//! assert_eq!(reg.seeds.len(), 26);
+//! assert_eq!(reg.moves.len(), 12);
+//! assert_eq!(reg.solvers.len(), 9);
+//! ```
+//!
+//! # References
+//! - Ropke and Pisinger, "An Adaptive Large Neighborhood Search Heuristic for the Pickup
+//!   and Delivery Problem with Time Windows," Transportation Science, 2006.
+//! - Rockafellar and Uryasev, "Optimization of Conditional Value-at-Risk," Journal of Risk,
+//!   2000.
+
+pub mod calibrate;
+
+use crate::eval::{evaluate_tier1, evaluate_tier2_crn, Tier1Outcome};
+use crate::ir::plan::{CompiledPlan, PlanState};
+use crate::ir::probe::{OracleTable, ProbeKey};
+use crate::ir::topology::ClusterTopology;
+use crate::ir::{PlanError, TaskGraph};
+use crate::moves::register_default_moves;
+use crate::seeds::register_default_seeds;
+use crate::solvers::register_default_solvers;
+use crate::traits::StrategyRegistry;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashSet};
+use std::hash::{Hash, Hasher};
+use std::time::Instant;
+
+/// Parameters controlling the Rust multi-fidelity optimization funnel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchOptions {
+    pub num_iterations: usize,
+    pub beam_width: usize,
+    pub tier2_pool_size: usize,
+    pub tier2_mc_trials: usize,
+    pub top_k: usize,
+    pub cvar_weight: f64,
+    pub subproblem_budget_ms: u64,
+    pub compile_budget_ms: u64,
+    pub random_seed: u64,
+    pub fragmentation_margin: f64,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            num_iterations: 8,
+            beam_width: 12,
+            tier2_pool_size: 24,
+            tier2_mc_trials: 32,
+            top_k: 6,
+            cvar_weight: 0.15,
+            subproblem_budget_ms: 20,
+            compile_budget_ms: 30_000,
+            random_seed: 42,
+            fragmentation_margin: 0.05,
+        }
+    }
+}
+
+/// Output of one Batch-Lazy Rust optimization pass.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OptimizationResult {
+    pub top_plans: Vec<CompiledPlan>,
+    pub missing_probes: Vec<ProbeKey>,
+    pub total_candidates_evaluated: usize,
+    pub feasible_candidates_found: usize,
+    pub elapsed_ms: u64,
+}
+
+/// Assemble the default Open-Closed registry containing all 26 seeds, 12 moves, and 9 solvers.
+pub fn build_default_registry() -> StrategyRegistry {
+    let mut reg = StrategyRegistry::new();
+    register_default_seeds(&mut reg);
+    register_default_moves(&mut reg);
+    register_default_solvers(&mut reg);
+    reg
+}
+
+fn plan_signature(plan: &PlanState) -> u64 {
+    let json = serde_json::to_string(plan).unwrap_or_default();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    json.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn plan_fingerprint(graph: &TaskGraph, plan: &PlanState) -> String {
+    let mut h1 = std::collections::hash_map::DefaultHasher::new();
+    graph.shape_bucket_key.hash(&mut h1);
+    let sig = plan_signature(plan);
+    sig.hash(&mut h1);
+    format!("{:016x}", h1.finish())
+}
+
+fn dedup_plans(plans: Vec<PlanState>, seen: &mut HashSet<u64>) -> Vec<PlanState> {
+    let mut unique = Vec::new();
+    for p in plans {
+        let sig = plan_signature(&p);
+        if seen.insert(sig) {
+            unique.push(p);
+        }
+    }
+    unique
+}
+
+/// Generate all registered seeds and return the deduplicated set of missing `ProbeKey`s.
+pub fn collect_seed_missing_probes(
+    graph: &TaskGraph,
+    topology: &ClusterTopology,
+    oracle: &OracleTable,
+    registry: &StrategyRegistry,
+    fragmentation_margin: f64,
+) -> Result<Vec<ProbeKey>, PlanError> {
+    graph.validate()?;
+    topology.validate()?;
+
+    let mut seen = HashSet::new();
+    let raw_seeds: Vec<PlanState> = registry
+        .seeds
+        .par_iter()
+        .flat_map(|s| s.generate(graph, topology, oracle))
+        .collect();
+    let unique = dedup_plans(raw_seeds, &mut seen);
+
+    let per_plan_missing: Vec<BTreeSet<ProbeKey>> = unique
+        .par_iter()
+        .map(|p| evaluate_tier1(graph, topology, oracle, p, fragmentation_margin).missing_probes)
+        .collect();
+
+    let mut merged = BTreeSet::new();
+    for set in per_plan_missing {
+        merged.extend(set);
+    }
+    Ok(merged.into_iter().collect())
+}
+
+/// Run the full multi-fidelity Batch-Lazy optimization funnel and return Top-K `CompiledPlan`s.
+pub fn optimize_plan_batch_lazy(
+    graph: &TaskGraph,
+    topology: &ClusterTopology,
+    oracle: &OracleTable,
+    registry: &StrategyRegistry,
+    opts: &SearchOptions,
+) -> Result<OptimizationResult, PlanError> {
+    graph.validate()?;
+    topology.validate()?;
+
+    let wall_start = Instant::now();
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut all_missing: BTreeSet<ProbeKey> = BTreeSet::new();
+    let mut total_evals: usize = 0;
+
+    // Step 1: Parallel seed generation across all registered SeedGenerators.
+    let raw_seeds: Vec<PlanState> = registry
+        .seeds
+        .par_iter()
+        .flat_map(|seed| seed.generate(graph, topology, oracle))
+        .collect();
+    let seed_plans = dedup_plans(raw_seeds, &mut seen);
+
+    let eval_batch = |batch: &[PlanState]| -> Vec<(PlanState, Tier1Outcome)> {
+        batch
+            .par_iter()
+            .map(|p| {
+                let out = evaluate_tier1(graph, topology, oracle, p, opts.fragmentation_margin);
+                (p.clone(), out)
+            })
+            .collect()
+    };
+
+    let mut pool: Vec<(PlanState, Tier1Outcome)> = eval_batch(&seed_plans);
+    total_evals += pool.len();
+    for (_, out) in &pool {
+        all_missing.extend(out.missing_probes.iter().cloned());
+    }
+
+    // Repair infeasible seeds once via WaterfillMemorySolver so tight-memory regimes find feasible starts.
+    if !pool.iter().any(|(_, o)| o.metrics.feasible) {
+        let mut repaired = Vec::new();
+        for (p, o) in pool.iter().take(opts.beam_width) {
+            for solver in &registry.solvers {
+                if solver.name() == "waterfill_memory" || solver.name() == "lynx_bubble_remat" {
+                    if let Some(rp) = solver.refine(
+                        graph,
+                        topology,
+                        oracle,
+                        p,
+                        &o.metrics.bottleneck,
+                        opts.subproblem_budget_ms,
+                    ) {
+                        repaired.push(rp);
+                    }
+                }
+            }
+        }
+        let uniq_rep = dedup_plans(repaired, &mut seen);
+        let rep_eval = eval_batch(&uniq_rep);
+        total_evals += rep_eval.len();
+        for (_, out) in &rep_eval {
+            all_missing.extend(out.missing_probes.iter().cloned());
+        }
+        pool.extend(rep_eval);
+    }
+
+    let sort_pool = |items: &mut Vec<(PlanState, Tier1Outcome)>| {
+        items.sort_by(|a, b| {
+            b.1.metrics
+                .feasible
+                .cmp(&a.1.metrics.feasible)
+                .then_with(|| {
+                    a.1.metrics
+                        .deterministic_step_us
+                        .partial_cmp(&b.1.metrics.deterministic_step_us)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+    };
+
+    sort_pool(&mut pool);
+    let mut move_weights = vec![1.0f64; registry.moves.len()];
+
+    // Step 2: Iterative ALNS bottleneck-guided beam search + exact subproblem refinement.
+    for iter in 0..opts.num_iterations {
+        if wall_start.elapsed().as_millis() as u64 >= opts.compile_budget_ms {
+            break;
+        }
+        let beam: Vec<(PlanState, Tier1Outcome)> =
+            pool.iter().take(opts.beam_width).cloned().collect();
+        if beam.is_empty() {
+            break;
+        }
+        let best_before = beam[0].1.metrics.deterministic_step_us;
+
+        // Propose neighborhood moves across beam.
+        let mut proposed: Vec<(usize, PlanState)> = Vec::new();
+        for (plan, outcome) in &beam {
+            for (m_idx, mv) in registry.moves.iter().enumerate() {
+                if move_weights[m_idx] < 0.15 && iter % 2 == 1 {
+                    continue;
+                }
+                for cand in mv.propose(graph, topology, oracle, plan, &outcome.metrics.bottleneck) {
+                    proposed.push((m_idx, cand));
+                }
+            }
+        }
+
+        let mut dedup_moves: Vec<(usize, PlanState)> = Vec::new();
+        for (m_idx, cand) in proposed {
+            if seen.insert(plan_signature(&cand)) {
+                dedup_moves.push((m_idx, cand));
+            }
+        }
+
+        let move_evals: Vec<(usize, PlanState, Tier1Outcome)> = dedup_moves
+            .par_iter()
+            .map(|(m_idx, p)| {
+                let out = evaluate_tier1(graph, topology, oracle, p, opts.fragmentation_margin);
+                (*m_idx, p.clone(), out)
+            })
+            .collect();
+        total_evals += move_evals.len();
+
+        for (m_idx, p, out) in move_evals {
+            all_missing.extend(out.missing_probes.iter().cloned());
+            if out.metrics.feasible && out.metrics.deterministic_step_us + 1e-3 < best_before {
+                move_weights[m_idx] = (move_weights[m_idx] * 0.7 + 0.6).min(3.0);
+            } else {
+                move_weights[m_idx] = (move_weights[m_idx] * 0.92).max(0.1);
+            }
+            pool.push((p, out));
+        }
+
+        // Exact subproblem solvers on top-2 beam incumbents every 2 iterations (and final iter).
+        if iter % 2 == 0 || iter + 1 == opts.num_iterations {
+            sort_pool(&mut pool);
+            let anchors: Vec<(PlanState, Tier1Outcome)> = pool.iter().take(2).cloned().collect();
+            let mut refined_raw = Vec::new();
+            for (plan, outcome) in &anchors {
+                for solver in &registry.solvers {
+                    if wall_start.elapsed().as_millis() as u64 >= opts.compile_budget_ms {
+                        break;
+                    }
+                    if let Some(rp) = solver.refine(
+                        graph,
+                        topology,
+                        oracle,
+                        plan,
+                        &outcome.metrics.bottleneck,
+                        opts.subproblem_budget_ms,
+                    ) {
+                        refined_raw.push(rp);
+                    }
+                }
+            }
+            let uniq_ref = dedup_plans(refined_raw, &mut seen);
+            let ref_eval = eval_batch(&uniq_ref);
+            total_evals += ref_eval.len();
+            for (_, out) in &ref_eval {
+                all_missing.extend(out.missing_probes.iter().cloned());
+            }
+            pool.extend(ref_eval);
+        }
+
+        sort_pool(&mut pool);
+        pool.truncate(opts.tier2_pool_size.max(opts.beam_width) * 2);
+    }
+
+    sort_pool(&mut pool);
+    let feasible_pool: Vec<(PlanState, Tier1Outcome)> = pool
+        .into_iter()
+        .filter(|(_, o)| o.metrics.feasible)
+        .collect();
+    let feasible_count = feasible_pool.len();
+
+    // Step 3: Tier-2 CRN empirical joint-bootstrap evaluation (`E[T] + lambda * CVaR_95(T)`).
+    let tier2_candidates: Vec<PlanState> = feasible_pool
+        .into_iter()
+        .take(opts.tier2_pool_size)
+        .map(|(p, _)| p)
+        .collect();
+
+    let mut ranked_compiled: Vec<CompiledPlan> = tier2_candidates
+        .par_iter()
+        .map(|p| {
+            let out = evaluate_tier2_crn(
+                graph,
+                topology,
+                oracle,
+                p,
+                opts.tier2_mc_trials,
+                opts.cvar_weight,
+                opts.random_seed,
+                opts.fragmentation_margin,
+            );
+            CompiledPlan {
+                fingerprint: plan_fingerprint(graph, p),
+                plan: p.clone(),
+                metrics: out.metrics,
+                timeline: out.timeline,
+                memory_offsets: out.memory_offsets,
+                unified_pool_bytes_per_device: out.unified_pool_bytes_per_device,
+            }
+        })
+        .filter(|cp| cp.metrics.feasible)
+        .collect();
+
+    ranked_compiled.sort_by(|a, b| {
+        a.metrics
+            .objective_us
+            .partial_cmp(&b.metrics.objective_us)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    ranked_compiled.truncate(opts.top_k);
+
+    Ok(OptimizationResult {
+        top_plans: ranked_compiled,
+        missing_probes: all_missing.into_iter().collect(),
+        total_candidates_evaluated: total_evals,
+        feasible_candidates_found: feasible_count,
+        elapsed_ms: wall_start.elapsed().as_millis() as u64,
+    })
+}

@@ -20,6 +20,10 @@
 //! - `evaluate_plan_tier2_crn(...)`: run parallel CRN Monte Carlo (`E + lambda * CVaR_95`).
 //! - `generate_native_plan_code(graph_json, topology_json, compiled_plan_json)`: lower a
 //!   verified `CompiledPlan` into a specialized C++20/CUDA Runtime `GeneratedArtifact` JSON.
+//! - `list_registered_strategies()`: return counts and names of registered seeds/moves/solvers.
+//! - `collect_seed_missing_probes(...)`: return deduplicated unmeasured `ProbeKey`s for seeds.
+//! - `optimize_execution_plan(...)`: run the full multi-fidelity Batch-Lazy optimization funnel.
+//! - `calibrate_oracle_residuals(...)`: apply online residual calibration to an `OracleTable`.
 //!
 //! # Example
 //! ```python
@@ -29,6 +33,11 @@
 //! ```
 
 use crate::codegen::CppAotCodegenBackend;
+use crate::engine::calibrate::{calibrate_oracle_from_samples, CalibrationSample};
+use crate::engine::{
+    build_default_registry, collect_seed_missing_probes as engine_collect_seed_probes,
+    optimize_plan_batch_lazy, SearchOptions,
+};
 use crate::eval::{evaluate_tier1, evaluate_tier2_crn};
 use crate::ir::plan::{CompiledPlan, PlanState};
 use crate::ir::probe::OracleTable;
@@ -144,11 +153,83 @@ fn generate_native_plan_code(
     serde_json::to_string(&artifact).map_err(to_py_err)
 }
 
+#[pyfunction]
+fn list_registered_strategies() -> PyResult<String> {
+    let reg = build_default_registry();
+    #[derive(Serialize)]
+    struct StrategyCatalog<'a> {
+        seeds: Vec<&'a str>,
+        moves: Vec<&'a str>,
+        solvers: Vec<&'a str>,
+    }
+    let cat = StrategyCatalog {
+        seeds: reg.seeds.iter().map(|s| s.name()).collect(),
+        moves: reg.moves.iter().map(|m| m.name()).collect(),
+        solvers: reg.solvers.iter().map(|r| r.name()).collect(),
+    };
+    serde_json::to_string(&cat).map_err(to_py_err)
+}
+
+#[pyfunction]
+fn collect_seed_missing_probes(
+    py: Python<'_>,
+    graph_json: &str,
+    topology_json: &str,
+    oracle_json: &str,
+    fragmentation_margin: f64,
+) -> PyResult<String> {
+    let g = TaskGraph::from_json(graph_json).map_err(to_py_err)?;
+    let t = ClusterTopology::from_json(topology_json).map_err(to_py_err)?;
+    let o = OracleTable::from_json(oracle_json).map_err(to_py_err)?;
+    let reg = build_default_registry();
+    let missing = py
+        .allow_threads(|| engine_collect_seed_probes(&g, &t, &o, &reg, fragmentation_margin))
+        .map_err(to_py_err)?;
+    serde_json::to_string(&missing).map_err(to_py_err)
+}
+
+#[pyfunction]
+fn optimize_execution_plan(
+    py: Python<'_>,
+    graph_json: &str,
+    topology_json: &str,
+    oracle_json: &str,
+    options_json: &str,
+) -> PyResult<String> {
+    let g = TaskGraph::from_json(graph_json).map_err(to_py_err)?;
+    let t = ClusterTopology::from_json(topology_json).map_err(to_py_err)?;
+    let o = OracleTable::from_json(oracle_json).map_err(to_py_err)?;
+    let opts: SearchOptions = serde_json::from_str(options_json).map_err(to_py_err)?;
+    let reg = build_default_registry();
+    let result = py
+        .allow_threads(|| optimize_plan_batch_lazy(&g, &t, &o, &reg, &opts))
+        .map_err(to_py_err)?;
+    serde_json::to_string(&result).map_err(to_py_err)
+}
+
+#[pyfunction]
+fn calibrate_oracle_residuals(oracle_json: &str, samples_json: &str) -> PyResult<String> {
+    let mut o = OracleTable::from_json(oracle_json).map_err(to_py_err)?;
+    let samples: Vec<CalibrationSample> = serde_json::from_str(samples_json).map_err(to_py_err)?;
+    let summary = calibrate_oracle_from_samples(&mut o, &samples);
+    #[derive(Serialize)]
+    struct CalibrationResponse {
+        oracle: OracleTable,
+        summary: crate::engine::calibrate::CalibrationSummary,
+    }
+    let resp = CalibrationResponse { oracle: o, summary };
+    serde_json::to_string(&resp).map_err(to_py_err)
+}
+
 #[pymodule]
 fn _execution_plan_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(validate_ir, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_plan_tier1, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_plan_tier2_crn, m)?)?;
     m.add_function(wrap_pyfunction!(generate_native_plan_code, m)?)?;
+    m.add_function(wrap_pyfunction!(list_registered_strategies, m)?)?;
+    m.add_function(wrap_pyfunction!(collect_seed_missing_probes, m)?)?;
+    m.add_function(wrap_pyfunction!(optimize_execution_plan, m)?)?;
+    m.add_function(wrap_pyfunction!(calibrate_oracle_residuals, m)?)?;
     Ok(())
 }

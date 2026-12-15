@@ -1,0 +1,424 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Top-level ExecutionPlanner orchestrating Steps 1 through 6 end-to-end.
+
+Purpose and Design Rationale
+----------------------------
+Connects every layer of TorchTitan's execution compiler into a single clean entry point:
+1. **Early Static Cache Lookup**: Computes ``StaticPlanCacheKey`` from model structure,
+   shape bucket, optimizer spec, and cluster hardware fingerprint (`<0.5s` hit with zero
+   GPU probing).
+2. **Zero-GPU Meta FX Capture**: Traces the model via ``capture_model_graph`` and lowers
+   it to a parallelism-agnostic symbolic ``TaskGraph``.
+3. **Topology Discovery**: Discovers the physical ``ClusterTopology`` graph.
+4. **O(1) Streaming Real Activation Capture & Batch-Lazy Oracle Loop**: Captures real
+   intermediate activations layer-by-layer to host RAM via
+   ``stream_capture_real_activations``, queries Rust ``collect_seed_missing_probes`` ->
+   GPU ``MeasurementOracle.batch_measure`` -> Rust ``optimize_execution_plan`` in a
+   wall-clock-budgeted closed loop (measuring ONLY the exact `ProbeKey`s demanded by
+   surviving candidates).
+5. **Tier-3 Native Verification & OOM Auto-Replan**: Compiles the winner into native
+   ``ep_plan_<hash>.so``, executes the unfused Step-1 OOM gate
+   (``probe_step_with_oom_gate``), shrinks memory budget and retries on ``ClusterOomError``
+   up to ``max_oom_retries``, and feeds real-GPU timing residuals back into Rust's online
+   calibrator (``calibrate_oracle_residuals``).
+6. **Cache Persistence**: Atomically persists the verified ``CompiledPlan`` and native
+   ``.so`` path in ``PlanCacheStore`` and returns the live ``ExecutionRuntime``.
+
+Public API Overview
+-------------------
+- ``PlannedExecution``: Result bundle holding ``compiled_plan``, ``runtime``, ``graph``,
+  ``topology``, ``cache_hit``, and ``search_summary``.
+- ``ExecutionPlanner``: Top-level Steps 1-6 compiler orchestrator.
+  - ``plan_and_compile(...)``: Execute Steps 1-6 and return ``PlannedExecution``.
+
+Example
+-------
+>>> from torchtitan.distributed.execution_plan.planner import ExecutionPlanner
+>>> from torchtitan.distributed.execution_plan.config import ExecutionPlannerConfig
+>>> planner = ExecutionPlanner(ExecutionPlannerConfig())
+>>> planner.config.mode
+'auto'
+"""
+
+import copy
+import json
+import time
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from typing import Any
+
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+
+from torchtitan.distributed.execution_plan.activation_stream import (
+    ActivationSnapshotStore,
+    stream_capture_real_activations,
+)
+from torchtitan.distributed.execution_plan.capture import (
+    CapturedModelGraph,
+    OptimizerSpec,
+    build_task_graph,
+    capture_model_graph,
+)
+from torchtitan.distributed.execution_plan.config import ExecutionPlannerConfig
+from torchtitan.distributed.execution_plan.ir import (
+    ClusterTopology,
+    TaskGraph,
+    load_rust_core,
+)
+from torchtitan.distributed.execution_plan.oracle.core import MeasurementOracle
+from torchtitan.distributed.execution_plan.oracle.probes import ProbeContext
+from torchtitan.distributed.execution_plan.plan_cache import (
+    PlanCacheStore,
+    StaticPlanCacheKey,
+)
+from torchtitan.distributed.execution_plan.runtime.engine import (
+    ClusterOomError,
+    ExecutionRuntime,
+)
+from torchtitan.distributed.execution_plan.runtime.materialize import (
+    ParallelAdapterRegistry,
+    StateLayoutRegistry,
+)
+from torchtitan.distributed.execution_plan.topology_discovery import (
+    discover_cluster_topology,
+    static_hardware_identity,
+)
+
+
+@dataclass(slots=True)
+class PlannedExecution:
+    """Compiled native execution plan, live runtime handle, and search telemetry."""
+
+    compiled_plan: dict[str, Any]
+    runtime: ExecutionRuntime | None
+    captured: CapturedModelGraph
+    graph: TaskGraph
+    topology: ClusterTopology
+    cache_hit: bool
+    search_summary: dict[str, Any]
+
+
+class ExecutionPlanner:
+    """Top-level Steps 1-6 compiler orchestrator for TorchTitan execution plans."""
+
+    def __init__(
+        self,
+        config: ExecutionPlannerConfig,
+        *,
+        state_registry: StateLayoutRegistry | None = None,
+        parallel_registry: ParallelAdapterRegistry | None = None,
+    ) -> None:
+        self.config = config
+        self.state_registry = state_registry
+        self.parallel_registry = parallel_registry
+        self.cache_store = (
+            PlanCacheStore(config.plan_cache_dir) if config.plan_cache_dir else None
+        )
+
+    def _broadcast_json(self, payload: str | None) -> str:
+        if not dist.is_initialized() or dist.get_world_size() == 1:
+            assert payload is not None
+            return payload
+        obj = [payload]
+        dist.broadcast_object_list(obj, src=0)
+        assert isinstance(obj[0], str)
+        return obj[0]
+
+    def _run_batch_lazy_rust_search(
+        self,
+        *,
+        captured: CapturedModelGraph,
+        graph: TaskGraph,
+        topology: ClusterTopology,
+        sample_args: tuple[torch.Tensor, ...],
+        device: torch.device,
+        static_hw_id: str,
+        mem_scale: float = 1.0,
+        enable_gpu_probing: bool = True,
+    ) -> tuple[dict[str, Any], MeasurementOracle]:
+        core = load_rust_core()
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        wall_t0 = time.perf_counter()
+        budget_s = float(self.config.oracle.compile_budget_s)
+
+        eff_topo = copy.deepcopy(topology)
+        if mem_scale < 1.0:
+            for node in eff_topo.nodes:
+                if node.kind == "Gpu":
+                    node.mem_capacity_bytes = int(node.mem_capacity_bytes * mem_scale)
+
+        max_host_bytes = int(self.config.oracle.max_host_activation_cache_gb * (1024**3))
+        if enable_gpu_probing:
+            act_store = stream_capture_real_activations(
+                captured,
+                [sample_args],
+                device=device,
+                max_host_bytes=max_host_bytes,
+            )
+        else:
+            act_store = ActivationSnapshotStore(max_host_bytes=max_host_bytes)
+
+        probe_ctx = ProbeContext(
+            captured=captured,
+            activations=act_store,
+            device=device,
+            config=self.config.oracle,
+            group=dist.group.WORLD if dist.is_initialized() else None,
+        )
+        oracle = MeasurementOracle(probe_ctx, static_hw_id=static_hw_id)
+
+        graph_json = graph.to_json()
+        topo_json = eff_topo.to_json()
+
+        # Batch-Lazy probe discovery for initial 26-seed cohort.
+        if enable_gpu_probing:
+            missing_json = core.collect_seed_missing_probes(
+                graph_json,
+                topo_json,
+                oracle.to_oracle_table().to_json(),
+                self.config.memory_pool.initial_fragmentation_margin,
+            )
+            missing_dicts = json.loads(missing_json)
+            if missing_dicts:
+                oracle.batch_measure(missing_dicts)
+
+        remaining_ms = max(
+            500,
+            int((budget_s - (time.perf_counter() - wall_t0)) * 1000.0),
+        )
+        opts_payload = {
+            "num_iterations": self.config.search.num_iterations,
+            "beam_width": self.config.search.beam_width,
+            "tier2_pool_size": self.config.search.tier2_pool_size,
+            "tier2_mc_trials": self.config.search.tier2_mc_trials,
+            "top_k": self.config.search.top_k,
+            "cvar_weight": self.config.search.cvar_weight,
+            "subproblem_budget_ms": self.config.search.subproblem_budget_ms,
+            "compile_budget_ms": remaining_ms,
+            "random_seed": self.config.search.random_seed,
+            "fragmentation_margin": self.config.memory_pool.initial_fragmentation_margin,
+        }
+
+        if rank == 0:
+            opt_json = core.optimize_execution_plan(
+                graph_json,
+                topo_json,
+                oracle.to_oracle_table().to_json(),
+                json.dumps(opts_payload, separators=(",", ":")),
+            )
+        else:
+            opt_json = None
+        opt_result = json.loads(self._broadcast_json(opt_json))
+
+        # Second Batch-Lazy pass if ALNS discovered newly needed ProbeKeys within budget.
+        second_missing = opt_result.get("missing_probes", [])
+        if (
+            enable_gpu_probing
+            and second_missing
+            and (time.perf_counter() - wall_t0) < budget_s * 0.75
+        ):
+            oracle.batch_measure(second_missing)
+            rem2 = max(500, int((budget_s - (time.perf_counter() - wall_t0)) * 1000.0))
+            opts_payload["compile_budget_ms"] = rem2
+            if rank == 0:
+                opt_json2 = core.optimize_execution_plan(
+                    graph_json,
+                    topo_json,
+                    oracle.to_oracle_table().to_json(),
+                    json.dumps(opts_payload, separators=(",", ":")),
+                )
+            else:
+                opt_json2 = None
+            opt_result = json.loads(self._broadcast_json(opt_json2))
+
+        return opt_result, oracle
+
+    def plan_and_compile(
+        self,
+        *,
+        model: nn.Module,
+        sample_args: tuple[torch.Tensor, ...],
+        num_microbatches: int,
+        device: torch.device,
+        optimizer_spec: OptimizerSpec | None = None,
+        loss_fn: Callable[[tuple[torch.Tensor, ...], int], torch.Tensor] | None = None,
+        topology: ClusterTopology | None = None,
+        enable_gpu_probing: bool = True,
+        enable_unified_pool: bool = True,
+    ) -> PlannedExecution:
+        """Execute Steps 1-6 (Cache -> Capture -> Topology -> Search -> Native Runtime)."""
+        world_size = dist.get_world_size() if dist.is_initialized() else 1
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        opt_spec = optimizer_spec or OptimizerSpec(kind="AdamW", bytes_per_param=8)
+
+        # Steps 1-2: Zero-GPU FX capture + StaticPlanCacheKey.
+        captured = capture_model_graph(
+            model,
+            sample_args,
+            atomic_type_names=self.config.atomic_module_types,
+            optimizer_spec=opt_spec,
+            non_exportable_fqns=self.config.compile_policy.non_exportable_module_fqns,
+            numeric_equiv=self.config.numeric_equiv,
+        )
+        graph = build_task_graph(
+            captured,
+            num_microbatches=num_microbatches,
+            explicit_per_mb_limit=self.config.search.explicit_per_mb_limit,
+            split_bw=True,
+        )
+        topo = topology or discover_cluster_topology(world_size=world_size)
+        hw_id = static_hardware_identity(device, world_size)
+
+        static_key = StaticPlanCacheKey.from_static_inputs(
+            graph,
+            world_size=world_size,
+            static_hw_id=hw_id,
+            config_dict={
+                "search": asdict(self.config.search),
+                "memory_pool": asdict(self.config.memory_pool),
+                "compile_policy": asdict(self.config.compile_policy),
+                "expert_comm_backend": self.config.expert_comm_backend,
+            },
+            optimizer_kind=opt_spec.kind,
+        )
+
+        # Early Static Cache Hit (skips GPU probing & Rust search completely).
+        if self.cache_store is not None and self.config.mode in ("auto", "load_only"):
+            cached = self.cache_store.load(static_key)
+            if cached is not None:
+                compiled_plan = cached["compiled_plan"]
+                runtime = ExecutionRuntime.from_compiled_plan(
+                    captured=captured,
+                    graph=graph,
+                    topology=topo,
+                    compiled_plan_dict=compiled_plan,
+                    device=device,
+                    compile_policy=self.config.compile_policy,
+                    memory_pool_cfg=self.config.memory_pool,
+                    state_registry=self.state_registry,
+                    parallel_registry=self.parallel_registry,
+                    enable_unified_pool=enable_unified_pool,
+                )
+                return PlannedExecution(
+                    compiled_plan=compiled_plan,
+                    runtime=runtime,
+                    captured=captured,
+                    graph=graph,
+                    topology=topo,
+                    cache_hit=True,
+                    search_summary={"source": "static_cache"},
+                )
+            if self.config.mode == "load_only":
+                raise RuntimeError(
+                    f"execution_plan.mode='load_only' cache miss for static key {static_key.digest()}."
+                )
+
+        # Steps 4-5: Multi-fidelity Batch-Lazy search + Tier-3 unfused OOM verification with retry.
+        mem_scale = 1.0
+        max_retries = self.config.memory_pool.max_oom_retries
+        shrink = self.config.memory_pool.oom_budget_shrink_factor
+
+        for attempt in range(max_retries + 1):
+            opt_result, oracle = self._run_batch_lazy_rust_search(
+                captured=captured,
+                graph=graph,
+                topology=topo,
+                sample_args=sample_args,
+                device=device,
+                static_hw_id=hw_id,
+                mem_scale=mem_scale,
+                enable_gpu_probing=enable_gpu_probing,
+            )
+            top_plans = opt_result.get("top_plans", [])
+            if not top_plans:
+                raise RuntimeError(
+                    f"ExecutionPlanner found zero feasible execution plans (attempt {attempt})."
+                )
+            winner = top_plans[0]
+            summary: dict[str, Any] = {
+                "source": "batch_lazy_search",
+                "attempt": attempt,
+                "seed_name": winner["plan"]["seed_name"],
+                "objective_us": winner["metrics"]["objective_us"],
+                "expected_step_us": winner["metrics"]["expected_step_us"],
+                "cvar95_step_us": winner["metrics"]["cvar95_step_us"],
+                "total_candidates_evaluated": opt_result["total_candidates_evaluated"],
+                "feasible_candidates_found": opt_result["feasible_candidates_found"],
+                "elapsed_ms": opt_result["elapsed_ms"],
+            }
+
+            if self.config.mode == "plan_only":
+                if self.cache_store is not None and rank == 0:
+                    self.cache_store.save(static_key, winner)
+                return PlannedExecution(
+                    compiled_plan=winner,
+                    runtime=None,
+                    captured=captured,
+                    graph=graph,
+                    topology=topo,
+                    cache_hit=False,
+                    search_summary=summary,
+                )
+
+            try:
+                runtime = ExecutionRuntime.from_compiled_plan(
+                    captured=captured,
+                    graph=graph,
+                    topology=topo,
+                    compiled_plan_dict=winner,
+                    device=device,
+                    compile_policy=self.config.compile_policy,
+                    memory_pool_cfg=self.config.memory_pool,
+                    state_registry=self.state_registry,
+                    parallel_registry=self.parallel_registry,
+                    enable_unified_pool=enable_unified_pool,
+                )
+                if loss_fn is not None:
+                    probe_mbs = [sample_args for _ in range(num_microbatches)]
+                    step_res = runtime.probe_step_with_oom_gate(probe_mbs, loss_fn)
+                    cal_payload = json.dumps(
+                        [
+                            {
+                                "predicted_us": float(winner["metrics"]["expected_step_us"]),
+                                "actual_us": float(step_res.step_time_us),
+                                "moe_layer_skew_ratios": {},
+                            }
+                        ]
+                    )
+                    cal_resp = json.loads(
+                        load_rust_core().calibrate_oracle_residuals(
+                            oracle.to_oracle_table().to_json(),
+                            cal_payload,
+                        )
+                    )
+                    summary["tier3_calibration"] = cal_resp["summary"]
+
+                if self.cache_store is not None and rank == 0:
+                    self.cache_store.save(
+                        static_key,
+                        winner,
+                        native_so_path=str(runtime.plan_so_path),
+                    )
+
+                return PlannedExecution(
+                    compiled_plan=winner,
+                    runtime=runtime,
+                    captured=captured,
+                    graph=graph,
+                    topology=topo,
+                    cache_hit=False,
+                    search_summary=summary,
+                )
+            except ClusterOomError:
+                if attempt >= max_retries:
+                    raise
+                mem_scale *= shrink
+
+        raise RuntimeError("ExecutionPlanner exhausted OOM auto-replan retries.")
