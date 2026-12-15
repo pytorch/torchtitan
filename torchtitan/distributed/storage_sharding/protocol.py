@@ -26,7 +26,6 @@ from typing import get_args, Literal, TYPE_CHECKING, TypeAlias
 
 import torch
 import torch.distributed as dist
-import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
 
 if TYPE_CHECKING:
@@ -173,8 +172,6 @@ class StorageShardingConfig(ABC):
         norm_type: float = 2.0,
         error_if_nonfinite: bool = False,
         foreach: bool | None,
-        dp_mesh: DeviceMesh | None,
-        dp_mesh_dims: DataParallelMeshDims | None,
         edp_mesh: DeviceMesh | None,
         pp_mesh: DeviceMesh | None,
     ) -> torch.Tensor:
@@ -184,22 +181,9 @@ class StorageShardingConfig(ABC):
         and return that norm. With ``error_if_nonfinite``, raise if the norm is
         ``nan`` or infinite.
 
-        ``dp_mesh``, ``dp_mesh_dims`` and ``edp_mesh`` are the meshes
-        ``apply_to_decoder`` sharded over (``resolve_fsdp_mesh`` and
-        ``resolve_sparse_fsdp_mesh``; ``edp_mesh`` is ``None`` without expert
-        parallelism), for configs whose grads don't carry the meshes they're split
-        over."""
-
-    @abstractmethod
-    def declare_optimizer_state_layouts(
-        self,
-        optimizers: list[torch.optim.Optimizer],
-        *,
-        model_parts: list[nn.Module],
-    ) -> None:
-        """Make the state dicts of ``optimizers``, which optimize the parameters of
-        ``model_parts``, declare where each state sits in the full state, for DCP.
-        ``Optim`` calls this after building its optimizers."""
+        ``edp_mesh`` is the mesh ``apply_to_decoder`` sharded the routed experts
+        over (``resolve_sparse_fsdp_mesh``), ``None`` without expert parallelism,
+        for configs whose grads don't carry the meshes they're split over."""
 
     @staticmethod
     def _decoder_prefetch_order(model: Decoder) -> list[torch.nn.Module]:

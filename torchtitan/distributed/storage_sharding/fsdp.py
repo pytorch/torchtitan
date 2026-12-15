@@ -218,13 +218,11 @@ class FullyShardConfig(StorageShardingConfig):
         norm_type: float = 2.0,
         error_if_nonfinite: bool = False,
         foreach: bool | None,
-        dp_mesh: DeviceMesh | None,
-        dp_mesh_dims: DataParallelMeshDims | None,
         edp_mesh: DeviceMesh | None,
         pp_mesh: DeviceMesh | None,
     ) -> torch.Tensor:
-        # FSDP2's grads are DTensors, which carry their meshes.
-        del dp_mesh, dp_mesh_dims, edp_mesh
+        # FSDP2's grads are DTensors, which carry their meshes, edp_mesh included.
+        del edp_mesh
         # torch.nn.utils.clip_grad_norm_ reduces the norm only over the meshes
         # of the DTensor grads, so this also reduces it across PP stages; see
         # https://github.com/pytorch/torchtitan/issues/596. And grads aren't
@@ -275,15 +273,6 @@ class FullyShardConfig(StorageShardingConfig):
             foreach=foreach,
             pp_mesh=pp_mesh,
         )
-
-    def declare_optimizer_state_layouts(
-        self,
-        optimizers: list[torch.optim.Optimizer],
-        *,
-        model_parts: list[nn.Module],
-    ) -> None:
-        # FSDP2's optimizer states are DTensors, which carry their layouts.
-        del optimizers, model_parts
 
     @staticmethod
     def _unit_holds_only_embedding_weights(
