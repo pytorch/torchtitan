@@ -11,9 +11,16 @@ from typing import Literal
 
 import spmd_types as spmd
 import torch
+import torch.distributed as dist
 import torch.nn as nn
+import torch.nn.functional as F
 import torch_remat as remat
+from torch.export import register_dataclass
 
+from torchtitan.config import derive, TORCH_DTYPE_MAP
+from torchtitan.distributed.context_parallel import cp_all_gather_tensors
+from torchtitan.distributed.parallelism_context import MeshAxisName
+from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import (
     Attention,
@@ -22,22 +29,31 @@ from torchtitan.models.common.attention import (
     local_head_split,
     VarlenAttentionMetadata,
 )
+from torchtitan.models.common.attention.cp_attention import CPInnerAttention
 from torchtitan.models.common.attention.sparse_indexer import (
     InnerIndexer,
     SparseIndexerLoss,
 )
-from torchtitan.models.common.attn_gym import AuxRequest, gather_attn
+from torchtitan.models.common.attn_gym import (
+    AuxRequest,
+    gather_attn,
+    paged_lightning_indexer,
+)
 from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
 from torchtitan.models.common.nn_modules import LayerNorm
+from torchtitan.tools.utils import has_cuda_capability
 
 from .attention import KimiMLAAttention
 
 __all__ = [
     "AbsorbedKVProjection",
+    "AllGatherKVKimiSparseAttention",
     "KimiDSAAttention",
     "KimiDSAIndexer",
     "KimiSparseAttention",
 ]
+
+_KEYS_PER_PAGE = 1024
 
 # Shape suffixes:
 # T = packed token count (num_tokens)
@@ -55,6 +71,7 @@ __all__ = [
 # I = indexer head count (num_index_heads)
 # E = indexer head dimension (index_head_dim)
 # J = flattened projection channels
+# W = keys per indexer page
 
 
 class AbsorbedKVProjection(Module):
@@ -250,6 +267,141 @@ class KimiSparseAttention(InnerAttention):
                 out_THV, spmd.get_local_type(q_THK), spmd.get_partition_spec(q_THK)
             )
         return out_THV
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _KimiCPMetadata(VarlenAttentionMetadata):
+    """Local query offsets, global key offsets and each document's query end."""
+
+    seqused_k: torch.Tensor
+    block_table: torch.Tensor
+
+    def annotate_spmd_types(self) -> None:
+        for value in (self.cu_seq_q, self.seqused_k):
+            spmd.assert_type(
+                value, spmd.R, {MeshAxisName.DP: spmd.V, MeshAxisName.CP: spmd.V}
+            )
+        for value in (self.cu_seq_k, self.block_table):
+            spmd.assert_type(value, spmd.R, {MeshAxisName.DP: spmd.V})
+
+
+register_dataclass(_KimiCPMetadata)
+
+
+class _ContextParallelInnerIndexer(InnerIndexer):
+    """InnerIndexer for this rank's queries, which can start inside a document."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(InnerIndexer.Config):
+        pass
+
+    def _select_blocks(
+        self,
+        idx_q,
+        idx_k,
+        idx_w,
+        topk: int,
+        *,
+        attention_metadata: VarlenAttentionMetadata,
+    ) -> torch.Tensor:
+        assert isinstance(attention_metadata, _KimiCPMetadata)
+        pages_TEW = F.pad(idx_k, (0, 0, 0, _KEYS_PER_PAGE - 1)).unfold(
+            0, _KEYS_PER_PAGE, 1
+        )
+        fused = (
+            idx_q.is_cuda
+            and idx_q.dtype in (torch.float16, torch.bfloat16)
+            and has_cuda_capability(8, 0)
+        )
+        return paged_lightning_indexer(
+            idx_q,
+            pages_TEW.transpose(1, 2),
+            idx_w,
+            attention_metadata.block_table,
+            attention_metadata.cu_seq_q,
+            attention_metadata.seqused_k,
+            topk=topk,
+            compress_ratio=self.ratio,
+            impl="fused" if fused else "reference",
+        )
+
+
+class AllGatherKVKimiSparseAttention(
+    CPInnerAttention[VarlenAttentionMetadata, _KimiCPMetadata],
+    KimiSparseAttention,
+):
+    """KimiSparseAttention with sharded queries and all-gathered latent and keys."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(CPInnerAttention.Config, KimiSparseAttention.Config):
+        reduce_dtype: Literal["float32", "bfloat16"] = "float32"
+        """Dtype of the backward reduce-scatter."""
+
+        def __post_init__(self) -> None:
+            KimiSparseAttention.Config.__post_init__(self)
+            if self.inner_indexer.ratio != 1:
+                raise ValueError("Kimi DSA CP requires token-level indexer keys.")
+            self.inner_indexer = derive(
+                self.inner_indexer, _ContextParallelInnerIndexer.Config
+            )
+
+    @staticmethod
+    def prepare_cp_metadata(
+        attention_metadata: VarlenAttentionMetadata,
+        *,
+        permutation: torch.Tensor | None,
+    ) -> _KimiCPMetadata:
+        if permutation is not None:
+            raise ValueError(
+                "AllGatherKVKimiSparseAttention requires contiguous token shards "
+                "without a permutation."
+            )
+        cp_group = spmd_mesh_group(MeshAxisName.CP)
+        if cp_group is None:
+            raise RuntimeError(
+                "CP metadata preparation requires an active multi-rank CP mesh axis."
+            )
+        cu_seq = attention_metadata.cu_seq_q
+        num_local_tokens = cu_seq[-1] // cp_group.size()
+        start = dist.get_rank(cp_group) * num_local_tokens
+        end = start + num_local_tokens
+        through_end = cu_seq.clamp(max=end)
+        return _KimiCPMetadata(
+            cu_seq_q=through_end.clamp(min=start) - start,
+            cu_seq_k=attention_metadata.cu_seq_k,
+            max_q=attention_metadata.max_q,
+            max_k=attention_metadata.max_k,
+            window_size=attention_metadata.window_size,
+            seqused_k=torch.diff(through_end),
+            block_table=attention_metadata.cu_seq_k[:-1, None]
+            + torch.arange(
+                0,
+                attention_metadata.max_k,
+                _KEYS_PER_PAGE,
+                device=cu_seq.device,
+                dtype=torch.int32,
+            ),
+        )
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self.reduce_dtype = TORCH_DTYPE_MAP[config.reduce_dtype]
+
+    def forward(
+        self,
+        q_THK: torch.Tensor,
+        kv_c_normed_TL: torch.Tensor,
+        k_shared_TR: torch.Tensor,
+        *,
+        idx_k_TE: torch.Tensor,
+        **kwargs,
+    ) -> torch.Tensor:
+        kv_c_normed_TL, k_shared_TR, idx_k_TE = cp_all_gather_tensors(
+            (kv_c_normed_TL, k_shared_TR, idx_k_TE), reduce_dtype=self.reduce_dtype
+        )
+        return KimiSparseAttention.forward(
+            self, q_THK, kv_c_normed_TL, k_shared_TR, idx_k_TE=idx_k_TE, **kwargs
+        )
 
 
 class KimiDSAAttention(KimiMLAAttention):

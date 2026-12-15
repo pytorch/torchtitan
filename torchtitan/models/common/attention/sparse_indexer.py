@@ -95,27 +95,15 @@ class InnerIndexer(Module):
             When requested, ``scores`` holds the selected logits with ``-inf``
             in unusable slots. Otherwise it has shape ``[T, 0]``.
         """
-        # The fused kernels need fp16/bf16 on NVIDIA SM90 or newer and do not
-        # fall back; CPU, fp32, ROCm, and older GPUs use the reference
-        # implementation.
-        fused = (
-            idx_q.is_cuda
-            and idx_q.dtype in (torch.float16, torch.bfloat16)
-            and has_cuda_capability(9, 0)
-        )
         k = min(self.topk, attention_metadata.max_k // self.ratio)
         with torch.no_grad():
-            topk_indices = lightning_indexer(
-                idx_q.unsqueeze(0),
-                idx_k.unsqueeze(0),
-                idx_w.unsqueeze(0),
+            topk_indices = self._select_blocks(
+                idx_q,
+                idx_k,
+                idx_w,
                 k,
-                causal=True,
-                compress_ratio=self.ratio,
-                cu_seqlens=attention_metadata.cu_seq_q,
-                cu_seqlens_k=attention_metadata.cu_seq_k,
-                impl="fused" if fused else "reference",
-            ).squeeze(0)
+                attention_metadata=attention_metadata,
+            )
 
         if not return_scores:
             return topk_indices, idx_q.new_empty((idx_q.size(0), 0))
@@ -139,6 +127,36 @@ class InnerIndexer(Module):
         logits_THK = torch.einsum("thd,tkd->thk", idx_q, selected_TKD)
         topk_scores = _weighted_relu_scores(logits_THK, idx_w, valid_TK)
         return topk_indices, topk_scores
+
+    def _select_blocks(
+        self,
+        idx_q,
+        idx_k,
+        idx_w,
+        topk: int,
+        *,
+        attention_metadata: VarlenAttentionMetadata,
+    ) -> torch.Tensor:
+        """Return int32 ``[T, topk]`` document-local selections."""
+        # The fused kernels need fp16/bf16 on NVIDIA SM90 or newer and do not
+        # fall back; CPU, fp32, ROCm, and older GPUs use the reference
+        # implementation.
+        fused = (
+            idx_q.is_cuda
+            and idx_q.dtype in (torch.float16, torch.bfloat16)
+            and has_cuda_capability(9, 0)
+        )
+        return lightning_indexer(
+            idx_q.unsqueeze(0),
+            idx_k.unsqueeze(0),
+            idx_w.unsqueeze(0),
+            topk,
+            causal=True,
+            compress_ratio=self.ratio,
+            cu_seqlens=attention_metadata.cu_seq_q,
+            cu_seqlens_k=attention_metadata.cu_seq_k,
+            impl="fused" if fused else "reference",
+        ).squeeze(0)
 
 
 @local_compile("indexer_teacher", is_batch_invariant=False, is_bitwise=False)
