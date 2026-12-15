@@ -399,6 +399,9 @@ class TestFTCheckpointManager(unittest.TestCase):
                 else:
                     joining.load_state_dict(payload)
                     self.assertEqual(train_state.step, recovered_step)
+                    torch.testing.assert_close(
+                        joining.model.weight, healthy.model.weight
+                    )
 
     def test_optimizer_cache_metadata_changes_only_after_explicit_refresh(self):
         replica = self._build_replica(replica_id=0)
