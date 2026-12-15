@@ -66,13 +66,18 @@ def deepseek_v4_1_optimizer(
     Sinkhorn-balanced momentum updates the token and image marker embeddings,
     the Engram tables (at 5x the learning rate) and the LM head.
 
-    Requires ``tensor_parallel_degree=1``: the DistMuon layouts shard compute
-    over ``dp_shard`` only.
+    Requires ``tensor_parallel_degree=1`` and ``pipeline_parallel_degree=1``
+    (see the error below).
     """
-    if parallelism.tensor_parallel_degree > 1:
+    if (
+        parallelism.tensor_parallel_degree > 1
+        or parallelism.pipeline_parallel_degree > 1
+    ):
         raise ValueError(
-            "The DeepSeek V4.1 DistMuon layouts do not declare the tp axis; use "
-            "tensor_parallel_degree=1 with deepseek_v4_1_optimizer."
+            "deepseek_v4_1_optimizer requires tensor_parallel_degree=1 and "
+            "pipeline_parallel_degree=1: its DistMuon layouts do not declare the "
+            "tp axis, and on pipeline stages without the embeddings or LM head "
+            "its Sinkhorn groups would match no parameters."
         )
     owned = ComputeLayout(
         shardings_by_mesh_axis={"dp_shard": Owned()}, compute_dtype=torch.bfloat16
@@ -290,11 +295,18 @@ def deepseek_v4_1_debugmodel_fsdp2_ep2() -> Trainer.Config:
     return config
 
 
-def deepseek_v4_1_debugmodel_tp2_ep2() -> Trainer.Config:
-    """TP2 with sequence parallelism; experts are sharded over the TP ranks."""
+def deepseek_v4_1_debugmodel_fsdp2_tp2_pp2_ep2() -> Trainer.Config:
+    """FSDP2, TP2 with SP, EP2, and interleaved 1F1B over four virtual stages."""
     return deepseek_v4_1_debugmodel(
         parallelism=ParallelismConfig(
+            data_parallel_shard_degree=2,
             tensor_parallel_degree=2,
+            pipeline_parallel_degree=2,
+            pipeline_parallel_layers_per_stage=3,
+            pipeline_parallel_first_stage_less_layers=0,
+            pipeline_parallel_last_stage_less_layers=0,
+            pipeline_parallel_schedule="Interleaved1F1B",
+            num_pp_microbatches=4,
             expert_parallel_degree=2,
         )
     )
