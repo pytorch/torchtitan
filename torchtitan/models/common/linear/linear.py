@@ -36,7 +36,7 @@ from torchtitan.models.common.linear.inplace_wgrad_accum import (
 
 
 # Inductor can change the score gradient's reduction over I with the row count.
-@local_compile("score_scale", batch_invariant=False)
+@local_compile("score_scale", is_batch_invariant=False, is_bitwise=False)
 def scale_rows_by_scores(
     input_RI: torch.Tensor, scores_R: torch.Tensor
 ) -> torch.Tensor:
