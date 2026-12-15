@@ -151,8 +151,8 @@ class ActorSystem(Configurable, abc.ABC):
 
     @abc.abstractmethod
     async def stop_generator(self, index: int) -> None:
-        """Stop generator ``index``'s processes, raising ``TimeoutError`` after about 3x the slowest stop
-        measured on 8 GPUs. A repeat call shares the first stop's outcome, waiting for it if it still runs."""
+        """Stop generator ``index``'s processes and log the time or error. Raises ``TimeoutError`` after about 3x the
+        slowest stop measured on 8 GPUs, and a repeat call shares the first stop's outcome, waiting if it still runs."""
 
     @abc.abstractmethod
     async def stop(self) -> None:
