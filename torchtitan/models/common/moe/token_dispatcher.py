@@ -148,6 +148,8 @@ class LocalTokenDispatcher(Module):
         topk_scores_TK: torch.Tensor,
         topk_expert_ids_TK: torch.Tensor,
         routing_map_TE: torch.Tensor,
+        *,
+        padding_mask_T: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, LocalDispatchMetadata]:
         """Reorder tokens by expert for local computation.
 
@@ -156,6 +158,7 @@ class LocalTokenDispatcher(Module):
             topk_scores_TK: ``(T, K)`` routing scores
             topk_expert_ids_TK: ``(T, K)`` expert indices per token
             routing_map_TE: ``(T, E)`` bool, true where a token routes to an expert
+            padding_mask_T: Optional ``(T,)`` bool mask, true for padding tokens.
 
         Returns:
             routed_input_RD: ``[R = sum(num_local_tokens_per_expert_E), input_dim(D)]``.
@@ -163,6 +166,9 @@ class LocalTokenDispatcher(Module):
             num_local_tokens_per_expert_E: ``(E,)`` token counts per expert
             metadata: LocalDispatchMetadata for combine()
         """
+        # TODO(acisseJZhong): skip padding rows' dispatch, expert compute and
+        # combine in the stock token dispatchers too, as Dist-MoE does.
+        del padding_mask_T
         num_local_tokens_per_expert_E = routing_map_TE.sum(dim=0)
         # R = N (no EP all-to-all)
         routed_input_RD, row_of_route_N = self._local_reorder(x_TD, topk_expert_ids_TK)
@@ -225,6 +231,8 @@ class BaseEPTokenDispatcher(LocalTokenDispatcher, ABC):
         topk_scores_TK: torch.Tensor,
         topk_expert_ids_TK: torch.Tensor,
         routing_map_TE: torch.Tensor,
+        *,
+        padding_mask_T: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, object]:
         """Dispatch physically padded local tokens.
 
@@ -382,6 +390,8 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
         topk_scores_TK: torch.Tensor,
         topk_expert_ids_TK: torch.Tensor,
         routing_map_TE: torch.Tensor,
+        *,
+        padding_mask_T: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor, torch.Tensor, AllToAllDispatchMetadata | LocalDispatchMetadata
     ]:
@@ -398,6 +408,7 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
             topk_scores_TK: ``(T, K)`` routing scores
             topk_expert_ids_TK: ``(T, K)`` expert indices
             routing_map_TE: ``(T, E)`` bool routing map for this local token shard
+            padding_mask_T: Optional ``(T,)`` bool mask, true for padding tokens.
 
         Returns:
             routed_input_RD: ``[R = sum(num_tokens_per_local_expert_e), input_dim(D)]``.
@@ -413,8 +424,10 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
                 topk_scores_TK,
                 topk_expert_ids_TK,
                 routing_map_TE,
+                padding_mask_T=padding_mask_T,
             )
 
+        del padding_mask_T
         num_local_tokens_per_expert_E = routing_map_TE.sum(dim=0)
         (
             routed_input_RD,
@@ -697,6 +710,8 @@ class TorchAOTokenDispatcher(AllToAllTokenDispatcher):
         topk_scores_TK,
         topk_expert_ids_TK,
         routing_map_TE,
+        *,
+        padding_mask_T: torch.Tensor | None = None,
     ):
         if _ep_process_group() is not None:
             return super().dispatch(
@@ -704,7 +719,10 @@ class TorchAOTokenDispatcher(AllToAllTokenDispatcher):
                 topk_scores_TK,
                 topk_expert_ids_TK,
                 routing_map_TE,
+                padding_mask_T=padding_mask_T,
             )
+
+        del padding_mask_T
 
         # EP=1: no all-to-all. Locally reorder tokens to expert-sorted order,
         # then apply the padded permute so the quantized grouped GEMM sees
@@ -891,11 +909,13 @@ class DeepEPTokenDispatcher(BaseEPTokenDispatcher):
         topk_scores_TK: torch.Tensor,
         topk_expert_ids_TK: torch.Tensor,
         routing_map_TE: torch.Tensor,
+        *,
+        padding_mask_T: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, EPDispatchMetadata]:
         """Dispatch through the preallocated ElasticBuffer."""
         # Ignore input routing_map_TE. DeepEP returns the number
         # of global routed tokens for every local expert using other inputs.
-        del routing_map_TE
+        del routing_map_TE, padding_mask_T
         ep_group = _ep_process_group()
         assert ep_group is not None, (
             "the EP process group must be set before dispatch. "
@@ -1032,11 +1052,13 @@ class HybridEPTokenDispatcher(BaseEPTokenDispatcher):
         topk_scores_TK: torch.Tensor,
         topk_expert_ids_TK: torch.Tensor,
         routing_map_TE: torch.Tensor,
+        *,
+        padding_mask_T: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, EPDispatchMetadata]:
         """Dispatch through the preallocated HybridEP buffer."""
         # Ignore input routing_map_TE. HybridEP returns the
         # number of global routed tokens for every local expert using other inputs.
-        del routing_map_TE
+        del routing_map_TE, padding_mask_T
         ep_group = _ep_process_group()
         assert ep_group is not None, (
             "the EP process group must be set before dispatch. "
