@@ -193,6 +193,8 @@ def rl_grpo_qwen35_9b_terminal_bench() -> Controller.Config:
             train_dataset="local/tmax@v1",
             validation_dataset="terminal-bench/terminal-bench-2-1",
             max_context_length=max_context_length,
+            # TODO: on the same TMax tasks, bash-harness rollouts took 1.46x Terminus-2's turns and
+            #   hit this cap in 5.6% vs 3.5% of rollouts (3-step A/B); revisit after a longer run.
             max_turns=120,
         ),
         renderer=from_renderers(
