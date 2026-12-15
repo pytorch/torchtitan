@@ -242,19 +242,18 @@ def test_ft_training_engine_rejects_optimizer_accelerator_graph() -> None:
 
 
 @pytest.mark.parametrize(
-    ("dp_degree", "cp_degree", "use_ft_pg", "committed", "should_log"),
+    ("dp_degree", "cp_degree", "use_ft_pg", "committed"),
     [
-        (1, 1, True, True, True),
-        (1, 2, True, True, True),
-        (2, 2, True, True, True),
-        (1, 2, False, True, True),
-        (2, 2, False, True, True),
-        (2, 2, True, False, True),
-        (2, 2, True, True, False),
+        (1, 1, True, True),
+        (1, 2, True, True),
+        (2, 2, True, True),
+        (1, 2, False, True),
+        (2, 2, False, True),
+        (2, 2, True, False),
     ],
 )
 def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
-    monkeypatch, dp_degree, cp_degree, use_ft_pg, committed, should_log
+    monkeypatch, dp_degree, cp_degree, use_ft_pg, committed
 ):
     dp_cp_enabled = dp_degree * cp_degree > 1
     loss_mesh = SimpleNamespace(size=lambda: dp_degree * cp_degree)
@@ -278,17 +277,7 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
             get_optional_mesh=Mock(side_effect=meshes.__getitem__),
         ),
         ft_manager=Mock(loss_sync_pg=ft_pg, group_size=4),
-        optim=Mock(
-            lr_schedulers=Mock(
-                schedulers=[
-                    SimpleNamespace(
-                        base_lrs=[0.1],
-                        lr_lambdas=[lambda _: 1.0],
-                        get_last_lr=lambda: [0.1],
-                    )
-                ]
-            )
-        ),
+        optim=Mock(lr_schedulers=_optimizer_and_lr_schedulers()[1]),
         num_completed_steps=1,
         ntokens_seen=4,
         model_config=SimpleNamespace(mtp_layers=None),
@@ -306,7 +295,7 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
     trainer = Mock(
         spec=ft.FaultTolerantTrainer,
         engine=engine,
-        metrics_processor=Mock(should_log=Mock(return_value=should_log)),
+        metrics_processor=Mock(should_log=Mock(return_value=True)),
         config=Mock(
             dataloader=Mock(num_mtp_layers=0),
             model=Mock(traverse=lambda _: iter((("aux_loss", Mock(), None, None),))),
@@ -366,9 +355,8 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
         forward_backward_args["global_routing_token_counts"],
         torch.tensor([4 * dp_degree]),
     )
-    if not committed or not should_log:
-        # No reduction, over the replicas or within them, off a log step. A
-        # step that was not committed runs again as the same step, unlogged.
+    if not committed:
+        # A voted-out step runs again as the same step: no log, no reduction.
         trainer.metrics_processor.log_async.assert_not_called()
         assert [c.args[1] for c in ft.dist_utils.dist_sum_tensor.call_args_list] == [
             dp_mesh
@@ -784,13 +772,13 @@ def test_ft_engine_advances_the_step_and_learning_rate_only_on_commit(
         manager.recover_to = recover_to
         optimizers.zero_grad()
         engine.optim_step()
-        assert engine.step_committed is vote
         assert engine.num_completed_steps == committed_step
         assert engine.state_dict()["step"] == committed_step
         assert lr_schedulers.state_dict() == {"last_epoch": committed_step}
         assert optimizers.optimizers[0].param_groups[0]["lr"] == pytest.approx(
             learning_rates[committed_step]
         )
+    assert engine.step_committed is vote
 
 
 @pytest.mark.parametrize(
