@@ -506,7 +506,14 @@ class FaultTolerantTrainer(Configurable):
             else global_loss_token_counts[0]
         )
 
+        # The LR the optimizer steps with. With a per-step quorum, a recovery in
+        # should_commit() during optim_step can replace it, so the TorchFT
+        # optimizer container records it right before the optimizer steps.
+        optimizers = engine.optim.optimizers
+        lr = optimizers.optimizers[0].param_groups[0]["lr"]
         grad_norm = engine.optim_step()
+        if isinstance(optimizers, TorchFTOptimizersContainer):
+            lr = optimizers.step_lr
         self._local_num_flops_since_last_log += forward_backward_result.num_flops
 
         # log metrics
@@ -530,12 +537,6 @@ class FaultTolerantTrainer(Configurable):
             should_log = self.metrics_processor.should_log(engine.num_completed_steps)
         if not should_log:
             return
-        # The LR the optimizer stepped with. Not get_last_lr(): by now it is the
-        # next step's, and a recovery during the step replaced the one read before.
-        scheduler = engine.optim.lr_schedulers.schedulers[0]
-        lr = scheduler.base_lrs[0] * scheduler.lr_lambdas[0](
-            engine.num_completed_steps - 1
-        )
 
         accumulated_loss = forward_backward_result.loss
         mean_num_flops = self._local_num_flops_since_last_log

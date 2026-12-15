@@ -261,6 +261,7 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
     ft_pg = Mock(size=lambda: 2) if use_ft_pg else None
     cp_mesh = SimpleNamespace()
     meshes = {"dp": dp_mesh, "cp": cp_mesh, "loss": loss_mesh}
+    optimizers, lr_schedulers = _optimizer_and_lr_schedulers()
     engine = Mock(
         spec=ft.FaultTolerantTrainingEngine,
         config=Mock(training=Mock(disable_accelerator_graphs=True)),
@@ -277,7 +278,7 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
             get_optional_mesh=Mock(side_effect=meshes.__getitem__),
         ),
         ft_manager=Mock(loss_sync_pg=ft_pg, group_size=4),
-        optim=Mock(lr_schedulers=_optimizer_and_lr_schedulers()[1]),
+        optim=Mock(optimizers=optimizers, lr_schedulers=lr_schedulers),
         num_completed_steps=1,
         ntokens_seen=4,
         model_config=SimpleNamespace(mtp_layers=None),
@@ -457,12 +458,13 @@ def _replica_group_logs(
     source_step_offset=0,
     loaded_step=None,
     recover_attempt=-1,
+    load_lr_schedule=True,
 ):
     """Run train_step on one replica group for each vote, with the engine's
     real optim_step, and return whether each attempt ran the log-step
     reduction over loss_sync_pg. The attempt at index ``recover_attempt`` (by
     default the last) recovers to ``recover_to``; ``loaded_step`` is the step
-    of a checkpoint loaded first."""
+    of a checkpoint loaded first, with its LR schedule if ``load_lr_schedule``."""
     manager = _CommittedStepManager(votes=votes)
     manager.source_step_offset = source_step_offset
     optimizers, lr_schedulers = _optimizer_and_lr_schedulers()
@@ -520,7 +522,12 @@ def _replica_group_logs(
     engine.sdc_replayer = None
     manager.load_train_state = _train_state_loader(engine, lr_schedulers)
     if loaded_step is not None:
-        manager.load_train_state({"step": loaded_step, "ntokens_seen": 4})
+        load = (
+            manager.load_train_state
+            if load_lr_schedule
+            else lambda sd: ft.FaultTolerantTrainingEngine.load_state_dict(engine, sd)
+        )
+        load({"step": loaded_step, "ntokens_seen": 4})
     log_freq = 10
     metrics_processor = SimpleNamespace(
         step_last_log=None, config=SimpleNamespace(log_freq=log_freq), flush=Mock()
@@ -619,6 +626,17 @@ def test_ft_replica_groups_agree_on_the_log_step(monkeypatch) -> None:
     )
     assert a_log.end_to_end_divisors[-1] == 10
     assert c_log.end_to_end_divisors[-1] == 2
+
+
+def test_ft_logs_the_learning_rate_the_optimizer_stepped_with(monkeypatch) -> None:
+    """The logged LR is the one the optimizer stepped with, also when the LR
+    schedule's epoch is not the step, as after a resume with lr_scheduler in
+    checkpointer.exclude_from_loading."""
+    _, step, log, _ = _replica_group_logs(
+        monkeypatch, [True], loaded_step=19, load_lr_schedule=False
+    )
+    assert step == 20
+    assert log.call_args.kwargs["extra_metrics"]["lr"] == _learning_rates(1)[0]
 
 
 def _learning_rates(num_steps):
