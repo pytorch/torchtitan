@@ -34,7 +34,7 @@ from torchtitan.models.common.decoder_sharding import (
 )
 from torchtitan.models.common.nn_modules import LayerNorm
 from torchtitan.models.common.param_init import depth_scaled_std
-from torchtitan.models.common.rope import ComplexVisionRoPE, YaRNScalingConfig
+from torchtitan.models.common.rope import ComplexVisionRoPE, DeepSeekYaRNScalingConfig
 from torchtitan.models.common.vision_encoder import (
     VisionAttention,
     VisionMLP,
@@ -326,7 +326,7 @@ def _debugmodel(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling=YaRNScalingConfig(factor=40.0, mscale=0.70, mscale_all_dim=0.70),
+            scaling=DeepSeekYaRNScalingConfig(factor=40.0, mscale_all_dim=0.70),
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
@@ -537,7 +537,7 @@ def _kimi_k2_5(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=50000.0,
-            scaling=YaRNScalingConfig(factor=64.0, mscale=1.0, mscale_all_dim=1.0),
+            scaling=DeepSeekYaRNScalingConfig(factor=64.0, mscale_all_dim=1.0),
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,

@@ -25,6 +25,7 @@ from torchtitan.models.common.rope import (
     ComplexVisionRoPE,
     CosSinRoPE,
     CosSinVisionRoPE,
+    DeepSeekYaRNScalingConfig,
     RoPE,
     YaRNScalingConfig,
 )
@@ -328,36 +329,46 @@ class TestYaRNScaling(unittest.TestCase):
         )
         attention_config = model_config.layers[0].attention
         assert isinstance(attention_config, DeepSeekMLAAttention.Config)
-        assert isinstance(attention_config.rope.scaling, YaRNScalingConfig)
+        scaling = attention_config.rope.scaling
+        assert isinstance(scaling, DeepSeekYaRNScalingConfig)
         attention_config.rope = dataclasses.replace(
             attention_config.rope,
-            max_context_length=attention_config.rope.scaling.original_seq_len // 2,
+            max_context_length=scaling.original_seq_len // 2,
         )
         attention = attention_config.build()
 
-        assert attention_config.rope.scaling.mscale_all_dim is not None
-        expected_mscale = (
-            0.1
-            * attention_config.rope.scaling.mscale_all_dim
-            * math.log(attention_config.rope.scaling.factor)
-            + 1.0
-        )
+        expected_mscale = 0.1 * scaling.mscale_all_dim * math.log(scaling.factor) + 1.0
         expected_softmax_scale = (
             attention.qk_head_dim**-0.5 * expected_mscale * expected_mscale
         )
         self.assertEqual(attention.softmax_scale, expected_softmax_scale)
 
-    def test_yarn_rope_magnitude_and_softmax_scale_factor(self):
+    def test_yarn_attention_scaling_and_softmax_scale_factor(self):
         factor = 4.0
         default_mag = 0.1 * math.log(factor) + 1.0
         dsv3_mag = 0.1 * 0.70 * math.log(factor) + 1.0
+        rotated_mag = 0.1 * 1.20 * math.log(factor) + 1.0
         cases = (
             (YaRNScalingConfig(factor=factor), default_mag, 1.0),
             (YaRNScalingConfig(factor=factor, attention_factor=1.0), 1.0, 1.0),
             (YaRNScalingConfig(factor=factor, attention_factor=1.25), 1.25, 1.0),
             (
-                YaRNScalingConfig(factor=factor, mscale=0.70, mscale_all_dim=0.70),
+                DeepSeekYaRNScalingConfig(factor=factor, mscale_all_dim=0.70),
                 1.0,
+                dsv3_mag * dsv3_mag,
+            ),
+            (
+                DeepSeekYaRNScalingConfig(
+                    factor=factor, mscale=0.70, mscale_all_dim=0.70
+                ),
+                1.0,
+                dsv3_mag * dsv3_mag,
+            ),
+            (
+                DeepSeekYaRNScalingConfig(
+                    factor=factor, mscale=1.20, mscale_all_dim=0.70
+                ),
+                rotated_mag / dsv3_mag,
                 dsv3_mag * dsv3_mag,
             ),
         )
@@ -384,27 +395,33 @@ class TestYaRNScaling(unittest.TestCase):
                         atol=1e-6,
                     )
 
-        for bad_kwargs, pattern in (
-            ({"attention_factor": 0.0}, "attention_factor must be positive"),
-            ({"attention_factor": -1.0}, "attention_factor must be positive"),
-            ({"mscale": 0.70}, "mscale and mscale_all_dim must be set together"),
+        for build_bad, pattern in (
             (
-                {"mscale_all_dim": 0.70},
-                "mscale and mscale_all_dim must be set together",
+                lambda: YaRNScalingConfig(factor=factor, attention_factor=0.0),
+                "attention_factor must be positive",
             ),
             (
-                {"attention_factor": 1.0, "mscale": 0.70, "mscale_all_dim": 0.70},
-                "either YaRN attention_factor or",
+                lambda: YaRNScalingConfig(factor=factor, attention_factor=-1.0),
+                "attention_factor must be positive",
             ),
-            ({"mscale": 0.0, "mscale_all_dim": 0.70}, "mscale must be positive"),
             (
-                {"mscale": 0.70, "mscale_all_dim": -1.0},
+                lambda: DeepSeekYaRNScalingConfig(factor=factor, mscale_all_dim=0.0),
                 "mscale_all_dim must be positive",
             ),
+            (
+                lambda: DeepSeekYaRNScalingConfig(factor=factor, mscale_all_dim=-1.0),
+                "mscale_all_dim must be positive",
+            ),
+            (
+                lambda: DeepSeekYaRNScalingConfig(
+                    factor=factor, mscale=0.0, mscale_all_dim=0.70
+                ),
+                "mscale must be positive",
+            ),
         ):
-            with self.subTest(bad_kwargs=bad_kwargs):
+            with self.subTest(pattern=pattern):
                 with self.assertRaisesRegex(ValueError, pattern):
-                    YaRNScalingConfig(factor=factor, **bad_kwargs)
+                    build_bad()
 
 
 class TestPerLayerRoPECache(unittest.TestCase):

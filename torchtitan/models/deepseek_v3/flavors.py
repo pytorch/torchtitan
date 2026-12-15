@@ -55,7 +55,7 @@ from torchtitan.models.common.moe.sharding import (
     router_sharding_config,
 )
 from torchtitan.models.common.param_init import depth_scaled_std
-from torchtitan.models.common.rope import YaRNScalingConfig
+from torchtitan.models.common.rope import DeepSeekYaRNScalingConfig
 
 from .attention import DeepSeekMLAAttention
 from .model import DeepSeekV3Model, DeepSeekV3TransformerBlock
@@ -489,7 +489,7 @@ def _debugmodel(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling=YaRNScalingConfig(factor=40.0, mscale=0.70, mscale_all_dim=0.70),
+            scaling=DeepSeekYaRNScalingConfig(factor=40.0, mscale_all_dim=0.70),
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
@@ -568,7 +568,7 @@ def _16b(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling=YaRNScalingConfig(factor=40.0, mscale=0.70, mscale_all_dim=0.70),
+            scaling=DeepSeekYaRNScalingConfig(factor=40.0, mscale_all_dim=0.70),
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
@@ -650,7 +650,7 @@ def _236b(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling=YaRNScalingConfig(factor=40.0, mscale=1.0, mscale_all_dim=1.0),
+            scaling=DeepSeekYaRNScalingConfig(factor=40.0, mscale_all_dim=1.0),
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
@@ -733,7 +733,7 @@ def _671b(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling=YaRNScalingConfig(factor=40.0, mscale=1.0, mscale_all_dim=1.0),
+            scaling=DeepSeekYaRNScalingConfig(factor=40.0, mscale_all_dim=1.0),
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,

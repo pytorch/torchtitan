@@ -340,13 +340,13 @@ class DeepSeekV4Attention(Attention):
             # forward un-rotates output with rope(..., inverse=True) (needs unit norm)
             # and does not fold softmax_scale_factor().
             if (
-                self.rope.rope_magnitude() != 1.0
+                self.rope.attention_scaling() != 1.0
                 or self.rope.softmax_scale_factor() != 1.0
             ):
                 raise ValueError(
                     "DeepSeekV4Attention supports YaRN frequencies only; set "
                     "YaRNScalingConfig(attention_factor=1.0) on rope, got "
-                    f"rope_magnitude={self.rope.rope_magnitude()} and "
+                    f"attention_scaling={self.rope.attention_scaling()} and "
                     f"softmax_scale_factor={self.rope.softmax_scale_factor()}."
                 )
 

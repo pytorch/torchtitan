@@ -55,18 +55,10 @@ class DeepSeekMLAAttention(Attention):
 
         def __post_init__(self) -> None:
             Attention.Config.__post_init__(self)
-
             if not isinstance(self.inner_attention, MLAAttention.Config):
                 raise ValueError(
                     "DeepSeekMLAAttention requires an MLAAttention.Config, "
                     f"but got {type(self.inner_attention).__qualname__}."
-                )
-
-            if self.rope.rope_magnitude() != 1.0:
-                raise ValueError(
-                    "DeepSeekMLAAttention folds YaRN magnitude into softmax_scale; "
-                    "set equal YaRNScalingConfig(mscale=..., mscale_all_dim=...) on "
-                    f"rope, got rope_magnitude={self.rope.rope_magnitude()}."
                 )
 
         def flops(self, positions: torch.Tensor) -> int:
