@@ -108,9 +108,9 @@ Pass `moment_cpu_offload_fqns=("layers.0.weight",)` to FlexShard `DistMuon` to
 keep the named local parameters' momentum in pinned CPU memory. `None` (the
 default) disables offload. In an offload-enabled run, pass `()` on ranks with
 no selected shards so checkpoint state is initialized on every rank. FlexShard
-stages the selected FQNs in runtime prepare order. TorchTitan recipes can also
-set `DistMuon.Config(..., moment_cpu_offload_fqns="all")` to select every Muon
-parameter.
+stages the selected FQNs in runtime prepare order. TorchTitan recipes resolve
+FQN globs to local names before calling FlexShard. Use `moment_cpu_offload_fqns=("*",)`
+to select every Muon parameter.
 See [CPU-offloaded moments](../../components/optim/CPU_OFFLOADED_MOMENTS.md) for
 configuration, allocator and NUMA requirements.
 

@@ -2,9 +2,9 @@
 
 ### DistMuon
 
-Set `DistMuon.Config(..., moment_cpu_offload_fqns="all")` to keep every Muon
+Set `DistMuon.Config(..., moment_cpu_offload_fqns=("*",))` to keep every Muon
 parameter's momentum in pinned CPU memory. For partial offload, pass a tuple
-of exact parameter names, such as `("layers.0.attention.wo.weight",)`.
+of parameter names or glob patterns, such as `("layers.*.attention.wo.weight",)`.
 `None` (the default) keeps all momentum on the accelerator.
 Parameters, gradients and computation remain on the accelerator.
 

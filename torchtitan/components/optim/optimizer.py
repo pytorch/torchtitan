@@ -11,6 +11,7 @@ import re
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from fnmatch import fnmatch
 from typing import Any, cast, Literal, overload, TYPE_CHECKING
 
 import torch
@@ -278,9 +279,9 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
         Newton-Schulz there and copies the result back. Momentum, parameters,
         gradients and the exchange between ranks stay where they are, so this only
         changes anything when the parameters live on the host."""
-        moment_cpu_offload_fqns: Literal["all"] | tuple[str, ...] | None = None
-        """Parameter FQNs whose momentum lives in pinned CPU memory.
-        "all" selects every Muon parameter; None keeps momentum on the device.
+        moment_cpu_offload_fqns: tuple[str, ...] | None = None
+        """FQN globs selecting which Muon momenta live in pinned CPU memory.
+        ``("*",)`` selects all Muon parameters. ``None`` keeps momentum on the device.
         See ``CPU_OFFLOADED_MOMENTS.md``."""
         max_nccl_ctas_for_comms: int = -1  # Cap NCCL CTAs to save memory; <=0 disables.
         """Limit NCCL CTAs for DistMuon redistribution only; ``<= 0`` disables.
@@ -300,16 +301,18 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
         """
 
         def __post_init__(self) -> None:
-            fqns = self.moment_cpu_offload_fqns
-            if fqns is None or fqns == "all":
+            patterns = self.moment_cpu_offload_fqns
+            if patterns is None:
                 return
-            if not isinstance(fqns, tuple):
+            if not isinstance(patterns, tuple):
                 raise ValueError(
-                    "moment_cpu_offload_fqns must be None, 'all', or a tuple of FQNs"
+                    "moment_cpu_offload_fqns must be None or a tuple of FQN patterns"
                 )
-            for fqn in fqns:
-                if not isinstance(fqn, str) or fqn not in self.compute_sharding_by_fqn:
-                    raise ValueError(f"Unknown Muon momentum offload FQN: {fqn!r}")
+            for pattern in patterns:
+                if not isinstance(pattern, str) or not any(
+                    fnmatch(fqn, pattern) for fqn in self.compute_sharding_by_fqn
+                ):
+                    raise ValueError(f"No Muon parameter matches {pattern!r}")
 
     def __init__(
         self,
@@ -364,13 +367,10 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
                 axes_list, backend=backend, pg_options=pg_options
             )
         groups = cast(Iterable[dict[str, Any]], params)
-        selection = config.moment_cpu_offload_fqns
-        offload_fqns: tuple[str, ...] | None
-        # A recipe's FQN list can span several pipeline stages.
-        if selection is not None and (
-            selection == "all"
-            or (parallelism_context is not None and parallelism_context.pp > 1)
-        ):
+        patterns = config.moment_cpu_offload_fqns
+        offload_fqns = None
+        if patterns is not None:
+            # A pattern can match parameters on other pipeline stages.
             groups = [
                 {**group, "param_names": tuple(group["param_names"])}
                 for group in groups
@@ -379,10 +379,8 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
                 fqn
                 for group in groups
                 for fqn in group["param_names"]
-                if selection == "all" or fqn in selection
+                if any(fnmatch(fqn, pattern) for pattern in patterns)
             )
-        else:
-            offload_fqns = selection
         check_rounding = bool(offload_fqns) and (
             torch.accelerator.current_accelerator() == torch.device("cuda")
         )
