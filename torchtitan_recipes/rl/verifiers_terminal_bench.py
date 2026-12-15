@@ -145,8 +145,9 @@ def rl_grpo_qwen35_9b_terminal_bench() -> Controller.Config:
 
     16 GPUs: 8 trainer (FSDP=8) and 8 one-GPU generators.
     """
-    # Agent turns average about 1.1K tokens (completion plus terminal output),
-    # so 120 turns need about 128K.
+    # Bash-harness turns averaged about 500 tokens (completion plus command output) on TMax and
+    # 700 on Terminal-Bench 2.1 in a 3-step run, so 120 turns mostly fit in 128K; compaction
+    # summarizes longer histories.
     max_context_length = 131072
     max_output_tokens = 16384
     async_loop = AsyncLoopConfig(

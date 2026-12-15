@@ -110,6 +110,9 @@ python -m torchtitan.rl.examples.verifiers.terminal_bench.prepare_tmax \
   but its output pipe closes then. Before `tests/test.sh` runs, a server that logs to
   stdout or stderr starts failing every request, and a loop that prints dies. Jobs
   started with their output redirected (`cmd > log 2>&1 &`) are unaffected.
+- A command that never exits (a server started in the foreground, `curl` without
+  `--max-time`) blocks the agent for up to an hour, Verifiers' fixed per-command limit.
+  The model can't interrupt it, so the rollout usually ends at `timeout.rollout`.
 - The agent's program runs in the sandbox with the model endpoint and API key on its
   command line, so an agent command such as `pkill -f api` or `pkill -f python` ends the
   rollout as an error.
