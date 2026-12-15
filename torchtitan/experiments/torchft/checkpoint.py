@@ -167,7 +167,9 @@ class TorchFTCheckpointManager(CheckpointManager):
                 # LocalSGD/DiLoCo, whose TorchTitan step also advances on inner
                 # steps, nor for a later recovery (a relaunched group healing
                 # from live ones). Checkpoints of the same step with different
-                # weights are not detected.
+                # weights are not detected. current_step() is the quorum's max
+                # step here: TorchFT sets it on its quorum thread and calls this
+                # function after waiting for that thread.
                 loaded_step = self.states[TRAIN_STATE].state_dict()["step"]
                 recovered_step = state_dict[TRAIN_STATE]["step"]
                 if (
