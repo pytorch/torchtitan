@@ -54,7 +54,7 @@ from torchtitan.models.common.moe.sharding import (
 )
 from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher
 from torchtitan.models.common.param_init import depth_scaled_std
-from torchtitan.models.common.rope import DeepSeekYaRNScalingConfig
+from torchtitan.models.common.rope import YaRNScalingConfig
 from .model import GptOssAttention, GptOssModel, GptOssTransformerBlock
 from .moe import GptOssGroupedLinear
 from .sharding import attention_sharding_config, routed_expert_linear_sharding_config
@@ -68,9 +68,6 @@ __all__ = [
 _NORM_INIT = {"weight": nn.init.ones_}
 # GPT-OSS uses std=0.02 for embeddings (model-specific)
 _EMBEDDING_INIT = {"weight": partial(nn.init.normal_, std=0.02)}
-# TODO: switch to YaRNScalingConfig(factor=32, truncate=False) so the RoPE
-# cache carries YaRN's magnitude like HF, and refresh the GPT-OSS loss goldens.
-_YARN_SCALING = DeepSeekYaRNScalingConfig(factor=32, truncate=False, mscale_all_dim=1.0)
 
 
 def _output_linear_init(dim: int) -> dict[str, Callable]:
@@ -336,7 +333,7 @@ def _debugmodel(
                 dim=64,
                 max_context_length=seq_len,
                 theta=150000.0,
-                scaling=_YARN_SCALING,
+                scaling=YaRNScalingConfig(factor=32, truncate=False),
             ),
             enable_sp=parallelism.enable_sequence_parallel,
             enable_ep=parallelism.expert_parallel_degree > 1,
@@ -390,7 +387,7 @@ def _20b(
                 dim=64,
                 max_context_length=seq_len,
                 theta=150000.0,
-                scaling=_YARN_SCALING,
+                scaling=YaRNScalingConfig(factor=32, truncate=False),
             ),
             enable_sp=parallelism.enable_sequence_parallel,
             enable_ep=parallelism.expert_parallel_degree > 1,
@@ -444,7 +441,7 @@ def _120b(
                 dim=64,
                 max_context_length=seq_len,
                 theta=150000.0,
-                scaling=_YARN_SCALING,
+                scaling=YaRNScalingConfig(factor=32, truncate=False),
             ),
             enable_sp=parallelism.enable_sequence_parallel,
             enable_ep=parallelism.expert_parallel_degree > 1,
