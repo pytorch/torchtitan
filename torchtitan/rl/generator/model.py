@@ -26,12 +26,14 @@ from torchtitan.components import loss as _loss  # noqa: F401
 from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.components.checkpointer.utils import canonical_fqn
 from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
+from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 from torchtitan.distributed.fsdp import maybe_store_frozen_params_in_param_dtype_
 from torchtitan.distributed.fsdp_lifecycle import complete_fsdp_grouped_forward
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.distributed.spmd_types import current_spmd_mesh
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.dist_moe import DistMoeRoutedExperts, DistMoeRuntime
+from torchtitan.models.common.lora import LoRALinearMixin
 from torchtitan.models.common.moe.token_dispatcher import (
     BaseEPTokenDispatcher,
     DeepEPTokenDispatcher,
@@ -517,6 +519,34 @@ class ModelStateDictLoader:
             if isinstance(module, FSDPModule):
                 _unshard_and_free_sharded_params(module)
 
+        # Merge dense LoRA adapters into their frozen base weights in place so
+        # decode skips the adapter matmuls. The immutable base copies live in
+        # pinned CPU memory (one copy of each adapted dense weight shard), with
+        # no extra GPU memory. Disabled under batch_invariant mode to preserve
+        # bitwise trainer/generator parity, and skipped when the base projection
+        # returns a higher-precision output dtype (e.g. HiMidLoLinear fp32
+        # outputs), where merging into a bf16 weight would round away small
+        # deltas that the unmerged path preserves.
+        self._merged_lora_modules: list[tuple[LoRALinearMixin, torch.Tensor]] = []
+        if not is_in_batch_invariant_mode():
+            for module in model.modules():
+                if isinstance(module, LoRALinearMixin) and (
+                    module.output_dtype is None
+                    or module.output_dtype == module.weight.dtype
+                ):
+                    base_cpu = torch.empty(
+                        module.weight.shape,
+                        dtype=module.weight.dtype,
+                        device="cpu",
+                        pin_memory=module.weight.device.type != "cpu",
+                    )
+                    with torch.inference_mode():
+                        base_cpu.copy_(module.weight)
+                    self._merged_lora_modules.append((module, base_cpu))
+                    # module.weight already holds W_base on init; avoid a
+                    # redundant CPU -> GPU copy on the initial merge.
+                    module.merge_lora_for_inference_(base_weight=module.weight)
+
     def load(self, fetch: Callable[[dict[str, torch.Tensor]], Iterable[str]]) -> None:
         """Fetch new weights into the model, allocating one FSDP group's sharded buffers at a time.
 
@@ -594,6 +624,8 @@ class ModelStateDictLoader:
         # peers. A fetch that skips unpublished keys (gpu_fetch) leaves them as is.
         if self._buffer_keys:
             fetch({key: self._model.get_buffer(key) for key in self._buffer_keys})
+        for module, base_cpu in self._merged_lora_modules:
+            module.merge_lora_for_inference_(base_weight=base_cpu)
 
 
 def _sharded_param_storages(module: FSDPModule) -> Iterator[torch.Tensor]:

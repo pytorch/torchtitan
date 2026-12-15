@@ -14,7 +14,7 @@ Shape suffixes: ``X`` arbitrary leading dimensions, ``R`` routed rows,
 import functools
 import math
 from dataclasses import dataclass
-from typing import cast, Literal
+from typing import cast, ClassVar, Literal
 
 import spmd_types as spmd
 
@@ -38,6 +38,7 @@ from torchtitan.models.common.moe.sharding import (
 TP = MeshAxisName.TP
 
 __all__ = [
+    "LoRALinearMixin",
     "get_lora_dist_moe_routed_experts",
     "get_lora_grouped_linear",
     "get_lora_linear",
@@ -58,15 +59,19 @@ class _LoRAMixin:
         self._lora_scaling = config.alpha / config.rank
 
 
-class _LoRALinearMixin(_LoRAMixin):
+class LoRALinearMixin(_LoRAMixin):
     """Add a LoRA update to a Linear's local computation."""
 
+    weight: nn.Parameter
+    output_dtype: ClassVar[torch.dtype | None]
     num_linears: int
     lora_a: Linear
     lora_b: Linear
+    _lora_merged: bool
 
     def __init__(self, config) -> None:
         super().__init__(config)
+        self._lora_merged = False
         lora_a_sharding, lora_b_sharding = self._adapter_sharding(
             config.sharding_config, num_linears=config.num_linears
         )
@@ -91,12 +96,46 @@ class _LoRALinearMixin(_LoRAMixin):
             param_init={"weight": nn.init.zeros_},
         ).build()
 
+    def merge_lora_for_inference_(self, *, base_weight: torch.Tensor) -> None:
+        """Merge LoRA adapters into ``self.weight`` in place from ``base_weight``.
+
+        Computes ``base_weight + scale * (B @ A)`` directly into ``self.weight``'s
+        existing storage so CUDA-graph addresses stay fixed without keeping an extra
+        GPU weight copy. ``base_weight`` may live on CPU (pinned) or on device.
+        """
+        assert (
+            not self.weight.requires_grad
+            and not self.lora_a.weight.requires_grad
+            and not self.lora_b.weight.requires_grad
+        ), "merge_lora_for_inference_ requires frozen inference parameters"
+        assert (
+            self.output_dtype is None or self.output_dtype == self.weight.dtype
+        ), "merge_lora_for_inference_ requires base output dtype to match weight dtype"
+        with torch.inference_mode(), spmd.no_typecheck():
+            weight_OI = self.weight.view(-1, self.weight.shape[-1])
+            if base_weight is not self.weight:
+                weight_OI.copy_(
+                    base_weight.contiguous().view(weight_OI.shape),
+                    non_blocking=True,
+                )
+            lora_b_OL = self.lora_b.weight.to(weight_OI.dtype).flatten(0, -2)
+            lora_a_LI = self.lora_a.weight.to(weight_OI.dtype)
+            weight_OI.addmm_(
+                lora_b_OL,
+                lora_a_LI,
+                beta=1.0,
+                alpha=self._lora_scaling,
+            )
+        self._lora_merged = True
+
     def _linear(
         self,
         input: torch.Tensor,
         weight: torch.Tensor,
         bias: torch.Tensor | None,
     ) -> torch.Tensor:
+        if self._lora_merged:
+            return super()._linear(input, weight, bias)  # type: ignore[misc]
         base_out_XO = super()._linear(input, weight, bias)  # type: ignore[misc]
         # The adapters call their local compute directly, so they run inside this
         # projection's remat region instead of declaring their own: a region
@@ -333,7 +372,7 @@ class _LoRAGroupedLinearMixin(_LoRAMixin):
         )
         # The adapters call their local matmul directly, so they run inside this
         # projection's remat region instead of declaring their own (see
-        # _LoRALinearMixin._linear).
+        # LoRALinearMixin._linear).
         lora_hidden_RL = _adapter_matmul(self.lora_a, input_RI, offsets_E)
         lora_out_RO = _adapter_matmul(self.lora_b, lora_hidden_RL, offsets_E)
         return base_out_RO + self._lora_scaling * lora_out_RO
@@ -491,7 +530,7 @@ def get_lora_linear(parent_cls: type[Module]) -> type[Module]:
     """Get a cached LoRA version of a linear module class."""
     parent_config_cls = parent_cls.Config
 
-    class LoRAProjection(_LoRALinearMixin, parent_cls):  # type: ignore[misc, valid-type]
+    class LoRAProjection(LoRALinearMixin, parent_cls):  # type: ignore[misc, valid-type]
         @dataclass(kw_only=True, slots=True)
         class Config(parent_config_cls):  # type: ignore[misc]
             rank: int

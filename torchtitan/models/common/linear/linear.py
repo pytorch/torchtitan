@@ -15,6 +15,7 @@
 
 import math
 from dataclasses import dataclass
+from typing import ClassVar
 
 import spmd_types as spmd
 import torch
@@ -49,6 +50,8 @@ class Linear(nn.Linear, Module):
     collectives as sibling regions. Callers must not wrap a ``Linear`` call in
     another region: a saved outer region cannot contain a recomputed one.
     """
+
+    output_dtype: ClassVar[torch.dtype | None] = None
 
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):

@@ -7,7 +7,7 @@
 """``HiMidLoLinear``: a ``Linear`` with an fp32 output and close to fp32 gradients."""
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import ClassVar, Literal
 
 import spmd_types as spmd
 import torch
@@ -39,6 +39,8 @@ class HiMidLoLinear(Linear):
 
     Accuracy and timings: https://github.com/pytorch/torchtitan/pull/4923
     """
+
+    output_dtype: ClassVar[torch.dtype | None] = torch.float32
 
     @dataclass(kw_only=True, slots=True)
     class Config(Linear.Config):
