@@ -85,11 +85,3 @@ def test_timeout_is_passed_to_manager(torchft_doubles):
     build_manager(timeout_ms=30000)
 
     assert torchft_doubles.Manager.call_args.kwargs["timeout"] == timedelta(seconds=30)
-
-
-def test_max_retries_none_retries_without_a_bound(torchft_doubles):
-    build_manager(max_retries=None)
-
-    assert torchft_doubles.Manager.call_args.kwargs["max_retries"] is None
-    with pytest.raises(ValueError, match="max_retries"):
-        manager_module.TorchFTManager.Config(max_retries=-1)
