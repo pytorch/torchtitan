@@ -236,16 +236,6 @@ class AuxLoss(Module):
         return _AuxLossInjection.apply(carrier, injected)
 
 
-def _count_aux_losses(model_parts) -> dict[tuple[str, str], int]:
-    """Count ``AuxLoss`` instances per ``(reduce_mesh, metric_name)`` key."""
-    counts: dict[tuple[str, str], int] = defaultdict(int)
-    for part in model_parts:
-        for module in part.modules():
-            if isinstance(module, AuxLoss):
-                counts[(module.reduce_mesh, module.metric_name)] += 1
-    return counts
-
-
 def _zero_aux_losses(model_parts) -> None:
     """Roll per-instance ``instance_acc`` values into the ``group_acc``
     registers (once per metric group) and clear them.
@@ -298,8 +288,8 @@ def collect_aux_loss_metrics(
             # Sum: each coordinate contributes its own data, and every layer
             # lives on exactly one pipeline stage, so summing over the reduce
             # mesh and the stages counts every layer once.  Dividing by the
-            # build-time instance count below (identical on every rank) then
-            # gives the mean over all layers.
+            # instance count gathered in ``register_aux_loss_zero_hook`` below
+            # (identical on every rank) then gives the mean over all layers.
             total = all_reduce(total, reduceOp="sum", group=mesh)
         metrics[f"{tag}/mean"] = total.double() / AuxLoss._group_counts[key]
     return metrics
@@ -310,15 +300,23 @@ def register_aux_loss_zero_hook(
     model_parts: list[nn.Module],
     parallelism_context: ParallelismContext,
 ) -> None:
-    """Register the step pre-hook that rolls per-instance ``instance_acc``
-    into the ``group_acc`` registers and zeroes the instances.
+    """Reset the aux-loss metric registry, rebuild it from ``model_parts``,
+    and register the step pre-hook that rolls per-instance ``instance_acc``
+    into ``group_acc`` and zeroes the instances.
 
-    Same pattern as ``register_moe_load_balancing_hook``
-    (:func:`torchtitan.models.common.moe.moe.register_moe_load_balancing_hook`).
+    ``collect_aux_loss_metrics`` relies on the group counts populated here, so
+    the registry is only valid for an engine after this runs.  When pipeline
+    parallelism is enabled, all PP ranks must reach this call together because
+    it gathers local counts via ``all_gather_object``.
     """
     AuxLoss._group_counts.clear()
     AuxLoss.group_acc.clear()
-    local_counts = dict(_count_aux_losses(model_parts))
+    local_counts: dict[tuple[str, str], int] = {}
+    for part in model_parts:
+        for module in part.modules():
+            if isinstance(module, AuxLoss):
+                key = (module.reduce_mesh, module.metric_name)
+                local_counts[key] = local_counts.get(key, 0) + 1
     pp_mesh = parallelism_context.get_optional_mesh("pp")
     if pp_mesh is not None:
         pp_group = pp_mesh.get_group()

@@ -12,7 +12,6 @@ import torch
 from attn_gym.sparse.gather_attn import AuxRequest, gather_attn
 
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.deepseek_v4 import build_model_config
 from torchtitan.models.deepseek_v4.attention import CompressedSparseAttention
 from torchtitan.models.deepseek_v4.compressor import (
@@ -60,8 +59,6 @@ def _metadata(cu, seqlen):
 
 class TestSparseIndexerLoss(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.dict(AuxLoss._group_counts, clear=True))
-        self.enterContext(patch.dict(AuxLoss.group_acc, clear=True))
         torch.manual_seed(42)
         self.q = torch.randn(12, 4, 8)
         self.local, self.compressed = torch.randn(12, 8), torch.randn(3, 8)
@@ -240,10 +237,6 @@ class TestSparseIndexerLoss(unittest.TestCase):
 
 
 class TestIndexerSelect(unittest.TestCase):
-    def setUp(self):
-        self.enterContext(patch.dict(AuxLoss._group_counts, clear=True))
-        self.enterContext(patch.dict(AuxLoss.group_acc, clear=True))
-
     def test_selection_does_not_depend_on_rescoring(self):
         torch.manual_seed(0)
         indexer = InnerIndexer.Config(ratio=4, topk=3).build()
