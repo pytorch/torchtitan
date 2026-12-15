@@ -7,14 +7,11 @@
 """Generator scheduling."""
 
 import asyncio
-import logging
 from dataclasses import dataclass
 from typing import Any
 
 from torchtitan.config import Configurable
 from torchtitan.rl.actors.system import ActorSystem, GeneratorIncarnation
-
-logger = logging.getLogger(__name__)
 
 # A scan of the router's record is one cheap call. Each periodic scan starts 1s after the last one returns, and the
 # controller also scans when training ends and when the validation after training ends.
@@ -49,24 +46,22 @@ class GeneratorScheduler(Configurable):
         self._stops: dict[int, asyncio.Task[None]] = {}
 
     async def run(self) -> None:
-        """Run ``check`` with 1s between scans of the router's record, and cancel the stops still running when the
-        loop ends."""
-        try:
-            while True:
-                await self.check()
-                await asyncio.sleep(_GENERATOR_POLL_INTERVAL_S)
-        finally:
-            for stop in self._stops.values():
-                stop.cancel()
-            await asyncio.gather(*self._stops.values(), return_exceptions=True)
+        """Run ``check`` with 1s between scans of the router's record. The stops it starts outlive it, for ``close``."""
+        while True:
+            await self.check()
+            await asyncio.sleep(_GENERATOR_POLL_INTERVAL_S)
+
+    async def close(self) -> None:
+        """Cancel the stops still running and wait for them, once the run and the validation after it are over."""
+        for stop in self._stops.values():
+            stop.cancel()
+        await asyncio.gather(*self._stops.values(), return_exceptions=True)
 
     async def check(self) -> None:
         """Scan the router's record and raise if a failure there or a finished stop's error ends the run, else stop
         each newly failed generator in a task of its own."""
         health = await self._generator_router.generator_health.call_one()
-        failures = {
-            g.generator.index: g.failure for g in health if g.failure is not None
-        }
+        failures = [g for g in health if g.failure is not None]
         minimum = (
             len(health)
             if self._config.min_healthy_generators is None
@@ -76,9 +71,9 @@ class GeneratorScheduler(Configurable):
         if num_healthy < minimum:
             # A joining restart is unhealthy without a failure of its own, so the error names only the failures.
             raise RuntimeError(
-                f"Generators {sorted(failures)} failed, leaving {num_healthy} of "
-                f"{len(health)} healthy where {minimum} are required"
-            ) from failures[min(failures)]
+                f"Generators [{', '.join(str(g.generator) for g in failures)}] failed, "
+                f"leaving {num_healthy} of {len(health)} healthy where {minimum} are required"
+            ) from failures[0].failure
         for stop in self._stops.values():
             if stop.done() and not stop.cancelled():
                 if (error := stop.exception()) is not None:
@@ -92,13 +87,12 @@ class GeneratorScheduler(Configurable):
     async def _stop_generator(self, generator: GeneratorIncarnation) -> None:
         """Stop ``generator``, which left routing. A stop that fails or times out raises, which ends the run,
         if a reservation on it is still recorded ``_TURN_GRACE_S`` later, as that could be an unfinished turn."""
-        logger.info(f"Stopping generator {generator}, which left routing")
         try:
             await self._actor_system.stop_generator(generator.index)
         except Exception as error:
-            logger.exception(f"Stopping generator {generator} failed")
+            # The actor system logged the failure and its traceback.
             await asyncio.sleep(_TURN_GRACE_S)
             if await self._generator_router.has_reservations.call_one(generator):
                 raise RuntimeError(
-                    f"Stopping generator {generator} failed while a reservation on it is still recorded"
+                    f"Stopping {generator} failed while a reservation on it is still recorded"
                 ) from error
