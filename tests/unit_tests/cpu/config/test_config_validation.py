@@ -14,7 +14,7 @@ from torchtitan.components.checkpointer.dcp import CheckpointManager
 from torchtitan.components.checkpointer.torch_checkpointing import (
     TorchCheckpointingManager,
 )
-from torchtitan.components.loss import CrossEntropyLoss
+from torchtitan.components.loss import ChunkedLossWrapper
 from torchtitan.components.validator import Validator
 from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
@@ -412,9 +412,9 @@ def test_flex_shard_rejects_checkpointers_that_drop_shard_layouts(
     # Each rejected checkpointer would save every rank's local shard as the
     # whole tensor, without an error.
     config = llama3_debugmodel()
+    # FlexShard takes the recipe's loss.
+    assert isinstance(config.loss, ChunkedLossWrapper.Config)
     config.parallelism.storage_sharding = FlexShardConfig()
-    # FlexShard rejects the recipe's ChunkedLossWrapper.
-    config.loss = CrossEntropyLoss.Config()
     config.training.disable_accelerator_graphs = True
     config.checkpointer = checkpointer
     if unsupported is None:
