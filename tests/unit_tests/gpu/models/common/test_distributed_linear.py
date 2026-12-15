@@ -71,7 +71,7 @@ class TestDistLinearPrimitives(DTensorTestBase):
 
         xs = x.chunk(W, 0)[self.rank].clone().requires_grad_()
         ws = w.chunk(W, 0)[self.rank].clone().requires_grad_()
-        y = AsyncAllGatherLinear.apply(xs, ws, None, group, group.group_name)
+        (y,) = AsyncAllGatherLinear.apply(xs, None, group, group.group_name, ws)
         y.backward(dy.chunk(W, 1)[self.rank])
 
         # y holds every token but only this rank's output features
@@ -110,12 +110,12 @@ class TestDistLinearPrimitives(DTensorTestBase):
         x_shard = x.chunk(W, 0)[self.rank].clone().requires_grad_()
         weight_shard = weight.chunk(W, 1)[self.rank].clone().requires_grad_()
         bias_shard = bias.chunk(W, 1)[self.rank].clone().requires_grad_()
-        y_shard_flat = AsyncAllGatherLinear.apply(
+        (y_shard_flat,) = AsyncAllGatherLinear.apply(
             x_shard,
-            weight_shard.flatten(0, -2),
             bias_shard.flatten(),
             group,
             group.group_name,
+            weight_shard.flatten(0, -2),
         )
         y_shard = y_shard_flat.unflatten(-1, weight_shard.shape[:-1])
         y_shard.backward(grad_y.chunk(W, 2)[self.rank])
@@ -144,6 +144,62 @@ class TestDistLinearPrimitives(DTensorTestBase):
             atol=0,
             rtol=0,
         )
+
+    @with_comms
+    def test_all_gather_linear_shares_one_gather(self):
+        """Projections sharing one input (gather_and_project): one weight sharded
+        over output features, one replicated over TP, typechecked. The input
+        gradient sums both projections' contributions."""
+        W = self.world_size
+        M, N_A, N_B, K = 8 * W, 64, 16, 32
+        dev, dt = self.device_type, torch.bfloat16
+        mesh = init_device_mesh(dev, (W,), mesh_dim_names=("tp",))
+        group = mesh.get_group("tp")
+        torch.manual_seed(0)
+        # Scaled so the outputs and the summed input gradient are O(1), where
+        # TOL is a few bf16 ulps.
+        x = torch.randn(M, K, device=dev, dtype=dt) / 4
+        w_a = torch.randn(N_A, K, device=dev, dtype=dt) / 4
+        w_b = torch.randn(N_B, K, device=dev, dtype=dt) / 4
+        dy_a = torch.randn(M, N_A, device=dev, dtype=dt) / 4
+        # The replicated projection's output gradient is partial over TP: each
+        # rank holds a different addend.
+        dy_b_per_rank = torch.randn(W, M, N_B, device=dev, dtype=dt) / 4
+
+        xr = x.clone().requires_grad_()
+        (F.linear(xr, w_a) * dy_a).sum().backward()
+        dx_b = sum(dy_b_per_rank[r].float() @ w_b.float() for r in range(W))
+        ref_dx = (xr.grad.float() + dx_b).chunk(W, 0)[self.rank]
+
+        xs = x.chunk(W, 0)[self.rank].clone().requires_grad_()
+        ws_a = w_a.chunk(W, 0)[self.rank].clone().requires_grad_()
+        ws_b = w_b.clone().requires_grad_()
+        dy_b = dy_b_per_rank[self.rank]
+        with set_current_spmd_mesh(mesh), typecheck(local=False):
+            spmd.assert_type(xs, {group: spmd.S(0)})
+            spmd.assert_type(ws_a, {group: spmd.S(0)})
+            spmd.assert_type(ws_b, {group: spmd.R})
+            y_a, y_b = AsyncAllGatherLinear.apply(
+                xs, None, group, group.group_name, ws_a, ws_b
+            )
+        torch.autograd.backward(
+            [y_a, y_b], [dy_a.chunk(W, 1)[self.rank].contiguous(), dy_b]
+        )
+
+        torch.testing.assert_close(
+            y_a, F.linear(x, w_a).chunk(W, 1)[self.rank], atol=self.TOL, rtol=self.TOL
+        )
+        torch.testing.assert_close(y_b, F.linear(x, w_b), atol=self.TOL, rtol=self.TOL)
+        torch.testing.assert_close(
+            xs.grad.float(), ref_dx, atol=self.TOL, rtol=self.TOL
+        )
+        torch.testing.assert_close(
+            ws_a.grad,
+            (dy_a.T @ x).chunk(W, 0)[self.rank],
+            atol=self.TOL,
+            rtol=self.TOL,
+        )
+        torch.testing.assert_close(ws_b.grad, dy_b.T @ x, atol=self.TOL, rtol=self.TOL)
 
     @with_comms
     def test_linear_reduce_scatter_matches_unsharded(self):

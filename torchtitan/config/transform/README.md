@@ -54,6 +54,13 @@ unchanged because replacing one with an async base class would discard its
 specialized forward behavior. With sequence parallelism disabled, constructing
 the async TP transform is an error before any conversion occurs.
 
+Modules whose projections all consume one TP input (KDA, GDN, MLA, Qwen3.5
+attention, ...) list them in a `tp_shared_input_projections` class attribute
+and apply them with `gather_and_project`. The transform converts those plain
+`Linear` projections to `AsyncSharedInputLinear`, and `gather_and_project` then
+runs one fused all-gather matmul for all of them instead of a separate gather.
+A module's projections convert together, or not at all if one is a subclass.
+
 Transforms run on a model config that is already sharded for its parallelism
 (`build_model_config(..., parallelism=...)`). A transform that replaces a config
 keeps its `sharding_config`, or sets the sharding its replacement needs; it

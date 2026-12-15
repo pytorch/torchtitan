@@ -23,6 +23,7 @@ from torchtitan.models.common import (
     RMSNorm,
     RoPE,
     RowParallelLinear,
+    SharedInputLinear,
     Sigmoid,
     Softmax,
     UnaryActivationFn,
@@ -185,8 +186,9 @@ def make_mla_attention_config(
         sharding_config=mla_attention_local_spmd_sharding_config(),
     )
 
+    # wq (or wq_a) and wkv_a share the gathered attention input.
     if q_lora_rank == 0:
-        wq = Linear.Config(
+        wq = SharedInputLinear.Config(
             in_features=dim,
             out_features=n_heads * qk_head_dim,
             param_init=linear_init,
@@ -199,7 +201,7 @@ def make_mla_attention_config(
         q_norm = RMSNorm.Config(normalized_shape=1, eps=1e-6, param_init=norm_init)
     else:
         wq = None
-        wq_a = Linear.Config(
+        wq_a = SharedInputLinear.Config(
             in_features=dim,
             out_features=q_lora_rank,
             param_init=linear_init,
@@ -231,7 +233,7 @@ def make_mla_attention_config(
         wq_a=wq_a,
         wq_b=wq_b,
         q_norm=q_norm,
-        wkv_a=Linear.Config(
+        wkv_a=SharedInputLinear.Config(
             in_features=dim,
             out_features=kv_lora_rank + qk_rope_head_dim,
             param_init=linear_init,

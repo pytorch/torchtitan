@@ -40,7 +40,13 @@ from .attention import (
 from .decoder import Decoder, TransformerBlock
 from .embedding import VocabParallelEmbedding
 from .feed_forward import compute_ffn_hidden_dim, DenseFeedForward, FeedForward
-from .linear import ColumnParallelLinear, GroupedLinear, Linear, RowParallelLinear
+from .linear import (
+    ColumnParallelLinear,
+    GroupedLinear,
+    Linear,
+    RowParallelLinear,
+    SharedInputLinear,
+)
 from .linear.hi_mid_lo_linear import HiMidLoLinear
 from .moe import BatchWiseLoadBalanceLoss, MicrobatchWiseLoadBalanceLoss, MoE
 from .multimodal import MultimodalModel
@@ -89,6 +95,7 @@ __all__ = [
     "RMSNorm",
     "RoPE",
     "RowParallelLinear",
+    "SharedInputLinear",
     "SlidingWindowFlexInnerAttention",
     "SlidingWindowVarlenInnerAttention",
     "Sigmoid",

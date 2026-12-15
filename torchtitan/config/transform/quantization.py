@@ -20,6 +20,7 @@ from torchtitan.models.common.linear import (
     GroupedLinear,
     Linear,
     RowParallelLinear,
+    SharedInputLinear,
 )
 from torchtitan.models.common.moe import RoutedExperts
 from torchtitan.quantization.mxfp8 import _mxfp8_linear_import_error, MXFP8Linear
@@ -37,6 +38,7 @@ _QUANTIZABLE_LINEAR_CLASSES = (
     Linear,
     ColumnParallelLinear,
     RowParallelLinear,
+    SharedInputLinear,
 )
 
 

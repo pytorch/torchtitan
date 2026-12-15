@@ -14,11 +14,13 @@ from torchtitan.models.common.linear import (
     ColumnParallelLinear,
     Linear,
     RowParallelLinear,
+    SharedInputLinear,
 )
 
 from torchtitan.models.common.linear.async_linear import (
     AsyncColumnParallelLinear,
     AsyncRowParallelLinear,
+    AsyncSharedInputLinear,
 )
 
 from .base import ModelConfigTransform
@@ -32,8 +34,11 @@ class AsyncTensorParallelTransform(ModelConfigTransform):
 
     Matching is by exact owner type. A projection subclass may change collective
     semantics, which would be lost if its config were replaced by an async base
-    type. The input config is already sharded; each replacement keeps the
-    projection's ``sharding_config``.
+    type. ``SharedInputLinear`` (projections whose owner gathers one TP input
+    for all of them, applied with ``gather_and_project``) becomes
+    ``AsyncSharedInputLinear``, which ``gather_and_project`` runs as one fused
+    all-gather matmul. The input config is already sharded; each replacement
+    keeps the projection's ``sharding_config``.
 
     The async projections compute WGRAD inside their fused collectives, so they
     cannot add it into ``weight.grad`` in place (``inplace_wgrad_accum``). The
@@ -61,6 +66,8 @@ class AsyncTensorParallelTransform(ModelConfigTransform):
                 )
             elif owner is RowParallelLinear:
                 conversions.append((fqn, config, parent, attr, AsyncRowParallelLinear))
+            elif owner is SharedInputLinear:
+                conversions.append((fqn, config, parent, attr, AsyncSharedInputLinear))
         if not self.disable_inplace_wgrad_accum:
             enabled = [
                 fqn
@@ -79,7 +86,7 @@ class AsyncTensorParallelTransform(ModelConfigTransform):
             # Copy every field, including sharding_config, except
             # inplace_wgrad_accum, which convert_config_type() cannot drop.
             converted = cast(
-                ColumnParallelLinear.Config | RowParallelLinear.Config,
+                Linear.Config,
                 replacement.Config(
                     **{
                         f.name: getattr(config, f.name)
