@@ -9,10 +9,8 @@
 Data: Hugging Face ``hiyouga/geometry3k`` (2,101 train / 601 test problems, one diagram
 each). The dataset writes the diagrams to ``./assets/datasets/geometry3k/images`` on first
 use: the renderer reads each image's header from its file, and the generator and the
-trainer decode the image file the prompt carries. The rollout workers read these image
-files, so on more than one host ``GEOMETRY3K_IMAGE_DIR`` must resolve to the same files on
-every host, best in a shared folder (see "Rollout workers on more than one host" in
-``torchtitan/rl/README.md``). Answers are graded by Math-Verify on the last ``\\boxed{}``.
+trainer decode the image file the prompt carries. Answers are graded by Math-Verify on the
+last ``\\boxed{}``.
 
 Run with ``--module torchtitan_recipes.rl.geometry3k --config rl_grpo_qwen3_5_0_8b_geometry3k``
 (or ``rl_grpo_qwen3_5_0_8b_geometry3k_lora``).
@@ -56,7 +54,6 @@ from torchtitan.rl.rollout.data import IterableRolloutDataLoader
 from torchtitan.rl.rollout.rollouter import MessageEnvRolloutWorker, Rollouter
 from torchtitan.rl.rollout.rubric import Rubric
 from torchtitan.rl.rollout.token_env import TokenEnv
-from torchtitan.rl.trainer.batcher import Batcher
 from torchtitan.rl.trainer.losses import GRPOLoss
 from torchtitan.rl.trainer.trainer import Trainer
 
@@ -93,8 +90,6 @@ def rl_grpo_qwen3_5_0_8b_geometry3k() -> Controller.Config:
             num_samples_per_prompt=8,
             # One pass over the 601 test problems (the dataset reshuffles each epoch).
             validation=ValidationConfig(steps=601),
-            # Qwen3.5's image tokens take M-RoPE positions.
-            batcher=Batcher.Config(build_mrope_positions=True),
         ),
         rollouter=Rollouter.Config(
             training_dataloader=IterableRolloutDataLoader.Config(

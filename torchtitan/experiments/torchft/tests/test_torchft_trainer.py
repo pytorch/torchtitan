@@ -248,7 +248,8 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
     loss_mesh = SimpleNamespace(size=lambda: dp_degree * cp_degree)
     dp_mesh = SimpleNamespace(size=lambda: dp_degree) if dp_degree > 1 else None
     ft_pg = Mock(size=lambda: 2) if use_ft_pg else None
-    meshes = {"dp": dp_mesh, "loss": loss_mesh}
+    cp_mesh = SimpleNamespace()
+    meshes = {"dp": dp_mesh, "cp": cp_mesh, "loss": loss_mesh}
     engine = Mock(
         spec=ft.FaultTolerantTrainingEngine,
         config=Mock(training=Mock(disable_accelerator_graphs=True)),
@@ -295,6 +296,8 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
 
     def dist_sum_tensor(value, mesh, *ft_pg):
         # Token counts are summed over DP only; logged values also take ft_pg.
+        if mesh is cp_mesh:
+            return value * cp_degree
         return logged_sums.pop(0) if ft_pg else value * dp_degree
 
     monkeypatch.setattr(

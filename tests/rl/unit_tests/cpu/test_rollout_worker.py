@@ -25,7 +25,7 @@ from torchtitan.components.renderer import from_renderers
 
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
 
-from torchtitan.rl.generator.types import SamplingConfig
+from torchtitan.rl.generator.types import RequestSampling
 from torchtitan.rl.rollout import Prompt, PromptImage, RolloutGroup, RolloutStatus
 from torchtitan.rl.rollout.advantage import AdvantageEstimator
 from torchtitan.rl.rollout.message_env import MessageEnvInitOutput, MessageEnvStepOutput
@@ -45,6 +45,9 @@ class _Config:
 
 
 class _MessageEnvConfig:
+    async def check_worker_host(self) -> None:
+        pass
+
     def build(self, *, env_input):
         return env_input
 
@@ -153,7 +156,6 @@ def test_worker_executes_group_without_actor_mesh() -> None:
             tokenizer_config=HuggingFaceTokenizer.Config(),
             renderer_config=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
             hf_assets_path="tests/assets/tokenizer",
-            paths_on_every_host=[],
         )
         group = await worker.run_group(
             generate_fn=generate_fn,
@@ -161,7 +163,7 @@ def test_worker_executes_group_without_actor_mesh() -> None:
             sample="sample",
             group_id=7,
             group_size=2,
-            sampling=SamplingConfig(seed=11),
+            sampling=RequestSampling(stop_token_ids=[], num_topk_logprobs=0, seed=11),
         )
 
         assert group.group_id == 7
@@ -309,7 +311,6 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
             tokenizer_config=HuggingFaceTokenizer.Config(),
             renderer_config=from_renderers(Qwen3RendererConfig(enable_thinking=False)),
             hf_assets_path="tests/assets/tokenizer",
-            paths_on_every_host=[],
         )
         return await worker.run_group(
             generate_fn=_GenerateFnFailingRolloutZero(),
@@ -317,7 +318,7 @@ def test_a_failed_rollout_is_kept_logged_once_and_left_out_of_the_advantage(
             sample="sample",
             group_id=7,
             group_size=3,
-            sampling=SamplingConfig(),
+            sampling=RequestSampling(stop_token_ids=[], num_topk_logprobs=0, seed=None),
         )
 
     with caplog.at_level(logging.WARNING):
@@ -371,7 +372,9 @@ def test_delta_prompts_rebuild_the_full_prompt_samples() -> None:
                 generate_fn=generate_fn,
                 release_session_fn=release_session_fn,
                 env=env,
-                sampling=SamplingConfig(),
+                sampling=RequestSampling(
+                    stop_token_ids=[], num_topk_logprobs=0, seed=None
+                ),
                 group_id=0,
                 rollout_id=rollout_id,
             )
@@ -432,7 +435,7 @@ def test_rollout_sends_and_records_prompt_images() -> None:
             generate_fn=generate_fn,
             release_session_fn=release_session_fn,
             env=_ImageTokenEnv(),
-            sampling=SamplingConfig(),
+            sampling=RequestSampling(stop_token_ids=[], num_topk_logprobs=0, seed=None),
             group_id=0,
             rollout_id=0,
         )

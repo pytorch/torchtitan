@@ -8,14 +8,10 @@
 
 import asyncio
 import pickle
-import re
-import socket
 import subprocess
 import sys
-from dataclasses import replace
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -23,9 +19,9 @@ pytest.importorskip("verifiers")
 
 import verifiers.v1 as vf
 
-from renderers import CustomRendererConfig, Qwen35RendererConfig
+from renderers import CustomRendererConfig
 
-from torchtitan.components.renderer import from_renderers, RenderersConfigAdapter
+from torchtitan.components.renderer import RenderersConfigAdapter
 from torchtitan.config import ConfigLoader
 from torchtitan.distributed.activation_remat import FullActivationRematConfig
 from torchtitan.rl.controller.controller import Controller
@@ -35,12 +31,10 @@ from torchtitan.rl.examples.verifiers.terminal_bench.harness import (
     TerminalBenchTerminusHarness,
     TerminalBenchTerminusHarnessConfig,
 )
-from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan_recipes.rl.verifiers_terminal_bench import (
     _terminal_bench_rollouter_config,
 )
 from verifiers.v1.runtimes import ProgramResult
-from verifiers.v1.tasksets.harbor import taskset as harbor_taskset
 from verifiers.v1.trace import Timing
 from verifiers.v1.utils.loaders import load_harness, resolve_env_config
 
@@ -66,8 +60,10 @@ class _RecordingRuntime:
         self.commands: list[tuple[list[str], dict[str, str]]] = []
         self.files: dict[str, bytes] = {}
 
-    async def prepare_uv_script(self, source: str, env: dict[str, str]) -> list[str]:
-        self.source = source
+    async def prepare_uv_script(
+        self, source: str, env: dict[str, str], *, activate: bool = True
+    ) -> list[str]:
+        self.source, self.activate = source, activate
         return ["terminus_harness"]
 
     async def run(self, argv: list[str], env: dict[str, str]) -> ProgramResult:
@@ -85,7 +81,9 @@ def _run_terminus_program(
     recording stand-in for Harbor's ``Terminus2``.
 
     Returns the program's argv, the keyword arguments it passes to ``Terminus2``
-    (``kwargs``), the agent it built (``terminus``), and the calls it makes on the
+    (``kwargs``), the agent it built (``terminus``), the environment the agent runs
+    its commands in (``environment``), whether the inputs file still existed when the
+    agent's shell started (``inputs_file_at_setup``), and the calls it makes on the
     agent, in order (``calls``).
     """
     harbor_terminus = pytest.importorskip("harbor.agents.terminus_2")
@@ -110,12 +108,13 @@ def _run_terminus_program(
         )
     )
     assert runtime.source.count('"harbor==0.22.0"') == 1
-    # Run the program on a local copy of the prompts file the harness wrote.
-    [(prompts_path, prompts)] = runtime.files.items()
-    local_prompts = tmp_path / "prompts.json"
-    local_prompts.write_bytes(prompts)
+    assert runtime.activate is False
+    # Run the program on a local copy of the inputs file the harness wrote.
+    [(inputs_path, inputs)] = runtime.files.items()
+    local_inputs = tmp_path / "inputs.json"
+    local_inputs.write_bytes(inputs)
     [(program_argv, _)] = runtime.commands
-    argv = [arg.replace(prompts_path, str(local_prompts)) for arg in program_argv]
+    argv = [arg.replace(inputs_path, str(local_inputs)) for arg in program_argv]
 
     recorded = SimpleNamespace(argv=program_argv, kwargs={}, calls=[])
 
@@ -136,6 +135,8 @@ def _run_terminus_program(
             self._session = RecordingSession()
 
         async def setup(self, environment: object) -> None:
+            recorded.environment = environment
+            recorded.inputs_file_at_setup = local_inputs.exists()
             recorded.calls.append(("setup",))
 
         async def run(self, instruction: str, *args: object) -> None:
@@ -165,11 +166,13 @@ def test_harness_options_reach_terminus2(tmp_path, monkeypatch) -> None:
 
 def test_prompts_reach_terminus2_outside_its_argv(tmp_path, monkeypatch) -> None:
     """The program runs next to the agent's commands, so an agent's ``pkill -f
-    parser`` must not match it."""
+    parser`` (a word from the task) or ``pkill -f api`` must not match it."""
     recorded = _run_terminus_program(
         tmp_path, monkeypatch, system_prompt="Answer in JSON."
     )
-    assert not any("parser" in arg or "JSON" in arg for arg in recorded.argv)
+    assert recorded.argv == ["terminus_harness", "/tmp/vf-terminus-2-trace.inputs.json"]
+    # The inputs file holds the API key: the program deletes it before the agent's shell starts.
+    assert not recorded.inputs_file_at_setup
     assert recorded.calls[-1] == ("run", "Fix the parser in /app.")
     history = asyncio.run(
         recorded.terminus._llm.call(message_history=[{"role": "user", "content": "hi"}])
@@ -185,6 +188,16 @@ def test_agent_shell_runs_inside_the_login_shell(tmp_path, monkeypatch) -> None:
         ("send_keys", ["clear", "Enter"], 0.0),
         ("run", "Fix the parser in /app."),
     ]
+
+
+def test_agent_command_output_that_is_not_utf8_does_not_crash(
+    tmp_path, monkeypatch
+) -> None:
+    """Command output can contain bytes that aren't UTF-8 (``tmux capture-pane`` passes
+    some through); they must not crash the program and end the rollout."""
+    environment = _run_terminus_program(tmp_path, monkeypatch).environment
+    result = asyncio.run(environment.exec("printf 'ok \\377\\n'"))
+    assert result.stdout == "ok \ufffd\n"
 
 
 def test_tmux_server_outlives_launch_until_cleanup() -> None:
@@ -214,9 +227,9 @@ def test_tmux_server_outlives_launch_until_cleanup() -> None:
     assert "tmux kill-server" in argv[-1]
     assert env == {"TMUX_TMPDIR": "/tmp/vf-terminus-2-trace"}
     assert program_env["TMUX_TMPDIR"] == env["TMUX_TMPDIR"]
-    # The prompts file cleanup removes is the one launch wrote.
-    assert '"$TMUX_TMPDIR.prompts.json"' in argv[-1]
-    assert list(runtime.files) == ["/tmp/vf-terminus-2-trace.prompts.json"]
+    # The inputs file cleanup removes is the one launch wrote.
+    assert '"$TMUX_TMPDIR.inputs.json"' in argv[-1]
+    assert list(runtime.files) == ["/tmp/vf-terminus-2-trace.inputs.json"]
 
 
 def test_cleanup_skips_a_rollout_whose_setup_failed() -> None:
@@ -271,103 +284,6 @@ print(type(env.taskset).__name__, type(load_harness(env.config.agent.harness))._
     assert result.stdout.split() == ["TerminalTaskset", "TerminalBenchTerminusHarness"]
 
 
-def _write_one_task_dataset(cache_dir: Path, *, verifier_toml: str = "") -> Path:
-    """Write a one-task Harbor dataset `local/one_task@v1` under `cache_dir`, and return its task dir."""
-    task_dir = cache_dir / "local_one_task_v1" / "fix-parser"
-    task_dir.mkdir(parents=True)
-    (task_dir / "instruction.md").write_text("Fix the parser.\n")
-    (task_dir / "task.toml").write_text(
-        '[task]\nname = "test/fix-parser"\n[environment]\ndocker_image = "example/tmax:1"\n'
-        + verifier_toml
-    )
-    return task_dir
-
-
-def test_a_worker_refuses_a_task_whose_tests_are_missing_on_its_host(
-    tmp_path, monkeypatch
-) -> None:
-    """A worker rebuilds tasks on its own host; missing local `tests/` raises before any sandbox
-    starts."""
-    monkeypatch.setattr(harbor_taskset, "CACHE", tmp_path)
-    task_dir = _write_one_task_dataset(tmp_path)
-    (task_dir / "tests").mkdir()
-    (task_dir / "tests" / "test.sh").write_text("exit 0\n")
-    config = _rollouter_config("local/one_task@v1", "local/other_task@v1")
-    # The controller loads the dataset. The sample holds the task's directory on this host.
-    sample = next(iter(config.training_dataloader.dataset.build()))
-    # Building a worker sets VF_RUN_ID; this makes monkeypatch remove it after the test.
-    monkeypatch.setenv("VF_RUN_ID", "")
-    worker = config.worker.build()
-    # Simulate a worker host missing `tests/` at that path.
-    (task_dir / "tests").rename(task_dir / "tests_elsewhere")
-    with pytest.raises(
-        RuntimeError,
-        match=re.escape(
-            f"{task_dir / 'tests'} is missing on host {socket.gethostname()}."
-        ),
-    ):
-        asyncio.run(
-            worker.run_group(
-                generate_fn=AsyncMock(),
-                release_session_fn=AsyncMock(),
-                sample=sample,
-                group_id=0,
-                group_size=1,
-                sampling=SamplingConfig(),
-            )
-        )
-
-
-def test_a_task_whose_verifier_image_holds_its_tests_needs_no_local_tests(
-    tmp_path, monkeypatch
-) -> None:
-    """A separate verifier whose image carries `/tests` never reads the local `tests/`, so the
-    task builds without them."""
-    monkeypatch.setattr(harbor_taskset, "CACHE", tmp_path)
-    _write_one_task_dataset(
-        tmp_path,
-        verifier_toml=(
-            '[verifier]\nenvironment_mode = "separate"\n'
-            '[verifier.environment]\ndocker_image = "example/verifier-with-tests:1"\n'
-        ),
-    )
-    config = _rollouter_config("local/one_task@v1", "local/other_task@v1")
-    sample = next(iter(config.training_dataloader.dataset.build()))
-    task_data = harbor_taskset.HarborData.model_validate(sample.verifiers_task_data)
-    assert task_data.verifier_image == "example/verifier-with-tests:1"
-    taskset.TerminalTask(data=task_data)
-
-
-def test_a_worker_whose_docker_hangs_fails_at_setup(tmp_path, monkeypatch) -> None:
-    """A hanging `docker version` fails `setup_async` at `docker_version_timeout_s` before any
-    local server starts."""
-    # Building a worker sets VF_RUN_ID; this makes monkeypatch remove it after the test.
-    monkeypatch.setenv("VF_RUN_ID", "")
-    worker = replace(
-        _rollouter_config(TRAIN_DATASET, EVAL_DATASET).worker,
-        docker_version_timeout_s=0.2,
-    ).build()
-    fake_docker = tmp_path / "docker"
-    fake_docker.write_text("#!/bin/sh\nexec /bin/sleep 5\n")
-    fake_docker.chmod(0o755)
-    # Only the fake `docker` is on PATH.
-    monkeypatch.setenv("PATH", str(tmp_path))
-    with pytest.raises(
-        RuntimeError,
-        match=re.escape(
-            f"`docker version` got no answer in 0.2 s on host {socket.gethostname()}."
-        ),
-    ):
-        asyncio.run(
-            worker.setup_async(
-                tokenizer_config=None,
-                renderer_config=from_renderers(Qwen35RendererConfig()),
-                hf_assets_path="unused",
-                paths_on_every_host=[],
-            )
-        )
-
-
 def test_training_cannot_read_benchmark_as_training_data() -> None:
     with pytest.raises(ValueError, match="different datasets"):
         _rollouter_config(EVAL_DATASET, EVAL_DATASET)
@@ -396,7 +312,9 @@ def test_training_recipe_uses_separate_datasets() -> None:
     assert config.precision.reduce_dtype == "float32"
     (optimizer,) = config.trainer.optim.optimizer.optimizers
     assert optimizer.fused
-    assert config.async_loop.batcher.training_sample_builder.drop_zero_std_reward_groups
+    assert (
+        config.async_loop.training_batch_builder.training_sample_builder.drop_zero_std_reward_groups
+    )
     assert isinstance(config.trainer.activation_remat, FullActivationRematConfig)
     assert config.trainer.checkpointer.interval == 20
     assert config.generator.engine.cuda_graph.mode == "FULL_DECODE_ONLY"
@@ -534,7 +452,9 @@ def test_recipes_share_the_loop_and_keep_fp32_master_weights(name: str) -> None:
     assert config.precision.dtype == "float32"
     assert config.async_loop.num_samples_per_prompt == 32
     assert config.async_loop.num_training_steps == 100
-    assert config.async_loop.batcher.training_sample_builder.drop_zero_std_reward_groups
+    assert (
+        config.async_loop.training_batch_builder.training_sample_builder.drop_zero_std_reward_groups
+    )
     assert config.generator.sampling.max_tokens == 16384
     agent = config.rollouter.worker.environment.agent
     assert agent.max_turns == 120

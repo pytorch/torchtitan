@@ -10,12 +10,10 @@ import asyncio
 import itertools
 import logging
 import math
-import random
-import socket
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
-from typing import Any, TYPE_CHECKING
+from typing import Any, get_args, Literal, TYPE_CHECKING
 
 import numpy as np
 
@@ -26,11 +24,7 @@ from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.config import Configurable
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.advantage import AdvantageEstimator
-from torchtitan.rl.rollout.data import (
-    check_paths_exist_on_this_host,
-    RLDataset,
-    RolloutDataLoader,
-)
+from torchtitan.rl.rollout.data import RLDataset, RolloutDataLoader
 from torchtitan.rl.rollout.message_env import MessageEnv
 from torchtitan.rl.rollout.rubric import Rubric, RubricOutput
 from torchtitan.rl.rollout.token_env import TokenEnv
@@ -49,54 +43,15 @@ from torchtitan.tools.garbage_collector import GarbageCollector
 if TYPE_CHECKING:
     from renderers import Renderer
 
-    from torchtitan.rl.actors.system import ActorSystem, RolloutWorkersHandle
+    from torchtitan.rl.actors.system import ActorSystem
 
     # Type-only: importing the generator module here would pull in vLLM at import time.
-    from torchtitan.rl.generator.types import SamplingConfig
+    from torchtitan.rl.generator.types import RequestSampling
 
 
 logger = logging.getLogger(__name__)
 
-# TODO: support dedicated CPU-only hosts for rollout workers so they don't share CPUs with trainer
-#   or generator ranks. Blocked: no launcher requests CPU-only nodes yet.
-@dataclass(kw_only=True, slots=True)
-class RolloutWorkerRoles:
-    """Which hosts run rollout workers, selected by role (workers spread evenly across them).
-
-        True:   include hosts with this role
-        False:  veto hosts with this role
-        None:   no opinion
-
-    A host runs workers when at least one role is True and none is False. Example (t0 = trainer +
-    controller, t1 = trainer, g0/g1 = generators):
-
-        RolloutWorkerRoles() (default: generator=True)               -> g0 g1
-        RolloutWorkerRoles(trainer=True, controller=False)           -> t1 g0 g1
-        RolloutWorkerRoles(trainer=True)                             -> t0 t1 g0 g1
-        RolloutWorkerRoles(generator=None, controller=True)          -> t0
-        RolloutWorkerRoles(controller=True) (generator stays True)   -> t0 g0 g1
-
-    `generator` defaults to True:
-
-        controller host only   set `generator=None, controller=True` (`generator=False` vetoes a
-                               shared controller+generator host, e.g. a 1-host launcher job)
-        no launcher            all workers run on this host regardless of roles
-    """
-
-    trainer: bool | None = None
-    """The trainer's hosts."""
-
-    generator: bool | None = True
-    """The generators' hosts."""
-
-    controller: bool | None = None
-    """The controller's host (also has the `trainer` role when launched on trainer host 0)."""
-
-    def __post_init__(self) -> None:
-        if True not in (self.trainer, self.generator, self.controller):
-            raise ValueError(
-                f"rollouter.worker_roles needs at least one role set to True, got {self}"
-            )
+RolloutWorkerHost = Literal["trainer", "generators"]
 
 
 class Rollouter(Configurable):
@@ -157,9 +112,10 @@ class Rollouter(Configurable):
         `BaseRolloutWorker` subclass by config type; one worker is built per pool process."""
 
         rollouts_per_worker: int = 128
-        """Training rollouts in flight per rollout worker process, on average. It sets the pool size,
-        rounded up: 300 training rollouts in flight / 128 per worker -> 3 workers. Not a cap: validation
-        rollouts come on top, and groups can land unevenly."""
+        """Training rollouts in flight per rollout worker process, on average. It sets the target
+        pool size, rounded up: 300 training rollouts in flight / 128 per worker -> 3 workers (on
+        several nodes, rounding to equal workers per node can add fewer than one node's share).
+        Not a cap: validation rollouts come on top, and groups can land unevenly."""
 
         rollouts_per_thread: int = 4
         """Rollouts per thread in each worker's `asyncio.to_thread` pool. Threads = rollouts_per_worker /
@@ -176,8 +132,15 @@ class Rollouter(Configurable):
         `close` stops what it still runs, e.g. its episodes' sandboxes. Past the limit, the workers
         stop anyway, and what they still ran is left behind. Not tuned."""
 
-        worker_roles: RolloutWorkerRoles = field(default_factory=RolloutWorkerRoles)
-        """Which hosts run the rollout workers. See `RolloutWorkerRoles`."""
+        colocate_workers_with: tuple[RolloutWorkerHost, ...] = (
+            "trainer",
+            "generators",
+        )
+        """Which services' nodes run the rollout workers: ``"trainer"``, ``"generators"``, or both.
+        Without a launcher every service runs on this node, so the workers do too."""
+
+        exclude_controller_node: bool = True
+        """Keep rollout workers off the controller's node when the job has more than one node."""
 
         def __post_init__(self) -> None:
             if self.rollouts_per_thread < 1:
@@ -191,6 +154,17 @@ class Rollouter(Configurable):
                     f"{self.run_group_drain_timeout_s} and {self.worker_close_timeout_s}"
                 )
 
+            allowed = get_args(RolloutWorkerHost)
+            if (
+                not isinstance(self.colocate_workers_with, tuple)
+                or not self.colocate_workers_with
+                or not set(self.colocate_workers_with) <= set(allowed)
+            ):
+                raise ValueError(
+                    f"colocate_workers_with must be a tuple with at least one of {allowed}, "
+                    f"got {self.colocate_workers_with!r}"
+                )
+
     def __init__(self, config: Config, *, max_rollouts_in_flight: int) -> None:
         self._config = config
         # The most training rollouts in flight at once. Validation rollouts come on top.
@@ -201,8 +175,8 @@ class Rollouter(Configurable):
             raise ValueError("training_dataloader must build a RolloutDataLoader")
         self._training_dataloader = iter(training_dataloader)
 
-        # The rollout workers' handles and the actor system that spawned them.
-        self._workers: RolloutWorkersHandle | None = None
+        # The worker pool's actor handle and the actor system that spawned it.
+        self._worker_actors: Any | None = None
         self._actor_system: ActorSystem | None = None
         # `run_group` calls still running on a worker, including those whose caller was cancelled.
         self._inflight_run_group_calls: set[asyncio.Future[RolloutGroup]] = set()
@@ -237,7 +211,7 @@ class Rollouter(Configurable):
     ) -> None:
         """Spawn one rollout worker per `rollouts_per_worker` training rollouts in flight, rounded up,
         and initialize them."""
-        if self._workers is not None:
+        if self._worker_actors is not None:
             raise RuntimeError("rollout worker pool is already initialized")
 
         num_workers = math.ceil(
@@ -251,31 +225,20 @@ class Rollouter(Configurable):
         )
 
         self._actor_system = actor_system
-        self._workers = await actor_system.spawn_rollout_workers(
+        self._worker_actors = await actor_system.spawn_rollout_workers(
             self._config.worker,
             num_workers=num_workers,
             num_threads=math.ceil(
                 self._config.rollouts_per_worker / self._config.rollouts_per_thread
             ),
-            worker_roles=self._config.worker_roles,
+            colocate_with=self._config.colocate_workers_with,
+            exclude_controller_node=self._config.exclude_controller_node,
         )
-
-        # Checked on every worker host at startup. Validation paths are skipped because the
-        # validation dataset is built lazily and may download on first use.
-        paths_on_every_host = (
-            self._config.training_dataloader.dataset.paths_on_every_host
-        )
-        await asyncio.gather(
-            *(
-                host_workers.setup_async.call(
-                    tokenizer_config=tokenizer_config,
-                    renderer_config=renderer_config,
-                    hf_assets_path=hf_assets_path,
-                    paths_on_every_host=paths_on_every_host,
-                    vision_processor_config=vision_processor_config,
-                )
-                for host_workers in self._workers.by_host
-            )
+        await self._worker_actors.setup_async.call(
+            tokenizer_config=tokenizer_config,
+            renderer_config=renderer_config,
+            hf_assets_path=hf_assets_path,
+            vision_processor_config=vision_processor_config,
         )
 
     async def close(self) -> None:
@@ -291,8 +254,8 @@ class Rollouter(Configurable):
         sessions) instead of being cut off when its worker stops.
         """
         actor_system = self._actor_system
-        workers = self._workers
-        self._workers = None
+        workers = self._worker_actors
+        self._worker_actors = None
         self._actor_system = None
 
         # ======== Drain the groups ========
@@ -315,28 +278,13 @@ class Rollouter(Configurable):
 
         # ======== Close the workers, then stop them ========
         try:
-            # `workers` is None if spawn failed partway; skip `close()`, and let `finally` stop
-            # any meshes that already started.
+            # `workers` is None if spawning failed: there is nothing to `close`. The `finally`
+            # below still stops the pool.
             if workers is not None:
-                # Close all hosts at once under one shared timeout so each stops running sandboxes;
-                # `close_host` ensures one failing host doesn't cut the others short.
-                async def close_host(host_workers: Any) -> None:
-                    await host_workers.close.call()
-
-                results = await asyncio.wait_for(
-                    asyncio.gather(
-                        *(close_host(host_workers) for host_workers in workers.by_host),
-                        return_exceptions=True,
-                    ),
-                    timeout=self._config.worker_close_timeout_s,
+                # Each worker stops what it still runs, e.g. its episodes' sandboxes.
+                await asyncio.wait_for(
+                    workers.close.call(), timeout=self._config.worker_close_timeout_s
                 )
-                for host_index, result in enumerate(results):
-                    if isinstance(result, BaseException):
-                        logger.error(
-                            "rollout workers on host %d failed to close",
-                            host_index,
-                            exc_info=result,
-                        )
         except TimeoutError:
             logger.warning(
                 "Rollout workers still closing after %.0f s; stopping them anyway",
@@ -347,13 +295,8 @@ class Rollouter(Configurable):
 
     async def sync_log_step(self, step: int) -> None:
         """Propagate the controller log step to every rollout worker."""
-        if self._workers is not None:
-            await asyncio.gather(
-                *(
-                    host_workers.sync_log_step.call(step=step)
-                    for host_workers in self._workers.by_host
-                )
-            )
+        if self._worker_actors is not None:
+            await self._worker_actors.sync_log_step.call(step)
 
     async def run_group_rollouts(
         self,
@@ -363,7 +306,7 @@ class Rollouter(Configurable):
         sample: object,
         group_id: int,
         group_size: int,
-        sampling: SamplingConfig,
+        sampling: RequestSampling,
     ) -> RolloutGroup:
         """Send one prompt group to a rollout worker and return its scored group.
 
@@ -379,12 +322,13 @@ class Rollouter(Configurable):
         Returns:
             One scored `RolloutGroup`.
         """
-        if self._workers is None:
+        if self._worker_actors is None:
             raise RuntimeError("rollout worker pool is not initialized")
 
-        # A worker picked uniformly at random.
+        # `choose` (see ActorSystem's call convention) sends the call to the `run_group`
+        # endpoint of one worker in the pool.
         call = asyncio.ensure_future(
-            random.choice(self._workers.by_worker).run_group.call_one(
+            self._worker_actors.run_group.choose(
                 generate_fn=generate_fn,
                 release_session_fn=release_session_fn,
                 sample=sample,
@@ -418,7 +362,7 @@ def log_failed_rollout(rollout: Rollout) -> None:
 
     Example:
         "rollout group=3/rollout=1 failed: ERROR_TIMEOUT | TimeoutError: MessageEnv.step timed out
-        after 1800.0s | host=gpu-host-7"
+        after 1800.0s"
     """
     if not rollout.status.is_error():
         return
@@ -439,9 +383,6 @@ def log_failed_rollout(rollout: Rollout) -> None:
     other_logs = {key: value for key, value in rollout.logs.items() if key != "errors"}
     if other_logs:
         parts.append(" ".join(f"{key}={value}" for key, value in other_logs.items()))
-
-    # Rollout workers can run on any host of the job: name it.
-    parts.append(f"host={socket.gethostname()}")
 
     logger.warning(" | ".join(parts))
 
@@ -474,22 +415,17 @@ class BaseRolloutWorker(Configurable, ABC):
         tokenizer_config: HuggingFaceTokenizer.Config,
         renderer_config: RendererConfig,
         hf_assets_path: str,
-        paths_on_every_host: list[str],
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
         """Called once in the worker process after it is spawned:
-        1. check that the training dataset's paths exist on this host,
-        2. build the renderer,
-        3. freeze the setup objects,
-        4. start this process's metrics.
-        A subclass that overrides it calls `super().setup_async(...)` last, or does steps 1, 3 and 4 itself.
+        1. build the renderer,
+        2. freeze the setup objects,
+        3. start this process's metrics.
+        A subclass that overrides it calls `super().setup_async(...)` last, or ends with steps 2 and 3 itself.
 
         ``vision_processor_config``: `Controller.Config.vision_processor`, for a renderer that
         reads image files; None for text prompts.
         """
-        # A missing path fails the job at start, with the path and the host.
-        check_paths_exist_on_this_host(paths=paths_on_every_host)
-
         tokenizer = tokenizer_config.build(tokenizer_path=hf_assets_path)
         vision_processor = (
             vision_processor_config.build()
@@ -566,7 +502,7 @@ class BaseRolloutWorker(Configurable, ABC):
         sample: object,
         group_id: int,
         group_size: int,
-        sampling: SamplingConfig,
+        sampling: RequestSampling,
     ) -> RolloutGroup:
         """Roll out one prompt group. A worker ends it by adding this process's metrics:
 
@@ -662,6 +598,24 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
         self._message_env_config = config.message_env
         self._token_env_config = config.token_env
 
+    async def setup_async(
+        self,
+        *,
+        tokenizer_config: HuggingFaceTokenizer.Config,
+        renderer_config: RendererConfig,
+        hf_assets_path: str,
+        vision_processor_config: VisionProcessor.Config | None = None,
+    ) -> None:
+        # Check external env dependencies before loading the tokenizer/renderer so an
+        # unreachable service fails fast (and `super()` runs freeze + metrics last).
+        await self._message_env_config.check_worker_host()
+        await super().setup_async(
+            tokenizer_config=tokenizer_config,
+            renderer_config=renderer_config,
+            hf_assets_path=hf_assets_path,
+            vision_processor_config=vision_processor_config,
+        )
+
     def make_env_group(
         self,
         *,
@@ -693,7 +647,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
         sample: object,
         group_id: int,
         group_size: int,
-        sampling: SamplingConfig,
+        sampling: RequestSampling,
     ) -> RolloutGroup:
         """Build `group_size` envs from `sample`, run them concurrently, then score them and fill their advantages."""
         # One prompt becomes [env] * group_size.
@@ -738,7 +692,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
         generate_fn: GenerateFn,
         release_session_fn: ReleaseSessionFn,
         env: TokenEnv,
-        sampling: SamplingConfig,
+        sampling: RequestSampling,
         group_id: int,
         rollout_id: int,
     ) -> Rollout:

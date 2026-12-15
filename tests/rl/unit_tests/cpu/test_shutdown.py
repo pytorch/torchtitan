@@ -5,7 +5,6 @@
 # LICENSE file in the root directory of this source tree.
 
 import asyncio
-import logging
 import os
 import pathlib
 import sys
@@ -26,7 +25,7 @@ from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
-from torchtitan.rl.rollout.rollouter import BaseRolloutWorker, RolloutWorkerRoles
+from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
 from torchtitan.rl.rollout.types import RolloutGroup
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 from torchtitan.tools.utils import get_visible_devices_env_var
@@ -152,7 +151,7 @@ def _make_stub_rl_trainer(tmp_path):
                 get_stop_token_ids=lambda: []
             )
         )
-        # __init__ reads generator.sampling (a dataclass, for replace) and
+        # __init__ reads generator.sampling (a dataclass, for asdict) and
         # generator.debug.seed; resolve_overrides is stubbed below.
         trainer = SimpleNamespace(model=None)
         generator = SimpleNamespace(
@@ -284,15 +283,19 @@ def _trainer(actor) -> TrainerHandle:
     return TrainerHandle(all_ranks=actor, rank0=actor, by_dp_rank=[actor])
 
 
-def _actor_system(*mesh_names, events, batcher_mesh_name=None) -> MonarchActorSystem:
+def _actor_system(
+    *mesh_names, events, training_batch_builder_mesh_name=None
+) -> MonarchActorSystem:
     """A Monarch actor system holding stub meshes: the router's, the trainer's, then
-    one per generator; and the batcher's if named."""
+    one per generator; and the training batch builder's if named."""
     actor_system = MonarchActorSystem(MonarchActorSystem.Config())
     meshes = [_StubMesh(name, events) for name in mesh_names]
     actor_system._router_mesh, actor_system._trainer_mesh = meshes[0], meshes[1]
     actor_system._generator_meshes = meshes[2:]
-    if batcher_mesh_name is not None:
-        actor_system._batcher_mesh = _StubMesh(batcher_mesh_name, events)
+    if training_batch_builder_mesh_name is not None:
+        actor_system._training_batch_builder_mesh = _StubMesh(
+            training_batch_builder_mesh_name, events
+        )
     return actor_system
 
 
@@ -329,7 +332,7 @@ def test_shutdown_calls_actor_close_before_mesh_stop(tmp_path):
         "mesh.stop[trainer]",
         "mesh.stop[generator]",
         events=events,
-        batcher_mesh_name="mesh.stop[batcher]",
+        training_batch_builder_mesh_name="mesh.stop[training_batch_builder]",
     )
 
     asyncio.run(rl_trainer.close())
@@ -340,7 +343,7 @@ def test_shutdown_calls_actor_close_before_mesh_stop(tmp_path):
         "generator.close",
         "rollouter.close",
         "mesh.stop[router]",
-        "mesh.stop[batcher]",
+        "mesh.stop[training_batch_builder]",
         "mesh.stop[trainer]",
         "mesh.stop[generator]",
     ]
@@ -458,7 +461,7 @@ def test_spawn_proc_mesh_gives_roles_sharing_a_host_mesh_disjoint_gpus(
             trainer=mesh_a,
             generators=[mesh_a, mesh_a, mesh_b, mesh_b, mesh_b, mesh_b],
             gpus_per_node=4,
-            controller_on_first_trainer_host=False,
+            all_hosts=_FakeHostMesh(2),
         ),
         num_generators=6,
     )
@@ -544,7 +547,7 @@ def test_spawn_proc_mesh_checks_gpus_per_host_before_spawning(
                 trainer=meshes["A"],
                 generators=[meshes[name] for name in layout],
                 gpus_per_node=4,
-                controller_on_first_trainer_host=False,
+                all_hosts=_FakeHostMesh(2 * num_hosts),
             ),
             num_generators=len(layout),
         )
@@ -590,27 +593,16 @@ def test_the_close_endpoint_reaches_each_worker_process(tmp_path):
                 _MarkerWorkerConfig(str(tmp_path)),
                 num_workers=2,
                 num_threads=1,
-                worker_roles=RolloutWorkerRoles(),
+                colocate_with=("trainer", "generators"),
+                exclude_controller_node=True,
             )
-            await asyncio.gather(
-                *(host_workers.close.call() for host_workers in workers.by_host)
-            )
+            await workers.close.call()
             assert list(tmp_path.glob("closed-*")) == []
 
-            await asyncio.gather(
-                *(
-                    host_workers.setup_async.call(
-                        tokenizer_config=None,
-                        renderer_config=None,
-                        hf_assets_path="",
-                        paths_on_every_host=[],
-                    )
-                    for host_workers in workers.by_host
-                )
+            await workers.setup_async.call(
+                tokenizer_config=None, renderer_config=None, hf_assets_path=""
             )
-            await asyncio.gather(
-                *(host_workers.close.call() for host_workers in workers.by_host)
-            )
+            await workers.close.call()
             await system.stop_rollout_workers()
         finally:
             cloudpickle.unregister_pickle_by_value(sys.modules[__name__])
@@ -619,50 +611,9 @@ def test_the_close_endpoint_reaches_each_worker_process(tmp_path):
     assert len(list(tmp_path.glob("closed-*"))) == 2
 
 
-def test_stop_rollout_workers_stops_every_host_at_once_when_one_fails(caplog):
-    """Each mesh waits until all stops start (serial stopping would hang), while host 0 raises
-    synchronously on `mesh.stop()`."""
-    started: list[str] = []
-
-    class _FailingMesh:
-        def stop(self):
-            raise RuntimeError("host is gone")
-
-    class _BarrierMesh:
-        def __init__(self, name: str, all_started: asyncio.Event) -> None:
-            self.name = name
-            self.all_started = all_started
-
-        async def stop(self):
-            started.append(self.name)
-            if len(started) == 2:
-                self.all_started.set()
-            await self.all_started.wait()
-
-    async def run() -> MonarchActorSystem:
-        all_started = asyncio.Event()
-        system = MonarchActorSystem(MonarchActorSystem.Config())
-        system._rollout_worker_meshes = [
-            _FailingMesh(),
-            _BarrierMesh("host 1", all_started),
-            _BarrierMesh("host 2", all_started),
-        ]
-        await asyncio.wait_for(system.stop_rollout_workers(), timeout=5)
-        return system
-
-    with caplog.at_level(logging.ERROR, logger=monarch_system.__name__):
-        system = asyncio.run(run())
-
-    assert started == ["host 1", "host 2"]
-    assert [record.getMessage() for record in caplog.records] == [
-        "rollout worker mesh 0 failed to stop"
-    ]
-    assert system._rollout_worker_meshes == []
-
-
 def test_monarch_actor_system_provisions_every_role_before_spawning(monkeypatch):
     """`provision` spawns the GPU meshes on the launcher's hosts, then the router's and
-    the batcher's procs, then sets up torch elastic on each GPU mesh, before any actor
+    the training batch builder's procs, then sets up torch elastic on each GPU mesh, before any actor
     is spawned."""
     events: list[str] = []
 

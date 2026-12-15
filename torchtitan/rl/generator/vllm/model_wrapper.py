@@ -17,6 +17,7 @@ from typing import cast
 
 import torch
 import torch.nn.functional as F
+import vllm.envs as envs
 from torch.distributed.tensor import DTensor
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
@@ -40,7 +41,10 @@ from torchtitan.models.common.attention.gdn import GDN
 from torchtitan.models.common.attention.kda import KDA
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.dist_moe import DistMoeRoutedExperts, DistMoeRuntime
+from torchtitan.models.qwen3_8_flash_next.attention import QSAAttention
+from torchtitan.models.qwen3_8_flash_next.embedding import PLELayer
 from torchtitan.rl.generator.engine import ModelStateDictLoadMode
+from torchtitan.rl.generator.local_compile import inference_regions
 from torchtitan.rl.generator.model import (
     build_dist_moe_runtime,
     build_inference_model,
@@ -75,7 +79,34 @@ def _replace_vllm_layer_configs(model_config):
         new_layer_cfg = layer_cfg
 
         attention_cfg = getattr(layer_cfg, "attention", None)
-        if isinstance(attention_cfg, Attention.Config) and not isinstance(
+        if isinstance(attention_cfg, QSAAttention.Config):
+            from torchtitan.rl.generator.vllm.attention.qsa import (
+                VLLMQSAIndexer,
+                VLLMQSAInnerAttention,
+            )
+
+            indexer = attention_cfg.indexer
+            indexer = VLLMQSAIndexer.Config(
+                **{
+                    field.name: getattr(indexer, field.name)
+                    for field in dataclasses.fields(indexer)
+                },
+                layer_idx=layer_idx,
+            )
+            inner = VLLMQSAInnerAttention.Config(
+                compress_ratio=attention_cfg.inner_attention.compress_ratio,
+                indexer_loss=attention_cfg.inner_attention.indexer_loss,
+                layer_idx=layer_idx,
+                num_kv_heads=attention_cfg.n_kv_heads,
+                head_dim=attention_cfg.head_dim,
+                sharding_config=attention_cfg.inner_attention.sharding_config,
+            )
+            attention_cfg = dataclasses.replace(
+                attention_cfg, indexer=indexer, inner_attention=inner
+            )
+            new_layer_cfg = dataclasses.replace(new_layer_cfg, attention=attention_cfg)
+
+        elif isinstance(attention_cfg, Attention.Config) and not isinstance(
             attention_cfg, LinearAttention.Config
         ):
             (
@@ -178,9 +209,43 @@ def _replace_vllm_layer_configs(model_config):
                 ),
             )
 
+        ple_cfg = getattr(layer_cfg, "ple", None)
+        if isinstance(ple_cfg, PLELayer.Config):
+            from torchtitan.rl.generator.vllm.model.ple import VLLMPLELayer
+
+            if not isinstance(attention_cfg, GDN.Config):
+                raise ValueError(
+                    f"layers[{layer_idx}]: Flash-Next PLE generation keys its history "
+                    "on the same layer's GDN state slots, so the layer needs GDN "
+                    "attention"
+                )
+            ple_cfg = VLLMPLELayer.Config(
+                **{
+                    field.name: getattr(ple_cfg, field.name)
+                    for field in dataclasses.fields(ple_cfg)
+                },
+                state_metadata_prefix=f"model.layers.{layer_idx}.linear_attn",
+            )
+            new_layer_cfg = dataclasses.replace(new_layer_cfg, ple=ple_cfg)
+
         new_layers.append(new_layer_cfg)
 
-    return dataclasses.replace(model_config, layers=new_layers)
+    model_config = dataclasses.replace(model_config, layers=new_layers)
+    # TODO: Inference regions are always enabled, so users cannot opt out. Model
+    # this as a ModelConfigTransform applied to the generator model config (for
+    # example by default in torchtitan_recipes/rl/model_configs.py) so a recipe
+    # can choose the generator's regions.
+    regions = model_config.local_compile.regions
+    return dataclasses.replace(
+        model_config,
+        local_compile=dataclasses.replace(
+            model_config.local_compile,
+            regions=[
+                *regions,
+                *(name for name in inference_regions() if name not in regions),
+            ],
+        ),
+    )
 
 
 # NOTE: Monkeypatch vLLM's weak_ref_tensor to handle DTensor
@@ -215,7 +280,7 @@ def _patch_vllm_all_reduce() -> None:
     The custom AR is also forced onto its registered=False path so CUDA graph
     capture works. registered=True records graph buffers and calls
     cudaIpcGetMemHandle on them, which fails for the expandable_segments (VMM)
-    memory the RL stack enables for Monarch RDMA. registered=False reduces via the
+    memory the RL stack enables (``rl/_env.py``). registered=False reduces via the
     init-time buffer_ptrs (raw cudaMalloc, IPC-able), records no graph buffers, at
     the cost of one staging copy per AR.
     """
@@ -336,17 +401,6 @@ class VLLMModelWrapper(Module):
         if self.parallelism_context.tp_enabled and not is_in_batch_invariant_mode():
             _patch_vllm_all_reduce()
 
-    def set_num_valid_tokens(self, num_valid_tokens: int) -> None:
-        """Publish how many of this step's tokens are real, for the padding mask.
-
-        vLLM pads a step (CUDA-graph capture size, data-parallel equalization)
-        before the model runs. The runner calls this with the unpadded count. It
-        is a device write with no host sync, so it can run before every graph
-        replay. A no-op for models without Dist-MoE.
-        """
-        if self._num_valid_tokens is not None:
-            self._num_valid_tokens.fill_(num_valid_tokens)
-
     def _dist_moe_num_local_input_tokens(self, num_tokens: int) -> int:
         """Return the Dist-MoE row count every EP rank passes in this step.
 
@@ -380,8 +434,7 @@ class VLLMModelWrapper(Module):
         max_num_batched_tokens: int,
         device: torch.device,
     ) -> None:
-        """Build the Dist-MoE runtime (see ``build_dist_moe_runtime``) and the
-        device scalar of each step's real token count."""
+        """Build the Dist-MoE runtime (see ``build_dist_moe_runtime``)."""
         tp = self.parallelism_context.tp
         if self._expert_sequence_parallel_size != tp and any(
             isinstance(module, DistMoeRoutedExperts) for module in self.model.modules()
@@ -401,15 +454,11 @@ class VLLMModelWrapper(Module):
             device=device,
             max_num_tokens_per_step=max_num_batched_tokens,
         )
-        self._num_valid_tokens: torch.Tensor | None = None
-        if self._dist_moe_runtime is not None:
-            # The runner writes each step's real token count here before the
-            # forward runs, and forward builds the padding mask from it on the
-            # device, so CUDA-graph replay sees the current count. The address must
-            # stay fixed from before capture. Until a step publishes, every token
-            # counts as real.
-            self._num_valid_tokens = torch.full(
-                (), torch.iinfo(torch.int32).max, dtype=torch.int32, device=device
+        if self._dist_moe_runtime is not None and not envs.VLLM_MOE_SKIP_PADDING:
+            raise ValueError(
+                "Dist-MoE in the generator needs VLLM_MOE_SKIP_PADDING=1 (vLLM's "
+                "default); got 0. Only then does vLLM rewrite ForwardContext.is_padding "
+                "every step, and Dist-MoE uses it to skip padding rows."
             )
 
     # TODO: followup with potentially adding extra kwarg ``sinks`` to vLLM attn
@@ -512,21 +561,26 @@ class VLLMModelWrapper(Module):
 
         Call once per forward.
         """
-        # Rows past the real token count are padding (true for padding). Only
-        # the MoE reads this mask: Dist-MoE routes those rows to expert -1.
-        # Attention takes its metadata from vLLM, which already excludes padding.
+        # Only Dist-MoE reads the padding mask: padding rows go to expert -1.
         if self._dist_moe_runtime is None:
             return {}
-        assert self._num_valid_tokens is not None
+
+        # True for the rows vLLM added: padding to a CUDA-graph size (the same on every DP
+        # replica), or an idle DP rank's dummy batch. vLLM refills this buffer before every
+        # step, so a CUDA-graph replay reads the current mask.
+        padding_mask = get_forward_context().is_padding
+        assert padding_mask is not None, "vLLM set no ForwardContext.is_padding"
+
+        # The rows `_pad_for_expert_sequence_parallel` added to reach a multiple of TP
+        # are padding too.
+        num_padding_rows = num_tokens - padding_mask.shape[0]
+        if num_padding_rows:
+            padding_mask = F.pad(padding_mask, (0, num_padding_rows), value=True)
+
         self._dist_moe_runtime.set_num_local_input_tokens_per_call(
             self._dist_moe_num_local_input_tokens(num_tokens)
         )
-        return {
-            "padding_mask": torch.arange(
-                num_tokens, device=self._num_valid_tokens.device
-            )
-            >= self._num_valid_tokens
-        }
+        return {"padding_mask": padding_mask}
 
     def compute_logits(
         self,

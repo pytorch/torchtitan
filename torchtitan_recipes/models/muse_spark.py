@@ -236,7 +236,6 @@ def muse_spark_mm_dataloader(
         dataset=dataset,
         collator=MultiModalCollator.Config(
             max_images_per_microbatch=8,
-            build_mrope_positions=False,
             waveform_pad_multiple=(
                 None if audio_encoder is None else audio_encoder.patch_size
             ),
@@ -455,11 +454,11 @@ def _muse_spark_816b_dist_moe_bf16_spmd(
     p.context_parallel_load_balancer = None
     p.expert_parallel_degree = expert_parallel_degree
     p.enable_sequence_parallel = tensor_parallel_degree > 1
-    p.fsdp_defer_gradient_reduction = False
+    p.storage_sharding.defer_gradient_reduction = False
     p.pipeline_parallel_degree = 1
     p.pipeline_parallel_module_fqns_per_model_part = None
     p.num_pp_microbatches = 1
-    p.fsdp_reshard_after_forward = "always"
+    p.storage_sharding.reshard_after_forward = "always"
 
     if fake_backend:
         config.hf_assets_path = "./tests/assets/tokenizer"
@@ -530,7 +529,7 @@ def _muse_spark_816b_dist_moe_bf16_spmd_64(*, fake_backend: bool) -> Trainer.Con
     )
     # Without PP, "default" keeps only the last [norm, lm_head] unit unsharded
     # after forward, so the loss does not all-gather the lm_head weight again.
-    config.parallelism.fsdp_reshard_after_forward = "default"
+    config.parallelism.storage_sharding.reshard_after_forward = "default"
     # replace() runs the AdamW config checks for CPU-offloaded moments.
     config.optim.optimizer.optimizers = [
         replace(cast(AdamW.Config, optimizer), moment_cpu_offload_fraction=1.0)

@@ -16,7 +16,6 @@ import os
 import re
 import uuid
 from dataclasses import dataclass, field
-from typing import ClassVar
 
 from monarch.actor import HostMesh
 
@@ -48,57 +47,56 @@ class Layout:
     role_mesh: dict[str, str]
     """Role -> host mesh name; roles may share a mesh."""
 
-    def host_meshes(
-        self,
-        meshes: dict[str, HostMesh],
-        *,
-        controller_on_first_trainer_host: bool,
-    ) -> HostMeshes:
-        """Map acquired meshes to roles; roles sharing a mesh get the same object.
+    def host_meshes(self, job_hosts: HostMesh) -> HostMeshes:
+        """Cut the job's hosts into this layout's meshes in role order: the trainer's mesh
+        takes the first hosts, then each generator's mesh in generator order.
 
-        Example: 8 GPUs per node, a 32-GPU trainer and two 16-GPU generators.
-        Each role spans several nodes, so each gets its own mesh::
+        Example: 8 GPUs per node, a 32-GPU trainer and two 16-GPU generators::
 
-            mesh_nodes = {"trainer": 4, "generator_0": 2, "generator_1": 2}
-            role_mesh = {
-                "trainer": "trainer",
-                "generator_0": "generator_0",
-                "generator_1": "generator_1",
-            }
-            # meshes: "trainer" -> 4-host HostMesh, "generator_<i>" -> 2-host HostMesh
-            HostMeshes(
-                trainer=meshes["trainer"],
-                generators=[meshes["generator_0"], meshes["generator_1"]],
-                gpus_per_node=8,
-                controller_on_first_trainer_host=controller_on_first_trainer_host,
-            )
+            mesh_nodes  {"trainer": 4, "generator_0": 2, "generator_1": 2}
+            job_hosts   h0 h1 h2 h3 | h4 h5       | h6 h7
+            meshes      trainer     | generator_0 | generator_1
 
-        Example: the same node size, a 4-GPU trainer and three 4-GPU generators
-        packed onto two nodes; roles on one node share its mesh::
+        Example: the same node size, a 4-GPU trainer and three 4-GPU generators packed
+        onto two nodes. Roles on one node share its mesh object, so they share its GPUs::
 
-            mesh_nodes = {"node_0": 1, "node_1": 1}
-            role_mesh = {
-                "trainer": "node_0",
-                "generator_0": "node_0",
-                "generator_1": "node_1",
-                "generator_2": "node_1",
-            }
-            HostMeshes(
-                trainer=meshes["node_0"],
-                generators=[meshes["node_0"], meshes["node_1"], meshes["node_1"]],
-                gpus_per_node=8,
-                controller_on_first_trainer_host=controller_on_first_trainer_host,
-            )
+            mesh_nodes  {"node_0": 1, "node_1": 1}
+            job_hosts   h0                   | h1
+            meshes      node_0               | node_1
+            roles       trainer, generator_0 | generator_1, generator_2
         """
-        num_generators = len(self.role_mesh) - 1
+        # `flatten` names the axis "hosts", whatever shape the launcher's mesh has.
+        job_hosts = job_hosts.flatten("hosts")
+
+        # Monarch's slice clamps silently past the end, so verify the node count up front.
+        num_job_hosts = sum(self.mesh_nodes.values())
+        if len(job_hosts) != num_job_hosts:
+            raise ValueError(
+                f"The layout needs {num_job_hosts} hosts ({self.mesh_nodes}), "
+                f"but the job has {len(job_hosts)}."
+            )
+
+        generator_roles = generator_role_names(len(self.role_mesh) - 1)
+        generator_mesh_names = [self.role_mesh[role] for role in generator_roles]
+
+        # ======== Cut the job's hosts: trainer first, then each generator ========
+        # `dict.fromkeys` keeps each mesh once so packed roles share one mesh object.
+        meshes: dict[str, HostMesh] = {}
+        num_hosts = 0
+        for mesh_name in dict.fromkeys(
+            [self.role_mesh["trainer"], *generator_mesh_names]
+        ):
+            num_nodes = self.mesh_nodes[mesh_name]
+            meshes[mesh_name] = job_hosts.slice(
+                hosts=slice(num_hosts, num_hosts + num_nodes)
+            )
+            num_hosts += num_nodes
+
         return HostMeshes(
             trainer=meshes[self.role_mesh["trainer"]],
-            generators=[
-                meshes[self.role_mesh[role]]
-                for role in generator_role_names(num_generators)
-            ],
+            generators=[meshes[name] for name in generator_mesh_names],
             gpus_per_node=self.gpus_per_node,
-            controller_on_first_trainer_host=controller_on_first_trainer_host,
+            all_hosts=job_hosts,
         )
 
     def to_json(self) -> str:
@@ -131,8 +129,7 @@ class LaunchPlan:
 class MonarchLauncher(Configurable, abc.ABC):
     """Gets an RL job's hosts from a cluster scheduler as Monarch host meshes.
 
-    Where the controller runs is up to the scheduler. Each launcher documents it and sets
-    ``controller_on_first_trainer_host``.
+    Where the controller runs is up to the scheduler; each launcher documents it.
     If any role fails, the controller exits non-zero and the job releases all of
     its hosts; after a clean finish, no worker keeps holding hosts.
     """
@@ -153,10 +150,6 @@ class MonarchLauncher(Configurable, abc.ABC):
                     "launcher.job_name must be non-empty and contain only letters, "
                     f"digits, '_' or '-', got {self.job_name!r}"
                 )
-
-    controller_on_first_trainer_host: ClassVar[bool] = False
-    """True if the controller runs on trainer host 0 (which then also has the controller role);
-    False if it runs outside the job's hosts."""
 
     def __init__(self, config: Config) -> None:
         self.config = config
@@ -238,9 +231,9 @@ class MonarchLauncher(Configurable, abc.ABC):
         its job handle."""
 
     @abc.abstractmethod
-    async def acquire_hosts(self, layout: Layout) -> dict[str, HostMesh]:
-        """Inside the job, attach to its hosts, keyed by ``layout.mesh_nodes``
-        names. The scheduler ends the workers when the controller exits."""
+    async def acquire_hosts(self, layout: Layout) -> HostMeshes:
+        """Inside the job, attach to its hosts and map them to ``layout``'s roles.
+        The scheduler ends the workers when the controller exits."""
 
 
 class MonarchControllerWithLauncher(Controller):
@@ -287,10 +280,5 @@ class MonarchControllerWithLauncher(Controller):
     async def _build_actor_system(self) -> MonarchActorSystem:
         # Raises unless submit started this job.
         layout = Layout.from_env()
-        launcher = self.config.launcher.build()
-        meshes = await launcher.acquire_hosts(layout)
-        host_meshes = layout.host_meshes(
-            meshes,
-            controller_on_first_trainer_host=launcher.controller_on_first_trainer_host,
-        )
+        host_meshes = await self.config.launcher.build().acquire_hosts(layout)
         return self.config.actor_system.build(host_meshes=host_meshes)

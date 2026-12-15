@@ -42,9 +42,6 @@ def _read_image_file(path: str, image_hash: str) -> bytes:
     The image-reference renderer hashes the file (`hash_image_file`) but keeps only the hash
     and the grid (the renderers library copies only ``pixel_values`` and ``image_grid_thw``
     out of `_process_image`), so `TokenEnv` reads the file again for the prompt.
-
-    `path` is read on the rollout worker's host; with multi-host workers, mount the dataset dir
-    at the same path on every host.
     """
     with open(path, "rb") as f:
         data = f.read()
@@ -457,7 +454,8 @@ class TokenEnv(Configurable):
             if values
         }
         if modalities - {"image"}:
-            # TODO: video prompts need video grids in PromptImage, the generator and the batcher.
+            # TODO: video prompts need video grids in PromptImage, the generator and the training
+            # batch builder.
             raise NotImplementedError(
                 f"RL prompts support images only, got modalities {sorted(modalities)}."
             )

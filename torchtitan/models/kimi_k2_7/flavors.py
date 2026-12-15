@@ -26,7 +26,7 @@ from torchtitan.models.common import (
     Softmax,
     VocabParallelEmbedding,
 )
-from torchtitan.models.common.attention import FlexInnerAttention
+from torchtitan.models.common.attention import DeterministicVarlenInnerAttention
 from torchtitan.models.common.decoder_sharding import (
     lm_head_sharding_config,
     norm_sharding_config,
@@ -225,7 +225,7 @@ def _vision_encoder_config(
                 sharding_config=vision_colwise_sharding_config(input_tp=spmd.R),
             ),
             proj=_vision_row_parallel_linear(dim, dim),
-            inner_attention=FlexInnerAttention.Config(
+            inner_attention=DeterministicVarlenInnerAttention.Config(
                 sharding_config=vision_inner_attention_sharding_config()
             ),
             sharding_config=vision_attention_sharding_config(positions_dp=spmd.V),

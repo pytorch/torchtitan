@@ -62,16 +62,18 @@ class SimpleCPUOffloadConnector(VllmSimpleCPUOffloadConnector):
         manager = self.scheduler_manager
         assert manager is not None
         pool = manager.cpu_block_pool
+        cache = pool.cached_block_hash_to_block
         blocks = {}
         for block_hash in block_hashes:
             for group_id in range(len(manager.group_block_sizes)):
-                cached = pool.cached_block_hash_to_block._cache.get(
-                    make_block_hash_with_group_id(block_hash, group_id)
-                )
-                if cached is None:
+                key = make_block_hash_with_group_id(block_hash, group_id)
+                first_block_id = cache._cache.get(key)
+                if first_block_id is None:
                     continue
-                # Simultaneous saves may cache several physical copies of a hash.
-                for block in cached.values() if isinstance(cached, dict) else [cached]:
+                # Simultaneous saves may cache several physical copies of a hash;
+                # _dup_ids lists all of their block IDs.
+                for block_id in cache._dup_ids.get(key, (first_block_id,)):
+                    block = pool.blocks[block_id]
                     aliases = [
                         block.block_hash,
                         *pool.cached_block_hashes_by_block.get(block.block_id, ()),

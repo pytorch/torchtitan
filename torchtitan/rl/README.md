@@ -80,8 +80,8 @@ The package is organized by responsibility and dependency boundary:
 - `trainer/` contains the standalone trainer service, its batching,
   training-sample construction, losses, and the controller state it
   checkpoints. Each component defines the data types it produces (e.g.
-  `TrainingSample` in `training_sample_builder.py`, `TrainerStepBatch` in
-  `batcher.py`).
+  `TrainingSample` in `training_sample_builder.py`, `TrainingBatch` in
+  `training_batch_builder.py`).
 - `generator/` contains the standalone generator service (`generator.py`), the
   SPMD engine loop that drives it (`engine_loop.py`), request dispatch across
   data-parallel replicas (`dispatcher.py`), the inference engine interface
@@ -100,8 +100,8 @@ The package is organized by responsibility and dependency boundary:
 - `routing/` contains request routing across and within generators.
 - `transport/` contains data movement between actors: `ModelStateDictTransport`
   (`model_state_dict.py`), which moves the trainer's model state dict to the
-  generators, and `RDMAMicrobatch` (`rdma_microbatch.py`), the interface the
-  batcher and trainer use to move microbatches over RDMA.
+  generators, and `RDMAMicrobatch` (`rdma_microbatch.py`), which the
+  training batch builder and trainer use to move microbatches over RDMA.
 - `actors/` contains the `ActorSystem` interface (`system.py`), which places
   the services on processes and is selected by `Controller.Config.actor_system`,
   and its implementations; `actors/monarch/` holds the Monarch actor system and
@@ -229,7 +229,7 @@ scripts/install_rl_env.sh
 The script installs the core and RL requirements (Monarch, OpenTelemetry, ...),
 PyTorch and torchvision CUDA nightlies, a vLLM release, TorchStore and
 batch-invariant ops (git main, without dependencies so they cannot replace the
-nightly torch), Mooncake and NIXL for `ModelStateDictTransport`, and the Flash
+nightly torch), Mooncake and NIXL for `ModelStateDictTransport` (NIXL also for RDMA microbatches), and the Flash
 Attention build for the local GPU: FA4 on Blackwell (SM100+), FA3 on Hopper
 (SM90). TorchTitan uses the FA2 implementation bundled with PyTorch on older
 GPUs such as A100. Flags documented in the script header select another CUDA
@@ -279,45 +279,6 @@ also needs vLLM's XPU platform to accept `FLEX_ATTENTION`
 (vllm-project/vllm#69044). Set `PYTORCH_ALLOC_CONF=expandable_segments:False`
 and `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False` in the launch
 environment: expandable segments invalidate the memory oneCCL registers.
-
-## Rollout workers on more than one host
-
-By default, rollout workers spread over the generators' hosts: `rollouter.worker_roles` sets
-`generator=True` and leaves the other roles at None (see `RolloutWorkerRoles` in
-`torchtitan/rl/rollout/rollouter.py`). Each worker runs its env on its own host, so whatever a
-worker reads must be reachable from every host that runs workers:
-
-| A worker reads | Make it reachable | Examples |
-| --- | --- | --- |
-| Files, by path | Put them in a shared folder: a filesystem mounted at the same path on every host, e.g. a home directory shared over NFS. As a last fallback, copy them to that path on each host. Nothing checks that the copies match. | the model's tokenizer (`hf_assets_path`), Geometry3K and SLAKE images, Terminal-Bench's Harbor cache |
-| A service at 127.0.0.1 | Serve it on an address every host can reach, or keep the workers on the controller's host (`rollouter.worker_roles.generator=None`, `rollouter.worker_roles.controller=True`). A worker that can't reach Search-R1's retriever gets empty search results. It logs a warning, and the rollout still trains. | Search-R1's retriever |
-| A local sandbox runtime | Run it on every host, e.g. a Docker daemon, or keep the workers on the controller's host. A Verifiers worker whose agents run in Docker fails the job at start on a host without it. | Terminal-Bench |
-
-A relative path resolves from each worker's working directory. `SlurmLauncher` runs each node's
-processes from the submit directory, so that directory must resolve to the same files on every node
-(see [Launchers](./actors/monarch/README.md#launchers)).
-
-Each rollout worker sets `OMP_NUM_THREADS=1` (unless the host's env sets it), so that if worker code
-runs torch or numpy math, it uses 1 thread instead of one per CPU.
-
-Each dataset config has a `paths_on_every_host` property: the paths its samples point at. The
-dataset computes it from its own fields, so you don't set it. E.g. SLAKE's returns its `data_dir`, so
-an override of `data_dir` moves the check with it. Each worker checks the training dataset's paths
-when it starts. A host without one fails the job at start, and the error names the path and the host.
-
-When a file is still missing on a worker's host, e.g. in a partial copy:
-
-- An image file: the rollout ends `ERROR_INFRA` and is not trained. The log names the host (example
-  below).
-- The tokenizer (`hf_assets_path`): a `MessageEnv` worker's setup fails, so the job fails at start.
-- A Terminal-Bench task's `tests/`: the group fails and is not trained. The error names the path and
-  the host.
-
-Example, a SLAKE image:
-
-```text
-rollout group=12/rollout=3 failed: ERROR_INFRA | FileNotFoundError: [Errno 2] No such file or directory: '/data/slake/imgs/xmlab1/source.jpg' | ... | host=gpu-7
-```
 
 ## Trainer/generator consistency
 

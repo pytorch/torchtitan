@@ -44,6 +44,10 @@ from torchtitan.models.common.multimodal import (
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
 
+# Registers the DSA indexer local-compile regions (from deepseek_v4/compressor.py).
+# Kimi K3.1 shares KimiK3Model.Config, whose defaults list them, while Kimi K3 never builds DSA.
+from . import dsa as _dsa  # noqa: F401
+
 from .attention import KimiMLAAttention
 from .moe import KimiLatentMoE
 from .state_dict_adapter import KimiK3StateDictAdapter
@@ -235,7 +239,11 @@ class KimiK3Model(Decoder):
                     "fused_binary_activation",
                     "fp32_to_bf16_split",
                     "attention_residual",
+                    "attn_output_gate",
                     "mla_kv",
+                    "indexer_teacher",
+                    "sparse_indexer_scores",
+                    "indexer_loss",
                 ]
             )
         )
