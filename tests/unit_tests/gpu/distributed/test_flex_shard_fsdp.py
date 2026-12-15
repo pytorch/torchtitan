@@ -7,6 +7,7 @@
 """``parallelism.storage_sharding=FlexShardConfig()`` against FSDP2, bit for bit."""
 
 import copy
+import gc
 import os
 from contextlib import nullcontext
 from itertools import product
@@ -79,6 +80,20 @@ def _build_tied_llama3_config(flavor: str, **kwargs):
 
 def _local(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.to_local() if isinstance(tensor, DTensor) else tensor
+
+
+class _CallCounter:
+    """Counts the calls to ``fn``. ``Mock(wraps=fn)`` would also keep each
+    call's arguments, here every reduce-scatter's buffers, alive until the test
+    ends, which runs CI's GPUs out of memory."""
+
+    def __init__(self, fn) -> None:
+        self.fn = fn
+        self.call_count = 0
+
+    def __call__(self, *args, **kwargs):
+        self.call_count += 1
+        return self.fn(*args, **kwargs)
 
 
 class _HiddenStates(nn.Module):
@@ -324,11 +339,10 @@ class TestFlexShardDecoder(DTensorTestBase):
             for model, setup in ((fsdp2, fsdp2_setup), (flex, flex_setup)):
                 # FSDP2 calls dist.reduce_scatter_single, and FlexShard
                 # dist.reduce_scatter_tensor, which calls c10d's.
+                reduce_scatter = _CallCounter(c10d.reduce_scatter_single)
                 with patch.object(
-                    c10d, "reduce_scatter_single", wraps=c10d.reduce_scatter_single
-                ) as reduce_scatter, patch.object(
-                    dist, "reduce_scatter_single", reduce_scatter
-                ):
+                    c10d, "reduce_scatter_single", reduce_scatter
+                ), patch.object(dist, "reduce_scatter_single", reduce_scatter):
                     histories.append(
                         self._train(
                             model,
@@ -370,6 +384,11 @@ class TestFlexShardDecoder(DTensorTestBase):
                 self._assert_equal_tensors(
                     expected[3], actual[3], f"{step_context} param"
                 )
+            # Free this case's models and histories before the next case builds
+            # its own, so that the cases' memory doesn't add up on CI's GPUs.
+            del fsdp2, flex, model, histories, expected_history, actual_history
+            del fsdp2_setup, flex_setup, setup, flex_params, expected, actual
+            gc.collect()
 
     @with_comms
     def test_matches_fsdp2(self):
@@ -454,9 +473,8 @@ class TestFlexShardDecoder(DTensorTestBase):
                 loss.backward()
 
         train(reference)
-        with patch.object(
-            c10d, "reduce_scatter_single", wraps=c10d.reduce_scatter_single
-        ) as reduce_scatter:
+        reduce_scatter = _CallCounter(c10d.reduce_scatter_single)
+        with patch.object(c10d, "reduce_scatter_single", reduce_scatter):
             train(model)
         # One per bucket and step.
         self.assertEqual(reduce_scatter.call_count, 2 * 3)
