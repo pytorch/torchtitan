@@ -56,15 +56,11 @@ def test_default_gradient_clipper_uses_distributed_clip_grad_norm() -> None:
     assert isinstance(gradient_clipper_config, GradientClipper.Config)
     gradient_clipper = gradient_clipper_config.build()
     expected_grad_norm = torch.tensor(2.0)
-    dp_mesh, dp_mesh_dims = object(), object()
 
     with patch(
         "torchtitan.distributed.storage_sharding.fsdp.FullyShardConfig.clip_grad_norm_",
         return_value=expected_grad_norm,
-    ) as clip_grad_norm, patch(
-        "torchtitan.distributed.fsdp.resolve_fsdp_mesh",
-        return_value=(dp_mesh, dp_mesh_dims),
-    ):
+    ) as clip_grad_norm:
         grad_norm = gradient_clipper.clip_grad_norm_(
             parameters,
             1.0,
@@ -75,8 +71,6 @@ def test_default_gradient_clipper_uses_distributed_clip_grad_norm() -> None:
         parameters,
         1.0,
         foreach=True,
-        dp_mesh=dp_mesh,
-        dp_mesh_dims=dp_mesh_dims,
         edp_mesh=None,
         pp_mesh=parallelism_context.get_optional_mesh("pp"),
     )
