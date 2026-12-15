@@ -162,17 +162,19 @@ class GeneratorOwnerActor(Actor):
     @concurrent_endpoint
     async def spawn_generator(
         self, name: str, *, config: Generator.Config, **kwargs: Any
-    ) -> ServiceHandle:
-        """Set up torch elastic on the generator's procs and spawn the generator there as ``name``."""
+    ) -> tuple[ServiceHandle, str]:
+        """Set up torch elastic on the generator's procs and spawn the generator there as ``name``. Returns its handle
+        and rank 0's hostname."""
         procs = self._procs
         assert procs is not None, "spawn the generator before stopping its procs"
-        await setup_torch_elastic_env(procs)
+        rank0_host = await setup_torch_elastic_env(procs)
         if self._procs is not procs:
-            raise RuntimeError(f"Generator {name} was stopped while it spawned")
+            raise RuntimeError(f"{name} was stopped while it spawned")
         generator = procs.spawn(name, GeneratorActor, config, **kwargs)
-        return ServiceHandle(
+        handle = ServiceHandle(
             all_ranks=generator, rank0=generator.flatten("rank").slice(rank=0)
         )
+        return handle, rank0_host
 
     @concurrent_endpoint
     async def stop_procs(self) -> None:

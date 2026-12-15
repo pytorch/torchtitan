@@ -1116,7 +1116,7 @@ class Controller(Configurable):
         Producers (_data_input_loop, _rollout_loop[N], _training_batch_builder_loop) loop forever,
         and so does the generator loop, which raises at the first generator failure.
         _trainer_loop is the only finite loop -- it runs num_training_steps, then returns, which
-        drives shutdown. The generator loop runs until the validation after training ends, and a
+        drives shutdown. A second generator loop races the validation after training, and a
         check after _trainer_loop returns and another after that validation catch a generator
         lost in their last second.
 
@@ -1124,7 +1124,7 @@ class Controller(Configurable):
           group_buffer.close()  (wakes _data_input_loop / _rollout_loop / _training_batch_builder_loop blocked on the buffer)
           -> task.cancel()      (wakes anything blocked on training_batch_queue.put/get; close does NOT wake these)
           -> gather(..., return_exceptions=True)
-          -> _maybe_validate_after_training() raced against the generator loop, one more check, then the generator loop is cancelled
+          -> _maybe_validate_after_training() raced against a second generator loop, then one more check
         Shutdown (crash):    any loop raises -> appears in `done` -> run() re-raises -> same finally.
         """
         # Setup objects (modules, configs, dataset, actor handles) live until exit. Freeze them
@@ -1205,8 +1205,7 @@ class Controller(Configurable):
         )
 
         generator_scheduler = GeneratorScheduler(generator_router=self.generator_router)
-        # Raises at the first generator failure, until the validation after training ends. run() waits on
-        # it with the training tasks and through that validation, and re-raises its error.
+        # Loops forever like the producers, so the finally below cancels it with them.
         generator_task = asyncio.create_task(
             generator_scheduler.run(), name="generator_loop"
         )
@@ -1217,60 +1216,64 @@ class Controller(Configurable):
             data_input_task,
             *rollout_tasks,
             training_batch_builder_task,
+            generator_task,
         ]
-        validation: asyncio.Task[None] | None = None
         try:
-            try:
-                # TODO: on resume, restart the validation that was still running when the previous run
-                # stopped. The checkpoint doesn't record it, so it is lost unless the start step is due.
-                self._maybe_start_validation(step=self.start_step)
-                done, _ = await asyncio.wait(
-                    [trainer_task, generator_task, *background_tasks],
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                # The trainer is the finite clock: it runs num_training_steps then returns -> training is done.
-                # Producers loop forever, so a producer in `done` means it crashed (await re-raises) or wrongly
-                # returned cleanly (the RuntimeError). Check producers even when the trainer also finished this
-                # wakeup, so a simultaneous producer crash isn't hidden behind the finished trainer.
-                for task in done:
-                    if task is trainer_task:
-                        continue
-                    await task  # raises if task crashed; returns if task ended cleanly
-                    raise RuntimeError(f"{task.get_name()} exited unexpectedly")
-                if trainer_task in done:
-                    await trainer_task
-                    # The poll may not have seen a failure since its last scan, such as one in the last pull.
-                    await generator_scheduler.check()
-            finally:
-                # Graceful first: buffer.close() (awaited) wakes loops blocked on the buffer so they return.
-                # Then cancel covers anything blocked on the queue (which close does not wake); gather awaits all.
-                # Cancel the validations too: `_validation_tasks` holds every validation not logged yet. On a
-                # healthy end, a validation that already ended keeps its result for the call after training. A
-                # cancelled validation is never logged, and its groups stay pinned in the generators. Its rollouts
-                # keep running until close() if the rollouter shields them (the base Rollouter does).
-                # TODO: abort a cancelled validation's rollouts and release its groups. The generators have no abort
-                # path yet.
-                await self._group_buffer.close()
-                # TODO: cancelling stops only the controller's waits. The remote pull can still run
-                # while close() tears down the actors.
-                for task in (
-                    *background_tasks,
-                    trainer_task,
-                    *self._validation_tasks,
-                    *self._model_state_dict_pull_tasks,
-                ):
-                    task.cancel()
-                await asyncio.gather(
-                    *background_tasks,
-                    trainer_task,
-                    *self._validation_tasks,
-                    *self._model_state_dict_pull_tasks,
-                    return_exceptions=True,
-                )
-                self._event_loop_lag.close()
-            validation = asyncio.create_task(
-                self._maybe_validate_after_training(step=num_training_steps)
+            # TODO: on resume, restart the validation that was still running when the previous run
+            # stopped. The checkpoint doesn't record it, so it is lost unless the start step is due.
+            self._maybe_start_validation(step=self.start_step)
+            done, _ = await asyncio.wait(
+                [trainer_task, *background_tasks], return_when=asyncio.FIRST_COMPLETED
             )
+            # The trainer is the finite clock: it runs num_training_steps then returns -> training is done.
+            # Producers loop forever, so a producer in `done` means it crashed (await re-raises) or wrongly
+            # returned cleanly (the RuntimeError). Check producers even when the trainer also finished this
+            # wakeup, so a simultaneous producer crash isn't hidden behind the finished trainer.
+            for task in done:
+                if task is trainer_task:
+                    continue
+                await task  # raises if task crashed; returns if task ended cleanly
+                raise RuntimeError(f"{task.get_name()} exited unexpectedly")
+            if trainer_task in done:
+                await trainer_task
+                # The poll may not have seen a failure since its last scan, such as one in the last pull.
+                await generator_scheduler.check()
+        finally:
+            # Graceful first: buffer.close() (awaited) wakes loops blocked on the buffer so they return.
+            # Then cancel covers anything blocked on the queue (which close does not wake); gather awaits all.
+            # Cancel the validations too: `_validation_tasks` holds every validation not logged yet. On a
+            # healthy end, a validation that already ended keeps its result for the call after training. A
+            # cancelled validation is never logged, and its groups stay pinned in the generators. Its rollouts
+            # keep running until close() if the rollouter shields them (the base Rollouter does).
+            # TODO: abort a cancelled validation's rollouts and release its groups. The generators have no abort
+            # path yet.
+            await self._group_buffer.close()
+            # TODO: cancelling stops only the controller's waits. The remote pull can still run
+            # while close() tears down the actors.
+            for task in (
+                *background_tasks,
+                trainer_task,
+                *self._validation_tasks,
+                *self._model_state_dict_pull_tasks,
+            ):
+                task.cancel()
+            await asyncio.gather(
+                *background_tasks,
+                trainer_task,
+                *self._validation_tasks,
+                *self._model_state_dict_pull_tasks,
+                return_exceptions=True,
+            )
+            self._event_loop_lag.close()
+
+        # A turn behind a frozen TP peer can hang the validation after training, so a second generator loop races it.
+        validation = asyncio.create_task(
+            self._maybe_validate_after_training(step=num_training_steps)
+        )
+        generator_task = asyncio.create_task(
+            generator_scheduler.run(), name="generator_loop"
+        )
+        try:
             # The generator loop never returns, so it ends first only by raising.
             done, _ = await asyncio.wait(
                 [validation, generator_task], return_when=asyncio.FIRST_COMPLETED
@@ -1281,12 +1284,9 @@ class Controller(Configurable):
             # The poll may not have seen a failure since its last scan in that validation.
             await generator_scheduler.check()
         finally:
-            tasks = (
-                [generator_task] if validation is None else [generator_task, validation]
-            )
-            for task in tasks:
+            for task in (validation, generator_task):
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(validation, generator_task, return_exceptions=True)
 
     def _should_validate(self, step: int) -> bool:
         """Whether a validation comes due at `step`: step 0 if `validate_at_step_0`, else each multiple
