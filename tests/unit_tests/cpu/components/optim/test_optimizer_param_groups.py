@@ -951,11 +951,18 @@ class TestLRSchedulerWithMixedOptimizers(unittest.TestCase):
                     _, resumed, resumed_schedulers = build(
                         5e-3, 0.0, (0.8, 0.99), 1e-6, enable_accelerator_graph
                     )
-                    dcp.load(
-                        {"optimizer": resumed, "lr_scheduler": resumed_schedulers},
-                        checkpoint_id=checkpoint_dir,
-                        no_dist=True,
-                    )
+                    with self.assertLogs(
+                        "torchtitan.components.optim.utils", level="WARNING"
+                    ) as logs:
+                        dcp.load(
+                            {"optimizer": resumed, "lr_scheduler": resumed_schedulers},
+                            checkpoint_id=checkpoint_dir,
+                            no_dist=True,
+                        )
+
+                log = "\n".join(logs.output)
+                self.assertIn("initial_lr: 0.0005 -> 0.0025", log)
+                self.assertIn("weight_decay: 0.1 -> 0.0", log)
 
                 # After 4 of 10 steps with 2 warmup steps, linear decay is at 0.75.
                 adam, adamw = resumed.optimizers
