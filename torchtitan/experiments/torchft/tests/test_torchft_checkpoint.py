@@ -374,13 +374,18 @@ class TestFTCheckpointManager(unittest.TestCase):
 
     def test_step_0_recovery_of_another_step_raises(self):
         """TorchFT's step-0 sync of a train state of another step than the one
-        this rank loaded raises before loading anything; the same step loads."""
-        for recovered_step, raises in [(15, True), (16, False)]:
-            with self.subTest(recovered=recovered_step):
+        this rank loaded raises before loading anything; the same step loads,
+        and so does a heal at a later TorchFT step, such as a relaunched group's."""
+        for ft_step, recovered_step, raises in [
+            (0, 15, True),
+            (0, 16, False),
+            (30, 25, False),
+        ]:
+            with self.subTest(ft_step=ft_step, recovered=recovered_step):
                 train_state = _TrainState(step=16)
                 healthy = self._build_replica(replica_id=0)
                 joining = self._build_replica(replica_id=1, train_state=train_state)
-                joining.manager.current_step.return_value = 0
+                joining.manager.current_step.return_value = ft_step
                 payload = copy.deepcopy(healthy.state_dict())
                 payload["train_state"] = {"step": recovered_step}
                 weight = joining.model.weight.detach().clone()
