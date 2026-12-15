@@ -142,11 +142,17 @@ class ExecutionPlanEngineBridge:
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
 
+        lr = (
+            float(optimizer.param_groups[0].get("lr", 1e-4))
+            if (optimizer is not None and optimizer.param_groups)
+            else 1e-4
+        )
         return self.planned.runtime.train_step(
             microbatches=mbs,
             loss_fn=_mb_loss,
             optimizer_step_fn=_opt_step if optimizer is not None else None,
             enable_cuda_graphs=enable_cuda_graphs,
+            in_backward_lr=lr,
         )
 
     def local_trainable_parameters(self) -> list[nn.Parameter]:

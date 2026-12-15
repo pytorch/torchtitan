@@ -248,11 +248,20 @@ pub fn verify_and_pack_unified_memory(
                 continue;
             }
             let p_shard = align_up(state.param_bytes.div_ceil(shard_n));
-            let g_shard = align_up(state.grad_bytes.div_ceil(shard_n));
+            let in_backward_lomo = plan.schedule.staggered_optimizer
+                && graph.wave.num_microbatches <= 1
+                && res.devices.len() == 1
+                && state.opt_bytes == 0;
+            let g_shard = if in_backward_lomo {
+                0
+            } else {
+                align_up(state.grad_bytes.div_ceil(shard_n))
+            };
             let o_shard = align_up(state.opt_bytes.div_ceil(shard_n));
-            // ZeRO-2 keeps unsharded parameters materialized across microbatch waves.
+            // ZeRO-2 keeps both persistent sharded DTensor storage and unsharded parameter buffers
+            // materialized across microbatch waves.
             let resident_param = if res.is_sharded_collective() && !res.reshard_after_forward {
-                align_up(state.param_bytes)
+                align_up(state.param_bytes).saturating_add(p_shard)
             } else {
                 p_shard
             };
@@ -323,10 +332,13 @@ pub fn verify_and_pack_unified_memory(
                         | ValueLifecycle::PeerOffload { .. } => "none".to_string(),
                     })
                     .unwrap_or_else(|| "none".to_string());
+                let mut compute_parallel = binding.parallel;
+                compute_parallel.dp_shard = 1;
+                compute_parallel.dp_replicate = 1;
                 let key = ProbeKey::BlockExec {
                     archetype_id: u.archetype_id,
                     kind: u.kind,
-                    parallel: binding.parallel,
+                    parallel: compute_parallel,
                     remat_mode,
                     compile_mode: binding.compile_mode,
                     precision: u.precision.clone(),
@@ -345,20 +357,37 @@ pub fn verify_and_pack_unified_memory(
                 } else {
                     raw_ws
                 };
-                // Account for O(1) active-layer GPU parameter (+ gradient) staging during CPU offload.
+                // Account for O(1) active-layer GPU parameter (+ gradient) staging during CPU offload
+                // or FSDP2 ZeRO-3 unshard/reduce-scatter.
                 if let Some(sid) = u.state_id {
                     let res = &plan.state_residencies[sid as usize];
+                    let st = &graph.states[sid as usize];
+                    let is_bwd = matches!(
+                        u.kind,
+                        crate::ir::ExecUnitKind::BackwardInput
+                            | crate::ir::ExecUnitKind::BackwardWeight
+                            | crate::ir::ExecUnitKind::BackwardCombined
+                    );
                     if res.cpu_offload {
-                        let st = &graph.states[sid as usize];
                         ws_bytes = ws_bytes.saturating_add(align_up(st.param_bytes));
-                        if matches!(
-                            u.kind,
-                            crate::ir::ExecUnitKind::BackwardInput
-                                | crate::ir::ExecUnitKind::BackwardWeight
-                                | crate::ir::ExecUnitKind::BackwardCombined
-                        ) {
+                        if is_bwd {
                             ws_bytes = ws_bytes.saturating_add(align_up(st.grad_bytes));
                         }
+                    } else if res.is_sharded_collective() {
+                        if res.reshard_after_forward {
+                            ws_bytes = ws_bytes.saturating_add(align_up(st.param_bytes));
+                        }
+                        if is_bwd {
+                            ws_bytes = ws_bytes.saturating_add(align_up(st.grad_bytes));
+                        }
+                    } else if is_bwd
+                        && plan.schedule.staggered_optimizer
+                        && graph.wave.num_microbatches <= 1
+                        && res.devices.len() == 1
+                        && st.opt_bytes == 0
+                    {
+                        // LOMO fused in-backward layer-wise update holds O(1) active layer gradient.
+                        ws_bytes = ws_bytes.saturating_add(align_up(st.grad_bytes));
                     }
                 }
                 for &dev in &op.devices {
@@ -417,17 +446,33 @@ pub fn verify_and_pack_unified_memory(
         let binding = &plan.unit_bindings[prod_uid as usize];
         let shard_div = binding.parallel.total_group_size().max(1) as u64;
         let per_dev_bytes = align_up(val.nbytes.div_ceil(shard_div));
+        let prod_u = &graph.units[prod_uid as usize];
+        let mut prod_compute_parallel = binding.parallel;
+        prod_compute_parallel.dp_shard = 1;
+        prod_compute_parallel.dp_replicate = 1;
         let retained_bytes = match &plan.value_lifecycles[*vid as usize] {
-            ValueLifecycle::Keep => per_dev_bytes,
+            ValueLifecycle::Keep => {
+                let key = ProbeKey::BlockExec {
+                    archetype_id: prod_u.archetype_id,
+                    kind: prod_u.kind,
+                    parallel: prod_compute_parallel,
+                    remat_mode: "none".to_string(),
+                    compile_mode: binding.compile_mode,
+                    precision: prod_u.precision.clone(),
+                };
+                oracle
+                    .get(&key)
+                    .map(|r| align_up(r.steady_mem_delta_bytes).max(per_dev_bytes))
+                    .unwrap_or(per_dev_bytes)
+            }
             ValueLifecycle::Recompute
             | ValueLifecycle::HostOffload { .. }
             | ValueLifecycle::PeerOffload { .. } => 0,
             ValueLifecycle::SelectiveRemat { mode } | ValueLifecycle::BubbleRemat { mode } => {
-                let prod_u = &graph.units[prod_uid as usize];
                 let key = ProbeKey::BlockExec {
                     archetype_id: prod_u.archetype_id,
                     kind: prod_u.kind,
-                    parallel: binding.parallel,
+                    parallel: prod_compute_parallel,
                     remat_mode: mode.clone(),
                     compile_mode: binding.compile_mode,
                     precision: prod_u.precision.clone(),

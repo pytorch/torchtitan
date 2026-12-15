@@ -41,6 +41,8 @@
 //!   Bidirectional Pipelines," SC 2021.
 //! - Wan et al., "PipeOffload: Improving Scalability of Pipeline Parallelism with Memory
 //!   Optimization," arXiv:2503.01328, 2025.
+//! - Lv et al., "Full Parameter Fine-Tuning for Large Language Models with Limited Resources,"
+//!   ACL 2024 (LOMO fused in-backward layer-wise parameter update).
 
 use crate::ir::plan::{BlockParallelSpec, PlanState, ValueLifecycle};
 use crate::ir::probe::OracleTable;
@@ -207,7 +209,60 @@ impl SeedGenerator for PipeOffloadSeed {
         ) {
             out.push(p);
         }
-        // Extreme small-cluster full-parameter training (e.g. 284B MoE on 8xH200):
+        // Extreme small-cluster pure-GPU full-parameter training (Lv et al., ACL 2024 LOMO):
+        // parameter-byte-balanced PP stages + full recompute + fused in-backward layer-wise
+        // SGD update (`staggered_optimizer = true`), reducing persistent GPU gradient memory
+        // from O(L) to O(1) active layer with zero CPU offload.
+        if graph.wave.num_microbatches <= 1
+            && dp == 1
+            && graph.states.iter().all(|s| s.opt_bytes == 0)
+        {
+            let mut layer_bytes = vec![0u64; max_layer];
+            for u in &graph.units {
+                if u.kind == crate::ir::ExecUnitKind::Forward {
+                    if let Some(sid) = u.state_id {
+                        layer_bytes[u.layer_id as usize] = layer_bytes[u.layer_id as usize]
+                            .saturating_add(graph.states[sid as usize].param_bytes);
+                    }
+                }
+            }
+            let total_bytes: u64 = layer_bytes.iter().copied().sum();
+            let target_per_stage = (total_bytes / (pp as u64)).max(1);
+            let mut layer_to_stage = vec![0usize; max_layer];
+            let mut cur_stage = 0usize;
+            let mut cur_bytes = 0u64;
+            for (l, &b) in layer_bytes.iter().enumerate() {
+                let remaining_layers = max_layer - l;
+                let remaining_stages = pp - cur_stage;
+                if cur_stage + 1 < pp
+                    && cur_bytes > 0
+                    && (cur_bytes.saturating_add(b / 2) >= target_per_stage
+                        || remaining_layers <= remaining_stages - 1)
+                {
+                    cur_stage += 1;
+                    cur_bytes = 0;
+                }
+                layer_to_stage[l] = cur_stage;
+                cur_bytes = cur_bytes.saturating_add(b);
+            }
+            if let Some(p) = build_pipeline_plan(
+                &format!("pipe_lomo_pp{pp}"),
+                graph,
+                &groups,
+                &|l, _| layer_to_stage[(l as usize).min(max_layer - 1)],
+                BlockParallelSpec::new(1, 1, 1, 1, 1, 1),
+                false,
+                false,
+                &|_, _| ValueLifecycle::Recompute,
+                false,
+                1,
+                true,
+                false,
+            ) {
+                out.push(p);
+            }
+        }
+        // Extreme small-cluster full-parameter training with CPU state offload + full recompute:
         // partition stages across PP=pp with layer-wise CPU state offload + full recompute.
         if let Some(p) = build_pipeline_plan(
             &format!("pipe_cpu_offload_pp{pp}"),

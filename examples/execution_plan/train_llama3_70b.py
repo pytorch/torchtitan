@@ -62,7 +62,7 @@ def main() -> None:
         if rank == 0 and res.loss is not None:
             print(
                 f"[Llama-3-70B] step={step} winner={bridge.planned.search_summary.get('seed_name')} "
-                f"loss={res.loss.item():.4f} step_ms={res.wall_step_us / 1e3:.1f}",
+                f"loss={res.loss.item():.4f} step_ms={res.step_time_us / 1e3:.1f}",
                 flush=True,
             )
 

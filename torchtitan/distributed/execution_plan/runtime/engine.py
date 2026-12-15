@@ -210,6 +210,11 @@ class ExecutionRuntime:
         self._ddp_reduced_states: set[int] = set()
         self._pending_ddp_works: list[tuple[Any, torch.Tensor, list[torch.Tensor]]] = []
         self._num_microbatches: int = max(1, int(graph.wave.num_microbatches))
+        self._in_backward_lomo: bool = (
+            bool(compiled_plan_dict["plan"]["schedule"].get("staggered_optimizer", False))
+            and self._num_microbatches <= 1
+        )
+        self._in_backward_lr: float = 1e-4
         self._oom_gate_active: bool = False
         self._local_oom_seen: bool = False
         self._local_oom_op_id: int = -1
@@ -356,12 +361,9 @@ class ExecutionRuntime:
                 grad_outputs.append(matched)
         go_tuple = tuple(grad_outputs)
 
-        # Defer FSDP2 ReduceScatter until the final microbatch (matches TorchTitan no_sync).
+        # Keep FSDP2 ReduceScatter enabled on every microbatch so gradient HBM stays O(grad/dp_shard)
+        # matching the Rust verifier's sharded gradient envelope and flow simulator schedule.
         is_last_mb = mb == max(self._num_microbatches - 1, 0)
-        if unit.state_id is not None and unit.state_id in self.materialized.state_handles:
-            fsdp_mod = self.materialized.state_handles[unit.state_id].fsdp_module
-            if fsdp_mod is not None and hasattr(fsdp_mod, "set_requires_gradient_sync"):
-                fsdp_mod.set_requires_gradient_sync(is_last_mb)
 
         if kind == "BackwardInput":
             if not self._defer_bw:
@@ -390,21 +392,35 @@ class ExecutionRuntime:
         else:
             raise ValueError(f"Unsupported ExecUnitKind {kind!r} for unit {unit_id}.")
 
-        if (
+        bwd_done = (
             kind in ("BackwardCombined", "BackwardWeight")
             or (kind == "BackwardInput" and not self._defer_bw)
-        ) and unit.state_id is not None and unit.state_id in self.materialized.cpu_state_offload.slots:
+        )
+        if bwd_done and unit.state_id is not None:
             st_handle = self.materialized.state_handles.get(unit.state_id)
-            stream_step = (
-                is_last_mb
-                and self._num_microbatches <= 1
+            if unit.state_id in self.materialized.cpu_state_offload.slots:
+                stream_step = (
+                    is_last_mb
+                    and self._num_microbatches <= 1
+                    and st_handle is not None
+                    and st_handle.dp_group is None
+                )
+                self.materialized.cpu_state_offload.offload_grads_and_release_gpu(
+                    unit.state_id,
+                    step_layer_now=stream_step,
+                )
+            elif (
+                self._in_backward_lomo
                 and st_handle is not None
-                and st_handle.dp_group is None
-            )
-            self.materialized.cpu_state_offload.offload_grads_and_release_gpu(
-                unit.state_id,
-                step_layer_now=stream_step,
-            )
+                and st_handle.kind == "single_resident"
+            ):
+                # LOMO fused in-backward layer-wise update (Lv et al., ACL 2024):
+                # apply gradient immediately and free it so GPU gradient HBM stays O(1 layer).
+                with torch.no_grad():
+                    for p in st_handle.module.parameters():
+                        if p.grad is not None:
+                            p.add_(p.grad, alpha=-self._in_backward_lr)
+                            p.grad = None
 
     def _store_grad_inputs(
         self,
@@ -705,8 +721,10 @@ class ExecutionRuntime:
         optimizer_step_fn: Callable[[], None] | None = None,
         *,
         enable_cuda_graphs: bool = True,
+        in_backward_lr: float = 1e-4,
     ) -> StepResult:
         """Execute one compiled training step through the native `ep_plan_<hash>.so` binary."""
+        self._in_backward_lr = float(in_backward_lr)
         self._seed_microbatches(microbatches)
         self._loss_fn = loss_fn
 
@@ -741,9 +759,17 @@ class ExecutionRuntime:
         self.drift_monitor.observe(step_time_us)
 
         if self._terminal_losses:
-            loss = torch.stack(self._terminal_losses).sum()
+            local_loss = torch.stack(self._terminal_losses).sum().to(dtype=torch.float32)
+            has_loss = 1.0
         else:
-            loss = torch.zeros((), device=self.device)
+            local_loss = torch.zeros((), dtype=torch.float32, device=self.device)
+            has_loss = 0.0
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            loss_vec = torch.stack([local_loss, torch.tensor(has_loss, dtype=torch.float32, device=self.device)])
+            dist.all_reduce(loss_vec, op=dist.ReduceOp.SUM)
+            loss = loss_vec[0] / loss_vec[1].clamp_min(1.0)
+        else:
+            loss = local_loss
 
         pool_stats = pool.stats() if pool is not None else None
         self._values.clear()

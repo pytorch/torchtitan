@@ -118,7 +118,12 @@ class CommTransferProbeExecutor(ProbeExecutor):
     ) -> ProbeRecord:
         comm_kind = str(payload["comm_kind"])
         nbytes = int(payload["nbytes_bucket"])
-        nelems = max(1, nbytes // 2)
+        # Cap per-probe collective staging buffer at 256 MiB (past NVLink/IB bandwidth saturation)
+        # and scale linearly for multi-gigabyte buckets so 280B+ MoE layer probes never exhaust HBM.
+        max_probe_bytes = 256 * 1024 * 1024
+        probe_bytes = min(nbytes, max_probe_bytes)
+        scale = float(nbytes) / float(max(probe_bytes, 1))
+        nelems = max(1, probe_bytes // 2)
         buf = torch.empty(nelems, dtype=torch.bfloat16, device=ctx.device)
         group = ctx.group
 
@@ -155,9 +160,10 @@ class CommTransferProbeExecutor(ProbeExecutor):
                 ctx.config.num_profile_samples,
             )
 
+        scaled_samples = [s * scale for s in samples]
         return ProbeRecord(
             key=key,
-            latency=EmpiricalDistribution.from_samples(samples),
+            latency=EmpiricalDistribution.from_samples(scaled_samples),
             peak_mem_delta_bytes=nbytes,
             steady_mem_delta_bytes=0,
             status="Ok",
@@ -178,7 +184,10 @@ class BoundaryRedistProbeExecutor(ProbeExecutor):
         ctx: ProbeContext,
     ) -> ProbeRecord:
         nbytes = int(payload["nbytes_bucket"])
-        nelems = max(1, nbytes // 2)
+        max_probe_bytes = 256 * 1024 * 1024
+        probe_bytes = min(nbytes, max_probe_bytes)
+        scale = float(nbytes) / float(max(probe_bytes, 1))
+        nelems = max(1, probe_bytes // 2)
         group = ctx.group
 
         if not dist.is_initialized() or group is None or dist.get_world_size(group) <= 1:
@@ -201,9 +210,10 @@ class BoundaryRedistProbeExecutor(ProbeExecutor):
                 ctx.config.num_profile_samples,
             )
 
+        scaled_samples = [s * scale for s in samples]
         return ProbeRecord(
             key=key,
-            latency=EmpiricalDistribution.from_samples(samples),
+            latency=EmpiricalDistribution.from_samples(scaled_samples),
             peak_mem_delta_bytes=nbytes,
             steady_mem_delta_bytes=0,
             status="Ok",
@@ -225,7 +235,13 @@ class MemoryTransferProbeExecutor(ProbeExecutor):
     ) -> ProbeRecord:
         direction = str(payload["direction"])
         nbytes = int(payload["nbytes_bucket"])
-        nelems = max(1, nbytes // 2)
+        # Cap pinned host staging buffer at 64 MiB (past PCIe bandwidth saturation) and scale
+        # linearly for multi-gigabyte layer transfer buckets so 8 concurrent ranks never exhaust
+        # container host RAM during probing.
+        max_probe_bytes = 64 * 1024 * 1024
+        probe_bytes = min(nbytes, max_probe_bytes)
+        scale = float(nbytes) / float(max(probe_bytes, 1))
+        nelems = max(1, probe_bytes // 2)
 
         if ctx.device.type == "cuda":
             gpu_buf = torch.empty(nelems, dtype=torch.bfloat16, device=ctx.device)
@@ -245,9 +261,10 @@ class MemoryTransferProbeExecutor(ProbeExecutor):
             ctx.config.num_warmup_iters,
             ctx.config.num_profile_samples,
         )
+        scaled_samples = [s * scale for s in samples]
         return ProbeRecord(
             key=key,
-            latency=EmpiricalDistribution.from_samples(samples),
+            latency=EmpiricalDistribution.from_samples(scaled_samples),
             peak_mem_delta_bytes=nbytes,
             steady_mem_delta_bytes=0,
             status="Ok",
