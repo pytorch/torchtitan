@@ -68,7 +68,9 @@ generator):
 `rollouter.colocate_workers_with` (default: the trainer's and the generators'),
 the same number on each. With `rollouter.exclude_controller_node` (default), the
 controller's node runs none when the job has another node. `slurm_args` may not
-set `--batch`, so the controller stays on the job's first node.
+set `--batch`, so the controller stays on the job's first node. What each env
+needs on every worker node:
+[Rollout workers on more than one node](../../README.md#rollout-workers-on-more-than-one-node).
 
 ### SLURM
 

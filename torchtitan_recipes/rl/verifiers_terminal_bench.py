@@ -125,6 +125,8 @@ def _terminal_bench_rollouter_config(
                     ),
                     # TODO: set `Rollouter.Config.worker_close_timeout_s` from a measured Docker
                     #   teardown at worker close (each worker stops its containers on its threads).
+                    # TODO: cap concurrent containers per node (each rollout holds one) so many
+                    #   workers don't overload Docker. Blocked: no run has measured the node limit.
                     runtime=vf.DockerConfig(),
                     max_turns=max_turns,
                     timeout=AgentTimeoutConfig(

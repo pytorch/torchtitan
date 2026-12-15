@@ -280,6 +280,20 @@ also needs vLLM's XPU platform to accept `FLEX_ATTENTION`
 and `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False` in the launch
 environment: expandable segments invalidate the memory oneCCL registers.
 
+## Rollout workers on more than one node
+
+With a launcher, rollout workers run on the trainer's and the generators' nodes
+([Launchers](./actors/monarch/README.md#launchers)). Each worker runs its envs on its own node, so
+every such node needs what the env uses:
+
+| The env uses | Every worker node needs | Examples |
+| --- | --- | --- |
+| Files by path | the files at that path, e.g. on a shared filesystem | `hf_assets_path`, SLAKE and Geometry3K images, Terminal-Bench's Harbor cache |
+| A service | an address it can reach | Search-R1's retriever |
+| A local sandbox | that sandbox runtime | Docker for Terminal-Bench |
+
+Failed rollout logs end with `host=<node>`.
+
 ## Trainer/generator consistency
 
 Install the batch-invariant kernels shown in [Prerequisites](#prerequisites), then follow the [bitwise parity guide](./BITWISE_PARITY.md) for configuration, supported layouts, verification, and limitations.
