@@ -8,6 +8,7 @@ import json
 import tempfile
 import unittest
 from functools import partial
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -230,6 +231,47 @@ class NativeFusedLinearStateDictAdapterTest(unittest.TestCase):
 
         self.assertEqual(set(state_dict), {"experts.w13"})
         torch.testing.assert_close(state_dict["experts.w13"], fused)
+
+    def test_fused_linear_traversal_is_cached_across_calls(self) -> None:
+        build_config, max_context_length = LLAMA3_MODEL_FLAVORS["debugmodel"]
+        config = build_config(
+            attn_backend="flex",
+            seq_len=max_context_length,
+            parallelism=ParallelismConfig(),
+        )
+        adapter = Llama3StateDictAdapter(config, hf_assets_path=None)
+
+        with patch.object(
+            config, "traverse", wraps=config.traverse
+        ) as traverse_spy:
+            adapter._native_fused_linears_to_hf({})
+            first_count = traverse_spy.call_count
+            self.assertEqual(first_count, 3)
+
+            adapter._native_fused_linears_to_hf({})
+            adapter._native_fused_linears_from_hf({})
+            self.assertEqual(traverse_spy.call_count, first_count)
+
+            adapter._native_fused_linears_to_hf({}, split_routed_experts=True)
+            with_experts_count = traverse_spy.call_count
+            self.assertEqual(with_experts_count, first_count + 2)
+
+            adapter._native_fused_linears_to_hf({}, split_routed_experts=True)
+            adapter._native_fused_linears_from_hf({}, fuse_routed_experts=True)
+            self.assertEqual(traverse_spy.call_count, with_experts_count)
+
+            w13_key = "layers.0.feed_forward.w13.weight"
+            w13 = torch.randn(2, 4, 8)
+            hf = adapter.to_hf({w13_key: w13})
+            torch.testing.assert_close(
+                hf["model.layers.0.mlp.gate_proj.weight"], w13[0], rtol=0, atol=0
+            )
+            torch.testing.assert_close(
+                hf["model.layers.0.mlp.up_proj.weight"], w13[1], rtol=0, atol=0
+            )
+            restored = adapter.from_hf(hf)
+            torch.testing.assert_close(restored[w13_key], w13, rtol=0, atol=0)
+            self.assertEqual(traverse_spy.call_count, with_experts_count)
 
 
 class Llama3FusedLinearStateDictAdapterTest(unittest.TestCase):
