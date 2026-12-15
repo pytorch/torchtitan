@@ -23,6 +23,7 @@
 //!   unified lifetime-scoped sweep-line memory + 2D strip-packing offset allocator).
 //! - [`eval`]: Shared-link discrete-event flow simulator, structured bottleneck extractor,
 //!   Tier-1 deterministic evaluator, and Tier-2 empirical joint-bootstrap CRN evaluator.
+//! - [`codegen`]: Native executable code generation backends (`CppAotCodegenBackend`).
 //!
 //! # Example
 //! ```rust
@@ -33,6 +34,7 @@
 //! assert_eq!(topo.gpu_devices().len(), 8);
 //! ```
 
+pub mod codegen;
 pub mod eval;
 pub mod ir;
 #[cfg(feature = "python")]
@@ -508,5 +510,74 @@ mod tests {
             .timeline
             .iter()
             .any(|op| matches!(op.kind, OpKind::Comm { kind: CommKind::Redistribute, .. })));
+    }
+
+    #[test]
+    fn test_cpp_aot_codegen_emits_baked_tables_and_cuda_graph_segments() {
+        use crate::codegen::CppAotCodegenBackend;
+        use crate::ir::plan::CompiledPlan;
+        use crate::traits::CodegenBackend;
+
+        let g = sample_two_layer_graph(4);
+        let topo = ClusterTopology::single_node_nvswitch(2, 141 * (1u64 << 30));
+        let mut plan = PlanState {
+            seed_name: "pp2_cg".to_string(),
+            unit_bindings: vec![
+                UnitBinding {
+                    devices: vec![0],
+                    parallel: BlockParallelSpec::local(),
+                    compile_mode: BlockCompileMode::AotInductorCudaGraph,
+                },
+                UnitBinding {
+                    devices: vec![1],
+                    parallel: BlockParallelSpec::local(),
+                    compile_mode: BlockCompileMode::AotInductorCudaGraph,
+                },
+            ],
+            edge_layouts: vec![EdgeLayoutSpec::default(), EdgeLayoutSpec::default()],
+            state_residencies: vec![
+                StateResidency::single_resident(0, 0),
+                StateResidency::single_resident(1, 1),
+            ],
+            value_lifecycles: vec![ValueLifecycle::Keep, ValueLifecycle::Keep],
+            schedule: ScheduleSpec {
+                unit_priority: vec![10, 5],
+                max_active_microbatches: 4,
+                defer_backward_weight: true,
+                staggered_optimizer: false,
+                cuda_graph_segments: vec![CudaGraphSegment {
+                    segment_id: 0,
+                    device: 0,
+                    start_op_idx: 0,
+                    end_op_idx: 0,
+                }],
+            },
+        };
+        let out = evaluate_tier1(&g, &topo, &OracleTable::new(), &plan, 0.05);
+        assert!(out.metrics.feasible);
+        let compiled = CompiledPlan {
+            fingerprint: "a1b2c3d4e5f60708".to_string(),
+            plan: plan.clone(),
+            metrics: out.metrics,
+            timeline: out.timeline,
+            memory_offsets: out.memory_offsets,
+            unified_pool_bytes_per_device: out.unified_pool_bytes_per_device,
+        };
+        let backend = CppAotCodegenBackend::new();
+        let art = backend.generate_plan_code(&g, &topo, &compiled).unwrap();
+        assert_eq!(art.file_extension, "cpp");
+        assert_eq!(art.entry_symbol, "PyInit_ep_plan_a1b2c3d4e5f60708");
+        assert!(art.source_code.contains("cudaGraphLaunch"));
+        assert!(art.source_code.contains("ep_pool_enter_scope"));
+        assert!(art.source_code.contains("kCgSegments"));
+
+        // Infeasible CompiledPlan must be rejected loudly by codegen.
+        let mut bad_compiled = compiled;
+        bad_compiled.metrics.feasible = false;
+        assert!(matches!(
+            backend.generate_plan_code(&g, &topo, &bad_compiled),
+            Err(PlanError::CodegenUnrealizable(_))
+        ));
+        plan.seed_name.clear();
     }
 }

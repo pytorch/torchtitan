@@ -18,6 +18,8 @@
 //!   run Tier-1 flow simulation, formal verification, 2D strip packing, and return metrics,
 //!   timeline, unified memory offsets, and missing `ProbeKey`s.
 //! - `evaluate_plan_tier2_crn(...)`: run parallel CRN Monte Carlo (`E + lambda * CVaR_95`).
+//! - `generate_native_plan_code(graph_json, topology_json, compiled_plan_json)`: lower a
+//!   verified `CompiledPlan` into a specialized C++20/CUDA Runtime `GeneratedArtifact` JSON.
 //!
 //! # Example
 //! ```python
@@ -26,11 +28,13 @@
 //! core.validate_ir(graph.to_json(), topology.to_json())
 //! ```
 
+use crate::codegen::CppAotCodegenBackend;
 use crate::eval::{evaluate_tier1, evaluate_tier2_crn};
-use crate::ir::plan::PlanState;
+use crate::ir::plan::{CompiledPlan, PlanState};
 use crate::ir::probe::OracleTable;
 use crate::ir::topology::ClusterTopology;
 use crate::ir::TaskGraph;
+use crate::traits::CodegenBackend;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use serde::Serialize;
@@ -124,10 +128,27 @@ fn evaluate_plan_tier2_crn(
     serde_json::to_string(&resp).map_err(to_py_err)
 }
 
+#[pyfunction]
+fn generate_native_plan_code(
+    graph_json: &str,
+    topology_json: &str,
+    compiled_plan_json: &str,
+) -> PyResult<String> {
+    let g = TaskGraph::from_json(graph_json).map_err(to_py_err)?;
+    let t = ClusterTopology::from_json(topology_json).map_err(to_py_err)?;
+    let compiled: CompiledPlan = serde_json::from_str(compiled_plan_json).map_err(to_py_err)?;
+    let backend = CppAotCodegenBackend::new();
+    let artifact = backend
+        .generate_plan_code(&g, &t, &compiled)
+        .map_err(to_py_err)?;
+    serde_json::to_string(&artifact).map_err(to_py_err)
+}
+
 #[pymodule]
 fn _execution_plan_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(validate_ir, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_plan_tier1, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_plan_tier2_crn, m)?)?;
+    m.add_function(wrap_pyfunction!(generate_native_plan_code, m)?)?;
     Ok(())
 }

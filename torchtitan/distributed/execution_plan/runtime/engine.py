@@ -1,0 +1,655 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Sole native binary execution runtime engine (`ep_plan_<hash>.so` facade).
+
+Purpose and Design Rationale
+----------------------------
+Drives training execution strictly through the Rust-generated, C++20-compiled native
+plan extension (`ep_plan_<hash>.so`) with zero Python fallback scheduler loop:
+- Binds `ep_unified_pool.so` C scope hooks directly into the compiled plan binary so
+  `ep_pool_enter_scope` / `ep_pool_exit_scope` execute natively in C++ on every op.
+- Executes verified timelines (`Forward`, `Glue`, `BackwardInput`, `BackwardWeight`,
+  `BackwardCombined`, directional P2P, FSDP2/HSDP/DDP collectives, `HostOffload`,
+  `PeerOffload`, and `GlobalSyncBarrier`) with native segment `cudaGraphLaunch` replay.
+- Implements the Step-1 unfused OOM verification gate (`probe_step_with_oom_gate`) using
+  a 1-byte CPU Gloo `all_reduce(MAX)` barrier after every layer so any single-rank OOM
+  raises ``ClusterOomError`` synchronously across all ranks with zero NCCL hang.
+- Monitors runtime step latency against the compiler's predicted distribution via
+  ``RuntimeDriftMonitor``.
+
+Public API Overview
+-------------------
+- ``ClusterOomError``: Raised synchronously on all ranks when the OOM gate detects an OOM.
+- ``StepResult``: Per-step loss, native host dispatch microseconds, GPU step time,
+  dispatched op count, CUDA Graph replay count, and live unified pool statistics.
+- ``RuntimeDriftMonitor``: Rolling EMA drift tracker comparing actual vs. predicted step times.
+- ``ExecutionRuntime``: Sole native execution runtime facade.
+  - ``from_compiled_plan(...)``: Compile `ep_plan_<hash>.so`, materialize, and bind pool.
+  - ``probe_step_with_oom_gate(...)``: 1-step unfused OOM gate with CPU Gloo synchronization.
+  - ``train_step(...)``: Execute one compiled training step via `plan_module.execute_step`.
+  - ``close()``: Release CUDA graphs and unified GPU memory pool cleanly.
+
+Example
+-------
+>>> from torchtitan.distributed.execution_plan.runtime.engine import RuntimeDriftMonitor
+>>> mon = RuntimeDriftMonitor(expected_step_us=1000.0, drift_threshold=0.2)
+>>> mon.observe(1050.0)
+False
+"""
+
+import json
+import time
+from collections.abc import Callable
+from contextlib import nullcontext
+from dataclasses import dataclass
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import torch
+import torch.distributed as dist
+
+from torchtitan.distributed.execution_plan.capture import CapturedModelGraph
+from torchtitan.distributed.execution_plan.compiler.aot_blocks import SplitBackwardContext
+from torchtitan.distributed.execution_plan.compiler.native_build import (
+    compile_and_load_plan_module,
+)
+from torchtitan.distributed.execution_plan.config import (
+    CompilePolicyConfig,
+    MemoryPoolConfig,
+)
+from torchtitan.distributed.execution_plan.ir import ClusterTopology, TaskGraph
+from torchtitan.distributed.execution_plan.runtime.materialize import (
+    MaterializedPlan,
+    ParallelAdapterRegistry,
+    StateLayoutRegistry,
+    materialize_plan,
+)
+from torchtitan.distributed.execution_plan.runtime.memory_pool import UnifiedPoolStats
+
+_OPCODE_EXEC_UNIT = 0
+_OPCODE_COMM_P2P = 1
+_OPCODE_COMM_COLLECTIVE = 2
+_OPCODE_COMM_HOST_OFFLOAD = 3
+_OPCODE_COMM_PEER_OFFLOAD = 4
+_OPCODE_GLOBAL_BARRIER = 5
+
+_COMM_ALL_GATHER = 1
+_COMM_REDUCE_SCATTER = 2
+_COMM_ALL_REDUCE = 3
+_COMM_REDISTRIBUTE = 5
+_COMM_HOST_D2H = 6
+_COMM_HOST_H2D = 7
+_COMM_PEER_SEND = 8
+_COMM_PEER_RELOAD = 9
+
+
+class ClusterOomError(RuntimeError):
+    """Raised synchronously across all ranks when the Step-1 OOM gate detects an OOM."""
+
+    def __init__(self, op_id: int, detail: str = "") -> None:
+        super().__init__(f"Cluster-wide OOM detected at timeline op_id={op_id}: {detail}")
+        self.op_id = op_id
+        self.detail = detail
+
+
+@dataclass(slots=True)
+class StepResult:
+    """Telemetry and loss returned by one compiled native training step."""
+
+    loss: torch.Tensor
+    host_dispatch_us: float
+    step_time_us: float
+    ops_dispatched: int
+    cg_replays: int
+    pool_stats: UnifiedPoolStats | None
+
+
+class RuntimeDriftMonitor:
+    """Rolling EMA tracker flagging sustained drift between predicted and measured step latency."""
+
+    def __init__(
+        self,
+        *,
+        expected_step_us: float,
+        drift_threshold: float = 0.20,
+        ema_alpha: float = 0.2,
+        min_steps: int = 5,
+    ) -> None:
+        self.expected_step_us = max(1.0, float(expected_step_us))
+        self.drift_threshold = float(drift_threshold)
+        self.ema_alpha = float(ema_alpha)
+        self.min_steps = int(min_steps)
+        self.ema_us: float | None = None
+        self.steps_observed: int = 0
+
+    def observe(self, actual_step_us: float) -> bool:
+        """Record `actual_step_us` and return True if sustained relative drift exceeds threshold."""
+        self.steps_observed += 1
+        if self.ema_us is None:
+            self.ema_us = float(actual_step_us)
+        else:
+            self.ema_us = self.ema_alpha * float(actual_step_us) + (1.0 - self.ema_alpha) * self.ema_us
+        if self.steps_observed < self.min_steps:
+            return False
+        rel_err = abs(self.ema_us - self.expected_step_us) / self.expected_step_us
+        return rel_err > self.drift_threshold
+
+
+class ExecutionRuntime:
+    """Sole native binary execution runtime backed by Rust-generated `ep_plan_<hash>.so`."""
+
+    def __init__(
+        self,
+        *,
+        graph: TaskGraph,
+        topology: ClusterTopology,
+        compiled_plan_dict: dict[str, Any],
+        plan_module: ModuleType,
+        plan_so_path: Path,
+        materialized: MaterializedPlan,
+    ) -> None:
+        self.graph = graph
+        self.topology = topology
+        self.compiled_plan_dict = compiled_plan_dict
+        self.plan_module = plan_module
+        self.plan_so_path = plan_so_path
+        self.materialized = materialized
+        self.rank = materialized.rank
+        self.world_size = materialized.world_size
+        self.device = materialized.device
+
+        if materialized.unified_pool is not None:
+            self.plan_module.bind_unified_pool(str(materialized.unified_pool.so_path))
+
+        # Pre-index immutable timeline ops and TaskGraph metadata for O(1) lookup in dispatch.
+        self._timeline_by_op_id: dict[int, dict[str, Any]] = {
+            int(op["op_id"]): op for op in compiled_plan_dict["timeline"]
+        }
+        self._unit_by_id = {u.id: u for u in graph.units}
+        self._value_by_id = {v.id: v for v in graph.values}
+        self._fwd_step_by_id = {s.step_idx: s for s in materialized.captured.steps}
+        self._terminal_vids = frozenset(materialized.captured.terminal_output_value_ids)
+        self._aux_vids = list(materialized.captured.aux_input_value_ids)
+
+        expected_us = float(compiled_plan_dict["metrics"].get("expected_step_us", 1000.0))
+        self.drift_monitor = RuntimeDriftMonitor(expected_step_us=expected_us)
+
+        # Lightweight CPU Gloo group for zero-hang 1-byte OOM synchronization.
+        self._gloo_pg: dist.ProcessGroup | None = None
+        if dist.is_initialized() and self.world_size > 1:
+            self._gloo_pg = dist.new_group(backend="gloo")
+
+        # Per-step transient activation / gradient / SplitBackwardContext maps.
+        self._values: dict[tuple[int, int], torch.Tensor] = {}
+        self._bwd_ctxs: dict[tuple[int, int], SplitBackwardContext] = {}
+        self._terminal_losses: list[torch.Tensor] = []
+        self._loss_fn: Callable[[tuple[torch.Tensor, ...], int], torch.Tensor] | None = None
+        self._num_microbatches: int = max(1, int(graph.wave.num_microbatches))
+        self._oom_gate_active: bool = False
+        self._local_oom_seen: bool = False
+        self._local_oom_op_id: int = -1
+        self._local_oom_detail: str = ""
+
+    @classmethod
+    def from_compiled_plan(
+        cls,
+        *,
+        captured: CapturedModelGraph,
+        graph: TaskGraph,
+        topology: ClusterTopology,
+        compiled_plan_dict: dict[str, Any],
+        device: torch.device,
+        compile_policy: CompilePolicyConfig,
+        memory_pool_cfg: MemoryPoolConfig,
+        state_registry: StateLayoutRegistry | None = None,
+        parallel_registry: ParallelAdapterRegistry | None = None,
+        enable_unified_pool: bool = True,
+    ) -> "ExecutionRuntime":
+        """Compile `ep_plan_<hash>.so`, materialize distributed states, and bind unified pool."""
+        compiled_json = json.dumps(compiled_plan_dict, separators=(",", ":"))
+        plan_module, so_path, _ = compile_and_load_plan_module(
+            graph=graph,
+            topology=topology,
+            compiled_plan_json=compiled_json,
+            compile_policy=compile_policy,
+        )
+        materialized = materialize_plan(
+            captured=captured,
+            compiled_plan_dict=compiled_plan_dict,
+            device=device,
+            compile_policy=compile_policy,
+            memory_pool_cfg=memory_pool_cfg,
+            state_registry=state_registry,
+            parallel_registry=parallel_registry,
+            enable_unified_pool=enable_unified_pool,
+        )
+        return cls(
+            graph=graph,
+            topology=topology,
+            compiled_plan_dict=compiled_plan_dict,
+            plan_module=plan_module,
+            plan_so_path=so_path,
+            materialized=materialized,
+        )
+
+    def _gloo_check_oom(self, local_oom: bool, op_id: int, detail: str) -> None:
+        if self._gloo_pg is None:
+            if local_oom:
+                raise ClusterOomError(op_id=op_id, detail=detail)
+            return
+        flag = torch.tensor([1 if local_oom else 0], dtype=torch.uint8, device="cpu")
+        dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=self._gloo_pg)
+        if int(flag.item()) != 0:
+            raise ClusterOomError(op_id=op_id, detail=detail or "remote rank OOM")
+
+    def _dtype_from_precision(self, dtype_name: str) -> torch.dtype:
+        mapping = {
+            "bfloat16": torch.bfloat16,
+            "bf16": torch.bfloat16,
+            "float16": torch.float16,
+            "fp16": torch.float16,
+            "float32": torch.float32,
+            "fp32": torch.float32,
+            "int64": torch.int64,
+            "long": torch.int64,
+        }
+        return mapping.get(dtype_name, torch.bfloat16)
+
+    def _exec_unit(self, unit_id: int, mb: int, is_recompute: bool) -> None:
+        unit = self._unit_by_id[unit_id]
+        kind = unit.kind
+        if kind in ("Forward", "Glue"):
+            runner = self.materialized.unit_runners[unit_id]
+            if unit.state_id is not None and unit.state_id in self.materialized.cpu_state_offload.slots:
+                self.materialized.cpu_state_offload.wait_gpu_ready(unit.state_id)
+            inputs = tuple(self._values[(vid, mb)] for vid in unit.inputs)
+            outs, ctx = runner.run_forward(inputs, is_recompute=is_recompute)
+            self._bwd_ctxs[(unit_id, mb)] = ctx
+            for vid, tensor in zip(unit.outputs, outs, strict=True):
+                self._values[(vid, mb)] = tensor
+
+            # Compute microbatch loss and seed output gradient immediately when a terminal value is produced.
+            if self._loss_fn is not None and any(vid in self._terminal_vids for vid in unit.outputs):
+                loss_inputs = tuple(
+                    self._values[(vid, mb)].detach().requires_grad_(True)
+                    for vid in unit.outputs
+                )
+                loss_val = self._loss_fn(loss_inputs, mb) / float(self._num_microbatches)
+                self._terminal_losses.append(loss_val.detach())
+                if loss_val.requires_grad:
+                    grads = torch.autograd.grad(loss_val, loss_inputs, retain_graph=False)
+                    for vid, g in zip(unit.outputs, grads, strict=True):
+                        self._values[(f"grad_out_{vid}", mb)] = g
+            return
+
+        paired_fwd = unit.paired_forward
+        if paired_fwd is None:
+            raise RuntimeError(f"Backward unit {unit_id} missing paired_forward reference.")
+        runner = self.materialized.unit_runners[paired_fwd]
+        ctx = self._bwd_ctxs[(paired_fwd, mb)]
+        fwd_unit = self._unit_by_id[paired_fwd]
+        if unit.state_id is not None and unit.state_id in self.materialized.cpu_state_offload.slots:
+            self.materialized.cpu_state_offload.wait_gpu_ready(unit.state_id)
+
+        grad_outputs: list[torch.Tensor] = []
+        for out_vid in fwd_unit.outputs:
+            g_key = (f"grad_out_{out_vid}", mb)
+            if g_key in self._values:
+                grad_outputs.append(self._values[g_key])
+            else:
+                # Locate matching Grad ValueId in unit.inputs produced by downstream backward unit.
+                matched: torch.Tensor | None = None
+                for in_vid in unit.inputs:
+                    if in_vid != out_vid and (in_vid, mb) in self._values:
+                        v_spec = self._value_by_id[in_vid]
+                        if v_spec.kind == "Grad":
+                            matched = self._values[(in_vid, mb)]
+                            break
+                if matched is None:
+                    raise KeyError(
+                        f"Missing incoming gradient for unit {unit_id} (fwd {paired_fwd}, mb {mb})."
+                    )
+                grad_outputs.append(matched)
+        go_tuple = tuple(grad_outputs)
+
+        if kind == "BackwardInput":
+            grad_inputs = runner.run_backward_input(ctx, go_tuple)
+            self._store_grad_inputs(unit, fwd_unit, mb, grad_inputs)
+            # Save grad_outputs for deferred BackwardWeight execution.
+            for out_vid, g in zip(fwd_unit.outputs, go_tuple, strict=True):
+                self._values[(f"saved_go_{paired_fwd}_{out_vid}", mb)] = g
+        elif kind == "BackwardWeight":
+            saved_go = tuple(
+                self._values.pop((f"saved_go_{paired_fwd}_{out_vid}", mb), go_tuple[idx])
+                for idx, out_vid in enumerate(fwd_unit.outputs)
+            )
+            runner.run_backward_weight(ctx, saved_go)
+            self._bwd_ctxs.pop((paired_fwd, mb), None)
+        elif kind == "BackwardCombined":
+            grad_inputs = runner.run_backward_combined(ctx, go_tuple)
+            self._store_grad_inputs(unit, fwd_unit, mb, grad_inputs)
+            self._bwd_ctxs.pop((paired_fwd, mb), None)
+        else:
+            raise ValueError(f"Unsupported ExecUnitKind {kind!r} for unit {unit_id}.")
+
+    def _store_grad_inputs(
+        self,
+        bwd_unit: Any,
+        fwd_unit: Any,
+        mb: int,
+        grad_inputs: tuple[torch.Tensor | None, ...],
+    ) -> None:
+        out_iter = iter(bwd_unit.outputs)
+        for in_vid, g in zip(fwd_unit.inputs, grad_inputs, strict=True):
+            if self._value_by_id[in_vid].kind == "AuxInput":
+                continue
+            grad_vid = next(out_iter, None)
+            if grad_vid is not None and g is not None:
+                self._values[(grad_vid, mb)] = g
+                self._values[(f"grad_out_{in_vid}", mb)] = g
+
+    def _exec_p2p(self, op_id: int, value_id: int) -> None:
+        op_dict = self._timeline_by_op_id[op_id]
+        comm_info = op_dict["kind"]["Comm"]
+        src_dev = int(comm_info["src_devices"][0])
+        dst_dev = int(comm_info["dst_devices"][0])
+        pg = self.materialized.p2p_channels.group_for_direction(src_dev, dst_dev)
+        # Identify microbatch from timeline deps if present.
+        mb = self._infer_comm_microbatch(op_dict)
+        if self.rank == src_dev:
+            tensor = self._values[(value_id, mb)].contiguous()
+            dist.send(tensor, dst=dst_dev, group=pg)
+        elif self.rank == dst_dev:
+            v_spec = self._value_by_id[value_id]
+            dtype = self._dtype_from_precision(v_spec.precision.dtype_name)
+            buf = torch.empty(v_spec.shape, dtype=dtype, device=self.device)
+            dist.recv(buf, src=src_dev, group=pg)
+            self._values[(value_id, mb)] = buf
+            if v_spec.kind == "Grad":
+                # Also map incoming pipeline grad to the producer value's grad_out slot.
+                for step in self.materialized.captured.steps:
+                    if v_spec.name == f"grad_{self._value_by_id[step.output_value_ids[0]].name}":
+                        self._values[(f"grad_out_{step.output_value_ids[0]}", mb)] = buf
+
+    def _exec_collective(self, op_id: int, comm_kind_id: int, value_id: int, state_id: int) -> None:
+        del op_id
+        if state_id >= 0 and state_id in self.materialized.state_handles:
+            handle = self.materialized.state_handles[state_id]
+            if not handle.is_local_rank_member:
+                return
+            if handle.fsdp_module is not None:
+                if comm_kind_id == _COMM_ALL_GATHER and hasattr(handle.fsdp_module, "unshard"):
+                    handle.fsdp_module.unshard(async_op=True)
+            elif handle.kind == "ddp" and comm_kind_id == _COMM_ALL_REDUCE and handle.dp_group is not None:
+                for p in handle.module.parameters():
+                    if p.grad is not None:
+                        dist.all_reduce(p.grad, op=dist.ReduceOp.AVG, group=handle.dp_group)
+        if comm_kind_id == _COMM_REDISTRIBUTE and value_id >= 0:
+            redist_fn = self.materialized.edge_redistributors.get(value_id)
+            if redist_fn is not None:
+                for mb in range(self._num_microbatches):
+                    if (value_id, mb) in self._values:
+                        self._values[(value_id, mb)] = redist_fn(self._values[(value_id, mb)])
+
+    def _exec_host_offload(self, op_id: int, comm_kind_id: int, value_id: int) -> None:
+        op_dict = self._timeline_by_op_id[op_id]
+        mb = self._infer_comm_microbatch(op_dict)
+        key = (value_id, mb)
+        if comm_kind_id == _COMM_HOST_D2H:
+            if key in self._values:
+                tensor = self._values.pop(key)
+                self.materialized.host_offload_pool.offload_async(key, tensor)
+        elif comm_kind_id == _COMM_HOST_H2D:
+            if key not in self._values:
+                self._values[key] = self.materialized.host_offload_pool.reload_async(
+                    key,
+                    device=self.device,
+                )
+
+    def _exec_peer_offload(self, op_id: int, comm_kind_id: int, value_id: int) -> None:
+        op_dict = self._timeline_by_op_id[op_id]
+        comm_info = op_dict["kind"]["Comm"]
+        src_dev = int(comm_info["src_devices"][0])
+        dst_dev = int(comm_info["dst_devices"][0])
+        mb = self._infer_comm_microbatch(op_dict)
+        key = (value_id, mb)
+        fwd_pg = self.materialized.p2p_channels.forward_pg
+        bwd_pg = self.materialized.p2p_channels.backward_pg
+        if fwd_pg is None or bwd_pg is None:
+            return
+        v_spec = self._value_by_id[value_id]
+        dtype = self._dtype_from_precision(v_spec.precision.dtype_name)
+        if comm_kind_id == _COMM_PEER_SEND:
+            if self.rank == src_dev:
+                w = self.materialized.peer_offload_pool.offload_send(
+                    self._values.pop(key),
+                    src_rank=src_dev,
+                    peer_rank=dst_dev,
+                    forward_pg=fwd_pg,
+                    backward_pg=bwd_pg,
+                )
+                w.wait()
+            elif self.rank == dst_dev:
+                w = self.materialized.peer_offload_pool.offload_recv_and_store(
+                    key,
+                    tuple(v_spec.shape),
+                    dtype,
+                    src_rank=src_dev,
+                    local_rank=self.rank,
+                    device=self.device,
+                    forward_pg=fwd_pg,
+                    backward_pg=bwd_pg,
+                )
+                w.wait()
+        elif comm_kind_id == _COMM_PEER_RELOAD:
+            if self.rank == src_dev:
+                w = self.materialized.peer_offload_pool.reload_send_stored(
+                    key,
+                    local_rank=self.rank,
+                    dst_rank=dst_dev,
+                    forward_pg=fwd_pg,
+                    backward_pg=bwd_pg,
+                )
+                w.wait()
+            elif self.rank == dst_dev:
+                buf, w = self.materialized.peer_offload_pool.reload_recv(
+                    tuple(v_spec.shape),
+                    dtype,
+                    peer_rank=src_dev,
+                    local_rank=self.rank,
+                    device=self.device,
+                    forward_pg=fwd_pg,
+                    backward_pg=bwd_pg,
+                )
+                w.wait()
+                self._values[key] = buf
+
+    def _infer_comm_microbatch(self, op_dict: dict[str, Any]) -> int:
+        visited: set[int] = set()
+        stack = [int(d) for d in op_dict.get("deps", ())]
+        while stack:
+            dep_id = stack.pop()
+            if dep_id in visited:
+                continue
+            visited.add(dep_id)
+            dep = self._timeline_by_op_id.get(dep_id)
+            if dep is None:
+                continue
+            if "ExecUnit" in dep["kind"]:
+                return int(dep["kind"]["ExecUnit"]["microbatch"])
+            stack.extend(int(d) for d in dep.get("deps", ()))
+        return 0
+
+    def _dispatch_op(
+        self,
+        op_id: int,
+        opcode: int,
+        unit_id: int,
+        microbatch: int,
+        value_id: int,
+        state_id: int,
+        is_recompute: int,
+        comm_kind_id: int,
+        engine_id: int,
+    ) -> None:
+        del engine_id
+        local_oom = False
+        oom_detail = ""
+        try:
+            if opcode == _OPCODE_EXEC_UNIT:
+                self._exec_unit(unit_id, microbatch, bool(is_recompute))
+            elif opcode == _OPCODE_COMM_P2P:
+                self._exec_p2p(op_id, value_id)
+            elif opcode == _OPCODE_COMM_COLLECTIVE:
+                self._exec_collective(op_id, comm_kind_id, value_id, state_id)
+            elif opcode == _OPCODE_COMM_HOST_OFFLOAD:
+                self._exec_host_offload(op_id, comm_kind_id, value_id)
+            elif opcode == _OPCODE_COMM_PEER_OFFLOAD:
+                self._exec_peer_offload(op_id, comm_kind_id, value_id)
+            elif opcode == _OPCODE_GLOBAL_BARRIER:
+                if dist.is_initialized():
+                    dist.barrier()
+            else:
+                raise ValueError(f"Unknown compiled opcode {opcode}.")
+        except torch.OutOfMemoryError as exc:
+            if not self._oom_gate_active:
+                raise
+            local_oom = True
+            oom_detail = str(exc)
+            self._local_oom_seen = True
+            self._local_oom_op_id = op_id
+            self._local_oom_detail = oom_detail
+
+        if self._oom_gate_active and opcode == _OPCODE_EXEC_UNIT:
+            op_dict = self._timeline_by_op_id.get(op_id)
+            if op_dict is not None and len(op_dict.get("devices", ())) == self.world_size:
+                self._gloo_check_oom(local_oom or self._local_oom_seen, op_id, oom_detail)
+
+    def _seed_microbatches(self, microbatches: list[tuple[torch.Tensor, ...]]) -> None:
+        self._values.clear()
+        self._bwd_ctxs.clear()
+        self._terminal_losses.clear()
+        self._num_microbatches = len(microbatches)
+        for mb_idx, mb_inputs in enumerate(microbatches):
+            if len(mb_inputs) != len(self._aux_vids):
+                raise ValueError(
+                    f"Microbatch {mb_idx} provided {len(mb_inputs)} inputs, "
+                    f"expected {len(self._aux_vids)} matching AuxInput placeholders."
+                )
+            for vid, tensor in zip(self._aux_vids, mb_inputs, strict=True):
+                self._values[(vid, mb_idx)] = tensor.to(device=self.device, non_blocking=True)
+
+    def _finalize_step_gradients(self) -> None:
+        # Reduce DDP gradients and offload CPU-offloaded state gradients at step end.
+        for handle in self.materialized.state_handles.values():
+            if not handle.is_local_rank_member:
+                continue
+            if handle.kind == "ddp" and handle.dp_group is not None:
+                for p in handle.module.parameters():
+                    if p.grad is not None:
+                        dist.all_reduce(p.grad, op=dist.ReduceOp.AVG, group=handle.dp_group)
+            elif handle.kind == "cpu_offload":
+                self.materialized.cpu_state_offload.offload_grads_and_release_gpu(handle.state_id)
+                if handle.dp_group is not None:
+                    slot = self.materialized.cpu_state_offload.slots[handle.state_id]
+                    for cpu_p in slot.cpu_params:
+                        if cpu_p.grad is not None:
+                            g_dev = cpu_p.grad.to(device=self.device)
+                            dist.all_reduce(g_dev, op=dist.ReduceOp.AVG, group=handle.dp_group)
+                            cpu_p.grad.copy_(g_dev.cpu())
+
+    def probe_step_with_oom_gate(
+        self,
+        microbatches: list[tuple[torch.Tensor, ...]],
+        loss_fn: Callable[[tuple[torch.Tensor, ...], int], torch.Tensor],
+    ) -> StepResult:
+        """Execute Step-1 unfused OOM verification with 1-byte CPU Gloo barriers."""
+        self._oom_gate_active = True
+        self._local_oom_seen = False
+        self._local_oom_op_id = -1
+        self._local_oom_detail = ""
+        try:
+            res = self.train_step(
+                microbatches=microbatches,
+                loss_fn=loss_fn,
+                enable_cuda_graphs=False,
+            )
+            self._gloo_check_oom(
+                self._local_oom_seen,
+                self._local_oom_op_id,
+                self._local_oom_detail,
+            )
+            return res
+        finally:
+            self._oom_gate_active = False
+
+    def train_step(
+        self,
+        microbatches: list[tuple[torch.Tensor, ...]],
+        loss_fn: Callable[[tuple[torch.Tensor, ...], int], torch.Tensor] | None,
+        optimizer_step_fn: Callable[[], None] | None = None,
+        *,
+        enable_cuda_graphs: bool = True,
+    ) -> StepResult:
+        """Execute one compiled training step through the native `ep_plan_<hash>.so` binary."""
+        self._seed_microbatches(microbatches)
+        self._loss_fn = loss_fn
+
+        pool = self.materialized.unified_pool
+        stream_ptr = (
+            int(torch.cuda.current_stream(self.device).cuda_stream)
+            if self.device.type == "cuda"
+            else 0
+        )
+
+        pool_ctx = pool.use_pool() if pool is not None else nullcontext()
+        hooks_ctx = pool.scoped_autograd_hooks() if pool is not None else nullcontext()
+
+        t0 = time.perf_counter()
+        with pool_ctx, hooks_ctx:
+            host_dispatch_us, ops_dispatched, cg_replays = self.plan_module.execute_step(
+                self.rank,
+                stream_ptr,
+                self._dispatch_op,
+                bool(enable_cuda_graphs),
+            )
+            self._finalize_step_gradients()
+
+        if optimizer_step_fn is not None:
+            optimizer_step_fn()
+        if self.materialized.cpu_state_offload.slots:
+            self.materialized.cpu_state_offload.step_cpu_optimizers()
+
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        step_time_us = (time.perf_counter() - t0) * 1e6
+        self.drift_monitor.observe(step_time_us)
+
+        if self._terminal_losses:
+            loss = torch.stack(self._terminal_losses).sum()
+        else:
+            loss = torch.zeros((), device=self.device)
+
+        pool_stats = pool.stats() if pool is not None else None
+        self._values.clear()
+        self._bwd_ctxs.clear()
+        return StepResult(
+            loss=loss,
+            host_dispatch_us=float(host_dispatch_us),
+            step_time_us=float(step_time_us),
+            ops_dispatched=int(ops_dispatched),
+            cg_replays=int(cg_replays),
+            pool_stats=pool_stats,
+        )
+
+    def close(self) -> None:
+        """Destroy captured CUDA Graphs and release the unified GPU memory pool."""
+        self.plan_module.reset_cuda_graphs()
+        self.materialized.host_offload_pool.clear()
+        if self.materialized.unified_pool is not None:
+            self.materialized.unified_pool.close()
