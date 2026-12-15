@@ -9,16 +9,18 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
+import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 
 import torchstore as ts
 from monarch.actor import ProcMesh
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.observability import structured_logger as sl
-from torchtitan.rl.actors.monarch.generator import GeneratorActor
 from torchtitan.rl.actors.monarch.provisioning import (
     compute_generator_world_size,
     compute_trainer_world_size,
@@ -49,6 +51,43 @@ from torchtitan.rl.transport.model_state_dict import (
 logger = logging.getLogger(__name__)
 
 
+_T = TypeVar("_T")
+
+
+def _on_rank0_host(name: str, rank0_host: str | None) -> str:
+    """How logs name a GPU mesh, ``trainer (rank 0 on host-a)``, or by ``name`` alone until its torch elastic setup
+    returns that host."""
+    return name if rank0_host is None else f"{name} (rank 0 on {rank0_host})"
+
+
+async def _logged(
+    done: str,
+    doing: str,
+    name: Callable[[], str],
+    call: Awaitable[_T],
+    *,
+    timeout_s: float | None = None,
+) -> _T:
+    """Await ``call``, within ``timeout_s`` if set, and log its time and outcome under ``name()``, read once it ends:
+    ``Stopped x in 1.0s``, or ``Stopping x failed after 1.0s`` with its traceback, or ``Stopping x cancelled after``."""
+    start = time.monotonic()
+    try:
+        async with asyncio.timeout(timeout_s):
+            result = await call
+    except asyncio.CancelledError:
+        logger.info(
+            "%s %s cancelled after %.1fs", doing, name(), time.monotonic() - start
+        )
+        raise
+    except Exception:
+        logger.exception(
+            "%s %s failed after %.1fs", doing, name(), time.monotonic() - start
+        )
+        raise
+    logger.info("%s %s in %.1fs", done, name(), time.monotonic() - start)
+    return result
+
+
 class MonarchActorSystem(ActorSystem):
     """Runs the RL services as Monarch actors on proc meshes.
 
@@ -57,6 +96,7 @@ class MonarchActorSystem(ActorSystem):
     launcher passes in (e.g. ``MonarchControllerWithLauncher`` in
     ``launcher/base.py``, with the hosts of a submitted job). The router, the
     training batch builder and the rollout worker pool get CPU procs on this host.
+    Each generator's mesh is spawned and stopped by its own owner actor on this process.
 
     Example: a ``Controller`` subclass that allocated its hosts as
     ``self.host_meshes``::
@@ -78,12 +118,17 @@ class MonarchActorSystem(ActorSystem):
         self.config = config
         self._host_meshes = host_meshes
         self._trainer_mesh: ProcMesh | None = None
-        self._generator_meshes: list[ProcMesh] = []
+        self._generator_owners: list[Any] = []
         self._router_mesh: ProcMesh | None = None
         self._training_batch_builder_mesh: ProcMesh | None = None
         self._rollout_worker_mesh: ProcMesh | None = None
         self._trainer: Any | None = None
         self._generators: list[ServiceHandle] = []
+        # How logs name the trainer and each generator slot: its actor name, then rank 0's hostname once torch elastic
+        # setup returns it.
+        self._trainer_host: str | None = None
+        self._generator_names: list[str] = []
+        self._generator_hosts: list[str | None] = []
 
     async def provision(
         self,
@@ -92,12 +137,14 @@ class MonarchActorSystem(ActorSystem):
         generator_parallelism: InferenceParallelismConfig,
         num_generators: int,
     ) -> None:
-        self._trainer_mesh, self._generator_meshes = spawn_proc_mesh(
+        self._trainer_mesh, self._generator_owners = spawn_proc_mesh(
             compute_trainer_world_size(trainer_parallelism),
             compute_generator_world_size(generator_parallelism),
             host_meshes=self._host_meshes,
             num_generators=num_generators,
         )
+        self._generator_names = generator_role_names(num_generators)
+        self._generator_hosts = [None] * num_generators
         # One process, so the router is a singleton and every caller reaches
         # it with `call_one`. It gets its own mesh rather than sharing the
         # controller's process so routing does not contend with the training
@@ -107,9 +154,7 @@ class MonarchActorSystem(ActorSystem):
         # It drops its own buffers (maybe_release_oldest_batch): the owner pool lives in that process.
         self._training_batch_builder_mesh = spawn_cpu_procs(1)
 
-        await setup_torch_elastic_env(self._trainer_mesh)
-        for generator_mesh in self._generator_meshes:
-            await setup_torch_elastic_env(generator_mesh)
+        self._trainer_host = await setup_torch_elastic_env(self._trainer_mesh)
 
     async def spawn_trainer(
         self, config: Trainer.Config, *, dp_degree: int, **kwargs: Any
@@ -153,17 +198,29 @@ class MonarchActorSystem(ActorSystem):
         **generator_kwargs: Any,
     ) -> Any:
         assert self._router_mesh is not None, "provision before spawning"
-        actor_names = generator_role_names(len(self._generator_meshes))
-        for actor_name, generator_mesh in zip(actor_names, self._generator_meshes):
-            generator = generator_mesh.spawn(
-                actor_name, GeneratorActor, generator_config, **generator_kwargs
+
+        async def spawn(index: int, owner: Any) -> ServiceHandle:
+            handle, rank0_host = await owner.spawn_generator.call_one(
+                self._generator_names[index],
+                config=generator_config,
+                **generator_kwargs,
             )
-            self._generators.append(
-                ServiceHandle(
-                    all_ranks=generator,
-                    rank0=generator.flatten("rank").slice(rank=0),
+            self._generator_hosts[index] = rank0_host
+            return handle
+
+        self._generators = list(
+            await asyncio.gather(
+                *(
+                    _logged(
+                        "Spawned",
+                        "Spawning",
+                        functools.partial(self._generator_label, index),
+                        spawn(index, owner),
+                    )
+                    for index, owner in enumerate(self._generator_owners)
                 )
             )
+        )
         return self._router_mesh.spawn(
             "generator_router",
             InterGeneratorRouterActor,
@@ -256,25 +313,37 @@ class MonarchActorSystem(ActorSystem):
             )
         )
 
+    def _generator_label(self, index: int) -> str:
+        """How logs name generator ``index``: its actor name and rank 0's host."""
+        return _on_rank0_host(
+            self._generator_names[index], self._generator_hosts[index]
+        )
+
     async def stop(self) -> None:
-        meshes = [
-            mesh
-            for mesh in (
-                self._router_mesh,
-                self._training_batch_builder_mesh,
-                self._trainer_mesh,
-                *self._generator_meshes,
+        stops = [
+            (functools.partial(_on_rank0_host, name, host), mesh.stop())
+            for name, host, mesh in (
+                ("router", None, self._router_mesh),
+                ("training batch builder", None, self._training_batch_builder_mesh),
+                ("trainer", self._trainer_host, self._trainer_mesh),
             )
             if mesh is not None
         ]
+        stops += [
+            (
+                functools.partial(self._generator_label, index),
+                owner.stop_procs.call_one(),
+            )
+            for index, owner in enumerate(self._generator_owners)
+        ]
         self._router_mesh, self._training_batch_builder_mesh = None, None
-        self._trainer_mesh, self._generator_meshes = None, []
+        self._trainer_mesh = None
         self._trainer, self._generators = None, []
-        for i, mesh in enumerate(meshes):
-            try:
-                await mesh.stop()
-            except Exception:
-                logger.exception("mesh.stop[%d] failed", i)
+        # At once, and safe to repeat: the meshes are cleared above and each owner stops its procs once.
+        await asyncio.gather(
+            *(_logged("Stopped", "Stopping", name, stop) for name, stop in stops),
+            return_exceptions=True,
+        )
 
     def shutdown(self) -> None:
         shutdown()
