@@ -84,10 +84,12 @@ class TorchFTManager(Configurable):
 
         max_retries: int = 10
         """
-        TorchFT's Manager raises on the (max_retries + 1)th failed commit vote
-        in a row, so a replica group that cannot commit exits instead of
-        retrying forever. The default matches
-        TorchFTOptim.MAX_CONSECUTIVE_NON_FINITE_STEPS.
+        With a per-step quorum, TorchFT's Manager raises on the
+        (max_retries + 1)th failed commit vote in a row, so a replica group
+        that cannot commit exits instead of retrying the step forever. The
+        default matches TorchFTOptim.MAX_CONSECUTIVE_NON_FINITE_STEPS. Not
+        applied with semi_sync_method, whose training continues past a failed
+        sync.
         """
 
         semi_sync_method: str | None = None
@@ -135,7 +137,7 @@ class TorchFTManager(Configurable):
         self._manager = torchft.Manager(
             pg=pg,
             min_replica_size=config.min_replica_size,
-            max_retries=config.max_retries,
+            max_retries=config.max_retries if self.use_async_quorum else None,
             load_state_dict=None,
             state_dict=None,
             use_async_quorum=config.use_async_quorum and self.use_async_quorum,

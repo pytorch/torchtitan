@@ -53,7 +53,7 @@ NGPU=4 CUDA_VISIBLE_DEVICES=4,5,6,7 MODULE=torchtitan_recipes.torchft.llama3 CON
 * `fault_tolerance.group_size=2` tells TorchTitan that there are two replica groups.
 * `fault_tolerance.replica_id` identifies each instance.
 * Note that the alive replica group with the smallest replica ID will perform checkpointing saving.
-* `fault_tolerance.max_retries` (default 10) bounds the failed commit votes in a row: a replica group raises on the `max_retries + 1`th instead of retrying the step forever, for example when it retries the final step alone after the other groups finished.
+* `fault_tolerance.max_retries` (default 10) bounds the failed commit votes in a row with a per-step quorum (not with `semi_sync_method`): a replica group raises on the `max_retries + 1`th instead of retrying the step forever, for example when it retries the final step alone after the other groups finished.
 
 In a real-world scenario, `torchft_lighthouse` would likely be on a different machine. The `TORCHFT_LIGHTHOUSE` environment variable is used to tell TorchFT how to communicate with `torchft_lighthouse`. The default value is `http://localhost:29510`.
 
