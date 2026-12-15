@@ -8,16 +8,16 @@
 DP replica's leader then reads and packs its part of the plan (`read_training_samples`,
 `MicrobatchGroups`).
 
-    TrainingBatchPlanner:  group -> its training samples, kept here -> specs (`TrainingSampleSpec`)
-                           specs -> plan the batch -> TrainingBatchPlan
-    replica leader:        batch plan -> take its samples from the planner (by RDMA, one
-                           `RDMAObject` per reply) -> `MicrobatchPacker.pack`
+    rollout worker:        group -> its training samples, kept there -> specs (`TrainingSampleSpec`)
+    TrainingBatchPlanner:  specs -> plan the batch -> TrainingBatchPlan
+    replica leader:        batch plan -> take its samples from the workers that keep them (by
+                           value, or by RDMA, one `RDMAObject` per reply) -> `MicrobatchPacker.pack`
 """
 
 import heapq
 import logging
 import math
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -26,15 +26,10 @@ from torchtitan.components.data.multimodal.vision_processor import VisionProcess
 from torchtitan.config import Configurable
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.observability import metrics as m
-from torchtitan.rl.rollout.types import RolloutGroup, RolloutTurnID
-from torchtitan.rl.trainer.training_sample_builder import (
-    TrainingSample,
-    TrainingSampleBuilder,
+from torchtitan.rl.rollout.training_sample_builder import (
     TrainingSampleGroup,
     TrainingSampleSpec,
 )
-from torchtitan.rl.transport import rdma_object
-from torchtitan.rl.transport.rdma_object import RDMAObject
 from torchtitan.tools.utils import round_up
 
 logger = logging.getLogger(__name__)
@@ -144,15 +139,14 @@ class TrainingBatchPlanner(Configurable):
     """Accumulate `num_prompts_per_train_step` trainable groups and plan one step of
     `[num_microbatches][dp_degree]` microbatches from their training samples' specs.
 
-    It builds each group's training samples and keeps those of a trainable group until a trainer
-    DP replica's leader takes its batch plan's samples from here (`get_training_samples`) to pack
-    them (`read_training_samples`), or the controller releases the group (`release_groups`).
-    Planning reads only the samples' specs (`TrainingSample.spec`: lengths, token counts, no
-    bytes):
+    It gets each group's training sample specs from the rollout worker that built and keeps the
+    samples (`BaseRolloutWorker.store_training_samples`). Planning reads only specs
+    (`TrainingSampleSpec`: lengths, token counts, no bytes); each leader takes its batch plan's
+    samples from the workers and packs them (`read_training_samples`):
 
-        add_group:  build the samples -> drop oversized ones -> keep the rest
+        add_group:  drop oversized samples -> accumulate specs
         when num_prompts_per_train_step trainable groups:
-                    plan (their specs) -> TrainingBatchPlan
+                    plan (specs) -> TrainingBatchPlan
 
     Example:
         # num_prompts_per_train_step=2, dp_degree=2, 256 tokens/rank
@@ -165,14 +159,13 @@ class TrainingBatchPlanner(Configurable):
             per_sample_pad_multiple=1,
             num_mtp_layers=0,
         )
-        pending, _ = training_batch_planner.add_group(rollout_group=rollout_group_0)
-        batch, _ = training_batch_planner.add_group(rollout_group=rollout_group_1)
+        pending, _ = training_batch_planner.add_group(
+            training_sample_group=training_sample_group_0
+        )
+        batch, _ = training_batch_planner.add_group(
+            training_sample_group=training_sample_group_1
+        )
         # pending is None; batch.microbatch_groups: [num_groups][1][2 ranks] -> specs
-        training_batch_planner.get_training_samples(sample_ids)  # a leader takes its samples
-        await training_batch_planner.release_groups(batch.trainable_group_ids)  # after the step
-
-    With `rdma_min_tensor_bytes` set, it sends each leader's samples as one RDMA object
-    (`RDMAObject.register`), which the leader reads over NIXL, and drops it on release.
 
     `vision_processor` (`Controller.Config.vision_processor`) only tells it whether to log how
     many images the planned microbatches encode. `per_sample_pad_multiple` and `num_mtp_layers`
@@ -188,33 +181,10 @@ class TrainingBatchPlanner(Configurable):
         When unset, the trainer uses the microbatch token capacity as the
         CUDA-graph-safe metadata bound without imposing a tighter packing cap.
         """
-        rdma_min_tensor_bytes: int | None = 1024
-        """Send the training samples of a `get_training_samples` reply to a DP replica leader by
-        RDMA, as one RDMA object (`RDMAObject.register`), and their arrays of at least this
-        many bytes out of band, so that the leader views them in its read buffer:
-            None: the samples in the reply, by value.
-            1024 (default): the leader reads every sample in one read; arrays >= 1 KiB are views
-            of the read buffer, smaller ones (e.g. a short sample's loss mask) are unpickled.
-        1 KiB because a view saves little on a few bytes. Requires NIXL
-        (`scripts/install_rl_env.sh`)."""
-
-        training_sample_builder: TrainingSampleBuilder.Config = field(
-            default_factory=TrainingSampleBuilder.Config
-        )
-        """How a scored rollout group becomes training samples: its filters, e.g.
-        `drop_zero_std_reward_groups` (`add_group`)."""
 
         def __post_init__(self) -> None:
             if self.max_num_documents is not None and self.max_num_documents <= 0:
                 raise ValueError("max_num_documents must be positive")
-            if (
-                self.rdma_min_tensor_bytes is not None
-                and self.rdma_min_tensor_bytes < 1
-            ):
-                raise ValueError(
-                    "rdma_min_tensor_bytes must be None or >= 1 (transports reject empty tensors), "
-                    f"got {self.rdma_min_tensor_bytes}"
-                )
 
     def __init__(
         self,
@@ -229,20 +199,6 @@ class TrainingBatchPlanner(Configurable):
         num_pp_microbatches: int = 1,
         vision_processor: VisionProcessor.Config | None = None,
     ) -> None:
-        self._training_sample_builder = config.training_sample_builder.build(
-            num_mtp_layers=num_mtp_layers
-        )
-        self._rdma_min_tensor_bytes = config.rdma_min_tensor_bytes
-        if self._rdma_min_tensor_bytes is not None:
-            rdma_object.start_owner()
-        # group id -> sample id -> sample, for each trainable group until it is released; a
-        # leader takes the samples it trains on out (`get_training_samples`).
-        self._training_samples_by_group_id: dict[
-            int, dict[RolloutTurnID, TrainingSample]
-        ] = {}
-        # Each RDMA reply of `get_training_samples`, with the groups its samples came from that
-        # are not released yet.
-        self._rdma_replies: list[tuple[RDMAObject, set[int]]] = []
         self.seq_len = max_context_length
         if num_tokens_per_microbatch_per_dp_rank < max_context_length:
             raise ValueError(
@@ -258,7 +214,7 @@ class TrainingBatchPlanner(Configurable):
         self._dp_degree = dp_degree
         # Trainer PP runs this many consecutive microbatches per pipeline step.
         self._num_pp_microbatches = num_pp_microbatches
-        self._groups_for_next_batch: list[TrainingSampleGroup] = []
+        self._groups_for_next_batch: list[TrainingSampleGroup[TrainingSampleSpec]] = []
         self._num_consecutive_zero_output_groups = 0
         self._logs_image_metrics = vision_processor is not None
 
@@ -301,12 +257,14 @@ class TrainingBatchPlanner(Configurable):
         )
 
     def add_group(
-        self, *, rollout_group: RolloutGroup
+        self, *, training_sample_group: TrainingSampleGroup[TrainingSampleSpec]
     ) -> tuple[TrainingBatchPlan | None, bool]:
-        """Build one rollout group's training samples (`TrainingSampleBuilder.build_from_group`),
-        drop those longer than the context, and report whether any are left (the group is
-        trainable). A trainable group's samples stay here until a leader takes them
-        (`get_training_samples`) or the controller releases the group (`release_groups`).
+        """Add one rollout group's training sample specs, drop those longer than the context, and
+        report whether any are left (the group is trainable).
+
+        Args:
+            training_sample_group: The specs of one rollout group's training samples, which a
+                rollout worker keeps, plus its metrics.
 
         Example:
             training_batch_planner = TrainingBatchPlanner.Config().build(
@@ -317,58 +275,42 @@ class TrainingBatchPlanner(Configurable):
                 per_sample_pad_multiple=1,
                 num_mtp_layers=0,
             )
-            training_batch_planner.add_group(rollout_group=rollout_group_0)  # -> (None, True)
             training_batch_planner.add_group(
-                rollout_group=rollout_group_1
+                training_sample_group=training_sample_group_0
+            )  # -> (None, True)
+            training_batch_planner.add_group(
+                training_sample_group=training_sample_group_1
             )  # -> (TrainingBatchPlan, True)
-
-        Raises:
-            Whatever building a sample raises, e.g. `ValueError` for a turn that breaks the
-            `split_prompt` contract.
         """
-        with sl.log_trace_span("training_sample_builder"):
-            training_sample_group = self._training_sample_builder.build_from_group(
-                rollout_group=rollout_group
-            )
         # Drop samples longer than seq_len, the model's context length
-        samples = training_sample_group.training_samples
-        kept = [
-            sample
-            for sample in samples
-            if self.num_tokens_to_pack(sample) <= self.seq_len
-        ]
-        num_dropped = len(samples) - len(kept)
+        specs = training_sample_group.training_samples
+        kept = [spec for spec in specs if self.num_tokens_to_pack(spec) <= self.seq_len]
+        num_dropped = len(specs) - len(kept)
+        metrics = training_sample_group.metrics
         if num_dropped:
             logger.warning(
                 "TrainingBatchPlanner dropped %d/%d sample(s) exceeding seq_len=%d.",
                 num_dropped,
-                len(samples),
+                len(specs),
                 self.seq_len,
             )
-            training_sample_group = replace(
-                training_sample_group,
-                training_samples=kept,
-                metrics=[
-                    *training_sample_group.metrics,
-                    m.Metric(
-                        "training_batch_planner/num_samples_dropped_oversized",
-                        m.Sum(float(num_dropped)),
-                    ),
-                ],
-            )
-
+            metrics = [
+                *metrics,
+                m.Metric(
+                    "training_batch_planner/num_samples_dropped_oversized",
+                    m.Sum(float(num_dropped)),
+                ),
+            ]
         group_is_trainable = bool(kept)
-        if group_is_trainable:
-            self._training_samples_by_group_id[rollout_group.group_id] = {
-                sample.rollout_id: sample for sample in kept
-            }
         # Keep every group, including groups made empty by rollout, builder, or
         # training batch planner filtering. Empty groups do not count toward the trainable-group
         # target, but they ride with the next training batch so its `group_ids`
         # covers every terminal input. The controller commits those IDs only
         # at the optimizer/checkpoint boundary; dropping an empty group here would
         # leave its dataloader entry pending forever.
-        self._groups_for_next_batch.append(training_sample_group)
+        self._groups_for_next_batch.append(
+            replace(training_sample_group, training_samples=kept, metrics=metrics)
+        )
         self._record_untrainable_groups(group_is_trainable=group_is_trainable)
         num_trainable_groups = sum(
             bool(group.training_samples) for group in self._groups_for_next_batch
@@ -377,48 +319,6 @@ class TrainingBatchPlanner(Configurable):
             return None, group_is_trainable  # accumulate until one full batch is ready
         with sl.log_trace_span("training_batch_planner_plan"):
             return self._plan_one_training_batch(), group_is_trainable
-
-    def get_training_samples(
-        self, sample_ids: list[RolloutTurnID]
-    ) -> list[TrainingSample] | RDMAObject:
-        """Take the training samples kept here with these ids out, in that order, for a trainer
-        DP replica leader (`read_training_samples`): as values, or with
-        `rdma_min_tensor_bytes` set as one RDMA object of all of them, which the leader reads
-        (`RDMAObject.read`).
-
-        Served once: each leader asks only for the samples it trains on, so a second request for
-        one raises `KeyError`.
-        """
-        training_samples = [
-            self._training_samples_by_group_id[sample_id.group_id].pop(sample_id)
-            for sample_id in sample_ids
-        ]
-        if self._rdma_min_tensor_bytes is None:
-            return training_samples
-        reply = RDMAObject.register(
-            training_samples, min_buffer_bytes=self._rdma_min_tensor_bytes
-        )
-        self._rdma_replies.append(
-            (reply, {sample_id.group_id for sample_id in sample_ids})
-        )
-        return reply
-
-    async def release_groups(self, group_ids: list[int]) -> None:
-        """Drop the training samples still kept for these trained groups, and each RDMA reply
-        whose groups are all released, returning its pool range; the controller calls it after
-        their step's weight pull, when every leader has read their samples. A reply with a group
-        not released yet stays: a leader may still be reading it."""
-        for group_id in group_ids:
-            del self._training_samples_by_group_id[group_id]
-        released = set(group_ids)
-        kept_replies = []
-        for reply, unreleased_group_ids in self._rdma_replies:
-            unreleased_group_ids -= released
-            if unreleased_group_ids:
-                kept_replies.append((reply, unreleased_group_ids))
-            else:
-                await reply.drop()
-        self._rdma_replies = kept_replies
 
     def _plan_one_training_batch(self) -> TrainingBatchPlan:
         """Plan the oldest accumulated groups (up to `num_prompts_per_train_step` trainable groups)
@@ -513,9 +413,7 @@ class TrainingBatchPlanner(Configurable):
             self._groups_for_next_batch[:cut], key=lambda taken: taken.group_id
         )
         for group in taken_groups:
-            taken_training_sample_specs.extend(
-                sample.spec() for sample in group.training_samples
-            )
+            taken_training_sample_specs.extend(group.training_samples)
 
         # surplus carried over
         self._groups_for_next_batch = self._groups_for_next_batch[cut:]
@@ -788,8 +686,8 @@ class TrainingBatchPlanner(Configurable):
 
         bins.extend([] for _ in range(target_num_bins - len(bins)))
 
-    def num_tokens_to_pack(self, spec: TrainingSample | TrainingSampleSpec) -> int:
-        """Number of tokens the sample (or the sample `spec` describes) takes in a packed input.
+    def num_tokens_to_pack(self, spec: TrainingSampleSpec) -> int:
+        """Number of tokens the sample `spec` describes takes in a packed input.
 
         The loss-target split drops the last token (``input_ids = raw[:-1]``), and batch-invariant
         mode rounds the length up to ``per_sample_pad_multiple``.

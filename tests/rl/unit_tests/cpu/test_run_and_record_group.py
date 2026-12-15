@@ -20,6 +20,7 @@ from torchtitan.rl.rollout import Rollout, RolloutGroup, RolloutStatus, RolloutT
 from torchtitan.rl.rollout.metrics import compute_rollout_metrics
 from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
 from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
+from torchtitan.rl.rollout.training_sample_builder import TrainingSampleBuilder
 from torchtitan.rl.rollout.types import RolloutTurnID
 
 
@@ -70,6 +71,8 @@ class _FixedGroupWorker(BaseRolloutWorker):
                 rubric=SimpleNamespace(build=lambda: None),
                 advantage=SimpleNamespace(build=lambda: None),
                 recorder=RolloutSampleRecorder.Config(),
+                training_sample_builder=TrainingSampleBuilder.Config(),
+                rdma_min_tensor_bytes=None,
             )
         )
         self._groups = iter(groups)

@@ -61,6 +61,7 @@ from torchtitan.rl.rollout.data import IterableRolloutDataLoader
 from torchtitan.rl.rollout.rollouter import MessageEnvRolloutWorker, Rollouter
 from torchtitan.rl.rollout.rubric import Rubric
 from torchtitan.rl.rollout.token_env import TokenEnv
+from torchtitan.rl.rollout.training_sample_builder import TrainingSampleBuilder
 from torchtitan.rl.trainer.losses import GRPOLoss, ScoreCentering
 from torchtitan.rl.trainer.trainer import Trainer
 
@@ -75,7 +76,9 @@ _BATCH_INVARIANT_DEBUG = DebugConfig(batch_invariant=True, deterministic=True)
 # verified.
 
 
-def _alphabet_sort_rollouter_config(*, max_rollout_tokens: int) -> Rollouter.Config:
+def _alphabet_sort_rollouter_config(
+    *, max_rollout_tokens: int, drop_zero_std_reward_groups: bool = True
+) -> Rollouter.Config:
     return Rollouter.Config(
         training_dataloader=IterableRolloutDataLoader.Config(
             dataset=AlphabetSortDataset.Config(seed=42)
@@ -85,6 +88,9 @@ def _alphabet_sort_rollouter_config(*, max_rollout_tokens: int) -> Rollouter.Con
             rubric=Rubric.Config(reward_fns=[RewardAlphabetSort.Config(weight=1.0)]),
             message_env=AlphabetSortEnv.Config(),
             token_env=TokenEnv.Config(max_rollout_tokens=max_rollout_tokens),
+            training_sample_builder=TrainingSampleBuilder.Config(
+                drop_zero_std_reward_groups=drop_zero_std_reward_groups
+            ),
         ),
     )
 

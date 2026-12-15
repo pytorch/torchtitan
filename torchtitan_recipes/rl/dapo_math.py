@@ -68,10 +68,9 @@ from torchtitan.rl.rollout.data import IterableRolloutDataLoader
 from torchtitan.rl.rollout.rollouter import MessageEnvRolloutWorker, Rollouter
 from torchtitan.rl.rollout.rubric import Rubric
 from torchtitan.rl.rollout.token_env import TokenEnv
+from torchtitan.rl.rollout.training_sample_builder import TrainingSampleBuilder
 from torchtitan.rl.trainer.losses import DAPOLoss
 from torchtitan.rl.trainer.trainer import Trainer
-from torchtitan.rl.trainer.training_batch_planner import TrainingBatchPlanner
-from torchtitan.rl.trainer.training_sample_builder import TrainingSampleBuilder
 
 from torchtitan_recipes.rl.model_configs import build_rl_model_configs
 
@@ -288,6 +287,11 @@ def muse_spark_816b_a42b_dapo_math_gb300_config(
     rollouter.training_dataloader.dataset = DapoMathDataset.Config(
         repo_id=dapo_math_repo_id
     )
+    # Keep all-pass / all-fail groups so every step trains exactly
+    # num_prompts_per_train_step groups.
+    rollouter.worker.training_sample_builder = TrainingSampleBuilder.Config(
+        drop_zero_std_reward_groups=False
+    )
     config = Controller.Config(
         hf_assets_path=hf_assets_path,
         dump_folder="outputs/rl/muse_spark_816b_a42b_dapo_math_gb300",
@@ -299,13 +303,6 @@ def muse_spark_816b_a42b_dapo_math_gb300_config(
             target_offpolicy_steps=0,
             # Skip validation.
             validation=ValidationConfig(steps=0),
-            # Keep all-pass / all-fail groups so every step trains exactly
-            # num_prompts_per_train_step groups.
-            training_batch_planner=TrainingBatchPlanner.Config(
-                training_sample_builder=TrainingSampleBuilder.Config(
-                    drop_zero_std_reward_groups=False
-                )
-            ),
         ),
         rollouter=rollouter,
         renderer=MuseSparkRendererConfig(reasoning_effort="low"),

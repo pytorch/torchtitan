@@ -425,6 +425,7 @@ def test_rollouter_builds_one_env_per_group_member(
             hf_assets_path="tests/assets/tokenizer",
             dump_dir=str(tmp_path),
             worker_rank=0,
+            num_mtp_layers=0,
         )
     )
     sample = rollouter.get_training_sample()

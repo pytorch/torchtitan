@@ -24,7 +24,7 @@ from torchtitan.training_engine import ForwardBackwardResult, TrainingEngine
 
 from tests.rl.unit_tests.cpu.test_training_batch_builder_dp_replica import (
     fake_batch_plan,
-    fake_training_batch_planner,
+    fake_rollout_workers,
 )
 
 
@@ -313,7 +313,7 @@ def _leader(
         pack=lambda samples: next(microbatches)
     )
     trainer._replica_group = None
-    trainer._training_batch_planner = fake_training_batch_planner
+    trainer._rollout_workers = fake_rollout_workers
 
 
 def _batch_plan(num_groups: int, num_microbatches_per_group: int = 1) -> list:

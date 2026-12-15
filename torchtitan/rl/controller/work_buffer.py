@@ -6,7 +6,7 @@
 
 """Active work buffer shared between the controller's data-input, rollout, and training batch
 planner loops.
-NOTE: The buffer holds work slots, and not the finalized RolloutGroups necessarily.
+NOTE: The buffer holds work slots, and not the finalized groups' training samples necessarily.
 
 """
 
@@ -18,7 +18,10 @@ from dataclasses import dataclass, field
 from torchtitan.config import Configurable
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.observability import metrics as m
-from torchtitan.rl.rollout import RolloutGroup
+from torchtitan.rl.rollout.training_sample_builder import (
+    TrainingSampleGroup,
+    TrainingSampleSpec,
+)
 
 
 class _RolloutGroupWorkState(enum.Enum):
@@ -33,8 +36,8 @@ class _RolloutGroupWorkState(enum.Enum):
 class RolloutGroupWork:
     """One prompt group's work, tracked through _RolloutGroupWorkState.
 
-    The input loop sets `group_id` + `sample`; the buffer owns `state` and `rollout_group`
-    (`init=False`, so the input loop can't set them).
+    The input loop sets `group_id` + `sample`; the buffer owns `state` and
+    `training_sample_group` (`init=False`, so the input loop can't set them).
     """
 
     group_id: int
@@ -44,7 +47,7 @@ class RolloutGroupWork:
     state: _RolloutGroupWorkState = field(
         default=_RolloutGroupWorkState.WAITING, init=False
     )
-    rollout_group: RolloutGroup | None = field(
+    training_sample_group: TrainingSampleGroup[TrainingSampleSpec] | None = field(
         default=None, init=False
     )  # set once FINALIZED
     # TODO(async-rl): emit JSON lifecycle logging per RolloutGroupWork keyed by group_id:
@@ -157,20 +160,22 @@ class RolloutGroupWorkBuffer(Configurable):
                         return work
                 await self._condition.wait()
 
-    async def finalize_work(self, rollout_group: RolloutGroup) -> None:
-        """Rollout loop: store the produced RolloutGroup on its work entry (CLAIMED -> FINALIZED)
-        and wake `_training_batch_planner_loop`."""
+    async def finalize_work(
+        self, training_sample_group: TrainingSampleGroup[TrainingSampleSpec]
+    ) -> None:
+        """Rollout loop: store the finished group's training samples on its work entry
+        (CLAIMED -> FINALIZED) and wake `_training_batch_planner_loop`."""
         async with self._condition:
-            work = self._work_by_group_id.get(rollout_group.group_id)
+            work = self._work_by_group_id.get(training_sample_group.group_id)
             if work is None:
                 # run()'s shutdown called close(); drop the result.
                 return
-            work.rollout_group = rollout_group
+            work.training_sample_group = training_sample_group
             work.state = _RolloutGroupWorkState.FINALIZED
             self._condition.notify_all()
 
     @sl.log_trace_span("take_finalized")
-    async def take_finalized(self) -> RolloutGroup | None:
+    async def take_finalized(self) -> TrainingSampleGroup[TrainingSampleSpec] | None:
         """Controller's `_training_batch_planner_loop`: return the oldest FINALIZED group the window
         allows.
 
@@ -187,8 +192,8 @@ class RolloutGroupWorkBuffer(Configurable):
 
         Example:
             # window_size=3: g0 CLAIMED, g1 WAITING, g2 and g3 FINALIZED
-            group = await buffer.take_finalized()
-            assert group.group_id == 2  # g2 is inside [g0, g2].
+            training_sample_group = await buffer.take_finalized()
+            assert training_sample_group.group_id == 2  # g2 is inside [g0, g2].
             # g3 remains blocked. With window_size=None, g3 would be taken next.
         """
         async with self._condition:
@@ -207,7 +212,7 @@ class RolloutGroupWorkBuffer(Configurable):
                             continue
                         del self._work_by_group_id[group_id]
                         self._condition.notify_all()
-                        return work.rollout_group
+                        return work.training_sample_group
                 await self._condition.wait()  # nothing finalized inside the window -> stall
 
     async def release_active_groups(self, count: int, *, reason: str) -> None:

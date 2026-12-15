@@ -587,11 +587,14 @@ def test_the_close_endpoint_reaches_each_worker_process(tmp_path):
         # The worker processes can't import this test module, so ship the fakes by value.
         cloudpickle.register_pickle_by_value(sys.modules[__name__])
         try:
-            workers = await system.spawn_rollout_workers(
-                _MarkerWorkerConfig(str(tmp_path)),
-                num_workers=2,
-                num_threads=1,
-            )
+            # The controller host holds both workers.
+            (workers,) = (
+                await system.spawn_rollout_workers(
+                    _MarkerWorkerConfig(str(tmp_path)),
+                    num_workers=2,
+                    num_threads=1,
+                )
+            ).by_host
             await workers.close.call()
             assert list(tmp_path.glob("closed-*")) == []
 
@@ -600,6 +603,7 @@ def test_the_close_endpoint_reaches_each_worker_process(tmp_path):
                 renderer_config=None,
                 hf_assets_path="",
                 dump_dir=str(tmp_path),
+                num_mtp_layers=0,
             )
             await workers.close.call()
             await system.stop_rollout_workers()

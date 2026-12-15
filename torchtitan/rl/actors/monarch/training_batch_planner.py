@@ -8,19 +8,20 @@
 
 from __future__ import annotations
 
-from monarch.actor import concurrent_endpoint, endpoint
+from monarch.actor import endpoint
 
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.rl.actors.monarch.actor import Actor
-from torchtitan.rl.rollout.types import RolloutGroup, RolloutTurnID
+from torchtitan.rl.rollout.training_sample_builder import (
+    TrainingSampleGroup,
+    TrainingSampleSpec,
+)
 from torchtitan.rl.trainer.training_batch_planner import (
     TrainingBatchPlan,
     TrainingBatchPlanner,
 )
-from torchtitan.rl.trainer.training_sample_builder import TrainingSample
-from torchtitan.rl.transport.rdma_object import RDMAObject
 
 
 class _TrainingBatchPlannerActorEndpoints:
@@ -60,25 +61,12 @@ class _TrainingBatchPlannerActorEndpoints:
 
     @endpoint
     async def add_group(
-        self, *, rollout_group: RolloutGroup
+        self, *, training_sample_group: TrainingSampleGroup[TrainingSampleSpec]
     ) -> tuple[TrainingBatchPlan | None, bool]:
         """Plain `@endpoint`, not `@concurrent_endpoint`: calls run one at a time, so groups reach
         the stateful training batch planner in arrival order. `async` because Monarch rejects
         mixing sync and async endpoints."""
-        return super().add_group(rollout_group=rollout_group)
-
-    @concurrent_endpoint
-    async def get_training_samples(
-        self, *, sample_ids: list[RolloutTurnID]
-    ) -> list[TrainingSample] | RDMAObject:
-        """A trainer DP replica leader's read. It waits for an `add_group` in flight: a plain
-        `@endpoint` runs alone."""
-        with sl.log_trace_span("get_training_samples"):
-            return super().get_training_samples(sample_ids)
-
-    @concurrent_endpoint
-    async def release_groups(self, group_ids: list[int]) -> None:
-        await super().release_groups(group_ids)
+        return super().add_group(training_sample_group=training_sample_group)
 
     @endpoint
     async def sync_log_step(self, step: int) -> None:
@@ -105,14 +93,9 @@ class TrainingBatchPlannerActor(
             **other_init_kwargs,  # see `_TrainingBatchPlannerActorEndpoints.__init__`
         )
         await training_batch_planner.add_group.call_one(
-            rollout_group=rollout_group_0
+            training_sample_group=training_sample_group_0
         )  # -> (None, True)
         plan, _ = await training_batch_planner.add_group.call_one(
-            rollout_group=rollout_group_1
+            training_sample_group=training_sample_group_1
         )  # -> (TrainingBatchPlan, True)
-        # A trainer DP replica's leader takes the samples of its part of the plan (one RDMA
-        # object of all of them, which it reads by RDMA):
-        await training_batch_planner.get_training_samples.call_one(sample_ids=sample_ids)
-        # After the step's weight pull; drops the replies' RDMA objects too:
-        training_batch_planner.release_groups.broadcast(plan.trainable_group_ids)
     """

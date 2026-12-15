@@ -216,6 +216,7 @@ def test_a_group_runs_end_to_end_in_a_rollout_worker(
                 hf_assets_path="tests/assets/tokenizer",
                 dump_dir=str(tmp_path),
                 worker_rank=0,
+                num_mtp_layers=0,
             )
         )
         try:

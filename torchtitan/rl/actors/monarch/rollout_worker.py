@@ -22,8 +22,14 @@ from torchtitan.components.renderer import RendererConfig
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.actors.monarch.actor import Actor
-from torchtitan.rl.rollout.rollouter import BaseRolloutWorker
-from torchtitan.rl.rollout.types import RolloutGroup
+from torchtitan.rl.rollout.rollouter import BaseRolloutWorker, TrainingSampleBuildError
+from torchtitan.rl.rollout.training_sample_builder import (
+    TrainingSample,
+    TrainingSampleGroup,
+    TrainingSampleSpec,
+)
+from torchtitan.rl.rollout.types import RolloutTurnID
+from torchtitan.rl.transport.rdma_object import RDMAObject
 
 
 class RolloutWorkerActor(Actor):
@@ -37,9 +43,9 @@ class RolloutWorkerActor(Actor):
         structured_logger_init_fn: functools.partial[None] | None,
         first_worker_index: int,
     ) -> None:
-        # This worker's index in the whole pool: its log rank and its recorder file.
-        # `current_rank()` counts within one proc mesh, so an actor system that spawns one mesh
-        # per host passes each mesh's first index.
+        # This worker's index in the whole pool: its log rank, its recorder file and the specs of
+        # the training samples it keeps. `current_rank()` counts within one proc mesh, so an actor
+        # system that spawns one mesh per host passes each mesh's first index.
         self._worker_rank = first_worker_index + current_rank().rank
         if structured_logger_init_fn is not None:
             structured_logger_init_fn(
@@ -62,6 +68,7 @@ class RolloutWorkerActor(Actor):
         renderer_config: RendererConfig,
         hf_assets_path: str,
         dump_dir: str,
+        num_mtp_layers: int,
         vision_processor_config: VisionProcessor.Config | None = None,
     ) -> None:
         self._worker = self._worker_config.build()
@@ -71,6 +78,7 @@ class RolloutWorkerActor(Actor):
             hf_assets_path=hf_assets_path,
             dump_dir=dump_dir,
             worker_rank=self._worker_rank,
+            num_mtp_layers=num_mtp_layers,
             vision_processor_config=vision_processor_config,
         )
 
@@ -85,16 +93,31 @@ class RolloutWorkerActor(Actor):
         group_size: int,
         sampling: Any,
         is_validation: bool,
-    ) -> RolloutGroup:
-        return await self._worker.run_and_record_group(
-            generate_fn=generate_fn,
-            release_session_fn=release_session_fn,
-            sample=sample,
-            group_id=group_id,
-            group_size=group_size,
-            sampling=sampling,
-            is_validation=is_validation,
-        )
+    ) -> TrainingSampleGroup[TrainingSampleSpec] | TrainingSampleBuildError:
+        """See `BaseRolloutWorker.run_group_and_store_training_samples`."""
+        # The worker's time in the call. The controller's `rollout_group` span times the whole
+        # call, so the difference is the hop's transfer, serialization and dispatch time.
+        with sl.log_trace_span("run_group"):
+            return await self._worker.run_group_and_store_training_samples(
+                generate_fn=generate_fn,
+                release_session_fn=release_session_fn,
+                sample=sample,
+                group_id=group_id,
+                group_size=group_size,
+                sampling=sampling,
+                is_validation=is_validation,
+            )
+
+    @concurrent_endpoint
+    async def get_training_samples(
+        self, *, sample_ids: list[RolloutTurnID]
+    ) -> list[TrainingSample] | RDMAObject:
+        with sl.log_trace_span("get_training_samples"):
+            return self._worker.get_training_samples(sample_ids)
+
+    @concurrent_endpoint
+    async def release_groups(self, group_ids: list[int]) -> None:
+        await self._worker.release_groups(group_ids)
 
     @concurrent_endpoint
     async def close(self) -> None:

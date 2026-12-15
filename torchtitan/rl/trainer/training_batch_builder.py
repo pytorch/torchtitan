@@ -4,30 +4,32 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""How each trainer rank gets its microbatches: the DP replica's leader reads the training
-samples in its batch plan from the training batch planner, which built and keeps them
+"""How each trainer rank gets its microbatches: the DP replica's leader takes the training
+samples in its batch plan from the rollout workers that built and keep them
 (`read_training_samples`), then packs (`MicrobatchPacker`) and broadcasts each microbatch group
 to the replica's other ranks as the engine takes it (`MicrobatchGroups`). The planner made the
 plan from the samples' specs alone (`TrainingBatchPlanner`).
 
     controller --batch plan--> leader (pipeline stage 0, CP and TP rank 0)
-    leader:       read samples (one call) -> engine.forward_backward(microbatch_groups)
-                                               each group it takes: pack -> broadcast
-    other ranks:                             engine.forward_backward(microbatch_groups)
-                                               each group it takes: receive
+    leader:       read samples (one call per worker) -> engine.forward_backward(microbatch_groups)
+                                                          each group it takes: pack -> broadcast
+    other ranks:                                        engine.forward_backward(microbatch_groups)
+                                                          each group it takes: receive
 
 Every rank of a replica trains on the same microbatches, so packing once per replica instead of
 once per rank saves the pp * cp * tp - 1 other ranks' CPU, and they need no samples. Each group's
 per-token tensors go by their own broadcasts on the replica group, over NCCL in GPU runs, and the
 rest of its microbatches in one object broadcast (`broadcast_object_and_tensors`). Image files
 travel in the object; every rank turns them into pixel values itself. With
-`TrainingBatchPlanner.Config.rdma_min_tensor_bytes` set, the planner's reply is one RDMA object of
-all of the leader's samples, which it reads in one read (`RDMAObject.read`).
+`BaseRolloutWorker.Config.rdma_min_tensor_bytes` set, each worker's reply is one RDMA object of
+all of the samples the leader takes from it, which the leader reads in one read
+(`RDMAObject.read`).
 """
 
+import asyncio
 import time
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
@@ -48,11 +50,11 @@ from torchtitan.components.data.types import TokenizedTrainingMicrobatch
 from torchtitan.config import Configurable
 from torchtitan.models.common.mtp import get_mtp_token_counts
 from torchtitan.observability import structured_logger as sl
-from torchtitan.rl.rollout.types import PromptImage
-from torchtitan.rl.trainer.training_sample_builder import (
+from torchtitan.rl.rollout.training_sample_builder import (
     TrainingSample,
     TrainingSampleSpec,
 )
+from torchtitan.rl.rollout.types import PromptImage, RolloutTurnID
 from torchtitan.rl.transport import broadcast_object_and_tensors
 from torchtitan.rl.transport.rdma_object import RDMAObject
 
@@ -582,26 +584,47 @@ def _check_token_counts(
 
 
 async def read_training_samples(
-    training_batch_planner: Any,
+    rollout_workers: Sequence[Any],
     batch_plan: list[list[list[TrainingSampleSpec]]],
 ) -> list[list[list[TrainingSample]]]:
     """Every training sample of a DP replica's batch plan
     (`TrainingBatchPlan.microbatch_groups_for_dp_rank`), laid out like it ([group][microbatch] ->
-    samples), from the training batch planner in one `get_training_samples` call; an RDMA reply is
-    one read (`RDMAObject.read`). A plan with no samples (empty bins) asks for none."""
-    sample_ids = [
-        spec.rollout_id
-        for microbatch_group in batch_plan
-        for microbatch_specs in microbatch_group
-        for spec in microbatch_specs
-    ]
-    samples: list[TrainingSample] = []
-    if sample_ids:
-        reply = await training_batch_planner.get_training_samples.call_one(
+    samples), from the rollout worker that keeps it (`rollout_workers[spec.worker_rank]`): one
+    `get_training_samples` call per worker, all in flight together, and one read per RDMA reply
+    (`RDMAObject.read`).
+
+    Example:
+        # specs: a and c kept by worker 3, b by worker 1, d by worker 0
+        await read_training_samples(rollout_workers, batch_plan)
+        # three calls at once: worker 3 returns [a, c], worker 1 [b], worker 0 [d]
+    """
+    sample_ids_by_worker_rank: dict[int, list[RolloutTurnID]] = {}
+    for microbatch_group in batch_plan:
+        for microbatch_specs in microbatch_group:
+            for spec in microbatch_specs:
+                sample_ids_by_worker_rank.setdefault(spec.worker_rank, []).append(
+                    spec.rollout_id
+                )
+
+    async def take(
+        worker_rank: int, sample_ids: list[RolloutTurnID]
+    ) -> list[TrainingSample]:
+        reply = await rollout_workers[worker_rank].get_training_samples.call_one(
             sample_ids=sample_ids
         )
-        samples = await reply.read() if isinstance(reply, RDMAObject) else reply
-    samples_by_id = dict(zip(sample_ids, samples, strict=True))
+        if isinstance(reply, RDMAObject):
+            return await reply.read()
+        return reply
+
+    replies = await asyncio.gather(
+        *(
+            take(worker_rank, sample_ids)
+            for worker_rank, sample_ids in sample_ids_by_worker_rank.items()
+        )
+    )
+    samples_by_id = {
+        sample.rollout_id: sample for samples in replies for sample in samples
+    }
     return [
         [
             [samples_by_id.pop(spec.rollout_id) for spec in microbatch_specs]

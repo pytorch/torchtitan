@@ -34,6 +34,17 @@ from torchtitan.rl.generator.types import RequestSampling
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout import RolloutGroup
 from torchtitan.rl.rollout.metrics import compute_rollout_metrics
+from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
+from torchtitan.rl.rollout.rollouter import (
+    BaseRolloutWorker,
+    Rollouter,
+    TrainingSampleBuildError,
+)
+from torchtitan.rl.rollout.training_sample_builder import (
+    TrainingSampleBuilder,
+    TrainingSampleGroup,
+    TrainingSampleSpec,
+)
 from torchtitan.rl.rollout.types import (
     Prompt,
     Rollout,
@@ -51,13 +62,9 @@ from torchtitan.rl.trainer.training_batch_planner import (
     TrainingBatchPlan,
     TrainingBatchPlanner,
 )
-from torchtitan.rl.trainer.training_sample_builder import (
-    TrainingSampleBuilder,
-    TrainingSampleSpec,
-)
 
-from tests.rl.unit_tests.cpu.test_training_batch_planner import (
-    LocalTrainingBatchPlanner,
+from tests.rl.unit_tests.cpu.test_rollout_worker_training_samples import (
+    LocalRolloutWorker,
 )
 
 
@@ -132,20 +139,19 @@ def test_rollout_loop_keeps_the_metrics_a_worker_sent_with_its_group() -> None:
     and the controller keeps them."""
     work = SimpleNamespace(sample="prompt", group_id=7)
     claims = [work, None]
-    finalized: list[RolloutGroup] = []
+    finalized: list[TrainingSampleGroup] = []
 
-    async def run_group_rollouts(
-        *, group_id: int, is_validation: bool, **kwargs
-    ) -> RolloutGroup:
+    async def run_group_rollouts(*, group_id: int, is_validation: bool, **kwargs):
         assert not is_validation
         worker_metric = m.Metric("rollout_worker/event_loop_lag_ms", m.Max(5.0))
-        return RolloutGroup(group_id=group_id, rollouts=[], metrics=[worker_metric])
+        group = RolloutGroup(group_id=group_id, rollouts=[], metrics=[worker_metric])
+        return LocalRolloutWorker().store_training_samples(group)
 
     async def claim_next():
         return claims.pop(0)
 
-    async def finalize_work(group: RolloutGroup) -> None:
-        finalized.append(group)
+    async def finalize_work(training_sample_group: TrainingSampleGroup) -> None:
+        finalized.append(training_sample_group)
 
     controller = object.__new__(Controller)
     controller.config = SimpleNamespace(
@@ -220,16 +226,27 @@ def _variable_length_group(group_id: int, *, token_lengths: list[int]) -> Rollou
     )
 
 
+def _training_sample_group(
+    training_batch_planner: TrainingBatchPlanner, group: RolloutGroup
+) -> TrainingSampleGroup:
+    """`group`'s training samples as a rollout worker that keeps them all sends them to the
+    training batch planner: their specs (at the planner's MTP depth)."""
+    worker = LocalRolloutWorker(num_mtp_layers=training_batch_planner._num_mtp_layers)
+    return worker.store_training_samples(group)
+
+
 def _add_group(
     training_batch_planner: TrainingBatchPlanner, group: RolloutGroup
 ) -> tuple[TrainingBatchPlan | None, bool]:
-    """`TrainingBatchPlanner.add_group` with `group`: the planner builds its training samples."""
-    return training_batch_planner.add_group(rollout_group=group)
+    """`TrainingBatchPlanner.add_group` with `group`'s training samples' specs."""
+    return training_batch_planner.add_group(
+        training_sample_group=_training_sample_group(training_batch_planner, group)
+    )
 
 
 def _leader_microbatch_groups(
     plan: TrainingBatchPlan,
-    training_batch_planner: TrainingBatchPlanner,
+    groups: list[RolloutGroup],
     *,
     microbatch_packer: MicrobatchPacker.Config,
     dp_degree: int,
@@ -237,9 +254,12 @@ def _leader_microbatch_groups(
     max_context_length: int,
 ) -> list[list[list[TrainingMicrobatch]]]:
     """What the trainer DP replicas train on for `plan`: each DP rank's part
-    (`TrainingBatchPlan.microbatch_groups_for_dp_rank`), read from `training_batch_planner`, which
-    planned them and keeps their samples, and packed by its leader with no peers
-    (`MicrobatchGroups`). [num_groups][num_microbatches_per_group][dp_degree]."""
+    (`TrainingBatchPlan.microbatch_groups_for_dp_rank`) of `groups`, whose samples a rollout worker
+    keeps, read and packed by its leader with no peers (`MicrobatchGroups`).
+    [num_groups][num_microbatches_per_group][dp_degree]."""
+    worker = LocalRolloutWorker()
+    for group in groups:
+        worker.store_training_samples(group)
     packer = microbatch_packer.build(
         num_tokens_per_microbatch_per_dp_rank=num_tokens_per_microbatch_per_dp_rank,
         max_context_length=max_context_length,
@@ -250,14 +270,11 @@ def _leader_microbatch_groups(
         vision_processor=None,
         build_mrope_positions=False,
     )
-    local_training_batch_planner = LocalTrainingBatchPlanner(training_batch_planner)
     batch_plans = []
     for dp_rank in range(dp_degree):
         batch_plan = plan.microbatch_groups_for_dp_rank(dp_rank)
         microbatch_groups = MicrobatchGroups(
-            asyncio.run(
-                read_training_samples(local_training_batch_planner, batch_plan)
-            ),
+            asyncio.run(read_training_samples([worker], batch_plan)),
             num_microbatch_groups=len(batch_plan),
             microbatch_packer=packer,
             replica_group=None,
@@ -282,15 +299,8 @@ def _num_input_tokens(specs: list[TrainingSampleSpec]) -> int:
 def _specs(
     training_batch_planner: TrainingBatchPlanner, group: RolloutGroup
 ) -> list[TrainingSampleSpec]:
-    """The training sample specs the training batch planner plans `group` with, as its
-    `add_group` counts them."""
-    return [
-        sample.spec()
-        for sample in TrainingSampleBuilder.Config()
-        .build(num_mtp_layers=training_batch_planner._num_mtp_layers)
-        .build_from_group(rollout_group=group)
-        .training_samples
-    ]
+    """The training sample specs the training batch planner plans `group` with."""
+    return _training_sample_group(training_batch_planner, group).training_samples
 
 
 def _metric_value(batch, key: str) -> float:
@@ -307,7 +317,7 @@ def _untrainable_group(group_id: int) -> RolloutGroup:
 def _build_training_batch_planner(
     *, num_prompts_per_train_step: int, num_mtp_layers: int = 0
 ) -> TrainingBatchPlanner:
-    return TrainingBatchPlanner.Config(rdma_min_tensor_bytes=None).build(
+    return TrainingBatchPlanner.Config().build(
         num_tokens_per_microbatch_per_dp_rank=16384,
         max_context_length=2048,
         num_prompts_per_train_step=num_prompts_per_train_step,
@@ -422,9 +432,7 @@ def test_training_batch_planner_raises_at_consecutive_untrainable_group_limit() 
 def test_dp_assignment_avoids_all_padding_ranks_when_possible() -> None:
     # Five two-token samples need four rank inputs across two microbatches.
     # Redistributing one sample keeps every rank input trainable.
-    training_batch_planner = TrainingBatchPlanner.Config(
-        max_num_documents=4, rdma_min_tensor_bytes=None
-    ).build(
+    training_batch_planner = TrainingBatchPlanner.Config(max_num_documents=4).build(
         num_tokens_per_microbatch_per_dp_rank=4,
         max_context_length=2,
         num_prompts_per_train_step=1,
@@ -447,9 +455,7 @@ def test_dp_assignment_avoids_all_padding_ranks_when_possible() -> None:
 
 
 def test_training_batch_planner_uses_flat_rank_capacity_and_reports_padding() -> None:
-    training_batch_planner = TrainingBatchPlanner.Config(
-        rdma_min_tensor_bytes=None
-    ).build(
+    training_batch_planner = TrainingBatchPlanner.Config().build(
         num_tokens_per_microbatch_per_dp_rank=8,
         max_context_length=4,
         num_prompts_per_train_step=1,
@@ -476,22 +482,19 @@ def test_flat_rank_packing_preserves_padding_mask() -> None:
     training_batch_planner_kwargs = dict(
         num_tokens_per_microbatch_per_dp_rank=8, max_context_length=4, dp_degree=1
     )
-    training_batch_planner = TrainingBatchPlanner.Config(
-        rdma_min_tensor_bytes=None
-    ).build(
+    training_batch_planner = TrainingBatchPlanner.Config().build(
         num_prompts_per_train_step=1,
         per_sample_pad_multiple=microbatch_packer.per_sample_pad_multiple,
         num_mtp_layers=0,
         **training_batch_planner_kwargs,
     )
-    plan, _ = _add_group(
-        training_batch_planner, _variable_length_group(0, token_lengths=[4])
-    )
+    group = _variable_length_group(0, token_lengths=[4])
+    plan, _ = _add_group(training_batch_planner, group)
 
     assert plan is not None
     [[[microbatch]]] = _leader_microbatch_groups(
         plan,
-        training_batch_planner,
+        [group],
         microbatch_packer=microbatch_packer,
         **training_batch_planner_kwargs,
     )
@@ -510,9 +513,7 @@ def test_flat_rank_packing_preserves_padding_mask() -> None:
 
 
 def test_training_batch_planner_balances_packing_across_dp_ranks() -> None:
-    training_batch_planner = TrainingBatchPlanner.Config(
-        rdma_min_tensor_bytes=None
-    ).build(
+    training_batch_planner = TrainingBatchPlanner.Config().build(
         num_tokens_per_microbatch_per_dp_rank=8,
         max_context_length=8,
         num_prompts_per_train_step=1,
@@ -532,9 +533,7 @@ def test_training_batch_planner_balances_packing_across_dp_ranks() -> None:
 
 
 def test_training_batch_planner_fills_new_bin_from_multiple_heaviest_bins() -> None:
-    training_batch_planner = TrainingBatchPlanner.Config(
-        rdma_min_tensor_bytes=None
-    ).build(
+    training_batch_planner = TrainingBatchPlanner.Config().build(
         num_tokens_per_microbatch_per_dp_rank=40,
         max_context_length=40,
         num_prompts_per_train_step=1,
@@ -556,9 +555,7 @@ def test_training_batch_planner_fills_new_bin_from_multiple_heaviest_bins() -> N
 
 
 def test_training_batch_planner_pads_when_no_bin_can_donate_a_sample() -> None:
-    training_batch_planner = TrainingBatchPlanner.Config(
-        rdma_min_tensor_bytes=None
-    ).build(
+    training_batch_planner = TrainingBatchPlanner.Config().build(
         num_tokens_per_microbatch_per_dp_rank=10,
         max_context_length=10,
         num_prompts_per_train_step=1,
@@ -577,9 +574,7 @@ def test_training_batch_planner_pads_when_no_bin_can_donate_a_sample() -> None:
 
 
 def test_training_batch_planner_splits_sorts_and_zigzags_by_attention_workload() -> None:
-    training_batch_planner = TrainingBatchPlanner.Config(
-        rdma_min_tensor_bytes=None
-    ).build(
+    training_batch_planner = TrainingBatchPlanner.Config().build(
         num_tokens_per_microbatch_per_dp_rank=10,
         max_context_length=10,
         num_prompts_per_train_step=1,
@@ -614,9 +609,7 @@ def test_training_batch_planner_splits_sorts_and_zigzags_by_attention_workload()
 
 
 def test_training_batch_planner_zigzags_workloads_across_dp_ranks() -> None:
-    training_batch_planner = TrainingBatchPlanner.Config(
-        max_num_documents=1, rdma_min_tensor_bytes=None
-    ).build(
+    training_batch_planner = TrainingBatchPlanner.Config(max_num_documents=1).build(
         num_tokens_per_microbatch_per_dp_rank=10,
         max_context_length=10,
         num_prompts_per_train_step=1,
@@ -650,9 +643,7 @@ def test_training_batch_planner_zigzags_workloads_across_dp_ranks() -> None:
 
 
 def test_training_batch_planner_reports_padding_when_document_limit_blocks_greedy_order() -> None:
-    training_batch_planner = TrainingBatchPlanner.Config(
-        max_num_documents=3, rdma_min_tensor_bytes=None
-    ).build(
+    training_batch_planner = TrainingBatchPlanner.Config(max_num_documents=3).build(
         num_tokens_per_microbatch_per_dp_rank=6,
         max_context_length=3,
         num_prompts_per_train_step=1,
@@ -675,9 +666,7 @@ def test_training_batch_planner_reports_padding_when_document_limit_blocks_greed
 def test_document_limit_applies_to_each_local_microbatch() -> None:
     # A local microbatch is capped at three documents. The training batch planner must keep all
     # five documents and distribute them 2 + 3 across two microbatches.
-    training_batch_planner = TrainingBatchPlanner.Config(
-        max_num_documents=3, rdma_min_tensor_bytes=None
-    ).build(
+    training_batch_planner = TrainingBatchPlanner.Config(max_num_documents=3).build(
         num_tokens_per_microbatch_per_dp_rank=8,
         max_context_length=4,
         num_prompts_per_train_step=1,
@@ -695,9 +684,7 @@ def test_document_limit_applies_to_each_local_microbatch() -> None:
 
 
 def test_document_limit_can_be_smaller_than_rows_per_microbatch() -> None:
-    training_batch_planner = TrainingBatchPlanner.Config(
-        max_num_documents=1, rdma_min_tensor_bytes=None
-    ).build(
+    training_batch_planner = TrainingBatchPlanner.Config(max_num_documents=1).build(
         num_tokens_per_microbatch_per_dp_rank=4,
         max_context_length=2,
         num_prompts_per_train_step=1,
@@ -712,9 +699,7 @@ def test_document_limit_can_be_smaller_than_rows_per_microbatch() -> None:
 
 
 def test_training_batch_planner_filters_training_samples_longer_than_context() -> None:
-    training_batch_planner = TrainingBatchPlanner.Config(
-        rdma_min_tensor_bytes=None
-    ).build(
+    training_batch_planner = TrainingBatchPlanner.Config().build(
         num_tokens_per_microbatch_per_dp_rank=4,
         max_context_length=4,
         num_prompts_per_train_step=1,
@@ -809,7 +794,7 @@ def test_take_finalized_does_not_release_active_slot() -> None:
         if not await buffer.wait_for_slot():
             raise RuntimeError("buffer closed unexpectedly")
         await buffer.add_work(RolloutGroupWork(group_id=0, sample=object()))
-        await buffer.finalize_work(RolloutGroup(group_id=0, rollouts=[]))
+        await buffer.finalize_work(_finished_group(0))
         await buffer.take_finalized()
 
         waiter = asyncio.create_task(buffer.wait_for_slot())
@@ -827,9 +812,7 @@ def test_untrainable_group_releases_before_training() -> None:
         buffer = RolloutGroupWorkBuffer.Config().build(
             max_active_rollout_groups=1, window_size=None
         )
-        training_batch_planner = TrainingBatchPlanner.Config(
-            rdma_min_tensor_bytes=None
-        ).build(
+        training_batch_planner = TrainingBatchPlanner.Config().build(
             num_tokens_per_microbatch_per_dp_rank=16384,
             max_context_length=2048,
             num_prompts_per_train_step=1,
@@ -844,11 +827,8 @@ def test_untrainable_group_releases_before_training() -> None:
 
         await buffer.release_active_groups(1, reason="untrainable_group")
         assert training_batch_planner.add_group(
-            rollout_group=RolloutGroup(group_id=0, rollouts=[])
-        ) == (
-            None,
-            False,
-        )
+            training_sample_group=_finished_group(0)
+        ) == (None, False)
 
     asyncio.run(run())
 
@@ -924,8 +904,13 @@ async def _admit(buffer: RolloutGroupWorkBuffer, group_id: int) -> None:
     await buffer.add_work(RolloutGroupWork(group_id=group_id, sample=object()))
 
 
+def _finished_group(group_id: int) -> TrainingSampleGroup:
+    """What a rollout worker returns for an empty training group."""
+    return TrainingSampleGroup(group_id=group_id, training_samples=[], metrics=[])
+
+
 async def _finalize(buffer: RolloutGroupWorkBuffer, group_id: int) -> None:
-    await buffer.finalize_work(RolloutGroup(group_id=group_id, rollouts=[]))
+    await buffer.finalize_work(_finished_group(group_id))
 
 
 def test_windowed_fifo_takes_within_anchored_window() -> None:
@@ -988,10 +973,14 @@ def test_no_window_takes_oldest_ready_group_past_a_stuck_head() -> None:
     asyncio.run(run())
 
 
-def _finalize_one_group_with_rollout_loop(run_group_rollouts) -> RolloutGroup:
-    """Run `_rollout_loop` on one admitted group and return the group it finalizes."""
+def _finalize_one_group_with_rollout_loop(
+    run_group_rollouts,
+) -> tuple[TrainingSampleGroup, list[list[int]]]:
+    """Run `_rollout_loop` on one admitted group and return the training sample group it
+    finalizes and the group ids it released to the rollout workers."""
+    released: list[list[int]] = []
 
-    async def run() -> RolloutGroup:
+    async def run() -> TrainingSampleGroup:
         buffer = _buffer(capacity=1, window_size=None)
         await _admit(buffer, 0)
         controller = object.__new__(Controller)
@@ -1001,7 +990,9 @@ def _finalize_one_group_with_rollout_loop(run_group_rollouts) -> RolloutGroup:
         controller._sampling = RequestSampling(
             stop_token_ids=[], num_topk_logprobs=0, seed=None
         )
-        controller._rollouter = SimpleNamespace(run_group_rollouts=run_group_rollouts)
+        controller._rollouter = SimpleNamespace(
+            run_group_rollouts=run_group_rollouts, release_groups=released.append
+        )
         controller.generator_router = SimpleNamespace(
             release_groups=SimpleNamespace(call_one=AsyncMock())
         )
@@ -1010,24 +1001,271 @@ def _finalize_one_group_with_rollout_loop(run_group_rollouts) -> RolloutGroup:
                 group_buffer=buffer, generate_fn=None, release_session_fn=None
             )
         )
-        group = await buffer.take_finalized()
+        training_sample_group = await buffer.take_finalized()
         await buffer.close()
         await loop
-        return group
+        return training_sample_group
 
-    return asyncio.run(asyncio.wait_for(run(), timeout=10))
+    return asyncio.run(asyncio.wait_for(run(), timeout=10)), released
+
+
+def test_rollout_loop_passes_the_group_with_its_metrics() -> None:
+    """The controller passes a training group as its rollout worker sent it (here the spec of a
+    sample the worker keeps), with the metrics the worker added, to the training batch planner;
+    the group is released only after its step."""
+    spec = TrainingSampleSpec(
+        rollout_id=RolloutTurnID(group_id=0, rollout_id=0, turn_id=0),
+        worker_rank=0,
+        num_tokens=3,
+        loss_token_counts=(2,),
+        routing_token_counts=(2,),
+        num_response_tokens=2,
+        min_policy_version=0,
+    )
+
+    async def run_group_rollouts(*, group_id: int, **kwargs) -> TrainingSampleGroup:
+        return TrainingSampleGroup(
+            group_id=group_id,
+            training_samples=[spec],
+            metrics=[m.Metric("rollout/reward", m.Mean(1.0))],
+        )
+
+    training_sample_group, released = _finalize_one_group_with_rollout_loop(
+        run_group_rollouts
+    )
+
+    assert training_sample_group.training_samples == [spec]
+    assert [metric.key for metric in training_sample_group.metrics] == [
+        "rollout/reward"
+    ]
+    assert released == []
 
 
 def test_rollout_loop_turns_a_failed_group_into_one_failure_metric() -> None:
-    async def run_group_rollouts(**kwargs) -> RolloutGroup:
+    """A failed group's worker may have kept samples of it before the failure (e.g. the reply was
+    lost), so the rollout loop releases it to the rollout workers at once."""
+
+    async def run_group_rollouts(**kwargs) -> TrainingSampleGroup:
         raise RuntimeError("scoring failed")
 
-    group = _finalize_one_group_with_rollout_loop(run_group_rollouts)
+    training_sample_group, released = _finalize_one_group_with_rollout_loop(
+        run_group_rollouts
+    )
 
-    assert (group.group_id, group.rollouts) == (0, [])
-    assert m.MetricsProcessor._aggregate_metrics(group.metrics) == {
+    assert released == [[0]]
+    assert training_sample_group.group_id == 0
+    assert training_sample_group.training_samples == []
+    assert m.MetricsProcessor._aggregate_metrics(training_sample_group.metrics) == {
         "rollout/group_failures/sum": 1.0
     }
+
+
+class _BrokenPromptPrefixWorker(BaseRolloutWorker):
+    """A rollout worker whose groups break the `split_prompt` contract: turn 1 stores its full
+    prompt as the delta. It records them like any worker, then fails to build their samples."""
+
+    def __init__(self, *, dump_dir: str) -> None:
+        self._training_sample_builder_config = TrainingSampleBuilder.Config()
+        self._rdma_min_tensor_bytes = None
+        self.start_storing_training_samples(worker_rank=0, num_mtp_layers=0)
+        self._recorder = RolloutSampleRecorder.Config().build(
+            dump_dir=dump_dir, worker_rank=0
+        )
+
+    async def run_group(self, *, group_id: int, **kwargs) -> RolloutGroup:
+        rollouts = []
+        for rollout_id in range(2):
+            rollout = _rollout(
+                group_id=group_id, rollout_id=rollout_id, token_ids=[1, 2]
+            )
+            rollout.turns.append(
+                dataclasses.replace(
+                    rollout.turns[0],
+                    rollout_id=RolloutTurnID(
+                        group_id=group_id, rollout_id=rollout_id, turn_id=1
+                    ),
+                    prompt_prefix_len=0,
+                    prompt_delta_token_ids=np.array([1, 2, 7], dtype=np.int32),
+                )
+            )
+            rollouts.append(rollout)
+        return RolloutGroup(group_id=group_id, rollouts=rollouts)
+
+
+def test_a_training_group_whose_samples_fail_to_build_ends_the_run(tmp_path) -> None:
+    """A rollout worker that fails to build a training group's samples returns a
+    `TrainingSampleBuildError`, which `Rollouter.run_group_rollouts` raises and `_rollout_loop`
+    lets through: a broken rollouter or env ends the run, as when the trainer built the samples,
+    instead of every group becoming a dropped failed group."""
+    worker = _BrokenPromptPrefixWorker(dump_dir=str(tmp_path))
+    rollouter = object.__new__(Rollouter)
+    rollouter._workers = SimpleNamespace(
+        by_worker=[
+            SimpleNamespace(
+                run_group=SimpleNamespace(
+                    call_one=worker.run_group_and_store_training_samples
+                )
+            )
+        ]
+    )
+    rollouter._inflight_run_group_calls = set()
+
+    async def run() -> None:
+        buffer = _buffer(capacity=1, window_size=None)
+        await _admit(buffer, 0)
+        controller = object.__new__(Controller)
+        controller.config = SimpleNamespace(
+            async_loop=SimpleNamespace(num_samples_per_prompt=2)
+        )
+        controller._sampling = RequestSampling(
+            stop_token_ids=[], num_topk_logprobs=0, seed=None
+        )
+        controller._rollouter = rollouter
+        controller.generator_router = SimpleNamespace(
+            release_groups=SimpleNamespace(call_one=AsyncMock())
+        )
+        try:
+            with pytest.raises(TrainingSampleBuildError, match="could reuse more"):
+                await controller._rollout_loop(
+                    group_buffer=buffer, generate_fn=None, release_session_fn=None
+                )
+            # The worker kept no sample.
+            with pytest.raises(KeyError):
+                worker.get_training_samples(
+                    [RolloutTurnID(group_id=0, rollout_id=0, turn_id=0)]
+                )
+        finally:
+            await buffer.close()
+            worker._recorder.close()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=10))
+
+
+def test_a_group_that_fails_after_its_worker_kept_it_is_released_once() -> None:
+    """A group whose samples its worker kept, but whose `run_group` call then fails (e.g. the
+    reply is lost), becomes an empty failed group. The rollout loop releases it to the rollout
+    workers when it fails; the training batch planner loop, which finds it untrainable, does not
+    release it again, and no step holds it."""
+
+    async def run_group_rollouts(**kwargs) -> TrainingSampleGroup:
+        raise ConnectionError("the reply was lost after the worker kept the group")
+
+    training_batch_planner = TrainingBatchPlanner.Config().build(
+        num_tokens_per_microbatch_per_dp_rank=64,
+        max_context_length=16,
+        num_prompts_per_train_step=1,
+        dp_degree=1,
+        per_sample_pad_multiple=1,
+        num_mtp_layers=0,
+    )
+    released: list[list[int]] = []
+    planned: list[tuple[TrainingBatchPlan | None, bool]] = []
+
+    async def add_group(*, training_sample_group):
+        planned.append(
+            training_batch_planner.add_group(
+                training_sample_group=training_sample_group
+            )
+        )
+        return planned[-1]
+
+    async def run() -> None:
+        buffer = _buffer(capacity=1, window_size=None)
+        await _admit(buffer, 0)
+        controller = object.__new__(Controller)
+        controller.config = SimpleNamespace(
+            async_loop=SimpleNamespace(num_samples_per_prompt=1)
+        )
+        controller._sampling = RequestSampling(
+            stop_token_ids=[], num_topk_logprobs=0, seed=None
+        )
+        controller._rollouter = SimpleNamespace(
+            run_group_rollouts=run_group_rollouts, release_groups=released.append
+        )
+        controller.generator_router = SimpleNamespace(
+            release_groups=SimpleNamespace(call_one=AsyncMock())
+        )
+        controller._group_buffer = buffer
+        controller.training_batch_planner = SimpleNamespace(
+            add_group=SimpleNamespace(call_one=add_group)
+        )
+        loops = [
+            asyncio.create_task(
+                controller._rollout_loop(
+                    group_buffer=buffer, generate_fn=None, release_session_fn=None
+                )
+            ),
+            asyncio.create_task(
+                controller._training_batch_planner_loop(
+                    training_batch_queue=asyncio.Queue()
+                )
+            ),
+        ]
+        while not planned:
+            await asyncio.sleep(0)
+        await buffer.close()
+        await asyncio.gather(*loops)
+
+    asyncio.run(asyncio.wait_for(run(), timeout=10))
+
+    assert planned == [(None, False)]
+    assert released == [[0]]
+
+
+def test_training_batch_planner_loop_releases_an_untrainable_group_only_if_its_worker_keeps_some() -> (
+    None
+):
+    """Once the training batch planner finds a group untrainable, the training batch planner loop
+    sends its id to every rollout worker (the one that keeps it drops it) only when its worker
+    keeps samples of it, i.e. it came with their specs; a trainable group waits for its step."""
+    released: list[list[int]] = []
+    finished_groups = {group_id: _finished_group(group_id) for group_id in (0, 1, 2)}
+    # Group 1's worker keeps a sample longer than the context, which the planner drops.
+    finished_groups[1] = TrainingSampleGroup(
+        group_id=1,
+        training_samples=[
+            TrainingSampleSpec(
+                rollout_id=RolloutTurnID(group_id=1, rollout_id=0, turn_id=0),
+                worker_rank=0,
+                num_tokens=4096,
+                loss_token_counts=(1,),
+                routing_token_counts=(4095,),
+                num_response_tokens=1,
+                min_policy_version=0,
+            )
+        ],
+        metrics=[],
+    )
+
+    async def add_group(*, training_sample_group):
+        # Groups 0 (no samples) and 1 are untrainable; group 2 fills a batch.
+        group_id = training_sample_group.group_id
+        batch = SimpleNamespace(metrics=[]) if group_id == 2 else None
+        return batch, group_id == 2
+
+    async def run() -> None:
+        buffer = _buffer(capacity=3, window_size=None)
+        controller = object.__new__(Controller)
+        for group_id, training_sample_group in finished_groups.items():
+            await _admit(buffer, group_id)
+            await buffer.claim_next()
+            await buffer.finalize_work(training_sample_group)
+        controller._group_buffer = buffer
+        controller._rollouter = SimpleNamespace(release_groups=released.append)
+        controller.training_batch_planner = SimpleNamespace(
+            add_group=SimpleNamespace(call_one=add_group)
+        )
+        queue: asyncio.Queue = asyncio.Queue()
+        loop = asyncio.create_task(
+            controller._training_batch_planner_loop(training_batch_queue=queue)
+        )
+        await queue.get()
+        await buffer.close()
+        await loop
+
+    asyncio.run(asyncio.wait_for(run(), timeout=10))
+
+    assert released == [[1]]
 
 
 async def _block_forever(*args, **kwargs) -> None:
@@ -1313,7 +1551,10 @@ def test_validation_renames_turn_metrics_and_uses_fresh_group_ids() -> None:
             turns=[turn],
         )
         group = RolloutGroup(group_id=group_id, rollouts=[rollout])
-        return _finish_in_worker(group, is_validation=is_validation)
+        group = _finish_in_worker(group, is_validation=is_validation)
+        return TrainingSampleGroup(
+            group_id=group_id, training_samples=[], metrics=group.metrics
+        )
 
     controller = object.__new__(Controller)
     controller._validation_group_ids = itertools.count(start=-1, step=-1)
@@ -1374,6 +1615,18 @@ def _scored_group(group_id: int, rewards: list[float | None]) -> RolloutGroup:
     )
 
 
+class _FixedValidationGroupsWorker(BaseRolloutWorker):
+    """A rollout worker whose group `group_id` is `groups[group_id]`, already scored; it records
+    nothing."""
+
+    def __init__(self, groups: list[RolloutGroup]) -> None:
+        self._groups = {group.group_id: group for group in groups}
+        self._recorder = SimpleNamespace(record=lambda **kwargs: None)
+
+    async def run_group(self, *, group_id: int, **kwargs) -> RolloutGroup:
+        return self._groups[group_id]
+
+
 @pytest.mark.parametrize(
     "num_samples_per_prompt, rewards, expected_mean, expected_best_of",
     [
@@ -1390,7 +1643,9 @@ def test_validate_rolls_out_each_prompt_n_times(
     expected_best_of: float | None,
 ) -> None:
     """2 prompts x n rollouts at T=1: the mean covers all rollouts; best_of_n, logged only for
-    n > 1, the best rollout per prompt."""
+    n > 1, the best rollout per prompt. Each rollout worker adds its group's best reward
+    (`BaseRolloutWorker.run_group_and_store_training_samples`), and the per-group means reduce to
+    the mean of each prompt's best reward."""
     controller = object.__new__(Controller)
     controller.config = SimpleNamespace(
         async_loop=SimpleNamespace(
@@ -1406,11 +1661,15 @@ def test_validate_rolls_out_each_prompt_n_times(
     controller.generator_router = SimpleNamespace(
         release_groups=SimpleNamespace(call_one=AsyncMock())
     )
-    groups = [
-        _finish_in_worker(_scored_group(-(i + 1), group_rewards), is_validation=True)
-        for i, group_rewards in enumerate(rewards)
-    ]
-    run_group_rollouts = AsyncMock(side_effect=groups)
+    worker = _FixedValidationGroupsWorker(
+        [
+            _scored_group(-(i + 1), group_rewards)
+            for i, group_rewards in enumerate(rewards)
+        ]
+    )
+    run_group_rollouts = AsyncMock(
+        side_effect=worker.run_group_and_store_training_samples
+    )
     controller._rollouter = SimpleNamespace(
         get_validation_samples=lambda steps: ["a", "b"],
         run_group_rollouts=run_group_rollouts,

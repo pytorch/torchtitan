@@ -31,9 +31,13 @@ from torchtitan.rl.rollout.rollouter import (
     MessageEnvRolloutWorker,
     Rollouter,
 )
+from torchtitan.rl.rollout.training_sample_builder import (
+    TrainingSampleBuilder,
+    TrainingSampleGroup,
+)
 
 
-class _ChooseRunGroupEndpoint:
+class _RunGroupEndpoint:
     def __init__(self) -> None:
         self.calls: list[dict] = []
         self.started = asyncio.Event()
@@ -41,12 +45,12 @@ class _ChooseRunGroupEndpoint:
         self.cancelled = asyncio.Event()
         self.error: Exception | None = None
 
-    def choose(self, **kwargs) -> asyncio.Future[RolloutGroup]:
+    def call_one(self, **kwargs) -> asyncio.Future[TrainingSampleGroup]:
         self.calls.append(kwargs)
         self.started.set()
         return asyncio.create_task(self._execute(kwargs))
 
-    async def _execute(self, kwargs) -> RolloutGroup:
+    async def _execute(self, kwargs) -> TrainingSampleGroup:
         try:
             await self.release.wait()
         except asyncio.CancelledError:
@@ -54,7 +58,9 @@ class _ChooseRunGroupEndpoint:
             raise
         if self.error is not None:
             raise self.error
-        return RolloutGroup(group_id=kwargs["group_id"], rollouts=[])
+        return TrainingSampleGroup(
+            group_id=kwargs["group_id"], training_samples=[], metrics=[]
+        )
 
 
 def test_rollout_worker_actor_inits_its_logger_and_builds_its_worker_at_setup(
@@ -91,6 +97,7 @@ def test_rollout_worker_actor_inits_its_logger_and_builds_its_worker_at_setup(
             renderer_config=_NO_OP_CONFIG,
             hf_assets_path="",
             dump_dir=str(tmp_path),
+            num_mtp_layers=0,
         )
         assert actor._worker is worker
         # The worker records to the file of its pool-wide index, not of its rank in the mesh.
@@ -120,6 +127,8 @@ class _LoopBlockingWorker(BaseRolloutWorker):
         # No rubric or advantage estimator: this worker never scores.
         self._recorder_config = RolloutSampleRecorder.Config()
         self._recorder = None
+        self._training_sample_builder_config = TrainingSampleBuilder.Config()
+        self._rdma_min_tensor_bytes = None
 
     async def setup_async(self, **kwargs) -> None:
         # Yield first: a lag tracker started before setup would run now, then record the 0.3 s hold.
@@ -162,6 +171,7 @@ def test_rollout_worker_reports_its_metrics(tmp_path) -> None:
             hf_assets_path="",
             dump_dir=str(tmp_path),
             worker_rank=0,
+            num_mtp_layers=0,
         )
         # Setup moved the objects built so far out of garbage collection.
         assert gc.get_freeze_count() > freeze_count_before_setup
@@ -215,11 +225,19 @@ class _CallEndpoint:
 class _WorkerActorMesh:
     def __init__(self) -> None:
         self.setup_async = _CallEndpoint()
-        self.run_group = _ChooseRunGroupEndpoint()
+        # Every single-worker handle `slice` returns shares it.
+        self.run_group = _RunGroupEndpoint()
         self.close = _CallEndpoint()
+        # The single-worker handles `slice` returned.
+        self.slices: list[SimpleNamespace] = []
         self.stopped = False
         # How many times `close` ran when the workers stopped.
         self.close_calls_at_stop: int | None = None
+
+    def slice(self, *, cpus: int) -> SimpleNamespace:
+        worker = SimpleNamespace(run_group=self.run_group, rank=cpus)
+        self.slices.append(worker)
+        return worker
 
     async def stop(self) -> None:
         self.stopped = True
@@ -266,7 +284,7 @@ def _rollouter_without_datasets() -> Rollouter:
     )
     # 20 training rollouts in flight / 7 per worker -> 3 workers
     rollouter._max_rollouts_in_flight = 20
-    rollouter._worker_actors = None
+    rollouter._workers = None
     rollouter._actor_system = None
     rollouter._inflight_run_group_calls = set()
     return rollouter
@@ -286,6 +304,7 @@ async def _setup(
         renderer_config="renderer_config",
         hf_assets_path="hf_assets_path",
         dump_dir="dump_dir",
+        num_mtp_layers=0,
     )
     return worker_mesh
 
@@ -309,6 +328,7 @@ def test_setup_spawns_worker_pool_on_controller_host(monkeypatch) -> None:
             renderer_config="renderer_config",
             hf_assets_path="hf_assets_path",
             dump_dir="dump_dir",
+            num_mtp_layers=0,
         )
 
         assert host.spawn_kwargs == {"per_host": {"cpus": 3}}
@@ -322,12 +342,18 @@ def test_setup_spawns_worker_pool_on_controller_host(monkeypatch) -> None:
             "structured_logger_init_fn": structured_logger_init_fn,
             "first_worker_index": 0,
         }
+        # One host holds the 3 workers. The rollouter keeps each worker's own handle, in pool
+        # order, for the trainer DP replica leaders.
+        assert rollouter.workers.by_host == [worker_mesh.actor_mesh]
+        assert rollouter.workers.by_worker == worker_mesh.actor_mesh.slices
+        assert [worker.rank for worker in rollouter.workers.by_worker] == [0, 1, 2]
         assert worker_mesh.actor_mesh.setup_async.calls == [
             {
                 "tokenizer_config": "tokenizer_config",
                 "renderer_config": "renderer_config",
                 "hf_assets_path": "hf_assets_path",
                 "dump_dir": "dump_dir",
+                "num_mtp_layers": 0,
                 "vision_processor_config": None,
             }
         ]
@@ -339,7 +365,7 @@ def test_setup_spawns_worker_pool_on_controller_host(monkeypatch) -> None:
     asyncio.run(run())
 
 
-def test_rollout_group_dispatch_uses_choose(monkeypatch) -> None:
+def test_rollout_group_dispatch_uses_call_one(monkeypatch) -> None:
     async def run() -> None:
         actor_mesh = _WorkerActorMesh()
         rollouter = _rollouter_without_datasets()
@@ -370,7 +396,8 @@ def test_rollout_group_dispatch_uses_choose(monkeypatch) -> None:
         ]
 
         actor_mesh.run_group.release.set()
-        assert (await dispatch).group_id == 1
+        training_sample_group = await dispatch
+        assert training_sample_group.group_id == 1
         await rollouter.close()
         assert actor_mesh.stopped
 

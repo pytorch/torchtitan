@@ -4,9 +4,9 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""The training batch planner builds each rollout group's training samples, keeps them and plans
-from their specs (`TrainingBatchPlanner.add_group`). Each sample's token counts, counted as it is
-built, must be its packed counts."""
+"""The rollout worker builds each training group's samples (`BaseRolloutWorker.store_training_samples`)
+and the training batch planner plans from their specs. Each sample's token counts, counted as it
+is built, must be its packed counts."""
 
 from __future__ import annotations
 
@@ -18,6 +18,13 @@ from renderers import PlaceholderRange
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
 from torchtitan.models.qwen3_5 import QWEN3_5_VISION_PROCESSOR_KWARGS
 from torchtitan.rl.observability import metrics as m
+from torchtitan.rl.rollout.training_sample_builder import (
+    get_sample_token_counts,
+    TrainingSample,
+    TrainingSampleBuilder,
+    TrainingSampleGroup,
+    TrainingSampleSpec,
+)
 from torchtitan.rl.rollout.types import (
     Prompt,
     PromptImage,
@@ -30,14 +37,10 @@ from torchtitan.rl.rollout.types import (
 )
 from torchtitan.rl.trainer.training_batch_builder import MicrobatchPacker
 from torchtitan.rl.trainer.training_batch_planner import TrainingBatchPlanner
-from torchtitan.rl.trainer.training_sample_builder import (
-    get_sample_token_counts,
-    TrainingSample,
-    TrainingSampleBuilder,
-    TrainingSampleGroup,
-    TrainingSampleSpec,
-)
 
+from tests.rl.unit_tests.cpu.test_rollout_worker_training_samples import (
+    LocalRolloutWorker,
+)
 from tests.rl.unit_tests.cpu.test_training_batch_planner import _assert_samples_equal
 
 _NAN = float("nan")
@@ -162,28 +165,15 @@ def _trainable_group() -> RolloutGroup:
     )
 
 
-def _planner(*, num_mtp_layers: int = 0) -> TrainingBatchPlanner:
-    """A training batch planner of two prompts per step, so one group waits in it."""
-    return TrainingBatchPlanner.Config(rdma_min_tensor_bytes=None).build(
-        num_tokens_per_microbatch_per_dp_rank=64,
-        max_context_length=64,
-        num_prompts_per_train_step=2,
-        dp_degree=1,
-        num_mtp_layers=num_mtp_layers,
-        per_sample_pad_multiple=1,
-    )
-
-
 def _store(
     group: RolloutGroup, *, num_mtp_layers: int = 0
 ) -> tuple[TrainingSampleGroup, list[TrainingSample]]:
-    """`group`'s training sample group as a training batch planner keeps it, and its samples as
-    the planner serves them."""
-    training_batch_planner = _planner(num_mtp_layers=num_mtp_layers)
-    training_batch_planner.add_group(rollout_group=group)
-    [training_sample_group] = training_batch_planner._groups_for_next_batch
-    return training_sample_group, training_batch_planner.get_training_samples(
-        [sample.rollout_id for sample in training_sample_group.training_samples]
+    """`group`'s training sample group from a rollout worker that keeps its samples (their
+    specs), and those samples as the worker serves them."""
+    worker = LocalRolloutWorker(num_mtp_layers=num_mtp_layers)
+    training_sample_group = worker.store_training_samples(group)
+    return training_sample_group, worker.worker.get_training_samples(
+        [spec.rollout_id for spec in training_sample_group.training_samples]
     )
 
 
@@ -211,7 +201,7 @@ def test_sample_token_counts_equal_the_packed_counts(
 ) -> None:
     group = _trainable_group()
     _, samples = _store(group, num_mtp_layers=num_mtp_layers)
-    specs = [sample.spec() for sample in samples]
+    specs = [sample.spec(worker_rank=0) for sample in samples]
     packer = _packer(
         64,
         per_sample_pad_multiple=per_sample_pad_multiple,
@@ -225,6 +215,7 @@ def test_sample_token_counts_equal_the_packed_counts(
     for spec, sample in zip(specs, samples, strict=True):
         assert spec == TrainingSampleSpec(
             rollout_id=sample.rollout_id,
+            worker_rank=0,
             num_tokens=len(sample.token_ids),
             loss_token_counts=sample.loss_token_counts,
             routing_token_counts=sample.routing_token_counts,
@@ -247,7 +238,7 @@ def test_sample_token_counts_equal_the_packed_counts(
             (3, 3, 2, 2),
             (5, 4, 3, 2),
         )
-    # The planner keeps every trainable sample of each rollout (rollout 5 is dropped), in order.
+    # The worker keeps every trainable sample of each rollout (rollout 5 is dropped), in order.
     trained = {spec.rollout_id for spec in specs}
     builder = TrainingSampleBuilder.Config().build(num_mtp_layers=num_mtp_layers)
     expected = [
@@ -262,9 +253,9 @@ def test_sample_token_counts_equal_the_packed_counts(
 
 @pytest.mark.parametrize("dp_degree", [1, 2])
 def test_plan_global_counts_equal_the_packed_microbatches(dp_degree: int) -> None:
-    training_batch_planner = TrainingBatchPlanner.Config(
-        rdma_min_tensor_bytes=None
-    ).build(
+    training_sample_group, samples = _store(_trainable_group(), num_mtp_layers=3)
+    samples_by_id = {sample.rollout_id: sample for sample in samples}
+    training_batch_planner = TrainingBatchPlanner.Config().build(
         num_tokens_per_microbatch_per_dp_rank=32,
         max_context_length=32,
         num_prompts_per_train_step=1,
@@ -272,16 +263,14 @@ def test_plan_global_counts_equal_the_packed_microbatches(dp_degree: int) -> Non
         per_sample_pad_multiple=8,
         num_mtp_layers=3,
     )
-    plan, _ = training_batch_planner.add_group(rollout_group=_trainable_group())
+    plan, _ = training_batch_planner.add_group(
+        training_sample_group=training_sample_group
+    )
 
     assert plan is not None
     packer = _packer(32, per_sample_pad_multiple=8, num_mtp_layers=3)
     microbatches = [
-        packer.pack(
-            training_batch_planner.get_training_samples(
-                [spec.rollout_id for spec in microbatch_specs]
-            )
-        )
+        packer.pack([samples_by_id[spec.rollout_id] for spec in microbatch_specs])
         for group_specs in plan.microbatch_groups
         for row in group_specs
         for microbatch_specs in row
@@ -301,7 +290,7 @@ def test_plan_global_counts_equal_the_packed_microbatches(dp_degree: int) -> Non
     assert plan.global_loss_token_counts.dtype == torch.int64
 
 
-def test_the_planner_keeps_the_builders_filters_and_metrics() -> None:
+def test_a_worker_keeps_the_builders_filters_and_metrics() -> None:
     training_sample_group, _ = _store(_trainable_group())
 
     assert m.MetricsProcessor._aggregate_metrics(training_sample_group.metrics) == {
@@ -323,9 +312,7 @@ def test_the_planner_keeps_the_builders_filters_and_metrics() -> None:
 
 
 def test_a_plan_reports_the_nan_logprob_share_of_its_completion_labels() -> None:
-    training_batch_planner = TrainingBatchPlanner.Config(
-        rdma_min_tensor_bytes=None
-    ).build(
+    training_batch_planner = TrainingBatchPlanner.Config().build(
         num_tokens_per_microbatch_per_dp_rank=64,
         max_context_length=64,
         num_prompts_per_train_step=1,
@@ -333,7 +320,10 @@ def test_a_plan_reports_the_nan_logprob_share_of_its_completion_labels() -> None
         num_mtp_layers=0,
         per_sample_pad_multiple=1,
     )
-    plan, _ = training_batch_planner.add_group(rollout_group=_trainable_group())
+    training_sample_group, _ = _store(_trainable_group())
+    plan, _ = training_batch_planner.add_group(
+        training_sample_group=training_sample_group
+    )
 
     assert plan is not None
     # 3 of the 20 completion labels of the planned samples have NaN logprobs: rollout 0's 2
@@ -346,13 +336,10 @@ def test_a_plan_reports_the_nan_logprob_share_of_its_completion_labels() -> None
     assert nan_frac.value.value == 3 / 20
 
 
-def test_the_planner_keeps_nothing_of_failed_and_zero_std_groups() -> None:
+def test_a_worker_keeps_nothing_of_failed_and_zero_std_groups() -> None:
     def store(group: RolloutGroup) -> list[str]:
-        training_batch_planner = _planner()
-        assert training_batch_planner.add_group(rollout_group=group) == (None, False)
-        [training_sample_group] = training_batch_planner._groups_for_next_batch
+        training_sample_group, _ = _store(group)
         assert training_sample_group.training_samples == []
-        assert training_batch_planner._training_samples_by_group_id == {}
         return sorted(
             key
             for key in m.MetricsProcessor._aggregate_metrics(

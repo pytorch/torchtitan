@@ -15,9 +15,9 @@ import numpy as np
 import pytest
 from renderers import PlaceholderRange
 from torchtitan.rl.rollout import Rollout, RolloutGroup, RolloutStatus, RolloutTurn
-from torchtitan.rl.rollout.types import Prompt, PromptImage, RolloutTurnID, split_prompt
 
-from torchtitan.rl.trainer.training_sample_builder import TrainingSampleBuilder
+from torchtitan.rl.rollout.training_sample_builder import TrainingSampleBuilder
+from torchtitan.rl.rollout.types import Prompt, PromptImage, RolloutTurnID, split_prompt
 
 _GROUP_ID = "step=1/group=0"
 
