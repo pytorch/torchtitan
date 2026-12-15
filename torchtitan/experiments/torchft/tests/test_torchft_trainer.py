@@ -451,6 +451,10 @@ def _train_state_loader(engine, lr_schedulers):
     return load
 
 
+# A param-group LR from a checkpoint's optimizer state, unlike any scheduled LR.
+_CHECKPOINT_LR = 0.0777
+
+
 def _replica_group_logs(
     monkeypatch,
     votes,
@@ -464,7 +468,9 @@ def _replica_group_logs(
     real optim_step, and return whether each attempt ran the log-step
     reduction over loss_sync_pg. The attempt at index ``recover_attempt`` (by
     default the last) recovers to ``recover_to``; ``loaded_step`` is the step
-    of a checkpoint loaded first, with its LR schedule if ``load_lr_schedule``."""
+    of a checkpoint loaded first, with its LR schedule if ``load_lr_schedule``,
+    or else with only the param groups' LR the checkpoint's optimizer state
+    holds (``_CHECKPOINT_LR``)."""
     manager = _CommittedStepManager(votes=votes)
     manager.source_step_offset = source_step_offset
     optimizers, lr_schedulers = _optimizer_and_lr_schedulers()
@@ -522,12 +528,16 @@ def _replica_group_logs(
     engine.sdc_replayer = None
     manager.load_train_state = _train_state_loader(engine, lr_schedulers)
     if loaded_step is not None:
-        load = (
-            manager.load_train_state
-            if load_lr_schedule
-            else lambda sd: ft.FaultTolerantTrainingEngine.load_state_dict(engine, sd)
-        )
-        load({"step": loaded_step, "ntokens_seen": 4})
+        if load_lr_schedule:
+            manager.load_train_state({"step": loaded_step, "ntokens_seen": 4})
+        else:
+            # lr_scheduler excluded from loading: the LR epoch stays 0, and
+            # the OPTIMIZER load restores the param groups' LR.
+            ft.FaultTolerantTrainingEngine.load_state_dict(
+                engine, {"step": loaded_step, "ntokens_seen": 4}
+            )
+            for group in optimizers.optimizers[0].param_groups:
+                group["lr"] = _CHECKPOINT_LR
     log_freq = 10
     metrics_processor = SimpleNamespace(
         step_last_log=None, config=SimpleNamespace(log_freq=log_freq), flush=Mock()
@@ -636,14 +646,16 @@ def test_ft_logs_the_learning_rate_the_optimizer_stepped_with(
 ) -> None:
     """The logged LR is the one the optimizer stepped with, also when the LR
     schedule's epoch is not the step, as after a resume with lr_scheduler in
-    checkpointer.exclude_from_loading. A voted-out attempt undoes exactly one
-    step of the LR schedule, so the retry uses the same LR."""
+    checkpointer.exclude_from_loading while the optimizer state, with its
+    param groups' LR, is loaded. A voted-out attempt undoes exactly one step
+    of the LR schedule and restores the LR it was about to step with, so the
+    retry steps with the same LR."""
     _, step, log, lr_schedulers = _replica_group_logs(
         monkeypatch, votes, loaded_step=19, load_lr_schedule=False
     )
     assert step == 20
     assert lr_schedulers.state_dict() == {"last_epoch": 1}
-    assert log.call_args.kwargs["extra_metrics"]["lr"] == _learning_rates(1)[0]
+    assert log.call_args.kwargs["extra_metrics"]["lr"] == _CHECKPOINT_LR
 
 
 def _learning_rates(num_steps):

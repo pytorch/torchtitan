@@ -71,6 +71,10 @@ class TorchFTOptimizersContainer(OptimizersContainer):
         # last step, read right before the optimizer stepped, after any
         # recovery in should_commit() or start_quorum().
         self.step_lr: float | None = None
+        # The learning rates of every optimizer's param groups in the last
+        # step, read right after should_commit(), so also for a step it votes
+        # out, which optim_step then restores for the retry.
+        self.step_lrs: list[list[float]] = []
 
     def configure_fault_tolerance(self, ft_manager: "TorchFTManager") -> None:
         """Configure quorum handling after the optimizer is built."""
@@ -122,9 +126,13 @@ class TorchFTOptimizersContainer(OptimizersContainer):
         if self._quorum_manager is not None:
             # should_commit() votes, so it is called once per step.
             self.step_committed = self._quorum_manager.should_commit()
-            if not self.step_committed:
-                return None
-        self.step_lr = self.optimizers[0].param_groups[0]["lr"]
+        self.step_lrs = [
+            [group["lr"] for group in optimizer.param_groups]
+            for optimizer in self.optimizers
+        ]
+        if not self.step_committed:
+            return None
+        self.step_lr = self.step_lrs[0][0]
         # Call inner optimizers directly to avoid re-entering container hooks.
         for optimizer in self.optimizers:
             optimizer.step()
