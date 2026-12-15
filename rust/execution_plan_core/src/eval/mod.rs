@@ -111,6 +111,35 @@ pub struct Tier1Outcome {
     pub verification_error: Option<PlanError>,
 }
 
+/// Compute the exact global-batch throughput normalization factor `W / dp_eff`.
+///
+/// Every forward stage executing on `|D|` devices with intra-block splits `(tp, cp)`
+/// processes `dp_eff_u = max(1, |D| / (tp * cp))` independent data-parallel replicas in
+/// parallel. Scaling `objective_us` by `W / min_u(dp_eff_u)` places every 5D parallel
+/// configuration (`DDP`, `FSDP2`, `HSDP`, `PP`, `TP`, `CP`, `EP`) on an identical
+/// global-token throughput footing while keeping `deterministic_step_us` and
+/// `expected_step_us` equal to raw physical step wall-clock latency for calibration.
+fn global_batch_throughput_scale(
+    graph: &TaskGraph,
+    topology: &ClusterTopology,
+    plan: &PlanState,
+) -> f64 {
+    let world_gpus = topology.gpu_devices().len().max(1);
+    let dp_eff = graph
+        .units
+        .iter()
+        .filter(|u| matches!(u.kind, crate::ir::ExecUnitKind::Forward))
+        .map(|u| {
+            let b = &plan.unit_bindings[u.id as usize];
+            let intra = (b.parallel.tp.max(1) as usize) * (b.parallel.cp.max(1) as usize);
+            (b.devices.len() / intra.max(1)).max(1)
+        })
+        .min()
+        .unwrap_or(1)
+        .clamp(1, world_gpus);
+    (world_gpus as f64) / (dp_eff as f64)
+}
+
 /// Evaluate `plan` deterministically and pass it through the formal verification gate.
 pub fn evaluate_tier1(
     graph: &TaskGraph,
@@ -121,6 +150,7 @@ pub fn evaluate_tier1(
 ) -> Tier1Outcome {
     let run = simulate_flow_timeline(graph, topology, oracle, plan, None, None);
     let gpu_ids = topology.gpu_devices();
+    let throughput_scale = global_batch_throughput_scale(graph, topology, plan);
 
     let (feasible, mem_res, verification_error) =
         match verify_plan(graph, topology, oracle, plan, &run.timeline, fragmentation_margin) {
@@ -177,7 +207,7 @@ pub fn evaluate_tier1(
         std_step_us: 0.0,
         p95_step_us: run.step_us,
         cvar95_step_us: run.step_us,
-        objective_us: run.step_us,
+        objective_us: run.step_us * throughput_scale,
         per_device_peak_bytes,
         per_device_peak_breakdown,
         per_device_compute_us: run.per_device_compute_us,
@@ -229,11 +259,13 @@ pub fn evaluate_tier2_crn(
         .collect();
 
     if let Ok(dist) = EmpiricalDistribution::from_samples(samples) {
+        let throughput_scale = global_batch_throughput_scale(graph, topology, plan);
         base.metrics.expected_step_us = dist.mean_us;
         base.metrics.std_step_us = dist.std_us;
         base.metrics.p95_step_us = dist.p95_us;
         base.metrics.cvar95_step_us = dist.cvar95_us;
-        base.metrics.objective_us = dist.mean_us + cvar_weight.max(0.0) * dist.cvar95_us;
+        base.metrics.objective_us =
+            (dist.mean_us + cvar_weight.max(0.0) * dist.cvar95_us) * throughput_scale;
     }
     base
 }

@@ -217,26 +217,28 @@ class ExecutionPlanner:
             opt_json = None
         opt_result = json.loads(self._broadcast_json(opt_json))
 
-        # Second Batch-Lazy pass if ALNS discovered newly needed ProbeKeys within budget.
-        second_missing = opt_result.get("missing_probes", [])
-        if (
-            enable_gpu_probing
-            and second_missing
-            and (time.perf_counter() - wall_t0) < budget_s * 0.75
-        ):
-            oracle.batch_measure(second_missing)
-            rem2 = max(500, int((budget_s - (time.perf_counter() - wall_t0)) * 1000.0))
-            opts_payload["compile_budget_ms"] = rem2
+        # Up to 2 additional Batch-Lazy rounds when ALNS discovers new ProbeKeys within budget.
+        for _ in range(2):
+            next_missing = opt_result.get("missing_probes", [])
+            if (
+                not enable_gpu_probing
+                or not next_missing
+                or (time.perf_counter() - wall_t0) >= budget_s * 0.85
+            ):
+                break
+            oracle.batch_measure(next_missing)
+            rem_next = max(500, int((budget_s - (time.perf_counter() - wall_t0)) * 1000.0))
+            opts_payload["compile_budget_ms"] = rem_next
             if rank == 0:
-                opt_json2 = core.optimize_execution_plan(
+                opt_json_next = core.optimize_execution_plan(
                     graph_json,
                     topo_json,
                     oracle.to_oracle_table().to_json(),
                     json.dumps(opts_payload, separators=(",", ":")),
                 )
             else:
-                opt_json2 = None
-            opt_result = json.loads(self._broadcast_json(opt_json2))
+                opt_json_next = None
+            opt_result = json.loads(self._broadcast_json(opt_json_next))
 
         return opt_result, oracle
 
@@ -313,7 +315,10 @@ class ExecutionPlanner:
                     graph=graph,
                     topology=topo,
                     cache_hit=True,
-                    search_summary={"source": "static_cache"},
+                    search_summary={
+                        "source": "static_cache",
+                        "seed_name": compiled_plan["plan"]["seed_name"],
+                    },
                 )
             if self.config.mode == "load_only":
                 raise RuntimeError(

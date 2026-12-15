@@ -94,11 +94,10 @@ def _grouped_linear(
     vectorized per-group matmul for FP32 or CPU tensors.
     """
     if x.shape[0] == 0:
-        return torch.empty(
-            (0, weight_3d.shape[1]),
-            dtype=x.dtype,
-            device=x.device,
-        )
+        # Preserve autograd connectivity to `x` and `weight_3d` so all EP ranks enter
+        # backward AllToAll collectives in lockstep even when a rank receives zero tokens.
+        zero_anchor = (x.sum() + weight_3d.sum()) * 0.0
+        return x.new_zeros((0, weight_3d.shape[1])) + zero_anchor
     if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
         offs = torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
         # torch._grouped_mm expects [T, K] x [E, K, N] -> transpose last two dims of [E, N, K].

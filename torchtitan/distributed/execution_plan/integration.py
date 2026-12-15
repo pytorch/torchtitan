@@ -1,0 +1,231 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""TorchTitan TrainingEngine integration bridge and generic multimodal/varlen BatchAdapter.
+
+Purpose and Design Rationale
+----------------------------
+Provides the minimal, zero-boilerplate integration surface connecting any PyTorch or
+TorchTitan model directly to ``ExecutionPlanner`` and ``ExecutionRuntime``:
+- ``BatchAdapter``: Splits arbitrary training batches (single tensor, tuple of tensors,
+  multimodal dict with ``pixel_values`` + ``input_ids``, or varlen packed sequences with
+  ``cu_seqlens``) into microbatch input tuples without copying parameters or invoking
+  ``copy.deepcopy`` on large models.
+- ``auto_plan_and_compile(...)``: One-call high-level entry point that wires
+  ``build_full_parallel_registry`` (TP/SP, CP, MoE EP/DeepEP), ``ExecutionPlanner``,
+  and ``ExecutionRuntime`` so user training scripts require only a few lines of code.
+
+Public API Overview
+-------------------
+- ``BatchAdapter``: Splits microbatches and pairs labels/targets for arbitrary modalities.
+  - ``split_microbatches(batch, num_microbatches)``
+- ``ExecutionPlanEngineBridge``: Lightweight stateful bridge attachable to TorchTitan's
+  ``TrainingEngine`` loop (`train_step`, `state_dict_adapter`, `close`).
+- ``auto_plan_and_compile(...)``: One-call compile + materialize entry point.
+
+Example
+-------
+>>> import torch
+>>> from torchtitan.distributed.execution_plan.integration import BatchAdapter
+>>> adapter = BatchAdapter()
+>>> mbs, targets = adapter.split_microbatches((torch.randn(4, 8), torch.randn(4, 8)), 2)
+>>> len(mbs), mbs[0][0].shape
+(2, torch.Size([2, 8]))
+"""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+import torch.nn as nn
+
+from torchtitan.distributed.execution_plan.capture import OptimizerSpec
+from torchtitan.distributed.execution_plan.config import ExecutionPlannerConfig
+from torchtitan.distributed.execution_plan.dcp_adapter import ExecutionPlanDcpAdapter
+from torchtitan.distributed.execution_plan.ir import ClusterTopology
+from torchtitan.distributed.execution_plan.parallel.registry import (
+    build_full_parallel_registry,
+)
+from torchtitan.distributed.execution_plan.planner import (
+    ExecutionPlanner,
+    PlannedExecution,
+)
+from torchtitan.distributed.execution_plan.runtime.engine import StepResult
+
+
+class BatchAdapter:
+    """Splits tensor, tuple, or multimodal dict batches into microbatches cleanly."""
+
+    def __init__(self, *, input_keys: tuple[str, ...] | None = None, target_key: str = "labels") -> None:
+        self.input_keys = input_keys
+        self.target_key = target_key
+
+    def split_microbatches(
+        self,
+        batch: Any,
+        num_microbatches: int,
+    ) -> tuple[list[tuple[torch.Tensor, ...]], list[Any]]:
+        """Partition `batch` along dim 0 into `num_microbatches` `(inputs_tuple, target)` pairs."""
+        if num_microbatches <= 0:
+            raise ValueError(f"num_microbatches must be > 0, got {num_microbatches}.")
+
+        if isinstance(batch, torch.Tensor):
+            chunks = torch.chunk(batch, num_microbatches, dim=0)
+            return [(c,) for c in chunks], [None] * len(chunks)
+
+        if isinstance(batch, tuple) and len(batch) == 2 and isinstance(batch[0], (torch.Tensor, tuple)):
+            raw_in, raw_tgt = batch
+            if isinstance(raw_in, torch.Tensor):
+                in_chunks = [(c,) for c in torch.chunk(raw_in, num_microbatches, dim=0)]
+            else:
+                split_cols = [torch.chunk(t, num_microbatches, dim=0) for t in raw_in]
+                in_chunks = [
+                    tuple(col[i] for col in split_cols) for i in range(len(split_cols[0]))
+                ]
+            if isinstance(raw_tgt, torch.Tensor):
+                tgt_chunks: list[Any] = list(torch.chunk(raw_tgt, num_microbatches, dim=0))
+            else:
+                tgt_chunks = [raw_tgt] * len(in_chunks)
+            return in_chunks, tgt_chunks
+
+        if isinstance(batch, dict):
+            keys = self.input_keys or tuple(k for k in batch if k != self.target_key)
+            split_cols = [
+                torch.chunk(batch[k], num_microbatches, dim=0)
+                if isinstance(batch[k], torch.Tensor)
+                else [batch[k]] * num_microbatches
+                for k in keys
+            ]
+            m = len(split_cols[0])
+            in_chunks = [tuple(col[i] for col in split_cols) for i in range(m)]
+            raw_tgt = batch.get(self.target_key)
+            if isinstance(raw_tgt, torch.Tensor):
+                tgt_chunks = list(torch.chunk(raw_tgt, num_microbatches, dim=0))
+            else:
+                tgt_chunks = [raw_tgt] * m
+            return in_chunks, tgt_chunks
+
+        raise TypeError(f"Unsupported batch type {type(batch)} for BatchAdapter.")
+
+
+@dataclass(slots=True)
+class ExecutionPlanEngineBridge:
+    """Stateful bridge connecting `PlannedExecution` to TorchTitan training loops and DCP."""
+
+    planned: PlannedExecution
+    batch_adapter: BatchAdapter
+    dcp_adapter: ExecutionPlanDcpAdapter
+
+    def train_step(
+        self,
+        batch: Any,
+        *,
+        num_microbatches: int,
+        loss_fn: Callable[[torch.Tensor, Any], torch.Tensor],
+        optimizer: torch.optim.Optimizer | None = None,
+        enable_cuda_graphs: bool = True,
+    ) -> StepResult:
+        """Execute one compiled native training step with optional optimizer step."""
+        if self.planned.runtime is None:
+            raise RuntimeError("ExecutionPlanEngineBridge has no live runtime (plan_only mode).")
+        mbs, targets = self.batch_adapter.split_microbatches(batch, num_microbatches)
+
+        def _mb_loss(outs: tuple[torch.Tensor, ...], mb_idx: int) -> torch.Tensor:
+            return loss_fn(outs[0], targets[mb_idx])
+
+        def _opt_step() -> None:
+            if optimizer is not None:
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+
+        return self.planned.runtime.train_step(
+            microbatches=mbs,
+            loss_fn=_mb_loss,
+            optimizer_step_fn=_opt_step if optimizer is not None else None,
+            enable_cuda_graphs=enable_cuda_graphs,
+        )
+
+    def local_trainable_parameters(self) -> list[nn.Parameter]:
+        """Return deduplicated GPU trainable parameters owned by this rank."""
+        if self.planned.runtime is None:
+            return []
+        return self.planned.runtime.materialized.local_trainable_parameters()
+
+    def build_optimizer(
+        self,
+        optimizer_cls: type[torch.optim.Optimizer],
+        **kwargs: Any,
+    ) -> torch.optim.Optimizer:
+        """Build an optimizer splitting DTensor and plain Tensor params into homogeneous groups."""
+        params = self.local_trainable_parameters()
+        dt_params = [p for p in params if hasattr(p, "to_local")]
+        plain_params = [p for p in params if not hasattr(p, "to_local")]
+        groups = []
+        if dt_params:
+            groups.append({"params": dt_params})
+        if plain_params:
+            groups.append({"params": plain_params})
+        if not groups:
+            # Dummy empty group fallback only if all states are CPU-offloaded.
+            return optimizer_cls([torch.zeros(1, requires_grad=True)], **kwargs)
+        return optimizer_cls(groups, **kwargs)
+
+    def close(self) -> None:
+        """Release compiled CUDA graphs and unified GPU memory pool."""
+        if self.planned.runtime is not None:
+            self.planned.runtime.close()
+
+
+def auto_plan_and_compile(
+    model: nn.Module,
+    sample_inputs: torch.Tensor | tuple[torch.Tensor, ...],
+    *,
+    num_microbatches: int = 4,
+    config: ExecutionPlannerConfig | None = None,
+    device: torch.device | None = None,
+    optimizer_spec: OptimizerSpec | None = None,
+    loss_fn: Callable[[tuple[torch.Tensor, ...], int], torch.Tensor] | None = None,
+    topology: ClusterTopology | None = None,
+    batch_adapter: BatchAdapter | None = None,
+    enable_gpu_probing: bool = True,
+    enable_unified_pool: bool = True,
+    cp_mode: str = "ulysses",
+) -> ExecutionPlanEngineBridge:
+    """One-call planner + compiler + materializer entry point for any PyTorch/TorchTitan model."""
+    cfg = config or ExecutionPlannerConfig()
+    dev = device or (
+        torch.device("cuda", torch.cuda.current_device())
+        if torch.cuda.is_available()
+        else torch.device("cpu")
+    )
+    sample_tuple = (sample_inputs,) if isinstance(sample_inputs, torch.Tensor) else tuple(sample_inputs)
+
+    parallel_reg = build_full_parallel_registry(
+        expert_comm_backend=cfg.expert_comm_backend,
+        cp_mode=cp_mode,
+    )
+    planner = ExecutionPlanner(cfg, parallel_registry=parallel_reg)
+    planned = planner.plan_and_compile(
+        model=model,
+        sample_args=sample_tuple,
+        num_microbatches=num_microbatches,
+        device=dev,
+        optimizer_spec=optimizer_spec,
+        loss_fn=loss_fn,
+        topology=topology,
+        enable_gpu_probing=enable_gpu_probing,
+        enable_unified_pool=enable_unified_pool,
+    )
+    dcp_adapter = ExecutionPlanDcpAdapter(
+        captured=planned.captured,
+        materialized=planned.runtime.materialized if planned.runtime is not None else None,
+    )
+    return ExecutionPlanEngineBridge(
+        planned=planned,
+        batch_adapter=batch_adapter or BatchAdapter(),
+        dcp_adapter=dcp_adapter,
+    )

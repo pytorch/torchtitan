@@ -48,8 +48,12 @@ from typing import Any, Protocol
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
+    checkpoint_wrapper,
+)
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import fully_shard
+from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
 
 from torchtitan.distributed.execution_plan.capture import CapturedModelGraph
 from torchtitan.distributed.execution_plan.compiler.aot_blocks import (
@@ -92,7 +96,7 @@ class DeviceMeshCache:
         self.device_type = device_type
         self._groups: dict[tuple[int, ...], dist.ProcessGroup] = {}
         self._meshes_1d: dict[tuple[int, ...], DeviceMesh] = {}
-        self._meshes_2d: dict[tuple[tuple[int, ...], int, int], DeviceMesh] = {}
+        self._meshes_2d: dict[tuple[tuple[int, ...], int, int, tuple[str, str]], DeviceMesh] = {}
 
     def get_group(self, ranks: list[int]) -> dist.ProcessGroup | None:
         """Create or retrieve a ProcessGroup for `ranks` (must be called collectively by all ranks)."""
@@ -125,7 +129,7 @@ class DeviceMeshCache:
         dim_names: tuple[str, str] = ("dp_replicate", "dp_shard"),
     ) -> DeviceMesh:
         """Create or retrieve a 2D `DeviceMesh` shaped `(dp_replicate, dp_shard)` over `ranks`."""
-        key = (tuple(ranks), dp_replicate, dp_shard)
+        key = (tuple(ranks), dp_replicate, dp_shard, dim_names)
         if key not in self._meshes_2d:
             grid = [
                 list(ranks[r * dp_shard : (r + 1) * dp_shard])
@@ -273,9 +277,20 @@ class _Fsdp2AndHsdpStateHandler:
         is_member = local_rank in residency.devices
         shard_size = max(1, int(residency.shard_group_size))
         total_devs = len(residency.devices)
-        is_hsdp = total_devs > shard_size and total_devs % shard_size == 0
+        is_tp_2d = "tp" in residency.shard_axes and total_devs > shard_size and total_devs % shard_size == 0
+        is_hsdp = not is_tp_2d and total_devs > shard_size and total_devs % shard_size == 0
 
-        if is_hsdp:
+        if is_tp_2d:
+            tp_size = total_devs // shard_size
+            parent_mesh = mesh_cache.get_mesh_2d(
+                residency.devices,
+                shard_size,
+                tp_size,
+                dim_names=("dp_shard", "tp"),
+            )
+            mesh = parent_mesh["dp_shard"]
+            kind = "fsdp2_tp_2d"
+        elif is_hsdp:
             dp_rep = total_devs // shard_size
             mesh = mesh_cache.get_mesh_2d(residency.devices, dp_rep, shard_size)
             kind = "hsdp_2d"
@@ -509,6 +524,25 @@ def _remat_mode_for_unit(
     return "none"
 
 
+def _sac_policy_fn(mode: str) -> Callable[[Any, Any, Any, Any], CheckpointPolicy]:
+    def _policy(ctx: Any, op: Any, *args: Any, **kwargs: Any) -> CheckpointPolicy:
+        del ctx, args, kwargs
+        op_name = str(op)
+        is_attn = "scaled_dot_product" in op_name or "flash_attention" in op_name
+        is_mm = "mm" in op_name or "addmm" in op_name or "bmm" in op_name
+        if mode == "attn_only":
+            return CheckpointPolicy.MUST_RECOMPUTE if is_attn else CheckpointPolicy.MUST_SAVE
+        if mode == "ffn_only":
+            return (
+                CheckpointPolicy.MUST_RECOMPUTE
+                if (is_mm and not is_attn)
+                else CheckpointPolicy.MUST_SAVE
+            )
+        return CheckpointPolicy.PREFER_RECOMPUTE
+
+    return _policy
+
+
 def materialize_plan(
     *,
     captured: CapturedModelGraph,
@@ -567,6 +601,9 @@ def materialize_plan(
         applied_fqns.add(step.fqn)
 
     # 2. Materialize cross-step persistent StateResidencies in canonical StateId order.
+    # For FSDP2/HSDP + Selective Activation Checkpointing (SAC), wrap SAC *inside*
+    # fully_shard so FSDP2's AllGather stays outside the checkpointed region.
+    sac_wrapped_states: set[int] = set()
     state_handles: dict[int, MaterializedStateHandle] = {}
     for sid, res_raw in enumerate(state_residencies):
         residency = StateResidency(
@@ -579,6 +616,35 @@ def materialize_plan(
         )
         fqns = captured.state_id_to_fqns[sid]
         canonical_mod = captured.fqn_to_module[fqns[0]]
+        step_match = next((st for st in captured.steps if st.state_id == sid), None)
+        if step_match is not None:
+            b_par = unit_bindings[step_match.step_idx].get("parallel", {})
+            if int(b_par.get("tp", 1)) > 1 and "tp" not in residency.shard_axes:
+                residency.shard_axes = [*residency.shard_axes, "tp"]
+        is_fsdp_sharded = (
+            not residency.cpu_offload
+            and residency.shard_group_size > 1
+            and len(residency.devices) > 1
+            and "dp_shard" in residency.shard_axes
+        )
+        if is_fsdp_sharded and step_match is not None:
+            # Check whether this state's forward step requests selective remat.
+            rm = _remat_mode_for_unit(
+                step_match.step_idx,
+                step_match.output_value_ids,
+                value_lifecycles,
+            )
+            if rm in ("attn_only", "ffn_only"):
+                policy_fn = _sac_policy_fn(rm)
+                canonical_mod = checkpoint_wrapper(
+                    canonical_mod,
+                    preserve_rng_state=False,
+                    context_fn=lambda p=policy_fn: create_selective_checkpoint_contexts(p),
+                )
+                captured.fqn_to_module[fqns[0]] = canonical_mod
+                step_match.module = canonical_mod
+                sac_wrapped_states.add(sid)
+
         handler = s_reg.resolve(residency)
         state_handles[sid] = handler.materialize(
             state_id=sid,
@@ -600,10 +666,14 @@ def materialize_plan(
         if rank not in devices:
             continue
         compile_mode = str(binding.get("compile_mode", "ExplicitPythonOp"))
-        remat_mode = _remat_mode_for_unit(
-            step.step_idx,
-            step.output_value_ids,
-            value_lifecycles,
+        remat_mode = (
+            "none"
+            if (step.state_id is not None and step.state_id in sac_wrapped_states)
+            else _remat_mode_for_unit(
+                step.step_idx,
+                step.output_value_ids,
+                value_lifecycles,
+            )
         )
         # Keep non-state glue modules on local device.
         if step.state_id is None:

@@ -251,6 +251,30 @@ class TensorParallelAdapter:
         if local_mesh is None:
             return
 
+        all_linear_names = [
+            sub_name
+            for sub_name, sub_mod in module.named_modules()
+            if sub_name and isinstance(sub_mod, nn.Linear)
+        ]
+        matched_linears = [
+            sub_name
+            for sub_name in all_linear_names
+            if sub_name.rsplit(".", 1)[-1] in (_COLWISE_LEAF_NAMES | _ROWWISE_LEAF_NAMES)
+        ]
+        has_attn_proj = any(
+            sub_name.rsplit(".", 1)[-1] in ("q_proj", "k_proj", "v_proj", "wq", "wk", "wv")
+            for sub_name in matched_linears
+        )
+        # Enable SequenceParallel on pure MLP blocks when every linear is covered;
+        # for attention blocks with local head reshapes, use local-tensor Colwise/Rowwise TP
+        # so arbitrary HuggingFace attention blocks shard cleanly without DTensor reshape traps.
+        safe_sp = (
+            use_sp
+            and not has_attn_proj
+            and len(all_linear_names) > 0
+            and len(matched_linears) == len(all_linear_names)
+        )
+
         plan: dict[str, Any] = {}
         for sub_name, sub_mod in module.named_modules():
             if not sub_name:
@@ -259,13 +283,17 @@ class TensorParallelAdapter:
             if isinstance(sub_mod, nn.Linear):
                 if leaf in _COLWISE_LEAF_NAMES:
                     plan[sub_name] = ColwiseParallel(
-                        input_layouts=Shard(1) if use_sp else Replicate(),
+                        input_layouts=Shard(1) if safe_sp else Replicate(),
+                        output_layouts=Shard(-1),
+                        use_local_output=not safe_sp,
                     )
                 elif leaf in _ROWWISE_LEAF_NAMES:
                     plan[sub_name] = RowwiseParallel(
-                        output_layouts=Shard(1) if use_sp else Replicate(),
+                        input_layouts=Shard(-1),
+                        output_layouts=Shard(1) if safe_sp else Replicate(),
+                        use_local_output=not safe_sp,
                     )
-            elif use_sp and (
+            elif safe_sp and (
                 isinstance(sub_mod, _NORM_TYPES) or type(sub_mod).__name__ == "RMSNorm"
             ):
                 plan[sub_name] = SequenceParallel()

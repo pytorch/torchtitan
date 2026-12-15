@@ -97,7 +97,8 @@
 //!   Schedule Search," HPCA 2024.
 
 use crate::ir::plan::{
-    CommKind, EngineKind, OpKind, PlanState, ScheduledOp, ValueLifecycle,
+    BlockCompileMode, BlockParallelSpec, CommKind, EngineKind, OpKind, PlanState, ScheduledOp,
+    ValueLifecycle,
 };
 use crate::ir::probe::{
     JointStepSnapshot, OffsetBucket, OracleTable, ProbeKey, ProbeStatus, TransferDirection,
@@ -329,6 +330,7 @@ pub fn simulate_flow_timeline(
     }
 
     let mut value_ready_op: BTreeMap<(u32, u32), (u32, f64)> = BTreeMap::new();
+    let mut value_present_on: BTreeSet<(u32, u32, DeviceId)> = BTreeSet::new();
     let mut per_mb_end_us: Vec<f64> = Vec::with_capacity(sim_mbs as usize);
 
     for mb in 0..sim_mbs {
@@ -359,62 +361,69 @@ pub fn simulate_flow_timeline(
                 let edge_layout = &plan.edge_layouts[vid as usize];
                 let lifecycle = &plan.value_lifecycles[vid as usize];
 
-                // HostOffload reload before consumer if offloaded.
+                // HostOffload reload before consumer ONLY on the same device that performed HostD2h.
                 if let ValueLifecycle::HostOffload { host_device } = lifecycle {
                     let dst_dev = binding.devices[0];
-                    let links = topology.route_links(*host_device, dst_dev);
-                    let dom = topology.lca_domain(*host_device, dst_dev).unwrap_or(0);
-                    let key = ProbeKey::MemoryTransfer {
-                        direction: TransferDirection::HostH2d,
-                        domain_id: dom,
-                        nbytes_bucket: OracleTable::size_bucket(val.nbytes),
-                        concurrent_compute: true,
-                    };
-                    let emp = oracle.get(&key).map(|r| match &mut rng {
-                        None => r.latency.mean_us,
-                        Some(rr) => r.latency.sample_at(rr.next_u64() as usize),
-                    });
-                    if emp.is_none() {
-                        missing_probes.insert(key);
+                    if dst_dev == prod_binding.devices[0] {
+                        let links = topology.route_links(*host_device, dst_dev);
+                        let dom = topology.lca_domain(*host_device, dst_dev).unwrap_or(0);
+                        let key = ProbeKey::MemoryTransfer {
+                            direction: TransferDirection::HostH2d,
+                            domain_id: dom,
+                            nbytes_bucket: OracleTable::size_bucket(val.nbytes),
+                            concurrent_compute: true,
+                        };
+                        let emp = oracle.get(&key).map(|r| match &mut rng {
+                            None => r.latency.mean_us,
+                            Some(rr) => r.latency.sample_at(rr.next_u64() as usize),
+                        });
+                        if emp.is_none() {
+                            missing_probes.insert(key);
+                        }
+                        let free_t = *engine_free.get(&(dst_dev, 5)).unwrap_or(&0.0);
+                        let (s, e) = schedule_on_links(
+                            topology,
+                            &links,
+                            val.nbytes,
+                            prod_end_us.max(free_t),
+                            emp,
+                            &mut rng,
+                            &mut link_flows,
+                            &mut congested_links,
+                        );
+                        engine_free.insert((dst_dev, 5), e);
+                        let op_id = timeline.len() as u32;
+                        timeline.push(ScheduledOp {
+                            op_id,
+                            kind: OpKind::Comm {
+                                kind: CommKind::HostH2d,
+                                alg: CollectiveAlgorithm::DirectP2p,
+                                value_id: Some(vid),
+                                state_id: None,
+                                src_devices: vec![*host_device],
+                                dst_devices: vec![dst_dev],
+                                nbytes: val.nbytes,
+                            },
+                            devices: vec![dst_dev],
+                            engine: EngineKind::HostH2d,
+                            start_us: s,
+                            end_us: e,
+                            deps: vec![prod_op_id],
+                        });
+                        per_device_comm_us[dst_dev as usize] += e - s;
+                        deps.push(op_id);
+                        unit_ready_us = unit_ready_us.max(e);
                     }
-                    let free_t = *engine_free.get(&(dst_dev, 5)).unwrap_or(&0.0);
-                    let (s, e) = schedule_on_links(
-                        topology,
-                        &links,
-                        val.nbytes,
-                        prod_end_us.max(free_t),
-                        emp,
-                        &mut rng,
-                        &mut link_flows,
-                        &mut congested_links,
-                    );
-                    engine_free.insert((dst_dev, 5), e);
-                    let op_id = timeline.len() as u32;
-                    timeline.push(ScheduledOp {
-                        op_id,
-                        kind: OpKind::Comm {
-                            kind: CommKind::HostH2d,
-                            alg: CollectiveAlgorithm::DirectP2p,
-                            value_id: Some(vid),
-                            state_id: None,
-                            src_devices: vec![*host_device],
-                            dst_devices: vec![dst_dev],
-                            nbytes: val.nbytes,
-                        },
-                        devices: vec![dst_dev],
-                        engine: EngineKind::HostH2d,
-                        start_us: s,
-                        end_us: e,
-                        deps: vec![prod_op_id],
-                    });
-                    per_device_comm_us[dst_dev as usize] += e - s;
-                    deps.push(op_id);
-                    unit_ready_us = unit_ready_us.max(e);
                 }
 
-                // Cross-device P2P or layout redistribution when producer != consumer placement/layout.
-                let need_p2p = prod_binding.devices != binding.devices;
-                let need_redist = edge_layout.src_layout != edge_layout.dst_layout;
+                // Cross-device P2P or layout redistribution when producer != consumer placement/layout
+                // and the tensor has not already been delivered to every consumer device.
+                let already_present = binding
+                    .devices
+                    .iter()
+                    .all(|&d| value_present_on.contains(&(vid, mb, d)));
+                let need_p2p = prod_binding.devices != binding.devices && !already_present;
+                let need_redist = edge_layout.src_layout != edge_layout.dst_layout && !already_present;
                 if (need_p2p || need_redist) && val.nbytes > 0 {
                     let (comm_kind, engine, links, participants) = if need_redist {
                         let mut parts: BTreeSet<DeviceId> = BTreeSet::new();
@@ -431,8 +440,12 @@ pub fn simulate_flow_timeline(
                         } else {
                             EngineKind::P2pBackwardChannel
                         };
+                        let mut parts: BTreeSet<DeviceId> = BTreeSet::new();
+                        parts.extend(prod_binding.devices.iter().copied());
+                        parts.extend(binding.devices.iter().copied());
+                        let devs: Vec<DeviceId> = parts.into_iter().collect();
                         let ls = topology.route_links(src, dst);
-                        (CommKind::P2pSendRecv, eng, ls, vec![src, dst])
+                        (CommKind::P2pSendRecv, eng, ls, devs)
                     };
 
                     let dom = topology.group_lca_domain(&participants).unwrap_or(0);
@@ -524,6 +537,9 @@ pub fn simulate_flow_timeline(
                     });
                     deps.push(op_id);
                     unit_ready_us = unit_ready_us.max(e);
+                    for &d in &binding.devices {
+                        value_present_on.insert((vid, mb, d));
+                    }
                 }
             }
 
@@ -598,7 +614,8 @@ pub fn simulate_flow_timeline(
             }
 
             // 3. Schedule ExecUnit compute from empirical OracleTable.
-            let remat_mode = unit
+            let lifecycle_source_uid = unit.paired_forward.unwrap_or(unit.id) as usize;
+            let remat_mode = graph.units[lifecycle_source_uid]
                 .outputs
                 .first()
                 .map(|&vid| match &plan.value_lifecycles[vid as usize] {
@@ -609,22 +626,121 @@ pub fn simulate_flow_timeline(
                 })
                 .unwrap_or_else(|| "none".to_string());
 
+            // Local block compute depends only on intra-block parallelism (tp, sp, cp, ep);
+            // pure data-parallel replication/sharding (dp_shard, dp_replicate) is modeled via
+            // explicit AllGather/ReduceScatter/AllReduce collectives.
+            let mut compute_parallel = binding.parallel;
+            compute_parallel.dp_shard = 1;
+            compute_parallel.dp_replicate = 1;
             let block_key = ProbeKey::BlockExec {
                 archetype_id: unit.archetype_id,
                 kind: unit.kind,
-                parallel: binding.parallel,
-                remat_mode,
+                parallel: compute_parallel,
+                remat_mode: remat_mode.clone(),
                 compile_mode: binding.compile_mode,
                 precision: unit.precision.clone(),
             };
+            // Conservative fallback when a probe has not yet been measured: use the measured
+            // local baseline for the same (archetype, kind) if available, otherwise a high
+            // sentinel so unprobed candidates never falsely beat measured plans.
+            let local_base_key = ProbeKey::BlockExec {
+                archetype_id: unit.archetype_id,
+                kind: unit.kind,
+                parallel: BlockParallelSpec::local(),
+                remat_mode: "none".to_string(),
+                compile_mode: BlockCompileMode::ExplicitPythonOp,
+                precision: unit.precision.clone(),
+            };
+            let fallback_us = oracle
+                .get(&local_base_key)
+                .map(|r| r.latency.mean_us)
+                .unwrap_or(10_000.0);
             let mut dur_us = query_probe_latency_us(
                 oracle,
                 &block_key,
-                100.0,
+                fallback_us,
                 &mut rng,
                 &mut missing_probes,
                 &mut hit_oom_probe,
             );
+            // Account for empirical intra-block TP AllReduce, CP AllToAll, and EP AllToAll collectives.
+            let act_bytes: u64 = graph.units[lifecycle_source_uid]
+                .outputs
+                .iter()
+                .map(|&vid| graph.values[vid as usize].nbytes)
+                .sum::<u64>()
+                .max(65_536);
+            let dom_intra = topology.group_lca_domain(&binding.devices).unwrap_or(0);
+            if binding.parallel.tp > 1 {
+                let tp_key = ProbeKey::CommTransfer {
+                    comm_kind: CommKind::AllReduce,
+                    alg: CollectiveAlgorithm::Auto,
+                    domain_id: dom_intra,
+                    group_size: binding.parallel.tp,
+                    nbytes_bucket: OracleTable::size_bucket(act_bytes),
+                };
+                let ar_us = oracle
+                    .get(&tp_key)
+                    .map(|r| match &mut rng {
+                        None => r.latency.mean_us,
+                        Some(rr) => r.latency.sample_at(rr.next_u64() as usize),
+                    })
+                    .unwrap_or_else(|| {
+                        missing_probes.insert(tp_key);
+                        let links = topology.collective_links(&binding.devices, CollectiveAlgorithm::Auto);
+                        let bw = links
+                            .iter()
+                            .map(|&l| topology.links[l as usize].bandwidth_bytes_per_us)
+                            .fold(f64::INFINITY, f64::min);
+                        let eff_bw = if bw.is_finite() && bw > 0.0 { bw } else { 50_000.0 };
+                        15.0 + 2.0 * (act_bytes as f64) / eff_bw
+                    });
+                // Two intra-block AllReduces (attention o_proj + FFN down_proj).
+                dur_us += 2.0 * ar_us;
+            }
+            if binding.parallel.cp > 1 {
+                let cp_key = ProbeKey::CommTransfer {
+                    comm_kind: CommKind::AllToAll,
+                    alg: CollectiveAlgorithm::Auto,
+                    domain_id: dom_intra,
+                    group_size: binding.parallel.cp,
+                    nbytes_bucket: OracleTable::size_bucket(act_bytes),
+                };
+                let cp_us = oracle
+                    .get(&cp_key)
+                    .map(|r| match &mut rng {
+                        None => r.latency.mean_us,
+                        Some(rr) => r.latency.sample_at(rr.next_u64() as usize),
+                    })
+                    .unwrap_or_else(|| {
+                        missing_probes.insert(cp_key);
+                        20.0 + 2.0 * (act_bytes as f64) / 50_000.0
+                    });
+                dur_us += 2.0 * cp_us;
+            }
+            if binding.parallel.ep > 1 {
+                let arch = &graph.archetypes[unit.archetype_id as usize];
+                let ep_bytes = act_bytes.saturating_mul(arch.top_k.max(1) as u64);
+                let ep_key = ProbeKey::CommTransfer {
+                    comm_kind: CommKind::AllToAll,
+                    alg: CollectiveAlgorithm::TwoDimHierAllToAll,
+                    domain_id: dom_intra,
+                    group_size: binding.parallel.ep,
+                    nbytes_bucket: OracleTable::size_bucket(ep_bytes),
+                };
+                let ep_us = oracle
+                    .get(&ep_key)
+                    .map(|r| match &mut rng {
+                        None => r.latency.mean_us,
+                        Some(rr) => r.latency.sample_at(rr.next_u64() as usize),
+                    })
+                    .unwrap_or_else(|| {
+                        missing_probes.insert(ep_key);
+                        25.0 + 2.0 * (ep_bytes as f64) / 50_000.0
+                    });
+                // Dispatch + combine AllToAll.
+                dur_us += 2.0 * ep_us;
+            }
 
             // Apply empirical joint MoE skew ratio when replaying a real step snapshot.
             let arch = graph.archetype_for_unit(unit.id);
@@ -668,8 +784,87 @@ pub fn simulate_flow_timeline(
             });
             mb_max_end = mb_max_end.max(compute_end);
 
+            // 3b. Emit post-backward ReduceScatter (FSDP2/ZeRO-2) / AllReduce (HSDP/DDP).
+            if let Some(sid) = unit.state_id {
+                let res = &plan.state_residencies[sid as usize];
+                let state = &graph.states[sid as usize];
+                let is_bwd_grad_done = matches!(
+                    unit.kind,
+                    ExecUnitKind::BackwardCombined | ExecUnitKind::BackwardWeight
+                );
+                if is_bwd_grad_done && state.grad_bytes > 0 {
+                    let mut post_comms: Vec<(CommKind, u32)> = Vec::new();
+                    if res.is_sharded_collective() {
+                        post_comms.push((CommKind::ReduceScatter, res.shard_group_size));
+                    }
+                    if res.has_replica_groups() && mb + 1 == sim_mbs {
+                        let rep_grp = (res.devices.len() as u32) / res.shard_group_size.max(1);
+                        post_comms.push((CommKind::AllReduce, rep_grp.max(2)));
+                    }
+                    for (ckind, grp_sz) in post_comms {
+                        let alg = CollectiveAlgorithm::Auto;
+                        let links = topology.collective_links(&res.devices, alg);
+                        let dom = topology.group_lca_domain(&res.devices).unwrap_or(0);
+                        let key = ProbeKey::CommTransfer {
+                            comm_kind: ckind,
+                            alg,
+                            domain_id: dom,
+                            group_size: grp_sz,
+                            nbytes_bucket: OracleTable::size_bucket(state.grad_bytes),
+                        };
+                        let emp = oracle.get(&key).map(|r| match &mut rng {
+                            None => r.latency.mean_us,
+                            Some(rr) => r.latency.sample_at(rr.next_u64() as usize),
+                        });
+                        if emp.is_none() {
+                            missing_probes.insert(key);
+                        }
+                        let mut start_t = compute_end;
+                        for &d in &res.devices {
+                            start_t = start_t.max(*engine_free.get(&(d, 3)).unwrap_or(&0.0));
+                        }
+                        let (s, e) = schedule_on_links(
+                            topology,
+                            &links,
+                            state.grad_bytes,
+                            start_t,
+                            emp,
+                            &mut rng,
+                            &mut link_flows,
+                            &mut congested_links,
+                        );
+                        for &d in &res.devices {
+                            engine_free.insert((d, 3), e);
+                            per_device_comm_us[d as usize] += e - s;
+                        }
+                        let c_op_id = timeline.len() as u32;
+                        timeline.push(ScheduledOp {
+                            op_id: c_op_id,
+                            kind: OpKind::Comm {
+                                kind: ckind,
+                                alg,
+                                value_id: None,
+                                state_id: Some(sid),
+                                src_devices: res.devices.clone(),
+                                dst_devices: res.devices.clone(),
+                                nbytes: state.grad_bytes,
+                            },
+                            devices: res.devices.clone(),
+                            engine: EngineKind::Collective,
+                            start_us: s,
+                            end_us: e,
+                            deps: vec![op_id],
+                        });
+                        mb_max_end = mb_max_end.max(e);
+                    }
+                }
+            }
+
             for &vid in &unit.outputs {
                 value_ready_op.insert((vid, mb), (op_id, compute_end));
+                for &d in &binding.devices {
+                    value_present_on.insert((vid, mb, d));
+                }
 
                 // Async HostOffload D2H right after producer completes.
                 if let ValueLifecycle::HostOffload { host_device } =

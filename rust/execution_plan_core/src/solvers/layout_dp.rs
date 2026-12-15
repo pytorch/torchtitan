@@ -305,7 +305,7 @@ impl SubproblemSolver for LayoutDpSolver {
         let base_eval = evaluate_tier1(graph, topology, oracle, plan, 0.05);
         let cand_eval = evaluate_tier1(graph, topology, oracle, &candidate, 0.05);
         if cand_eval.metrics.feasible
-            && cand_eval.metrics.deterministic_step_us + 1e-3 < base_eval.metrics.deterministic_step_us
+            && cand_eval.metrics.objective_us + 1e-3 < base_eval.metrics.objective_us
         {
             Some(candidate)
         } else {

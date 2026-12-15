@@ -258,8 +258,8 @@ pub fn optimize_plan_batch_lazy(
                 .cmp(&a.1.metrics.feasible)
                 .then_with(|| {
                     a.1.metrics
-                        .deterministic_step_us
-                        .partial_cmp(&b.1.metrics.deterministic_step_us)
+                        .objective_us
+                        .partial_cmp(&b.1.metrics.objective_us)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
         });
@@ -278,7 +278,7 @@ pub fn optimize_plan_batch_lazy(
         if beam.is_empty() {
             break;
         }
-        let best_before = beam[0].1.metrics.deterministic_step_us;
+        let best_before = beam[0].1.metrics.objective_us;
 
         // Propose neighborhood moves across beam.
         let mut proposed: Vec<(usize, PlanState)> = Vec::new();
@@ -311,7 +311,7 @@ pub fn optimize_plan_batch_lazy(
 
         for (m_idx, p, out) in move_evals {
             all_missing.extend(out.missing_probes.iter().cloned());
-            if out.metrics.feasible && out.metrics.deterministic_step_us + 1e-3 < best_before {
+            if out.metrics.feasible && out.metrics.objective_us + 1e-3 < best_before {
                 move_weights[m_idx] = (move_weights[m_idx] * 0.7 + 0.6).min(3.0);
             } else {
                 move_weights[m_idx] = (move_weights[m_idx] * 0.92).max(0.1);

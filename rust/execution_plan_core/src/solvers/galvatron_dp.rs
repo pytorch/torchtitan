@@ -93,7 +93,7 @@ impl SubproblemSolver for GalvatronDpSolver {
         let base_eval = evaluate_tier1(graph, topology, oracle, plan, 0.05);
         let mut best_plan = plan.clone();
         let mut best_us = if base_eval.metrics.feasible {
-            base_eval.metrics.deterministic_step_us
+            base_eval.metrics.objective_us
         } else {
             f64::INFINITY
         };
@@ -135,19 +135,23 @@ impl SubproblemSolver for GalvatronDpSolver {
                         let res = &mut cand.state_residencies[sid as usize];
                         if res.devices.len() as u32 == spec.total_group_size() {
                             res.shard_group_size = spec.dp_shard;
-                            res.shard_axes = if spec.dp_shard > 1 && spec.dp_replicate > 1 {
-                                vec!["dp_replicate".to_string(), "dp_shard".to_string()]
-                            } else if spec.dp_shard > 1 {
-                                vec!["dp_shard".to_string()]
-                            } else {
-                                Vec::new()
-                            };
+                            let mut axes = Vec::new();
+                            if spec.dp_replicate > 1 {
+                                axes.push("dp_replicate".to_string());
+                            }
+                            if spec.dp_shard > 1 {
+                                axes.push("dp_shard".to_string());
+                            }
+                            if spec.tp > 1 {
+                                axes.push("tp".to_string());
+                            }
+                            res.shard_axes = axes;
                         }
                     }
                 }
                 let ev = evaluate_tier1(graph, topology, oracle, &cand, 0.05);
-                if ev.metrics.feasible && ev.metrics.deterministic_step_us + 1e-3 < best_us {
-                    best_us = ev.metrics.deterministic_step_us;
+                if ev.metrics.feasible && ev.metrics.objective_us + 1e-3 < best_us {
+                    best_us = ev.metrics.objective_us;
                     best_plan = cand;
                 }
             }

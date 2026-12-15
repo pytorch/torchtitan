@@ -142,6 +142,9 @@ class SplitBlockRunner:
 
     def _invoke_module(self, args: tuple[Any, ...]) -> tuple[torch.Tensor, ...]:
         if self.remat_mode in ("attn_only", "ffn_only"):
+            if isinstance(self.module, FSDPModule):
+                # Keep FSDP2 AllGather outside the SAC region so recomputed tensor shapes match.
+                self.module.unshard()
             policy_fn = _selective_checkpoint_policy(self.remat_mode)
             raw = activation_checkpoint(
                 self._callable,
@@ -337,35 +340,17 @@ class SplitBlockRunner:
         if diff_pairs and (req_input_indices or params):
             out_tensors = tuple(p[0] for p in diff_pairs)
             go_tensors = tuple(p[1] for p in diff_pairs)
-            if isinstance(self.module, FSDPModule):
-                for idx in req_input_indices:
-                    ctx.leaf_inputs[idx].grad = None
-                torch.autograd.backward(
-                    out_tensors,
-                    grad_tensors=go_tensors,
-                    retain_graph=False,
-                )
-                for idx in req_input_indices:
-                    grad_inputs[idx] = ctx.leaf_inputs[idx].grad
-            else:
-                targets = tuple(ctx.leaf_inputs[i] for i in req_input_indices) + params
-                computed = torch.autograd.grad(
-                    outputs=out_tensors,
-                    inputs=targets,
-                    grad_outputs=go_tensors,
-                    retain_graph=False,
-                    allow_unused=True,
-                )
-                n_in = len(req_input_indices)
-                for idx, g in zip(req_input_indices, computed[:n_in], strict=True):
-                    grad_inputs[idx] = g
-                for param, gp in zip(params, computed[n_in:], strict=True):
-                    if gp is None:
-                        continue
-                    if param.grad is None:
-                        param.grad = gp.detach().clone()
-                    else:
-                        param.grad.add_(gp)
+            if isinstance(self.module, FSDPModule) and ctx.remat_mode in ("attn_only", "ffn_only"):
+                self.module.unshard()
+            for idx in req_input_indices:
+                ctx.leaf_inputs[idx].grad = None
+            torch.autograd.backward(
+                out_tensors,
+                grad_tensors=go_tensors,
+                retain_graph=False,
+            )
+            for idx in req_input_indices:
+                grad_inputs[idx] = ctx.leaf_inputs[idx].grad
 
         ctx.outputs = ()
         ctx.bx_done = True

@@ -171,6 +171,10 @@ class PinnedHostOffloadPool:
         self._release_host_buffer(handle.host_tensor)
         return out
 
+    def has_key(self, key: Any) -> bool:
+        """Return True if `key` is currently held in pinned host memory."""
+        return key in self._entries
+
     def clear(self) -> None:
         """Release all tracked handles and reusable pinned host buffers."""
         self._entries.clear()

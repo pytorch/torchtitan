@@ -157,6 +157,17 @@ class CapturedModelGraph:
     numeric_equiv: str = "StrictLossless"
 
 
+_ATOMIC_CLASS_SUFFIXES = (
+    "DecoderLayer",
+    "EncoderLayer",
+    "TransformerBlock",
+    "TransformerLayer",
+    "MambaBlock",
+    "HybridBlock",
+    "SsmBlock",
+)
+
+
 class AtomicRegionTracer(fx.Tracer):
     """FX tracer that treats matching atomic modules and parameterized leaves as leaf calls."""
 
@@ -167,7 +178,8 @@ class AtomicRegionTracer(fx.Tracer):
     def is_leaf_module(self, m: nn.Module, module_qualified_name: str) -> bool:
         if not module_qualified_name:
             return False
-        if type(m).__name__ in self._atomic_types:
+        cls_name = type(m).__name__
+        if cls_name in self._atomic_types or cls_name.endswith(_ATOMIC_CLASS_SUFFIXES):
             return True
         if len(list(m.children())) == 0:
             return True
