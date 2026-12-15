@@ -50,6 +50,7 @@ jobs:
       upload-artifact: integration-8gpu-xpu-${{ matrix.test_suite }}-outputs
       timeout: 60
       script: |
+        # todo
         CCL_TOPO_FABRIC_VERTEX_CONNECTION_CHECK=0 \
         GPU_ARCH_TYPE="${{ matrix.runner_config['gpu-arch-type'] }}" \
         TORCH_VERSION="${{ matrix.runner_config['torch-version'] }}" \
