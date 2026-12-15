@@ -35,6 +35,13 @@ class ServiceHandle:
     """Endpoint calls on this reach rank 0 only, e.g. ``rank0.generate.call_one(...)``."""
 
 
+def generator_actor_name(index: int, incarnation: int = 0) -> str:
+    """Generator ``index``'s actor name when there are several: ``generator_0``, or ``generator_0_r1`` for its first
+    restart."""
+    restart = f"_r{incarnation}" if incarnation else ""
+    return f"generator_{index}{restart}"
+
+
 @dataclass(frozen=True, kw_only=True, slots=True)
 class GeneratorIncarnation:
     """One process lifetime of a generator: a restart keeps its index and starts the next incarnation."""
@@ -44,6 +51,9 @@ class GeneratorIncarnation:
 
     incarnation: int
     """0 for the generator ``spawn_generator_router`` spawned, one more for each restart."""
+
+    def __str__(self) -> str:
+        return generator_actor_name(self.index, self.incarnation)
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,13 +178,13 @@ class ActorSystem(Configurable, abc.ABC):
 
     @abc.abstractmethod
     async def stop_generator(self, index: int) -> None:
-        """Stop generator ``index``'s processes, given one stop or restart per generator at a time. A repeat stop shares
-        the first one's outcome. A stop raises ``TimeoutError`` after about 3x the slowest stop measured on 8 GPUs."""
+        """Stop generator ``index``'s processes, logging the time or error, given one stop or restart per generator at a
+        time. A repeat shares the first one's outcome, and ``TimeoutError`` comes after 3x the slowest 8-GPU stop."""
 
     @abc.abstractmethod
     async def restart_generator(self, generator: GeneratorIncarnation) -> ServiceHandle:
         """Spawn the restart ``generator`` on its hosts with setup's config and model state dict sources, once its
-        predecessor's stop returned. A raise, ``TimeoutError`` included, can leave procs for the caller to stop."""
+        predecessor's stop returned, logging the time or error. Any raise can leave procs for the caller to stop."""
 
     @abc.abstractmethod
     async def stop(self) -> None:
