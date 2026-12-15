@@ -435,6 +435,23 @@ def _optimizer_and_lr_schedulers():
     return optimizers, lr_schedulers
 
 
+def _train_state_loader(engine, lr_schedulers):
+    """Load a train state as a checkpoint load or a recovery does: the step
+    (TRAIN_STATE), the LR epoch (LR_SCHEDULER) and the learning rate in the
+    optimizer's param groups (OPTIMIZER)."""
+
+    def load(state_dict):
+        ft.FaultTolerantTrainingEngine.load_state_dict(engine, state_dict)
+        lr_schedulers.load_state_dict({"last_epoch": state_dict["step"]})
+        for scheduler in lr_schedulers.schedulers:
+            for group, lr in zip(
+                scheduler.optimizer.param_groups, scheduler.get_last_lr(), strict=True
+            ):
+                group["lr"] = lr
+
+    return load
+
+
 def _replica_group_logs(
     monkeypatch,
     votes,
@@ -491,8 +508,10 @@ def _replica_group_logs(
         ),
     )
 
+    # Optim.step: the optimizers, then the LR schedule, unconditionally.
     def optim_step(loss, *, current_step):
         optimizers.step()
+        lr_schedulers.step()
         return torch.tensor(0.0)
 
     engine.optim.step.side_effect = optim_step
@@ -501,12 +520,7 @@ def _replica_group_logs(
         side_effect=lambda: optimizers.step_committed
     )
     engine.sdc_replayer = None
-    engine._step_offset = 0
-    manager.load_train_state = (
-        lambda state_dict: ft.FaultTolerantTrainingEngine.load_state_dict(
-            engine, state_dict
-        )
-    )
+    manager.load_train_state = _train_state_loader(engine, lr_schedulers)
     if loaded_step is not None:
         manager.load_train_state({"step": loaded_step, "ntokens_seen": 4})
     log_freq = 10
@@ -711,8 +725,8 @@ def test_ft_voted_out_attempt_keeps_the_metrics_window(
     [
         # A run resumed from step 3: committed, not committed, committed, then
         # a recovery to the TorchFT step 22 of a replica group whose TorchTitan
-        # step is also 22: the recovered train state replaces the offset of
-        # the checkpoint.
+        # step is also 22: the recovered train state replaces the
+        # checkpoint's.
         (
             True,
             3,
@@ -736,12 +750,12 @@ def test_ft_voted_out_attempt_keeps_the_metrics_window(
     ],
     ids=["resume", "heal-vote-no", "sync-heal-vote-yes", "sync-heal-vote-no"],
 )
-def test_ft_engine_takes_the_step_and_learning_rate_from_torchft(
+def test_ft_engine_advances_the_step_and_learning_rate_only_on_commit(
     use_async_quorum, loaded_step, source_step_offset, attempts
 ) -> None:
     """After each optim_step, the step, the train state's step, the LR epoch
-    and the learning rate are TorchFT's committed step plus the offset of the
-    train state loaded last, also when the vote failed."""
+    and the learning rate advance only if TorchFT committed the step, from
+    the train state that a recovery loaded, if any."""
     learning_rates = _learning_rates(25)
     manager = _CommittedStepManager(
         votes=[vote for _, vote, _ in attempts], use_async_quorum=use_async_quorum
@@ -768,9 +782,9 @@ def test_ft_engine_takes_the_step_and_learning_rate_from_torchft(
     engine.sdc_replayer = None
     engine.num_completed_steps = 0
     engine.ntokens_seen = 0
-    manager.load_train_state = engine.load_state_dict
+    manager.load_train_state = _train_state_loader(engine, lr_schedulers)
     if loaded_step is not None:
-        engine.load_state_dict({"step": loaded_step, "ntokens_seen": 0})
+        manager.load_train_state({"step": loaded_step, "ntokens_seen": 0})
 
     for recover_to, vote, committed_step in attempts:
         manager.recover_to = recover_to

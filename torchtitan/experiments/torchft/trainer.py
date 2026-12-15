@@ -30,6 +30,7 @@ from torchtitan.experiments.torchft.optimizer import (
 from torchtitan.models.base import BaseModel
 from torchtitan.models.common.aux_loss import collect_aux_loss_metrics
 from torchtitan.models.common.multimodal import MultimodalModel
+from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.metrics import (
     build_device_memory_monitor,
     ensure_pp_loss_visible,
@@ -44,11 +45,6 @@ logger = logging.getLogger(__name__)
 
 class FaultTolerantTrainingEngine(TrainingEngine):
     """Training engine with TorchFT process groups and component adapters."""
-
-    # TorchTitan's step minus TorchFT's, from the last train state loaded. It
-    # keeps a resumed run's step and LR schedule, while TorchFT's step starts
-    # at 0 in every process.
-    _step_offset: int = 0
 
     def __init__(
         self,
@@ -154,37 +150,33 @@ class FaultTolerantTrainingEngine(TrainingEngine):
             or optimizers.step_committed
         )
 
-    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        super().load_state_dict(state_dict)
-        # use_async_quorum is True for every per-step quorum, async or not.
-        if self.ft_manager.enabled and self.ft_manager.use_async_quorum:
-            # A checkpoint load (the Manager is at step 0 in every process) and
-            # a recovery (the Manager is at the source's step) both bring a
-            # train state. The Manager's step stays as it is, so a relaunched
-            # replica group is behind the live ones and heals from one.
-            self._step_offset = (
-                self.num_completed_steps - self.ft_manager.manager.current_step()
-            )
-
     def optim_step(self) -> torch.Tensor:
-        """Run the base optim_step, then, with a per-step quorum, set the step,
-        the LR schedule and the learning rate to TorchFT's committed step plus
-        the offset of the train state loaded last.
+        """With a per-step quorum, advance the step only if TorchFT committed
+        it, and keep the step and the LR schedule that a recovery loaded.
 
-        The base engine advances them on every attempt, committed or not, and
-        would overwrite the step that a recovery in should_commit loads.
-        TorchFT's committed step is the same on every replica group that
-        commits the step.
+        A recovery loads the healthy replica's train state and LR schedule
+        before the optimizer steps: in should_commit with an async quorum, in
+        start_quorum with a synchronous one. The base engine would overwrite
+        that step with the one it computed before the recovery, and advances
+        the step and the LR schedule on every attempt, committed or not.
         """
-        grad_norm = super().optim_step()
-        if self.ft_manager.enabled and self.ft_manager.use_async_quorum:
-            assert isinstance(self.optim.optimizers, TorchFTOptimizersContainer)
-            # Also when the vote failed: a recovery in should_commit moved
-            # TorchFT's step and loaded the source's state, which stay.
-            step = self.ft_manager.manager.current_step() + self._step_offset
-            self.num_completed_steps = step
+        # use_async_quorum is True for every per-step quorum, async or not.
+        if not (self.ft_manager.enabled and self.ft_manager.use_async_quorum):
+            return super().optim_step()
+        assert isinstance(self.optim.optimizers, TorchFTOptimizersContainer)
+        with sl.log_trace_span("optim_step"):
+            if hasattr(self, "checkpointer"):
+                self.checkpointer.maybe_wait_for_staging()
+            grad_norm = self.optim.step(
+                self.loss, current_step=self.num_completed_steps + 1
+            )
+            if self.step_committed:
+                # The LR schedule stepped from the (possibly recovered) epoch.
+                self.num_completed_steps += 1
+                return grad_norm
+            # The step runs again: undo the LR schedule's step.
             lr_schedulers = self.optim.lr_schedulers
-            lr_schedulers.load_state_dict({"last_epoch": step})
+            lr_schedulers.load_state_dict({"last_epoch": self.num_completed_steps})
             for scheduler in lr_schedulers.schedulers:
                 for group, lr in zip(
                     scheduler.optimizer.param_groups,
@@ -192,7 +184,7 @@ class FaultTolerantTrainingEngine(TrainingEngine):
                     strict=True,
                 ):
                     group["lr"] = lr
-        return grad_norm
+            return grad_norm
 
     def _initialize_checkpointer(
         self,
