@@ -82,7 +82,9 @@ class OffsetRMSNorm(Module):
         self.eps = config.eps
         self.weight = nn.Parameter(torch.empty(config.dim))
 
-    @local_compile("offset_rmsnorm", batch_invariant=False, recompile_limit=16)
+    @local_compile(
+        "offset_rmsnorm", is_batch_invariant=False, is_bitwise=False, recompile_limit=16
+    )
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         # Upcast to float32 for numerical stability in pow/rsqrt
         input_dtype = input.dtype
@@ -195,7 +197,7 @@ class Qwen35Attention(Attention):
         return self.wo(out_TD)
 
     @staticmethod
-    @local_compile("attn_output_gate", batch_invariant=True)
+    @local_compile("attn_output_gate", is_batch_invariant=True, is_bitwise=False)
     def _apply_output_gate(
         out_THV: torch.Tensor, gate_THV: torch.Tensor
     ) -> torch.Tensor:
@@ -209,7 +211,7 @@ class Qwen35Attention(Attention):
     # TODO: consider moving this to rope directly.
     # TODO: enable combo_kernels once Inductor checks its 51.2M-element limit at
     # runtime instead of the compile-time size hint (dynamic T regresses prefill).
-    @local_compile("partial_rope", batch_invariant=True)
+    @local_compile("partial_rope", is_batch_invariant=True, is_bitwise=False)
     def _partial_rope(
         self,
         xq_THK: torch.Tensor,
@@ -328,6 +330,7 @@ class Qwen35Model(Decoder):
                     "fp32_to_bf16_split",
                     "attn_output_gate",
                     "gdn_gate",
+                    "score_scale",
                     "residual_sum_and_norm",
                 ]
             )

@@ -159,7 +159,6 @@ def relative_attention(
     kernel_options: dict,
 ) -> torch.Tensor:
     """Add a query-dependent logit per backward distance and a zero-value sink."""
-    remat.recompute_needs_tensor(sinks_TH)
     out_THN, lse_TH = _run_projected_flex_attention(
         q_THN,
         k_TJN,
@@ -195,6 +194,7 @@ class Inkling2Attention(Attention):
         wsink: Linear.Config
         wk_taps: Linear.Config | None = None
         wv_taps: Linear.Config | None = None
+        # Clip thresholds match HF Inkling2TextConfig's defaults.
         qk_l2_clip_threshold: float = math.sqrt(512)
         rel_l2_clip_threshold: float = 8.0
 
@@ -305,7 +305,11 @@ class Inkling2Attention(Attention):
             (c.head_dim,),
             eps=_RMS_NORM_EPS,
         )
-        out_TD = relative_attention(
+        out_THN = remat.region(
+            relative_attention,
+            self.remat_region_name("inner_attention"),
+            recompute=self.remat_should_recompute("inner_attention"),
+        )(
             q_THN,
             k_TJN,
             v_TJN,
@@ -315,7 +319,10 @@ class Inkling2Attention(Attention):
             self.wsink(q_TD),
             attention_metadata,
             kernel_options=self.inner_attention.kernel_options,
-        ).flatten(1)
+        )
+        # The gate multiply reads the attention output with bare ops.
+        remat.recompute_needs_tensor(out_THN)
+        out_TD = out_THN.flatten(1)
         gate_TD = self.wgate(q_TD)
         remat.recompute_needs_tensor(gate_TD)
         return self.wo((out_TD.float() * gate_TD.float().sigmoid()).to(out_TD.dtype))

@@ -34,7 +34,7 @@ class GatedRMSNorm(Module):
         self.activation_fn = config.activation_fn.build()
         self.weight = nn.Parameter(torch.empty(config.dim))
 
-    @local_compile("gated_rmsnorm", batch_invariant=False)
+    @local_compile("gated_rmsnorm", is_batch_invariant=False, is_bitwise=False)
     def forward(
         self,
         input: torch.Tensor,
@@ -50,7 +50,7 @@ class GatedRMSNorm(Module):
         return (normalized * self.activation_fn(gate.float())).to(input_dtype)
 
 
-@local_compile("residual_sum_and_norm", batch_invariant=False)
+@local_compile("residual_sum_and_norm", is_batch_invariant=False, is_bitwise=False)
 def residual_sum_and_norm(
     residual_TD: torch.Tensor,
     delta_TD: torch.Tensor,

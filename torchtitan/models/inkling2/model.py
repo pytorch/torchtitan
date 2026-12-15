@@ -64,7 +64,11 @@ class Inkling2LMHead(Linear):
 # grad mode: Small's schedule compiles 26 graphs for training and 24 more for
 # no-grad evaluation (default limit 8).
 @local_compile(
-    "inkling2_block_mix", batch_invariant=True, dynamic=True, recompile_limit=64
+    "inkling2_block_mix",
+    is_batch_invariant=True,
+    is_bitwise=False,
+    dynamic=True,
+    recompile_limit=64,
 )
 def _mix_blocks(
     query: torch.Tensor,
