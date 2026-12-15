@@ -80,6 +80,7 @@ class TestInvalidLoss(unittest.TestCase):
 
         loop.engine = trainer
         loop._local_num_flops_since_last_log = 0
+        loop._local_num_tokens_since_last_log = 0
         loop.config = trainer.config
         loop.gradient_accumulation_steps = 1
         loop.num_pp_microbatches = 1

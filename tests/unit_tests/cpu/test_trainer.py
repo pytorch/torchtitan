@@ -143,6 +143,7 @@ def _training_loop(trainer: TrainingEngine) -> SimpleNamespace:
         num_pp_microbatches=trainer.num_pp_microbatches,
         metrics_processor=trainer.metrics_processor,
         _local_num_flops_since_last_log=0,
+        _local_num_tokens_since_last_log=0,
     )
 
 
@@ -159,15 +160,7 @@ def test_microbatch_generator_preserves_labels() -> None:
     trainer = cast(
         Trainer,
         SimpleNamespace(
-            config=SimpleNamespace(
-                training=SimpleNamespace(
-                    num_tokens_per_microbatch_per_dp_rank=1,
-                )
-            ),
-            metrics_processor=SimpleNamespace(
-                ntokens_since_last_log=0,
-                data_loading_times=[],
-            ),
+            metrics_processor=SimpleNamespace(data_loading_times=[]),
         ),
     )
 
@@ -175,7 +168,6 @@ def test_microbatch_generator_preserves_labels() -> None:
 
     assert output is microbatch
     assert output.labels is labels
-    assert trainer.metrics_processor.ntokens_since_last_log == 1
 
 
 def test_pp_forward_backward_microbatch_group_returns_sentinel_without_last_stage(
@@ -1020,8 +1012,8 @@ def fake_dp_mesh():
 @pytest.mark.parametrize(
     ("loss_token_counts", "routing_token_counts"),
     (
-        (torch.tensor(1), torch.tensor([1])),
-        (torch.tensor([1, 1]), torch.tensor([1, 1])),
+        (torch.tensor(1), torch.tensor([5])),
+        (torch.tensor([1, 1]), torch.tensor([5, 4])),
     ),
 )
 @pytest.mark.usefixtures("no_registered_aux_losses")
@@ -1030,7 +1022,7 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(
 ):
     dp_mesh = request.getfixturevalue("fake_dp_mesh") if fake_dp else None
     graph_loss = torch.tensor(0.0)
-    loss_values = iter((1.0, 2.0, 3.0, 4.0, 5.0, 6.0))
+    loss_values = iter(range(1, 10))
 
     def forward_backward(
         *, microbatch_groups, global_loss_token_counts, global_routing_token_counts
@@ -1095,7 +1087,8 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(
         [_batch(loss_token_counts, routing_token_counts) for _ in range(3)]
     )
 
-    Trainer.train_step(_training_loop(trainer), data_iterator)
+    loop = _training_loop(trainer)
+    Trainer.train_step(loop, data_iterator)
 
     metrics_processor.log_async.assert_called_once()
     args, kwargs = metrics_processor.log_async.call_args
@@ -1106,6 +1099,8 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(
     }
     # A fake process group sums nothing, so the DP mean is the local value.
     assert float(kwargs["num_flops"]) == 600.0
+    # Throughput counts the non-padding tokens of the main objective.
+    assert float(kwargs["num_tokens"]) == 3 * routing_token_counts[0]
     assert kwargs["trace_scalars"] == {
         "global_valid_tokens": loss_token_counts.reshape(-1)[0] * 3
     }
@@ -1117,7 +1112,7 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(
     metrics_processor.log_async.reset_mock()
     metrics_processor.reset.reset_mock()
     Trainer.train_step(
-        _training_loop(trainer),
+        loop,
         data_iterator=iter(
             [_batch(loss_token_counts, routing_token_counts) for _ in range(3)]
         ),
@@ -1129,6 +1124,18 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(
     # A step in the middle of a window does not start a new one.
     metrics_processor.reset.assert_not_called()
     assert trainer.num_completed_steps == 2
+
+    metrics_processor.should_log.return_value = True
+    Trainer.train_step(
+        loop,
+        data_iterator=iter(
+            [_batch(loss_token_counts, routing_token_counts) for _ in range(3)]
+        ),
+    )
+    # The window covers all three steps.
+    kwargs = metrics_processor.log_async.call_args.kwargs
+    assert float(kwargs["num_flops"]) == 1800.0
+    assert float(kwargs["num_tokens"]) == 9 * routing_token_counts[0]
 
 
 class TestTrainStepLossMetricsUnderCP(DTensorTestBase):

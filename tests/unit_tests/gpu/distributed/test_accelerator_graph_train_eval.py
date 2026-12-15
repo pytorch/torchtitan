@@ -91,6 +91,7 @@ def _validate_loss(validator, model_parts, prepared, *, step):
         SimpleNamespace(
             labels=item[1],
             loss_token_counts=torch.ones(1, dtype=torch.int64),
+            routing_token_counts=torch.tensor([item[1].numel()]),
             to_input_dict=lambda device, item=item: {"prepared": item},
         )
         for item in prepared
