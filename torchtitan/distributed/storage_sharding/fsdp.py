@@ -11,7 +11,6 @@ from __future__ import annotations
 import logging
 from collections import defaultdict
 from dataclasses import dataclass
-from functools import partial
 from typing import Any, cast, TYPE_CHECKING
 
 import torch
@@ -20,10 +19,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule, fully_shard
 from torch.distributed.tensor import DTensor, Shard
 
-from torchtitan.distributed.storage_sharding.protocol import (
-    PartialBackwards,
-    StorageShardingConfig,
-)
+from torchtitan.distributed.storage_sharding.protocol import StorageShardingConfig
 
 if TYPE_CHECKING:
     from torch.distributed.fsdp import DataParallelMeshDims
@@ -222,11 +218,13 @@ class FullyShardConfig(StorageShardingConfig):
         norm_type: float = 2.0,
         error_if_nonfinite: bool = False,
         foreach: bool | None,
+        dp_mesh: DeviceMesh | None,
+        dp_mesh_dims: DataParallelMeshDims | None,
         edp_mesh: DeviceMesh | None,
         pp_mesh: DeviceMesh | None,
     ) -> torch.Tensor:
-        # FSDP2's grads are DTensors, which carry their meshes, edp_mesh included.
-        del edp_mesh
+        # FSDP2's grads are DTensors, which carry their meshes.
+        del dp_mesh, dp_mesh_dims, edp_mesh
         # torch.nn.utils.clip_grad_norm_ reduces the norm only over the meshes
         # of the DTensor grads, so this also reduces it across PP stages; see
         # https://github.com/pytorch/torchtitan/issues/596. And grads aren't
@@ -278,17 +276,14 @@ class FullyShardConfig(StorageShardingConfig):
             pp_mesh=pp_mesh,
         )
 
-    def partial_backwards(
-        self, model: nn.Module, *, module_fqn: str
-    ) -> PartialBackwards:
-        from torchtitan.distributed.fsdp_lifecycle import fsdp_partial_backwards
-
-        return partial(fsdp_partial_backwards, model.get_submodule(module_fqn))
-
-    def reshard_after_eval(self, model_parts: list[nn.Module]) -> None:
-        from torchtitan.distributed.fsdp import post_validate_fsdp_for_accelerator_graph
-
-        post_validate_fsdp_for_accelerator_graph(model_parts)
+    def declare_optimizer_state_layouts(
+        self,
+        optimizers: list[torch.optim.Optimizer],
+        *,
+        model_parts: list[nn.Module],
+    ) -> None:
+        # FSDP2's optimizer states are DTensors, which carry their layouts.
+        del optimizers, model_parts
 
     @staticmethod
     def _unit_holds_only_embedding_weights(

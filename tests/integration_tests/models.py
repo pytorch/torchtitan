@@ -38,6 +38,7 @@ from torchtitan_recipes.tests.models.deepseek_v3 import (
     deepseek_v3_debugmodel_mtp,
 )
 from torchtitan_recipes.tests.models.gpt_oss import gpt_oss_debugmodel_flex
+from torchtitan_recipes.tests.models.inkling2 import inkling2_small_debug
 from torchtitan_recipes.tests.models.llama3 import llama3_debugmodel
 from torchtitan_recipes.tests.models.multimodal import (
     set_rank_conditional_image_presence,
@@ -69,6 +70,7 @@ def _configure_fsdp_numerics(config: Trainer.Config) -> Trainer.Config:
 
 def llama3_debugmodel_fsdp2_tp2_cp2() -> Trainer.Config:
     config = llama3_debugmodel(attn_backend="flex", seq_len=512)
+    config.model.local_compile.regions = []
     config.parallelism.data_parallel_shard_degree = 2
     config.parallelism.tensor_parallel_degree = 2
     config.parallelism.context_parallel_degree = 2
@@ -99,6 +101,7 @@ def llama3_debugmodel_region_ac_fsdp2_tp2_cp2() -> Trainer.Config:
 
 def llama3_debugmodel_fsdp2_tp2_pp2() -> Trainer.Config:
     config = llama3_debugmodel(attn_backend="flex", seq_len=512)
+    config.model.local_compile.regions = []
     config.parallelism.data_parallel_shard_degree = 2
     config.parallelism.tensor_parallel_degree = 2
     config.parallelism.pipeline_parallel_degree = 2
@@ -154,13 +157,13 @@ def deepseek_v3_debugmodel_mtp_tp2_cp2() -> Trainer.Config:
 
 
 def deepseek_v3_debugmodel_fsdp8_ep8() -> Trainer.Config:
-    return _configure_fsdp_numerics(
-        deepseek_v3_debugmodel(
-            attn_backend="flex",
-            seq_len=512,
-            parallelism=ParallelismConfig(expert_parallel_degree=8),
-        )
+    config = deepseek_v3_debugmodel(
+        attn_backend="flex",
+        seq_len=512,
+        parallelism=ParallelismConfig(expert_parallel_degree=8),
     )
+    config.model.local_compile.regions = []
+    return _configure_fsdp_numerics(config)
 
 
 def deepseek_v3_debugmodel_fsdp2_tp2_cp2_ep8() -> Trainer.Config:
@@ -191,6 +194,7 @@ def deepseek_v3_debugmodel_fsdp2_cp2_pp2_ep4() -> Trainer.Config:
         seq_len=2048,
         parallelism=ParallelismConfig(expert_parallel_degree=4),
     )
+    config.model.local_compile.regions = []
     _set_spmd_typechecking(config, typechecking=False)
     config.parallelism.pipeline_parallel_degree = 2
     config.parallelism.num_pp_microbatches = 8
@@ -286,6 +290,7 @@ def qwen3_debugmodel_moe_param_groups_fsdp2_tp2_cp2_ep8() -> Trainer.Config:
         seq_len=512,
         parallelism=ParallelismConfig(expert_parallel_degree=8),
     )
+    config.model.local_compile.regions = []
     config.dataloader.max_num_documents = None
     config.parallelism.data_parallel_shard_degree = 2
     config.parallelism.tensor_parallel_degree = 2
@@ -388,6 +393,7 @@ def gpt_oss_debugmodel_flex_fsdp4_tp2_ep4() -> Trainer.Config:
     config = gpt_oss_debugmodel_flex(
         seq_len=512, parallelism=ParallelismConfig(expert_parallel_degree=4)
     )
+    config.model.local_compile.regions = []
     assert isinstance(config.dataloader, GrainDataLoader.Config)
     config.dataloader.max_num_documents = None
     config.parallelism.data_parallel_shard_degree = 4
@@ -419,6 +425,7 @@ def gpt_oss_debugmodel_flex_fsdp2_cp2_pp2_ep4_sac() -> Trainer.Config:
     config = gpt_oss_debugmodel_flex(
         seq_len=512, parallelism=ParallelismConfig(expert_parallel_degree=4)
     )
+    config.model.local_compile.regions = []
     _use_expert_bias_load_balancing(config)
     _set_spmd_typechecking(config, typechecking=False)
     config.parallelism.data_parallel_shard_degree = 2
@@ -497,6 +504,7 @@ def muse_glimmer_debugmodel_fsdp8() -> Trainer.Config:
     from torchtitan_recipes.tests.models.muse_glimmer import muse_glimmer_debugmodel
 
     config = muse_glimmer_debugmodel(attn_backend="flex", seq_len=512)
+    config.model.local_compile.regions = []
     config.dataloader.max_num_documents = None
     return _configure_fsdp_numerics(config)
 
@@ -618,6 +626,16 @@ def muse_spark_debugmodel_mm_fsdp2_tp2_cp2_ep4() -> Trainer.Config:
         ),
     )
     config.override.imports = []
+    _set_spmd_typechecking(config, typechecking=True)
+    return config
+
+
+def inkling2_small_debug_fsdp2_ep2() -> Trainer.Config:
+    config = inkling2_small_debug(
+        parallelism=ParallelismConfig(
+            data_parallel_shard_degree=2, expert_parallel_degree=2
+        )
+    )
     _set_spmd_typechecking(config, typechecking=True)
     return config
 
@@ -783,6 +801,13 @@ def build_model_tests_list() -> list[IntegrationTestDefinition]:
             ngpu=8,
             golden_numerics_path="tests/assets/losses/real_pg/{gpu_arch}/gpt_oss_pp.txt",
             loss_compare_seed_config=gpt_oss_debugmodel_flex_expert_bias_seed,
+            use_real_pg=True,
+        ),
+        IntegrationTestDefinition(
+            configs=[inkling2_small_debug_fsdp2_ep2],
+            test_descr="Inkling 2 Small FSDP+EP",
+            test_name="inkling2_small_fsdp+ep",
+            ngpu=2,
             use_real_pg=True,
         ),
         # Integration Test Cases for Kimi K2.7

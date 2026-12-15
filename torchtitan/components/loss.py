@@ -7,7 +7,6 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from functools import partial
 from typing import Any, Generic, Literal, TypeAlias, TypeVar
 
 import spmd_types as spmd
@@ -22,7 +21,6 @@ from torchtitan.config import Function
 from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.spmd_types import current_spmd_mesh, spmd_mesh_size
-from torchtitan.distributed.storage_sharding.protocol import PartialBackwards
 
 # PyTorch's default ignore index for cross-entropy loss
 IGNORE_INDEX = -100
@@ -52,7 +50,7 @@ class Loss(Function[LossResult], Generic[LossInputT], ABC):
         ...
 
 
-@local_compile("loss", batch_invariant=False)
+@local_compile("loss", is_batch_invariant=False, is_bitwise=False)
 def cross_entropy_loss(
     pred: torch.Tensor,
     labels: torch.Tensor,
@@ -91,7 +89,7 @@ def cross_entropy_loss(
     )
 
 
-@local_compile("loss", batch_invariant=False)
+@local_compile("loss", is_batch_invariant=False, is_bitwise=False)
 def cross_entropy_and_logsumexp(
     pred: torch.Tensor,
     labels: torch.Tensor,
@@ -413,7 +411,7 @@ class CrossEntropyLoss(Loss[torch.Tensor]):
         return loss, metrics
 
 
-@local_compile("loss", batch_invariant=False)
+@local_compile("loss", is_batch_invariant=False, is_bitwise=False)
 def mse_loss(pred: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
     """MSE loss with sum reduction for Transformer models training."""
     return torch.nn.functional.mse_loss(
@@ -507,7 +505,7 @@ class _VocabParallelEntropy(torch.autograd.Function):
         return torch.log(sumexp) - weighted_sum / sumexp
 
 
-@local_compile("loss", batch_invariant=False)
+@local_compile("loss", is_batch_invariant=False, is_bitwise=False)
 def compute_logprobs(
     logits: torch.Tensor,
     labels: torch.Tensor,
@@ -1003,6 +1001,12 @@ class ChunkedLossWrapper(Loss[LossInput]):
         finalization state. Frozen decoders finish through the head backward
         or the caller's manual finalization.
 
+    FlexShard composability:
+        With ``FlexShardConfig``, lm_head is a ``FlexShardModule``, and
+        ``flex_shard_partial_backwards`` keeps its buckets gathered across the
+        chunks the same way, with the methods it shares with ``FSDPModule``, so
+        training matches FSDP2 bit for bit.
+
     TP / SP composability:
         The root decoder norm emits hidden states that are replicated on the
         TP axis before chunking, so each chunk enters the lm_head as
@@ -1029,20 +1033,10 @@ class ChunkedLossWrapper(Loss[LossInput]):
         self.num_chunks = config.num_chunks
         self.loss_fn: Callable[..., LossResult] = config.loss_fn.build()
         self.lm_head: nn.Module | None = None
-        self.lm_head_partial_backwards: PartialBackwards | None = None
 
-    def set_lm_head(
-        self, lm_head: nn.Module, *, partial_backwards: PartialBackwards | None = None
-    ) -> None:
-        """Set the lm_head module. Must be called before the first __call__.
-
-        ``partial_backwards`` keeps ``lm_head`` unsharded across the chunks: the
-        storage sharding config's ``partial_backwards(model, module_fqn="lm_head")``,
-        which the training engine passes. The default, ``fsdp_partial_backwards``
-        on ``lm_head``, does it for FSDP2.
-        """
+    def set_lm_head(self, lm_head: nn.Module) -> None:
+        """Set the lm_head module. Must be called before the first __call__."""
         self.lm_head = lm_head
-        self.lm_head_partial_backwards = partial_backwards
 
     def __call__(
         self,
@@ -1068,6 +1062,9 @@ class ChunkedLossWrapper(Loss[LossInput]):
         whose backward accumulates only its own gradient.
         """
         from torchtitan.distributed.fsdp_lifecycle import fsdp_partial_backwards
+        from torchtitan.distributed.storage_sharding.flex_shard import (
+            flex_shard_partial_backwards,
+        )
 
         num_chunks = self.num_chunks
         lm_head = self.lm_head
@@ -1152,16 +1149,21 @@ class ChunkedLossWrapper(Loss[LossInput]):
                 )
             chunk_metrics_list: list[dict[str, torch.Tensor]] = []
 
-            partial_backwards = self.lm_head_partial_backwards or partial(
-                fsdp_partial_backwards, lm_head
-            )
-            with partial_backwards(
+            partial_backwards = flex_shard_partial_backwards(
+                lm_head,
                 run_backward=run_backward,
                 outer_backward_follows=decoder_requires_grad,
-            ) as fsdp:
+            )
+            if partial_backwards is None:
+                partial_backwards = fsdp_partial_backwards(
+                    lm_head,
+                    run_backward=run_backward,
+                    outer_backward_follows=decoder_requires_grad,
+                )
+            with partial_backwards as head:
                 for chunk_index in range(num_chunks):
                     if chunk_index == num_chunks - 1:
-                        fsdp.before_last_forward()
+                        head.before_last_forward()
 
                     h_chunks = tuple(
                         chunks[chunk_index] for chunks in hidden_state_chunks_per_output
@@ -1181,7 +1183,7 @@ class ChunkedLossWrapper(Loss[LossInput]):
                     # (https://github.com/pytorch/pytorch/pull/197381). With FSDP2, fullgraph also
                     # fails at lm_head's hooks, which can't be traced.
                     logits: LossInput = tuple(lm_head(h_chunk) for h_chunk in h_chunks)
-                    logits = fsdp.after_forward(logits)
+                    logits = head.after_forward(logits)
                     if not is_multi_output:
                         logits = logits[0]
                         label_chunks = label_chunks[0]

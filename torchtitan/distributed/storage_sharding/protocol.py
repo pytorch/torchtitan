@@ -21,10 +21,8 @@ from __future__ import annotations
 
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable
-from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import Any, get_args, Literal, NamedTuple, TYPE_CHECKING, TypeAlias
+from typing import get_args, Literal, TYPE_CHECKING, TypeAlias
 
 import torch
 import torch.distributed as dist
@@ -36,39 +34,18 @@ if TYPE_CHECKING:
     from torch.distributed.fsdp import DataParallelMeshDims
 
     from torchtitan.components.checkpointer import CheckpointManager
+    from torchtitan.components.loss import Loss
     from torchtitan.components.optim import Optim
     from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
     from torchtitan.config.parallelism import ParallelismConfig
     from torchtitan.models.base.model import BaseModel
     from torchtitan.models.common.decoder import Decoder
 
-__all__ = [
-    "PartialBackwardHooks",
-    "PartialBackwards",
-    "StorageShardingConfig",
-    "SymmMemScope",
-]
+__all__ = ["StorageShardingConfig", "SymmMemScope"]
 
 
 SymmMemScope: TypeAlias = Literal["all", "dense", None]
 _SYMM_MEM_SCOPES = get_args(SymmMemScope)
-
-
-class PartialBackwardHooks(NamedTuple):
-    """What a ``PartialBackwards`` context yields to the module's caller."""
-
-    before_last_forward: Callable[[], None]
-    """Call before the module's last forward."""
-
-    after_forward: Callable[[Any], Any]
-    """Call on each forward's output; returns the output to use."""
-
-
-# Called with ``run_backward`` and ``outer_backward_follows``, as
-# ``fsdp_partial_backwards`` (torchtitan/distributed/fsdp_lifecycle.py) is.
-PartialBackwards: TypeAlias = Callable[
-    ..., AbstractContextManager[PartialBackwardHooks]
-]
 
 
 @dataclass(kw_only=True, slots=True)
@@ -160,6 +137,7 @@ class StorageShardingConfig(ABC):
     def validate_trainer(
         self,
         *,
+        loss: Loss.Config,
         checkpointer: CheckpointManager.Config | None,
         optim: Optim.Config,
         trainer: type | None,
@@ -195,6 +173,8 @@ class StorageShardingConfig(ABC):
         norm_type: float = 2.0,
         error_if_nonfinite: bool = False,
         foreach: bool | None,
+        dp_mesh: DeviceMesh | None,
+        dp_mesh_dims: DataParallelMeshDims | None,
         edp_mesh: DeviceMesh | None,
         pp_mesh: DeviceMesh | None,
     ) -> torch.Tensor:
@@ -204,23 +184,22 @@ class StorageShardingConfig(ABC):
         and return that norm. With ``error_if_nonfinite``, raise if the norm is
         ``nan`` or infinite.
 
-        ``edp_mesh`` is the mesh ``apply_to_decoder`` sharded the routed experts
-        over (``resolve_sparse_fsdp_mesh``), ``None`` without expert parallelism,
-        for configs whose grads don't carry the meshes they're split over."""
+        ``dp_mesh``, ``dp_mesh_dims`` and ``edp_mesh`` are the meshes
+        ``apply_to_decoder`` sharded over (``resolve_fsdp_mesh`` and
+        ``resolve_sparse_fsdp_mesh``; ``edp_mesh`` is ``None`` without expert
+        parallelism), for configs whose grads don't carry the meshes they're split
+        over."""
 
     @abstractmethod
-    def partial_backwards(
-        self, model: nn.Module, *, module_fqn: str
-    ) -> PartialBackwards:
-        """The context that keeps ``model``'s submodule ``module_fqn``
-        unsharded while it runs on its own, in several forwards and backwards,
-        as ``ChunkedLossWrapper`` runs ``lm_head``. Call after sharding."""
-
-    @abstractmethod
-    def reshard_after_eval(self, model_parts: list[nn.Module]) -> None:
-        """Finish the forwards an eval step leaves open, e.g. ``lm_head``'s
-        under ``ChunkedLossWrapper``, and reshard the parameters. Eval has no
-        backward to do it."""
+    def declare_optimizer_state_layouts(
+        self,
+        optimizers: list[torch.optim.Optimizer],
+        *,
+        model_parts: list[nn.Module],
+    ) -> None:
+        """Make the state dicts of ``optimizers``, which optimize the parameters of
+        ``model_parts``, declare where each state sits in the full state, for DCP.
+        ``Optim`` calls this after building its optimizers."""
 
     @staticmethod
     def _decoder_prefetch_order(model: Decoder) -> list[torch.nn.Module]:

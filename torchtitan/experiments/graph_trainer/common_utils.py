@@ -177,6 +177,7 @@ _MODULE_FQN = "module_fqn"
 # Tuple of unique parameter FQNs naming one gradient value. Consumers must
 # treat it as a set: tied parameters can associate multiple FQNs with one node.
 PARAMETER_GRADIENT_FQNS_META = "parameter_gradient_fqns"
+OPTIMIZER_STEP_META = "optimizer_step"
 _EP_TOKEN_COUNT_EXCHANGE = "EP_token_count_exchange"
 _EP_TOKEN_COUNT_SYNC = "EP_token_count_sync"
 _EP_TOKEN_EXCHANGE = "EP_token_exchange"
@@ -566,12 +567,25 @@ def get_transformer_block_buckets(model) -> list[list[str] | str]:
 
 
 def get_simple_fsdp_mesh(parallelism_context: ParallelismContext) -> DeviceMesh:
-    """Return the flattened DP-shard/CP mesh used by SimpleFSDP."""
+    """Return the mesh SimpleFSDP shards dense parameters over: dp_shard, and cp
+    when CP is enabled.
+
+    Its axis is named as FSDP2 names it for core's ``resolve_fsdp_mesh``:
+    ``dp_shard``, or ``dp_shard_cp`` under CP (FSDP2 flattens the shard axes
+    under ``"_".join(names)``). Parameter layouts keyed by storage axis name,
+    such as DistMuon's compute layouts, then apply under either.
+    """
+    if not parallelism_context.cp_enabled:
+        dp_shard_mesh = parallelism_context.get_optional_mesh(
+            "dp_shard", include_singleton_axes=True
+        )
+        assert dp_shard_mesh is not None
+        return dp_shard_mesh
     fsdp_mesh = parallelism_context.get_optional_mesh(
         ["dp_shard", "cp"], include_singleton_axes=True
     )
     assert fsdp_mesh is not None
-    return fsdp_mesh._flatten("fsdp")
+    return fsdp_mesh._flatten("dp_shard_cp")
 
 
 def apply_simple_fsdp(
