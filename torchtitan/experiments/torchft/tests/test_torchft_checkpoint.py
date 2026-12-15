@@ -79,6 +79,19 @@ class _TrainState:
         self.step = sd["step"]
 
 
+class _Manager(mock.MagicMock):
+    """TorchFT's Manager with its checkpointed state. DCP saves an object's
+    state_dict() only if its class defines state_dict and load_state_dict."""
+
+    step = 0
+
+    def state_dict(self):
+        return {"step": self.step, "batches_committed": 2 * self.step}
+
+    def load_state_dict(self, state_dict):
+        self.step = state_dict["step"]
+
+
 class DummyFTManager:
     """Mimics TorchFTManager for testing without requiring torchft."""
 
@@ -87,7 +100,7 @@ class DummyFTManager:
         self.replica_id = replica_id
         self.use_async_quorum = True
         if enabled:
-            self.manager = mock.MagicMock()
+            self.manager = _Manager()
             self.manager.participating_rank.return_value = participating_rank
         else:
             self.manager = None
@@ -345,6 +358,7 @@ class TestFTCheckpointManager(unittest.TestCase):
         checkpoint = TorchFTCheckpointManager(
             TorchFTCheckpointManager.Config(
                 folder=os.path.join(self.test_folder, str(replica_id)),
+                interval=1,
                 keep_latest_k=0,
                 initial_load_model_only=False,
                 enable_ft_dataloader_checkpoints=False,
@@ -370,38 +384,24 @@ class TestFTCheckpointManager(unittest.TestCase):
             state_dict=state_dict,
             load_state_dict=load_state_dict,
             manager=ft_manager.manager,
+            checkpoint=checkpoint,
         )
 
-    def test_step_0_recovery_of_another_step_raises(self):
-        """TorchFT's step-0 sync of a train state of another step than the one
-        this rank loaded raises before loading anything; the same step loads,
-        and so does a heal at a later TorchFT step, such as a relaunched group's."""
-        for ft_step, recovered_step, raises in [
-            (0, 15, True),
-            (0, 16, False),
-            (30, 25, False),
-        ]:
-            with self.subTest(ft_step=ft_step, recovered=recovered_step):
-                train_state = _TrainState(step=16)
-                healthy = self._build_replica(replica_id=0)
-                joining = self._build_replica(replica_id=1, train_state=train_state)
-                joining.manager.current_step.return_value = ft_step
-                payload = copy.deepcopy(healthy.state_dict())
-                payload["train_state"] = {"step": recovered_step}
-                weight = joining.model.weight.detach().clone()
-                if raises:
-                    with self.assertRaisesRegex(
-                        RuntimeError, "started from different checkpoints"
-                    ):
-                        joining.load_state_dict(payload)
-                    self.assertEqual(train_state.step, 16)
-                    torch.testing.assert_close(joining.model.weight, weight)
-                else:
-                    joining.load_state_dict(payload)
-                    self.assertEqual(train_state.step, recovered_step)
-                    torch.testing.assert_close(
-                        joining.model.weight, healthy.model.weight
-                    )
+    def test_resume_restores_the_torchft_step(self):
+        """A persistent checkpoint holds TorchFT's Manager state, so a resumed
+        replica group reports the checkpoint's step to the lighthouse, which
+        runs its step-0 init_sync only when every group is at step 0. The
+        recovery state_dict() leaves it out: TorchFT sends its own."""
+        saved = self._build_replica(replica_id=0, train_state=_TrainState(step=16))
+        saved.manager.step = 16
+        self.assertTrue(saved.checkpoint.save(curr_step=16))
+        self.assertNotIn("torchft", saved.state_dict())
+
+        train_state = _TrainState(step=0)
+        resumed = self._build_replica(replica_id=0, train_state=train_state)
+        self.assertTrue(resumed.checkpoint.load())
+        self.assertEqual(resumed.manager.step, 16)
+        self.assertEqual(train_state.step, 16)
 
     def test_optimizer_cache_metadata_changes_only_after_explicit_refresh(self):
         replica = self._build_replica(replica_id=0)

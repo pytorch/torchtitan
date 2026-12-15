@@ -57,7 +57,7 @@ class TorchFTCheckpointManager(CheckpointManager):
 
     1. **Full persistent checkpoint** — saved by the replica with
        ``ft_manager.participating_rank() == 0``. Contains model, optimizer,
-       lr_scheduler, dataloader, and train_state.
+       lr_scheduler, dataloader, train_state, and TorchFT's Manager state.
 
     2. **Per-replica checkpoint** — contains only the dataloader and is
        saved/loaded by all replicas to/from their own folder, prefixed with
@@ -119,6 +119,11 @@ class TorchFTCheckpointManager(CheckpointManager):
 
         if self.ft_manager:
             assert ft_manager is not None
+            # TorchFT's step, so that a resumed replica group reports its
+            # checkpoint's step to the lighthouse, which then heals the groups
+            # behind instead of running its step-0 init_sync. The recovery
+            # state_dict() below leaves it out: TorchFT sends its own.
+            self.states["torchft"] = self.ft_manager
             model_state = self.states[MODEL]
             assert isinstance(model_state, ModelWrapper)
             assert isinstance(optimizers, TorchFTOptimizersContainer)
@@ -154,31 +159,7 @@ class TorchFTCheckpointManager(CheckpointManager):
                 return ret
 
             def load_state_dict(state_dict):
-                # TorchFT's recovery; the startup checkpoint load uses load().
                 assert state_dict is not None
-                assert ft_manager is not None
-                # TODO(meta-pytorch/torchft#421): the step-0 init_sync picks a
-                # source per rank, so groups started from checkpoints of
-                # different steps would leave the ranks of a group at different
-                # steps and hang. Per-step quorum only: with LocalSGD/DiLoCo the
-                # step also advances on inner steps.
-                # TODO: this relies on TorchFT setting current_step() to the
-                # quorum's max step before it calls this function, an order
-                # TorchFT does not document.
-                loaded_step = self.states[TRAIN_STATE].state_dict()["step"]
-                recovered_step = state_dict[TRAIN_STATE]["step"]
-                if (
-                    ft_manager.use_async_quorum
-                    and ft_manager.manager.current_step() == 0
-                    and recovered_step != loaded_step
-                ):
-                    raise RuntimeError(
-                        "TorchFT's step-0 sync recovered the train state of step "
-                        f"{recovered_step} into this rank, which loaded step "
-                        f"{loaded_step}: the replica groups started from "
-                        "different checkpoints. Start every replica group from "
-                        "the same checkpoint."
-                    )
                 for k, v in state_dict.items():
                     self.states[k].load_state_dict(v)
 
