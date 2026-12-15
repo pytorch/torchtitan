@@ -61,7 +61,7 @@
 //! let mesh = BlockParallelSpec::new(2, 1, 4, 4, 1, 1);
 //! assert_eq!(mesh.total_group_size(), 8);
 //! assert!(mesh.is_valid());
-//! let state = StateResidency::fsdp2(vec![0, 1, 2, 3], true);
+//! let state = StateResidency::fsdp2(0, vec![0, 1, 2, 3], true);
 //! assert!(state.is_sharded_collective());
 //! assert_eq!(DataLayout::ShardSeq, DataLayout::ShardSeq);
 //! ```
@@ -208,10 +208,10 @@ impl StateResidency {
     }
 
     /// Construct a standard FSDP2 (ZeRO-3) or ZeRO-2 sharded residency across `devices`.
-    pub fn fsdp2(devices: Vec<DeviceId>, reshard_after_forward: bool) -> Self {
+    pub fn fsdp2(state_id: StateId, devices: Vec<DeviceId>, reshard_after_forward: bool) -> Self {
         let size = devices.len().max(1) as u32;
         Self {
-            state_id: 0,
+            state_id,
             devices,
             shard_axes: vec!["dp_shard".to_string()],
             shard_group_size: size,

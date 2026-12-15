@@ -1,0 +1,133 @@
+// Copyright (c) Meta Platforms, Inc. and affiliates.
+// All rights reserved.
+//
+// This source code is licensed under the BSD-style license found in the
+// LICENSE file in the root directory of this source tree.
+
+//! Thin PyO3 FFI boundary exposing Rust verification, evaluation, and Batch-Lazy probing to Python.
+//!
+//! # Purpose and Design Rationale
+//! Keeps cross-language data exchange stateless and zero-lock: Python passes canonical JSON
+//! strings for `TaskGraph`, `ClusterTopology`, `OracleTable`, and `PlanState`, and Rust
+//! releases the GIL (`py.allow_threads`) during multi-threaded verification and CRN
+//! Monte Carlo evaluation, returning structured JSON payloads.
+//!
+//! # Public API Overview
+//! - `validate_ir(graph_json, topology_json)`: validate graph and topology invariants.
+//! - `evaluate_plan_tier1(graph_json, topology_json, oracle_json, plan_json, frag_margin)`:
+//!   run Tier-1 flow simulation, formal verification, 2D strip packing, and return metrics,
+//!   timeline, unified memory offsets, and missing `ProbeKey`s.
+//! - `evaluate_plan_tier2_crn(...)`: run parallel CRN Monte Carlo (`E + lambda * CVaR_95`).
+//!
+//! # Example
+//! ```python
+//! from torchtitan.distributed.execution_plan.ir import load_rust_core
+//! core = load_rust_core()
+//! core.validate_ir(graph.to_json(), topology.to_json())
+//! ```
+
+use crate::eval::{evaluate_tier1, evaluate_tier2_crn};
+use crate::ir::plan::PlanState;
+use crate::ir::probe::OracleTable;
+use crate::ir::topology::ClusterTopology;
+use crate::ir::TaskGraph;
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use serde::Serialize;
+
+#[derive(Serialize)]
+struct Tier1Response {
+    metrics: crate::ir::plan::EvalMetrics,
+    timeline: Vec<crate::ir::plan::ScheduledOp>,
+    memory_offsets: Vec<crate::ir::plan::MemoryOffset>,
+    unified_pool_bytes_per_device: Vec<u64>,
+    missing_probes: Vec<crate::ir::probe::ProbeKey>,
+    verification_error: Option<String>,
+}
+
+fn to_py_err<E: std::fmt::Display>(err: E) -> PyErr {
+    PyValueError::new_err(err.to_string())
+}
+
+#[pyfunction]
+fn validate_ir(graph_json: &str, topology_json: &str) -> PyResult<bool> {
+    let g = TaskGraph::from_json(graph_json).map_err(to_py_err)?;
+    let t = ClusterTopology::from_json(topology_json).map_err(to_py_err)?;
+    let _ = (g, t);
+    Ok(true)
+}
+
+#[pyfunction]
+fn evaluate_plan_tier1(
+    py: Python<'_>,
+    graph_json: &str,
+    topology_json: &str,
+    oracle_json: &str,
+    plan_json: &str,
+    fragmentation_margin: f64,
+) -> PyResult<String> {
+    let g = TaskGraph::from_json(graph_json).map_err(to_py_err)?;
+    let t = ClusterTopology::from_json(topology_json).map_err(to_py_err)?;
+    let o = OracleTable::from_json(oracle_json).map_err(to_py_err)?;
+    let p: PlanState = serde_json::from_str(plan_json).map_err(to_py_err)?;
+
+    let out = py.allow_threads(|| evaluate_tier1(&g, &t, &o, &p, fragmentation_margin));
+    let resp = Tier1Response {
+        metrics: out.metrics,
+        timeline: out.timeline,
+        memory_offsets: out.memory_offsets,
+        unified_pool_bytes_per_device: out.unified_pool_bytes_per_device,
+        missing_probes: out.missing_probes.into_iter().collect(),
+        verification_error: out.verification_error.map(|e| e.to_string()),
+    };
+    serde_json::to_string(&resp).map_err(to_py_err)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn evaluate_plan_tier2_crn(
+    py: Python<'_>,
+    graph_json: &str,
+    topology_json: &str,
+    oracle_json: &str,
+    plan_json: &str,
+    num_trials: usize,
+    cvar_weight: f64,
+    random_seed: u64,
+    fragmentation_margin: f64,
+) -> PyResult<String> {
+    let g = TaskGraph::from_json(graph_json).map_err(to_py_err)?;
+    let t = ClusterTopology::from_json(topology_json).map_err(to_py_err)?;
+    let o = OracleTable::from_json(oracle_json).map_err(to_py_err)?;
+    let p: PlanState = serde_json::from_str(plan_json).map_err(to_py_err)?;
+
+    let out = py.allow_threads(|| {
+        evaluate_tier2_crn(
+            &g,
+            &t,
+            &o,
+            &p,
+            num_trials,
+            cvar_weight,
+            random_seed,
+            fragmentation_margin,
+        )
+    });
+    let resp = Tier1Response {
+        metrics: out.metrics,
+        timeline: out.timeline,
+        memory_offsets: out.memory_offsets,
+        unified_pool_bytes_per_device: out.unified_pool_bytes_per_device,
+        missing_probes: out.missing_probes.into_iter().collect(),
+        verification_error: out.verification_error.map(|e| e.to_string()),
+    };
+    serde_json::to_string(&resp).map_err(to_py_err)
+}
+
+#[pymodule]
+fn _execution_plan_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(validate_ir, m)?)?;
+    m.add_function(wrap_pyfunction!(evaluate_plan_tier1, m)?)?;
+    m.add_function(wrap_pyfunction!(evaluate_plan_tier2_crn, m)?)?;
+    Ok(())
+}

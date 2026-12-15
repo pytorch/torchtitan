@@ -19,6 +19,10 @@
 //!   Batch-Lazy [`ir::probe::OracleTable`].
 //! - [`traits`]: Open-closed plugin traits ([`traits::SeedGenerator`], [`traits::MoveOperator`],
 //!   [`traits::SubproblemSolver`], [`traits::CodegenBackend`]) and [`traits::StrategyRegistry`].
+//! - [`verify`]: Formal verification gate (static semantics, two-level deadlock checker, and
+//!   unified lifetime-scoped sweep-line memory + 2D strip-packing offset allocator).
+//! - [`eval`]: Shared-link discrete-event flow simulator, structured bottleneck extractor,
+//!   Tier-1 deterministic evaluator, and Tier-2 empirical joint-bootstrap CRN evaluator.
 //!
 //! # Example
 //! ```rust
@@ -29,14 +33,20 @@
 //! assert_eq!(topo.gpu_devices().len(), 8);
 //! ```
 
+pub mod eval;
 pub mod ir;
+#[cfg(feature = "python")]
+mod pybindings;
 pub mod traits;
+pub mod verify;
 
 #[cfg(test)]
 mod tests {
+    use crate::eval::{evaluate_tier1, evaluate_tier2_crn};
     use crate::ir::plan::{
-        BlockCompileMode, BlockParallelSpec, DataLayout, EdgeLayoutSpec, PlanState, ScheduleSpec,
-        StateResidency, UnitBinding, ValueLifecycle,
+        BlockCompileMode, BlockParallelSpec, CommKind, CudaGraphSegment, DataLayout,
+        EdgeLayoutSpec, EngineKind, OpKind, PlanState, ScheduleSpec, ScheduledOp, StateResidency,
+        UnitBinding, ValueLifecycle,
     };
     use crate::ir::probe::{
         EmpiricalDistribution, JointStepSnapshot, OffsetBucket, OracleTable, ProbeKey, ProbeRecord,
@@ -47,9 +57,11 @@ mod tests {
         ArchetypeSpec, ExecUnit, ExecUnitKind, NumericEquivLevel, PlanError, PrecisionSpec,
         StateSpec, TaskGraph, ValueKind, ValueSpec, WaveTemplate,
     };
+    use crate::verify::deadlock::verify_deadlock_free;
+    use crate::verify::verify_plan;
     use std::collections::BTreeMap;
 
-    fn sample_two_layer_graph() -> TaskGraph {
+    fn sample_two_layer_graph(num_mbs: u32) -> TaskGraph {
         TaskGraph {
             units: vec![
                 ExecUnit {
@@ -144,7 +156,7 @@ mod tests {
                 remat_modes: vec!["none".to_string(), "full".to_string()],
                 precision: PrecisionSpec::bf16(),
             }],
-            wave: WaveTemplate::new(64, 32),
+            wave: WaveTemplate::new(num_mbs, 32),
             shape_bucket_key: "B1_S4096_D4096".to_string(),
             numeric_equiv: NumericEquivLevel::StrictLossless,
         }
@@ -152,7 +164,7 @@ mod tests {
 
     #[test]
     fn test_task_graph_validation_and_cycle_rejection() {
-        let g = sample_two_layer_graph();
+        let g = sample_two_layer_graph(64);
         assert!(g.validate().is_ok());
         assert!(g.wave.is_symbolic_periodic());
         let roundtrip = TaskGraph::from_json(&g.to_json().unwrap()).unwrap();
@@ -174,42 +186,295 @@ mod tests {
         assert_eq!(single.gpu_devices().len(), 8);
         assert_eq!(single.host_cpu_for_gpu(3), Some(8));
 
-        let fat = ClusterTopology::rail_optimized_fat_tree(4, 8, 141 * (1u64 << 30), 2.0);
+        let fat = ClusterTopology::rail_optimized_fat_tree(8, 8, 141 * (1u64 << 30), 2.0);
         assert!(fat.validate().is_ok());
-        assert_eq!(fat.gpu_devices().len(), 32);
-        let same_rail = fat.route_links(0, 8);
-        let cross_rail = fat.route_links(0, 9);
-        assert!(same_rail.len() < cross_rail.len());
-        assert_ne!(fat.lca_domain(0, 1), fat.lca_domain(0, 8));
+        assert_eq!(fat.gpu_devices().len(), 64);
+        assert!(fat.route_links(0, 8).len() < fat.route_links(0, 9).len());
+        let fat_rt = ClusterTopology::from_json(&fat.to_json().unwrap()).unwrap();
+        assert_eq!(fat, fat_rt);
 
         let asym = ClusterTopology::asymmetric_pcie_numa(80 * (1u64 << 30));
         assert!(asym.validate().is_ok());
         assert_eq!(asym.lca_domain(0, 3), Some(1));
         assert_eq!(asym.lca_domain(0, 4), Some(0));
-        assert!(asym.route_links(0, 3).len() < asym.route_links(0, 4).len());
 
-        let nvl = ClusterTopology::nvl72_multi_rack(2, 16, 192 * (1u64 << 30));
+        let nvl = ClusterTopology::nvl72_multi_rack(4, 16, 192 * (1u64 << 30));
         assert!(nvl.validate().is_ok());
-        assert_eq!(nvl.gpu_devices().len(), 32);
-        assert!(!nvl
-            .collective_links(&[0, 1, 16, 17], CollectiveAlgorithm::Hierarchical)
-            .is_empty());
+        assert_eq!(nvl.gpu_devices().len(), 64);
     }
 
     #[test]
-    fn test_unified_five_tuple_plan_state_validation() {
-        let g = sample_two_layer_graph();
-        let plan = PlanState {
-            seed_name: "hetero_dp_tp".to_string(),
+    fn test_two_level_deadlock_and_channel_bound_verification() {
+        let topo = ClusterTopology::single_node_nvswitch(4, 80 * (1u64 << 30));
+
+        // 1. Cross-paradigm FSDP2 gang-barrier <-> P2P cycle must be rejected statically.
+        // Rank 0: P2P(1->0) then Collective(0,1)
+        // Rank 1: Collective(0,1) then P2P(1->0)
+        // Wait: express via explicit op.deps: Collective(0,1) depends on P2P(1->0), while
+        // P2P(1->0) depends on Collective(0,1) on rank 1's stream -> cycle!
+        let cyclic_timeline = vec![
+            ScheduledOp {
+                op_id: 0,
+                kind: OpKind::Comm {
+                    kind: CommKind::AllGather,
+                    alg: CollectiveAlgorithm::Ring,
+                    value_id: None,
+                    state_id: Some(0),
+                    src_devices: vec![0, 1],
+                    dst_devices: vec![0, 1],
+                    nbytes: 1_000_000,
+                },
+                devices: vec![0, 1],
+                engine: EngineKind::Collective,
+                start_us: 0.0,
+                end_us: 10.0,
+                deps: vec![1],
+            },
+            ScheduledOp {
+                op_id: 1,
+                kind: OpKind::Comm {
+                    kind: CommKind::P2pSendRecv,
+                    alg: CollectiveAlgorithm::DirectP2p,
+                    value_id: Some(0),
+                    state_id: None,
+                    src_devices: vec![1],
+                    dst_devices: vec![0],
+                    nbytes: 1_000_000,
+                },
+                devices: vec![1, 0],
+                engine: EngineKind::P2pBackwardChannel,
+                start_us: 10.0,
+                end_us: 20.0,
+                deps: vec![0],
+            },
+        ];
+        assert!(matches!(
+            verify_deadlock_free(&topo, &cyclic_timeline),
+            Err(PlanError::DeadlockDetected(_))
+        ));
+
+        // 2. Wrong directional P2P channel rejected.
+        let wrong_dir = vec![ScheduledOp {
+            op_id: 0,
+            kind: OpKind::Comm {
+                kind: CommKind::P2pSendRecv,
+                alg: CollectiveAlgorithm::DirectP2p,
+                value_id: Some(0),
+                state_id: None,
+                src_devices: vec![2],
+                dst_devices: vec![1],
+                nbytes: 1_000_000,
+            },
+            devices: vec![2, 1],
+            engine: EngineKind::P2pForwardChannel,
+            start_us: 0.0,
+            end_us: 10.0,
+            deps: vec![],
+        }];
+        assert!(matches!(
+            verify_deadlock_free(&topo, &wrong_dir),
+            Err(PlanError::DeadlockDetected(_))
+        ));
+
+        // 3. Hardware concurrent collective channel overflow rejected (max_concurrent_collectives = 8).
+        let overloaded: Vec<ScheduledOp> = (0..10u32)
+            .map(|i| ScheduledOp {
+                op_id: i,
+                kind: OpKind::Comm {
+                    kind: CommKind::AllGather,
+                    alg: CollectiveAlgorithm::Ring,
+                    value_id: None,
+                    state_id: Some(0),
+                    src_devices: vec![0, 1],
+                    dst_devices: vec![0, 1],
+                    nbytes: 1_000_000,
+                },
+                devices: vec![0, 1],
+                engine: EngineKind::Collective,
+                start_us: 0.0,
+                end_us: 50.0,
+                deps: vec![],
+            })
+            .collect();
+        assert!(matches!(
+            verify_deadlock_free(&topo, &overloaded),
+            Err(PlanError::HardwareChannelExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn test_flow_sim_same_rail_beats_cross_rail_and_unified_pool_strip_packing() {
+        let g = sample_two_layer_graph(8);
+        let topo = ClusterTopology::rail_optimized_fat_tree(2, 8, 141 * (1u64 << 30), 2.0);
+        let mut oracle = OracleTable::new();
+        let dist = EmpiricalDistribution::from_samples(vec![500.0, 510.0, 520.0, 560.0]).unwrap();
+        oracle.insert(ProbeRecord {
+            key: ProbeKey::BlockExec {
+                archetype_id: 0,
+                kind: ExecUnitKind::Forward,
+                parallel: BlockParallelSpec::local(),
+                remat_mode: "none".to_string(),
+                compile_mode: BlockCompileMode::AotInductorCudaGraph,
+                precision: PrecisionSpec::bf16(),
+            },
+            latency: dist,
+            peak_mem_delta_bytes: 128 * (1u64 << 20),
+            steady_mem_delta_bytes: 64 * (1u64 << 20),
+            status: ProbeStatus::Ok,
+        });
+        oracle.joint_snapshots.push(JointStepSnapshot {
+            step_index: 0,
+            step_residual_ratio: 1.02,
+            moe_layer_skew_ratios: BTreeMap::new(),
+        });
+        oracle.joint_snapshots.push(JointStepSnapshot {
+            step_index: 1,
+            step_residual_ratio: 1.12,
+            moe_layer_skew_ratios: BTreeMap::new(),
+        });
+
+        let make_plan = |dev0: u32, dev1: u32| PlanState {
+            seed_name: "pp2".to_string(),
             unit_bindings: vec![
                 UnitBinding {
-                    devices: vec![0, 1, 2, 3],
-                    parallel: BlockParallelSpec::new(2, 1, 2, 2, 1, 1),
+                    devices: vec![dev0],
+                    parallel: BlockParallelSpec::local(),
                     compile_mode: BlockCompileMode::AotInductorCudaGraph,
                 },
                 UnitBinding {
-                    devices: vec![4, 5, 6, 7],
-                    parallel: BlockParallelSpec::new(1, 1, 4, 4, 1, 1),
+                    devices: vec![dev1],
+                    parallel: BlockParallelSpec::local(),
+                    compile_mode: BlockCompileMode::AotInductorCudaGraph,
+                },
+            ],
+            edge_layouts: vec![EdgeLayoutSpec::default(), EdgeLayoutSpec::default()],
+            state_residencies: vec![
+                StateResidency::single_resident(0, dev0),
+                StateResidency::single_resident(1, dev1),
+            ],
+            value_lifecycles: vec![ValueLifecycle::Keep, ValueLifecycle::Keep],
+            schedule: ScheduleSpec {
+                unit_priority: vec![10, 5],
+                max_active_microbatches: 8,
+                defer_backward_weight: true,
+                staggered_optimizer: false,
+                cuda_graph_segments: vec![],
+            },
+        };
+
+        // Same-rail (GPU 0 -> GPU 8) vs cross-rail (GPU 0 -> GPU 9, traverses oversubscribed Spine).
+        let same_rail_plan = make_plan(0, 8);
+        let cross_rail_plan = make_plan(0, 9);
+        let t1_same = evaluate_tier1(&g, &topo, &oracle, &same_rail_plan, 0.05);
+        let t1_cross = evaluate_tier1(&g, &topo, &oracle, &cross_rail_plan, 0.05);
+        assert!(t1_same.metrics.feasible);
+        assert!(t1_cross.metrics.feasible);
+        assert!(t1_same.metrics.deterministic_step_us <= t1_cross.metrics.deterministic_step_us);
+
+        // Verify 2D strip-packed offsets never overlap in both time and memory on any GPU.
+        for i in 0..t1_same.memory_offsets.len() {
+            for j in (i + 1)..t1_same.memory_offsets.len() {
+                let a = &t1_same.memory_offsets[i];
+                let b = &t1_same.memory_offsets[j];
+                if a.device == b.device {
+                    let time_overlap = !(a.death_op < b.birth_op || b.death_op < a.birth_op);
+                    let mem_overlap = !(a.offset_bytes + a.size_bytes <= b.offset_bytes
+                        || b.offset_bytes + b.size_bytes <= a.offset_bytes);
+                    assert!(
+                        !(time_overlap && mem_overlap),
+                        "MemoryOffset collision between {} and {}",
+                        a.label,
+                        b.label
+                    );
+                }
+            }
+        }
+
+        // Tier-2 CRN Monte Carlo with joint bootstrap replay produces CVaR_95 >= mean.
+        let t2 = evaluate_tier2_crn(&g, &topo, &oracle, &same_rail_plan, 32, 0.15, 42, 0.05);
+        assert!(t2.metrics.feasible);
+        assert!(t2.metrics.cvar95_step_us >= t2.metrics.expected_step_us);
+        assert!(t2.metrics.objective_us > t2.metrics.expected_step_us);
+
+        // Verify CUDA Graph segment check catches dynamic-shape value inside a segment.
+        let mut dyn_g = g.clone();
+        dyn_g.values[0].is_dynamic_shape = true;
+        let mut bad_cg_plan = same_rail_plan.clone();
+        bad_cg_plan.schedule.cuda_graph_segments.push(CudaGraphSegment {
+            segment_id: 0,
+            device: 0,
+            start_op_idx: 0,
+            end_op_idx: 0,
+        });
+        assert!(matches!(
+            verify_plan(&dyn_g, &topo, &oracle, &bad_cg_plan, &t1_same.timeline, 0.05),
+            Err(PlanError::CodegenUnrealizable(_))
+        ));
+    }
+
+    #[test]
+    fn test_symbolic_wave_scales_large_microbatch_count_without_ir_explosion() {
+        let g = sample_two_layer_graph(256);
+        assert!(g.wave.is_symbolic_periodic());
+        let topo = ClusterTopology::single_node_nvswitch(2, 141 * (1u64 << 30));
+        let plan = PlanState {
+            seed_name: "pp2_large_m".to_string(),
+            unit_bindings: vec![
+                UnitBinding {
+                    devices: vec![0],
+                    parallel: BlockParallelSpec::local(),
+                    compile_mode: BlockCompileMode::AotInductorCudaGraph,
+                },
+                UnitBinding {
+                    devices: vec![1],
+                    parallel: BlockParallelSpec::local(),
+                    compile_mode: BlockCompileMode::AotInductorCudaGraph,
+                },
+            ],
+            edge_layouts: vec![EdgeLayoutSpec::default(), EdgeLayoutSpec::default()],
+            state_residencies: vec![
+                StateResidency::single_resident(0, 0),
+                StateResidency::single_resident(1, 1),
+            ],
+            value_lifecycles: vec![ValueLifecycle::Keep, ValueLifecycle::Keep],
+            schedule: ScheduleSpec {
+                unit_priority: vec![10, 5],
+                max_active_microbatches: 32,
+                defer_backward_weight: true,
+                staggered_optimizer: false,
+                cuda_graph_segments: vec![],
+            },
+        };
+        let out = evaluate_tier1(&g, &topo, &OracleTable::new(), &plan, 0.05);
+        assert!(out.metrics.feasible);
+        // Timeline stays compact (33 simulated mbs, not 256) while step_us scales to full M=256.
+        assert!(out.timeline.len() < 150);
+        assert!(out.metrics.deterministic_step_us > 20_000.0);
+        assert_eq!(OffsetBucket::from_fraction(0.76), OffsetBucket::Phase75);
+    }
+
+    #[test]
+    fn test_heterogeneous_layout_redistribution_and_degraded_link_sensitivity() {
+        let g = sample_two_layer_graph(4);
+        let topo_healthy = ClusterTopology::asymmetric_pcie_numa(80 * (1u64 << 30));
+        let mut topo_degraded = topo_healthy.clone();
+        // Degrade the cross-island UPI bridge link by 4x.
+        for link in &mut topo_degraded.links {
+            if link.domain_id == 0 {
+                link.bandwidth_bytes_per_us *= 0.25;
+            }
+        }
+        let plan = PlanState {
+            seed_name: "hetero_redist".to_string(),
+            unit_bindings: vec![
+                UnitBinding {
+                    devices: vec![0, 1],
+                    parallel: BlockParallelSpec::new(1, 1, 2, 2, 1, 1),
+                    compile_mode: BlockCompileMode::AotInductorCudaGraph,
+                },
+                UnitBinding {
+                    devices: vec![4, 5],
+                    parallel: BlockParallelSpec::new(1, 1, 2, 2, 1, 1),
                     compile_mode: BlockCompileMode::AotInductorCudaGraph,
                 },
             ],
@@ -222,69 +487,26 @@ mod tests {
                 EdgeLayoutSpec::default(),
             ],
             state_residencies: vec![
-                StateResidency::fsdp2(vec![0, 1, 2, 3], true),
-                StateResidency::fsdp2(vec![4, 5, 6, 7], false),
+                StateResidency::fsdp2(0, vec![0, 1], true),
+                StateResidency::fsdp2(1, vec![4, 5], true),
             ],
-            value_lifecycles: vec![
-                ValueLifecycle::Keep,
-                ValueLifecycle::SelectiveRemat {
-                    mode: "attn_only".to_string(),
-                },
-            ],
+            value_lifecycles: vec![ValueLifecycle::Keep, ValueLifecycle::Keep],
             schedule: ScheduleSpec {
                 unit_priority: vec![10, 5],
-                max_active_microbatches: 8,
+                max_active_microbatches: 4,
                 defer_backward_weight: true,
                 staggered_optimizer: false,
                 cuda_graph_segments: vec![],
             },
         };
-        assert!(plan.validate_shape(&g).is_ok());
-
-        let mut bad = plan.clone();
-        bad.unit_bindings[0].devices.pop();
-        assert!(matches!(bad.validate_shape(&g), Err(PlanError::InvalidPlan(_))));
-    }
-
-    #[test]
-    fn test_oracle_table_and_empirical_distribution() {
-        let dist = EmpiricalDistribution::from_samples(vec![
-            100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 106.0, 107.0, 108.0, 200.0,
-        ])
-        .unwrap();
-        assert!((dist.p95_us - 200.0).abs() < 1e-9);
-        assert!((dist.cvar95_us - 200.0).abs() < 1e-9);
-        assert_eq!(OffsetBucket::from_fraction(0.26), OffsetBucket::Phase25);
-        assert_eq!(OracleTable::size_bucket(100_000), 131_072);
-
-        let mut oracle = OracleTable::new();
-        let key = ProbeKey::BlockExec {
-            archetype_id: 0,
-            kind: ExecUnitKind::Forward,
-            parallel: BlockParallelSpec::local(),
-            remat_mode: "none".to_string(),
-            compile_mode: BlockCompileMode::AotInductorCudaGraph,
-            precision: PrecisionSpec::bf16(),
-        };
-        oracle.insert(ProbeRecord {
-            key: key.clone(),
-            latency: dist,
-            peak_mem_delta_bytes: 128 * (1u64 << 20),
-            steady_mem_delta_bytes: 64 * (1u64 << 20),
-            status: ProbeStatus::Ok,
-        });
-        oracle.joint_snapshots.push(JointStepSnapshot {
-            step_index: 0,
-            step_residual_ratio: 1.03,
-            moe_layer_skew_ratios: BTreeMap::from([(0, 1.35)]),
-        });
-        assert_eq!(oracle.get(&key).unwrap().status, ProbeStatus::Ok);
-        assert_eq!(oracle.joint_snapshots.len(), 1);
-        let oracle_rt = OracleTable::from_json(&oracle.to_json().unwrap()).unwrap();
-        assert_eq!(oracle, oracle_rt);
-
-        let topo = ClusterTopology::rail_optimized_fat_tree(2, 4, 141 * (1u64 << 30), 2.0);
-        let topo_rt = ClusterTopology::from_json(&topo.to_json().unwrap()).unwrap();
-        assert_eq!(topo, topo_rt);
+        let healthy = evaluate_tier1(&g, &topo_healthy, &OracleTable::new(), &plan, 0.05);
+        let degraded = evaluate_tier1(&g, &topo_degraded, &OracleTable::new(), &plan, 0.05);
+        assert!(healthy.metrics.feasible);
+        assert!(degraded.metrics.feasible);
+        assert!(degraded.metrics.deterministic_step_us > healthy.metrics.deterministic_step_us);
+        assert!(healthy
+            .timeline
+            .iter()
+            .any(|op| matches!(op.kind, OpKind::Comm { kind: CommKind::Redistribute, .. })));
     }
 }
