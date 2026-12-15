@@ -12,7 +12,7 @@ Before using TorchFT with TorchTitan, you need to install TorchFT by following t
 
 Alternatively, you can install TorchFT with `pip install torchft-nightly`.
 
-Training with a per-step quorum (without `fault_tolerance.semi_sync_method`) needs a TorchFT that recovers a replica group whose ranks are at different steps, which [meta-pytorch/torchft#416](https://github.com/meta-pytorch/torchft/pull/416) added: `torchft-nightly` 2026.12.10 or later, or a source build that includes it (TorchFT release 0.3.1 and earlier don't). TorchTitan's step and learning rate follow TorchFT's committed step, and without that change a recovery that works on some ranks of a replica group only can leave its ranks at different steps.
+Training with a per-step quorum (without `fault_tolerance.semi_sync_method`) needs a TorchFT that recovers a replica group whose ranks are at different steps, which [meta-pytorch/torchft#416](https://github.com/meta-pytorch/torchft/pull/416) added: `torchft-nightly` 2026.12.10 or later, or a source build that includes it (TorchFT release 0.3.1 and earlier don't). With a per-step quorum, TorchTitan advances its step and learning rate only when TorchFT commits a step, and a replica group that heals takes them from the train state it recovers, so without that change a recovery that works on some ranks of a replica group only can leave its ranks at different steps.
 
 ## Configuring TorchTitan for Using TorchFT
 
@@ -53,7 +53,7 @@ NGPU=4 CUDA_VISIBLE_DEVICES=4,5,6,7 MODULE=torchtitan_recipes.torchft.llama3 CON
 * `fault_tolerance.group_size=2` tells TorchTitan that there are two replica groups.
 * `fault_tolerance.replica_id` identifies each instance.
 * Note that the alive replica group with the smallest replica ID will perform checkpointing saving.
-* `fault_tolerance.max_retries` (default 10) bounds the failed commit votes in a row with a per-step quorum (not with `semi_sync_method`): a replica group raises on the `max_retries + 1`th instead of retrying the step forever, for example when it retries the final step alone after the other groups finished.
+* `fault_tolerance.max_retries` (default 10) bounds the failed commit votes in a row with a per-step quorum (not with `semi_sync_method`): once a replica group has failed `max_retries` votes in a row, its next failed vote raises instead of retrying the step forever, for example when it retries the final step alone after the other groups finished. The default can also end a run while a replica group is down: with `fault_tolerance.min_replica_size` above the lighthouse's `--min_replicas`, the survivors form a quorum that is too small and fail every vote, so with the default they raise on the 11th. Set `--min_replicas` to `min_replica_size` (the quorum then waits for the missing group) or raise `max_retries`.
 
 In a real-world scenario, `torchft_lighthouse` would likely be on a different machine. The `TORCHFT_LIGHTHOUSE` environment variable is used to tell TorchFT how to communicate with `torchft_lighthouse`. The default value is `http://localhost:29510`.
 
