@@ -416,7 +416,7 @@ async def _exited():
     [
         # A TP peer of the crashed rank stays in a collective and never replies.
         ((_crashed, _runs_until_close), "engine loop crashed"),
-        ((_exited, _exited), "Generator 0's engine loop exited before close"),
+        ((_exited, _exited), "generator_0's engine loop exited before close"),
         (None, "'_Actor' object has no attribute 'wait_engine_loop'"),
     ],
     ids=["crash", "exit", "bug"],
@@ -462,8 +462,8 @@ def test_pull_records_and_logs_every_generator_whose_pull_fails(caplog):
     with caplog.at_level(logging.ERROR, logger="torchtitan.rl.routing.inter_generator"):
         asyncio.run(_run())
     assert sorted(record.getMessage() for record in caplog.records) == [
-        "Generator 0 failed to load policy version 4",
-        "Generator 1 failed to load policy version 4",
+        "generator_0 failed to load policy version 4",
+        "generator_1 failed to load policy version 4",
     ]
 
 
@@ -473,10 +473,11 @@ def test_pull_logs_a_failure_while_a_slow_generator_still_loads(caplog):
         router = _router(actors)
         await router.start_engine_loop()
         pull = asyncio.create_task(router.pull_model_state_dict(4))
-        await actors[1].load_model_state_dict.started.wait()
+        await asyncio.wait_for(router._generators[0].failed.wait(), timeout=5.0)
 
+        assert not pull.done()
         assert [record.getMessage() for record in caplog.records] == [
-            "Generator 0 failed to load policy version 4"
+            "generator_0 failed to load policy version 4"
         ]
 
         actors[1].load_model_state_dict.release.set()
@@ -571,7 +572,7 @@ def test_a_generators_first_failure_is_logged_once_and_ends_its_watch(caplog):
         (record.getMessage(), record.exc_info is not None)
         for record in caplog.records
         if record.name == inter_generator.__name__
-    ] == [("Generator 0 failed to load policy version 4", True)]
+    ] == [("generator_0 failed to load policy version 4", True)]
 
 
 def test_a_watch_and_a_pull_failing_together_keep_the_first_error_and_log_the_second_at_info_without_a_traceback(
@@ -815,8 +816,8 @@ def test_close_skips_failed_generators_and_logs_each_failed_close(
     with caplog.at_level(logging.ERROR, logger="torchtitan.rl.routing.inter_generator"):
         asyncio.run(_run())
     assert [record.getMessage() for record in caplog.records] == [
-        "Generator 0 failed to run its engine loop",
-        "Generator 1 failed to close",
+        "generator_0 failed to run its engine loop",
+        "generator_1 failed to close",
     ]
 
 
@@ -838,9 +839,9 @@ def test_mark_failed_takes_the_generator_of_a_reservation_out_of_routing(caplog)
         for record in caplog.records
         if record.name == inter_generator.__name__
     ] == [
-        ("Generator 0 failed request r0", True),
+        ("generator_0 failed request r0", True),
         (
-            "Generator 0 failed request r0 after leaving routing: "
+            "generator_0 failed request r0 after leaving routing: "
             "RuntimeError('crashed again')",
             False,
         ),
@@ -886,6 +887,28 @@ def test_a_restart_gets_the_router_calls_but_no_turns_until_its_first_pull_succe
             assert router.generator_health() == [_health(0, 1), _health(1)]
             # Never chosen yet, the restart wins the tie between two idle generators.
             assert _route(router) == "gen0_r1"
+
+    asyncio.run(_run())
+
+
+def test_a_restart_takes_no_turns_while_its_first_load_runs():
+    """A restart stays joining from its prefetch until its first load returns, so turns go to the other generator."""
+
+    async def _run():
+        router = await _router_with_gen0_failed()
+        restart = _Actor("gen0_r1", wait_pull=True)
+        await router.join_generator(
+            GeneratorIncarnation(index=0, incarnation=1),
+            handle=ServiceHandle(all_ranks=restart, rank0=restart),
+        )
+        pull = asyncio.create_task(router.pull_model_state_dict(4))
+        await asyncio.wait_for(restart.load_model_state_dict.started.wait(), timeout=5)
+
+        assert router.generator_health()[0] == _health(0, 1, joining=True)
+        assert _route(router) == "gen1"
+        restart.load_model_state_dict.release.set()
+        await asyncio.wait_for(pull, timeout=5)
+        assert router.generator_health()[0] == _health(0, 1)
 
     asyncio.run(_run())
 

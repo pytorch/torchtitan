@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import asyncio
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -65,9 +66,10 @@ def _scheduler(
     ids=["released_just_before_the_grace_ends", "still_recorded_when_the_grace_ends"],
 )
 def test_a_failed_stop_asks_once_about_its_generator_when_the_grace_ends(
-    released_at_s, ends_the_run, monkeypatch
+    released_at_s, ends_the_run, monkeypatch, caplog
 ) -> None:
     """A failed stop asks once, when the 30s grace ends, whether a reservation on its generator is still recorded."""
+    caplog.set_level(logging.INFO, logger=generator_scheduler.__name__)
     now_s = 0.0
     queries: list[tuple[GeneratorIncarnation, float]] = []
     stop_error = RuntimeError("stop failed")
@@ -105,6 +107,8 @@ def test_a_failed_stop_asks_once_about_its_generator_when_the_grace_ends(
     else:
         asyncio.run(stop)
     assert queries == [(GeneratorIncarnation(index=1, incarnation=0), 30.0)]
+    # The actor system logs the stop and its failure with the traceback, so the scheduler logs nothing.
+    assert caplog.messages == []
 
 
 @pytest.mark.parametrize(
@@ -114,12 +118,12 @@ def test_a_failed_stop_asks_once_about_its_generator_when_the_grace_ends(
         (
             2,
             (2, 0),
-            r"Generators \[0, 2\] failed, leaving 1 of 3 healthy where 2 are required",
+            r"Generators \[generator_0, generator_2\] failed, leaving 1 of 3 healthy where 2 are required",
         ),
         (
             None,
             (1,),
-            r"Generators \[1\] failed, leaving 2 of 3 healthy where 3 are required",
+            r"Generators \[generator_1\] failed, leaving 2 of 3 healthy where 3 are required",
         ),
     ],
     ids=["above_minimum", "below_minimum", "unset_minimum"],
@@ -185,9 +189,9 @@ def test_scans_stop_each_failed_generator_once_and_end_on_a_failed_stop_a_turn_w
 
     ends_at_the_stop = stop_error is not None and turn_waits
     match = (
-        "Stopping generator 1 failed while a reservation on it is still recorded"
+        "Stopping generator_1 failed while a reservation on it is still recorded"
         if ends_at_the_stop
-        else r"Generators \[0, 1, 2\] failed"
+        else r"Generators \[generator_0, generator_1, generator_2\] failed"
     )
     with pytest.raises(RuntimeError, match=match) as excinfo:
         asyncio.run(asyncio.wait_for(scheduler.run(), timeout=5))
@@ -197,10 +201,8 @@ def test_scans_stop_each_failed_generator_once_and_end_on_a_failed_stop_a_turn_w
         assert excinfo.value.__cause__ is stop_error
 
 
-def test_run_cancels_the_stops_in_flight_when_too_few_generators_remain(
-    monkeypatch,
-) -> None:
-    """Generator 1's stop never returns, so the loop's end at the scan below the minimum cancels it."""
+def test_close_cancels_the_stops_the_loop_leaves_running(monkeypatch) -> None:
+    """Generator 1's stop never returns: the loop's end at a scan below the minimum leaves it running for close()."""
     monkeypatch.setattr(generator_scheduler, "_GENERATOR_POLL_INTERVAL_S", 0)
     stop_cancelled = False
 
@@ -220,8 +222,12 @@ def test_run_cancels_the_stops_in_flight_when_too_few_generators_remain(
     )
 
     async def run() -> None:
-        with pytest.raises(RuntimeError, match=r"Generators \[0, 1\]"):
+        with pytest.raises(
+            RuntimeError, match=r"Generators \[generator_0, generator_1\]"
+        ):
             await asyncio.wait_for(scheduler.run(), timeout=5)
+        assert not stop_cancelled
+        await asyncio.wait_for(scheduler.close(), timeout=5)
         assert stop_cancelled
 
     asyncio.run(run())

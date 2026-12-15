@@ -9,11 +9,12 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import time
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 
 import torchstore as ts
 from monarch.actor import ProcMesh
@@ -65,6 +66,49 @@ _RESTART_SETUP_MULTIPLE = 3
 _MIN_RESTART_TIMEOUT_S = 60.0
 
 
+_T = TypeVar("_T")
+
+
+def _on_rank0_host(name: str, rank0_host: str | None) -> str:
+    """How logs name a GPU mesh, ``trainer (rank 0 on host-a)``, or by ``name`` alone until its torch elastic setup
+    returns that host."""
+    return name if rank0_host is None else f"{name} (rank 0 on {rank0_host})"
+
+
+async def _logged(
+    done: str,
+    doing: str,
+    name: Callable[[], str],
+    call: Awaitable[_T],
+    *,
+    timeout_s: float | None = None,
+) -> _T:
+    """Await ``call``, within ``timeout_s`` if set, and log its time and outcome under ``name()``, read once it ends:
+    ``Stopped x in 1.0s``, or ``Stopping x failed after 1.0s`` with its traceback and ``(limit 1.0s)`` if it timed
+    out, or ``Stopping x cancelled after``."""
+    start = time.monotonic()
+    try:
+        async with asyncio.timeout(timeout_s):
+            result = await call
+    except asyncio.CancelledError:
+        logger.info(
+            "%s %s cancelled after %.1fs", doing, name(), time.monotonic() - start
+        )
+        raise
+    except Exception as error:
+        limit = (
+            f" (limit {timeout_s:.1f}s)"
+            if timeout_s is not None and isinstance(error, TimeoutError)
+            else ""
+        )
+        logger.exception(
+            "%s %s failed after %.1fs%s", doing, name(), time.monotonic() - start, limit
+        )
+        raise
+    logger.info("%s %s in %.1fs", done, name(), time.monotonic() - start)
+    return result
+
+
 class MonarchActorSystem(ActorSystem):
     """Runs the RL services as Monarch actors on proc meshes.
 
@@ -101,15 +145,20 @@ class MonarchActorSystem(ActorSystem):
         self._rollout_worker_mesh: ProcMesh | None = None
         self._trainer: Any | None = None
         self._generators: list[ServiceHandle] = []
+        # How logs name the trainer and each generator slot: its actor name, then rank 0's hostname once torch elastic
+        # setup returns it. A restart replaces its slot's name.
+        self._trainer_host: str | None = None
+        self._generator_names: list[str] = []
+        self._generator_hosts: list[str | None] = []
         # What `restart_generator` replays, saved by the setup calls that receive it.
         self._generator_config: Generator.Config | None = None
         self._generator_kwargs: dict[str, Any] = {}
         self._model_state_dict_transport: ModelStateDictTransport.Config | None = None
         self._trainer_sources: list[TrainerSource] = []
-        # Seconds from the start of setup's generator spawns to the end of the last transport connect, including what
-        # the controller sets up in between, which size each restart's timeout.
+        # A restart's bound, 3x setup's time from the start of the generator spawns to the end of the last transport
+        # connect, including what the controller sets up in between.
         self._generators_spawned_at_s = 0.0
-        self._generator_setup_s = 0.0
+        self._restart_timeout_s = _MIN_RESTART_TIMEOUT_S
 
     async def provision(
         self,
@@ -124,6 +173,8 @@ class MonarchActorSystem(ActorSystem):
             host_meshes=self._host_meshes,
             num_generators=num_generators,
         )
+        self._generator_names = generator_role_names(num_generators)
+        self._generator_hosts = [None] * num_generators
         # One process, so the router is a singleton and every caller reaches
         # it with `call_one`. It gets its own mesh rather than sharing the
         # controller's process so routing does not contend with the training
@@ -133,7 +184,7 @@ class MonarchActorSystem(ActorSystem):
         # It drops its own buffers (maybe_release_oldest_batch): the owner pool lives in that process.
         self._training_batch_builder_mesh = spawn_cpu_procs(1)
 
-        await setup_torch_elastic_env(self._trainer_mesh)
+        self._trainer_host = await setup_torch_elastic_env(self._trainer_mesh)
 
     async def spawn_trainer(
         self, config: Trainer.Config, *, dp_degree: int, **kwargs: Any
@@ -179,15 +230,27 @@ class MonarchActorSystem(ActorSystem):
         assert self._router_mesh is not None, "provision before spawning"
         self._generator_config = generator_config
         self._generator_kwargs = generator_kwargs
-        actor_names = generator_role_names(len(self._generator_owners))
         self._generators_spawned_at_s = time.monotonic()
+
+        async def spawn(index: int, owner: Any) -> ServiceHandle:
+            handle, rank0_host = await owner.spawn_generator.call_one(
+                self._generator_names[index],
+                config=generator_config,
+                **generator_kwargs,
+            )
+            self._generator_hosts[index] = rank0_host
+            return handle
+
         self._generators = list(
             await asyncio.gather(
                 *(
-                    owner.spawn_generator.call_one(
-                        actor_name, config=generator_config, **generator_kwargs
+                    _logged(
+                        "Spawned",
+                        "Spawning",
+                        functools.partial(self._generator_label, index),
+                        spawn(index, owner),
                     )
-                    for actor_name, owner in zip(actor_names, self._generator_owners)
+                    for index, owner in enumerate(self._generator_owners)
                 )
             )
         )
@@ -283,30 +346,42 @@ class MonarchActorSystem(ActorSystem):
                 for generator_index, generator in enumerate(self._generators)
             )
         )
-        self._generator_setup_s = time.monotonic() - self._generators_spawned_at_s
+        setup_s = time.monotonic() - self._generators_spawned_at_s
+        self._restart_timeout_s = max(
+            _MIN_RESTART_TIMEOUT_S, _RESTART_SETUP_MULTIPLE * setup_s
+        )
+        logger.info("Generator setup took %.1fs", setup_s)
 
     # The function itself, not a wrapper, so a shipped `GenerateFn` pickles a reference to errors.py.
     is_generator_unavailable = staticmethod(is_generator_unavailable)
 
+    def _generator_label(self, index: int) -> str:
+        """How logs name generator ``index``: its slot's current actor name and rank 0's host."""
+        return _on_rank0_host(
+            self._generator_names[index], self._generator_hosts[index]
+        )
+
     async def stop_generator(self, index: int) -> None:
-        async with asyncio.timeout(_STOP_TIMEOUT_S):
-            await self._generator_owners[index].stop_procs.call_one()
+        await _logged(
+            "Stopped",
+            "Stopping",
+            functools.partial(self._generator_label, index),
+            self._generator_owners[index].stop_procs.call_one(),
+            timeout_s=_STOP_TIMEOUT_S,
+        )
 
     async def restart_generator(self, generator: GeneratorIncarnation) -> ServiceHandle:
-        assert (
-            self._model_state_dict_transport is not None
-        ), "generator fault tolerance requires model_state_dict_transport"
-        base_name = generator_role_names(len(self._generator_owners))[generator.index]
+        # Set first, so a stop of whatever this restart spawns names it. It runs on setup's hosts and GPUs.
+        self._generator_names[generator.index] = str(generator)
+
         owner = self._generator_owners[generator.index]
-        timeout_s = max(
-            _MIN_RESTART_TIMEOUT_S,
-            _RESTART_SETUP_MULTIPLE * self._generator_setup_s,
-        )
-        async with asyncio.timeout(timeout_s):
-            handle = await owner.spawn_generator.call_one(
-                f"{base_name}_r{generator.incarnation}",
-                config=self._generator_config,
-                **self._generator_kwargs,
+
+        async def respawn() -> ServiceHandle:
+            assert (
+                self._model_state_dict_transport is not None
+            ), "generator fault tolerance requires model_state_dict_transport"
+            handle, _ = await owner.spawn_generator.call_one(
+                str(generator), config=self._generator_config, **self._generator_kwargs
             )
             # The same config on the same hosts gives the layout the trainer's sources were built for.
             await handle.all_ranks.connect_model_state_dict_transport.call(
@@ -314,38 +389,39 @@ class MonarchActorSystem(ActorSystem):
                 trainer_sources=self._trainer_sources,
                 generator_index=generator.index,
             )
-        return handle
+            return handle
+
+        return await _logged(
+            "Restarted",
+            "Restarting",
+            functools.partial(self._generator_label, generator.index),
+            respawn(),
+            timeout_s=self._restart_timeout_s,
+        )
 
     async def stop(self) -> None:
-        stops = {
-            name: mesh.stop()
-            for name, mesh in (
-                ("the router", self._router_mesh),
-                ("the training batch builder", self._training_batch_builder_mesh),
-                ("the trainer", self._trainer_mesh),
+        stops = [
+            (functools.partial(_on_rank0_host, name, host), mesh.stop())
+            for name, host, mesh in (
+                ("router", None, self._router_mesh),
+                ("training batch builder", None, self._training_batch_builder_mesh),
+                ("trainer", self._trainer_host, self._trainer_mesh),
             )
             if mesh is not None
-        }
-        # A generator stop the scheduler gave up on can still be in flight, and the owner's repeat stop waits on it.
-        stops |= {
-            f"generator {index}": self.stop_generator(index)
-            for index in range(len(self._generator_owners))
-        }
+        ]
         self._router_mesh, self._training_batch_builder_mesh = None, None
         self._trainer_mesh = None
         self._trainer, self._generators = None, []
         self._generator_config, self._generator_kwargs = None, {}
         self._model_state_dict_transport, self._trainer_sources = None, []
-
-        async def stop_and_log(name: str, stop: Awaitable[None]) -> None:
-            try:
-                await stop
-            except Exception:
-                logger.exception("Stopping %s failed", name)
-
-        # At once, and safe to repeat: the meshes are cleared above and each owner stops its procs once.
+        # At once, and safe to repeat: the meshes are cleared above and each owner stops its procs once. A generator
+        # stop the scheduler gave up on can still be in flight, and the owner's repeat stop waits on it.
         await asyncio.gather(
-            *(stop_and_log(name, stop) for name, stop in stops.items()),
+            *(_logged("Stopped", "Stopping", name, stop) for name, stop in stops),
+            *(
+                self.stop_generator(index)
+                for index in range(len(self._generator_owners))
+            ),
             return_exceptions=True,
         )
 
