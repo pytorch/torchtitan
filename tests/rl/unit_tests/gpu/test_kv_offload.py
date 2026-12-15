@@ -8,7 +8,6 @@
 
 import multiprocessing
 import os
-import socket
 import time
 import traceback
 import uuid
@@ -16,12 +15,6 @@ from unittest.mock import patch
 
 import pytest
 import torch
-
-
-def _free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def _generator_worker(
@@ -41,14 +34,29 @@ def _generator_worker(
     os.environ.update(
         CUDA_VISIBLE_DEVICES=device_id,
         MASTER_ADDR="127.0.0.1",
-        MASTER_PORT=str(port),
         RANK=str(rank),
         LOCAL_RANK=str(rank),
         WORLD_SIZE=str(tp * dp),
         VLLM_DISABLE_REQUEST_ID_RANDOMIZATION="0",
     )
+    if port is not None:
+        os.environ["MASTER_PORT"] = str(port)
     try:
         import torch.distributed as dist
+
+        if rank == 0:
+            # Bind an OS-picked port and keep the store alive so no other
+            # socket can claim MASTER_PORT before init_process_group reuses
+            # this server through multi-tenant TCPStore (matches torch_elastic).
+            rendezvous_store = dist.TCPStore(
+                host_name="127.0.0.1",
+                port=0,
+                is_master=True,
+                multi_tenant=True,
+                wait_for_workers=False,
+            )
+            os.environ["MASTER_PORT"] = str(rendezvous_store.port)
+            results.put(("port", rendezvous_store.port))
 
         from torchtitan.config import DebugConfig, PrecisionConfig
 
@@ -373,7 +381,7 @@ def test_cpu_kv_and_weight_version_isolation(
         block_sizes = []
         for gpu in range(2):
             rank_queues = []
-            instance_port = _free_port()
+            instance_port = None
             for rank in range(world_size):
                 commands, results = context.Queue(), context.Queue()
                 process = context.Process(
@@ -396,6 +404,9 @@ def test_cpu_kv_and_weight_version_isolation(
                 process.start()
                 processes.append(process)
                 rank_queues.append((commands, results))
+                if rank == 0:
+                    kind, instance_port = results.get(timeout=300)
+                    assert kind == "port", instance_port
             queues.append(rank_queues)
             for rank, (_, results) in enumerate(rank_queues):
                 kind, payload = results.get(timeout=300)
