@@ -7,14 +7,11 @@
 """Generator scheduling."""
 
 import asyncio
-import logging
 from dataclasses import dataclass
 from typing import Any
 
 from torchtitan.config import Configurable
 from torchtitan.rl.actors.system import ActorSystem
-
-logger = logging.getLogger(__name__)
 
 # A scan of the router's record is one cheap call. Each periodic scan starts 1s after the last one returns, and the
 # controller also scans when training ends and when the validation after training ends.
@@ -49,16 +46,16 @@ class GeneratorScheduler(Configurable):
         self._stops: dict[int, asyncio.Task[None]] = {}
 
     async def run(self) -> None:
-        """Run ``check`` with 1s between scans of the router's record, and cancel the stops still running when the
-        loop ends."""
-        try:
-            while True:
-                await self.check()
-                await asyncio.sleep(_GENERATOR_POLL_INTERVAL_S)
-        finally:
-            for stop in self._stops.values():
-                stop.cancel()
-            await asyncio.gather(*self._stops.values(), return_exceptions=True)
+        """Run ``check`` with 1s between scans of the router's record. The stops it starts outlive it, for ``close``."""
+        while True:
+            await self.check()
+            await asyncio.sleep(_GENERATOR_POLL_INTERVAL_S)
+
+    async def close(self) -> None:
+        """Cancel the stops still running and wait for them, once the run and the validation after it are over."""
+        for stop in self._stops.values():
+            stop.cancel()
+        await asyncio.gather(*self._stops.values(), return_exceptions=True)
 
     async def check(self) -> None:
         """Scan the router's record and raise if a failure there or a finished stop's error ends the run, else stop
@@ -89,11 +86,10 @@ class GeneratorScheduler(Configurable):
     async def _stop_generator(self, index: int) -> None:
         """Stop generator ``index``, which left routing. A stop that fails or times out raises, which ends the run,
         if a reservation on it is still recorded ``_TURN_GRACE_S`` later, as that could be an unfinished turn."""
-        logger.info(f"Stopping generator {index}, which left routing")
         try:
             await self._actor_system.stop_generator(index)
         except Exception as error:
-            logger.exception(f"Stopping generator {index} failed")
+            # The actor system logged the failure and its traceback.
             await asyncio.sleep(_TURN_GRACE_S)
             if await self._generator_router.has_reservations.call_one(index):
                 raise RuntimeError(
