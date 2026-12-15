@@ -26,8 +26,6 @@ jobs:
 
   # Same shape as integration_test_rocm.yaml (linux_job_v2). docker-image
   # resolves to the torchtitan-xpu image that docker-builds.yml builds.
-  # No XPU goldens exist yet, so numerics are exported (EXPORT_RESULTS=true)
-  # and uploaded instead of compared.
   integration-real-pg:
     name: XPU 8 GPU Integration (Real PG - ${{ matrix.test_suite }})
     needs: set-matrix
@@ -47,11 +45,20 @@ jobs:
       upload-artifact: integration-8gpu-xpu-${{ matrix.test_suite }}-outputs
       timeout: 60
       script: |
+        # This runner's docker container can't enumerate XeLink, so oneCCL's
+        # topology check sees no inter-GPU fabric and falls back to the
+        # scheduler-path algorithm, which segfaults a worker thread
+        # (uxlfoundation/oneCCL#224 -- the same crash as the
+        # override_fused_swiglu_moe skip reason in hardware_skips/
+        # skipped_tests.toml, but triggered here by topology misdetection
+        # rather than 4-tile placement). Disabling the check keeps
+        # collectives on the working SYCL-kernel path.
+        CCL_TOPO_FABRIC_VERTEX_CONNECTION_CHECK=0 \
         GPU_ARCH_TYPE="${{ matrix.runner_config['gpu-arch-type'] }}" \
         TORCH_VERSION="${{ matrix.runner_config['torch-version'] }}" \
         INDEX_URL="${{ matrix.runner_config['index-url'] }}" \
         TEST_SUITE="${{ matrix.test_suite }}" \
-        EXPORT_RESULTS="true" \
+        EXPORT_RESULTS="false" \
         TEST_NAME="all" \
         TEST_SCOPE="" \
         bash .github/scripts/integration_test_real_pg.sh
