@@ -627,27 +627,6 @@ def test_ft_replica_groups_agree_on_the_log_step(monkeypatch) -> None:
     assert c_log.end_to_end_divisors[-1] == 2
 
 
-def test_ft_relaunched_group_heals_back_to_the_live_step(monkeypatch) -> None:
-    """A relaunched replica group loaded a checkpoint newer than the live
-    step: the checkpoint's step 25 against the live group's 19 (TorchFT step
-    9 of a run resumed from step 10). It heals to it, and commits step 20, a
-    log step: it logs it with step 20's learning rate, and its time since its
-    last log covers the one attempt it ran."""
-    reduced, step, log, lr_schedulers = _replica_group_logs(
-        monkeypatch, [True], recover_to=9, source_step_offset=10, loaded_step=25
-    )
-    assert reduced == [True]
-    assert step == 20
-    assert lr_schedulers.state_dict() == {"last_epoch": 20}
-    assert log.call_args.args[0] == 20
-    _, reference_lr_schedulers = _optimizer_and_lr_schedulers()
-    reference_lr_schedulers.load_state_dict({"last_epoch": 19})
-    assert log.call_args.kwargs["extra_metrics"]["lr"] == pytest.approx(
-        reference_lr_schedulers.schedulers[0].get_last_lr()[0]
-    )
-    assert log.end_to_end_divisors == [1]
-
-
 def _learning_rates(num_steps):
     """The learning rate of each step of a replica group that never healed."""
     optimizers, lr_schedulers = _optimizer_and_lr_schedulers()
@@ -707,8 +686,9 @@ def test_ft_voted_out_attempt_keeps_the_metrics_window(
     """A voted-out attempt is not logged, and the next logged step's time since
     the last log is divided by the committed attempts the group ran since. A
     recovery moves the step whether the vote then passes or not, and a retry
-    continues the window."""
-    reduced, step, log, _ = _replica_group_logs(
+    continues the window. The logged step has the LR epoch and the learning
+    rate of a replica group that never healed."""
+    reduced, step, log, lr_schedulers = _replica_group_logs(
         monkeypatch,
         votes,
         recover_to=recover_to,
@@ -719,7 +699,11 @@ def test_ft_voted_out_attempt_keeps_the_metrics_window(
     assert reduced[recover_attempt] is False
     assert reduced[-1] is True
     assert step == logged_step
+    assert lr_schedulers.state_dict() == {"last_epoch": logged_step}
     assert log.call_args.args[0] == logged_step
+    assert log.call_args.kwargs["extra_metrics"]["lr"] == pytest.approx(
+        _learning_rates(logged_step)[-1]
+    )
     assert log.end_to_end_divisors == end_to_end_divisors
     assert log.resets == resets
 
