@@ -31,6 +31,7 @@ from torch.distributed.tensor._utils import compute_local_shape_and_global_offse
 from torch.distributed.tensor.placement_types import _StridedShard
 
 from torchtitan.config import Configurable
+from torchtitan.tools.utils import round_up
 
 # Byte alignment of each staged piece and prefetch buffer, so it can be viewed as
 # any dtype.
