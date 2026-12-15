@@ -8,6 +8,7 @@ on:
       - ciflow/xpu/*
     paths-ignore:
       - 'torchtitan/experiments/**'
+      - '.ci/docker/xpu/Dockerfile'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_number || github.ref }}
