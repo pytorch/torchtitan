@@ -280,7 +280,13 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
         ft_manager=Mock(loss_sync_pg=ft_pg, group_size=4),
         optim=Mock(
             lr_schedulers=Mock(
-                schedulers=[SimpleNamespace(base_lrs=[0.1], lr_lambdas=[lambda _: 1.0])]
+                schedulers=[
+                    SimpleNamespace(
+                        base_lrs=[0.1],
+                        lr_lambdas=[lambda _: 1.0],
+                        get_last_lr=lambda: [0.1],
+                    )
+                ]
             )
         ),
         num_completed_steps=1,
