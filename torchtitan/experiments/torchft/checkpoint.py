@@ -170,8 +170,8 @@ class TorchFTCheckpointManager(CheckpointManager):
                 # weights are not detected. current_step() is the quorum's max
                 # step here: TorchFT sets it on its quorum thread and calls this
                 # function after waiting for that thread.
-                # TODO(https://github.com/aws-neuron/private-torchft-neuron/issues/69):
-                # TorchFT does not document this order.
+                # TODO: TorchFT does not document this order; link the TorchFT
+                # issue that asks for it once it is filed.
                 loaded_step = self.states[TRAIN_STATE].state_dict()["step"]
                 recovered_step = state_dict[TRAIN_STATE]["step"]
                 if (
