@@ -25,14 +25,18 @@ FlexShard parameters and grads are plain local shards, with no DTensor.
 with flex_shard's ``init_from_full``: it fills the full parameter and the shard
 keeps its part, as one device would initialize it, while each of FSDP2's DTensor
 shards draws its own random values. ``_grad_norm`` reduces a bucket's grad norm
-as DTensor does. Two more differences change only memory and
-communication. FSDP2 skips the embedding's backward all-gather
-(``set_unshard_in_backward``), which FlexShard can't yet, so it gathers the
-embedding again in backward, with the same values. And an MoE block's expert
-bucket hooks the routed experts, not the block, so FlexShard reshards them as
-soon as the routed experts finish forward or backward, while FSDP2 keeps the
-block's expert group unsharded until the whole block finishes. FlexShard is
-imported only when it is selected.
+as DTensor does. More differences change only memory and communication.
+FSDP2 skips the embedding's backward all-gather (``set_unshard_in_backward``),
+which FlexShard can't yet, so it gathers the embedding again in backward, with
+the same values. An MoE block's expert bucket hooks the routed experts, not the
+block, so FlexShard reshards them as soon as the routed experts finish forward
+or backward, while FSDP2 keeps the block's expert group unsharded until the
+whole block finishes. And with ``ChunkedLossWrapper``, a forward without grad
+reshards the norm and lm_head bucket, which FSDP2 keeps gathered until the
+validator's hook, so ``flex_shard_partial_backwards`` gathers it once more in
+each validation step. With only lm_head trainable, the same happens in each
+microbatch, and the last chunk's backward also prefetches the last block's
+bucket, which no backward uses. FlexShard is imported only when it is selected.
 
 FlexShard's state dicts hold plain local shards too, so each declares where its
 shards sit in the full tensors (DCP's ``CheckpointableTensor``): the model's,
@@ -45,6 +49,7 @@ Hugging Face checkpoints into such shards from their layouts alone
 
 import logging
 import math
+import sys
 from collections import defaultdict
 from dataclasses import dataclass
 from functools import partial
@@ -76,7 +81,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["FlexShardConfig"]
+__all__ = ["FlexShardConfig", "flex_shard_partial_backwards"]
 
 
 @dataclass(kw_only=True, slots=True)
@@ -197,18 +202,18 @@ class FlexShardConfig(StorageShardingConfig):
         trainer: type | None,
     ) -> None:
         from torchtitan.components.checkpointer import CheckpointManager
-        from torchtitan.components.loss import ChunkedLossWrapper
         from torchtitan.components.optim import DistMuon, GradientClipper
         from torchtitan.trainer import Trainer
 
         # TODO: Remove each rejection once FlexShard supports the feature. They
-        # read the loss, checkpointer, optimizers and trainer, which
+        # read the checkpointer, optimizers and trainer, which
         # validate_model_training_config (config/validation.py), where
         # validate_model runs, doesn't receive, so TrainingEngine.Config's
-        # __post_init__ calls this method instead.
+        # __post_init__ calls this method instead. No rejection reads the loss
+        # any more: FlexShard supports ChunkedLossWrapper
+        # (flex_shard_partial_backwards).
+        del loss
         unsupported = []
-        if isinstance(loss, ChunkedLossWrapper.Config):
-            unsupported.append("ChunkedLossWrapper")
         if checkpointer is not None:
             # FlexShard's state dicts hold local shards that declare their layouts
             # to DCP. Each of these would lose the layouts and treat every rank's
@@ -737,3 +742,91 @@ class FlexShardConfig(StorageShardingConfig):
             )
 
         model.register_state_dict_post_hook(hook)
+
+
+def flex_shard_partial_backwards(
+    module: nn.Module, *, run_backward: bool, outer_backward_follows: bool
+) -> "_FlexShardPartialBackwards | None":
+    """``fsdp_partial_backwards`` for a ``FlexShardModule``, or ``None`` for any
+    other module.
+
+    As ``fully_shard`` makes each module it shards an ``FSDPModule``,
+    ``flex_shard()`` makes each module a bucket hooks a ``FlexShardModule``,
+    whose methods act on its own buckets. ``lm_head`` is one: its bucket names
+    it with the norm, or with the embedding when weights are tied. flex_shard
+    is imported only once ``FlexShardConfig`` shards a model, so without it no
+    module is a ``FlexShardModule``, and the loss never imports it.
+    """
+    flex_shard = sys.modules.get("flex_shard")
+    if flex_shard is None or not isinstance(module, flex_shard.FlexShardModule):
+        return None
+    return _FlexShardPartialBackwards(
+        module,
+        run_backward=run_backward,
+        outer_backward_follows=outer_backward_follows,
+    )
+
+
+class _FlexShardPartialBackwards:
+    """Keep a ``FlexShardModule``'s buckets gathered across its own forwards
+    and backwards, as ``fsdp_partial_backwards`` keeps an ``FSDPModule``'s
+    group, with the methods the two share: ``set_manual_reshard``,
+    ``set_defer_gradient_reduction``, ``set_partial_backward``, ``unshard()``
+    and ``reshard()``, which act on the module's own buckets.
+
+    The chunks' backwards keep ``lm_head``'s grads on the unsharded parameters
+    and finish no other bucket. The last chunk's backward reduce-scatters them,
+    as FSDP2's does, and the decoder backward then reduce-scatters the norm's,
+    with the bucket still gathered. With frozen decoder outputs no backward
+    follows, so the setters end before the last chunk's backward, which
+    finishes the step. Without backward, e.g. in validation, the buckets
+    reshard after the chunks.
+
+    ``fsdp_partial_backwards`` also leaves the last reduce-scatter to the
+    decoder backward when earlier microbatches left grads unreduced
+    (``defer_gradient_reduction=True`` or HSDP), and leaves residency and
+    reduction to manual finalization (pipeline parallelism).
+    ``FlexShardConfig.validate_model`` rejects all three.
+    """
+
+    def __init__(
+        self,
+        module: Any,
+        *,
+        run_backward: bool,
+        outer_backward_follows: bool,
+    ) -> None:
+        self._module = module
+        self._run_backward = run_backward
+        self._outer_backward_follows = outer_backward_follows
+        self._last_forward = False
+
+    def __enter__(self) -> "_FlexShardPartialBackwards":
+        self._module.set_manual_reshard(True)
+        if self._run_backward:
+            self._module.set_defer_gradient_reduction(True)
+            self._module.set_partial_backward(True)
+        self._module.unshard()
+        return self
+
+    def before_last_forward(self) -> None:
+        self._last_forward = True
+
+    def after_forward(self, output: Any) -> Any:
+        # The last chunk's forward has run, and its backward hasn't.
+        if self._last_forward and self._run_backward:
+            if self._outer_backward_follows:
+                self._module.set_defer_gradient_reduction(False)
+            else:
+                self._release()
+        return output
+
+    def __exit__(self, *exc_info: object) -> None:
+        self._release()
+        if not self._run_backward:
+            self._module.reshard()
+
+    def _release(self) -> None:
+        self._module.set_partial_backward(False)
+        self._module.set_defer_gradient_reduction(False)
+        self._module.set_manual_reshard(False)
