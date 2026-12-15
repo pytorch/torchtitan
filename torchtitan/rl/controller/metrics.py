@@ -99,6 +99,7 @@ def compute_perf_ratio_metrics(
         "timing/step/send_dp_replica_batch_plans"
     )
     fwd_bwd_s = seconds.get("timing/step/forward_backward")
+    read_ahead_s = seconds.get("timing/step/read_ahead")
     optimizer_s = seconds.get("timing/step/optimizer")
 
     # How long the trainer waited for the push and for the background pull.
@@ -132,6 +133,8 @@ def compute_perf_ratio_metrics(
             "perf/trainer/step_time_ratio/send_dp_replica_batch_plans",
             send_dp_replica_batch_plans_s / step_s,
         )
+    if read_ahead_s is not None:
+        _add_metric("perf/trainer/step_time_ratio/read_ahead", read_ahead_s / step_s)
     if blocking_trainer_push_s is not None:
         _add_metric(
             "perf/trainer/step_time_ratio/blocking_trainer_push_model_state_dict",
@@ -158,6 +161,7 @@ def compute_perf_ratio_metrics(
         wait_s,
         send_dp_replica_batch_plans_s,
         fwd_bwd_s,
+        read_ahead_s,
         optimizer_s,
         blocking_trainer_push_s,
         blocking_generator_pull_s,
@@ -166,6 +170,7 @@ def compute_perf_ratio_metrics(
             wait_s
             + send_dp_replica_batch_plans_s
             + fwd_bwd_s
+            + read_ahead_s
             + optimizer_s
             + blocking_trainer_push_s
             + blocking_generator_pull_s

@@ -5,10 +5,13 @@
 # LICENSE file in the root directory of this source tree.
 
 import asyncio
+import contextvars
 import logging
 import os
 import pickle
 import time
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -31,7 +34,10 @@ from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.observability.metrics import compute_training_performance_metrics
 from torchtitan.rl.controller.metrics import combine_microbatch_metrics
-from torchtitan.rl.rollout.training_sample_builder import TrainingSampleSpec
+from torchtitan.rl.rollout.training_sample_builder import (
+    TrainingSample,
+    TrainingSampleSpec,
+)
 from torchtitan.rl.trainer.training_batch_builder import (
     MicrobatchGroups,
     MicrobatchPacker,
@@ -104,6 +110,11 @@ def build_dp_replica_group(
         ranks_by_dp_rank, timeout=timeout
     )
     return replica_group, dist.get_group_rank(replica_group, dist.get_rank()) == 0
+
+
+# A leader's read: its batch plan's training samples ([group][microbatch] -> samples), and its
+# seconds.
+_ReadResult = tuple[list[list[list[TrainingSample]]], float]
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,8 +273,19 @@ class Trainer(Configurable):
         # which the leader takes its training samples from; set on the leader at setup
         # (`receive_rollout_workers`).
         self._rollout_workers: list[Any] | None = None
-        # Set on the leader by `receive_dp_replica_batch_plan` before each `forward_backward`.
-        self._replica_batch_plan: list[list[list[TrainingSampleSpec]]] | None = None
+        # The batch plans the leader received (`receive_dp_replica_batch_plan`), oldest first;
+        # each step's read takes the oldest.
+        self._replica_batch_plans: deque[list[list[list[TrainingSampleSpec]]]] = deque()
+        # The next step's batch plan and its read, on the leader, once
+        # `start_reading_training_samples` started it during the previous step's optimizer step.
+        self._started_read: (
+            tuple[list[list[list[TrainingSampleSpec]]], Future[_ReadResult]] | None
+        ) = None
+        # The leader's reads run on this thread, so that a started read overlaps the endpoint
+        # running meanwhile (the optimizer step).
+        self._read_thread = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="read_training_samples"
+        )
 
     @property
     def policy_version(self) -> int:
@@ -295,6 +317,8 @@ class Trainer(Configurable):
         the final teardown. Destroying it from this endpoint can race with mesh
         shutdown and hang at process exit.
         """
+        # A read started for a step that never ran finishes on its own.
+        self._read_thread.shutdown(wait=False)
         self.engine.close()
         logger.debug("Trainer close requested; ProcMesh.stop owns PG teardown.")
 
@@ -346,32 +370,58 @@ class Trainer(Configurable):
     async def receive_dp_replica_batch_plan(
         self, batch_plan: list[list[list[TrainingSampleSpec]]]
     ) -> None:
-        """Keep this DP replica's part of the next step's plan
-        (`TrainingBatchPlan.microbatch_groups_for_dp_rank`) for the next `forward_backward` to
-        read and pack. Called on each DP replica's leader before every step."""
-        assert self._is_replica_leader and self._replica_batch_plan is None
-        self._replica_batch_plan = batch_plan
+        """Keep this DP replica's part of a step's plan
+        (`TrainingBatchPlan.microbatch_groups_for_dp_rank`) for that step's read. Called on each
+        DP replica's leader before every step. With read-ahead, step N+1's batch plan is sent
+        during step N's `forward_backward`, through another endpoint, so it may arrive before
+        `forward_backward` N takes step N's; each step takes the oldest."""
+        assert self._is_replica_leader
+        self._replica_batch_plans.append(batch_plan)
+
+    async def start_reading_training_samples(self) -> None:
+        """Start reading the next step's training samples now, so that the read overlaps this
+        step's optimizer step. Called on each DP replica's leader, after its
+        `receive_dp_replica_batch_plan`; returns at once."""
+        assert self._is_replica_leader and self._started_read is None
+        self._started_read = self._start_read()
+
+    def _start_read(
+        self,
+    ) -> tuple[list[list[list[TrainingSampleSpec]]], Future[_ReadResult]]:
+        """Start reading the oldest batch plan's training samples on the read thread."""
+        batch_plan = self._replica_batch_plans.popleft()
+        rollout_workers = self._rollout_workers
+        assert rollout_workers is not None
+
+        def read() -> _ReadResult:
+            start = time.perf_counter()
+            training_samples = asyncio.run(
+                read_training_samples(rollout_workers, batch_plan)
+            )
+            return training_samples, time.perf_counter() - start
+
+        # Copy the caller's context: in a bare thread an actor framework can start a second
+        # client (Monarch does).
+        return batch_plan, self._read_thread.submit(
+            contextvars.copy_context().run, read
+        )
 
     async def _build_microbatch_groups(
-        self,
-        batch_plan: list[list[list[TrainingSampleSpec]]] | None,
-        *,
-        num_microbatch_groups: int,
+        self, *, num_microbatch_groups: int
     ) -> MicrobatchGroups:
         """This rank's microbatch groups for a step, built as the engine takes them
-        (`MicrobatchGroups`); on the leader, after reading the samples of `batch_plan`. A failed
-        read is passed on, so that every rank of the replica raises it at the first group."""
+        (`MicrobatchGroups`); on the leader, after reading the samples of its oldest batch plan, a
+        read that `start_reading_training_samples` started or one started now. A failed read is
+        passed on, so that every rank of the replica raises it at the first group."""
         training_samples, read_error, read_s = None, None, 0.0
-        if batch_plan is not None:
-            start = time.perf_counter()
+        if self._is_replica_leader:
             try:
-                assert self._rollout_workers is not None
-                training_samples = await read_training_samples(
-                    self._rollout_workers, batch_plan
-                )
+                batch_plan, read = self._started_read or self._start_read()
+                self._started_read = None
+                assert len(batch_plan) == num_microbatch_groups
+                training_samples, read_s = await asyncio.wrap_future(read)
             except Exception as error:
                 read_error = error
-            read_s = time.perf_counter() - start
         return MicrobatchGroups(
             training_samples,
             num_microbatch_groups=num_microbatch_groups,
@@ -395,7 +445,9 @@ class Trainer(Configurable):
         The replica's leader reads the training samples in its batch plan (from
         `receive_dp_replica_batch_plan`), then packs each microbatch group and broadcasts it to the
         replica's other ranks as the engine takes it (`MicrobatchGroups`): with lazy groups,
-        building group i + 1 overlaps group i's forward/backward on the GPU.
+        building group i + 1 overlaps group i's forward/backward on the GPU. After
+        `start_reading_training_samples` (read-ahead), the read began during the previous step's
+        optimizer step.
 
         Args:
             num_microbatch_groups: Microbatch groups in this step's batch plan, the same on
@@ -422,12 +474,8 @@ class Trainer(Configurable):
         )
         engine = self.engine
         self._step_compute_start = time.perf_counter()
-        batch_plan, self._replica_batch_plan = self._replica_batch_plan, None
-        # The controller sends each leader its batch plan before every forward_backward.
-        assert (batch_plan is not None) == self._is_replica_leader
-        assert batch_plan is None or len(batch_plan) == num_microbatch_groups
         microbatch_groups = await self._build_microbatch_groups(
-            batch_plan, num_microbatch_groups=num_microbatch_groups
+            num_microbatch_groups=num_microbatch_groups
         )
         # The packer pads every microbatch to the same token count.
         self._step_num_tokens_per_dp_rank = (

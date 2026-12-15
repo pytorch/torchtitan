@@ -19,6 +19,8 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import threading
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -206,6 +208,7 @@ def _run_rank(
     num_pp_microbatches: int,
     failure: str | None,
     rdma_min_tensor_bytes: int | None,
+    start_early: bool,
 ) -> None:
     """One trainer rank: join its DP replica's group (gloo), take its microbatch groups one at a
     time, as the engine does, from the trainer's `MicrobatchGroups`
@@ -213,7 +216,9 @@ def _run_rank(
     packed when it took each group (or the error it raised and how many groups it took first), to
     `result_dir`. With `rdma_min_tensor_bytes`, its rollout worker owns the samples' RDMA objects
     and its leader reads them, both over real NIXL. `failure`: "read" releases the samples before
-    the leaders read them; "pack" makes the leaders' packer fail on the second group."""
+    the leaders read them; "pack" makes the leaders' packer fail on the second group. With
+    `start_early`, the leader starts its read first, as read-ahead does
+    (`Trainer.start_reading_training_samples`)."""
     dist.init_process_group(
         "gloo",
         init_method=f"file://{init_file}",
@@ -244,7 +249,7 @@ def _run_rank(
             num_pp_microbatches=num_pp_microbatches,
             rdma_min_tensor_bytes=rdma_min_tensor_bytes,
         )
-        batch_plan = batch_plans[dp_rank] if is_leader else None
+        batch_plan = batch_plans[dp_rank]
         if failure == "read":
             # The worker no longer has the samples: the leader's read raises.
             asyncio.run(
@@ -256,13 +261,19 @@ def _run_rank(
         )
         # The trainer's state that `Trainer._build_microbatch_groups` uses.
         trainer = object.__new__(Trainer)
+        trainer._is_replica_leader = is_leader
+        trainer._replica_batch_plans = deque([batch_plan] if is_leader else [])
+        trainer._started_read = None
+        trainer._read_thread = ThreadPoolExecutor(max_workers=1)
         trainer._rollout_workers = [worker] if is_leader else None
         trainer._microbatch_packer = packer
         trainer._replica_group = replica_group
         trainer.engine = SimpleNamespace(device=torch.device("cpu"))
+        if start_early and is_leader:
+            asyncio.run(trainer.start_reading_training_samples())
         microbatch_groups = asyncio.run(
             trainer._build_microbatch_groups(
-                batch_plan, num_microbatch_groups=len(batch_plans[dp_rank])
+                num_microbatch_groups=len(batch_plans[dp_rank])
             )
         )
         groups, num_packed_when_taken = [], []
@@ -317,6 +328,7 @@ def _spawn_ranks(
     num_pp_microbatches: int = 1,
     failure: str | None = None,
     rdma_min_tensor_bytes: int | None = None,
+    start_early: bool = False,
 ) -> int:
     world_size = (
         layout["pp_degree"]
@@ -334,6 +346,7 @@ def _spawn_ranks(
             num_pp_microbatches,
             failure,
             rdma_min_tensor_bytes,
+            start_early,
         ),
         nprocs=world_size,
         join=True,
@@ -342,24 +355,33 @@ def _spawn_ranks(
 
 
 # By value and by RDMA differ only in the leader's read, which the in-process leader test below
-# covers for both, so each layout spawns its ranks once, with one of the two.
+# covers for both, so each layout spawns its ranks once, with one of the two. pp2_tp2's leaders
+# start their reads first, as read-ahead does; dp2_tp2's read when the groups are built.
 @pytest.mark.parametrize(
-    ("layout", "num_pp_microbatches", "ranks_by_dp_rank", "rdma_min_tensor_bytes"),
+    (
+        "layout",
+        "num_pp_microbatches",
+        "ranks_by_dp_rank",
+        "rdma_min_tensor_bytes",
+        "start_early",
+    ),
     [
         (
             dict(pp_degree=1, dp_degree=2, cp_degree=1, tp_degree=2),
             1,
             [[0, 1], [2, 3]],
             None,
+            False,
         ),
         (
             dict(pp_degree=2, dp_degree=1, cp_degree=1, tp_degree=2),
             2,
             [[0, 1, 2, 3]],
             _RDMA_MIN_TENSOR_BYTES,
+            True,
         ),
     ],
-    ids=["dp2_tp2_by_value", "pp2_tp2_rdma"],
+    ids=["dp2_tp2_by_value", "pp2_tp2_rdma_started"],
 )
 def test_every_rank_trains_on_its_batch_plan_packed_in_plan_order(
     tmp_path: Path,
@@ -367,6 +389,7 @@ def test_every_rank_trains_on_its_batch_plan_packed_in_plan_order(
     num_pp_microbatches: int,
     ranks_by_dp_rank: list[list[int]],
     rdma_min_tensor_bytes: int | None,
+    start_early: bool,
 ) -> None:
     """Every rank of a DP replica (the trainer's (pp, dp, cp, tp) layout) trains on its
     batch plan packed in plan order from the full groups, and reports its leader's read and packing
@@ -377,6 +400,7 @@ def test_every_rank_trains_on_its_batch_plan_packed_in_plan_order(
         layout=layout,
         num_pp_microbatches=num_pp_microbatches,
         rdma_min_tensor_bytes=rdma_min_tensor_bytes,
+        start_early=start_early,
     )
 
     batch_plans, _ = _batch_plans_and_worker(
@@ -428,11 +452,13 @@ def test_a_leader_that_fails_to_read_or_pack_fails_every_rank_of_its_replica(
 ) -> None:
     """A leader whose read fails (at its first group) or whose packing fails (at its second
     group, which it packs before the engine takes the first) raises, and the other ranks of its
-    replica raise its error at that group instead of waiting."""
+    replica raise its error at that group instead of waiting. The leaders start their reads first,
+    as read-ahead does."""
     _spawn_ranks(
         tmp_path,
         layout=dict(pp_degree=1, dp_degree=2, cp_degree=1, tp_degree=2),
         failure=failure,
+        start_early=True,
     )
 
     failed_group = {"read": 0, "pack": 1}[failure]
