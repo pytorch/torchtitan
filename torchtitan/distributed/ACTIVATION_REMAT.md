@@ -315,9 +315,11 @@ communication regions:
 - Shared-expert linear regions. The shared `w2.tp_reduce` region is the
   `Partial -> Shard(0)` reduce-scatter when sequence parallelism is enabled;
   save it together with `w2.linear`.
-- `tp_output_reduction`, which controls the final TP all-reduce when sequence
-  parallelism is disabled. In batch-invariant mode with shared experts, the routed
-  output has its own TP all-reduce, `tp_routed_reduction`.
+- `tp_output_reduction`, which controls the final TP collective when sequence
+  parallelism is disabled: an all-gather of the routed token shard without shared
+  experts, or an all-reduce when folding shared-expert partials. In batch-invariant
+  mode with shared experts, the routed output has its own TP all-gather,
+  `tp_routed_reduction`.
 
 For a common MoE module named `moe`, the corresponding policy is:
 
