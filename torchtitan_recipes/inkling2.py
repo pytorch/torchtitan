@@ -18,6 +18,7 @@ from torchtitan.components.optim import (
 )
 from torchtitan.config import TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.activation_remat import ActivationRematConfig
 from torchtitan.models.inkling2 import build_model_config
 from torchtitan.trainer import Trainer
 
@@ -61,6 +62,11 @@ def build_training_config(
             disable_accelerator_graphs=True,
         ),
         parallelism=parallelism,
+        activation_remat=ActivationRematConfig(
+            save_regions=["*"],
+            # Default w13 remat plus attention: cheap to replay, expensive to retain.
+            recompute_regions=["*routed_experts.w13.*", "attention.inner_attention"],
+        ),
         checkpointer=CheckpointManager.Config(
             initial_load_path=initial_load_path,
             initial_load_in_hf=initial_load_path is not None,
