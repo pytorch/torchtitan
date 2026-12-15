@@ -67,7 +67,7 @@ back to the trainer's ops:
     batch-dependent split-k, so the two match bitwise.
     Not yet on H100 at head dim 192 (MLA models such as Kimi K3): FA3 gives the
     trainer's unpaged call 128-key tiles and the generator's paged calls 96, which
-    likely explains why their logprobs differ there (TODO in `_FlashAttentionPageSize`).
+    likely explains why their logprobs differ there (TODO in `kv_page_size`).
   - *Flex* (Qwen3 flex): the generator runs vLLM's `FLEX_ATTENTION` backend.
     `BatchInvariantFlexTransform` (a `ModelConfigTransform` the recipe applies
     to both the trainer and generator model configs) pins

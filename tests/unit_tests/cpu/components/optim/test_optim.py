@@ -51,6 +51,7 @@ def test_default_gradient_clipper_uses_distributed_clip_grad_norm() -> None:
     parameters = [torch.nn.Parameter(torch.tensor(1.0))]
     parallelism_context = MagicMock()
     parallelism_context.storage_sharding = FullyShardConfig()
+    parallelism_context.ep_enabled = False
     gradient_clipper_config = Optim.Config().gradient_clipper
     assert isinstance(gradient_clipper_config, GradientClipper.Config)
     gradient_clipper = gradient_clipper_config.build()
@@ -70,6 +71,7 @@ def test_default_gradient_clipper_uses_distributed_clip_grad_norm() -> None:
         parameters,
         1.0,
         foreach=True,
+        edp_mesh=None,
         pp_mesh=parallelism_context.get_optional_mesh("pp"),
     )
     assert grad_norm is expected_grad_norm

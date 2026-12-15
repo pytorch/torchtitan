@@ -115,10 +115,6 @@ def my_rl_pbs():
 
 Every node starts `python_exe`, so on clusters that set up the environment with
 modules, point it at a script that loads them and then runs `exec python "$@"`.
-That script is also the place to set `TMPDIR` to a short path such as `/tmp`:
-PBS sets it to `/var/tmp/pbs.<job id>/...`, which makes Monarch's unix socket
-paths longer than Linux allows (meta-pytorch/monarch#5415; drop this once it is
-fixed).
 
 The launcher's `env` values are part of the config, which the controller may log
 and save (`print_config`, `save_config_file`), so don't put secrets there; set them
