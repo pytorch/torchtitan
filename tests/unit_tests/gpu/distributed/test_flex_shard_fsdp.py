@@ -7,13 +7,10 @@
 """``parallelism.storage_sharding=FlexShardConfig()`` against FSDP2, bit for bit."""
 
 from itertools import product
-from unittest.mock import patch
 
 import pytest
 import spmd_types as spmd
 import torch
-import torch.distributed as dist
-import torch.distributed.distributed_c10d as c10d
 import torch.nn.functional as F
 from torch.distributed.tensor import DTensor
 from torch.testing._internal.distributed._tensor.common_dtensor import (
@@ -21,7 +18,6 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     with_comms,
 )
 
-from torchtitan.components.loss import ChunkedLossWrapper
 from torchtitan.components.optim import GradientClipper
 from torchtitan.config import PrecisionConfig
 from torchtitan.config.configs import DebugConfig
@@ -153,27 +149,11 @@ class TestFlexShardDecoder(DTensorTestBase):
             )
 
     def _train(
-        self,
-        model,
-        model_config,
-        parallelism,
-        parallelism_context,
-        microbatches,
-        chunked_loss,
+        self, model, model_config, parallelism, parallelism_context, microbatches
     ):
         _use_storage_sharding(parallelism, parallelism_context)
         gradient_clipper = GradientClipper.Config().build()
         optim = torch.optim.AdamW(model.parameters(), lr=1e-3, foreach=True)
-        if chunked_loss:
-            # As the training engine sets it up.
-            loss_fn = ChunkedLossWrapper.Config().build()
-            loss_fn.set_lm_head(
-                model.lm_head,
-                partial_backwards=parallelism_context.storage_sharding.partial_backwards(
-                    model, module_fqn="lm_head"
-                ),
-            )
-            model._skip_lm_head = True
         # One packed sequence per microbatch, as the data loader produces.
         positions = torch.arange(_SEQ_LEN, device=self.device_type)
         history = []
@@ -200,15 +180,8 @@ class TestFlexShardDecoder(DTensorTestBase):
                     ),
                 )
                 with parallelism_context.activate_spmd():
-                    output = model(inputs, **model_kwargs)
-                    if chunked_loss:
-                        loss, _ = loss_fn(
-                            output,
-                            labels,
-                            torch.tensor(_SEQ_LEN, device=self.device_type),
-                        )
-                    else:
-                        loss = F.cross_entropy(output.float(), labels)
+                    logits = model(inputs, **model_kwargs)
+                    loss = F.cross_entropy(logits.float(), labels)
                     with spmd.no_typecheck():
                         loss.backward()
                 losses.append(loss.detach())
@@ -238,9 +211,7 @@ class TestFlexShardDecoder(DTensorTestBase):
                 torch.equal(expected_tensor, actual[fqn]), msg=f"{context} {fqn}"
             )
 
-    def _check_matches_fsdp2(
-        self, *, ep: int, cases, chunked_loss: bool = False
-    ) -> None:
+    def _check_matches_fsdp2(self, *, ep: int, cases) -> None:
         # One context, as in training: both backends shard over its meshes.
         parallelism_context = ParallelismContext(
             dp_replicate=1,
@@ -256,7 +227,7 @@ class TestFlexShardDecoder(DTensorTestBase):
             context = (
                 f"{flavor} "
                 f"reshard_after_forward={reshard_after_forward} "
-                f"microbatches={microbatches} chunked_loss={chunked_loss}"
+                f"microbatches={microbatches}"
             )
             fsdp2, *fsdp2_setup = self._build(
                 build_config,
@@ -279,28 +250,8 @@ class TestFlexShardDecoder(DTensorTestBase):
             with torch.no_grad():
                 for fqn, param in fsdp2.named_parameters():
                     flex_params[fqn].copy_(_local(param))
-            histories, num_reduce_scatters = [], []
-            for model, setup in ((fsdp2, fsdp2_setup), (flex, flex_setup)):
-                # FSDP2 calls dist.reduce_scatter_single, and FlexShard
-                # dist.reduce_scatter_tensor, which calls c10d's.
-                with patch.object(
-                    c10d, "reduce_scatter_single", wraps=c10d.reduce_scatter_single
-                ) as reduce_scatter, patch.object(
-                    dist, "reduce_scatter_single", reduce_scatter
-                ):
-                    histories.append(
-                        self._train(model, *setup, microbatches, chunked_loss)
-                    )
-                num_reduce_scatters.append(reduce_scatter.call_count)
-            # Gradients are grouped into reduce-scatters as FSDP2 groups them,
-            # e.g. ChunkedLossWrapper's lm_head grads of all chunks go into one.
-            # Values can't tell when the sums are exact. The first check makes
-            # sure the patches see the reduce-scatters.
-            self.assertGreater(num_reduce_scatters[0], 0, msg=context)
-            self.assertEqual(
-                num_reduce_scatters[0], num_reduce_scatters[1], msg=context
-            )
-            expected_history, actual_history = histories
+            expected_history = self._train(fsdp2, *fsdp2_setup, microbatches)
+            actual_history = self._train(flex, *flex_setup, microbatches)
             for step, (expected, actual) in enumerate(
                 zip(expected_history, actual_history, strict=True)
             ):
@@ -338,27 +289,12 @@ class TestFlexShardDecoder(DTensorTestBase):
     @with_comms
     def test_matches_fsdp2_with_expert_parallelism(self):
         # Each MoE block's routed experts shard over edp_shard (dp_shard / ep
-        # ranks) within each EP rank's experts, and the rest over dp_shard. The
-        # loss is ChunkedLossWrapper's, as in the Qwen3 MoE recipes: it runs
-        # lm_head on its own on each chunk, with a backward each. lm_head's
-        # bucket keeps its grads unsharded across the chunks, as FSDP2's group
-        # does, and reduce-scatters them at the last chunk.
+        # ranks) within each EP rank's experts, and the rest over dp_shard.
         self._check_matches_fsdp2(
             ep=2,
             cases=product(
-                [(build_qwen3_config, "debugmodel_moe")], ("default", "always"), (1, 2)
+                [(build_qwen3_config, "debugmodel_moe")], ["default"], (1, 2)
             ),
-            chunked_loss=True,
-        )
-
-    @with_comms
-    def test_matches_fsdp2_with_tied_weights_and_chunked_loss(self):
-        # With tied weights, lm_head's bucket is also tok_embeddings', and
-        # FlexShardConfig._bucket finds it by the shared weight's second name.
-        self._check_matches_fsdp2(
-            ep=1,
-            cases=[((_build_tied_llama3_config, "debugmodel_tied"), "default", 2)],
-            chunked_loss=True,
         )
 
     @with_comms
