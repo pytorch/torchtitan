@@ -19,20 +19,19 @@ from torchtitan.models.common.attention import (
     InnerAttention,
     VarlenAttentionMetadata,
 )
-
+from torchtitan.models.common.attention.sparse_indexer import SparseIndexerLoss
 from torchtitan.models.common.attn_gym import AuxRequest, gather_attn
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.rope import RoPE
 
-from .compressor import compressed_cu_seqlens, Compressor, Indexer, SparseIndexerLoss
+from .compressor import compressed_cu_seqlens, Compressor, Indexer
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class DeepSeekV4CompressedSparseAttentionMetadata(VarlenAttentionMetadata):
     """Varlen offsets plus the geometry shared by one sparse-attention variant."""
 
-    cu_seq_compressed: torch.Tensor
     group_start: torch.Tensor
     group_first: torch.Tensor
     compressed_causal_indices: torch.Tensor | None = None
@@ -87,11 +86,10 @@ class DSV4InnerAttention(InnerAttention):
             empty = torch.empty(0, dtype=torch.int32, device=positions.device)
             return DeepSeekV4CompressedSparseAttentionMetadata(
                 cu_seq_q=varlen.cu_seq_q,
-                cu_seq_k=varlen.cu_seq_k,
+                cu_seq_k=torch.zeros_like(varlen.cu_seq_q),
                 max_q=varlen.max_q,
                 max_k=varlen.max_k,
                 window_size=varlen.window_size,
-                cu_seq_compressed=torch.zeros_like(varlen.cu_seq_q),
                 group_start=empty,
                 group_first=torch.empty(0, dtype=torch.bool, device=positions.device),
             )
@@ -116,7 +114,7 @@ class DSV4InnerAttention(InnerAttention):
                 slots < cu_seq_compressed[-1], cu[group_doc] + group * ratio, 0
             )
             return {
-                "cu_seq_compressed": cu_seq_compressed,
+                "cu_seq_k": cu_seq_compressed,
                 "group_start": start,
                 "group_first": group == 0,
             }
@@ -147,7 +145,7 @@ class DSV4InnerAttention(InnerAttention):
         indices are local to the query's document in the packed ``cmp_k_SD``.
         """
         cu_seqlens = attention_metadata.cu_seq_q
-        cu_seqlens_k = attention_metadata.cu_seq_compressed
+        cu_seqlens_k = attention_metadata.cu_seq_k
         with spmd.no_typecheck():
             # gather_attn takes [B, H, T, D]; the KV latent has one head.
             aux_loss = self.aux_loss if self.training else None
