@@ -28,7 +28,21 @@ Sparse attention runs Attention Gym `gather_attn` with `(latent, rope)` pairs.
 | Tensor / sequence parallelism | Supported; each rank needs 16 to 128 query heads for the Attention Gym pair kernel |
 | Expert parallelism | Supported |
 | Pipeline parallelism | Supported |
-| Context parallel | Not supported |
+| Context parallel | Native CP for KDA and all-gather K/V for DSA with contiguous partitions |
+
+## Context parallelism
+
+Set `context_parallel_load_balancer=None` and use `ContextParallelTransform`
+with both `KimiSparseAttention -> AllGatherKVKimiSparseAttention` and
+`InnerKDA -> ContextParallelInnerKDA`. See the H100 integration recipe
+`kimi_k3_1_debugmodel_allgather_kv_cp2`.
+
+DSA shards queries and gathers the KV latent, shared key and indexer key.
+For example, splitting two documents of lengths 3 and 5 across two ranks
+gives rank 1 the last four queries of the second document. Its first query
+can select positions 0 and 1 in that document. Attention Gym's
+`paged_lightning_indexer` recovers this position from the visible prefix
+length (5) and the local query count (4).
 
 ## Numerical Parity
 
