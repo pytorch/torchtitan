@@ -628,14 +628,21 @@ def test_ft_replica_groups_agree_on_the_log_step(monkeypatch) -> None:
     assert c_log.end_to_end_divisors[-1] == 2
 
 
-def test_ft_logs_the_learning_rate_the_optimizer_stepped_with(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "votes", [[True], [False, True]], ids=["vote-yes", "vote-no-then-yes"]
+)
+def test_ft_logs_the_learning_rate_the_optimizer_stepped_with(
+    monkeypatch, votes
+) -> None:
     """The logged LR is the one the optimizer stepped with, also when the LR
     schedule's epoch is not the step, as after a resume with lr_scheduler in
-    checkpointer.exclude_from_loading."""
-    _, step, log, _ = _replica_group_logs(
-        monkeypatch, [True], loaded_step=19, load_lr_schedule=False
+    checkpointer.exclude_from_loading. A voted-out attempt undoes exactly one
+    step of the LR schedule, so the retry uses the same LR."""
+    _, step, log, lr_schedulers = _replica_group_logs(
+        monkeypatch, votes, loaded_step=19, load_lr_schedule=False
     )
     assert step == 20
+    assert lr_schedulers.state_dict() == {"last_epoch": 1}
     assert log.call_args.kwargs["extra_metrics"]["lr"] == _learning_rates(1)[0]
 
 

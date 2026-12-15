@@ -174,9 +174,13 @@ class FaultTolerantTrainingEngine(TrainingEngine):
                 # The LR schedule stepped from the (possibly recovered) epoch.
                 self.num_completed_steps += 1
                 return grad_norm
-            # The step runs again: undo the LR schedule's step.
+            # The step runs again: undo the one LR schedule step that
+            # Optim.step took after any recovery, which can leave the LR epoch
+            # different from the step (lr_scheduler excluded from loading).
             lr_schedulers = self.optim.lr_schedulers
-            lr_schedulers.load_state_dict({"last_epoch": self.num_completed_steps})
+            lr_schedulers.load_state_dict(
+                {"last_epoch": lr_schedulers.schedulers[0].last_epoch - 1}
+            )
             for scheduler in lr_schedulers.schedulers:
                 for group, lr in zip(
                     scheduler.optimizer.param_groups,
