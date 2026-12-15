@@ -82,6 +82,19 @@ class _Read(NamedTuple):
     """Offset in the generator's prefetch buffer of ``key``."""
 
 
+class StagingCopy(NamedTuple):
+    """Copy a trainer-local tensor slice into its view of the staging buffer."""
+
+    key: str
+    """State dict key of the source tensor."""
+    local_index: tuple[slice, ...]
+    """Slice within the trainer rank's local tensor, not the global tensor."""
+    byte_offset: int
+    """Start of the view in the trainer's staging buffer, in bytes."""
+    view: torch.Tensor
+    """Destination view with the piece's shape and transfer dtype."""
+
+
 class _PackedPiece(NamedTuple):
     """A piece read whole into a packed prefetch buffer, and where it goes in the
     generator rank's shard."""
