@@ -274,6 +274,15 @@ class FullyShardConfig(StorageShardingConfig):
             pp_mesh=pp_mesh,
         )
 
+    def declare_optimizer_state_layouts(
+        self,
+        optimizers: list[torch.optim.Optimizer],
+        *,
+        model_parts: list[nn.Module],
+    ) -> None:
+        # FSDP2's optimizer states are DTensors, which carry their layouts.
+        del optimizers, model_parts
+
     @staticmethod
     def _unit_holds_only_embedding_weights(
         fsdp_module: FSDPModule, model: nn.Module
