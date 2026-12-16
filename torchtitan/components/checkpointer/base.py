@@ -45,10 +45,22 @@ EMA = "ema"
 
 # The file each checkpoint manager writes last to mark a step-N complete.
 DCP_COMPLETION_FILE = ".metadata"
-_COMPLETION_FILE_TO_MANAGER = {
-    DCP_COMPLETION_FILE: "CheckpointManager",
-    "metadata.pkl": "TorchCheckpointingManager",
-}
+
+
+def _completion_file_to_manager() -> dict[str, str]:
+    """Map each checkpoint manager's completion filename to its class name.
+
+    Imports ``torch_checkpointing`` lazily so DCP-only runs keep zero import cost.
+    """
+    mapping = {DCP_COMPLETION_FILE: "CheckpointManager"}
+    try:
+        from torch_checkpointing.metadata_serialization import (
+            METADATA_FILE_NAME as tc_metadata_file_name,
+        )
+    except ImportError:
+        tc_metadata_file_name = "metadata.pkl"
+    mapping[tc_metadata_file_name] = "TorchCheckpointingManager"
+    return mapping
 
 
 class ParamCheckpointType(StrEnum):
@@ -422,6 +434,7 @@ class BaseCheckpointManager(Configurable, ABC):
             if has_checkpoint_folder:
                 # Refuse a folder holding another manager's step-N checkpoints so
                 # this manager cannot start fresh and purge them on its first save.
+                completion_map = _completion_file_to_manager()
                 other_checkpoints = []
                 for dirname in sorted(self._storage.listdir(self.folder)):
                     if self._parse_step(dirname) is None:
@@ -433,7 +446,7 @@ class BaseCheckpointManager(Configurable, ABC):
                     if completion_file is not None:
                         other_checkpoints.append(
                             f"{dirname} ({completion_file}: "
-                            f"{_COMPLETION_FILE_TO_MANAGER[completion_file]})"
+                            f"{completion_map[completion_file]})"
                         )
                 if other_checkpoints:
                     raise ValueError(
@@ -509,11 +522,12 @@ class BaseCheckpointManager(Configurable, ABC):
                 if not from_hf and not self._is_resumable_checkpoint(checkpoint_id):
                     completion_file = self._other_manager_completion_file(checkpoint_id)
                     if completion_file is not None:
+                        writer = _completion_file_to_manager()[completion_file]
                         raise ValueError(
                             f"Checkpoint {checkpoint_id} holds {completion_file}, so "
-                            f"{_COMPLETION_FILE_TO_MANAGER[completion_file]} wrote it, "
+                            f"{writer} wrote it, "
                             f"and {type(self).__name__} can't read it. Load it with "
-                            f"{_COMPLETION_FILE_TO_MANAGER[completion_file]}."
+                            f"{writer}."
                         )
                     raise ValueError(
                         f"Checkpoint {checkpoint_id} is not a complete checkpoint: "
@@ -765,7 +779,7 @@ class BaseCheckpointManager(Configurable, ABC):
         if self._is_resumable_checkpoint(checkpoint_dir):
             return None
 
-        for completion_file in _COMPLETION_FILE_TO_MANAGER:
+        for completion_file in _completion_file_to_manager():
             if self._storage.isfile(filesystem.join(checkpoint_dir, completion_file)):
                 return completion_file
         return None
