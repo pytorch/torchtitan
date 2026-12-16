@@ -144,6 +144,7 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
         generator_topk_logprobs: torch.Tensor | None = None,
         generator_kept_token_ids: torch.Tensor | None = None,
         generator_kept_logprobs: torch.Tensor | None = None,
+        sequence_keep_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Compute the policy-gradient loss.
 
@@ -164,6 +165,8 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
                 are renormalized over it, and it is score centering's head.
             generator_kept_logprobs: [T, top_k] the generator's logprobs of those ids,
                 renormalized over each kept set; -inf on padding.
+            sequence_keep_mask: Optional [T] bool mask gating only the loss term (metrics
+                and denominator keep ``effective_loss_mask``).
 
         Returns:
             (loss, metrics) where loss is a scalar tensor and metrics is a dict of
@@ -254,7 +257,12 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
             )
             token_loss = token_loss + advantages * correction
 
-        masked_loss = token_loss * effective_loss_mask
+        loss_mask_for_loss = (
+            effective_loss_mask & sequence_keep_mask
+            if sequence_keep_mask is not None
+            else effective_loss_mask
+        )
+        masked_loss = token_loss * loss_mask_for_loss
         loss = _normalize(masked_loss.sum(), global_loss_token_counts)
 
         with torch.no_grad():
@@ -297,4 +305,9 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
                 ),
             }
 
+        if sequence_keep_mask is not None:
+            masked = (effective_loss_mask & ~sequence_keep_mask).float().sum()
+            metrics["loss/seq_ratio_masked_token_frac"] = _normalize(
+                masked, global_loss_token_counts
+            ).detach()
         return loss, metrics

@@ -39,6 +39,7 @@ class _TrainingBatchBuilderActorEndpoints:
         enable_structured_logging: bool,
         vision_processor: VisionProcessor.Config | None = None,
         build_mrope_positions: bool = False,
+        include_sequence_ids: bool = False,
     ) -> None:
         init_logger()
         sl.init_structured_logger(
@@ -60,6 +61,7 @@ class _TrainingBatchBuilderActorEndpoints:
             replays_kept_sets=replays_kept_sets,
             vision_processor=vision_processor,
             build_mrope_positions=build_mrope_positions,
+            include_sequence_ids=include_sequence_ids,
         )
 
     @endpoint
