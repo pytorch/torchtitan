@@ -200,6 +200,18 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                     "TP and CP ranks would initialize identical parameter shards."
                 )
 
+            if (
+                self.comm.process_group_options
+                and self.parallelism.storage_sharding.enable_cpu_offloading
+            ):
+                # The world group is then "<device>:<backend>,cpu:gloo"; an axis
+                # override names one backend and would drop gloo for that axis's
+                # CPU collectives.
+                raise ValueError(
+                    "comm.process_group_options is not supported with "
+                    "parallelism.storage_sharding.enable_cpu_offloading"
+                )
+
             if self.parallelism.num_pp_microbatches <= 0:
                 raise ValueError(
                     "parallelism.num_pp_microbatches must be greater than 0."

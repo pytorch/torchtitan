@@ -301,18 +301,18 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
         params: Iterable[dict[str, Any]] | Iterable[Tensor],
         parallelism_context: ParallelismContext | None = None,
     ) -> None:
-        options = config.redistribution_process_group_options
+        pg_options = config.redistribution_process_group_options
         default_backend = dist.get_backend() if dist.is_initialized() else None
-        if options is not None and default_backend == "fake":
+        if pg_options is not None and default_backend == "fake":
             warnings.warn(
                 "Redistribution process-group options are not modeled by the "
                 "fake process group; building transport meshes without them",
                 stacklevel=2,
             )
-            options = None
+            pg_options = None
         transport_meshes: tuple[DeviceMesh, ...] = ()
         if parallelism_context is None:
-            if options is not None:
+            if pg_options is not None:
                 raise ValueError(
                     "redistribution_process_group_options requires a "
                     "parallelism_context"
@@ -324,9 +324,8 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
             axes_list: list[tuple[str, ...]] = []
             if parallelism_context.tp > 1:
                 axes_list.append((*dense_shard_axes, "tp"))
-            if options is not None:
-                override = options.backend_override
-                backend = override[0] if isinstance(override, tuple) else override
+            if pg_options is not None:
+                backend = pg_options.backend
                 if default_backend is None or backend not in default_backend:
                     raise ValueError(
                         f"redistribution_process_group_options are for {backend!r}, "
@@ -339,7 +338,7 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
             # (e.g. dp_shard and edp_shard) share a mesh, since FlexShard
             # matches transport meshes by ranks.
             transport_meshes = parallelism_context.build_optimizer_meshes(
-                axes_list, process_group_options=options
+                axes_list, process_group_options=pg_options
             )
         super().__init__(
             cast(Iterable[dict[str, Any]], params),

@@ -478,9 +478,16 @@ class GraphTrainer(Trainer):
                     "training.preprocess_microbatch_groups_lazily is not supported "
                     "with GraphTrainer."
                 )
-            if self.comm.process_group_options:
+            if self.comm.process_group_options and (
+                self.compile.enable_fsdp_ag_rs_overlap
+                or self.compile.ep_overlap.enabled
+            ):
+                # Both passes move collectives onto new process groups created
+                # with default options, so the configured options would be
+                # dropped for them.
                 raise ValueError(
-                    "comm.process_group_options is not supported with GraphTrainer."
+                    "comm.process_group_options is not supported with "
+                    "compile.enable_fsdp_ag_rs_overlap or compile.ep_overlap.enabled"
                 )
             if self.compile.trace_optimizer_step:
                 if self.parallelism.pipeline_parallel_degree > 1:

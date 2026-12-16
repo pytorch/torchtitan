@@ -16,9 +16,11 @@ from unittest.mock import patch
 import spmd_types as spmd
 import torch
 import torch.distributed as dist
+import torch.nn as nn
 from spmd_types import SpmdType
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import Replicate
+from torch.distributed.fsdp import fully_shard
+from torch.distributed.tensor import distribute_module, Replicate
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     with_comms,
@@ -51,7 +53,7 @@ class _FakeBackendOptions(ProcessGroupOptions):
     """Selects the fake backend, so the tests need no NCCL."""
 
     @property
-    def backend_override(self) -> str:
+    def backend(self) -> str:
         return "fake"
 
 
@@ -1128,37 +1130,35 @@ class TestFsdpContextParallelShardGroup(unittest.TestCase):
         dist.destroy_process_group()
 
     @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
-    def test_fsdp_reuses_the_dp_shard_cp_group_built_with_options(self):
-        """fully_shard flattens ("dp_shard", "cp") as "dp_shard_cp" and reuses a
-        flattened mesh of that name; build_mesh() creating it with the options
-        is what applies them. Without options FSDP creates the group itself."""
-        for options, prebuilt in (
-            ({"dp_shard_cp": _FakeBackendOptions()}, True),
-            ({}, False),
-        ):
-            parallelism_context = ParallelismContext(
-                dp_replicate=1,
-                dp_shard=2,
-                cp=2,
-                tp=1,
-                pp=1,
-                ep=1,
-                world_size=4,
-                enable_sequence_parallel=False,
-                process_group_options=options,
-            )
-            parallelism_context.build_mesh()
-            storage_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
-            assert dp_mesh_dims is not None
-            self.assertEqual(dp_mesh_dims.shard, ("dp_shard", "cp"))
-            flatten_mapping = storage_mesh._get_root_mesh()._flatten_mapping
-            self.assertEqual("dp_shard_cp" in flatten_mapping, prebuilt)
-            if prebuilt:
-                # What fully_shard does with the shard axes ("dp_shard", "cp").
-                self.assertIs(
-                    storage_mesh["dp_shard", "cp"]._flatten("dp_shard_cp"),
-                    flatten_mapping["dp_shard_cp"],
-                )
+    def test_fully_shard_uses_the_dp_shard_cp_group_built_with_options(self):
+        """fully_shard shards over the dp_shard_cp group build_mesh() created
+        with the options. Fails if upstream fully_shard stops reusing that
+        group (e.g. renames its flattened mesh), which would otherwise drop
+        the options silently."""
+        parallelism_context = ParallelismContext(
+            dp_replicate=1,
+            dp_shard=2,
+            cp=2,
+            tp=1,
+            pp=1,
+            ep=1,
+            world_size=4,
+            enable_sequence_parallel=False,
+            process_group_options={"dp_shard_cp": _FakeBackendOptions()},
+        )
+        parallelism_context.build_mesh()
+        storage_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
+        assert dp_mesh_dims is not None
+        prebuilt_group = (
+            storage_mesh._get_root_mesh()._flatten_mapping["dp_shard_cp"].get_group()
+        )
+
+        module = distribute_module(nn.Linear(8, 8), storage_mesh)
+        fully_shard(module, mesh=storage_mesh, dp_mesh_dims=dp_mesh_dims)
+
+        fsdp_param_group = module._get_fsdp_state()._fsdp_param_group
+        assert fsdp_param_group is not None
+        self.assertIs(fsdp_param_group.mesh_info.shard_process_group, prebuilt_group)
 
 
 if __name__ == "__main__":

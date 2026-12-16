@@ -357,6 +357,16 @@ class ParallelismContext:
             (self.pp, self.dp_replicate, self.dp_shard, self.cp, self.tp),
         )
         if MeshAxisName.DP_SHARD_CP in self.process_group_options:
+            # Under CP, fully_shard flattens its shard axes itself as
+            # mesh[("dp_shard", "cp")]._flatten("dp_shard_cp") and takes no
+            # process-group options. Flattening the same name first, with the
+            # options, makes fully_shard reuse this group.
+            # TODO: relies on two private upstream behaviors -- fully_shard
+            # naming its flattened mesh "_".join(shard axes) and
+            # DeviceMesh._flatten returning an existing mesh of that name.
+            # Replace with a public way to pass options for FSDP's flattened
+            # shard group once PyTorch has one:
+            # https://github.com/pytorch/pytorch/issues/209966
             full_dense_mesh_for_fsdp["dp_shard", "cp"]._flatten(
                 MeshAxisName.DP_SHARD_CP.value,
                 backend_override=self.process_group_options[
@@ -560,10 +570,8 @@ class ParallelismContext:
             self.build_mesh()
         backend, pg_options = None, None
         if process_group_options is not None:
-            override = process_group_options.backend_override
-            backend, pg_options = (
-                override if isinstance(override, tuple) else (override, None)
-            )
+            backend = process_group_options.backend
+            pg_options = process_group_options.backend_options
         rank = dist.get_rank()
         created_rank_sets: set[tuple[int, ...]] = set()
         meshes = []
