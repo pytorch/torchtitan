@@ -50,6 +50,9 @@ from torchtitan.rl.transport.model_state_dict import (
 
 logger = logging.getLogger(__name__)
 
+# About 3x the slowest stop measured on 8 GPUs, 21s for a frozen process that Monarch kills after two 10s waits.
+_STOP_TIMEOUT_S = 60.0
+
 
 _T = TypeVar("_T")
 
@@ -319,6 +322,15 @@ class MonarchActorSystem(ActorSystem):
             self._generator_names[index], self._generator_hosts[index]
         )
 
+    async def stop_generator(self, index: int) -> None:
+        await _logged(
+            "Stopped",
+            "Stopping",
+            functools.partial(self._generator_label, index),
+            self._generator_owners[index].stop_procs.call_one(),
+            timeout_s=_STOP_TIMEOUT_S,
+        )
+
     async def stop(self) -> None:
         stops = [
             (functools.partial(_on_rank0_host, name, host), mesh.stop())
@@ -329,19 +341,17 @@ class MonarchActorSystem(ActorSystem):
             )
             if mesh is not None
         ]
-        stops += [
-            (
-                functools.partial(self._generator_label, index),
-                owner.stop_procs.call_one(),
-            )
-            for index, owner in enumerate(self._generator_owners)
-        ]
         self._router_mesh, self._training_batch_builder_mesh = None, None
         self._trainer_mesh = None
         self._trainer, self._generators = None, []
-        # At once, and safe to repeat: the meshes are cleared above and each owner stops its procs once.
+        # At once, and safe to repeat: the meshes are cleared above and each owner stops its procs once. A generator
+        # stop the scheduler gave up on can still be in flight, and the owner's repeat stop waits on it.
         await asyncio.gather(
             *(_logged("Stopped", "Stopping", name, stop) for name, stop in stops),
+            *(
+                self.stop_generator(index)
+                for index in range(len(self._generator_owners))
+            ),
             return_exceptions=True,
         )
 
