@@ -1004,6 +1004,7 @@ def rl_grpo_cp2_fsdp2_gen_tp2() -> Controller.Config:
 def rl_grpo_fsdp2_gen_tp2_compile() -> Controller.Config:
     config = rl_grpo_qwen3_0_6b_varlen(seq_len=1024)
     config.num_generators = 3
+    config.async_loop.warmup_trainer_before_first_step = True
     config.trainer.parallelism.data_parallel_shard_degree = 2
     config.trainer.parallelism.tensor_parallel_degree = 1
     config.generator.parallelism.tensor_parallel_degree = 2
@@ -1019,6 +1020,7 @@ def rl_grpo_fsdp2_gen_tp2_compile() -> Controller.Config:
 def rl_grpo_pp2_interleaved1f1b_fsdp2_gen_tp2() -> Controller.Config:
     config = rl_grpo_qwen3_0_6b_varlen_no_compile(seq_len=1024)
     config.num_generators = 2
+    config.async_loop.warmup_trainer_before_first_step = True
     config.trainer.parallelism.pipeline_parallel_degree = 2
     # Two stages per rank, so each trainer rank also publishes two model parts.
     config.trainer.parallelism.pipeline_parallel_schedule = "Interleaved1F1B"

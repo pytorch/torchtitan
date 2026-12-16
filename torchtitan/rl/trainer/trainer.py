@@ -24,6 +24,8 @@ from torchtitan.config.validation import validate_model_training_config
 from torchtitan.distributed import utils as dist_utils
 from torchtitan.models.base.model import BaseModel
 from torchtitan.models.common.aux_loss import collect_aux_loss_metrics
+from torchtitan.models.common.config_utils import decoder_vocab_size
+from torchtitan.models.common.mtp import get_mtp_token_counts
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.observability.metrics import compute_training_performance_metrics
@@ -261,6 +263,97 @@ class Trainer(Configurable):
             }
         )
         return out
+
+    @sl.log_trace_span("trainer_warmup")
+    async def warmup(self) -> None:
+        """Compile forward, backward, and gradient clipping without changing training state.
+
+        Before / after::
+
+            model parameters, buffers, optimizer state, ntokens_seen  ->  unchanged
+            parameter gradients                                       ->  None
+            compiled regions (fwd, bwd, clip_grad_norm)               ->  warmed
+        """
+        engine = self.engine
+        num_pp_microbatches = (
+            self.config.parallelism.num_pp_microbatches
+            if engine.parallelism_context.pp_enabled
+            else 1
+        )
+        num_tokens = self.config.training.num_tokens_per_microbatch_per_dp_rank
+        vocab_size = decoder_vocab_size(self.config.model)
+
+        rng = torch.Generator(device="cpu").manual_seed(12345 + self.dp_rank)
+        token_ids = torch.randint(1, vocab_size, (num_tokens,), generator=rng)
+        labels = torch.randint(1, vocab_size, (num_tokens,), generator=rng)
+
+        # Pack one document per max_context_length tokens; pad any tail past max_num_documents.
+        max_context_length = self.config.model.max_context_length
+        document_length = min(num_tokens, max_context_length)
+        positions = torch.arange(num_tokens, dtype=torch.int64) % document_length
+        padding_mask = torch.zeros(num_tokens, dtype=torch.bool)
+        num_valid_tokens = num_tokens
+        if engine.max_num_documents is not None:
+            num_valid_tokens = min(
+                num_tokens, engine.max_num_documents * document_length
+            )
+            padding_mask[num_valid_tokens:] = True
+
+        loss_mask = torch.zeros(num_tokens, dtype=torch.bool)
+        num_loss_tokens = max(1, num_valid_tokens // 5)
+        loss_mask[num_valid_tokens - num_loss_tokens : num_valid_tokens] = True
+        loss_token_counts, routing_token_counts = get_mtp_token_counts(
+            target_mask=loss_mask,
+            positions=positions,
+            padding_mask=padding_mask,
+            num_mtp_layers=0,
+        )
+
+        synthetic = TrainingMicrobatch(
+            input=token_ids,
+            labels=labels,
+            positions=positions,
+            padding_mask=padding_mask,
+            loss_token_counts=loss_token_counts,
+            routing_token_counts=routing_token_counts,
+            generator_logprobs=torch.full((num_tokens,), -1.0, dtype=torch.float32),
+            temperature=torch.ones(num_tokens, dtype=torch.float32),
+            loss_mask=loss_mask,
+            advantages=torch.zeros(num_tokens, dtype=torch.float32),
+        )
+        global_loss_token_counts = loss_token_counts * (
+            self.dp_size * num_pp_microbatches
+        )
+        global_routing_token_counts = routing_token_counts * (
+            self.dp_size * num_pp_microbatches
+        )
+
+        # Save buffers mutated during forward (e.g. MoE aux-loss expert-count accumulators
+        # that only the optimizer pre-step hook clears) so step 1 starts from exact initial state.
+        saved_buffers = [
+            (buffer, buffer.clone())
+            for part in engine.model_parts
+            for buffer in part.buffers()
+        ]
+        saved_ntokens = engine.ntokens_seen
+
+        engine.forward_backward(
+            microbatch_groups=[[synthetic] * num_pp_microbatches],
+            global_loss_token_counts=global_loss_token_counts,
+            global_routing_token_counts=global_routing_token_counts,
+        )
+        engine.optim.clip_grad_norm()
+
+        engine.optim.zero_grad(set_to_none=True)
+        with torch.no_grad():
+            for buffer, saved in saved_buffers:
+                buffer.copy_(saved)
+        engine.ntokens_seen = saved_ntokens
+        engine.device_memory_monitor.reset_peak_stats()
+        logger.info(
+            "Trainer warmup forward/backward/clip complete "
+            f"(num_tokens={num_tokens}, num_pp_microbatches={num_pp_microbatches})"
+        )
 
     @sl.log_trace_span("forward_backward")
     async def forward_backward(

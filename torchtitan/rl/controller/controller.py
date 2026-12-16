@@ -258,6 +258,11 @@ class AsyncLoopConfig(Configurable.Config):
     )
     validation: ValidationConfig = field(default_factory=ValidationConfig)
 
+    warmup_trainer_before_first_step: bool = False
+    """Compile trainer forward, backward, and gradient clipping on one synthetic microbatch
+    group while waiting for the first batch of a run (including after a checkpoint resume),
+    without mutating weights, buffers, optimizer state, or step counts."""
+
     def __post_init__(self) -> None:
         if self.num_prompts_per_train_step < 1:
             raise ValueError(
@@ -524,6 +529,35 @@ class Controller(Configurable):
                     "async_loop.training_batch_builder.rdma_min_tensor_bytes does not support "
                     "trainer pipeline parallelism yet; set it to None."
                 )
+            if self.async_loop.warmup_trainer_before_first_step:
+                if not self.trainer.training.disable_accelerator_graphs:
+                    raise ValueError(
+                        "warmup_trainer_before_first_step requires "
+                        "trainer.training.disable_accelerator_graphs=True"
+                    )
+                if self._score_centering is not None:
+                    raise ValueError(
+                        "warmup_trainer_before_first_step does not synthesize top-k "
+                        "logprobs for score_centering"
+                    )
+                # TODO: synthesize top-k/top-p kept sets when filters_vocab is True.
+                if self.generator.sampling.filters_vocab:
+                    raise ValueError(
+                        "warmup_trainer_before_first_step does not synthesize kept sets "
+                        "for generator.sampling.filters_vocab=True"
+                    )
+                if self.async_loop.training_batch_builder.num_mtp_layers > 0:
+                    raise ValueError(
+                        "warmup_trainer_before_first_step requires "
+                        "training_batch_builder.num_mtp_layers=0, got "
+                        f"{self.async_loop.training_batch_builder.num_mtp_layers}"
+                    )
+                if self.trainer.sdc_replayer is not None:
+                    raise ValueError(
+                        "warmup_trainer_before_first_step is incompatible with "
+                        "trainer.sdc_replayer"
+                    )
+
             generator_model = self.generator.model
             if self.vision_processor is None:
                 if isinstance(generator_model, MultimodalModel.Config):
@@ -1494,12 +1528,25 @@ class Controller(Configurable):
                 sl.log_trace_span("train_step"),
                 step_timer.record("timing/step/total"),
             ):
+                # `.call()` dispatches warmup immediately on all ranks; awaiting collects replies.
+                warmup_future = (
+                    self.trainer.all_ranks.warmup.call()
+                    if step == self.start_step + 1
+                    and self.config.async_loop.warmup_trainer_before_first_step
+                    else None
+                )
                 # Waits for a TrainingBatch to be ready (or None on shutdown).
                 with (
                     sl.log_trace_span("wait_for_training_batch"),
                     step_timer.record("timing/step/wait_for_training_batch"),
                 ):
                     packed = await training_batch_queue.get()
+                if warmup_future is not None:
+                    with (
+                        sl.log_trace_span("wait_for_trainer_warmup"),
+                        step_timer.record("timing/step/wait_for_trainer_warmup"),
+                    ):
+                        await warmup_future
 
                 # A failed pull put its error here (`_pull_model_state_dict_and_release_groups`).
                 if isinstance(packed, Exception):

@@ -62,6 +62,10 @@ class _TrainerActorEndpoints:
         await super().sync_log_step(step, relative_step)
 
     @concurrent_endpoint
+    async def warmup(self) -> None:
+        await super().warmup()
+
+    @concurrent_endpoint
     async def forward_backward(
         self,
         microbatch_groups: (
