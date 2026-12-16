@@ -122,7 +122,6 @@ def test_execution_planner_steps_1_to_6_and_fast_static_cache_hit(tmp_path: Path
         device=device,
         loss_fn=lambda outs, _mb: outs[0].float().pow(2).mean(),
         enable_gpu_probing=True,
-        enable_unified_pool=True,
     )
     try:
         assert not planned.cache_hit
@@ -147,7 +146,6 @@ def test_execution_planner_steps_1_to_6_and_fast_static_cache_hit(tmp_path: Path
         num_microbatches=2,
         device=device,
         enable_gpu_probing=True,
-        enable_unified_pool=True,
     )
     hit_elapsed = time.perf_counter() - t0
     try:

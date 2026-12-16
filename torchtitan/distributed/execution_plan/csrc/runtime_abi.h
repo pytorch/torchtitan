@@ -5,16 +5,18 @@
 // LICENSE file in the root directory of this source tree.
 
 /*
- * Shared C/C++20 runtime ABI for the unified lifetime-scoped GPU memory pool
- * and Rust-generated native execution plans (`plan_<hash>.so`).
+ * Shared C/C++20 runtime ABI for the process-global single static GPU memory
+ * pool and Rust-generated native execution plans (`plan_<hash>.so`).
  *
  * Purpose and Design Rationale
  * ----------------------------
  * Decouples the compiled execution plan binary (`plan_<hash>.so`) from the
- * unified GPU memory pool allocator (`ep_unified_pool.so`) through a minimal,
- * stable C ABI. Both libraries link directly against CUDA Runtime (`libcudart`)
- * and exchange scope lifecycle notifications (`ep_pool_enter_scope`,
- * `ep_pool_exit_scope`, `ep_pool_mark_escaped`) without crossing the Python GIL.
+ * process-global unified GPU slab allocator (`ep_unified_pool.so`) through a
+ * minimal, stable C ABI. Installed process-wide via PyTorch's
+ * `torch.cuda.memory.change_current_allocator`, every GPU allocation across
+ * all threads (parameters, optimizer states, forward activations, background
+ * autograd backward tensors, FSDP2 collectives, and transient workspaces) is
+ * served from one contiguous pre-allocated static slab per device.
  *
  * Public API Overview
  * -------------------
@@ -28,6 +30,7 @@
  * - C entry points exported by `ep_unified_pool.so`:
  *   - `ep_unified_malloc(ssize_t size, int device, cudaStream_t stream)`
  *   - `ep_unified_free(void* ptr, ssize_t size, int device, cudaStream_t stream)`
+ *   - `ep_pool_configure_default_fraction(double fraction)`
  *   - `ep_pool_init(size_t pool_bytes, size_t planned_reserve_bytes, int device)`
  *   - `ep_pool_enter_scope(int32_t op_id)`
  *   - `ep_pool_exit_scope(int32_t op_id, cudaStream_t stream)`
@@ -96,11 +99,13 @@ typedef struct EpCudaGraphSegmentDesc {
 void* ep_unified_malloc(ssize_t size, int device, cudaStream_t stream);
 void ep_unified_free(void* ptr, ssize_t size, int device, cudaStream_t stream);
 
+void ep_pool_configure_default_fraction(double fraction);
 int ep_pool_init(size_t pool_bytes, size_t planned_reserve_bytes, int device);
 void ep_pool_enter_scope(int32_t op_id);
 void ep_pool_exit_scope(int32_t op_id, cudaStream_t stream);
 void ep_pool_mark_escaped(void* ptr);
 void ep_pool_reclaim_ready(void);
+void ep_pool_reset_peak_stats(int device);
 int ep_pool_get_stats(int device, EpPoolStats* out_stats);
 void ep_pool_destroy(int device);
 

@@ -58,6 +58,12 @@ from torchtitan.distributed.execution_plan.precision import (
     LowPrecisionSpec,
     apply_selective_low_precision,
 )
+from torchtitan.distributed.execution_plan.runtime.memory_pool import (
+    UnifiedMemoryPool,
+    UnifiedPoolStats,
+    install_global_unified_pool,
+    is_global_unified_pool_installed,
+)
 from torchtitan.distributed.execution_plan.visualize import (
     export_chrome_trace,
     render_plan_report_html,
@@ -77,9 +83,13 @@ __all__ = [
     "OracleConfig",
     "PlannedExecution",
     "SearchConfig",
+    "UnifiedMemoryPool",
+    "UnifiedPoolStats",
     "apply_selective_low_precision",
     "auto_plan_and_compile",
     "export_chrome_trace",
+    "install_global_unified_pool",
+    "is_global_unified_pool_installed",
     "load_rust_core",
     "render_plan_report_html",
 ]

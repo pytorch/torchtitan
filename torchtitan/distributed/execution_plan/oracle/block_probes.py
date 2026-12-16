@@ -56,6 +56,11 @@ from torchtitan.distributed.execution_plan.meta_init import (
     materialize_meta_module_,
 )
 from torchtitan.distributed.execution_plan.oracle.probes import ProbeContext, ProbeExecutor
+from torchtitan.distributed.execution_plan.runtime.memory_pool import (
+    allocated_memory_bytes,
+    peak_memory_bytes,
+    reset_peak_memory_stats,
+)
 
 
 def _find_archetype_step(ctx: ProbeContext, archetype_id: int) -> Any:
@@ -82,8 +87,8 @@ def _time_callable_us(
         del state, out
     if device.type == "cuda":
         torch.cuda.synchronize(device)
-        torch.cuda.reset_peak_memory_stats(device)
-        base_mem = torch.cuda.memory_allocated(device)
+        reset_peak_memory_stats(device)
+        base_mem = allocated_memory_bytes(device)
     else:
         base_mem = 0
 
@@ -100,7 +105,7 @@ def _time_callable_us(
             torch.cuda.synchronize(device)
             samples_us.append(max(0.01, float(ev_s.elapsed_time(ev_e)) * 1000.0))
             if sample_idx == num_samples - 1:
-                steady_delta = max(0, int(torch.cuda.memory_allocated(device)) - base_mem)
+                steady_delta = max(0, allocated_memory_bytes(device) - base_mem)
         else:
             t0 = time.perf_counter()
             out = fn(state) if setup_fn is not None else fn()
@@ -110,7 +115,7 @@ def _time_callable_us(
         del state, out
 
     if device.type == "cuda":
-        peak_delta = max(0, int(torch.cuda.max_memory_allocated(device)) - base_mem)
+        peak_delta = max(0, peak_memory_bytes(device) - base_mem)
     else:
         peak_delta = 0
         steady_delta = 0

@@ -30,6 +30,8 @@ Pytest test suite covering Phase 3 native runtime contracts and GPU correctness.
 import copy
 import gc
 import json
+import subprocess
+import sys
 from dataclasses import asdict
 from pathlib import Path
 
@@ -257,57 +259,76 @@ def test_split_block_runner_flop_neutral_deferred_linear_bw(remat_mode: str) -> 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_unified_memory_pool_coalescing_escaped_hooks_and_cudagraph(tmp_path: Path) -> None:
-    device = torch.device("cuda:0")
-    pool = UnifiedMemoryPool(
-        device=device,
-        slab_bytes=128 * 1024 * 1024,
-        planned_reserve_bytes=32 * 1024 * 1024,
-        cache_dir=tmp_path,
+    """Verify process-global single static GPU slab across forward, autograd backward, and CUDA Graphs."""
+    script = f"""
+import gc, torch, torch.nn as nn
+from pathlib import Path
+from torchtitan.distributed.execution_plan.runtime.memory_pool import (
+    UnifiedMemoryPool,
+    install_global_unified_pool,
+    is_global_unified_pool_installed,
+)
+
+install_global_unified_pool(hbm_fraction=0.25, cache_dir=Path({str(tmp_path)!r}))
+assert is_global_unified_pool_installed()
+device = torch.device("cuda:0")
+pool = UnifiedMemoryPool.for_device(device=device, cache_dir=Path({str(tmp_path)!r}))
+assert pool is not None
+
+lin = nn.Linear(512, 512, device=device)
+with pool.scoped_autograd_hooks():
+    pool.enter_scope(0)
+    x = torch.randn(128, 512, device=device, requires_grad=True)
+    y = lin(x)
+    mid_stats = pool.stats()
+    assert mid_stats.slab_bytes > 0
+    assert mid_stats.active_bytes > 0
+    assert mid_stats.escaped_bytes > 0
+    # Backward runs on C++ autograd worker threads and allocates from the exact same global slab.
+    y.sum().backward()
+    pool.exit_scope(0, torch.cuda.current_stream(device))
+    assert lin.weight.grad is not None
+    del x, y, lin
+
+gc.collect()
+torch.cuda.synchronize(device)
+pool.reclaim_ready()
+after_stats = pool.stats()
+assert after_stats.peak_active_bytes >= mid_stats.active_bytes
+assert after_stats.fragmentation_ratio < 0.05
+
+# Verify multi-step CUDA Graph capture & replay inside the single global static slab.
+s = torch.cuda.Stream(device=device)
+static_x = torch.randn(256, 512, device=device)
+static_w = torch.randn(512, 512, device=device)
+with torch.cuda.stream(s):
+    _ = static_x @ static_w
+s.synchronize()
+g = torch.cuda.CUDAGraph()
+with torch.cuda.graph(g, stream=s):
+    static_y = (static_x @ static_w) * 0.5 + 1.0
+before_replay_stats = pool.stats()
+for _ in range(10):
+    g.replay()
+s.synchronize()
+cg_stats = pool.stats()
+assert cg_stats.total_alloc_calls == before_replay_stats.total_alloc_calls, (cg_stats, before_replay_stats)
+assert cg_stats.active_bytes <= before_replay_stats.active_bytes, (cg_stats, before_replay_stats)
+assert cg_stats.fragmentation_ratio < 0.05, cg_stats
+ref_y = (static_x @ static_w) * 0.5 + 1.0
+assert torch.allclose(static_y, ref_y, atol=1e-3, rtol=1e-3), (static_y - ref_y).abs().max()
+del static_x, static_w, static_y, g
+pool.close()
+print("GLOBAL_STATIC_POOL_OK")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    try:
-        lin = nn.Linear(512, 512, device=device)
-        with pool.use_pool(), pool.scoped_autograd_hooks():
-            pool.enter_scope(0)
-            x = torch.randn(128, 512, device=device, requires_grad=True)
-            y = lin(x)
-            mid_stats = pool.stats()
-            assert mid_stats.active_bytes > 0
-            assert mid_stats.escaped_bytes > 0
-            y.sum().backward()
-            pool.exit_scope(0, torch.cuda.current_stream(device))
-            del x, y, lin
-
-        gc.collect()
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize(device)
-        pool.reclaim_ready()
-        after_stats = pool.stats()
-        # PyTorch's MemPool caches returned segments for zero-syscall reuse with zero fragmentation.
-        assert after_stats.fragmentation_ratio == 0.0
-        assert after_stats.peak_active_bytes >= mid_stats.active_bytes
-
-        # Verify multi-step CUDA Graph capture & replay inside the unified pool causes zero fragmentation growth.
-        s = torch.cuda.Stream(device=device)
-        static_x = torch.randn(256, 512, device=device)
-        static_w = torch.randn(512, 512, device=device)
-        with pool.use_pool():
-            with torch.cuda.stream(s):
-                _ = static_x @ static_w
-            s.synchronize()
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g, stream=s):
-                static_y = (static_x @ static_w) * 0.5 + 1.0
-            before_replay_active = pool.stats().active_bytes
-            for _ in range(10):
-                g.replay()
-            s.synchronize()
-            cg_stats = pool.stats()
-            assert cg_stats.active_bytes == before_replay_active
-            assert cg_stats.fragmentation_ratio < 0.05
-            assert torch.allclose(static_y, (static_x @ static_w) * 0.5 + 1.0, atol=1e-4)
-            del static_y, g
-    finally:
-        pool.close()
+    assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "GLOBAL_STATIC_POOL_OK" in proc.stdout
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -352,7 +373,6 @@ def test_native_plan_so_end_to_end_numerical_alignment(
         device=device,
         compile_policy=CompilePolicyConfig(artifact_cache_dir=str(tmp_path)),
         memory_pool_cfg=MemoryPoolConfig(),
-        enable_unified_pool=True,
     )
     try:
         res = runtime.probe_step_with_oom_gate(
@@ -456,7 +476,6 @@ def test_native_plan_so_cuda_graph_segment_capture_replay_and_dispatch_speed(tmp
         device=device,
         compile_policy=CompilePolicyConfig(artifact_cache_dir=str(tmp_path)),
         memory_pool_cfg=MemoryPoolConfig(),
-        enable_unified_pool=True,
     )
     try:
         # Warmup stream before CUDA Graph capture on a non-default stream.

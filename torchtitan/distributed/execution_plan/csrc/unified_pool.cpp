@@ -5,42 +5,52 @@
 // LICENSE file in the root directory of this source tree.
 
 /*
- * Unified Lifetime-Scoped GPU Memory Pool (`CUDAPluggableAllocator`).
+ * Process-Global Single Static Unified GPU Memory Pool (`CUDAPluggableAllocator`).
  *
  * Purpose and Design Rationale
  * ----------------------------
- * Eliminates the fragmentation and pool-splitting penalty of disjoint static vs.
- * dynamic GPU allocators by serving all planned tensors and transient per-block
- * workspaces out of one contiguous pre-allocated GPU slab per device.
+ * Serves EVERY PyTorch CUDA tensor in the process across ALL threads (parameters,
+ * gradients, optimizer states, main-thread forward activations, background-thread
+ * C++ autograd backward tensors, FSDP2 collectives, and transient per-block
+ * workspaces) out of ONE contiguous pre-allocated static GPU slab per device.
  *
- * Allocations inside an active execution unit scope `[t_start, t_end]` draw from
- * coalesced best-fit free holes within the unified slab (256-byte aligned for
- * tensor-core and TMA alignment invariants). When a block is freed on stream `s`,
- * a non-blocking CUDA event (`cudaEventDisableTiming`) is recorded on `s`; the
- * byte range is only returned to the coalesced free-list once `cudaEventQuery`
- * confirms `s` has completed (or immediately when reclaimed on the exact same
- * stream), guaranteeing zero cross-stream memory aliasing under multi-stream
- * compute/communication overlap and multi-segment CUDA Graph replay.
+ * Installed globally via `torch.cuda.memory.change_current_allocator`, this
+ * eliminates both external fragmentation and the dual-pool HBM split caused by
+ * thread-local `MemPool` contexts.
  *
- * Any tensor saved across scopes by PyTorch autograd is tagged via
- * `ep_pool_mark_escaped(ptr)` (invoked from `saved_tensors_hooks`) so its
- * ownership is explicitly tracked until autograd releases it.
+ * Dual-Ended Lifetime Segregation & Multi-Stream Hazard Freedom
+ * -------------------------------------------------------------
+ * 1. Dual-ended placement inside `[0, slab_bytes)`:
+ *    - Persistent / out-of-scope allocations (`current_scope_op_id < 0`) take the
+ *      LOWEST-offset fitting free block and carve from its low end (packing tightly
+ *      upward from offset 0).
+ *    - Block-scoped transient allocations (`current_scope_op_id >= 0`, valid within
+ *      `[t_start, t_end]`) take the HIGHEST-offset fitting free block and carve from
+ *      its high end (packing tightly downward from `slab_bytes`), preserving one
+ *      large contiguous free window in the middle.
+ * 2. Multi-stream hazard freedom (including `Tensor.record_stream` consumers):
+ *    Because PyTorch's `CUDAPluggableAllocator` ABI does not forward `record_stream`
+ *    callbacks, a freed block is NEVER recycled to the global free list until
+ *    non-timing `cudaEvent`s recorded on all observed active streams for that device
+ *    confirm GPU completion (zero cross-stream write-after-read corruption under
+ *    FSDP2 AG/RS overlap and async P2P).
  *
  * Academic Background and Formal Definitions
  * ------------------------------------------
- * Implements a lifetime-aware best-fit coalescing slab allocator pairing with
- * compile-time 2D strip packing (`rust/execution_plan_core/src/verify/memory.rs`)
- * so transient workspaces reuse holes left between long-lived activations without
- * partitioning total device HBM into isolated pools.
+ * Combines dual-ended lifetime-segregated coalescing with non-blocking CUDA event
+ * fence reclamation, matching the compile-time unified-pool scanline envelope
+ * verified in `rust/execution_plan_core/src/verify/memory.rs`.
  *
  * Public API Overview
  * -------------------
  * Exports all C ABI symbols declared in `runtime_abi.h`:
- * - `ep_unified_malloc` / `ep_unified_free`: PyTorch `CUDAPluggableAllocator` hooks.
- * - `ep_pool_init` / `ep_pool_destroy`: reserve and release per-device contiguous slab.
+ * - `ep_unified_malloc` / `ep_unified_free`: process-global PyTorch allocator hooks.
+ * - `ep_pool_configure_default_fraction`: set lazy single-slab HBM fraction (default 0.85).
+ * - `ep_pool_init` / `ep_pool_destroy`: explicitly reserve / release per-device slab.
  * - `ep_pool_enter_scope` / `ep_pool_exit_scope`: delimit execution unit scopes.
- * - `ep_pool_mark_escaped`: mark a pointer as escaping its producing scope.
- * - `ep_pool_reclaim_ready`: poll deferred CUDA events and coalesce completed frees.
+ * - `ep_pool_mark_escaped`: tag an autograd-saved pointer as escaping its producing scope.
+ * - `ep_pool_reclaim_ready`: poll completed deferred CUDA events and coalesce.
+ * - `ep_pool_reset_peak_stats`: reset peak active bytes to current active bytes.
  * - `ep_pool_get_stats`: read exact live slab and fragmentation telemetry.
  *
  * References
@@ -54,6 +64,7 @@
 #include "runtime_abi.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -66,12 +77,23 @@ namespace {
 
 constexpr size_t kAlignmentBytes = 256;
 constexpr int kMaxDevices = 32;
+constexpr size_t kMinAutoSlabBytes = 64ULL * 1024ULL * 1024ULL;
+constexpr size_t kDriverHeadroomBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+constexpr size_t kMaxTrackedStreams = 16;
+constexpr size_t kFenceBatchMaxBlocks = 32;
+constexpr size_t kFenceBatchMaxBytes = 64ULL * 1024ULL * 1024ULL;
+
+std::atomic<double> g_default_hbm_fraction{0.85};
 
 inline size_t align_up(size_t n) {
     if (n == 0) {
         return kAlignmentBytes;
     }
     return (n + kAlignmentBytes - 1) & ~(kAlignmentBytes - 1);
+}
+
+inline size_t align_down(size_t n) {
+    return n & ~(kAlignmentBytes - 1);
 }
 
 struct LiveBlock {
@@ -82,11 +104,14 @@ struct LiveBlock {
     cudaStream_t alloc_stream = nullptr;
 };
 
-struct DeferredFree {
+struct FreedExtent {
     size_t offset = 0;
     size_t size = 0;
-    cudaEvent_t event = nullptr;
-    cudaStream_t stream = nullptr;
+};
+
+struct DeferredFenceBatch {
+    std::vector<FreedExtent> blocks;
+    std::vector<cudaEvent_t> events;
 };
 
 struct DeviceSlab {
@@ -99,19 +124,36 @@ struct DeviceSlab {
     int32_t current_scope_op_id = -1;
 
     // Coalesced free intervals keyed by byte offset: offset -> length.
-    std::map<size_t, size_t> free_blocks;
+    std::map<size_t, size_t> free_by_offset;
     // Live allocations keyed by device pointer.
     std::unordered_map<void*, LiveBlock> live_blocks;
-    // Deferred frees awaiting CUDA stream event completion.
-    std::deque<DeferredFree> deferred_frees;
+    // Unfenced recently freed extents staged for batched multi-stream event recording.
+    std::vector<FreedExtent> staging_frees;
+    size_t staging_free_bytes = 0;
+    // FIFO queue of fenced batches awaiting completion across all observed CUDA streams.
+    std::deque<DeferredFenceBatch> deferred_batches;
+    size_t deferred_block_count = 0;
     // Reusable non-timing CUDA event pool.
     std::vector<cudaEvent_t> event_pool;
+    // Distinct CUDA streams observed on this device (for safe cross-stream reclamation).
+    std::vector<cudaStream_t> observed_streams;
 
     uint64_t active_bytes = 0;
     uint64_t peak_active_bytes = 0;
     uint64_t escaped_bytes = 0;
     uint64_t total_alloc_calls = 0;
     uint64_t total_free_calls = 0;
+
+    void track_stream_locked(cudaStream_t stream) {
+        for (cudaStream_t s : observed_streams) {
+            if (s == stream) {
+                return;
+            }
+        }
+        if (observed_streams.size() < kMaxTrackedStreams) {
+            observed_streams.push_back(stream);
+        }
+    }
 
     cudaEvent_t acquire_event_locked() {
         if (!event_pool.empty()) {
@@ -127,76 +169,228 @@ struct DeviceSlab {
         return ev;
     }
 
+    void release_events_locked(std::vector<cudaEvent_t>& events) {
+        for (cudaEvent_t ev : events) {
+            if (ev != nullptr) {
+                event_pool.push_back(ev);
+            }
+        }
+        events.clear();
+    }
+
     void insert_and_coalesce_locked(size_t offset, size_t size) {
         if (size == 0) {
             return;
         }
-        auto next = free_blocks.lower_bound(offset);
-        if (next != free_blocks.begin()) {
+        auto next = free_by_offset.lower_bound(offset);
+        if (next != free_by_offset.begin()) {
             auto prev = std::prev(next);
             if (prev->first + prev->second == offset) {
                 offset = prev->first;
                 size += prev->second;
-                free_blocks.erase(prev);
+                free_by_offset.erase(prev);
             }
         }
-        if (next != free_blocks.end() && offset + size == next->first) {
+        if (next != free_by_offset.end() && offset + size == next->first) {
             size += next->second;
-            free_blocks.erase(next);
+            free_by_offset.erase(next);
         }
-        free_blocks[offset] = size;
+        free_by_offset[offset] = size;
+    }
+
+    void flush_staging_fence_locked() {
+        if (staging_frees.empty()) {
+            return;
+        }
+        // Fast path: if every observed stream is already idle (e.g. after cudaDeviceSynchronize),
+        // coalesce staged frees immediately without recording new events.
+        bool all_idle = true;
+        for (cudaStream_t s : observed_streams) {
+            cudaStreamCaptureStatus s_cap = cudaStreamCaptureStatusNone;
+            if (s != nullptr && cudaStreamIsCapturing(s, &s_cap) == cudaSuccess &&
+                s_cap != cudaStreamCaptureStatusNone) {
+                continue;
+            }
+            if (cudaStreamQuery(s) != cudaSuccess) {
+                all_idle = false;
+                break;
+            }
+        }
+        if (all_idle) {
+            for (const FreedExtent& blk : staging_frees) {
+                insert_and_coalesce_locked(blk.offset, blk.size);
+            }
+            staging_frees.clear();
+            staging_free_bytes = 0;
+            return;
+        }
+        DeferredFenceBatch batch;
+        batch.blocks.swap(staging_frees);
+        staging_free_bytes = 0;
+        for (cudaStream_t s : observed_streams) {
+            cudaStreamCaptureStatus s_cap = cudaStreamCaptureStatusNone;
+            if (s != nullptr && cudaStreamIsCapturing(s, &s_cap) == cudaSuccess &&
+                s_cap != cudaStreamCaptureStatusNone) {
+                continue;
+            }
+            cudaEvent_t ev = acquire_event_locked();
+            if (ev != nullptr && cudaEventRecord(ev, s) == cudaSuccess) {
+                batch.events.push_back(ev);
+            } else if (ev != nullptr) {
+                event_pool.push_back(ev);
+            }
+        }
+        if (batch.events.empty()) {
+            for (const FreedExtent& blk : batch.blocks) {
+                insert_and_coalesce_locked(blk.offset, blk.size);
+            }
+        } else {
+            deferred_block_count += batch.blocks.size();
+            deferred_batches.push_back(std::move(batch));
+        }
     }
 
     void poll_deferred_locked(bool block_all) {
-        size_t count = deferred_frees.size();
-        for (size_t i = 0; i < count; ++i) {
-            DeferredFree df = deferred_frees.front();
-            deferred_frees.pop_front();
-            bool ready = false;
-            if (df.event == nullptr) {
-                ready = true;
-            } else if (block_all) {
-                cudaEventSynchronize(df.event);
-                ready = true;
-            } else {
-                cudaError_t q = cudaEventQuery(df.event);
-                ready = (q == cudaSuccess);
-            }
-            if (ready) {
-                insert_and_coalesce_locked(df.offset, df.size);
-                if (df.event != nullptr) {
-                    event_pool.push_back(df.event);
+        if (block_all) {
+            flush_staging_fence_locked();
+        }
+        // Events recorded on each CUDA stream complete strictly in FIFO order, so polling
+        // stops immediately at the first incomplete front batch (O(1) fast path).
+        while (!deferred_batches.empty()) {
+            DeferredFenceBatch& front = deferred_batches.front();
+            bool ready = true;
+            for (cudaEvent_t ev : front.events) {
+                if (ev == nullptr) {
+                    continue;
                 }
-            } else {
-                deferred_frees.push_back(df);
+                if (block_all) {
+                    cudaEventSynchronize(ev);
+                } else {
+                    if (cudaEventQuery(ev) != cudaSuccess) {
+                        ready = false;
+                        break;
+                    }
+                }
             }
+            if (!ready) {
+                break;
+            }
+            deferred_block_count -= front.blocks.size();
+            for (const FreedExtent& blk : front.blocks) {
+                insert_and_coalesce_locked(blk.offset, blk.size);
+            }
+            release_events_locked(front.events);
+            deferred_batches.pop_front();
         }
     }
 
-    void* best_fit_alloc_locked(size_t aligned_size, cudaStream_t stream) {
-        auto best = free_blocks.end();
-        size_t best_len = ~size_t(0);
-        for (auto it = free_blocks.begin(); it != free_blocks.end(); ++it) {
-            if (it->second >= aligned_size && it->second < best_len) {
-                best = it;
-                best_len = it->second;
-                if (best_len == aligned_size) {
+    bool lazy_init_locked(int dev) {
+        int prev_dev = -1;
+        cudaGetDevice(&prev_dev);
+        if (cudaSetDevice(dev) != cudaSuccess) {
+            return false;
+        }
+        size_t free_bytes = 0;
+        size_t total_bytes = 0;
+        cudaError_t info_err = cudaMemGetInfo(&free_bytes, &total_bytes);
+        if (info_err != cudaSuccess || free_bytes <= kMinAutoSlabBytes) {
+            if (prev_dev >= 0 && prev_dev != dev) {
+                cudaSetDevice(prev_dev);
+            }
+            return false;
+        }
+        double frac = g_default_hbm_fraction.load(std::memory_order_relaxed);
+        frac = std::clamp(frac, 0.10, 0.95);
+        size_t target = static_cast<size_t>(static_cast<double>(free_bytes) * frac);
+        if (free_bytes > kDriverHeadroomBytes) {
+            target = std::min(target, free_bytes - kDriverHeadroomBytes);
+        }
+        size_t aligned_total = align_down(std::max(target, kMinAutoSlabBytes));
+        void* raw = nullptr;
+        cudaError_t err = cudaMalloc(&raw, aligned_total);
+        if ((err != cudaSuccess || raw == nullptr) && aligned_total > kMinAutoSlabBytes) {
+            cudaGetLastError();
+            aligned_total = align_down(static_cast<size_t>(static_cast<double>(aligned_total) * 0.92));
+            err = cudaMalloc(&raw, aligned_total);
+        }
+        if (prev_dev >= 0 && prev_dev != dev) {
+            cudaSetDevice(prev_dev);
+        }
+        if (err != cudaSuccess || raw == nullptr) {
+            return false;
+        }
+        device = dev;
+        base = static_cast<uint8_t*>(raw);
+        slab_bytes = aligned_total;
+        planned_reserve_bytes = 0;
+        free_by_offset.clear();
+        live_blocks.clear();
+        staging_frees.clear();
+        staging_free_bytes = 0;
+        deferred_batches.clear();
+        deferred_block_count = 0;
+        observed_streams.clear();
+        free_by_offset[0] = aligned_total;
+        active_bytes = 0;
+        peak_active_bytes = 0;
+        escaped_bytes = 0;
+        total_alloc_calls = 0;
+        total_free_calls = 0;
+        current_scope_op_id = -1;
+        initialized = true;
+        return true;
+    }
+
+    // Dual-ended size-and-lifetime segregated address-ordered first-fit allocator:
+    // - Persistent states, optimizer tensors, and small (<= 1 MiB) buffers pack tightly
+    //   upward from offset 0 so tiny cached tensors never fragment the middle free region.
+    // - Large (> 1 MiB) block-scoped transient workspaces pack tightly downward from the
+    //   high end of the slab, leaving one contiguous free window in the middle.
+    void* dual_ended_alloc_locked(size_t aligned_size, cudaStream_t stream) {
+        if (free_by_offset.empty()) {
+            return nullptr;
+        }
+        const bool place_high = (current_scope_op_id >= 0);
+        auto chosen = free_by_offset.end();
+        if (place_high) {
+            for (auto rit = free_by_offset.rbegin(); rit != free_by_offset.rend(); ++rit) {
+                if (rit->second >= aligned_size) {
+                    chosen = std::prev(rit.base());
+                    break;
+                }
+            }
+        } else {
+            for (auto it = free_by_offset.begin(); it != free_by_offset.end(); ++it) {
+                if (it->second >= aligned_size) {
+                    chosen = it;
                     break;
                 }
             }
         }
-        if (best == free_blocks.end()) {
+        if (chosen == free_by_offset.end()) {
             return nullptr;
         }
-        size_t off = best->first;
-        size_t rem = best->second - aligned_size;
-        free_blocks.erase(best);
-        if (rem > 0) {
-            free_blocks[off + aligned_size] = rem;
+
+        size_t block_off = chosen->first;
+        size_t block_len = chosen->second;
+        free_by_offset.erase(chosen);
+
+        size_t alloc_off = block_off;
+        size_t rem = block_len - aligned_size;
+        if (place_high) {
+            alloc_off = block_off + rem;
+            if (rem > 0) {
+                free_by_offset[block_off] = rem;
+            }
+        } else {
+            if (rem > 0) {
+                free_by_offset[block_off + aligned_size] = rem;
+            }
         }
-        void* ptr = static_cast<void*>(base + off);
+
+        void* ptr = static_cast<void*>(base + alloc_off);
         LiveBlock lb;
-        lb.offset = off;
+        lb.offset = alloc_off;
         lb.size = aligned_size;
         lb.scope_op_id = current_scope_op_id;
         lb.escaped = false;
@@ -231,6 +425,10 @@ DeviceSlab* slab_for_device(int device) {
 
 extern "C" {
 
+void ep_pool_configure_default_fraction(double fraction) {
+    g_default_hbm_fraction.store(std::clamp(fraction, 0.10, 0.95), std::memory_order_relaxed);
+}
+
 int ep_pool_init(size_t pool_bytes, size_t planned_reserve_bytes, int device) {
     DeviceSlab* slab = slab_for_device(device);
     if (slab == nullptr || pool_bytes == 0) {
@@ -239,10 +437,9 @@ int ep_pool_init(size_t pool_bytes, size_t planned_reserve_bytes, int device) {
     std::lock_guard<std::mutex> lock(slab->mu);
     if (slab->initialized) {
         if (slab->slab_bytes >= pool_bytes) {
-            slab->planned_reserve_bytes = planned_reserve_bytes;
+            slab->planned_reserve_bytes = std::min(align_up(planned_reserve_bytes), slab->slab_bytes);
             return 0;
         }
-        // Reject silent shrink/resize while live allocations exist.
         if (!slab->live_blocks.empty()) {
             return -2;
         }
@@ -271,10 +468,14 @@ int ep_pool_init(size_t pool_bytes, size_t planned_reserve_bytes, int device) {
     slab->base = static_cast<uint8_t*>(raw);
     slab->slab_bytes = aligned_total;
     slab->planned_reserve_bytes = std::min(align_up(planned_reserve_bytes), aligned_total);
-    slab->free_blocks.clear();
+    slab->free_by_offset.clear();
     slab->live_blocks.clear();
-    slab->deferred_frees.clear();
-    slab->free_blocks[0] = aligned_total;
+    slab->staging_frees.clear();
+    slab->staging_free_bytes = 0;
+    slab->deferred_batches.clear();
+    slab->deferred_block_count = 0;
+    slab->observed_streams.clear();
+    slab->free_by_offset[0] = aligned_total;
     slab->active_bytes = 0;
     slab->peak_active_bytes = 0;
     slab->escaped_bytes = 0;
@@ -289,36 +490,43 @@ void* ep_unified_malloc(ssize_t size, int device, cudaStream_t stream) {
     if (size <= 0) {
         return nullptr;
     }
+    if (device < 0) {
+        int cur = 0;
+        if (cudaGetDevice(&cur) == cudaSuccess) {
+            device = cur;
+        }
+    }
     DeviceSlab* slab = slab_for_device(device);
     if (slab == nullptr) {
         return nullptr;
     }
     std::lock_guard<std::mutex> lock(slab->mu);
     if (!slab->initialized) {
-        return nullptr;
+        if (!slab->lazy_init_locked(device)) {
+            return nullptr;
+        }
     }
 
+    slab->track_stream_locked(stream);
     const size_t aligned = align_up(static_cast<size_t>(size));
-    // Reclaim any completed deferred frees before searching free holes.
     slab->poll_deferred_locked(/*block_all=*/false);
 
-    void* ptr = slab->best_fit_alloc_locked(aligned, stream);
+    void* ptr = slab->dual_ended_alloc_locked(aligned, stream);
     if (ptr != nullptr) {
         return ptr;
     }
 
-    // Check if stream is currently capturing a CUDA Graph; during capture we must
-    // never call cudaEventSynchronize on host, so return nullptr (loud OOM).
+    // Never call cudaEventSynchronize while capturing a CUDA Graph.
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
     if (stream != nullptr && cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
         cap_status != cudaStreamCaptureStatusNone) {
         return nullptr;
     }
 
-    // Reclaim remaining deferred stream frees synchronously once before failing OOM.
-    if (!slab->deferred_frees.empty()) {
+    // Reclaim remaining deferred frees synchronously once before signaling OOM.
+    if (!slab->staging_frees.empty() || !slab->deferred_batches.empty()) {
         slab->poll_deferred_locked(/*block_all=*/true);
-        ptr = slab->best_fit_alloc_locked(aligned, stream);
+        ptr = slab->dual_ended_alloc_locked(aligned, stream);
     }
     return ptr;
 }
@@ -347,27 +555,26 @@ void ep_unified_free(void* ptr, ssize_t /*size*/, int device, cudaStream_t strea
         slab->escaped_bytes -= lb.size;
     }
     slab->total_free_calls += 1;
+    slab->track_stream_locked(stream);
 
-    // Inside CUDA Graph capture, cudaEventRecord is disallowed for external host polling;
-    // recycle immediately on the same captured stream because CUDA Graph preserves stream order.
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
     bool capturing = (stream != nullptr &&
                       cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
                       cap_status != cudaStreamCaptureStatusNone);
 
-    if (capturing || stream == lb.alloc_stream) {
+    if (capturing) {
         slab->insert_and_coalesce_locked(lb.offset, lb.size);
         return;
     }
 
-    cudaEvent_t ev = slab->acquire_event_locked();
-    if (ev != nullptr && cudaEventRecord(ev, stream) == cudaSuccess) {
-        slab->deferred_frees.push_back(DeferredFree{lb.offset, lb.size, ev, stream});
-    } else {
-        if (ev != nullptr) {
-            slab->event_pool.push_back(ev);
-        }
-        slab->insert_and_coalesce_locked(lb.offset, lb.size);
+    // Stage freed extent into the current multi-stream event fence batch; flush once the
+    // batch hits size/count threshold (or on scope exit / OOM) to amortize cudaEventRecord
+    // overhead while guaranteeing strict cross-stream write-after-read safety.
+    slab->staging_frees.push_back(FreedExtent{lb.offset, lb.size});
+    slab->staging_free_bytes += lb.size;
+    if (slab->staging_frees.size() >= kFenceBatchMaxBlocks ||
+        slab->staging_free_bytes >= kFenceBatchMaxBytes) {
+        slab->flush_staging_fence_locked();
     }
 }
 
@@ -399,6 +606,7 @@ void ep_pool_exit_scope(int32_t /*op_id*/, cudaStream_t /*stream*/) {
     std::lock_guard<std::mutex> lock(slab->mu);
     if (slab->initialized) {
         slab->current_scope_op_id = -1;
+        slab->flush_staging_fence_locked();
         slab->poll_deferred_locked(/*block_all=*/false);
     }
 }
@@ -437,7 +645,21 @@ void ep_pool_reclaim_ready(void) {
     }
     std::lock_guard<std::mutex> lock(slab->mu);
     if (slab->initialized) {
+        slab->flush_staging_fence_locked();
         slab->poll_deferred_locked(/*block_all=*/false);
+    }
+}
+
+void ep_pool_reset_peak_stats(int device) {
+    DeviceSlab* slab = slab_for_device(device);
+    if (slab == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(slab->mu);
+    if (slab->initialized) {
+        slab->flush_staging_fence_locked();
+        slab->poll_deferred_locked(/*block_all=*/false);
+        slab->peak_active_bytes = slab->active_bytes;
     }
 }
 
@@ -454,11 +676,12 @@ int ep_pool_get_stats(int device, EpPoolStats* out_stats) {
         std::memset(out_stats, 0, sizeof(EpPoolStats));
         return -3;
     }
+    slab->flush_staging_fence_locked();
     slab->poll_deferred_locked(/*block_all=*/false);
 
     uint64_t total_free = 0;
     uint64_t largest_free = 0;
-    for (const auto& kv : slab->free_blocks) {
+    for (const auto& kv : slab->free_by_offset) {
         total_free += kv.second;
         if (kv.second > largest_free) {
             largest_free = kv.second;
@@ -470,9 +693,9 @@ int ep_pool_get_stats(int device, EpPoolStats* out_stats) {
     out_stats->active_bytes = slab->active_bytes;
     out_stats->peak_active_bytes = slab->peak_active_bytes;
     out_stats->escaped_bytes = slab->escaped_bytes;
-    out_stats->free_block_count = slab->free_blocks.size();
+    out_stats->free_block_count = slab->free_by_offset.size();
     out_stats->largest_free_block_bytes = largest_free;
-    out_stats->deferred_free_count = slab->deferred_frees.size();
+    out_stats->deferred_free_count = slab->deferred_block_count + slab->staging_frees.size();
     out_stats->total_alloc_calls = slab->total_alloc_calls;
     out_stats->total_free_calls = slab->total_free_calls;
     out_stats->fragmentation_ratio =
@@ -491,27 +714,28 @@ void ep_pool_destroy(int device) {
         return;
     }
     slab->poll_deferred_locked(/*block_all=*/true);
-    // Keep slab mapped if external tensors or caching allocators still hold live pointers.
     if (!slab->live_blocks.empty()) {
         return;
     }
-    for (auto& df : slab->deferred_frees) {
-        if (df.event != nullptr) {
-            cudaEventDestroy(df.event);
-        }
+    for (auto& batch : slab->deferred_batches) {
+        slab->release_events_locked(batch.events);
     }
-    slab->deferred_frees.clear();
+    slab->deferred_batches.clear();
+    slab->deferred_block_count = 0;
+    slab->staging_frees.clear();
+    slab->staging_free_bytes = 0;
     for (cudaEvent_t ev : slab->event_pool) {
         if (ev != nullptr) {
             cudaEventDestroy(ev);
         }
     }
     slab->event_pool.clear();
+    slab->observed_streams.clear();
     if (slab->base != nullptr) {
         cudaFree(slab->base);
         slab->base = nullptr;
     }
-    slab->free_blocks.clear();
+    slab->free_by_offset.clear();
     slab->live_blocks.clear();
     slab->initialized = false;
 }

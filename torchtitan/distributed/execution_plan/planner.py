@@ -253,7 +253,6 @@ class ExecutionPlanner:
         loss_fn: Callable[[tuple[torch.Tensor, ...], int], torch.Tensor] | None = None,
         topology: ClusterTopology | None = None,
         enable_gpu_probing: bool = True,
-        enable_unified_pool: bool = True,
     ) -> PlannedExecution:
         """Execute Steps 1-6 (Cache -> Capture -> Topology -> Search -> Native Runtime)."""
         world_size = dist.get_world_size() if dist.is_initialized() else 1
@@ -306,7 +305,6 @@ class ExecutionPlanner:
                     memory_pool_cfg=self.config.memory_pool,
                     state_registry=self.state_registry,
                     parallel_registry=self.parallel_registry,
-                    enable_unified_pool=enable_unified_pool,
                 )
                 return PlannedExecution(
                     compiled_plan=compiled_plan,
@@ -383,7 +381,6 @@ class ExecutionPlanner:
                     memory_pool_cfg=self.config.memory_pool,
                     state_registry=self.state_registry,
                     parallel_registry=self.parallel_registry,
-                    enable_unified_pool=enable_unified_pool,
                 )
                 if loss_fn is not None:
                     probe_mbs = [sample_args for _ in range(num_microbatches)]

@@ -207,7 +207,6 @@ def auto_plan_and_compile(
     topology: ClusterTopology | None = None,
     batch_adapter: BatchAdapter | None = None,
     enable_gpu_probing: bool = True,
-    enable_unified_pool: bool = False,
     cp_mode: str = "ulysses",
 ) -> ExecutionPlanEngineBridge:
     """One-call planner + compiler + materializer entry point for any PyTorch/TorchTitan model."""
@@ -233,7 +232,6 @@ def auto_plan_and_compile(
         loss_fn=loss_fn,
         topology=topology,
         enable_gpu_probing=enable_gpu_probing,
-        enable_unified_pool=enable_unified_pool,
     )
     dcp_adapter = ExecutionPlanDcpAdapter(
         captured=planned.captured,

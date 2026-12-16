@@ -4,29 +4,37 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Unified lifetime-scoped GPU memory pool wrapper (`CUDAPluggableAllocator` + `MemPool`).
+"""Process-global single static unified GPU memory pool (`change_current_allocator`).
 
 Purpose and Design Rationale
 ----------------------------
-Wraps the C++20 coalescing slab allocator (`csrc/unified_pool.cpp`) into PyTorch's
-``CUDAPluggableAllocator`` and ``torch.cuda.MemPool`` interfaces so all compile-time
-planned activations and transient per-block workspaces share one unified GPU slab per
-device without static/dynamic pool partitioning overhead.
+Replaces PyTorch's process-global CUDA allocator with our C++20 dual-ended
+coalescing slab allocator (`csrc/unified_pool.cpp`) via
+``torch.cuda.memory.change_current_allocator``. Every CUDA tensor in the entire
+process across all threads (model parameters, gradients, optimizer states,
+main-thread forward activations, background-thread C++ autograd backward tensors,
+FSDP2 collectives, and transient workspaces) shares one contiguous pre-allocated
+static GPU slab per device -- eliminating both external fragmentation and the
+dual-pool HBM partitioning caused by thread-local ``MemPool`` contexts.
 
-Pairs with ``torch.autograd.graph.saved_tensors_hooks`` so any tensor saved across an
-execution unit's `[t_start, t_end]` lifetime boundary is explicitly marked escaped via
-``ep_pool_mark_escaped`` and kept pinned until autograd consumes it.
+Pairs with ``torch.autograd.graph.saved_tensors_hooks`` so any tensor saved
+across an execution unit's `[t_start, t_end]` lifetime boundary is explicitly
+tagged via ``ep_pool_mark_escaped``.
 
 Public API Overview
 -------------------
 - ``UnifiedPoolStats``: Typed Python snapshot of live pool occupancy and fragmentation.
-- ``UnifiedMemoryPool``: Lifecycle manager for one per-device unified GPU slab.
-  - ``use_pool()``: Context manager activating ``torch.cuda.use_mem_pool``.
+- ``install_global_unified_pool(...)``: Install the process-global single static GPU
+  slab allocator before the first CUDA allocation (idempotent).
+- ``is_global_unified_pool_installed()``: Query whether the global static pool is active.
+- ``UnifiedMemoryPool``: Per-device controller handle bound to the active static slab.
+  - ``for_device(...)``: Return the active handle for `device` (auto-installing when
+    CUDA has not yet initialized its default allocator).
   - ``scoped_autograd_hooks()``: Context manager tagging autograd-saved tensors.
   - ``enter_scope(op_id)`` / ``exit_scope(op_id, stream)``: Notify allocator of unit scope.
   - ``stats()``: Query exact ``UnifiedPoolStats`` from C++.
   - ``reclaim_ready()``: Reclaim completed deferred CUDA stream frees.
-  - ``close()``: Release underlying GPU slab cleanly.
+  - ``close()``: Flush deferred frees and release unused slab memory cleanly.
 
 Example
 -------
@@ -38,10 +46,10 @@ Example
 
 import ctypes
 import gc
-from contextlib import AbstractContextManager, contextmanager
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
 
 import torch
 
@@ -66,7 +74,7 @@ class _CEpPoolStats(ctypes.Structure):
 
 @dataclass(frozen=True, slots=True)
 class UnifiedPoolStats:
-    """Live telemetry snapshot from the unified lifetime-scoped GPU memory pool."""
+    """Live telemetry snapshot from the process-global single static GPU memory pool."""
 
     slab_bytes: int
     planned_reserve_bytes: int
@@ -81,68 +89,190 @@ class UnifiedPoolStats:
     fragmentation_ratio: float
 
 
+def _configure_pool_lib(lib: ctypes.CDLL) -> None:
+    lib.ep_pool_configure_default_fraction.argtypes = [ctypes.c_double]
+    lib.ep_pool_configure_default_fraction.restype = None
+    lib.ep_pool_init.argtypes = [ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int]
+    lib.ep_pool_init.restype = ctypes.c_int
+    lib.ep_pool_enter_scope.argtypes = [ctypes.c_int32]
+    lib.ep_pool_enter_scope.restype = None
+    lib.ep_pool_exit_scope.argtypes = [ctypes.c_int32, ctypes.c_void_p]
+    lib.ep_pool_exit_scope.restype = None
+    lib.ep_pool_mark_escaped.argtypes = [ctypes.c_void_p]
+    lib.ep_pool_mark_escaped.restype = None
+    lib.ep_pool_reclaim_ready.argtypes = []
+    lib.ep_pool_reclaim_ready.restype = None
+    lib.ep_pool_reset_peak_stats.argtypes = [ctypes.c_int]
+    lib.ep_pool_reset_peak_stats.restype = None
+    lib.ep_pool_get_stats.argtypes = [ctypes.c_int, ctypes.POINTER(_CEpPoolStats)]
+    lib.ep_pool_get_stats.restype = ctypes.c_int
+    lib.ep_pool_destroy.argtypes = [ctypes.c_int]
+    lib.ep_pool_destroy.restype = None
+
+
+_GLOBAL_POOL_INSTALLED: bool = False
+_GLOBAL_POOL_SO_PATH: Path | None = None
+_GLOBAL_POOL_LIB: ctypes.CDLL | None = None
+_GLOBAL_PLUGGABLE_ALLOCATOR: torch.cuda.memory.CUDAPluggableAllocator | None = None
+
+
+def is_global_unified_pool_installed() -> bool:
+    """Return True if the process-global single static GPU pool is installed."""
+    return _GLOBAL_POOL_INSTALLED
+
+
+def _resolve_device_index(device: int | torch.device) -> int:
+    idx = device.index if isinstance(device, torch.device) else int(device)
+    return torch.cuda.current_device() if idx is None else int(idx)
+
+
+def reset_peak_memory_stats(device: int | torch.device) -> None:
+    """Reset peak allocated bytes on `device` (supports both global static pool and default allocator)."""
+    if _GLOBAL_POOL_INSTALLED and _GLOBAL_POOL_LIB is not None:
+        _GLOBAL_POOL_LIB.ep_pool_reset_peak_stats(ctypes.c_int(_resolve_device_index(device)))
+        return
+    torch.cuda.reset_peak_memory_stats(device)
+
+
+def allocated_memory_bytes(device: int | torch.device) -> int:
+    """Return current live allocated bytes on `device`."""
+    if _GLOBAL_POOL_INSTALLED and _GLOBAL_POOL_LIB is not None:
+        raw = _CEpPoolStats()
+        rc = _GLOBAL_POOL_LIB.ep_pool_get_stats(
+            ctypes.c_int(_resolve_device_index(device)),
+            ctypes.byref(raw),
+        )
+        return int(raw.active_bytes) if rc == 0 else 0
+    return int(torch.cuda.memory_allocated(device))
+
+
+def peak_memory_bytes(device: int | torch.device) -> int:
+    """Return peak live allocated bytes on `device` since the last reset."""
+    if _GLOBAL_POOL_INSTALLED and _GLOBAL_POOL_LIB is not None:
+        raw = _CEpPoolStats()
+        rc = _GLOBAL_POOL_LIB.ep_pool_get_stats(
+            ctypes.c_int(_resolve_device_index(device)),
+            ctypes.byref(raw),
+        )
+        return int(raw.peak_active_bytes) if rc == 0 else 0
+    return int(torch.cuda.max_memory_allocated(device))
+
+
+def install_global_unified_pool(
+    *,
+    hbm_fraction: float = 0.85,
+    cache_dir: str | Path = ".execution_plan_artifacts",
+    cxx_compiler: str = "g++",
+) -> Path:
+    """Install the process-global single static GPU slab allocator before first CUDA allocation.
+
+    Idempotent once installed. Raises ``RuntimeError`` loudly if PyTorch's default
+    CUDA caching allocator was already initialized by earlier CUDA allocations.
+    """
+    global _GLOBAL_POOL_INSTALLED, _GLOBAL_POOL_SO_PATH, _GLOBAL_POOL_LIB, _GLOBAL_PLUGGABLE_ALLOCATOR
+    if _GLOBAL_POOL_INSTALLED:
+        assert _GLOBAL_POOL_SO_PATH is not None
+        return _GLOBAL_POOL_SO_PATH
+
+    if not (0.10 <= float(hbm_fraction) <= 0.95):
+        raise ValueError(f"hbm_fraction must be in [0.10, 0.95], got {hbm_fraction}.")
+
+    so_path = build_unified_pool_so(cache_dir=cache_dir, cxx_compiler=cxx_compiler)
+    lib = ctypes.CDLL(str(so_path), mode=ctypes.RTLD_GLOBAL)
+    _configure_pool_lib(lib)
+    lib.ep_pool_configure_default_fraction(ctypes.c_double(float(hbm_fraction)))
+
+    pluggable = torch.cuda.memory.CUDAPluggableAllocator(
+        str(so_path),
+        "ep_unified_malloc",
+        "ep_unified_free",
+    )
+    torch.cuda.memory.change_current_allocator(pluggable)
+
+    _GLOBAL_POOL_SO_PATH = so_path
+    _GLOBAL_POOL_LIB = lib
+    _GLOBAL_PLUGGABLE_ALLOCATOR = pluggable
+    _GLOBAL_POOL_INSTALLED = True
+    return so_path
+
+
 class UnifiedMemoryPool:
-    """Manages one per-device unified lifetime-scoped GPU memory slab via CUDAPluggableAllocator."""
+    """Per-device controller bound to the process-global single static GPU memory pool."""
 
     def __init__(
         self,
         *,
         device: int | torch.device,
-        slab_bytes: int,
+        slab_bytes: int | None = None,
         planned_reserve_bytes: int = 0,
+        hbm_fraction: float = 0.85,
         cache_dir: str | Path = ".execution_plan_artifacts",
         cxx_compiler: str = "g++",
     ) -> None:
-        if slab_bytes <= 0:
-            raise ValueError(f"slab_bytes must be > 0, got {slab_bytes}.")
         self.device_index = device.index if isinstance(device, torch.device) else int(device)
         if self.device_index is None:
             self.device_index = torch.cuda.current_device()
-        self.slab_bytes = int(slab_bytes)
         self.planned_reserve_bytes = int(planned_reserve_bytes)
 
-        self.so_path: Path = build_unified_pool_so(cache_dir=cache_dir, cxx_compiler=cxx_compiler)
-        self._lib = ctypes.CDLL(str(self.so_path), mode=ctypes.RTLD_GLOBAL)
-        self._configure_ctypes()
-
-        rc = self._lib.ep_pool_init(
-            ctypes.c_size_t(self.slab_bytes),
-            ctypes.c_size_t(self.planned_reserve_bytes),
-            ctypes.c_int(self.device_index),
-        )
-        if rc != 0:
-            raise RuntimeError(
-                f"ep_pool_init(slab_bytes={self.slab_bytes}, device={self.device_index}) "
-                f"failed with error code {rc}."
+        if not _GLOBAL_POOL_INSTALLED:
+            install_global_unified_pool(
+                hbm_fraction=hbm_fraction,
+                cache_dir=cache_dir,
+                cxx_compiler=cxx_compiler,
             )
 
-        self._pluggable = torch.cuda.memory.CUDAPluggableAllocator(
-            str(self.so_path),
-            "ep_unified_malloc",
-            "ep_unified_free",
+        assert _GLOBAL_POOL_SO_PATH is not None and _GLOBAL_POOL_LIB is not None
+        self.so_path: Path = _GLOBAL_POOL_SO_PATH
+        self._lib: ctypes.CDLL = _GLOBAL_POOL_LIB
+
+        if slab_bytes is not None:
+            if slab_bytes <= 0:
+                raise ValueError(f"slab_bytes must be > 0, got {slab_bytes}.")
+            rc = self._lib.ep_pool_init(
+                ctypes.c_size_t(int(slab_bytes)),
+                ctypes.c_size_t(self.planned_reserve_bytes),
+                ctypes.c_int(self.device_index),
+            )
+            if rc != 0:
+                raise RuntimeError(
+                    f"ep_pool_init(slab_bytes={slab_bytes}, device={self.device_index}) "
+                    f"failed with error code {rc}."
+                )
+
+    @classmethod
+    def for_device(
+        cls,
+        *,
+        device: torch.device,
+        planned_reserve_bytes: int = 0,
+        hbm_fraction: float = 0.85,
+        cache_dir: str | Path = ".execution_plan_artifacts",
+        cxx_compiler: str = "g++",
+    ) -> "UnifiedMemoryPool | None":
+        """Attach to the active process-global static pool, auto-installing when possible.
+
+        Returns ``None`` only when PyTorch's default CUDA allocator was already
+        initialized by external code prior to entering ExecutionPlan (avoiding any
+        dual-pool HBM split).
+        """
+        if device.type != "cuda":
+            return None
+        if not _GLOBAL_POOL_INSTALLED:
+            if torch.cuda.is_initialized():
+                return None
+            install_global_unified_pool(
+                hbm_fraction=hbm_fraction,
+                cache_dir=cache_dir,
+                cxx_compiler=cxx_compiler,
+            )
+        return cls(
+            device=device,
+            slab_bytes=None,
+            planned_reserve_bytes=planned_reserve_bytes,
+            hbm_fraction=hbm_fraction,
+            cache_dir=cache_dir,
+            cxx_compiler=cxx_compiler,
         )
-        self.mem_pool = torch.cuda.MemPool(allocator=self._pluggable.allocator())
-        self._closed = False
-
-    def _configure_ctypes(self) -> None:
-        self._lib.ep_pool_init.argtypes = [ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int]
-        self._lib.ep_pool_init.restype = ctypes.c_int
-        self._lib.ep_pool_enter_scope.argtypes = [ctypes.c_int32]
-        self._lib.ep_pool_enter_scope.restype = None
-        self._lib.ep_pool_exit_scope.argtypes = [ctypes.c_int32, ctypes.c_void_p]
-        self._lib.ep_pool_exit_scope.restype = None
-        self._lib.ep_pool_mark_escaped.argtypes = [ctypes.c_void_p]
-        self._lib.ep_pool_mark_escaped.restype = None
-        self._lib.ep_pool_reclaim_ready.argtypes = []
-        self._lib.ep_pool_reclaim_ready.restype = None
-        self._lib.ep_pool_get_stats.argtypes = [ctypes.c_int, ctypes.POINTER(_CEpPoolStats)]
-        self._lib.ep_pool_get_stats.restype = ctypes.c_int
-        self._lib.ep_pool_destroy.argtypes = [ctypes.c_int]
-        self._lib.ep_pool_destroy.restype = None
-
-    def use_pool(self) -> AbstractContextManager[None]:
-        """Return PyTorch context manager routing CUDA allocations into this unified pool."""
-        return torch.cuda.use_mem_pool(self.mem_pool)
 
     @contextmanager
     def scoped_autograd_hooks(self) -> Iterator[None]:
@@ -162,24 +292,29 @@ class UnifiedMemoryPool:
             yield
 
     def enter_scope(self, op_id: int) -> None:
-        """Mark entry into execution unit scope `op_id`."""
-        self._lib.ep_pool_enter_scope(ctypes.c_int32(op_id))
+        """Notify the allocator that execution unit `op_id` has entered its transient scope."""
+        self._lib.ep_pool_enter_scope(ctypes.c_int32(int(op_id)))
 
     def exit_scope(self, op_id: int, stream: torch.cuda.Stream | None = None) -> None:
-        """Mark exit from execution unit scope `op_id` on `stream`."""
-        stream_ptr = 0 if stream is None else int(stream.cuda_stream)
-        self._lib.ep_pool_exit_scope(ctypes.c_int32(op_id), ctypes.c_void_p(stream_ptr))
+        """Notify the allocator that execution unit `op_id` exited its transient scope."""
+        stream_ptr = int(stream.cuda_stream) if stream is not None else 0
+        self._lib.ep_pool_exit_scope(ctypes.c_int32(int(op_id)), ctypes.c_void_p(stream_ptr))
 
     def reclaim_ready(self) -> None:
-        """Poll deferred CUDA events and coalesce completed frees immediately."""
+        """Poll deferred CUDA events and coalesce completed cross-stream frees."""
         self._lib.ep_pool_reclaim_ready()
 
     def stats(self) -> UnifiedPoolStats:
-        """Query exact live occupancy and fragmentation statistics from the C++ slab."""
+        """Read exact live slab occupancy and fragmentation telemetry from C++."""
         raw = _CEpPoolStats()
         rc = self._lib.ep_pool_get_stats(ctypes.c_int(self.device_index), ctypes.byref(raw))
+        if rc == -3:
+            # Slab has not yet served its first allocation on this device.
+            return UnifiedPoolStats(0, self.planned_reserve_bytes, 0, 0, 0, 0, 0, 0, 0, 0, 0.0)
         if rc != 0:
-            raise RuntimeError(f"ep_pool_get_stats(device={self.device_index}) failed with rc={rc}.")
+            raise RuntimeError(
+                f"ep_pool_get_stats(device={self.device_index}) failed with rc={rc}."
+            )
         return UnifiedPoolStats(
             slab_bytes=int(raw.slab_bytes),
             planned_reserve_bytes=int(raw.planned_reserve_bytes),
@@ -195,12 +330,9 @@ class UnifiedMemoryPool:
         )
 
     def close(self) -> None:
-        """Release the underlying GPU slab once all tensors and cached segments are freed."""
-        if not self._closed:
-            self.mem_pool = None  # type: ignore[assignment]
-            self._pluggable = None  # type: ignore[assignment]
-            gc.collect()
-            torch.cuda.empty_cache()
+        """Synchronize deferred frees and release unused slab memory if no tensors remain live."""
+        gc.collect()
+        if torch.cuda.is_available():
             torch.cuda.synchronize(self.device_index)
-            self._lib.ep_pool_destroy(ctypes.c_int(self.device_index))
-            self._closed = True
+        self._lib.ep_pool_reclaim_ready()
+        self._lib.ep_pool_destroy(ctypes.c_int(self.device_index))

@@ -18,10 +18,11 @@ import torch.nn.functional as F
 
 from hf_models.configuration_qwen3 import Qwen3Config
 from hf_models.modeling_qwen3 import Qwen3ForCausalLM
-from torchtitan.distributed.execution_plan import auto_plan_and_compile
+from torchtitan.distributed.execution_plan import auto_plan_and_compile, install_global_unified_pool
 
 
 def main() -> None:
+    install_global_unified_pool()
     dist.init_process_group(backend="nccl")
     rank = dist.get_rank()
     local_rank = int(os.environ.get("LOCAL_RANK", str(rank % torch.cuda.device_count())))
@@ -45,7 +46,7 @@ def main() -> None:
     targets = torch.randint(0, 151936, (4, 1024), device=device)
 
     bridge = auto_plan_and_compile(
-        model, input_ids[:2], num_microbatches=2, device=device, enable_unified_pool=False
+        model, input_ids[:2], num_microbatches=2, device=device
     )
     optimizer = bridge.build_optimizer(torch.optim.AdamW, lr=1e-4)
 

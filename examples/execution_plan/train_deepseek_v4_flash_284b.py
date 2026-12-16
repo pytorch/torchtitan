@@ -24,10 +24,11 @@ import torch.nn.functional as F
 
 from hf_models.configuration_deepseek_v4 import DeepseekV4Config
 from hf_models.modeling_deepseek_v4 import DeepseekV4ForCausalLM
-from torchtitan.distributed.execution_plan import OptimizerSpec, auto_plan_and_compile
+from torchtitan.distributed.execution_plan import OptimizerSpec, auto_plan_and_compile, install_global_unified_pool
 
 
 def main() -> None:
+    install_global_unified_pool()
     dist.init_process_group(backend="nccl")
     rank = dist.get_rank()
     local_rank = int(os.environ.get("LOCAL_RANK", str(rank % torch.cuda.device_count())))
@@ -48,7 +49,6 @@ def main() -> None:
         num_microbatches=1,
         device=device,
         optimizer_spec=OptimizerSpec(kind="SGD", bytes_per_param=0),
-        enable_unified_pool=False,
     )
     optimizer = bridge.build_optimizer(torch.optim.SGD, lr=1e-4)
 

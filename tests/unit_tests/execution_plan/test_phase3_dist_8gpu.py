@@ -209,7 +209,6 @@ def _verify_data_parallel_mode(
         device=device,
         compile_policy=CompilePolicyConfig(artifact_cache_dir=cache_dir),
         memory_pool_cfg=MemoryPoolConfig(),
-        enable_unified_pool=False,
     )
     try:
         res = runtime.probe_step_with_oom_gate(
@@ -295,7 +294,6 @@ def _verify_8stage_zb_pipeline(
         device=device,
         compile_policy=CompilePolicyConfig(artifact_cache_dir=cache_dir),
         memory_pool_cfg=MemoryPoolConfig(),
-        enable_unified_pool=True,
     )
     try:
         res = runtime.probe_step_with_oom_gate(
@@ -373,7 +371,6 @@ def _verify_oom_gate_zero_hang(
         device=device,
         compile_policy=CompilePolicyConfig(artifact_cache_dir=cache_dir),
         memory_pool_cfg=MemoryPoolConfig(),
-        enable_unified_pool=False,
     )
     try:
         # Inject an OOM strictly on rank 3 at layer 2 to test cluster-wide Gloo abort.

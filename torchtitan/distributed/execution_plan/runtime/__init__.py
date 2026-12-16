@@ -9,8 +9,9 @@
 Purpose and Design Rationale
 ----------------------------
 Exposes the sole steady-state execution engine for TorchTitan's execution planner:
-- ``UnifiedMemoryPool`` & ``UnifiedPoolStats``: Unified lifetime-scoped GPU memory slab
-  via ``CUDAPluggableAllocator`` + ``torch.cuda.MemPool`` and ``saved_tensors_hooks``.
+- ``UnifiedMemoryPool``, ``UnifiedPoolStats``, ``install_global_unified_pool``:
+  Process-global single static GPU memory slab via ``change_current_allocator``
+  and ``saved_tensors_hooks``.
 - ``PinnedHostOffloadPool`` & ``PeerOffloadPool``: Lossless async HostOffload and BPipe
   PeerOffload activation pools.
 - ``CpuStateOffloadManager``: Async layer-wise CPU parameter/optimizer offload.
@@ -57,6 +58,8 @@ from torchtitan.distributed.execution_plan.runtime.materialize import (
 from torchtitan.distributed.execution_plan.runtime.memory_pool import (
     UnifiedMemoryPool,
     UnifiedPoolStats,
+    install_global_unified_pool,
+    is_global_unified_pool_installed,
 )
 from torchtitan.distributed.execution_plan.runtime.offload import (
     OffloadedHandle,
@@ -86,5 +89,7 @@ __all__ = [
     "UnifiedPoolStats",
     "build_default_parallel_registry",
     "build_default_state_registry",
+    "install_global_unified_pool",
+    "is_global_unified_pool_installed",
     "materialize_plan",
 ]

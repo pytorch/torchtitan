@@ -249,7 +249,6 @@ class ExecutionRuntime:
         memory_pool_cfg: MemoryPoolConfig,
         state_registry: StateLayoutRegistry | None = None,
         parallel_registry: ParallelAdapterRegistry | None = None,
-        enable_unified_pool: bool = True,
     ) -> "ExecutionRuntime":
         """Compile `ep_plan_<hash>.so`, materialize distributed states, and bind unified pool."""
         compiled_json = json.dumps(compiled_plan_dict, separators=(",", ":"))
@@ -267,7 +266,6 @@ class ExecutionRuntime:
             memory_pool_cfg=memory_pool_cfg,
             state_registry=state_registry,
             parallel_registry=parallel_registry,
-            enable_unified_pool=enable_unified_pool,
         )
         return cls(
             graph=graph,
@@ -924,11 +922,10 @@ class ExecutionRuntime:
             else 0
         )
 
-        pool_ctx = pool.use_pool() if pool is not None else nullcontext()
         hooks_ctx = pool.scoped_autograd_hooks() if pool is not None else nullcontext()
 
         t0 = time.perf_counter()
-        with pool_ctx, hooks_ctx:
+        with hooks_ctx:
             host_dispatch_us, ops_dispatched, cg_replays = self.plan_module.execute_step(
                 self.rank,
                 stream_ptr,
@@ -961,9 +958,9 @@ class ExecutionRuntime:
         else:
             loss = local_loss
 
-        pool_stats = pool.stats() if pool is not None else None
         self._values.clear()
         self._bwd_ctxs.clear()
+        pool_stats = pool.stats() if pool is not None else None
         return StepResult(
             loss=loss,
             host_dispatch_us=float(host_dispatch_us),
