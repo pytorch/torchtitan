@@ -343,13 +343,11 @@ class TorchCheckpointingManagerTest(unittest.TestCase):
                 loader.close()
             torch.testing.assert_close(restored.weight, saved.weight)
 
-    def _build_real_manager(
-        self, manager_class, folder: str, *, keep_latest_k: int = 0
-    ):
+    def _build_real_manager(self, manager_class, folder: str):
         return manager_class.Config(
             folder=folder,
             interval=1,
-            keep_latest_k=keep_latest_k,
+            keep_latest_k=0,
             last_save_model_only=False,
             initial_load_model_only=False,
         ).build(

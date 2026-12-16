@@ -43,7 +43,7 @@ DATALOADER = "dataloader"
 TRAIN_STATE = "train_state"
 EMA = "ema"
 
-# The file each checkpoint manager writes last to mark a step-N complete.
+# The file DCP writes last; it marks a CheckpointManager step-N complete.
 DCP_COMPLETION_FILE = ".metadata"
 
 
@@ -438,6 +438,7 @@ class BaseCheckpointManager(Configurable, ABC):
                 for dirname in sorted(self._storage.listdir(self.folder)):
                     if self._parse_step(dirname) is None:
                         continue
+
                     checkpoint_dir = filesystem.join(self.folder, dirname)
                     completion_file = self._other_manager_completion_file(
                         checkpoint_dir
@@ -447,6 +448,7 @@ class BaseCheckpointManager(Configurable, ABC):
                             f"{dirname} ({completion_file}: "
                             f"{completion_map[completion_file]})"
                         )
+
                 if other_checkpoints:
                     raise ValueError(
                         f"checkpointer.folder {self.folder} holds checkpoints that "
@@ -454,6 +456,7 @@ class BaseCheckpointManager(Configurable, ABC):
                         "Use the manager that wrote them, use a new checkpointer.folder, or "
                         f"move those step-N folders out of {self.folder}."
                     )
+
                 load_step = self._find_load_step() if step == -1 else step
 
             if step != -1 and not has_checkpoint_folder:
