@@ -1239,7 +1239,7 @@ def build_task_graph(
     captured: CapturedModelGraph,
     *,
     num_microbatches: int,
-    explicit_per_mb_limit: int = 32,
+    explicit_per_mb_limit: int = 128,
     split_bw: bool = True,
 ) -> TaskGraph:
     """Lower a `CapturedModelGraph` into a parallelism-agnostic symbolic `TaskGraph`."""

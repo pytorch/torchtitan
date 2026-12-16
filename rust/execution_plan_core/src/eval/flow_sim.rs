@@ -430,29 +430,40 @@ pub fn simulate_flow_timeline(
                 .find(|u| u.kind == ExecUnitKind::Forward && has_paired_bwd(u.id))
         })
         .map(|u| u.id as usize);
-    let exit_bwd_uid: Option<usize> = entry_fwd_uid.and_then(|fuid| {
-        let preferred_kind = if plan.schedule.defer_backward_weight {
-            ExecUnitKind::BackwardInput
-        } else {
-            ExecUnitKind::BackwardWeight
-        };
-        graph
-            .units
-            .iter()
-            .find(|u| u.paired_forward == Some(fuid as u32) && u.kind == preferred_kind)
-            .or_else(|| {
-                graph.units.iter().find(|u| {
-                    u.paired_forward == Some(fuid as u32)
-                        && matches!(
-                            u.kind,
-                            ExecUnitKind::BackwardCombined
-                                | ExecUnitKind::BackwardInput
-                                | ExecUnitKind::BackwardWeight
-                        )
-                })
-            })
-            .map(|u| u.id as usize)
-    });
+    // Release a microbatch slot on stage 0 only once ALL terminal backward units bound to
+    // stage 0's devices (`BackwardWeight`, or `BackwardCombined`/`BackwardInput` when no
+    // `BackwardWeight` exists for that forward) complete for that microbatch. This guarantees
+    // peak live activation + AutogradCtx memory stays strictly O(max_active_microbatches)
+    // independent of total microbatch count M, even when early units like Embedding have 0ms Bw.
+    let stage0_devs: Option<&[DeviceId]> =
+        entry_fwd_uid.map(|fuid| plan.unit_bindings[fuid].devices.as_slice());
+    let is_stage0_exit_bwd: Vec<bool> = graph
+        .units
+        .iter()
+        .enumerate()
+        .map(|(uid, u)| {
+            let Some(s0) = stage0_devs else {
+                return false;
+            };
+            if plan.unit_bindings[uid].devices.as_slice() != s0 {
+                return false;
+            }
+            match u.kind {
+                ExecUnitKind::BackwardWeight => true,
+                ExecUnitKind::BackwardCombined | ExecUnitKind::BackwardInput => {
+                    u.paired_forward.is_some_and(|pf| {
+                        !graph.units.iter().any(|other| {
+                            other.paired_forward == Some(pf)
+                                && other.kind == ExecUnitKind::BackwardWeight
+                        })
+                    })
+                }
+                _ => false,
+            }
+        })
+        .collect();
+    let stage0_exit_bwd_count: u32 = is_stage0_exit_bwd.iter().filter(|&&b| b).count() as u32;
+    let mut stage0_bwd_remaining: Vec<u32> = vec![stage0_exit_bwd_count; sim_mbs as usize];
 
     let mut ready: Vec<usize> = indeg
         .iter()
@@ -1501,8 +1512,14 @@ pub fn simulate_flow_timeline(
                 }
             }
 
-            if Some(u_idx) == exit_bwd_uid {
-                active_mbs = active_mbs.saturating_sub(1);
+            if is_stage0_exit_bwd[u_idx] {
+                let rem = &mut stage0_bwd_remaining[mb as usize];
+                if *rem > 0 {
+                    *rem -= 1;
+                    if *rem == 0 {
+                        active_mbs = active_mbs.saturating_sub(1);
+                    }
+                }
             }
             for &v_nid in &succ[nid] {
                 let v_u = v_nid % n_units;
@@ -1536,9 +1553,7 @@ pub fn simulate_flow_timeline(
         let mut dev_first = vec![f64::INFINITY; max_dev];
         let mut dev_last = vec![0.0f64; max_dev];
         for op in &timeline {
-            if matches!(op.kind, OpKind::ExecUnit { .. } | OpKind::Comm { .. })
-                && op.end_us > op.start_us
-            {
+            if matches!(op.kind, OpKind::ExecUnit { .. }) && op.end_us > op.start_us {
                 for &d in &op.devices {
                     let idx = d as usize;
                     if idx < max_dev {

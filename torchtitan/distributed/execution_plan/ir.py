@@ -155,13 +155,13 @@ class WaveTemplate:
     """Symbolic microbatch wave descriptor avoiding O(L * M) graph expansion."""
 
     num_microbatches: int
-    explicit_per_mb_limit: int = 32
+    explicit_per_mb_limit: int = 128
     warmup_microbatches: int = 1
     steady_period: int = 1
     cooldown_microbatches: int = 0
 
     @classmethod
-    def create(cls, num_microbatches: int, explicit_per_mb_limit: int = 32) -> "WaveTemplate":
+    def create(cls, num_microbatches: int, explicit_per_mb_limit: int = 128) -> "WaveTemplate":
         """Construct a canonical WaveTemplate matching Rust `WaveTemplate::new`."""
         m = max(1, int(num_microbatches))
         lim = max(1, int(explicit_per_mb_limit))

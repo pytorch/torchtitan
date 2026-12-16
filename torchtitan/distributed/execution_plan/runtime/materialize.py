@@ -148,34 +148,82 @@ class DeviceMeshCache:
 
 
 class DirectionalP2pChannels:
-    """Strictly separated `src < dst` and `src > dst` P2P process groups and CUDA streams."""
+    """Parity-indexed directional (`src < dst` / `src > dst`) P2P process groups and streams.
 
-    def __init__(self, *, device: torch.device) -> None:
+    Allocates `num_channels` independent directional communicator pairs (default 2: even/odd
+    step parity) so adjacent training steps under staggered optimizer execution never contend
+    on a shared NCCL communicator stream.
+    """
+
+    def __init__(self, *, device: torch.device, num_channels: int = 2) -> None:
         self.device = device
         self.is_cuda = device.type == "cuda"
-        self.forward_pg: dist.ProcessGroup | None = None
-        self.backward_pg: dist.ProcessGroup | None = None
-        self.forward_stream = torch.cuda.Stream(device=device) if self.is_cuda else None
-        self.backward_stream = torch.cuda.Stream(device=device) if self.is_cuda else None
+        self.num_channels = max(1, int(num_channels))
+        self.forward_pgs: list[dist.ProcessGroup] = []
+        self.backward_pgs: list[dist.ProcessGroup] = []
+        self.forward_streams: list[torch.cuda.Stream] = (
+            [torch.cuda.Stream(device=device) for _ in range(self.num_channels)]
+            if self.is_cuda
+            else []
+        )
+        self.backward_streams: list[torch.cuda.Stream] = (
+            [torch.cuda.Stream(device=device) for _ in range(self.num_channels)]
+            if self.is_cuda
+            else []
+        )
 
         if dist.is_initialized() and dist.get_world_size() > 1:
             world_ranks = list(range(dist.get_world_size()))
-            self.forward_pg = dist.new_group(ranks=world_ranks)
-            self.backward_pg = dist.new_group(ranks=world_ranks)
+            warm = torch.zeros(1, dtype=torch.int32, device=device) if self.is_cuda else None
+            for _ in range(self.num_channels):
+                fpg = dist.new_group(ranks=world_ranks)
+                bpg = dist.new_group(ranks=world_ranks)
+                self.forward_pgs.append(fpg)
+                self.backward_pgs.append(bpg)
+                if warm is not None:
+                    # Eagerly initialize each directional NCCL communicator so batched P2P ops
+                    # never trigger lazy 2-rank communicator creation deadlocks on step 0.
+                    dist.all_reduce(warm, group=fpg)
+                    dist.all_reduce(warm, group=bpg)
 
-    def group_for_direction(self, src_rank: int, dst_rank: int) -> dist.ProcessGroup:
-        """Return the direction-matched P2P process group (`forward_pg` iff `src < dst`)."""
-        if self.forward_pg is None or self.backward_pg is None:
+        self.forward_pg: dist.ProcessGroup | None = self.forward_pgs[0] if self.forward_pgs else None
+        self.backward_pg: dist.ProcessGroup | None = (
+            self.backward_pgs[0] if self.backward_pgs else None
+        )
+        self.forward_stream: torch.cuda.Stream | None = (
+            self.forward_streams[0] if self.forward_streams else None
+        )
+        self.backward_stream: torch.cuda.Stream | None = (
+            self.backward_streams[0] if self.backward_streams else None
+        )
+
+    def group_for_direction(
+        self,
+        src_rank: int,
+        dst_rank: int,
+        *,
+        channel_idx: int = 0,
+    ) -> dist.ProcessGroup:
+        """Return the direction- and parity-matched P2P process group (`forward` iff `src < dst`)."""
+        if not self.forward_pgs or not self.backward_pgs:
             raise RuntimeError("DirectionalP2pChannels requires an initialized multi-rank process group.")
         if src_rank == dst_rank:
             raise ValueError(f"P2P transfer requires src_rank != dst_rank, got {src_rank}.")
-        return self.forward_pg if src_rank < dst_rank else self.backward_pg
+        slot = int(channel_idx) % self.num_channels
+        return self.forward_pgs[slot] if src_rank < dst_rank else self.backward_pgs[slot]
 
-    def stream_for_direction(self, src_rank: int, dst_rank: int) -> torch.cuda.Stream | None:
-        """Return the direction-matched P2P CUDA stream (`forward_stream` iff `src < dst`)."""
+    def stream_for_direction(
+        self,
+        src_rank: int,
+        dst_rank: int,
+        *,
+        channel_idx: int = 0,
+    ) -> torch.cuda.Stream | None:
+        """Return the direction- and parity-matched P2P CUDA stream (`forward` iff `src < dst`)."""
         if not self.is_cuda:
             return None
-        return self.forward_stream if src_rank < dst_rank else self.backward_stream
+        slot = int(channel_idx) % self.num_channels
+        return self.forward_streams[slot] if src_rank < dst_rank else self.backward_streams[slot]
 
 
 class StateLayoutHandler(Protocol):

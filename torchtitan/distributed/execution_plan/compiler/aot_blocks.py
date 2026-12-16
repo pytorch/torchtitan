@@ -218,7 +218,7 @@ class SplitBlockRunner:
         self._diff_input_mask = diff_input_mask
         self._defer_linear_bw: bool = (
             bool(defer_linear_bw)
-            and compiled_callable is None
+            and (compiled_callable is None or compiled_callable is module)
             and not isinstance(module, FSDPModule)
             and remat_mode in ("none", "full")
         )

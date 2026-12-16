@@ -154,7 +154,7 @@ class SearchConfig:
     cvar_weight: float = 0.15
     subproblem_budget_ms: int = 25
     random_seed: int = 42
-    explicit_per_mb_limit: int = 32
+    explicit_per_mb_limit: int = 128
 
     def __post_init__(self) -> None:
         if self.num_iterations < 0:

@@ -145,6 +145,21 @@ impl CodegenBackend for CppAotCodegenBackend {
         let module_name = format!("ep_plan_{short_hash}");
         let entry_symbol = format!("PyInit_{module_name}");
 
+        let mut op_mb_by_id: std::collections::HashMap<u32, i32> =
+            std::collections::HashMap::with_capacity(compiled.timeline.len());
+        for op in &compiled.timeline {
+            let inferred_mb = match &op.kind {
+                OpKind::ExecUnit { microbatch, .. } => *microbatch as i32,
+                OpKind::Comm { .. } => op
+                    .deps
+                    .iter()
+                    .find_map(|dep_id| op_mb_by_id.get(dep_id).copied().filter(|m| *m >= 0))
+                    .unwrap_or(-1),
+                OpKind::GlobalSyncBarrier { .. } => -1,
+            };
+            op_mb_by_id.insert(op.op_id, inferred_mb);
+        }
+
         let mut device_list: Vec<u32> = Vec::new();
         let mut op_rows: Vec<(u32, u8, u8, u8, u8, i32, i32, i32, i32, u64, u32, u32)> =
             Vec::with_capacity(compiled.timeline.len());
@@ -155,6 +170,7 @@ impl CodegenBackend for CppAotCodegenBackend {
             device_list.extend(op.devices.iter().copied());
 
             let eng_id = engine_to_u8(op.engine);
+            let comm_mb = op_mb_by_id.get(&op.op_id).copied().unwrap_or(-1);
             let (opcode, is_recomp, comm_id, unit_id, mb, val_id, state_id, nbytes) =
                 match &op.kind {
                     OpKind::ExecUnit {
@@ -185,7 +201,7 @@ impl CodegenBackend for CppAotCodegenBackend {
                         0u8,
                         comm_kind_to_u8(*kind),
                         -1i32,
-                        -1i32,
+                        comm_mb,
                         value_id.map(|v| v as i32).unwrap_or(-1),
                         state_id.map(|s| s as i32).unwrap_or(-1),
                         *nbytes,
@@ -633,12 +649,16 @@ static PyObject* py_execute_step(PyObject* /*self*/, PyObject* args) {
     }
 
     // Symbolic periodic steady-state wave loop for large microbatch counts.
+    // Replays both compute units (opcode 0) and their paired microbatch-scoped P2P /
+    // host-offload / peer-offload communications (opcodes 1, 3, 4) with remapped `actual_mb`.
     if (kExtraSteadyWaves > 0) {
         const int32_t template_mb = static_cast<int32_t>(kWarmupMbs);
         for (uint32_t wave = 0; wave < kExtraSteadyWaves; ++wave) {
             const int32_t actual_mb = static_cast<int32_t>(kNumMicrobatches - kExtraSteadyWaves + wave);
             for (uint32_t j = 0; j < kNumOps; ++j) {
-                if (kTimelineOps[j].opcode == 0 && kTimelineOps[j].microbatch == template_mb &&
+                const uint8_t opc = kTimelineOps[j].opcode;
+                const bool is_mb_scoped = (opc == 0 || opc == 1 || opc == 3 || opc == 4);
+                if (is_mb_scoped && kTimelineOps[j].microbatch == template_mb &&
                     op_includes_rank(kTimelineOps[j], rank)) {
                     if (!dispatch_single_op(dispatch_fn, j, actual_mb, stream)) {
                         return nullptr;

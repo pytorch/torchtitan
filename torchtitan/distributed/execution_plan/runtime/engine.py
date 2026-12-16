@@ -229,6 +229,8 @@ class ExecutionRuntime:
             and self._num_microbatches <= 1
         )
         self._in_backward_lr: float = 1e-4
+        self._step_counter: int = 0
+        self._active_p2p_channel: int = 0
         self._oom_gate_active: bool = False
         self._local_oom_seen: bool = False
         self._local_oom_op_id: int = -1
@@ -564,12 +566,12 @@ class ExecutionRuntime:
                 self._values[(grad_vid, mb)] = g
                 self._values[(f"grad_out_{in_vid}", mb)] = g
 
-    def _exec_p2p(self, op_id: int, value_id: int) -> None:
+    def _exec_p2p(self, op_id: int, value_id: int, microbatch: int = -1) -> None:
         op_dict = self._timeline_by_op_id[op_id]
         comm_info = op_dict["kind"]["Comm"]
         src_devs = [int(d) for d in comm_info["src_devices"]]
         dst_devs = [int(d) for d in comm_info["dst_devices"]]
-        mb = self._infer_comm_microbatch(op_dict)
+        mb = microbatch if microbatch >= 0 else self._infer_comm_microbatch(op_dict)
         n_lanes = max(len(src_devs), len(dst_devs))
         pairs = [
             (src_devs[i % len(src_devs)], dst_devs[i % len(dst_devs)])
@@ -582,17 +584,25 @@ class ExecutionRuntime:
         for src_dev, dst_dev in pairs:
             if src_dev == dst_dev:
                 continue
-            pg = self.materialized.p2p_channels.group_for_direction(src_dev, dst_dev)
+            pg = self.materialized.p2p_channels.group_for_direction(
+                src_dev,
+                dst_dev,
+                channel_idx=self._active_p2p_channel,
+            )
             if self.rank == src_dev:
                 self._wait_p2p_key((value_id, mb))
                 tensor = self._values[(value_id, mb)].contiguous()
                 if dtype == torch.bool:
                     tensor = tensor.to(torch.uint8)
-                work = dist.isend(tensor, dst=dst_dev, group=pg)
+                work = dist.batch_isend_irecv(
+                    [dist.P2POp(dist.isend, tensor, dst_dev, group=pg)]
+                )[0]
                 self._pending_p2p_sends.append((work, tensor))
             elif self.rank == dst_dev:
                 buf = torch.empty(v_spec.shape, dtype=wire_dtype, device=self.device)
-                work = dist.irecv(buf, src=src_dev, group=pg)
+                work = dist.batch_isend_irecv(
+                    [dist.P2POp(dist.irecv, buf, src_dev, group=pg)]
+                )[0]
                 is_grad = v_spec.kind == "Grad"
                 entry = (work, buf, dtype, value_id, is_grad)
                 self._pending_p2p_recvs[(value_id, mb)] = entry
@@ -616,7 +626,14 @@ class ExecutionRuntime:
         self._pending_ddp_works.append((work, flat, grads))
         self._ddp_reduced_states.add(state_id)
 
-    def _exec_collective(self, op_id: int, comm_kind_id: int, value_id: int, state_id: int) -> None:
+    def _exec_collective(
+        self,
+        op_id: int,
+        comm_kind_id: int,
+        value_id: int,
+        state_id: int,
+        microbatch: int = -1,
+    ) -> None:
         if state_id >= 0 and state_id in self.materialized.state_handles:
             handle = self.materialized.state_handles[state_id]
             if not handle.is_local_rank_member:
@@ -630,7 +647,7 @@ class ExecutionRuntime:
                     handle.fsdp_module.unshard(async_op=True)
             elif handle.kind == "ddp" and comm_kind_id == _COMM_ALL_REDUCE:
                 op_dict = self._timeline_by_op_id[op_id]
-                mb = self._infer_comm_microbatch(op_dict)
+                mb = microbatch if microbatch >= 0 else self._infer_comm_microbatch(op_dict)
                 if mb == max(self._num_microbatches - 1, 0):
                     self._launch_coalesced_ddp_allreduce(state_id, handle)
         if comm_kind_id == _COMM_REDISTRIBUTE and value_id >= 0:
@@ -641,11 +658,17 @@ class ExecutionRuntime:
                     if (value_id, mb) in self._values:
                         self._values[(value_id, mb)] = redist_fn(self._values[(value_id, mb)])
 
-    def _exec_host_offload(self, op_id: int, comm_kind_id: int, value_id: int) -> None:
+    def _exec_host_offload(
+        self,
+        op_id: int,
+        comm_kind_id: int,
+        value_id: int,
+        microbatch: int = -1,
+    ) -> None:
         if value_id < 0:
             return
         op_dict = self._timeline_by_op_id[op_id]
-        mb = self._infer_comm_microbatch(op_dict)
+        mb = microbatch if microbatch >= 0 else self._infer_comm_microbatch(op_dict)
         key = (value_id, mb)
         if comm_kind_id == _COMM_HOST_D2H:
             self._wait_p2p_key(key)
@@ -661,12 +684,18 @@ class ExecutionRuntime:
                     device=self.device,
                 )
 
-    def _exec_peer_offload(self, op_id: int, comm_kind_id: int, value_id: int) -> None:
+    def _exec_peer_offload(
+        self,
+        op_id: int,
+        comm_kind_id: int,
+        value_id: int,
+        microbatch: int = -1,
+    ) -> None:
         op_dict = self._timeline_by_op_id[op_id]
         comm_info = op_dict["kind"]["Comm"]
         src_dev = int(comm_info["src_devices"][0])
         dst_dev = int(comm_info["dst_devices"][0])
-        mb = self._infer_comm_microbatch(op_dict)
+        mb = microbatch if microbatch >= 0 else self._infer_comm_microbatch(op_dict)
         key = (value_id, mb)
         fwd_pg = self.materialized.p2p_channels.forward_pg
         bwd_pg = self.materialized.p2p_channels.backward_pg
@@ -755,13 +784,13 @@ class ExecutionRuntime:
             if opcode == _OPCODE_EXEC_UNIT:
                 self._exec_unit(op_id, unit_id, microbatch, bool(is_recompute))
             elif opcode == _OPCODE_COMM_P2P:
-                self._exec_p2p(op_id, value_id)
+                self._exec_p2p(op_id, value_id, microbatch)
             elif opcode == _OPCODE_COMM_COLLECTIVE:
-                self._exec_collective(op_id, comm_kind_id, value_id, state_id)
+                self._exec_collective(op_id, comm_kind_id, value_id, state_id, microbatch)
             elif opcode == _OPCODE_COMM_HOST_OFFLOAD:
-                self._exec_host_offload(op_id, comm_kind_id, value_id)
+                self._exec_host_offload(op_id, comm_kind_id, value_id, microbatch)
             elif opcode == _OPCODE_COMM_PEER_OFFLOAD:
-                self._exec_peer_offload(op_id, comm_kind_id, value_id)
+                self._exec_peer_offload(op_id, comm_kind_id, value_id, microbatch)
             elif opcode == _OPCODE_GLOBAL_BARRIER:
                 if dist.is_initialized():
                     dist.barrier()
@@ -882,6 +911,8 @@ class ExecutionRuntime:
         steps), skips the end-of-step CUDA synchronize and global loss all-reduce so rank 0 can
         enqueue step `k + 1` on its CUDA stream while downstream ranks finish step `k`.
         """
+        self._active_p2p_channel = self._step_counter & 1
+        self._step_counter += 1
         self._in_backward_lr = float(in_backward_lr)
         self._seed_microbatches(microbatches)
         self._loss_fn = loss_fn

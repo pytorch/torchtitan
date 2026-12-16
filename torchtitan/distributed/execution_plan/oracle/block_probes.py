@@ -276,6 +276,8 @@ class BlockExecProbeExecutor(ProbeExecutor):
                             torch.ones_like(t) if t.is_floating_point() else None
                             for t in outs
                         )
+                        if bctx.deferred_linear_bw:
+                            runner.run_backward_input(bctx, grad_outs)
                         return bctx, grad_outs
 
                     def _run_bw(state: tuple[Any, tuple[torch.Tensor | None, ...]]) -> Any:
