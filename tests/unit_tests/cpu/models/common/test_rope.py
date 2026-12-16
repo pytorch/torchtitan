@@ -328,15 +328,19 @@ class TestYaRNScaling(unittest.TestCase):
         )
         attention_config = model_config.layers[0].attention
         assert isinstance(attention_config, DeepSeekMLAAttention.Config)
-        scaling = attention_config.rope.scaling
-        assert isinstance(scaling, YaRNScalingConfig)
+        assert isinstance(attention_config.rope.scaling, YaRNScalingConfig)
         attention_config.rope = dataclasses.replace(
             attention_config.rope,
-            max_context_length=scaling.original_seq_len // 2,
+            max_context_length=attention_config.rope.scaling.original_seq_len // 2,
         )
         attention = attention_config.build()
 
-        expected_mscale = 0.1 * 0.70 * math.log(scaling.factor) + 1.0
+        expected_mscale = (
+            0.1
+            * attention_config.mscale
+            * math.log(attention_config.rope.scaling.factor)
+            + 1.0
+        )
         expected_softmax_scale = (
             attention.qk_head_dim**-0.5 * expected_mscale * expected_mscale
         )
@@ -345,21 +349,15 @@ class TestYaRNScaling(unittest.TestCase):
     def test_yarn_attention_factor(self):
         factor = 4.0
         default_scale = 0.1 * math.log(factor) + 1.0
-        cases = (
-            (YaRNScalingConfig(factor=factor), True, default_scale),
-            (YaRNScalingConfig(factor=factor), False, 1.0),
-            (
-                YaRNScalingConfig(factor=factor, attention_factor_override=1.25),
-                True,
-                1.25,
-            ),
-        )
+        scaling = YaRNScalingConfig(factor=factor)
 
         for rope_cls in (ComplexRoPE, CosSinRoPE):
-            for scaling, apply_attention_factor, expected_scale in cases:
+            for apply_attention_factor, expected_scale in (
+                (True, default_scale),
+                (False, 1.0),
+            ):
                 with self.subTest(
                     rope=rope_cls.__name__,
-                    scaling=scaling,
                     apply_attention_factor=apply_attention_factor,
                 ):
                     rope = rope_cls.Config(
@@ -381,25 +379,6 @@ class TestYaRNScaling(unittest.TestCase):
                         rtol=1e-6,
                         atol=1e-6,
                     )
-
-        for bad_factor in (0.5, 0.0, -1.0):
-            with self.subTest(bad_factor=bad_factor):
-                with self.assertRaisesRegex(ValueError, "factor must be >= 1"):
-                    YaRNScalingConfig(factor=bad_factor)
-
-        for bad_override in (0.0, -1.0):
-            with self.subTest(bad_override=bad_override):
-                with self.assertRaisesRegex(
-                    ValueError, "attention_factor_override must be positive"
-                ):
-                    YaRNScalingConfig(
-                        factor=factor, attention_factor_override=bad_override
-                    )
-
-        with self.assertRaisesRegex(ValueError, "Cannot combine"):
-            YaRNScalingConfig(
-                factor=factor, attention_factor_override=1.25
-            ).attention_factor(mscale=0.7)
 
     def test_attention_rejects_scaled_rope(self):
         from torchtitan.models import deepseek_v3, deepseek_v4, gpt_oss

@@ -31,20 +31,7 @@ __all__ = [
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class RoPEScalingConfig:
-    """Base for RoPE frequency scalings; frequency-only scalings keep the 1.0 default."""
-
-    def inv_freq(self, dim: int, theta: float) -> torch.Tensor:
-        """Return FP32 inverse frequencies for ``dim`` and ``theta``."""
-        raise NotImplementedError
-
-    def attention_factor(self, *, mscale: float = 1.0) -> float:
-        """Return the q/k multiplier for this scaling; 1.0 for frequency-only scalings."""
-        return 1.0
-
-
-@dataclass(frozen=True, kw_only=True, slots=True)
-class Llama3ScalingConfig(RoPEScalingConfig):
+class Llama3ScalingConfig:
     """Wavelength-dependent frequency scaling used by Llama 3."""
 
     factor: float = 8.0
@@ -76,34 +63,24 @@ class Llama3ScalingConfig(RoPEScalingConfig):
         )
         return torch.where(medium_F, scaled_F, inv_freq_F)
 
+    def attention_factor(self, *, mscale: float = 1.0) -> float:
+        """Llama 3 scaling does not change the attention score magnitude."""
+        return 1.0
+
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class YaRNScalingConfig(RoPEScalingConfig):
-    """YaRN frequency scaling; the RoPE cos/sin cache carries its attention factor."""
+class YaRNScalingConfig:
+    """YaRN frequency scaling and its original context length."""
 
     factor: float = 1.0
     beta_fast: float = 32.0
     beta_slow: float = 1.0
     original_seq_len: int = 4096
     truncate: bool = True
-    attention_factor_override: float | None = None
-    """Fixed ``attention_factor()`` value (Hugging Face's ``attention_factor``), e.g. ``1.25``."""
-
-    def __post_init__(self) -> None:
-        if self.factor < 1.0:
-            raise ValueError(f"YaRN factor must be >= 1, got {self.factor}.")
-        if (
-            self.attention_factor_override is not None
-            and self.attention_factor_override <= 0.0
-        ):
-            raise ValueError(
-                "YaRN attention_factor_override must be positive, "
-                f"got {self.attention_factor_override}."
-            )
 
     def inv_freq(self, dim: int, theta: float) -> torch.Tensor:
-        """YaRN inverse frequencies; ``factor == 1`` keeps the default ones."""
-        if self.factor == 1.0:
+        """YaRN inverse frequencies; ``factor <= 1`` keeps the default ones."""
+        if self.factor <= 1.0:
             return _default_inv_freq(dim, theta)
         return _yarn_inv_freq(
             dim,
@@ -116,21 +93,16 @@ class YaRNScalingConfig(RoPEScalingConfig):
         )
 
     def attention_factor(self, *, mscale: float = 1.0) -> float:
-        """Return ``attention_factor_override`` if set, else ``0.1 * mscale * ln(factor) + 1``.
+        """Per-Q/K multiplier ``0.1 * mscale * ln(factor) + 1``.
 
-        Cases:
-            factor=4                                 -> 0.1 * ln(4) + 1 = 1.1386
-            factor=40, mscale=0.7                    -> 0.1 * 0.7 * ln(40) + 1 = 1.2582
-            factor=4, attention_factor_override=1.25 -> 1.25
+        The RoPE cache carries this factor unless ``apply_attention_factor=False``.
         """
-        if self.attention_factor_override is not None:
-            if mscale != 1.0:
-                raise ValueError(
-                    "Cannot combine YaRN attention_factor_override "
-                    f"({self.attention_factor_override}) with mscale={mscale}."
-                )
-            return self.attention_factor_override
+        if self.factor <= 1.0:
+            return 1.0
         return 0.1 * mscale * math.log(self.factor) + 1.0
+
+
+RoPEScalingConfig = Llama3ScalingConfig | YaRNScalingConfig
 
 
 @spmd.no_typecheck()
@@ -211,7 +183,11 @@ class RoPE(Module):
         theta: float = 10000.0
         scaling: RoPEScalingConfig | None = None
         apply_attention_factor: bool = True
-        """When False, the cos/sin cache stays unit-norm (pure rotation); no effect without ``scaling``."""
+        """When False, the cos/sin cache stays unit-norm.
+
+        Set False only when the attention applies ``attention_factor()`` itself
+        or calls ``inverse=True``; no effect without ``scaling``.
+        """
 
         def inv_freq(self) -> torch.Tensor:
             """Return the FP32 inverse frequencies after ``scaling``."""
