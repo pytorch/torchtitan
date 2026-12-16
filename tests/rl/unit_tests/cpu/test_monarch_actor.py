@@ -76,12 +76,9 @@ def test_reply_to_a_stopped_caller_does_not_fail_the_callee(monkeypatch) -> None
             await caller_procs.stop()
             await callee_procs.stop()
         # What a call to an actor on stopped procs raises is what the rerun classifier counts as a gone generator.
-        try:
+        with pytest.raises(SupervisionError) as raised:
             await asyncio.wait_for(callee.is_alive.call_one(), timeout=5)
-        except Exception as error:
-            assert is_generator_unavailable(error), error
-        else:
-            pytest.fail("a call to the stopped callee returned")
+        assert is_generator_unavailable(raised.value)
 
     asyncio.run(run())
     assert faults == []
