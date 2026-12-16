@@ -441,6 +441,9 @@ class EngineLoop:
         """RANK 0: takes everything off the queue and picks the next action. Sleeps until there is
         something to do.
         """
+        # Flush peer DP completions buffered by the reader thread so outstanding counts
+        # and DP-router loads are current before deciding whether to sleep or route.
+        self._request_dispatcher.rank0_drain_ready_results()
         # * If there are outstanding generations, or KV transfers still running after final outputs, we
         #   empty the queue and make the next decision right away, so they can keep stepping.
         # * If a draining load is pending, decide right away too: its last admitted request may just
@@ -571,7 +574,7 @@ class EngineLoop:
     async def _release_resources(self) -> None:
         """Stop the dispatcher, fail the replies it left unresolved, and drop the engine. No-op
         once released."""
-        # Stop the result-drain task on rank 0.
+        # Stop rank 0's result-reader thread and flush its buffer.
         await self._request_dispatcher.shutdown()
 
         # The loop has stopped; fail any replies it left unresolved so awaiting callers get an
