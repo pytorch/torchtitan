@@ -855,8 +855,8 @@ class BaseCheckpointManager(Configurable, ABC):
         """Threads that write one rank's save in parallel. Raise it when one write
         stream can't fill the storage, e.g. NFS with several connections.
 
-        See ``torchtitan/components/checkpointer/README.md`` §5 for how each manager
-        uses the threads.
+        See ``torchtitan/components/checkpointer/README.md`` section 5 for how each
+        manager uses the threads.
         """
 
         def __post_init__(self) -> None:
