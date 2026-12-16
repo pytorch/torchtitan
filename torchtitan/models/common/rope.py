@@ -93,10 +93,7 @@ class YaRNScalingConfig:
         )
 
     def attention_factor(self, *, mscale: float = 1.0) -> float:
-        """Per-Q/K multiplier ``0.1 * mscale * ln(factor) + 1``.
-
-        The RoPE cache carries this factor unless ``apply_attention_factor=False``.
-        """
+        """Per-Q/K magnitude factor used to scale attention scores."""
         if self.factor <= 1.0:
             return 1.0
         return 0.1 * mscale * math.log(self.factor) + 1.0
@@ -137,9 +134,7 @@ def _yarn_inv_freq(
     convention: ``low <- beta_fast`` (extrapolation boundary), ``high <-
     beta_slow`` (interpolation boundary). ``truncate`` floors/ceils the cutoffs
     (DeepSeek style); ``truncate=False`` keeps fractional cutoffs (gpt-oss
-    style). The range is always clamped to ``[0, dim - 1]``. YaRN's
-    ``attention_factor()`` is applied when precomputing the RoPE cache unless
-    ``apply_attention_factor=False``.
+    style). The range is always clamped to ``[0, dim - 1]``.
     """
     inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2)[: (dim // 2)].float() / dim))
 
@@ -183,11 +178,7 @@ class RoPE(Module):
         theta: float = 10000.0
         scaling: RoPEScalingConfig | None = None
         apply_attention_factor: bool = True
-        """When False, the cos/sin cache stays unit-norm.
-
-        Set False only when the attention applies ``attention_factor()`` itself
-        or calls ``inverse=True``; no effect without ``scaling``.
-        """
+        """Multiply the cos/sin cache by ``attention_factor()``; False keeps it a pure rotation."""
 
         def inv_freq(self) -> torch.Tensor:
             """Return the FP32 inverse frequencies after ``scaling``."""
@@ -196,7 +187,7 @@ class RoPE(Module):
             return self.scaling.inv_freq(self.dim, self.theta)
 
         def attention_factor(self, *, mscale: float = 1.0) -> float:
-            """Return the attention factor from ``scaling``, or 1.0 without one."""
+            """Return the magnitude factor used to scale attention scores."""
             if self.scaling is None:
                 return 1.0
             return self.scaling.attention_factor(mscale=mscale)

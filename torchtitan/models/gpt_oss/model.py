@@ -76,11 +76,12 @@ class GptOssAttention(Attention):
 
         def __post_init__(self) -> None:
             Attention.Config.__post_init__(self)
-            # softmax_scale applies the attention factor; a scaled cache would apply it twice.
+
             if self.rope.apply_attention_factor and self.rope.attention_factor() != 1.0:
                 raise ValueError(
-                    "GptOssAttention applies attention_factor in softmax_scale; "
-                    "set apply_attention_factor=False on rope, "
+                    "GptOssAttention applies the attention factor in softmax_scale, "
+                    "so its RoPE cache must be a pure rotation; set "
+                    "apply_attention_factor=False on rope, "
                     f"got attention_factor={self.rope.attention_factor()}."
                 )
 

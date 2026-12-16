@@ -310,6 +310,7 @@ class TestYaRNScaling(unittest.TestCase):
             dim=64,
             max_context_length=2048,
             scaling=YaRNScalingConfig(factor=40.0, original_seq_len=4096),
+            apply_attention_factor=False,
         ).build()
         unscaled = ComplexRoPE.Config(dim=64, max_context_length=2048).build()
 
@@ -346,14 +347,16 @@ class TestYaRNScaling(unittest.TestCase):
         )
         self.assertEqual(attention.softmax_scale, expected_softmax_scale)
 
-    def test_yarn_attention_factor(self):
-        factor = 4.0
-        default_scale = 0.1 * math.log(factor) + 1.0
-        scaling = YaRNScalingConfig(factor=factor)
+    def test_rope_cache_applies_attention_factor(self):
+        from transformers import Qwen3Config
+        from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding
+
+        scaling = YaRNScalingConfig(factor=4.0, original_seq_len=32768)
+        expected_factor = scaling.attention_factor()
 
         for rope_cls in (ComplexRoPE, CosSinRoPE):
             for apply_attention_factor, expected_scale in (
-                (True, default_scale),
+                (True, expected_factor),
                 (False, 1.0),
             ):
                 with self.subTest(
@@ -379,6 +382,31 @@ class TestYaRNScaling(unittest.TestCase):
                         rtol=1e-6,
                         atol=1e-6,
                     )
+
+        # Verify CosSinRoPE's YaRN cos/sin cache directly matches Hugging Face.
+        dim, seq_len = 64, 16
+        rope = CosSinRoPE.Config(
+            dim=dim, max_context_length=seq_len, scaling=scaling
+        ).build()
+        hf_rope = Qwen3RotaryEmbedding(
+            Qwen3Config(
+                head_dim=dim,
+                rope_parameters={
+                    "rope_type": "yarn",
+                    "rope_theta": rope.config.theta,
+                    "factor": scaling.factor,
+                    "beta_fast": scaling.beta_fast,
+                    "beta_slow": scaling.beta_slow,
+                    "original_max_position_embeddings": scaling.original_seq_len,
+                    "truncate": scaling.truncate,
+                },
+            )
+        )
+        hf_cos, hf_sin = hf_rope(
+            torch.empty(1, seq_len, dim), torch.arange(seq_len).unsqueeze(0)
+        )
+        expected_cache = torch.cat([hf_cos.squeeze(0), hf_sin.squeeze(0)], dim=-1)
+        torch.testing.assert_close(rope.cache, expected_cache, rtol=1e-5, atol=1e-5)
 
     def test_attention_rejects_scaled_rope(self):
         from torchtitan.models import deepseek_v3, deepseek_v4, gpt_oss

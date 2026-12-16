@@ -337,10 +337,10 @@ class DeepSeekV4Attention(Attention):
         def __post_init__(self) -> None:
             Attention.Config.__post_init__(self)
 
-            # forward un-rotates output with rope(..., inverse=True), which needs unit norm.
+            # forward un-rotates its output with rope(..., inverse=True), which needs a pure-rotation cache.
             if self.rope.apply_attention_factor and self.rope.attention_factor() != 1.0:
                 raise ValueError(
-                    "DeepSeekV4Attention requires unit-norm RoPE; "
+                    "DeepSeekV4Attention requires a pure-rotation RoPE cache; "
                     "set apply_attention_factor=False on rope, "
                     f"got attention_factor={self.rope.attention_factor()}."
                 )
