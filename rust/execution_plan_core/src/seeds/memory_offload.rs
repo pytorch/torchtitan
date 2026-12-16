@@ -290,6 +290,26 @@ impl SeedGenerator for PipeOffloadSeed {
         ) {
             out.push(p);
         }
+        // Depth-1 gradient-accumulation variant guaranteeing that any model feasible at M=1
+        // under CPU state offload + full recompute remains strictly feasible for arbitrary M > 1.
+        if graph.wave.num_microbatches > 1 {
+            if let Some(p) = build_pipeline_plan(
+                &format!("pipe_cpu_offload_minmem_pp{pp}"),
+                graph,
+                &groups,
+                &|l, _| stage_map[(l as usize).min(stage_map.len() - 1)],
+                BlockParallelSpec::new(dp, 1, 1, 1, 1, 1),
+                true,
+                true,
+                &|_, _| ValueLifecycle::Recompute,
+                false,
+                1,
+                false,
+                true,
+            ) {
+                out.push(p);
+            }
+        }
         out
     }
 }
