@@ -47,6 +47,10 @@ from torchtitan.distributed.execution_plan.ir import (
     TopologyDomain,
     TopologyNode,
 )
+from torchtitan.distributed.execution_plan.runtime.memory_pool import (
+    UnifiedMemoryPool,
+    is_global_unified_pool_installed,
+)
 
 
 def static_hardware_identity(device: torch.device, world_size: int) -> str:
@@ -155,7 +159,18 @@ def discover_cluster_topology(
         )
     if gpu_hbm_bytes is None:
         if torch.cuda.is_available():
-            gpu_hbm_bytes = int(torch.cuda.get_device_properties(0).total_memory)
+            cur_idx = torch.cuda.current_device()
+            total_hbm = int(torch.cuda.get_device_properties(cur_idx).total_memory)
+            if is_global_unified_pool_installed():
+                # Match verifier HBM capacity to the live process-global static pool slab so the
+                # planner never approves a plan exceeding the pre-allocated single static slab.
+                pool_stats = UnifiedMemoryPool.for_device(device=torch.device("cuda", cur_idx)).stats()
+                if pool_stats.slab_bytes > 0:
+                    gpu_hbm_bytes = min(total_hbm, int(pool_stats.slab_bytes))
+                else:
+                    gpu_hbm_bytes = int(total_hbm * 0.85)
+            else:
+                gpu_hbm_bytes = total_hbm
         else:
             gpu_hbm_bytes = 80 * (1 << 30)
     if host_dram_bytes is None:

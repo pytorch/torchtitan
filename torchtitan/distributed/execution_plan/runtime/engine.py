@@ -192,6 +192,12 @@ class ExecutionRuntime:
         self._prefetch_before_op: dict[int, list[int]] = self._build_prefetch_schedule(
             compiled_plan_dict["timeline"]
         )
+        (
+            self._op_consumed_keys,
+            self._op_zero_use_produced_keys,
+            self._initial_value_refcount,
+        ) = self._build_value_liveness_plan(compiled_plan_dict["timeline"])
+        self._remaining_uses: dict[tuple[int | str, int], int] = {}
         self._p2p_sent_vids: set[int] = set()
         for op in compiled_plan_dict["timeline"]:
             comm = op["kind"].get("Comm") if isinstance(op["kind"], dict) else None
@@ -360,6 +366,120 @@ class ExecutionRuntime:
             last_use_kind[sid] = ukind
 
         return schedule
+
+    def _build_value_liveness_plan(
+        self,
+        timeline: list[dict[str, Any]],
+    ) -> tuple[
+        dict[int, tuple[tuple[int | str, int], ...]],
+        dict[int, tuple[tuple[int | str, int], ...]],
+        dict[tuple[int | str, int], int],
+    ]:
+        """Precompute exact per-op value consumer counts for immediate tensor reclamation."""
+        consumed_by_op: dict[int, tuple[tuple[int | str, int], ...]] = {}
+        produced_by_op: dict[int, list[tuple[int | str, int]]] = {}
+        refcounts: dict[tuple[int | str, int], int] = {}
+        num_mbs = max(1, int(self.graph.wave.num_microbatches))
+
+        for op in timeline:
+            if self.rank not in [int(d) for d in op.get("devices", ())]:
+                continue
+            op_id = int(op["op_id"])
+            kind_dict = op.get("kind")
+            if not isinstance(kind_dict, dict):
+                continue
+
+            consumed: set[tuple[int | str, int]] = set()
+            produced: list[tuple[int | str, int]] = []
+
+            if "ExecUnit" in kind_dict:
+                eu = kind_dict["ExecUnit"]
+                uid = int(eu["unit_id"])
+                mb = int(eu["microbatch"])
+                unit = self._unit_by_id[uid]
+                if unit.kind in ("Forward", "Glue"):
+                    for vid in unit.inputs:
+                        consumed.add((int(vid), mb))
+                    for vid in unit.outputs:
+                        v = int(vid)
+                        produced.append((v, mb))
+                        if v in self._terminal_vids:
+                            produced.append((f"grad_out_{v}", mb))
+                elif unit.kind == "BackwardWeight" and not self._defer_bw:
+                    # Fused into BackwardInput when defer_bw is disabled; runtime skips this op.
+                    continue
+                elif unit.kind in ("BackwardInput", "BackwardWeight", "BackwardCombined"):
+                    paired_fwd = unit.paired_forward
+                    if paired_fwd is not None:
+                        fwd_unit = self._unit_by_id[paired_fwd]
+                        for in_vid in unit.inputs:
+                            consumed.add((int(in_vid), mb))
+                        for out_vid in fwd_unit.outputs:
+                            consumed.add((f"grad_out_{int(out_vid)}", mb))
+                        if unit.kind in ("BackwardInput", "BackwardCombined"):
+                            grad_vid_by_name = {
+                                self._value_by_id[gvid].name: gvid for gvid in unit.outputs
+                            }
+                            for in_vid in fwd_unit.inputs:
+                                in_spec = self._value_by_id[in_vid]
+                                if in_spec.kind == "AuxInput":
+                                    continue
+                                gvid = grad_vid_by_name.get(f"grad_{in_spec.name}")
+                                if gvid is not None:
+                                    produced.append((int(gvid), mb))
+                                    produced.append((f"grad_out_{int(in_vid)}", mb))
+            elif "Comm" in kind_dict:
+                comm = kind_dict["Comm"]
+                ckind = comm.get("kind")
+                raw_vid = comm.get("value_id")
+                if raw_vid is not None:
+                    vid = int(raw_vid)
+                    mb = self._infer_comm_microbatch(op)
+                    if ckind == "P2pSendRecv":
+                        src_devs = [int(d) for d in comm.get("src_devices", ())]
+                        dst_devs = [int(d) for d in comm.get("dst_devices", ())]
+                        if self.rank in src_devs:
+                            consumed.add((vid, mb))
+                        if self.rank in dst_devs:
+                            produced.append((vid, mb))
+                            v_spec = self._value_by_id[vid]
+                            if v_spec.kind == "Grad":
+                                for out_vid in self._grad_name_to_out_vids.get(v_spec.name, ()):
+                                    produced.append((f"grad_out_{int(out_vid)}", mb))
+                    elif ckind == "Redistribute":
+                        for mb_i in range(num_mbs):
+                            consumed.add((vid, mb_i))
+                    elif ckind == "HostOffloadD2H":
+                        consumed.add((vid, mb))
+                    elif ckind == "PeerOffloadSend":
+                        src_devs = [int(d) for d in comm.get("src_devices", ())]
+                        if src_devs and self.rank == src_devs[0]:
+                            consumed.add((vid, mb))
+
+            if consumed:
+                consumed_tuple = tuple(consumed)
+                consumed_by_op[op_id] = consumed_tuple
+                for key in consumed_tuple:
+                    refcounts[key] = refcounts.get(key, 0) + 1
+            if produced:
+                produced_by_op[op_id] = produced
+
+        zero_use_produced: dict[int, tuple[tuple[int | str, int], ...]] = {}
+        for op_id, keys in produced_by_op.items():
+            dead = tuple(dict.fromkeys(k for k in keys if refcounts.get(k, 0) == 0))
+            if dead:
+                zero_use_produced[op_id] = dead
+
+        return consumed_by_op, zero_use_produced, refcounts
+
+    def _release_dead_values_after_op(self, op_id: int) -> None:
+        for key in self._op_consumed_keys.get(op_id, ()):
+            rem = self._remaining_uses.get(key, 0) - 1
+            self._remaining_uses[key] = rem
+            if rem <= 0:
+                self._values.pop(key, None)
+        for key in self._op_zero_use_produced_keys.get(op_id, ()):
+            self._values.pop(key, None)
 
     def _trigger_lookahead_prefetch(self, op_id: int) -> None:
         for future_sid in self._prefetch_before_op.get(op_id, ()):
@@ -595,6 +715,10 @@ class ExecutionRuntime:
                 work = dist.batch_isend_irecv(
                     [dist.P2POp(dist.isend, tensor, dst_dev, group=pg)]
                 )[0]
+                if self._pending_p2p_sends:
+                    self._pending_p2p_sends = [
+                        item for item in self._pending_p2p_sends if not item[0].is_completed()
+                    ]
                 self._pending_p2p_sends.append((work, tensor))
             elif self.rank == dst_dev:
                 buf = torch.empty(v_spec.shape, dtype=wire_dtype, device=self.device)
@@ -803,6 +927,9 @@ class ExecutionRuntime:
             self._local_oom_op_id = op_id
             self._local_oom_detail = oom_detail
 
+        if not local_oom:
+            self._release_dead_values_after_op(op_id)
+
         if self._oom_gate_active and opcode == _OPCODE_EXEC_UNIT:
             op_dict = self._timeline_by_op_id.get(op_id)
             if op_dict is not None and len(op_dict.get("devices", ())) == self.world_size:
@@ -810,6 +937,7 @@ class ExecutionRuntime:
 
     def _seed_microbatches(self, microbatches: list[tuple[torch.Tensor, ...]]) -> None:
         self._values.clear()
+        self._remaining_uses = dict(self._initial_value_refcount)
         self._bwd_ctxs.clear()
         self._terminal_losses.clear()
         self._fused_bw_done.clear()
@@ -959,6 +1087,7 @@ class ExecutionRuntime:
             loss = local_loss
 
         self._values.clear()
+        self._remaining_uses = dict(self._initial_value_refcount)
         self._bwd_ctxs.clear()
         pool_stats = pool.stats() if pool is not None else None
         return StepResult(

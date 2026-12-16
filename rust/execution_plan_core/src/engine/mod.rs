@@ -329,16 +329,47 @@ pub fn optimize_plan_batch_lazy(
         pool.extend(rep_eval);
     }
 
+    let hbm_cap_f = topology
+        .gpu_devices()
+        .into_iter()
+        .filter_map(|d| topology.device_node(d).map(|n| n.mem_capacity_bytes))
+        .max()
+        .unwrap_or(1)
+        .max(1) as f64;
+    let max_peak_of = |peaks: &[u64]| -> u64 { peaks.iter().copied().max().unwrap_or(0) };
+    // Strict total order: fold a small HBM-utilization tie-break (0.1% per full HBM) into a
+    // scalar key so equal-latency plans strictly prefer lower peak memory without breaking
+    // sort transitivity.
+    let rank_key = |obj_us: f64, peaks: &[u64]| -> (f64, u64) {
+        let peak = max_peak_of(peaks);
+        let mem_frac = (peak as f64 / hbm_cap_f).clamp(0.0, 4.0);
+        let penalized = if obj_us.is_finite() {
+            obj_us * (1.0 + 1e-3 * mem_frac)
+        } else {
+            f64::INFINITY
+        };
+        (penalized, peak)
+    };
+    let cmp_obj_then_mem = |oa: f64, pa: &[u64], ob: f64, pb: &[u64]| -> std::cmp::Ordering {
+        let (ka, ma) = rank_key(oa, pa);
+        let (kb, mb) = rank_key(ob, pb);
+        ka.total_cmp(&kb)
+            .then_with(|| ma.cmp(&mb))
+            .then_with(|| oa.total_cmp(&ob))
+    };
+
     let sort_pool = |items: &mut Vec<(PlanState, Tier1Outcome)>| {
         items.sort_by(|a, b| {
             b.1.metrics
                 .feasible
                 .cmp(&a.1.metrics.feasible)
                 .then_with(|| {
-                    a.1.metrics
-                        .objective_us
-                        .partial_cmp(&b.1.metrics.objective_us)
-                        .unwrap_or(std::cmp::Ordering::Equal)
+                    cmp_obj_then_mem(
+                        a.1.metrics.objective_us,
+                        &a.1.metrics.per_device_peak_bytes,
+                        b.1.metrics.objective_us,
+                        &b.1.metrics.per_device_peak_bytes,
+                    )
                 })
         });
     };
@@ -472,10 +503,12 @@ pub fn optimize_plan_batch_lazy(
         .collect();
 
     ranked_compiled.sort_by(|a, b| {
-        a.metrics
-            .objective_us
-            .partial_cmp(&b.metrics.objective_us)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        cmp_obj_then_mem(
+            a.metrics.objective_us,
+            &a.metrics.per_device_peak_bytes,
+            b.metrics.objective_us,
+            &b.metrics.per_device_peak_bytes,
+        )
     });
     ranked_compiled.truncate(opts.top_k);
 

@@ -341,31 +341,38 @@ struct DeviceSlab {
         return true;
     }
 
-    // Dual-ended size-and-lifetime segregated address-ordered first-fit allocator:
-    // - Persistent states, optimizer tensors, and small (<= 1 MiB) buffers pack tightly
-    //   upward from offset 0 so tiny cached tensors never fragment the middle free region.
-    // - Large (> 1 MiB) block-scoped transient workspaces pack tightly downward from the
-    //   high end of the slab, leaving one contiguous free window in the middle.
+    // Dual-ended wilderness + best-fit hole allocator:
+    // 1. Identify the largest contiguous free interval ("wilderness").
+    // 2. First search non-wilderness recycled holes using strict Best-Fit so freed extents
+    //    are reused tightly without chipping away at the contiguous middle wilderness.
+    // 3. Only if no recycled hole fits, carve from the wilderness (low end upward for
+    //    persistent/out-of-scope allocations, high end downward for in-scope transients).
     void* dual_ended_alloc_locked(size_t aligned_size, cudaStream_t stream) {
         if (free_by_offset.empty()) {
             return nullptr;
         }
         const bool place_high = (current_scope_op_id >= 0);
+
+        auto wilderness = free_by_offset.begin();
+        for (auto it = free_by_offset.begin(); it != free_by_offset.end(); ++it) {
+            if (it->second > wilderness->second) {
+                wilderness = it;
+            }
+        }
+
         auto chosen = free_by_offset.end();
-        if (place_high) {
-            for (auto rit = free_by_offset.rbegin(); rit != free_by_offset.rend(); ++rit) {
-                if (rit->second >= aligned_size) {
-                    chosen = std::prev(rit.base());
-                    break;
-                }
+        size_t best_hole_len = static_cast<size_t>(-1);
+        for (auto it = free_by_offset.begin(); it != free_by_offset.end(); ++it) {
+            if (it == wilderness) {
+                continue;
             }
-        } else {
-            for (auto it = free_by_offset.begin(); it != free_by_offset.end(); ++it) {
-                if (it->second >= aligned_size) {
-                    chosen = it;
-                    break;
-                }
+            if (it->second >= aligned_size && it->second < best_hole_len) {
+                best_hole_len = it->second;
+                chosen = it;
             }
+        }
+        if (chosen == free_by_offset.end() && wilderness->second >= aligned_size) {
+            chosen = wilderness;
         }
         if (chosen == free_by_offset.end()) {
             return nullptr;
@@ -528,6 +535,29 @@ void* ep_unified_malloc(ssize_t size, int device, cudaStream_t stream) {
         slab->poll_deferred_locked(/*block_all=*/true);
         ptr = slab->dual_ended_alloc_locked(aligned, stream);
     }
+    if (ptr == nullptr) {
+        size_t total_free = 0;
+        size_t largest_free = 0;
+        for (const auto& kv : slab->free_by_offset) {
+            total_free += kv.second;
+            if (kv.second > largest_free) {
+                largest_free = kv.second;
+            }
+        }
+        std::fprintf(
+            stderr,
+            "[ep_unified_pool] OOM dev=%d req=%.2fMiB slab=%.2fGiB active=%.2fGiB "
+            "total_free=%.2fGiB largest_free=%.2fGiB free_blks=%zu deferred=%zu\n",
+            device,
+            static_cast<double>(aligned) / (1024.0 * 1024.0),
+            static_cast<double>(slab->slab_bytes) / 1e9,
+            static_cast<double>(slab->active_bytes) / 1e9,
+            static_cast<double>(total_free) / 1e9,
+            static_cast<double>(largest_free) / 1e9,
+            slab->free_by_offset.size(),
+            slab->deferred_block_count + slab->staging_frees.size()
+        );
+    }
     return ptr;
 }
 
@@ -562,7 +592,9 @@ void ep_unified_free(void* ptr, ssize_t /*size*/, int device, cudaStream_t strea
                       cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
                       cap_status != cudaStreamCaptureStatusNone);
 
-    if (capturing) {
+    // Single-stream FIFO fast path: when only one CUDA stream has ever touched this device
+    // (or during CUDA Graph capture), stream ordering guarantees immediate hazard-free reuse.
+    if (capturing || (slab->observed_streams.size() <= 1 && lb.alloc_stream == stream)) {
         slab->insert_and_coalesce_locked(lb.offset, lb.size);
         return;
     }

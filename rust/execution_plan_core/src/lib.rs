@@ -1537,4 +1537,108 @@ mod tests {
             best_staggered_bubble * 100.0
         );
     }
+
+    #[test]
+    fn test_single_stage_fsdp_keeps_cap_one_and_optimizer_total_order() {
+        use crate::engine::{build_default_registry, optimize_plan_batch_lazy, SearchOptions};
+        use crate::ir::probe::{EmpiricalDistribution, ProbeKey, ProbeRecord, ProbeStatus};
+        use crate::moves::schedule_overlap::ScheduleTuningMove;
+        use crate::seeds::data_sharding::FsdpReplicatedSeed;
+        use crate::traits::{MoveOperator, SeedGenerator};
+
+        let mut g = sample_two_layer_graph(16);
+        for rev_idx in 0..2u32 {
+            let l = 1 - rev_idx;
+            let bwd_uid = 2 + rev_idx;
+            let grad_vid = 2 + rev_idx;
+            let mut inputs = vec![l];
+            if rev_idx > 0 {
+                inputs.push(grad_vid - 1);
+            }
+            g.units.push(ExecUnit {
+                id: bwd_uid,
+                archetype_id: 0,
+                fqn: format!("layers.{l}.bwd"),
+                kind: ExecUnitKind::BackwardCombined,
+                layer_id: l,
+                loop_iter: 0,
+                state_id: Some(l),
+                paired_forward: Some(l),
+                inputs,
+                outputs: vec![grad_vid],
+                allow_cpu: false,
+                can_split_bw: false,
+                precision: PrecisionSpec::bf16(),
+                non_exportable: false,
+            });
+            g.values[l as usize].consumers.push(bwd_uid);
+            g.values.push(ValueSpec {
+                id: grad_vid,
+                name: format!("grad_h{l}"),
+                kind: ValueKind::Grad,
+                producer: Some(bwd_uid),
+                consumers: if rev_idx == 0 { vec![bwd_uid + 1] } else { vec![] },
+                shape: vec![2, 1024, 1024],
+                dtype_bytes: 2,
+                nbytes: 4_194_304,
+                is_dynamic_shape: false,
+                precision: PrecisionSpec::bf16(),
+            });
+            g.states[l as usize].tied_unit_ids.push(bwd_uid);
+        }
+        assert!(g.validate().is_ok());
+
+        let topo = ClusterTopology::single_node_nvswitch(8, 127 * (1u64 << 30));
+        let mut oracle = OracleTable::new();
+        for (kind, dur_us) in [
+            (ExecUnitKind::Forward, 2400.0),
+            (ExecUnitKind::BackwardCombined, 5500.0),
+        ] {
+            oracle.insert(ProbeRecord {
+                key: ProbeKey::BlockExec {
+                    archetype_id: 0,
+                    kind,
+                    parallel: BlockParallelSpec::local(),
+                    remat_mode: "none".to_string(),
+                    precision: PrecisionSpec::bf16(),
+                    compile_mode: BlockCompileMode::AotInductorCudaGraph,
+                },
+                latency: EmpiricalDistribution::from_samples(vec![dur_us]).unwrap(),
+                peak_mem_delta_bytes: 64_000_000,
+                steady_mem_delta_bytes: 32_000_000,
+                status: ProbeStatus::Ok,
+            });
+        }
+
+        // 1. ScheduleTuningMove must never inflate max_active_microbatches > 1 on single-stage FSDP.
+        let fsdp = FsdpReplicatedSeed
+            .generate(&g, &topo, &oracle)
+            .into_iter()
+            .find(|p| p.seed_name == "fsdp2_zero2")
+            .expect("fsdp2_zero2 seed must exist");
+        assert_eq!(fsdp.schedule.max_active_microbatches, 1);
+        let fsdp_eval = evaluate_tier1(&g, &topo, &oracle, &fsdp, 0.05);
+        let proposals =
+            ScheduleTuningMove.propose(&g, &topo, &oracle, &fsdp, &fsdp_eval.metrics.bottleneck);
+        for cand in &proposals {
+            assert_eq!(
+                cand.schedule.max_active_microbatches, 1,
+                "single-stage FSDP must never get max_active_microbatches > 1"
+            );
+        }
+
+        // 2. Full Batch-Lazy optimizer must rank many near-equal plans cleanly (strict total order).
+        let reg = build_default_registry();
+        let opts = SearchOptions {
+            num_iterations: 4,
+            beam_width: 12,
+            tier2_pool_size: 16,
+            tier2_mc_trials: 8,
+            top_k: 6,
+            ..SearchOptions::default()
+        };
+        let res = optimize_plan_batch_lazy(&g, &topo, &oracle, &reg, &opts)
+            .expect("optimizer must finish without comparator total-order panic");
+        assert!(!res.top_plans.is_empty());
+    }
 }

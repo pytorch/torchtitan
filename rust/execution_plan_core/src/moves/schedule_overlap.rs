@@ -62,13 +62,30 @@ impl MoveOperator for ScheduleTuningMove {
         bottleneck: &BottleneckReport,
     ) -> Vec<PlanState> {
         let mut out = Vec::new();
+        let distinct_stage_groups: std::collections::BTreeSet<&[u32]> = plan
+            .unit_bindings
+            .iter()
+            .map(|b| b.devices.as_slice())
+            .collect();
+        let is_pipelined = distinct_stage_groups.len() > 1;
         let cur = plan.schedule.max_active_microbatches.max(1);
-        for next_cap in [cur.saturating_sub(1).max(1), (cur + 1).min(graph.wave.num_microbatches.max(1))] {
-            if next_cap != cur {
-                let mut c = plan.clone();
-                c.schedule.max_active_microbatches = next_cap;
-                out.push(c);
+        if is_pipelined {
+            for next_cap in [
+                cur.saturating_sub(1).max(1),
+                (cur + 1).min(graph.wave.num_microbatches.max(1)),
+            ] {
+                if next_cap != cur {
+                    let mut c = plan.clone();
+                    c.schedule.max_active_microbatches = next_cap;
+                    out.push(c);
+                }
             }
+        } else if cur > 1 {
+            // Single-stage data-parallel plans gain zero concurrency from cap > 1 while multiplying
+            // peak activation memory linearly; offer immediate reduction back to cap = 1.
+            let mut c = plan.clone();
+            c.schedule.max_active_microbatches = 1;
+            out.push(c);
         }
         for slope in [0i32, 64, 256, 100_000] {
             if plan.schedule.mb_priority_slope != slope {
