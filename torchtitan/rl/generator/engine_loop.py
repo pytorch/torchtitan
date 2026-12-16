@@ -572,11 +572,11 @@ class EngineLoop:
     async def _release_resources(self) -> None:
         """Stop the dispatcher, fail the replies it left unresolved, and drop the engine. No-op
         once released."""
-        # Stop rank 0's result-reader thread and flush its buffer.
+        # Stop rank 0's result-reader thread.
         await self._request_dispatcher.shutdown()
 
-        # The loop has stopped; fail any replies it left unresolved so awaiting callers get an
-        # exception instead of hanging.
+        # The loop has stopped; fail any replies it left unresolved (including those whose peer
+        # results are still buffered) so awaiting callers get an exception instead of hanging.
         self._request_dispatcher.fail_outstanding_generations(
             RuntimeError("generator closed before the request finished")
         )

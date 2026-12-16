@@ -43,9 +43,10 @@ class RequestDispatcher:
     Every rank holds one dispatcher; methods act according to the rank's role:
     - Rank 0 is the coordinator (and DP0's tp_rank=0): it holds the outstanding
       generations, routes requests, opens the fan-in port, and resolves every
-      completion -- its own replica's locally, peers' via a reader thread
-      drained on the engine-loop thread after each step. State
-      and methods only ever used on rank 0 are prefixed ``rank0_``.
+      completion -- its own replica's locally, peers' from a reader thread's
+      buffer that the engine-loop thread drains after each step and before
+      each decision. State and methods only ever used on rank 0 are prefixed
+      ``rank0_``.
     - Other DP's tp_rank=0 send their finished requests to rank 0 over the port.
     - tp_rank!=0 hold no outputs; their dispatcher only carries the layout.
 
@@ -72,7 +73,8 @@ class RequestDispatcher:
           engine.step()                             engine.step()
           resolve own replies locally   <--port--   send finished requests to rank 0
                                                     (tp_rank!=0: hold no outputs)
-        rank 0 reader thread: receive() -> buffer; loop thread drains after each step
+        rank 0 reader thread: receive() -> buffer; the engine-loop thread drains it
+        after each step and before each decision
     """
 
     def __init__(
@@ -107,7 +109,9 @@ class RequestDispatcher:
         self._result_port: Any | None = None
         self._rank0_receive_result: Callable[[], Any] | None = None
         self._rank0_stop_port: Any | None = None
-        self._rank0_ready_results: collections.deque[Any] = collections.deque()
+        self._rank0_ready_results: collections.deque[
+            _FinishedRequests | _RejectedRequests
+        ] = collections.deque()
         self._rank0_reader_thread: threading.Thread | None = None
         self._rank0_on_result_drain_failure: Callable[[Exception], None] | None = None
 
@@ -351,7 +355,8 @@ class RequestDispatcher:
 
     def fail_outstanding_generations(self, exc: BaseException) -> None:
         """RANK 0: fail the reply of every outstanding generation after an exception or
-        teardown (no-op elsewhere, where the map is empty)."""
+        teardown, and drop the peer results buffered for them (no-op elsewhere, where
+        both are empty)."""
         for generation in self._rank0_outstanding_generations.values():
             if not generation.reply.done():
                 generation.reply.set_exception(exc)
@@ -361,21 +366,19 @@ class RequestDispatcher:
     async def shutdown(self) -> None:
         """Stop rank 0's reader thread, if any (no-op elsewhere)."""
         reader_thread = self._rank0_reader_thread
-        if reader_thread is not None:
-            if self._rank0_stop_port is not None:
-                try:
-                    self._rank0_stop_port.send(_StopDrain())
-                except Exception:
-                    logger.exception("could not send stop message to the result reader")
-                self._rank0_stop_port = None
-            await asyncio.to_thread(reader_thread.join, _READER_JOIN_TIMEOUT_S)
-            if reader_thread.is_alive():
-                logger.warning(
-                    "result reader thread still running after %.0f s",
-                    _READER_JOIN_TIMEOUT_S,
-                )
-            self._rank0_reader_thread = None
-            self._rank0_ready_results.clear()
+        if reader_thread is None:
+            return
+        self._rank0_reader_thread = None
+        try:
+            self._rank0_stop_port.send(_StopDrain())
+        except Exception:
+            logger.exception("could not send stop message to the result reader")
+        await asyncio.to_thread(reader_thread.join, _READER_JOIN_TIMEOUT_S)
+        if reader_thread.is_alive():
+            logger.warning(
+                "result reader thread still running after %.0f s",
+                _READER_JOIN_TIMEOUT_S,
+            )
 
 
 @dataclass(kw_only=True, slots=True)

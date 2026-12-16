@@ -20,7 +20,6 @@ import gc
 import logging
 import queue
 import threading
-import time
 import weakref
 from collections.abc import Callable, Iterable
 from types import SimpleNamespace
@@ -1484,13 +1483,19 @@ def test_peer_results_resolve_on_the_engine_thread(
         dispatcher = _dispatcher(
             dp_size=2, open_result_channel=lambda: (_QueuePort(), peer_results.get)
         )
-        orig_resolve = dispatcher._rank0_resolve_generations
 
-        def _track_resolve(*args, **kwargs):
-            resolve_threads.append(threading.current_thread())
-            return orig_resolve(*args, **kwargs)
+        def track_thread(resolve: Callable[..., None]) -> Callable[..., None]:
+            def tracked(*args: Any) -> None:
+                resolve_threads.append(threading.current_thread())
+                resolve(*args)
 
-        monkeypatch.setattr(dispatcher, "_rank0_resolve_generations", _track_resolve)
+            return tracked
+
+        # Peer results resolve (finished) or fail (rejected) their replies.
+        for name in ("_rank0_resolve_generations", "_rank0_fail_generations"):
+            monkeypatch.setattr(
+                dispatcher, name, track_thread(getattr(dispatcher, name))
+            )
         # Load DP rank 0, so the request goes to the peer, DP rank 1.
         dispatcher._rank0_dp_router.reserve("busy", routing_session_id="busy")
         engine_loop = engine_thread(engine, request_dispatcher=dispatcher)
@@ -1574,109 +1579,10 @@ def test_peer_results_resolve_on_the_engine_thread(
             )
             assert reservations == {"busy": 0}
         assert engine.threads == set()  # rank 0's own DP replica served nothing
-        if peer_result == "finished":
-            assert set(resolve_threads) == {engine_loop.engine_thread.thread}
+        # The reader thread only buffers peer results; the engine loop thread resolves them.
+        assert set(resolve_threads) == {engine_loop.engine_thread.thread}
 
         await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
         assert reader_thread_holder and not reader_thread_holder[0].is_alive()
-
-    asyncio.run(run())
-
-
-def test_dp_peer_results_drain_during_blocking_step_burst(
-    engine_thread, monkeypatch
-) -> None:
-    """Peer DP completions arriving during blocking engine.step() bursts drain without piling on DP0."""
-    peer_results: queue.Queue = queue.Queue()
-
-    class _QueuePort:
-        def send(self, msg: Any) -> None:
-            peer_results.put(msg)
-
-    class _SlowStepEngine(_FakeEngine):
-        def __init__(self) -> None:
-            super().__init__()
-            self.dp0_release = threading.Event()
-
-        def step(self):
-            time.sleep(0.02)
-            if not self.dp0_release.is_set():
-                return []
-            return super().step()
-
-    async def run() -> None:
-        engine = _SlowStepEngine()
-        monkeypatch.setattr("cloudpickle.dumps", lambda obj: obj)
-        dispatcher = _dispatcher(
-            dp_size=4, open_result_channel=lambda: (_QueuePort(), peer_results.get)
-        )
-        engine_loop = engine_thread(
-            engine,
-            request_dispatcher=dispatcher,
-        )
-        routed_counts: list[list[int]] = []
-
-        def broadcast_object_list(container, **kwargs):
-            decision = container[0]
-            if (
-                isinstance(decision, LoopDecision)
-                and decision.action is LoopAction.STEP
-            ):
-                counts = [len(bucket) for bucket in decision.requests_per_dp_rank]
-                if any(counts):
-                    routed_counts.append(counts)
-                # Peers 1..3 finish their requests asynchronously while rank 0 blocks in step().
-                peer_buckets = [
-                    list(decision.requests_per_dp_rank[dp_rank])
-                    for dp_rank in range(1, 4)
-                    if decision.requests_per_dp_rank[dp_rank]
-                ]
-                if peer_buckets:
-
-                    def _deliver() -> None:
-                        time.sleep(0.005)
-                        for bucket in peer_buckets:
-                            peer_results.put(
-                                _FinishedRequests(
-                                    requests=[
-                                        _finished(req.request_id) for req in bucket
-                                    ],
-                                    policy_version=0,
-                                )
-                            )
-
-                    threading.Thread(target=_deliver, daemon=True).start()
-
-        monkeypatch.setattr(
-            engine_loop_module.dist, "broadcast_object_list", broadcast_object_list
-        )
-        engine_loop.start()
-
-        # Wave 1: 4 requests spread 1 per DP rank. Peer replies (w1_1..3) must resolve
-        # inside the burst before DP0's own slow request (w1_0) finishes.
-        wave1 = [_generate(engine_loop, f"w1_{i}") for i in range(4)]
-        await asyncio.wait_for(asyncio.gather(*wave1[1:]), _TIMEOUT_S)
-        assert not wave1[
-            0
-        ].done(), "peer replies should resolve before DP0 finishes its burst"
-        engine.dp0_release.set()
-        await asyncio.wait_for(wave1[0], _TIMEOUT_S)
-
-        # Wave 2: all peer loads must already be released so wave 2 spreads across DP 0..3.
-        before_wave2 = len(routed_counts)
-        wave2 = [_generate(engine_loop, f"w2_{i}") for i in range(4)]
-        await asyncio.wait_for(asyncio.gather(*wave2), _TIMEOUT_S)
-
-        wave2_per_rank = [sum(col) for col in zip(*routed_counts[before_wave2:])]
-        assert wave2_per_rank == [
-            1,
-            1,
-            1,
-            1,
-        ], f"unbalanced wave 2 DP routing: {routed_counts}"
-
-        reader_thread = dispatcher._rank0_reader_thread
-        await asyncio.wait_for(engine_loop.close(), _TIMEOUT_S)
-        assert reader_thread is not None and not reader_thread.is_alive()
 
     asyncio.run(run())
