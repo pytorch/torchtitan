@@ -121,8 +121,8 @@ class Rollouter(Configurable):
 
         run_group_drain_timeout_s: float = 30.0
         """How long `close` waits for in-flight `run_group` calls before it closes their workers
-        anyway. The generators close first, so a group waiting on a model call ends at once. The
-        limit is for a group stuck in a slow env step. Not tuned."""
+        anyway. The generators close first, so a group waiting on a model call ends at once unless the router's close
+        skipped or gave up on its generator. The limit is for that group and one stuck in a slow env step. Not tuned."""
 
         worker_close_timeout_s: float = 60.0
         """How long `close` waits for the workers' own `close`, all workers together. A worker's
