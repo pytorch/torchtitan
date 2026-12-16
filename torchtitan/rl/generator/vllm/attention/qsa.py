@@ -25,6 +25,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
     FullAttentionSpec,
+    KVCacheSpec,
     MLAAttentionSpec,
 )
 
@@ -69,7 +70,7 @@ class QSAPagedMetadata(AttentionMetadata):
         return self._query_positions[1]
 
 
-@inference_local_compile(batch_invariant=True)
+@inference_local_compile(is_batch_invariant=True, is_bitwise=False)
 def _zero_padding_rows(output_TQK, query_start_loc):
     valid_T = (
         torch.arange(output_TQK.shape[0], device=output_TQK.device)
@@ -117,7 +118,9 @@ class QSAPagedBackend(AttentionBackend):
         return QSAPagedMetadataBuilder
 
     @staticmethod
-    def get_supported_kernel_block_sizes():
+    def get_supported_kernel_block_sizes(
+        kv_cache_spec: KVCacheSpec | None = None,
+    ) -> list[int | MultipleOf]:
         return [MultipleOf(16)]
 
 
@@ -263,7 +266,7 @@ class VLLMQSAIndexer(QSAIndexer):
             head_dim=config.head_dim,
         )
 
-    @inference_local_compile(batch_invariant=False)
+    @inference_local_compile(is_batch_invariant=False, is_bitwise=False)
     def _decode_prep(
         self,
         qk_TC,

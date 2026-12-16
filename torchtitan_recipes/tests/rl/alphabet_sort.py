@@ -32,6 +32,7 @@ from torchtitan.config.transform import (
     ContextParallelTransform,
     TokenDispatcherTransform,
 )
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.models.common.attention import VarlenInnerAttention
 from torchtitan.models.common.attention.cp_attention import UlyssesVarlenInnerAttention
 from torchtitan.models.common.config_utils import decoder_vocab_size
@@ -748,7 +749,7 @@ def rl_grpo_kimi_k3_debug_varlen(*, seq_len: int = 2048) -> Controller.Config:
     trainer_parallelism = ParallelismConfig(
         data_parallel_shard_degree=2,
         tensor_parallel_degree=1,
-        fsdp_defer_gradient_reduction=True,
+        storage_sharding=FullyShardConfig(defer_gradient_reduction=True),
     )
     generator_parallelism = InferenceParallelismConfig(
         data_parallel_degree=1,
@@ -962,6 +963,8 @@ def rl_grpo_fsdp2_gen_tp2_no_compile() -> Controller.Config:
     config.trainer.parallelism.data_parallel_shard_degree = 2
     config.trainer.parallelism.tensor_parallel_degree = 1
     config.generator.parallelism.tensor_parallel_degree = 2
+    # Covers ModelStateDictTransport reads straight into generator GPU weights.
+    config.generator.model_state_dict_load_mode = "gpu_fetch"
     # Covers validations beside training, then the validation after training.
     config.async_loop.validation = ValidationConfig(
         steps=20, freq=2, validate_after_training=True
@@ -1093,7 +1096,7 @@ def rl_grpo_checkpoint_resume() -> Controller.Config:
     config.trainer.parallelism.data_parallel_shard_degree = 1
     config.trainer.parallelism.tensor_parallel_degree = 2
     config.generator.parallelism.tensor_parallel_degree = 4
-    # TorchStore is still the only path for gpu_fetch; keep it covered.
+    # Keep the TorchStore path covered.
     # TODO: drop with the TorchStore path.
     config.model_state_dict_transport = None
     return _configure_ci(
@@ -1239,9 +1242,7 @@ def rl_grpo_qwen3_8_flash_next_debug() -> Controller.Config:
     config = rl_grpo_qwen3_moe_debug_varlen()
     config.trainer.parallelism = ParallelismConfig(data_parallel_shard_degree=2)
     config.generator.parallelism = InferenceParallelismConfig(
-        tensor_parallel_degree=2,
-        expert_parallel_degree=2,
-        enable_sequence_parallel=True,
+        tensor_parallel_degree=2, expert_parallel_degree=2
     )
     config.trainer.model, config.generator.model = build_rl_model_configs(
         build_flash_next_model_config,
@@ -1265,6 +1266,12 @@ def rl_grpo_qwen3_8_flash_next_debug() -> Controller.Config:
     config.generator.engine.cuda_graph.mode = "FULL_DECODE_ONLY"
     config.generator.engine.extra_engine_args = {"enable_prefix_caching": False}
     config.generator.max_num_batched_tokens = 1024
+    config.override = OverrideConfig(
+        imports=[
+            "torchtitan_recipes.overrides.fused_softmax_topk_router."
+            "fused_softmax_topk_router"
+        ]
+    )
     config = _configure_ci(
         config,
         steps=3,

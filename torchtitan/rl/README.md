@@ -68,7 +68,7 @@ optimization, checkpointing, profiling, GC, SDC replay, and CUDA graphs.
 The distributed layer builds on two core components:
 
 - **[Monarch](https://github.com/meta-pytorch/monarch) as the controller:** orchestrates trainers and generators on separate GPU meshes with asynchronous communication.
-- **[`ModelStateDictTransport`](transport/MODEL_STATE_DICT_TRANSPORT.md) for model state dict transfer:** generators read the trainer's model state dict with one-sided RDMA reads over `torch.distributed._transport` (NIXL or Mooncake). `model_state_dict_load_mode="gpu_fetch"` requires `model_state_dict_transport=None`, which uses [TorchStore](https://github.com/meta-pytorch/torchstore) instead.
+- **[`ModelStateDictTransport`](transport/MODEL_STATE_DICT_TRANSPORT.md) for model state dict transfer:** generators read the trainer's model state dict with one-sided RDMA reads over `torch.distributed._transport` (NIXL or Mooncake). `model_state_dict_transport=None` uses [TorchStore](https://github.com/meta-pytorch/torchstore) instead.
 
 ### Package organization
 
@@ -100,7 +100,7 @@ The package is organized by responsibility and dependency boundary:
 - `routing/` contains request routing across and within generators.
 - `transport/` contains data movement between actors: `ModelStateDictTransport`
   (`model_state_dict.py`), which moves the trainer's model state dict to the
-  generators, and `RDMAMicrobatch` (`rdma_microbatch.py`), the interface the
+  generators, and `RDMAMicrobatch` (`rdma_microbatch.py`), which the
   training batch builder and trainer use to move microbatches over RDMA.
 - `actors/` contains the `ActorSystem` interface (`system.py`), which places
   the services on processes and is selected by `Controller.Config.actor_system`,
@@ -229,7 +229,7 @@ scripts/install_rl_env.sh
 The script installs the core and RL requirements (Monarch, OpenTelemetry, ...),
 PyTorch and torchvision CUDA nightlies, a vLLM release, TorchStore and
 batch-invariant ops (git main, without dependencies so they cannot replace the
-nightly torch), Mooncake and NIXL for `ModelStateDictTransport`, and the Flash
+nightly torch), Mooncake and NIXL for `ModelStateDictTransport` (NIXL also for RDMA microbatches), and the Flash
 Attention build for the local GPU: FA4 on Blackwell (SM100+), FA3 on Hopper
 (SM90). TorchTitan uses the FA2 implementation bundled with PyTorch on older
 GPUs such as A100. Flags documented in the script header select another CUDA

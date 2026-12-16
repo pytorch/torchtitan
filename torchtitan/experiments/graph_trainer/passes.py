@@ -365,7 +365,7 @@ def compile_time_passes(
 
     if enable_fsdp_dense_region_overlap:
         require_backward_all_gathers = get_fsdp_reshard_after_forward_policy(
-            config.parallelism.fsdp_reshard_after_forward,
+            config.parallelism.storage_sharding.reshard_after_forward,
             pp_enabled=config.parallelism.pipeline_parallel_degree > 1,
         )
         # Move FSDP comm launches into neighboring transformer dense regions.

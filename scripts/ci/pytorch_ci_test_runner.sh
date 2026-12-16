@@ -19,7 +19,7 @@ usage() {
     echo ""
     echo "Commands:"
     echo "  feature_tests   Run feature integration tests"
-    echo "  model_tests     Run model integration tests"
+    echo "  model_tests     Run model golden-loss tests on 1 GPU with Fake PG"
     exit 1
 }
 
@@ -39,13 +39,14 @@ case "$COMMAND" in
             "$OUTPUT_DIR"
         ;;
     model_tests)
-        # qwen3_5_fsdp+tp+varlen_attn+per_op_sac: varlen attention needs
-        # flash_attn_interface/FA3, which the PyTorch CI image does not install
-        # and which is unavailable on its A10G (sm86) runners anyway.
+        # The golden losses of a dense and an MoE model, so a PyTorch change to
+        # their numerics fails on the commit that makes it. Fake PG runs each
+        # test on one GPU, so this ignores NGPU (PyTorch's test.sh exports 8).
         python -m tests.integration_tests.run_tests \
             --test_suite models \
-            --exclude "qwen3_5_moe_fsdp+tp+ep+pp,qwen3_5_fsdp+tp+varlen_attn+per_op_sac" \
-            --ngpu "$NGPU" \
+            --execution_mode fake_pg \
+            --test_name "llama3_fsdp+tp+cp,deepseek_v3_fsdp+ep" \
+            --ngpu 1 \
             "$OUTPUT_DIR"
         ;;
     *)
