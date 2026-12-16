@@ -248,18 +248,24 @@ pub fn verify_and_pack_unified_memory(
             if res.cpu_offload {
                 if let Some(host) = topology.host_cpu_for_gpu(dev) {
                     let h = host as usize;
-                    // Each owning rank holds unsharded CPU master weights + optimizer state.
-                    let persistent_host = local_param_bytes.saturating_add(local_opt_bytes);
+                    // Sharded CPU state offload (ZeRO-Infinity): when `dp_shard > 1`, each rank
+                    // stores only its `1 / shard_n` shard of CPU master weights, grads, and
+                    // optimizer states in Host DRAM and gathers/scatters over the GPU fabric.
+                    let host_shard = if res.is_sharded_collective() { shard_n } else { 1 };
+                    let host_param = local_param_bytes.div_ceil(host_shard);
+                    let host_opt = local_opt_bytes.div_ceil(host_shard);
+                    let host_grad = local_grad_bytes.div_ceil(host_shard);
+                    let persistent_host = host_param.saturating_add(host_opt);
                     host_offload_peak_by_dev[h] =
                         host_offload_peak_by_dev[h].saturating_add(persistent_host);
                     // Single-microbatch exclusive stages apply layer-wise CPU updates in place
                     // (streaming O(1) active gradient buffer); multi-microbatch stages accumulate.
                     if graph.wave.num_microbatches <= 1 && res.devices.len() == 1 {
                         host_streaming_grad_peak_by_dev[h] =
-                            host_streaming_grad_peak_by_dev[h].max(local_grad_bytes);
+                            host_streaming_grad_peak_by_dev[h].max(host_grad);
                     } else {
                         host_offload_peak_by_dev[h] =
-                            host_offload_peak_by_dev[h].saturating_add(local_grad_bytes);
+                            host_offload_peak_by_dev[h].saturating_add(host_grad);
                     }
                 }
                 continue;

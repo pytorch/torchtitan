@@ -2285,4 +2285,133 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_sharded_cpu_offload_zero_infinity_scales_host_mem_and_pcie_bytes() {
+        use crate::eval::evaluate_tier1;
+        use crate::ir::plan::OpKind;
+        use crate::ir::probe::OracleTable;
+        use crate::ir::topology::ClusterTopology;
+        use crate::ir::{
+            ArchetypeSpec, ExecUnit, ExecUnitKind, NumericEquivLevel, PrecisionSpec, StateSpec,
+            TaskGraph, ValueKind, ValueSpec, WaveTemplate,
+        };
+        use crate::seeds::data_sharding::ZeroOffloadInfinitySeed;
+        use crate::traits::SeedGenerator;
+
+        // Single 8-GPU node with 128 GB HBM/GPU and 1 TB Host RAM; 800 GB total model state
+        // fits ONLY when CPU state offload shards 1/8 across dp_shard (not 8x duplicated!).
+        let topo = ClusterTopology::single_node_nvswitch(8, 128 * (1u64 << 30));
+        let mut g = TaskGraph {
+            units: vec![],
+            values: vec![],
+            states: vec![],
+            archetypes: vec![ArchetypeSpec {
+                id: 0,
+                name: "HugeBlock".to_string(),
+                is_moe: false,
+                num_experts: 0,
+                top_k: 0,
+                remat_modes: vec!["none".to_string()],
+                precision: PrecisionSpec::bf16(),
+            }],
+            wave: WaveTemplate::new(2, 2),
+            shape_bucket_key: "zero_inf_8gpu".to_string(),
+            numeric_equiv: NumericEquivLevel::StrictLossless,
+        };
+        let n_layers = 4u32;
+        for l in 0..n_layers {
+            g.units.push(ExecUnit {
+                id: l,
+                archetype_id: 0,
+                fqn: format!("layers.{l}"),
+                kind: ExecUnitKind::Forward,
+                layer_id: l,
+                loop_iter: 0,
+                state_id: Some(l),
+                paired_forward: None,
+                inputs: if l == 0 { vec![] } else { vec![l - 1] },
+                outputs: vec![l],
+                allow_cpu: false,
+                can_split_bw: true,
+                precision: PrecisionSpec::bf16(),
+                non_exportable: false,
+            });
+            g.values.push(ValueSpec {
+                id: l,
+                name: format!("h{l}"),
+                kind: ValueKind::Transient,
+                producer: Some(l),
+                consumers: if l + 1 < n_layers { vec![l + 1] } else { vec![] },
+                shape: vec![1, 512, 4096],
+                dtype_bytes: 2,
+                nbytes: 4_194_304,
+                is_dynamic_shape: false,
+                precision: PrecisionSpec::bf16(),
+            });
+            g.states.push(StateSpec {
+                id: l,
+                name: format!("layers.{l}"),
+                param_bytes: 32_000_000_000,
+                grad_bytes: 32_000_000_000,
+                opt_bytes: 128_000_000_000,
+                optimizer_kind: "AdamW".to_string(),
+                can_shard: true,
+                can_offload_cpu: true,
+                tied_unit_ids: vec![l],
+            });
+        }
+        for rev in 0..n_layers {
+            let l = n_layers - 1 - rev;
+            let b_uid = g.units.len() as u32;
+            g.units.push(ExecUnit {
+                id: b_uid,
+                archetype_id: 0,
+                fqn: format!("layers.{l}.bwd"),
+                kind: ExecUnitKind::BackwardCombined,
+                layer_id: l,
+                loop_iter: 0,
+                state_id: Some(l),
+                paired_forward: Some(l),
+                inputs: vec![l],
+                outputs: vec![],
+                allow_cpu: false,
+                can_split_bw: false,
+                precision: PrecisionSpec::bf16(),
+                non_exportable: false,
+            });
+            g.values[l as usize].consumers.push(b_uid);
+            g.states[l as usize].tied_unit_ids.push(b_uid);
+        }
+
+        let oracle = OracleTable::new();
+        let seeds = ZeroOffloadInfinitySeed.generate(&g, &topo, &oracle);
+        let zoff = seeds
+            .iter()
+            .find(|p| p.seed_name == "zero_cpu_offload")
+            .expect("zero_cpu_offload seed must exist");
+        let ev = evaluate_tier1(&g, &topo, &oracle, zoff, 0.05);
+        assert!(
+            ev.metrics.feasible,
+            "sharded ZeRO-Infinity offload (768 GB total across 8 ranks) must fit in 1 TB Host RAM"
+        );
+        // Each rank's PCIe H2D transfer must be 1/8 of 32 GB = 4 GB (followed by AllGather).
+        let max_h2d_bytes = ev
+            .timeline
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::Comm {
+                    kind: crate::ir::plan::CommKind::HostH2d,
+                    nbytes,
+                    ..
+                } => Some(*nbytes),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            max_h2d_bytes, 4_000_000_000,
+            "sharded CPU offload must transfer 1/8 param shard over PCIe H2D, got {max_h2d_bytes}"
+        );
+    }
 }

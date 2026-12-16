@@ -47,27 +47,36 @@ References
 - Ren et al., "ZeRO-Offload: Democratizing Billion-Scale Model Training," USENIX ATC 2021.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import math
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 
 
 @dataclass(slots=True)
 class OffloadedStateSlot:
-    """Pinned host master parameters, CPU gradients, and stream handoff events for one state."""
+    """Pinned host master parameters (full or `1/S` sharded), CPU grads, and stream events."""
 
     state_id: int
     module: nn.Module
     cpu_params: list[nn.Parameter]
+    param_shapes: list[tuple[int, ...]]
+    param_numels: list[int]
+    shard_chunk_sizes: list[int]
     optimizer: torch.optim.Optimizer
+    shard_group: dist.ProcessGroup | None = None
+    shard_world: int = 1
+    shard_rank: int = 0
     h2d_event: torch.cuda.Event | None = None
     d2h_event: torch.cuda.Event | None = None
+    pending_d2h_grads: list[tuple[int, torch.Tensor]] = field(default_factory=list)
     resident_on_gpu: bool = False
 
 
 class CpuStateOffloadManager:
-    """Manages async layer-wise CPU parameter/optimizer offload with overlapped H2D/D2H."""
+    """Manages async layer-wise CPU parameter/optimizer offload with optional `dp_shard` sharding."""
 
     def __init__(self, *, device: torch.device) -> None:
         self.device = device
@@ -83,12 +92,46 @@ class CpuStateOffloadManager:
         *,
         lr: float = 1e-4,
         weight_decay: float = 0.0,
+        shard_group: dist.ProcessGroup | None = None,
+        optimizer_kind: str = "SGD",
     ) -> OffloadedStateSlot:
-        """Bind `module`'s parameters to host CPU storage and move tiny buffers onto `self.device`."""
+        """Bind `module`'s parameters to host CPU storage (optionally sharded across `shard_group`)."""
+        shard_world = (
+            dist.get_world_size(group=shard_group)
+            if (shard_group is not None and dist.is_initialized())
+            else 1
+        )
+        shard_rank = (
+            dist.get_rank(group=shard_group)
+            if (shard_group is not None and dist.is_initialized())
+            else 0
+        )
+        eff_group = shard_group if shard_world > 1 else None
+
         cpu_params: list[nn.Parameter] = []
+        param_shapes: list[tuple[int, ...]] = []
+        param_numels: list[int] = []
+        shard_chunk_sizes: list[int] = []
         pin_limit_bytes = 64 * 1024 * 1024
+
         for param in module.parameters():
-            host_data = param.detach().to(device="cpu", dtype=param.dtype)
+            shape = tuple(param.shape)
+            numel = int(param.numel())
+            param_shapes.append(shape)
+            param_numels.append(numel)
+            if shard_world > 1:
+                chunk = max(1, math.ceil(numel / shard_world))
+                shard_chunk_sizes.append(chunk)
+                flat = param.detach().to(device="cpu", dtype=param.dtype).reshape(-1)
+                start = shard_rank * chunk
+                end = min(start + chunk, numel)
+                host_data = torch.zeros(chunk, dtype=param.dtype, device="cpu")
+                if start < end:
+                    host_data[: end - start].copy_(flat[start:end])
+                del flat
+            else:
+                shard_chunk_sizes.append(numel)
+                host_data = param.detach().to(device="cpu", dtype=param.dtype).clone()
             if self.is_cuda and host_data.nbytes <= pin_limit_bytes:
                 host_data = host_data.pin_memory()
             cpu_p = nn.Parameter(host_data, requires_grad=param.requires_grad)
@@ -102,33 +145,120 @@ class CpuStateOffloadManager:
                 if buf.device != self.device:
                     buf.data = buf.data.to(device=self.device)
 
-        opt = torch.optim.SGD(cpu_params, lr=lr, weight_decay=weight_decay)
+        if optimizer_kind.lower() == "adamw":
+            opt: torch.optim.Optimizer = torch.optim.AdamW(
+                cpu_params, lr=lr, weight_decay=weight_decay
+            )
+        else:
+            opt = torch.optim.SGD(cpu_params, lr=lr, weight_decay=weight_decay)
+
         slot = OffloadedStateSlot(
             state_id=state_id,
             module=module,
             cpu_params=cpu_params,
+            param_shapes=param_shapes,
+            param_numels=param_numels,
+            shard_chunk_sizes=shard_chunk_sizes,
             optimizer=opt,
+            shard_group=eff_group,
+            shard_world=shard_world,
+            shard_rank=shard_rank,
         )
         self.slots[state_id] = slot
         return slot
 
+    def _flush_pending_d2h(self, slot: OffloadedStateSlot) -> None:
+        if not slot.pending_d2h_grads:
+            return
+        if self.is_cuda and slot.d2h_event is not None:
+            slot.d2h_event.synchronize()
+            slot.d2h_event = None
+        for idx, g_host in slot.pending_d2h_grads:
+            cpu_p = slot.cpu_params[idx]
+            g_typed = g_host.to(dtype=cpu_p.dtype)
+            if cpu_p.grad is None:
+                cpu_p.grad = g_typed
+            else:
+                cpu_p.grad.add_(g_typed)
+        slot.pending_d2h_grads.clear()
+
+    def _all_gather_shard(
+        self,
+        slot: OffloadedStateSlot,
+        local_shard: torch.Tensor,
+        numel: int,
+        shape: tuple[int, ...],
+    ) -> torch.Tensor:
+        assert slot.shard_group is not None
+        if self.is_cuda:
+            full_padded = torch.empty(
+                slot.shard_world * local_shard.numel(),
+                dtype=local_shard.dtype,
+                device=self.device,
+            )
+            dist.all_gather_into_tensor(full_padded, local_shard, group=slot.shard_group)
+        else:
+            gathered = [torch.empty_like(local_shard) for _ in range(slot.shard_world)]
+            dist.all_gather(gathered, local_shard.contiguous(), group=slot.shard_group)
+            full_padded = torch.cat(gathered, dim=0)
+        return full_padded[:numel].view(shape).contiguous()
+
+    def _reduce_scatter_grad(
+        self,
+        slot: OffloadedStateSlot,
+        grad: torch.Tensor,
+        chunk: int,
+    ) -> torch.Tensor:
+        assert slot.shard_group is not None
+        total = slot.shard_world * chunk
+        flat = grad.reshape(-1)
+        if flat.numel() < total:
+            padded = torch.zeros(total, dtype=grad.dtype, device=grad.device)
+            padded[: flat.numel()].copy_(flat)
+        else:
+            padded = flat.contiguous()
+        if self.is_cuda:
+            shard_out = torch.empty(chunk, dtype=grad.dtype, device=grad.device)
+            dist.reduce_scatter_tensor(
+                shard_out,
+                padded,
+                op=dist.ReduceOp.AVG,
+                group=slot.shard_group,
+            )
+            return shard_out
+        dist.all_reduce(padded, op=dist.ReduceOp.AVG, group=slot.shard_group)
+        start = slot.shard_rank * chunk
+        return padded[start : start + chunk].clone()
+
     def prefetch_to_gpu_async(self, state_id: int) -> None:
-        """Asynchronously copy pinned host weights for `state_id` onto the target GPU."""
+        """Asynchronously copy pinned host weights (or `1/S` shards + AllGather) onto `self.device`."""
         slot = self.slots[state_id]
         if slot.resident_on_gpu:
             return
+        params = list(slot.module.parameters())
         if not self.is_cuda:
-            for gpu_p, cpu_p in zip(slot.module.parameters(), slot.cpu_params, strict=True):
-                gpu_p.data = cpu_p.data.to(dtype=gpu_p.dtype, device=self.device)
+            for gpu_p, cpu_p, shape, numel in zip(
+                params, slot.cpu_params, slot.param_shapes, slot.param_numels, strict=True
+            ):
+                if slot.shard_group is not None:
+                    local = cpu_p.data.to(dtype=gpu_p.dtype, device=self.device)
+                    gpu_p.data = self._all_gather_shard(slot, local, numel, shape)
+                else:
+                    gpu_p.data = cpu_p.data.to(dtype=gpu_p.dtype, device=self.device)
             slot.resident_on_gpu = True
             return
 
         assert self.h2d_stream is not None
         with torch.cuda.stream(self.h2d_stream):
-            for gpu_p, cpu_p in zip(slot.module.parameters(), slot.cpu_params, strict=True):
+            for gpu_p, cpu_p, shape, numel in zip(
+                params, slot.cpu_params, slot.param_shapes, slot.param_numels, strict=True
+            ):
                 gpu_buf = torch.empty(cpu_p.shape, dtype=gpu_p.dtype, device=self.device)
                 gpu_buf.copy_(cpu_p.data.to(dtype=gpu_p.dtype), non_blocking=True)
-                gpu_p.data = gpu_buf
+                if slot.shard_group is not None:
+                    gpu_p.data = self._all_gather_shard(slot, gpu_buf, numel, shape)
+                else:
+                    gpu_p.data = gpu_buf
             ev = torch.cuda.Event()
             ev.record(self.h2d_stream)
             slot.h2d_event = ev
@@ -152,14 +282,15 @@ class CpuStateOffloadManager:
         state_id: int,
         compute_stream: torch.cuda.Stream | None = None,
     ) -> None:
-        """Release transient GPU weight buffers after forward while keeping CPU masters intact."""
+        """Release transient GPU weight buffers asynchronously without blocking host CPU."""
         slot = self.slots[state_id]
         if not slot.resident_on_gpu:
             return
         if self.is_cuda:
             stream = compute_stream or torch.cuda.current_stream(self.device)
-            stream.synchronize()
             for gpu_p in slot.module.parameters():
+                if gpu_p.data.numel() > 0:
+                    gpu_p.data.record_stream(stream)
                 gpu_p.data = torch.empty(0, dtype=gpu_p.dtype, device=self.device)
         slot.resident_on_gpu = False
 
@@ -170,20 +301,23 @@ class CpuStateOffloadManager:
         *,
         step_layer_now: bool = False,
     ) -> None:
-        """Copy GPU gradients for `state_id` back to CPU buffers and release GPU parameter buffers.
-
-        When ``step_layer_now`` is True (streaming single-microbatch layer-wise optimizer update),
-        the CPU optimizer step runs immediately for this layer and frees its CPU gradient buffers
-        so host DRAM only holds O(1) active gradient buffers instead of O(L).
-        """
+        """Asynchronously ReduceScatter (if sharded) and D2H-offload GPU gradients to CPU."""
         slot = self.slots[state_id]
         if not slot.resident_on_gpu:
             return
 
+        params = list(slot.module.parameters())
         if not self.is_cuda:
-            for gpu_p, cpu_p in zip(slot.module.parameters(), slot.cpu_params, strict=True):
+            for idx, (gpu_p, cpu_p, chunk) in enumerate(
+                zip(params, slot.cpu_params, slot.shard_chunk_sizes, strict=True)
+            ):
                 if gpu_p.grad is not None:
-                    g_cpu = gpu_p.grad.detach().to(device="cpu", dtype=cpu_p.dtype)
+                    grad_src = (
+                        self._reduce_scatter_grad(slot, gpu_p.grad.detach(), chunk)
+                        if slot.shard_group is not None
+                        else gpu_p.grad.detach()
+                    )
+                    g_cpu = grad_src.to(device="cpu", dtype=cpu_p.dtype)
                     if cpu_p.grad is None:
                         cpu_p.grad = g_cpu.clone()
                     else:
@@ -201,40 +335,46 @@ class CpuStateOffloadManager:
         done_ev.record(prod_stream)
         self.d2h_stream.wait_event(done_ev)
         pin_limit_bytes = 64 * 1024 * 1024
+
         with torch.cuda.stream(self.d2h_stream):
-            for gpu_p, cpu_p in zip(slot.module.parameters(), slot.cpu_params, strict=True):
+            for idx, (gpu_p, chunk) in enumerate(
+                zip(params, slot.shard_chunk_sizes, strict=True)
+            ):
                 if gpu_p.grad is not None:
-                    use_pin = (gpu_p.grad.nbytes <= pin_limit_bytes)
+                    g_dev = (
+                        self._reduce_scatter_grad(slot, gpu_p.grad, chunk)
+                        if slot.shard_group is not None
+                        else gpu_p.grad
+                    )
+                    use_pin = g_dev.nbytes <= pin_limit_bytes
                     g_host = torch.empty(
-                        gpu_p.grad.shape,
-                        dtype=gpu_p.grad.dtype,
+                        g_dev.shape,
+                        dtype=g_dev.dtype,
                         device="cpu",
                         pin_memory=use_pin,
                     )
-                    g_host.copy_(gpu_p.grad, non_blocking=use_pin)
+                    g_host.copy_(g_dev, non_blocking=use_pin)
+                    g_dev.record_stream(self.d2h_stream)
+                    gpu_p.grad.record_stream(self.d2h_stream)
                     gpu_p.grad = None
-                    self.d2h_stream.synchronize()
-                    g_typed = g_host.to(dtype=cpu_p.dtype)
-                    if cpu_p.grad is None:
-                        cpu_p.grad = g_typed
-                    else:
-                        cpu_p.grad.add_(g_typed)
+                    slot.pending_d2h_grads.append((idx, g_host))
+                if gpu_p.data.numel() > 0:
+                    gpu_p.data.record_stream(prod_stream)
                 gpu_p.data = torch.empty(0, dtype=gpu_p.dtype, device=self.device)
             ev = torch.cuda.Event()
             ev.record(self.d2h_stream)
             slot.d2h_event = ev
+
         if step_layer_now:
-            if slot.d2h_event is not None:
-                slot.d2h_event.synchronize()
+            self._flush_pending_d2h(slot)
             slot.optimizer.step()
             slot.optimizer.zero_grad(set_to_none=True)
         slot.resident_on_gpu = False
 
     def step_cpu_optimizers(self) -> None:
-        """Run CPU optimizer steps for any offloaded states with pending CPU gradients."""
+        """Flush staged D2H gradients and run CPU optimizer steps for all offloaded states."""
         for slot in self.slots.values():
-            if self.is_cuda and slot.d2h_event is not None:
-                slot.d2h_event.synchronize()
+            self._flush_pending_d2h(slot)
             if any(p.grad is not None for p in slot.cpu_params):
                 slot.optimizer.step()
                 slot.optimizer.zero_grad(set_to_none=True)

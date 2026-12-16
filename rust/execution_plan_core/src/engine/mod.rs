@@ -321,10 +321,10 @@ pub fn optimize_plan_batch_lazy(
     // - If feasible seeds exist, also repair any infeasible seed whose optimistic latency beats
     //   the best feasible seed (e.g., `pipe2_ep8` needing partial CPU offload beating full-offload
     //   `pipe_cpu_offload_pp16`, or `fsdp2_zero2_nosync` needing 1-2 remat layers beating ZeRO-3).
-    let best_feasible_us = pool
+    let best_feasible_obj = pool
         .iter()
         .filter(|(_, o)| o.metrics.feasible)
-        .map(|(_, o)| o.metrics.deterministic_step_us)
+        .map(|(_, o)| o.metrics.objective_us)
         .fold(f64::INFINITY, f64::min);
 
     let gpu_devs = topology.gpu_devices();
@@ -341,32 +341,33 @@ pub fn optimize_plan_batch_lazy(
         .enumerate()
         .filter(|(_, (_, o))| {
             !o.metrics.feasible
-                && (!best_feasible_us.is_finite()
-                    || o.metrics.deterministic_step_us < best_feasible_us)
+                && (!best_feasible_obj.is_finite()
+                    || o.metrics.objective_us < best_feasible_obj)
         })
         .map(|(idx, _)| idx)
         .collect();
 
     if !repair_order.is_empty() {
         let mut repair_targets: Vec<usize> = Vec::new();
-        if !best_feasible_us.is_finite() {
+        if !best_feasible_obj.is_finite() {
             repair_order.sort_by_key(|&idx| gpu_peak(&pool[idx].1));
             repair_targets.extend(repair_order.into_iter().take(opts.beam_width.max(8)));
         } else {
-            // Mix top fastest optimistic seeds (e.g., ZeRO-2 / PPxEP) with top tightest-memory
-            // seeds (e.g., pure PP without per-rank host state duplication) for balanced repair.
+            // Mix top fastest optimistic seeds (by global-batch-normalized `objective_us`, e.g.,
+            // `pipe2_ep8`, `moe_ep8_zero2_nosync`, `fsdp2_zero2_nosync`) with top tightest-memory
+            // seeds (e.g., pure PP) for balanced repair across all parallelism paradigms.
             let mut by_speed = repair_order.clone();
             by_speed.sort_by(|&a, &b| {
                 pool[a]
                     .1
                     .metrics
-                    .deterministic_step_us
-                    .total_cmp(&pool[b].1.metrics.deterministic_step_us)
+                    .objective_us
+                    .total_cmp(&pool[b].1.metrics.objective_us)
                     .then_with(|| gpu_peak(&pool[a].1).cmp(&gpu_peak(&pool[b].1)))
             });
             let mut by_mem = repair_order;
             by_mem.sort_by_key(|&idx| gpu_peak(&pool[idx].1));
-            for idx in by_speed.into_iter().take(3).chain(by_mem.into_iter().take(3)) {
+            for idx in by_speed.into_iter().take(4).chain(by_mem.into_iter().take(3)) {
                 if !repair_targets.contains(&idx) {
                     repair_targets.push(idx);
                 }

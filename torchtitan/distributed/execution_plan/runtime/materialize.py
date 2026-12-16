@@ -331,9 +331,16 @@ class _CpuOffloadStateHandler:
     ) -> MaterializedStateHandle:
         is_member = local_rank in residency.devices
         dp_group: dist.ProcessGroup | None = None
+        shard_group: dist.ProcessGroup | None = None
+        shard_sz = max(1, int(residency.shard_group_size))
+        is_sharded_dp = (
+            shard_sz > 1
+            and "dp_shard" in residency.shard_axes
+            and len(residency.devices) >= shard_sz
+            and len(residency.devices) % shard_sz == 0
+        )
         if len(residency.devices) > 1:
             if "ep" in residency.shard_axes:
-                shard_sz = max(1, int(residency.shard_group_size))
                 if shard_sz > 1 and len(residency.devices) % shard_sz == 0:
                     ep_sz = len(residency.devices) // shard_sz
                     for ep_r in range(ep_sz):
@@ -341,12 +348,36 @@ class _CpuOffloadStateHandler:
                         pg = mesh_cache.get_group(sub)
                         if local_rank in sub:
                             dp_group = pg
+                            if is_sharded_dp:
+                                shard_group = pg
+            elif is_sharded_dp and shard_sz < len(residency.devices):
+                # HSDP (`dp_replicate x dp_shard`) or 2D TP (`dp_shard x tp`): shard across inner
+                # `dp_shard` subgroups, and only AllReduce outer replicas when `dp_replicate` is set.
+                for base in range(0, len(residency.devices), shard_sz):
+                    sub = residency.devices[base : base + shard_sz]
+                    pg = mesh_cache.get_group(sub)
+                    if local_rank in sub:
+                        shard_group = pg
+                if "dp_replicate" in residency.shard_axes:
+                    for off in range(shard_sz):
+                        rep_sub = residency.devices[off::shard_sz]
+                        pg = mesh_cache.get_group(rep_sub)
+                        if local_rank in rep_sub:
+                            dp_group = pg
             else:
-                dp_group = mesh_cache.get_group(residency.devices)
+                full_pg = mesh_cache.get_group(residency.devices)
+                if is_sharded_dp:
+                    shard_group = full_pg
+                else:
+                    dp_group = full_pg
         if is_member:
             if has_meta_tensors(module):
                 materialize_meta_module_(module, torch.device("cpu"), seed=42 + state_id)
-            cpu_offload_mgr.register_state(state_id, module)
+            cpu_offload_mgr.register_state(
+                state_id,
+                module,
+                shard_group=shard_group,
+            )
         return MaterializedStateHandle(
             state_id=state_id,
             fqns=fqns,

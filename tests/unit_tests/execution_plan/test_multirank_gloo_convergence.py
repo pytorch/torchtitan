@@ -148,6 +148,7 @@ def _worker_core_schedules(rank: int, world_size: int, port: int, cache_dir: str
             "pipe2_fsdp2_zero2",
             "hsdp_2x2_zero2_nosync",
             "fsdp2_zero2_nosync",
+            "zero_cpu_offload",
             "zb_h2",
             "zb_v_half_pp4",
         ]
@@ -182,13 +183,21 @@ def _worker_core_schedules(rank: int, world_size: int, port: int, cache_dir: str
                 memory_pool_cfg=MemoryPoolConfig(),
                 parallel_registry=build_full_parallel_registry(),
             )
+            if seed_name == "zero_cpu_offload":
+                slots = rt.materialized.cpu_state_offload.slots
+                assert len(slots) >= 1, "zero_cpu_offload must register offloaded CPU slots"
+                for slot in slots.values():
+                    assert slot.shard_world == world_size, (
+                        f"zero_cpu_offload must shard CPU state across {world_size} ranks, got {slot.shard_world}"
+                    )
+                    slot.optimizer = torch.optim.AdamW(slot.cpu_params, lr=5e-3)
             if seed_name.startswith(("pipe2_", "zb_")):
                 assert len(rt.materialized.p2p_channels.pair_pgs) >= 1, (
                     f"{seed_name} should provision directed pairwise P2P channels"
                 )
 
             params = rt.materialized.local_trainable_parameters()
-            opt = torch.optim.AdamW(params, lr=5e-3)
+            opt = torch.optim.AdamW(params, lr=5e-3) if params else None
             mbs = [(x_all[i : i + 1],) for i in range(4)]
 
             def _loss_fn(outs: tuple[torch.Tensor, ...], mb_idx: int) -> torch.Tensor:
@@ -198,8 +207,9 @@ def _worker_core_schedules(rank: int, world_size: int, port: int, cache_dir: str
                 )
 
             def _step_opt() -> None:
-                opt.step()
-                opt.zero_grad(set_to_none=True)
+                if opt is not None:
+                    opt.step()
+                    opt.zero_grad(set_to_none=True)
 
             losses: list[float] = []
             for _ in range(4):

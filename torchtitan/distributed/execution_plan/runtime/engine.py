@@ -1061,8 +1061,9 @@ class ExecutionRuntime:
                 self._launch_coalesced_ddp_allreduce(handle.state_id, handle)
             elif handle.kind == "cpu_offload":
                 self.materialized.cpu_state_offload.offload_grads_and_release_gpu(handle.state_id)
-                if handle.dp_group is not None:
-                    slot = self.materialized.cpu_state_offload.slots[handle.state_id]
+                slot = self.materialized.cpu_state_offload.slots[handle.state_id]
+                self.materialized.cpu_state_offload._flush_pending_d2h(slot)
+                if handle.dp_group is not None and handle.dp_group is not slot.shard_group:
                     for cpu_p in slot.cpu_params:
                         if cpu_p.grad is not None:
                             g_dev = cpu_p.grad.to(device=self.device)

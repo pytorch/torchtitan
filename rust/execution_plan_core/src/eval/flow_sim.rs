@@ -1018,6 +1018,17 @@ pub fn simulate_flow_timeline(
                             | ExecUnitKind::BackwardCombined
                     )
                 {
+                    let intra_shard = (binding.parallel.tp.max(1) as u64)
+                        .saturating_mul(binding.parallel.ep.max(1) as u64)
+                        .max(1);
+                    let host_shard = if res.is_sharded_collective() {
+                        res.shard_group_size.max(1) as u64
+                    } else {
+                        1
+                    };
+                    let local_param_bytes = state.param_bytes.div_ceil(intra_shard);
+                    let h2d_bytes = local_param_bytes.div_ceil(host_shard);
+                    let mut h2d_op_ids: Vec<u32> = Vec::new();
                     for &dev in &res.devices {
                         let Some(host) = topology.host_cpu_for_gpu(dev) else {
                             continue;
@@ -1027,7 +1038,7 @@ pub fn simulate_flow_timeline(
                         let key = ProbeKey::MemoryTransfer {
                             direction: TransferDirection::HostH2d,
                             domain_id: dom,
-                            nbytes_bucket: OracleTable::size_bucket(state.param_bytes),
+                            nbytes_bucket: OracleTable::size_bucket(h2d_bytes),
                             concurrent_compute: false,
                         };
                         let emp = oracle.get(&key).map(|r| match &mut rng {
@@ -1050,7 +1061,7 @@ pub fn simulate_flow_timeline(
                         let (s, e) = schedule_on_links(
                             topology,
                             &links,
-                            state.param_bytes,
+                            h2d_bytes,
                             prefetch_ready.max(free_t),
                             emp,
                             &mut rng,
@@ -1069,7 +1080,7 @@ pub fn simulate_flow_timeline(
                                 state_id: Some(sid),
                                 src_devices: vec![host],
                                 dst_devices: vec![dev],
-                                nbytes: state.param_bytes,
+                                nbytes: h2d_bytes,
                             },
                             devices: vec![dev],
                             engine: EngineKind::HostH2d,
@@ -1082,6 +1093,81 @@ pub fn simulate_flow_timeline(
                             },
                         });
                         deps.push(op_id);
+                        h2d_op_ids.push(op_id);
+                        unit_ready_us = unit_ready_us.max(e);
+                    }
+                    // When CPU offload is sharded across `dp_shard > 1`, AllGather reconstructs
+                    // the full layer on GPU immediately after the `1 / host_shard` H2D transfer.
+                    if host_shard > 1 {
+                        let alg = CollectiveAlgorithm::Auto;
+                        let shard_len = (res.shard_group_size as usize).clamp(1, res.devices.len());
+                        let sub_devs: Vec<DeviceId> = if intra_shard > 1
+                            && shard_len < res.devices.len()
+                            && res.devices.len() % (intra_shard as usize) == 0
+                        {
+                            res.devices
+                                .iter()
+                                .copied()
+                                .step_by(intra_shard as usize)
+                                .take(shard_len)
+                                .collect()
+                        } else {
+                            res.devices[..shard_len].to_vec()
+                        };
+                        let links = topology.collective_links(&sub_devs, alg);
+                        let dom = topology.group_lca_domain(&sub_devs).unwrap_or(0);
+                        let key = ProbeKey::CommTransfer {
+                            comm_kind: CommKind::AllGather,
+                            alg,
+                            domain_id: dom,
+                            group_size: res.shard_group_size,
+                            nbytes_bucket: OracleTable::size_bucket(local_param_bytes),
+                        };
+                        let emp = oracle.get(&key).map(|r| match &mut rng {
+                            None => r.latency.mean_us,
+                            Some(rr) => r.latency.sample_at(rr.next_u64() as usize),
+                        });
+                        if emp.is_none() {
+                            missing_probes.insert(key);
+                        }
+                        let mut start_t = unit_ready_us;
+                        for &d in &res.devices {
+                            start_t = start_t.max(*engine_free.get(&(d, 3)).unwrap_or(&0.0));
+                        }
+                        let (s, e) = schedule_on_links(
+                            topology,
+                            &links,
+                            local_param_bytes,
+                            start_t,
+                            emp,
+                            &mut rng,
+                            &mut link_flows,
+                            &mut congested_links,
+                        );
+                        for &d in &res.devices {
+                            engine_free.insert((d, 3), e);
+                            per_device_comm_us[d as usize] += e - s;
+                            last_comm_interval.insert(d, (s, e, CommKind::AllGather, dom));
+                        }
+                        let ag_op_id = timeline.len() as u32;
+                        timeline.push(ScheduledOp {
+                            op_id: ag_op_id,
+                            kind: OpKind::Comm {
+                                kind: CommKind::AllGather,
+                                alg,
+                                value_id: None,
+                                state_id: Some(sid),
+                                src_devices: res.devices.clone(),
+                                dst_devices: res.devices.clone(),
+                                nbytes: local_param_bytes,
+                            },
+                            devices: res.devices.clone(),
+                            engine: EngineKind::Collective,
+                            start_us: s,
+                            end_us: e,
+                            deps: h2d_op_ids,
+                        });
+                        deps.push(ag_op_id);
                         unit_ready_us = unit_ready_us.max(e);
                     }
                 } else {
@@ -1483,6 +1569,92 @@ pub fn simulate_flow_timeline(
                 );
                 if is_bwd_grad_done && state.grad_bytes > 0 {
                     if res.cpu_offload {
+                        let intra_shard = (binding.parallel.tp.max(1) as u64)
+                            .saturating_mul(binding.parallel.ep.max(1) as u64)
+                            .max(1);
+                        let host_shard = if res.is_sharded_collective() {
+                            res.shard_group_size.max(1) as u64
+                        } else {
+                            1
+                        };
+                        let local_grad_bytes = state.grad_bytes.div_ceil(intra_shard);
+                        let d2h_bytes = local_grad_bytes.div_ceil(host_shard);
+                        let mut d2h_ready_us = compute_end;
+                        let mut d2h_dep = op_id;
+                        if host_shard > 1 {
+                            let alg = CollectiveAlgorithm::Auto;
+                            let shard_len =
+                                (res.shard_group_size as usize).clamp(1, res.devices.len());
+                            let sub_devs: Vec<DeviceId> = if intra_shard > 1
+                                && shard_len < res.devices.len()
+                                && res.devices.len() % (intra_shard as usize) == 0
+                            {
+                                res.devices
+                                    .iter()
+                                    .copied()
+                                    .step_by(intra_shard as usize)
+                                    .take(shard_len)
+                                    .collect()
+                            } else {
+                                res.devices[..shard_len].to_vec()
+                            };
+                            let links = topology.collective_links(&sub_devs, alg);
+                            let dom = topology.group_lca_domain(&sub_devs).unwrap_or(0);
+                            let key = ProbeKey::CommTransfer {
+                                comm_kind: CommKind::ReduceScatter,
+                                alg,
+                                domain_id: dom,
+                                group_size: res.shard_group_size,
+                                nbytes_bucket: OracleTable::size_bucket(local_grad_bytes),
+                            };
+                            let emp = oracle.get(&key).map(|r| match &mut rng {
+                                None => r.latency.mean_us,
+                                Some(rr) => r.latency.sample_at(rr.next_u64() as usize),
+                            });
+                            if emp.is_none() {
+                                missing_probes.insert(key);
+                            }
+                            let mut start_t = compute_end;
+                            for &d in &res.devices {
+                                start_t = start_t.max(*engine_free.get(&(d, 3)).unwrap_or(&0.0));
+                            }
+                            let (s, e) = schedule_on_links(
+                                topology,
+                                &links,
+                                local_grad_bytes,
+                                start_t,
+                                emp,
+                                &mut rng,
+                                &mut link_flows,
+                                &mut congested_links,
+                            );
+                            for &d in &res.devices {
+                                engine_free.insert((d, 3), e);
+                                per_device_comm_us[d as usize] += e - s;
+                                last_comm_interval.insert(d, (s, e, CommKind::ReduceScatter, dom));
+                            }
+                            let rs_op_id = timeline.len() as u32;
+                            timeline.push(ScheduledOp {
+                                op_id: rs_op_id,
+                                kind: OpKind::Comm {
+                                    kind: CommKind::ReduceScatter,
+                                    alg,
+                                    value_id: None,
+                                    state_id: Some(sid),
+                                    src_devices: res.devices.clone(),
+                                    dst_devices: res.devices.clone(),
+                                    nbytes: local_grad_bytes,
+                                },
+                                devices: res.devices.clone(),
+                                engine: EngineKind::Collective,
+                                start_us: s,
+                                end_us: e,
+                                deps: vec![op_id],
+                            });
+                            d2h_ready_us = e;
+                            d2h_dep = rs_op_id;
+                            per_mb_end_us[mb as usize] = per_mb_end_us[mb as usize].max(e);
+                        }
                         for &dev in &res.devices {
                             let Some(host) = topology.host_cpu_for_gpu(dev) else {
                                 continue;
@@ -1492,7 +1664,7 @@ pub fn simulate_flow_timeline(
                             let key = ProbeKey::MemoryTransfer {
                                 direction: TransferDirection::HostD2h,
                                 domain_id: dom,
-                                nbytes_bucket: OracleTable::size_bucket(state.grad_bytes),
+                                nbytes_bucket: OracleTable::size_bucket(d2h_bytes),
                                 concurrent_compute: false,
                             };
                             let emp = oracle.get(&key).map(|r| match &mut rng {
@@ -1506,8 +1678,8 @@ pub fn simulate_flow_timeline(
                             let (s, e) = schedule_on_links(
                                 topology,
                                 &links,
-                                state.grad_bytes,
-                                compute_end.max(free_t),
+                                d2h_bytes,
+                                d2h_ready_us.max(free_t),
                                 emp,
                                 &mut rng,
                                 &mut link_flows,
@@ -1525,13 +1697,13 @@ pub fn simulate_flow_timeline(
                                     state_id: Some(sid),
                                     src_devices: vec![dev],
                                     dst_devices: vec![host],
-                                    nbytes: state.grad_bytes,
+                                    nbytes: d2h_bytes,
                                 },
                                 devices: vec![dev],
                                 engine: EngineKind::HostD2h,
                                 start_us: s,
                                 end_us: e,
-                                deps: vec![op_id],
+                                deps: vec![d2h_dep],
                             });
                             per_mb_end_us[mb as usize] = per_mb_end_us[mb as usize].max(e);
                         }
