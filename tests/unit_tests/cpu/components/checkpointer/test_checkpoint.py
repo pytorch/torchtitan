@@ -2163,9 +2163,8 @@ class _TinyLoRA(nn.Module):
         self.register_buffer("count", torch.rand(1))
 
 
-class TestCheckpointManagerParamCheckpointTypeMap(unittest.TestCase):
-    """Real CheckpointManager save/load with model_param_checkpoint_type_map
-    (no dcp mocking)."""
+class _SingleRankGlooTestCase(unittest.TestCase):
+    """Test case with a single-rank Gloo process group and a temporary directory."""
 
     @classmethod
     def setUpClass(cls):
@@ -2185,6 +2184,11 @@ class TestCheckpointManagerParamCheckpointTypeMap(unittest.TestCase):
     def setUp(self):
         self.base_temp_dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.base_temp_dir, ignore_errors=True)
+
+
+class TestCheckpointManagerParamCheckpointTypeMap(_SingleRankGlooTestCase):
+    """Real CheckpointManager save/load with model_param_checkpoint_type_map
+    (no dcp mocking)."""
 
     def _build_manager(
         self,
@@ -2307,27 +2311,8 @@ class TestCheckpointManagerParamCheckpointTypeMap(unittest.TestCase):
         manager.close()
 
 
-class TestCheckpointManagerWriter(unittest.TestCase):
+class TestCheckpointManagerWriter(_SingleRankGlooTestCase):
     """Real DCP saves through the writer and stager CheckpointManager passes."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls._owns_pg = not dist.is_initialized()
-        if cls._owns_pg:
-            os.environ.setdefault("MASTER_ADDR", "localhost")
-            os.environ.setdefault("MASTER_PORT", "29511")
-            os.environ.setdefault("RANK", "0")
-            os.environ.setdefault("WORLD_SIZE", "1")
-            dist.init_process_group(backend="gloo")
-
-    @classmethod
-    def tearDownClass(cls):
-        if cls._owns_pg:
-            dist.destroy_process_group()
-
-    def setUp(self):
-        self.base_temp_dir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.base_temp_dir, ignore_errors=True)
 
     def _build_manager(self, folder, model, **overrides):
         config = CheckpointManager.Config(

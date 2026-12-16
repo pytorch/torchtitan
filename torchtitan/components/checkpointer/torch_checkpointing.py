@@ -304,12 +304,10 @@ class TorchCheckpointingManager(BaseCheckpointManager):
         """Open local checkpoint files for writing with O_DIRECT, which skips the
         page cache.
 
-            True:   O_DIRECT where the filesystem accepts it, e.g. NFS.
-                    ext4 and XFS fall back to buffered writes.
+            True:   O_DIRECT where the filesystem accepts it.
             False:  buffered writes, which are faster on NFS.
 
-        Remote paths (gs://...) ignore it. torch_checkpointing doesn't fsync, so on
-        a local disk a crash right after a save can lose data.
+        Remote paths (gs://...) ignore it.
         """
 
         def __post_init__(self) -> None:

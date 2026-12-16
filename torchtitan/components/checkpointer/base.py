@@ -852,12 +852,11 @@ class BaseCheckpointManager(Configurable, ABC):
         checkpoint manager raises on a mode it does not support."""
 
         file_write_workers: int = 1
-        """Threads that write one rank's save in parallel. Raise it (4-8) when one
-        write stream can't fill the storage, e.g. NFS with several connections.
+        """Threads that write one rank's save in parallel. Raise it when one write
+        stream can't fill the storage, e.g. NFS with several connections.
 
-            CheckpointManager: N threads write N files per rank, split by size.
-            TorchCheckpointingManager: one thread per file and one file per item
-                (model, optimizer, ...), so threads past the item count add nothing.
+        See ``torchtitan/components/checkpointer/README.md`` §5 for how each manager
+        uses the threads.
         """
 
         def __post_init__(self) -> None:
