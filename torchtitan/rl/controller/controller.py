@@ -1582,7 +1582,8 @@ class Controller(Configurable):
                 self._trainer_policy_version = optimizer_result.policy_version
 
                 # Sent here and read at the step log: a generator rank replies only after the
-                # collection it is in, so the reply arrives during the pull and push waits below.
+                # collection it is in, and the pull and push waits below overlap that wait. So a
+                # step's generator numbers end here, not at its log.
                 generator_process_metrics_reply = (
                     self.generator_router.flush_generator_process_metrics.call_one()
                 )
