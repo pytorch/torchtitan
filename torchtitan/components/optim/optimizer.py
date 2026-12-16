@@ -11,6 +11,7 @@ import re
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from fnmatch import fnmatch
 from typing import Any, cast, Literal, overload, TYPE_CHECKING
 
 import torch
@@ -28,8 +29,13 @@ from torchtitan.distributed.flex_shard import (
     ComputeLayout,
     DistMuon as FlexShardDistMuon,
 )
+from torchtitan.distributed.utils import get_local_tensor
 
-from .offloading import init_cpu_offloaded_moments
+from .offloading import (
+    check_cuda_pinned_host_rounding,
+    cuda_pinned_host_bytes,
+    init_cpu_offloaded_moments,
+)
 from .utils import (
     get_flat_optim_state_dict,
     init_optim_state,
@@ -273,6 +279,10 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
         Newton-Schulz there and copies the result back. Momentum, parameters,
         gradients and the exchange between ranks stay where they are, so this only
         changes anything when the parameters live on the host."""
+        moment_cpu_offload_fqns: list[str] | None = None
+        """FQN globs selecting which Muon momenta live in pinned CPU memory.
+        ``["*"]`` selects all Muon parameters. ``None`` keeps momentum on the device.
+        See ``CPU_OFFLOADED_MOMENTS.md``."""
         max_nccl_ctas_for_comms: int = -1  # Cap NCCL CTAs to save memory; <=0 disables.
         """Limit NCCL CTAs for DistMuon redistribution only; ``<= 0`` disables.
 
@@ -289,6 +299,20 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
         with lower-memory redistribution, such as a pull-based symmetric-memory
         implementation.
         """
+
+        def __post_init__(self) -> None:
+            patterns = self.moment_cpu_offload_fqns
+            if patterns is None:
+                return
+            if not isinstance(patterns, list):
+                raise ValueError(
+                    "moment_cpu_offload_fqns must be None or a list of FQN patterns"
+                )
+            for pattern in patterns:
+                if not any(
+                    fnmatch(fqn, pattern) for fqn in self.compute_sharding_by_fqn
+                ):
+                    raise ValueError(f"No Muon parameter matches {pattern!r}")
 
     def __init__(
         self,
@@ -342,8 +366,23 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
             transport_meshes = parallelism_context.build_optimizer_meshes(
                 axes_list, backend=backend, pg_options=pg_options
             )
+        groups = list(cast(Iterable[dict[str, Any]], params))
+        patterns = config.moment_cpu_offload_fqns
+        offload_fqns = None
+        if patterns is not None:
+            # Patterns may match only parameters on other pipeline stages.
+            offload_fqns = tuple(
+                fqn
+                for group in groups
+                for fqn in group["param_names"]
+                if any(fnmatch(fqn, pattern) for pattern in patterns)
+            )
+        check_rounding = bool(offload_fqns) and (
+            torch.accelerator.current_accelerator() == torch.device("cuda")
+        )
+        bytes_before = cuda_pinned_host_bytes() if check_rounding else 0
         super().__init__(
-            cast(Iterable[dict[str, Any]], params),
+            groups,
             compute_sharding_by_fqn=config.compute_sharding_by_fqn,
             bucket_configs=config.bucket_configs,
             transport_meshes=transport_meshes,
@@ -356,7 +395,20 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
             ns_steps=config.ns_steps,
             adjust_lr_fn=config.adjust_lr_fn,
             ns_device=config.ns_device,
+            moment_cpu_offload_fqns=offload_fqns,
         )
+        if check_rounding:
+            check_cuda_pinned_host_rounding(
+                requested_bytes=sum(
+                    momentum.nbytes
+                    for momentum in (
+                        get_local_tensor(state["momentum_buffer"])
+                        for state in self.state.values()
+                    )
+                    if momentum.device.type == "cpu"
+                ),
+                bytes_before=bytes_before,
+            )
 
 
 class OptimizersContainer(Optimizer, Stateful, Configurable):

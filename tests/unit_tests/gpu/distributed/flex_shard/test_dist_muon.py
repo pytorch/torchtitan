@@ -147,11 +147,22 @@ class TestDistMuon(DTensorTestBase):
         )
         torch.testing.assert_close(output_tensor, expected)
 
-    @parametrize("block_sizes", [(4,), (4, 2)])
-    @parametrize("local_kernels", [None, "triton"])
+    @parametrize(
+        "block_sizes,local_kernels,moment_cpu_offload",
+        [
+            ((4,), None, False),
+            ((4, 2), None, False),
+            ((4,), "triton", False),
+            ((4, 2), "triton", False),
+            ((4, 2), None, True),
+        ],
+    )
     @with_comms(eager_init=True)
     def test_matches_plain_muon_across_flat_checkpoint(
-        self, block_sizes: tuple[int, ...], local_kernels: Literal["triton"] | None
+        self,
+        block_sizes: tuple[int, ...],
+        moment_cpu_offload: bool,
+        local_kernels: Literal["triton"] | None,
     ):
         lr = 0.03
         num_repeats = 3
@@ -180,30 +191,34 @@ class TestDistMuon(DTensorTestBase):
         ):
             redistributed_fqn = "layers.0.redistributed"
             local_blocks_fqn = "layers.0.local_blocks"
+            parameters = {
+                redistributed_fqn: redistributed,
+                local_blocks_fqn: local_blocks,
+            }
+            layouts = {
+                redistributed_fqn: ComputeLayout(
+                    {"dp_shard": Owned()}, compute_dtype=torch.bfloat16
+                ),
+                local_blocks_fqn: ComputeLayout(
+                    {"dp_shard": BlockShard(dim=0, block_sizes=block_sizes)},
+                    compute_dtype=torch.bfloat16,
+                ),
+            }
+            if moment_cpu_offload:
+                # Three offloaded shards reuse a slot, with one shard kept on CUDA.
+                for name, parameter in tuple(parameters.items()):
+                    parameters[name + "_mirror"] = nn.Parameter(
+                        parameter.detach().clone()
+                    )
+                    layouts[name + "_mirror"] = layouts[name]
             optimizer = DistMuon(
                 [
                     {
-                        "params": [redistributed, local_blocks],
-                        "param_names": [redistributed_fqn, local_blocks_fqn],
+                        "params": list(parameters.values()),
+                        "param_names": list(parameters),
                     }
                 ],
-                compute_sharding_by_fqn={
-                    redistributed_fqn: ComputeLayout(
-                        shardings_by_mesh_axis={
-                            "dp_shard": Owned(),
-                        },
-                        compute_dtype=torch.bfloat16,
-                    ),
-                    local_blocks_fqn: ComputeLayout(
-                        shardings_by_mesh_axis={
-                            "dp_shard": BlockShard(
-                                dim=0,
-                                block_sizes=block_sizes,
-                            )
-                        },
-                        compute_dtype=torch.bfloat16,
-                    ),
-                },
+                compute_sharding_by_fqn=layouts,
                 bucket_configs=[
                     BucketConfig(
                         patterns=("layers.0.*",),
@@ -215,6 +230,11 @@ class TestDistMuon(DTensorTestBase):
                 momentum=0.8,
                 nesterov=True,
                 ns_steps=2,
+                moment_cpu_offload_fqns=tuple(
+                    name for name in parameters if name != local_blocks_fqn
+                )
+                if moment_cpu_offload
+                else None,
             )
             if local_kernels is not None:
                 optimizer._set_kernels(local_kernels)
@@ -284,6 +304,10 @@ class TestDistMuon(DTensorTestBase):
             current_local_blocks.grad = distribute_tensor(
                 local_blocks_grad.clone(), mesh, (Replicate(), Shard(0))
             )
+            mirrors = current_optimizer.param_groups[0]["params"][2:]
+            originals = (current_redistributed, current_local_blocks)
+            for original, mirror in zip(originals, mirrors):
+                mirror.grad = original.grad.clone()
             reference_redistributed.grad = redistributed_grad.clone()
             for parameter, grad in zip(
                 reference_local_blocks,
@@ -294,6 +318,27 @@ class TestDistMuon(DTensorTestBase):
 
             current_optimizer.step()
             reference_optimizer.step()
+            if moment_cpu_offload:
+                torch.cuda.current_stream(device).synchronize()
+                for original, mirror in zip(originals, mirrors, strict=True):
+                    torch.testing.assert_close(mirror, original, rtol=0, atol=0)
+                    torch.testing.assert_close(
+                        current_optimizer.state[mirror]["momentum_buffer"]
+                        .to_local()
+                        .cpu(),
+                        current_optimizer.state[original]["momentum_buffer"]
+                        .to_local()
+                        .cpu(),
+                        rtol=0,
+                        atol=0,
+                    )
+                for param in (*originals, *mirrors):
+                    self.assertEqual(
+                        current_optimizer.state[param]["momentum_buffer"]
+                        .to_local()
+                        .device.type,
+                        self.device_type if param is current_local_blocks else "cpu",
+                    )
 
             rank = mesh.get_local_rank("dp_shard")
             expected_redistributed = reference_redistributed.detach().chunk(

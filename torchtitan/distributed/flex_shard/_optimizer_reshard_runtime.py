@@ -302,6 +302,21 @@ def _include_compute_scratch_requirement(
     ).include_compute_scratch(math.prod(shape))
 
 
+def accelerator_prepare_order(
+    plans: Sequence[_BucketPlan[_ItemT]],
+) -> tuple[_ItemT, ...]:
+    """Return run()'s prepare order for accelerator storage, not host lookahead."""
+    return tuple(
+        item
+        for plan in plans
+        for item in (
+            plan.items
+            if isinstance(plan, _LocalBucketPlan)
+            else (*plan.redistributed_items, *plan.unredistributed_items)
+        )
+    )
+
+
 class _BucketedRedistributionRuntime(Generic[_ItemT]):
     """Execute bucket plans with a rolling communication prefetch window.
 
@@ -467,6 +482,12 @@ class _BucketedRedistributionRuntime(Generic[_ItemT]):
         compute: Callable[[_ItemT, Tensor], None],
         finalize: Callable[[_ItemT, Tensor], None],
     ) -> None:
+        """Run callbacks in the schedule's stream order.
+
+        For accelerator storage, prepare visits each item exactly once in
+        accelerator_prepare_order(plans). Host lookahead does not provide
+        this ordering guarantee.
+        """
         context = self._context
         handle = (
             context.device_handle
