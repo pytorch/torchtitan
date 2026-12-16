@@ -11,12 +11,15 @@ from __future__ import annotations
 import abc
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TYPE_CHECKING
 
 import torch
 
 from torchtitan.config import Configurable
 from torchtitan.rl.generator.types import EngineRequest, FinishedRequest
+
+if TYPE_CHECKING:
+    from torchtitan.rl.transport.model_state_dict import TensorShard
 
 
 ModelStateDictLoadMode = Literal["cpu_prefetch", "gpu_fetch"]
@@ -92,8 +95,9 @@ class GenerationEngine(Configurable, abc.ABC):
 
     @property
     @abc.abstractmethod
-    def model_state_dict_load_groups(self) -> list[list[str]]:
-        """The keys of each ``fetch`` call of a load that fills every key, in load order."""
+    def model_state_dict_load_groups(self) -> list[dict[str, TensorShard]]:
+        """The ``shard_layout`` of the tensors of each ``fetch`` call of a model state
+        dict load, in load order."""
 
     @abc.abstractmethod
     def add_requests(
