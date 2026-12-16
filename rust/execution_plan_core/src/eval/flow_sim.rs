@@ -301,16 +301,30 @@ pub fn simulate_flow_timeline(
     for mb in 0..(sim_mbs as usize) {
         for u in &graph.units {
             let cur = mb * n_units + u.id as usize;
+            let mut preds: BTreeSet<usize> = BTreeSet::new();
             for &vid in &u.inputs {
                 if let Some(p) = graph.values[vid as usize].producer {
-                    let pred = mb * n_units + p as usize;
-                    succ[pred].push(cur);
-                    indeg[cur] += 1;
+                    preds.insert(mb * n_units + p as usize);
+                }
+            }
+            // Enforce structural F -> B_x -> B_w ordering on every paired backward unit.
+            if let Some(fuid) = u.paired_forward {
+                preds.insert(mb * n_units + fuid as usize);
+                if u.kind == ExecUnitKind::BackwardWeight {
+                    if let Some(bx) = graph.units.iter().find(|other| {
+                        other.paired_forward == Some(fuid)
+                            && other.kind == ExecUnitKind::BackwardInput
+                    }) {
+                        preds.insert(mb * n_units + bx.id as usize);
+                    }
                 }
             }
             if mb > 0 {
-                let prev_mb = (mb - 1) * n_units + u.id as usize;
-                succ[prev_mb].push(cur);
+                preds.insert((mb - 1) * n_units + u.id as usize);
+            }
+            preds.remove(&cur);
+            for pred in preds {
+                succ[pred].push(cur);
                 indeg[cur] += 1;
             }
         }

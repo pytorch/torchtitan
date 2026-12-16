@@ -1364,9 +1364,11 @@ def build_task_graph(
 
         if split_bw and step.state_id is not None:
             bw_uid = len(units)
-            bw_inputs = list(step.input_value_ids) + [
-                prev_grad_vid[v] for v in step.output_value_ids if v in prev_grad_vid
-            ]
+            bw_inputs = (
+                list(step.output_value_ids)
+                + list(step.input_value_ids)
+                + [prev_grad_vid[v] for v in step.output_value_ids if v in prev_grad_vid]
+            )
             units.append(
                 ExecUnit(
                     id=bw_uid,
