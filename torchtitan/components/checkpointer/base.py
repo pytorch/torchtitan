@@ -44,8 +44,9 @@ TRAIN_STATE = "train_state"
 EMA = "ema"
 
 # The file each checkpoint manager writes last to mark a step-N complete.
+DCP_COMPLETION_FILE = ".metadata"
 _COMPLETION_FILE_TO_MANAGER = {
-    ".metadata": "CheckpointManager",
+    DCP_COMPLETION_FILE: "CheckpointManager",
     "metadata.pkl": "TorchCheckpointingManager",
 }
 
@@ -419,7 +420,28 @@ class BaseCheckpointManager(Configurable, ABC):
             has_checkpoint_folder = self._storage.isdir(self.folder)
             load_step = -1
             if has_checkpoint_folder:
-                self._raise_on_other_manager_checkpoints()
+                # Refuse a folder holding another manager's step-N checkpoints so
+                # this manager cannot start fresh and purge them on its first save.
+                other_checkpoints = []
+                for dirname in sorted(self._storage.listdir(self.folder)):
+                    if self._parse_step(dirname) is None:
+                        continue
+                    checkpoint_dir = filesystem.join(self.folder, dirname)
+                    completion_file = self._other_manager_completion_file(
+                        checkpoint_dir
+                    )
+                    if completion_file is not None:
+                        other_checkpoints.append(
+                            f"{dirname} ({completion_file}: "
+                            f"{_COMPLETION_FILE_TO_MANAGER[completion_file]})"
+                        )
+                if other_checkpoints:
+                    raise ValueError(
+                        f"checkpointer.folder {self.folder} holds checkpoints that "
+                        f"{type(self).__name__} can't read: {', '.join(other_checkpoints)}. "
+                        "Use the manager that wrote them, use a new checkpointer.folder, or "
+                        f"move those step-N folders out of {self.folder}."
+                    )
                 load_step = self._find_load_step() if step == -1 else step
 
             if step != -1 and not has_checkpoint_folder:
@@ -748,38 +770,6 @@ class BaseCheckpointManager(Configurable, ABC):
                 return completion_file
         return None
 
-    def _raise_on_other_manager_checkpoints(self) -> None:
-        """Raise if ``self.folder`` holds a ``step-N`` that another manager wrote.
-
-            step-2/.metadata, seen by TorchCheckpointingManager         -> raises
-            the same step-2 next to its own step-0/metadata.pkl         -> raises
-            step-3/ with neither file (an unfinished save)              -> no raise
-
-        Without it, this manager would start fresh and retention would delete them.
-        """
-        other_checkpoints = []
-        for dirname in sorted(self._storage.listdir(self.folder)):
-            if self._parse_step(dirname) is None:
-                continue
-
-            checkpoint_dir = filesystem.join(self.folder, dirname)
-            completion_file = self._other_manager_completion_file(checkpoint_dir)
-            if completion_file is not None:
-                other_checkpoints.append(
-                    f"{dirname} ({completion_file}: "
-                    f"{_COMPLETION_FILE_TO_MANAGER[completion_file]})"
-                )
-
-        # TODO: convert those checkpoints instead of raising, once a converter
-        # between the DCP and torch_checkpointing formats exists.
-        if other_checkpoints:
-            raise ValueError(
-                f"checkpointer.folder {self.folder} holds checkpoints that "
-                f"{type(self).__name__} can't read: {', '.join(other_checkpoints)}. "
-                "Use the manager that wrote them, use a new checkpointer.folder, or "
-                f"move those step-N folders out of {self.folder}."
-            )
-
     def _purge_stale_checkpoints(
         self,
         *,
@@ -814,14 +804,6 @@ class BaseCheckpointManager(Configurable, ABC):
                     abandoned.append(checkpoint_dir)
                 elif self._is_valid_checkpoint(checkpoint_dir):
                     checkpoints.append((step, checkpoint_dir))
-                elif self._other_manager_completion_file(checkpoint_dir) is not None:
-                    # Keep another manager's step-N. load() refuses the folder, but a
-                    # seed-checkpoint save runs without a load.
-                    logger.warning(
-                        "Checkpointer is keeping %s: another checkpoint manager "
-                        "wrote it.",
-                        checkpoint_dir,
-                    )
                 else:
                     abandoned.append(checkpoint_dir)
 
