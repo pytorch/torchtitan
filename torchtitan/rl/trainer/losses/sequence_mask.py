@@ -22,12 +22,9 @@ from typing import Any
 import spmd_types as spmd
 import torch
 
-from torchtitan.components.loss import ChunkedLossWrapper, LossInput
+from torchtitan.components.loss import ChunkedLossWrapper, compute_logprobs, LossInput
 from torchtitan.distributed.spmd_types import spmd_mesh_group
-from torchtitan.rl.trainer.losses.policy_gradient import (
-    compute_logprobs,
-    PolicyGradientLoss,
-)
+from torchtitan.rl.trainer.losses.policy_gradient import PolicyGradientLoss
 
 
 class SequenceMaskedChunkedLossWrapper(ChunkedLossWrapper):
@@ -84,7 +81,7 @@ class SequenceMaskedChunkedLossWrapper(ChunkedLossWrapper):
         sequence_ids = loss_inputs.pop("sequence_ids")
         generator_logprobs = loss_inputs["generator_logprobs"]
         loss_mask = loss_inputs["loss_mask"]
-        temperature = loss_inputs.get("temperature")
+        temperature = loss_inputs["temperature"]
 
         # Note: assumes pred arrives TP-replicated at [T, D] (coordinate with #6776 if TP
         # gather moves inside ChunkedLossWrapper, and #5707 for loss-token-only lm_head).
@@ -99,11 +96,7 @@ class SequenceMaskedChunkedLossWrapper(ChunkedLossWrapper):
             seq_id_chunks = sequence_ids.tensor_split(num_chunks, dim=0)
             gen_lp_chunks = generator_logprobs.tensor_split(num_chunks, dim=0)
             mask_chunks = loss_mask.tensor_split(num_chunks, dim=0)
-            temp_chunks = (
-                temperature.tensor_split(num_chunks, dim=0)
-                if isinstance(temperature, torch.Tensor)
-                else None
-            )
+            temp_chunks = temperature.tensor_split(num_chunks, dim=0)
 
             # sequence_ids is cumsum(positions == 0) over local tokens, so max id <= T.
             # Static bin count T + 1 avoids any device-to-host .item() sync.
@@ -122,9 +115,7 @@ class SequenceMaskedChunkedLossWrapper(ChunkedLossWrapper):
                     vocab_parallel_group=vocab_parallel_group,
                     return_entropy=False,
                     global_vocab_size=global_vocab_size,
-                    temperature=(
-                        temp_chunks[chunk_index] if temp_chunks is not None else None
-                    ),
+                    temperature=temp_chunks[chunk_index],
                 )
                 del logits
 
@@ -138,7 +129,9 @@ class SequenceMaskedChunkedLossWrapper(ChunkedLossWrapper):
                 seq_token_count.scatter_add_(0, sids, valid.float())
 
             seq_geo_mean = torch.exp(seq_log_ratio_sum / seq_token_count.clamp_min(1.0))
-            # NaN/inf automatically fails both comparisons and drops the sequence.
+            # The sums span every chunk, so a sequence crossing a chunk boundary is judged
+            # on its full mean. A sequence without valid tokens gets ratio 1 but has no loss
+            # tokens to drop. A non-finite mean (NaN or +-inf) fails the band check.
             seq_keep = (seq_geo_mean >= self.sequence_ratio_mask_low) & (
                 seq_geo_mean <= self.sequence_ratio_mask_high
             )

@@ -8,8 +8,8 @@ import pytest
 import torch
 import torch.nn as nn
 
+from torchtitan.components.loss import compute_logprobs
 from torchtitan.rl.trainer.losses.cispo import CISPOLoss
-from torchtitan.rl.trainer.losses.policy_gradient import compute_logprobs
 from torchtitan.rl.trainer.losses.sequence_mask import SequenceMaskedChunkedLossWrapper
 
 
@@ -64,7 +64,7 @@ def test_sequence_masked_wrapper_zeroes_out_of_band_sequence_gradient() -> None:
     assert metrics["loss/seq_ratio_masked_token_frac"].item() == pytest.approx(0.5)
 
 
-def test_sequence_masked_wrapper_respects_boundary_and_nonfinite_logprobs() -> None:
+def test_sequence_masked_wrapper_spans_chunks_and_skips_nonfinite_logprobs() -> None:
     torch.manual_seed(1)
     hidden_dim, vocab_size = 8, 16
     lm_head = nn.Linear(hidden_dim, vocab_size, bias=False)
@@ -82,12 +82,16 @@ def test_sequence_masked_wrapper_respects_boundary_and_nonfinite_logprobs() -> N
             return_entropy=False,
             global_vocab_size=vocab_size,
         )
+    # Chunks are tokens [0, 3) and [3, 6), so seq 2 crosses the chunk boundary.
     # Seq 1: delta = -0.005 -> geo_mean = 0.995 (< 0.999, masked).
-    # Seq 2: delta = +0.001 -> geo_mean = 1.001 (in [0.999, 1.002], kept).
-    # Seq 3: delta = +0.001 with non-finite label token excluded via NaN gen_lp -> kept on valid token.
+    # Seq 2: delta = [+0.01 | -0.008] -> each chunk alone is out of band, but the
+    #   sequence mean +0.001 -> geo_mean = 1.001 (in [0.999, 1.002], kept).
+    # Seq 3: delta = +0.001 on token 4; token 5 has a NaN gen_lp, so it is left out of
+    #   the mean and the loss -> kept on token 4.
     gen_lp = trainer_lp.clone()
     gen_lp[:2] = trainer_lp[:2] + 0.005
-    gen_lp[2:4] = trainer_lp[2:4] - 0.001
+    gen_lp[2] = trainer_lp[2] - 0.01
+    gen_lp[3] = trainer_lp[3] + 0.008
     gen_lp[4] = trainer_lp[4] - 0.001
     gen_lp[5] = float("nan")
 
@@ -113,7 +117,7 @@ def test_sequence_masked_wrapper_respects_boundary_and_nonfinite_logprobs() -> N
 
     assert hidden.grad is not None
     assert torch.equal(hidden.grad[:2], torch.zeros_like(hidden.grad[:2]))
-    assert hidden.grad[2:5].abs().sum().item() > 0.0
+    assert (hidden.grad[2:5].abs().sum(dim=-1) > 0.0).all()
     assert torch.equal(hidden.grad[5:], torch.zeros_like(hidden.grad[5:]))
     assert metrics["loss/seq_ratio_masked_token_frac"].item() == pytest.approx(
         2.0 / 5.0

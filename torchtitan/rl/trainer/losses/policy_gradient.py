@@ -165,8 +165,10 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
                 are renormalized over it, and it is score centering's head.
             generator_kept_logprobs: [T, top_k] the generator's logprobs of those ids,
                 renormalized over each kept set; -inf on padding.
-            sequence_keep_mask: Optional [T] bool mask gating only the loss term (metrics
-                and denominator keep ``effective_loss_mask``).
+            sequence_keep_mask: [T] bool, from ``SequenceMaskedChunkedLossWrapper``; False
+                drops the token from the loss term only. Metrics and the denominator still
+                cover every valid token, and ``loss/seq_ratio_masked_token_frac`` reports
+                the fraction of valid tokens it drops. None keeps every token.
 
         Returns:
             (loss, metrics) where loss is a scalar tensor and metrics is a dict of
@@ -304,10 +306,9 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
                     global_loss_token_counts,
                 ),
             }
-
-        if sequence_keep_mask is not None:
-            masked = (effective_loss_mask & ~sequence_keep_mask).float().sum()
-            metrics["loss/seq_ratio_masked_token_frac"] = _normalize(
-                masked, global_loss_token_counts
-            ).detach()
+            if sequence_keep_mask is not None:
+                metrics["loss/seq_ratio_masked_token_frac"] = _normalize(
+                    (effective_loss_mask & ~sequence_keep_mask).float().sum(),
+                    global_loss_token_counts,
+                )
         return loss, metrics
