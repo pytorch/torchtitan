@@ -927,11 +927,7 @@ class _StubSpawningOwner:
 
     async def _spawn_generator(self, name, *, config, **kwargs):
         self._events.append(("spawn", self._index, name, config, kwargs))
-        generator = _StubGenerator(name, self._events)
-        return (
-            ServiceHandle(all_ranks=generator, rank0=generator),
-            f"host-{self._index}",
-        )
+        return _service(_StubGenerator(name, self._events)), f"host-{self._index}"
 
 
 def test_restart_generator_replays_the_generator_config_and_sources_of_setup(
@@ -1005,7 +1001,7 @@ def test_restart_generator_times_out_a_restart_that_never_returns(
         generator = SimpleNamespace(
             connect_model_state_dict_transport=SimpleNamespace(call=never_returns)
         )
-        return ServiceHandle(all_ranks=generator, rank0=generator), "host-0"
+        return _service(generator), "host-0"
 
     actor_system._generator_owners = [
         SimpleNamespace(spawn_generator=SimpleNamespace(call_one=spawn_generator))
