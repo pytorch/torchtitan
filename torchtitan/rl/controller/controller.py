@@ -1581,6 +1581,12 @@ class Controller(Configurable):
                     )
                 self._trainer_policy_version = optimizer_result.policy_version
 
+                # Sent here and read at the step log: a generator rank replies only after the
+                # collection it is in, so the reply arrives during the pull and push waits below.
+                generator_process_metrics_reply = (
+                    self.generator_router.flush_generator_process_metrics.call_one()
+                )
+
                 # Await the generator model state dict pull to finish before the trainer's next push.
                 with (
                     sl.log_trace_span("blocking_generator_pull_model_state_dict"),
@@ -1618,14 +1624,8 @@ class Controller(Configurable):
             # TODO(metrics): See if metrics are being computed at the right place. E.g. should we put all
             # rollout related metrics here, or move all of them to the rollouter.
             time_metrics = step_timer.flush()
-
-            # TODO: a generator rank replies only after the collection it is in, so this can wait
-            # up to one collection. If this span grows, send the call before the pull and push
-            # waits above and read it here.
             with sl.log_trace_span("flush_generator_process_metrics"):
-                generator_process_metrics = (
-                    await self.generator_router.flush_generator_process_metrics.call_one()
-                )
+                generator_process_metrics = await generator_process_metrics_reply
 
             with sl.log_trace_span("metrics_log"):
                 self.metrics_processor.log(

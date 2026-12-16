@@ -48,8 +48,9 @@ class _Endpoint:
         if self._on_call is not None:
             return await self._on_call(*args, **kwargs)
 
-    async def call_one(self, *args, **kwargs):
-        return await self.call(*args, **kwargs)
+    def call_one(self, *args, **kwargs):
+        # As Monarch: the call is sent now, and the caller may await the reply later or never.
+        return asyncio.ensure_future(self.call(*args, **kwargs))
 
 
 def _controller(

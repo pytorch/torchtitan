@@ -262,6 +262,9 @@ class InterGeneratorRouter(Configurable):
 
     async def flush_generator_process_metrics(self) -> list[m.Metric]:
         """Return the process metrics of every rank of every generator since the last call."""
+        # TODO: this raises if a generator fails, like every `_fanout` call. Once the router keeps
+        # running without a failed generator (pytorch/torchtitan#6522), drop that generator's
+        # metrics here: a metrics call must not end the run.
         metrics_per_generator = await self._fanout("flush_process_metrics")
         return [
             metric
