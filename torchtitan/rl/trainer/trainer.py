@@ -19,6 +19,7 @@ from torch.distributed.checkpoint.stateful import Stateful
 from torchstore import RankRole
 
 from torchtitan.components.checkpointer.utils import canonical_fqn
+from torchtitan.components.optim.utils import init_optim_state
 from torchtitan.config import Configurable, PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.config.validation import validate_model_training_config
 from torchtitan.distributed import utils as dist_utils
@@ -349,7 +350,8 @@ class Trainer(Configurable):
         engine.optim.clip_grad_norm()
 
         engine.optim.zero_grad(set_to_none=True)
-        engine.optim.init_state()
+        for optimizer in engine.optim.optimizers:
+            init_optim_state(optimizer)
         with torch.no_grad():
             for buffer, saved in saved_buffers:
                 buffer.copy_(saved)

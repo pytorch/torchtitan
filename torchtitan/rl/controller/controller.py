@@ -259,9 +259,10 @@ class AsyncLoopConfig(Configurable.Config):
     validation: ValidationConfig = field(default_factory=ValidationConfig)
 
     warmup_trainer_before_first_step: bool = False
-    """Compile trainer forward, backward, and gradient clipping on one synthetic microbatch
-    group while waiting for the first batch of a run (including after a checkpoint resume),
-    without mutating weights, buffers, optimizer state, or step counts."""
+    """Compile trainer forward, backward, gradient clipping, and materialize lazy
+    optimizer state (step=0, zero moments) on one synthetic microbatch group while
+    waiting for the first batch of a run (including after a checkpoint resume),
+    without mutating weights, buffers, or step counts."""
 
     def __post_init__(self) -> None:
         if self.num_prompts_per_train_step < 1:
