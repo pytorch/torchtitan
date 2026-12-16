@@ -175,6 +175,11 @@ class ValidationConfig:
     temperature: float = 1.0
     """Sampling temperature of validation rollouts."""
 
+    top_p: float | None = None
+    """Nucleus sampling threshold for validation rollouts; None keeps `generator.sampling.top_p`.
+    `top_k` is always `generator.sampling.top_k`. Unlike training, top_p < 1 needs no top_k here:
+    validation requests return no top-k rows."""
+
     num_samples_per_prompt: int = 1
     """Rollouts per validation prompt. With n > 1, `validation_reward/best_of_{n}` logs the mean
     of each prompt's best reward."""
@@ -205,6 +210,10 @@ class ValidationConfig:
         if self.temperature < 0:
             raise ValueError(
                 f"validation temperature must be non-negative, got {self.temperature}"
+            )
+        if self.top_p is not None and not 0.0 < self.top_p <= 1.0:
+            raise ValueError(
+                f"validation top_p must be None or in (0, 1], got {self.top_p}"
             )
         if self.num_samples_per_prompt < 1:
             raise ValueError(
@@ -1084,7 +1093,12 @@ class Controller(Configurable):
         samples = await asyncio.to_thread(self._rollouter.get_validation_samples, steps)
         # Validation rollouts are never trained, so skip the top-k transport.
         sampling = replace(
-            self._sampling, temperature=validation.temperature, num_topk_logprobs=0
+            self._sampling,
+            temperature=validation.temperature,
+            top_p=(
+                self._sampling.top_p if validation.top_p is None else validation.top_p
+            ),
+            num_topk_logprobs=0,
         )
 
         rollout_groups, validation_metrics = await self._collect_validation_rollouts(
