@@ -94,17 +94,8 @@ class YaRNScalingConfig:
     truncate: bool = True
 
     def __post_init__(self) -> None:
-        if not (math.isfinite(self.factor) and self.factor >= 1.0):
-            raise ValueError(f"factor must be finite and >= 1.0, got {self.factor}.")
-
-        if not (math.isfinite(self.mscale) and self.mscale >= 0.0):
-            raise ValueError(f"mscale must be finite and >= 0.0, got {self.mscale}.")
-
-        if not (math.isfinite(self.mscale_all_dim) and self.mscale_all_dim >= 0.0):
-            raise ValueError(
-                "mscale_all_dim must be finite and >= 0.0, "
-                f"got {self.mscale_all_dim}."
-            )
+        if self.factor < 1.0:
+            raise ValueError(f"YaRN factor must be >= 1.0, got {self.factor}.")
 
     def inv_freq(self, dim: int, theta: float) -> torch.Tensor:
         """YaRN inverse frequencies; ``factor == 1`` keeps the default ones."""

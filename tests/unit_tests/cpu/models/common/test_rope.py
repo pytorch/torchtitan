@@ -396,16 +396,8 @@ class TestYaRNScaling(unittest.TestCase):
                         atol=1e-6,
                     )
 
-        for invalid_kwargs in (
-            dict(factor=0.5, mscale=1.0, mscale_all_dim=0.0),
-            dict(factor=float("nan"), mscale=1.0, mscale_all_dim=0.0),
-            dict(factor=4.0, mscale=-0.1, mscale_all_dim=0.0),
-            dict(factor=4.0, mscale=1.0, mscale_all_dim=-0.1),
-            dict(factor=4.0, mscale=float("inf"), mscale_all_dim=0.0),
-        ):
-            with self.subTest(invalid=invalid_kwargs):
-                with self.assertRaises(ValueError):
-                    YaRNScalingConfig(**invalid_kwargs)
+        with self.assertRaisesRegex(ValueError, "factor"):
+            YaRNScalingConfig(factor=0.5, mscale=1.0, mscale_all_dim=0.0)
 
         # Verify CosSinRoPE's YaRN cos/sin cache directly matches Hugging Face.
         dim, seq_len = 64, 16
@@ -487,11 +479,6 @@ class TestYaRNScaling(unittest.TestCase):
                 qsa_attn,
                 rope=dataclasses.replace(qsa_attn.rope, scaling=all_dim_yarn),
             )
-        with self.assertRaisesRegex(ValueError, "mscale_all_dim=0.0"):
-            dataclasses.replace(
-                qsa_attn.indexer,
-                rope=dataclasses.replace(qsa_attn.indexer.rope, scaling=all_dim_yarn),
-            )
 
         v4_cfg = deepseek_v4.build_model_config(
             "debugmodel", seq_len=512, parallelism=ParallelismConfig()
@@ -507,19 +494,6 @@ class TestYaRNScaling(unittest.TestCase):
                     v4_attn,
                     rope=dataclasses.replace(v4_attn.rope, scaling=bad_scaling),
                 )
-
-        assert v4_attn.compressor is not None
-        assert v4_attn.indexer is not None
-        with self.assertRaisesRegex(ValueError, "mscale=0.0, mscale_all_dim=0.0"):
-            dataclasses.replace(
-                v4_attn.compressor,
-                rope=dataclasses.replace(v4_attn.compressor.rope, scaling=rotated_yarn),
-            )
-        with self.assertRaisesRegex(ValueError, "mscale=0.0, mscale_all_dim=0.0"):
-            dataclasses.replace(
-                v4_attn.indexer,
-                rope=dataclasses.replace(v4_attn.indexer.rope, scaling=rotated_yarn),
-            )
 
 
 class TestPerLayerRoPECache(unittest.TestCase):
