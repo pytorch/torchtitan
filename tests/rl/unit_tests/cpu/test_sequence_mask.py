@@ -118,26 +118,3 @@ def test_sequence_masked_wrapper_respects_boundary_and_nonfinite_logprobs() -> N
     assert metrics["loss/seq_ratio_masked_token_frac"].item() == pytest.approx(
         2.0 / 5.0
     )
-
-
-def test_microbatch_sequence_ids_separate_shared_prefix_siblings() -> None:
-    """Shared-prefix siblings restart at p_base > 0 and must get distinct sequence IDs."""
-    from torchtitan.rl.trainer.training_batch_builder import TrainingMicrobatch
-
-    positions = torch.tensor([0, 1, 2, 3, 2, 3, 0, 1], dtype=torch.int64)
-    n = positions.numel()
-    mb = TrainingMicrobatch(
-        input=torch.zeros(n, dtype=torch.int64),
-        labels=torch.zeros(n, dtype=torch.int64),
-        positions=positions,
-        padding_mask=torch.zeros(n, dtype=torch.bool),
-        loss_token_counts=torch.tensor([n], dtype=torch.int64),
-        routing_token_counts=torch.tensor([n], dtype=torch.int64),
-        generator_logprobs=torch.zeros(n, dtype=torch.float32),
-        temperature=torch.ones(n, dtype=torch.float32),
-        loss_mask=torch.ones(n, dtype=torch.bool),
-        advantages=torch.ones(n, dtype=torch.float32),
-        include_sequence_ids=True,
-    )
-    seq_ids = mb.as_input_dict()["loss_kwargs"]["sequence_ids"]
-    assert seq_ids.tolist() == [1, 1, 1, 1, 2, 2, 3, 3]

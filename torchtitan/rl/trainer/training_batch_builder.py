@@ -133,11 +133,11 @@ class TrainingMicrobatch(TokenizedTrainingMicrobatch):
             "advantages": self.advantages,
         }
         if self.include_sequence_ids:
-            # Shared-prefix siblings restart at positions <= the previous token (not 0).
-            is_seq_start = torch.ones_like(self.positions, dtype=torch.bool)
-            if self.positions.numel() > 1:
-                is_seq_start[1:] = self.positions[1:] <= self.positions[:-1]
-            loss_kwargs["sequence_ids"] = is_seq_start.cumsum(dim=0, dtype=torch.int32)
+            # TODO(#6818): switch to positions[1:] <= positions[:-1] (or share
+            # get_shared_prefix_starts) once shared-prefix packing lands.
+            loss_kwargs["sequence_ids"] = (self.positions == 0).cumsum(
+                dim=0, dtype=torch.int32
+            )
         if self.generator_topk_token_ids is not None:
             token_ids_key, logprobs_key = self._row_keys()
             loss_kwargs[token_ids_key] = self.generator_topk_token_ids
