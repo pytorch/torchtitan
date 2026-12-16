@@ -71,24 +71,12 @@ class GenerationServer(Configurable):
         host: str = "127.0.0.1"
         """Interface on which the local HTTP server listens."""
 
-        max_rollout_tokens: int
-        """Context length; set it to the generator's ``max_model_len``.
-        Prompts of this many tokens or more get a 400.
-
-        The server advertises this value as ``max_model_len`` through
-        ``GET /v1/models`` so Verifiers can reject longer prompts before
-        forwarding them to the generator.
-        """
-
-        def __post_init__(self) -> None:
-            if self.max_rollout_tokens <= 0:
-                raise ValueError("max_rollout_tokens must be positive")
-
     model_id = "torchtitan"
 
     def __init__(self, config: Config) -> None:
         self.host = config.host
-        self.max_rollout_tokens = config.max_rollout_tokens
+        # The generator model's context length, set by `start`.
+        self.max_context_length: int | None = None
         self.generate_fn: GenerateFn | None = None
         self.runner: web.AppRunner | None = None
         self.bound_port: int | None = None
@@ -118,9 +106,13 @@ class GenerationServer(Configurable):
     def set_generate_fn(self, generate_fn: GenerateFn) -> None:
         self.generate_fn = generate_fn
 
-    async def start(self) -> None:
+    async def start(self, *, max_context_length: int) -> None:
+        """Start listening. Prompts of `max_context_length` tokens or more (the generator model's
+        context length) get a 400, and `GET /v1/models` advertises it as ``max_model_len`` so
+        Verifiers can reject longer prompts before forwarding them."""
         if self.runner is not None:
             return
+        self.max_context_length = max_context_length
         # aiohttp refuses a body over 1 MiB by default: a prompt past ~150K token ids. Verifiers'
         # interception server, which forwards these calls, accepts 1 GiB.
         app = web.Application(client_max_size=1024**3)
@@ -208,7 +200,7 @@ class GenerationServer(Configurable):
             "object": "model",
             "created": 0,
             "owned_by": "torchtitan",
-            "max_model_len": self.max_rollout_tokens,
+            "max_model_len": self.max_context_length,
         }
         return web.json_response({"object": "list", "data": [model]})
 
@@ -284,10 +276,12 @@ class GenerationServer(Configurable):
 
         # vLLM needs room for one output token. Keep vLLM's wording: Verifiers' harnesses match it
         # as a context overflow.
-        if len(prompt_token_ids) >= self.max_rollout_tokens:
+        max_context_length = self.max_context_length
+        assert max_context_length is not None, "routes are added by `start`"
+        if len(prompt_token_ids) >= max_context_length:
             return web.json_response(
                 {
-                    "error": f"This model's maximum context length is {self.max_rollout_tokens} "
+                    "error": f"This model's maximum context length is {max_context_length} "
                     f"tokens, and the prompt has {len(prompt_token_ids)} tokens, "
                     "leaving no room for an output token"
                 },

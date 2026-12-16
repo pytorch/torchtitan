@@ -972,8 +972,6 @@ def rl_grpo_qwen3_6_27b_varlen_perf() -> Controller.Config:
     config.generator = dataclasses.replace(
         config.generator, model=generator_model, parallelism=generator_parallelism
     )
-    # The 9B config's rollouter caps prompts at the 9B seq_len; rebuild it with this recipe's.
-    config.rollouter = _alphabet_sort_rollouter_config()
     # Validation beside training would change the step times this recipe measures: validate at the end.
     config.async_loop.validation.validate_at_step_0 = False
     config.async_loop.validation.validate_after_training = True

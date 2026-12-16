@@ -769,12 +769,12 @@ def test_generation_server_forwards_token_request() -> None:
                 ],
             )
 
-        server = GenerationServer.Config(max_rollout_tokens=262144).build()
+        server = GenerationServer.Config().build()
         server.set_generate_fn(generate_fn)
         server.start_session(
             session_id="group=1/rollout=2", group_id=1, sampling=_RUN_SAMPLING
         )
-        await server.start()
+        await server.start(max_context_length=262144)
         try:
             async with ClientSession() as session:
                 response = await session.get(f"{server.base_url}/models")
@@ -874,12 +874,12 @@ def test_generation_server_answers_a_top_k_head_request_in_renderers_compact_for
                 ),
             )
 
-        server = GenerationServer.Config(max_rollout_tokens=1024).build()
+        server = GenerationServer.Config().build()
         server.set_generate_fn(generate_fn)
         server.start_session(
             session_id="group=1/rollout=2", group_id=1, sampling=_RUN_SAMPLING
         )
-        await server.start()
+        await server.start(max_context_length=1024)
         try:
             async with ClientSession() as session:
                 response = await session.post(
@@ -943,14 +943,14 @@ def test_generation_server_sends_kept_sets_with_top_k_sampling() -> None:
                 ),
             )
 
-        server = GenerationServer.Config(max_rollout_tokens=1024).build()
+        server = GenerationServer.Config().build()
         server.set_generate_fn(generate_fn)
         server.start_session(
             session_id="group=1/rollout=2",
             group_id=1,
             sampling=SamplingConfig(temperature=1.0, top_k=2, top_p=0.9),
         )
-        await server.start()
+        await server.start(max_context_length=1024)
         try:
             async with ClientSession() as session:
                 response = await session.post(
@@ -1007,12 +1007,12 @@ def test_generation_server_rejects_aborted_generation() -> None:
                 finish_reason="abort",
             )
 
-        server = GenerationServer.Config(max_rollout_tokens=40960).build()
+        server = GenerationServer.Config().build()
         server.set_generate_fn(generate_fn)
         server.start_session(
             session_id="group=1/rollout=2", group_id=1, sampling=_RUN_SAMPLING
         )
-        await server.start()
+        await server.start(max_context_length=40960)
         try:
             async with ClientSession() as session:
                 response = await session.post(
@@ -1062,11 +1062,11 @@ def test_generation_server_refuses_a_session_with_no_group() -> None:
         async def generate_fn(*args, **kwargs):
             raise AssertionError("generate_fn must not run for an unknown session")
 
-        server = GenerationServer.Config(max_rollout_tokens=40960).build()
+        server = GenerationServer.Config().build()
         server.set_generate_fn(generate_fn)
         server.start_session(session_id="ended", group_id=1, sampling=_RUN_SAMPLING)
         await server.end_session(session_id="ended")
-        await server.start()
+        await server.start(max_context_length=40960)
         statuses = []
         try:
             async with ClientSession() as session:
@@ -1121,10 +1121,10 @@ def test_a_call_that_ends_after_its_session_stopped_leaves_no_metadata(
                 finish_reason="stop",
             )
 
-        server = GenerationServer.Config(max_rollout_tokens=40960).build()
+        server = GenerationServer.Config().build()
         server.set_generate_fn(generate_fn)
         server.start_session(session_id="s1", group_id=7, sampling=_RUN_SAMPLING)
-        await server.start()
+        await server.start(max_context_length=40960)
         try:
             async with ClientSession() as session:
 
@@ -1188,14 +1188,14 @@ def test_concurrent_verifiers_groups_keep_their_session_groups() -> None:
                 finish_reason="stop",
             )
 
-        server = GenerationServer.Config(max_rollout_tokens=40960).build()
+        server = GenerationServer.Config().build()
         server.set_generate_fn(generate_fn)
         sessions = {"7-a": 7, "7-b": 7, "8-a": 8, "8-b": 8}
         for session_id, group_id in sessions.items():
             server.start_session(
                 session_id=session_id, group_id=group_id, sampling=_RUN_SAMPLING
             )
-        await server.start()
+        await server.start(max_context_length=40960)
         try:
             async with ClientSession() as session:
 
@@ -1282,12 +1282,12 @@ def test_generation_server_answers_422_to_a_bad_request(
         async def generate_fn(*args, **kwargs):
             raise AssertionError("generate_fn must not run for a bad request")
 
-        server = GenerationServer.Config(max_rollout_tokens=40960).build()
+        server = GenerationServer.Config().build()
         server.set_generate_fn(generate_fn)
         server.start_session(
             session_id="group=1/rollout=2", group_id=1, sampling=_RUN_SAMPLING
         )
-        await server.start()
+        await server.start(max_context_length=40960)
         try:
             async with ClientSession() as session:
                 response = await session.post(
@@ -1304,8 +1304,8 @@ def test_generation_server_answers_422_to_a_bad_request(
 
 def test_generation_server_logs_each_request_at_debug_only(caplog) -> None:
     async def run_test() -> None:
-        server = GenerationServer.Config(max_rollout_tokens=40960).build()
-        await server.start()
+        server = GenerationServer.Config().build()
+        await server.start(max_context_length=40960)
         try:
             async with ClientSession() as session:
                 response = await session.get(
@@ -1332,12 +1332,12 @@ def test_generation_server_rejects_prompt_without_room_for_output() -> None:
             prompt_lengths.append(len(prompt.token_ids))
             raise RuntimeError("generator reached")
 
-        server = GenerationServer.Config(max_rollout_tokens=8).build()
+        server = GenerationServer.Config().build()
         server.set_generate_fn(generate_fn)
         server.start_session(
             session_id="group=1/rollout=2", group_id=1, sampling=_RUN_SAMPLING
         )
-        await server.start()
+        await server.start(max_context_length=8)
         try:
             async with ClientSession() as session:
                 statuses, errors = [], []
@@ -1633,7 +1633,7 @@ def _error(error_type: str, status_code: int | None = None) -> VerifiersError:
     return VerifiersError(type=error_type, message="", status_code=status_code)
 
 
-# A model call refused with 400: its prompt reached `max_rollout_tokens`.
+# A model call refused with 400: its prompt reached the context length.
 _REFUSED_CALL = SimpleNamespace(error=_error("ProviderError", 400))
 
 
