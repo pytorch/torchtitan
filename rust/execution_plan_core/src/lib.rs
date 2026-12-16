@@ -1945,4 +1945,152 @@ mod tests {
         }
         assert!(saw_ag, "expected FSDP2 AllGather across dp_shard=2");
     }
+
+    #[test]
+    fn test_waterfill_memory_partial_cpu_offload_and_headroom_reclaim() {
+        use crate::eval::evaluate_tier1;
+        use crate::seeds::data_sharding::FsdpReplicatedSeed;
+        use crate::solvers::waterfill_memory::WaterfillMemorySolver;
+        use crate::traits::{SeedGenerator, SubproblemSolver};
+
+        // 8-layer model: 4 GB param + 4 GB grad + 16 GB opt = 24 GB/layer (192 GB total).
+        // On a single 128 GB GPU with CPU host, pure GPU is infeasible (192 GB > 128 GB),
+        // while offloading ~4 of 8 layers fits cleanly with the remaining ~4 layers on GPU!
+        let topo = ClusterTopology::single_node_nvswitch(1, 128 * 1024 * 1024 * 1024);
+        let mut g = TaskGraph {
+            units: vec![],
+            values: vec![],
+            states: vec![],
+            archetypes: vec![ArchetypeSpec {
+                id: 0,
+                name: "BigLayer".to_string(),
+                is_moe: false,
+                num_experts: 0,
+                top_k: 0,
+                remat_modes: vec!["none".to_string()],
+                precision: PrecisionSpec::bf16(),
+            }],
+            wave: WaveTemplate::new(2, 2),
+            shape_bucket_key: "oversized_1gpu".to_string(),
+            numeric_equiv: NumericEquivLevel::StrictLossless,
+        };
+        let n_layers = 8u32;
+        for l in 0..n_layers {
+            g.units.push(ExecUnit {
+                id: l,
+                archetype_id: 0,
+                fqn: format!("layers.{l}"),
+                kind: ExecUnitKind::Forward,
+                layer_id: l,
+                loop_iter: 0,
+                state_id: Some(l),
+                paired_forward: None,
+                inputs: if l == 0 { vec![] } else { vec![l - 1] },
+                outputs: vec![l],
+                allow_cpu: false,
+                can_split_bw: true,
+                precision: PrecisionSpec::bf16(),
+                non_exportable: false,
+            });
+            g.values.push(ValueSpec {
+                id: l,
+                name: format!("h{l}"),
+                kind: ValueKind::Transient,
+                producer: Some(l),
+                consumers: if l + 1 < n_layers { vec![l + 1] } else { vec![] },
+                shape: vec![1, 1024, 4096],
+                dtype_bytes: 2,
+                nbytes: 8_388_608,
+                is_dynamic_shape: false,
+                precision: PrecisionSpec::bf16(),
+            });
+            g.states.push(StateSpec {
+                id: l,
+                name: format!("layers.{l}"),
+                param_bytes: 4_000_000_000,
+                grad_bytes: 4_000_000_000,
+                opt_bytes: 16_000_000_000,
+                optimizer_kind: "AdamW".to_string(),
+                can_shard: true,
+                can_offload_cpu: true,
+                tied_unit_ids: vec![l],
+            });
+        }
+        for rev in 0..n_layers {
+            let l = n_layers - 1 - rev;
+            let b_uid = g.units.len() as u32;
+            g.units.push(ExecUnit {
+                id: b_uid,
+                archetype_id: 0,
+                fqn: format!("layers.{l}.bwd"),
+                kind: ExecUnitKind::BackwardCombined,
+                layer_id: l,
+                loop_iter: 0,
+                state_id: Some(l),
+                paired_forward: Some(l),
+                inputs: vec![l],
+                outputs: vec![],
+                allow_cpu: false,
+                can_split_bw: false,
+                precision: PrecisionSpec::bf16(),
+                non_exportable: false,
+            });
+            g.values[l as usize].consumers.push(b_uid);
+            g.states[l as usize].tied_unit_ids.push(b_uid);
+        }
+
+        let oracle = OracleTable::new();
+        let seeds = FsdpReplicatedSeed.generate(&g, &topo, &oracle);
+        let ddp = seeds
+            .iter()
+            .find(|p| p.seed_name == "ddp")
+            .expect("ddp seed must exist");
+        let base_eval = evaluate_tier1(&g, &topo, &oracle, ddp, 0.05);
+        assert!(!base_eval.metrics.feasible, "192 GB model must OOM on 128 GB GPU");
+
+        let repaired = WaterfillMemorySolver
+            .refine(&g, &topo, &oracle, ddp, &base_eval.metrics.bottleneck, 500)
+            .expect("WaterfillMemorySolver must repair oversized model via partial CPU offload");
+        let rep_eval = evaluate_tier1(&g, &topo, &oracle, &repaired, 0.05);
+        assert!(rep_eval.metrics.feasible, "repaired plan must be feasible");
+        let offloaded_count = repaired
+            .state_residencies
+            .iter()
+            .filter(|r| r.cpu_offload)
+            .count();
+        assert!(
+            offloaded_count > 0 && offloaded_count < n_layers as usize,
+            "partial CPU offload must keep feasible layers on GPU, offloaded={offloaded_count}/{n_layers}"
+        );
+
+        // Headroom reclamation: starting from full CPU offload, pull layers back onto GPU.
+        let mut full_offload = ddp.clone();
+        for res in &mut full_offload.state_residencies {
+            res.cpu_offload = true;
+            res.reshard_after_forward = false;
+            res.defer_grad_sync = false;
+        }
+        let full_eval = evaluate_tier1(&g, &topo, &oracle, &full_offload, 0.05);
+        assert!(full_eval.metrics.feasible);
+        let reclaimed = WaterfillMemorySolver
+            .refine(&g, &topo, &oracle, &full_offload, &full_eval.metrics.bottleneck, 500)
+            .expect("WaterfillMemorySolver must pull states back from CPU when GPU headroom exists");
+        let rec_eval = evaluate_tier1(&g, &topo, &oracle, &reclaimed, 0.05);
+        assert!(rec_eval.metrics.feasible);
+        assert!(
+            rec_eval.metrics.deterministic_step_us < full_eval.metrics.deterministic_step_us,
+            "reclaimed plan ({:.1} us) must beat full CPU offload ({:.1} us)",
+            rec_eval.metrics.deterministic_step_us,
+            full_eval.metrics.deterministic_step_us
+        );
+        let remaining_offloaded = reclaimed
+            .state_residencies
+            .iter()
+            .filter(|r| r.cpu_offload)
+            .count();
+        assert!(
+            remaining_offloaded < n_layers as usize,
+            "headroom reclamation must pull states onto GPU, remaining_offloaded={remaining_offloaded}"
+        );
+    }
 }

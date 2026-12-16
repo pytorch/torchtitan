@@ -95,6 +95,8 @@ class MaterializedStateHandle:
     dp_group: dist.ProcessGroup | None = None
     fsdp_module: nn.Module | None = None
     extra_fsdp_modules: tuple[nn.Module, ...] = ()
+    extra_replicated_params: tuple[nn.Parameter, ...] = ()
+    extra_replicated_group: dist.ProcessGroup | None = None
 
 
 class DeviceMeshCache:
@@ -328,7 +330,19 @@ class _CpuOffloadStateHandler:
         cpu_offload_mgr: CpuStateOffloadManager,
     ) -> MaterializedStateHandle:
         is_member = local_rank in residency.devices
-        dp_group = mesh_cache.get_group(residency.devices) if len(residency.devices) > 1 else None
+        dp_group: dist.ProcessGroup | None = None
+        if len(residency.devices) > 1:
+            if "ep" in residency.shard_axes:
+                shard_sz = max(1, int(residency.shard_group_size))
+                if shard_sz > 1 and len(residency.devices) % shard_sz == 0:
+                    ep_sz = len(residency.devices) // shard_sz
+                    for ep_r in range(ep_sz):
+                        sub = residency.devices[ep_r::ep_sz]
+                        pg = mesh_cache.get_group(sub)
+                        if local_rank in sub:
+                            dp_group = pg
+            else:
+                dp_group = mesh_cache.get_group(residency.devices)
         if is_member:
             if has_meta_tensors(module):
                 materialize_meta_module_(module, torch.device("cpu"), seed=42 + state_id)
@@ -342,6 +356,25 @@ class _CpuOffloadStateHandler:
             is_local_rank_member=is_member,
             dp_group=dp_group,
         )
+
+
+def _split_mixed_dtype_params(
+    params: list[nn.Parameter],
+) -> set[nn.Parameter]:
+    """Return minority-dtype params when a module mixes dtypes (e.g., FP32 SSM A_log + BF16 GEMMs).
+
+    PyTorch FSDP2 requires uniform original parameter dtype per FSDPParamGroup. Keeping tiny
+    minority-dtype parameters (such as FP32 Gated DeltaNet / Mamba `A_log` / `dt_bias`) in
+    `ignored_params` and reducing them via coalesced DP AllReduce preserves exact FP32 numerical
+    stability while sharding all primary-dtype weights cleanly with FSDP2.
+    """
+    bytes_by_dtype: dict[torch.dtype, int] = {}
+    for p in params:
+        bytes_by_dtype[p.dtype] = bytes_by_dtype.get(p.dtype, 0) + p.numel() * p.element_size()
+    if len(bytes_by_dtype) <= 1:
+        return set()
+    primary_dtype = max(bytes_by_dtype.items(), key=lambda kv: kv[1])[0]
+    return {p for p in params if p.dtype != primary_dtype}
 
 
 class _Fsdp2AndHsdpStateHandler:
@@ -387,6 +420,8 @@ class _Fsdp2AndHsdpStateHandler:
 
         fsdp_mod: nn.Module | None = None
         extra_fsdp: list[nn.Module] = []
+        extra_rep_params: list[nn.Parameter] = []
+        extra_rep_group: dist.ProcessGroup | None = None
         if is_ep:
             ep_size = total_devs // shard_size
             full_mesh = mesh_cache.get_mesh_1d(residency.devices, "dp_shard")
@@ -400,6 +435,7 @@ class _Fsdp2AndHsdpStateHandler:
                 if shard_size > 1
                 else None
             )
+            full_dp_group = mesh_cache.get_group(residency.devices)
             kind = "fsdp2_ep_2d" if shard_size > 1 else "ep_fsdp2_dense"
             if is_member:
                 if has_meta_tensors(module):
@@ -447,11 +483,16 @@ class _Fsdp2AndHsdpStateHandler:
                         fsdp_mod = module
                     else:
                         dense_params = [p for p in module.parameters() if p not in ep_params]
+                        minor = _split_mixed_dtype_params(dense_params)
+                        if minor:
+                            extra_rep_params.extend(minor)
+                            extra_rep_group = full_dp_group
                         if dense_params:
                             fully_shard(
                                 module,
                                 mesh=full_mesh,
                                 reshard_after_forward=reshard,
+                                ignored_params=minor if minor else None,
                             )
                             fsdp_mod = module
                         elif extra_fsdp:
@@ -461,12 +502,17 @@ class _Fsdp2AndHsdpStateHandler:
                     # shard/reduce any remaining dense weights (attention, norms, router, shared
                     # experts) across all `residency.devices` via `ignored_params=ep_params`.
                     dense_params = [p for p in module.parameters() if p not in ep_params]
+                    minor = _split_mixed_dtype_params(dense_params)
+                    if minor:
+                        extra_rep_params.extend(minor)
+                        extra_rep_group = full_dp_group
                     if dense_params:
+                        all_ignored = ep_params | minor
                         fully_shard(
                             module,
                             mesh=full_mesh,
                             reshard_after_forward=reshard,
-                            ignored_params=ep_params if ep_params else None,
+                            ignored_params=all_ignored if all_ignored else None,
                         )
                         fsdp_mod = module
                     else:
@@ -480,6 +526,8 @@ class _Fsdp2AndHsdpStateHandler:
                 is_local_rank_member=is_member,
                 fsdp_module=fsdp_mod,
                 extra_fsdp_modules=tuple(extra_fsdp),
+                extra_replicated_params=tuple(extra_rep_params),
+                extra_replicated_group=extra_rep_group,
             )
 
         if is_tp_2d:
@@ -500,15 +548,22 @@ class _Fsdp2AndHsdpStateHandler:
             mesh = mesh_cache.get_mesh_1d(residency.devices, "dp_shard")
             kind = "fsdp2_zero3" if residency.reshard_after_forward else "fsdp2_zero2"
 
+        dp_all_group = mesh_cache.get_group(residency.devices)
         if is_member:
             if has_meta_tensors(module):
                 materialize_meta_module_(module, device, seed=42 + state_id)
             else:
                 module.to(device=device)
+            all_params = list(module.parameters())
+            minor = _split_mixed_dtype_params(all_params)
+            if minor:
+                extra_rep_params.extend(minor)
+                extra_rep_group = dp_all_group
             fully_shard(
                 module,
                 mesh=mesh,
                 reshard_after_forward=bool(residency.reshard_after_forward),
+                ignored_params=minor if minor else None,
             )
             fsdp_mod = module
 
@@ -520,6 +575,8 @@ class _Fsdp2AndHsdpStateHandler:
             kind=kind,
             is_local_rank_member=is_member,
             fsdp_module=fsdp_mod,
+            extra_replicated_params=tuple(extra_rep_params),
+            extra_replicated_group=extra_rep_group,
         )
 
 

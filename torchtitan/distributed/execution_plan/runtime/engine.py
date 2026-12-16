@@ -1001,10 +1001,26 @@ class ExecutionRuntime:
         while self._pending_fsdp_finalize:
             self._finalize_one_fsdp_module(self._pending_fsdp_finalize.pop(0))
 
-        # Reduce remaining DDP gradients and wait on overlapped async DDP AllReduces.
+        # Reduce remaining DDP gradients and minority-dtype replicated params (e.g. FP32 SSM
+        # A_log/dt_bias excluded from BF16 FSDP2 param groups) and wait on async AllReduces.
         for handle in self.materialized.state_handles.values():
             if not handle.is_local_rank_member:
                 continue
+            if handle.extra_replicated_params and handle.extra_replicated_group is not None:
+                by_dtype: dict[torch.dtype, list[torch.Tensor]] = {}
+                for p in handle.extra_replicated_params:
+                    if p.grad is not None:
+                        g = p.grad.to_local() if hasattr(p.grad, "to_local") else p.grad
+                        by_dtype.setdefault(g.dtype, []).append(g)
+                for grads in by_dtype.values():
+                    flat = _flatten_dense_tensors(grads)
+                    work = dist.all_reduce(
+                        flat,
+                        op=dist.ReduceOp.AVG,
+                        group=handle.extra_replicated_group,
+                        async_op=True,
+                    )
+                    self._pending_ddp_works.append((work, flat, grads))
             if handle.kind == "ddp" and handle.dp_group is not None:
                 self._launch_coalesced_ddp_allreduce(handle.state_id, handle)
             elif handle.kind == "cpu_offload":

@@ -10,22 +10,25 @@ Purpose and Design Rationale
 ----------------------------
 Verifies end-to-end multi-rank correctness (no deadlocks, exact gradient flow,
 monotonic loss reduction, and numerical parity) across 4 Gloo ranks without requiring
-GPUs:
+GPUs, focusing on 2H-2026 frontier architectures:
 1. Hybrid PP x FSDP2 (`pipe2_fsdp2`, `pipe2_fsdp2_zero2`), 2D HSDP (`hsdp_2x2_zero2_nosync`),
-   FSDP2 ZeRO-2 `no_sync` (`fsdp2_zero2_nosync`), and V-fold Zero-Bubble (`zb_v_half_pp2`)
-   with dedicated directed pairwise P2P channels.
-2. Unmodified HuggingFace `Qwen3MoeForCausalLM` with `moe_ep4_fsdp` (pure EP=4 + FSDP2
-   on dense/attention/router weights via `ignored_params`) and `moe_ep2_fsdp` (composable
-   2D `FSDP2 x EP` with `dp_shard=2, ep=2`), confirming structural replacement of 3D
-   experts by `ShardedGrouped3dExperts`.
-3. Bitwise-level numerical parity (`< 1e-4`) between single-rank HF `Qwen3MoeExperts`
-   and 4-rank EP-sharded `ShardedGrouped3dExperts` (forward and backward gradients).
+   FSDP2 ZeRO-2 `no_sync` (`fsdp2_zero2_nosync`), `zb_h2`, and V-fold Zero-Bubble
+   (`zb_v_half_pp4`) with dedicated directed pairwise P2P channels and native 3D-Linear
+   AOTAutograd `F/Bx/Bw` splitting.
+2. Unmodified 2H-2026 HuggingFace `Qwen4ExpForCausalLM` (hybrid Gated DeltaNet + QSA
+   indexed sparse attention + 4-stream mHC hyper-connections + sparse MoE) with
+   `moe_ep4_fsdp` (pure EP=4 + FSDP2 on dense/attention/router via `ignored_params`) and
+   `moe_ep2_fsdp` (composable 2D `FSDP2 x EP` with `dp_shard=2, ep=2`), plus exact
+   `< 1e-4` EP numerical parity vs single-rank `Qwen4ExpTextExperts`, and unmodified
+   2H-2026 `OlmoHybridForCausalLM` (hybrid Gated DeltaNet + full attention) under
+   `pipe2_fsdp2_zero2`.
 
 Public API Overview
 -------------------
-- ``test_multirank_gloo_schedules_converge``: 4-rank convergence across 5 core schedules.
-- ``test_multirank_gloo_hf_qwen3_moe_ep_and_fsdp2``: 4-rank unmodified HF Qwen3-MoE
-  convergence (`ep=4` and `ep=2 x dp_shard=2`) plus exact EP numerical parity.
+- ``test_multirank_gloo_schedules_converge``: 4-rank convergence across 6 core schedules.
+- ``test_multirank_gloo_2h2026_qwen4_and_olmo_hybrid``: 4-rank unmodified 2H-2026
+  `Qwen4Exp` (`ep=4` and `ep=2 x dp_shard=2`) + `OlmoHybrid` (`pipe2_fsdp2_zero2`)
+  convergence and exact EP numerical parity.
 """
 
 import json
@@ -63,9 +66,7 @@ from torchtitan.distributed.execution_plan.topology_discovery import (
     discover_cluster_topology,
 )
 
-_EXAMPLES_DIR = (
-    Path(__file__).resolve().parents[3] / "examples" / "execution_plan"
-)
+_EXAMPLES_DIR = Path(__file__).resolve().parents[3] / "examples" / "execution_plan"
 
 
 def _find_free_port() -> int:
@@ -85,7 +86,7 @@ class _ToyBlock(nn.Module):
 
 
 class _ToyTransformer(nn.Module):
-    def __init__(self, vocab: int = 64, d: int = 32, n_layers: int = 4) -> None:
+    def __init__(self, vocab: int = 64, d: int = 32, n_layers: int = 6) -> None:
         super().__init__()
         self.emb = nn.Embedding(vocab, d)
         self.layers = nn.ModuleList([_ToyBlock(d) for _ in range(n_layers)])
@@ -218,39 +219,54 @@ def _worker_core_schedules(rank: int, world_size: int, port: int, cache_dir: str
         dist.destroy_process_group()
 
 
-def _worker_hf_qwen3_moe(rank: int, world_size: int, port: int, cache_dir: str) -> None:
+def _worker_2h2026_models(rank: int, world_size: int, port: int, cache_dir: str) -> None:
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
     if str(_EXAMPLES_DIR) not in sys.path:
         sys.path.insert(0, str(_EXAMPLES_DIR))
-    from hf_models.configuration_qwen3_moe import Qwen3MoeConfig
-    from hf_models.modeling_qwen3_moe import Qwen3MoeExperts, Qwen3MoeForCausalLM
+    from hf_models.configuration_olmo_hybrid import OlmoHybridConfig
+    from hf_models.configuration_qwen4_exp import Qwen4ExpTextConfig
+    from hf_models.modeling_olmo_hybrid import OlmoHybridForCausalLM
+    from hf_models.modeling_qwen4_exp import Qwen4ExpForCausalLM, Qwen4ExpTextExperts
 
     dist.init_process_group("gloo", rank=rank, world_size=world_size)
     try:
         device = torch.device("cpu")
-        cfg = Qwen3MoeConfig(
-            num_hidden_layers=2,
-            hidden_size=32,
-            intermediate_size=64,
+        q4_cfg = Qwen4ExpTextConfig(
+            num_hidden_layers=4,
+            hidden_size=64,
             moe_intermediate_size=32,
+            shared_expert_intermediate_size=32,
             num_attention_heads=4,
             num_key_value_heads=2,
+            head_dim=32,
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+            linear_key_head_dim=16,
+            linear_value_head_dim=16,
             num_experts=8,
             num_experts_per_tok=2,
             vocab_size=64,
+            rope_parameters={
+                "rope_theta": 10000.0,
+                "rope_type": "default",
+                "partial_rotary_factor": 0.5,
+            },
+            indexer_head_dim=16,
+            indexer_kv_heads=1,
+            indexer_n_heads=4,
+            indexer_budget=16,
+            indexer_compress_ratio=4,
         )
 
-        # 1. Numerical parity: 4-rank ShardedGrouped3dExperts vs single-rank HF Qwen3MoeExperts.
+        # 1. Exact EP numerical parity: 4-rank ShardedGrouped3dExperts vs single-rank Qwen4ExpTextExperts.
         torch.manual_seed(123)
-        ref_experts = Qwen3MoeExperts(cfg)
+        ref_experts = Qwen4ExpTextExperts(q4_cfg)
         with torch.no_grad():
             ref_experts.gate_up_proj.normal_(0.0, 0.1)
             ref_experts.down_proj.normal_(0.0, 0.1)
-        x_ref = torch.randn(16, 32, requires_grad=True)
-        # Rank-specific token slices match identical global work when gathered across EP ranks.
         torch.manual_seed(456 + rank)
-        x_local = torch.randn(4, 32, requires_grad=True)
+        x_local = torch.randn(4, 64, requires_grad=True)
         topk_idx = torch.randint(0, 8, (4, 2))
         topk_w = F.softmax(torch.randn(4, 2), dim=-1)
 
@@ -268,33 +284,34 @@ def _worker_hf_qwen3_moe(rank: int, world_size: int, port: int, cache_dir: str) 
         y_ep = sharded(x_local, topk_idx, topk_w)
         y_ep.sum().backward()
         assert torch.allclose(y_ep, y_ref, atol=1e-4, rtol=1e-4), (
-            f"EP forward mismatch on rank {rank}: max_diff={(y_ep - y_ref).abs().max().item()}"
+            f"Qwen4 EP forward mismatch on rank {rank}: max_diff={(y_ep - y_ref).abs().max().item()}"
         )
         assert torch.allclose(x_local.grad, x_ref_local.grad, atol=1e-4, rtol=1e-4), (
-            f"EP input grad mismatch on rank {rank}"
+            f"Qwen4 EP input grad mismatch on rank {rank}"
         )
 
-        # 2. End-to-end unmodified HF Qwen3MoeForCausalLM training under moe_ep4_fsdp & moe_ep2_fsdp.
-        #    Use bfloat16 matching real LLM training and HF Transformers v5 grouped_mm meta kernels.
+        # 2. Unmodified Dec-2026 Qwen4Exp (Gated DeltaNet + QSA + 4-stream mHC + MoE) on 4 ranks.
         topo = discover_cluster_topology(world_size=world_size)
         oracle = OracleTable()
+        atomic = ExecutionPlannerConfig().atomic_module_types
         prev_dtype = torch.get_default_dtype()
+        prev_export = bool(getattr(torch.compiler, "_is_exporting_flag", False))
         torch.set_default_dtype(torch.bfloat16)
         try:
             for seed_name, expected_local_experts in [("moe_ep4_fsdp", 2), ("moe_ep2_fsdp", 4)]:
                 torch.manual_seed(99)
                 with torch.device("meta"):
-                    model = Qwen3MoeForCausalLM(cfg)
-                x_all = torch.randint(0, 64, (2, 8))
-                y_all = torch.randint(0, 64, (2, 8))
+                    model = Qwen4ExpForCausalLM(q4_cfg)
+                x_all = torch.randint(0, 64, (2, 16))
+                y_all = torch.randint(0, 64, (2, 16))
 
                 captured = capture_model_graph(
                     model,
                     (x_all[:1],),
-                    atomic_type_names=ExecutionPlannerConfig().atomic_module_types,
+                    atomic_type_names=atomic,
                     optimizer_spec=OptimizerSpec(kind="AdamW", bytes_per_param=8),
                 )
-                assert any(a.is_moe for a in captured.archetypes), "Qwen3MoeDecoderLayer must detect is_moe"
+                assert any(a.is_moe for a in captured.archetypes), "Qwen4Exp must detect is_moe"
                 graph = build_task_graph(captured, num_microbatches=2, split_bw=True)
                 compiled = _compile_specific_seed(
                     graph_json=graph.to_json(),
@@ -321,8 +338,8 @@ def _worker_hf_qwen3_moe(rank: int, world_size: int, port: int, cache_dir: str) 
                     for m in st.module.modules()
                     if isinstance(m, ShardedGrouped3dExperts)
                 ]
-                assert len(sharded_blocks) >= 2, (
-                    f"{seed_name} must replace HF Qwen3MoeExperts with ShardedGrouped3dExperts"
+                assert len(sharded_blocks) == 4, (
+                    f"{seed_name} must replace all 4 Qwen4ExpTextExperts with ShardedGrouped3dExperts"
                 )
                 for sb in sharded_blocks:
                     assert sb.gate_up_proj.shape[0] == expected_local_experts
@@ -341,6 +358,10 @@ def _worker_hf_qwen3_moe(rank: int, world_size: int, port: int, cache_dir: str) 
                     opt.step()
                     opt.zero_grad(set_to_none=True)
 
+                # On CPU without a CUDA Triton driver, route FLA linear-attention hub kernels
+                # through Transformers' pure-PyTorch reference implementation.
+                if hasattr(torch.compiler, "_is_exporting_flag"):
+                    torch.compiler._is_exporting_flag = True
                 losses: list[float] = []
                 for _ in range(4):
                     res = rt.train_step(
@@ -350,19 +371,98 @@ def _worker_hf_qwen3_moe(rank: int, world_size: int, port: int, cache_dir: str) 
                         enable_cuda_graphs=False,
                     )
                     losses.append(float(res.loss.item()))
+                if hasattr(torch.compiler, "_is_exporting_flag"):
+                    torch.compiler._is_exporting_flag = prev_export
 
                 assert losses[-1] < losses[0] - 0.1, (
-                    f"HF Qwen3MoE {seed_name} rank {rank} failed to converge: {losses}"
+                    f"HF Qwen4Exp {seed_name} rank {rank} failed to converge: {losses}"
                 )
                 rt.close()
+
+            # 3. Unmodified 2H-2026 OlmoHybrid (Gated DeltaNet + Full Attention) under pipe2_fsdp2_zero2.
+            olmo_cfg = OlmoHybridConfig(
+                num_hidden_layers=4,
+                hidden_size=64,
+                intermediate_size=128,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                linear_num_key_heads=4,
+                linear_num_value_heads=4,
+                linear_key_head_dim=16,
+                linear_value_head_dim=16,
+                vocab_size=64,
+                pad_token_id=0,
+                eos_token_id=1,
+            )
+            torch.manual_seed(77)
+            with torch.device("meta"):
+                olmo = OlmoHybridForCausalLM(olmo_cfg)
+            x_olmo = torch.randint(0, 64, (4, 16))
+            y_olmo = torch.randint(0, 64, (4, 16))
+            cap_o = capture_model_graph(
+                olmo,
+                (x_olmo[:1],),
+                atomic_type_names=atomic,
+                optimizer_spec=OptimizerSpec(kind="AdamW", bytes_per_param=8),
+            )
+            g_o = build_task_graph(cap_o, num_microbatches=4, split_bw=True)
+            comp_o = _compile_specific_seed(
+                graph_json=g_o.to_json(),
+                topo_json=topo.to_json(),
+                oracle_json=oracle.to_json(),
+                seed_name="pipe2_fsdp2_zero2",
+            )
+            rt_o = ExecutionRuntime.from_compiled_plan(
+                captured=cap_o,
+                graph=g_o,
+                topology=topo,
+                compiled_plan_dict=comp_o,
+                device=device,
+                compile_policy=CompilePolicyConfig(artifact_cache_dir=cache_dir),
+                memory_pool_cfg=MemoryPoolConfig(),
+                parallel_registry=build_full_parallel_registry(),
+            )
+            opt_o = torch.optim.AdamW(rt_o.materialized.local_trainable_parameters(), lr=5e-3)
+            mbs_o = [(x_olmo[i : i + 1],) for i in range(4)]
+
+            def _loss_o(outs: tuple[torch.Tensor, ...], mb_idx: int) -> torch.Tensor:
+                return F.cross_entropy(
+                    outs[0].float().reshape(-1, outs[0].shape[-1]),
+                    y_olmo[mb_idx : mb_idx + 1].reshape(-1),
+                )
+
+            def _step_o() -> None:
+                opt_o.step()
+                opt_o.zero_grad(set_to_none=True)
+
+            if hasattr(torch.compiler, "_is_exporting_flag"):
+                torch.compiler._is_exporting_flag = True
+            losses_o: list[float] = []
+            for _ in range(4):
+                res = rt_o.train_step(
+                    microbatches=mbs_o,
+                    loss_fn=_loss_o,
+                    optimizer_step_fn=_step_o,
+                    enable_cuda_graphs=False,
+                )
+                losses_o.append(float(res.loss.item()))
+            if hasattr(torch.compiler, "_is_exporting_flag"):
+                torch.compiler._is_exporting_flag = prev_export
+
+            assert losses_o[-1] < losses_o[0] - 0.1, (
+                f"HF OlmoHybrid pipe2_fsdp2_zero2 rank {rank} failed to converge: {losses_o}"
+            )
+            rt_o.close()
         finally:
+            if hasattr(torch.compiler, "_is_exporting_flag"):
+                torch.compiler._is_exporting_flag = prev_export
             torch.set_default_dtype(prev_dtype)
     finally:
         dist.destroy_process_group()
 
 
 def test_multirank_gloo_schedules_converge() -> None:
-    """Verify 4-rank Gloo convergence across PPxFSDP2, HSDP, FSDP2 no_sync, and ZB-V."""
+    """Verify 4-rank Gloo convergence across PPxFSDP2, HSDP, FSDP2 no_sync, ZB-H2, and ZB-V."""
     port = _find_free_port()
     with tempfile.TemporaryDirectory(prefix="ep_gloo_core_") as cache_dir:
         mp.spawn(
@@ -373,12 +473,12 @@ def test_multirank_gloo_schedules_converge() -> None:
         )
 
 
-def test_multirank_gloo_hf_qwen3_moe_ep_and_fsdp2() -> None:
-    """Verify 4-rank EP numerical parity and unmodified HF Qwen3-MoE EP + FSDP2 convergence."""
+def test_multirank_gloo_2h2026_qwen4_and_olmo_hybrid() -> None:
+    """Verify 4-rank EP parity and unmodified 2H-2026 Qwen4Exp + OlmoHybrid convergence."""
     port = _find_free_port()
-    with tempfile.TemporaryDirectory(prefix="ep_gloo_moe_") as cache_dir:
+    with tempfile.TemporaryDirectory(prefix="ep_gloo_2h2026_") as cache_dir:
         mp.spawn(
-            _worker_hf_qwen3_moe,
+            _worker_2h2026_models,
             args=(4, port, cache_dir),
             nprocs=4,
             join=True,

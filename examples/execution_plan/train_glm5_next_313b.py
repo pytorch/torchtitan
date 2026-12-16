@@ -1,0 +1,66 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Zero-boilerplate training of unmodified HuggingFace GLM-5.3-Flash-313B (2H 2026).
+
+Architecture: 45 hybrid layers (linear attention + indexed sparse attention with
+IndexShare and mHC), 3 dense + 42 sparse MoE layers (288 routed experts, top-8 + 1 shared).
+
+Run on 16xH200 (automatic EP + partial CPU offload via WaterfillMemorySolver):
+    torchrun --nnodes=2 --nproc_per_node=8 examples/execution_plan/train_glm5_next_313b.py
+"""
+
+import os
+
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+
+from hf_models.configuration_glm5_next import Glm5NextTextConfig
+from hf_models.modeling_glm5_next import Glm5NextTextModel
+from torchtitan.distributed.execution_plan import auto_plan_and_compile, install_global_unified_pool
+
+
+def main() -> None:
+    install_global_unified_pool()
+    dist.init_process_group(backend="nccl")
+    rank = dist.get_rank()
+    local_rank = int(os.environ.get("LOCAL_RANK", str(rank % torch.cuda.device_count())))
+    device = torch.device("cuda", local_rank)
+    torch.cuda.set_device(local_rank)
+
+    torch.set_default_dtype(torch.bfloat16)
+    with torch.device("meta"):
+        model = Glm5NextTextModel(Glm5NextTextConfig())
+
+    input_ids = torch.randint(0, 154880, (2, 512), device=device)
+
+    bridge = auto_plan_and_compile(
+        model, input_ids[:1], num_microbatches=2, device=device
+    )
+    optimizer = bridge.build_optimizer(torch.optim.AdamW, lr=1e-4)
+
+    for step in range(5):
+        res = bridge.train_step(
+            (input_ids, input_ids),
+            num_microbatches=2,
+            loss_fn=lambda hidden, _tgt: hidden.float().pow(2).mean(),
+            optimizer=optimizer,
+            enable_cuda_graphs=False,
+        )
+        if rank == 0 and res.loss is not None:
+            print(
+                f"[GLM-5.3-Flash-313B] step={step} winner={bridge.planned.search_summary.get('seed_name')} "
+                f"loss={res.loss.item():.4f} step_ms={res.step_time_us / 1e3:.1f}",
+                flush=True,
+            )
+
+    bridge.close()
+    dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()

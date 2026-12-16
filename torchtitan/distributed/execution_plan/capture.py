@@ -81,6 +81,7 @@ import torch
 import torch.fx as fx
 import torch.nn as nn
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.fx.passes.shape_prop import ShapeProp
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_flatten, tree_map
@@ -283,6 +284,22 @@ class _AtomicDispatchTracer(TorchDispatchMode):
             return self.tensor_to_node[id(obj)]
         return obj
 
+    def _replace_bool_indices(self, indices: Any) -> tuple[Any, bool]:
+        """Replace bool-mask tensors in `aten.index*` with concrete 1-element int64 indices."""
+        if not isinstance(indices, (list, tuple)):
+            return indices, False
+        changed = False
+        new_indices: list[Any] = []
+        for idx in indices:
+            if isinstance(idx, torch.Tensor) and idx.dtype == torch.bool:
+                changed = True
+                n = min(1, int(idx.numel()))
+                for _ in range(idx.ndim):
+                    new_indices.append(torch.zeros((n,), dtype=torch.int64, device=idx.device))
+            else:
+                new_indices.append(idx)
+        return (tuple(new_indices) if isinstance(indices, tuple) else new_indices), changed
+
     def __torch_dispatch__(
         self,
         func: Any,
@@ -291,9 +308,31 @@ class _AtomicDispatchTracer(TorchDispatchMode):
         kwargs: dict[str, Any] | None = None,
     ) -> Any:
         kw = kwargs or {}
-        out = func(*args, **kw)
         if self.depth > 0:
-            return out
+            # Inside atomic modules (whose internals are not recorded into FX), materialize
+            # concrete 1-element synthetic indices for data-dependent `nonzero` / bool-mask
+            # indexing so sparse-attention indexers and dynamic MoE masks trace cleanly on
+            # FakeTensors without unbacked SymInt guards.
+            if func is torch.ops.aten.nonzero.default and args:
+                x = args[0]
+                if isinstance(x, torch.Tensor):
+                    n = min(1, int(x.numel()))
+                    return torch.zeros((n, x.ndim), dtype=torch.int64, device=x.device)
+            if func is torch.ops.aten._local_scalar_dense.default and args:
+                return 0
+            if func is torch.ops.aten.index.Tensor and len(args) >= 2:
+                rep, changed = self._replace_bool_indices(args[1])
+                if changed:
+                    return func(args[0], rep, *args[2:], **kw)
+            if func in (torch.ops.aten.index_put.default, torch.ops.aten.index_put_.default) and len(args) >= 3:
+                rep, changed = self._replace_bool_indices(args[1])
+                if changed:
+                    val = args[2]
+                    if isinstance(val, torch.Tensor) and val.ndim >= 1 and val.shape[0] != 1:
+                        val = val[:1]
+                    return func(args[0], rep, val, *args[3:], **kw)
+            return func(*args, **kw)
+        out = func(*args, **kw)
         fx_args = tree_map(self.map_arg, args)
         fx_kwargs = tree_map(self.map_arg, kw)
         if "device" in fx_kwargs and fx_kwargs["device"] is not None:
@@ -328,6 +367,26 @@ def _module_precision(mod: nn.Module) -> PrecisionSpec:
     return PrecisionSpec.bf16()
 
 
+def _extract_moe_top_k(mod: nn.Module, cand: nn.Module, default: int = 2) -> int:
+    """Resolve `top_k` across TorchTitan and HuggingFace Transformers v5 MoE conventions."""
+    holders = [
+        cand,
+        getattr(cand, "gate", None),
+        getattr(cand, "router", None),
+        getattr(cand, "config", None),
+        mod,
+        getattr(mod, "config", None),
+    ]
+    for obj in holders:
+        if obj is None:
+            continue
+        for attr in ("top_k", "num_experts_per_tok", "num_experts_per_token", "topk"):
+            val = getattr(obj, attr, None)
+            if isinstance(val, int) and val > 0:
+                return val
+    return default
+
+
 def _detect_moe_metadata(mod: nn.Module) -> tuple[bool, int, int]:
     """Detect MoE modules across TorchTitan native 3D weights and HuggingFace Transformers v5."""
     candidates = [mod]
@@ -339,20 +398,20 @@ def _detect_moe_metadata(mod: nn.Module) -> tuple[bool, int, int]:
     for cand in candidates:
         experts = getattr(cand, "experts", None)
         if isinstance(experts, nn.ModuleList) and len(experts) > 1:
-            top_k = int(getattr(cand, "top_k", getattr(cand, "num_experts_per_tok", 2)))
+            top_k = _extract_moe_top_k(mod, cand)
             return True, len(experts), min(top_k, len(experts))
         if isinstance(experts, nn.Module):
             n_exp = getattr(experts, "num_experts", None)
             if isinstance(n_exp, int) and n_exp > 1:
-                top_k = int(getattr(cand, "top_k", getattr(cand, "num_experts_per_tok", 2)))
+                top_k = _extract_moe_top_k(mod, cand)
                 return True, n_exp, min(top_k, n_exp)
             for p in experts.parameters(recurse=False):
                 if p.ndim == 3 and p.shape[0] > 1:
-                    top_k = int(getattr(cand, "top_k", getattr(cand, "num_experts_per_tok", 2)))
+                    top_k = _extract_moe_top_k(mod, cand)
                     return True, int(p.shape[0]), min(top_k, int(p.shape[0]))
         w1 = getattr(cand, "w1_3d", None)
         if isinstance(w1, torch.Tensor) and w1.ndim == 3 and w1.shape[0] > 1:
-            top_k = int(getattr(cand, "top_k", 2))
+            top_k = _extract_moe_top_k(mod, cand)
             return True, int(w1.shape[0]), min(top_k, int(w1.shape[0]))
     return False, 0, 0
 
@@ -514,10 +573,17 @@ def _capture_via_atomic_dispatch(
 
     # Track multi-output call_module -> list[getitem_node] so we avoid redundant getitem glue.
     multi_out_map: dict[fx.Node, tuple[fx.Node, int]] = {}
+    call_arg_stack: list[tuple[Any, Any]] = []
     hooks: list[Any] = []
     for fqn, child in atomic_modules.items():
         def _make_pre() -> Callable[..., None]:
-            def _pre(_mod: nn.Module, _args: Any, _kw: Any) -> None:
+            def _pre(_mod: nn.Module, args: Any, kw: Any) -> None:
+                if tracer.depth == 0:
+                    # Snapshot mapped args/kwargs before module execution so in-place mutations
+                    # to mutable container kwargs (e.g., shared KV dicts) never corrupt FX args.
+                    call_arg_stack.append(
+                        (tree_map(tracer.map_arg, args), tree_map(tracer.map_arg, kw))
+                    )
                 tracer.depth += 1
 
             return _pre
@@ -526,8 +592,11 @@ def _capture_via_atomic_dispatch(
             def _post(_mod: nn.Module, args: Any, kw: Any, out: Any) -> None:
                 tracer.depth -= 1
                 if tracer.depth == 0:
-                    fx_args = tree_map(tracer.map_arg, args)
-                    fx_kw = tree_map(tracer.map_arg, kw)
+                    fx_args, fx_kw = (
+                        call_arg_stack.pop()
+                        if call_arg_stack
+                        else (tree_map(tracer.map_arg, args), tree_map(tracer.map_arg, kw))
+                    )
                     node = tracer.graph.call_module(mod_fqn, args=fx_args, kwargs=fx_kw)
                     tensors = [o for o in tree_flatten(out)[0] if isinstance(o, torch.Tensor)]
                     if len(tensors) == 1:
@@ -546,13 +615,19 @@ def _capture_via_atomic_dispatch(
         hooks.append(child.register_forward_pre_hook(_make_pre(), with_kwargs=True))
         hooks.append(child.register_forward_hook(_make_post(fqn), with_kwargs=True))
 
-    # Convert meta parameters/buffers temporarily into FakeTensors so 70B-280B models trace in 0B.
+    # Convert meta parameters/buffers temporarily into FakeTensors so 70B-700B models trace in 0B.
+    # Activate PyTorch's export-mode flag strictly during FakeTensor capture so hub/Triton kernels
+    # (e.g. FLA Gated DeltaNet / KDA, causal_conv1d, mamba_ssm) trace via their pure ATen reference
+    # paths while retaining full native Triton/CUDA kernels during GPU probing and training.
     saved_meta_params: list[tuple[nn.Module, str, nn.Parameter]] = []
     saved_meta_buffers: list[tuple[nn.Module, str, torch.Tensor]] = []
     orig_training = model.training
+    prev_export_flag = bool(getattr(torch.compiler, "_is_exporting_flag", False))
 
     try:
-        with FakeTensorMode(allow_non_fake_inputs=True) as fm:
+        if hasattr(torch.compiler, "_is_exporting_flag"):
+            torch.compiler._is_exporting_flag = True
+        with FakeTensorMode(shape_env=ShapeEnv(), allow_non_fake_inputs=True) as fm:
             fake_dev = next(
                 (a.device for a in sample_args if isinstance(a, torch.Tensor)),
                 torch.device("cpu"),
@@ -606,6 +681,8 @@ def _capture_via_atomic_dispatch(
                 )
             fx_graph.output(out_nodes[0] if len(out_nodes) == 1 else tuple(out_nodes))
     finally:
+        if hasattr(torch.compiler, "_is_exporting_flag"):
+            torch.compiler._is_exporting_flag = prev_export_flag
         for h in hooks:
             h.remove()
         for sub, p_name, orig_p in saved_meta_params:

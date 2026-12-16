@@ -301,25 +301,47 @@ pub fn optimize_plan_batch_lazy(
         all_missing.extend(out.missing_probes.iter().cloned());
     }
 
-    // Repair infeasible seeds once via WaterfillMemorySolver so tight-memory regimes find feasible starts.
+    // Repair infeasible seeds once via WaterfillMemorySolver so tight-memory regimes find feasible
+    // starts. Prioritize the lowest-peak-memory seeds first (e.g. EP/FSDP/PP seeds) rather than
+    // arbitrary generator order so 280B-750B models always repair their tightest candidates.
     if !pool.iter().any(|(_, o)| o.metrics.feasible) {
-        let mut repaired = Vec::new();
-        for (p, o) in pool.iter().take(opts.beam_width) {
-            for solver in &registry.solvers {
-                if solver.name() == "waterfill_memory" || solver.name() == "lynx_bubble_remat" {
-                    if let Some(rp) = solver.refine(
-                        graph,
-                        topology,
-                        oracle,
-                        p,
-                        &o.metrics.bottleneck,
-                        opts.subproblem_budget_ms,
-                    ) {
-                        repaired.push(rp);
+        let mut repair_order: Vec<usize> = (0..pool.len()).collect();
+        repair_order.sort_by_key(|&idx| {
+            pool[idx]
+                .1
+                .metrics
+                .per_device_peak_bytes
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(u64::MAX)
+        });
+        let repair_targets: Vec<usize> = repair_order
+            .into_iter()
+            .take(opts.beam_width.max(8))
+            .collect();
+        let repaired: Vec<PlanState> = repair_targets
+            .par_iter()
+            .flat_map(|&idx| {
+                let (p, o) = &pool[idx];
+                let mut local = Vec::new();
+                for solver in &registry.solvers {
+                    if solver.name() == "waterfill_memory" || solver.name() == "lynx_bubble_remat" {
+                        if let Some(rp) = solver.refine(
+                            graph,
+                            topology,
+                            oracle,
+                            p,
+                            &o.metrics.bottleneck,
+                            opts.subproblem_budget_ms.max(500),
+                        ) {
+                            local.push(rp);
+                        }
                     }
                 }
-            }
-        }
+                local
+            })
+            .collect();
         let uniq_rep = dedup_plans(repaired, &mut seen);
         let rep_eval = eval_batch(&uniq_rep);
         total_evals += rep_eval.len();
