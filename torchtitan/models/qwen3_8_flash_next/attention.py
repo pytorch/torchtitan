@@ -308,6 +308,13 @@ class QSAIndexer(Module):
             if not 0 < self.rotary_dim <= self.head_dim or self.rotary_dim % 2:
                 raise ValueError("rotary_dim must be positive, even and <= head_dim")
 
+            if self.rope.all_dim_scale() != 1.0:
+                raise ValueError(
+                    "QSAIndexer does not apply all_dim_scale; set "
+                    "mscale_all_dim=0.0 on rope, got "
+                    f"all_dim_scale={self.rope.all_dim_scale()}."
+                )
+
     def __init__(self, config: Config):
         super().__init__()
         self.num_heads = config.num_heads

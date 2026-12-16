@@ -46,25 +46,16 @@ class DeepSeekMLAAttention(Attention):
         v_head_dim: int = 128
         rope: RoPE.Config
         inner_attention: MLAAttention.Config  # pyrefly: ignore[bad-override]
-        mscale: float = 1.0
 
         @property
         def softmax_scale(self) -> float:
             qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
             scale = qk_head_dim**-0.5
-            mscale = self.rope.attention_factor(mscale=self.mscale)
+            mscale = self.rope.all_dim_scale()
             return scale * mscale * mscale
 
         def __post_init__(self) -> None:
             Attention.Config.__post_init__(self)
-
-            if self.rope.apply_attention_factor and self.rope.attention_factor() != 1.0:
-                raise ValueError(
-                    "DeepSeekMLAAttention applies the attention factor in softmax_scale, "
-                    "so its RoPE cache must be a pure rotation; set "
-                    "apply_attention_factor=False on rope, "
-                    f"got attention_factor={self.rope.attention_factor()}."
-                )
 
             if not isinstance(self.inner_attention, MLAAttention.Config):
                 raise ValueError(

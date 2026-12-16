@@ -99,6 +99,15 @@ class Compressor(Module):
         # ape is added to the float32 compression scores.
         preserve_dtype_params: tuple[str, ...] = ("ape",)
 
+        def __post_init__(self) -> None:
+            if self.rope.cos_sin_scale() != 1.0 or self.rope.all_dim_scale() != 1.0:
+                raise ValueError(
+                    "Compressor requires an unscaled RoPE (mscale=0.0, "
+                    "mscale_all_dim=0.0), got "
+                    f"cos_sin_scale={self.rope.cos_sin_scale()}, "
+                    f"all_dim_scale={self.rope.all_dim_scale()}."
+                )
+
     def __init__(self, config: Config):
         super().__init__()
         cfg = config
@@ -204,6 +213,15 @@ class Indexer(Module):
         num_index_heads: int = 64
         index_head_dim: int = 128
         rope_head_dim: int = 64
+
+        def __post_init__(self) -> None:
+            if self.rope.cos_sin_scale() != 1.0 or self.rope.all_dim_scale() != 1.0:
+                raise ValueError(
+                    "Indexer requires an unscaled RoPE (mscale=0.0, "
+                    "mscale_all_dim=0.0), got "
+                    f"cos_sin_scale={self.rope.cos_sin_scale()}, "
+                    f"all_dim_scale={self.rope.all_dim_scale()}."
+                )
 
     def __init__(self, config: Config):
         super().__init__()

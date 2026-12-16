@@ -121,6 +121,16 @@ class Qwen35Attention(Attention):
         q_norm: OffsetRMSNorm.Config
         k_norm: OffsetRMSNorm.Config
 
+        def __post_init__(self) -> None:
+            Attention.Config.__post_init__(self)
+
+            if self.rope.all_dim_scale() != 1.0:
+                raise ValueError(
+                    f"{type(self).__qualname__} does not apply all_dim_scale; set "
+                    "mscale_all_dim=0.0 on rope, got "
+                    f"all_dim_scale={self.rope.all_dim_scale()}."
+                )
+
         def flops(self, positions: torch.Tensor) -> int:
             from torchtitan.models.common.flops import quadratic_attention_flops
 

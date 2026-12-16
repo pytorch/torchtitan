@@ -779,8 +779,12 @@ def _debugmodel(
         dim=rope_head_dim,
         max_context_length=seq_len,
         theta=compress_rope_theta,
-        scaling=YaRNScalingConfig(factor=4.0, original_seq_len=original_seq_len),
-        apply_attention_factor=False,
+        scaling=YaRNScalingConfig(
+            factor=4.0,
+            original_seq_len=original_seq_len,
+            mscale=0.0,
+            mscale_all_dim=0.0,
+        ),
     )
 
     layers = _build_v4_layers(
@@ -922,8 +926,12 @@ def _deepseek_v4_flash(
         dim=rope_head_dim,
         max_context_length=seq_len,
         theta=compress_rope_theta,
-        scaling=YaRNScalingConfig(factor=16.0, original_seq_len=original_seq_len),
-        apply_attention_factor=False,
+        scaling=YaRNScalingConfig(
+            factor=16.0,
+            original_seq_len=original_seq_len,
+            mscale=0.0,
+            mscale_all_dim=0.0,
+        ),
     )
 
     layers = _build_v4_layers(
@@ -1066,8 +1074,12 @@ def _deepseek_v4_pro(
         dim=rope_head_dim,
         max_context_length=seq_len,
         theta=compress_rope_theta,
-        scaling=YaRNScalingConfig(factor=16.0, original_seq_len=original_seq_len),
-        apply_attention_factor=False,
+        scaling=YaRNScalingConfig(
+            factor=16.0,
+            original_seq_len=original_seq_len,
+            mscale=0.0,
+            mscale_all_dim=0.0,
+        ),
     )
 
     layers = _build_v4_layers(

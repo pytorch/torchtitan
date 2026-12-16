@@ -69,21 +69,9 @@ class GptOssAttention(Attention):
         @property
         def softmax_scale(self) -> float:
             scale = 1.0 / math.sqrt(self.head_dim)
-            # RoPE is a pure rotation; apply YaRN's Q/K magnitude here.
-            mscale = self.rope.attention_factor()
+            mscale = self.rope.all_dim_scale()
             scale *= mscale * mscale
             return scale
-
-        def __post_init__(self) -> None:
-            Attention.Config.__post_init__(self)
-
-            if self.rope.apply_attention_factor and self.rope.attention_factor() != 1.0:
-                raise ValueError(
-                    "GptOssAttention applies the attention factor in softmax_scale, "
-                    "so its RoPE cache must be a pure rotation; set "
-                    "apply_attention_factor=False on rope, "
-                    f"got attention_factor={self.rope.attention_factor()}."
-                )
 
         def flops(self, positions: torch.Tensor) -> int:
             from torchtitan.models.common.flops import quadratic_attention_flops
