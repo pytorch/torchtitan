@@ -48,7 +48,9 @@ use crate::ir::plan::{BlockParallelSpec, PlanState, ValueLifecycle};
 use crate::ir::probe::OracleTable;
 use crate::ir::topology::ClusterTopology;
 use crate::ir::TaskGraph;
-use crate::seeds::{build_pipeline_plan, partition_stage_groups};
+use crate::seeds::{
+    balanced_contiguous_stage_map, build_pipeline_plan, oracle_layer_costs, partition_stage_groups,
+};
 use crate::traits::SeedGenerator;
 
 /// AdaPipe graduated stage-wise recomputation (heavy recompute on early stages, Keep on late stages).
@@ -64,7 +66,7 @@ impl SeedGenerator for AdaPipeSeed {
         &self,
         graph: &TaskGraph,
         topology: &ClusterTopology,
-        _oracle: &OracleTable,
+        oracle: &OracleTable,
     ) -> Vec<PlanState> {
         let gpus = topology.gpu_devices();
         let max_layer = graph.units.iter().map(|u| u.layer_id).max().unwrap_or(0) as usize + 1;
@@ -74,19 +76,23 @@ impl SeedGenerator for AdaPipeSeed {
         }
         let dp = (gpus.len() / pp) as u32;
         let groups = partition_stage_groups(&gpus, pp);
-        let per = max_layer.div_ceil(pp);
+        let costs = oracle_layer_costs(graph, oracle);
+        let stage_map = balanced_contiguous_stage_map(&costs, pp);
         build_pipeline_plan(
             &format!("adapipe_pp{pp}"),
             graph,
             &groups,
-            &|l, _| (l as usize / per).min(pp - 1),
+            &|l, _| stage_map[(l as usize).min(stage_map.len() - 1)],
             BlockParallelSpec::new(dp, 1, 1, 1, 1, 1),
             true,
             false,
             &|_, val| {
                 let stage = val
                     .producer
-                    .map(|p| (graph.units[p as usize].layer_id as usize / per).min(pp - 1))
+                    .map(|p| {
+                        let lid = graph.units[p as usize].layer_id as usize;
+                        stage_map[lid.min(stage_map.len() - 1)]
+                    })
                     .unwrap_or(0);
                 if stage * 3 < pp {
                     ValueLifecycle::Recompute
@@ -168,7 +174,7 @@ impl SeedGenerator for PipeOffloadSeed {
         &self,
         graph: &TaskGraph,
         topology: &ClusterTopology,
-        _oracle: &OracleTable,
+        oracle: &OracleTable,
     ) -> Vec<PlanState> {
         let gpus = topology.gpu_devices();
         let max_layer = graph.units.iter().map(|u| u.layer_id).max().unwrap_or(0) as usize + 1;
@@ -178,20 +184,24 @@ impl SeedGenerator for PipeOffloadSeed {
         }
         let dp = (gpus.len() / pp) as u32;
         let groups = partition_stage_groups(&gpus, pp);
-        let per = max_layer.div_ceil(pp);
+        let costs = oracle_layer_costs(graph, oracle);
+        let stage_map = balanced_contiguous_stage_map(&costs, pp);
         let mut out = Vec::new();
         if let Some(p) = build_pipeline_plan(
             &format!("pipe_offload_pp{pp}"),
             graph,
             &groups,
-            &|l, _| (l as usize / per).min(pp - 1),
+            &|l, _| stage_map[(l as usize).min(stage_map.len() - 1)],
             BlockParallelSpec::new(dp, 1, 1, 1, 1, 1),
             true,
             false,
             &|_, val| {
                 let stage = val
                     .producer
-                    .map(|p| (graph.units[p as usize].layer_id as usize / per).min(pp - 1))
+                    .map(|p| {
+                        let lid = graph.units[p as usize].layer_id as usize;
+                        stage_map[lid.min(stage_map.len() - 1)]
+                    })
                     .unwrap_or(0);
                 if stage * 2 < pp {
                     if let Some(host_dev) = topology.host_cpu_for_gpu(groups[stage][0]) {
@@ -268,7 +278,7 @@ impl SeedGenerator for PipeOffloadSeed {
             &format!("pipe_cpu_offload_pp{pp}"),
             graph,
             &groups,
-            &|l, _| (l as usize / per).min(pp - 1),
+            &|l, _| stage_map[(l as usize).min(stage_map.len() - 1)],
             BlockParallelSpec::new(dp, 1, 1, 1, 1, 1),
             true,
             true,
@@ -276,7 +286,7 @@ impl SeedGenerator for PipeOffloadSeed {
             false,
             graph.wave.num_microbatches.min(pp as u32),
             false,
-            false,
+            true,
         ) {
             out.push(p);
         }
@@ -297,7 +307,7 @@ impl SeedGenerator for BPipePeerOffloadSeed {
         &self,
         graph: &TaskGraph,
         topology: &ClusterTopology,
-        _oracle: &OracleTable,
+        oracle: &OracleTable,
     ) -> Vec<PlanState> {
         let gpus = topology.gpu_devices();
         let max_layer = graph.units.iter().map(|u| u.layer_id).max().unwrap_or(0) as usize + 1;
@@ -307,19 +317,23 @@ impl SeedGenerator for BPipePeerOffloadSeed {
         }
         let dp = (gpus.len() / pp) as u32;
         let groups = partition_stage_groups(&gpus, pp);
-        let per = max_layer.div_ceil(pp);
+        let costs = oracle_layer_costs(graph, oracle);
+        let stage_map = balanced_contiguous_stage_map(&costs, pp);
         build_pipeline_plan(
             &format!("bpipe_peer_pp{pp}"),
             graph,
             &groups,
-            &|l, _| (l as usize / per).min(pp - 1),
+            &|l, _| stage_map[(l as usize).min(stage_map.len() - 1)],
             BlockParallelSpec::new(dp, 1, 1, 1, 1, 1),
             true,
             false,
             &|_, val| {
                 let stage = val
                     .producer
-                    .map(|p| (graph.units[p as usize].layer_id as usize / per).min(pp - 1))
+                    .map(|p| {
+                        let lid = graph.units[p as usize].layer_id as usize;
+                        stage_map[lid.min(stage_map.len() - 1)]
+                    })
                     .unwrap_or(0);
                 if stage * 2 < pp {
                     let mirror_stage = pp - 1 - stage;
@@ -353,7 +367,7 @@ impl SeedGenerator for ChimeraBidirSeed {
         &self,
         graph: &TaskGraph,
         topology: &ClusterTopology,
-        _oracle: &OracleTable,
+        oracle: &OracleTable,
     ) -> Vec<PlanState> {
         let gpus = topology.gpu_devices();
         let max_layer = graph.units.iter().map(|u| u.layer_id).max().unwrap_or(0) as usize + 1;
@@ -366,12 +380,13 @@ impl SeedGenerator for ChimeraBidirSeed {
         }
         let dp_rep = (gpus.len() / pp) as u32;
         let groups = partition_stage_groups(&gpus, pp);
-        let per = max_layer.div_ceil(pp);
+        let costs = oracle_layer_costs(graph, oracle);
+        let stage_map = balanced_contiguous_stage_map(&costs, pp);
         build_pipeline_plan(
             &format!("chimera_bidir_pp{pp}"),
             graph,
             &groups,
-            &|l, _| (l as usize / per).min(pp - 1),
+            &|l, _| stage_map[(l as usize).min(stage_map.len() - 1)],
             BlockParallelSpec::new(1, dp_rep, 1, 1, 1, 1),
             false,
             false,

@@ -39,7 +39,10 @@ use crate::ir::plan::{BlockParallelSpec, PlanState, ValueLifecycle};
 use crate::ir::probe::OracleTable;
 use crate::ir::topology::ClusterTopology;
 use crate::ir::TaskGraph;
-use crate::seeds::{build_data_parallel_plan, build_pipeline_plan, partition_stage_groups};
+use crate::seeds::{
+    balanced_contiguous_stage_map, build_data_parallel_plan, build_pipeline_plan,
+    oracle_layer_costs, partition_stage_groups,
+};
 use crate::traits::SeedGenerator;
 
 /// Generates DDP, FSDP2 ZeRO-3, and FSDP2 ZeRO-2 full-cluster seeds.
@@ -251,7 +254,7 @@ impl SeedGenerator for PipeFsdpHsdpSeed {
         &self,
         graph: &TaskGraph,
         topology: &ClusterTopology,
-        _oracle: &OracleTable,
+        oracle: &OracleTable,
     ) -> Vec<PlanState> {
         let gpus = topology.gpu_devices();
         let w = gpus.len();
@@ -259,17 +262,18 @@ impl SeedGenerator for PipeFsdpHsdpSeed {
             return Vec::new();
         }
         let max_layer = graph.units.iter().map(|u| u.layer_id).max().unwrap_or(0) as usize + 1;
+        let costs = oracle_layer_costs(graph, oracle);
         let mut out = Vec::new();
         for pp in [2usize, 4usize] {
             if w > pp && w % pp == 0 && max_layer >= pp {
                 let dp_shard = (w / pp) as u32;
                 let groups = partition_stage_groups(&gpus, pp);
-                let per_stage = max_layer.div_ceil(pp);
+                let stage_map = balanced_contiguous_stage_map(&costs, pp);
                 if let Some(p) = build_pipeline_plan(
                     &format!("pipe{pp}_fsdp{dp_shard}"),
                     graph,
                     &groups,
-                    &|layer, _| (layer as usize / per_stage).min(pp - 1),
+                    &|layer, _| stage_map[(layer as usize).min(stage_map.len() - 1)],
                     BlockParallelSpec::new(dp_shard, 1, 1, 1, 1, 1),
                     true,
                     false,

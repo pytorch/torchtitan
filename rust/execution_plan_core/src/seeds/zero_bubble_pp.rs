@@ -236,26 +236,33 @@ impl SeedGenerator for DualPipeVSeed {
         let groups = partition_stage_groups(&gpus, pp);
         let costs = oracle_layer_costs(graph, oracle);
         let (stage_map, half_layer) = balanced_v_fold_stage_map(&costs, pp);
-        build_pipeline_plan(
-            &format!("dualpipe_v_pp{pp}"),
-            graph,
-            &groups,
-            &|l, _| stage_map[(l as usize).min(stage_map.len() - 1)],
-            BlockParallelSpec::new(dp, 1, 1, 1, 1, 1),
-            false,
-            false,
-            &|_, _| ValueLifecycle::Keep,
-            true,
-            (pp * 2) as u32,
-            true,
-            true,
-        )
-        .map(|mut p| {
-            apply_v_chunk_priorities(graph, &mut p, half_layer, VChunkPriorityMode::SaturateFull);
-            p
-        })
-        .into_iter()
-        .collect()
+        let mut out = Vec::new();
+        for (tag, mode) in [
+            (format!("dualpipe_v_pp{pp}"), VChunkPriorityMode::DrainHalf),
+            (
+                format!("dualpipe_v_sat_pp{pp}"),
+                VChunkPriorityMode::SaturateFull,
+            ),
+        ] {
+            if let Some(mut p) = build_pipeline_plan(
+                &tag,
+                graph,
+                &groups,
+                &|l, _| stage_map[(l as usize).min(stage_map.len() - 1)],
+                BlockParallelSpec::new(dp, 1, 1, 1, 1, 1),
+                false,
+                false,
+                &|_, _| ValueLifecycle::Keep,
+                true,
+                (pp * 2) as u32,
+                true,
+                true,
+            ) {
+                apply_v_chunk_priorities(graph, &mut p, half_layer, mode);
+                out.push(p);
+            }
+        }
+        out
     }
 }
 

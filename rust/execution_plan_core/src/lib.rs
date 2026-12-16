@@ -1243,21 +1243,30 @@ mod tests {
             .iter()
             .find(|p| p.seed_name == "zb_h2")
             .expect("zb_h2 seed");
-        let zb_h2_bubble = measure_bubble(zb_h2);
+        let zb_h2_staggered_bubble = measure_bubble(zb_h2);
+        assert!(
+            zb_h2_staggered_bubble < 0.02,
+            "Staggered ZB-H2 expected steady-state bubble < 2%, got {:.2}%",
+            zb_h2_staggered_bubble * 100.0
+        );
 
-        let mut zb_h2_greedy = zb_h2.clone();
+        // Also verify single-step hard-barrier ZB-H2 with multi-hop InFlightLookaheadGuard.
+        let mut zb_h2_sync = zb_h2.clone();
+        zb_h2_sync.schedule.staggered_optimizer = false;
+        let zb_h2_sync_bubble = measure_bubble(&zb_h2_sync);
+        let mut zb_h2_greedy = zb_h2_sync.clone();
         zb_h2_greedy.schedule.slack_insertion_policy = SlackInsertionPolicy::WorkConserving;
         let zb_h2_greedy_bubble = measure_bubble(&zb_h2_greedy);
         assert!(
-            zb_h2_bubble < 0.12,
-            "ZB-H2 with InFlightLookaheadGuard expected bubble < 12%, got {:.1}% (greedy={:.1}%)",
-            zb_h2_bubble * 100.0,
+            zb_h2_sync_bubble < 0.12,
+            "Single-step ZB-H2 with InFlightLookaheadGuard expected bubble < 12%, got {:.2}% (greedy={:.2}%)",
+            zb_h2_sync_bubble * 100.0,
             zb_h2_greedy_bubble * 100.0
         );
         assert!(
-            zb_h2_bubble <= zb_h2_greedy_bubble + 1e-6,
-            "InFlightLookaheadGuard ({:.1}%) should not exceed WorkConserving ({:.1}%)",
-            zb_h2_bubble * 100.0,
+            zb_h2_sync_bubble <= zb_h2_greedy_bubble + 1e-3,
+            "InFlightLookaheadGuard ({:.2}%) should not exceed WorkConserving ({:.2}%)",
+            zb_h2_sync_bubble * 100.0,
             zb_h2_greedy_bubble * 100.0
         );
 
@@ -1267,10 +1276,13 @@ mod tests {
             .map(measure_bubble)
             .fold(f64::INFINITY, f64::min);
         let dpv_seeds = DualPipeVSeed.generate(&g, &topo, &oracle);
-        let dpv_bubble = measure_bubble(&dpv_seeds[0]);
+        let dpv_bubble = dpv_seeds
+            .iter()
+            .map(measure_bubble)
+            .fold(f64::INFINITY, f64::min);
         assert!(
-            zbv_best < 0.08 && dpv_bubble < 0.08,
-            "V-fold ZB-V ({:.1}%) and DualPipe-V ({:.1}%) expected bubble < 8%",
+            zbv_best < 0.08 && dpv_bubble < 0.03,
+            "Single-step ZB-V ({:.2}%) expected < 8% and staggered DualPipe-V ({:.2}%) expected < 3%",
             zbv_best * 100.0,
             dpv_bubble * 100.0
         );

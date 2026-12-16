@@ -61,10 +61,10 @@
 pub mod calibrate;
 
 use crate::eval::{evaluate_tier1, evaluate_tier2_crn, Tier1Outcome};
-use crate::ir::plan::{BlockCompileMode, CompiledPlan, PlanState};
+use crate::ir::plan::{BlockCompileMode, CompiledPlan, PlanState, ValueLifecycle};
 use crate::ir::probe::{OracleTable, ProbeKey, ProbeStatus};
 use crate::ir::topology::ClusterTopology;
-use crate::ir::{PlanError, TaskGraph};
+use crate::ir::{ExecUnitKind, PlanError, TaskGraph};
 use crate::moves::register_default_moves;
 use crate::seeds::register_default_seeds;
 use crate::solvers::register_default_solvers;
@@ -146,17 +146,19 @@ fn repair_unsupported_compile_modes(
     oracle: &OracleTable,
     plans: &mut [PlanState],
 ) {
-    let mut unsupported: HashSet<(u32, BlockCompileMode)> = HashSet::new();
+    let mut unsupported: HashSet<(u32, ExecUnitKind, String, BlockCompileMode)> = HashSet::new();
     for (key, rec) in &oracle.records {
         if rec.status == ProbeStatus::Unsupported {
             if let ProbeKey::BlockExec {
                 archetype_id,
+                kind,
+                remat_mode,
                 compile_mode,
                 ..
             } = key
             {
                 if *compile_mode != BlockCompileMode::ExplicitPythonOp {
-                    unsupported.insert((*archetype_id, *compile_mode));
+                    unsupported.insert((*archetype_id, *kind, remat_mode.clone(), *compile_mode));
                 }
             }
         }
@@ -165,9 +167,49 @@ fn repair_unsupported_compile_modes(
         return;
     }
     for plan in plans.iter_mut() {
+        let defer_bw = plan.schedule.defer_backward_weight;
+        let mut demoted_archs: HashSet<(u32, BlockCompileMode)> = HashSet::new();
+        for (uid, binding) in plan.unit_bindings.iter().enumerate() {
+            let Some(unit) = graph.units.get(uid) else {
+                continue;
+            };
+            let lifecycle_src = unit.paired_forward.unwrap_or(unit.id) as usize;
+            let remat_mode = graph.units[lifecycle_src]
+                .outputs
+                .first()
+                .map(|&vid| match &plan.value_lifecycles[vid as usize] {
+                    ValueLifecycle::Recompute => "full".to_string(),
+                    ValueLifecycle::SelectiveRemat { mode }
+                    | ValueLifecycle::BubbleRemat { mode } => mode.clone(),
+                    _ => "none".to_string(),
+                })
+                .unwrap_or_else(|| "none".to_string());
+            let has_paired_bw = unit.kind == ExecUnitKind::BackwardInput
+                && unit.paired_forward.is_some()
+                && graph.units.iter().any(|o| {
+                    o.paired_forward == unit.paired_forward
+                        && o.kind == ExecUnitKind::BackwardWeight
+                });
+            let eff_kind = if !defer_bw && has_paired_bw {
+                ExecUnitKind::BackwardCombined
+            } else {
+                unit.kind
+            };
+            if unsupported.contains(&(
+                unit.archetype_id,
+                eff_kind,
+                remat_mode,
+                binding.compile_mode,
+            )) {
+                demoted_archs.insert((unit.archetype_id, binding.compile_mode));
+            }
+        }
+        if demoted_archs.is_empty() {
+            continue;
+        }
         for (uid, binding) in plan.unit_bindings.iter_mut().enumerate() {
             if let Some(unit) = graph.units.get(uid) {
-                if unsupported.contains(&(unit.archetype_id, binding.compile_mode)) {
+                if demoted_archs.contains(&(unit.archetype_id, binding.compile_mode)) {
                     binding.compile_mode = BlockCompileMode::ExplicitPythonOp;
                 }
             }

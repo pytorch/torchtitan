@@ -165,7 +165,7 @@ impl SeedGenerator for Seq1f1bDappleSeed {
         &self,
         graph: &TaskGraph,
         topology: &ClusterTopology,
-        _oracle: &OracleTable,
+        oracle: &OracleTable,
     ) -> Vec<PlanState> {
         let gpus = topology.gpu_devices();
         let max_layer = graph.units.iter().map(|u| u.layer_id).max().unwrap_or(0) as usize + 1;
@@ -174,12 +174,13 @@ impl SeedGenerator for Seq1f1bDappleSeed {
         };
         let dp = (gpus.len() / pp) as u32;
         let groups = partition_stage_groups(&gpus, pp);
-        let per_stage = max_layer.div_ceil(pp);
+        let costs = oracle_layer_costs(graph, oracle);
+        let stage_map = balanced_contiguous_stage_map(&costs, pp);
         build_pipeline_plan(
             &format!("dapple_1f1b_pp{pp}"),
             graph,
             &groups,
-            &|l, _| (l as usize / per_stage).min(pp - 1),
+            &|l, _| stage_map[(l as usize).min(stage_map.len() - 1)],
             BlockParallelSpec::new(dp, 1, 1, 1, 1, 1),
             false,
             false,
@@ -209,7 +210,7 @@ impl SeedGenerator for BreadthFirstPPSeed {
         &self,
         graph: &TaskGraph,
         topology: &ClusterTopology,
-        _oracle: &OracleTable,
+        oracle: &OracleTable,
     ) -> Vec<PlanState> {
         let gpus = topology.gpu_devices();
         let max_layer = graph.units.iter().map(|u| u.layer_id).max().unwrap_or(0) as usize + 1;
@@ -218,12 +219,13 @@ impl SeedGenerator for BreadthFirstPPSeed {
         };
         let dp = (gpus.len() / pp) as u32;
         let groups = partition_stage_groups(&gpus, pp);
-        let per_stage = max_layer.div_ceil(pp);
+        let costs = oracle_layer_costs(graph, oracle);
+        let stage_map = balanced_contiguous_stage_map(&costs, pp);
         build_pipeline_plan(
             &format!("breadth_first_pp{pp}"),
             graph,
             &groups,
-            &|l, _| (l as usize / per_stage).min(pp - 1),
+            &|l, _| stage_map[(l as usize).min(stage_map.len() - 1)],
             BlockParallelSpec::new(dp, 1, 1, 1, 1, 1),
             true,
             false,
@@ -307,7 +309,7 @@ impl SeedGenerator for TesselPeriodicSeed {
         &self,
         graph: &TaskGraph,
         topology: &ClusterTopology,
-        _oracle: &OracleTable,
+        oracle: &OracleTable,
     ) -> Vec<PlanState> {
         let gpus = topology.gpu_devices();
         let max_layer = graph.units.iter().map(|u| u.layer_id).max().unwrap_or(0) as usize + 1;
@@ -316,12 +318,13 @@ impl SeedGenerator for TesselPeriodicSeed {
         };
         let dp = (gpus.len() / pp) as u32;
         let groups = partition_stage_groups(&gpus, pp);
-        let per_stage = max_layer.div_ceil(pp);
+        let costs = oracle_layer_costs(graph, oracle);
+        let stage_map = balanced_contiguous_stage_map(&costs, pp);
         build_pipeline_plan(
             &format!("tessel_periodic_pp{pp}"),
             graph,
             &groups,
-            &|l, _| (l as usize / per_stage).min(pp - 1),
+            &|l, _| stage_map[(l as usize).min(stage_map.len() - 1)],
             BlockParallelSpec::new(dp, 1, 1, 1, 1, 1),
             false,
             false,

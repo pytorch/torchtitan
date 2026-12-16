@@ -28,10 +28,15 @@ Academic Background and Formal Definitions
 - **Operator-Agnostic `F / B_x / B_w` Decomposition**: Given a differentiable block
   `y = f(x; theta)`, reverse-mode differentiation yields two independent vector-Jacobian
   products: `g_x = (df/dx)^T g_y` (`B_x`, on the pipeline critical path) and
-  `g_theta = (df/dtheta)^T g_y` (`B_w`, deferrable into pipeline bubbles). Evaluating
-  `autograd.grad(y, x, g_y, retain_graph=True)` followed later by
-  `autograd.grad(y, theta, g_y, retain_graph=False)` achieves exact operator-level
-  decoupling across arbitrary PyTorch primitives and FSDP2 DTensors.
+  `g_theta = (df/dtheta)^T g_y` (`B_w`, deferrable into pipeline bubbles). When
+  ``defer_linear_bw=True``, a model-agnostic ``TorchFunctionMode`` intercepts
+  ``F.linear`` so `B_x` performs a single non-retained backward pass computing all
+  activation gradients (`dX = dY W`) and non-Linear parameter gradients while enqueuing
+  `(weight, bias, x, dY)` tuples; `B_w` then executes strictly the deferred weight GEMMs
+  (`dW = dY^T X`), achieving exact `1.0x`-FLOP decomposition and immediate autograd-graph
+  reclamation across unmodified HuggingFace modules. For selective checkpointing or
+  FSDP2-wrapped modules, `SplitBlockRunner` uses PyTorch's reachability splitting via
+  `autograd.grad(y, x, ...)` and `autograd.grad(y, theta, ...)`.
 
 Public API Overview
 -------------------
@@ -64,13 +69,16 @@ References
 """
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.distributed.fsdp import FSDPModule
+from torch.overrides import TorchFunctionMode
 from torch.utils.checkpoint import (
     CheckpointPolicy,
     checkpoint as activation_checkpoint,
@@ -80,6 +88,69 @@ from torch.utils.checkpoint import (
 from torchtitan.distributed.execution_plan.config import CompilePolicyConfig
 
 _VALID_REMAT_MODES = frozenset({"none", "full", "attn_only", "ffn_only"})
+
+
+class _DeferLinearWeightGrad(torch.autograd.Function):
+    """Exact 1.0x-FLOP linear autograd split: computes `dX` in `B_x` and defers `dW`/`dBias` to `B_w`."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        weight: nn.Parameter,
+        bias: nn.Parameter | None,
+        queue: list[tuple[nn.Parameter | None, nn.Parameter | None, torch.Tensor, torch.Tensor]],
+    ) -> torch.Tensor:
+        ctx.save_for_backward(x, weight)
+        ctx.has_bias = bias is not None
+        ctx.weight_ref = weight
+        ctx.bias_ref = bias
+        ctx.queue = queue
+        return F.linear(x, weight, bias)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor | None, None, None, None]:
+        x, weight = ctx.saved_tensors
+        grad_input: torch.Tensor | None = None
+        if ctx.needs_input_grad[0]:
+            w_eff = weight.to(grad_output.dtype) if weight.dtype != grad_output.dtype else weight
+            grad_input = grad_output.matmul(w_eff)
+        w_target = ctx.weight_ref if ctx.needs_input_grad[1] else None
+        b_target = ctx.bias_ref if (ctx.has_bias and ctx.needs_input_grad[2]) else None
+        if w_target is not None or b_target is not None:
+            ctx.queue.append((w_target, b_target, x.detach(), grad_output.detach()))
+        return grad_input, None, None, None
+
+
+class _DeferLinearWeightGradMode(TorchFunctionMode):
+    """Model-agnostic `TorchFunctionMode` redirecting `F.linear` to `_DeferLinearWeightGrad`."""
+
+    def __init__(
+        self,
+        queue: list[tuple[nn.Parameter | None, nn.Parameter | None, torch.Tensor, torch.Tensor]],
+    ) -> None:
+        self._queue = queue
+
+    def __torch_function__(
+        self,
+        func: Any,
+        types: tuple[type, ...],
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        if func is F.linear and torch.is_grad_enabled():
+            kw = kwargs or {}
+            x = args[0] if len(args) > 0 else kw.get("input")
+            weight = args[1] if len(args) > 1 else kw.get("weight")
+            bias = args[2] if len(args) > 2 else kw.get("bias")
+            if (
+                isinstance(x, torch.Tensor)
+                and isinstance(weight, nn.Parameter)
+                and weight.requires_grad
+                and (bias is None or isinstance(bias, nn.Parameter))
+            ):
+                return _DeferLinearWeightGrad.apply(x, weight, bias, self._queue)
+        return func(*args, **(kwargs or {}))
 
 
 @dataclass(slots=True)
@@ -93,6 +164,10 @@ class SplitBackwardContext:
     bx_done: bool = False
     bw_done: bool = False
     sac_consumed: bool = False
+    deferred_linear_bw: bool = False
+    pending_linear_bws: list[
+        tuple[nn.Parameter | None, nn.Parameter | None, torch.Tensor, torch.Tensor]
+    ] = field(default_factory=list)
 
 
 def _flatten_tensor_outputs(raw: Any) -> tuple[torch.Tensor, ...]:
@@ -130,6 +205,7 @@ class SplitBlockRunner:
         compiled_callable: Callable[..., Any] | None = None,
         call_adapter: Any | None = None,
         diff_input_mask: tuple[bool, ...] | None = None,
+        defer_linear_bw: bool = False,
     ) -> None:
         if remat_mode not in _VALID_REMAT_MODES:
             raise ValueError(
@@ -140,6 +216,12 @@ class SplitBlockRunner:
         self._callable: Callable[..., Any] = compiled_callable if compiled_callable is not None else module
         self._call_adapter = call_adapter
         self._diff_input_mask = diff_input_mask
+        self._defer_linear_bw: bool = (
+            bool(defer_linear_bw)
+            and compiled_callable is None
+            and not isinstance(module, FSDPModule)
+            and remat_mode in ("none", "full")
+        )
 
     def _trainable_params(self) -> tuple[nn.Parameter, ...]:
         return tuple(p for p in self.module.parameters() if p.requires_grad)
@@ -149,7 +231,14 @@ class SplitBlockRunner:
             return self._call_adapter.invoke(self._callable, args)
         return self._callable(*args)
 
-    def _invoke_module(self, args: tuple[Any, ...]) -> tuple[torch.Tensor, ...]:
+    def _invoke_module(
+        self,
+        args: tuple[Any, ...],
+        pending_linear_bws: list[
+            tuple[nn.Parameter | None, nn.Parameter | None, torch.Tensor, torch.Tensor]
+        ]
+        | None = None,
+    ) -> tuple[torch.Tensor, ...]:
         if self.remat_mode in ("attn_only", "ffn_only"):
             if isinstance(self.module, FSDPModule):
                 # Keep FSDP2 AllGather outside the SAC region so recomputed tensor shapes match.
@@ -162,7 +251,13 @@ class SplitBlockRunner:
                 context_fn=lambda: create_selective_checkpoint_contexts(policy_fn),
             )
             return _flatten_tensor_outputs(raw)
-        raw = self._call_adapted(*args)
+        mode_ctx = (
+            _DeferLinearWeightGradMode(pending_linear_bws)
+            if (pending_linear_bws is not None and self._defer_linear_bw)
+            else nullcontext()
+        )
+        with mode_ctx:
+            raw = self._call_adapted(*args)
         return _flatten_tensor_outputs(raw)
 
     def run_forward(
@@ -199,15 +294,21 @@ class SplitBlockRunner:
                 raw_inputs=raw_tuple,
                 outputs=detached_outs,
                 remat_mode="full",
+                deferred_linear_bw=self._defer_linear_bw,
             )
             return detached_outs, ctx
 
-        outputs = self._invoke_module(leaf_tuple)
+        pending_bws: list[
+            tuple[nn.Parameter | None, nn.Parameter | None, torch.Tensor, torch.Tensor]
+        ] = []
+        outputs = self._invoke_module(leaf_tuple, pending_linear_bws=pending_bws)
         ctx = SplitBackwardContext(
             leaf_inputs=leaf_tuple,
             raw_inputs=raw_tuple,
             outputs=outputs,
             remat_mode="none" if is_recompute else self.remat_mode,
+            deferred_linear_bw=self._defer_linear_bw,
+            pending_linear_bws=pending_bws,
         )
         return tuple(t.detach() for t in outputs), ctx
 
@@ -222,7 +323,11 @@ class SplitBlockRunner:
                 else:
                     rebuilt_leaves.append(raw)
             ctx.leaf_inputs = tuple(rebuilt_leaves)
-            ctx.outputs = self._invoke_module(ctx.leaf_inputs)
+            ctx.pending_linear_bws.clear()
+            ctx.outputs = self._invoke_module(
+                ctx.leaf_inputs,
+                pending_linear_bws=ctx.pending_linear_bws if ctx.deferred_linear_bw else None,
+            )
             ctx.remat_mode = "none"
         return ctx.outputs
 
@@ -231,7 +336,7 @@ class SplitBlockRunner:
         ctx: SplitBackwardContext,
         grad_outputs: tuple[torch.Tensor | None, ...],
     ) -> tuple[torch.Tensor | None, ...]:
-        """Run `BackwardInput` (`B_x`), computing only input gradients while retaining graph for `B_w`."""
+        """Run `BackwardInput` (`B_x`), computing only input gradients while deferring `B_w`."""
         outputs = self._materialize_for_backward(ctx)
         diff_pairs = [
             (out, go)
@@ -246,6 +351,28 @@ class SplitBlockRunner:
         has_params = len(self._trainable_params()) > 0
         is_sac = ctx.remat_mode in ("attn_only", "ffn_only")
         grad_inputs: list[torch.Tensor | None] = [None] * len(ctx.leaf_inputs)
+
+        if ctx.deferred_linear_bw:
+            # 1.0x-FLOP exact Zero-Bubble split: run one non-retained backward pass that computes
+            # all dX and non-Linear gradients, defers Linear dW/dBias to `ctx.pending_linear_bws`,
+            # and frees the entire autograd graph immediately.
+            if diff_pairs and (req_input_indices or has_params):
+                out_tensors = tuple(p[0] for p in diff_pairs)
+                go_tensors = tuple(p[1] for p in diff_pairs)
+                for idx in req_input_indices:
+                    ctx.leaf_inputs[idx].grad = None
+                torch.autograd.backward(
+                    out_tensors,
+                    grad_tensors=go_tensors,
+                    retain_graph=False,
+                )
+                for idx in req_input_indices:
+                    grad_inputs[idx] = ctx.leaf_inputs[idx].grad
+            ctx.outputs = ()
+            ctx.bx_done = True
+            if not ctx.pending_linear_bws:
+                ctx.bw_done = True
+            return tuple(grad_inputs)
 
         if diff_pairs and req_input_indices:
             out_tensors = tuple(p[0] for p in diff_pairs)
@@ -275,7 +402,35 @@ class SplitBlockRunner:
         ctx: SplitBackwardContext,
         grad_outputs: tuple[torch.Tensor | None, ...],
     ) -> None:
-        """Run `BackwardWeight` (`B_w`), accumulating parameter gradients and freeing saved graph state."""
+        """Run `BackwardWeight` (`B_w`), accumulating parameter gradients and freeing saved state."""
+        if ctx.deferred_linear_bw:
+            with torch.no_grad():
+                for weight, bias, x, go in ctx.pending_linear_bws:
+                    go_2d = go.reshape(-1, go.shape[-1])
+                    if weight is not None:
+                        x_2d = x.reshape(-1, x.shape[-1])
+                        if x_2d.dtype != go_2d.dtype:
+                            x_2d = x_2d.to(go_2d.dtype)
+                        dw = go_2d.transpose(0, 1).matmul(x_2d)
+                        if dw.dtype != weight.dtype:
+                            dw = dw.to(weight.dtype)
+                        if weight.grad is None:
+                            weight.grad = dw
+                        else:
+                            weight.grad.add_(dw)
+                    if bias is not None:
+                        db = go_2d.sum(dim=0)
+                        if db.dtype != bias.dtype:
+                            db = db.to(bias.dtype)
+                        if bias.grad is None:
+                            bias.grad = db
+                        else:
+                            bias.grad.add_(db)
+            ctx.pending_linear_bws.clear()
+            ctx.outputs = ()
+            ctx.bw_done = True
+            return
+
         params = self._trainable_params()
         if not params:
             ctx.outputs = ()
@@ -364,6 +519,9 @@ class SplitBlockRunner:
             for idx in req_input_indices:
                 grad_inputs[idx] = ctx.leaf_inputs[idx].grad
 
+        if ctx.deferred_linear_bw and ctx.pending_linear_bws:
+            self.run_backward_weight(ctx, grad_outputs)
+
         ctx.outputs = ()
         ctx.bx_done = True
         ctx.bw_done = True
@@ -394,6 +552,16 @@ class AotBlockCompiler:
         if cache_key in self._compiled_cache:
             return self._compiled_cache[cache_key]
 
+        if compile_mode in ("AotInductorCudaGraph", "AotInductorEager", "FusedKernelVariant"):
+            # Multi-layer Transformer models instantiate dozens of structurally identical blocks
+            # with distinct layer_idx attributes; raise Dynamo's cache limit so every layer compiles,
+            # and disable donated-buffer mutation so split B_x/B_w (retain_graph=True) stays valid.
+            if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
+                torch._dynamo.config.cache_size_limit = max(
+                    int(torch._dynamo.config.cache_size_limit), 256
+                )
+            if hasattr(torch, "_functorch") and hasattr(torch._functorch, "config"):
+                torch._functorch.config.donated_buffer = False
         if compile_mode == "AotInductorCudaGraph":
             # CUDA Graph capture is handled natively by plan_<hash>.so at segment granularity;
             # Inductor fuses kernels inside each block without conflicting internal CUDA Graphs.

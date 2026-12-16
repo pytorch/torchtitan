@@ -128,6 +128,7 @@ class ExecutionPlanEngineBridge:
         loss_fn: Callable[[torch.Tensor, Any], torch.Tensor],
         optimizer: torch.optim.Optimizer | None = None,
         enable_cuda_graphs: bool = True,
+        sync_step_boundary: bool = True,
     ) -> StepResult:
         """Execute one compiled native training step with optional optimizer step."""
         if self.planned.runtime is None:
@@ -153,6 +154,7 @@ class ExecutionPlanEngineBridge:
             optimizer_step_fn=_opt_step if optimizer is not None else None,
             enable_cuda_graphs=enable_cuda_graphs,
             in_backward_lr=lr,
+            sync_step_boundary=sync_step_boundary,
         )
 
     def local_trainable_parameters(self) -> list[nn.Parameter]:

@@ -181,6 +181,14 @@ class ExecutionRuntime:
             for out_vid in step.output_value_ids:
                 gname = f"grad_{self._value_by_id[out_vid].name}"
                 self._grad_name_to_out_vids.setdefault(gname, []).append(out_vid)
+        unique_stage_groups = {
+            tuple(int(d) for d in b["devices"])
+            for b in compiled_plan_dict["plan"]["unit_bindings"]
+        }
+        has_pipeline_stages = len(unique_stage_groups) > 1
+        self._defer_bw: bool = has_pipeline_stages and bool(
+            compiled_plan_dict["plan"]["schedule"].get("defer_backward_weight", False)
+        )
         self._prefetch_before_op: dict[int, list[int]] = self._build_prefetch_schedule(
             compiled_plan_dict["timeline"]
         )
@@ -206,17 +214,10 @@ class ExecutionRuntime:
         self._bwd_ctxs: dict[tuple[int, int], SplitBackwardContext] = {}
         self._terminal_losses: list[torch.Tensor] = []
         self._loss_fn: Callable[[tuple[torch.Tensor, ...], int], torch.Tensor] | None = None
-        unique_stage_groups = {
-            tuple(int(d) for d in b["devices"])
-            for b in compiled_plan_dict["plan"]["unit_bindings"]
-        }
-        has_pipeline_stages = len(unique_stage_groups) > 1
-        self._defer_bw: bool = has_pipeline_stages and bool(
-            compiled_plan_dict["plan"]["schedule"].get("defer_backward_weight", False)
-        )
         self._fused_bw_done: set[tuple[int, int]] = set()
         self._ddp_reduced_states: set[int] = set()
         self._pending_ddp_works: list[tuple[Any, torch.Tensor, list[torch.Tensor]]] = []
+        self._pending_fsdp_finalize: list[Any] = []
         self._pending_p2p_sends: list[tuple[Any, torch.Tensor]] = []
         self._pending_p2p_recvs: dict[
             tuple[int | str, int],
@@ -315,6 +316,8 @@ class ExecutionRuntime:
                 continue
             uid = int(kind_dict["ExecUnit"]["unit_id"])
             unit = self._unit_by_id[uid]
+            if unit.kind == "BackwardWeight" and not self._defer_bw:
+                continue
             rank_ops.append((int(op["op_id"]), unit.state_id, unit.kind))
 
         stateful_indices = [idx for idx, (_, sid, _) in enumerate(rank_ops) if sid is not None]
@@ -341,8 +344,7 @@ class ExecutionRuntime:
                 already_unsharded = (
                     handle.fsdp_module is not None
                     and not handle.residency.reshard_after_forward
-                    and prev_kind in ("Forward", "Glue")
-                    and ukind not in ("Forward", "Glue")
+                    and prev_pos is not None
                 )
                 if not already_unsharded:
                     dist_k = max(1, int(handle.residency.prefetch_distance))
@@ -467,15 +469,20 @@ class ExecutionRuntime:
         go_tuple = tuple(grad_outputs)
 
         is_last_mb = mb == max(self._num_microbatches - 1, 0)
+        fsdp_mod_for_bwd: Any = None
         if unit.state_id is not None:
             st_handle = self.materialized.state_handles.get(unit.state_id)
-            if (
-                st_handle is not None
-                and st_handle.fsdp_module is not None
-                and hasattr(st_handle.fsdp_module, "set_requires_gradient_sync")
-            ):
-                sync_now = is_last_mb or (not st_handle.residency.defer_grad_sync)
-                st_handle.fsdp_module.set_requires_gradient_sync(sync_now)
+            if st_handle is not None and st_handle.fsdp_module is not None:
+                fsdp_mod_for_bwd = st_handle.fsdp_module
+                if hasattr(fsdp_mod_for_bwd, "set_requires_gradient_sync"):
+                    sync_now = is_last_mb or (not st_handle.residency.defer_grad_sync)
+                    fsdp_mod_for_bwd.set_requires_gradient_sync(sync_now)
+                if hasattr(fsdp_mod_for_bwd, "set_reshard_after_backward"):
+                    fsdp_mod_for_bwd.set_reshard_after_backward(
+                        is_last_mb or bool(st_handle.residency.reshard_after_forward)
+                    )
+                if hasattr(fsdp_mod_for_bwd, "set_is_last_backward"):
+                    fsdp_mod_for_bwd.set_is_last_backward(False)
 
         if kind == "BackwardInput":
             if not self._defer_bw:
@@ -508,6 +515,12 @@ class ExecutionRuntime:
             kind in ("BackwardCombined", "BackwardWeight")
             or (kind == "BackwardInput" and not self._defer_bw)
         )
+        if bwd_done and fsdp_mod_for_bwd is not None:
+            self._pending_fsdp_finalize.append(fsdp_mod_for_bwd)
+            # Sliding window of 2 in-flight async ReduceScatters keeps full-duplex overlap
+            # with backward compute while bounding transient RS buffer memory to O(2 layers).
+            while len(self._pending_fsdp_finalize) > 2:
+                self._finalize_one_fsdp_module(self._pending_fsdp_finalize.pop(0))
         if bwd_done and unit.state_id is not None:
             st_handle = self.materialized.state_handles.get(unit.state_id)
             if unit.state_id in self.materialized.cpu_state_offload.slots:
@@ -775,6 +788,7 @@ class ExecutionRuntime:
         self._fused_bw_done.clear()
         self._ddp_reduced_states.clear()
         self._pending_ddp_works.clear()
+        self._pending_fsdp_finalize.clear()
         self._pending_p2p_sends.clear()
         self._pending_p2p_recvs.clear()
         self._num_microbatches = len(microbatches)
@@ -787,6 +801,12 @@ class ExecutionRuntime:
             for vid, tensor in zip(self._aux_vids, mb_inputs, strict=True):
                 self._values[(vid, mb_idx)] = tensor.to(device=self.device, non_blocking=True)
 
+    def _finalize_one_fsdp_module(self, fsdp_mod: Any) -> None:
+        if hasattr(fsdp_mod, "_get_fsdp_state"):
+            fsdp_state = fsdp_mod._get_fsdp_state()
+            fsdp_state._state_ctx.is_last_backward = True
+            fsdp_state._root_post_backward_final_callback()
+
     def _finalize_step_gradients(self) -> None:
         # Drain in-flight non-blocking P2P transfers before clearing activation buffers.
         for work, _ in self._pending_p2p_sends:
@@ -794,6 +814,10 @@ class ExecutionRuntime:
         self._pending_p2p_sends.clear()
         for pending_key in list(self._pending_p2p_recvs.keys()):
             self._wait_p2p_key(pending_key)
+
+        # Drain remaining sliding-window async FSDP2 ReduceScatter operations before optimizer.step().
+        while self._pending_fsdp_finalize:
+            self._finalize_one_fsdp_module(self._pending_fsdp_finalize.pop(0))
 
         # Reduce remaining DDP gradients and wait on overlapped async DDP AllReduces.
         for handle in self.materialized.state_handles.values():
@@ -850,8 +874,14 @@ class ExecutionRuntime:
         *,
         enable_cuda_graphs: bool = True,
         in_backward_lr: float = 1e-4,
+        sync_step_boundary: bool = True,
     ) -> StepResult:
-        """Execute one compiled training step through the native `ep_plan_<hash>.so` binary."""
+        """Execute one compiled training step through the native `ep_plan_<hash>.so` binary.
+
+        When `sync_step_boundary=False` (used with `staggered_optimizer=True` across consecutive
+        steps), skips the end-of-step CUDA synchronize and global loss all-reduce so rank 0 can
+        enqueue step `k + 1` on its CUDA stream while downstream ranks finish step `k`.
+        """
         self._in_backward_lr = float(in_backward_lr)
         self._seed_microbatches(microbatches)
         self._loss_fn = loss_fn
@@ -881,10 +911,11 @@ class ExecutionRuntime:
         if self.materialized.cpu_state_offload.slots:
             self.materialized.cpu_state_offload.step_cpu_optimizers()
 
-        if self.device.type == "cuda":
+        if sync_step_boundary and self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         step_time_us = (time.perf_counter() - t0) * 1e6
-        self.drift_monitor.observe(step_time_us)
+        if sync_step_boundary:
+            self.drift_monitor.observe(step_time_us)
 
         if self._terminal_losses:
             local_loss = torch.stack(self._terminal_losses).sum().to(dtype=torch.float32)
@@ -892,7 +923,7 @@ class ExecutionRuntime:
         else:
             local_loss = torch.zeros((), dtype=torch.float32, device=self.device)
             has_loss = 0.0
-        if dist.is_initialized() and dist.get_world_size() > 1:
+        if sync_step_boundary and dist.is_initialized() and dist.get_world_size() > 1:
             loss_vec = torch.stack([local_loss, torch.tensor(has_loss, dtype=torch.float32, device=self.device)])
             dist.all_reduce(loss_vec, op=dist.ReduceOp.SUM)
             loss = loss_vec[0] / loss_vec[1].clamp_min(1.0)

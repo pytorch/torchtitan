@@ -189,6 +189,76 @@ fn query_probe_latency_us(
     }
 }
 
+/// Estimate deterministic compute latency for unit `u_idx` using exact probe-key rules
+/// (honoring `remat_mode`, fused `BackwardCombined`, and local baseline fallback) so
+/// lookahead guards and timeline simulation stay 100% consistent.
+fn estimate_unit_compute_us(
+    graph: &TaskGraph,
+    oracle: &OracleTable,
+    plan: &PlanState,
+    u_idx: usize,
+) -> f64 {
+    let unit = &graph.units[u_idx];
+    let binding = &plan.unit_bindings[u_idx];
+    let has_paired_bw = unit.kind == ExecUnitKind::BackwardInput
+        && unit.paired_forward.is_some()
+        && graph.units.iter().any(|other| {
+            other.paired_forward == unit.paired_forward && other.kind == ExecUnitKind::BackwardWeight
+        });
+    let is_fused_noop_bw = !plan.schedule.defer_backward_weight
+        && unit.kind == ExecUnitKind::BackwardWeight
+        && unit.paired_forward.is_some()
+        && graph.units.iter().any(|other| {
+            other.paired_forward == unit.paired_forward && other.kind == ExecUnitKind::BackwardInput
+        });
+    if is_fused_noop_bw {
+        return 0.0;
+    }
+    let effective_kind = if !plan.schedule.defer_backward_weight && has_paired_bw {
+        ExecUnitKind::BackwardCombined
+    } else {
+        unit.kind
+    };
+    let lifecycle_source_uid = unit.paired_forward.unwrap_or(unit.id) as usize;
+    let remat_mode = graph.units[lifecycle_source_uid]
+        .outputs
+        .first()
+        .map(|&vid| match &plan.value_lifecycles[vid as usize] {
+            ValueLifecycle::Recompute => "full".to_string(),
+            ValueLifecycle::SelectiveRemat { mode } | ValueLifecycle::BubbleRemat { mode } => {
+                mode.clone()
+            }
+            _ => "none".to_string(),
+        })
+        .unwrap_or_else(|| "none".to_string());
+    let mut probe_par = binding.parallel;
+    probe_par.dp_shard = 1;
+    probe_par.dp_replicate = 1;
+    let key = ProbeKey::BlockExec {
+        archetype_id: unit.archetype_id,
+        kind: effective_kind,
+        parallel: probe_par,
+        remat_mode,
+        precision: unit.precision.clone(),
+        compile_mode: binding.compile_mode,
+    };
+    if let Some(r) = oracle.get(&key) {
+        return r.latency.mean_us.max(0.1);
+    }
+    let local_base_key = ProbeKey::BlockExec {
+        archetype_id: unit.archetype_id,
+        kind: effective_kind,
+        parallel: BlockParallelSpec::local(),
+        remat_mode: "none".to_string(),
+        precision: unit.precision.clone(),
+        compile_mode: BlockCompileMode::ExplicitPythonOp,
+    };
+    oracle
+        .get(&local_base_key)
+        .map(|r| r.latency.mean_us.max(0.1))
+        .unwrap_or(10_000.0)
+}
+
 /// Compute link-shared transfer duration over `link_ids`, updating active link intervals.
 fn schedule_on_links(
     topology: &ClusterTopology,
@@ -410,28 +480,8 @@ pub fn simulate_flow_timeline(
                     .all(|&vid| graph.values[vid as usize].consumers.is_empty())
         })
         .collect();
-    let est_unit_dur_us: Vec<f64> = graph
-        .units
-        .iter()
-        .enumerate()
-        .map(|(uid, u)| {
-            let b = &plan.unit_bindings[uid];
-            let mut probe_par = b.parallel;
-            probe_par.dp_shard = 1;
-            probe_par.dp_replicate = 1;
-            let key = ProbeKey::BlockExec {
-                archetype_id: u.archetype_id,
-                kind: u.kind,
-                parallel: probe_par,
-                remat_mode: "none".to_string(),
-                precision: u.precision.clone(),
-                compile_mode: b.compile_mode,
-            };
-            oracle
-                .get(&key)
-                .map(|r| r.latency.mean_us.max(0.1))
-                .unwrap_or(100.0)
-        })
+    let est_unit_dur_us: Vec<f64> = (0..n_units)
+        .map(|uid| estimate_unit_compute_us(graph, oracle, plan, uid))
         .collect();
     let slack_policy = if plan.schedule.defer_backward_weight {
         plan.schedule.slack_insertion_policy
@@ -481,22 +531,39 @@ pub fn simulate_flow_timeline(
                     }
                 }
                 if slack_policy == SlackInsertionPolicy::InFlightLookaheadGuard {
-                    let pred_end_est = t + est_unit_dur_us[u_idx];
+                    // Multi-hop critical-path arrival lookahead along the live intra-microbatch
+                    // frontier (up to 4 hops): propagates earliest physical arrival time across
+                    // stages so slack ops fill idle bubbles without delaying arriving critical work.
                     let my_mb = nid / n_units;
-                    for &s_nid in &succ[nid] {
-                        if s_nid / n_units != my_mb || indeg[s_nid] != 1 {
+                    let mut frontier: Vec<(usize, f64, u8)> = vec![(nid, t + est_unit_dur_us[u_idx], 0)];
+                    while let Some((cur_nid, cur_end_est, depth)) = frontier.pop() {
+                        if depth >= 4 {
                             continue;
                         }
-                        let su = s_nid % n_units;
-                        if is_slack_op[su] {
-                            continue;
-                        }
-                        for &sd in &plan.unit_bindings[su].devices {
-                            if !plan.unit_bindings[u_idx].devices.contains(&sd)
-                                && pred_end_est < earliest_crit_on_dev[sd as usize]
-                            {
-                                earliest_crit_on_dev[sd as usize] = pred_end_est;
+                        let cur_u = cur_nid % n_units;
+                        for &s_nid in &succ[cur_nid] {
+                            if s_nid / n_units != my_mb || indeg[s_nid] != 1 {
+                                continue;
                             }
+                            let su = s_nid % n_units;
+                            if is_slack_op[su] {
+                                continue;
+                            }
+                            let arrival_est = cur_end_est.max(node_data_ready_us[s_nid]);
+                            for &sd in &plan.unit_bindings[su].devices {
+                                if !plan.unit_bindings[cur_u].devices.contains(&sd)
+                                    && arrival_est < earliest_crit_on_dev[sd as usize]
+                                {
+                                    earliest_crit_on_dev[sd as usize] = arrival_est;
+                                }
+                            }
+                            let next_start = plan.unit_bindings[su]
+                                .devices
+                                .iter()
+                                .fold(arrival_est, |acc, &sd| {
+                                    acc.max(*engine_free.get(&(sd, 0)).unwrap_or(&0.0))
+                                });
+                            frontier.push((s_nid, next_start + est_unit_dur_us[su], depth + 1));
                         }
                     }
                 }
@@ -859,7 +926,8 @@ pub fn simulate_flow_timeline(
                     }
                 } else {
                     let need_unshard = res.is_sharded_collective()
-                        && (unit.kind == ExecUnitKind::Forward
+                        && ((unit.kind == ExecUnitKind::Forward
+                            && (res.reshard_after_forward || mb == 0))
                             || (res.reshard_after_forward
                                 && matches!(
                                     unit.kind,
@@ -958,40 +1026,67 @@ pub fn simulate_flow_timeline(
             // Local block compute depends only on intra-block parallelism (tp, sp, cp, ep);
             // pure data-parallel replication/sharding (dp_shard, dp_replicate) is modeled via
             // explicit AllGather/ReduceScatter/AllReduce collectives.
+            // When `defer_backward_weight` is false, the runtime fuses `BackwardInput` +
+            // `BackwardWeight` into a single `BackwardCombined` autograd pass (retaining full
+            // `torch.compile` compatibility since `retain_graph=False`), so the paired
+            // `BackwardWeight` unit incurs zero additional compute time.
+            let has_paired_bw = unit.kind == ExecUnitKind::BackwardInput
+                && unit.paired_forward.is_some()
+                && graph.units.iter().any(|other| {
+                    other.paired_forward == unit.paired_forward
+                        && other.kind == ExecUnitKind::BackwardWeight
+                });
+            let is_fused_noop_bw = !plan.schedule.defer_backward_weight
+                && unit.kind == ExecUnitKind::BackwardWeight
+                && unit.paired_forward.is_some()
+                && graph.units.iter().any(|other| {
+                    other.paired_forward == unit.paired_forward
+                        && other.kind == ExecUnitKind::BackwardInput
+                });
+            let effective_probe_kind = if !plan.schedule.defer_backward_weight && has_paired_bw {
+                ExecUnitKind::BackwardCombined
+            } else {
+                unit.kind
+            };
+
             let mut compute_parallel = binding.parallel;
             compute_parallel.dp_shard = 1;
             compute_parallel.dp_replicate = 1;
-            let block_key = ProbeKey::BlockExec {
-                archetype_id: unit.archetype_id,
-                kind: unit.kind,
-                parallel: compute_parallel,
-                remat_mode: remat_mode.clone(),
-                compile_mode: binding.compile_mode,
-                precision: unit.precision.clone(),
+            let mut dur_us = if is_fused_noop_bw {
+                0.0
+            } else {
+                let block_key = ProbeKey::BlockExec {
+                    archetype_id: unit.archetype_id,
+                    kind: effective_probe_kind,
+                    parallel: compute_parallel,
+                    remat_mode: remat_mode.clone(),
+                    compile_mode: binding.compile_mode,
+                    precision: unit.precision.clone(),
+                };
+                // Conservative fallback when a probe has not yet been measured: use the measured
+                // local baseline for the same (archetype, kind) if available, otherwise a high
+                // sentinel so unprobed candidates never falsely beat measured plans.
+                let local_base_key = ProbeKey::BlockExec {
+                    archetype_id: unit.archetype_id,
+                    kind: effective_probe_kind,
+                    parallel: BlockParallelSpec::local(),
+                    remat_mode: "none".to_string(),
+                    compile_mode: BlockCompileMode::ExplicitPythonOp,
+                    precision: unit.precision.clone(),
+                };
+                let fallback_us = oracle
+                    .get(&local_base_key)
+                    .map(|r| r.latency.mean_us)
+                    .unwrap_or(10_000.0);
+                query_probe_latency_us(
+                    oracle,
+                    &block_key,
+                    fallback_us,
+                    &mut rng,
+                    &mut missing_probes,
+                    &mut hit_oom_probe,
+                )
             };
-            // Conservative fallback when a probe has not yet been measured: use the measured
-            // local baseline for the same (archetype, kind) if available, otherwise a high
-            // sentinel so unprobed candidates never falsely beat measured plans.
-            let local_base_key = ProbeKey::BlockExec {
-                archetype_id: unit.archetype_id,
-                kind: unit.kind,
-                parallel: BlockParallelSpec::local(),
-                remat_mode: "none".to_string(),
-                compile_mode: BlockCompileMode::ExplicitPythonOp,
-                precision: unit.precision.clone(),
-            };
-            let fallback_us = oracle
-                .get(&local_base_key)
-                .map(|r| r.latency.mean_us)
-                .unwrap_or(10_000.0);
-            let mut dur_us = query_probe_latency_us(
-                oracle,
-                &block_key,
-                fallback_us,
-                &mut rng,
-                &mut missing_probes,
-                &mut hit_oom_probe,
-            );
             // Account for empirical intra-block TP AllReduce, CP AllToAll, and EP AllToAll collectives.
             let act_bytes: u64 = graph.units[lifecycle_source_uid]
                 .outputs
@@ -1095,8 +1190,10 @@ pub fn simulate_flow_timeline(
             for &d in &binding.devices {
                 engine_free.insert((d, 0), compute_end);
                 per_device_compute_us[d as usize] += dur_us;
-                last_compute_interval.insert(d, (compute_start, compute_end, unit.archetype_id));
-                dev_compute_starts.entry(d).or_default().push(compute_start);
+                if dur_us > 0.0 {
+                    last_compute_interval.insert(d, (compute_start, compute_end, unit.archetype_id));
+                    dev_compute_starts.entry(d).or_default().push(compute_start);
+                }
             }
             let op_id = timeline.len() as u32;
             timeline.push(ScheduledOp {
@@ -1206,9 +1303,11 @@ pub fn simulate_flow_timeline(
                         if emp.is_none() {
                             missing_probes.insert(key);
                         }
+                        // Post-backward ReduceScatter / AllReduce runs on its own collective
+                        // stream (engine slot 7), overlapping full-duplex with AllGather (slot 3).
                         let mut start_t = compute_end;
                         for &d in &res.devices {
-                            start_t = start_t.max(*engine_free.get(&(d, 3)).unwrap_or(&0.0));
+                            start_t = start_t.max(*engine_free.get(&(d, 7)).unwrap_or(&0.0));
                         }
                         let (s, e) = schedule_on_links(
                             topology,
@@ -1221,7 +1320,7 @@ pub fn simulate_flow_timeline(
                             &mut congested_links,
                         );
                         for &d in &res.devices {
-                            engine_free.insert((d, 3), e);
+                            engine_free.insert((d, 7), e);
                             per_device_comm_us[d as usize] += e - s;
                         }
                         let c_op_id = timeline.len() as u32;
@@ -1426,9 +1525,46 @@ pub fn simulate_flow_timeline(
         }
     }
 
-    // Step-end global synchronization barrier (unless staggered optimizer is explicitly selected).
-    let mut step_us = timeline.iter().map(|op| op.end_us).fold(0.0f64, f64::max);
-    if !plan.schedule.staggered_optimizer && topology.gpu_devices().len() > 1 {
+    // Step-end global synchronization barrier vs periodic staggered-optimizer initiation interval.
+    // Under iterative modulo scheduling (Rau 1994; Qi et al. ICLR 2024), when each device executes
+    // its local optimizer step asynchronously without a global step barrier (`staggered_optimizer`),
+    // the exact minimum non-colliding steady-state step period is:
+    //   T_step = max_{d in GPUs} (last_end[d] - first_start[d]).
+    let makespan_us = timeline.iter().map(|op| op.end_us).fold(0.0f64, f64::max);
+    let mut step_us = makespan_us;
+    if plan.schedule.staggered_optimizer && topology.gpu_devices().len() > 1 {
+        let mut dev_first = vec![f64::INFINITY; max_dev];
+        let mut dev_last = vec![0.0f64; max_dev];
+        for op in &timeline {
+            if matches!(op.kind, OpKind::ExecUnit { .. } | OpKind::Comm { .. })
+                && op.end_us > op.start_us
+            {
+                for &d in &op.devices {
+                    let idx = d as usize;
+                    if idx < max_dev {
+                        if op.start_us < dev_first[idx] {
+                            dev_first[idx] = op.start_us;
+                        }
+                        if op.end_us > dev_last[idx] {
+                            dev_last[idx] = op.end_us;
+                        }
+                    }
+                }
+            }
+        }
+        let mii_us = topology
+            .gpu_devices()
+            .into_iter()
+            .filter_map(|d| {
+                let idx = d as usize;
+                (dev_first[idx].is_finite() && dev_last[idx] > dev_first[idx])
+                    .then_some(dev_last[idx] - dev_first[idx])
+            })
+            .fold(0.0f64, f64::max);
+        if mii_us > 0.0 {
+            step_us = mii_us;
+        }
+    } else if !plan.schedule.staggered_optimizer && topology.gpu_devices().len() > 1 {
         let gpus = topology.gpu_devices();
         let sync_id = timeline.len() as u32;
         let sync_deps: Vec<u32> = timeline.last().map(|o| vec![o.op_id]).unwrap_or_default();
@@ -1440,11 +1576,11 @@ pub fn simulate_flow_timeline(
             },
             devices: gpus,
             engine: EngineKind::Collective,
-            start_us: step_us,
-            end_us: step_us + sync_us,
+            start_us: makespan_us,
+            end_us: makespan_us + sync_us,
             deps: sync_deps,
         });
-        step_us += sync_us;
+        step_us = makespan_us + sync_us;
     }
 
     // Symbolic periodic steady-state scaling when M > explicit_per_mb_limit.

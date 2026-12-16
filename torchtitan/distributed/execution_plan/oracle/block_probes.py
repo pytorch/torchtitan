@@ -145,6 +145,24 @@ class BlockExecProbeExecutor(ProbeExecutor):
         )
 
         step = _find_archetype_step(ctx, archetype_id)
+        arch_spec = next(
+            (a for a in ctx.captured.archetypes if a.id == archetype_id),
+            None,
+        )
+        # Selective activation checkpointing mutates cached buffers inside grouped-GEMM MoE kernels;
+        # reject SAC cleanly for MoE archetypes so full recomputation or Keep is selected instead.
+        if (
+            arch_spec is not None
+            and arch_spec.is_moe
+            and remat_mode in ("attn_only", "ffn_only")
+        ):
+            return ProbeRecord(
+                key=key,
+                latency=EmpiricalDistribution.from_samples([1.0]),
+                peak_mem_delta_bytes=0,
+                steady_mem_delta_bytes=0,
+                status="Unsupported",
+            )
         mod = step.module
         adapter = step.call_adapter
         was_meta = has_meta_tensors(mod)
@@ -160,7 +178,8 @@ class BlockExecProbeExecutor(ProbeExecutor):
             moved = True
 
         inputs = tuple(
-            ctx.activations.slice_inputs_for_parallel(
+            t.contiguous() if isinstance(t, torch.Tensor) else t
+            for t in ctx.activations.slice_inputs_for_parallel(
                 archetype_id,
                 parallel,
                 ctx.device,
@@ -175,6 +194,12 @@ class BlockExecProbeExecutor(ProbeExecutor):
         )
         run_mod: Any = mod
         if use_compile:
+            if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
+                torch._dynamo.config.cache_size_limit = max(
+                    int(torch._dynamo.config.cache_size_limit), 256
+                )
+            if hasattr(torch, "_functorch") and hasattr(torch._functorch, "config"):
+                torch._functorch.config.donated_buffer = False
             inductor_mode = (
                 "max-autotune-no-cudagraphs"
                 if compile_mode == "FusedKernelVariant"
@@ -202,6 +227,7 @@ class BlockExecProbeExecutor(ProbeExecutor):
             remat_mode=remat_mode if remat_mode in ("none", "full", "attn_only", "ffn_only") else "none",
             compiled_callable=run_mod if use_compile else None,
             call_adapter=adapter,
+            defer_linear_bw=kind in ("BackwardInput", "BackwardWeight"),
         )
 
         try:
@@ -289,7 +315,7 @@ class BlockExecProbeExecutor(ProbeExecutor):
                 status="Oom",
             )
         except Exception:
-            if not use_compile:
+            if not use_compile and remat_mode not in ("attn_only", "ffn_only"):
                 raise
             return ProbeRecord(
                 key=key,

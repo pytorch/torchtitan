@@ -224,6 +224,37 @@ def test_split_block_runner_f_bx_bw_exact_alignment(remat_mode: str) -> None:
         assert torch.allclose(p_dut.grad, p_ref.grad, atol=1e-5, rtol=1e-5), f"Grad mismatch for {n}"
 
 
+@pytest.mark.parametrize("remat_mode", ["none", "full"])
+def test_split_block_runner_flop_neutral_deferred_linear_bw(remat_mode: str) -> None:
+    torch.manual_seed(11)
+    ref = TransformerBlock(32)
+    dut = copy.deepcopy(ref)
+    x_ref = torch.randn(4, 16, 32, requires_grad=True)
+    x_dut = x_ref.detach().clone().requires_grad_(True)
+
+    y_ref = ref(x_ref)
+    go = torch.randn_like(y_ref)
+    y_ref.backward(go)
+
+    runner = SplitBlockRunner(dut, remat_mode=remat_mode, defer_linear_bw=True)
+    y_dut, ctx = runner.run_forward((x_dut,))
+    assert torch.allclose(y_dut[0], y_ref.detach(), atol=1e-5, rtol=1e-5)
+
+    gx_dut = runner.run_backward_input(ctx, (go,))
+    assert gx_dut[0] is not None
+    assert torch.allclose(gx_dut[0], x_ref.grad, atol=1e-5, rtol=1e-5)
+    # Linear weights must be deferred to B_w while non-Linear norms complete in the single B_x pass.
+    assert len(ctx.pending_linear_bws) == 2
+    assert dut.fc1.weight.grad is None and dut.fc2.weight.grad is None
+    assert dut.norm1.weight.grad is not None
+
+    runner.run_backward_weight(ctx, (go,))
+    assert len(ctx.pending_linear_bws) == 0
+    for (n, p_ref), (_, p_dut) in zip(ref.named_parameters(), dut.named_parameters(), strict=True):
+        assert p_dut.grad is not None, f"Missing grad for {n}"
+        assert torch.allclose(p_dut.grad, p_ref.grad, atol=1e-5, rtol=1e-5), f"Grad mismatch for {n}"
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_unified_memory_pool_coalescing_escaped_hooks_and_cudagraph(tmp_path: Path) -> None:
     device = torch.device("cuda:0")

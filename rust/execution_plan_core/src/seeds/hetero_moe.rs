@@ -46,7 +46,8 @@ use crate::ir::probe::OracleTable;
 use crate::ir::topology::{ClusterTopology, CollectiveAlgorithm};
 use crate::ir::{ExecUnitKind, TaskGraph, ValueKind};
 use crate::seeds::{
-    build_data_parallel_plan, build_pipeline_plan, default_compile_mode, partition_stage_groups,
+    balanced_contiguous_stage_map, build_data_parallel_plan, build_pipeline_plan,
+    default_compile_mode, oracle_layer_costs, partition_stage_groups,
 };
 use crate::traits::SeedGenerator;
 
@@ -175,7 +176,7 @@ impl SeedGenerator for MultimodalBubbleFillSeed {
         &self,
         graph: &TaskGraph,
         topology: &ClusterTopology,
-        _oracle: &OracleTable,
+        oracle: &OracleTable,
     ) -> Vec<PlanState> {
         let gpus = topology.gpu_devices();
         let max_layer = graph.units.iter().map(|u| u.layer_id).max().unwrap_or(0) as usize + 1;
@@ -185,12 +186,13 @@ impl SeedGenerator for MultimodalBubbleFillSeed {
         }
         let dp = (gpus.len() / pp) as u32;
         let groups = partition_stage_groups(&gpus, pp);
-        let per = max_layer.div_ceil(pp);
+        let costs = oracle_layer_costs(graph, oracle);
+        let stage_map = balanced_contiguous_stage_map(&costs, pp);
         build_pipeline_plan(
             &format!("multimodal_bubble_pp{pp}"),
             graph,
             &groups,
-            &|l, _| (l as usize / per).min(pp - 1),
+            &|l, _| stage_map[(l as usize).min(stage_map.len() - 1)],
             BlockParallelSpec::new(dp, 1, 1, 1, 1, 1),
             true,
             false,

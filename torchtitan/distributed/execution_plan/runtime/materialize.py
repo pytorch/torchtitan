@@ -676,6 +676,13 @@ def materialize_plan(
 
     # 3. Compile blocks and construct operator-agnostic F/Bx/Bw SplitBlockRunners.
     block_compiler = AotBlockCompiler(compile_policy)
+    unique_stage_groups = {
+        tuple(int(d) for d in b["devices"]) for b in unit_bindings
+    }
+    defer_bw_plan = (
+        len(unique_stage_groups) > 1
+        and bool(compiled_plan_dict["plan"]["schedule"].get("defer_backward_weight", False))
+    )
     unit_runners: dict[int, SplitBlockRunner] = {}
     for step in captured.steps:
         binding = unit_bindings[step.step_idx]
@@ -715,6 +722,7 @@ def materialize_plan(
             compiled_callable=compiled_fn,
             call_adapter=step.call_adapter,
             diff_input_mask=diff_mask,
+            defer_linear_bw=defer_bw_plan,
         )
 
     # 4. Initialize the unified lifetime-scoped GPU memory pool on CUDA devices.
