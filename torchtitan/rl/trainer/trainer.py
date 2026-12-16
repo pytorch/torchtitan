@@ -267,14 +267,14 @@ class Trainer(Configurable):
 
     @sl.log_trace_span("trainer_warmup")
     async def warmup(self) -> None:
-        """Compile forward, backward, gradient clipping, and optimizer kernels without changing weights.
+        """Compile forward, backward, and gradient-clipping kernels and materialize optimizer state without changing weights.
 
         Before / after::
 
             model parameters, buffers, ntokens_seen           ->  unchanged
             parameter gradients                               ->  None
             optimizer state (e.g. AdamW moments)              ->  allocated at step 0, zeroed
-            compiled regions (fwd, bwd, clip_grad_norm, opt)  ->  warmed
+            compiled regions (fwd, bwd, clip_grad_norm)       ->  warmed
         """
         engine = self.engine
         num_warmup_microbatches = (
