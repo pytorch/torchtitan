@@ -70,13 +70,16 @@ class _FakeTransport:
         self.url = str(next(self._urls)).encode()
         self.connected = set()
         self.registered = []
+        self.unregistered = []
+        self.read_batches = []
         self.reads = []
         self.batch_timeouts = []
 
     def register_memory(self, tensor):
         assert tensor.numel() > 0 and tensor.is_contiguous()
-        self.registered.append(tensor)
-        return _FakeMemory(tensor, self.url)
+        memory = _FakeMemory(tensor, self.url)
+        self.registered.append(memory)
+        return memory
 
     def bind(self):
         return self.url
@@ -91,6 +94,23 @@ class _FakeTransport:
             assert local.shape == remote.data.shape
             self.reads.append((local, remote))
             local.copy_(remote.data)
+
+    def read_batch(self, transfers, *, async_op, timeout):
+        self.batch_timeouts.append(timeout)
+        self.read_batches.append(transfers)
+        for local, remote in transfers:
+            assert remote.url in self.connected
+            assert local.shape == remote.data.shape
+            local.copy_(remote.data)
+        return _FakeWork()
+
+    def unregister_memory(self, memory):
+        self.unregistered.append(memory)
+
+
+class _FakeWork:
+    def wait(self):
+        pass
 
 
 def _has_delta(trainer) -> bool:
@@ -691,6 +711,110 @@ def test_delta_pieces_span_windows(monkeypatch):
     loaded = _load(generator, prefetched)
     for key in target:
         torch.testing.assert_close(loaded[key], target[key], rtol=0, atol=0)
+
+
+def test_gpu_fetch_reads_through_staging_buffers(monkeypatch):
+    # 24-byte buffers: chunks a + b[:2], b[2:] + c[:2], c[2:], so a chunk spans
+    # two groups.
+    config = ModelStateDictTransport.Config(backend="nixl", gpu_staging_nbytes=24)
+    monkeypatch.setattr(m, "new_transport", lambda backend: _FakeTransport())
+    # Staging buffers on CPU.
+    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: None)
+    initial = {key: torch.full((4,), float(i)) for i, key in enumerate("abc")}
+    layout = m.shard_layout(initial)
+    trainer = ModelStateDictTransport(config)
+    source = trainer.register_trainer_source(
+        initial,
+        generator_rank_layouts=[layout],
+        transfer_dtype=None,
+        preserve_dtype_keys=frozenset(),
+    )
+    generator = ModelStateDictTransport(config)
+    generator.connect_generator_gpu(
+        [{key: shard} for key, shard in layout.items()],
+        sources=[source],
+        rank=0,
+        generator_index=0,
+    )
+    batches = generator._transport.read_batches
+
+    for push in range(2):
+        target = {key: value + 10 * push for key, value in initial.items()}
+        asyncio.run(trainer.prepare_transfer(target))
+        # Reading a prefetches chunk 1, reading b prefetches chunk 2, c
+        # prefetches nothing, so the next load reads fresh values.
+        for i, key in enumerate("abc"):
+            destination = {key: torch.zeros(4)}
+            assert generator.read_into(destination) == destination.keys()
+            torch.testing.assert_close(destination[key], target[key])
+            assert len(batches) == 3 * push + min(i + 2, 3)
+    # Each load unregisters its staging buffers after its last group.
+    assert generator._transport.unregistered == generator._transport.registered
+
+    # Check the load order before consuming a prefetched chunk.
+    generator.read_into({"a": torch.zeros(4)})
+    with pytest.raises(AssertionError, match="expected load group 1"):
+        generator.read_into({"c": torch.zeros(4)})
+
+    # Waiting on the prefetched second chunk times out while its registration
+    # may still be in use. Do not attempt to unregister either buffer.
+    timeout = TimeoutError("RDMA read timed out")
+    with patch.object(_FakeWork, "wait", side_effect=timeout) as wait:
+        with pytest.raises(TimeoutError) as error:
+            generator.read_into({"b": torch.zeros(4)})
+        assert error.value is timeout
+        wait.assert_called_once_with()
+    assert len(generator._transport.registered) == 6
+    assert len(generator._transport.unregistered) == 4
+    with pytest.raises(RuntimeError, match="cannot reuse a staging reader"):
+        generator.read_into({"b": torch.zeros(4)})
+    assert len(batches) == 8
+
+    with patch.object(
+        generator._transport, "close_async", new_callable=AsyncMock, create=True
+    ) as close:
+        asyncio.run(generator.close())
+        close.assert_awaited_once_with()
+
+
+def test_gpu_fetch_unpacks_staged_pieces_across_chunks(monkeypatch):
+    # Five 12-byte rows of a [8, 3] float32 piece fit a buffer.
+    config = ModelStateDictTransport.Config(backend="nixl", gpu_staging_nbytes=64)
+    monkeypatch.setattr(m, "new_transport", lambda backend: _FakeTransport())
+    # Staging buffers on CPU.
+    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: None)
+    full = torch.arange(8 * 6, dtype=torch.float32).reshape(8, 6)
+    boxes = {}
+    monkeypatch.setattr(
+        m, "_global_offset_and_local_shape", lambda tensor: boxes[id(tensor)]
+    )
+    layout = {"w": m.TensorShard((0, 0), (8, 6), torch.float32)}
+    sources = []
+    for box in _boxes(full.shape, 2, 1):
+        local = full[_index(*box)]
+        boxes[id(local)] = box
+        trainer = ModelStateDictTransport(config)
+        sources.append(
+            trainer.register_trainer_source(
+                {"w": local},
+                generator_rank_layouts=[layout],
+                transfer_dtype=None,
+                preserve_dtype_keys=frozenset(),
+            )
+        )
+        asyncio.run(trainer.prepare_transfer({"w": local}))
+
+    generator = ModelStateDictTransport(config)
+    generator.connect_generator_gpu(
+        [layout], sources=sources, rank=0, generator_index=0
+    )
+    destination = {"w": torch.zeros_like(full)}
+    generator.read_into(destination)
+    torch.testing.assert_close(destination["w"], full, rtol=0, atol=0)
+    # The two [8, 3] column pieces are read in chunks of rows [0, 5), then [5, 8)
+    # and [0, 1) of the second piece, then [1, 6), then [6, 8).
+    assert len(generator._transport.read_batches) == 4
+    assert all(memory.data.numel() <= 64 for memory in generator._transport.registered)
 
 
 def test_shared_rank_layouts():

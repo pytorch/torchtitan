@@ -32,6 +32,7 @@ from torchtitan.models.common.moe.sharding import (
     router_gate_sharding_config,
     router_sharding_config,
 )
+from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher
 
 from .attention import Inkling2Attention
 from .model import (
@@ -43,7 +44,7 @@ from .model import (
     Inkling2Mini,
     Inkling2RMSNorm,
 )
-from .moe import Inkling2RouterGate, Inkling2TokenDispatcher
+from .moe import Inkling2RouterGate
 
 
 @dataclass(kw_only=True, frozen=True)
@@ -211,7 +212,7 @@ def _moe(shape: _Shape, *, enable_ep: bool) -> MoE.Config:
                 param_init={"weight": _NORMAL},
                 sharding_config=expert_layout,
             ),
-            token_dispatcher=Inkling2TokenDispatcher.Config(
+            token_dispatcher=AllToAllTokenDispatcher.Config(
                 num_experts=shape.num_experts, top_k=shape.top_k
             ),
             activation_fn=SiTUGLU.Config(beta=4.0, linear_beta=25.0),

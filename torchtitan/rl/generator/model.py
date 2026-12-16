@@ -39,7 +39,11 @@ from torchtitan.models.common.moe.token_dispatcher import (
 from torchtitan.quantization._fsdp_tensor import _ShardedFSDPTensor
 from torchtitan.rl.generator.engine import ModelStateDictLoadMode
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
-from torchtitan.rl.transport.model_state_dict import prefetch_buffers
+from torchtitan.rl.transport.model_state_dict import (
+    prefetch_buffers,
+    shard_layout,
+    TensorShard,
+)
 from torchtitan.tools.utils import set_default_dtype
 
 logger = logging.getLogger(__name__)
@@ -482,13 +486,6 @@ class ModelStateDictLoader:
             self._persistent_param_keys,
             self._buffer_keys,
         ) = _fsdp_load_groups(model, frozen_param_keys=frozen_param_keys)
-        self.model_state_dict_load_groups: list[list[str]] = [
-            [key for key, _ in trainable_params]
-            for _, trainable_params, _ in self._fsdp_load_groups
-        ]
-        for keys in (self._persistent_param_keys, self._buffer_keys):
-            if keys:
-                self.model_state_dict_load_groups.append(keys)
         if model_state_dict_load_mode == "gpu_fetch":
             # gpu_fetch writes into the sharded parameter itself, not a quantized
             # parameter's high-precision _tensor.
@@ -499,6 +496,26 @@ class ModelStateDictLoader:
                             "model_state_dict_load_mode='gpu_fetch' does not support "
                             f"quantized parameters ({key})"
                         )
+        self.model_state_dict_load_groups: list[dict[str, TensorShard]] = [
+            shard_layout({key: fsdp_param.sharded_param for key, fsdp_param in params})
+            for _, params, _ in self._fsdp_load_groups
+        ]
+        """Shard layouts in fetch order. ``gpu_fetch`` reads one group at a time;
+        both load modes use their union to tell the trainer which shards to stage.
+        """
+        if self._persistent_param_keys:
+            self.model_state_dict_load_groups.append(
+                shard_layout(
+                    {
+                        key: model.get_parameter(key)
+                        for key in self._persistent_param_keys
+                    }
+                )
+            )
+        if self._buffer_keys:
+            self.model_state_dict_load_groups.append(
+                shard_layout({key: model.get_buffer(key) for key in self._buffer_keys})
+            )
 
         self.prefetched_model_state_dict: dict[str, torch.Tensor] | None = None
         """The pinned CPU buffers a model state dict is prefetched into, and loaded from
@@ -553,6 +570,8 @@ class ModelStateDictLoader:
                 group's sharded storage is reallocated just before its fetch, so a
                 fetch writing outside the current stream (e.g. RDMA) must first wait
                 for queued device work, and must finish writing before it returns.
+                Writes on the current stream (e.g. copies) may still be queued when
+                it returns: the unshard that follows runs on the same stream.
         """
         error = None
         for module, trainable_params, frozen_params in self._fsdp_load_groups:

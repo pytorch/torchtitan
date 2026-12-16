@@ -152,6 +152,27 @@ class TestMuseGlimmerConditionalVision(unittest.TestCase):
                 self.assertIsNotNone(parameter.grad)
                 torch.testing.assert_close(parameter.grad, torch.zeros_like(parameter))
 
+    def test_get_vision_embeds_returns_packed_embeds_and_token_counts(self):
+        """Verify get_vision_embeds returns packed embeddings and per-image split counts."""
+        model = build_model_config(
+            "debugmodel_mm", seq_len=8, parallelism=ParallelismConfig()
+        ).build()
+        model.init_states()
+        assert model.vision_encoder is not None
+
+        pixels = torch.randn(12, model.vision_encoder.conv1_linear.in_features)
+        grid = torch.tensor([[1, 2, 2], [1, 4, 2]])
+
+        with torch.no_grad(), patch(_VARLEN_ATTN, cpu_varlen_attention):
+            vision_embeds, num_tokens = model.get_vision_embeds(pixels, grid_thw=grid)
+            self.assertEqual(num_tokens.tolist(), [1, 2])
+            self.assertEqual(vision_embeds.shape, (3, model.config.dim))
+            per_image = vision_embeds.split(num_tokens.tolist())
+            self.assertEqual(
+                [t.shape for t in per_image],
+                [(1, model.config.dim), (2, model.config.dim)],
+            )
+
 
 class TestMuseGlimmerStateDictAdapterRowPermute(unittest.TestCase):
     def test_a_rank_wide_factor_permutes_like_its_projection(self):
