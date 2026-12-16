@@ -210,11 +210,22 @@ def export_state_dict(
     exported = {}
     for key, value in state_dict.items():
         if isinstance(value, torch.Tensor) and value.is_floating_point():
-            value = value.to(
+            target_dtype = (
                 torch.promote_types(value.dtype, dtype)
                 if key in preserve_dtype_keys
                 else dtype
             )
+            converted = value.to(target_dtype)
+            if converted is not value:
+                for attr in (
+                    "global_shape",
+                    "global_offsets",
+                    "local_offsets",
+                    "local_sizes",
+                ):
+                    if hasattr(value, attr):
+                        setattr(converted, attr, getattr(value, attr))
+            value = converted
         exported[key] = value
     return exported
 
