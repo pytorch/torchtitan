@@ -1639,15 +1639,11 @@ def test_a_stop_that_fails_as_training_ends_ends_the_run_at_its_grace_check(
         lost = True
         await stop_failed.wait()
 
-    async def validate(self, *, step):
-        await asyncio.sleep(0.5)
-        return []
-
     with pytest.raises(RuntimeError, match="a reservation on it is still recorded"):
         _run_with_generator_scan(
             scan,
             trainer_loop=trainer_loop,
-            validate=validate,
+            validate=_block_forever,
             validation=ValidationConfig(validate_after_training=True),
             generator_scheduler=GeneratorScheduler.Config(min_healthy_generators=1),
             actor_system=SimpleNamespace(stop_generator=stop_generator),
