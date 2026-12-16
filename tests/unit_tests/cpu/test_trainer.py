@@ -1114,6 +1114,7 @@ def _optim_step_engine(
     engine.loss = loss
     engine.local_loss_token_count = local_loss_token_count
     engine._step_started = True
+    engine._has_unreduced_gradients = False
     engine.device = torch.device("cpu")
     engine.parallelism_context = SimpleNamespace(dp_enabled=False)
     engine.checkpointer = SimpleNamespace(
@@ -1240,6 +1241,7 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(fake_dp, request):
             for microbatch in microbatch_group
         )
         trainer._step_started = True
+        trainer._has_unreduced_gradients = False
         graph_loss.fill_(sum(next(loss_values) for _ in microbatch_groups))
         # A token-summed /mean metric of 3 per group, like the losses.
         loss_metrics = [
@@ -1871,6 +1873,7 @@ def _run_forward_backward_recording_all_reduce(
     dp_replicate_enabled: bool,
     gradient_accumulation_steps: int,
     defer_fsdp_gradient_reduction: bool = False,
+    ends_step: bool = True,
 ) -> list[bool]:
     part = _RecordingFSDPPart()
     engine = cast(
@@ -1890,20 +1893,33 @@ def _run_forward_backward_recording_all_reduce(
         engine,
         [("input", "labels", {}, {})] * gradient_accumulation_steps,
         defer_fsdp_gradient_reduction=defer_fsdp_gradient_reduction,
+        ends_step=ends_step,
     )
     return part.requires_all_reduce_calls
 
 
 @pytest.mark.parametrize("defer_fsdp_gradient_reduction", [False, True])
+@pytest.mark.parametrize("ends_step", [False, True])
 def test_hsdp_skips_replicate_all_reduce_until_last_accum_group(
     defer_fsdp_gradient_reduction: bool,
+    ends_step: bool,
 ) -> None:
     flags = _run_forward_backward_recording_all_reduce(
         dp_replicate_enabled=True,
         gradient_accumulation_steps=3,
         defer_fsdp_gradient_reduction=defer_fsdp_gradient_reduction,
+        ends_step=ends_step,
     )
-    assert flags == [False, False, True]
+    assert flags == [False, False, ends_step]
+
+
+def test_optim_step_rejects_unreduced_streamed_gradients() -> None:
+    engine = object.__new__(TrainingEngine)
+    engine._step_started = True
+    engine._has_unreduced_gradients = True
+
+    with pytest.raises(RuntimeError, match="ends_step=True"):
+        TrainingEngine.optim_step(engine)
 
 
 def test_hsdp_keeps_all_reduce_on_single_accum_group() -> None:

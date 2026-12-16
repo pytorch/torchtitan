@@ -10,10 +10,9 @@ Losses are sums. N is 509 here, not a power of two, so dividing by a wrong count
 gradients. FSDP 2 with the batcher's uneven per-rank loss tokens matches 1 GPU running both
 ranks' microbatches: optim_step sums the count over the DP ranks.
 
-Streamed forward_backward calls give the optimizer the same gradients as one call. One call and
-two calls run the same operations, so the gradients are bitwise equal on 1 GPU and with PP. HSDP
-all-reduces the replicas once per call instead of once per step, which reassociates the sum
-(allclose).
+Streamed forward_backward calls give the optimizer the exact same gradients as one call across
+1 GPU, HSDP, FSDP (with and without deferred gradient reduction), and PP, because earlier calls
+pass ends_step=False and defer gradient reductions until the step's last call.
 
     pytest tests/rl/unit_tests/gpu/test_loss_token_count.py                 # 1 GPU
     pytest tests/rl/unit_tests/gpu/test_loss_token_count.py -m multi_gpu    # 2 GPUs
@@ -60,10 +59,17 @@ _NUM_LOSS_TOKENS = 509
 # world size, trainer parallelism
 _LAYOUTS = {
     "one_gpu": (1, ParallelismConfig()),
-    # HSDP all-reduces the replicas at each call's last group; PP finalizes gradients per group.
+    # HSDP all-reduces the replicas once at ends_step=True, matching one call bitwise.
     "hsdp": (2, ParallelismConfig(data_parallel_replicate_degree=2)),
     # FSDP reduce-scatters per group in both runs, so the gradients are bitwise equal.
     "fsdp": (2, ParallelismConfig(data_parallel_shard_degree=2)),
+    # Deferred FSDP reduces once at ends_step=True, matching one call bitwise.
+    "fsdp_defer": (
+        2,
+        ParallelismConfig(
+            data_parallel_shard_degree=2, fsdp_defer_gradient_reduction=True
+        ),
+    ),
     "pp": (
         2,
         ParallelismConfig(
@@ -228,9 +234,11 @@ def _run_streamed_vs_one_call(
     )
     one_call_loss = engine.loss.clone()
     engine.optim_step()
-    engine.forward_backward(microbatch_groups=first, aux_loss_denominators=denominators)
     engine.forward_backward(
-        microbatch_groups=second, aux_loss_denominators=denominators
+        microbatch_groups=first, aux_loss_denominators=denominators, ends_step=False
+    )
+    engine.forward_backward(
+        microbatch_groups=second, aux_loss_denominators=denominators, ends_step=True
     )
     streamed_loss = engine.loss.clone()
     engine.optim_step()
@@ -238,10 +246,7 @@ def _run_streamed_vs_one_call(
     assert int(engine.global_loss_token_count) == _NUM_LOSS_TOKENS
     one_call, streamed = gradients
     for name, expected in one_call.items():
-        if layout == "hsdp":
-            torch.testing.assert_close(streamed[name], expected)
-        else:
-            assert torch.equal(streamed[name], expected), name
+        assert torch.equal(streamed[name], expected), name
     if engine.pp_has_last_stage:
         # The calls add the groups' losses in another order.
         torch.testing.assert_close(streamed_loss, one_call_loss)

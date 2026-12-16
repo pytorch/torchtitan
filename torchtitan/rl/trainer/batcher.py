@@ -352,7 +352,8 @@ class Batcher(Configurable):
                 which groups finish first.
                 The step's earlier batches weigh their auxiliary losses with an estimate
                 (`aux_loss.py` module docstring). With HSDP or `fsdp_defer_gradient_reduction`,
-                each batch reduces the gradients once, so a step reduces them several times.
+                a step reduces the gradients once, at its last batch (per-group accelerator graphs:
+                after every group).
                 Needs: no SDC replay and no whole-step accelerator graph (config check; both capture
                 one call per step).
         """

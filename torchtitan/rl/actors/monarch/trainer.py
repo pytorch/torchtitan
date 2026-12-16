@@ -68,8 +68,12 @@ class _TrainerActorEndpoints:
             list[list[TrainingMicrobatch]] | list[list[RDMAMicrobatch]]
         ),
         aux_loss_denominators: torch.Tensor,
+        *,
+        ends_step: bool,
     ) -> dict[str, float] | None:
-        return await super().forward_backward(microbatch_groups, aux_loss_denominators)
+        return await super().forward_backward(
+            microbatch_groups, aux_loss_denominators, ends_step=ends_step
+        )
 
     @concurrent_endpoint
     async def optim_step(

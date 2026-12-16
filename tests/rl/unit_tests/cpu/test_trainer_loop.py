@@ -61,14 +61,24 @@ def _controller(
 ) -> Controller:
     """A controller with only the state `_trainer_loop` reads; each actor call appends to `events`."""
     version = 0
+    step_calls = 0
 
-    async def forward_backward(microbatch_groups, aux_loss_denominators):
+    async def forward_backward(
+        microbatch_groups, aux_loss_denominators, *, ends_step=True
+    ):
+        nonlocal step_calls
         events.append(f"fwd_bwd {version + 1}")
         controller.forward_backward_calls.append(microbatch_groups)
         controller.aux_loss_denominators_by_call.append(aux_loss_denominators)
+        controller.ends_step_by_call.append(ends_step)
+        step_calls += 1
         if on_forward_backward is not None:
             await on_forward_backward(version + 1)
-        return _RankValues({"loss/mean": 1.0})
+        if not ends_step:
+            return _RankValues({})
+        loss_sum = float(step_calls)
+        step_calls = 0
+        return _RankValues({"loss/mean": loss_sum})
 
     async def optim_step(**kwargs):
         nonlocal version
@@ -102,6 +112,7 @@ def _controller(
     )
     controller.forward_backward_calls = []
     controller.aux_loss_denominators_by_call = []
+    controller.ends_step_by_call = []
     controller.start_step = 0
     controller._trainer_policy_version = 0
     controller._validation_tasks = []
@@ -285,6 +296,7 @@ def test_streamed_step_trains_each_batch_then_divides_its_metrics_once() -> None
     # One call per batch, then one optimizer step for the step's 3 + 5 + 4 loss tokens.
     assert events[:4] == ["fwd_bwd 1", "fwd_bwd 1", "fwd_bwd 1", "optim 1"]
     assert len(controller.forward_backward_calls) == 3
+    assert controller.ends_step_by_call == [False, False, True]
     # Each call's aux losses divide by the routed tokens per loss token sent so far:
     # 12 / 3, (12 + 4) / (3 + 5), and the step's (12 + 4 + 8) / 12 for the last call.
     torch.testing.assert_close(
@@ -322,11 +334,11 @@ def test_stream_closing_mid_step_skips_the_optimizer_step() -> None:
 def test_nan_loss_mid_step_skips_the_optimizer_step() -> None:
     events: list[str] = []
     controller = _controller(events)
-    losses = iter([float("nan"), 1.0])
+    results = iter([{}, {"loss/mean": float("nan")}])
 
     async def forward_backward(*args, **kwargs):
         events.append("fwd_bwd")
-        return _RankValues({"loss/mean": next(losses)})
+        return _RankValues(next(results))
 
     controller.trainer.all_ranks.forward_backward = _Endpoint(forward_backward)
     queue: asyncio.Queue = asyncio.Queue()
@@ -345,7 +357,7 @@ def test_batches_are_sent_before_earlier_calls_return() -> None:
     num_finished = 0
     num_in_flight_at_send: list[int] = []
 
-    def forward_backward_call(*args):
+    def forward_backward_call(*args, **kwargs):
         # Like the trainer actor: the call is sent at once, and calls run one after another.
         async def run(previous: asyncio.Task | None):
             nonlocal num_finished
