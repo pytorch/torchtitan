@@ -148,19 +148,31 @@ class DeviceMeshCache:
 
 
 class DirectionalP2pChannels:
-    """Parity-indexed directional (`src < dst` / `src > dst`) P2P process groups and streams.
+    """Directed pairwise and parity-indexed (`src < dst` / `src > dst`) P2P channels.
 
-    Allocates `num_channels` independent directional communicator pairs (default 2: even/odd
-    step parity) so adjacent training steps under staggered optimizer execution never contend
-    on a shared NCCL communicator stream.
+    When a compiled timeline specifies active directed P2P pairs `{(src, dst)}`, creates
+    dedicated 2-rank NCCL communicators per directed edge (up to `max_pair_groups_per_rank`)
+    in deterministic global order across all ranks. Separating `(k -> k+1)`, `(k-1 -> k)`,
+    `(k -> k-1)`, and `(k+1 -> k)` onto independent 2-rank communicators eliminates NCCL
+    stream head-of-line serialization between left/right neighbors and forward/backward waves
+    on 1F1B, ZB-H2, ZB-V, DualPipe-V, and multi-node pipelines. Any overflow pair or dynamic
+    peer-offload op uses the parity-indexed directional world channels.
     """
 
-    def __init__(self, *, device: torch.device, num_channels: int = 2) -> None:
+    def __init__(
+        self,
+        *,
+        device: torch.device,
+        num_channels: int = 2,
+        directed_p2p_pairs: set[tuple[int, int]] | None = None,
+        max_pair_groups_per_rank: int = 6,
+    ) -> None:
         self.device = device
         self.is_cuda = device.type == "cuda"
         self.num_channels = max(1, int(num_channels))
         self.forward_pgs: list[dist.ProcessGroup] = []
         self.backward_pgs: list[dist.ProcessGroup] = []
+        self.pair_pgs: dict[tuple[int, int], dist.ProcessGroup] = {}
         self.forward_streams: list[torch.cuda.Stream] = (
             [torch.cuda.Stream(device=device) for _ in range(self.num_channels)]
             if self.is_cuda
@@ -173,7 +185,9 @@ class DirectionalP2pChannels:
         )
 
         if dist.is_initialized() and dist.get_world_size() > 1:
-            world_ranks = list(range(dist.get_world_size()))
+            rank = dist.get_rank()
+            world_size = dist.get_world_size()
+            world_ranks = list(range(world_size))
             warm = torch.zeros(1, dtype=torch.int32, device=device) if self.is_cuda else None
             for _ in range(self.num_channels):
                 fpg = dist.new_group(ranks=world_ranks)
@@ -185,6 +199,25 @@ class DirectionalP2pChannels:
                     # never trigger lazy 2-rank communicator creation deadlocks on step 0.
                     dist.all_reduce(warm, group=fpg)
                     dist.all_reduce(warm, group=bpg)
+
+            if directed_p2p_pairs:
+                per_rank_count: dict[int, int] = {}
+                for src, dst in sorted(directed_p2p_pairs):
+                    if src == dst or not (0 <= src < world_size and 0 <= dst < world_size):
+                        continue
+                    if (
+                        per_rank_count.get(src, 0) >= max_pair_groups_per_rank
+                        or per_rank_count.get(dst, 0) >= max_pair_groups_per_rank
+                    ):
+                        continue
+                    pair_ranks = sorted((src, dst))
+                    pg = dist.new_group(ranks=pair_ranks)
+                    per_rank_count[src] = per_rank_count.get(src, 0) + 1
+                    per_rank_count[dst] = per_rank_count.get(dst, 0) + 1
+                    if rank in pair_ranks:
+                        if warm is not None:
+                            dist.all_reduce(warm, group=pg)
+                        self.pair_pgs[(src, dst)] = pg
 
         self.forward_pg: dist.ProcessGroup | None = self.forward_pgs[0] if self.forward_pgs else None
         self.backward_pg: dist.ProcessGroup | None = (
@@ -204,11 +237,14 @@ class DirectionalP2pChannels:
         *,
         channel_idx: int = 0,
     ) -> dist.ProcessGroup:
-        """Return the direction- and parity-matched P2P process group (`forward` iff `src < dst`)."""
-        if not self.forward_pgs or not self.backward_pgs:
-            raise RuntimeError("DirectionalP2pChannels requires an initialized multi-rank process group.")
+        """Return the dedicated directed pairwise group if provisioned, else directional world group."""
         if src_rank == dst_rank:
             raise ValueError(f"P2P transfer requires src_rank != dst_rank, got {src_rank}.")
+        pair_pg = self.pair_pgs.get((src_rank, dst_rank))
+        if pair_pg is not None:
+            return pair_pg
+        if not self.forward_pgs or not self.backward_pgs:
+            raise RuntimeError("DirectionalP2pChannels requires an initialized multi-rank process group.")
         slot = int(channel_idx) % self.num_channels
         return self.forward_pgs[slot] if src_rank < dst_rank else self.backward_pgs[slot]
 
@@ -620,10 +656,28 @@ def materialize_plan(
     rank = dist.get_rank() if dist.is_initialized() else 0
     world_size = dist.get_world_size() if dist.is_initialized() else 1
 
+    directed_p2p_pairs: set[tuple[int, int]] = set()
+    for op in compiled_plan_dict.get("timeline", ()):
+        kind = op.get("kind")
+        if isinstance(kind, dict) and "Comm" in kind:
+            comm = kind["Comm"]
+            if comm.get("kind") == "P2pSendRecv":
+                src_devs = [int(d) for d in comm.get("src_devices", ())]
+                dst_devs = [int(d) for d in comm.get("dst_devices", ())]
+                n_lanes = max(len(src_devs), len(dst_devs))
+                for lane in range(n_lanes):
+                    s = src_devs[lane % len(src_devs)]
+                    d = dst_devs[lane % len(dst_devs)]
+                    if s != d:
+                        directed_p2p_pairs.add((s, d))
+
     s_reg = state_registry or build_default_state_registry()
     p_reg = parallel_registry or build_default_parallel_registry()
     mesh_cache = DeviceMeshCache(device_type=device.type)
-    p2p_channels = DirectionalP2pChannels(device=device)
+    p2p_channels = DirectionalP2pChannels(
+        device=device,
+        directed_p2p_pairs=directed_p2p_pairs,
+    )
     cpu_offload_mgr = CpuStateOffloadManager(device=device)
     host_offload_pool = PinnedHostOffloadPool(
         budget_bytes=int(memory_pool_cfg.host_offload_budget_gb * (1024**3)),

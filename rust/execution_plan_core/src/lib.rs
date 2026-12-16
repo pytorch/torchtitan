@@ -1641,4 +1641,143 @@ mod tests {
             .expect("optimizer must finish without comparator total-order panic");
         assert!(!res.top_plans.is_empty());
     }
+
+    #[test]
+    fn test_hsdp_subgroup_domain_routing_and_corun_comp_slowdown() {
+        use crate::ir::probe::{
+            EmpiricalDistribution, OffsetBucket, ProbeKey, ProbeRecord, ProbeStatus,
+        };
+        use crate::seeds::data_sharding::{FsdpReplicatedSeed, HsdpCpHybridSeed};
+        use crate::traits::SeedGenerator;
+
+        let mut g = sample_two_layer_graph(8);
+        for rev_idx in 0..2u32 {
+            let l = 1 - rev_idx;
+            let bwd_uid = 2 + rev_idx;
+            let grad_vid = 2 + rev_idx;
+            let mut inputs = vec![l];
+            if rev_idx > 0 {
+                inputs.push(grad_vid - 1);
+            }
+            g.units.push(ExecUnit {
+                id: bwd_uid,
+                archetype_id: 0,
+                fqn: format!("layers.{l}.bwd"),
+                kind: ExecUnitKind::BackwardCombined,
+                layer_id: l,
+                loop_iter: 0,
+                state_id: Some(l),
+                paired_forward: Some(l),
+                inputs,
+                outputs: vec![grad_vid],
+                allow_cpu: false,
+                can_split_bw: false,
+                precision: PrecisionSpec::bf16(),
+                non_exportable: false,
+            });
+            g.values[l as usize].consumers.push(bwd_uid);
+            g.values.push(ValueSpec {
+                id: grad_vid,
+                name: format!("grad_h{l}"),
+                kind: ValueKind::Grad,
+                producer: Some(bwd_uid),
+                consumers: if rev_idx == 0 { vec![bwd_uid + 1] } else { vec![] },
+                shape: vec![2, 1024, 1024],
+                dtype_bytes: 2,
+                nbytes: 4_194_304,
+                is_dynamic_shape: false,
+                precision: PrecisionSpec::bf16(),
+            });
+            g.states[l as usize].tied_unit_ids.push(bwd_uid);
+        }
+        // Large enough params so inter-node vs intra-node AllGather/ReduceScatter difference is clear.
+        for s in &mut g.states {
+            s.param_bytes = 512 * (1u64 << 20);
+            s.grad_bytes = 512 * (1u64 << 20);
+            s.opt_bytes = 2048 * (1u64 << 20);
+        }
+        assert!(g.validate().is_ok());
+
+        let topo = ClusterTopology::rail_optimized_fat_tree(2, 8, 141 * (1u64 << 30), 2.0);
+        let mut oracle = OracleTable::new();
+        for (kind, dur_us) in [
+            (ExecUnitKind::Forward, 2000.0),
+            (ExecUnitKind::BackwardCombined, 4000.0),
+        ] {
+            oracle.insert(ProbeRecord {
+                key: ProbeKey::BlockExec {
+                    archetype_id: 0,
+                    kind,
+                    parallel: BlockParallelSpec::local(),
+                    remat_mode: "none".to_string(),
+                    precision: PrecisionSpec::bf16(),
+                    compile_mode: BlockCompileMode::AotInductorCudaGraph,
+                },
+                latency: EmpiricalDistribution::from_samples(vec![dur_us]).unwrap(),
+                peak_mem_delta_bytes: 64_000_000,
+                steady_mem_delta_bytes: 32_000_000,
+                status: ProbeStatus::Ok,
+            });
+        }
+
+        // 1. On 2x8 multi-node fat-tree, HSDP (2x8) routes AllGather/ReduceScatter inside intra-node
+        //    NVLink domain (`domain 1`) instead of cross-node spine (`domain 0`), beating flat 16-GPU ZeRO-3.
+        let flat_zero3 = FsdpReplicatedSeed
+            .generate(&g, &topo, &oracle)
+            .into_iter()
+            .find(|p| p.seed_name == "fsdp2_zero3")
+            .expect("fsdp2_zero3 must exist");
+        let hsdp_2x8 = HsdpCpHybridSeed
+            .generate(&g, &topo, &oracle)
+            .into_iter()
+            .find(|p| p.seed_name == "hsdp_2x8")
+            .expect("hsdp_2x8 must exist");
+        let flat_out = evaluate_tier1(&g, &topo, &oracle, &flat_zero3, 0.05);
+        let hsdp_out = evaluate_tier1(&g, &topo, &oracle, &hsdp_2x8, 0.05);
+        assert!(flat_out.metrics.feasible && hsdp_out.metrics.feasible);
+        assert!(
+            hsdp_out.metrics.deterministic_step_us < flat_out.metrics.deterministic_step_us,
+            "2x8 HSDP ({:.1} us) should beat flat 16-GPU cross-node FSDP2 ZeRO-3 ({:.1} us)",
+            hsdp_out.metrics.deterministic_step_us,
+            flat_out.metrics.deterministic_step_us
+        );
+
+        // 2. Empirical CoRunInterference comp_slow penalizes overlapped ReduceScatters on fsdp2_zero2
+        //    vs fsdp2_zero2_nosync (which defers ReduceScatter to the final microbatch).
+        let zero2 = FsdpReplicatedSeed
+            .generate(&g, &topo, &oracle)
+            .into_iter()
+            .find(|p| p.seed_name == "fsdp2_zero2")
+            .expect("fsdp2_zero2 must exist");
+        let zero2_nosync = FsdpReplicatedSeed
+            .generate(&g, &topo, &oracle)
+            .into_iter()
+            .find(|p| p.seed_name == "fsdp2_zero2_nosync")
+            .expect("fsdp2_zero2_nosync must exist");
+        for bucket in [
+            OffsetBucket::Phase0,
+            OffsetBucket::Phase25,
+            OffsetBucket::Phase50,
+            OffsetBucket::Phase75,
+        ] {
+            oracle.overlap_slowdowns.insert(
+                ProbeKey::CoRunInterference {
+                    archetype_id: 0,
+                    comm_kind: crate::ir::plan::CommKind::ReduceScatter,
+                    domain_id: 0,
+                    offset_bucket: bucket,
+                },
+                (1.15, 1.05),
+            );
+        }
+        let z2_out = evaluate_tier1(&g, &topo, &oracle, &zero2, 0.05);
+        let z2_ns_out = evaluate_tier1(&g, &topo, &oracle, &zero2_nosync, 0.05);
+        assert!(z2_out.metrics.feasible && z2_ns_out.metrics.feasible);
+        assert!(
+            z2_ns_out.metrics.deterministic_step_us < z2_out.metrics.deterministic_step_us,
+            "fsdp2_zero2_nosync ({:.1} us) should beat fsdp2_zero2 ({:.1} us) under empirical RS contention",
+            z2_ns_out.metrics.deterministic_step_us,
+            z2_out.metrics.deterministic_step_us
+        );
+    }
 }

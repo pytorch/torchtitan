@@ -36,7 +36,7 @@ Example
 """
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -68,6 +68,7 @@ class ProbeContext:
     config: OracleConfig
     group: dist.ProcessGroup | None = None
     gloo_group: dist.ProcessGroup | None = None
+    domain_groups: dict[tuple[int, int], dist.ProcessGroup] = field(default_factory=dict)
 
 
 class ProbeExecutor(ABC):

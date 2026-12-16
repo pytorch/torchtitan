@@ -35,6 +35,7 @@ Example
 'CoRunInterference'
 """
 
+import os
 import time
 from typing import Any
 
@@ -103,8 +104,166 @@ def _calibrate_sleep_cycles_per_us(device: torch.device) -> float:
     return float(test_cycles) / elapsed_us
 
 
+def _local_world_size(world_size: int, device: torch.device) -> int:
+    env_lws = os.environ.get("LOCAL_WORLD_SIZE")
+    if env_lws is not None and env_lws.isdigit():
+        lws = int(env_lws)
+        if lws > 0 and world_size % lws == 0:
+            return lws
+    if device.type == "cuda":
+        cnt = torch.cuda.device_count()
+        if cnt > 0 and world_size % min(world_size, cnt) == 0:
+            return min(world_size, cnt)
+    return world_size
+
+
+def _resolve_domain_group(
+    ctx: ProbeContext,
+    domain_id: int,
+    group_size: int,
+) -> tuple[dist.ProcessGroup | None, int | None]:
+    """Resolve the physical subgroup and P2P peer rank matching `(domain_id, group_size)`.
+
+    On multi-node clusters (`num_nodes > 1`), `domain_id >= 1` targets an intra-node NVLink
+    domain while `domain_id == 0` targets a cross-node domain (same-rail subgroup when
+    `group_size <= num_nodes`, or multi-node collective subgroup otherwise). All ranks create
+    disjoint partition groups in identical canonical order so communicator init never deadlocks.
+    """
+    if not dist.is_initialized() or ctx.group is None:
+        return None, None
+    world = dist.get_world_size(ctx.group)
+    if world <= 1:
+        return ctx.group, None
+    rank = dist.get_rank(ctx.group)
+    lws = _local_world_size(world, ctx.device)
+    num_nodes = max(1, world // lws)
+    is_intra_node = (num_nodes == 1) or (domain_id >= 1)
+
+    if is_intra_node:
+        eff_size = max(1, min(int(group_size), lws))
+        # Clamp to largest divisor of lws <= eff_size so disjoint intra-node partitions cover all ranks.
+        while eff_size > 1 and lws % eff_size != 0:
+            eff_size -= 1
+        peer = (rank ^ 1) if (lws >= 2 and (rank ^ 1) < world) else None
+        if eff_size == world:
+            return ctx.group, peer
+        cache_key = (1, eff_size)
+        if cache_key not in ctx.domain_groups:
+            my_pg: dist.ProcessGroup | None = None
+            for node_idx in range(num_nodes):
+                node_base = node_idx * lws
+                for off in range(0, lws, eff_size):
+                    ranks = list(range(node_base + off, node_base + off + eff_size))
+                    pg = dist.new_group(ranks=ranks)
+                    if rank in ranks:
+                        my_pg = pg
+            assert my_pg is not None
+            ctx.domain_groups[cache_key] = my_pg
+        return ctx.domain_groups[cache_key], peer
+
+    # Cross-node domain (`domain_id == 0`, `num_nodes > 1`).
+    node_id = rank // lws
+    local_r = rank % lws
+    peer_node = node_id ^ 1
+    peer = (peer_node * lws + local_r) if peer_node < num_nodes else None
+    eff_size = max(1, min(int(group_size), world))
+    if eff_size == world:
+        return ctx.group, peer
+    if eff_size <= num_nodes and num_nodes % eff_size == 0:
+        # Same-rail cross-node subgroup `[local_r + node*lws]` (HSDP replica / cross-node PP rail).
+        cache_key = (0, eff_size)
+        if cache_key not in ctx.domain_groups:
+            my_pg = None
+            for rail in range(lws):
+                for n_off in range(0, num_nodes, eff_size):
+                    ranks = [rail + (n_off + k) * lws for k in range(eff_size)]
+                    pg = dist.new_group(ranks=ranks)
+                    if rank in ranks:
+                        my_pg = pg
+            assert my_pg is not None
+            ctx.domain_groups[cache_key] = my_pg
+        return ctx.domain_groups[cache_key], peer
+
+    while eff_size > 1 and world % eff_size != 0:
+        eff_size -= 1
+    if eff_size == world:
+        return ctx.group, peer
+    cache_key = (2, eff_size)
+    if cache_key not in ctx.domain_groups:
+        my_pg = None
+        for off in range(0, world, eff_size):
+            ranks = list(range(off, off + eff_size))
+            pg = dist.new_group(ranks=ranks)
+            if rank in ranks:
+                my_pg = pg
+        assert my_pg is not None
+        ctx.domain_groups[cache_key] = my_pg
+    return ctx.domain_groups[cache_key], peer
+
+
+def _build_comm_callable(
+    comm_kind: str,
+    probe_bytes: int,
+    ctx: ProbeContext,
+    group: dist.ProcessGroup | None,
+    peer_rank: int | None,
+) -> Any:
+    nelems = max(1, probe_bytes // 2)
+    buf = torch.empty(nelems, dtype=torch.bfloat16, device=ctx.device)
+    if not dist.is_initialized() or group is None or dist.get_world_size(group) <= 1:
+        if comm_kind == "P2pSendRecv" and dist.is_initialized() and peer_rank is not None:
+            recv_buf = torch.empty(nelems, dtype=torch.bfloat16, device=ctx.device)
+
+            def _run_p2p_only() -> None:
+                works = dist.batch_isend_irecv(
+                    [
+                        dist.P2POp(dist.isend, buf, peer_rank),
+                        dist.P2POp(dist.irecv, recv_buf, peer_rank),
+                    ]
+                )
+                for w in works:
+                    w.wait()
+
+            return _run_p2p_only
+        return lambda: buf.clone()
+
+    if comm_kind == "P2pSendRecv" and peer_rank is not None:
+        recv_buf = torch.empty(nelems, dtype=torch.bfloat16, device=ctx.device)
+
+        def _run_p2p() -> None:
+            works = dist.batch_isend_irecv(
+                [
+                    dist.P2POp(dist.isend, buf, peer_rank),
+                    dist.P2POp(dist.irecv, recv_buf, peer_rank),
+                ]
+            )
+            for w in works:
+                w.wait()
+
+        return _run_p2p
+
+    ws = dist.get_world_size(group)
+    shard_elems = max(1, nelems // ws)
+    shard = torch.empty(shard_elems, dtype=torch.bfloat16, device=ctx.device)
+    full = torch.empty(shard_elems * ws, dtype=torch.bfloat16, device=ctx.device)
+    a2a_in = torch.empty(shard_elems * ws, dtype=torch.bfloat16, device=ctx.device) if comm_kind == "AllToAll" else None
+
+    def _run_comm() -> None:
+        if comm_kind == "AllGather":
+            dist.all_gather_into_tensor(full, shard, group=group)
+        elif comm_kind == "ReduceScatter":
+            dist.reduce_scatter_tensor(shard, full, group=group)
+        elif comm_kind == "AllToAll":
+            assert a2a_in is not None
+            dist.all_to_all_single(full, a2a_in, group=group)
+        else:
+            dist.all_reduce(buf, group=group)
+
+    return _run_comm
+
+
 class CommTransferProbeExecutor(ProbeExecutor):
-    """Measures empirical latency for `ProbeKey::CommTransfer` on the active cluster."""
+    """Measures empirical latency for `ProbeKey::CommTransfer` on the exact physical domain."""
 
     @property
     def probe_variant(self) -> str:
@@ -117,48 +276,23 @@ class CommTransferProbeExecutor(ProbeExecutor):
         ctx: ProbeContext,
     ) -> ProbeRecord:
         comm_kind = str(payload["comm_kind"])
+        domain_id = int(payload.get("domain_id", 0))
+        group_size = int(payload.get("group_size", 1))
         nbytes = int(payload["nbytes_bucket"])
         # Cap per-probe collective staging buffer at 256 MiB (past NVLink/IB bandwidth saturation)
         # and scale linearly for multi-gigabyte buckets so 280B+ MoE layer probes never exhaust HBM.
         max_probe_bytes = 256 * 1024 * 1024
         probe_bytes = min(nbytes, max_probe_bytes)
         scale = float(nbytes) / float(max(probe_bytes, 1))
-        nelems = max(1, probe_bytes // 2)
-        buf = torch.empty(nelems, dtype=torch.bfloat16, device=ctx.device)
-        group = ctx.group
 
-        if not dist.is_initialized() or group is None or dist.get_world_size(group) <= 1:
-            def _local_copy() -> None:
-                _ = buf.clone()
-
-            samples = _time_op_us(
-                _local_copy,
-                ctx.device,
-                ctx.config.num_warmup_iters,
-                ctx.config.num_profile_samples,
-            )
-        else:
-            ws = dist.get_world_size(group)
-            shard_elems = max(1, nelems // ws)
-            shard = torch.empty(shard_elems, dtype=torch.bfloat16, device=ctx.device)
-            full = torch.empty(shard_elems * ws, dtype=torch.bfloat16, device=ctx.device)
-
-            def _run_comm() -> None:
-                if comm_kind == "AllGather":
-                    dist.all_gather_into_tensor(full, shard, group=group)
-                elif comm_kind == "ReduceScatter":
-                    dist.reduce_scatter_tensor(shard, full, group=group)
-                elif comm_kind == "AllToAll":
-                    dist.all_to_all_single(full, full.clone(), group=group)
-                else:
-                    dist.all_reduce(buf, group=group)
-
-            samples = _time_op_us(
-                _run_comm,
-                ctx.device,
-                ctx.config.num_warmup_iters,
-                ctx.config.num_profile_samples,
-            )
+        group, peer_rank = _resolve_domain_group(ctx, domain_id, group_size)
+        run_fn = _build_comm_callable(comm_kind, probe_bytes, ctx, group, peer_rank)
+        samples = _time_op_us(
+            run_fn,
+            ctx.device,
+            ctx.config.num_warmup_iters,
+            ctx.config.num_profile_samples,
+        )
 
         scaled_samples = [s * scale for s in samples]
         return ProbeRecord(
@@ -289,6 +423,8 @@ class CoRunInterferenceProbeExecutor(ProbeExecutor):
         ctx: ProbeContext,
     ) -> ProbeRecord:
         archetype_id = int(payload["archetype_id"])
+        comm_kind = str(payload.get("comm_kind", "AllReduce"))
+        domain_id = int(payload.get("domain_id", 0))
         offset_bucket = str(payload.get("offset_bucket", "Phase0"))
         frac = _PHASE_FRACTION.get(offset_bucket, 0.0)
 
@@ -307,18 +443,17 @@ class CoRunInterferenceProbeExecutor(ProbeExecutor):
             )
         )
         nbytes = max(64 * 1024, sum(int(t.numel()) * int(t.element_size()) for t in inputs))
-        comm_buf = torch.empty(max(1, nbytes // 2), dtype=torch.bfloat16, device=ctx.device)
+        world = dist.get_world_size(ctx.group) if (dist.is_initialized() and ctx.group is not None) else 1
+        lws = _local_world_size(world, ctx.device)
+        default_gs = lws if domain_id >= 1 else world
+        group, peer_rank = _resolve_domain_group(ctx, domain_id, default_gs)
 
         def _call_mod() -> Any:
             if adapter is not None:
                 return adapter.invoke(mod, inputs)
             return mod(*inputs)
 
-        def _comm_op() -> None:
-            if dist.is_initialized() and ctx.group is not None and dist.get_world_size(ctx.group) > 1:
-                dist.all_reduce(comm_buf, group=ctx.group)
-            else:
-                comm_buf.mul_(1.0)
+        _comm_op = _build_comm_callable(comm_kind, min(nbytes, 64 * 1024 * 1024), ctx, group, peer_rank)
 
         if ctx.device.type != "cuda":
             solo_comp = _time_op_us(_call_mod, ctx.device, 1, 3)

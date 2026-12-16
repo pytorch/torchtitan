@@ -70,6 +70,14 @@ def _find_archetype_step(ctx: ProbeContext, archetype_id: int) -> Any:
     raise KeyError(f"No CapturedStep found for archetype_id={archetype_id}.")
 
 
+def _param_grad_bytes(mod: torch.nn.Module) -> int:
+    total = 0
+    for p in mod.parameters(recurse=True):
+        if p.grad is not None and p.grad.is_cuda:
+            total += p.grad.numel() * p.grad.element_size()
+    return total
+
+
 def _time_callable_us(
     fn: Any,
     device: torch.device,
@@ -78,6 +86,7 @@ def _time_callable_us(
     *,
     setup_fn: Any | None = None,
     teardown_fn: Any | None = None,
+    exclude_param_grad_mod: torch.nn.Module | None = None,
 ) -> tuple[list[float], int, int]:
     for _ in range(num_warmup):
         state = setup_fn() if setup_fn is not None else None
@@ -85,18 +94,22 @@ def _time_callable_us(
         if teardown_fn is not None:
             teardown_fn(state, out)
         del state, out
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
-        reset_peak_memory_stats(device)
-        base_mem = allocated_memory_bytes(device)
-    else:
-        base_mem = 0
 
     samples_us: list[float] = []
+    peak_delta = 0
     steady_delta = 0
     for sample_idx in range(num_samples):
         state = setup_fn() if setup_fn is not None else None
+        is_last = sample_idx == num_samples - 1
         if device.type == "cuda":
+            pre_mem = 0
+            pre_grad = 0
+            if is_last:
+                torch.cuda.synchronize(device)
+                reset_peak_memory_stats(device)
+                pre_mem = allocated_memory_bytes(device)
+                if exclude_param_grad_mod is not None:
+                    pre_grad = _param_grad_bytes(exclude_param_grad_mod)
             ev_s = torch.cuda.Event(enable_timing=True)
             ev_e = torch.cuda.Event(enable_timing=True)
             ev_s.record()
@@ -104,8 +117,16 @@ def _time_callable_us(
             ev_e.record()
             torch.cuda.synchronize(device)
             samples_us.append(max(0.01, float(ev_s.elapsed_time(ev_e)) * 1000.0))
-            if sample_idx == num_samples - 1:
-                steady_delta = max(0, allocated_memory_bytes(device) - base_mem)
+            if is_last:
+                post_mem = allocated_memory_bytes(device)
+                post_peak = peak_memory_bytes(device)
+                grad_delta = (
+                    max(0, _param_grad_bytes(exclude_param_grad_mod) - pre_grad)
+                    if exclude_param_grad_mod is not None
+                    else 0
+                )
+                peak_delta = max(0, post_peak - pre_mem - grad_delta)
+                steady_delta = max(0, post_mem - pre_mem - grad_delta)
         else:
             t0 = time.perf_counter()
             out = fn(state) if setup_fn is not None else fn()
@@ -114,11 +135,6 @@ def _time_callable_us(
             teardown_fn(state, out)
         del state, out
 
-    if device.type == "cuda":
-        peak_delta = max(0, peak_memory_bytes(device) - base_mem)
-    else:
-        peak_delta = 0
-        steady_delta = 0
     return samples_us, peak_delta, steady_delta
 
 
@@ -276,6 +292,7 @@ class BlockExecProbeExecutor(ProbeExecutor):
                         ctx.config.num_profile_samples,
                         setup_fn=_setup_bwd,
                         teardown_fn=_teardown_bwd,
+                        exclude_param_grad_mod=mod,
                     )
                 elif kind == "BackwardWeight":
                     def _setup_bw() -> tuple[Any, tuple[torch.Tensor | None, ...]]:
@@ -300,6 +317,7 @@ class BlockExecProbeExecutor(ProbeExecutor):
                         ctx.config.num_profile_samples,
                         setup_fn=_setup_bw,
                         teardown_fn=_teardown_bwd,
+                        exclude_param_grad_mod=mod,
                     )
                 else:
                     def _run_bcomb(state: tuple[Any, tuple[torch.Tensor | None, ...]]) -> Any:
@@ -313,6 +331,7 @@ class BlockExecProbeExecutor(ProbeExecutor):
                         ctx.config.num_profile_samples,
                         setup_fn=_setup_bwd,
                         teardown_fn=_teardown_bwd,
+                        exclude_param_grad_mod=mod,
                     )
         except torch.OutOfMemoryError:
             if ctx.device.type == "cuda":

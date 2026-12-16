@@ -201,22 +201,28 @@ pub fn balanced_v_fold_stage_map(layer_costs: &[f64], num_stages: usize) -> (Vec
     }
     b1_bounds[p] = l - best_half;
 
-    let stage_total = |b0: &[usize], b1: &[usize]| -> (f64, Vec<f64>) {
-        let mut totals = vec![0.0f64; p];
+    let stage_score = |b0: &[usize], b1: &[usize]| -> (f64, f64) {
+        let mut mx = 0.0f64;
+        let mut sum_sq = 0.0f64;
         for s in 0..p {
             let c0: f64 = layer_costs[b0[s]..b0[s + 1]].iter().sum();
             let rev_s = p - 1 - s;
             let c1: f64 = layer_costs[(best_half + b1[rev_s])..(best_half + b1[rev_s + 1])]
                 .iter()
                 .sum();
-            totals[s] = c0 + c1;
+            let tot = c0 + c1;
+            mx = mx.max(tot);
+            sum_sq += tot * tot;
         }
-        let mx = totals.iter().copied().fold(0.0f64, f64::max);
-        (mx, totals)
+        (mx, sum_sq)
+    };
+
+    let is_better = |cand: (f64, f64), cur: (f64, f64)| -> bool {
+        cand.0 + 1e-6 < cur.0 || ((cand.0 - cur.0).abs() <= 1e-6 && cand.1 + 1e-3 < cur.1)
     };
 
     for _ in 0..(4 * p) {
-        let (cur_max, _) = stage_total(&b0_bounds, &b1_bounds);
+        let cur_score = stage_score(&b0_bounds, &b1_bounds);
         let mut improved = false;
         for b_idx in 1..p {
             for delta in [-1isize, 1isize] {
@@ -224,8 +230,8 @@ pub fn balanced_v_fold_stage_map(layer_costs: &[f64], num_stages: usize) -> (Vec
                 if cand > b0_bounds[b_idx - 1] && cand < b0_bounds[b_idx + 1] {
                     let old = b0_bounds[b_idx];
                     b0_bounds[b_idx] = cand;
-                    let (new_max, _) = stage_total(&b0_bounds, &b1_bounds);
-                    if new_max + 1e-6 < cur_max {
+                    let new_score = stage_score(&b0_bounds, &b1_bounds);
+                    if is_better(new_score, cur_score) {
                         improved = true;
                         break;
                     }
@@ -240,8 +246,8 @@ pub fn balanced_v_fold_stage_map(layer_costs: &[f64], num_stages: usize) -> (Vec
                 if cand > b1_bounds[b_idx - 1] && cand < b1_bounds[b_idx + 1] {
                     let old = b1_bounds[b_idx];
                     b1_bounds[b_idx] = cand;
-                    let (new_max, _) = stage_total(&b0_bounds, &b1_bounds);
-                    if new_max + 1e-6 < cur_max {
+                    let new_score = stage_score(&b0_bounds, &b1_bounds);
+                    if is_better(new_score, cur_score) {
                         improved = true;
                         break;
                     }

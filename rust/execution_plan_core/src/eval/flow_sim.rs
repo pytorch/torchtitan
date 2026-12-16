@@ -347,6 +347,7 @@ pub fn simulate_flow_timeline(
     let mut per_device_comm_us = vec![0.0f64; max_dev];
     let mut exposed_comm_us = 0.0f64;
     let mut last_compute_interval: BTreeMap<DeviceId, (f64, f64, u32)> = BTreeMap::new();
+    let mut last_comm_interval: BTreeMap<DeviceId, (f64, f64, CommKind, u32)> = BTreeMap::new();
 
     // Determine explicit microbatch count for simulation (symbolic folding when M > limit).
     let sim_mbs = if graph.wave.is_symbolic_periodic() {
@@ -907,6 +908,7 @@ pub fn simulate_flow_timeline(
                     for &d in &participants {
                         engine_free.insert((d, eng_tag), e);
                         per_device_comm_us[d as usize] += e - s;
+                        last_comm_interval.insert(d, (s, e, comm_kind, dom));
                     }
                     let op_id = timeline.len() as u32;
                     timeline.push(ScheduledOp {
@@ -1024,8 +1026,10 @@ pub fn simulate_flow_timeline(
                                 )));
                     if need_unshard && state.param_bytes > 0 {
                         let alg = CollectiveAlgorithm::Auto;
-                        let links = topology.collective_links(&res.devices, alg);
-                        let dom = topology.group_lca_domain(&res.devices).unwrap_or(0);
+                        let shard_len = (res.shard_group_size as usize).clamp(1, res.devices.len());
+                        let shard_devs = &res.devices[..shard_len];
+                        let links = topology.collective_links(shard_devs, alg);
+                        let dom = topology.group_lca_domain(shard_devs).unwrap_or(0);
                         let key = ProbeKey::CommTransfer {
                             comm_kind: CommKind::AllGather,
                             alg,
@@ -1057,7 +1061,7 @@ pub fn simulate_flow_timeline(
                         for &d in &res.devices {
                             start_t = start_t.max(*engine_free.get(&(d, 3)).unwrap_or(&0.0));
                         }
-                        let (s, e) = schedule_on_links(
+                        let (s, mut e) = schedule_on_links(
                             topology,
                             &links,
                             state.param_bytes,
@@ -1068,8 +1072,30 @@ pub fn simulate_flow_timeline(
                             &mut congested_links,
                         );
                         for &d in &res.devices {
+                            if let Some(&(cs, ce, aid)) = last_compute_interval.get(&d) {
+                                if ce > s && cs < e {
+                                    let frac = ((s - cs) / (ce - cs).max(1e-6)).clamp(0.0, 1.0);
+                                    let co_key = ProbeKey::CoRunInterference {
+                                        archetype_id: aid,
+                                        comm_kind: CommKind::AllGather,
+                                        domain_id: dom,
+                                        offset_bucket: OffsetBucket::from_fraction(frac),
+                                    };
+                                    if let Some(&(_, comm_slow)) =
+                                        oracle.overlap_slowdowns.get(&co_key)
+                                    {
+                                        e = s + (e - s) * comm_slow.max(1.0);
+                                    } else {
+                                        missing_probes.insert(co_key);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        for &d in &res.devices {
                             engine_free.insert((d, 3), e);
                             per_device_comm_us[d as usize] += e - s;
+                            last_comm_interval.insert(d, (s, e, CommKind::AllGather, dom));
                         }
                         let op_id = timeline.len() as u32;
                         timeline.push(ScheduledOp {
@@ -1183,12 +1209,14 @@ pub fn simulate_flow_timeline(
                 .map(|&vid| graph.values[vid as usize].nbytes)
                 .sum::<u64>()
                 .max(65_536);
-            let dom_intra = topology.group_lca_domain(&binding.devices).unwrap_or(0);
             if binding.parallel.tp > 1 {
+                let tp_len = (binding.parallel.tp as usize).clamp(1, binding.devices.len());
+                let tp_devs = &binding.devices[..tp_len];
+                let dom_tp = topology.group_lca_domain(tp_devs).unwrap_or(0);
                 let tp_key = ProbeKey::CommTransfer {
                     comm_kind: CommKind::AllReduce,
                     alg: CollectiveAlgorithm::Auto,
-                    domain_id: dom_intra,
+                    domain_id: dom_tp,
                     group_size: binding.parallel.tp,
                     nbytes_bucket: OracleTable::size_bucket(act_bytes),
                 };
@@ -1200,7 +1228,7 @@ pub fn simulate_flow_timeline(
                     })
                     .unwrap_or_else(|| {
                         missing_probes.insert(tp_key);
-                        let links = topology.collective_links(&binding.devices, CollectiveAlgorithm::Auto);
+                        let links = topology.collective_links(tp_devs, CollectiveAlgorithm::Auto);
                         let bw = links
                             .iter()
                             .map(|&l| topology.links[l as usize].bandwidth_bytes_per_us)
@@ -1212,10 +1240,13 @@ pub fn simulate_flow_timeline(
                 dur_us += 2.0 * ar_us;
             }
             if binding.parallel.cp > 1 {
+                let cp_len = (binding.parallel.cp as usize).clamp(1, binding.devices.len());
+                let cp_devs = &binding.devices[..cp_len];
+                let dom_cp = topology.group_lca_domain(cp_devs).unwrap_or(0);
                 let cp_key = ProbeKey::CommTransfer {
                     comm_kind: CommKind::AllToAll,
                     alg: CollectiveAlgorithm::Auto,
-                    domain_id: dom_intra,
+                    domain_id: dom_cp,
                     group_size: binding.parallel.cp,
                     nbytes_bucket: OracleTable::size_bucket(act_bytes),
                 };
@@ -1234,10 +1265,13 @@ pub fn simulate_flow_timeline(
             if binding.parallel.ep > 1 {
                 let arch = &graph.archetypes[unit.archetype_id as usize];
                 let ep_bytes = act_bytes.saturating_mul(arch.top_k.max(1) as u64);
+                let ep_len = (binding.parallel.ep as usize).clamp(1, binding.devices.len());
+                let ep_devs = &binding.devices[..ep_len];
+                let dom_ep = topology.group_lca_domain(ep_devs).unwrap_or(0);
                 let ep_key = ProbeKey::CommTransfer {
                     comm_kind: CommKind::AllToAll,
                     alg: CollectiveAlgorithm::TwoDimHierAllToAll,
-                    domain_id: dom_intra,
+                    domain_id: dom_ep,
                     group_size: binding.parallel.ep,
                     nbytes_bucket: OracleTable::size_bucket(ep_bytes),
                 };
@@ -1274,6 +1308,29 @@ pub fn simulate_flow_timeline(
             }
             if compute_start > prev_comp_free {
                 exposed_comm_us += compute_start - prev_comp_free;
+            }
+            // Apply empirical compute slowdown when this ExecUnit overlaps a concurrent comm op.
+            if dur_us > 0.0 {
+                let tentative_end = compute_start + dur_us;
+                for &d in &binding.devices {
+                    if let Some(&(cs, ce, ckind, cdom)) = last_comm_interval.get(&d) {
+                        if ce > compute_start && cs < tentative_end {
+                            let frac = ((cs - compute_start) / dur_us.max(1e-6)).clamp(0.0, 1.0);
+                            let co_key = ProbeKey::CoRunInterference {
+                                archetype_id: unit.archetype_id,
+                                comm_kind: ckind,
+                                domain_id: cdom,
+                                offset_bucket: OffsetBucket::from_fraction(frac),
+                            };
+                            if let Some(&(comp_slow, _)) = oracle.overlap_slowdowns.get(&co_key) {
+                                dur_us *= comp_slow.max(1.0);
+                            } else {
+                                missing_probes.insert(co_key);
+                            }
+                            break;
+                        }
+                    }
+                }
             }
             let compute_end = compute_start + dur_us;
             for &d in &binding.devices {
@@ -1376,8 +1433,17 @@ pub fn simulate_flow_timeline(
                     }
                     for (ckind, grp_sz) in post_comms {
                         let alg = CollectiveAlgorithm::Auto;
-                        let links = topology.collective_links(&res.devices, alg);
-                        let dom = topology.group_lca_domain(&res.devices).unwrap_or(0);
+                        let shard_len = (res.shard_group_size as usize).clamp(1, res.devices.len());
+                        let sub_devs: Vec<DeviceId> = if ckind == CommKind::AllReduce
+                            && res.has_replica_groups()
+                            && shard_len < res.devices.len()
+                        {
+                            res.devices.iter().copied().step_by(shard_len).collect()
+                        } else {
+                            res.devices[..shard_len].to_vec()
+                        };
+                        let links = topology.collective_links(&sub_devs, alg);
+                        let dom = topology.group_lca_domain(&sub_devs).unwrap_or(0);
                         let key = ProbeKey::CommTransfer {
                             comm_kind: ckind,
                             alg,
@@ -1398,7 +1464,7 @@ pub fn simulate_flow_timeline(
                         for &d in &res.devices {
                             start_t = start_t.max(*engine_free.get(&(d, 7)).unwrap_or(&0.0));
                         }
-                        let (s, e) = schedule_on_links(
+                        let (s, mut e) = schedule_on_links(
                             topology,
                             &links,
                             state.grad_bytes,
@@ -1409,8 +1475,30 @@ pub fn simulate_flow_timeline(
                             &mut congested_links,
                         );
                         for &d in &res.devices {
+                            if let Some(&(cs, ce, aid)) = last_compute_interval.get(&d) {
+                                if ce > s && cs < e {
+                                    let frac = ((s - cs) / (ce - cs).max(1e-6)).clamp(0.0, 1.0);
+                                    let co_key = ProbeKey::CoRunInterference {
+                                        archetype_id: aid,
+                                        comm_kind: ckind,
+                                        domain_id: dom,
+                                        offset_bucket: OffsetBucket::from_fraction(frac),
+                                    };
+                                    if let Some(&(_, comm_slow)) =
+                                        oracle.overlap_slowdowns.get(&co_key)
+                                    {
+                                        e = s + (e - s) * comm_slow.max(1.0);
+                                    } else {
+                                        missing_probes.insert(co_key);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        for &d in &res.devices {
                             engine_free.insert((d, 7), e);
                             per_device_comm_us[d as usize] += e - s;
+                            last_comm_interval.insert(d, (s, e, ckind, dom));
                         }
                         let c_op_id = timeline.len() as u32;
                         timeline.push(ScheduledOp {
@@ -1508,6 +1596,7 @@ pub fn simulate_flow_timeline(
                         for &d in &participants {
                             engine_free.insert((d, eng_tag), e);
                             per_device_comm_us[d as usize] += e - s;
+                            last_comm_interval.insert(d, (s, e, CommKind::P2pSendRecv, dom));
                         }
                         let p2p_id = timeline.len() as u32;
                         timeline.push(ScheduledOp {

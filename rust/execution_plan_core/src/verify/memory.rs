@@ -374,9 +374,23 @@ pub fn verify_and_pack_unified_memory(
                     compile_mode: binding.compile_mode,
                     precision: u.precision.clone(),
                 };
+                let is_fwd_like = matches!(
+                    u.kind,
+                    crate::ir::ExecUnitKind::Forward | crate::ir::ExecUnitKind::Glue
+                );
+                // For Forward/Glue ops, steady_mem_delta_bytes is already tracked in the long-lived
+                // activation interval starting at `pos`; only the excess transient scratch above
+                // steady retention belongs in the scoped per-op dynamic workspace.
                 let raw_ws = oracle
                     .get(&key)
-                    .map(|r| r.peak_mem_delta_bytes)
+                    .map(|r| {
+                        if is_fwd_like {
+                            r.peak_mem_delta_bytes
+                                .saturating_sub(r.steady_mem_delta_bytes)
+                        } else {
+                            r.peak_mem_delta_bytes
+                        }
+                    })
                     .unwrap_or_else(|| {
                         u.outputs
                             .iter()
@@ -490,37 +504,53 @@ pub fn verify_and_pack_unified_memory(
         let mut prod_compute_parallel = binding.parallel;
         prod_compute_parallel.dp_shard = 1;
         prod_compute_parallel.dp_replicate = 1;
-        let retained_bytes = match &plan.value_lifecycles[*vid as usize] {
-            ValueLifecycle::Keep => {
-                let key = ProbeKey::BlockExec {
-                    archetype_id: prod_u.archetype_id,
-                    kind: prod_u.kind,
-                    parallel: prod_compute_parallel,
-                    remat_mode: "none".to_string(),
-                    compile_mode: binding.compile_mode,
-                    precision: prod_u.precision.clone(),
-                };
-                oracle
-                    .get(&key)
-                    .map(|r| align_up(r.steady_mem_delta_bytes).max(per_dev_bytes))
-                    .unwrap_or(per_dev_bytes)
+        // Only the primary output of a Forward/Glue unit carries the unit's retained autograd
+        // saved-tensor context (`steady_mem_delta_bytes`). Backward gradient tensors and secondary
+        // outputs retain strictly their own tensor footprint (`per_dev_bytes`).
+        let carries_saved_ctx = matches!(
+            prod_u.kind,
+            crate::ir::ExecUnitKind::Forward | crate::ir::ExecUnitKind::Glue
+        ) && prod_u.outputs.first().copied() == Some(*vid);
+        let retained_bytes = if !carries_saved_ctx {
+            match &plan.value_lifecycles[*vid as usize] {
+                ValueLifecycle::Recompute
+                | ValueLifecycle::HostOffload { .. }
+                | ValueLifecycle::PeerOffload { .. } => 0,
+                _ => per_dev_bytes,
             }
-            ValueLifecycle::Recompute
-            | ValueLifecycle::HostOffload { .. }
-            | ValueLifecycle::PeerOffload { .. } => 0,
-            ValueLifecycle::SelectiveRemat { mode } | ValueLifecycle::BubbleRemat { mode } => {
-                let key = ProbeKey::BlockExec {
-                    archetype_id: prod_u.archetype_id,
-                    kind: prod_u.kind,
-                    parallel: prod_compute_parallel,
-                    remat_mode: mode.clone(),
-                    compile_mode: binding.compile_mode,
-                    precision: prod_u.precision.clone(),
-                };
-                oracle
-                    .get(&key)
-                    .map(|r| align_up(r.steady_mem_delta_bytes))
-                    .unwrap_or(per_dev_bytes)
+        } else {
+            match &plan.value_lifecycles[*vid as usize] {
+                ValueLifecycle::Keep => {
+                    let key = ProbeKey::BlockExec {
+                        archetype_id: prod_u.archetype_id,
+                        kind: prod_u.kind,
+                        parallel: prod_compute_parallel,
+                        remat_mode: "none".to_string(),
+                        compile_mode: binding.compile_mode,
+                        precision: prod_u.precision.clone(),
+                    };
+                    oracle
+                        .get(&key)
+                        .map(|r| align_up(r.steady_mem_delta_bytes).max(per_dev_bytes))
+                        .unwrap_or(per_dev_bytes)
+                }
+                ValueLifecycle::Recompute
+                | ValueLifecycle::HostOffload { .. }
+                | ValueLifecycle::PeerOffload { .. } => 0,
+                ValueLifecycle::SelectiveRemat { mode } | ValueLifecycle::BubbleRemat { mode } => {
+                    let key = ProbeKey::BlockExec {
+                        archetype_id: prod_u.archetype_id,
+                        kind: prod_u.kind,
+                        parallel: prod_compute_parallel,
+                        remat_mode: mode.clone(),
+                        compile_mode: binding.compile_mode,
+                        precision: prod_u.precision.clone(),
+                    };
+                    oracle
+                        .get(&key)
+                        .map(|r| align_up(r.steady_mem_delta_bytes))
+                        .unwrap_or(per_dev_bytes)
+                }
             }
         };
 

@@ -168,6 +168,22 @@ impl SeedGenerator for HsdpCpHybridSeed {
                 ) {
                     out.push(p);
                 }
+                if graph.wave.num_microbatches > 1 {
+                    if let Some(mut p) = build_data_parallel_plan(
+                        &format!("hsdp_{dp_rep}x{dp_shard}_zero2_nosync"),
+                        graph,
+                        topology,
+                        BlockParallelSpec::new(dp_shard, dp_rep, 1, 1, 1, 1),
+                        false,
+                        false,
+                        ValueLifecycle::Keep,
+                    ) {
+                        for s in &mut p.state_residencies {
+                            s.defer_grad_sync = true;
+                        }
+                        out.push(p);
+                    }
+                }
             }
         }
         for cp in [2u32, 4u32] {
@@ -269,21 +285,28 @@ impl SeedGenerator for PipeFsdpHsdpSeed {
                 let dp_shard = (w / pp) as u32;
                 let groups = partition_stage_groups(&gpus, pp);
                 let stage_map = balanced_contiguous_stage_map(&costs, pp);
-                if let Some(p) = build_pipeline_plan(
-                    &format!("pipe{pp}_fsdp{dp_shard}"),
-                    graph,
-                    &groups,
-                    &|layer, _| stage_map[(layer as usize).min(stage_map.len() - 1)],
-                    BlockParallelSpec::new(dp_shard, 1, 1, 1, 1, 1),
-                    true,
-                    false,
-                    &|_, _| ValueLifecycle::Keep,
-                    true,
-                    graph.wave.num_microbatches.min(pp as u32 * 2),
-                    false,
-                    true,
-                ) {
-                    out.push(p);
+                for (suffix, reshard) in [("", true), ("_zero2", false)] {
+                    if let Some(mut p) = build_pipeline_plan(
+                        &format!("pipe{pp}_fsdp{dp_shard}{suffix}"),
+                        graph,
+                        &groups,
+                        &|layer, _| stage_map[(layer as usize).min(stage_map.len() - 1)],
+                        BlockParallelSpec::new(dp_shard, 1, 1, 1, 1, 1),
+                        reshard,
+                        false,
+                        &|_, _| ValueLifecycle::Keep,
+                        false,
+                        graph.wave.num_microbatches.min(pp as u32 * 2),
+                        false,
+                        true,
+                    ) {
+                        if graph.wave.num_microbatches > 1 {
+                            for s in &mut p.state_residencies {
+                                s.defer_grad_sync = true;
+                            }
+                        }
+                        out.push(p);
+                    }
                 }
             }
         }

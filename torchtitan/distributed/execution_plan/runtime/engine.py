@@ -405,8 +405,15 @@ class ExecutionRuntime:
                         produced.append((v, mb))
                         if v in self._terminal_vids:
                             produced.append((f"grad_out_{v}", mb))
-                elif unit.kind == "BackwardWeight" and not self._defer_bw:
-                    # Fused into BackwardInput when defer_bw is disabled; runtime skips this op.
+                elif unit.kind == "BackwardWeight" and (
+                    (not self._defer_bw)
+                    or (
+                        unit.state_id is not None
+                        and unit.state_id in self.materialized.state_handles
+                        and self.materialized.state_handles[unit.state_id].fsdp_module is not None
+                    )
+                ):
+                    # Fused into BackwardInput when defer_bw is disabled or FSDP2 wraps the block.
                     continue
                 elif unit.kind in ("BackwardInput", "BackwardWeight", "BackwardCombined"):
                     paired_fwd = unit.paired_forward
@@ -590,23 +597,25 @@ class ExecutionRuntime:
 
         is_last_mb = mb == max(self._num_microbatches - 1, 0)
         fsdp_mod_for_bwd: Any = None
+        fsdp_needs_finalize = False
         if unit.state_id is not None:
             st_handle = self.materialized.state_handles.get(unit.state_id)
             if st_handle is not None and st_handle.fsdp_module is not None:
                 fsdp_mod_for_bwd = st_handle.fsdp_module
+                sync_now = is_last_mb or (not st_handle.residency.defer_grad_sync)
+                reshard_bwd = is_last_mb or bool(st_handle.residency.reshard_after_forward)
+                fsdp_needs_finalize = sync_now or reshard_bwd
                 if hasattr(fsdp_mod_for_bwd, "set_requires_gradient_sync"):
-                    sync_now = is_last_mb or (not st_handle.residency.defer_grad_sync)
                     fsdp_mod_for_bwd.set_requires_gradient_sync(sync_now)
                 if hasattr(fsdp_mod_for_bwd, "set_reshard_after_backward"):
-                    fsdp_mod_for_bwd.set_reshard_after_backward(
-                        is_last_mb or bool(st_handle.residency.reshard_after_forward)
-                    )
+                    fsdp_mod_for_bwd.set_reshard_after_backward(reshard_bwd)
                 if hasattr(fsdp_mod_for_bwd, "set_is_last_backward"):
                     fsdp_mod_for_bwd.set_is_last_backward(False)
 
         if kind == "BackwardInput":
-            if not self._defer_bw:
-                # Non-zero-bubble schedule: fuse B_x + B_w into one zero-copy autograd.backward pass.
+            if (not self._defer_bw) or (fsdp_mod_for_bwd is not None):
+                # Non-zero-bubble schedule or FSDP2-wrapped block (whose one-shot unshard/post-backward
+                # hooks require a single autograd pass): fuse B_x + B_w cleanly.
                 grad_inputs = runner.run_backward_combined(ctx, go_tuple)
                 self._store_grad_inputs(unit, fwd_unit, mb, grad_inputs)
                 self._bwd_ctxs.pop((paired_fwd, mb), None)
@@ -633,9 +642,12 @@ class ExecutionRuntime:
 
         bwd_done = (
             kind in ("BackwardCombined", "BackwardWeight")
-            or (kind == "BackwardInput" and not self._defer_bw)
+            or (
+                kind == "BackwardInput"
+                and ((not self._defer_bw) or (fsdp_mod_for_bwd is not None))
+            )
         )
-        if bwd_done and fsdp_mod_for_bwd is not None:
+        if bwd_done and fsdp_mod_for_bwd is not None and fsdp_needs_finalize:
             self._pending_fsdp_finalize.append(fsdp_mod_for_bwd)
             # Sliding window of 2 in-flight async ReduceScatters keeps full-duplex overlap
             # with backward compute while bounding transient RS buffer memory to O(2 layers).
