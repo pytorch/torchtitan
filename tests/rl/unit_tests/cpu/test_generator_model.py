@@ -56,7 +56,7 @@ def _build_loader(
 ) -> ModelStateDictLoader:
     """Build the loader as a generator does, for a model whose config freezes
     ``frozen``. The checkpoint load is skipped."""
-    with mock.patch.object(generator_model, "_load_initial_weights"):
+    with mock.patch.object(generator_model, "load_initial_weights"):
         return ModelStateDictLoader(
             model,
             checkpointer_config=(

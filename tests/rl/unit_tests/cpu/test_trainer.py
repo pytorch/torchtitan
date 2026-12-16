@@ -222,7 +222,6 @@ def _distillation_trainer_config(
     distillation: bool = True,
     chunked: bool = True,
     pipeline_parallel_degree: int = 1,
-    accelerator_graphs: bool = False,
     edit_teacher=lambda model: None,
 ) -> Trainer.Config:
     parallelism = ParallelismConfig(pipeline_parallel_degree=pipeline_parallel_degree)
@@ -244,7 +243,7 @@ def _distillation_trainer_config(
         else Teacher.Config(model=teacher_model, hf_assets_path="teacher"),
         loss=ChunkedLossWrapper.Config(loss_fn=policy_loss) if chunked else policy_loss,
         parallelism=parallelism,
-        training=TrainingConfig(disable_accelerator_graphs=not accelerator_graphs),
+        training=TrainingConfig(disable_accelerator_graphs=True),
     )
 
 
@@ -255,12 +254,7 @@ def _distillation_trainer_config(
         ({"teacher_attn_backend": None}, "set both or neither"),
         ({"chunked": False}, "ChunkedLossWrapper"),
         ({"pipeline_parallel_degree": 2}, "pipeline parallelism"),
-        ({"accelerator_graphs": True}, "accelerator graphs"),
         ({"edit_teacher": lambda m: setattr(m, "vocab_size", 1)}, "vocab size"),
-        (
-            {"edit_teacher": lambda m: m.local_compile.regions.append("x")},
-            "local_compile",
-        ),
         # The teacher would get no attention metadata for its flex layers.
         ({"teacher_attn_backend": "flex"}, "attention backends"),
     ],

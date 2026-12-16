@@ -40,6 +40,7 @@ from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.dist_moe.routed_experts import DistMoeRoutedExperts
 from torchtitan.models.common.mtp import MTPDecoder
 from torchtitan.models.common.multimodal import MultimodalModel
+from torchtitan.rl.generator.model import load_initial_weights
 from torchtitan.tools.utils import set_default_dtype
 from torchtitan.training_engine import TrainingEngine
 
@@ -130,7 +131,6 @@ class Teacher(Configurable):
         precision: PrecisionConfig,
         device: torch.device,
     ) -> None:
-        self.parallelism_context = parallelism_context
         self.vocab_size = config.model.vocab_size
         with (
             parallelism_context.activate_spmd(),
@@ -156,19 +156,11 @@ class Teacher(Configurable):
         # eval: MoE layers skip their load-balancing statistics.
         model.eval()
 
-        adapter_cls = type(model).state_dict_adapter_cls
-        if adapter_cls is None:
-            raise ValueError(f"{type(model).__qualname__} can't load an HF checkpoint.")
-        CheckpointManager.Config(initial_load_in_hf=True).build(
-            model_parts=[model],
-            optimizers=None,
-            lr_schedulers=None,
-            ema=None,
-            extra_states={},
-            sd_adapter=adapter_cls(config.model, config.hf_assets_path),
-        ).load()
-        # Free the HF load's transient allocations before the student's first step.
-        torch.accelerator.empty_cache()
+        load_initial_weights(
+            model,
+            CheckpointManager.Config(initial_load_in_hf=True),
+            hf_assets_path=config.hf_assets_path,
+        )
         self.model = model
 
     @torch.no_grad()
