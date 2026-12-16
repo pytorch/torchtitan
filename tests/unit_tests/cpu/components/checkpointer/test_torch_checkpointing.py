@@ -1339,13 +1339,15 @@ class TorchCheckpointingManagerTest(unittest.TestCase):
         # Keep the async save that training uses, but drop the barrier and
         # pinned memory so it needs no process group or GPU.
         async_save_config = AsyncCheckpointSaverConfig(
-            writer_config=manager_module._writer_config(use_barrier=False),
+            writer_config=manager_module._writer_config(
+                use_barrier=False, file_write_workers=1
+            ),
             staging_config=CheckpointStagerConfig(use_pinned_memory=False),
         )
 
         def round_trip(mesh: DeviceMesh | None) -> None:
             with tempfile.TemporaryDirectory() as base_folder, mock.patch.object(
-                manager_module, "_async_save_config", lambda: async_save_config
+                manager_module, "_async_save_config", lambda **_: async_save_config
             ):
                 hf_checkpoint_id = os.path.join(base_folder, "hf_checkpoint")
                 os.makedirs(hf_checkpoint_id)

@@ -184,10 +184,9 @@ def _init_subprocess_logging(
         backend_logger.setLevel(logging.INFO)
 
 
-# TODO: torch_checkpointing writes one file per item, so write threads stop at the
-# item count, and OPTIMIZER (2/3 of the bytes with Adam) is one stream. Split it
-# into parts once the library can (a num_parts layout). If it can't, splitting
-# OPTIMIZER by state name here works too, but changes TorchTitan's on-disk format.
+# Note: torch_checkpointing writes one file per item, so write threads stop at the
+# item count (and OPTIMIZER is one stream) until
+# https://github.com/meta-pytorch/torch_checkpointing/pull/20 lands num_parts splitting.
 def _item_specs() -> dict[str, ItemSpec]:
     resharder = DefaultResharder()
     return {
@@ -210,7 +209,7 @@ def _item_specs() -> dict[str, ItemSpec]:
 
 
 def _writer_config(
-    *, use_barrier: bool, file_write_workers: int = 1
+    *, use_barrier: bool, file_write_workers: int
 ) -> CheckpointWriterConfig:
     return CheckpointWriterConfig(
         checkpoint_write_barrier_timeout_sec=_DEFAULT_BARRIER_TIMEOUT_SEC,
@@ -227,7 +226,7 @@ def _writer_config(
     )
 
 
-def _async_save_config(*, file_write_workers: int = 1) -> AsyncCheckpointSaverConfig:
+def _async_save_config(*, file_write_workers: int) -> AsyncCheckpointSaverConfig:
     return AsyncCheckpointSaverConfig(
         writer_config=_writer_config(
             use_barrier=True, file_write_workers=file_write_workers
@@ -238,7 +237,7 @@ def _async_save_config(*, file_write_workers: int = 1) -> AsyncCheckpointSaverCo
 
 
 def _sync_save_config(
-    *, file_write_workers: int = 1, use_barrier: bool = True
+    *, file_write_workers: int, use_barrier: bool = True
 ) -> SyncCheckpointSaverConfig:
     return SyncCheckpointSaverConfig(
         writer_config=_writer_config(
