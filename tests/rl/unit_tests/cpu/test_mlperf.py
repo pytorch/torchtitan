@@ -16,7 +16,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, create_autospec, MagicMock
 
 import pytest
 
@@ -27,6 +27,7 @@ from torchtitan.rl.controller.controller import (
     ValidationConfig,
 )
 from torchtitan.rl.observability import metrics as m
+from torchtitan.rl.observability.metrics.processor import MetricsProcessor
 from torchtitan_recipes.rl.mlperf_runner import draw_mlperf_seed, MLPerfRun
 
 
@@ -113,11 +114,11 @@ def _make_fake_controller(
     controller.setup_async = AsyncMock()
     controller.run = AsyncMock()
     controller.validate = AsyncMock(return_value=eval_metrics)
-    controller.metrics_processor = MagicMock()
+    controller.metrics_processor = create_autospec(MetricsProcessor, instance=True)
     return controller
 
 
-def _mlperf_config(**overrides) -> MLPerfRun.Config:
+def _mlperf_config(controller: MagicMock, **overrides) -> MLPerfRun.Config:
     defaults = dict(
         org="example_org",
         platform="16xexample_system",
@@ -125,6 +126,7 @@ def _mlperf_config(**overrides) -> MLPerfRun.Config:
         lowest_numerical_precision_in_linear="fp8",
         lowest_numerical_precision_in_attn="bfloat16",
         lowest_numerical_precision_in_comm="bfloat16",
+        controller_config=controller.config,
         max_trajectory_age_steps=20,
     )
     defaults.update(overrides)
@@ -136,14 +138,12 @@ def test_mlperf_run_rejects_non_matching_step_or_validation_top_p(
 ) -> None:
     pytest.importorskip("mlperf_logging")
     seed = draw_mlperf_seed()
+    bad_steps = _make_fake_controller(tmp_path, seed=seed, num_steps=11)
     with pytest.raises(ValueError, match="num_training_steps == first_eval_step"):
-        _mlperf_config().build(
-            controller=_make_fake_controller(tmp_path, seed=seed, num_steps=11)
-        )
+        _mlperf_config(bad_steps).build(controller=bad_steps)
+    bad_top_p = _make_fake_controller(tmp_path, seed=seed, val_top_p=None)
     with pytest.raises(ValueError, match="validation top_p=0.95"):
-        _mlperf_config().build(
-            controller=_make_fake_controller(tmp_path, seed=seed, val_top_p=None)
-        )
+        _mlperf_config(bad_top_p).build(controller=bad_top_p)
 
 
 def test_mlperf_run_passes_official_v61_compliance_and_seed_checkers(
@@ -176,10 +176,14 @@ def test_mlperf_run_passes_official_v61_compliance_and_seed_checkers(
         controller = _make_fake_controller(
             run_dir, seed=draw_mlperf_seed(), num_steps=10, accuracy=0.75
         )
-        mlperf_run = _mlperf_config().build(controller=controller)
+        mlperf_run = _mlperf_config(controller).build(controller=controller)
         asyncio.run(mlperf_run.setup_async())
         asyncio.run(mlperf_run.run())
-        controller.metrics_processor.log.assert_called_once()
+        controller.metrics_processor.log.assert_called_once_with(
+            step=10,
+            metrics=controller.validate.return_value,
+            is_validation=True,
+        )
 
         events = [
             json.loads(line.split(":::MLLOG ", 1)[1])
@@ -215,7 +219,7 @@ def test_mlperf_run_passes_official_v61_compliance_and_seed_checkers(
         ), f"compliance_checker failed:\n{proc.stdout}\n{proc.stderr}"
 
         with pytest.raises(ValueError, match="already holds an MLPerf run"):
-            _mlperf_config().build(controller=controller)
+            _mlperf_config(controller).build(controller=controller)
 
     checker = SeedChecker("6.1.0")
     assert checker.check_seeds(

@@ -173,9 +173,7 @@ def _mlperf_config_keys(
         "opt_learning_rate_warmup_steps": lr_sched.warmup_steps,
         "opt_learning_rate_decay_schedule": decay_schedule,
         "generation_training_rollout_temperature": gen_sampling.temperature,
-        "generation_training_rollout_top_p": (
-            1.0 if gen_sampling.top_p is None else gen_sampling.top_p
-        ),
+        "generation_training_rollout_top_p": gen_sampling.top_p,
         "generation_validation_rollout_temperature": validation.temperature,
         "generation_validation_rollout_top_p": val_top_p,
         # Token-packed microbatches hold variable sample counts; v6.1 common/closed_common
@@ -227,8 +225,8 @@ class MLPerfRun(Configurable):
         lowest_numerical_precision_in_comm: Precision
         """Lowest pre-approved numerical format used in collective communication."""
 
-        controller_config: Controller.Config | None = None
-        """RL ``Controller.Config`` launched when invoked via ``python -m torchtitan_recipes.rl.mlperf_runner``."""
+        controller_config: Controller.Config
+        """RL ``Controller.Config`` that ``main()`` builds and wraps."""
 
         status: Literal["onprem", "cloud", "research"] = "onprem"
         """MLPerf submission status (``submission_status``)."""
@@ -408,7 +406,9 @@ class MLPerfRun(Configurable):
 
         self._mllogger.start("eval_start", metadata=metadata)
         metrics = await self.controller.validate(step=step)
-        self.controller.metrics_processor.log(metrics, step=step, is_validation=True)
+        self.controller.metrics_processor.log(
+            step=step, metrics=metrics, is_validation=True
+        )
 
         best_of_4 = next(
             metric.value
@@ -450,11 +450,8 @@ async def main() -> ActorSystem | None:
     """Load an ``MLPerfRun.Config`` via ``ConfigLoader``, run training + eval, and close."""
     init_logger()
     config = ConfigLoader().load()
-    if not isinstance(config, MLPerfRun.Config) or config.controller_config is None:
-        raise ValueError(
-            "mlperf_runner expects an MLPerfRun.Config with controller_config set, "
-            f"got {config!r}"
-        )
+    if not isinstance(config, MLPerfRun.Config):
+        raise ValueError(f"mlperf_runner expects an MLPerfRun.Config, got {config!r}")
     controller_cfg = config.controller_config
     sl.init_structured_logger(
         source="rl_controller",
