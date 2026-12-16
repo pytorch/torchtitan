@@ -81,12 +81,9 @@ def test_reply_to_a_stopped_caller_does_not_fail_the_callee(monkeypatch) -> None
             await caller_procs.stop()
             await callee_procs.stop()
         # What a call to an actor on stopped procs raises is what the rerun classifier counts as a gone generator.
-        try:
+        with pytest.raises(SupervisionError) as raised:
             await asyncio.wait_for(callee.is_alive.call_one(), timeout=5)
-        except Exception as error:
-            assert is_generator_unavailable(error), error
-        else:
-            pytest.fail("a call to the stopped callee returned")
+        assert is_generator_unavailable(raised.value)
 
     asyncio.run(run())
     assert faults == []
@@ -408,13 +405,11 @@ def test_a_generator_owner_absorbs_the_report_of_its_dead_proc_then_respawns_it(
                 != killed_pid
             )
         finally:
-            try:
-                await asyncio.wait_for(
-                    asyncio.gather(owner.stop_procs.call_one(), return_exceptions=True),
-                    timeout=10,
-                )
-            finally:
-                await asyncio.wait_for(owner.stop(), timeout=10)
+            await asyncio.gather(
+                asyncio.wait_for(owner.stop_procs.call_one(), timeout=10),
+                return_exceptions=True,
+            )
+            await asyncio.wait_for(owner.stop(), timeout=10)
 
     # Monarch reports a dead proc after this long without its keepalives (30s by default).
     with caplog.at_level(logging.WARNING), configured(data_supervision_timeout="2s"):
