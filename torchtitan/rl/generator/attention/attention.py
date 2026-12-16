@@ -64,13 +64,7 @@ def paged_varlen_attention_out(
         # (decode on shared prefix pages: up to ~1.2x slower than bf16 SwapAB).
         from flash_attn.cute.interface import _flash_attn_fwd
 
-        # TODO: support sliding windows and return_lse (used only by gpt-oss's attention sinks)
-        # once fp8 is tested with them; until then the engine rejects both (see VLLMEngine).
-        assert window_size == (-1, 0) and not return_lse, (
-            "fp8 KV cache supports only full causal attention without lse, got "
-            f"window_size={window_size}, return_lse={return_lse}"
-        )
-        out, *_ = _flash_attn_fwd(
+        out, lse, *_ = _flash_attn_fwd(
             query,
             key_cache,
             value_cache,
@@ -80,12 +74,16 @@ def paged_varlen_attention_out(
             seqused_k=seqused_k.contiguous(),
             page_table=block_table,
             softmax_scale=scale,
-            causal=True,
+            # As torch's varlen_attn maps window_size to FA4 (-1 -> None).
+            causal=tuple(window_size) == (-1, 0),
+            window_size_left=None if window_size[0] == -1 else window_size[0],
+            window_size_right=None if window_size[1] == -1 else window_size[1],
             # 0: FA4 picks the KV splits; 1: no splits, deterministic.
             num_splits=1 if torch.are_deterministic_algorithms_enabled() else 0,
+            return_lse=return_lse,
             out=out,
         )
-        return out
+        return (out, lse) if return_lse else out
 
     # FA3 and FA4 infer key lengths from block_table + seqused_k for paged
     # KV. FA4 explicitly rejects page_table together with cu_seqlens_k.
