@@ -201,6 +201,13 @@ def deepseek_v3_671b_nvfp4_ffn_mxfp8_attn(
     bf16_tail_fraction: float = 0.0, *, seq_len: int | None = None
 ) -> Trainer.Config:
     config = deepseek_v3_671b(seq_len=seq_len)
+    # EP degree and HybridEP capacity of the run in quantization/nvfp4/README.md.
+    config.parallelism.expert_parallel_degree = 32
+    config.model = build_model_config(
+        "671B",
+        seq_len=seq_len,
+        parallelism=config.parallelism,
+    )
     model_config = cast(DeepSeekV3Model.Config, config.model)
     layer_fqns = nvfp4_bf16_tail_fqns(len(model_config.layers), bf16_tail_fraction)
     config = apply_transforms(
@@ -225,7 +232,7 @@ def deepseek_v3_671b_nvfp4_ffn_mxfp8_attn(
                         * config.parallelism.tensor_parallel_degree
                     )
                 ),
-                kwargs={"non_blocking_capacity_factor": 0.03125, "pad_multiple": 128},
+                kwargs={"non_blocking_capacity_factor": 0.0375, "pad_multiple": 128},
             ),
         ],
     )

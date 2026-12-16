@@ -196,6 +196,28 @@ def test_accelerator_graphs_reject_blocking_hybrid_ep() -> None:
         config.__post_init__()
 
 
+# 8 experts, top-3. Factor 1.0 allocates ep * min(8 / ep, 3) rows per token, and
+# balanced routing fills 3 of them.
+@pytest.mark.parametrize("ep, balanced_factor", [(2, 3 / 6), (4, 3 / 8)])
+def test_hybrid_ep_rejects_capacity_below_balanced_routing(
+    ep: int, balanced_factor: float
+) -> None:
+    config = deepseek_v3_debugmodel_hybridep()
+    config.parallelism.expert_parallel_degree = ep
+    dispatchers = [
+        dispatcher
+        for _, dispatcher, _, _ in config.model.traverse(HybridEPTokenDispatcher.Config)
+    ]
+    assert dispatchers
+    for dispatcher in dispatchers:
+        dispatcher.non_blocking_capacity_factor = balanced_factor
+    config.__post_init__()
+
+    dispatchers[-1].non_blocking_capacity_factor = balanced_factor - 0.01
+    with pytest.raises(ValueError, match="balanced routing needs"):
+        config.__post_init__()
+
+
 def test_ep_off_built_moe_rejects_ep_gt1() -> None:
     # A MoE config built with expert_parallel_degree == 1 gets dense
     # routed-expert weight placements; validating it at EP > 1 must raise
