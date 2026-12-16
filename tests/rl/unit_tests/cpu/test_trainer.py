@@ -56,6 +56,7 @@ def test_initialize_torchstore_client_uses_publisher_role() -> None:
 def test_push_model_state_dict_puts_on_push_stream_in_worker() -> None:
     async def run() -> None:
         trainer = object.__new__(Trainer)
+        trainer.config = SimpleNamespace(sync_frozen_params=False)
         trainer._model_state_dict_transport = None
         # Model parts are torchtitan Modules (BaseModel in the engine).
         weight_part = Module()
@@ -112,12 +113,13 @@ def test_push_model_state_dict_puts_on_push_stream_in_worker() -> None:
 
 
 def test_push_model_state_dict_carries_the_trainable_params_and_the_buffers() -> None:
-    """A push leaves out the frozen parameters, which generators load from the
-    checkpoint: the LoRA base, or a router gate with freeze_gate."""
+    """A push leaves out frozen parameters by default, and includes them when
+    sync_frozen_params=True."""
 
-    async def push(model_part: Module) -> set[str]:
+    async def push(model_part: Module, *, sync_frozen_params: bool = False) -> set[str]:
         model_part.register_buffer("expert_bias", torch.zeros(2))
         trainer = object.__new__(Trainer)
+        trainer.config = SimpleNamespace(sync_frozen_params=sync_frozen_params)
         trainer.engine = SimpleNamespace(model_parts=[model_part])
         trainer._transfer_dtype = None
         trainer._push_model_state_dict_stream = None
@@ -142,11 +144,16 @@ def test_push_model_state_dict_carries_the_trainable_params_and_the_buffers() ->
         "expert_bias",
     }
     assert asyncio.run(push(frozen_part)) == {"expert_bias"}
+    assert asyncio.run(push(frozen_part, sync_frozen_params=True)) == {
+        "gate",
+        "expert_bias",
+    }
 
 
 def test_push_model_state_dict_stages_on_push_stream() -> None:
     async def run() -> None:
         trainer = object.__new__(Trainer)
+        trainer.config = SimpleNamespace(sync_frozen_params=False)
         weight_part = Module()
         weight_part.register_parameter("weight", torch.nn.Parameter(torch.ones(2, 2)))
         trainer.engine = SimpleNamespace(model_parts=[weight_part])

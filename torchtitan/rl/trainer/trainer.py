@@ -94,6 +94,17 @@ class Trainer(Configurable):
         model: BaseModel.Config
         """Trainer model config, built for ``parallelism``."""
 
+        sync_frozen_params: bool = False
+        """Include frozen trainer parameters (``requires_grad=False``, e.g. a frozen MoE
+        router gate) in weight pushes so generators with ``checkpointer=None`` receive
+        their initial checkpoint values while the optimizer still skips them. The
+        generator's model config must leave those parameters trainable so its loader
+        accepts them.
+
+        TODO: send frozen parameters once on the initial sync rather than on every push
+        (see the matching TODO in ``torchtitan/rl/generator/model.py``).
+        """
+
     def __init__(
         self,
         config: Config,
@@ -471,9 +482,10 @@ class Trainer(Configurable):
         - The controller awaits the generators' pull of this push before the
           next push overwrites the TorchStore key.
 
-        Every push carries the trainable parameters and the buffers. Generators load the
-        frozen parameters from `generator.checkpointer`: for LoRA the base, so a push
-        carries only the adapters (`lora_a`, `lora_b`) and the buffers.
+        By default every push carries only the trainable parameters and the buffers;
+        generators load frozen parameters from ``generator.checkpointer`` (for LoRA, the
+        base model). When ``sync_frozen_params=True``, every push carries the full model
+        state dict instead (trainable and frozen parameters plus buffers).
 
         With a ``ModelStateDictTransport``, the push instead stages the tensors in
         its pinned staging buffer, which generators read directly; the same
@@ -486,11 +498,11 @@ class Trainer(Configurable):
         transport = self._model_state_dict_transport
         if transport is not None:
             await transport.prepare_transfer(
-                self._trainable_model_state_dict(),
+                self._model_state_dict_to_push(),
                 stream=self._push_model_state_dict_stream,
             )
             return
-        model_state_dict = self._trainable_model_state_dict()
+        model_state_dict = self._model_state_dict_to_push()
         await asyncio.to_thread(
             self._put_model_state_dict,
             model_state_dict,
@@ -536,7 +548,7 @@ class Trainer(Configurable):
                 rank order.
         """
         self._model_state_dict_transport = config.build()
-        model_state_dict = self._trainable_model_state_dict()
+        model_state_dict = self._model_state_dict_to_push()
         return self._model_state_dict_transport.register_trainer_source(
             model_state_dict,
             generator_rank_layouts=generator_rank_layouts,
@@ -544,13 +556,21 @@ class Trainer(Configurable):
             preserve_dtype_keys=self._preserve_dtype_keys(model_state_dict),
         )
 
-    def _trainable_model_state_dict(self) -> dict[str, torch.Tensor]:
-        """Merge the state dicts of this rank's model parts, leaving out the parameters
-        that do not train.
+    def _model_state_dict_to_push(self) -> dict[str, torch.Tensor]:
+        """Merge the state dicts of this rank's model parts for weight sync.
 
         Under PP each rank holds only its own stages, so every stage publishes
-        a partial state dict.
+        a partial state dict:
+
+            sync_frozen_params=False -> trainable parameters + buffers
+            sync_frozen_params=True  -> all parameters (trainable + frozen) + buffers
         """
+        if self.config.sync_frozen_params:
+            return {
+                name: tensor
+                for model_part in self.engine.model_parts
+                for name, tensor in model_part.state_dict().items()
+            }
         frozen = frozenset(
             canonical_fqn(name)
             for model_part in self.engine.model_parts
