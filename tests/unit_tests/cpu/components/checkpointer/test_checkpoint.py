@@ -510,6 +510,44 @@ class TestCheckpointManager(unittest.TestCase):
         _, kwargs = mock_load.call_args
         self.assertEqual(kwargs.get("checkpoint_id"), expected)
         self.assertTrue(res)
+
+        # A rank's listing can lag behind another's: every rank loads the latest
+        # step that any of them found, or raises if it does not find it.
+        def gather_with_peer(peer_step):
+            return mock.patch.multiple(
+                dist,
+                is_initialized=mock.Mock(return_value=True),
+                get_backend=mock.Mock(return_value="gloo"),
+                get_world_size=mock.Mock(return_value=2),
+                all_gather_object=lambda steps, step: steps.__setitem__(
+                    slice(None), [step, peer_step]
+                ),
+            )
+
+        step_8 = os.path.join(ckpt_folder, "step-8")
+        with gather_with_peer(8), self.assertRaisesRegex(FileNotFoundError, "step-8"):
+            manager.load(step=-1)
+        # Also a rank that does not see the folder takes part in the exchange.
+        with gather_with_peer(8), mock.patch.object(
+            manager, "folder", os.path.join(self.test_folder, "unseen")
+        ), self.assertRaisesRegex(FileNotFoundError, "step-8"):
+            manager.load(step=-1)
+        with gather_with_peer(2):
+            manager.load(step=-1)
+        self.assertEqual(mock_load.call_args.kwargs["checkpoint_id"], expected)
+        os.makedirs(step_8)
+        open(os.path.join(step_8, ".metadata"), "w").close()
+        with gather_with_peer(8), mock.patch.object(
+            manager, "_find_load_step", return_value=5
+        ):
+            manager.load(step=-1)
+            self.assertEqual(mock_load.call_args.kwargs["checkpoint_id"], step_8)
+            # An explicit step is taken as given.
+            manager.load(step=2)
+        self.assertEqual(
+            mock_load.call_args.kwargs["checkpoint_id"],
+            os.path.join(ckpt_folder, "step-2"),
+        )
         manager.close()
 
     @mock.patch("torchtitan.components.checkpointer.base.logger")

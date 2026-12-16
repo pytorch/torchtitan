@@ -414,6 +414,15 @@ class BaseCheckpointManager(Configurable, ABC):
             load_step = -1
             if has_checkpoint_folder:
                 load_step = self._find_load_step() if step == -1 else step
+            if step == -1 and dist.is_initialized() and dist.get_backend() != "fake":
+                # Each rank lists the folder on its own, and on a shared
+                # filesystem a listing can lag behind a recent save. Ranks that
+                # picked different steps would mix both checkpoints without an
+                # error, so every rank loads the latest step that any rank
+                # found. A rank that does not find it raises below.
+                load_steps: list[Any] = [None] * dist.get_world_size()
+                dist.all_gather_object(load_steps, load_step)
+                load_step = max(load_steps)
 
             if step != -1 and not has_checkpoint_folder:
                 raise FileNotFoundError(
