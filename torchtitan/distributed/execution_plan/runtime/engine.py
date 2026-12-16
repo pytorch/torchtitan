@@ -192,6 +192,9 @@ class ExecutionRuntime:
         self._prefetch_before_op: dict[int, list[int]] = self._build_prefetch_schedule(
             compiled_plan_dict["timeline"]
         )
+        self._last_bwd_op_for_state: dict[int, int] = self._build_last_bwd_op_for_state(
+            compiled_plan_dict["timeline"]
+        )
         (
             self._op_consumed_keys,
             self._op_zero_use_produced_keys,
@@ -366,6 +369,32 @@ class ExecutionRuntime:
             last_use_kind[sid] = ukind
 
         return schedule
+
+    def _build_last_bwd_op_for_state(
+        self,
+        timeline: list[dict[str, Any]],
+    ) -> dict[int, int]:
+        """Map each local `state_id` to the exact `op_id` of its final backward op in `timeline`."""
+        last_op: dict[int, int] = {}
+        for op in timeline:
+            if self.rank not in [int(d) for d in op.get("devices", ())]:
+                continue
+            kind_dict = op.get("kind")
+            if not isinstance(kind_dict, dict) or "ExecUnit" not in kind_dict:
+                continue
+            uid = int(kind_dict["ExecUnit"]["unit_id"])
+            unit = self._unit_by_id[uid]
+            sid = unit.state_id
+            if sid is None or unit.kind not in ("BackwardInput", "BackwardWeight", "BackwardCombined"):
+                continue
+            st_handle = self.materialized.state_handles.get(sid)
+            is_fsdp_wrapped = st_handle is not None and (
+                st_handle.fsdp_module is not None or bool(st_handle.extra_fsdp_modules)
+            )
+            if unit.kind == "BackwardWeight" and ((not self._defer_bw) or is_fsdp_wrapped):
+                continue
+            last_op[sid] = int(op["op_id"])
+        return last_op
 
     def _build_value_liveness_plan(
         self,
@@ -603,7 +632,11 @@ class ExecutionRuntime:
                 grad_outputs.append(matched)
         go_tuple = tuple(grad_outputs)
 
-        is_last_mb = mb == max(self._num_microbatches - 1, 0)
+        is_last_mb = (
+            op_id == self._last_bwd_op_for_state[unit.state_id]
+            if (unit.state_id is not None and unit.state_id in self._last_bwd_op_for_state)
+            else mb == max(self._num_microbatches - 1, 0)
+        )
         fsdp_mods_for_bwd: list[Any] = []
         fsdp_needs_finalize = False
         if unit.state_id is not None:
@@ -793,6 +826,9 @@ class ExecutionRuntime:
                     and hasattr(handle.fsdp_module, "unshard")
                 ):
                     handle.fsdp_module.unshard(async_op=True)
+                    for extra_mod in handle.extra_fsdp_modules:
+                        if hasattr(extra_mod, "unshard"):
+                            extra_mod.unshard(async_op=True)
             elif handle.kind == "ddp" and comm_kind_id == _COMM_ALL_REDUCE:
                 op_dict = self._timeline_by_op_id[op_id]
                 mb = microbatch if microbatch >= 0 else self._infer_comm_microbatch(op_dict)
@@ -1001,26 +1037,26 @@ class ExecutionRuntime:
         while self._pending_fsdp_finalize:
             self._finalize_one_fsdp_module(self._pending_fsdp_finalize.pop(0))
 
-        # Reduce remaining DDP gradients and minority-dtype replicated params (e.g. FP32 SSM
-        # A_log/dt_bias excluded from BF16 FSDP2 param groups) and wait on async AllReduces.
+        # Reduce remaining DDP gradients and coalesce minority-dtype replicated params (e.g. FP32
+        # SSM/DeltaNet A_log/dt_bias excluded from BF16 FSDP2 param groups) across all layers
+        # sharing the same `(group, dtype)` into a single async AllReduce per bucket.
+        extra_rep_buckets: dict[
+            tuple[int, torch.dtype], tuple[dist.ProcessGroup, list[torch.Tensor]]
+        ] = {}
         for handle in self.materialized.state_handles.values():
             if not handle.is_local_rank_member:
                 continue
             if handle.extra_replicated_params and handle.extra_replicated_group is not None:
-                by_dtype: dict[torch.dtype, list[torch.Tensor]] = {}
+                grp = handle.extra_replicated_group
+                gid = id(grp)
                 for p in handle.extra_replicated_params:
                     if p.grad is not None:
                         g = p.grad.to_local() if hasattr(p.grad, "to_local") else p.grad
-                        by_dtype.setdefault(g.dtype, []).append(g)
-                for grads in by_dtype.values():
-                    flat = _flatten_dense_tensors(grads)
-                    work = dist.all_reduce(
-                        flat,
-                        op=dist.ReduceOp.AVG,
-                        group=handle.extra_replicated_group,
-                        async_op=True,
-                    )
-                    self._pending_ddp_works.append((work, flat, grads))
+                        bucket = extra_rep_buckets.get((gid, g.dtype))
+                        if bucket is None:
+                            extra_rep_buckets[(gid, g.dtype)] = (grp, [g])
+                        else:
+                            bucket[1].append(g)
             if handle.kind == "ddp" and handle.dp_group is not None:
                 self._launch_coalesced_ddp_allreduce(handle.state_id, handle)
             elif handle.kind == "cpu_offload":
@@ -1032,6 +1068,16 @@ class ExecutionRuntime:
                             g_dev = cpu_p.grad.to(device=self.device)
                             dist.all_reduce(g_dev, op=dist.ReduceOp.AVG, group=handle.dp_group)
                             cpu_p.grad.copy_(g_dev.cpu())
+
+        for grp, grads in extra_rep_buckets.values():
+            flat = _flatten_dense_tensors(grads)
+            work = dist.all_reduce(
+                flat,
+                op=dist.ReduceOp.AVG,
+                group=grp,
+                async_op=True,
+            )
+            self._pending_ddp_works.append((work, flat, grads))
 
         for work, flat, grads in self._pending_ddp_works:
             work.wait()
