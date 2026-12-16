@@ -355,49 +355,7 @@ class Trainer(Configurable):
 
         engine.optim.zero_grad(set_to_none=True)
         for optimizer in engine.optim.optimizers:
-            # CPU-offloaded moments pre-populate optimizer.state at step 0, so init_optim_state
-            # skips them. Run one zero-lr step on those params to compile their fused Adam kernel.
-            prepopulated_zero_step: list[torch.nn.Parameter] = []
-            if isinstance(optimizer, (torch.optim.Adam, torch.optim.AdamW)):
-                for group in optimizer.param_groups:
-                    for param in group["params"]:
-                        if not param.requires_grad:
-                            continue
-                        state = optimizer.state.get(param)
-                        if (
-                            state
-                            and "step" in state
-                            and "exp_avg" in state
-                            and "exp_avg_sq" in state
-                            and state["step"].item() == 0
-                        ):
-                            prepopulated_zero_step.append(param)
             init_optim_state(optimizer)
-            if prepopulated_zero_step:
-                saved_lrs = []
-                for group in optimizer.param_groups:
-                    if "lr" in group:
-                        saved_lrs.append((group, group["lr"]))
-                        group["lr"] = (
-                            torch.zeros_like(group["lr"])
-                            if isinstance(group["lr"], torch.Tensor)
-                            else 0.0
-                        )
-                for param in prepopulated_zero_step:
-                    param.grad = torch.zeros_like(param)
-                try:
-                    optimizer.step(closure=None)
-                finally:
-                    for param in prepopulated_zero_step:
-                        param.grad = None
-                        state = optimizer.state[param]
-                        state["step"].zero_()
-                        state["exp_avg"].zero_()
-                        state["exp_avg_sq"].zero_()
-                        if "max_exp_avg_sq" in state:
-                            state["max_exp_avg_sq"].zero_()
-                    for group, lr in saved_lrs:
-                        group["lr"] = lr
         with torch.no_grad():
             for buffer, saved in saved_buffers:
                 buffer.copy_(saved)
