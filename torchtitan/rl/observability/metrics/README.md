@@ -15,7 +15,7 @@ loss / trainer / controller
 metrics = list[Metric(key, MetricValue)]
         |
         v
-MetricsProcessor.log(step, metrics) -> MetricsProcessor._aggregate_metrics(metrics)
+MetricsProcessor.log(step, metrics) -> MetricsProcessor.aggregate_metrics(metrics)
         |
         v
 console + W&B / TensorBoard backends
