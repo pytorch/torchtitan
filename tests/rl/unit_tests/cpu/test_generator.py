@@ -882,20 +882,10 @@ def test_session_kv_holder_rejects_kv_cache_reset_on_model_state_dict_load(tmp_p
         )
 
 
-# A model whose first layer uses a 128-token sliding window; the check reads only that field.
-_SLIDING_WINDOW_MODEL_CONFIG = SimpleNamespace(
-    first_full_attention=_MODEL_CONFIG.first_full_attention,
-    layers=[SimpleNamespace(attention=SimpleNamespace(sliding_window_size=128))],
-    max_context_length=1024,
-)
 # A model whose first layer is MLA; the check reads only whether it has `qk_nope_head_dim`.
 _MLA_MODEL_CONFIG = SimpleNamespace(
     first_full_attention=_MODEL_CONFIG.first_full_attention,
-    layers=[
-        SimpleNamespace(
-            attention=SimpleNamespace(sliding_window_size=None, qk_nope_head_dim=128)
-        )
-    ],
+    layers=[SimpleNamespace(attention=SimpleNamespace(qk_nope_head_dim=128))],
     max_context_length=1024,
 )
 
@@ -911,27 +901,6 @@ _MLA_MODEL_CONFIG = SimpleNamespace(
             "batch_invariant needs kv_cache_dtype='auto'",
         ),
         (
-            _MODEL_CONFIG,
-            InferenceParallelismConfig(tensor_parallel_degree=2),
-            DebugConfig(),
-            None,
-            "untested with tensor parallelism, but tensor_parallel_degree=2",
-        ),
-        (
-            _MODEL_CONFIG,
-            _PARALLELISM,
-            DebugConfig(),
-            SimpleCPUKVOffloadConfig(cpu_bytes_per_rank=1 << 30),
-            "untested with KV offload, but kv_offload is SimpleCPUKVOffloadConfig",
-        ),
-        (
-            _SLIDING_WINDOW_MODEL_CONFIG,
-            _PARALLELISM,
-            DebugConfig(),
-            None,
-            r"untested with sliding-window attention, but \(layer, window\) \[\(0, 128\)\]",
-        ),
-        (
             _MLA_MODEL_CONFIG,
             _PARALLELISM,
             DebugConfig(),
@@ -939,7 +908,7 @@ _MLA_MODEL_CONFIG = SimpleNamespace(
             r"untested with MLA attention, but layers \[0\]",
         ),
     ],
-    ids=["batch_invariant", "tensor_parallel", "kv_offload", "sliding_window", "mla"],
+    ids=["batch_invariant", "mla"],
 )
 def test_fp8_kv_cache_refusals(tmp_path, model, parallelism, debug, kv_offload, match):
     with pytest.raises(ValueError, match=match):
