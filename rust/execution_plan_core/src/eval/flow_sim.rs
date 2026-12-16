@@ -314,13 +314,25 @@ pub fn simulate_flow_timeline(
         }
     }
 
-    // Identify stage-0 entry Forward unit and its paired terminal Backward unit to enforce
+    // Identify stage-0 entry Forward unit (requiring a paired Backward unit) to enforce
     // `schedule.max_active_microbatches` (bounding in-flight activation depth for 1F1B/ZB).
+    let has_paired_bwd = |fuid: u32| -> bool {
+        graph.units.iter().any(|u| {
+            u.paired_forward == Some(fuid)
+                && matches!(
+                    u.kind,
+                    ExecUnitKind::BackwardCombined
+                        | ExecUnitKind::BackwardInput
+                        | ExecUnitKind::BackwardWeight
+                )
+        })
+    };
     let entry_fwd_uid: Option<usize> = graph
         .units
         .iter()
         .find(|u| {
             u.kind == ExecUnitKind::Forward
+                && has_paired_bwd(u.id)
                 && u.inputs
                     .iter()
                     .all(|&vid| graph.values[vid as usize].producer.is_none())
@@ -329,7 +341,7 @@ pub fn simulate_flow_timeline(
             graph
                 .units
                 .iter()
-                .find(|u| u.kind == ExecUnitKind::Forward)
+                .find(|u| u.kind == ExecUnitKind::Forward && has_paired_bwd(u.id))
         })
         .map(|u| u.id as usize);
     let exit_bwd_uid: Option<usize> = entry_fwd_uid.and_then(|fuid| {
