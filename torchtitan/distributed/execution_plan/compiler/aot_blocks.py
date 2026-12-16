@@ -363,7 +363,10 @@ class AotJointSplitGraph:
                 raw = torch.func.functional_call(module, state_dict, call_args, call_kwargs)
             else:
                 raw = torch.func.functional_call(module, state_dict, rec_inputs)
-            return _flatten_tensor_outputs(raw)
+            # Materialize non-aliasing outputs for `aot_export_joint_simple` so modules returning
+            # views of intermediates (e.g. 3D `nn.Linear` -> `addmm()._unsafe_view()`) export
+            # cleanly; Inductor elides redundant contiguous clones during codegen.
+            return tuple(o.clone() for o in _flatten_tensor_outputs(raw))
 
         # Probe output count, metadata, and differentiability once with detached clones.
         sample_params = tuple(p.detach().requires_grad_(p.requires_grad) for _, p in named_params)

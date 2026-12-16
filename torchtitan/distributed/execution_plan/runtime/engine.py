@@ -410,7 +410,12 @@ class ExecutionRuntime:
                     or (
                         unit.state_id is not None
                         and unit.state_id in self.materialized.state_handles
-                        and self.materialized.state_handles[unit.state_id].fsdp_module is not None
+                        and (
+                            self.materialized.state_handles[unit.state_id].fsdp_module is not None
+                            or bool(
+                                self.materialized.state_handles[unit.state_id].extra_fsdp_modules
+                            )
+                        )
                     )
                 ):
                     # Fused into BackwardInput when defer_bw is disabled or FSDP2 wraps the block.
@@ -454,8 +459,8 @@ class ExecutionRuntime:
                                 for out_vid in self._grad_name_to_out_vids.get(v_spec.name, ()):
                                     produced.append((f"grad_out_{int(out_vid)}", mb))
                     elif ckind == "Redistribute":
-                        for mb_i in range(num_mbs):
-                            consumed.add((vid, mb_i))
+                        consumed.add((vid, mb))
+                        produced.append((vid, mb))
                     elif ckind == "HostOffloadD2H":
                         consumed.add((vid, mb))
                     elif ckind == "PeerOffloadSend":
@@ -495,6 +500,9 @@ class ExecutionRuntime:
                 continue
             if handle.fsdp_module is not None and hasattr(handle.fsdp_module, "unshard"):
                 handle.fsdp_module.unshard(async_op=True)
+                for extra_mod in handle.extra_fsdp_modules:
+                    if hasattr(extra_mod, "unshard"):
+                        extra_mod.unshard(async_op=True)
             elif future_sid in self.materialized.cpu_state_offload.slots:
                 self.materialized.cpu_state_offload.prefetch_to_gpu_async(future_sid)
 
@@ -596,24 +604,29 @@ class ExecutionRuntime:
         go_tuple = tuple(grad_outputs)
 
         is_last_mb = mb == max(self._num_microbatches - 1, 0)
-        fsdp_mod_for_bwd: Any = None
+        fsdp_mods_for_bwd: list[Any] = []
         fsdp_needs_finalize = False
         if unit.state_id is not None:
             st_handle = self.materialized.state_handles.get(unit.state_id)
-            if st_handle is not None and st_handle.fsdp_module is not None:
-                fsdp_mod_for_bwd = st_handle.fsdp_module
+            if st_handle is not None and (
+                st_handle.fsdp_module is not None or st_handle.extra_fsdp_modules
+            ):
+                if st_handle.fsdp_module is not None:
+                    fsdp_mods_for_bwd.append(st_handle.fsdp_module)
+                fsdp_mods_for_bwd.extend(st_handle.extra_fsdp_modules)
                 sync_now = is_last_mb or (not st_handle.residency.defer_grad_sync)
                 reshard_bwd = is_last_mb or bool(st_handle.residency.reshard_after_forward)
                 fsdp_needs_finalize = sync_now or reshard_bwd
-                if hasattr(fsdp_mod_for_bwd, "set_requires_gradient_sync"):
-                    fsdp_mod_for_bwd.set_requires_gradient_sync(sync_now)
-                if hasattr(fsdp_mod_for_bwd, "set_reshard_after_backward"):
-                    fsdp_mod_for_bwd.set_reshard_after_backward(reshard_bwd)
-                if hasattr(fsdp_mod_for_bwd, "set_is_last_backward"):
-                    fsdp_mod_for_bwd.set_is_last_backward(False)
+                for fmod in fsdp_mods_for_bwd:
+                    if hasattr(fmod, "set_requires_gradient_sync"):
+                        fmod.set_requires_gradient_sync(sync_now)
+                    if hasattr(fmod, "set_reshard_after_backward"):
+                        fmod.set_reshard_after_backward(reshard_bwd)
+                    if hasattr(fmod, "set_is_last_backward"):
+                        fmod.set_is_last_backward(False)
 
         if kind == "BackwardInput":
-            if (not self._defer_bw) or (fsdp_mod_for_bwd is not None):
+            if (not self._defer_bw) or bool(fsdp_mods_for_bwd):
                 # Non-zero-bubble schedule or FSDP2-wrapped block (whose one-shot unshard/post-backward
                 # hooks require a single autograd pass): fuse B_x + B_w cleanly.
                 grad_inputs = runner.run_backward_combined(ctx, go_tuple)
@@ -644,11 +657,12 @@ class ExecutionRuntime:
             kind in ("BackwardCombined", "BackwardWeight")
             or (
                 kind == "BackwardInput"
-                and ((not self._defer_bw) or (fsdp_mod_for_bwd is not None))
+                and ((not self._defer_bw) or bool(fsdp_mods_for_bwd))
             )
         )
-        if bwd_done and fsdp_mod_for_bwd is not None and fsdp_needs_finalize:
-            self._pending_fsdp_finalize.append(fsdp_mod_for_bwd)
+        if bwd_done and fsdp_mods_for_bwd and fsdp_needs_finalize:
+            for fmod in fsdp_mods_for_bwd:
+                self._pending_fsdp_finalize.append(fmod)
             # Sliding window of 2 in-flight async ReduceScatters keeps full-duplex overlap
             # with backward compute while bounding transient RS buffer memory to O(2 layers).
             while len(self._pending_fsdp_finalize) > 2:
@@ -787,10 +801,11 @@ class ExecutionRuntime:
         if comm_kind_id == _COMM_REDISTRIBUTE and value_id >= 0:
             redist_fn = self.materialized.edge_redistributors.get(value_id)
             if redist_fn is not None:
-                for mb in range(self._num_microbatches):
-                    self._wait_p2p_key((value_id, mb))
-                    if (value_id, mb) in self._values:
-                        self._values[(value_id, mb)] = redist_fn(self._values[(value_id, mb)])
+                op_dict = self._timeline_by_op_id[op_id]
+                mb = microbatch if microbatch >= 0 else self._infer_comm_microbatch(op_dict)
+                self._wait_p2p_key((value_id, mb))
+                if (value_id, mb) in self._values:
+                    self._values[(value_id, mb)] = redist_fn(self._values[(value_id, mb)])
 
     def _exec_host_offload(
         self,

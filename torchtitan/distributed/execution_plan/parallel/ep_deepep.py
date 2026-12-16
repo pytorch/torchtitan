@@ -65,6 +65,7 @@ class DeepEpBackend:
 
     name: str = "deepep"
 
+    @torch.compiler.disable
     def dispatch(
         self,
         hidden_states: torch.Tensor,
@@ -88,6 +89,7 @@ class DeepEpBackend:
             DeepEpDispatchState(inner_state=inner, permuted_scores=permuted_scores),
         )
 
+    @torch.compiler.disable
     def combine(
         self,
         expert_outputs: torch.Tensor,

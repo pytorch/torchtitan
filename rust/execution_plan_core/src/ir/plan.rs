@@ -234,6 +234,12 @@ impl StateResidency {
         }
     }
 
+    /// Returns true if `axis` appears in `shard_axes`.
+    #[inline]
+    pub fn has_axis(&self, axis: &str) -> bool {
+        self.shard_axes.iter().any(|a| a == axis)
+    }
+
     /// Returns true if parameters/gradients require collective AllGather/ReduceScatter sharding.
     #[inline]
     pub fn is_sharded_collective(&self) -> bool {
@@ -241,10 +247,20 @@ impl StateResidency {
     }
 
     /// Returns true if state is replicated across multiple shard groups requiring DP AllReduce.
+    ///
+    /// When `devices.len() > shard_group_size` solely due to orthogonal intra-block sharding
+    /// (`tp`, `ep`, or `cp`) without an explicit `dp_replicate` axis, the extra ranks hold
+    /// distinct model shards rather than replicas and must NOT run DP AllReduce across them.
     #[inline]
     pub fn has_replica_groups(&self) -> bool {
         let s = self.shard_group_size.max(1) as usize;
-        self.devices.len() > s
+        if self.devices.len() <= s {
+            return false;
+        }
+        if self.has_axis("dp_replicate") {
+            return true;
+        }
+        !(self.has_axis("tp") || self.has_axis("ep") || self.has_axis("cp"))
     }
 }
 

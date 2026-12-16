@@ -121,6 +121,7 @@ class NcclAllToAllBackend:
 
     name: str = "nccl_all_to_all"
 
+    @torch.compiler.disable
     def dispatch(
         self,
         hidden_states: torch.Tensor,
@@ -206,6 +207,7 @@ class NcclAllToAllBackend:
         )
         return routed_tokens, tokens_per_local_expert, state
 
+    @torch.compiler.disable
     def combine(
         self,
         expert_outputs: torch.Tensor,

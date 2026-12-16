@@ -50,7 +50,9 @@ References
 - DeepSeek-AI, "DeepSeek-V3 Technical Report," arXiv:2412.19437, 2024.
 """
 
-from typing import Any, Protocol
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
 import torch.distributed as dist
@@ -58,7 +60,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from torchtitan.distributed.execution_plan.ir import BlockParallelSpec
-from torchtitan.distributed.execution_plan.runtime.materialize import DeviceMeshCache
+from torchtitan.distributed.execution_plan.meta_init import (
+    has_meta_tensors,
+    materialize_meta_module_,
+)
+
+if TYPE_CHECKING:
+    from torchtitan.distributed.execution_plan.runtime.materialize import DeviceMeshCache
 
 
 class ExpertCommBackend(Protocol):
@@ -147,6 +155,7 @@ class VectorizedGroupedMoE(nn.Module):
         *,
         ep_group: dist.ProcessGroup,
         backend: ExpertCommBackend,
+        device: torch.device | None = None,
     ) -> None:
         """Slice 3D expert weights to the local rank's shard and attach `backend`."""
         ep_size = dist.get_world_size(group=ep_group)
@@ -158,12 +167,38 @@ class VectorizedGroupedMoE(nn.Module):
         per_rank = self.num_experts // ep_size
         lo = ep_rank * per_rank
         hi = lo + per_rank
+        target_dev = device if device is not None else self.w1_3d.device
         with torch.no_grad():
-            self.w1_3d = nn.Parameter(self.w1_3d.data[lo:hi].contiguous())
-            self.w3_3d = nn.Parameter(self.w3_3d.data[lo:hi].contiguous())
-            self.w2_3d = nn.Parameter(self.w2_3d.data[lo:hi].contiguous())
+            if self.w1_3d.is_meta:
+                scale = self.dim**-0.5
+                gen = torch.Generator(device="cpu").manual_seed(10007 + ep_rank)
+                self.w1_3d = nn.Parameter(
+                    torch.randn((per_rank, self.hidden_dim, self.dim), generator=gen, dtype=self.w1_3d.dtype)
+                    .mul_(scale)
+                    .to(device=target_dev)
+                )
+                self.w3_3d = nn.Parameter(
+                    torch.randn((per_rank, self.hidden_dim, self.dim), generator=gen, dtype=self.w3_3d.dtype)
+                    .mul_(scale)
+                    .to(device=target_dev)
+                )
+                self.w2_3d = nn.Parameter(
+                    torch.randn((per_rank, self.dim, self.hidden_dim), generator=gen, dtype=self.w2_3d.dtype)
+                    .mul_(scale)
+                    .to(device=target_dev)
+                )
+                if has_meta_tensors(self.router):
+                    materialize_meta_module_(self.router, target_dev, seed=42)
+            else:
+                self.w1_3d = nn.Parameter(self.w1_3d.data[lo:hi].to(device=target_dev).contiguous())
+                self.w3_3d = nn.Parameter(self.w3_3d.data[lo:hi].to(device=target_dev).contiguous())
+                self.w2_3d = nn.Parameter(self.w2_3d.data[lo:hi].to(device=target_dev).contiguous())
+                self.router.to(device=target_dev)
         self._ep_group = ep_group
         self._ep_backend = backend
+        self._ep_sharded_experts = True
+        self._ep_size = ep_size
+        self._ep_sharded_expert_params = (self.w1_3d, self.w2_3d, self.w3_3d)
 
     def _run_local_experts(
         self,
@@ -217,8 +252,236 @@ class VectorizedGroupedMoE(nn.Module):
         return out.reshape(orig_shape)
 
 
+class ShardedGrouped3dExperts(nn.Module):
+    """EP-sharded vectorized 3D gated-MLP experts module replacing any standard 3D expert block.
+
+    Structurally replaces any expert container exposing `(num_experts, gate_up_proj[E, 2H, D],
+    down_proj[E, D, H], act_fn)` with a `1 / EP` sharded module executing `ExpertCommBackend`
+    dispatch/combine and fused `torch._grouped_mm` Tensor-Core kernels.
+    """
+
+    def __init__(
+        self,
+        *,
+        num_experts: int,
+        gate_up_proj: nn.Parameter,
+        down_proj: nn.Parameter,
+        act_fn: Any,
+        ep_group: dist.ProcessGroup,
+        backend: ExpertCommBackend,
+    ) -> None:
+        super().__init__()
+        self.num_experts = int(num_experts)
+        self.gate_up_proj = gate_up_proj
+        self.down_proj = down_proj
+        self.act_fn = act_fn
+        self._ep_group = ep_group
+        self._ep_backend = backend
+        self._ep_sharded_experts = True
+        self._ep_size = dist.get_world_size(group=ep_group)
+
+    @classmethod
+    def from_experts_module(
+        cls,
+        src_mod: nn.Module,
+        *,
+        ep_group: dist.ProcessGroup,
+        backend: ExpertCommBackend,
+        device: torch.device,
+    ) -> "ShardedGrouped3dExperts":
+        """Shard a 3D gated-MLP expert module (live or meta) onto `device` for `ep_group`."""
+        gate_up = getattr(src_mod, "gate_up_proj")
+        down = getattr(src_mod, "down_proj")
+        num_experts = int(getattr(src_mod, "num_experts", gate_up.shape[0]))
+        act_fn = getattr(src_mod, "act_fn", F.silu)
+        ep_size = dist.get_world_size(group=ep_group)
+        ep_rank = dist.get_rank(group=ep_group)
+        if num_experts % ep_size != 0:
+            raise ValueError(
+                f"num_experts ({num_experts}) must be divisible by ep_size ({ep_size})."
+            )
+        per_rank = num_experts // ep_size
+        lo = ep_rank * per_rank
+        hi = lo + per_rank
+        with torch.no_grad():
+            if gate_up.is_meta or down.is_meta:
+                hidden_dim = int(gate_up.shape[2])
+                scale = (hidden_dim**-0.5) if hidden_dim > 0 else 0.02
+                gen = torch.Generator(device="cpu").manual_seed(20011 + ep_rank)
+                local_gate_up = nn.Parameter(
+                    torch.randn(
+                        (per_rank, int(gate_up.shape[1]), hidden_dim),
+                        generator=gen,
+                        dtype=gate_up.dtype,
+                    )
+                    .mul_(scale)
+                    .to(device=device)
+                )
+                local_down = nn.Parameter(
+                    torch.randn(
+                        (per_rank, int(down.shape[1]), int(down.shape[2])),
+                        generator=gen,
+                        dtype=down.dtype,
+                    )
+                    .mul_(scale)
+                    .to(device=device)
+                )
+            else:
+                local_gate_up = nn.Parameter(
+                    gate_up.data[lo:hi].to(device=device).contiguous()
+                )
+                local_down = nn.Parameter(down.data[lo:hi].to(device=device).contiguous())
+        return cls(
+            num_experts=num_experts,
+            gate_up_proj=local_gate_up,
+            down_proj=local_down,
+            act_fn=act_fn,
+            ep_group=ep_group,
+            backend=backend,
+        )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        routed_x, tokens_per_local, state = self._ep_backend.dispatch(
+            hidden_states,
+            top_k_index,
+            top_k_weights,
+            num_experts=self.num_experts,
+            ep_group=self._ep_group,
+        )
+        gate_up = _grouped_linear(routed_x, self.gate_up_proj, tokens_per_local)
+        gate, up = gate_up.chunk(2, dim=-1)
+        act = self.act_fn(gate) * up
+        expert_out = _grouped_linear(act, self.down_proj, tokens_per_local)
+        return self._ep_backend.combine(expert_out, state)
+
+
+def is_3d_gated_experts_module(mod: nn.Module) -> bool:
+    """Structural check for standard 3D gated-MLP expert containers (`gate_up_proj`, `down_proj`)."""
+    gate_up = getattr(mod, "gate_up_proj", None)
+    down = getattr(mod, "down_proj", None)
+    return (
+        isinstance(gate_up, torch.Tensor)
+        and isinstance(down, torch.Tensor)
+        and gate_up.ndim == 3
+        and down.ndim == 3
+        and gate_up.shape[0] > 1
+        and gate_up.shape[0] == down.shape[0]
+        and gate_up.shape[1] == 2 * down.shape[2]
+        and gate_up.shape[2] == down.shape[1]
+    )
+
+
+class LocalGrouped3dExpertsShard(nn.Module):
+    """Single-rank `1 / ep_size` local 3D grouped-GEMM shard for empirical EP block probing.
+
+    Measures exact local fused `torch._grouped_mm` compute and HBM footprint of `E / ep_size`
+    experts without materializing all `E` experts or double-counting collective `AllToAll`.
+    """
+
+    def __init__(
+        self,
+        *,
+        local_experts: int,
+        gate_up_proj: nn.Parameter,
+        down_proj: nn.Parameter,
+        act_fn: Any,
+    ) -> None:
+        super().__init__()
+        self.local_experts = int(local_experts)
+        self.gate_up_proj = gate_up_proj
+        self.down_proj = down_proj
+        self.act_fn = act_fn
+
+    @classmethod
+    def from_experts_module(
+        cls,
+        src_mod: nn.Module,
+        *,
+        ep_size: int,
+        device: torch.device,
+    ) -> "LocalGrouped3dExpertsShard":
+        gate_up = getattr(src_mod, "gate_up_proj")
+        down = getattr(src_mod, "down_proj")
+        num_experts = int(getattr(src_mod, "num_experts", gate_up.shape[0]))
+        act_fn = getattr(src_mod, "act_fn", F.silu)
+        per_rank = max(1, num_experts // max(1, int(ep_size)))
+        with torch.no_grad():
+            if gate_up.is_meta or down.is_meta:
+                hidden_dim = int(gate_up.shape[2])
+                scale = (hidden_dim**-0.5) if hidden_dim > 0 else 0.02
+                gen = torch.Generator(device="cpu").manual_seed(30011)
+                local_gate_up = nn.Parameter(
+                    torch.randn(
+                        (per_rank, int(gate_up.shape[1]), hidden_dim),
+                        generator=gen,
+                        dtype=gate_up.dtype,
+                    )
+                    .mul_(scale)
+                    .to(device=device)
+                )
+                local_down = nn.Parameter(
+                    torch.randn(
+                        (per_rank, int(down.shape[1]), int(down.shape[2])),
+                        generator=gen,
+                        dtype=down.dtype,
+                    )
+                    .mul_(scale)
+                    .to(device=device)
+                )
+            else:
+                local_gate_up = nn.Parameter(
+                    gate_up.data[:per_rank].to(device=device).contiguous()
+                )
+                local_down = nn.Parameter(down.data[:per_rank].to(device=device).contiguous())
+        return cls(
+            local_experts=per_rank,
+            gate_up_proj=local_gate_up,
+            down_proj=local_down,
+            act_fn=act_fn,
+        )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        num_tokens, dim = hidden_states.shape
+        top_k = top_k_index.shape[1]
+        local_idx = torch.remainder(top_k_index, self.local_experts).reshape(-1)
+        flat_toks = (
+            torch.arange(num_tokens, device=hidden_states.device)
+            .unsqueeze(1)
+            .expand(num_tokens, top_k)
+            .reshape(-1)
+        )
+        order = torch.argsort(local_idx, stable=True)
+        sorted_experts = local_idx.index_select(0, order)
+        sorted_x = hidden_states.index_select(0, flat_toks.index_select(0, order))
+        counts = torch.bincount(sorted_experts, minlength=self.local_experts)
+
+        gate_up = _grouped_linear(sorted_x, self.gate_up_proj, counts)
+        gate, up = gate_up.chunk(2, dim=-1)
+        act = self.act_fn(gate) * up
+        expert_out = _grouped_linear(act, self.down_proj, counts)
+
+        inv = torch.empty_like(order)
+        inv.scatter_(0, order, torch.arange(order.numel(), device=hidden_states.device))
+        restored = expert_out.index_select(0, inv).view(num_tokens, top_k, dim)
+        weights = top_k_weights.to(dtype=restored.dtype).unsqueeze(-1)
+        return (restored * weights).sum(dim=1)
+
+
+_is_3d_gated_experts_module = is_3d_gated_experts_module
+
+
 class ExpertParallelAdapter:
-    """Open-Closed `ParallelAdapter` sharding `VectorizedGroupedMoE` modules when `ep > 1`."""
+    """Open-Closed `ParallelAdapter` sharding MoE modules (native or 3D experts) when `ep > 1`."""
 
     name: str = "expert_parallel"
 
@@ -256,7 +519,7 @@ class ExpertParallelAdapter:
         if local_group is None:
             return
 
-        # Shard every VectorizedGroupedMoE found inside `module` (or `module` itself).
+        # 1. Shard every VectorizedGroupedMoE found inside `module` (or `module` itself).
         targets: list[VectorizedGroupedMoE] = []
         if isinstance(module, VectorizedGroupedMoE):
             targets.append(module)
@@ -265,5 +528,22 @@ class ExpertParallelAdapter:
                 if isinstance(sub, VectorizedGroupedMoE):
                     targets.append(sub)
         for moe in targets:
-            moe.to(device=device)
-            moe.shard_for_ep(ep_group=local_group, backend=self.backend)
+            moe.shard_for_ep(ep_group=local_group, backend=self.backend, device=device)
+
+        # 2. Structurally replace any standard 3D gated-MLP experts container (e.g., Transformers v5
+        #    3D `*Experts` modules) in-place with an EP-sharded `ShardedGrouped3dExperts`.
+        replacements: list[tuple[nn.Module, str, nn.Module]] = []
+        for parent in module.modules():
+            for child_name, child_mod in parent.named_children():
+                if isinstance(child_mod, ShardedGrouped3dExperts):
+                    continue
+                if _is_3d_gated_experts_module(child_mod):
+                    replacements.append((parent, child_name, child_mod))
+        for parent, child_name, child_mod in replacements:
+            sharded = ShardedGrouped3dExperts.from_experts_module(
+                child_mod,
+                ep_group=local_group,
+                backend=self.backend,
+                device=device,
+            )
+            setattr(parent, child_name, sharded)

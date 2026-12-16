@@ -61,7 +61,9 @@ References
   ICLR 2024.
 """
 
-from typing import Any
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -76,7 +78,14 @@ from torch.distributed.tensor.parallel import (
 )
 
 from torchtitan.distributed.execution_plan.ir import BlockParallelSpec
-from torchtitan.distributed.execution_plan.runtime.materialize import DeviceMeshCache
+from torchtitan.distributed.execution_plan.meta_init import (
+    has_meta_tensors,
+    materialize_meta_module_,
+)
+from torchtitan.distributed.execution_plan.runtime.redistribute import ulysses_all_to_all
+
+if TYPE_CHECKING:
+    from torchtitan.distributed.execution_plan.runtime.materialize import DeviceMeshCache
 
 _COLWISE_LEAF_NAMES = frozenset(
     {
@@ -103,46 +112,6 @@ _ROWWISE_LEAF_NAMES = frozenset(
     }
 )
 _NORM_TYPES = (nn.LayerNorm,)
-
-
-class _UlyssesAllToAll(torch.autograd.Function):
-    """Differentiable DeepSpeed-Ulysses All-to-All switching `scatter_dim` and `gather_dim`."""
-
-    @staticmethod
-    def forward(
-        ctx: Any,
-        inp: torch.Tensor,
-        scatter_dim: int,
-        gather_dim: int,
-        group: dist.ProcessGroup,
-    ) -> torch.Tensor:
-        ctx.scatter_dim = scatter_dim
-        ctx.gather_dim = gather_dim
-        ctx.group = group
-        world = dist.get_world_size(group=group)
-        chunks = [c.contiguous() for c in torch.chunk(inp, world, dim=scatter_dim)]
-        recv = [torch.empty_like(chunks[0]) for _ in range(world)]
-        dist.all_to_all(recv, chunks, group=group)
-        return torch.cat(recv, dim=gather_dim)
-
-    @staticmethod
-    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor, None, None, None]:
-        world = dist.get_world_size(group=ctx.group)
-        chunks = [c.contiguous() for c in torch.chunk(grad_out, world, dim=ctx.gather_dim)]
-        recv = [torch.empty_like(chunks[0]) for _ in range(world)]
-        dist.all_to_all(recv, chunks, group=ctx.group)
-        return torch.cat(recv, dim=ctx.scatter_dim), None, None, None
-
-
-def ulysses_all_to_all(
-    tensor: torch.Tensor,
-    *,
-    scatter_dim: int,
-    gather_dim: int,
-    cp_group: dist.ProcessGroup,
-) -> torch.Tensor:
-    """Switch sharding axis from `gather_dim` to `scatter_dim` via differentiable All-to-All."""
-    return _UlyssesAllToAll.apply(tensor, scatter_dim, gather_dim, cp_group)
 
 
 def ulysses_attention(
@@ -299,7 +268,10 @@ class TensorParallelAdapter:
                 plan[sub_name] = SequenceParallel()
 
         if plan:
-            module.to(device=device)
+            if has_meta_tensors(module):
+                materialize_meta_module_(module, device, seed=42)
+            else:
+                module.to(device=device)
             parallelize_module(module, local_mesh, plan)
             if self.enable_async_tp:
                 torch._inductor.config._micro_pipeline_tp = True

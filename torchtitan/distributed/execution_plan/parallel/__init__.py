@@ -31,6 +31,7 @@ True
 from torchtitan.distributed.execution_plan.parallel.ep import (
     ExpertCommBackend,
     ExpertParallelAdapter,
+    ShardedGrouped3dExperts,
     VectorizedGroupedMoE,
 )
 from torchtitan.distributed.execution_plan.parallel.ep_nccl import (
@@ -62,6 +63,7 @@ __all__ = [
     "ExpertParallelAdapter",
     "NcclAllToAllBackend",
     "NcclDispatchState",
+    "ShardedGrouped3dExperts",
     "TensorParallelAdapter",
     "VectorizedGroupedMoE",
     "all_gather_along_dim",

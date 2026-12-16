@@ -1780,4 +1780,169 @@ mod tests {
             z2_out.metrics.deterministic_step_us
         );
     }
+
+    #[test]
+    fn test_ep_and_tp_intra_sharding_memory_and_no_spurious_allreduce() {
+        use crate::eval::evaluate_tier1;
+        use crate::ir::plan::{CommKind, OpKind, StateResidency};
+        use crate::seeds::hetero_moe::MoeOverlapDualSeed;
+        use crate::traits::SeedGenerator;
+
+        // 1. StateResidency::has_replica_groups must NOT misclassify TP/EP axes as DP replicas.
+        let devs16: Vec<u32> = (0..16).collect();
+        let mut r_ep = StateResidency::fsdp2(0, devs16.clone(), true);
+        r_ep.shard_axes = vec!["ep".to_string(), "dp_shard".to_string()];
+        r_ep.shard_group_size = 2;
+        assert!(!r_ep.has_replica_groups());
+
+        let mut r_tp = StateResidency::fsdp2(0, devs16.clone(), true);
+        r_tp.shard_axes = vec!["dp_shard".to_string(), "tp".to_string()];
+        r_tp.shard_group_size = 4;
+        assert!(!r_tp.has_replica_groups());
+
+        let mut r_hsdp = StateResidency::fsdp2(0, devs16.clone(), true);
+        r_hsdp.shard_axes = vec!["dp_replicate".to_string(), "dp_shard".to_string()];
+        r_hsdp.shard_group_size = 8;
+        assert!(r_hsdp.has_replica_groups());
+
+        let r_ddp = StateResidency {
+            state_id: 0,
+            devices: devs16.clone(),
+            shard_axes: vec![],
+            shard_group_size: 1,
+            reshard_after_forward: false,
+            cpu_offload: false,
+            defer_grad_sync: false,
+            prefetch_distance: 0,
+        };
+        assert!(r_ddp.has_replica_groups());
+
+        // 2. 2-node 16-GPU MoE graph with 16 GB param + 64 GB opt per MoE layer.
+        //    Under moe_ep8_fsdp (ep=8, dp_shard=2), persistent shard per GPU is 1/16 (~5 GB + grad),
+        //    whereas ignoring ep would overestimate 1/2 (~40 GB) and fail a 32 GB HBM cap.
+        let topo = ClusterTopology::rail_optimized_fat_tree(
+            2,
+            8,
+            32 * 1024 * 1024 * 1024,
+            1.0,
+        );
+        let g = TaskGraph {
+            units: vec![
+                ExecUnit {
+                    id: 0,
+                    archetype_id: 0,
+                    fqn: "moe.0".to_string(),
+                    kind: ExecUnitKind::Forward,
+                    layer_id: 0,
+                    loop_iter: 0,
+                    state_id: Some(0),
+                    paired_forward: None,
+                    inputs: vec![],
+                    outputs: vec![0],
+                    allow_cpu: false,
+                    can_split_bw: true,
+                    precision: PrecisionSpec::bf16(),
+                    non_exportable: false,
+                },
+                ExecUnit {
+                    id: 1,
+                    archetype_id: 0,
+                    fqn: "moe.0.bx".to_string(),
+                    kind: ExecUnitKind::BackwardInput,
+                    layer_id: 0,
+                    loop_iter: 0,
+                    state_id: Some(0),
+                    paired_forward: Some(0),
+                    inputs: vec![0],
+                    outputs: vec![],
+                    allow_cpu: false,
+                    can_split_bw: true,
+                    precision: PrecisionSpec::bf16(),
+                    non_exportable: false,
+                },
+                ExecUnit {
+                    id: 2,
+                    archetype_id: 0,
+                    fqn: "moe.0.bw".to_string(),
+                    kind: ExecUnitKind::BackwardWeight,
+                    layer_id: 0,
+                    loop_iter: 0,
+                    state_id: Some(0),
+                    paired_forward: Some(0),
+                    inputs: vec![0],
+                    outputs: vec![],
+                    allow_cpu: false,
+                    can_split_bw: true,
+                    precision: PrecisionSpec::bf16(),
+                    non_exportable: false,
+                },
+            ],
+            values: vec![ValueSpec {
+                id: 0,
+                name: "h0".to_string(),
+                kind: ValueKind::Transient,
+                producer: Some(0),
+                consumers: vec![1, 2],
+                shape: vec![2, 1024, 2048],
+                dtype_bytes: 2,
+                nbytes: 8_388_608,
+                is_dynamic_shape: false,
+                precision: PrecisionSpec::bf16(),
+            }],
+            states: vec![StateSpec {
+                id: 0,
+                name: "moe.0".to_string(),
+                param_bytes: 16_000_000_000,
+                grad_bytes: 16_000_000_000,
+                opt_bytes: 64_000_000_000,
+                optimizer_kind: "AdamW".to_string(),
+                can_shard: true,
+                can_offload_cpu: false,
+                tied_unit_ids: vec![0, 1, 2],
+            }],
+            archetypes: vec![ArchetypeSpec {
+                id: 0,
+                name: "MoeLayer".to_string(),
+                is_moe: true,
+                num_experts: 128,
+                top_k: 8,
+                remat_modes: vec!["none".to_string()],
+                precision: PrecisionSpec::bf16(),
+            }],
+            wave: WaveTemplate::new(2, 16),
+            shape_bucket_key: "moe_16gpu".to_string(),
+            numeric_equiv: NumericEquivLevel::StrictLossless,
+        };
+        let oracle = OracleTable::new();
+        let ep8_plan = MoeOverlapDualSeed
+            .generate(&g, &topo, &oracle)
+            .into_iter()
+            .find(|p| p.seed_name == "moe_ep8_fsdp")
+            .expect("moe_ep8_fsdp must be generated on 16-GPU MoE graph");
+        let out = evaluate_tier1(&g, &topo, &oracle, &ep8_plan, 0.05);
+        assert!(
+            out.metrics.feasible,
+            "moe_ep8_fsdp should fit under 32 GB HBM with 1/16 sharding, got peaks={:?}",
+            out.metrics.per_device_peak_bytes
+        );
+        // Verify zero spurious cross-EP AllReduce ops and 1/ep AllGather byte volume.
+        let mut saw_ag = false;
+        for op in &out.timeline {
+            if let OpKind::Comm { kind, nbytes, .. } = &op.kind {
+                assert_ne!(
+                    *kind,
+                    CommKind::AllReduce,
+                    "moe_ep8_fsdp must NOT emit spurious cross-EP AllReduce"
+                );
+                if *kind == CommKind::AllGather {
+                    saw_ag = true;
+                    assert_eq!(
+                        *nbytes, 2_000_000_000,
+                        "AllGather under ep=8 must gather only local 1/8 expert shard"
+                    );
+                }
+            }
+        }
+        assert!(saw_ag, "expected FSDP2 AllGather across dp_shard=2");
+    }
 }

@@ -56,6 +56,10 @@ from torchtitan.distributed.execution_plan.meta_init import (
     materialize_meta_module_,
 )
 from torchtitan.distributed.execution_plan.oracle.probes import ProbeContext, ProbeExecutor
+from torchtitan.distributed.execution_plan.parallel.ep import (
+    LocalGrouped3dExpertsShard,
+    is_3d_gated_experts_module,
+)
 from torchtitan.distributed.execution_plan.runtime.memory_pool import (
     allocated_memory_bytes,
     peak_memory_bytes,
@@ -191,8 +195,27 @@ class BlockExecProbeExecutor(ProbeExecutor):
             (p.device for p in mod.parameters(recurse=True)),
             next((b.device for b in mod.buffers(recurse=True)), ctx.device),
         )
+        # When probing EP > 1 on a 3D gated-MLP MoE archetype, temporarily substitute a local
+        # `1 / ep` grouped-GEMM shard BEFORE materializing so all `E` experts never touch HBM
+        # and the measured kernel time reflects exact `E / ep` local Tensor-Core execution.
+        saved_ep_children: list[tuple[torch.nn.Module, str, torch.nn.Module]] = []
+        if parallel.ep > 1:
+            for parent in mod.modules():
+                for child_name, child_mod in parent.named_children():
+                    if is_3d_gated_experts_module(child_mod):
+                        saved_ep_children.append((parent, child_name, child_mod))
+            for parent, child_name, child_mod in saved_ep_children:
+                setattr(
+                    parent,
+                    child_name,
+                    LocalGrouped3dExpertsShard.from_experts_module(
+                        child_mod,
+                        ep_size=parallel.ep,
+                        device=ctx.device,
+                    ),
+                )
         moved = False
-        if was_meta:
+        if has_meta_tensors(mod):
             materialize_meta_module_(mod, ctx.device, seed=42 + archetype_id)
         elif orig_dev != ctx.device:
             mod.to(ctx.device)
@@ -230,6 +253,8 @@ class BlockExecProbeExecutor(ProbeExecutor):
             try:
                 run_mod = torch.compile(mod, backend="inductor", mode=inductor_mode)
             except Exception:
+                for parent, child_name, orig_child in saved_ep_children:
+                    setattr(parent, child_name, orig_child)
                 if was_meta:
                     dematerialize_to_meta_(mod)
                     torch.cuda.empty_cache()
@@ -354,6 +379,8 @@ class BlockExecProbeExecutor(ProbeExecutor):
                 status="Unsupported",
             )
         finally:
+            for parent, child_name, orig_child in saved_ep_children:
+                setattr(parent, child_name, orig_child)
             if was_meta:
                 dematerialize_to_meta_(mod)
                 if ctx.device.type == "cuda":

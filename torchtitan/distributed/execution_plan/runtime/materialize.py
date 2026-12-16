@@ -69,6 +69,9 @@ from torchtitan.distributed.execution_plan.meta_init import (
     has_meta_tensors,
     materialize_meta_module_,
 )
+from torchtitan.distributed.execution_plan.runtime.redistribute import (
+    build_edge_redistributor,
+)
 from torchtitan.distributed.execution_plan.runtime.cpu_state_offload import (
     CpuStateOffloadManager,
 )
@@ -91,6 +94,7 @@ class MaterializedStateHandle:
     is_local_rank_member: bool
     dp_group: dist.ProcessGroup | None = None
     fsdp_module: nn.Module | None = None
+    extra_fsdp_modules: tuple[nn.Module, ...] = ()
 
 
 class DeviceMeshCache:
@@ -346,9 +350,9 @@ class _Fsdp2AndHsdpStateHandler:
     def can_handle(self, residency: StateResidency) -> bool:
         return (
             not residency.cpu_offload
-            and residency.shard_group_size > 1
             and len(residency.devices) > 1
             and "dp_shard" in residency.shard_axes
+            and (residency.shard_group_size > 1 or "ep" in residency.shard_axes)
         )
 
     def materialize(
@@ -367,8 +371,116 @@ class _Fsdp2AndHsdpStateHandler:
         is_member = local_rank in residency.devices
         shard_size = max(1, int(residency.shard_group_size))
         total_devs = len(residency.devices)
-        is_tp_2d = "tp" in residency.shard_axes and total_devs > shard_size and total_devs % shard_size == 0
-        is_hsdp = not is_tp_2d and total_devs > shard_size and total_devs % shard_size == 0
+        is_ep = "ep" in residency.shard_axes and total_devs % shard_size == 0
+        is_tp_2d = (
+            not is_ep
+            and "tp" in residency.shard_axes
+            and total_devs > shard_size
+            and total_devs % shard_size == 0
+        )
+        is_hsdp = (
+            not is_ep
+            and not is_tp_2d
+            and total_devs > shard_size
+            and total_devs % shard_size == 0
+        )
+
+        fsdp_mod: nn.Module | None = None
+        extra_fsdp: list[nn.Module] = []
+        if is_ep:
+            ep_size = total_devs // shard_size
+            full_mesh = mesh_cache.get_mesh_1d(residency.devices, "dp_shard")
+            dp_ep_mesh = (
+                mesh_cache.get_mesh_2d(
+                    residency.devices,
+                    shard_size,
+                    ep_size,
+                    dim_names=("dp_shard", "ep"),
+                )
+                if shard_size > 1
+                else None
+            )
+            kind = "fsdp2_ep_2d" if shard_size > 1 else "ep_fsdp2_dense"
+            if is_member:
+                if has_meta_tensors(module):
+                    materialize_meta_module_(module, device, seed=42 + state_id)
+                else:
+                    module.to(device=device)
+                ep_submods = [
+                    sub
+                    for sub in module.modules()
+                    if sub is not module and getattr(sub, "_ep_sharded_experts", False)
+                ]
+                ep_params: set[nn.Parameter] = {
+                    p for sub in ep_submods for p in sub.parameters()
+                }
+                for p in getattr(module, "_ep_sharded_expert_params", ()):
+                    ep_params.add(p)
+                reshard = bool(residency.reshard_after_forward)
+                if shard_size > 1 and dp_ep_mesh is not None:
+                    dp_submesh = dp_ep_mesh["dp_shard"]
+                    for sub in ep_submods:
+                        if any(True for _ in sub.parameters()):
+                            fully_shard(
+                                sub,
+                                mesh=dp_submesh,
+                                reshard_after_forward=reshard,
+                            )
+                            extra_fsdp.append(sub)
+                    if getattr(module, "_ep_sharded_experts", False) and not ep_submods:
+                        # Standalone MoE module owning both router and 3D expert weights directly.
+                        router_mod = getattr(module, "router", None)
+                        if isinstance(router_mod, nn.Module) and any(
+                            True for _ in router_mod.parameters()
+                        ):
+                            fully_shard(
+                                router_mod,
+                                mesh=full_mesh,
+                                reshard_after_forward=reshard,
+                            )
+                            extra_fsdp.append(router_mod)
+                        fully_shard(
+                            module,
+                            mesh=dp_submesh,
+                            reshard_after_forward=reshard,
+                        )
+                        fsdp_mod = module
+                    else:
+                        dense_params = [p for p in module.parameters() if p not in ep_params]
+                        if dense_params:
+                            fully_shard(
+                                module,
+                                mesh=full_mesh,
+                                reshard_after_forward=reshard,
+                            )
+                            fsdp_mod = module
+                        elif extra_fsdp:
+                            fsdp_mod = extra_fsdp.pop(0)
+                else:
+                    # Pure EP (`dp_for_moe == 1`): never reduce unique expert shards across EP;
+                    # shard/reduce any remaining dense weights (attention, norms, router, shared
+                    # experts) across all `residency.devices` via `ignored_params=ep_params`.
+                    dense_params = [p for p in module.parameters() if p not in ep_params]
+                    if dense_params:
+                        fully_shard(
+                            module,
+                            mesh=full_mesh,
+                            reshard_after_forward=reshard,
+                            ignored_params=ep_params if ep_params else None,
+                        )
+                        fsdp_mod = module
+                    else:
+                        kind = "ep_sharded"
+            return MaterializedStateHandle(
+                state_id=state_id,
+                fqns=fqns,
+                module=module,
+                residency=residency,
+                kind=kind,
+                is_local_rank_member=is_member,
+                fsdp_module=fsdp_mod,
+                extra_fsdp_modules=tuple(extra_fsdp),
+            )
 
         if is_tp_2d:
             tp_size = total_devs // shard_size
@@ -388,7 +500,6 @@ class _Fsdp2AndHsdpStateHandler:
             mesh = mesh_cache.get_mesh_1d(residency.devices, "dp_shard")
             kind = "fsdp2_zero3" if residency.reshard_after_forward else "fsdp2_zero2"
 
-        fsdp_mod: nn.Module | None = None
         if is_member:
             if has_meta_tensors(module):
                 materialize_meta_module_(module, device, seed=42 + state_id)
@@ -739,6 +850,8 @@ def materialize_plan(
             b_par = unit_bindings[step_match.step_idx].get("parallel", {})
             if int(b_par.get("tp", 1)) > 1 and "tp" not in residency.shard_axes:
                 residency.shard_axes = [*residency.shard_axes, "tp"]
+            if int(b_par.get("ep", 1)) > 1 and "ep" not in residency.shard_axes:
+                residency.shard_axes = [*residency.shard_axes, "ep"]
         is_fsdp_sharded = (
             not residency.cpu_offload
             and residency.shard_group_size > 1
@@ -846,6 +959,37 @@ def materialize_plan(
             non_exportable=is_non_exportable,
         )
 
+    # 3b. Wire heterogeneous-boundary activation edge redistributors from `edge_layouts`.
+    edge_redistributors: dict[int, Callable[[torch.Tensor], torch.Tensor]] = {}
+    edge_layouts = plan_state.get("edge_layouts", ())
+    producer_by_vid: dict[int, int] = {}
+    for step in captured.steps:
+        for ovid in step.output_value_ids:
+            producer_by_vid[int(ovid)] = step.step_idx
+    for vid, el in enumerate(edge_layouts):
+        src_l = str(el.get("src_layout", "Replicated"))
+        dst_l = str(el.get("dst_layout", "Replicated"))
+        if src_l == dst_l or {src_l, dst_l} == {"EpRouted", "Replicated"}:
+            continue
+        uid = producer_by_vid.get(vid, 0)
+        binding = unit_bindings[uid] if uid < len(unit_bindings) else unit_bindings[0]
+        devs = [int(d) for d in binding.get("devices", ())]
+        b_par = binding.get("parallel", {})
+        intra = max(int(b_par.get("tp", 1)), int(b_par.get("cp", 1)), 1)
+        if len(devs) > 1 and intra > 1 and len(devs) % intra == 0:
+            local_pg: dist.ProcessGroup | None = None
+            for start in range(0, len(devs), intra):
+                sub = devs[start : start + intra]
+                pg = mesh_cache.get_group(sub)
+                if rank in sub:
+                    local_pg = pg
+            if local_pg is not None:
+                edge_redistributors[vid] = build_edge_redistributor(src_l, dst_l, local_pg)
+        elif len(devs) > 1:
+            pg = mesh_cache.get_group(devs)
+            if rank in devs and pg is not None:
+                edge_redistributors[vid] = build_edge_redistributor(src_l, dst_l, pg)
+
     # 4. Attach to the process-global single static GPU memory pool (auto-installing when
     # CUDA has not yet initialized its default allocator, and never creating a second side-pool).
     pool_per_dev = compiled_plan_dict.get("unified_pool_bytes_per_device", [])
@@ -873,4 +1017,5 @@ def materialize_plan(
         cpu_state_offload=cpu_offload_mgr,
         unified_pool=unified_pool,
         mesh_cache=mesh_cache,
+        edge_redistributors=edge_redistributors,
     )

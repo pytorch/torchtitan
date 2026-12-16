@@ -1026,16 +1026,32 @@ pub fn simulate_flow_timeline(
                                 )));
                     if need_unshard && state.param_bytes > 0 {
                         let alg = CollectiveAlgorithm::Auto;
+                        let intra_shard = (binding.parallel.tp.max(1) as u64)
+                            .saturating_mul(binding.parallel.ep.max(1) as u64);
+                        let ag_bytes = state.param_bytes.div_ceil(intra_shard.max(1));
                         let shard_len = (res.shard_group_size as usize).clamp(1, res.devices.len());
-                        let shard_devs = &res.devices[..shard_len];
-                        let links = topology.collective_links(shard_devs, alg);
-                        let dom = topology.group_lca_domain(shard_devs).unwrap_or(0);
+                        let shard_devs: Vec<DeviceId> = if intra_shard > 1
+                            && shard_len * (intra_shard as usize) <= res.devices.len()
+                        {
+                            // On 2D `(dp_shard, tp/ep)` meshes, intra-block `tp/ep` occupies the
+                            // contiguous inner ranks and `dp_shard` spans strided ranks.
+                            res.devices
+                                .iter()
+                                .copied()
+                                .step_by(intra_shard as usize)
+                                .take(shard_len)
+                                .collect()
+                        } else {
+                            res.devices[..shard_len].to_vec()
+                        };
+                        let links = topology.collective_links(&shard_devs, alg);
+                        let dom = topology.group_lca_domain(&shard_devs).unwrap_or(0);
                         let key = ProbeKey::CommTransfer {
                             comm_kind: CommKind::AllGather,
                             alg,
                             domain_id: dom,
                             group_size: res.shard_group_size,
-                            nbytes_bucket: OracleTable::size_bucket(state.param_bytes),
+                            nbytes_bucket: OracleTable::size_bucket(ag_bytes),
                         };
                         let emp = oracle.get(&key).map(|r| match &mut rng {
                             None => r.latency.mean_us,
@@ -1064,7 +1080,7 @@ pub fn simulate_flow_timeline(
                         let (s, mut e) = schedule_on_links(
                             topology,
                             &links,
-                            state.param_bytes,
+                            ag_bytes,
                             start_t,
                             emp,
                             &mut rng,
@@ -1107,7 +1123,7 @@ pub fn simulate_flow_timeline(
                                 state_id: Some(sid),
                                 src_devices: res.devices.clone(),
                                 dst_devices: res.devices.clone(),
-                                nbytes: state.param_bytes,
+                                nbytes: ag_bytes,
                             },
                             devices: res.devices.clone(),
                             engine: EngineKind::Collective,
@@ -1145,20 +1161,28 @@ pub fn simulate_flow_timeline(
             // `BackwardWeight` into a single `BackwardCombined` autograd pass (retaining full
             // `torch.compile` compatibility since `retain_graph=False`), so the paired
             // `BackwardWeight` unit incurs zero additional compute time.
+            let state_is_fsdp = unit
+                .state_id
+                .map(|sid| {
+                    let res = &plan.state_residencies[sid as usize];
+                    !res.cpu_offload && res.is_sharded_collective()
+                })
+                .unwrap_or(false);
+            let effective_defer_bw = plan.schedule.defer_backward_weight && !state_is_fsdp;
             let has_paired_bw = unit.kind == ExecUnitKind::BackwardInput
                 && unit.paired_forward.is_some()
                 && graph.units.iter().any(|other| {
                     other.paired_forward == unit.paired_forward
                         && other.kind == ExecUnitKind::BackwardWeight
                 });
-            let is_fused_noop_bw = !plan.schedule.defer_backward_weight
+            let is_fused_noop_bw = !effective_defer_bw
                 && unit.kind == ExecUnitKind::BackwardWeight
                 && unit.paired_forward.is_some()
                 && graph.units.iter().any(|other| {
                     other.paired_forward == unit.paired_forward
                         && other.kind == ExecUnitKind::BackwardInput
                 });
-            let effective_probe_kind = if !plan.schedule.defer_backward_weight && has_paired_bw {
+            let effective_probe_kind = if !effective_defer_bw && has_paired_bw {
                 ExecUnitKind::BackwardCombined
             } else {
                 unit.kind
@@ -1433,12 +1457,24 @@ pub fn simulate_flow_timeline(
                     }
                     for (ckind, grp_sz) in post_comms {
                         let alg = CollectiveAlgorithm::Auto;
+                        let intra_shard = (binding.parallel.tp.max(1) as u64)
+                            .saturating_mul(binding.parallel.ep.max(1) as u64);
+                        let comm_grad_bytes = state.grad_bytes.div_ceil(intra_shard.max(1));
                         let shard_len = (res.shard_group_size as usize).clamp(1, res.devices.len());
                         let sub_devs: Vec<DeviceId> = if ckind == CommKind::AllReduce
                             && res.has_replica_groups()
                             && shard_len < res.devices.len()
                         {
                             res.devices.iter().copied().step_by(shard_len).collect()
+                        } else if intra_shard > 1
+                            && shard_len * (intra_shard as usize) <= res.devices.len()
+                        {
+                            res.devices
+                                .iter()
+                                .copied()
+                                .step_by(intra_shard as usize)
+                                .take(shard_len)
+                                .collect()
                         } else {
                             res.devices[..shard_len].to_vec()
                         };
@@ -1449,7 +1485,7 @@ pub fn simulate_flow_timeline(
                             alg,
                             domain_id: dom,
                             group_size: grp_sz,
-                            nbytes_bucket: OracleTable::size_bucket(state.grad_bytes),
+                            nbytes_bucket: OracleTable::size_bucket(comm_grad_bytes),
                         };
                         let emp = oracle.get(&key).map(|r| match &mut rng {
                             None => r.latency.mean_us,
@@ -1467,7 +1503,7 @@ pub fn simulate_flow_timeline(
                         let (s, mut e) = schedule_on_links(
                             topology,
                             &links,
-                            state.grad_bytes,
+                            comm_grad_bytes,
                             start_t,
                             emp,
                             &mut rng,
@@ -1510,7 +1546,7 @@ pub fn simulate_flow_timeline(
                                 state_id: Some(sid),
                                 src_devices: res.devices.clone(),
                                 dst_devices: res.devices.clone(),
-                                nbytes: state.grad_bytes,
+                                nbytes: comm_grad_bytes,
                             },
                             devices: res.devices.clone(),
                             engine: EngineKind::Collective,

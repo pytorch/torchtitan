@@ -225,8 +225,23 @@ pub fn verify_and_pack_unified_memory(
     let last_op = timeline.len().saturating_sub(1) as u32;
 
     // 1. Account persistent parameter/grad/optimizer state residency in `LowPersistent`.
+    let state_intra_shard = |sid: u32| -> u64 {
+        let st = &graph.states[sid as usize];
+        st.tied_unit_ids
+            .first()
+            .map(|&uid| {
+                let p = plan.unit_bindings[uid as usize].parallel;
+                (p.tp.max(1) as u64).saturating_mul(p.ep.max(1) as u64)
+            })
+            .unwrap_or(1)
+            .max(1)
+    };
     for state in &graph.states {
         let res = &plan.state_residencies[state.id as usize];
+        let intra_shard = state_intra_shard(state.id);
+        let local_param_bytes = state.param_bytes.div_ceil(intra_shard);
+        let local_grad_bytes = state.grad_bytes.div_ceil(intra_shard);
+        let local_opt_bytes = state.opt_bytes.div_ceil(intra_shard);
         let shard_n = res.shard_group_size.max(1) as u64;
         for &dev in &res.devices {
             let d = dev as usize;
@@ -234,22 +249,22 @@ pub fn verify_and_pack_unified_memory(
                 if let Some(host) = topology.host_cpu_for_gpu(dev) {
                     let h = host as usize;
                     // Each owning rank holds unsharded CPU master weights + optimizer state.
-                    let persistent_host = state.param_bytes.saturating_add(state.opt_bytes);
+                    let persistent_host = local_param_bytes.saturating_add(local_opt_bytes);
                     host_offload_peak_by_dev[h] =
                         host_offload_peak_by_dev[h].saturating_add(persistent_host);
                     // Single-microbatch exclusive stages apply layer-wise CPU updates in place
                     // (streaming O(1) active gradient buffer); multi-microbatch stages accumulate.
                     if graph.wave.num_microbatches <= 1 && res.devices.len() == 1 {
                         host_streaming_grad_peak_by_dev[h] =
-                            host_streaming_grad_peak_by_dev[h].max(state.grad_bytes);
+                            host_streaming_grad_peak_by_dev[h].max(local_grad_bytes);
                     } else {
                         host_offload_peak_by_dev[h] =
-                            host_offload_peak_by_dev[h].saturating_add(state.grad_bytes);
+                            host_offload_peak_by_dev[h].saturating_add(local_grad_bytes);
                     }
                 }
                 continue;
             }
-            let p_shard = align_up(state.param_bytes.div_ceil(shard_n));
+            let p_shard = align_up(local_param_bytes.div_ceil(shard_n));
             let in_backward_lomo = plan.schedule.staggered_optimizer
                 && graph.wave.num_microbatches <= 1
                 && res.devices.len() == 1
@@ -262,15 +277,15 @@ pub fn verify_and_pack_unified_memory(
                 && res.defer_grad_sync
                 && graph.wave.num_microbatches > 1
             {
-                align_up(state.grad_bytes)
+                align_up(local_grad_bytes)
             } else {
-                align_up(state.grad_bytes.div_ceil(shard_n))
+                align_up(local_grad_bytes.div_ceil(shard_n))
             };
-            let o_shard = align_up(state.opt_bytes.div_ceil(shard_n));
+            let o_shard = align_up(local_opt_bytes.div_ceil(shard_n));
             // ZeRO-2 keeps both persistent sharded DTensor storage and unsharded parameter buffers
             // materialized across microbatch waves.
             let resident_param = if res.is_sharded_collective() && !res.reshard_after_forward {
-                align_up(state.param_bytes).saturating_add(p_shard)
+                align_up(local_param_bytes).saturating_add(p_shard)
             } else {
                 p_shard
             };
@@ -407,6 +422,9 @@ pub fn verify_and_pack_unified_memory(
                 if let Some(sid) = u.state_id {
                     let res = &plan.state_residencies[sid as usize];
                     let st = &graph.states[sid as usize];
+                    let intra_shard = state_intra_shard(sid);
+                    let local_param_bytes = st.param_bytes.div_ceil(intra_shard);
+                    let local_grad_bytes = st.grad_bytes.div_ceil(intra_shard);
                     let is_bwd = matches!(
                         u.kind,
                         crate::ir::ExecUnitKind::BackwardInput
@@ -415,18 +433,20 @@ pub fn verify_and_pack_unified_memory(
                     );
                     let prefetch_slots = 1u64.saturating_add(res.prefetch_distance.min(2) as u64);
                     if res.cpu_offload {
-                        ws_bytes =
-                            ws_bytes.saturating_add(align_up(st.param_bytes).saturating_mul(prefetch_slots));
+                        ws_bytes = ws_bytes.saturating_add(
+                            align_up(local_param_bytes).saturating_mul(prefetch_slots),
+                        );
                         if is_bwd {
-                            ws_bytes = ws_bytes.saturating_add(align_up(st.grad_bytes));
+                            ws_bytes = ws_bytes.saturating_add(align_up(local_grad_bytes));
                         }
                     } else if res.is_sharded_collective() {
                         if res.reshard_after_forward {
-                            ws_bytes = ws_bytes
-                                .saturating_add(align_up(st.param_bytes).saturating_mul(prefetch_slots));
+                            ws_bytes = ws_bytes.saturating_add(
+                                align_up(local_param_bytes).saturating_mul(prefetch_slots),
+                            );
                         }
                         if is_bwd && !(res.defer_grad_sync && graph.wave.num_microbatches > 1) {
-                            ws_bytes = ws_bytes.saturating_add(align_up(st.grad_bytes));
+                            ws_bytes = ws_bytes.saturating_add(align_up(local_grad_bytes));
                         }
                     } else if is_bwd
                         && plan.schedule.staggered_optimizer
@@ -435,7 +455,7 @@ pub fn verify_and_pack_unified_memory(
                         && st.opt_bytes == 0
                     {
                         // LOMO fused in-backward layer-wise update holds O(1) active layer gradient.
-                        ws_bytes = ws_bytes.saturating_add(align_up(st.grad_bytes));
+                        ws_bytes = ws_bytes.saturating_add(align_up(local_grad_bytes));
                     }
                 }
                 for &dev in &op.devices {
