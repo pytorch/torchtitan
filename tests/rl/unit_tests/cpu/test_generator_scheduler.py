@@ -330,7 +330,7 @@ def test_the_error_names_a_failed_restart_as_the_router_does() -> None:
 
 
 @pytest.mark.parametrize(
-    "failed, max_restarts, failing, events, gives_up",
+    "failed, max_restarts, failing, events, logged",
     [
         (
             _FIRST,
@@ -341,9 +341,15 @@ def test_the_error_names_a_failed_restart_as_the_router_does() -> None:
                 ("restart", _FIRST_RESTART),
                 ("join", _FIRST_RESTART, ("handle", _FIRST_RESTART)),
             ],
-            False,
+            None,
         ),
-        (_FIRST_RESTART, 1, set(), [("stop", 1)], True),
+        (
+            _FIRST_RESTART,
+            1,
+            set(),
+            [("stop", 1)],
+            "has no restarts left and stays out for the rest of the run",
+        ),
         (
             _FIRST,
             2,
@@ -355,15 +361,23 @@ def test_the_error_names_a_failed_restart_as_the_router_does() -> None:
                 ("restart", _SECOND_RESTART),
                 ("join", _SECOND_RESTART, ("handle", _SECOND_RESTART)),
             ],
-            False,
+            None,
+        ),
+        (
+            _FIRST,
+            1,
+            {("stop", 1)},
+            [("stop", 1)],
+            "stays out for the rest of the run, since its stop failed",
         ),
     ],
-    ids=["restart_joins", "no_restart_left", "failed_restart_counts"],
+    ids=["restart_joins", "no_restart_left", "failed_restart_counts", "failed_stop"],
 )
 def test_recovery_restarts_a_stopped_generator_while_it_has_restarts_left(
-    failed, max_restarts, failing, events, gives_up, caplog
+    failed, max_restarts, failing, events, logged, monkeypatch, caplog
 ) -> None:
-    """A stopped generator restarts and joins while restarts are left, and a failed restart is stopped and counts."""
+    """A failed generator restarts while restarts are left, failed restarts count, and a failed stop keeps it out."""
+    monkeypatch.setattr(generator_scheduler, "_TURN_GRACE_S", 0)
     recorded: list[tuple] = []
 
     async def record(*event) -> None:
@@ -377,6 +391,9 @@ def test_recovery_restarts_a_stopped_generator_while_it_has_restarts_left(
         await record("restart", generator)
         return "handle", generator
 
+    async def has_reservations(generator: GeneratorIncarnation) -> bool:
+        return False
+
     scheduler = GeneratorScheduler.Config(
         min_healthy_generators=1, max_restarts_per_generator=max_restarts
     ).build(
@@ -384,6 +401,7 @@ def test_recovery_restarts_a_stopped_generator_while_it_has_restarts_left(
             join_generator=SimpleNamespace(
                 call_one=lambda generator, *, handle: record("join", generator, handle)
             ),
+            has_reservations=SimpleNamespace(call_one=has_reservations),
         ),
         actor_system=SimpleNamespace(
             stop_generator=lambda index: record("stop", index),
@@ -396,11 +414,7 @@ def test_recovery_restarts_a_stopped_generator_while_it_has_restarts_left(
 
     assert recorded == events
     # The actor system logs each stop and restart and their failures, so the scheduler logs only giving up.
-    assert caplog.messages == (
-        [f"{failed} has no restarts left and stays out for the rest of the run"]
-        if gives_up
-        else []
-    )
+    assert caplog.messages == ([] if logged is None else [f"{failed} {logged}"])
 
 
 def test_recovery_ends_with_the_error_of_a_join_that_raises() -> None:

@@ -118,6 +118,9 @@ class GeneratorScheduler(Configurable):
         are left. A generator whose stop failed stays out, since its procs may still hold its GPUs."""
         while True:
             if not await self._stop(generator):
+                logger.info(
+                    f"{generator} stays out for the rest of the run, since its stop failed"
+                )
                 return
             # Each restart is the next incarnation, so an incarnation counts its generator's restarts.
             if generator.incarnation >= self._config.max_restarts_per_generator:

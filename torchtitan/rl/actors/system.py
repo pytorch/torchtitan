@@ -53,6 +53,7 @@ class GeneratorIncarnation:
     """0 for the generator ``spawn_generator_router`` spawned, one more for each restart."""
 
     def __str__(self) -> str:
+        """The actor name when there are several generators, while a run with one names its actor ``generator``."""
         return generator_actor_name(self.index, self.incarnation)
 
 

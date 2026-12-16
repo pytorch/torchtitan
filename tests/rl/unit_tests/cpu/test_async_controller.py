@@ -1645,15 +1645,11 @@ def test_a_stop_that_fails_as_training_ends_ends_the_run_at_its_grace_check(
         lost = True
         await stop_failed.wait()
 
-    async def validate(self, *, step):
-        await asyncio.sleep(0.5)
-        return []
-
     with pytest.raises(RuntimeError, match="a reservation on it is still recorded"):
         _run_with_generator_scan(
             scan,
             trainer_loop=trainer_loop,
-            validate=validate,
+            validate=_block_forever,
             validation=ValidationConfig(validate_after_training=True),
             generator_scheduler=GeneratorScheduler.Config(min_healthy_generators=1),
             actor_system=SimpleNamespace(stop_generator=stop_generator),
@@ -1694,6 +1690,7 @@ def test_a_restart_in_flight_as_training_ends_joins_during_the_validation_after_
     """Generator 0's restart still runs when training ends, and it joins during the validation after training."""
     monkeypatch.setattr(generator_scheduler_module, "_GENERATOR_POLL_INTERVAL_S", 0.01)
     restart_started, restart_may_finish = asyncio.Event(), asyncio.Event()
+    restart_joined = asyncio.Event()
     lost = False
     joined: list[GeneratorIncarnation] = []
 
@@ -1707,6 +1704,7 @@ def test_a_restart_in_flight_as_training_ends_joins_during_the_validation_after_
 
     async def join_generator(generator: GeneratorIncarnation, *, handle: str) -> None:
         joined.append(generator)
+        restart_joined.set()
 
     async def trainer_loop(self, *args, **kwargs):
         nonlocal lost
@@ -1716,7 +1714,7 @@ def test_a_restart_in_flight_as_training_ends_joins_during_the_validation_after_
     async def validate(self, *, step):
         if step == 1:
             restart_may_finish.set()
-        await asyncio.sleep(0.3)
+            await asyncio.wait_for(restart_joined.wait(), timeout=5)
         return []
 
     _run_with_generator_scan(

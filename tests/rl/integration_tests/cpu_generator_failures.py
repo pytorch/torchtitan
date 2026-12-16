@@ -313,14 +313,14 @@ def rl_grpo_random_generator_failures_cpu() -> FailureInjectionController.Config
         config.generator.parallelism
     )
     # A seed always gives the same failures: one on each generator the run can lose, at a random rank, point, and kind.
-    rng = random.Random(
-        int(os.environ.get("TORCHTITAN_RL_GENERATOR_FAILURE_SEED", "0"))
-    )
+    seed = int(os.environ.get("TORCHTITAN_RL_GENERATOR_FAILURE_SEED", "0"))
+    rng = random.Random(seed)
     failures = tuple(
         GeneratorFailure(
             generator_name=generator_name,
             rank=rng.randrange(per_generator_world_size),
             at=rng.choice(("step", "load")),
+            # At most 3 like the fixed schedule, which num_training_steps is sized for.
             after_loads=rng.randint(1, 3),
             action=rng.choice(("sigkill", "sigstop", "raise")),
         )
@@ -329,6 +329,6 @@ def rl_grpo_random_generator_failures_cpu() -> FailureInjectionController.Config
             config.num_generators - scheduler_config.min_healthy_generators,
         )
     )
-    logger.info(f"Random generator failures: {failures}")
+    logger.info(f"Random generator failures for seed {seed}: {failures}")
     config.generator.engine = replace(config.generator.engine, failures=failures)
     return config
