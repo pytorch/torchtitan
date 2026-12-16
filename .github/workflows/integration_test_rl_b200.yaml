@@ -80,12 +80,16 @@ jobs:
           set -eux
           source .venv/bin/activate
           export PYTHONPATH="$PWD:${PYTHONPATH:-}"
+          # Full-engine GDN eager/FULL parity (fp8 KV case) needs a local Qwen3.5-0.8B checkpoint.
+          export TORCHTITAN_QWEN3_5_0_8B_HF_PATH=$(python -c "from huggingface_hub import snapshot_download; print(snapshot_download('Qwen/Qwen3.5-0.8B'))")
 
           RL_TEST_DUMP_FOLDER="$RUNNER_TEMP/artifacts-to-be-uploaded/rl" \
             torchrun --nproc-per-node=1 -m pytest \
             tests/rl/unit_tests/gpu/test_bitwise_parity.py::TestBitwiseParityKimiK3DebugVarlen \
             tests/rl/unit_tests/gpu/test_generator_dist_moe_mxfp8.py \
             tests/rl/unit_tests/gpu/test_vllm_mla_backends.py \
+            tests/rl/unit_tests/gpu/test_vllm_fp8_attention.py \
+            "tests/rl/unit_tests/gpu/test_gdn_cudagraph.py::test_gdn_full_runner_matches_eager[fp8-kv]" \
             tests/rl/unit_tests/cpu/test_rl_dist_moe_recipe.py \
             -v
 
