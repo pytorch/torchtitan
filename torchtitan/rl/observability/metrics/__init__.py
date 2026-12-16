@@ -7,6 +7,7 @@
 """Typed metrics for torchtitan RL. Check README.md for details."""
 
 from .console import log_to_console
+from .garbage_collection_time import GarbageCollectionTime
 from .loop_lag import EventLoopLag, ThreadPoolLag
 from .processor import MetricBackend, MetricsProcessor
 from .types import (
@@ -26,6 +27,7 @@ from .types import (
 __all__ = [
     "EventLoopLag",
     "fold",
+    "GarbageCollectionTime",
     "Max",
     "Mean",
     "Metric",

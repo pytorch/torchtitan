@@ -35,6 +35,7 @@ from torchtitan.rl.generator.engine import GenerationEngine, ModelStateDictLoadM
 from torchtitan.rl.generator.engine_loop import EngineLoop, EngineLoopThread
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import EngineRequest, RequestSampling, SamplingConfig
+from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.types import Completion, Prompt
 from torchtitan.rl.routing.intra_generator import IntraGeneratorRouter
 from torchtitan.rl.transport.model_state_dict import (
@@ -401,6 +402,11 @@ class Generator(Configurable):
             ),
         )
 
+        # Started after the engine is built, so its setup's collections don't count.
+        # TODO: only rank 0 reports it, on the completions it returns. Report the other ranks too:
+        # their collections stall the same engine step, and rank 0 sees only a slower step.
+        self._garbage_collection_time = m.GarbageCollectionTime("generator")
+
         logger.info("Generator initialized")
 
     @staticmethod
@@ -483,7 +489,7 @@ class Generator(Configurable):
                 sampling_config=request_sampling,
             )
         """
-        return await self._engine_loop.generate(
+        completion = await self._engine_loop.generate(
             EngineRequest(
                 request_id=request_id,
                 prompt=prompt,
@@ -493,6 +499,11 @@ class Generator(Configurable):
                 arrival_time=time.time(),
             )
         )
+
+        # This process's garbage collection time since the previous completion: the longest
+        # collection, and ms of collection per second.
+        completion.metrics.extend(self._garbage_collection_time.flush())
+        return completion
 
     async def release_groups(self, group_ids: list[int]) -> None:
         """Drop the pinned cache salts and the held KV of finished rollout groups.
@@ -643,5 +654,6 @@ class Generator(Configurable):
         try:
             await self._engine_loop.close()
         finally:
+            self._garbage_collection_time.close()
             if self._model_state_dict_transport is not None:
                 await self._model_state_dict_transport.close()

@@ -91,6 +91,7 @@ def test_rollout_worker_actor_inits_its_logger_and_builds_its_worker_at_setup(
         assert actor._worker is worker
         worker._event_loop_lag.close()
         worker._thread_pool_lag.close()
+        worker._garbage_collection_time.close()
 
     try:
         asyncio.run(run())
@@ -164,6 +165,7 @@ def test_rollout_worker_reports_its_metrics() -> None:
         ]
         worker._event_loop_lag.close()
         worker._thread_pool_lag.close()
+        worker._garbage_collection_time.close()
         return groups
 
     try:

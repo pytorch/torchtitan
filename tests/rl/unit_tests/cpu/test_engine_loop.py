@@ -54,6 +54,7 @@ from torchtitan.rl.generator.types import (
     RequestMetricsInputs,
     RequestSampling,
 )
+from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.types import Prompt
 from torchtitan.rl.routing.intra_generator import IntraGeneratorRouter
 from torchtitan.rl.routing.strategies import (
@@ -937,6 +938,7 @@ def test_generate_endpoint_queues_the_request_with_its_sampling(
 
         # The generator's endpoints around the engine loop, without building vLLM.
         generator = object.__new__(Generator)
+        generator._garbage_collection_time = m.GarbageCollectionTime("generator")
         transport_close = AsyncMock(side_effect=close_transport)
         generator._model_state_dict_transport = SimpleNamespace(close=transport_close)
         generator._engine_loop = engine_thread(engine)
@@ -983,6 +985,7 @@ def test_prefetch_reads_torchstore_on_the_actor_loop_while_the_engine_steps(
     async def run() -> None:
         # The generator's endpoints around the engine loop, without building vLLM.
         generator = object.__new__(Generator)
+        generator._garbage_collection_time = m.GarbageCollectionTime("generator")
         generator.config = SimpleNamespace(model_state_dict_load_mode="cpu_prefetch")
         generator._prefetched_model_state_dict = {}
         generator._model_state_dict_transport = None
@@ -1036,6 +1039,7 @@ def test_gpu_fetch_reads_torchstore_on_the_actor_loop_during_the_load(
 
     async def run() -> None:
         generator = object.__new__(Generator)
+        generator._garbage_collection_time = m.GarbageCollectionTime("generator")
         generator.config = SimpleNamespace(model_state_dict_load_mode="gpu_fetch")
         generator._model_state_dict_transport = None
         generator._torchstore_loop = asyncio.get_running_loop()

@@ -154,8 +154,8 @@ class Completion:
     """vLLM `CompletionOutput.finish_reason` ("stop" | "length" | "abort" | "error")"""
 
     metrics: list[m.Metric] = field(default_factory=list)
-    """Per-generation metrics measured by the generator (latencies); the
-    controller attaches them to the rollout turn."""
+    """Metrics measured by the generator (this generation's latencies, its process's garbage
+    collection time); the controller attaches them to the rollout turn."""
 
 
 class GenerateFn(Protocol):
