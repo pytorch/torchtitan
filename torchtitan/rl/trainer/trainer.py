@@ -266,13 +266,14 @@ class Trainer(Configurable):
 
     @sl.log_trace_span("trainer_warmup")
     async def warmup(self) -> None:
-        """Compile forward, backward, and gradient clipping without changing training state.
+        """Compile forward, backward, gradient clipping, and optimizer kernels without changing weights.
 
         Before / after::
 
-            model parameters, buffers, optimizer state, ntokens_seen  ->  unchanged
-            parameter gradients                                       ->  None
-            compiled regions (fwd, bwd, clip_grad_norm)               ->  warmed
+            model parameters, buffers, ntokens_seen           ->  unchanged
+            parameter gradients                               ->  None
+            optimizer state (e.g. AdamW moments)              ->  allocated at step 0, zeroed
+            compiled regions (fwd, bwd, clip_grad_norm, opt)  ->  warmed
         """
         engine = self.engine
         num_pp_microbatches = (
@@ -287,9 +288,12 @@ class Trainer(Configurable):
         token_ids = torch.randint(1, vocab_size, (num_tokens,), generator=rng)
         labels = torch.randint(1, vocab_size, (num_tokens,), generator=rng)
 
-        # Pack one document per max_context_length tokens; pad any tail past max_num_documents.
+        # Pack documents at a non-multiple-of-64 length (>64) so unaligned chunked
+        # attention/GDN backward kernels compile during warmup rather than step 1.
         max_context_length = self.config.model.max_context_length
         document_length = min(num_tokens, max_context_length)
+        if document_length > 64 and document_length % 64 == 0:
+            document_length -= 1
         positions = torch.arange(num_tokens, dtype=torch.int64) % document_length
         padding_mask = torch.zeros(num_tokens, dtype=torch.bool)
         num_valid_tokens = num_tokens
@@ -345,13 +349,14 @@ class Trainer(Configurable):
         engine.optim.clip_grad_norm()
 
         engine.optim.zero_grad(set_to_none=True)
+        engine.optim.init_state()
         with torch.no_grad():
             for buffer, saved in saved_buffers:
                 buffer.copy_(saved)
         engine.ntokens_seen = saved_ntokens
         engine.device_memory_monitor.reset_peak_stats()
         logger.info(
-            "Trainer warmup forward/backward/clip complete "
+            "Trainer warmup forward/backward/clip/optim complete "
             f"(num_tokens={num_tokens}, num_pp_microbatches={num_pp_microbatches})"
         )
 

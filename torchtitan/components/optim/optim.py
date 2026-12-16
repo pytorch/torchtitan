@@ -23,6 +23,7 @@ from torchtitan.tools.utils import device_module, device_type
 from .ema import EMA
 from .lr_scheduler import LRSchedulersContainer
 from .optimizer import OptimizersContainer
+from .utils import init_optim_state
 
 
 logger = logging.getLogger(__name__)
@@ -185,6 +186,13 @@ class Optim(Configurable):
             self.config.max_norm,
             parallelism_context=self.parallelism_context,
         )
+
+    def init_state(self) -> None:
+        """Materialize lazy optimizer state and compile fused kernels with lr=0 and zero grads."""
+        self._release_cached_device_memory()
+        self._is_first_step_call = False
+        for optimizer in self.optimizers:
+            init_optim_state(optimizer)
 
     def step(self, loss: torch.Tensor, *, current_step: int) -> torch.Tensor:
         """Validate loss and gradients, update parameters, then advance eager state."""

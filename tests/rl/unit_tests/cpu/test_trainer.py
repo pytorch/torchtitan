@@ -681,6 +681,14 @@ def test_trainer_warmup_preserves_weights_buffers_and_respects_max_num_documents
             clip_calls.append(1)
             return torch.nn.utils.clip_grad_norm_(module.parameters(), 1.0)
 
+        from torchtitan.components.optim.utils import init_optim_state
+
+        init_calls: list[int] = []
+
+        def fake_init_state() -> None:
+            init_calls.append(1)
+            init_optim_state(optimizer)
+
         device_memory_monitor = MagicMock()
         engine = SimpleNamespace(
             parallelism_context=SimpleNamespace(pp_enabled=False, pp=1),
@@ -691,6 +699,7 @@ def test_trainer_warmup_preserves_weights_buffers_and_respects_max_num_documents
             optim=SimpleNamespace(
                 clip_grad_norm=fake_clip_grad_norm,
                 zero_grad=optimizer.zero_grad,
+                init_state=fake_init_state,
             ),
             device_memory_monitor=device_memory_monitor,
         )
@@ -711,11 +720,16 @@ def test_trainer_warmup_preserves_weights_buffers_and_respects_max_num_documents
 
         await Trainer.warmup(trainer)
 
-        # Weights, mutated forward buffers, optimizer state, grads, and ntokens_seen preserved.
+        # Weights, mutated forward buffers, grads, and ntokens_seen preserved; optimizer
+        # state is materialized at step=0 with zero moments (bitwise identical to cold).
         assert torch.equal(module.weight, initial_weight)
         assert torch.equal(module.expert_counts, initial_counts)
         assert module.weight.grad is None
-        assert optimizer.state == {}
+        assert len(init_calls) == 1
+        state = optimizer.state[module.weight]
+        assert state["step"].item() == 0
+        assert torch.equal(state["exp_avg"], torch.zeros_like(module.weight))
+        assert torch.equal(state["exp_avg_sq"], torch.zeros_like(module.weight))
         assert engine.ntokens_seen == 42
         assert len(clip_calls) == 1
         device_memory_monitor.reset_peak_stats.assert_called_once_with()
