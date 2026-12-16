@@ -170,25 +170,10 @@ class FaultTolerantTrainingEngine(TrainingEngine):
             grad_norm = self.optim.step(
                 self.loss, current_step=self.num_completed_steps + 1
             )
+            # TorchFTOptim.step advances the LR schedule only on a commit, so a
+            # voted-out step runs again with the same step and LR.
             if self.step_committed:
-                # The LR schedule stepped from the (possibly recovered) epoch.
                 self.num_completed_steps += 1
-                return grad_norm
-            # The step runs again: undo the one lr_schedulers.step() Optim.step
-            # took; don't reset to the train step, which can differ from the
-            # epoch (lr_scheduler excluded from loading). Restore the LRs the
-            # attempt recorded instead of recomputing them from the schedule,
-            # which differ when the param groups' LR came from a checkpoint.
-            lr_schedulers = self.optim.lr_schedulers
-            lr_schedulers.load_state_dict(
-                {"last_epoch": lr_schedulers.schedulers[0].last_epoch - 1}
-            )
-            optimizers = self.optim.optimizers
-            for optimizer, lrs in zip(
-                optimizers.optimizers, optimizers.step_lrs, strict=True
-            ):
-                for group, lr in zip(optimizer.param_groups, lrs, strict=True):
-                    group["lr"] = lr
             return grad_norm
 
     def _initialize_checkpointer(
@@ -225,14 +210,19 @@ class FaultTolerantTrainer(Configurable):
             if (
                 self.fault_tolerance.enable
                 and self.fault_tolerance.semi_sync_method is None
-                and not isinstance(
-                    self.optim.optimizer, TorchFTOptimizersContainer.Config
+                and not (
+                    isinstance(self.optim, TorchFTOptim.Config)
+                    and isinstance(
+                        self.optim.optimizer, TorchFTOptimizersContainer.Config
+                    )
                 )
             ):
                 raise ValueError(
-                    "Fault tolerance with a per-step quorum needs "
-                    "optim.optimizer to be a TorchFTOptimizersContainer.Config, "
-                    f"not {type(self.optim.optimizer).__name__}."
+                    "Fault tolerance with a per-step quorum needs optim to be a "
+                    "TorchFTOptim.Config and optim.optimizer a "
+                    "TorchFTOptimizersContainer.Config, not "
+                    f"{type(self.optim).__name__} and "
+                    f"{type(self.optim.optimizer).__name__}."
                 )
 
     engine: FaultTolerantTrainingEngine

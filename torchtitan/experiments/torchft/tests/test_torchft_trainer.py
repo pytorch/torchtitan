@@ -6,6 +6,7 @@
 
 from contextlib import nullcontext
 from datetime import timedelta
+from functools import partial
 from importlib import import_module
 from types import SimpleNamespace
 from typing import Any, cast
@@ -22,7 +23,10 @@ from torchtitan.config import override
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import LoRATransform
 from torchtitan.distributed import DistributedTopology, ParallelismContext
-from torchtitan.experiments.torchft.optimizer import TorchFTOptimizersContainer
+from torchtitan.experiments.torchft.optimizer import (
+    TorchFTOptim,
+    TorchFTOptimizersContainer,
+)
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.feed_forward import DenseFeedForward
 from torchtitan.models.llama3 import build_model_config
@@ -503,7 +507,11 @@ def _replica_group_logs(
             group_size=4,
         ),
         optim=SimpleNamespace(
-            step=Mock(), optimizers=optimizers, lr_schedulers=lr_schedulers
+            optimizers=optimizers,
+            lr_schedulers=lr_schedulers,
+            ema=None,
+            _quorum_manager=manager,
+            _is_first_step_call=False,
         ),
         num_completed_steps=0,
         ntokens_seen=4,
@@ -514,13 +522,14 @@ def _replica_group_logs(
         ),
     )
 
-    # Optim.step: the optimizers, then the LR schedule, unconditionally.
-    def optim_step(loss, *, current_step):
+    # The real TorchFTOptim.step, with an update that only steps the
+    # optimizers (the vote is in the container's step).
+    def run_update(loss):
         optimizers.step()
-        lr_schedulers.step()
         return torch.tensor(0.0)
 
-    engine.optim.step.side_effect = optim_step
+    engine.optim._run_update = run_update
+    engine.optim.step = partial(TorchFTOptim.step, engine.optim)
     engine.optim_step = lambda: ft.FaultTolerantTrainingEngine.optim_step(engine)
     type(engine).step_committed = PropertyMock(
         side_effect=lambda: optimizers.step_committed
@@ -786,17 +795,19 @@ def test_ft_engine_advances_the_step_and_learning_rate_only_on_commit(
         SimpleNamespace(manager=manager, use_async_quorum=True)
     )
 
-    def step(loss, *, current_step):
-        optimizers.step()
-        lr_schedulers.step()
-
     engine = object.__new__(ft.FaultTolerantTrainingEngine)
     engine.ft_manager = SimpleNamespace(
         enabled=True, use_async_quorum=True, manager=manager
     )
     engine.optim = SimpleNamespace(
-        step=step, optimizers=optimizers, lr_schedulers=lr_schedulers
+        optimizers=optimizers,
+        lr_schedulers=lr_schedulers,
+        ema=None,
+        _quorum_manager=manager,
+        _is_first_step_call=False,
+        _run_update=lambda loss: optimizers.step(),
     )
+    engine.optim.step = partial(TorchFTOptim.step, engine.optim)
     engine.loss = torch.tensor(1.0)
     engine.sdc_replayer = None
     engine.num_completed_steps = 0
@@ -908,3 +919,21 @@ def test_ft_engine_installs_all_reduce_hook_after_model_initialization() -> None
     engine.ft_manager.maybe_set_all_reduce_hook.assert_called_once_with(
         engine.model_parts
     )
+
+
+@pytest.mark.parametrize("committed", [True, False])
+def test_ft_optim_steps_the_lr_schedule_and_ema_only_on_commit(committed) -> None:
+    """A step TorchFT votes out runs again, so TorchFTOptim.step leaves the LR
+    schedule and the EMA for its retry."""
+    optim = SimpleNamespace(
+        optimizers=SimpleNamespace(step_committed=committed),
+        lr_schedulers=Mock(),
+        ema=Mock(),
+        _quorum_manager=Mock(),
+        _is_first_step_call=False,
+        _run_update=Mock(return_value=torch.tensor(1.5)),
+    )
+    grad_norm = TorchFTOptim.step(optim, torch.tensor(2.0), current_step=7)
+    assert grad_norm == 1.5
+    assert optim.lr_schedulers.step.call_count == int(committed)
+    assert optim.ema.step.call_args_list == ([call(7)] if committed else [])
