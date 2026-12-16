@@ -5,10 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import asyncio
-import json
-import shutil
 import threading
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
@@ -33,8 +30,6 @@ from torchtitan.rl.transport.rdma_microbatch import (
     RDMAMicrobatchPrefetcher,
 )
 from torchtitan.training_engine import ForwardBackwardResult, TrainingEngine
-
-_TEST_TOKENIZER = "tests/assets/tokenizer"
 
 
 def test_mirrored_state_uses_a_fixed_opaque_template() -> None:
@@ -227,6 +222,8 @@ def _distillation_trainer_config(
     distillation: bool = True,
     chunked: bool = True,
     pipeline_parallel_degree: int = 1,
+    accelerator_graphs: bool = False,
+    edit_teacher=lambda model: None,
 ) -> Trainer.Config:
     parallelism = ParallelismConfig(pipeline_parallel_degree=pipeline_parallel_degree)
     policy_loss = GRPOLoss.Config(
@@ -234,23 +231,21 @@ def _distillation_trainer_config(
         if distillation
         else None
     )
+    teacher_model = build_qwen3_config(
+        "debugmodel",
+        parallelism=parallelism,
+        attn_backend=teacher_attn_backend or "varlen",
+    )
+    edit_teacher(teacher_model)
     return Trainer.Config(
         model=build_qwen3_config("debugmodel", parallelism=parallelism),
         teacher=None
         if teacher_attn_backend is None
-        else Teacher.Config(
-            model=build_qwen3_config(
-                "debugmodel", parallelism=parallelism, attn_backend=teacher_attn_backend
-            ),
-            hf_assets_path="teacher",
-        ),
+        else Teacher.Config(model=teacher_model, hf_assets_path="teacher"),
         loss=ChunkedLossWrapper.Config(loss_fn=policy_loss) if chunked else policy_loss,
         parallelism=parallelism,
+        training=TrainingConfig(disable_accelerator_graphs=not accelerator_graphs),
     )
-
-
-def test_trainer_config_accepts_on_policy_distillation() -> None:
-    assert _distillation_trainer_config().teacher is not None
 
 
 @pytest.mark.parametrize(
@@ -260,6 +255,12 @@ def test_trainer_config_accepts_on_policy_distillation() -> None:
         ({"teacher_attn_backend": None}, "set both or neither"),
         ({"chunked": False}, "ChunkedLossWrapper"),
         ({"pipeline_parallel_degree": 2}, "pipeline parallelism"),
+        ({"accelerator_graphs": True}, "accelerator graphs"),
+        ({"edit_teacher": lambda m: setattr(m, "vocab_size", 1)}, "vocab size"),
+        (
+            {"edit_teacher": lambda m: m.local_compile.regions.append("x")},
+            "local_compile",
+        ),
         # The teacher would get no attention metadata for its flex layers.
         ({"teacher_attn_backend": "flex"}, "attention backends"),
     ],
@@ -267,25 +268,6 @@ def test_trainer_config_accepts_on_policy_distillation() -> None:
 def test_trainer_config_rejects_unsupported_distillation(kwargs, match) -> None:
     with pytest.raises(ValueError, match=match):
         _distillation_trainer_config(**kwargs)
-
-
-def test_teacher_rejects_a_tokenizer_with_different_token_ids(tmp_path) -> None:
-    """Same vocabulary size, one token swapped: the teacher would score the wrong ids."""
-    tokenizer = json.loads(Path(_TEST_TOKENIZER, "tokenizer.json").read_text())
-    vocab = tokenizer["model"]["vocab"]
-    first, second = sorted(vocab, key=vocab.get)[:2]
-    vocab[first], vocab[second] = vocab[second], vocab[first]
-    (tmp_path / "tokenizer.json").write_text(json.dumps(tokenizer))
-    shutil.copy(Path(_TEST_TOKENIZER, "tokenizer_config.json"), tmp_path)
-    with pytest.raises(ValueError, match="maps 2 tokens to different ids"):
-        Teacher(
-            Teacher.Config(model=MagicMock(), hf_assets_path=str(tmp_path)),
-            student_hf_assets_path=_TEST_TOKENIZER,
-            parallelism_context=MagicMock(),
-            parallelism=MagicMock(),
-            precision=MagicMock(),
-            device=MagicMock(),
-        )
 
 
 def test_forward_backward_uses_global_token_count() -> None:
@@ -702,15 +684,3 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
         device_memory_monitor.reset_peak_stats.assert_called_once_with()
 
     asyncio.run(run())
-
-
-def test_distillation_recipe_keeps_equal_reward_groups() -> None:
-    """Dropping zero-std reward groups would discard the teacher's signal on them."""
-    from torchtitan_recipes.tests.rl.alphabet_sort import rl_opd_qwen3_0_6b_varlen
-
-    config = rl_opd_qwen3_0_6b_varlen()
-    config.async_loop.training_batch_builder.training_sample_builder.drop_zero_std_reward_groups = (
-        True
-    )
-    with pytest.raises(ValueError, match="drop_zero_std_reward_groups=False"):
-        config.__post_init__()

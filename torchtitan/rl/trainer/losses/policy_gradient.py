@@ -229,6 +229,7 @@ class PolicyGradientLoss(Loss[torch.Tensor]):
                 advantages=advantages,
                 trainer_logprobs=trainer_logprobs,
                 teacher_logprobs=teacher_logprobs,
+                ratio=ratio,
                 loss_mask=effective_loss_mask,
             )
         tokens = ScoredTokens(

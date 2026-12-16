@@ -4,18 +4,28 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""The frozen teacher of on-policy distillation and the training engine that runs it."""
+"""The frozen teacher of on-policy distillation and the training engine that runs it.
+
+The teacher scores the student's preprocessed microbatches, so it must share the
+student's tokenizer, vocab size and attention backends. It is built on the trainer's
+meshes and parallelism (no PP) and is never checkpointed, optimized or pushed to the
+generators.
+"""
 
 from dataclasses import dataclass
 from typing import Any, cast
 
 import spmd_types as spmd
 import torch
-import torch.distributed.checkpoint as dcp
 
+from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.components.loss import ChunkedLossWrapper, compute_logprobs
-from torchtitan.components.tokenizer import HuggingFaceTokenizer
-from torchtitan.config import Configurable, PrecisionConfig, TORCH_DTYPE_MAP
+from torchtitan.config import (
+    Configurable,
+    PrecisionConfig,
+    TORCH_DTYPE_MAP,
+    TrainingConfig,
+)
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.fsdp import (
@@ -24,7 +34,12 @@ from torchtitan.distributed.fsdp import (
 )
 from torchtitan.distributed.fsdp_lifecycle import fsdp_partial_backwards
 from torchtitan.distributed.spmd_types import spmd_mesh_group
+from torchtitan.models.base.model import BaseModel
+from torchtitan.models.common.attention import Attention
 from torchtitan.models.common.decoder import Decoder
+from torchtitan.models.common.dist_moe.routed_experts import DistMoeRoutedExperts
+from torchtitan.models.common.mtp import MTPDecoder
+from torchtitan.models.common.multimodal import MultimodalModel
 from torchtitan.tools.utils import set_default_dtype
 from torchtitan.training_engine import TrainingEngine
 
@@ -33,12 +48,7 @@ from torchtitan.training_engine import TrainingEngine
 
 
 class Teacher(Configurable):
-    """A frozen model that scores the student's packed microbatches.
-
-    Built on the trainer's meshes and parallelism (no PP); never checkpointed, optimized
-    or pushed to the generators. It reads the student's preprocessed microbatch, so it
-    must share the student's tokenizer and attention backend.
-    """
+    """A frozen model that scores the student's packed microbatches."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
@@ -46,38 +56,80 @@ class Teacher(Configurable):
         """Built for the trainer's ``parallelism``, with the student's model transforms."""
 
         hf_assets_path: str
+        """HF checkpoint and tokenizer of the teacher."""
+
+        def validate_student(
+            self,
+            model: BaseModel.Config,
+            *,
+            loss: Configurable.Config,
+            parallelism: ParallelismConfig,
+            training: TrainingConfig,
+        ) -> None:
+            """Raise ``ValueError`` for a student setup this teacher can't run with."""
+            if not isinstance(loss, ChunkedLossWrapper.Config):
+                raise ValueError(
+                    "trainer.teacher needs a ChunkedLossWrapper loss: the teacher computes "
+                    "its logits in the same chunks."
+                )
+            if not isinstance(model, Decoder.Config):
+                raise ValueError(
+                    "trainer.teacher needs a Decoder student, got "
+                    f"{type(model).__qualname__}."
+                )
+            models = (model, self.model)
+            unsupported = {
+                "pipeline parallelism": parallelism.pipeline_parallel_degree > 1,
+                "CPU offloading": parallelism.storage_sharding.enable_cpu_offloading,
+                "accelerator graphs": not training.disable_accelerator_graphs,
+                "multimodal models": any(
+                    isinstance(m, MultimodalModel.Config) for m in models
+                ),
+                "MTP": any(
+                    isinstance(m, MTPDecoder.Config) and m.mtp_layers for m in models
+                ),
+                "Dist-MoE experts": any(
+                    True for _ in self.model.traverse(DistMoeRoutedExperts.Config)
+                ),
+                # parallelize() rebinds the process-global local_compile regions.
+                "a different local_compile": self.model.local_compile
+                != model.local_compile,
+                "a different vocab size": self.model.vocab_size != model.vocab_size,
+            }
+            if any(unsupported.values()):
+                raise ValueError(
+                    "trainer.teacher does not support "
+                    f"{', '.join(k for k, v in unsupported.items() if v)}."
+                )
+            # The teacher runs on the student's attention metadata, which holds one entry
+            # per inner-attention class (and one sliding window per class).
+            student_attention, teacher_attention = (
+                {
+                    (
+                        type(attention.inner_attention),
+                        getattr(attention.inner_attention, "sliding_window_size", None),
+                    )
+                    for layer in m.layers
+                    for _, attention, _, _ in layer.traverse(Attention.Config)
+                }
+                for m in models
+            )
+            if not teacher_attention <= student_attention:
+                raise ValueError(
+                    "trainer.teacher must use the student's attention backends: the teacher "
+                    f"has {sorted(t.__qualname__ for t, _ in teacher_attention - student_attention)}"
+                    ", which the student's attention metadata doesn't cover."
+                )
 
     def __init__(
         self,
         config: Config,
         *,
-        student_hf_assets_path: str,
         parallelism_context: ParallelismContext,
         parallelism: ParallelismConfig,
         precision: PrecisionConfig,
         device: torch.device,
     ) -> None:
-        # The teacher scores the student's token ids, so each id must name the same token
-        # for both. Equal vocab sizes don't imply that (e.g. Qwen2.5 vs Qwen3 differ only in
-        # added special tokens), so compare the full token -> id maps before loading weights.
-        student_vocab, teacher_vocab = (
-            HuggingFaceTokenizer(tokenizer_path=path).tokenizer.get_vocab(
-                with_added_tokens=True
-            )
-            for path in (student_hf_assets_path, config.hf_assets_path)
-        )
-        if student_vocab != teacher_vocab:
-            mismatched = sorted(
-                token
-                for token in student_vocab.keys() | teacher_vocab.keys()
-                if student_vocab.get(token) != teacher_vocab.get(token)
-            )
-            raise ValueError(
-                f"The teacher's tokenizer ({config.hf_assets_path}) maps "
-                f"{len(mismatched)} tokens to different ids than the student's "
-                f"({student_hf_assets_path}), e.g. {mismatched[:5]}; on-policy "
-                "distillation needs identical tokenizers."
-            )
         self.parallelism_context = parallelism_context
         self.vocab_size = config.model.vocab_size
         with (
@@ -106,23 +158,21 @@ class Teacher(Configurable):
 
         adapter_cls = type(model).state_dict_adapter_cls
         if adapter_cls is None:
-            raise ValueError(
-                f"Teacher model {type(model).__qualname__} has no state dict adapter "
-                "to load its HF checkpoint."
-            )
-        sd_adapter = adapter_cls(config.model, config.hf_assets_path)
-        hf_state_dict = sd_adapter.to_hf(model.state_dict())
-        dcp.load(
-            hf_state_dict,
-            storage_reader=sd_adapter.get_hf_storage_reader(config.hf_assets_path),
-        )
-        # strict=False like the trainer's checkpointer: HF checkpoints need not hold every
-        # torchtitan buffer (e.g. MoE expert_bias_E).
-        model.load_state_dict(sd_adapter.from_hf(hf_state_dict), strict=False)
+            raise ValueError(f"{type(model).__qualname__} can't load an HF checkpoint.")
+        CheckpointManager.Config(initial_load_in_hf=True).build(
+            model_parts=[model],
+            optimizers=None,
+            lr_schedulers=None,
+            ema=None,
+            extra_states={},
+            sd_adapter=adapter_cls(config.model, config.hf_assets_path),
+        ).load()
+        # Free the HF load's transient allocations before the student's first step.
+        torch.accelerator.empty_cache()
         self.model = model
 
     @torch.no_grad()
-    def compute_logprobs(
+    def label_logprobs(
         self,
         inputs: torch.Tensor,
         labels: torch.Tensor,
@@ -171,18 +221,11 @@ class Teacher(Configurable):
 
 class DistillationTrainingEngine(TrainingEngine):
     """``TrainingEngine`` that passes each microbatch's ``teacher_logprobs`` to the loss.
-    No PP; the loss must be a ``ChunkedLossWrapper`` (checked by ``rl.Trainer.Config``)."""
+    ``config`` is the RL ``Trainer.Config``, whose ``teacher`` it builds."""
 
-    def __init__(
-        self, config: TrainingEngine.Config, *, teacher: Teacher.Config, **kwargs
-    ):
-        super().__init__(config, **kwargs)
-        self.teacher_config = teacher
-
-    def _initialize_model(self, *, hf_assets_path: str, **kwargs) -> None:
-        super()._initialize_model(hf_assets_path=hf_assets_path, **kwargs)
-        self.teacher = self.teacher_config.build(
-            student_hf_assets_path=hf_assets_path,
+    def _initialize_model(self, **kwargs) -> None:
+        super()._initialize_model(**kwargs)
+        self.teacher = self.config.teacher.build(  # pyrefly: ignore [missing-attribute]
             parallelism_context=self.parallelism_context,
             parallelism=self.config.parallelism,
             precision=self.precision,
@@ -202,7 +245,7 @@ class DistillationTrainingEngine(TrainingEngine):
         with self.parallelism_context.activate_spmd(
             typechecking=self.config.debug.spmd_typechecking,
         ):
-            teacher_logprobs = self.teacher.compute_logprobs(
+            teacher_logprobs = self.teacher.label_logprobs(
                 inputs,
                 labels,
                 model_kwargs=model_kwargs,

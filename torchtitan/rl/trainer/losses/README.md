@@ -152,51 +152,14 @@ training request to the last column's value, and validation requests ask for 0.
 
 ## On-policy distillation
 
-`OnPolicyDistillation` (https://thinkingmachines.ai/blog/on-policy-distillation/) trains the
-student on its own rollouts against a frozen teacher with the same tokenizer. The trainer's
-`Teacher` scores each packed microbatch and the loss adds the teacher's per-token reverse KL to
-the advantage of each loss token:
+`OnPolicyDistillation` (https://thinkingmachines.ai/blog/on-policy-distillation/) adds a frozen
+teacher's per-token reverse KL to each loss token's advantage:
 
 ```
-A_t = reward_advantage_coef * A_reward_t + kl_coef * (log p_T(y_t) - sg(log p_S(y_t)))
+A_t = reward_advantage_coef * A_reward_t + kl_coef * (log p_T(y_t) - sg(log p(y_t)))
 ```
 
-It composes with every `PolicyGradientLoss` and with score centering. `kl_coef=1,
-reward_advantage_coef=0` is pure distillation; set both to mix in the task reward:
-
-```python
-trainer=Trainer.Config(
-    model=student_model,
-    teacher=Teacher.Config(model=teacher_model, hf_assets_path="./assets/hf/Qwen3-8B"),
-    loss=ChunkedLossWrapper.Config(
-        loss_fn=GRPOLoss.Config(
-            global_vocab_size=decoder_vocab_size(student_model),
-            distillation=OnPolicyDistillation.Config(kl_coef=1.0, reward_advantage_coef=0.0),
-        ),
-    ),
-    ...
-)
-```
-
-Groups whose rollouts all get the same reward have zero reward advantage but still carry the
-teacher's per-token signal, so keep them (the controller raises otherwise):
-
-```python
-async_loop=AsyncLoopConfig(
-    training_batch_builder=TrainingBatchBuilder.Config(
-        training_sample_builder=TrainingSampleBuilder.Config(drop_zero_std_reward_groups=False)
-    ),
-    ...
-)
-```
-
-`teacher_model` is built like the student's model config (trainer parallelism, same
-transforms such as `LMHeadFP32OutputTransform`). The teacher runs a no-grad forward on the
-student's preprocessed microbatch, so it must use the student's tokenizer (identical token ids,
-checked when the teacher is built) and attention backends (checked at config time). Not
-supported: pipeline parallelism, top-k/top-p sampling (the student's logprobs would be
-renormalized over each kept set, the teacher's would not). Example recipe:
-`rl_opd_qwen3_0_6b_varlen` in `torchtitan_recipes/tests/rl/alphabet_sort.py`.
-
-Metrics: `distill/reverse_kl_mean` (the k1 estimate of `KL(p_S || p_T)` over loss tokens) and
-`distill/advantage_mean`.
+`kl_coef` weights the teacher term and `reward_advantage_coef` the task reward. Pure distillation
+(`reward_advantage_coef=0`) requires `drop_zero_std_reward_groups=False`. Teacher requirements:
+`torchtitan/rl/trainer/teacher.py`. Example recipe: `rl_opd_qwen3_0_6b_varlen` in
+`torchtitan_recipes/tests/rl/alphabet_sort.py`.

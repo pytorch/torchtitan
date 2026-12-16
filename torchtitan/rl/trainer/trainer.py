@@ -11,7 +11,6 @@ import pickle
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
-from functools import partial
 from typing import Any
 
 import torch
@@ -25,9 +24,7 @@ from torchtitan.config import Configurable, PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.config.validation import validate_model_training_config
 from torchtitan.distributed import utils as dist_utils
 from torchtitan.models.base.model import BaseModel
-from torchtitan.models.common.attention import Attention
 from torchtitan.models.common.aux_loss import collect_aux_loss_metrics
-from torchtitan.models.common.decoder import Decoder
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.logging import init_logger
 from torchtitan.observability.metrics import compute_training_performance_metrics
@@ -118,40 +115,12 @@ class Trainer(Configurable):
                     "On-policy distillation needs both trainer.teacher and the policy "
                     "loss's distillation config: set both or neither."
                 )
-            if self.teacher is None:
-                return
-            if not isinstance(self.loss, ChunkedLossWrapper.Config):
-                raise ValueError(
-                    "trainer.teacher needs a ChunkedLossWrapper loss: the teacher computes "
-                    "its logits in the same chunks."
-                )
-            if self.parallelism.pipeline_parallel_degree > 1:
-                raise ValueError(
-                    "trainer.teacher does not support pipeline parallelism."
-                )
-            if not isinstance(self.model, Decoder.Config):
-                raise ValueError(
-                    "trainer.teacher needs a Decoder student, got "
-                    f"{type(self.model).__qualname__}."
-                )
-            # The teacher runs on the student's attention metadata, which holds one entry
-            # per inner-attention class (and one sliding window per class).
-            student_attention, teacher_attention = (
-                {
-                    (
-                        type(attention.inner_attention),
-                        getattr(attention.inner_attention, "sliding_window_size", None),
-                    )
-                    for layer in model.layers
-                    for _, attention, _, _ in layer.traverse(Attention.Config)
-                }
-                for model in (self.model, self.teacher.model)
-            )
-            if not teacher_attention <= student_attention:
-                raise ValueError(
-                    "trainer.teacher must use the student's attention backends: the teacher "
-                    f"has {sorted(t.__qualname__ for t, _ in teacher_attention - student_attention)}"
-                    ", which the student's attention metadata doesn't cover."
+            if self.teacher is not None:
+                self.teacher.validate_student(
+                    self.model,
+                    loss=self.loss,
+                    parallelism=self.parallelism,
+                    training=self.training,
                 )
 
     def __init__(
@@ -185,9 +154,7 @@ class Trainer(Configurable):
         )
 
         engine_cls = (
-            TrainingEngine
-            if config.teacher is None
-            else partial(DistillationTrainingEngine, teacher=config.teacher)
+            TrainingEngine if config.teacher is None else DistillationTrainingEngine
         )
         self.engine = engine_cls(
             config,

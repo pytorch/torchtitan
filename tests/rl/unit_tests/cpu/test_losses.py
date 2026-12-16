@@ -210,9 +210,8 @@ def test_dppo_skips_non_finite_generator_logprobs() -> None:
     ],
 )
 def test_distillation_adds_teacher_reverse_kl_to_the_advantage(loss_config) -> None:
-    """On-policy (generator == trainer logprobs), the gradient is that of
-    -sum_t A_t * log p_S(y_t) over loss tokens, with
-    A_t = kl_coef * (log p_T - sg(log p_S)) + reward_advantage_coef * A_reward_t."""
+    """The gradient is that of -sum_t sg(ratio_t) * A_t * log p(y_t) over loss tokens,
+    with A_t = kl_coef * (log p_T - sg(log p)) + reward_advantage_coef * A_reward_t."""
     kl_coef, reward_advantage_coef = 0.5, 2.0
     num_tokens = 32
     temperature = torch.full((num_tokens,), 0.7)
@@ -225,6 +224,9 @@ def test_distillation_adds_teacher_reverse_kl_to_the_advantage(loss_config) -> N
     student_logprobs = compute_logprobs(
         logits, labels, vocab_parallel_group=None, temperature=temperature
     )
+    # Off-policy by a perturbation inside every loss's clip range.
+    generator_logprobs = student_logprobs.detach() + 0.01 * torch.randn(num_tokens)
+    ratio = (student_logprobs.detach() - generator_logprobs).exp()
 
     loss, metrics = replace(
         loss_config,
@@ -235,7 +237,7 @@ def test_distillation_adds_teacher_reverse_kl_to_the_advantage(loss_config) -> N
         logits,
         labels,
         torch.tensor(num_tokens),
-        generator_logprobs=student_logprobs.detach(),
+        generator_logprobs=generator_logprobs,
         temperature=temperature,
         advantages=advantages,
         loss_mask=loss_mask,
@@ -248,10 +250,11 @@ def test_distillation_adds_teacher_reverse_kl_to_the_advantage(loss_config) -> N
         + reward_advantage_coef * advantages
     )
     expected_loss = (
-        -(expected_advantages * student_logprobs)[loss_mask].sum() / num_tokens
+        -(ratio * expected_advantages * student_logprobs)[loss_mask].sum() / num_tokens
     )
     torch.testing.assert_close(grad, torch.autograd.grad(expected_loss, logits)[0])
     torch.testing.assert_close(
-        metrics["distill/reverse_kl_mean"],
-        (student_logprobs.detach() - teacher_logprobs)[loss_mask].sum() / num_tokens,
+        metrics["distillation/reverse_kl/mean"],
+        (ratio * (student_logprobs.detach() - teacher_logprobs))[loss_mask].sum()
+        / num_tokens,
     )
