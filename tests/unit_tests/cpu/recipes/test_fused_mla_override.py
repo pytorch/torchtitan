@@ -204,6 +204,7 @@ class TestFusedMLANumerics(unittest.TestCase):
             scaling=YaRNScalingConfig(
                 factor=40.0, beta_fast=32.0, beta_slow=1.0, original_seq_len=4096
             ),
+            apply_attention_factor=False,
         ).build()
         self.rope = self.rope.to(cuda)
         self.positions = torch.arange(self.num_tokens, device=cuda)
