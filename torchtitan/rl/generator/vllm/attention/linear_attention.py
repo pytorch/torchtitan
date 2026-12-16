@@ -143,6 +143,13 @@ class TorchTitanLinearAttentionMetadataBuilder(
             raise ValueError(
                 "Linear attention (GDN/KDA) FULL capture requires at least one kernel warmup"
             )
+
+        if vllm_config.cache_config.use_replayssm:
+            raise ValueError(
+                "Linear attention (GDN/KDA) does not implement vLLM's ReplaySSM decode "
+                "kernels; leave use_replayssm off"
+            )
+
         self.num_reqs_capacity = vllm_config.scheduler_config.max_num_seqs
         # Always allocate one extra interval in query_start_loc (cu_seqlens)
         # so any tokens left in the padded buffer belong to the last, null request.

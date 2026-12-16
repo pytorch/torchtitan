@@ -76,7 +76,7 @@ class _SharedIDRequestQueue(RequestQueue):
     def prepend_request(self, request: Request) -> None:
         self.add_request(request)
 
-    def prepend_requests(self, requests: RequestQueue) -> None:
+    def prepend_requests(self, requests: Iterable[Request]) -> None:
         for request in requests:
             self.add_request(request)
 

@@ -97,6 +97,16 @@ class TorchTitanVarlenInnerAttentionBackend(
             # as their own FA4 call.
             reorder_batch_threshold = 1
 
+            def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+                # Off while vLLM's builder runs: it would register a JIT warmup of vLLM's own
+                # FA4 kernel (20-40 s per engine start on Blackwell), and
+                # TorchTitanVarlenInnerAttentionImpl.forward runs PyTorch's kernel.
+                kernel_config = vllm_config.kernel_config
+                enable_jit_warmup = kernel_config.enable_jit_warmup
+                kernel_config.enable_jit_warmup = False
+                super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+                kernel_config.enable_jit_warmup = enable_jit_warmup
+
         return TorchTitanVarlenInnerAttentionMetadataBuilder
 
 
