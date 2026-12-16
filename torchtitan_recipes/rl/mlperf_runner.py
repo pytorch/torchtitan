@@ -264,7 +264,7 @@ class MLPerfRun(Configurable):
                     f"{self.max_trajectory_age_steps}"
                 )
             try:
-                import mlperf_logging  # noqa: F401
+                import mlperf_logging  # noqa: F401  # pyrefly: ignore[missing-import]
             except ModuleNotFoundError as error:
                 if error.name != "mlperf_logging":
                     raise
@@ -275,7 +275,9 @@ class MLPerfRun(Configurable):
                 ) from error
 
     def __init__(self, config: Config, *, controller: Controller) -> None:
-        from mlperf_logging.mllog.mllog import MLLogger
+        from mlperf_logging.mllog.mllog import (  # pyrefly: ignore[missing-import]
+            MLLogger,
+        )
 
         async_loop = controller.config.async_loop
         validation = async_loop.validation
@@ -414,11 +416,17 @@ class MLPerfRun(Configurable):
             step=step, metrics=metrics, is_validation=True
         )
 
+        from torchtitan.rl.observability import metrics as rl_metrics
+
         best_of_4 = next(
             metric.value
             for metric in metrics
             if metric.key == "validation_reward/best_of_4"
         )
+        if not isinstance(best_of_4, rl_metrics.Mean):
+            raise TypeError(
+                f"Expected Mean for validation_reward/best_of_4, got {type(best_of_4).__name__}"
+            )
         if best_of_4.count != eval_samples:
             raise RuntimeError(
                 f"pass@4 at step {step} covers {best_of_4.count:.0f} tasks; "
