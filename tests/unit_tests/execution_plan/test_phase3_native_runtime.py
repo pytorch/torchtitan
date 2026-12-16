@@ -226,8 +226,8 @@ def test_split_block_runner_f_bx_bw_exact_alignment(remat_mode: str) -> None:
         assert torch.allclose(p_dut.grad, p_ref.grad, atol=1e-5, rtol=1e-5), f"Grad mismatch for {n}"
 
 
-@pytest.mark.parametrize("remat_mode", ["none", "full"])
-def test_split_block_runner_flop_neutral_deferred_linear_bw(remat_mode: str) -> None:
+@pytest.mark.parametrize("remat_mode", ["none", "full", "attn_only", "ffn_only"])
+def test_split_block_runner_aot_joint_disjoint_f_bx_bw(remat_mode: str) -> None:
     torch.manual_seed(11)
     ref = TransformerBlock(32)
     dut = copy.deepcopy(ref)
@@ -238,23 +238,59 @@ def test_split_block_runner_flop_neutral_deferred_linear_bw(remat_mode: str) -> 
     go = torch.randn_like(y_ref)
     y_ref.backward(go)
 
-    runner = SplitBlockRunner(dut, remat_mode=remat_mode, defer_linear_bw=True)
+    runner = SplitBlockRunner(dut, remat_mode=remat_mode, split_bw=True)
     y_dut, ctx = runner.run_forward((x_dut,))
+    assert ctx.aot_graph is not None
+    assert ctx.aot_graph.bx_nodes + ctx.aot_graph.bw_nodes <= ctx.aot_graph.bwd_total_nodes
+    assert ctx.aot_graph.bw_nodes > 0
     assert torch.allclose(y_dut[0], y_ref.detach(), atol=1e-5, rtol=1e-5)
 
     gx_dut = runner.run_backward_input(ctx, (go,))
     assert gx_dut[0] is not None
     assert torch.allclose(gx_dut[0], x_ref.grad, atol=1e-5, rtol=1e-5)
-    # Linear weights must be deferred to B_w while non-Linear norms complete in the single B_x pass.
-    assert len(ctx.pending_linear_bws) == 2
-    assert dut.fc1.weight.grad is None and dut.fc2.weight.grad is None
-    assert dut.norm1.weight.grad is not None
+    # ALL parameter grads (Linear AND RMSNorm/LayerNorm) stay deferred until B_w runs.
+    assert all(p.grad is None for p in dut.parameters())
+    assert len(ctx.aot_saved) == 0
 
     runner.run_backward_weight(ctx, (go,))
-    assert len(ctx.pending_linear_bws) == 0
+    assert len(ctx.aot_bw_saved) == 0 and len(ctx.aot_cut_tensors) == 0
     for (n, p_ref), (_, p_dut) in zip(ref.named_parameters(), dut.named_parameters(), strict=True):
         assert p_dut.grad is not None, f"Missing grad for {n}"
         assert torch.allclose(p_dut.grad, p_ref.grad, atol=1e-5, rtol=1e-5), f"Grad mismatch for {n}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_split_block_runner_aot_joint_inductor_compiled_cuda() -> None:
+    torch.manual_seed(17)
+    device = torch.device("cuda", 0)
+    ref = TransformerBlock(64).to(device)
+    dut = copy.deepcopy(ref)
+    x_ref = torch.randn(4, 32, 64, device=device, requires_grad=True)
+    x_dut = x_ref.detach().clone().requires_grad_(True)
+
+    y_ref = ref(x_ref)
+    go = torch.randn_like(y_ref)
+    y_ref.backward(go)
+
+    runner = SplitBlockRunner(
+        dut,
+        remat_mode="none",
+        compile_mode="AotInductorEager",
+        split_bw=True,
+    )
+    y_dut, ctx = runner.run_forward((x_dut,))
+    assert ctx.aot_graph is not None
+    assert torch.allclose(y_dut[0], y_ref.detach(), atol=1e-4, rtol=1e-4)
+
+    gx_dut = runner.run_backward_input(ctx, (go,))
+    assert gx_dut[0] is not None
+    assert torch.allclose(gx_dut[0], x_ref.grad, atol=1e-4, rtol=1e-4)
+    assert all(p.grad is None for p in dut.parameters())
+
+    runner.run_backward_weight(ctx, (go,))
+    for (n, p_ref), (_, p_dut) in zip(ref.named_parameters(), dut.named_parameters(), strict=True):
+        assert p_dut.grad is not None, f"Missing grad for {n}"
+        assert torch.allclose(p_dut.grad, p_ref.grad, atol=1e-4, rtol=1e-4), f"Grad mismatch for {n}"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

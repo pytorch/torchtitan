@@ -24,8 +24,8 @@ Public API Overview
 - ``build_unified_pool_so(...)``: Compile and cache `ep_unified_pool.so`.
 - ``compile_and_load_plan_module(...)``: Invoke Rust `generate_native_plan_code`, compile
   `ep_plan_<hash>.so`, and dynamically load the native C++20 execution module.
-- ``SplitBackwardContext``, ``SplitBlockRunner``, ``AotBlockCompiler``: Graph-level
-  `F/Bx/Bw` splitting and native block compilation.
+- ``AotJointSplitGraph``, ``SplitBackwardContext``, ``SplitBlockRunner``, ``AotBlockCompiler``:
+  AOTAutograd joint-graph `1.0x`-FLOP `F/Bx/Bw` splitting and native Inductor block compilation.
 
 Example
 -------
@@ -38,6 +38,7 @@ Example
 
 from torchtitan.distributed.execution_plan.compiler.aot_blocks import (
     AotBlockCompiler,
+    AotJointSplitGraph,
     SplitBackwardContext,
     SplitBlockRunner,
 )
@@ -52,6 +53,7 @@ from torchtitan.distributed.execution_plan.compiler.native_build import (
 
 __all__ = [
     "AotBlockCompiler",
+    "AotJointSplitGraph",
     "CudaToolchainPaths",
     "SplitBackwardContext",
     "SplitBlockRunner",

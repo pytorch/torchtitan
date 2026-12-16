@@ -191,14 +191,15 @@ class BlockExecProbeExecutor(ProbeExecutor):
             )
         )
 
+        split_bw = kind in ("BackwardInput", "BackwardWeight")
+        is_non_exportable = bool(step.is_glue or step.non_exportable)
         use_compile = (
             compile_mode in ("AotInductorEager", "AotInductorCudaGraph", "FusedKernelVariant")
             and ctx.device.type == "cuda"
-            and not step.is_glue
-            and not step.non_exportable
+            and not is_non_exportable
         )
         run_mod: Any = mod
-        if use_compile:
+        if use_compile and not split_bw:
             if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
                 torch._dynamo.config.cache_size_limit = max(
                     int(torch._dynamo.config.cache_size_limit), 256
@@ -230,9 +231,11 @@ class BlockExecProbeExecutor(ProbeExecutor):
         runner = SplitBlockRunner(
             mod,
             remat_mode=remat_mode if remat_mode in ("none", "full", "attn_only", "ffn_only") else "none",
-            compiled_callable=run_mod if use_compile else None,
+            compile_mode=compile_mode if use_compile else "ExplicitPythonOp",
+            compiled_callable=run_mod if (use_compile and not split_bw) else None,
             call_adapter=adapter,
-            defer_linear_bw=kind in ("BackwardInput", "BackwardWeight"),
+            split_bw=split_bw,
+            non_exportable=is_non_exportable,
         )
 
         try:
@@ -281,7 +284,7 @@ class BlockExecProbeExecutor(ProbeExecutor):
                             torch.ones_like(t) if t.is_floating_point() else None
                             for t in outs
                         )
-                        if bctx.deferred_linear_bw:
+                        if bctx.aot_graph is not None:
                             runner.run_backward_input(bctx, grad_outs)
                         return bctx, grad_outs
 

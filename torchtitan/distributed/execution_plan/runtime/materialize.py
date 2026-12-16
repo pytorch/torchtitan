@@ -755,11 +755,26 @@ def materialize_plan(
                 materialize_meta_module_(step.module, device, seed=42 + step.step_idx)
             else:
                 step.module.to(device=device)
-        compiled_fn = block_compiler.compile_block(
+        is_non_exportable = block_compiler.is_non_exportable(
             step.fqn,
-            step.module,
-            compile_mode,
             non_exportable=step.non_exportable or step.is_glue,
+        )
+        # When split F/Bx/Bw is active on an exportable local block, `SplitBlockRunner` compiles
+        # `(G_F, G_{B_x}, G_{B_w})` directly via `AotJointSplitGraph` using `compile_mode`.
+        use_aot_split_compile = (
+            defer_bw_plan
+            and not is_non_exportable
+            and not isinstance(step.module, FSDPModule)
+        )
+        compiled_fn = (
+            step.module
+            if use_aot_split_compile
+            else block_compiler.compile_block(
+                step.fqn,
+                step.module,
+                compile_mode,
+                non_exportable=is_non_exportable,
+            )
         )
         diff_mask = (
             tuple(vid in captured.differentiable_value_ids for vid in step.input_value_ids)
@@ -769,10 +784,12 @@ def materialize_plan(
         unit_runners[step.step_idx] = SplitBlockRunner(
             step.module,
             remat_mode=remat_mode,
+            compile_mode=compile_mode if not is_non_exportable else "ExplicitPythonOp",
             compiled_callable=compiled_fn,
             call_adapter=step.call_adapter,
             diff_input_mask=diff_mask,
-            defer_linear_bw=defer_bw_plan,
+            split_bw=defer_bw_plan,
+            non_exportable=is_non_exportable,
         )
 
     # 4. Attach to the process-global single static GPU memory pool (auto-installing when
