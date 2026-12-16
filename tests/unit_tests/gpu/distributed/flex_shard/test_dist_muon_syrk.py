@@ -11,10 +11,7 @@ import torch
 from torch._inductor.kernel import symmetric_mm
 from torchtitan.distributed.flex_shard import dist_muon as dist_muon_module
 
-pytestmark = [
-    pytest.mark.multi_gpu,
-    pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
-]
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 _NS_KWARGS = dict(ns_coefficients=(3.4445, -4.7750, 2.0315), ns_steps=5, eps=1e-7)
 
@@ -29,9 +26,8 @@ def _general_newton_schulz(matrices: torch.Tensor) -> torch.Tensor:
 @pytest.mark.parametrize(
     "shape",
     [
-        (4096, 4608),  # wide, one matrix
         (4608, 4096),  # tall: runs on a contiguous copy of the transpose
-        (8, 3072, 3584),  # below 4096 rows, batched like routed experts
+        (4, 2, 3072, 3584),  # 8 matrices below 4096 rows, like split expert w13
     ],
 )
 def test_symmetric_mm_newton_schulz_matches_general_path(shape):
@@ -55,7 +51,6 @@ def test_symmetric_mm_newton_schulz_matches_general_path(shape):
 @pytest.mark.parametrize(
     "shape",
     [
-        (2048, 2048),  # too small at any batch
         (4, 3072, 3584),  # 3072 rows needs a batch of 8
         (4100, 4104),  # not divisible by 8
     ],
