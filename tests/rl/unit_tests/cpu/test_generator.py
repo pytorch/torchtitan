@@ -732,6 +732,20 @@ def test_sampling_config_needs_top_k_with_top_p_below_one():
     assert not SamplingConfig().filters_vocab
 
 
+def test_request_sampling_without_topk_logprobs_allows_top_p_without_top_k():
+    # No top-k rows (e.g. a validation request): no kept set to replay, so no top_k needed.
+    assert RequestSampling(
+        top_p=0.95, stop_token_ids=[], num_topk_logprobs=0, seed=None
+    ).filters_vocab
+    with pytest.raises(ValueError, match="needs top_k"):
+        RequestSampling(top_p=0.95, stop_token_ids=[], num_topk_logprobs=32, seed=None)
+    # The bounds still hold.
+    with pytest.raises(ValueError, match=r"top_p must be in \(0, 1\]"):
+        RequestSampling(top_p=0.0, stop_token_ids=[], num_topk_logprobs=0, seed=None)
+    with pytest.raises(ValueError, match="top_k must be None or >= 1"):
+        RequestSampling(top_k=0, stop_token_ids=[], num_topk_logprobs=0, seed=None)
+
+
 # --- vLLM metric timing math (the `_prepare_generation_request_metrics` helper) ---
 
 

@@ -1349,9 +1349,62 @@ def test_validate_rolls_out_each_prompt_n_times(
     assert aggregated.get(best_of_key) == expected_best_of
 
 
+@pytest.mark.parametrize(
+    "training_top_p, training_top_k, validation_top_p, expected_top_p",
+    [
+        # None keeps the training top_p.
+        (0.9, 20, None, 0.9),
+        (0.9, 20, 1.0, 1.0),
+        # Validation returns no top-k rows, so top_p < 1 needs no top_k.
+        (1.0, None, 0.95, 0.95),
+    ],
+)
+def test_validate_overrides_top_p_and_keeps_training_top_k(
+    training_top_p: float,
+    training_top_k: int | None,
+    validation_top_p: float | None,
+    expected_top_p: float,
+) -> None:
+    controller = object.__new__(Controller)
+    controller.config = SimpleNamespace(
+        async_loop=SimpleNamespace(
+            validation=ValidationConfig(
+                steps=1, temperature=0.6, top_p=validation_top_p
+            )
+        )
+    )
+    controller._sampling = RequestSampling(
+        temperature=0.8,
+        top_p=training_top_p,
+        top_k=training_top_k,
+        stop_token_ids=[1],
+        num_topk_logprobs=20,
+        seed=7,
+    )
+    controller._rollouter = SimpleNamespace(get_validation_samples=lambda steps: ["a"])
+    collect_validation_rollouts = AsyncMock(return_value=([], []))
+    controller._collect_validation_rollouts = collect_validation_rollouts
+    controller.rollout_recorder = SimpleNamespace(record=lambda **kwargs: None)
+
+    asyncio.run(controller.validate(step=0))
+
+    assert collect_validation_rollouts.call_args.kwargs["sampling"] == RequestSampling(
+        temperature=0.6,
+        top_p=expected_top_p,
+        top_k=training_top_k,
+        stop_token_ids=[1],
+        num_topk_logprobs=0,
+        seed=7,
+    )
+
+
 def test_validation_config_rejects_bad_sampling() -> None:
     with pytest.raises(ValueError, match="temperature"):
         ValidationConfig(temperature=-1.0)
+    with pytest.raises(ValueError, match="top_p"):
+        ValidationConfig(top_p=0.0)
+    with pytest.raises(ValueError, match="top_p"):
+        ValidationConfig(top_p=1.5)
     with pytest.raises(ValueError, match="num_samples_per_prompt"):
         ValidationConfig(num_samples_per_prompt=0)
     with pytest.raises(ValueError, match="greedy"):
