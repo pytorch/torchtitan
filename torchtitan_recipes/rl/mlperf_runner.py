@@ -117,14 +117,12 @@ def _mlperf_config_keys(
         )
 
     seed = trainer.debug.seed
-    if seed is None:
+    generator_seed = controller_config.generator.debug.seed
+    if seed is None or generator_seed != seed:
         raise ValueError(
-            "MLPerf v6.1 requires an explicit integer seed; set trainer.debug.seed "
-            "(e.g. draw_mlperf_seed()) and generator.sampling.seed to the same value"
-        )
-    if gen_sampling.seed is not None and gen_sampling.seed != seed:
-        raise ValueError(
-            f"trainer.debug.seed ({seed}) and generator.sampling.seed ({gen_sampling.seed}) must match"
+            "MLPerf v6.1 requires one explicit integer seed; set trainer.debug.seed "
+            "and generator.debug.seed to the same value (e.g. draw_mlperf_seed()), "
+            f"got {seed!r} and {generator_seed!r}"
         )
 
     if validation.steps < 1:

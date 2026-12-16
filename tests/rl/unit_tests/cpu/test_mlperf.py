@@ -21,11 +21,13 @@ from unittest.mock import AsyncMock, create_autospec, MagicMock
 import pytest
 
 from torchtitan.components.optim.optimizer import AdamW
+from torchtitan.config import DebugConfig
 from torchtitan.rl.controller.controller import (
     AsyncLoopConfig,
     Controller,
     ValidationConfig,
 )
+from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.observability.metrics.processor import MetricsProcessor
 from torchtitan_recipes.rl.mlperf_runner import draw_mlperf_seed, MLPerfRun
@@ -63,7 +65,7 @@ def _make_fake_controller(
             ),
         ),
         trainer=SimpleNamespace(
-            debug=SimpleNamespace(seed=seed),
+            debug=DebugConfig(seed=seed),
             model=SimpleNamespace(max_context_length=65536),
             parallelism=SimpleNamespace(
                 data_parallel_shard_degree=16,
@@ -92,7 +94,8 @@ def _make_fake_controller(
             ),
         ),
         generator=SimpleNamespace(
-            sampling=SimpleNamespace(temperature=1.0, top_p=1.0, seed=seed),
+            debug=DebugConfig(seed=seed),
+            sampling=SamplingConfig(temperature=1.0, top_p=1.0),
             parallelism=SimpleNamespace(
                 tensor_parallel_degree=1,
                 pipeline_parallel_degree=1,
