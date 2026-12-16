@@ -14,6 +14,7 @@ import torch
 import torch.nn.functional as F
 
 import torchtitan.components.loss as loss_module
+from torchtitan.distributed.batch_invariant import _native_in_backward
 
 
 def test_batch_invariance_gathers_vocab_shards(monkeypatch):
@@ -253,3 +254,98 @@ def test_vllm_sampler_patch_covers_every_vllm_caller(monkeypatch):
         if vars(module).get(name) is original
     ]
     assert unpatched == []
+
+
+@pytest.fixture
+def batch_invariant_calls():
+    """Apply the forward-only dispatch rule on CPU and log each batch-invariant GEMM.
+
+    batch_invariant_ops' Triton kernels need a GPU, so a counter around the native
+    kernel stands in for them.
+    """
+    calls = []
+    upstream_lib, forward_only_lib = (
+        torch.library.Library("aten", "IMPL") for _ in range(2)
+    )
+    for op in ("aten::mm", "aten::addmm"):
+        native_kernel = torch.library.get_kernel(op, "CPU")
+
+        def batch_invariant(keys, *args, op=op, native_kernel=native_kernel, **kwargs):
+            calls.append(op)
+            return native_kernel.call_boxed(keys, *args, **kwargs)
+
+        upstream_lib.impl(
+            op, batch_invariant, "CPU", allow_override=True, with_keyset=True
+        )
+        forward_only_lib.impl(
+            op,
+            _native_in_backward(native_kernel, torch.library.get_kernel(op, "CPU")),
+            "CPU",
+            allow_override=True,
+            with_keyset=True,
+        )
+    yield calls
+    forward_only_lib._destroy()
+    upstream_lib._destroy()
+
+
+@pytest.mark.parametrize("replay", ["none", "torch_remat", "torch_checkpoint"])
+def test_forward_only_replayed_forward_stays_batch_invariant(
+    batch_invariant_calls, replay
+):
+    """Gradients use the native GEMM; every forward, replayed or not, does not.
+
+    Checkpointing replays the forward inside the autograd engine, and ``Linear``'s
+    ``autograd.Function`` runs its forward with grad mode off, so a replay looks
+    like a gradient computation unless the dispatch rule checks for saved-tensor hooks.
+    """
+    import torch_remat as remat
+    from torch.utils.checkpoint import checkpoint
+
+    from torchtitan.models.common.linear import Linear
+
+    linear = Linear.Config(in_features=4, out_features=3, bias=True).build().bfloat16()
+    projection = torch.randn(3, 2, dtype=torch.bfloat16, requires_grad=True)
+    input = torch.randn(5, 4, dtype=torch.bfloat16, requires_grad=True)
+
+    # A bias makes Linear's GEMM an addmm. The relu saves the product, so the replay
+    # has to run the matmul again.
+    def forward(input):
+        return torch.matmul(linear(input), projection).relu()
+
+    if replay == "torch_remat":
+        output = remat.checkpoint()(forward)(input)
+    elif replay == "torch_checkpoint":
+        output = checkpoint(forward, input, use_reentrant=False)
+    else:
+        output = forward(input)
+
+    forward_gemms = ["aten::addmm", "aten::mm"]
+    assert batch_invariant_calls == forward_gemms
+    output.sum().backward()
+    num_forwards = 1 if replay == "none" else 2
+    assert batch_invariant_calls == forward_gemms * num_forwards
+
+
+def test_forward_only_forward_in_backward_stays_batch_invariant(batch_invariant_calls):
+    """A backward that reruns a forward under ``enable_grad``, as GDN's does, keeps the
+    batch-invariant kernel for it."""
+    input, weight = (
+        torch.randn(4, 4, dtype=torch.bfloat16, requires_grad=True) for _ in range(2)
+    )
+    output = input.exp()
+
+    @torch.enable_grad()
+    def rerun_forward(grad):
+        return grad + input.detach().mm(weight).detach()
+
+    output.register_hook(rerun_forward)
+    output.sum().backward()
+    assert batch_invariant_calls == ["aten::mm"]
+
+
+def test_forward_only_keeps_fp32_gradients_batch_invariant(batch_invariant_calls):
+    """fp32 GEMMs keep the Triton kernel, whose TF32 the native kernels run without."""
+    input, weight = (torch.randn(4, 4, requires_grad=True) for _ in range(2))
+    input.mm(weight).sum().backward()
+    assert batch_invariant_calls == ["aten::mm"] * 3  # forward, input and weight grad
