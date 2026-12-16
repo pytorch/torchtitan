@@ -369,7 +369,14 @@ class BlockExecProbeExecutor(ProbeExecutor):
                 status="Oom",
             )
         except Exception:
-            if not use_compile and remat_mode not in ("attn_only", "ffn_only"):
+            is_optional_variant = (
+                use_compile
+                or remat_mode in ("attn_only", "ffn_only")
+                or parallel.tp > 1
+                or parallel.sp > 1
+                or parallel.cp > 1
+            )
+            if not is_optional_variant:
                 raise
             return ProbeRecord(
                 key=key,

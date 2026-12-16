@@ -104,7 +104,10 @@ import torch.fx as fx
 import torch.nn as nn
 from torch._functorch.aot_autograd import aot_export_joint_simple
 from torch._functorch.partitioners import min_cut_rematerialization_partition
-from torch._subclasses.fake_tensor import DataDependentOutputException
+from torch._subclasses.fake_tensor import (
+    DataDependentOutputException,
+    DynamicOutputShapeException,
+)
 from torch.distributed.fsdp import FSDPModule
 from torch.fx.experimental.symbolic_shapes import GuardOnDataDependentSymNode
 from torch.utils._pytree import PyTreeSpec, tree_flatten, tree_unflatten
@@ -169,10 +172,21 @@ def _compile_functional_gm(
 def _flatten_tensor_outputs(raw: Any) -> tuple[torch.Tensor, ...]:
     if isinstance(raw, torch.Tensor):
         return (raw,)
-    if isinstance(raw, (tuple, list)):
-        out = tuple(t for t in raw if isinstance(t, torch.Tensor))
-        if out:
-            return out
+    acc: list[torch.Tensor] = []
+
+    def _walk(obj: Any) -> None:
+        if isinstance(obj, torch.Tensor):
+            acc.append(obj)
+        elif isinstance(obj, (tuple, list)):
+            for item in obj:
+                _walk(item)
+        elif isinstance(obj, dict):
+            for item in obj.values():
+                _walk(item)
+
+    _walk(raw)
+    if acc:
+        return tuple(acc)
     raise TypeError(f"Block forward must return Tensor or sequence of Tensors, got {type(raw)}.")
 
 
@@ -673,7 +687,11 @@ class SplitBlockRunner:
                 remat_mode=self.remat_mode,
                 compile_mode=self.compile_mode,
             )
-        except (GuardOnDataDependentSymNode, DataDependentOutputException):
+        except (
+            GuardOnDataDependentSymNode,
+            DataDependentOutputException,
+            DynamicOutputShapeException,
+        ):
             # Data-dependent dynamic shapes (e.g. sparse MoE token routing via nonzero/where)
             # cannot be statically joint-exported; switch cleanly to PyTorch autograd reachability.
             self._aot_dynamic_ineligible = True

@@ -61,7 +61,9 @@
 pub mod calibrate;
 
 use crate::eval::{evaluate_tier1, evaluate_tier2_crn, Tier1Outcome};
-use crate::ir::plan::{BlockCompileMode, CompiledPlan, PlanState, ValueLifecycle};
+use crate::ir::plan::{
+    BlockCompileMode, BlockParallelSpec, CompiledPlan, PlanState, ValueLifecycle,
+};
 use crate::ir::probe::{OracleTable, ProbeKey, ProbeStatus};
 use crate::ir::topology::ClusterTopology;
 use crate::ir::{ExecUnitKind, PlanError, TaskGraph};
@@ -146,19 +148,24 @@ fn repair_unsupported_compile_modes(
     oracle: &OracleTable,
     plans: &mut [PlanState],
 ) {
-    let mut unsupported: HashSet<(u32, ExecUnitKind, String, BlockCompileMode)> = HashSet::new();
+    let mut unsupported: HashSet<(u32, ExecUnitKind, BlockParallelSpec, String, BlockCompileMode)> =
+        HashSet::new();
     for (key, rec) in &oracle.records {
         if rec.status == ProbeStatus::Unsupported {
             if let ProbeKey::BlockExec {
                 archetype_id,
                 kind,
+                parallel,
                 remat_mode,
                 compile_mode,
                 ..
             } = key
             {
                 if *compile_mode != BlockCompileMode::ExplicitPythonOp {
-                    unsupported.insert((*archetype_id, *kind, remat_mode.clone(), *compile_mode));
+                    let mut p = *parallel;
+                    p.dp_shard = 1;
+                    p.dp_replicate = 1;
+                    unsupported.insert((*archetype_id, *kind, p, remat_mode.clone(), *compile_mode));
                 }
             }
         }
@@ -168,7 +175,7 @@ fn repair_unsupported_compile_modes(
     }
     for plan in plans.iter_mut() {
         let defer_bw = plan.schedule.defer_backward_weight;
-        let mut demoted_archs: HashSet<(u32, BlockCompileMode)> = HashSet::new();
+        let mut demoted_archs: HashSet<(u32, BlockParallelSpec, BlockCompileMode)> = HashSet::new();
         for (uid, binding) in plan.unit_bindings.iter().enumerate() {
             let Some(unit) = graph.units.get(uid) else {
                 continue;
@@ -195,13 +202,17 @@ fn repair_unsupported_compile_modes(
             } else {
                 unit.kind
             };
+            let mut probe_par = binding.parallel;
+            probe_par.dp_shard = 1;
+            probe_par.dp_replicate = 1;
             if unsupported.contains(&(
                 unit.archetype_id,
                 eff_kind,
+                probe_par,
                 remat_mode,
                 binding.compile_mode,
             )) {
-                demoted_archs.insert((unit.archetype_id, binding.compile_mode));
+                demoted_archs.insert((unit.archetype_id, probe_par, binding.compile_mode));
             }
         }
         if demoted_archs.is_empty() {
@@ -209,7 +220,10 @@ fn repair_unsupported_compile_modes(
         }
         for (uid, binding) in plan.unit_bindings.iter_mut().enumerate() {
             if let Some(unit) = graph.units.get(uid) {
-                if demoted_archs.contains(&(unit.archetype_id, binding.compile_mode)) {
+                let mut probe_par = binding.parallel;
+                probe_par.dp_shard = 1;
+                probe_par.dp_replicate = 1;
+                if demoted_archs.contains(&(unit.archetype_id, probe_par, binding.compile_mode)) {
                     binding.compile_mode = BlockCompileMode::ExplicitPythonOp;
                 }
             }

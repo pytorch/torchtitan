@@ -28,6 +28,7 @@ Pytest test suite covering Phase 4 optimization engine, online calibration, and 
 
 import copy
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -42,7 +43,9 @@ from torchtitan.distributed.execution_plan.config import (
     OracleConfig,
     SearchConfig,
 )
+from torchtitan.distributed.execution_plan.capture import OptimizerSpec
 from torchtitan.distributed.execution_plan.ir import load_rust_core
+from torchtitan.distributed.execution_plan.topology_discovery import discover_cluster_topology
 from torchtitan.distributed.execution_plan.planner import ExecutionPlanner
 
 
@@ -175,3 +178,73 @@ def test_online_residual_calibration_reduces_mape_on_live_gpu(tmp_path: Path) ->
     assert summary["calibrated_mape"] < 0.01
     assert summary["total_joint_snapshots"] == 4
     _ = tmp_path
+
+
+def test_phase4_probing_handles_dynamic_moe_and_unsupported_sp(tmp_path: Path) -> None:
+    """Verify E2E activation-stream + empirical probing handles dynamic MoE & static-seq Glue."""
+    examples_dir = Path(__file__).resolve().parents[3] / "examples" / "execution_plan"
+    if str(examples_dir) not in sys.path:
+        sys.path.insert(0, str(examples_dir))
+    from hf_models.configuration_qwen4_exp import Qwen4ExpTextConfig
+    from hf_models.modeling_qwen4_exp import Qwen4ExpForCausalLM
+
+    topo = discover_cluster_topology(world_size=4)
+    prev_dtype = torch.get_default_dtype()
+    prev_export = bool(getattr(torch.compiler, "_is_exporting_flag", False))
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        if hasattr(torch.compiler, "_is_exporting_flag"):
+            torch.compiler._is_exporting_flag = True
+        with torch.device("meta"):
+            model = Qwen4ExpForCausalLM(
+                Qwen4ExpTextConfig(
+                    num_hidden_layers=2,
+                    hidden_size=64,
+                    moe_intermediate_size=32,
+                    shared_expert_intermediate_size=32,
+                    num_attention_heads=4,
+                    num_key_value_heads=2,
+                    head_dim=32,
+                    linear_num_key_heads=2,
+                    linear_num_value_heads=4,
+                    linear_key_head_dim=16,
+                    linear_value_head_dim=16,
+                    num_experts=8,
+                    num_experts_per_tok=2,
+                    vocab_size=64,
+                    rope_parameters={
+                        "rope_theta": 10000.0,
+                        "rope_type": "default",
+                        "partial_rotary_factor": 0.5,
+                    },
+                    indexer_head_dim=16,
+                    indexer_kv_heads=1,
+                    indexer_n_heads=4,
+                    indexer_budget=16,
+                    indexer_compress_ratio=4,
+                )
+            )
+        planner = ExecutionPlanner(
+            ExecutionPlannerConfig(
+                mode="plan_only",
+                plan_cache_dir=str(tmp_path / "cache"),
+                oracle=OracleConfig(num_warmup_iters=1, num_profile_samples=2),
+                search=SearchConfig(num_iterations=4),
+            )
+        )
+        sample_x = torch.randint(0, 64, (1, 16))
+        planned = planner.plan_and_compile(
+            model=model,
+            sample_args=(sample_x,),
+            num_microbatches=2,
+            topology=topo,
+            device=torch.device("cpu"),
+            enable_gpu_probing=True,
+            optimizer_spec=OptimizerSpec(kind="AdamW", bytes_per_param=8),
+        )
+        assert planned.compiled_plan["metrics"]["feasible"]
+        assert planned.compiled_plan["plan"]["seed_name"]
+    finally:
+        if hasattr(torch.compiler, "_is_exporting_flag"):
+            torch.compiler._is_exporting_flag = prev_export
+        torch.set_default_dtype(prev_dtype)

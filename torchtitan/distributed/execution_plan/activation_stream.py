@@ -197,6 +197,17 @@ class ActivationSnapshotStore:
         return result
 
 
+def _flatten_tensors(raw: Any, out: list[torch.Tensor]) -> None:
+    if isinstance(raw, torch.Tensor):
+        out.append(raw)
+    elif isinstance(raw, (tuple, list)):
+        for item in raw:
+            _flatten_tensors(item, out)
+    elif isinstance(raw, dict):
+        for item in raw.values():
+            _flatten_tensors(item, out)
+
+
 def stream_capture_real_activations(
     captured: CapturedModelGraph,
     sample_batches: list[tuple[Any, ...]],
@@ -255,12 +266,8 @@ def stream_capture_real_activations(
                     if snaps:
                         snaps[-1].moe_expert_counts = moe_counts
 
-                if isinstance(out, torch.Tensor):
-                    out_tensors = [out]
-                elif isinstance(out, (tuple, list)):
-                    out_tensors = [o for o in out if isinstance(o, torch.Tensor)]
-                else:
-                    out_tensors = []
+                out_tensors: list[torch.Tensor] = []
+                _flatten_tensors(out, out_tensors)
                 for vid, o_t in zip(step.output_value_ids, out_tensors):
                     val_cpu[vid] = o_t.detach().to("cpu")
 

@@ -449,14 +449,22 @@ class CoRunInterferenceProbeExecutor(ProbeExecutor):
         group, peer_rank = _resolve_domain_group(ctx, domain_id, default_gs)
 
         def _call_mod() -> Any:
-            if adapter is not None:
-                return adapter.invoke(mod, inputs)
-            return mod(*inputs)
+            with torch.no_grad():
+                if adapter is not None:
+                    return adapter.invoke(mod, inputs)
+                return mod(*inputs)
 
         _comm_op = _build_comm_callable(comm_kind, min(nbytes, 64 * 1024 * 1024), ctx, group, peer_rank)
 
         if ctx.device.type != "cuda":
-            solo_comp = _time_op_us(_call_mod, ctx.device, 1, 3)
+            was_meta_cpu = has_meta_tensors(mod)
+            if was_meta_cpu:
+                materialize_meta_module_(mod, ctx.device, seed=42 + archetype_id)
+            try:
+                solo_comp = _time_op_us(_call_mod, ctx.device, 1, 3)
+            finally:
+                if was_meta_cpu:
+                    dematerialize_to_meta_(mod)
             self.last_slowdown_pair = (1.0, 1.0)
             return ProbeRecord(
                 key=key,
@@ -533,6 +541,16 @@ class CoRunInterferenceProbeExecutor(ProbeExecutor):
             comp_slow = max(1.0, co_comp_mean / max(solo_comp_mean, 1e-6))
             comm_slow = max(1.0, co_comm_mean / max(solo_comm_mean, 1e-6))
             self.last_slowdown_pair = (comp_slow, comm_slow)
+        except torch.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            self.last_slowdown_pair = (1.0, 1.0)
+            return ProbeRecord(
+                key=key,
+                latency=EmpiricalDistribution.from_samples([1.0]),
+                peak_mem_delta_bytes=0,
+                steady_mem_delta_bytes=0,
+                status="Oom",
+            )
         finally:
             if was_meta:
                 dematerialize_to_meta_(mod)
