@@ -725,8 +725,10 @@ def test_trainer_warmup_preserves_weights_buffers_and_respects_max_num_documents
         assert len(clip_calls) == 1
         device_memory_monitor.reset_peak_stats.assert_called_once_with()
 
-        # max_num_documents=2 with max_context_length=32 => 64 valid tokens + 64 padded tokens.
+        # max_num_documents=2 with max_context_length=32 => 64 valid tokens + 64 padded tokens,
+        # sent across 2 warmup microbatches (non-PP) to compile gradient accumulation too.
         groups, global_loss, global_routing = seen_groups[0]
+        assert len(groups) == 1 and len(groups[0]) == 2
         microbatch = groups[0][0]
         assert microbatch.input.shape == (128,)
         assert microbatch.positions.dtype == torch.int64
@@ -734,8 +736,8 @@ def test_trainer_warmup_preserves_weights_buffers_and_respects_max_num_documents
         assert bool(microbatch.padding_mask[64:].all())
         assert not bool(microbatch.loss_mask[64:].any())
         assert bool(microbatch.loss_mask[:64].any())
-        assert int(global_routing.item()) == 64 * 2
-        assert int(global_loss.item()) == int(microbatch.loss_mask.sum().item()) * 2
+        assert int(global_routing.item()) == 64 * 2 * 2
+        assert int(global_loss.item()) == int(microbatch.loss_mask.sum().item()) * 2 * 2
 
         # PP > 1 sends one pipeline step of num_pp_microbatches synthetic microbatches.
         engine.parallelism_context = SimpleNamespace(pp_enabled=True, pp=2)
@@ -745,5 +747,101 @@ def test_trainer_warmup_preserves_weights_buffers_and_respects_max_num_documents
         assert int(pp_routing.item()) == 64 * 2 * 4
         assert torch.equal(module.expert_counts, initial_counts)
         assert module.weight.grad is None
+
+    asyncio.run(run())
+
+
+def test_trainer_warmup_steps_prepopulated_zero_step_adamw_and_preserves_resumed() -> (
+    None
+):
+    """Pre-allocated zero-step AdamW state (CPU moment offload) gets a zero-lr warmup step,
+    while non-zero resumed optimizer state is left untouched."""
+
+    async def run() -> None:
+        fresh_param = torch.nn.Parameter(torch.randn(4, 4))
+        resumed_param = torch.nn.Parameter(torch.randn(4, 4))
+        initial_fresh = fresh_param.detach().clone()
+        initial_resumed = resumed_param.detach().clone()
+
+        fresh_opt = torch.optim.AdamW([fresh_param], lr=1e-3, weight_decay=0.1)
+        fresh_opt.state[fresh_param] = {
+            "step": torch.tensor(0.0),
+            "exp_avg": torch.zeros_like(fresh_param),
+            "exp_avg_sq": torch.zeros_like(fresh_param),
+        }
+        resumed_opt = torch.optim.AdamW([resumed_param], lr=1e-3, weight_decay=0.1)
+        resumed_avg = torch.full_like(resumed_param, 0.25)
+        resumed_sq = torch.full_like(resumed_param, 0.5)
+        resumed_opt.state[resumed_param] = {
+            "step": torch.tensor(5.0),
+            "exp_avg": resumed_avg.clone(),
+            "exp_avg_sq": resumed_sq.clone(),
+        }
+
+        fresh_step_calls: list[float] = []
+        orig_fresh_step = fresh_opt.step
+
+        def spy_fresh_step(closure=None):
+            fresh_step_calls.append(float(fresh_opt.param_groups[0]["lr"]))
+            return orig_fresh_step(closure=closure)
+
+        fresh_opt.step = spy_fresh_step  # type: ignore[method-assign]
+        resumed_step_calls: list[int] = []
+        resumed_opt.step = lambda closure=None: resumed_step_calls.append(1)  # type: ignore[method-assign]
+
+        def noop_fwd_bwd(**kwargs) -> None:
+            pass
+
+        def zero_all_grads(set_to_none: bool = True) -> None:
+            fresh_opt.zero_grad(set_to_none=set_to_none)
+            resumed_opt.zero_grad(set_to_none=set_to_none)
+
+        engine = SimpleNamespace(
+            parallelism_context=SimpleNamespace(pp_enabled=False, pp=1),
+            model_parts=[],
+            max_num_documents=None,
+            ntokens_seen=0,
+            forward_backward=noop_fwd_bwd,
+            optim=SimpleNamespace(
+                clip_grad_norm=lambda: torch.tensor(0.0),
+                zero_grad=zero_all_grads,
+                optimizers=[fresh_opt, resumed_opt],
+            ),
+            device_memory_monitor=MagicMock(),
+        )
+        trainer = object.__new__(Trainer)
+        trainer.engine = engine
+        model_config = object.__new__(Decoder.Config)
+        object.__setattr__(model_config, "vocab_size", 256)
+        object.__setattr__(model_config, "max_context_length", 128)
+        trainer.config = SimpleNamespace(
+            training=SimpleNamespace(num_tokens_per_microbatch_per_dp_rank=128),
+            parallelism=SimpleNamespace(num_pp_microbatches=1),
+            model=model_config,
+        )
+        trainer.dp_rank = 0
+        trainer.dp_size = 1
+
+        await Trainer.warmup(trainer)
+
+        # Fresh pre-allocated zero-step AdamW ran one zero-lr step, then reset state and lr.
+        assert fresh_step_calls == [0.0]
+        assert fresh_opt.param_groups[0]["lr"] == 1e-3
+        assert torch.equal(fresh_param, initial_fresh)
+        assert fresh_param.grad is None
+        assert fresh_opt.state[fresh_param]["step"].item() == 0
+        assert torch.equal(
+            fresh_opt.state[fresh_param]["exp_avg"], torch.zeros_like(fresh_param)
+        )
+        assert torch.equal(
+            fresh_opt.state[fresh_param]["exp_avg_sq"], torch.zeros_like(fresh_param)
+        )
+
+        # Resumed optimizer (step=5) was neither stepped nor zeroed.
+        assert resumed_step_calls == []
+        assert torch.equal(resumed_param, initial_resumed)
+        assert resumed_opt.state[resumed_param]["step"].item() == 5
+        assert torch.equal(resumed_opt.state[resumed_param]["exp_avg"], resumed_avg)
+        assert torch.equal(resumed_opt.state[resumed_param]["exp_avg_sq"], resumed_sq)
 
     asyncio.run(run())

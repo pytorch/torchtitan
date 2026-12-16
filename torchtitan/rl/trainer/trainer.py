@@ -277,10 +277,10 @@ class Trainer(Configurable):
             compiled regions (fwd, bwd, clip_grad_norm, opt)  ->  warmed
         """
         engine = self.engine
-        num_pp_microbatches = (
+        num_warmup_microbatches = (
             self.config.parallelism.num_pp_microbatches
             if engine.parallelism_context.pp_enabled
-            else 1
+            else 2
         )
         num_tokens = self.config.training.num_tokens_per_microbatch_per_dp_rank
         vocab_size = decoder_vocab_size(self.config.model)
@@ -302,6 +302,10 @@ class Trainer(Configurable):
             num_valid_tokens = min(
                 num_tokens, engine.max_num_documents * document_length
             )
+            padding_mask[num_valid_tokens:] = True
+        elif num_tokens > 64:
+            # Mark one trailing token as padding so padded loss/attention paths compile too.
+            num_valid_tokens = num_tokens - 1
             padding_mask[num_valid_tokens:] = True
 
         loss_mask = torch.zeros(num_tokens, dtype=torch.bool)
@@ -327,10 +331,10 @@ class Trainer(Configurable):
             advantages=torch.zeros(num_tokens, dtype=torch.float32),
         )
         global_loss_token_counts = loss_token_counts * (
-            self.dp_size * num_pp_microbatches
+            self.dp_size * num_warmup_microbatches
         )
         global_routing_token_counts = routing_token_counts * (
-            self.dp_size * num_pp_microbatches
+            self.dp_size * num_warmup_microbatches
         )
 
         # Save buffers mutated during forward (e.g. MoE aux-loss expert-count accumulators
@@ -343,7 +347,7 @@ class Trainer(Configurable):
         saved_ntokens = engine.ntokens_seen
 
         engine.forward_backward(
-            microbatch_groups=[[synthetic] * num_pp_microbatches],
+            microbatch_groups=[[synthetic] * num_warmup_microbatches],
             global_loss_token_counts=global_loss_token_counts,
             global_routing_token_counts=global_routing_token_counts,
         )
@@ -351,7 +355,49 @@ class Trainer(Configurable):
 
         engine.optim.zero_grad(set_to_none=True)
         for optimizer in engine.optim.optimizers:
+            # CPU-offloaded moments pre-populate optimizer.state at step 0, so init_optim_state
+            # skips them. Run one zero-lr step on those params to compile their fused Adam kernel.
+            prepopulated_zero_step: list[torch.nn.Parameter] = []
+            if isinstance(optimizer, (torch.optim.Adam, torch.optim.AdamW)):
+                for group in optimizer.param_groups:
+                    for param in group["params"]:
+                        if not param.requires_grad:
+                            continue
+                        state = optimizer.state.get(param)
+                        if (
+                            state
+                            and "step" in state
+                            and "exp_avg" in state
+                            and "exp_avg_sq" in state
+                            and state["step"].item() == 0
+                        ):
+                            prepopulated_zero_step.append(param)
             init_optim_state(optimizer)
+            if prepopulated_zero_step:
+                saved_lrs = []
+                for group in optimizer.param_groups:
+                    if "lr" in group:
+                        saved_lrs.append((group, group["lr"]))
+                        group["lr"] = (
+                            torch.zeros_like(group["lr"])
+                            if isinstance(group["lr"], torch.Tensor)
+                            else 0.0
+                        )
+                for param in prepopulated_zero_step:
+                    param.grad = torch.zeros_like(param)
+                try:
+                    optimizer.step(closure=None)
+                finally:
+                    for param in prepopulated_zero_step:
+                        param.grad = None
+                        state = optimizer.state[param]
+                        state["step"].zero_()
+                        state["exp_avg"].zero_()
+                        state["exp_avg_sq"].zero_()
+                        if "max_exp_avg_sq" in state:
+                            state["max_exp_avg_sq"].zero_()
+                    for group, lr in saved_lrs:
+                        group["lr"] = lr
         with torch.no_grad():
             for buffer, saved in saved_buffers:
                 buffer.copy_(saved)
@@ -359,7 +405,7 @@ class Trainer(Configurable):
         engine.device_memory_monitor.reset_peak_stats()
         logger.info(
             "Trainer warmup forward/backward/clip/optim complete "
-            f"(num_tokens={num_tokens}, num_pp_microbatches={num_pp_microbatches})"
+            f"(num_tokens={num_tokens}, num_warmup_microbatches={num_warmup_microbatches})"
         )
 
     @sl.log_trace_span("forward_backward")
