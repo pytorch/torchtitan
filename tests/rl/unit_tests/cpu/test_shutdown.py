@@ -841,10 +841,19 @@ def test_stop_stops_everything_at_once_and_logs_each_failure_as_it_happens(caplo
     ]
     actor_system._generator_names = ["generator_0", "generator_1", "generator_2"]
     actor_system._generator_hosts = [None, None, None]
+    # Teardown stops each generator through `stop_generator`, whose timeout bounds it.
+    stop_generator, stopped = actor_system.stop_generator, []
+
+    def record_stop(index):
+        stopped.append(index)
+        return stop_generator(index)
+
+    actor_system.stop_generator = record_stop
 
     with caplog.at_level(logging.INFO, logger="torchtitan.rl.actors.monarch.system"):
         asyncio.run(asyncio.wait_for(actor_system.stop(), timeout=5))
 
+    assert stopped == [0, 1, 2]
     assert events == ["mesh.stop[router]", "generator[0] stopped"]
     assert _without_times(logged_before_the_trainer_stopped) == [
         "Stopped router in <t>",
@@ -859,3 +868,26 @@ def test_stop_stops_everything_at_once_and_logs_each_failure_as_it_happens(caplo
         "Stopping generator_2 cancelled after <t>",
         "Stopping trainer failed after <t>",
     ]
+
+
+def test_stop_generator_times_out_a_stop_that_never_returns(monkeypatch, caplog):
+    """The stop fails at its bound, 0.01s here, and logs that failure with its time once."""
+    monkeypatch.setattr(monarch_system, "_STOP_TIMEOUT_S", 0.01)
+    actor_system = MonarchActorSystem(MonarchActorSystem.Config())
+
+    async def never_returns():
+        await asyncio.Event().wait()
+
+    actor_system._generator_owners = [
+        SimpleNamespace(stop_procs=SimpleNamespace(call_one=never_returns))
+    ]
+    actor_system._generator_names, actor_system._generator_hosts = ["generator"], [None]
+
+    async def run():
+        stop = asyncio.create_task(actor_system.stop_generator(0))
+        await asyncio.wait({stop}, timeout=5)
+        assert isinstance(stop.exception(), TimeoutError)
+
+    with caplog.at_level(logging.INFO, logger="torchtitan.rl.actors.monarch.system"):
+        asyncio.run(run())
+    assert _without_times(caplog.messages) == ["Stopping generator failed after <t>"]
