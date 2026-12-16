@@ -43,6 +43,7 @@ from torchtitan.rl.transport.model_state_dict import (
     TensorShard,
     TrainerSource,
 )
+from torchtitan.tools.garbage_collector import GarbageCollector
 
 logger = logging.getLogger(__name__)
 
@@ -433,6 +434,9 @@ class Generator(Configurable):
 
     async def start_engine_loop(self) -> None:
         """Start the background engine loop on every rank (one-time, idempotent)."""
+        if self._engine_loop._future is None:
+            # Move Python objects alive at engine startup out of gen-2 GC sweeps.
+            GarbageCollector.freeze("generator engine loop")
         self._engine_loop.start()
 
     async def wait_engine_loop(self) -> None:

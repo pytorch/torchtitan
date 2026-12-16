@@ -613,6 +613,12 @@ def _finished(request_id: str) -> FinishedRequest:
     )
 
 
+@pytest.fixture(autouse=True)
+def _unfreeze_gc_after_test():
+    yield
+    gc.unfreeze()
+
+
 class _FakeEngine:
     """Every step finishes all admitted requests. `step_hook` runs inside each step;
     `threads` records which threads admitted and stepped, and `shutdowns` which shut it down."""

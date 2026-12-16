@@ -1126,6 +1126,7 @@ class Controller(Configurable):
         )
         # Start measuring after setup and the freeze: both hold the loop.
         self._event_loop_lag = m.EventLoopLag("controller")
+        self._gc_tracker = m.GCPauseTracker("controller")
 
         async_loop = self.config.async_loop
         num_training_steps = async_loop.num_training_steps
@@ -1255,6 +1256,7 @@ class Controller(Configurable):
                 return_exceptions=True,
             )
             self._event_loop_lag.close()
+            self._gc_tracker.close()
 
         await self._maybe_validate_after_training(step=num_training_steps)
 
@@ -1635,6 +1637,7 @@ class Controller(Configurable):
                         *time_metrics,
                         # The event loop's longest delay, and how many ms late it ran per second
                         *self._event_loop_lag.flush(),
+                        *self._gc_tracker.flush(),
                         *policy_age_panel,
                         # This step's push and the previous step's pull.
                         m.Metric(
