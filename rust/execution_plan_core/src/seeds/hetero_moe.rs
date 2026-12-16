@@ -39,12 +39,12 @@
 //! - DeepSeek-AI, "DeepSeek-V3 Technical Report," arXiv:2412.19437, 2024.
 
 use crate::ir::plan::{
-    BlockParallelSpec, DataLayout, EdgeLayoutSpec, PlanState, ScheduleSpec, SlackInsertionPolicy,
+    BlockParallelSpec, EdgeLayoutSpec, PlanState, ScheduleSpec, SlackInsertionPolicy,
     StateResidency, UnitBinding, ValueLifecycle,
 };
 use crate::ir::probe::OracleTable;
-use crate::ir::topology::{ClusterTopology, CollectiveAlgorithm};
-use crate::ir::{ExecUnitKind, TaskGraph, ValueKind};
+use crate::ir::topology::ClusterTopology;
+use crate::ir::{ExecUnitKind, TaskGraph};
 use crate::seeds::{
     balanced_contiguous_stage_map, build_data_parallel_plan, build_pipeline_plan,
     default_compile_mode, oracle_layer_costs, partition_stage_groups,
@@ -298,9 +298,106 @@ impl SeedGenerator for LoopPPSeed {
     }
 }
 
-/// Heterogeneous MoE Expert Parallelism seed pairing `EP` on MoE units with `FSDP2`/`SP` on dense units.
+/// Heterogeneous MoE Expert Parallelism seed pairing `EP` on MoE units with `FSDP2`/`SP` on dense units,
+/// including topology-aware hybrid `PP x EP` (`pipe{pp}_ep{ep}`) stages that keep EP AllToAll inside
+/// high-bandwidth physical domains (e.g., intra-node NVSwitch) while pipelining across outer domains.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MoeOverlapDualSeed;
+
+fn build_moe_plan(
+    seed_name: String,
+    graph: &TaskGraph,
+    stage_groups: &[Vec<crate::ir::DeviceId>],
+    layer_map: &[usize],
+    ep: u32,
+    reshard_after_forward: bool,
+    defer_grad_sync: bool,
+    max_active_microbatches: u32,
+) -> Option<PlanState> {
+    let pp = stage_groups.len();
+    if pp == 0 {
+        return None;
+    }
+    let stage_size = stage_groups[0].len() as u32;
+    if ep < 2 || ep > stage_size || stage_size % ep != 0 {
+        return None;
+    }
+    let dp_for_moe = stage_size / ep;
+    let dense_spec = BlockParallelSpec::new(stage_size, 1, 1, 1, 1, 1);
+    let moe_spec = BlockParallelSpec::new(dp_for_moe, 1, 1, 1, 1, ep);
+
+    let unit_bindings: Vec<UnitBinding> = graph
+        .units
+        .iter()
+        .enumerate()
+        .map(|(uid, u)| {
+            let st = layer_map
+                .get(u.layer_id as usize)
+                .copied()
+                .unwrap_or(0)
+                .min(pp - 1);
+            let is_moe = graph.archetypes[u.archetype_id as usize].is_moe;
+            UnitBinding {
+                devices: stage_groups[st].clone(),
+                parallel: if is_moe { moe_spec } else { dense_spec },
+                compile_mode: default_compile_mode(graph, uid),
+            }
+        })
+        .collect();
+
+    // Decoder-layer boundaries exchange dense hidden states `[B, S, D]` (`Replicated`),
+    // while MoE dispatch/combine AllToAll executes internally within each `ep > 1` unit.
+    let edge_layouts = vec![EdgeLayoutSpec::default(); graph.values.len()];
+
+    let state_residencies: Vec<StateResidency> = graph
+        .states
+        .iter()
+        .map(|s| {
+            let anchor_uid = s.tied_unit_ids.first().copied().unwrap_or(0) as usize;
+            let devs = unit_bindings
+                .get(anchor_uid)
+                .map(|b| b.devices.clone())
+                .unwrap_or_else(|| stage_groups[0].clone());
+            let is_moe = s
+                .tied_unit_ids
+                .first()
+                .map(|&u| graph.archetypes[graph.units[u as usize].archetype_id as usize].is_moe)
+                .unwrap_or(false);
+            StateResidency {
+                state_id: s.id,
+                devices: devs,
+                shard_axes: if is_moe {
+                    vec!["ep".to_string(), "dp_shard".to_string()]
+                } else {
+                    vec!["dp_shard".to_string()]
+                },
+                shard_group_size: if is_moe { dp_for_moe } else { stage_size },
+                reshard_after_forward,
+                cpu_offload: false,
+                defer_grad_sync,
+                prefetch_distance: if stage_size > 1 { 1 } else { 0 },
+            }
+        })
+        .collect();
+
+    let n = graph.units.len() as i32;
+    Some(PlanState {
+        seed_name,
+        unit_bindings,
+        edge_layouts,
+        state_residencies,
+        value_lifecycles: vec![ValueLifecycle::Keep; graph.values.len()],
+        schedule: ScheduleSpec {
+            unit_priority: (0..graph.units.len()).map(|i| n - i as i32).collect(),
+            mb_priority_slope: 256,
+            max_active_microbatches: max_active_microbatches.max(1),
+            defer_backward_weight: true,
+            slack_insertion_policy: SlackInsertionPolicy::InFlightLookaheadGuard,
+            staggered_optimizer: false,
+            cuda_graph_segments: Vec::new(),
+        },
+    })
+}
 
 impl SeedGenerator for MoeOverlapDualSeed {
     fn name(&self) -> &'static str {
@@ -311,7 +408,7 @@ impl SeedGenerator for MoeOverlapDualSeed {
         &self,
         graph: &TaskGraph,
         topology: &ClusterTopology,
-        _oracle: &OracleTable,
+        oracle: &OracleTable,
     ) -> Vec<PlanState> {
         let has_moe = graph.archetypes.iter().any(|a| a.is_moe);
         let gpus = topology.gpu_devices();
@@ -319,116 +416,116 @@ impl SeedGenerator for MoeOverlapDualSeed {
         if !has_moe || w < 2 {
             return Vec::new();
         }
+        let max_layer = graph.units.iter().map(|u| u.layer_id).max().unwrap_or(0) as usize + 1;
+        let layer_costs = oracle_layer_costs(graph, oracle);
+        let full_stage = vec![gpus.clone()];
+        let full_map = vec![0usize; max_layer];
+        let num_mbs = graph.wave.num_microbatches.max(1);
+
+        // Discover distinct physical sub-domain sizes (e.g., intra-node NVSwitch GPU counts).
+        let mut domain_sizes: Vec<u32> = topology
+            .domains
+            .iter()
+            .filter_map(|d| {
+                let sz = d.member_devices.len() as u32;
+                (sz >= 2 && sz < w && w % sz == 0).then_some(sz)
+            })
+            .collect();
+        domain_sizes.sort_unstable();
+        domain_sizes.dedup();
+
         let mut out = Vec::new();
-        for ep in [w, (w / 2).max(2)] {
-            if ep > w || w % ep != 0 {
+
+        // 1. Full-cluster (`PP = 1`) EP x FSDP2 candidates across `ep in {w, domain_sizes, w/2}`.
+        let mut ep_candidates: Vec<u32> = vec![w, (w / 2).max(2)];
+        ep_candidates.extend(domain_sizes.iter().copied());
+        ep_candidates.sort_unstable();
+        ep_candidates.dedup();
+        ep_candidates.reverse();
+
+        for ep in ep_candidates {
+            if ep < 2 || ep > w || w % ep != 0 {
                 continue;
             }
-            let dp_for_moe = w / ep;
-            let dense_spec = BlockParallelSpec::new(w, 1, 1, 1, 1, 1);
-            let moe_spec = BlockParallelSpec::new(dp_for_moe, 1, 1, 1, 1, ep);
-
-            let unit_bindings: Vec<UnitBinding> = graph
-                .units
-                .iter()
-                .enumerate()
-                .map(|(uid, u)| {
-                    let is_moe = graph.archetypes[u.archetype_id as usize].is_moe;
-                    UnitBinding {
-                        devices: gpus.clone(),
-                        parallel: if is_moe { moe_spec } else { dense_spec },
-                        compile_mode: default_compile_mode(graph, uid),
-                    }
-                })
-                .collect();
-
-            let edge_layouts: Vec<EdgeLayoutSpec> = graph
-                .values
-                .iter()
-                .map(|v| {
-                    let src_moe = v
-                        .producer
-                        .map(|p| graph.archetypes[graph.units[p as usize].archetype_id as usize].is_moe)
-                        .unwrap_or(false);
-                    let dst_moe = v
-                        .consumers
-                        .first()
-                        .map(|&c| graph.archetypes[graph.units[c as usize].archetype_id as usize].is_moe)
-                        .unwrap_or(false);
-                    EdgeLayoutSpec {
-                        src_layout: if src_moe {
-                            DataLayout::EpRouted
-                        } else {
-                            DataLayout::Replicated
-                        },
-                        dst_layout: if dst_moe {
-                            DataLayout::EpRouted
-                        } else {
-                            DataLayout::Replicated
-                        },
-                        comm_alg: if src_moe || dst_moe {
-                            CollectiveAlgorithm::TwoDimHierAllToAll
-                        } else {
-                            CollectiveAlgorithm::Auto
-                        },
-                    }
-                })
-                .collect();
-
-            let state_residencies: Vec<StateResidency> = graph
-                .states
-                .iter()
-                .map(|s| {
-                    let is_moe = s
-                        .tied_unit_ids
-                        .first()
-                        .map(|&u| graph.archetypes[graph.units[u as usize].archetype_id as usize].is_moe)
-                        .unwrap_or(false);
-                    StateResidency {
-                        state_id: s.id,
-                        devices: gpus.clone(),
-                        shard_axes: if is_moe {
-                            vec!["ep".to_string(), "dp_shard".to_string()]
-                        } else {
-                            vec!["dp_shard".to_string()]
-                        },
-                        shard_group_size: if is_moe { dp_for_moe } else { w },
-                        reshard_after_forward: true,
-                        cpu_offload: false,
-                        defer_grad_sync: false,
-                        prefetch_distance: 1,
-                    }
-                })
-                .collect();
-
-            let n = graph.units.len() as i32;
-            out.push(PlanState {
-                seed_name: format!("moe_ep{ep}_fsdp"),
-                unit_bindings,
-                edge_layouts,
-                state_residencies,
-                value_lifecycles: graph
-                    .values
-                    .iter()
-                    .map(|v| {
-                        if v.kind == ValueKind::Transient {
-                            ValueLifecycle::Keep
-                        } else {
-                            ValueLifecycle::Keep
-                        }
-                    })
-                    .collect(),
-                schedule: ScheduleSpec {
-                    unit_priority: (0..graph.units.len()).map(|i| n - i as i32).collect(),
-                    mb_priority_slope: 256,
-                    max_active_microbatches: graph.wave.num_microbatches.max(1),
-                    defer_backward_weight: true,
-                    slack_insertion_policy: SlackInsertionPolicy::InFlightLookaheadGuard,
-                    staggered_optimizer: false,
-                    cuda_graph_segments: Vec::new(),
-                },
-            });
+            if let Some(p) = build_moe_plan(
+                format!("moe_ep{ep}_fsdp"),
+                graph,
+                &full_stage,
+                &full_map,
+                ep,
+                true,
+                false,
+                num_mbs,
+            ) {
+                out.push(p);
+            }
+            if num_mbs > 1 {
+                if let Some(p) = build_moe_plan(
+                    format!("moe_ep{ep}_zero2_nosync"),
+                    graph,
+                    &full_stage,
+                    &full_map,
+                    ep,
+                    false,
+                    true,
+                    num_mbs,
+                ) {
+                    out.push(p);
+                }
+            }
         }
+
+        // 2. Topology-aware hybrid `PP x EP` stages keeping EP AllToAll inside fast domains
+        //    (e.g., `pipe2_ep8` on 2x8 clusters, `pipe2_ep4` / `pipe4_ep2` on 8-GPU nodes).
+        let mut pp_candidates: Vec<usize> = domain_sizes
+            .iter()
+            .map(|&dom_sz| (w / dom_sz) as usize)
+            .collect();
+        for pp in [2usize, 4usize] {
+            if (w as usize) % pp == 0 && (w as usize) / pp >= 2 {
+                pp_candidates.push(pp);
+            }
+        }
+        pp_candidates.sort_unstable();
+        pp_candidates.dedup();
+
+        for pp in pp_candidates {
+            if pp < 2 || pp > max_layer || (w as usize) % pp != 0 {
+                continue;
+            }
+            let stage_size = w / (pp as u32);
+            if stage_size < 2 {
+                continue;
+            }
+            let stage_groups = partition_stage_groups(&gpus, pp);
+            let layer_map = balanced_contiguous_stage_map(&layer_costs, pp);
+            let defer = num_mbs > 1;
+            if let Some(p) = build_moe_plan(
+                format!("pipe{pp}_ep{stage_size}"),
+                graph,
+                &stage_groups,
+                &layer_map,
+                stage_size,
+                false,
+                defer,
+                pp as u32,
+            ) {
+                out.push(p);
+            }
+            if let Some(p) = build_moe_plan(
+                format!("pipe{pp}_ep{stage_size}_zero3"),
+                graph,
+                &stage_groups,
+                &layer_map,
+                stage_size,
+                true,
+                defer,
+                pp as u32,
+            ) {
+                out.push(p);
+            }
+        }
+
         out
     }
 }

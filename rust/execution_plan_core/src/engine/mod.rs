@@ -301,25 +301,63 @@ pub fn optimize_plan_batch_lazy(
         all_missing.extend(out.missing_probes.iter().cloned());
     }
 
-    // Repair infeasible seeds once via WaterfillMemorySolver so tight-memory regimes find feasible
-    // starts. Prioritize the lowest-peak-memory seeds first (e.g. EP/FSDP/PP seeds) rather than
-    // arbitrary generator order so 280B-750B models always repair their tightest candidates.
-    if !pool.iter().any(|(_, o)| o.metrics.feasible) {
-        let mut repair_order: Vec<usize> = (0..pool.len()).collect();
-        repair_order.sort_by_key(|&idx| {
-            pool[idx]
-                .1
-                .metrics
-                .per_device_peak_bytes
-                .iter()
-                .copied()
-                .max()
-                .unwrap_or(u64::MAX)
-        });
-        let repair_targets: Vec<usize> = repair_order
-            .into_iter()
-            .take(opts.beam_width.max(8))
-            .collect();
+    // Repair promising infeasible seeds once via WaterfillMemorySolver / LynxBubbleRematSolver:
+    // - If no seed is feasible yet, repair the lowest-peak-memory seeds first (e.g. EP/FSDP/PP)
+    //   so 280B-750B models always find feasible partial-offload starts.
+    // - If feasible seeds exist, also repair any infeasible seed whose optimistic latency beats
+    //   the best feasible seed (e.g., `pipe2_ep8` needing partial CPU offload beating full-offload
+    //   `pipe_cpu_offload_pp16`, or `fsdp2_zero2_nosync` needing 1-2 remat layers beating ZeRO-3).
+    let best_feasible_us = pool
+        .iter()
+        .filter(|(_, o)| o.metrics.feasible)
+        .map(|(_, o)| o.metrics.deterministic_step_us)
+        .fold(f64::INFINITY, f64::min);
+
+    let gpu_devs = topology.gpu_devices();
+    let gpu_peak = |o: &Tier1Outcome| -> u64 {
+        gpu_devs
+            .iter()
+            .filter_map(|&d| o.metrics.per_device_peak_bytes.get(d as usize).copied())
+            .max()
+            .unwrap_or(u64::MAX)
+    };
+
+    let mut repair_order: Vec<usize> = pool
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, o))| {
+            !o.metrics.feasible
+                && (!best_feasible_us.is_finite()
+                    || o.metrics.deterministic_step_us < best_feasible_us)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+
+    if !repair_order.is_empty() {
+        let mut repair_targets: Vec<usize> = Vec::new();
+        if !best_feasible_us.is_finite() {
+            repair_order.sort_by_key(|&idx| gpu_peak(&pool[idx].1));
+            repair_targets.extend(repair_order.into_iter().take(opts.beam_width.max(8)));
+        } else {
+            // Mix top fastest optimistic seeds (e.g., ZeRO-2 / PPxEP) with top tightest-memory
+            // seeds (e.g., pure PP without per-rank host state duplication) for balanced repair.
+            let mut by_speed = repair_order.clone();
+            by_speed.sort_by(|&a, &b| {
+                pool[a]
+                    .1
+                    .metrics
+                    .deterministic_step_us
+                    .total_cmp(&pool[b].1.metrics.deterministic_step_us)
+                    .then_with(|| gpu_peak(&pool[a].1).cmp(&gpu_peak(&pool[b].1)))
+            });
+            let mut by_mem = repair_order;
+            by_mem.sort_by_key(|&idx| gpu_peak(&pool[idx].1));
+            for idx in by_speed.into_iter().take(3).chain(by_mem.into_iter().take(3)) {
+                if !repair_targets.contains(&idx) {
+                    repair_targets.push(idx);
+                }
+            }
+        }
         let repaired: Vec<PlanState> = repair_targets
             .par_iter()
             .flat_map(|&idx| {

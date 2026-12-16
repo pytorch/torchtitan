@@ -66,6 +66,9 @@ fn candidate_parallel_specs(group_size: u32, is_moe: bool) -> Vec<BlockParallelS
             }
             if is_moe && rem >= 2 {
                 specs.push(BlockParallelSpec::new(1, 1, tp, tp, 1, rem));
+                if tp == 1 && rem >= 4 && rem % 2 == 0 {
+                    specs.push(BlockParallelSpec::new(2, 1, 1, 1, 1, rem / 2));
+                }
             }
         }
         tp = tp.saturating_mul(2);
@@ -136,14 +139,22 @@ impl SubproblemSolver for GalvatronDpSolver {
                         if res.devices.len() as u32 == spec.total_group_size() {
                             res.shard_group_size = spec.dp_shard;
                             let mut axes = Vec::new();
-                            if spec.dp_replicate > 1 {
-                                axes.push("dp_replicate".to_string());
-                            }
-                            if spec.dp_shard > 1 {
+                            if spec.ep > 1 {
+                                axes.push("ep".to_string());
                                 axes.push("dp_shard".to_string());
+                            } else {
+                                if spec.dp_replicate > 1 {
+                                    axes.push("dp_replicate".to_string());
+                                }
+                                if spec.dp_shard > 1 {
+                                    axes.push("dp_shard".to_string());
+                                }
                             }
                             if spec.tp > 1 {
                                 axes.push("tp".to_string());
+                            }
+                            if spec.cp > 1 {
+                                axes.push("cp".to_string());
                             }
                             res.shard_axes = axes;
                         }

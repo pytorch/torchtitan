@@ -42,20 +42,20 @@ use crate::ir::topology::ClusterTopology;
 use crate::ir::{DeviceId, TaskGraph, ValueKind};
 use crate::traits::MoveOperator;
 
-fn move_layer_device(
+fn move_layer_stage_group(
     graph: &TaskGraph,
     plan: &PlanState,
     layer_id: u32,
-    from_dev: DeviceId,
-    to_dev: DeviceId,
+    from_devs: &[DeviceId],
+    to_devs: &[DeviceId],
 ) -> PlanState {
     let mut next = plan.clone();
     for (uid, u) in graph.units.iter().enumerate() {
-        if u.layer_id == layer_id && next.unit_bindings[uid].devices == vec![from_dev] {
-            next.unit_bindings[uid].devices = vec![to_dev];
+        if u.layer_id == layer_id && next.unit_bindings[uid].devices == from_devs {
+            next.unit_bindings[uid].devices = to_devs.to_vec();
             if let Some(sid) = u.state_id {
-                if next.state_residencies[sid as usize].devices == vec![from_dev] {
-                    next.state_residencies[sid as usize].devices = vec![to_dev];
+                if next.state_residencies[sid as usize].devices == from_devs {
+                    next.state_residencies[sid as usize].devices = to_devs.to_vec();
                 }
             }
         }
@@ -63,7 +63,7 @@ fn move_layer_device(
     next
 }
 
-/// Migrates a boundary layer from the critical device to the lightest device.
+/// Migrates a boundary layer from the critical stage group to the lightest stage group.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct BottleneckPlacementMove;
 
@@ -85,13 +85,27 @@ impl MoveOperator for BottleneckPlacementMove {
         if crit == light {
             return Vec::new();
         }
+        let crit_group = plan
+            .unit_bindings
+            .iter()
+            .find(|b| b.devices.contains(&crit))
+            .map(|b| b.devices.clone());
+        let light_group = plan
+            .unit_bindings
+            .iter()
+            .find(|b| b.devices.contains(&light))
+            .map(|b| b.devices.clone());
+        let (Some(cg), Some(lg)) = (crit_group, light_group) else {
+            return Vec::new();
+        };
+        if cg == lg || cg.len() != lg.len() {
+            return Vec::new();
+        }
         let mut layers: Vec<u32> = graph
             .units
             .iter()
             .enumerate()
-            .filter_map(|(i, u)| {
-                (plan.unit_bindings[i].devices == vec![crit]).then_some(u.layer_id)
-            })
+            .filter_map(|(i, u)| (plan.unit_bindings[i].devices == cg).then_some(u.layer_id))
             .collect();
         layers.sort_unstable();
         layers.dedup();
@@ -99,9 +113,9 @@ impl MoveOperator for BottleneckPlacementMove {
             return Vec::new();
         }
         let mut out = Vec::with_capacity(2);
-        out.push(move_layer_device(graph, plan, *layers.first().unwrap(), crit, light));
+        out.push(move_layer_stage_group(graph, plan, *layers.first().unwrap(), &cg, &lg));
         if layers.last() != layers.first() {
-            out.push(move_layer_device(graph, plan, *layers.last().unwrap(), crit, light));
+            out.push(move_layer_stage_group(graph, plan, *layers.last().unwrap(), &cg, &lg));
         }
         out
     }
@@ -255,11 +269,11 @@ impl MoveOperator for HeterogeneousStageBalanceMove {
                 .enumerate()
                 .find_map(|(i, u)| (u.layer_id == layer + 1).then_some(&plan.unit_bindings[i].devices));
             if let (Some(a), Some(b)) = (cur_dev, next_dev) {
-                if a.len() == 1 && b.len() == 1 && a[0] != b[0] {
-                    if a[0] == crit {
-                        out.push(move_layer_device(graph, plan, layer, a[0], b[0]));
-                    } else if b[0] == crit {
-                        out.push(move_layer_device(graph, plan, layer + 1, b[0], a[0]));
+                if a.len() == b.len() && a != b {
+                    if a.contains(&crit) {
+                        out.push(move_layer_stage_group(graph, plan, layer, a, b));
+                    } else if b.contains(&crit) {
+                        out.push(move_layer_stage_group(graph, plan, layer + 1, b, a));
                     }
                     if out.len() >= 2 {
                         break;

@@ -99,8 +99,8 @@
 //!   Schedule Search," HPCA 2024.
 
 use crate::ir::plan::{
-    BlockCompileMode, BlockParallelSpec, CommKind, EngineKind, OpKind, PlanState, ScheduledOp,
-    SlackInsertionPolicy, ValueLifecycle,
+    BlockCompileMode, BlockParallelSpec, CommKind, DataLayout, EngineKind, OpKind, PlanState,
+    ScheduledOp, SlackInsertionPolicy, ValueLifecycle,
 };
 use crate::ir::probe::{
     JointStepSnapshot, OffsetBucket, OracleTable, ProbeKey, ProbeStatus, TransferDirection,
@@ -808,55 +808,46 @@ pub fn simulate_flow_timeline(
                     }
                 }
 
-                // Cross-device P2P or layout redistribution when producer != consumer placement/layout
-                // and the tensor has not already been delivered to every consumer device.
+                // Cross-device P2P and/or boundary layout redistribution when producer != consumer
+                // placement/layout and the tensor has not already been delivered to every consumer device.
+                // Note: `Replicated <-> EpRouted` is handled internally by `ep > 1` dispatch/combine.
                 let already_present = binding
                     .devices
                     .iter()
                     .all(|&d| value_present_on.contains(&(vid, mb, d)));
                 let need_p2p = prod_binding.devices != binding.devices && !already_present;
-                let need_redist = edge_layout.src_layout != edge_layout.dst_layout && !already_present;
-                if (need_p2p || need_redist) && val.nbytes > 0 {
-                    let (comm_kind, engine, links, participants) = if need_redist {
-                        let mut parts: BTreeSet<DeviceId> = BTreeSet::new();
-                        parts.extend(prod_binding.devices.iter().copied());
-                        parts.extend(binding.devices.iter().copied());
-                        let devs: Vec<DeviceId> = parts.into_iter().collect();
-                        let ls = topology.collective_links(&devs, edge_layout.comm_alg);
-                        (CommKind::Redistribute, EngineKind::Collective, ls, devs)
-                    } else {
-                        let src = prod_binding.devices[0];
-                        let dst = binding.devices[0];
-                        let eng = if src < dst {
-                            EngineKind::P2pForwardChannel
-                        } else {
-                            EngineKind::P2pBackwardChannel
-                        };
-                        let mut parts: BTreeSet<DeviceId> = BTreeSet::new();
-                        parts.extend(prod_binding.devices.iter().copied());
-                        parts.extend(binding.devices.iter().copied());
-                        let devs: Vec<DeviceId> = parts.into_iter().collect();
-                        let ls = topology.route_links(src, dst);
-                        (CommKind::P2pSendRecv, eng, ls, devs)
-                    };
+                let is_ep_noop_layout = matches!(
+                    (edge_layout.src_layout, edge_layout.dst_layout),
+                    (DataLayout::Replicated, DataLayout::EpRouted)
+                        | (DataLayout::EpRouted, DataLayout::Replicated)
+                );
+                let need_redist = edge_layout.src_layout != edge_layout.dst_layout
+                    && !is_ep_noop_layout
+                    && !already_present;
 
-                    let dom = topology.group_lca_domain(&participants).unwrap_or(0);
-                    let probe_key = if need_redist {
-                        ProbeKey::BoundaryRedist {
-                            src_layout: edge_layout.src_layout,
-                            dst_layout: edge_layout.dst_layout,
-                            domain_id: dom,
-                            group_size: participants.len() as u32,
-                            nbytes_bucket: OracleTable::size_bucket(val.nbytes),
-                        }
+                let mut prev_comm_op_id = prod_op_id;
+                let mut prev_comm_end = prod_end_us;
+
+                if need_p2p && val.nbytes > 0 {
+                    let src = prod_binding.devices[0];
+                    let dst = binding.devices[0];
+                    let engine = if src < dst {
+                        EngineKind::P2pForwardChannel
                     } else {
-                        ProbeKey::CommTransfer {
-                            comm_kind,
-                            alg: edge_layout.comm_alg,
-                            domain_id: dom,
-                            group_size: participants.len() as u32,
-                            nbytes_bucket: OracleTable::size_bucket(val.nbytes),
-                        }
+                        EngineKind::P2pBackwardChannel
+                    };
+                    let mut parts: BTreeSet<DeviceId> = BTreeSet::new();
+                    parts.extend(prod_binding.devices.iter().copied());
+                    parts.extend(binding.devices.iter().copied());
+                    let participants: Vec<DeviceId> = parts.into_iter().collect();
+                    let links = topology.route_links(src, dst);
+                    let dom = topology.group_lca_domain(&participants).unwrap_or(0);
+                    let probe_key = ProbeKey::CommTransfer {
+                        comm_kind: CommKind::P2pSendRecv,
+                        alg: edge_layout.comm_alg,
+                        domain_id: dom,
+                        group_size: participants.len() as u32,
+                        nbytes_bucket: OracleTable::size_bucket(val.nbytes),
                     };
                     let emp = oracle.get(&probe_key).map(|r| match &mut rng {
                         None => r.latency.mean_us,
@@ -865,13 +856,8 @@ pub fn simulate_flow_timeline(
                     if emp.is_none() {
                         missing_probes.insert(probe_key);
                     }
-
-                    let eng_tag = match engine {
-                        EngineKind::P2pForwardChannel => 1,
-                        EngineKind::P2pBackwardChannel => 2,
-                        _ => 3,
-                    };
-                    let mut start_t = prod_end_us;
+                    let eng_tag = if src < dst { 1 } else { 2 };
+                    let mut start_t = prev_comm_end;
                     for &d in &participants {
                         start_t = start_t.max(*engine_free.get(&(d, eng_tag)).unwrap_or(&0.0));
                     }
@@ -885,14 +871,13 @@ pub fn simulate_flow_timeline(
                         &mut link_flows,
                         &mut congested_links,
                     );
-                    // Check empirical co-run interference when overlapping compute on participant.
                     for &d in &participants {
                         if let Some(&(cs, ce, aid)) = last_compute_interval.get(&d) {
                             if ce > s && cs < e {
                                 let frac = ((s - cs) / (ce - cs).max(1e-6)).clamp(0.0, 1.0);
                                 let co_key = ProbeKey::CoRunInterference {
                                     archetype_id: aid,
-                                    comm_kind,
+                                    comm_kind: CommKind::P2pSendRecv,
                                     domain_id: dom,
                                     offset_bucket: OffsetBucket::from_fraction(frac),
                                 };
@@ -908,13 +893,13 @@ pub fn simulate_flow_timeline(
                     for &d in &participants {
                         engine_free.insert((d, eng_tag), e);
                         per_device_comm_us[d as usize] += e - s;
-                        last_comm_interval.insert(d, (s, e, comm_kind, dom));
+                        last_comm_interval.insert(d, (s, e, CommKind::P2pSendRecv, dom));
                     }
                     let op_id = timeline.len() as u32;
                     timeline.push(ScheduledOp {
                         op_id,
                         kind: OpKind::Comm {
-                            kind: comm_kind,
+                            kind: CommKind::P2pSendRecv,
                             alg: edge_layout.comm_alg,
                             value_id: Some(vid),
                             state_id: None,
@@ -926,7 +911,91 @@ pub fn simulate_flow_timeline(
                         engine,
                         start_us: s,
                         end_us: e,
-                        deps: vec![prod_op_id],
+                        deps: vec![prev_comm_op_id],
+                    });
+                    deps.push(op_id);
+                    unit_ready_us = unit_ready_us.max(e);
+                    prev_comm_op_id = op_id;
+                    prev_comm_end = e;
+                    for &d in &binding.devices {
+                        value_present_on.insert((vid, mb, d));
+                    }
+                }
+
+                if need_redist && val.nbytes > 0 {
+                    let participants = binding.devices.clone();
+                    let links = topology.collective_links(&participants, edge_layout.comm_alg);
+                    let dom = topology.group_lca_domain(&participants).unwrap_or(0);
+                    let probe_key = ProbeKey::BoundaryRedist {
+                        src_layout: edge_layout.src_layout,
+                        dst_layout: edge_layout.dst_layout,
+                        domain_id: dom,
+                        group_size: participants.len() as u32,
+                        nbytes_bucket: OracleTable::size_bucket(val.nbytes),
+                    };
+                    let emp = oracle.get(&probe_key).map(|r| match &mut rng {
+                        None => r.latency.mean_us,
+                        Some(rr) => r.latency.sample_at(rr.next_u64() as usize),
+                    });
+                    if emp.is_none() {
+                        missing_probes.insert(probe_key);
+                    }
+                    let eng_tag = 3u8;
+                    let mut start_t = prev_comm_end;
+                    for &d in &participants {
+                        start_t = start_t.max(*engine_free.get(&(d, eng_tag)).unwrap_or(&0.0));
+                    }
+                    let (s, mut e) = schedule_on_links(
+                        topology,
+                        &links,
+                        val.nbytes,
+                        start_t,
+                        emp,
+                        &mut rng,
+                        &mut link_flows,
+                        &mut congested_links,
+                    );
+                    for &d in &participants {
+                        if let Some(&(cs, ce, aid)) = last_compute_interval.get(&d) {
+                            if ce > s && cs < e {
+                                let frac = ((s - cs) / (ce - cs).max(1e-6)).clamp(0.0, 1.0);
+                                let co_key = ProbeKey::CoRunInterference {
+                                    archetype_id: aid,
+                                    comm_kind: CommKind::Redistribute,
+                                    domain_id: dom,
+                                    offset_bucket: OffsetBucket::from_fraction(frac),
+                                };
+                                if let Some(&(_, comm_slow)) = oracle.overlap_slowdowns.get(&co_key)
+                                {
+                                    e = s + (e - s) * comm_slow.max(1.0);
+                                } else {
+                                    missing_probes.insert(co_key);
+                                }
+                            }
+                        }
+                    }
+                    for &d in &participants {
+                        engine_free.insert((d, eng_tag), e);
+                        per_device_comm_us[d as usize] += e - s;
+                        last_comm_interval.insert(d, (s, e, CommKind::Redistribute, dom));
+                    }
+                    let op_id = timeline.len() as u32;
+                    timeline.push(ScheduledOp {
+                        op_id,
+                        kind: OpKind::Comm {
+                            kind: CommKind::Redistribute,
+                            alg: edge_layout.comm_alg,
+                            value_id: Some(vid),
+                            state_id: None,
+                            src_devices: participants.clone(),
+                            dst_devices: binding.devices.clone(),
+                            nbytes: val.nbytes,
+                        },
+                        devices: participants,
+                        engine: EngineKind::Collective,
+                        start_us: s,
+                        end_us: e,
+                        deps: vec![prev_comm_op_id],
                     });
                     deps.push(op_id);
                     unit_ready_us = unit_ready_us.max(e);
@@ -1282,7 +1351,17 @@ pub fn simulate_flow_timeline(
                     })
                     .unwrap_or_else(|| {
                         missing_probes.insert(cp_key);
-                        20.0 + 2.0 * (act_bytes as f64) / 50_000.0
+                        let links = topology.collective_links(cp_devs, CollectiveAlgorithm::Auto);
+                        let bw = links
+                            .iter()
+                            .map(|&l| topology.links[l as usize].bandwidth_bytes_per_us)
+                            .fold(f64::INFINITY, f64::min);
+                        let lat = links
+                            .iter()
+                            .map(|&l| topology.links[l as usize].base_latency_us)
+                            .fold(0.0f64, f64::max);
+                        let eff_bw = if bw.is_finite() && bw > 0.0 { bw } else { 50_000.0 };
+                        lat.max(5.0) + (act_bytes as f64) / eff_bw
                     });
                 dur_us += 2.0 * cp_us;
             }
@@ -1307,7 +1386,20 @@ pub fn simulate_flow_timeline(
                     })
                     .unwrap_or_else(|| {
                         missing_probes.insert(ep_key);
-                        25.0 + 2.0 * (ep_bytes as f64) / 50_000.0
+                        let links = topology
+                            .collective_links(ep_devs, CollectiveAlgorithm::TwoDimHierAllToAll);
+                        let bw = links
+                            .iter()
+                            .map(|&l| topology.links[l as usize].bandwidth_bytes_per_us)
+                            .fold(f64::INFINITY, f64::min);
+                        let lat = links
+                            .iter()
+                            .map(|&l| topology.links[l as usize].base_latency_us)
+                            .fold(0.0f64, f64::max);
+                        let eff_bw = if bw.is_finite() && bw > 0.0 { bw } else { 50_000.0 };
+                        let remote_frac =
+                            ((binding.parallel.ep.saturating_sub(1)) as f64) / (binding.parallel.ep as f64);
+                        lat.max(5.0) + (ep_bytes as f64) * remote_frac / eff_bw
                     });
                 // Dispatch + combine AllToAll.
                 dur_us += 2.0 * ep_us;

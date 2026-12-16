@@ -224,8 +224,12 @@ def _worker_2h2026_models(rank: int, world_size: int, port: int, cache_dir: str)
     os.environ["MASTER_PORT"] = str(port)
     if str(_EXAMPLES_DIR) not in sys.path:
         sys.path.insert(0, str(_EXAMPLES_DIR))
+    from hf_models.configuration_deepseek_v4 import DeepseekV4Config
+    from hf_models.configuration_kimi_linear import KimiLinearConfig
     from hf_models.configuration_olmo_hybrid import OlmoHybridConfig
     from hf_models.configuration_qwen4_exp import Qwen4ExpTextConfig
+    from hf_models.modeling_deepseek_v4 import DeepseekV4ForCausalLM
+    from hf_models.modeling_kimi_linear import KimiLinearForCausalLM
     from hf_models.modeling_olmo_hybrid import OlmoHybridForCausalLM
     from hf_models.modeling_qwen4_exp import Qwen4ExpForCausalLM, Qwen4ExpTextExperts
 
@@ -298,7 +302,12 @@ def _worker_2h2026_models(rank: int, world_size: int, port: int, cache_dir: str)
         prev_export = bool(getattr(torch.compiler, "_is_exporting_flag", False))
         torch.set_default_dtype(torch.bfloat16)
         try:
-            for seed_name, expected_local_experts in [("moe_ep4_fsdp", 2), ("moe_ep2_fsdp", 4)]:
+            for seed_name, expected_local_experts, min_local_blocks in [
+                ("moe_ep4_fsdp", 2, 4),
+                ("moe_ep4_zero2_nosync", 2, 4),
+                ("moe_ep2_fsdp", 4, 4),
+                ("pipe2_ep2", 4, 1),
+            ]:
                 torch.manual_seed(99)
                 with torch.device("meta"):
                     model = Qwen4ExpForCausalLM(q4_cfg)
@@ -335,11 +344,13 @@ def _worker_2h2026_models(rank: int, world_size: int, port: int, cache_dir: str)
                 sharded_blocks = [
                     m
                     for st in rt.materialized.state_handles.values()
+                    if st.is_local_rank_member
                     for m in st.module.modules()
                     if isinstance(m, ShardedGrouped3dExperts)
                 ]
-                assert len(sharded_blocks) == 4, (
-                    f"{seed_name} must replace all 4 Qwen4ExpTextExperts with ShardedGrouped3dExperts"
+                assert len(sharded_blocks) >= min_local_blocks, (
+                    f"{seed_name} rank {rank} expected >= {min_local_blocks} ShardedGrouped3dExperts, "
+                    f"got {len(sharded_blocks)}"
                 )
                 for sb in sharded_blocks:
                     assert sb.gate_up_proj.shape[0] == expected_local_experts
@@ -453,6 +464,184 @@ def _worker_2h2026_models(rank: int, world_size: int, port: int, cache_dir: str)
                 f"HF OlmoHybrid pipe2_fsdp2_zero2 rank {rank} failed to converge: {losses_o}"
             )
             rt_o.close()
+
+            # 4. Unmodified 2H-2026 KimiLinear (KDA mixed-dtype linear attn + MLA + MoE) under pipe2_ep2.
+            kimi_cfg = KimiLinearConfig(
+                vocab_size=64,
+                pad_token_id=0,
+                bos_token_id=1,
+                eos_token_id=2,
+                hidden_size=64,
+                intermediate_size=128,
+                moe_intermediate_size=32,
+                num_hidden_layers=4,
+                num_attention_heads=4,
+                num_key_value_heads=4,
+                kv_lora_rank=16,
+                qk_rope_head_dim=8,
+                qk_nope_head_dim=8,
+                v_head_dim=16,
+                linear_head_dim=16,
+                linear_num_heads=4,
+                num_local_experts=8,
+                num_experts_per_tok=2,
+                n_shared_experts=1,
+                layer_types=[
+                    "linear_attention",
+                    "linear_attention",
+                    "full_attention",
+                    "linear_attention",
+                ],
+                mlp_layer_types=["dense", "sparse", "sparse", "sparse"],
+            )
+            torch.manual_seed(88)
+            with torch.device("meta"):
+                kimi = KimiLinearForCausalLM(kimi_cfg)
+            x_k = torch.randint(0, 64, (2, 16))
+            y_k = torch.randint(0, 64, (2, 16))
+            cap_k = capture_model_graph(
+                kimi,
+                (x_k[:1],),
+                atomic_type_names=atomic,
+                optimizer_spec=OptimizerSpec(kind="AdamW", bytes_per_param=8),
+            )
+            assert any(a.is_moe for a in cap_k.archetypes), "KimiLinear must detect is_moe"
+            g_k = build_task_graph(cap_k, num_microbatches=2, split_bw=True)
+            comp_k = _compile_specific_seed(
+                graph_json=g_k.to_json(),
+                topo_json=topo.to_json(),
+                oracle_json=oracle.to_json(),
+                seed_name="pipe2_ep2",
+            )
+            rt_k = ExecutionRuntime.from_compiled_plan(
+                captured=cap_k,
+                graph=g_k,
+                topology=topo,
+                compiled_plan_dict=comp_k,
+                device=device,
+                compile_policy=CompilePolicyConfig(artifact_cache_dir=cache_dir),
+                memory_pool_cfg=MemoryPoolConfig(),
+                parallel_registry=build_full_parallel_registry(),
+            )
+            opt_k = torch.optim.AdamW(rt_k.materialized.local_trainable_parameters(), lr=5e-3)
+            mbs_k = [(x_k[i : i + 1],) for i in range(2)]
+
+            def _loss_k(outs: tuple[torch.Tensor, ...], mb_idx: int) -> torch.Tensor:
+                return F.cross_entropy(
+                    outs[0].float().reshape(-1, outs[0].shape[-1]),
+                    y_k[mb_idx : mb_idx + 1].reshape(-1),
+                )
+
+            def _step_k() -> None:
+                opt_k.step()
+                opt_k.zero_grad(set_to_none=True)
+
+            if hasattr(torch.compiler, "_is_exporting_flag"):
+                torch.compiler._is_exporting_flag = True
+            losses_k: list[float] = []
+            for _ in range(4):
+                res = rt_k.train_step(
+                    microbatches=mbs_k,
+                    loss_fn=_loss_k,
+                    optimizer_step_fn=_step_k,
+                    enable_cuda_graphs=False,
+                )
+                losses_k.append(float(res.loss.item()))
+            if hasattr(torch.compiler, "_is_exporting_flag"):
+                torch.compiler._is_exporting_flag = prev_export
+            assert losses_k[-1] < losses_k[0] - 0.1, (
+                f"HF KimiLinear pipe2_ep2 rank {rank} failed to converge: {losses_k}"
+            )
+            rt_k.close()
+
+            # 5. Unmodified 2H-2026 DeepSeek-V4 (CSA/HCA + mHC + 3D MoE) under moe_ep4_fsdp.
+            dsv4_cfg = DeepseekV4Config(
+                vocab_size=64,
+                hidden_size=64,
+                moe_intermediate_size=32,
+                num_hidden_layers=4,
+                num_attention_heads=4,
+                num_key_value_heads=1,
+                head_dim=32,
+                q_lora_rank=16,
+                num_experts_per_tok=2,
+                n_routed_experts=8,
+                n_shared_experts=1,
+                hc_mult=2,
+                hc_sinkhorn_iters=4,
+                sliding_window=8,
+                o_groups=2,
+                o_lora_rank=16,
+                index_n_heads=4,
+                index_head_dim=16,
+                index_topk=4,
+                layer_types=[
+                    "compressed_sparse_attention",
+                    "heavily_compressed_attention",
+                    "compressed_sparse_attention",
+                    "heavily_compressed_attention",
+                ],
+                compress_rates={
+                    "compressed_sparse_attention": 4,
+                    "heavily_compressed_attention": 8,
+                },
+                mlp_layer_types=["moe", "moe", "moe", "moe"],
+            )
+            torch.manual_seed(66)
+            with torch.device("meta"):
+                dsv4 = DeepseekV4ForCausalLM(dsv4_cfg)
+            x_d = torch.randint(0, 64, (2, 16))
+            y_d = torch.randint(0, 64, (2, 16))
+            cap_d = capture_model_graph(
+                dsv4,
+                (x_d[:1],),
+                atomic_type_names=atomic,
+                optimizer_spec=OptimizerSpec(kind="AdamW", bytes_per_param=8),
+            )
+            assert any(a.is_moe for a in cap_d.archetypes), "DeepseekV4 must detect is_moe"
+            g_d = build_task_graph(cap_d, num_microbatches=2, split_bw=True)
+            comp_d = _compile_specific_seed(
+                graph_json=g_d.to_json(),
+                topo_json=topo.to_json(),
+                oracle_json=oracle.to_json(),
+                seed_name="moe_ep4_fsdp",
+            )
+            rt_d = ExecutionRuntime.from_compiled_plan(
+                captured=cap_d,
+                graph=g_d,
+                topology=topo,
+                compiled_plan_dict=comp_d,
+                device=device,
+                compile_policy=CompilePolicyConfig(artifact_cache_dir=cache_dir),
+                memory_pool_cfg=MemoryPoolConfig(),
+                parallel_registry=build_full_parallel_registry(),
+            )
+            opt_d = torch.optim.AdamW(rt_d.materialized.local_trainable_parameters(), lr=5e-3)
+            mbs_d = [(x_d[i : i + 1],) for i in range(2)]
+
+            def _loss_d(outs: tuple[torch.Tensor, ...], mb_idx: int) -> torch.Tensor:
+                return F.cross_entropy(
+                    outs[0].float().reshape(-1, outs[0].shape[-1]),
+                    y_d[mb_idx : mb_idx + 1].reshape(-1),
+                )
+
+            def _step_d() -> None:
+                opt_d.step()
+                opt_d.zero_grad(set_to_none=True)
+
+            losses_d: list[float] = []
+            for _ in range(4):
+                res = rt_d.train_step(
+                    microbatches=mbs_d,
+                    loss_fn=_loss_d,
+                    optimizer_step_fn=_step_d,
+                    enable_cuda_graphs=False,
+                )
+                losses_d.append(float(res.loss.item()))
+            assert losses_d[-1] < losses_d[0] - 0.1, (
+                f"HF DeepseekV4 moe_ep4_fsdp rank {rank} failed to converge: {losses_d}"
+            )
+            rt_d.close()
         finally:
             if hasattr(torch.compiler, "_is_exporting_flag"):
                 torch.compiler._is_exporting_flag = prev_export

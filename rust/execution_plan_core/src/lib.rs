@@ -2093,4 +2093,196 @@ mod tests {
             "headroom reclamation must pull states onto GPU, remaining_offloaded={remaining_offloaded}"
         );
     }
+
+    #[test]
+    fn test_hybrid_pipe_ep_keeps_alltoall_intranode_and_beats_cross_node_ep() {
+        use crate::eval::evaluate_tier1;
+        use crate::ir::plan::BlockParallelSpec;
+        use crate::ir::probe::OracleTable;
+        use crate::ir::topology::ClusterTopology;
+        use crate::ir::{
+            ArchetypeSpec, ExecUnit, ExecUnitKind, NumericEquivLevel, PrecisionSpec, StateSpec,
+            TaskGraph, ValueKind, ValueSpec, WaveTemplate,
+        };
+        use crate::moves::placement_layout::HeterogeneousStageBalanceMove;
+        use crate::seeds::hetero_moe::MoeOverlapDualSeed;
+        use crate::solvers::galvatron_dp::GalvatronDpSolver;
+        use crate::traits::{MoveOperator, SeedGenerator, SubproblemSolver};
+
+        // 2x8 H200 rail-optimized fat-tree: intra-node NVSwitch (fast) vs inter-node Spine RDMA.
+        let topo = ClusterTopology::rail_optimized_fat_tree(2, 8, 141 * (1u64 << 30), 2.0);
+        let mut g = TaskGraph {
+            units: vec![],
+            values: vec![],
+            states: vec![],
+            archetypes: vec![
+                ArchetypeSpec {
+                    id: 0,
+                    name: "DenseHead".to_string(),
+                    is_moe: false,
+                    num_experts: 0,
+                    top_k: 0,
+                    remat_modes: vec!["none".to_string()],
+                    precision: PrecisionSpec::bf16(),
+                },
+                ArchetypeSpec {
+                    id: 1,
+                    name: "HybridMoeLayer".to_string(),
+                    is_moe: true,
+                    num_experts: 128,
+                    top_k: 8,
+                    remat_modes: vec!["none".to_string()],
+                    precision: PrecisionSpec::bf16(),
+                },
+            ],
+            wave: WaveTemplate::new(8, 8),
+            shape_bucket_key: "2x8_moe".to_string(),
+            numeric_equiv: NumericEquivLevel::StrictLossless,
+        };
+        let n_layers = 8u32;
+        for l in 0..n_layers {
+            let is_moe = l > 0 && l + 1 < n_layers;
+            g.units.push(ExecUnit {
+                id: l,
+                archetype_id: if is_moe { 1 } else { 0 },
+                fqn: format!("layers.{l}"),
+                kind: ExecUnitKind::Forward,
+                layer_id: l,
+                loop_iter: 0,
+                state_id: Some(l),
+                paired_forward: None,
+                inputs: if l == 0 { vec![] } else { vec![l - 1] },
+                outputs: vec![l],
+                allow_cpu: false,
+                can_split_bw: true,
+                precision: PrecisionSpec::bf16(),
+                non_exportable: false,
+            });
+            g.values.push(ValueSpec {
+                id: l,
+                name: format!("h{l}"),
+                kind: ValueKind::Transient,
+                producer: Some(l),
+                consumers: if l + 1 < n_layers { vec![l + 1] } else { vec![] },
+                shape: vec![2, 4096, 4096],
+                dtype_bytes: 2,
+                nbytes: 67_108_864,
+                is_dynamic_shape: false,
+                precision: PrecisionSpec::bf16(),
+            });
+            g.states.push(StateSpec {
+                id: l,
+                name: format!("layers.{l}"),
+                param_bytes: if is_moe { 1_600_000_000 } else { 200_000_000 },
+                grad_bytes: if is_moe { 1_600_000_000 } else { 200_000_000 },
+                opt_bytes: if is_moe { 6_400_000_000 } else { 800_000_000 },
+                optimizer_kind: "AdamW".to_string(),
+                can_shard: true,
+                can_offload_cpu: true,
+                tied_unit_ids: vec![l],
+            });
+        }
+        for rev in 0..n_layers {
+            let l = n_layers - 1 - rev;
+            let b_uid = g.units.len() as u32;
+            let is_moe = l > 0 && l + 1 < n_layers;
+            g.units.push(ExecUnit {
+                id: b_uid,
+                archetype_id: if is_moe { 1 } else { 0 },
+                fqn: format!("layers.{l}.bwd"),
+                kind: ExecUnitKind::BackwardCombined,
+                layer_id: l,
+                loop_iter: 0,
+                state_id: Some(l),
+                paired_forward: Some(l),
+                inputs: vec![l],
+                outputs: vec![],
+                allow_cpu: false,
+                can_split_bw: false,
+                precision: PrecisionSpec::bf16(),
+                non_exportable: false,
+            });
+            g.values[l as usize].consumers.push(b_uid);
+            g.states[l as usize].tied_unit_ids.push(b_uid);
+        }
+
+        let oracle = OracleTable::new();
+        let seeds = MoeOverlapDualSeed.generate(&g, &topo, &oracle);
+        let pipe2_ep8 = seeds
+            .iter()
+            .find(|p| p.seed_name == "pipe2_ep8")
+            .expect("MoeOverlapDualSeed must generate node-local pipe2_ep8 on 2x8 cluster");
+        let ep16 = seeds
+            .iter()
+            .find(|p| p.seed_name == "moe_ep16_fsdp")
+            .expect("MoeOverlapDualSeed must generate moe_ep16_fsdp");
+
+        // Every MoE unit in `pipe2_ep8` must reside inside a single intra-node domain (`domain_id >= 1`).
+        for (uid, u) in g.units.iter().enumerate() {
+            if g.archetypes[u.archetype_id as usize].is_moe {
+                let b = &pipe2_ep8.unit_bindings[uid];
+                assert_eq!(b.parallel, BlockParallelSpec::new(1, 1, 1, 1, 1, 8));
+                assert_eq!(b.devices.len(), 8);
+                let dom = topo.group_lca_domain(&b.devices).unwrap();
+                assert!(
+                    dom >= 1,
+                    "pipe2_ep8 MoE unit {uid} must stay inside intra-node NVSwitch domain, got dom={dom}"
+                );
+            }
+        }
+
+        let ev_pipe = evaluate_tier1(&g, &topo, &oracle, pipe2_ep8, 0.05);
+        let ev_ep16 = evaluate_tier1(&g, &topo, &oracle, ep16, 0.05);
+        assert!(ev_pipe.metrics.feasible, "pipe2_ep8 must be feasible on 2x8 H200");
+        assert!(ev_ep16.metrics.feasible, "moe_ep16_fsdp must be feasible on 2x8 H200");
+        assert!(
+            ev_pipe.metrics.deterministic_step_us < ev_ep16.metrics.deterministic_step_us,
+            "intra-node pipe2_ep8 ({:.1} us) must beat cross-node moe_ep16_fsdp ({:.1} us)",
+            ev_pipe.metrics.deterministic_step_us,
+            ev_ep16.metrics.deterministic_step_us
+        );
+
+        // Multi-GPU stage boundary balance move must propose valid shifts on `pipe2_ep8`.
+        let shifted = HeterogeneousStageBalanceMove.propose(
+            &g,
+            &topo,
+            &oracle,
+            pipe2_ep8,
+            &ev_pipe.metrics.bottleneck,
+        );
+        assert!(
+            !shifted.is_empty(),
+            "HeterogeneousStageBalanceMove must support multi-GPU stages like pipe2_ep8"
+        );
+        for cand in &shifted {
+            assert!(
+                cand.validate_shape(&g).is_ok(),
+                "shifted multi-GPU stage candidate must remain valid"
+            );
+        }
+
+        // GalvatronDpSolver must preserve `"ep"` in `shard_axes` whenever `parallel.ep > 1`.
+        if let Some(refined) = GalvatronDpSolver.refine(
+            &g,
+            &topo,
+            &oracle,
+            pipe2_ep8,
+            &ev_pipe.metrics.bottleneck,
+            200,
+        ) {
+            for (uid, u) in g.units.iter().enumerate() {
+                if refined.unit_bindings[uid].parallel.ep > 1 {
+                    if let Some(sid) = u.state_id {
+                        assert!(
+                            refined.state_residencies[sid as usize]
+                                .shard_axes
+                                .iter()
+                                .any(|a| a == "ep"),
+                            "GalvatronDpSolver must keep 'ep' in shard_axes when parallel.ep > 1"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

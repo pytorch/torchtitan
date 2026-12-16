@@ -82,7 +82,38 @@ impl SubproblemSolver for StallEliminatorSolver {
             candidates.push(c);
         }
 
-        // 2. Sweep discrete collective algorithms across all edges to route around Spine congestion.
+        // 2. Defer gradient ReduceScatter until the final microbatch when M > 1.
+        if graph.wave.num_microbatches > 1
+            && plan
+                .state_residencies
+                .iter()
+                .any(|s| !s.cpu_offload && s.is_sharded_collective() && !s.defer_grad_sync)
+        {
+            let mut c = plan.clone();
+            for s in &mut c.state_residencies {
+                if !s.cpu_offload && s.is_sharded_collective() {
+                    s.defer_grad_sync = true;
+                }
+            }
+            candidates.push(c);
+        }
+
+        // 3. Widen async AllGather / PCIe H2D prefetch lookahead window (`1 -> 2`).
+        if plan
+            .state_residencies
+            .iter()
+            .any(|s| (s.cpu_offload || s.is_sharded_collective()) && s.prefetch_distance < 2)
+        {
+            let mut c = plan.clone();
+            for s in &mut c.state_residencies {
+                if s.cpu_offload || s.is_sharded_collective() {
+                    s.prefetch_distance = 2;
+                }
+            }
+            candidates.push(c);
+        }
+
+        // 4. Sweep discrete collective algorithms across all edges to route around Spine congestion.
         for alg in [
             CollectiveAlgorithm::Hierarchical,
             CollectiveAlgorithm::Tree,
@@ -96,7 +127,7 @@ impl SubproblemSolver for StallEliminatorSolver {
             candidates.push(c);
         }
 
-        // 3. Toggle staggered optimizer overlap.
+        // 5. Toggle staggered optimizer overlap.
         let mut c_opt = plan.clone();
         c_opt.schedule.staggered_optimizer = !c_opt.schedule.staggered_optimizer;
         candidates.push(c_opt);

@@ -384,7 +384,7 @@ class _Fsdp2AndHsdpStateHandler:
         return (
             not residency.cpu_offload
             and len(residency.devices) > 1
-            and "dp_shard" in residency.shard_axes
+            and ("dp_shard" in residency.shard_axes or "ep" in residency.shard_axes)
             and (residency.shard_group_size > 1 or "ep" in residency.shard_axes)
         )
 
