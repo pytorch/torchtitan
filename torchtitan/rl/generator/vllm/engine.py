@@ -305,31 +305,6 @@ class VLLMEngine(GenerationEngine):
                 "trainer does not run, so generator logprobs can't match the trainer's bitwise"
             )
         if config.kv_cache_dtype == "fp8":
-            if parallelism.tensor_parallel_degree > 1:
-                # TODO: allow TP > 1 once a TP2 run's fp8 logprobs match TP1's; no run has checked it.
-                raise ValueError(
-                    "kv_cache_dtype='fp8' is untested with tensor parallelism, but "
-                    f"tensor_parallel_degree={parallelism.tensor_parallel_degree}; set "
-                    "tensor_parallel_degree=1 or kv_cache_dtype='auto'"
-                )
-            if config.kv_offload is not None:
-                # TODO: test fp8 with KV offload (SimpleCPU and Mooncake), then lift this.
-                raise ValueError(
-                    "kv_cache_dtype='fp8' is untested with KV offload, but kv_offload is "
-                    f"{type(config.kv_offload).__name__}; set kv_offload=None or "
-                    "kv_cache_dtype='auto'"
-                )
-            windowed_layers = [
-                (layer_id, layer.attention.sliding_window_size)
-                for layer_id, layer in enumerate(model.layers)
-                if getattr(layer.attention, "sliding_window_size", None) is not None
-            ]
-            if windowed_layers:
-                # TODO: test fp8 with sliding windows (and gpt-oss's attention sinks), then lift this.
-                raise ValueError(
-                    "kv_cache_dtype='fp8' is untested with sliding-window attention, but "
-                    f"(layer, window) {windowed_layers[:2]} use one; set kv_cache_dtype='auto'"
-                )
             mla_layers = [
                 layer_id
                 for layer_id, layer in enumerate(model.layers)
