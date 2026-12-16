@@ -1,7 +1,7 @@
 # Model state dict transport
 
 `ModelStateDictTransport` (`model_state_dict.py`) moves the trainer's
-model state dict into the generators' prefetched model state dicts with
+model state dict into the generators' prefetch buffers or GPU weights with
 one-sided RDMA reads over a `torch.distributed._transport` backend
 (`backend="nixl"`, the default, or `"mooncake"`). It is the default
 `Controller.Config.model_state_dict_transport`; select Mooncake with:
@@ -17,9 +17,8 @@ metadata exchange. The trainer stages a pinned CPU copy already resharded per
 generator rank, so the optimizer can step while generators read and the
 trainer keeps no persistent GPU copy.
 
-`None` uses TorchStore instead, which is still needed for
-`model_state_dict_load_mode="gpu_fetch"`. TODO: delete the TorchStore path once
-this one covers `gpu_fetch`.
+`None` uses TorchStore instead. TODO: delete the TorchStore path once
+this one has rolled out.
 
 Use a PyTorch nightly from 2026-12-04 or later that includes
 [batched transport reads](https://github.com/pytorch/pytorch/pull/205093).
@@ -83,18 +82,29 @@ does not cover every element of a generator shard, or on `Partial` and uneven
 1. Init (`ActorSystem.initialize_model_state_dict_transport`): every generator
    reports its ranks' `shard_layout`s, which must match
    (`shared_rank_layouts`); each trainer rank allocates and registers its
-   staging buffer (`register_trainer_source`); every generator rank registers
-   its prefetch buffers, connects to every trainer rank and plans its reads
-   (`connect_generator`).
+   staging buffer (`register_trainer_source`); every generator rank connects to
+   every trainer rank and plans its reads: with
+   `model_state_dict_load_mode="cpu_prefetch"` into its registered prefetch
+   buffers (`connect_generator`), with `"gpu_fetch"` into two GPU staging
+   buffers, each the size of its largest load group (`connect_generator_gpu`).
+   Load groups include FSDP groups, persistent parameters, and buffers.
 2. Push: the trainer casts its shards and copies them into the staging buffer
    (`stage`), with no collectives.
-3. Pull: each generator rank submits its planned reads in one
+3. Pull (`cpu_prefetch`): each generator rank submits its planned reads in one
    `read_batch_async` call. NIXL groups ranges by trainer, local memory type
    and remote memory type. The deadline is 60s plus the time this rank's bytes
    take at `min_read_bytes_per_s`. A timeout or cancellation can leave reads
    in flight. Restart the job.
-4. Load: the generator copies its weights from the prefetch buffers, unpacking
-   packed keys (`copy_prefetched_`).
+4. Load: `cpu_prefetch` copies the weights from the prefetch buffers, unpacking
+   packed keys (`copy_prefetched_`). `gpu_fetch` allocates and registers the
+   two staging buffers at the load's first group and releases them after its
+   last; it reads each load group into a staging buffer while the previous
+   group is copied out of the other buffer into its GPU shards (unpacking packed
+   pieces). FSDP groups then go through the existing all-gather (`read_into`).
+
+   A `gpu_fetch` timeout fails the load without reusing or unregistering its
+   staging buffers. Transport shutdown drains pending reads before releasing
+   their memory. If shutdown also times out, the job must restart.
 
 The controller finishes pull N before push N+1, so a single staging buffer is
 enough.
