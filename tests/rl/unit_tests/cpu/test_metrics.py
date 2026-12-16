@@ -914,6 +914,7 @@ def test_event_loop_lag_measures_a_blocked_loop() -> None:
 def test_garbage_collection_time_measures_collections() -> None:
     garbage_collection_time = m.GarbageCollectionTime("generator")
     # Only the explicit collections below run.
+    was_enabled = gc.isenabled()
     gc.disable()
     try:
         gc.collect()
@@ -922,14 +923,15 @@ def test_garbage_collection_time_measures_collections() -> None:
         after_no_collection = garbage_collection_time.flush()
     finally:
         garbage_collection_time.close()
-        gc.enable()
+        if was_enabled:
+            gc.enable()
 
     gc.collect()
     after_close = garbage_collection_time.flush()
 
     assert [metric.key for metric in after_two_collections] == [
-        "generator/gc_collect_ms",
-        "generator/gc_collect_ms_per_s",
+        "generator/garbage_collection_ms",
+        "generator/garbage_collection_ms_per_s",
     ]
     collected = {type(metric.value): metric.value for metric in after_two_collections}
     longest_ms, total_ms = collected[m.Max].value, collected[m.Mean].value

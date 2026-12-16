@@ -22,8 +22,8 @@ class GarbageCollectionTime:
         garbage_collection_time = GarbageCollectionTime("generator")
         ...  # over 10 s, Python runs three collections: 2 ms, 3 ms and 900 ms
         garbage_collection_time.flush()
-        # -> [Metric("generator/gc_collect_ms", Max(900.0)),  # the longest collection
-        #     Metric("generator/gc_collect_ms_per_s", Mean(905.0, count=10.0))]
+        # -> [Metric("generator/garbage_collection_ms", Max(900.0)),  # the longest collection
+        #     Metric("generator/garbage_collection_ms_per_s", Mean(905.0, count=10.0))]
         #     # 90.5 ms of each second went to collections
         garbage_collection_time.flush()
         # -> Max and Mean 0 when no collection ran since: each flush starts over
@@ -31,11 +31,11 @@ class GarbageCollectionTime:
 
     Args:
         role: The kind of process, used as the key's first part: "generator" ->
-            `generator/gc_collect_ms`.
+            `generator/garbage_collection_ms`.
     """
 
     def __init__(self, role: str) -> None:
-        self._key = f"{role}/gc_collect_ms"
+        self._key = f"{role}/garbage_collection_ms"
         self._collection_start_time = time.monotonic()
         self._max_collection_s = 0.0
         # Seconds in collections since `__init__`: only the callback adds to it. `flush` keeps
@@ -66,8 +66,8 @@ class GarbageCollectionTime:
         collection_s = total_collection_s - self._flushed_collection_s
         self._flushed_collection_s = total_collection_s
 
-        # One statement with no call in it: under the GIL, no collection runs between the read
-        # and the reset.
+        # One statement with no call and no allocation: no collection and no thread switch can
+        # land between the read and the reset.
         max_collection_s, self._max_collection_s = self._max_collection_s, 0.0
 
         now = time.monotonic()

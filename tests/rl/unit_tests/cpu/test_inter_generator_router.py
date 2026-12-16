@@ -363,7 +363,7 @@ def test_flush_generator_process_metrics_returns_every_rank_of_every_generator()
 
         def __init__(self, *longest_ms_per_rank: float):
             self._metrics_per_rank = [
-                [m.Metric("generator/gc_collect_ms", m.Max(longest_ms))]
+                [m.Metric("generator/garbage_collection_ms", m.Max(longest_ms))]
                 for longest_ms in longest_ms_per_rank
             ]
 

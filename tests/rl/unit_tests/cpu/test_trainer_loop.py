@@ -110,7 +110,7 @@ def _controller(
     )
 
     async def flush_generator_process_metrics():
-        return [m.Metric("generator/gc_collect_ms", m.Max(7.0))]
+        return [m.Metric("generator/garbage_collection_ms", m.Max(7.0))]
 
     controller.generator_router = SimpleNamespace(
         sync_log_step=_Endpoint(),
@@ -135,7 +135,7 @@ def _controller(
     )
     controller._event_loop_lag = SimpleNamespace(flush=lambda: [])
     controller._garbage_collection_time = SimpleNamespace(
-        flush=lambda: [m.Metric("controller/gc_collect_ms", m.Max(3.0))]
+        flush=lambda: [m.Metric("controller/garbage_collection_ms", m.Max(3.0))]
     )
     controller.logged_metrics = []
     controller.metrics_processor = SimpleNamespace(
@@ -255,8 +255,8 @@ def test_step_log_has_controller_and_generator_garbage_collection_time() -> None
     _run(controller, num_training_steps=1)
 
     [logged] = controller.logged_metrics
-    assert logged["controller/gc_collect_ms"].value.value == 3.0
-    assert logged["generator/gc_collect_ms"].value.value == 7.0
+    assert logged["controller/garbage_collection_ms"].value.value == 3.0
+    assert logged["generator/garbage_collection_ms"].value.value == 7.0
 
 
 def test_push_failure_fails_the_loop() -> None:
