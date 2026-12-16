@@ -6,8 +6,22 @@ on:
     tags:
       - ciflow/fake-pg/*
       - ciflow/real-pg/*
+    # For main pushes only: GitHub does not apply path filters to tag pushes.
+    # PR runs start from a `ciflow/*` tag; `.github/labeler.yml` adds `ciflow/fake-pg`.
     paths-ignore:
       - 'torchtitan/experiments/**'
+      # RL-only files, docs and Markdown: these suites don't read them.
+      - 'torchtitan/rl/**'
+      - 'tests/rl/**'
+      - 'torchtitan_recipes/rl/**'
+      - 'torchtitan_recipes/tests/rl/**'
+      - 'tests/integration_tests/rl.py'
+      - 'scripts/rl/**'
+      - 'scripts/install_rl_env.sh'
+      - 'tests/assets/losses/rl_grpo_cuda.txt'
+      - '.github/workflows/*_rl*.yaml'
+      - 'docs/**'
+      - '**.md'
   schedule:
     - cron: '0 */6 * * *'
   workflow_dispatch:
