@@ -503,10 +503,16 @@ class Trainer(Configurable):
         preserve_dtype_keys: frozenset[str],
     ) -> None:
         """Publish without blocking the actor event loop."""
-        # The current stream is thread-local; set it in this worker so TorchStore
-        # copies wait on the optimizer step rather than on later default-stream
-        # work. Synchronize because RDMA transports read outside stream order.
+        # Both current device and current stream are thread-local. Set this
+        # worker thread's device first so TorchStore's CUDA runtime calls
+        # (such as pinning staging memory) bind to this rank's GPU instead of
+        # defaulting to device 0 and creating a primary context per peer rank
+        # on GPU 0. Set the stream so TorchStore copies wait on the optimizer
+        # step rather than on later default-stream work, and synchronize
+        # because RDMA transports read outside stream order.
         stream = self._push_model_state_dict_stream
+        if stream is not None and stream.device.index is not None:
+            torch.accelerator.set_device_index(stream.device.index)
         with stream if stream is not None else nullcontext():
             if stream is not None:
                 stream.synchronize()

@@ -70,27 +70,39 @@ def test_push_model_state_dict_puts_on_push_stream_in_worker() -> None:
         trainer.engine = SimpleNamespace(model_parts=[weight_part, buffer_part])
         trainer._transfer_dtype = torch.bfloat16
         stream = MagicMock()
+        stream.device = torch.device("cuda", 3)
         trainer._push_model_state_dict_stream = stream
         main_thread_id = threading.get_ident()
-        worker_thread_ids = []
+        worker_events: list[tuple[str, int]] = []
+
+        def record_set_device(device_index: int) -> None:
+            assert device_index == 3
+            worker_events.append(("set_device", threading.get_ident()))
 
         def enter_stream() -> None:
-            worker_thread_ids.append(threading.get_ident())
+            worker_events.append(("enter_stream", threading.get_ident()))
 
         async def put_state_dict(*args, **kwargs) -> None:
             # The put must run while the push stream is current and idle.
             stream.__exit__.assert_not_called()
             stream.synchronize.assert_called_once()
-            worker_thread_ids.append(threading.get_ident())
+            worker_events.append(("put_state_dict", threading.get_ident()))
 
         stream.__enter__.side_effect = enter_stream
-        with patch(
-            "torchtitan.rl.trainer.trainer.ts.put_state_dict",
-            new_callable=AsyncMock,
-            side_effect=put_state_dict,
-        ) as put:
+        with (
+            patch(
+                "torchtitan.rl.trainer.trainer.torch.accelerator.set_device_index",
+                side_effect=record_set_device,
+            ) as set_device_index,
+            patch(
+                "torchtitan.rl.trainer.trainer.ts.put_state_dict",
+                new_callable=AsyncMock,
+                side_effect=put_state_dict,
+            ) as put,
+        ):
             await trainer.push_model_state_dict()
 
+        set_device_index.assert_called_once_with(3)
         put.assert_awaited_once_with(
             ANY,
             "model_state_dict",
@@ -104,9 +116,14 @@ def test_push_model_state_dict_puts_on_push_stream_in_worker() -> None:
         assert state_dict["weight"].data_ptr() == weight_part.weight.data_ptr()
         assert state_dict["norm.scale"].data_ptr() == buffer_part.norm.scale.data_ptr()
         stream.__exit__.assert_called_once()
-        assert len(worker_thread_ids) == 2
-        assert worker_thread_ids[0] == worker_thread_ids[1]
-        assert worker_thread_ids[0] != main_thread_id
+        assert [event for event, _ in worker_events] == [
+            "set_device",
+            "enter_stream",
+            "put_state_dict",
+        ]
+        worker_thread_ids = {tid for _, tid in worker_events}
+        assert len(worker_thread_ids) == 1
+        assert worker_thread_ids != {main_thread_id}
 
     asyncio.run(run())
 
