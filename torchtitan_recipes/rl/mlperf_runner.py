@@ -97,6 +97,11 @@ def _mlperf_config_keys(
     gen_sampling = controller_config.generator.sampling
 
     gbs = async_loop.num_prompts_per_train_step * async_loop.num_samples_per_prompt
+    if trainer_p.data_parallel_shard_degree < 1:
+        raise ValueError(
+            "MLPerf v6.1 requires an explicit positive data_parallel_shard_degree "
+            f"(not -1 auto-sharding), got {trainer_p.data_parallel_shard_degree}"
+        )
     dp_degree = (
         trainer_p.data_parallel_shard_degree * trainer_p.data_parallel_replicate_degree
     )
