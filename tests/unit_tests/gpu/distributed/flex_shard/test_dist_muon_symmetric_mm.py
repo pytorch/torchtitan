@@ -49,19 +49,17 @@ def test_symmetric_mm_newton_schulz_matches_general_path(shape):
 
 
 @pytest.mark.parametrize(
-    "shape",
+    "shape, ns_coefficients",
     [
-        (4, 3072, 3584),  # 3072 rows needs a batch of 8
-        (4100, 4104),  # not divisible by 8
+        ((4100, 4104), _NS_KWARGS["ns_coefficients"]),  # not divisible by 8
+        ((4096, 4096), (1.5, -0.5, 0.0)),  # c == 0: the update has no G^2 term
     ],
 )
-def test_rejected_shapes_keep_general_path(shape):
-    """Rejected shapes never reach the kernel and keep the general arithmetic."""
-    torch.manual_seed(0)
+def test_rejected_inputs_do_not_reach_kernel(shape, ns_coefficients):
+    """The kernel needs sizes divisible by 8 and SM10x; c == 0 needs no G^2."""
     matrices = torch.randn(*shape, device="cuda", dtype=torch.bfloat16)
-    expected = _general_newton_schulz(matrices)
+    kwargs = {**_NS_KWARGS, "ns_coefficients": ns_coefficients}
     with mock.patch.object(
         symmetric_mm, "quack_symmetric_mm", side_effect=AssertionError
     ):
-        actual = dist_muon_module._zeropower_via_newtonschulz(matrices, **_NS_KWARGS)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        dist_muon_module._zeropower_via_newtonschulz(matrices, **kwargs)

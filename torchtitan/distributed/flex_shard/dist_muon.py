@@ -1955,7 +1955,10 @@ def _zeropower_via_newtonschulz(
     transposed = result.shape[-2] > result.shape[-1]
     if transposed:
         result = result.transpose(-2, -1)
-    use_symmetric_mm = _use_quack_symmetric_mm(result)
+    # The symmetric loop scales by b / c; a step with c == 0 needs no G^2.
+    use_symmetric_mm = all(
+        c != 0 for _, _, c in coefficients_by_step
+    ) and _use_quack_symmetric_mm(result)
     if use_symmetric_mm:
         # The kernel reads a contiguous wide matrix; tall updates arrive as a
         # transposed view.
@@ -2040,6 +2043,8 @@ def _use_quack_symmetric_mm(matrices: Tensor) -> bool:
         or torch.cuda.get_device_capability(matrices.device)[0] != 10
     ):
         return False
+    # TODO: ensure_cute_available is private; use PyTorch's public feasibility
+    # check once it exists (https://github.com/pytorch/pytorch/pull/201396).
     from torch._inductor.utils import ensure_cute_available
 
     return ensure_cute_available()
