@@ -144,16 +144,17 @@ class Trainer(Configurable):
         sl.log_trace_instant("structured_logger_started")
 
         self.config = config
-        for model_config in (
-            config.model,
-            *([config.teacher.model] if config.teacher else []),
+        # The teacher is built without activation remat (it never runs backward).
+        for model_config, activation_remat in (
+            (config.model, config.activation_remat),
+            *([(config.teacher.model, None)] if config.teacher else []),
         ):
             validate_model_training_config(
                 model_config,
                 parallelism=config.parallelism,
                 training=config.training,
                 debug=config.debug,
-                activation_remat=config.activation_remat,
+                activation_remat=activation_remat,
                 max_num_documents=max_num_documents,
             )
 
