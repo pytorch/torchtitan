@@ -912,10 +912,10 @@ def test_event_loop_lag_measures_a_blocked_loop() -> None:
 
 
 def test_garbage_collection_time_measures_collections() -> None:
-    garbage_collection_time = m.GarbageCollectionTime("generator")
     # Only the explicit collections below run.
     was_enabled = gc.isenabled()
     gc.disable()
+    garbage_collection_time = m.GarbageCollectionTime("generator")
     try:
         gc.collect()
         gc.collect()

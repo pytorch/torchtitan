@@ -80,4 +80,5 @@ class GarbageCollectionTime:
         ]
 
     def close(self) -> None:
-        gc.callbacks.remove(self._on_collection)
+        if self._on_collection in gc.callbacks:
+            gc.callbacks.remove(self._on_collection)

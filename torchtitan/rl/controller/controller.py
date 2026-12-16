@@ -1618,6 +1618,9 @@ class Controller(Configurable):
             # TODO(metrics): See if metrics are being computed at the right place. E.g. should we put all
             # rollout related metrics here, or move all of them to the rollouter.
             time_metrics = step_timer.flush()
+            # TODO: a generator rank replies only after the collection it is in, so this can wait
+            # up to one collection. If this span grows, send the call before the push wait above
+            # and read it here.
             with sl.log_trace_span("flush_generator_process_metrics"):
                 generator_process_metrics = (
                     await self.generator_router.flush_generator_process_metrics.call_one()
