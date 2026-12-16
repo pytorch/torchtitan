@@ -337,13 +337,16 @@ class DeepSeekV4Attention(Attention):
         def __post_init__(self) -> None:
             Attention.Config.__post_init__(self)
 
-            # forward un-rotates its output with rope(..., inverse=True) and does not apply all_dim_scale.
-            if self.rope.cos_sin_scale() != 1.0 or self.rope.all_dim_scale() != 1.0:
+            # forward un-rotates its output with rope(..., inverse=True) and does not apply softmax_scale_factor.
+            if (
+                self.rope.cos_sin_scale() != 1.0
+                or self.rope.softmax_scale_factor() != 1.0
+            ):
                 raise ValueError(
                     "DeepSeekV4Attention requires an unscaled RoPE (mscale=0.0, "
                     "mscale_all_dim=0.0), got "
                     f"cos_sin_scale={self.rope.cos_sin_scale()}, "
-                    f"all_dim_scale={self.rope.all_dim_scale()}."
+                    f"softmax_scale_factor={self.rope.softmax_scale_factor()}."
                 )
 
         def flops(self, positions: torch.Tensor) -> int:

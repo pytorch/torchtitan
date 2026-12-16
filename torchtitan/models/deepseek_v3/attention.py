@@ -50,9 +50,7 @@ class DeepSeekMLAAttention(Attention):
         @property
         def softmax_scale(self) -> float:
             qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
-            scale = qk_head_dim**-0.5
-            mscale = self.rope.all_dim_scale()
-            return scale * mscale * mscale
+            return (qk_head_dim**-0.5) * self.rope.softmax_scale_factor()
 
         def __post_init__(self) -> None:
             Attention.Config.__post_init__(self)

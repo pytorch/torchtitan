@@ -124,11 +124,11 @@ class Qwen35Attention(Attention):
         def __post_init__(self) -> None:
             Attention.Config.__post_init__(self)
 
-            if self.rope.all_dim_scale() != 1.0:
+            if self.rope.softmax_scale_factor() != 1.0:
                 raise ValueError(
-                    f"{type(self).__qualname__} does not apply all_dim_scale; set "
+                    f"{type(self).__qualname__} does not apply softmax_scale_factor; set "
                     "mscale_all_dim=0.0 on rope, got "
-                    f"all_dim_scale={self.rope.all_dim_scale()}."
+                    f"softmax_scale_factor={self.rope.softmax_scale_factor()}."
                 )
 
         def flops(self, positions: torch.Tensor) -> int:

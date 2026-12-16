@@ -67,7 +67,7 @@ class Llama3ScalingConfig:
         """Llama 3 scaling does not change the attention score magnitude."""
         return 1.0
 
-    def all_dim_scale(self) -> float:
+    def softmax_scale_factor(self) -> float:
         """Llama 3 scaling does not change the attention score magnitude."""
         return 1.0
 
@@ -76,13 +76,13 @@ class Llama3ScalingConfig:
 class YaRNScalingConfig:
     """YaRN frequency scaling and magnitude coefficients.
 
-    Always computes ``cos_sin_scale`` as the ratio of the rotated-dim scale
-    to ``all_dim_scale``.
+    Computes ``cos_sin_scale`` as ``_mscale(mscale) / _mscale(mscale_all_dim)``
+    and ``softmax_scale_factor`` as ``_mscale(mscale_all_dim) ** 2``.
 
     Example:
-        mscale=1.0,  mscale_all_dim=0.0  -> cos_sin_scale=0.1*ln(factor)+1, all_dim_scale=1.0
-        mscale=0.70, mscale_all_dim=0.70 -> cos_sin_scale=1.0,              all_dim_scale=0.07*ln(factor)+1
-        mscale=0.0,  mscale_all_dim=0.0  -> cos_sin_scale=1.0,              all_dim_scale=1.0
+        mscale=1.0,  mscale_all_dim=0.0  -> cos_sin_scale=0.1*ln(factor)+1, softmax_scale_factor=1.0
+        mscale=0.70, mscale_all_dim=0.70 -> cos_sin_scale=1.0,              softmax_scale_factor=(0.07*ln(factor)+1)**2
+        mscale=0.0,  mscale_all_dim=0.0  -> cos_sin_scale=1.0,              softmax_scale_factor=1.0
     """
 
     factor: float
@@ -120,9 +120,10 @@ class YaRNScalingConfig:
         """Per-Q/K multiplier for the cos/sin cache."""
         return self._mscale(self.mscale) / self._mscale(self.mscale_all_dim)
 
-    def all_dim_scale(self) -> float:
-        """Per-Q/K magnitude scale across all head dimensions."""
-        return self._mscale(self.mscale_all_dim)
+    def softmax_scale_factor(self) -> float:
+        """Squared multiplier for attention softmax_scale across all head dims."""
+        m = self._mscale(self.mscale_all_dim)
+        return m * m
 
 
 RoPEScalingConfig = Llama3ScalingConfig | YaRNScalingConfig
@@ -216,11 +217,11 @@ class RoPE(Module):
                 return 1.0
             return self.scaling.cos_sin_scale()
 
-        def all_dim_scale(self) -> float:
-            """Return the per-Q/K magnitude scale across all head dimensions."""
+        def softmax_scale_factor(self) -> float:
+            """Return the squared multiplier for attention softmax_scale."""
             if self.scaling is None:
                 return 1.0
-            return self.scaling.all_dim_scale()
+            return self.scaling.softmax_scale_factor()
 
     def __init__(self, config: Config):
         super().__init__()

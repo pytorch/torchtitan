@@ -236,11 +236,11 @@ class GQAttention(Attention):
                     f"n_kv_heads ({n_kv_heads})"
                 )
 
-            if self.rope is not None and self.rope.all_dim_scale() != 1.0:
+            if self.rope is not None and self.rope.softmax_scale_factor() != 1.0:
                 raise ValueError(
-                    "GQAttention does not apply all_dim_scale; set "
+                    "GQAttention does not apply softmax_scale_factor; set "
                     "mscale_all_dim=0.0 on rope, got "
-                    f"all_dim_scale={self.rope.all_dim_scale()}."
+                    f"softmax_scale_factor={self.rope.softmax_scale_factor()}."
                 )
 
         def flops(self, positions: torch.Tensor) -> int:

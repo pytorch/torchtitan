@@ -68,10 +68,7 @@ class GptOssAttention(Attention):
 
         @property
         def softmax_scale(self) -> float:
-            scale = 1.0 / math.sqrt(self.head_dim)
-            mscale = self.rope.all_dim_scale()
-            scale *= mscale * mscale
-            return scale
+            return (1.0 / math.sqrt(self.head_dim)) * self.rope.softmax_scale_factor()
 
         def flops(self, positions: torch.Tensor) -> int:
             from torchtitan.models.common.flops import quadratic_attention_flops

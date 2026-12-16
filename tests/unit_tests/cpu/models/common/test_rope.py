@@ -353,14 +353,15 @@ class TestYaRNScaling(unittest.TestCase):
         from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding
 
         expected_factor = 0.1 * math.log(4.0) + 1.0
+        expected_mscale_070 = 0.1 * 0.70 * math.log(4.0) + 1.0
         cases = (
             (1.0, 0.0, expected_factor, 1.0),
-            (0.70, 0.70, 1.0, 0.1 * 0.70 * math.log(4.0) + 1.0),
+            (0.70, 0.70, 1.0, expected_mscale_070 * expected_mscale_070),
             (0.0, 0.0, 1.0, 1.0),
         )
 
         for rope_cls in (ComplexRoPE, CosSinRoPE):
-            for mscale, mscale_all_dim, expected_cache, expected_all_dim in cases:
+            for mscale, mscale_all_dim, expected_cache, expected_softmax in cases:
                 with self.subTest(
                     rope=rope_cls.__name__,
                     mscale=mscale,
@@ -379,7 +380,7 @@ class TestYaRNScaling(unittest.TestCase):
                         rope_cfg.cos_sin_scale(), expected_cache, places=12
                     )
                     self.assertAlmostEqual(
-                        rope_cfg.all_dim_scale(), expected_all_dim, places=12
+                        rope_cfg.softmax_scale_factor(), expected_softmax, places=12
                     )
 
                     rope = rope_cfg.build()
