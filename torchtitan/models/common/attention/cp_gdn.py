@@ -43,6 +43,17 @@ class UlyssesInnerGDN(Ulysses[LinearAttentionMetadata], InnerGDN):
 
     @dataclass(kw_only=True, slots=True)
     class Config(Ulysses.Config, InnerGDN.Config):
+        def build_shared_prefix_attention_metadata(
+            self,
+            positions: torch.Tensor,
+            *,
+            padding_mask: torch.Tensor | None = None,
+            max_num_documents: int | None = None,
+            max_context_length: int | None = None,
+        ) -> LinearAttentionMetadata:
+            del positions, padding_mask, max_num_documents, max_context_length
+            raise ValueError("UlyssesInnerGDN does not support share_prompt=True.")
+
         pass
 
     @staticmethod
@@ -152,6 +163,19 @@ class ContextParallelInnerGDN(
 
     @dataclass(kw_only=True, slots=True)
     class Config(CPInnerAttention.Config, InnerGDN.Config):
+        def build_shared_prefix_attention_metadata(
+            self,
+            positions: torch.Tensor,
+            *,
+            padding_mask: torch.Tensor | None = None,
+            max_num_documents: int | None = None,
+            max_context_length: int | None = None,
+        ) -> LinearAttentionMetadata:
+            del positions, padding_mask, max_num_documents, max_context_length
+            raise ValueError(
+                "ContextParallelInnerGDN does not support share_prompt=True."
+            )
+
         num_head_chunks: int = 1
         """Run the GDN kernel on this many chunks of heads, one after another.
         Heads are independent, so the result is the same; each call's kernel
@@ -276,7 +300,12 @@ class ContextParallelInnerGDN(
         *,
         cu_seqlens: torch.Tensor | None,
         routing: ContextParallelRouting | None,
+        shared_prefix: object | None = None,
     ) -> torch.Tensor:
+        if shared_prefix is not None:
+            raise ValueError(
+                "ContextParallelInnerGDN does not support shared prefixes."
+            )
         del cu_seqlens
         assert routing is not None, "CP forward must validate routing."
         cp_group = spmd_mesh_group(MeshAxisName.CP)

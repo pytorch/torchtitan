@@ -464,13 +464,19 @@ class Decoder(BaseModel):
         """Build masks (flex/varlen), CP-shard, SPMD-wrap, and return the batch."""
         del kwargs
         loss_kwargs = input_dict.pop("loss_kwargs", {})
+        allow_shared_prefixes = bool(input_dict.pop("allow_shared_prefixes", False))
         positions = input_dict.get("positions", None)
         padding_mask = input_dict.get("padding_mask", None)
+        if allow_shared_prefixes and parallelism_context.cp_enabled:
+            raise ValueError(
+                "share_prompt (allow_shared_prefixes=True) does not support context parallelism."
+            )
         if positions is not None:
             attention_metadata = self._get_attention_metadata(
                 positions=positions,
                 padding_mask=padding_mask,
                 max_num_documents=max_num_documents,
+                allow_shared_prefixes=allow_shared_prefixes,
             )
             input_dict["attention_metadata"] = attention_metadata
 
@@ -563,6 +569,7 @@ class Decoder(BaseModel):
         *,
         padding_mask: torch.Tensor | None = None,
         max_num_documents: int | None = None,
+        allow_shared_prefixes: bool = False,
     ) -> AttentionMetadataMap:
         attention_metadata: dict[type[InnerAttention], AttentionMetadata] = {}
         for layer_config in self.config.layers:
@@ -572,7 +579,12 @@ class Decoder(BaseModel):
                 assert backend is not None and issubclass(backend, InnerAttention)
                 if backend in attention_metadata:
                     continue
-                metadata = config.build_attention_metadata(
+                build_metadata = (
+                    config.build_shared_prefix_attention_metadata
+                    if allow_shared_prefixes
+                    else config.build_attention_metadata
+                )
+                metadata = build_metadata(
                     positions,
                     padding_mask=padding_mask,
                     max_num_documents=max_num_documents,

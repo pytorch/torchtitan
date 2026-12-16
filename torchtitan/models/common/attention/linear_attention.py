@@ -11,6 +11,7 @@ other; their context-parallel variants share ``cp_linear_attention.py``.
 """
 
 from dataclasses import dataclass
+from typing import Protocol
 
 import spmd_types as spmd
 import torch
@@ -42,17 +43,27 @@ class LinearAttention(Attention):
         pass
 
 
+class SharedPrefixMetadata(Protocol):
+    """Backend-specific shared-prefix metadata carried on LinearAttentionMetadata."""
+
+    def annotate_spmd_types(self) -> None:
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class LinearAttentionMetadata:
     """Sequence metadata shared by convolutional linear-attention backends."""
 
     varlen: VarlenAttentionMetadata | None
     num_conv_history_tokens: int
+    shared_prefix: SharedPrefixMetadata | None = None
 
     def annotate_spmd_types(self) -> None:
         """Annotate sequence offsets."""
         if self.varlen is not None:
             self.varlen.annotate_spmd_types()
+        if self.shared_prefix is not None:
+            self.shared_prefix.annotate_spmd_types()
 
 
 # Expose tensor fields to pytree so CUDA graph replay copies fresh offsets.

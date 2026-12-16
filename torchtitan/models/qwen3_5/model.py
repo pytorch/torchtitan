@@ -419,7 +419,12 @@ class Qwen35MultimodalModel(Qwen35Model, MultimodalModel):
         """Build masks, CP-shard, SPMD-wrap (+ deltanet annotation), and return."""
         del kwargs
         loss_kwargs = input_dict.pop("loss_kwargs", {})
+        allow_shared_prefixes = bool(input_dict.pop("allow_shared_prefixes", False))
         padding_mask = input_dict.get("padding_mask", None)
+        if allow_shared_prefixes and parallelism_context.cp_enabled:
+            raise ValueError(
+                "share_prompt (allow_shared_prefixes=True) does not support context parallelism."
+            )
 
         # Attention masks are built from the 1D ``positions``.
         positions = input_dict.get("positions")
@@ -428,6 +433,7 @@ class Qwen35MultimodalModel(Qwen35Model, MultimodalModel):
                 positions=positions,
                 padding_mask=padding_mask,
                 max_num_documents=max_num_documents,
+                allow_shared_prefixes=allow_shared_prefixes,
             )
 
         if parallelism_context.cp_enabled and self.tok_embeddings is not None:

@@ -71,6 +71,7 @@ from torchtitan.rl.routing.strategies import (
 )
 from torchtitan.rl.trainer.losses import GRPOLoss
 from torchtitan.rl.trainer.trainer import Trainer
+from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
 from verifiers.v1.configs.agent import TimeoutConfig as AgentTimeoutConfig
 
 from torchtitan_recipes.rl.model_configs import build_rl_model_configs
@@ -294,6 +295,7 @@ def rl_grpo_qwen35_35b_a3b_terminal_bench() -> Controller.Config:
         num_prompts_per_train_step=8,
         num_samples_per_prompt=32,
         target_offpolicy_steps=4,
+        training_batch_builder=TrainingBatchBuilder.Config(share_prompt=True),
         validation=ValidationConfig(steps=89),
     )
     # TODO: update to distMoE model config

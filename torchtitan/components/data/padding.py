@@ -21,6 +21,7 @@ def append_padded_segment(
     per_sample_pad_multiple: int,
     pad_values: dict[str, int | float | bool],
     padding_mask: np.ndarray | None,
+    position_offset: int = 0,
 ) -> int:
     """Append one segment's fields, positions and padding mask; return its length.
 
@@ -40,7 +41,9 @@ def append_padded_segment(
         parts[key].append(values)
         if num_padding:
             parts[key].append(np.full(num_padding, pad_values[key], dtype=values.dtype))
-    parts["positions"].append(np.arange(padded_length, dtype=np.int64))
+    parts["positions"].append(
+        np.arange(position_offset, position_offset + padded_length, dtype=np.int64)
+    )
     mask = np.ones(padded_length, dtype=np.bool_)
     mask[:num_tokens] = False if padding_mask is None else padding_mask
     parts["padding_mask"].append(mask)

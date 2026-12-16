@@ -960,6 +960,150 @@ class TestQwen35DeltaNetVarlen(unittest.TestCase):
         self.assertIsNotNone(decay.grad)
         self.assertTrue(torch.isfinite(decay.grad).all())
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_shared_prefix_parity_gdn_and_varlen_attention(self) -> None:
+        from torchtitan.models.common.attention.attention import VarlenInnerAttention
+        from torchtitan.models.common.attention.gdn import GDNKernel, InnerGDN
+
+        torch.manual_seed(0)
+        device = torch.device("cuda")
+        dtype = torch.bfloat16
+        P, C = 12, 6
+        pos_unshared = torch.cat([torch.arange(P + C), torch.arange(P + C)]).to(device)
+        pos_shared = torch.cat([torch.arange(P + C), torch.arange(P, P + C)]).to(device)
+
+        # 1. VarlenInnerAttention forward + backward parity
+        attn = VarlenInnerAttention.Config().build().to(device=device)
+        H, D = 4, 64
+        q_p = torch.randn(P, H, D, device=device, dtype=dtype)
+        q_a = torch.randn(C, H, D, device=device, dtype=dtype)
+        q_b = torch.randn(C, H, D, device=device, dtype=dtype)
+        k_p, k_a, k_b = [torch.randn_like(x) for x in (q_p, q_a, q_b)]
+        v_p, v_a, v_b = [torch.randn_like(x) for x in (q_p, q_a, q_b)]
+
+        q_u = torch.cat([q_p, q_a, q_p, q_b], dim=0).detach().requires_grad_(True)
+        k_u = torch.cat([k_p, k_a, k_p, k_b], dim=0).detach().requires_grad_(True)
+        v_u = torch.cat([v_p, v_a, v_p, v_b], dim=0).detach().requires_grad_(True)
+        q_s = torch.cat([q_p, q_a, q_b], dim=0).detach().requires_grad_(True)
+        k_s = torch.cat([k_p, k_a, k_b], dim=0).detach().requires_grad_(True)
+        v_s = torch.cat([v_p, v_a, v_b], dim=0).detach().requires_grad_(True)
+
+        meta_u = VarlenInnerAttention.Config().build_attention_metadata(pos_unshared)
+        meta_s = VarlenInnerAttention.Config().build_shared_prefix_attention_metadata(
+            pos_shared
+        )
+        self.assertIsNone(meta_u.kv_indices)
+        self.assertIsNotNone(meta_s.kv_indices)
+
+        out_u = attn(q_u, k_u, v_u, attention_metadata=meta_u)
+        out_s = attn(q_s, k_s, v_s, attention_metadata=meta_s)
+        torch.testing.assert_close(
+            out_s,
+            torch.cat([out_u[: P + C], out_u[2 * P + C :]], dim=0),
+            atol=1e-2,
+            rtol=1e-2,
+        )
+        g_out = torch.randn_like(out_s)
+        g_s = torch.zeros_like(out_s)
+        g_s[P:] = g_out[P:]
+        g_u = torch.zeros_like(out_u)
+        g_u[P : P + C] = g_out[P : P + C]
+        g_u[2 * P + C :] = g_out[P + C :]
+        out_u.backward(g_u)
+        out_s.backward(g_s)
+        torch.testing.assert_close(
+            k_s.grad[:P],
+            k_u.grad[:P] + k_u.grad[P + C : 2 * P + C],
+            atol=2e-2,
+            rtol=2e-2,
+        )
+        torch.testing.assert_close(
+            q_s.grad[P + C :], q_u.grad[2 * P + C :], atol=1e-2, rtol=1e-2
+        )
+
+        # 2. InnerGDN forward + backward parity (conv + recurrent state handoff)
+        gdn_cfg = InnerGDN.Config(conv_kernel_size=4, kernel=GDNKernel.Config())
+        gdn = gdn_cfg.build().to(device=device, dtype=dtype)
+        K, V, H_k, H_v = 64, 64, 4, 8
+        C_q, C_k, C_v = H_k * K, H_k * K, H_v * V
+        C_qkv = C_q + C_k + C_v
+        x_p = torch.randn(P, C_qkv, device=device, dtype=dtype)
+        x_a = torch.randn(C, C_qkv, device=device, dtype=dtype)
+        x_b = torch.randn(C, C_qkv, device=device, dtype=dtype)
+        a_p = torch.randn(P, H_v, device=device, dtype=dtype)
+        a_a = torch.randn(C, H_v, device=device, dtype=dtype)
+        a_b = torch.randn(C, H_v, device=device, dtype=dtype)
+        b_p = torch.randn(P, H_v, device=device, dtype=dtype)
+        b_a = torch.randn(C, H_v, device=device, dtype=dtype)
+        b_b = torch.randn(C, H_v, device=device, dtype=dtype)
+        conv_q_w = torch.randn(C_q, 1, 4, device=device, dtype=dtype) * 0.1
+        conv_k_w = torch.randn(C_k, 1, 4, device=device, dtype=dtype) * 0.1
+        conv_v_w = torch.randn(C_v, 1, 4, device=device, dtype=dtype) * 0.1
+        A_log = torch.zeros(H_v, device=device, dtype=torch.float32)
+        dt_bias = torch.zeros(H_v, device=device, dtype=dtype)
+
+        xu = torch.cat([x_p, x_a, x_p, x_b], dim=0).detach().requires_grad_(True)
+        xs = torch.cat([x_p, x_a, x_b], dim=0).detach().requires_grad_(True)
+        au = torch.cat([a_p, a_a, a_p, a_b], dim=0)
+        as_ = torch.cat([a_p, a_a, a_b], dim=0)
+        b_unshared = torch.cat([b_p, b_a, b_p, b_b], dim=0)
+        bs = torch.cat([b_p, b_a, b_b], dim=0)
+
+        meta_gu = gdn_cfg.build_attention_metadata(pos_unshared)
+        meta_gs = gdn_cfg.build_shared_prefix_attention_metadata(pos_shared)
+        self.assertIsNone(meta_gu.shared_prefix)
+        self.assertIsNotNone(meta_gs.shared_prefix)
+
+        yo_u = gdn(
+            xu,
+            au,
+            b_unshared,
+            conv_q_w,
+            conv_k_w,
+            conv_v_w,
+            A_log,
+            dt_bias,
+            key_head_dim=K,
+            value_head_dim=V,
+            attention_metadata=meta_gu,
+        )
+        yo_s = gdn(
+            xs,
+            as_,
+            bs,
+            conv_q_w,
+            conv_k_w,
+            conv_v_w,
+            A_log,
+            dt_bias,
+            key_head_dim=K,
+            value_head_dim=V,
+            attention_metadata=meta_gs,
+        )
+        torch.testing.assert_close(
+            yo_s,
+            torch.cat([yo_u[: P + C], yo_u[2 * P + C :]], dim=0),
+            atol=1e-2,
+            rtol=1e-2,
+        )
+        go = torch.randn_like(yo_s)
+        go_s = torch.zeros_like(yo_s)
+        go_s[P:] = go[P:]
+        go_u = torch.zeros_like(yo_u)
+        go_u[P : P + C] = go[P : P + C]
+        go_u[2 * P + C :] = go[P + C :]
+        yo_s.backward(go_s)
+        yo_u.backward(go_u)
+        torch.testing.assert_close(
+            xs.grad[:P],
+            xu.grad[:P] + xu.grad[P + C : 2 * P + C],
+            atol=3e-2,
+            rtol=3e-2,
+        )
+        torch.testing.assert_close(
+            xs.grad[P + C :], xu.grad[2 * P + C :], atol=2e-2, rtol=2e-2
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

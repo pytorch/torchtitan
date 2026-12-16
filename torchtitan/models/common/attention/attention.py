@@ -72,6 +72,7 @@ __all__ = [
     "get_document_mask_mod",
     "get_efficient_causal_mask_mod_for_packed_document",
     "get_fixed_block_mask_mod",
+    "get_shared_prefix_starts",
     "get_sliding_window_mask_mod",
     "local_head_split",
 ]
@@ -102,6 +103,21 @@ class InnerAttention(Module):
             """
             del positions, padding_mask, max_num_documents, max_context_length
             return None
+
+        def build_shared_prefix_attention_metadata(
+            self,
+            positions: torch.Tensor,
+            *,
+            padding_mask: torch.Tensor | None = None,
+            max_num_documents: int | None = None,
+            max_context_length: int | None = None,
+        ) -> "AttentionMetadata | None":
+            """Build metadata when ``share_prompt=True`` packs shared prompt prefixes."""
+            del positions, padding_mask, max_num_documents, max_context_length
+            raise ValueError(
+                f"{type(self).__qualname__} does not support share_prompt=True "
+                "(shared prefixes require VarlenInnerAttention or local InnerGDN)."
+            )
 
 
 class Attention(Module):
@@ -346,6 +362,9 @@ class VarlenAttentionMetadata:
     - ``(W, 0)``: Sliding-window causal attention. Attend to at most W previous
       tokens and the current token.
     """
+    kv_indices: torch.Tensor | None = None
+    """``[num_keys]`` rows of K/V gathered into the key stream so one shared
+    prefix serves several segments; ``None`` reads K/V as packed."""
 
     _OFFSETS_SPMD_TYPE = spmd.SpmdType(
         {
@@ -361,6 +380,8 @@ class VarlenAttentionMetadata:
         spmd.assert_type(self.cu_seq_q, self._OFFSETS_SPMD_TYPE)
         if self.cu_seq_k is not self.cu_seq_q:
             spmd.assert_type(self.cu_seq_k, self._OFFSETS_SPMD_TYPE)
+        if self.kv_indices is not None:
+            spmd.assert_type(self.kv_indices, self._OFFSETS_SPMD_TYPE)
 
 
 def _varlen_attn_dtype(value_dtype: torch.dtype) -> torch.dtype:
@@ -421,6 +442,23 @@ class VarlenInnerAttention(InnerAttention, Generic[_VarlenMetadataT]):
                 padding_mask=padding_mask,
                 max_num_documents=max_num_documents,
                 max_context_length=max_context_length,
+            )
+
+        def build_shared_prefix_attention_metadata(
+            self,
+            positions: torch.Tensor,
+            *,
+            padding_mask: torch.Tensor | None = None,
+            max_num_documents: int | None = None,
+            max_context_length: int | None = None,
+        ) -> VarlenAttentionMetadata:
+            """Build packed-sequence Varlen metadata with shared-prefix K/V gather indices."""
+            return create_varlen_metadata_for_document(
+                positions,
+                padding_mask=padding_mask,
+                max_num_documents=max_num_documents,
+                max_context_length=max_context_length,
+                allow_shared_prefixes=True,
             )
 
     def __init__(self, config: Config) -> None:
@@ -511,6 +549,10 @@ class VarlenInnerAttention(InnerAttention, Generic[_VarlenMetadataT]):
         if kwargs.get("enable_gqa", False):
             varlen_kwargs["enable_gqa"] = True
 
+        if attention_metadata.kv_indices is not None:
+            k_THK = k_THK.index_select(0, attention_metadata.kv_indices)
+            v_THV = v_THV.index_select(0, attention_metadata.kv_indices)
+
         varlen_attn_fn = varlen_attn if out_transform is None else varlen_attn_with_lse
 
         attn_dtype = _varlen_attn_dtype(v_THV.dtype)
@@ -593,6 +635,19 @@ class SlidingWindowVarlenInnerAttention(VarlenInnerAttention[_VarlenMetadataT]):
         This matches SlidingWindowFlexInnerAttention. A value of 4 becomes
         ``(3, 0)`` in VarlenAttentionMetadata.
         """
+
+        def build_shared_prefix_attention_metadata(
+            self,
+            positions: torch.Tensor,
+            *,
+            padding_mask: torch.Tensor | None = None,
+            max_num_documents: int | None = None,
+            max_context_length: int | None = None,
+        ) -> VarlenAttentionMetadata:
+            del positions, padding_mask, max_num_documents, max_context_length
+            raise ValueError(
+                "SlidingWindowVarlenInnerAttention does not support share_prompt=True."
+            )
 
         def __post_init__(self) -> None:
             if (
@@ -1118,12 +1173,82 @@ def create_attention_mask(*args, **kwargs):
     return _compiled_create_block_mask(*args, **kwargs)
 
 
+def get_shared_prefix_starts(positions: torch.Tensor) -> torch.Tensor:
+    """Mark segments that also attend to their document's first ``p`` tokens.
+
+    Positions normally reset to 0 per document and grow by 1; a drop to ``p > 0``
+    marks a segment that shares the document's first ``p`` tokens.
+
+    Example:
+        # Prompt [P0, P1] shared by completions [A0, A1] and [B0, B1], then [D0].
+        get_shared_prefix_starts(torch.tensor([0, 1, 2, 3, 2, 3, 0]))
+        # -> [False, False, False, False, True, False, False]
+    """
+    starts = torch.zeros_like(positions, dtype=torch.bool)
+    starts[1:] = (positions[1:] > 0) & (positions[1:] != positions[:-1] + 1)
+    return starts
+
+
+def _create_varlen_metadata_with_shared_prefixes(
+    positions: torch.Tensor,
+    *,
+    is_doc_start: torch.Tensor,
+    reuses_prefix: torch.Tensor,
+) -> VarlenAttentionMetadata:
+    """Varlen metadata where a segment starting at ``p`` also attends to its document's first ``p`` tokens."""
+    num_tokens = positions.shape[0]
+    device = positions.device
+    token_index = torch.arange(num_tokens, device=device)
+    segment_starts = (is_doc_start | reuses_prefix).nonzero(as_tuple=True)[0]
+    segment_ends = torch.cat([segment_starts[1:], token_index.new_tensor([num_tokens])])
+    token_doc_starts = torch.cummax(
+        torch.where(is_doc_start, token_index, 0), dim=0
+    ).values
+    segment_doc_starts = token_doc_starts[segment_starts]
+    prefix_lengths = torch.where(
+        reuses_prefix[segment_starts], positions[segment_starts], 0
+    )
+    query_lengths = segment_ends - segment_starts
+    key_lengths = prefix_lengths + query_lengths
+    cu_seq_q = torch.cat([segment_starts, segment_ends[-1:]]).to(torch.int32)
+    cu_seq_k = torch.nn.functional.pad(key_lengths.cumsum(0), (1, 0)).to(torch.int32)
+    # One host sync per microbatch rather than per layer.
+    num_keys, max_q, max_k = torch.stack(
+        [key_lengths.sum(), query_lengths.max(), key_lengths.max()]
+    ).tolist()
+
+    key_segment = torch.repeat_interleave(
+        torch.arange(segment_starts.numel(), device=device),
+        key_lengths,
+        output_size=num_keys,
+    )
+    key_offset = torch.arange(num_keys, device=device) - cu_seq_k[key_segment]
+    key_prefix_length = prefix_lengths[key_segment]
+    kv_indices = torch.where(
+        key_offset < key_prefix_length,
+        segment_doc_starts[key_segment] + key_offset,
+        segment_starts[key_segment] + key_offset - key_prefix_length,
+    )
+
+    if spmd.is_type_checking():
+        for metadata in (cu_seq_q, cu_seq_k, kv_indices):
+            spmd.mutate_type(metadata, "dp", src=spmd.R, dst=spmd.V)
+    return VarlenAttentionMetadata(
+        cu_seq_q=cu_seq_q,
+        cu_seq_k=cu_seq_k,
+        max_q=max_q,
+        max_k=max_k,
+        kv_indices=kv_indices,
+    )
+
+
 def create_varlen_metadata_for_document(
     positions: torch.Tensor,
     *,
     padding_mask: torch.Tensor | None = None,
     max_num_documents: int | None = None,
     max_context_length: int | None = None,
+    allow_shared_prefixes: bool = False,
 ) -> VarlenAttentionMetadata:
     """Creates cumulative sequence length indices needed for variable length attention.
 
@@ -1161,6 +1286,10 @@ def create_varlen_metadata_for_document(
         padding_doc_starts = (positions == 0) & padding_mask
         is_doc_start = real_doc_starts | padding_doc_starts
 
+    reuses_prefix = (
+        get_shared_prefix_starts(positions) if allow_shared_prefixes else None
+    )
+
     if max_num_documents is not None:
         if max_context_length is None:
             raise ValueError(
@@ -1191,9 +1320,15 @@ def create_varlen_metadata_for_document(
         torch._assert_async(real_doc_starts.sum() <= max_num_documents)
         if padding_doc_starts is not None:
             torch._assert_async(padding_doc_starts.sum() <= max_num_padding_segments)
+        if reuses_prefix is not None:
+            torch._assert_async(~reuses_prefix.any())
         packed_cu_seqlens = packed_cu_seqlens[:num_slots]
         max_seqlen = max_context_length
     else:
+        if reuses_prefix is not None and reuses_prefix.any():
+            return _create_varlen_metadata_with_shared_prefixes(
+                positions, is_doc_start=is_doc_start, reuses_prefix=reuses_prefix
+            )
         doc_starts = is_doc_start.nonzero(as_tuple=True)[0].to(torch.int32)
         packed_cu_seqlens = torch.cat(
             [

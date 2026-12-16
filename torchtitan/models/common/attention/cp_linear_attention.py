@@ -31,7 +31,7 @@ if not is_missing_kernel(_ContextParallelChunk):
     spmd.register_local_autograd_function(_ContextParallelChunk)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True)
 class UlyssesLinearAttentionMetadata(LinearAttentionMetadata):
     """Token order shared with load-balanced full-attention layers."""
 
@@ -76,7 +76,7 @@ def prepare_ulysses_linear_attention_metadata(
     )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, kw_only=True, slots=True)
 class ContextParallelLinearAttentionMetadata(LinearAttentionMetadata):
     """Linear-attention metadata with rank-local context-parallel routing."""
 
