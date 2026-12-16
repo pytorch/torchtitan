@@ -10,15 +10,22 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from tests.rl.integration_tests.cpu_generator_failures import cpu_run_env
 
 _REPO = Path(__file__).resolve().parents[3]
 
 
+@pytest.mark.parametrize(
+    "config",
+    ["rl_grpo_generator_failures_cpu", "rl_grpo_random_generator_failures_cpu"],
+)
 def test_training_goes_on_through_each_injected_generator_failure(
-    tmp_path: Path,
+    config: str, tmp_path: Path
 ) -> None:
-    """A process death, a failed pull, an engine loop crash, and a frozen process each fire and training finishes."""
+    """Each injected failure fires and training finishes: the fixed schedule's process death, failed pull, engine loop
+    crash, and frozen process, or the seed's random failures."""
     log = tmp_path / "run.log"
     with log.open("w") as out:
         try:
@@ -30,7 +37,7 @@ def test_training_goes_on_through_each_injected_generator_failure(
                     "--module",
                     "tests.rl.integration_tests.cpu_generator_failures",
                     "--config",
-                    "rl_grpo_generator_failures_cpu",
+                    config,
                     "--output-dir",
                     str(tmp_path),
                 ],
