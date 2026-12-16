@@ -352,7 +352,10 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         # shards, pinned batches, EMA copies), so it lands on the GPU's NUMA node.
         maybe_apply_numa_binding(self.device.index, device_type)
         config = self.config
-        set_batch_invariance(config.debug.batch_invariant)
+        set_batch_invariance(
+            config.debug.batch_invariant,
+            forward_only=config.debug.batch_invariant_forward_only,
+        )
         # TODO: Remove this workaround once supported PyTorch builds ship
         # NCCL >= 2.32.3.
         dist_utils.configure_nccl_for_ulysses(
