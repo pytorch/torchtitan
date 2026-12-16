@@ -66,6 +66,7 @@ from torchtitan.rl.generator.vllm.stat_logger import (
     StatLoggerContext,
     VllmOtelStatLogger,
 )
+from torchtitan.rl.transport.model_state_dict import TensorShard
 from torchtitan.tools.utils import device_type
 
 logger = logging.getLogger(__name__)
@@ -540,7 +541,7 @@ class VLLMEngine(GenerationEngine):
         return self._get_model().model_state_dict_loader.prefetched_model_state_dict
 
     @property
-    def model_state_dict_load_groups(self) -> list[list[str]]:
+    def model_state_dict_load_groups(self) -> list[dict[str, TensorShard]]:
         return self._get_model().model_state_dict_loader.model_state_dict_load_groups
 
     def add_requests(

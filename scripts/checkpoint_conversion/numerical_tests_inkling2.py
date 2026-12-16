@@ -9,9 +9,9 @@
 
 CI's Transformers predates Inkling 2, so these checks run offline:
 
-- decoder: BF16 logits and every parameter gradient of the debug decoder. CPU
-  uses the dense eager attention reference; --device cuda uses compiled
-  FlexAttention.
+- decoder: BF16 logits and every parameter gradient of the Small and Mini debug
+  decoders, and of Mini with a third recurrent pass. CPU uses the dense eager
+  attention reference; --device cuda uses compiled FlexAttention.
 - attention: one sliding and one full FP32 attention layer on packed
   documents vs HF on each document, with all gradients (CPU).
 - checkpoint: HF import/export of every tensor, and conversion of a synthetic
@@ -92,8 +92,9 @@ def _hf_config(flavor: str) -> PreTrainedConfig:
     from transformers import AutoConfig
 
     shape = MODEL_FLAVORS[flavor]
+    loop = shape.loop
     return AutoConfig.for_model(
-        "inkling2_text",
+        "inkling2_loop_text" if loop else "inkling2_text",
         hidden_size=shape.dim,
         moe_intermediate_size=shape.expert_hidden_dim,
         n_routed_experts=shape.num_experts,
@@ -117,6 +118,16 @@ def _hf_config(flavor: str) -> PreTrainedConfig:
         vocab_size=shape.vocab_size,
         unpadded_vocab_size=shape.output_vocab_size,
         eos_token_id=2003,
+        **(
+            dict(
+                loop_layer_index_start=loop.start,
+                loop_layer_index_end=loop.end,
+                loop_num_passes=loop.passes,
+                loop_gate_rank=shape.message_gate_rank,
+            )
+            if loop
+            else {}
+        ),
     )
 
 
@@ -137,8 +148,9 @@ def _check_decoder_parity(flavor: str, *, device: str) -> dict[str, float | int 
         for name, parameter in reference.named_parameters():
             if name.endswith(".query"):
                 parameter.normal_(std=0.07)
-        # Amplify the logits to exercise softcapping.
-        reference.lm_head.weight.mul_(16)
+        if flavor == "debug-small":
+            # Small tests the shared softcap; 16x Mini's ~0.002 BF16 noise exceeds 2*eps.
+            reference.lm_head.weight.mul_(16)
 
     with set_default_dtype(torch.bfloat16):
         model = config.build()
@@ -171,11 +183,11 @@ def _check_decoder_parity(flavor: str, *, device: str) -> dict[str, float | int 
     else:
         # Flex rounds unnormalized exponentials to BF16 before PV and applies the
         # sink afterwards; HF rounds normalized sink-inclusive probabilities.
-        # GB200 logit rel-L2: 0.72% (debug-Small).
+        # GB200 logit rel-L2: 0.72% (debug-Small), 0.84% (debug-Mini).
         assert relative_l2 <= 0.016, f"Logit relative L2 error: {relative_l2:.2%}"
         assert top1_matches == tokens.numel(), f"Top-1: {top1_matches}/{tokens.numel()}"
         # Flex softmax rounding also propagates into the decoder gradients.
-        # Three cold GB200 autotunes peaked at 2.63%; leave room for other reductions.
+        # Three cold GB200 autotunes peaked at 2.90%; leave room for other reductions.
         grad_rtol = 8 * eps  # 6.25%
     F.cross_entropy(actual, labels).backward()
     F.cross_entropy(expected, labels).backward()
@@ -357,6 +369,13 @@ def _check_published_checkpoint_conversion(
     raw, output = directory / "raw", directory / "text"
     config.save_pretrained(raw)
     model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16)
+    loop = MODEL_FLAVORS[flavor].loop is not None
+    if loop:
+        # The public snapshot stores Q/MLP and K/V separately. Distinguish all
+        # four query streams when comparing the merged HF message parameter.
+        with torch.no_grad():
+            query = model.model.message_input.query
+            query.copy_(torch.arange(query.numel()).view_as(query))
     state = revert_weight_conversion(model, model.state_dict())
     groups = {}
     for key, value in list(state.items()):
@@ -421,6 +440,10 @@ def _check_published_checkpoint_conversion(
                 )
         assert (experts.down_proj[expert] == -1.5 * 2 ** (expert - 1)).all()
     assert all(p.requires_grad for p in trained.parameters())
+    if loop:
+        assert torch.equal(
+            trained.model.message_input.query, model.model.message_input.query
+        )
     torch.testing.assert_close(
         trained.lm_head.weight, model.lm_head.weight, rtol=0, atol=0
     )
@@ -440,10 +463,17 @@ def _check_published_checkpoint_conversion(
 
 
 if __name__ == "__main__":
+    shape = MODEL_FLAVORS["debug-mini"]
+    assert shape.loop is not None
+    # Pass three uses only pass two's completed core block and final partial.
+    MODEL_FLAVORS["debug-mini-three-passes"] = replace(
+        shape, loop=replace(shape.loop, passes=3)
+    )
+    _FLAVORS = ("debug-small", "debug-mini", "debug-mini-three-passes")
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--flavor", choices=("debug-small",), default="debug-small")
+    parser.add_argument("--flavor", choices=_FLAVORS, help="Default: all flavors.")
     parser.add_argument(
         "--device",
         choices=("cpu", "cuda"),
@@ -451,15 +481,19 @@ if __name__ == "__main__":
         help="Device for the decoder check; the other checks run on CPU.",
     )
     args = parser.parse_args()
+    flavors = (args.flavor,) if args.flavor else _FLAVORS
     for full in (False, True):
         result = _check_packed_attention_parity(full=full)
         print(json.dumps({"check": "attention", **result}))
-    for name, check in (
-        ("checkpoint_round_trip", _check_hf_checkpoint_round_trip),
-        ("published_checkpoint", _check_published_checkpoint_conversion),
-    ):
-        with tempfile.TemporaryDirectory() as directory:
-            result = check(args.flavor, Path(directory))
-        print(json.dumps({"check": name, "flavor": args.flavor, **result}))
-    result = _check_decoder_parity(args.flavor, device=args.device)
-    print(json.dumps({"check": "decoder", "flavor": args.flavor, **result}))
+    # A third pass changes execution, not the checkpoint layout.
+    for flavor in (f for f in flavors if f != "debug-mini-three-passes"):
+        for name, check in (
+            ("checkpoint_round_trip", _check_hf_checkpoint_round_trip),
+            ("published_checkpoint", _check_published_checkpoint_conversion),
+        ):
+            with tempfile.TemporaryDirectory() as directory:
+                result = check(flavor, Path(directory))
+            print(json.dumps({"check": name, "flavor": flavor, **result}))
+    for flavor in flavors:
+        result = _check_decoder_parity(flavor, device=args.device)
+        print(json.dumps({"check": "decoder", "flavor": flavor, **result}))

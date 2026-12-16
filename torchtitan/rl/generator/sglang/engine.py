@@ -74,6 +74,7 @@ from torchtitan.rl.generator.types import (
     RequestMetricsInputs,
     RequestSampling,
 )
+from torchtitan.rl.transport.model_state_dict import TensorShard
 from torchtitan.tools.utils import get_cuda_flash_attention_impl
 
 logger = logging.getLogger(__name__)
@@ -561,7 +562,7 @@ class SGLangEngine(GenerationEngine):
         return self._get_model().model_state_dict_loader.prefetched_model_state_dict
 
     @property
-    def model_state_dict_load_groups(self) -> list[list[str]]:
+    def model_state_dict_load_groups(self) -> list[dict[str, TensorShard]]:
         return self._get_model().model_state_dict_loader.model_state_dict_load_groups
 
     def add_requests(
