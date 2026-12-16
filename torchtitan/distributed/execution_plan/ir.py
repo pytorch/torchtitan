@@ -332,6 +332,8 @@ class ScheduleSpec:
     defer_backward_weight: bool = True
     staggered_optimizer: bool = False
     cuda_graph_segments: list[CudaGraphSegment] = field(default_factory=list)
+    mb_priority_slope: int = 0
+    slack_insertion_policy: str = "InFlightLookaheadGuard"
 
 
 @dataclass(slots=True)

@@ -54,7 +54,8 @@ mod tests {
     use crate::eval::{evaluate_tier1, evaluate_tier2_crn};
     use crate::ir::plan::{
         BlockCompileMode, BlockParallelSpec, CommKind, CudaGraphSegment, DataLayout,
-        EdgeLayoutSpec, EngineKind, OpKind, PlanState, ScheduleSpec, ScheduledOp, StateResidency,
+        EdgeLayoutSpec, EngineKind, OpKind, PlanState, ScheduleSpec, ScheduledOp,
+        SlackInsertionPolicy, StateResidency,
         UnitBinding, ValueLifecycle,
     };
     use crate::ir::probe::{
@@ -364,8 +365,10 @@ mod tests {
             value_lifecycles: vec![ValueLifecycle::Keep, ValueLifecycle::Keep],
             schedule: ScheduleSpec {
                 unit_priority: vec![10, 5],
+                mb_priority_slope: 256,
                 max_active_microbatches: 8,
                 defer_backward_weight: true,
+                slack_insertion_policy: SlackInsertionPolicy::InFlightLookaheadGuard,
                 staggered_optimizer: false,
                 cuda_graph_segments: vec![],
             },
@@ -448,8 +451,10 @@ mod tests {
             value_lifecycles: vec![ValueLifecycle::Keep, ValueLifecycle::Keep],
             schedule: ScheduleSpec {
                 unit_priority: vec![10, 5],
+                mb_priority_slope: 256,
                 max_active_microbatches: 32,
                 defer_backward_weight: true,
+                slack_insertion_policy: SlackInsertionPolicy::InFlightLookaheadGuard,
                 staggered_optimizer: false,
                 cuda_graph_segments: vec![],
             },
@@ -502,8 +507,10 @@ mod tests {
             value_lifecycles: vec![ValueLifecycle::Keep, ValueLifecycle::Keep],
             schedule: ScheduleSpec {
                 unit_priority: vec![10, 5],
+                mb_priority_slope: 256,
                 max_active_microbatches: 4,
                 defer_backward_weight: true,
+                slack_insertion_policy: SlackInsertionPolicy::InFlightLookaheadGuard,
                 staggered_optimizer: false,
                 cuda_graph_segments: vec![],
             },
@@ -549,8 +556,10 @@ mod tests {
             value_lifecycles: vec![ValueLifecycle::Keep, ValueLifecycle::Keep],
             schedule: ScheduleSpec {
                 unit_priority: vec![10, 5],
+                mb_priority_slope: 256,
                 max_active_microbatches: 4,
                 defer_backward_weight: true,
+                slack_insertion_policy: SlackInsertionPolicy::InFlightLookaheadGuard,
                 staggered_optimizer: false,
                 cuda_graph_segments: vec![CudaGraphSegment {
                     segment_id: 0,
@@ -1057,5 +1066,221 @@ mod tests {
         for binding in &res.top_plans[0].plan.unit_bindings {
             assert_eq!(binding.compile_mode, BlockCompileMode::ExplicitPythonOp);
         }
+    }
+
+    #[test]
+    fn test_generalized_slack_insertion_zero_bubble_and_v_fold_crush_pipeline_bubbles() {
+        use crate::ir::probe::{EmpiricalDistribution, ProbeKey, ProbeRecord, ProbeStatus};
+        use crate::seeds::zero_bubble_pp::{DualPipeVSeed, ZbVppHalfSeed, ZeroBubbleSeed};
+        use crate::traits::SeedGenerator;
+        use crate::verify::deadlock::verify_deadlock_free;
+
+        // Build an 8-layer split-backward (F, B_x, B_w) DAG with 16 microbatches on 4 GPUs.
+        let num_layers = 8u32;
+        let num_mbs = 16u32;
+        let mut g = sample_two_layer_graph(num_mbs);
+        g.units.clear();
+        g.values.clear();
+        g.states.clear();
+
+        // Forward units 0..8
+        for l in 0..num_layers {
+            let in_vids = if l == 0 { vec![] } else { vec![l - 1] };
+            g.units.push(ExecUnit {
+                id: l,
+                archetype_id: 0,
+                fqn: format!("layers.{l}"),
+                kind: ExecUnitKind::Forward,
+                layer_id: l,
+                loop_iter: 0,
+                state_id: Some(l),
+                paired_forward: None,
+                inputs: in_vids,
+                outputs: vec![l],
+                allow_cpu: false,
+                can_split_bw: true,
+                precision: PrecisionSpec::bf16(),
+                non_exportable: false,
+            });
+            g.values.push(ValueSpec {
+                id: l,
+                name: format!("h{l}"),
+                kind: ValueKind::Transient,
+                producer: Some(l),
+                consumers: if l + 1 < num_layers {
+                    vec![l + 1]
+                } else {
+                    vec![]
+                },
+                shape: vec![2, 512, 1024],
+                dtype_bytes: 2,
+                nbytes: 2_097_152,
+                is_dynamic_shape: false,
+                precision: PrecisionSpec::bf16(),
+            });
+            g.states.push(StateSpec {
+                id: l,
+                name: format!("layers.{l}"),
+                param_bytes: 64_000_000,
+                grad_bytes: 64_000_000,
+                opt_bytes: 256_000_000,
+                optimizer_kind: "AdamW".to_string(),
+                can_shard: true,
+                can_offload_cpu: true,
+                tied_unit_ids: vec![l],
+            });
+        }
+        // Split BackwardInput (B_x) and BackwardWeight (B_w) in reverse layer order.
+        let mut prev_grad_vid: Option<u32> = None;
+        for rev in 0..num_layers {
+            let l = num_layers - 1 - rev;
+            let bx_uid = g.units.len() as u32;
+            let grad_vid = g.values.len() as u32;
+            let mut bx_inputs = vec![l];
+            if let Some(pg) = prev_grad_vid {
+                bx_inputs.push(pg);
+            }
+            g.units.push(ExecUnit {
+                id: bx_uid,
+                archetype_id: 0,
+                fqn: format!("layers.{l}.bx"),
+                kind: ExecUnitKind::BackwardInput,
+                layer_id: l,
+                loop_iter: 0,
+                state_id: Some(l),
+                paired_forward: Some(l),
+                inputs: bx_inputs.clone(),
+                outputs: vec![grad_vid],
+                allow_cpu: false,
+                can_split_bw: true,
+                precision: PrecisionSpec::bf16(),
+                non_exportable: false,
+            });
+            g.values[l as usize].consumers.push(bx_uid);
+            if let Some(pg) = prev_grad_vid {
+                g.values[pg as usize].consumers.push(bx_uid);
+            }
+            g.values.push(ValueSpec {
+                id: grad_vid,
+                name: format!("grad_h{l}"),
+                kind: ValueKind::Grad,
+                producer: Some(bx_uid),
+                consumers: vec![],
+                shape: vec![2, 512, 1024],
+                dtype_bytes: 2,
+                nbytes: 2_097_152,
+                is_dynamic_shape: false,
+                precision: PrecisionSpec::bf16(),
+            });
+            g.states[l as usize].tied_unit_ids.push(bx_uid);
+
+            // B_w depends on the same forward activation & incoming grad, with zero downstream consumers.
+            let bw_uid = g.units.len() as u32;
+            g.units.push(ExecUnit {
+                id: bw_uid,
+                archetype_id: 0,
+                fqn: format!("layers.{l}.bw"),
+                kind: ExecUnitKind::BackwardWeight,
+                layer_id: l,
+                loop_iter: 0,
+                state_id: Some(l),
+                paired_forward: Some(l),
+                inputs: bx_inputs,
+                outputs: vec![],
+                allow_cpu: false,
+                can_split_bw: true,
+                precision: PrecisionSpec::bf16(),
+                non_exportable: false,
+            });
+            g.values[l as usize].consumers.push(bw_uid);
+            if let Some(pg) = prev_grad_vid {
+                g.values[pg as usize].consumers.push(bw_uid);
+            }
+            g.states[l as usize].tied_unit_ids.push(bw_uid);
+            prev_grad_vid = Some(grad_vid);
+        }
+        assert!(g.validate().is_ok());
+
+        let topo = ClusterTopology::single_node_nvswitch(4, 141 * (1u64 << 30));
+        let mut oracle = OracleTable::new();
+        for (kind, dur_us) in [
+            (ExecUnitKind::Forward, 1000.0),
+            (ExecUnitKind::BackwardInput, 1000.0),
+            (ExecUnitKind::BackwardWeight, 1000.0),
+        ] {
+            oracle.insert(ProbeRecord {
+                key: ProbeKey::BlockExec {
+                    archetype_id: 0,
+                    kind,
+                    parallel: BlockParallelSpec::local(),
+                    remat_mode: "none".to_string(),
+                    precision: PrecisionSpec::bf16(),
+                    compile_mode: BlockCompileMode::AotInductorCudaGraph,
+                },
+                latency: EmpiricalDistribution::from_samples(vec![dur_us]).unwrap(),
+                peak_mem_delta_bytes: 8_000_000,
+                steady_mem_delta_bytes: 4_000_000,
+                status: ProbeStatus::Ok,
+            });
+        }
+
+        let measure_bubble = |plan: &PlanState| -> f64 {
+            let out = evaluate_tier1(&g, &topo, &oracle, plan, 0.05);
+            assert!(out.metrics.feasible, "seed {} infeasible", plan.seed_name);
+            verify_deadlock_free(&topo, &out.timeline)
+                .expect("zero-bubble schedule must be deadlock-free");
+            let total_comp: f64 = out
+                .timeline
+                .iter()
+                .filter(|op| matches!(op.kind, OpKind::ExecUnit { .. }))
+                .map(|op| op.end_us - op.start_us)
+                .sum();
+            1.0 - total_comp / (4.0 * out.metrics.deterministic_step_us)
+        };
+
+        let zb_seeds = ZeroBubbleSeed.generate(&g, &topo, &oracle);
+        let zb_h2 = zb_seeds
+            .iter()
+            .find(|p| p.seed_name == "zb_h2")
+            .expect("zb_h2 seed");
+        let zb_h2_bubble = measure_bubble(zb_h2);
+
+        let mut zb_h2_greedy = zb_h2.clone();
+        zb_h2_greedy.schedule.slack_insertion_policy = SlackInsertionPolicy::WorkConserving;
+        let zb_h2_greedy_bubble = measure_bubble(&zb_h2_greedy);
+        assert!(
+            zb_h2_bubble < 0.12,
+            "ZB-H2 with InFlightLookaheadGuard expected bubble < 12%, got {:.1}% (greedy={:.1}%)",
+            zb_h2_bubble * 100.0,
+            zb_h2_greedy_bubble * 100.0
+        );
+        assert!(
+            zb_h2_bubble <= zb_h2_greedy_bubble + 1e-6,
+            "InFlightLookaheadGuard ({:.1}%) should not exceed WorkConserving ({:.1}%)",
+            zb_h2_bubble * 100.0,
+            zb_h2_greedy_bubble * 100.0
+        );
+
+        let zbv_seeds = ZbVppHalfSeed.generate(&g, &topo, &oracle);
+        let zbv_best = zbv_seeds
+            .iter()
+            .map(measure_bubble)
+            .fold(f64::INFINITY, f64::min);
+        let dpv_seeds = DualPipeVSeed.generate(&g, &topo, &oracle);
+        let dpv_bubble = measure_bubble(&dpv_seeds[0]);
+        assert!(
+            zbv_best < 0.08 && dpv_bubble < 0.08,
+            "V-fold ZB-V ({:.1}%) and DualPipe-V ({:.1}%) expected bubble < 8%",
+            zbv_best * 100.0,
+            dpv_bubble * 100.0
+        );
+
+        // Verify oracle-weighted balanced stage partitioning adapts automatically to heavy tail layer.
+        use crate::seeds::balanced_contiguous_stage_map;
+        let hetero_costs = vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 5.0];
+        let bal = balanced_contiguous_stage_map(&hetero_costs, 4);
+        assert_eq!(bal[7], 3);
+        // Last stage gets solely the 5x heavy layer rather than sharing with layer 6.
+        assert_eq!(bal[6], 2);
     }
 }

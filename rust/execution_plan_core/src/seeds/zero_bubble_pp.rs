@@ -37,22 +37,66 @@
 //! - DeepSeek-AI, "DeepSeek-V3 Technical Report" (DualPipe / DualPipeV), arXiv:2412.19437, 2024.
 //! - Wu et al., "BitPipe: Bidirectional Zero-Bubble Pipeline Parallelism," 2024.
 
-use crate::ir::plan::{BlockParallelSpec, PlanState, ValueLifecycle};
+use crate::ir::plan::{BlockParallelSpec, PlanState, SlackInsertionPolicy, ValueLifecycle};
 use crate::ir::probe::OracleTable;
 use crate::ir::topology::ClusterTopology;
-use crate::ir::TaskGraph;
-use crate::seeds::{build_pipeline_plan, partition_stage_groups};
+use crate::ir::{ExecUnitKind, TaskGraph};
+use crate::seeds::{
+    balanced_contiguous_stage_map, balanced_v_fold_stage_map, build_pipeline_plan,
+    oracle_layer_costs, partition_stage_groups,
+};
 use crate::traits::SeedGenerator;
 
-fn v_fold_stage(layer: u32, num_stages: usize, max_layer: usize) -> usize {
-    let half = max_layer.div_ceil(2).max(1);
-    let per = half.div_ceil(num_stages).max(1);
-    let l = layer as usize;
-    if l < half {
-        (l / per).min(num_stages - 1)
-    } else {
-        let rev = (l - half) / per;
-        num_stages.saturating_sub(1 + rev)
+/// Priority profile for V-folded 2-chunk schedules (`ZB-V` Min/Half/Full & `DualPipe-V`).
+#[derive(Clone, Copy)]
+enum VChunkPriorityMode {
+    /// Minimum activation memory: drain `B_1 -> B_0 -> F_1 -> F_0`.
+    DrainHalf,
+    /// Full throughput V-wave: saturate return branch via `B_1 -> F_1 -> B_0 -> F_0`.
+    SaturateFull,
+}
+
+fn apply_v_chunk_priorities(
+    graph: &TaskGraph,
+    plan: &mut PlanState,
+    half_layer: usize,
+    mode: VChunkPriorityMode,
+) {
+    plan.schedule.defer_backward_weight = true;
+    plan.schedule.slack_insertion_policy = SlackInsertionPolicy::InFlightLookaheadGuard;
+    plan.schedule.mb_priority_slope = 256;
+    for (uid, u) in graph.units.iter().enumerate() {
+        let is_chunk1 = (u.layer_id as usize) >= half_layer;
+        let lid = u.layer_id as i32;
+        plan.schedule.unit_priority[uid] = match (u.kind, is_chunk1, mode) {
+            (ExecUnitKind::BackwardInput | ExecUnitKind::BackwardCombined, true, _) => {
+                120_000 + lid * 4
+            }
+            (
+                ExecUnitKind::BackwardInput | ExecUnitKind::BackwardCombined,
+                false,
+                VChunkPriorityMode::DrainHalf,
+            ) => 95_000 + lid * 4,
+            (
+                ExecUnitKind::Forward | ExecUnitKind::Glue,
+                true,
+                VChunkPriorityMode::DrainHalf,
+            ) => 70_000 - lid * 4,
+            (
+                ExecUnitKind::Forward | ExecUnitKind::Glue,
+                true,
+                VChunkPriorityMode::SaturateFull,
+            ) => 95_000 - lid * 4,
+            (
+                ExecUnitKind::BackwardInput | ExecUnitKind::BackwardCombined,
+                false,
+                VChunkPriorityMode::SaturateFull,
+            ) => 70_000 + lid * 4,
+            (ExecUnitKind::Forward | ExecUnitKind::Glue, false, _) => 45_000 - lid * 4,
+            (ExecUnitKind::BackwardWeight, true, _) => -15_000 + lid * 4,
+            (ExecUnitKind::BackwardWeight, false, _) => -25_000 + lid * 4,
+            (ExecUnitKind::Reduce | ExecUnitKind::OptimizerStep, _, _) => -45_000 + lid * 4,
+        };
     }
 }
 
@@ -69,7 +113,7 @@ impl SeedGenerator for ZeroBubbleSeed {
         &self,
         graph: &TaskGraph,
         topology: &ClusterTopology,
-        _oracle: &OracleTable,
+        oracle: &OracleTable,
     ) -> Vec<PlanState> {
         let gpus = topology.gpu_devices();
         let max_layer = graph.units.iter().map(|u| u.layer_id).max().unwrap_or(0) as usize + 1;
@@ -79,7 +123,8 @@ impl SeedGenerator for ZeroBubbleSeed {
         }
         let dp = (gpus.len() / pp) as u32;
         let groups = partition_stage_groups(&gpus, pp);
-        let per = max_layer.div_ceil(pp);
+        let costs = oracle_layer_costs(graph, oracle);
+        let stage_map = balanced_contiguous_stage_map(&costs, pp);
         let mut out = Vec::new();
         for (tag, cap, stag) in [
             ("zb_h1", pp as u32, false),
@@ -89,7 +134,7 @@ impl SeedGenerator for ZeroBubbleSeed {
                 tag,
                 graph,
                 &groups,
-                &|l, _| (l as usize / per).min(pp - 1),
+                &|l, _| stage_map[(l as usize).min(stage_map.len() - 1)],
                 BlockParallelSpec::new(dp, 1, 1, 1, 1, 1),
                 true,
                 false,
@@ -119,7 +164,7 @@ impl SeedGenerator for ZbVppHalfSeed {
         &self,
         graph: &TaskGraph,
         topology: &ClusterTopology,
-        _oracle: &OracleTable,
+        oracle: &OracleTable,
     ) -> Vec<PlanState> {
         let gpus = topology.gpu_devices();
         let max_layer = graph.units.iter().map(|u| u.layer_id).max().unwrap_or(0) as usize + 1;
@@ -129,22 +174,40 @@ impl SeedGenerator for ZbVppHalfSeed {
         }
         let dp = (gpus.len() / pp) as u32;
         let groups = partition_stage_groups(&gpus, pp);
-        build_pipeline_plan(
-            &format!("zb_v_half_pp{pp}"),
-            graph,
-            &groups,
-            &|l, ns| v_fold_stage(l, ns, max_layer),
-            BlockParallelSpec::new(dp, 1, 1, 1, 1, 1),
-            true,
-            false,
-            &|_, _| ValueLifecycle::Keep,
-            true,
-            pp as u32,
-            false,
-            true,
-        )
-        .into_iter()
-        .collect()
+        let costs = oracle_layer_costs(graph, oracle);
+        let (stage_map, half_layer) = balanced_v_fold_stage_map(&costs, pp);
+        let mut out = Vec::new();
+        for (tag, cap, mode) in [
+            (
+                format!("zb_v_half_pp{pp}"),
+                pp as u32,
+                VChunkPriorityMode::DrainHalf,
+            ),
+            (
+                format!("zb_v_full_pp{pp}"),
+                (pp * 2) as u32,
+                VChunkPriorityMode::SaturateFull,
+            ),
+        ] {
+            if let Some(mut p) = build_pipeline_plan(
+                &tag,
+                graph,
+                &groups,
+                &|l, _| stage_map[(l as usize).min(stage_map.len() - 1)],
+                BlockParallelSpec::new(dp, 1, 1, 1, 1, 1),
+                true,
+                false,
+                &|_, _| ValueLifecycle::Keep,
+                true,
+                cap,
+                false,
+                true,
+            ) {
+                apply_v_chunk_priorities(graph, &mut p, half_layer, mode);
+                out.push(p);
+            }
+        }
+        out
     }
 }
 
@@ -161,7 +224,7 @@ impl SeedGenerator for DualPipeVSeed {
         &self,
         graph: &TaskGraph,
         topology: &ClusterTopology,
-        _oracle: &OracleTable,
+        oracle: &OracleTable,
     ) -> Vec<PlanState> {
         let gpus = topology.gpu_devices();
         let max_layer = graph.units.iter().map(|u| u.layer_id).max().unwrap_or(0) as usize + 1;
@@ -171,11 +234,13 @@ impl SeedGenerator for DualPipeVSeed {
         }
         let dp = (gpus.len() / pp) as u32;
         let groups = partition_stage_groups(&gpus, pp);
+        let costs = oracle_layer_costs(graph, oracle);
+        let (stage_map, half_layer) = balanced_v_fold_stage_map(&costs, pp);
         build_pipeline_plan(
             &format!("dualpipe_v_pp{pp}"),
             graph,
             &groups,
-            &|l, ns| v_fold_stage(l, ns, max_layer),
+            &|l, _| stage_map[(l as usize).min(stage_map.len() - 1)],
             BlockParallelSpec::new(dp, 1, 1, 1, 1, 1),
             false,
             false,
@@ -185,6 +250,10 @@ impl SeedGenerator for DualPipeVSeed {
             true,
             true,
         )
+        .map(|mut p| {
+            apply_v_chunk_priorities(graph, &mut p, half_layer, VChunkPriorityMode::SaturateFull);
+            p
+        })
         .into_iter()
         .collect()
     }
@@ -203,7 +272,7 @@ impl SeedGenerator for DualPipeFullSeed {
         &self,
         graph: &TaskGraph,
         topology: &ClusterTopology,
-        _oracle: &OracleTable,
+        oracle: &OracleTable,
     ) -> Vec<PlanState> {
         let gpus = topology.gpu_devices();
         let max_layer = graph.units.iter().map(|u| u.layer_id).max().unwrap_or(0) as usize + 1;
@@ -216,12 +285,13 @@ impl SeedGenerator for DualPipeFullSeed {
         }
         let dp_rep = (gpus.len() / pp) as u32;
         let groups = partition_stage_groups(&gpus, pp);
-        let per = max_layer.div_ceil(pp);
+        let costs = oracle_layer_costs(graph, oracle);
+        let stage_map = balanced_contiguous_stage_map(&costs, pp);
         build_pipeline_plan(
             &format!("dualpipe_full_pp{pp}"),
             graph,
             &groups,
-            &|l, _| (l as usize / per).min(pp - 1),
+            &|l, _| stage_map[(l as usize).min(stage_map.len() - 1)],
             BlockParallelSpec::new(1, dp_rep, 1, 1, 1, 1),
             false,
             false,
@@ -249,7 +319,7 @@ impl SeedGenerator for BitPipeZbSeed {
         &self,
         graph: &TaskGraph,
         topology: &ClusterTopology,
-        _oracle: &OracleTable,
+        oracle: &OracleTable,
     ) -> Vec<PlanState> {
         let gpus = topology.gpu_devices();
         let max_layer = graph.units.iter().map(|u| u.layer_id).max().unwrap_or(0) as usize + 1;
@@ -259,18 +329,13 @@ impl SeedGenerator for BitPipeZbSeed {
         }
         let dp = (gpus.len() / pp) as u32;
         let groups = partition_stage_groups(&gpus, pp);
+        let costs = oracle_layer_costs(graph, oracle);
+        let (stage_map, half_layer) = balanced_v_fold_stage_map(&costs, pp);
         build_pipeline_plan(
             &format!("bitpipe_zb_pp{pp}"),
             graph,
             &groups,
-            &|l, ns| {
-                let block = (l as usize) % (2 * ns);
-                if block < ns {
-                    block
-                } else {
-                    2 * ns - 1 - block
-                }
-            },
+            &|l, _| stage_map[(l as usize).min(stage_map.len() - 1)],
             BlockParallelSpec::new(dp, 1, 1, 1, 1, 1),
             true,
             false,
@@ -280,6 +345,10 @@ impl SeedGenerator for BitPipeZbSeed {
             false,
             true,
         )
+        .map(|mut p| {
+            apply_v_chunk_priorities(graph, &mut p, half_layer, VChunkPriorityMode::DrainHalf);
+            p
+        })
         .into_iter()
         .collect()
     }

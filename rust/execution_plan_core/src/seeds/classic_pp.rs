@@ -43,7 +43,9 @@ use crate::ir::plan::{BlockParallelSpec, PlanState, ValueLifecycle};
 use crate::ir::probe::OracleTable;
 use crate::ir::topology::ClusterTopology;
 use crate::ir::TaskGraph;
-use crate::seeds::{build_pipeline_plan, partition_stage_groups};
+use crate::seeds::{
+    balanced_contiguous_stage_map, build_pipeline_plan, oracle_layer_costs, partition_stage_groups,
+};
 use crate::traits::SeedGenerator;
 
 fn stage_counts(num_gpus: usize, max_layer: usize) -> Vec<usize> {
@@ -74,20 +76,21 @@ impl SeedGenerator for Contiguous1F1BSeed {
         &self,
         graph: &TaskGraph,
         topology: &ClusterTopology,
-        _oracle: &OracleTable,
+        oracle: &OracleTable,
     ) -> Vec<PlanState> {
         let gpus = topology.gpu_devices();
         let max_layer = graph.units.iter().map(|u| u.layer_id).max().unwrap_or(0) as usize + 1;
+        let costs = oracle_layer_costs(graph, oracle);
         let mut out = Vec::new();
         for pp in stage_counts(gpus.len(), max_layer) {
             let dp = (gpus.len() / pp) as u32;
             let groups = partition_stage_groups(&gpus, pp);
-            let per_stage = max_layer.div_ceil(pp);
+            let stage_map = balanced_contiguous_stage_map(&costs, pp);
             if let Some(p) = build_pipeline_plan(
                 &format!("contiguous_1f1b_pp{pp}"),
                 graph,
                 &groups,
-                &|l, _| (l as usize / per_stage).min(pp - 1),
+                &|l, _| stage_map[(l as usize).min(stage_map.len() - 1)],
                 BlockParallelSpec::new(dp, 1, 1, 1, 1, 1),
                 true,
                 false,
@@ -230,6 +233,10 @@ impl SeedGenerator for BreadthFirstPPSeed {
             false,
             false,
         )
+        .map(|mut p| {
+            p.schedule.mb_priority_slope = 0;
+            p
+        })
         .into_iter()
         .collect()
     }

@@ -39,8 +39,8 @@
 //! - DeepSeek-AI, "DeepSeek-V3 Technical Report," arXiv:2412.19437, 2024.
 
 use crate::ir::plan::{
-    BlockParallelSpec, DataLayout, EdgeLayoutSpec, PlanState, ScheduleSpec, StateResidency,
-    UnitBinding, ValueLifecycle,
+    BlockParallelSpec, DataLayout, EdgeLayoutSpec, PlanState, ScheduleSpec, SlackInsertionPolicy,
+    StateResidency, UnitBinding, ValueLifecycle,
 };
 use crate::ir::probe::OracleTable;
 use crate::ir::topology::{ClusterTopology, CollectiveAlgorithm};
@@ -283,8 +283,10 @@ impl SeedGenerator for LoopPPSeed {
             value_lifecycles: vec![ValueLifecycle::Keep; graph.values.len()],
             schedule: ScheduleSpec {
                 unit_priority: (0..graph.units.len()).map(|i| n - i as i32).collect(),
+                mb_priority_slope: 256,
                 max_active_microbatches: pp as u32,
                 defer_backward_weight: true,
+                slack_insertion_policy: SlackInsertionPolicy::InFlightLookaheadGuard,
                 staggered_optimizer: false,
                 cuda_graph_segments: Vec::new(),
             },
@@ -416,8 +418,10 @@ impl SeedGenerator for MoeOverlapDualSeed {
                     .collect(),
                 schedule: ScheduleSpec {
                     unit_priority: (0..graph.units.len()).map(|i| n - i as i32).collect(),
+                    mb_priority_slope: 256,
                     max_active_microbatches: graph.wave.num_microbatches.max(1),
                     defer_backward_weight: true,
+                    slack_insertion_policy: SlackInsertionPolicy::InFlightLookaheadGuard,
                     staggered_optimizer: false,
                     cuda_graph_segments: Vec::new(),
                 },

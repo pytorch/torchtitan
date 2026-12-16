@@ -268,15 +268,40 @@ pub struct CudaGraphSegment {
     pub end_op_idx: u32,
 }
 
+/// Non-work-conserving insertion policy for DAG slack-bearing ops (ops with zero critical
+/// downstream intra-microbatch dependents, such as `BackwardWeight`, local `Reduce`, or
+/// staggered `OptimizerStep`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum SlackInsertionPolicy {
+    /// Greedy work-conserving dispatch (fire ready slack ops immediately).
+    WorkConserving,
+    /// Hold back slack ops whenever an already-ready critical-chain op on the same device
+    /// would be delayed.
+    ReadyCriticalGuard,
+    /// Full lookahead guard: hold back slack ops whenever either a ready critical-chain op
+    /// or an in-flight upstream critical-chain op arriving over P2P on the same device would
+    /// be delayed, sliding slack work strictly into genuine idle gaps and cooldown tails.
+    #[default]
+    InFlightLookaheadGuard,
+}
+
 /// Multi-engine scheduling and native graph capture specification (component `Sigma`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleSpec {
     /// Dispatch priority per `UnitId` (higher executes earlier when dependencies are satisfied).
     pub unit_priority: Vec<i32>,
+    /// Affine per-microbatch priority slope `beta` in `score(u, mb) = unit_priority[u] - beta * mb`.
+    /// Unifies Breadth-First (`beta = 0`), 1F1B / ZB-H1 / ZB-H2 / ZB-V / DualPipe-V (moderate
+    /// `beta`), and GPipe / FIFO wave drain (large `beta`) in compact `O(|U|)` space.
+    #[serde(default)]
+    pub mb_priority_slope: i32,
     /// Maximum simultaneously in-flight microbatches admitted at entry (0 = unbounded).
     pub max_active_microbatches: u32,
-    /// Defer `BackwardWeight` (`B_w`) units whenever critical `Forward`/`BackwardInput` work is ready.
+    /// Defer `BackwardWeight` (`B_w`) and other slack-bearing units into idle bubbles.
     pub defer_backward_weight: bool,
+    /// Generalized non-work-conserving insertion policy for DAG slack-bearing ops.
+    #[serde(default)]
+    pub slack_insertion_policy: SlackInsertionPolicy,
     /// Allow staggered cross-step optimizer updates preserving steady-state periodic conservation.
     pub staggered_optimizer: bool,
     /// Static contiguous op intervals lowered to native `cudaGraphLaunch` segments.

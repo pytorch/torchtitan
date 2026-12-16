@@ -43,9 +43,8 @@ import time
 from typing import Any
 
 import torch
-import torch.nn as nn
-from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
+from torchtitan.distributed.execution_plan.compiler.aot_blocks import SplitBlockRunner
 from torchtitan.distributed.execution_plan.ir import (
     BlockParallelSpec,
     EmpiricalDistribution,
@@ -57,20 +56,6 @@ from torchtitan.distributed.execution_plan.meta_init import (
     materialize_meta_module_,
 )
 from torchtitan.distributed.execution_plan.oracle.probes import ProbeContext, ProbeExecutor
-
-
-def _first_tensor(obj: Any) -> torch.Tensor:
-    if isinstance(obj, torch.Tensor):
-        return obj
-    if isinstance(obj, (tuple, list)):
-        for item in obj:
-            if isinstance(item, torch.Tensor):
-                return item
-    if isinstance(obj, dict):
-        for item in obj.values():
-            if isinstance(item, torch.Tensor):
-                return item
-    raise ValueError(f"Expected Tensor output from block forward, got {type(obj)!r}.")
 
 
 def _find_archetype_step(ctx: ProbeContext, archetype_id: int) -> Any:
@@ -212,83 +197,81 @@ class BlockExecProbeExecutor(ProbeExecutor):
                     status="Unsupported",
                 )
 
-        def _call_mod(*flat_args: torch.Tensor) -> Any:
-            if adapter is not None:
-                return adapter.invoke(run_mod, flat_args)
-            return run_mod(*flat_args)
+        runner = SplitBlockRunner(
+            mod,
+            remat_mode=remat_mode if remat_mode in ("none", "full", "attn_only", "ffn_only") else "none",
+            compiled_callable=run_mod if use_compile else None,
+            call_adapter=adapter,
+        )
 
         try:
             if kind in ("Forward", "Glue"):
-                if remat_mode == "full":
-                    def _run_fwd_nograd() -> Any:
-                        with torch.no_grad():
-                            return _call_mod(*inputs)
+                def _run_fwd() -> Any:
+                    return runner.run_forward(inputs, is_recompute=False)
 
-                    samples, peak_b, steady_b = _time_callable_us(
-                        _run_fwd_nograd,
-                        ctx.device,
-                        ctx.config.num_warmup_iters,
-                        ctx.config.num_profile_samples,
-                    )
-                else:
-                    def _setup_fwd_grad() -> tuple[torch.Tensor, ...]:
-                        return tuple(
-                            t.detach().requires_grad_(t.is_floating_point()) for t in inputs
-                        )
-
-                    def _run_fwd_grad(req_in: tuple[torch.Tensor, ...]) -> Any:
-                        return _call_mod(*req_in)
-
-                    samples, peak_b, steady_b = _time_callable_us(
-                        _run_fwd_grad,
-                        ctx.device,
-                        ctx.config.num_warmup_iters,
-                        ctx.config.num_profile_samples,
-                        setup_fn=_setup_fwd_grad,
-                    )
+                samples, peak_b, steady_b = _time_callable_us(
+                    _run_fwd,
+                    ctx.device,
+                    ctx.config.num_warmup_iters,
+                    ctx.config.num_profile_samples,
+                )
             else:
-                use_ckpt = remat_mode != "none"
-                if use_ckpt:
-                    def _run_bwd_ckpt() -> None:
-                        req_in = [
-                            t.detach().requires_grad_(t.is_floating_point()) for t in inputs
-                        ]
-                        out = _first_tensor(
-                            torch_checkpoint(_call_mod, *req_in, use_reentrant=False)
-                        )
-                        if out.requires_grad:
-                            grad_out = torch.ones_like(out)
-                            out.backward(grad_out)
-                        mod.zero_grad(set_to_none=True)
+                def _setup_bwd() -> tuple[Any, tuple[torch.Tensor | None, ...]]:
+                    outs, bctx = runner.run_forward(inputs, is_recompute=False)
+                    grad_outs = tuple(
+                        torch.ones_like(t) if t.is_floating_point() else None
+                        for t in outs
+                    )
+                    return bctx, grad_outs
+
+                def _teardown_bwd(
+                    _state: tuple[Any, tuple[torch.Tensor | None, ...]],
+                    _out: Any,
+                ) -> None:
+                    mod.zero_grad(set_to_none=True)
+
+                if kind == "BackwardInput":
+                    def _run_bx(state: tuple[Any, tuple[torch.Tensor | None, ...]]) -> Any:
+                        bctx, grad_outs = state
+                        return runner.run_backward_input(bctx, grad_outs)
 
                     samples, peak_b, steady_b = _time_callable_us(
-                        _run_bwd_ckpt,
+                        _run_bx,
                         ctx.device,
                         ctx.config.num_warmup_iters,
                         ctx.config.num_profile_samples,
+                        setup_fn=_setup_bwd,
+                        teardown_fn=_teardown_bwd,
                     )
-                else:
-                    def _setup_bwd() -> tuple[torch.Tensor, torch.Tensor | None]:
-                        req_in = [
-                            t.detach().requires_grad_(t.is_floating_point()) for t in inputs
-                        ]
-                        out = _first_tensor(_call_mod(*req_in))
-                        grad_out = torch.ones_like(out) if out.requires_grad else None
-                        return out, grad_out
+                elif kind == "BackwardWeight":
+                    def _setup_bw() -> tuple[Any, tuple[torch.Tensor | None, ...]]:
+                        outs, bctx = runner.run_forward(inputs, is_recompute=True)
+                        grad_outs = tuple(
+                            torch.ones_like(t) if t.is_floating_point() else None
+                            for t in outs
+                        )
+                        return bctx, grad_outs
 
-                    def _run_bwd_only(state: tuple[torch.Tensor, torch.Tensor | None]) -> None:
-                        out, grad_out = state
-                        if out.requires_grad and grad_out is not None:
-                            out.backward(grad_out)
-
-                    def _teardown_bwd(
-                        _state: tuple[torch.Tensor, torch.Tensor | None],
-                        _out: Any,
-                    ) -> None:
-                        mod.zero_grad(set_to_none=True)
+                    def _run_bw(state: tuple[Any, tuple[torch.Tensor | None, ...]]) -> Any:
+                        bctx, grad_outs = state
+                        runner.run_backward_weight(bctx, grad_outs)
+                        return None
 
                     samples, peak_b, steady_b = _time_callable_us(
-                        _run_bwd_only,
+                        _run_bw,
+                        ctx.device,
+                        ctx.config.num_warmup_iters,
+                        ctx.config.num_profile_samples,
+                        setup_fn=_setup_bw,
+                        teardown_fn=_teardown_bwd,
+                    )
+                else:
+                    def _run_bcomb(state: tuple[Any, tuple[torch.Tensor | None, ...]]) -> Any:
+                        bctx, grad_outs = state
+                        return runner.run_backward_combined(bctx, grad_outs)
+
+                    samples, peak_b, steady_b = _time_callable_us(
+                        _run_bcomb,
                         ctx.device,
                         ctx.config.num_warmup_iters,
                         ctx.config.num_profile_samples,

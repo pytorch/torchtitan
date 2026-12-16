@@ -36,7 +36,7 @@
 //! - Qi et al., "Pipeline Parallelism with Controllable Memory," NeurIPS 2024.
 
 use crate::eval::evaluate_tier1;
-use crate::ir::plan::{BottleneckReport, PlanState};
+use crate::ir::plan::{BottleneckReport, PlanState, SlackInsertionPolicy};
 use crate::ir::probe::OracleTable;
 use crate::ir::topology::ClusterTopology;
 use crate::ir::{ExecUnitKind, TaskGraph};
@@ -76,23 +76,33 @@ impl SubproblemSolver for ZbSlotPackingSolver {
         let mut best_us = base_eval.metrics.deterministic_step_us;
         let mut best_plan: Option<PlanState> = None;
 
-        let n = graph.units.len() as i32;
-        for defer_bw in [true, false] {
-            for bw_bias in [-2 * n, -n, 0] {
+        for (defer_bw, policy) in [
+            (true, SlackInsertionPolicy::InFlightLookaheadGuard),
+            (true, SlackInsertionPolicy::ReadyCriticalGuard),
+            (false, SlackInsertionPolicy::WorkConserving),
+        ] {
+            for slope in [0i32, 64, 256] {
                 if start.elapsed().as_millis() as u64 >= time_budget_ms {
                     break;
                 }
                 let mut cand = plan.clone();
                 cand.schedule.defer_backward_weight = defer_bw;
+                cand.schedule.slack_insertion_policy = policy;
+                cand.schedule.mb_priority_slope = slope;
                 for (i, u) in graph.units.iter().enumerate() {
+                    let lid = u.layer_id as i32;
                     cand.schedule.unit_priority[i] = match u.kind {
-                        ExecUnitKind::BackwardInput => 3 * n + u.layer_id as i32,
-                        ExecUnitKind::Forward | ExecUnitKind::Glue => 2 * n - u.layer_id as i32,
-                        ExecUnitKind::BackwardCombined => n + u.layer_id as i32,
-                        ExecUnitKind::BackwardWeight => bw_bias + u.layer_id as i32,
-                        ExecUnitKind::Reduce | ExecUnitKind::OptimizerStep => {
-                            bw_bias - n + u.layer_id as i32
+                        ExecUnitKind::BackwardInput => 90_000 + lid * 8,
+                        ExecUnitKind::Forward | ExecUnitKind::Glue => 40_000 - lid * 8,
+                        ExecUnitKind::BackwardCombined => 85_000 + lid * 8,
+                        ExecUnitKind::BackwardWeight => {
+                            if defer_bw {
+                                -20_000 + lid * 8
+                            } else {
+                                80_000 + lid * 8
+                            }
                         }
+                        ExecUnitKind::Reduce | ExecUnitKind::OptimizerStep => -40_000 + lid * 8,
                     };
                 }
                 let ev = evaluate_tier1(graph, topology, oracle, &cand, 0.05);

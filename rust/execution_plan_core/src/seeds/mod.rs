@@ -44,11 +44,148 @@ pub mod zero_bubble_pp;
 
 use crate::ir::plan::{
     BlockCompileMode, BlockParallelSpec, DataLayout, EdgeLayoutSpec, PlanState, ScheduleSpec,
-    StateResidency, UnitBinding, ValueLifecycle,
+    SlackInsertionPolicy, StateResidency, UnitBinding, ValueLifecycle,
 };
+use crate::ir::probe::{OracleTable, ProbeKey};
 use crate::ir::topology::{ClusterTopology, CollectiveAlgorithm};
 use crate::ir::{DeviceId, ExecUnitKind, TaskGraph, ValueKind};
 use crate::traits::StrategyRegistry;
+
+/// Estimate per-layer compute cost from measured `OracleTable` records, falling back to
+/// parameter + activation byte footprint so heterogeneous layers (e.g. large vocab `lm_head`
+/// or MoE blocks) are weighted proportionally even before initial probes complete.
+pub fn oracle_layer_costs(graph: &TaskGraph, oracle: &OracleTable) -> Vec<f64> {
+    let num_layers = graph
+        .units
+        .iter()
+        .map(|u| u.layer_id as usize)
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(1);
+    let mut costs = vec![0.0f64; num_layers];
+    for u in &graph.units {
+        if matches!(u.kind, ExecUnitKind::Reduce | ExecUnitKind::OptimizerStep) {
+            continue;
+        }
+        let lid = (u.layer_id as usize).min(num_layers - 1);
+        let mut unit_cost: Option<f64> = None;
+        for cm in [
+            BlockCompileMode::AotInductorCudaGraph,
+            BlockCompileMode::AotInductorEager,
+            BlockCompileMode::ExplicitPythonOp,
+        ] {
+            let key = ProbeKey::BlockExec {
+                archetype_id: u.archetype_id,
+                kind: u.kind,
+                parallel: BlockParallelSpec::local(),
+                remat_mode: "none".to_string(),
+                precision: u.precision.clone(),
+                compile_mode: cm,
+            };
+            if let Some(rec) = oracle.get(&key) {
+                if rec.latency.mean_us > 0.0 {
+                    unit_cost = Some(rec.latency.mean_us);
+                    break;
+                }
+            }
+        }
+        let fallback_us = {
+            let param_mb = u
+                .state_id
+                .and_then(|sid| graph.states.get(sid as usize))
+                .map(|s| (s.param_bytes as f64) / 1e6)
+                .unwrap_or(0.0);
+            let act_mb: f64 = u
+                .outputs
+                .iter()
+                .filter_map(|&vid| graph.values.get(vid as usize))
+                .map(|v| (v.nbytes as f64) / 1e6)
+                .sum();
+            (param_mb * 10.0 + act_mb * 2.0).max(1.0)
+        };
+        costs[lid] += unit_cost.unwrap_or(fallback_us);
+    }
+    for c in &mut costs {
+        if *c <= 0.0 {
+            *c = 1.0;
+        }
+    }
+    costs
+}
+
+/// Exact `O(L * P)` 1D bottleneck-minimizing DP partitioning `[0..L)` into `num_stages`
+/// contiguous stages minimizing the maximum per-stage compute cost.
+pub fn balanced_contiguous_stage_map(layer_costs: &[f64], num_stages: usize) -> Vec<usize> {
+    let l = layer_costs.len();
+    let p = num_stages.max(1).min(l.max(1));
+    if l == 0 {
+        return Vec::new();
+    }
+    if p == 1 {
+        return vec![0; l];
+    }
+    let mut prefix = vec![0.0f64; l + 1];
+    for i in 0..l {
+        prefix[i + 1] = prefix[i] + layer_costs[i].max(1e-6);
+    }
+    let mut dp = vec![vec![f64::INFINITY; l + 1]; p + 1];
+    let mut split = vec![vec![0usize; l + 1]; p + 1];
+    dp[0][0] = 0.0;
+    for s in 1..=p {
+        for i in s..=l {
+            let mut best = f64::INFINITY;
+            let mut best_k = s - 1;
+            for k in (s - 1)..i {
+                let seg = prefix[i] - prefix[k];
+                let cand = dp[s - 1][k].max(seg);
+                if cand < best {
+                    best = cand;
+                    best_k = k;
+                }
+            }
+            dp[s][i] = best;
+            split[s][i] = best_k;
+        }
+    }
+    let mut map = vec![0usize; l];
+    let mut cur = l;
+    for s in (1..=p).rev() {
+        let start = split[s][cur];
+        for slot in &mut map[start..cur] {
+            *slot = s - 1;
+        }
+        cur = start;
+    }
+    map
+}
+
+/// Oracle-weighted V-fold stage map (`0 -> P-1` on forward branch, `P-1 -> 0` on return branch)
+/// returning `(layer_to_stage, half_split_layer)` with balanced forward and return branch costs.
+pub fn balanced_v_fold_stage_map(layer_costs: &[f64], num_stages: usize) -> (Vec<usize>, usize) {
+    let l = layer_costs.len();
+    let p = num_stages.max(1);
+    if l < 2 * p {
+        let map = balanced_contiguous_stage_map(layer_costs, p.min(l.max(1)));
+        return (map, l.div_ceil(2));
+    }
+    let total: f64 = layer_costs.iter().sum();
+    let mut best_half = l / 2;
+    let mut best_diff = f64::INFINITY;
+    for split in p..=(l - p) {
+        let first_sum: f64 = layer_costs[..split].iter().sum();
+        let diff = (first_sum - (total - first_sum)).abs();
+        if diff < best_diff {
+            best_diff = diff;
+            best_half = split;
+        }
+    }
+    let first_branch = balanced_contiguous_stage_map(&layer_costs[..best_half], p);
+    let second_branch = balanced_contiguous_stage_map(&layer_costs[best_half..], p);
+    let mut map = Vec::with_capacity(l);
+    map.extend(first_branch);
+    map.extend(second_branch.into_iter().map(|s| p.saturating_sub(1 + s)));
+    (map, best_half)
+}
 
 /// Return default compile mode for unit `uid` honoring `non_exportable`.
 pub fn default_compile_mode(graph: &TaskGraph, uid: usize) -> BlockCompileMode {
@@ -180,29 +317,39 @@ pub fn build_pipeline_plan(
         })
         .collect();
 
-    let n = graph.units.len() as i32;
     let unit_priority: Vec<i32> = graph
         .units
         .iter()
-        .map(|u| match u.kind {
-            ExecUnitKind::BackwardInput | ExecUnitKind::BackwardCombined => {
-                if bwd_first {
-                    3 * n + u.layer_id as i32
-                } else {
-                    n + u.layer_id as i32
+        .map(|u| {
+            let lid = u.layer_id as i32;
+            match u.kind {
+                ExecUnitKind::BackwardInput | ExecUnitKind::BackwardCombined => {
+                    if bwd_first {
+                        90_000 + lid * 8
+                    } else {
+                        20_000 + lid * 8
+                    }
                 }
-            }
-            ExecUnitKind::Forward | ExecUnitKind::Glue => 2 * n - u.layer_id as i32,
-            ExecUnitKind::BackwardWeight => {
-                if defer_bw {
-                    -n + u.layer_id as i32
-                } else {
-                    n + u.layer_id as i32
+                ExecUnitKind::Forward | ExecUnitKind::Glue => 40_000 - lid * 8,
+                ExecUnitKind::BackwardWeight => {
+                    if defer_bw {
+                        -20_000 + lid * 8
+                    } else {
+                        85_000 + lid * 8
+                    }
                 }
+                ExecUnitKind::Reduce | ExecUnitKind::OptimizerStep => -40_000 + lid * 8,
             }
-            ExecUnitKind::Reduce | ExecUnitKind::OptimizerStep => -2 * n + u.layer_id as i32,
         })
         .collect();
+
+    let is_pipeline = stage_groups.len() > 1;
+    let mb_priority_slope = if is_pipeline { 256 } else { 100_000 };
+    let slack_insertion_policy = if defer_bw {
+        SlackInsertionPolicy::InFlightLookaheadGuard
+    } else {
+        SlackInsertionPolicy::WorkConserving
+    };
 
     Some(PlanState {
         seed_name: seed_name.to_string(),
@@ -212,8 +359,10 @@ pub fn build_pipeline_plan(
         value_lifecycles,
         schedule: ScheduleSpec {
             unit_priority,
+            mb_priority_slope,
             max_active_microbatches: max_active_mbs.max(1),
             defer_backward_weight: defer_bw,
+            slack_insertion_policy,
             staggered_optimizer,
             cuda_graph_segments: Vec::new(),
         },

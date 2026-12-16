@@ -38,7 +38,7 @@
 //! - Chen et al., "Centauri: Enabling Efficient Scheduling for Communication-Computation
 //!   Overlap in Large Model Training via Communication Partitioning," ASPLOS 2024.
 
-use crate::ir::plan::{BlockCompileMode, BottleneckReport, PlanState};
+use crate::ir::plan::{BlockCompileMode, BottleneckReport, PlanState, SlackInsertionPolicy};
 use crate::ir::probe::OracleTable;
 use crate::ir::topology::{ClusterTopology, CollectiveAlgorithm};
 use crate::ir::{ExecUnitKind, TaskGraph};
@@ -67,6 +67,27 @@ impl MoveOperator for ScheduleTuningMove {
             if next_cap != cur {
                 let mut c = plan.clone();
                 c.schedule.max_active_microbatches = next_cap;
+                out.push(c);
+            }
+        }
+        for slope in [0i32, 64, 256, 100_000] {
+            if plan.schedule.mb_priority_slope != slope {
+                let mut c = plan.clone();
+                c.schedule.mb_priority_slope = slope;
+                out.push(c);
+            }
+        }
+        for policy in [
+            SlackInsertionPolicy::InFlightLookaheadGuard,
+            SlackInsertionPolicy::ReadyCriticalGuard,
+            SlackInsertionPolicy::WorkConserving,
+        ] {
+            if plan.schedule.slack_insertion_policy != policy {
+                let mut c = plan.clone();
+                c.schedule.slack_insertion_policy = policy;
+                if policy != SlackInsertionPolicy::WorkConserving {
+                    c.schedule.defer_backward_weight = true;
+                }
                 out.push(c);
             }
         }

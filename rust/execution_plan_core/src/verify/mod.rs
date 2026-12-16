@@ -22,7 +22,7 @@
 //! ```rust
 //! use execution_plan_core::verify::verify_plan;
 //! use execution_plan_core::ir::plan::{
-//!     BlockCompileMode, BlockParallelSpec, PlanState, ScheduleSpec, UnitBinding,
+//!     BlockCompileMode, BlockParallelSpec, PlanState, ScheduleSpec, SlackInsertionPolicy, UnitBinding,
 //! };
 //! use execution_plan_core::ir::probe::OracleTable;
 //! use execution_plan_core::ir::topology::ClusterTopology;
@@ -56,8 +56,10 @@
 //!     }],
 //!     edge_layouts: vec![], state_residencies: vec![], value_lifecycles: vec![],
 //!     schedule: ScheduleSpec {
-//!         unit_priority: vec![0], max_active_microbatches: 1,
-//!         defer_backward_weight: false, staggered_optimizer: false,
+//!         unit_priority: vec![0], mb_priority_slope: 0, max_active_microbatches: 1,
+//!         defer_backward_weight: false,
+//!         slack_insertion_policy: SlackInsertionPolicy::WorkConserving,
+//!         staggered_optimizer: false,
 //!         cuda_graph_segments: vec![],
 //!     },
 //! };

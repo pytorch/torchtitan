@@ -44,7 +44,7 @@
 //! ```rust
 //! use execution_plan_core::eval::flow_sim::simulate_flow_timeline;
 //! use execution_plan_core::ir::plan::{
-//!     BlockCompileMode, BlockParallelSpec, PlanState, ScheduleSpec, UnitBinding,
+//!     BlockCompileMode, BlockParallelSpec, PlanState, ScheduleSpec, SlackInsertionPolicy, UnitBinding,
 //! };
 //! use execution_plan_core::ir::probe::OracleTable;
 //! use execution_plan_core::ir::topology::ClusterTopology;
@@ -78,8 +78,10 @@
 //!     }],
 //!     edge_layouts: vec![], state_residencies: vec![], value_lifecycles: vec![],
 //!     schedule: ScheduleSpec {
-//!         unit_priority: vec![0], max_active_microbatches: 2,
-//!         defer_backward_weight: false, staggered_optimizer: false,
+//!         unit_priority: vec![0], mb_priority_slope: 0, max_active_microbatches: 2,
+//!         defer_backward_weight: false,
+//!         slack_insertion_policy: SlackInsertionPolicy::WorkConserving,
+//!         staggered_optimizer: false,
 //!         cuda_graph_segments: vec![],
 //!     },
 //! };
@@ -98,7 +100,7 @@
 
 use crate::ir::plan::{
     BlockCompileMode, BlockParallelSpec, CommKind, EngineKind, OpKind, PlanState, ScheduledOp,
-    ValueLifecycle,
+    SlackInsertionPolicy, ValueLifecycle,
 };
 use crate::ir::probe::{
     JointStepSnapshot, OffsetBucket, OracleTable, ProbeKey, ProbeStatus, TransferDirection,
@@ -376,6 +378,53 @@ pub fn simulate_flow_timeline(
     let max_active_mbs = plan.schedule.max_active_microbatches.max(1);
     let mut active_mbs: u32 = 0;
 
+    // Identify DAG slack-bearing ops (ops with zero downstream intra-microbatch critical consumers
+    // when deferral is enabled) and precompute their expected compute durations for O(1) lookahead.
+    let is_slack_op: Vec<bool> = graph
+        .units
+        .iter()
+        .map(|u| {
+            plan.schedule.defer_backward_weight
+                && matches!(
+                    u.kind,
+                    ExecUnitKind::BackwardWeight
+                        | ExecUnitKind::Reduce
+                        | ExecUnitKind::OptimizerStep
+                )
+                && u.outputs
+                    .iter()
+                    .all(|&vid| graph.values[vid as usize].consumers.is_empty())
+        })
+        .collect();
+    let est_unit_dur_us: Vec<f64> = graph
+        .units
+        .iter()
+        .enumerate()
+        .map(|(uid, u)| {
+            let b = &plan.unit_bindings[uid];
+            let mut probe_par = b.parallel;
+            probe_par.dp_shard = 1;
+            probe_par.dp_replicate = 1;
+            let key = ProbeKey::BlockExec {
+                archetype_id: u.archetype_id,
+                kind: u.kind,
+                parallel: probe_par,
+                remat_mode: "none".to_string(),
+                precision: u.precision.clone(),
+                compile_mode: b.compile_mode,
+            };
+            oracle
+                .get(&key)
+                .map(|r| r.latency.mean_us.max(0.1))
+                .unwrap_or(100.0)
+        })
+        .collect();
+    let slack_policy = if plan.schedule.defer_backward_weight {
+        plan.schedule.slack_insertion_policy
+    } else {
+        SlackInsertionPolicy::WorkConserving
+    };
+
     let mut value_ready_op: BTreeMap<(u32, u32), (u32, f64)> = BTreeMap::new();
     let mut value_delivered_op: BTreeMap<(u32, u32, DeviceId), (u32, f64)> = BTreeMap::new();
     let mut value_present_on: BTreeSet<(u32, u32, DeviceId)> = BTreeSet::new();
@@ -400,8 +449,9 @@ pub fn simulate_flow_timeline(
             })
             .collect();
 
-        // Compute earliest physical start time for each eligible ready `(u_idx, mb)`.
-        let mut min_earliest = f64::INFINITY;
+        // Compute earliest physical start time for each eligible ready `(u_idx, mb)` and
+        // per-device critical-chain frontier (including one-hop in-flight arrivals).
+        let mut earliest_crit_on_dev = vec![f64::INFINITY; max_dev];
         let mut cand_times: Vec<(usize, f64)> = Vec::with_capacity(eligible_pos.len());
         for pos in eligible_pos {
             let nid = ready[pos];
@@ -410,15 +460,71 @@ pub fn simulate_flow_timeline(
             for &d in &plan.unit_bindings[u_idx].devices {
                 t = t.max(*engine_free.get(&(d, 0)).unwrap_or(&0.0));
             }
-            if t < min_earliest {
-                min_earliest = t;
+            if !is_slack_op[u_idx] && slack_policy != SlackInsertionPolicy::WorkConserving {
+                for &d in &plan.unit_bindings[u_idx].devices {
+                    if t < earliest_crit_on_dev[d as usize] {
+                        earliest_crit_on_dev[d as usize] = t;
+                    }
+                }
+                if slack_policy == SlackInsertionPolicy::InFlightLookaheadGuard {
+                    let pred_end_est = t + est_unit_dur_us[u_idx];
+                    let my_mb = nid / n_units;
+                    for &s_nid in &succ[nid] {
+                        if s_nid / n_units != my_mb || indeg[s_nid] != 1 {
+                            continue;
+                        }
+                        let su = s_nid % n_units;
+                        if is_slack_op[su] {
+                            continue;
+                        }
+                        for &sd in &plan.unit_bindings[su].devices {
+                            if !plan.unit_bindings[u_idx].devices.contains(&sd)
+                                && pred_end_est < earliest_crit_on_dev[sd as usize]
+                            {
+                                earliest_crit_on_dev[sd as usize] = pred_end_est;
+                            }
+                        }
+                    }
+                }
             }
             cand_times.push((pos, t));
         }
 
-        // Choose chronologically earliest ready node; break ties with Zero-Bubble `defer_bw`,
-        // `unit_priority` (1F1B vs GPipe), microbatch order, and unit id.
-        let chosen_pos = cand_times
+        // Non-work-conserving slack guard: hold back slack-bearing ops that would delay
+        // an imminent ready or in-flight critical-chain op on the same device.
+        let mut guarded_cands: Vec<(usize, f64)> = Vec::with_capacity(cand_times.len());
+        if slack_policy != SlackInsertionPolicy::WorkConserving {
+            for &(pos, t) in &cand_times {
+                let nid = ready[pos];
+                let u_idx = nid % n_units;
+                if is_slack_op[u_idx] {
+                    let dur = est_unit_dur_us[u_idx];
+                    let delays_critical = plan.unit_bindings[u_idx].devices.iter().any(|&d| {
+                        let crit_t = earliest_crit_on_dev[d as usize];
+                        crit_t.is_finite() && t + dur > crit_t + 1e-3
+                    });
+                    if delays_critical {
+                        continue;
+                    }
+                }
+                guarded_cands.push((pos, t));
+            }
+        }
+        let active_cands = if guarded_cands.is_empty() {
+            cand_times
+        } else {
+            guarded_cands
+        };
+        let min_earliest = active_cands
+            .iter()
+            .map(|&(_, t)| t)
+            .fold(f64::INFINITY, f64::min);
+
+        // Choose chronologically earliest active node; break ties with DAG slack deferral,
+        // affine wave priority `score(u, mb) = unit_priority[u] - mb_priority_slope * mb`,
+        // microbatch order, and unit id.
+        let slope = plan.schedule.mb_priority_slope as i64;
+        let chosen_pos = active_cands
             .into_iter()
             .filter(|&(_, t)| t <= min_earliest + 1e-6)
             .min_by(|&(pos_a, _), &(pos_b, _)| {
@@ -428,15 +534,11 @@ pub fn simulate_flow_timeline(
                 let ub = nb % n_units;
                 let mba = na / n_units;
                 let mbb = nb / n_units;
-                let defer_a = plan.schedule.defer_backward_weight
-                    && graph.units[ua].kind == ExecUnitKind::BackwardWeight;
-                let defer_b = plan.schedule.defer_backward_weight
-                    && graph.units[ub].kind == ExecUnitKind::BackwardWeight;
-                defer_a
-                    .cmp(&defer_b)
-                    .then_with(|| {
-                        plan.schedule.unit_priority[ub].cmp(&plan.schedule.unit_priority[ua])
-                    })
+                let score_a = (plan.schedule.unit_priority[ua] as i64) - slope * (mba as i64);
+                let score_b = (plan.schedule.unit_priority[ub] as i64) - slope * (mbb as i64);
+                is_slack_op[ua]
+                    .cmp(&is_slack_op[ub])
+                    .then_with(|| score_b.cmp(&score_a))
                     .then_with(|| mba.cmp(&mbb))
                     .then_with(|| ua.cmp(&ub))
             })
