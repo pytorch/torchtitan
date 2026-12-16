@@ -120,11 +120,10 @@ def cross_entropy_and_logsumexp(
     valid = labels != IGNORE_INDEX
     lse = torch.logsumexp(logits, dim=-1)
 
-    # Masked sum instead of gather: under the compiled "loss" region it fuses
-    # into the logsumexp pass, while gather's backward allocates a zero [T, V]
-    # fp32 tensor (4.6 GiB at T = 8192, V = 151936). Slower in eager.
-    is_target = _target_mask(torch.where(valid, labels, -1), logits.shape[-1])
-    target = torch.where(is_target, logits, 0.0).sum(-1)
+    # Equivalent to logits.gather(-1, labels.unsqueeze(-1)).squeeze(-1) on valid
+    # rows (0 where ignored), but cheaper under torch.compile: gather's backward
+    # allocates a [T, V] fp32 buffer, while nll_loss's backward fuses into logsumexp's.
+    target = -F.nll_loss(logits, labels, ignore_index=IGNORE_INDEX, reduction="none")
     return torch.where(valid, lse - target, 0).sum(), torch.where(valid, lse, 0)
 
 
