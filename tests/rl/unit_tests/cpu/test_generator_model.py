@@ -212,9 +212,11 @@ def test_load_persistent_parameter_preserves_storage(tmp_path, frozen_table):
             loads_checkpoint=frozen_table,
             frozen=frozenset({"table.weight"}) if frozen_table else frozenset(),
         )
-        assert (["table.weight"] in loader.model_state_dict_load_groups) == (
-            not frozen_table
-        )
+        assert (
+            any(
+                "table.weight" in group for group in loader.model_state_dict_load_groups
+            )
+        ) == (not frozen_table)
         updated = {key: value + 1 for key, value in initial.items()}
         keys = set(updated) - ({"table.weight"} if frozen_table else set())
         loader.load(_copy_published(updated, keys))
