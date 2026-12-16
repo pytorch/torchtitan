@@ -18,7 +18,7 @@ from torchtitan.components.data.dataset import (
     SingleDatasetConfig,
     TextSequence,
 )
-from torchtitan.components.data.sources import _file_patterns_to_paths
+from torchtitan.components.data.sources import file_patterns_to_paths
 from torchtitan.components.data.types import DatasetBuildContext, DatasetIterationPolicy
 from torchtitan.config import Configurable
 
@@ -104,7 +104,7 @@ class PretokenizedDatasetConfig:
         return SingleDatasetConfig(
             source=_PretokenizedSequences.Config(
                 patterns=self.patterns,
-                max_sequence_tokens=context.max_context_length,
+                max_context_length=context.max_context_length,
             ),
         ).build(context=context, dataset_iteration_policy=dataset_iteration_policy)
 
@@ -113,7 +113,7 @@ class _PretokenizedSequences(Configurable):
     """Random access to the sequences of the documents in pretokenized shards.
 
     Keeps one sequence count per block of documents and counts inside a block on
-    each read. Example with blocks of 2 documents and `max_sequence_tokens=4`:
+    each read. Example with blocks of 2 documents and `max_context_length=4`:
 
         inputs per document:      5  3 | 9  1
         sequences per document:   2  1 | 3  1
@@ -124,10 +124,10 @@ class _PretokenizedSequences(Configurable):
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
         patterns: tuple[str, ...]
-        max_sequence_tokens: int
+        max_context_length: int
 
     def __init__(self, config: Config) -> None:
-        self._max_sequence_tokens = config.max_sequence_tokens
+        self._max_context_length = config.max_context_length
         self._tokens: list[np.ndarray] = []
         self._document_offsets: list[np.memmap] = []
 
@@ -135,7 +135,7 @@ class _PretokenizedSequences(Configurable):
         num_sequences_per_block: list[int] = []
         first_block_of_shard = [0]
 
-        for tokens_path in _file_patterns_to_paths(config.patterns):
+        for tokens_path in file_patterns_to_paths(config.patterns):
             if not tokens_path.endswith(_TOKENS_SUFFIX):
                 raise ValueError(
                     f"patterns must match only {_TOKENS_SUFFIX} files, got {tokens_path}"
@@ -195,7 +195,7 @@ class _PretokenizedSequences(Configurable):
 
         # A document's last token is only a label, so it adds no input.
         num_inputs_per_document = np.maximum(num_tokens_per_document - 1, 0)
-        return -(-num_inputs_per_document // self._max_sequence_tokens)
+        return -(-num_inputs_per_document // self._max_context_length)
 
     def __len__(self) -> int:
         return int(self._first_sequence_of_block[-1])
@@ -241,10 +241,10 @@ class _PretokenizedSequences(Configurable):
         # Read the sequence's inputs plus one token: the label of its last input.
         start = (
             int(document_offsets[document])
-            + sequence_in_document * self._max_sequence_tokens
+            + sequence_in_document * self._max_context_length
         )
         end = min(
-            start + self._max_sequence_tokens + 1, int(document_offsets[document + 1])
+            start + self._max_context_length + 1, int(document_offsets[document + 1])
         )
         tokens = np.asarray(self._tokens[shard][start:end], dtype=np.int64)
         return TextSequence(input_ids=tokens[:-1], labels=tokens[1:])

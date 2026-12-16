@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from scripts import pretokenize
-from torchtitan.components.data.dataset import SingleDatasetConfig
+from torchtitan.components.data.dataset import DatasetConcatConfig, SingleDatasetConfig
 from torchtitan.components.data.pretokenized import PretokenizedDatasetConfig
 from torchtitan.components.data.sources import HuggingFaceRandomAccessSource
 from torchtitan.components.data.text_datasets import ChatProcessor, DATASETS
@@ -33,6 +33,9 @@ CHAT_DATASET = SingleDatasetConfig(
     ),
     post_filters=(lambda sample: sample is not None,),
 )
+
+
+CONCATENATED_DATASET = DatasetConcatConfig(datasets=(CHAT_DATASET,))
 
 
 def _policy(*, dp_rank: int, dp_world_size: int):
@@ -100,6 +103,18 @@ def test_shard_index_outside_the_shards_raises(tmp_path):
                 f"--output-prefix={tmp_path / 'c4_test'}",
                 "--num-shards=2",
                 "--shard-index=2",
+            ]
+        )
+
+
+def test_composed_dataset_raises(tmp_path):
+    """Catches a mix written as one dataset: without repeat it stops at its first exhausted child."""
+    with pytest.raises(ValueError, match="must be a SingleDatasetConfig"):
+        pretokenize.main(
+            [
+                f"--dataset={__name__}:CONCATENATED_DATASET",
+                f"--hf-assets-path={_TOKENIZER_PATH}",
+                f"--output-prefix={tmp_path / 'concatenated'}",
             ]
         )
 

@@ -28,8 +28,8 @@ import numpy as np
 
 from torchtitan.components.data import (
     DatasetBuildContext,
-    DatasetConfig,
     DatasetIterationPolicy,
+    SingleDatasetConfig,
     write_pretokenized,
 )
 from torchtitan.components.data.text_datasets import DATASETS
@@ -39,7 +39,7 @@ from tqdm import tqdm
 
 def tokenized_documents(
     *,
-    dataset: DatasetConfig,
+    dataset: SingleDatasetConfig,
     tokenizer: BaseTokenizer,
     shard_index: int,
     num_shards: int,
@@ -89,7 +89,7 @@ def main(argv: list[str] | None = None) -> None:
         "--dataset",
         required=True,
         help="A key of text_datasets.DATASETS such as c4, or module:attribute "
-        "of your own dataset config.",
+        "of your own SingleDatasetConfig.",
     )
     parser.add_argument(
         "--hf-assets-path", required=True, help="Folder with the tokenizer files."
@@ -120,6 +120,13 @@ def main(argv: list[str] | None = None) -> None:
         if colon
         else DATASETS[args.dataset]
     )
+    if not isinstance(dataset, SingleDatasetConfig):
+        raise ValueError(
+            f"--dataset must be a SingleDatasetConfig, got {type(dataset).__name__}. "
+            "Pretokenize each dataset on its own, then mix or concatenate the "
+            "PretokenizedDatasetConfigs."
+        )
+
     tokenizer = HuggingFaceTokenizer.Config().build(tokenizer_path=args.hf_assets_path)
     write_pretokenized(
         tokenized_documents(

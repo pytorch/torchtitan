@@ -174,7 +174,7 @@ python scripts/pretokenize.py --dataset c4 --hf-assets-path ./assets/hf/Llama-3.
     --output-prefix /datasets/c4_llama3/c4 --num-shards 64 --shard-index 0
 ```
 
-`--dataset` is a key of `DATASETS` in `text_datasets.py`, or `module:attribute` of your own dataset config. For a Hugging Face stream, pick a shard count that divides the dataset's file count (1,024 for C4 `en`): otherwise each process reads every file and keeps one document in `--num-shards`. Each shard is two files:
+`--dataset` is a key of `DATASETS` in `text_datasets.py`, or `module:attribute` of your own `SingleDatasetConfig`. To mix or concatenate datasets, pretokenize each one on its own and combine the `PretokenizedDatasetConfig`s. For a Hugging Face stream, pick a shard count that divides the dataset's file count (1,024 for C4 `en`): otherwise each process reads every file and keeps one document in `--num-shards`. Each shard is two files:
 
 ```text
 c4-00000-of-00064.tokens.bin             uint32 tokens of every document, back to back
