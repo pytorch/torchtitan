@@ -269,7 +269,8 @@ The RL CPU and GPU unit workflows (`unit_test_cpu_rl.yaml`, `unit_test_gpu_rl.ya
 on `main` pushes, every 12 hours, and on PRs with the `ciflow/rl` label, which is added
 automatically to non-draft PRs that touch RL code (see `.github/labeler.yml`). When a PR
 changes `.ci/docker/`, use the existing `ciflow/docker` label to build its image;
-rerun the RL unit job after that image is available.
+rerun the RL unit job after that image is available. A `main` push that changes only
+`torchtitan/experiments/`, `docs/` or Markdown starts no RL workflow.
 
 The H100/B200 RL workflows (`integration_test_rl_h100.yaml`,
 `integration_test_rl_b200.yaml`) share environment setup between standalone GPU
