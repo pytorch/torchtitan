@@ -3,17 +3,13 @@ name: GPU Unit Tests
 on:
   push:
     branches: [ main ]
-    # Core GPU unit tests import graph_trainer, so ignore only the experiments no GPU unit test
-    # imports.
     paths-ignore:
-      - 'torchtitan/experiments/torchft/**'
-      - 'torchtitan/experiments/transformers_modeling_backend/**'
+      - 'torchtitan/experiments/**'
   pull_request:
     # Drafts skip these jobs (set-matrix.yaml), so also run them when a draft is marked ready.
     types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore:
-      - 'torchtitan/experiments/torchft/**'
-      - 'torchtitan/experiments/transformers_modeling_backend/**'
+      - 'torchtitan/experiments/**'
   workflow_dispatch:
 
 concurrency:

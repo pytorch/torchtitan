@@ -267,6 +267,14 @@ def run_single_test(
                     f"{test_name} sets golden_numerics_path, which only supports "
                     f"{DEFAULT_ENTRYPOINT}, but launches {entrypoint}"
                 )
+            if config.model.local_compile.regions:
+                raise ValueError(
+                    f"{test_name} is compared against a numerics golden, so its "
+                    "config must set model.local_compile.regions = [], but it "
+                    f"enables {config.model.local_compile.regions}. Inductor "
+                    "codegen changes in PyTorch would move the golden even "
+                    "when torchtitan's numerics don't change."
+                )
             # Reuse this integration run for numerics: loss_compare.py runs the
             # config once, extracts full-precision TensorBoard metrics, and
             # compares them with the mode-specific golden (or exports them).
@@ -315,7 +323,7 @@ def run_single_test(
                 )
             if not export_numerics:
                 command.append("--assert-equal")
-            if use_fake_pg:
+            if use_fake_pg or test_flavor.loss_compare_seed_config is None:
                 command.append("--no-seed-checkpoint")
 
             result = subprocess.run(
