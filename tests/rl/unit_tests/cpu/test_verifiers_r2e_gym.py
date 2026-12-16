@@ -32,6 +32,7 @@ from torchtitan.rl.examples.verifiers.r2e_gym.harness import (
     _local_endpoint,
     _MAX_FILE_BYTES,
     _ToolExecutor,
+    _tools_template,
     INLINE_ARGV_MAX_BYTES,
     OpenHandsCodeActHarness,
     OpenHandsCodeActHarnessConfig,
@@ -752,3 +753,34 @@ def test_harness_stops_immediately_on_finish_reason_length(
     )
     assert result.exit_code == 0
     assert len(calls) == 1
+
+
+def test_security_risk_is_optional_and_ignored() -> None:
+    """MLPerf v6.1 :685 requires security_risk to be optional and ignored if omitted."""
+    params = {
+        tool["function"]["name"]: tool["function"]["parameters"]
+        for tool in _tools_template()
+    }
+    assert params["execute_bash"]["required"] == ["command"]
+    assert params["str_replace_editor"]["required"] == ["command", "path"]
+    for name in ("execute_bash", "str_replace_editor"):
+        assert "security_risk" in params[name]["properties"]
+
+    async def run_calls() -> None:
+        executor = _ToolExecutor(
+            runtime=_FakeRuntime({"/testbed/foo.py": b"x = 1\n"}),
+            workspace="/testbed",
+            cwd="/testbed",
+        )
+        view = {"command": "view", "path": "/testbed/foo.py"}
+        out_omitted = await executor.run_editor(view)
+        assert "x = 1" in out_omitted
+        assert out_omitted == await executor.run_editor(
+            {**view, "security_risk": "LOW"}
+        )
+        bash = {"command": "echo hi"}
+        assert await executor.run_bash(bash) == await executor.run_bash(
+            {**bash, "security_risk": "LOW"}
+        )
+
+    asyncio.run(run_calls())
