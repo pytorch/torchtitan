@@ -395,7 +395,7 @@ def rl_grpo_qwen3_5_35b_a3b_r2e_gym() -> Controller.Config:
 
 # The default capture list would be 154 FULL graphs for this recipe (103 mixed + 51 decode);
 # these 20 sizes cover up to max_num_batched_tokens=32768 (34 graphs: 20 mixed + 14 decode).
-_MLPERF_397B_CUDAGRAPH_SIZES = (
+_QWEN3_5_397B_CUDAGRAPH_SIZES = (
     1,
     2,
     4,
@@ -489,7 +489,7 @@ def rl_grpo_qwen3_5_397b_a17b_r2e_gym() -> Controller.Config:
         ),
         generator_checkpointer=None,
         cuda_graph=VLLMCudaGraphConfig(
-            mode="FULL", capture_sizes=list(_MLPERF_397B_CUDAGRAPH_SIZES)
+            mode="FULL", capture_sizes=list(_QWEN3_5_397B_CUDAGRAPH_SIZES)
         ),
         reset_kv_cache_on_model_state_dict_load=False,
         moment_cpu_offload_fraction=1.0,

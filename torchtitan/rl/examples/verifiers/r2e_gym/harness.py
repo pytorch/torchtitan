@@ -160,8 +160,8 @@ def _local_endpoint(endpoint: str, runtime: Runtime) -> str:
     `172.17.0.1`, or Docker's `/.vf-host/<token>` proxy path). An in-process
     harness runs on the host and connects directly to loopback.
     """
-    # TODO: replace this private-attribute lookup once Verifiers exposes the
-    # host-side interception URL directly on Harness.launch.
+    # Verifiers 0.5.0 passes container-routable proxy URLs to Harness.launch and does
+    # not yet expose the host loopback target publicly; unwrap the callback entry here.
     parsed = urlsplit(endpoint)
     if parsed.path.startswith("/.vf-host/"):
         _, _, token, *rest = parsed.path.split("/", 3)
