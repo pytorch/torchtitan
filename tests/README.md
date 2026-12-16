@@ -279,7 +279,7 @@ checks and full GRPO integration:
 | Trigger | H100 | B200 |
 | --- | --- | --- |
 | PR tag (`ciflow/rl/*` or `ciflow/b200/*`, respectively) | Standalone checks | Standalone checks |
-| Push to `main` | Standalone checks | No run |
+| Push to `main` (not experiments-, docs- or Markdown-only) | Standalone checks | No run |
 | Daily at 00:00 UTC on `main` | Standalone checks + GRPO | Standalone checks + GRPO |
 | Daily at 12:00 UTC on `main` | Standalone checks | No run |
 | Manual dispatch | Standalone checks + GRPO | Standalone checks + GRPO |
