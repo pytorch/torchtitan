@@ -1618,6 +1618,11 @@ class Controller(Configurable):
             # TODO(metrics): See if metrics are being computed at the right place. E.g. should we put all
             # rollout related metrics here, or move all of them to the rollouter.
             time_metrics = step_timer.flush()
+            with sl.log_trace_span("flush_generator_process_metrics"):
+                generator_process_metrics = (
+                    await self.generator_router.flush_generator_process_metrics.call_one()
+                )
+
             with sl.log_trace_span("metrics_log"):
                 self.metrics_processor.log(
                     step=step,
@@ -1636,8 +1641,10 @@ class Controller(Configurable):
                         *time_metrics,
                         # The event loop's longest delay, and how many ms late it ran per second
                         *self._event_loop_lag.flush(),
-                        # The longest garbage collection, and ms of collection per second
+                        # The longest garbage collection, and ms of collection per second:
+                        # this process, then every rank of every generator
                         *self._garbage_collection_time.flush(),
+                        *generator_process_metrics,
                         *policy_age_panel,
                         # This step's push and the previous step's pull.
                         m.Metric(

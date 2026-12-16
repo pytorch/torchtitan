@@ -17,6 +17,7 @@ from typing import Any
 from torchtitan.config import Configurable
 from torchtitan.observability import structured_logger as sl
 from torchtitan.rl.actors.system import ServiceHandle
+from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.routing.strategies import (
     RoutingStrategy,
     StickySessionRoutingStrategy,
@@ -258,6 +259,16 @@ class InterGeneratorRouter(Configurable):
         """Set the step counter in this process and in every generator rank."""
         sl.set_step(step)
         await self._fanout("sync_log_step", step)
+
+    async def flush_generator_process_metrics(self) -> list[m.Metric]:
+        """Return the process metrics of every rank of every generator since the last call."""
+        metrics_per_generator = await self._fanout("flush_process_metrics")
+        return [
+            metric
+            for metrics_per_rank in metrics_per_generator
+            for rank_metrics in metrics_per_rank.values()
+            for metric in rank_metrics
+        ]
 
     async def release_session(self, routing_session_id: str) -> None:
         """Forget a routing session after its rollout's last generation call, and tell its

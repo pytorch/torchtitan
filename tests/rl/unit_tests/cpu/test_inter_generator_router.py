@@ -6,10 +6,12 @@
 
 import asyncio
 import logging
+from types import SimpleNamespace
 
 import pytest
 
 from torchtitan.rl.actors.system import ServiceHandle
+from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 from torchtitan.rl.routing.strategies import (
     LeastLoadedRoutingStrategy,
@@ -351,6 +353,31 @@ def test_pull_model_state_dict_pulls_every_generator():
             [((7,), {"drain": True})],
             [((7,), {"drain": True})],
         ]
+
+    asyncio.run(_run())
+
+
+def test_flush_generator_process_metrics_returns_every_rank_of_every_generator():
+    class _FlushEndpoint:
+        """An endpoint whose ``call()`` returns one list of metrics per rank."""
+
+        def __init__(self, *longest_ms_per_rank: float):
+            self._metrics_per_rank = [
+                [m.Metric("generator/gc_collect_ms", m.Max(longest_ms))]
+                for longest_ms in longest_ms_per_rank
+            ]
+
+        async def call(self):
+            return SimpleNamespace(values=lambda: self._metrics_per_rank)
+
+    async def _run():
+        two_ranks, one_rank = _Actor("gen0"), _Actor("gen1")
+        two_ranks.flush_process_metrics = _FlushEndpoint(1.0, 2.0)
+        one_rank.flush_process_metrics = _FlushEndpoint(3.0)
+
+        metrics = await _router([two_ranks, one_rank]).flush_generator_process_metrics()
+
+        assert [metric.value.value for metric in metrics] == [1.0, 2.0, 3.0]
 
     asyncio.run(_run())
 

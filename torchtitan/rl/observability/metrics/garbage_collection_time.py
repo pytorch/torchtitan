@@ -38,7 +38,10 @@ class GarbageCollectionTime:
         self._key = f"{role}/gc_collect_ms"
         self._collection_start_time = time.monotonic()
         self._max_collection_s = 0.0
+        # Seconds in collections since `__init__`: only the callback adds to it. `flush` keeps
+        # the part earlier flushes returned.
         self._total_collection_s = 0.0
+        self._flushed_collection_s = 0.0
         self._flush_time = time.monotonic()
         gc.callbacks.append(self._on_collection)
 
@@ -51,28 +54,29 @@ class GarbageCollectionTime:
             return
 
         collection_s = time.monotonic() - self._collection_start_time
-
-        # No call from here on, so a `flush` on another thread can't run in the middle.
         if collection_s > self._max_collection_s:
             self._max_collection_s = collection_s
         self._total_collection_s += collection_s
 
     def flush(self) -> list[Metric]:
-        """Return the collection time since the last flush, then reset."""
-        now = time.monotonic()
+        """Return the collection time since the last flush, then reset. One thread calls it."""
+        # A collection can run in the middle of this method. Its time stays in the total, so it
+        # counts in the next flush.
+        total_collection_s = self._total_collection_s
+        collection_s = total_collection_s - self._flushed_collection_s
+        self._flushed_collection_s = total_collection_s
 
-        # Each read and its reset have no call in between. CPython starts a collection or switches
-        # threads only at a call or a loop, so no collection time falls between them and is lost.
+        # One statement with no call in it: under the GIL, no collection runs between the read
+        # and the reset.
         max_collection_s, self._max_collection_s = self._max_collection_s, 0.0
-        total_collection_s, self._total_collection_s = self._total_collection_s, 0.0
+
+        now = time.monotonic()
         elapsed_s, self._flush_time = now - self._flush_time, now
 
         return [
             Metric(self._key, Max(1000 * max_collection_s)),
             # count = the seconds covered, so across flushes and processes the Mean is ms per second.
-            Metric(
-                f"{self._key}_per_s", Mean(1000 * total_collection_s, count=elapsed_s)
-            ),
+            Metric(f"{self._key}_per_s", Mean(1000 * collection_s, count=elapsed_s)),
         ]
 
     def close(self) -> None:

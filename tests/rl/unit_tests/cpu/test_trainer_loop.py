@@ -108,8 +108,14 @@ def _controller(
     controller.trainer = TrainerHandle(
         all_ranks=trainer, rank0=trainer, by_dp_rank=[trainer]
     )
+
+    async def flush_generator_process_metrics():
+        return [m.Metric("generator/gc_collect_ms", m.Max(7.0))]
+
     controller.generator_router = SimpleNamespace(
-        sync_log_step=_Endpoint(), pull_model_state_dict=_Endpoint(pull)
+        sync_log_step=_Endpoint(),
+        pull_model_state_dict=_Endpoint(pull),
+        flush_generator_process_metrics=_Endpoint(flush_generator_process_metrics),
     )
     controller.training_batch_builder = SimpleNamespace(
         sync_log_step=SimpleNamespace(broadcast=lambda step: None),
@@ -128,7 +134,9 @@ def _controller(
         metrics=lambda: [], release_active_groups=release_active_groups
     )
     controller._event_loop_lag = SimpleNamespace(flush=lambda: [])
-    controller._garbage_collection_time = SimpleNamespace(flush=lambda: [])
+    controller._garbage_collection_time = SimpleNamespace(
+        flush=lambda: [m.Metric("controller/gc_collect_ms", m.Max(3.0))]
+    )
     controller.logged_metrics = []
     controller.metrics_processor = SimpleNamespace(
         log=lambda *, step, is_validation, metrics: controller.logged_metrics.append(
@@ -240,6 +248,15 @@ def test_push_time_is_logged_at_its_step_and_pull_time_one_step_late() -> None:
     assert first[GENERATOR_PULL_KEY].value.value == 0.0
     # Step 2 logs step 1's pull, which has run by then.
     assert second[GENERATOR_PULL_KEY].value.value > 0.0
+
+
+def test_step_log_has_controller_and_generator_garbage_collection_time() -> None:
+    controller = _controller([])
+    _run(controller, num_training_steps=1)
+
+    [logged] = controller.logged_metrics
+    assert logged["controller/gc_collect_ms"].value.value == 3.0
+    assert logged["generator/gc_collect_ms"].value.value == 7.0
 
 
 def test_push_failure_fails_the_loop() -> None:
