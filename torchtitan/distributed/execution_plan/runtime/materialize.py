@@ -704,7 +704,10 @@ def materialize_plan(
                 canonical_mod = checkpoint_wrapper(
                     canonical_mod,
                     preserve_rng_state=False,
-                    context_fn=lambda p=policy_fn: create_selective_checkpoint_contexts(p),
+                    context_fn=lambda p=policy_fn: create_selective_checkpoint_contexts(
+                        p,
+                        allow_cache_entry_mutation=True,
+                    ),
                 )
                 captured.fqn_to_module[fqns[0]] = canonical_mod
                 step_match.module = canonical_mod

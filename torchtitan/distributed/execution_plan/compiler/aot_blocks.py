@@ -248,7 +248,10 @@ class SplitBlockRunner:
                 self._call_adapted,
                 *args,
                 use_reentrant=False,
-                context_fn=lambda: create_selective_checkpoint_contexts(policy_fn),
+                context_fn=lambda: create_selective_checkpoint_contexts(
+                    policy_fn,
+                    allow_cache_entry_mutation=True,
+                ),
             )
             return _flatten_tensor_outputs(raw)
         mode_ctx = (
