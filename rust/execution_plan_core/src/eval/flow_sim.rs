@@ -430,12 +430,59 @@ pub fn simulate_flow_timeline(
                 .find(|u| u.kind == ExecUnitKind::Forward && has_paired_bwd(u.id))
         })
         .map(|u| u.id as usize);
-    // Track per-device live in-flight microbatch depth across ALL devices symmetrically.
-    // A microbatch becomes live on device `d` when its first Forward unit starts on `d`, and
-    // is released only once ALL terminal backward units (`BackwardWeight`, or `BackwardCombined`
-    // / `BackwardInput` when no `BackwardWeight` exists for that forward) bound to `d` finish.
-    // This enforces a strict O(max_active_microbatches) activation bound on every GPU (including
-    // interior stages under ZB-H2 / ZB-V) for arbitrary M and arbitrary model DAGs.
+    // Partition each device's forward units into contiguous virtual chunks (connected components
+    // on the same device set in the forward DAG) and propagate chunk IDs to paired backward units.
+    // A microbatch enters chunk `c` on its first Forward unit in `c` and exits chunk `c` as soon
+    // as all terminal backward units belonging to chunk `c` complete. This handles 1-chunk PP,
+    // 2-chunk V-fold (`ZB-V`, `DualPipe-V`), and V-chunk Interleaved/Hanayo symmetrically with
+    // exact O(max_active_microbatches) memory bounds per virtual chunk.
+    let mut unit_chunk_id: Vec<Option<usize>> = vec![None; n_units];
+    let mut fwd_adj: Vec<Vec<usize>> = vec![Vec::new(); n_units];
+    for u in &graph.units {
+        if !matches!(u.kind, ExecUnitKind::Forward | ExecUnitKind::Glue) {
+            continue;
+        }
+        let u_idx = u.id as usize;
+        for &vid in &u.inputs {
+            if let Some(p) = graph.values[vid as usize].producer {
+                let p_idx = p as usize;
+                if matches!(
+                    graph.units[p_idx].kind,
+                    ExecUnitKind::Forward | ExecUnitKind::Glue
+                ) && plan.unit_bindings[p_idx].devices == plan.unit_bindings[u_idx].devices
+                {
+                    fwd_adj[u_idx].push(p_idx);
+                    fwd_adj[p_idx].push(u_idx);
+                }
+            }
+        }
+    }
+    let mut num_chunks = 0usize;
+    for uid in 0..n_units {
+        if !matches!(graph.units[uid].kind, ExecUnitKind::Forward | ExecUnitKind::Glue)
+            || unit_chunk_id[uid].is_some()
+        {
+            continue;
+        }
+        let cid = num_chunks;
+        num_chunks += 1;
+        let mut stack = vec![uid];
+        unit_chunk_id[uid] = Some(cid);
+        while let Some(cur) = stack.pop() {
+            for &nbr in &fwd_adj[cur] {
+                if unit_chunk_id[nbr].is_none() {
+                    unit_chunk_id[nbr] = Some(cid);
+                    stack.push(nbr);
+                }
+            }
+        }
+    }
+    for uid in 0..n_units {
+        if let Some(pf) = graph.units[uid].paired_forward {
+            unit_chunk_id[uid] = unit_chunk_id[pf as usize];
+        }
+    }
+
     let is_terminal_bwd: Vec<bool> = graph
         .units
         .iter()
@@ -452,22 +499,20 @@ pub fn simulate_flow_timeline(
             _ => false,
         })
         .collect();
-    let mut dev_terminal_bwd_count = vec![0u32; max_dev];
+    let mut chunk_terminal_bwd_count = vec![0u32; num_chunks];
     for (uid, &is_tb) in is_terminal_bwd.iter().enumerate() {
         if is_tb {
-            for &d in &plan.unit_bindings[uid].devices {
-                dev_terminal_bwd_count[d as usize] += 1;
+            if let Some(cid) = unit_chunk_id[uid] {
+                chunk_terminal_bwd_count[cid] += 1;
             }
         }
     }
-    let mut dev_active_mbs = vec![0u32; max_dev];
-    let mut dev_mb_started = vec![vec![false; sim_mbs as usize]; max_dev];
-    let mut dev_bwd_remaining: Vec<Vec<u32>> = (0..max_dev)
-        .map(|d| vec![dev_terminal_bwd_count[d]; sim_mbs as usize])
+    let mut chunk_active_mbs = vec![0u32; num_chunks];
+    let mut chunk_mb_started = vec![vec![false; sim_mbs as usize]; num_chunks];
+    let mut chunk_bwd_remaining: Vec<Vec<u32>> = (0..num_chunks)
+        .map(|c| vec![chunk_terminal_bwd_count[c]; sim_mbs as usize])
         .collect();
-    let entry_dev_idx: Option<usize> = entry_fwd_uid
-        .and_then(|fuid| plan.unit_bindings[fuid].devices.first().copied())
-        .map(|d| d as usize);
+    let entry_chunk_idx: Option<usize> = entry_fwd_uid.and_then(|fuid| unit_chunk_id[fuid]);
 
     let mut ready: Vec<usize> = indeg
         .iter()
@@ -511,7 +556,9 @@ pub fn simulate_flow_timeline(
     let mut per_mb_end_us: Vec<f64> = vec![0.0f64; sim_mbs as usize];
 
     while !ready.is_empty() {
-        let stage0_active = entry_dev_idx.map(|d| dev_active_mbs[d]).unwrap_or(active_mbs);
+        let stage0_active = entry_chunk_idx
+            .map(|c| chunk_active_mbs[c])
+            .unwrap_or(active_mbs);
         // Respect `max_active_microbatches` on entry forward unless no other work is eligible.
         let has_non_entry_or_room = ready.iter().any(|&nid| {
             let u_idx = nid % n_units;
@@ -588,14 +635,12 @@ pub fn simulate_flow_timeline(
         }
 
         // Non-work-conserving slack guard: hold back slack-bearing ops that would delay
-        // an imminent ready or in-flight critical-chain op on the same device, UNLESS that
-        // device has reached its `max_active_microbatches` memory cap and must drain `Bw`.
+        // an imminent ready or in-flight critical-chain op on the same device, UNLESS this
+        // unit's virtual chunk has reached its `max_active_microbatches` memory cap and must drain `Bw`.
         let needs_mem_drain = |u_idx: usize| -> bool {
             is_slack_op[u_idx]
-                && plan.unit_bindings[u_idx]
-                    .devices
-                    .iter()
-                    .any(|&d| dev_active_mbs[d as usize] > max_active_mbs)
+                && unit_chunk_id[u_idx]
+                    .is_some_and(|cid| chunk_active_mbs[cid] > max_active_mbs)
         };
         let mut guarded_cands: Vec<(usize, f64)> = Vec::with_capacity(cand_times.len());
         if slack_policy != SlackInsertionPolicy::WorkConserving {
@@ -647,15 +692,10 @@ pub fn simulate_flow_timeline(
                         if needs_mem_drain(u) {
                             1
                         } else {
-                            3
+                            2
                         }
-                    } else if matches!(
-                        graph.units[u].kind,
-                        ExecUnitKind::BackwardInput | ExecUnitKind::BackwardCombined
-                    ) {
-                        0
                     } else {
-                        2
+                        0
                     }
                 };
                 tier(ua)
@@ -674,11 +714,10 @@ pub fn simulate_flow_timeline(
             active_mbs = active_mbs.saturating_add(1);
         }
         if matches!(graph.units[u_idx].kind, ExecUnitKind::Forward) {
-            for &d in &plan.unit_bindings[u_idx].devices {
-                let di = d as usize;
-                if !dev_mb_started[di][mb as usize] {
-                    dev_mb_started[di][mb as usize] = true;
-                    dev_active_mbs[di] = dev_active_mbs[di].saturating_add(1);
+            if let Some(cid) = unit_chunk_id[u_idx] {
+                if !chunk_mb_started[cid][mb as usize] {
+                    chunk_mb_started[cid][mb as usize] = true;
+                    chunk_active_mbs[cid] = chunk_active_mbs[cid].saturating_add(1);
                 }
             }
         }
@@ -1552,14 +1591,13 @@ pub fn simulate_flow_timeline(
             }
 
             if is_terminal_bwd[u_idx] {
-                for &d in &binding.devices {
-                    let di = d as usize;
-                    let rem = &mut dev_bwd_remaining[di][mb as usize];
+                if let Some(cid) = unit_chunk_id[u_idx] {
+                    let rem = &mut chunk_bwd_remaining[cid][mb as usize];
                     if *rem > 0 {
                         *rem -= 1;
                         if *rem == 0 {
-                            dev_active_mbs[di] = dev_active_mbs[di].saturating_sub(1);
-                            if Some(di) == entry_dev_idx {
+                            chunk_active_mbs[cid] = chunk_active_mbs[cid].saturating_sub(1);
+                            if Some(cid) == entry_chunk_idx {
                                 active_mbs = active_mbs.saturating_sub(1);
                             }
                         }

@@ -179,8 +179,92 @@ pub fn balanced_v_fold_stage_map(layer_costs: &[f64], num_stages: usize) -> (Vec
             best_half = split;
         }
     }
-    let first_branch = balanced_contiguous_stage_map(&layer_costs[..best_half], p);
-    let second_branch = balanced_contiguous_stage_map(&layer_costs[best_half..], p);
+    let mut first_branch = balanced_contiguous_stage_map(&layer_costs[..best_half], p);
+    let mut second_branch = balanced_contiguous_stage_map(&layer_costs[best_half..], p);
+
+    // Jointly polish branch boundaries to minimize combined per-GPU cost
+    // `max_s (cost_branch0[s] + cost_branch1[P - 1 - s])` across all P ranks.
+    let mut b0_bounds = vec![0usize; p + 1];
+    let mut b1_bounds = vec![0usize; p + 1];
+    for (i, &s) in first_branch.iter().enumerate() {
+        b0_bounds[s + 1] = i + 1;
+    }
+    for s in 1..=p {
+        b0_bounds[s] = b0_bounds[s].max(b0_bounds[s - 1]);
+    }
+    b0_bounds[p] = best_half;
+    for (i, &s) in second_branch.iter().enumerate() {
+        b1_bounds[s + 1] = i + 1;
+    }
+    for s in 1..=p {
+        b1_bounds[s] = b1_bounds[s].max(b1_bounds[s - 1]);
+    }
+    b1_bounds[p] = l - best_half;
+
+    let stage_total = |b0: &[usize], b1: &[usize]| -> (f64, Vec<f64>) {
+        let mut totals = vec![0.0f64; p];
+        for s in 0..p {
+            let c0: f64 = layer_costs[b0[s]..b0[s + 1]].iter().sum();
+            let rev_s = p - 1 - s;
+            let c1: f64 = layer_costs[(best_half + b1[rev_s])..(best_half + b1[rev_s + 1])]
+                .iter()
+                .sum();
+            totals[s] = c0 + c1;
+        }
+        let mx = totals.iter().copied().fold(0.0f64, f64::max);
+        (mx, totals)
+    };
+
+    for _ in 0..(4 * p) {
+        let (cur_max, _) = stage_total(&b0_bounds, &b1_bounds);
+        let mut improved = false;
+        for b_idx in 1..p {
+            for delta in [-1isize, 1isize] {
+                let cand = (b0_bounds[b_idx] as isize + delta) as usize;
+                if cand > b0_bounds[b_idx - 1] && cand < b0_bounds[b_idx + 1] {
+                    let old = b0_bounds[b_idx];
+                    b0_bounds[b_idx] = cand;
+                    let (new_max, _) = stage_total(&b0_bounds, &b1_bounds);
+                    if new_max + 1e-6 < cur_max {
+                        improved = true;
+                        break;
+                    }
+                    b0_bounds[b_idx] = old;
+                }
+            }
+            if improved {
+                break;
+            }
+            for delta in [-1isize, 1isize] {
+                let cand = (b1_bounds[b_idx] as isize + delta) as usize;
+                if cand > b1_bounds[b_idx - 1] && cand < b1_bounds[b_idx + 1] {
+                    let old = b1_bounds[b_idx];
+                    b1_bounds[b_idx] = cand;
+                    let (new_max, _) = stage_total(&b0_bounds, &b1_bounds);
+                    if new_max + 1e-6 < cur_max {
+                        improved = true;
+                        break;
+                    }
+                    b1_bounds[b_idx] = old;
+                }
+            }
+            if improved {
+                break;
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+
+    first_branch.clear();
+    for s in 0..p {
+        first_branch.resize(b0_bounds[s + 1], s);
+    }
+    second_branch.clear();
+    for s in 0..p {
+        second_branch.resize(b1_bounds[s + 1], s);
+    }
     let mut map = Vec::with_capacity(l);
     map.extend(first_branch);
     map.extend(second_branch.into_iter().map(|s| p.saturating_sub(1 + s)));

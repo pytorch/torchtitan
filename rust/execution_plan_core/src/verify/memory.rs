@@ -303,6 +303,22 @@ pub fn verify_and_pack_unified_memory(
         BTreeMap::new();
 
     // Track per-(value, microbatch) birth and final consumer op (including cross-stream comm ops).
+    let mut op_microbatch: Vec<Option<u32>> = vec![None; timeline.len()];
+    for (idx, op) in timeline.iter().enumerate() {
+        match &op.kind {
+            OpKind::ExecUnit { microbatch, .. } => {
+                op_microbatch[idx] = Some(*microbatch);
+            }
+            OpKind::Comm { .. } => {
+                op_microbatch[idx] = op
+                    .deps
+                    .iter()
+                    .find_map(|&dep| op_microbatch.get(dep as usize).copied().flatten());
+            }
+            OpKind::GlobalSyncBarrier { .. } => {}
+        }
+    }
+
     let mut val_birth: BTreeMap<(u32, u32), u32> = BTreeMap::new();
     let mut val_death: BTreeMap<(u32, u32), u32> = BTreeMap::new();
     for (idx, op) in timeline.iter().enumerate() {
@@ -324,6 +340,12 @@ pub fn verify_and_pack_unified_memory(
                 for &vid in &u.inputs {
                     let e = val_death.entry((vid, *microbatch)).or_insert(pos);
                     *e = (*e).max(pos);
+                }
+                if let Some(fuid) = u.paired_forward {
+                    for &vid in &graph.units[fuid as usize].outputs {
+                        let e = val_death.entry((vid, *microbatch)).or_insert(pos);
+                        *e = (*e).max(pos);
+                    }
                 }
 
                 // Scoped dynamic workspace for this ExecUnit (from empirical OracleTable if present).
@@ -417,11 +439,17 @@ pub fn verify_and_pack_unified_memory(
                 nbytes,
                 ..
             } => {
-                // Extend value lifetime across cross-stream transfers (record_stream safety).
+                // Extend ONLY this microbatch's value lifetime across cross-stream transfers
+                // (record_stream safety) without stretching earlier microbatches to step end.
                 if let Some(vid) = value_id {
-                    for ((v, _mb), death) in val_death.iter_mut() {
-                        if *v == *vid {
-                            *death = (*death).max(pos);
+                    if let Some(mb) = op_microbatch[idx] {
+                        let e = val_death.entry((*vid, mb)).or_insert(pos);
+                        *e = (*e).max(pos);
+                    } else {
+                        for ((v, _mb), death) in val_death.iter_mut() {
+                            if *v == *vid {
+                                *death = (*death).max(pos);
+                            }
                         }
                     }
                 }

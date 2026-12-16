@@ -1288,11 +1288,253 @@ mod tests {
         );
 
         // Verify oracle-weighted balanced stage partitioning adapts automatically to heavy tail layer.
-        use crate::seeds::balanced_contiguous_stage_map;
+        use crate::seeds::{balanced_contiguous_stage_map, balanced_v_fold_stage_map};
         let hetero_costs = vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 5.0];
         let bal = balanced_contiguous_stage_map(&hetero_costs, 4);
         assert_eq!(bal[7], 3);
         // Last stage gets solely the 5x heavy layer rather than sharing with layer 6.
         assert_eq!(bal[6], 2);
+
+        // Verify combined-branch V-fold boundary polish balances heavy head + tail on stage 0.
+        let mut v_costs = vec![1.0; 18];
+        v_costs[0] = 2.0;
+        v_costs[17] = 3.0;
+        let (v_map, _half) = balanced_v_fold_stage_map(&v_costs, 4);
+        let mut rank_totals = vec![0.0f64; 4];
+        for (lid, &st) in v_map.iter().enumerate() {
+            rank_totals[st] += v_costs[lid];
+        }
+        let max_rank = rank_totals.iter().copied().fold(0.0f64, f64::max);
+        assert!(
+            max_rank <= 6.0 + 1e-6,
+            "Polished V-fold rank totals should balance head+tail load, got {rank_totals:?}"
+        );
+    }
+
+    #[test]
+    fn test_vfold_m64_per_virtual_chunk_memory_stays_bounded_not_om() {
+        use crate::eval::evaluate_tier1;
+        use crate::seeds::zero_bubble_pp::{DualPipeVSeed, ZbVppHalfSeed};
+        use crate::traits::SeedGenerator;
+
+        let num_layers = 32u32;
+        let num_mbs = 64u32;
+        let mut g = TaskGraph {
+            units: vec![],
+            values: vec![],
+            states: vec![],
+            archetypes: vec![ArchetypeSpec {
+                id: 0,
+                name: "QwenLayer".to_string(),
+                is_moe: false,
+                num_experts: 0,
+                top_k: 0,
+                remat_modes: vec!["none".to_string()],
+                precision: PrecisionSpec::bf16(),
+            }],
+            wave: WaveTemplate::new(num_mbs, 128),
+            shape_bucket_key: "M64_B2_S2048".to_string(),
+            numeric_equiv: NumericEquivLevel::StrictLossless,
+        };
+        for l in 0..num_layers {
+            g.units.push(ExecUnit {
+                id: l,
+                archetype_id: 0,
+                fqn: format!("layers.{l}"),
+                kind: ExecUnitKind::Forward,
+                layer_id: l,
+                loop_iter: 0,
+                state_id: Some(l),
+                paired_forward: None,
+                inputs: if l == 0 { vec![] } else { vec![l - 1] },
+                outputs: vec![l],
+                allow_cpu: false,
+                can_split_bw: true,
+                precision: PrecisionSpec::bf16(),
+                non_exportable: false,
+            });
+            g.values.push(ValueSpec {
+                id: l,
+                name: format!("h{l}"),
+                kind: ValueKind::Transient,
+                producer: Some(l),
+                consumers: if l + 1 < num_layers {
+                    vec![l + 1]
+                } else {
+                    vec![]
+                },
+                shape: vec![2, 2048, 4096],
+                dtype_bytes: 2,
+                nbytes: 33_554_432,
+                is_dynamic_shape: false,
+                precision: PrecisionSpec::bf16(),
+            });
+            g.states.push(StateSpec {
+                id: l,
+                name: format!("layers.{l}"),
+                param_bytes: 400_000_000,
+                grad_bytes: 400_000_000,
+                opt_bytes: 1_600_000_000,
+                optimizer_kind: "AdamW".to_string(),
+                can_shard: true,
+                can_offload_cpu: true,
+                tied_unit_ids: vec![l],
+            });
+        }
+        let mut prev_grad_vid: Option<u32> = None;
+        for rev in 0..num_layers {
+            let l = num_layers - 1 - rev;
+            let bx_uid = g.units.len() as u32;
+            let grad_vid = g.values.len() as u32;
+            let mut bx_inputs = vec![l];
+            if let Some(pg) = prev_grad_vid {
+                bx_inputs.push(pg);
+            }
+            g.units.push(ExecUnit {
+                id: bx_uid,
+                archetype_id: 0,
+                fqn: format!("layers.{l}.bx"),
+                kind: ExecUnitKind::BackwardInput,
+                layer_id: l,
+                loop_iter: 0,
+                state_id: Some(l),
+                paired_forward: Some(l),
+                inputs: bx_inputs.clone(),
+                outputs: vec![grad_vid],
+                allow_cpu: false,
+                can_split_bw: true,
+                precision: PrecisionSpec::bf16(),
+                non_exportable: false,
+            });
+            g.values[l as usize].consumers.push(bx_uid);
+            if let Some(pg) = prev_grad_vid {
+                g.values[pg as usize].consumers.push(bx_uid);
+            }
+            g.values.push(ValueSpec {
+                id: grad_vid,
+                name: format!("grad_h{l}"),
+                kind: ValueKind::Grad,
+                producer: Some(bx_uid),
+                consumers: vec![],
+                shape: vec![2, 2048, 4096],
+                dtype_bytes: 2,
+                nbytes: 33_554_432,
+                is_dynamic_shape: false,
+                precision: PrecisionSpec::bf16(),
+            });
+            g.states[l as usize].tied_unit_ids.push(bx_uid);
+
+            let bw_uid = g.units.len() as u32;
+            g.units.push(ExecUnit {
+                id: bw_uid,
+                archetype_id: 0,
+                fqn: format!("layers.{l}.bw"),
+                kind: ExecUnitKind::BackwardWeight,
+                layer_id: l,
+                loop_iter: 0,
+                state_id: Some(l),
+                paired_forward: Some(l),
+                inputs: bx_inputs,
+                outputs: vec![],
+                allow_cpu: false,
+                can_split_bw: true,
+                precision: PrecisionSpec::bf16(),
+                non_exportable: false,
+            });
+            g.values[l as usize].consumers.push(bw_uid);
+            if let Some(pg) = prev_grad_vid {
+                g.values[pg as usize].consumers.push(bw_uid);
+            }
+            g.states[l as usize].tied_unit_ids.push(bw_uid);
+            prev_grad_vid = Some(grad_vid);
+        }
+
+        let topo = ClusterTopology::single_node_nvswitch(8, 141 * (1u64 << 30));
+        let mut oracle = OracleTable::new();
+        for (kind, dur_us, steady_b) in [
+            (ExecUnitKind::Forward, 2500.0, 512_000_000u64),
+            (ExecUnitKind::BackwardInput, 3100.0, 0u64),
+            (ExecUnitKind::BackwardWeight, 2400.0, 0u64),
+        ] {
+            oracle.insert(ProbeRecord {
+                key: ProbeKey::BlockExec {
+                    archetype_id: 0,
+                    kind,
+                    parallel: BlockParallelSpec::local(),
+                    remat_mode: "none".to_string(),
+                    precision: PrecisionSpec::bf16(),
+                    compile_mode: BlockCompileMode::AotInductorCudaGraph,
+                },
+                latency: EmpiricalDistribution::from_samples(vec![dur_us]).unwrap(),
+                peak_mem_delta_bytes: 1_024_000_000,
+                steady_mem_delta_bytes: steady_b,
+                status: ProbeStatus::Ok,
+            });
+        }
+
+        // Before fixing microbatch-scoped comm lifetime + per-virtual-chunk tracking,
+        // ZB-V / DualPipe-V falsely hit >214 GB OOM at M=64 (O(M) instead of O(P)).
+        use crate::seeds::zero_bubble_pp::ZeroBubbleSeed;
+        let mut best_staggered_bubble = f64::INFINITY;
+        for plan in ZeroBubbleSeed
+            .generate(&g, &topo, &oracle)
+            .into_iter()
+            .chain(ZbVppHalfSeed.generate(&g, &topo, &oracle))
+            .chain(DualPipeVSeed.generate(&g, &topo, &oracle))
+        {
+            let out = evaluate_tier1(&g, &topo, &oracle, &plan, 0.05);
+            assert!(
+                out.metrics.feasible,
+                "seed {} at M=64 must stay feasible (err={:?})",
+                plan.seed_name,
+                out.verification_error
+            );
+            let max_peak_gb = (*out.metrics.per_device_peak_bytes.iter().max().unwrap_or(&0)
+                as f64)
+                / 1e9;
+            let total_comp: f64 = out
+                .timeline
+                .iter()
+                .filter(|op| matches!(op.kind, OpKind::ExecUnit { .. }))
+                .map(|op| op.end_us - op.start_us)
+                .sum();
+            let bubble = 1.0 - total_comp / (8.0 * out.metrics.deterministic_step_us);
+            let mut dev_first = [f64::INFINITY; 8];
+            let mut dev_last = [0.0f64; 8];
+            for op in &out.timeline {
+                if matches!(op.kind, OpKind::ExecUnit { .. }) && op.end_us > op.start_us {
+                    for &d in &op.devices {
+                        let di = d as usize;
+                        dev_first[di] = dev_first[di].min(op.start_us);
+                        dev_last[di] = dev_last[di].max(op.end_us);
+                    }
+                }
+            }
+            let spans: Vec<String> = (0..8)
+                .map(|d| format!("d{d}:{:.0}", (dev_last[d] - dev_first[d]) / 1e3))
+                .collect();
+            eprintln!(
+                "M=64 {:<20} peak={:5.1} GB  step={:7.1} ms  bubble={:5.2}%  spans=[{}]",
+                plan.seed_name,
+                max_peak_gb,
+                out.metrics.deterministic_step_us / 1e3,
+                bubble * 100.0,
+                spans.join(" ")
+            );
+            assert!(
+                max_peak_gb < 100.0,
+                "seed {} peak {:.1} GB should stay O(P) (< 100 GB), not O(M)",
+                plan.seed_name,
+                max_peak_gb
+            );
+            if plan.schedule.staggered_optimizer {
+                best_staggered_bubble = best_staggered_bubble.min(bubble);
+            }
+        }
+        assert!(
+            best_staggered_bubble < 0.025,
+            "Best staggered ZB at M=64 expected bubble < 2.5%, got {:.2}%",
+            best_staggered_bubble * 100.0
+        );
     }
 }
