@@ -207,7 +207,7 @@ def auto_plan_and_compile(
     topology: ClusterTopology | None = None,
     batch_adapter: BatchAdapter | None = None,
     enable_gpu_probing: bool = True,
-    enable_unified_pool: bool = True,
+    enable_unified_pool: bool = False,
     cp_mode: str = "ulysses",
 ) -> ExecutionPlanEngineBridge:
     """One-call planner + compiler + materializer entry point for any PyTorch/TorchTitan model."""

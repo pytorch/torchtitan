@@ -777,16 +777,32 @@ def materialize_plan(
         )
 
     # 4. Initialize the unified lifetime-scoped GPU memory pool on CUDA devices.
+    # Persistent parameter states materialized above already reside in PyTorch's default allocator
+    # outside `pool.use_pool()`, so size the unified slab for the remaining dynamic lifetime
+    # envelope (activations, workspaces, and temporary buffers) clamped strictly within live
+    # free GPU HBM (leaving headroom for NCCL communicators and optimizer state allocation).
     unified_pool: UnifiedMemoryPool | None = None
     if enable_unified_pool and device.type == "cuda":
         pool_per_dev = compiled_plan_dict.get("unified_pool_bytes_per_device", [])
         planned_bytes = int(pool_per_dev[rank]) if rank < len(pool_per_dev) else 0
+        breakdown_list = compiled_plan_dict.get("metrics", {}).get("per_device_peak_breakdown", [])
+        static_already_alloc = (
+            int(breakdown_list[rank].get("static_state_bytes", 0))
+            if rank < len(breakdown_list) and isinstance(breakdown_list[rank], dict)
+            else 0
+        )
+        dynamic_planned = max(0, planned_bytes - static_already_alloc)
         min_slab = 64 * 1024 * 1024
-        slab_bytes = max(min_slab, int(planned_bytes * 1.25) + 32 * 1024 * 1024)
+        desired_slab = max(min_slab, int(dynamic_planned * 1.15) + 32 * 1024 * 1024)
+        free_bytes, _ = torch.cuda.mem_get_info(device)
+        # Reserve headroom for optimizer states (AdamW m/v), NCCL buffers, and cuBLAS workspaces.
+        max_safe_slab = max(min_slab, int(free_bytes * 0.70))
+        slab_bytes = min(desired_slab, max_safe_slab)
+        planned_reserve = min(dynamic_planned, slab_bytes)
         unified_pool = UnifiedMemoryPool(
             device=device,
             slab_bytes=slab_bytes,
-            planned_reserve_bytes=planned_bytes,
+            planned_reserve_bytes=planned_reserve,
             cache_dir=compile_policy.artifact_cache_dir,
             cxx_compiler=compile_policy.cxx_compiler,
         )
