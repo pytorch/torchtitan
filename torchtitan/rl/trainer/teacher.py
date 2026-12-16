@@ -17,8 +17,8 @@ from typing import Any, cast
 
 import spmd_types as spmd
 import torch
+import torch.distributed.checkpoint as dcp
 
-from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.components.loss import ChunkedLossWrapper, compute_logprobs
 from torchtitan.config import (
     Configurable,
@@ -40,7 +40,6 @@ from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.dist_moe.routed_experts import DistMoeRoutedExperts
 from torchtitan.models.common.mtp import MTPDecoder
 from torchtitan.models.common.multimodal import MultimodalModel
-from torchtitan.rl.generator.model import load_initial_weights
 from torchtitan.tools.utils import set_default_dtype
 from torchtitan.training_engine import TrainingEngine
 
@@ -96,6 +95,9 @@ class Teacher(Configurable):
                 "a different local_compile": self.model.local_compile
                 != model.local_compile,
                 "a different vocab size": self.model.vocab_size != model.vocab_size,
+                # The teacher reads the student's positions (RoPE cache index).
+                "a shorter max_context_length": self.model.max_context_length
+                < model.max_context_length,
             }
             if any(unsupported.values()):
                 raise ValueError(
@@ -156,11 +158,20 @@ class Teacher(Configurable):
         # eval: MoE layers skip their load-balancing statistics.
         model.eval()
 
-        load_initial_weights(
-            model,
-            CheckpointManager.Config(initial_load_in_hf=True),
-            hf_assets_path=config.hf_assets_path,
+        # Read the HF checkpoint directly: CheckpointManager.load() would resume from any
+        # step-N folder it finds first, and the teacher is never checkpointed.
+        adapter_cls = type(model).state_dict_adapter_cls
+        if adapter_cls is None:
+            raise ValueError(f"{type(model).__qualname__} can't load an HF checkpoint.")
+        sd_adapter = adapter_cls(config.model, config.hf_assets_path)
+        hf_state_dict = sd_adapter.to_hf(model.state_dict())
+        dcp.load(
+            hf_state_dict,
+            storage_reader=sd_adapter.get_hf_storage_reader(config.hf_assets_path),
         )
+        # strict=False like the checkpointer: HF checkpoints need not hold every buffer.
+        model.load_state_dict(sd_adapter.from_hf(hf_state_dict), strict=False)
+        torch.accelerator.empty_cache()
         self.model = model
 
     @torch.no_grad()

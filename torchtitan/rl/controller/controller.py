@@ -595,12 +595,12 @@ class Controller(Configurable):
 
             if (
                 distillation is not None
-                and distillation.reward_advantage_coef == 0
+                and distillation.kl_coef != 0
                 and self.async_loop.training_batch_builder.training_sample_builder.drop_zero_std_reward_groups
             ):
                 # Equal-reward groups still carry the teacher's per-token signal.
                 raise ValueError(
-                    "Pure on-policy distillation needs async_loop.training_batch_builder."
+                    "On-policy distillation needs async_loop.training_batch_builder."
                     "training_sample_builder.drop_zero_std_reward_groups=False."
                 )
 

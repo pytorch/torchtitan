@@ -144,14 +144,18 @@ class Trainer(Configurable):
         sl.log_trace_instant("structured_logger_started")
 
         self.config = config
-        validate_model_training_config(
+        for model_config in (
             config.model,
-            parallelism=config.parallelism,
-            training=config.training,
-            debug=config.debug,
-            activation_remat=config.activation_remat,
-            max_num_documents=max_num_documents,
-        )
+            *([config.teacher.model] if config.teacher else []),
+        ):
+            validate_model_training_config(
+                model_config,
+                parallelism=config.parallelism,
+                training=config.training,
+                debug=config.debug,
+                activation_remat=config.activation_remat,
+                max_num_documents=max_num_documents,
+            )
 
         engine_cls = (
             TrainingEngine if config.teacher is None else DistillationTrainingEngine

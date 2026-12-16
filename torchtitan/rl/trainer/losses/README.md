@@ -159,7 +159,7 @@ teacher's per-token reverse KL to each loss token's advantage:
 A_t = reward_advantage_coef * A_reward_t + kl_coef * (log p_T(y_t) - sg(log p(y_t)))
 ```
 
-`kl_coef` weights the teacher term and `reward_advantage_coef` the task reward. Pure distillation
-(`reward_advantage_coef=0`) requires `drop_zero_std_reward_groups=False`. Teacher requirements:
+`kl_coef` weights the teacher term and `reward_advantage_coef` the task reward. Distillation
+(`kl_coef != 0`) requires `drop_zero_std_reward_groups=False`. Teacher requirements:
 `torchtitan/rl/trainer/teacher.py`. Example recipe: `rl_opd_qwen3_0_6b_varlen` in
 `torchtitan_recipes/tests/rl/alphabet_sort.py`.

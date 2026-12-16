@@ -46,7 +46,9 @@ class OnPolicyDistillation(Configurable):
         loss_mask: torch.Tensor,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Returns [T] advantages and [T] metric values, both 0 off ``loss_mask``.
-        ``ratio`` is p/q for tokens sampled from the generator q."""
+        ``ratio`` is the loss's p/q for tokens sampled from the generator q, with
+        ``|log(p/q)|`` clamped to 10, so the reverse-KL metric is a capped
+        importance-weighted estimate."""
         with torch.no_grad():
             # where, not multiply: off-mask tokens may be non-finite.
             log_ratio_T = torch.where(

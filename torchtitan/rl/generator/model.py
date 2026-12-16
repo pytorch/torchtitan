@@ -391,7 +391,7 @@ def validate_ep_token_dispatcher_capacity(
             )
 
 
-def load_initial_weights(
+def _load_initial_weights(
     model: Decoder,
     checkpointer_config: CheckpointManager.Config,
     *,
@@ -473,7 +473,7 @@ class ModelStateDictLoader:
                 "checkpoint."
             )
         if checkpointer_config is not None:
-            load_initial_weights(
+            _load_initial_weights(
                 model, checkpointer_config, hf_assets_path=hf_assets_path
             )
         self._model = model
