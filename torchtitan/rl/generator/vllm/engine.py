@@ -66,6 +66,7 @@ from torchtitan.rl.generator.vllm.stat_logger import (
     StatLoggerContext,
     VllmOtelStatLogger,
 )
+from torchtitan.rl.transport.model_state_dict import TensorShard
 from torchtitan.tools.utils import device_type
 
 logger = logging.getLogger(__name__)
@@ -239,6 +240,7 @@ class VLLMEngine(GenerationEngine):
         parallelism: InferenceParallelismConfig,
         model_path: str,
         max_num_seqs: int,
+        max_num_topk_logprobs: int,
         precision: PrecisionConfig,
         gpu_memory_limit: float,
         max_num_batched_tokens: int | None,
@@ -311,6 +313,7 @@ class VLLMEngine(GenerationEngine):
             parallelism=parallelism,
             model_path=model_path,
             max_num_seqs=max_num_seqs,
+            max_num_topk_logprobs=max_num_topk_logprobs,
             param_dtype=precision.param_dtype,
             gpu_memory_limit=gpu_memory_limit,
             max_num_batched_tokens=max_num_batched_tokens,
@@ -380,6 +383,7 @@ class VLLMEngine(GenerationEngine):
         parallelism: InferenceParallelismConfig,
         model_path: str,
         max_num_seqs: int,
+        max_num_topk_logprobs: int,
         param_dtype: str,
         gpu_memory_limit: float,
         max_num_batched_tokens: int | None,
@@ -432,9 +436,14 @@ class VLLMEngine(GenerationEngine):
         # kept set with top-k/top-p). vLLM's default returns the raw model's logprobs, before
         # temperature. On the V2 model runner this also turns off the FlashInfer sampler.
         engine_kwargs["logprobs_mode"] = "processed_logprobs"
-        # vLLM only checks each request's logprobs=k against this cap (default 20; -1 would block
-        # batch-invariant mode). The controller owns k (RequestSampling.num_topk_logprobs).
-        engine_kwargs["max_logprobs"] = model.vocab_size
+        # vLLM rejects a request asking for more than max_logprobs top-k logprobs, and its KV
+        # cache sizing reserves memory for max_logprobs prompt logprobs on each token of a
+        # full-length prompt (10 GiB of KV cache at Qwen3's vocab size and 8192 tokens): cap it
+        # at the top-k the requests ask for.
+        # TODO: with k > 0 this still reserves prompt logprobs that no request asks for. Drop the
+        # reserve once vLLM caps prompt logprobs separately:
+        # https://github.com/vllm-project/vllm/issues/72138
+        engine_kwargs["max_logprobs"] = max_num_topk_logprobs
         engine_kwargs["max_num_seqs"] = max_num_seqs
         if max_num_batched_tokens is not None:
             engine_kwargs["max_num_batched_tokens"] = max_num_batched_tokens
@@ -530,6 +539,10 @@ class VLLMEngine(GenerationEngine):
         a model state dict load. Safe to fill from any thread while no load runs. None with
         ``model_state_dict_load_mode="gpu_fetch"``."""
         return self._get_model().model_state_dict_loader.prefetched_model_state_dict
+
+    @property
+    def model_state_dict_load_groups(self) -> list[dict[str, TensorShard]]:
+        return self._get_model().model_state_dict_loader.model_state_dict_load_groups
 
     def add_requests(
         self, requests: list[EngineRequest]

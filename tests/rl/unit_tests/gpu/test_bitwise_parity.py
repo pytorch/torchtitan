@@ -258,13 +258,15 @@ def build_inference_engine(config: Controller.Config) -> LLMEngine:
         attention_config=AttentionConfig(backend=backend_enum),
         disable_log_stats=True,
         # As VLLMEngine: logprobs of the distribution vLLM samples from (after temperature
-        # and top-k/top-p), and any number of them per request.
+        # and top-k/top-p). Unlike VLLMEngine, allow any number of them per request.
         logprobs_mode="processed_logprobs",
         max_logprobs=gen_config.model.vocab_size,
     )
 
     engine_kwargs["max_model_len"] = gen_config.model.max_context_length
-    max_num_seqs = config.max_num_seqs_per_generator_dp_rank
+    max_num_seqs = gen_config.resolve_max_num_seqs(
+        config.avg_num_seqs_per_generator_dp_rank
+    )
     engine_kwargs["max_num_seqs"] = max_num_seqs
     expert_sequence_parallel_size = gen_config.parallelism.expert_sequence_parallel_size
     vllm_compilation_config = gen_config.engine.cuda_graph.get_vllm_compilation_config(
