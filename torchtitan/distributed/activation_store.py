@@ -44,9 +44,11 @@ from typing import Any, TYPE_CHECKING
 import torch
 import torch.nn as nn
 import torch_remat as remat
+# TODO: Switch to a public API for collecting tensor storages once
+# PyTorch exposes one (no upstream issue yet).
+from torch.distributed._tools.common_utils import get_untyped_storages
 from torch.distributed.fsdp import FSDPModule
 from torch.multiprocessing.reductions import StorageWeakRef
-from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 from torch.utils._pytree import tree_flatten
 
 from torchtitan.distributed.activation_quantization import (
@@ -1005,10 +1007,7 @@ def _storages(tensor: torch.Tensor) -> set[int]:
     """Storage pointers of ``tensor``, or of a wrapper subclass's inner
     tensors (a DTensor's local tensor, FSDP2's unsharded MXFP8 operands),
     which have no storage of their own."""
-    if not is_traceable_wrapper_subclass(tensor):
-        return {tensor.untyped_storage().data_ptr()}
-    inner_names, _ = tensor.__tensor_flatten__()
-    return set().union(*(_storages(getattr(tensor, name)) for name in inner_names))
+    return {storage.data_ptr() for storage in get_untyped_storages(tensor)}
 
 
 def _parameter_storages(module: nn.Module) -> set[int]:
