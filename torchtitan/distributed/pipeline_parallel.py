@@ -12,6 +12,7 @@ from collections.abc import Callable, Sequence
 from typing import Any, cast
 
 import torch
+import torch._functorch.config as functorch_config
 import torch.nn as nn
 from torch.distributed._mesh_layout import _MeshLayout
 from torch.distributed.device_mesh import DeviceMesh
@@ -167,6 +168,25 @@ def pipeline_llm(
     )
     if _splits_backward(pp_schedule):
         _disable_inplace_wgrad_accum(model_parts)
+        # Zero-bubble schedules split backward into an input-gradient (dI) pass
+        # and a weight-gradient (dW) pass. dI keeps the graph (retain_graph=True)
+        # for dW, which AOTAutograd rejects for a compiled backward that donates
+        # its saved buffers.
+        # 1. The rope, SwiGLU and loss regions don't error because they don't
+        #    participate in dW. The RMSNorm in residual_sum_and_norm does: its
+        #    intermediate tensor is required in the dW compute.
+        # 2. donated_buffer = False is okay for this case, but it is a
+        #    workaround, not a proper fix: the compiled node runs twice, once
+        #    for dI and again for dW, repeating the computation, because
+        #    torch.compile won't partition the dI/dW graph. That is okay for
+        #    RMSNorm, for composability and unblocking, but it is not a good
+        #    long-term fix, since it negates the whole point of the dI/dW split.
+        # 3. TODO(pytorch/pytorch#202127): this RFC is the best way to make
+        #    compile composable with the dI/dW split, since it targets the root
+        #    cause (https://github.com/pytorch/pytorch/issues/202127). Remove
+        #    this workaround once it lands.
+        # Regions compile on their first call, after this point.
+        functorch_config.donated_buffer = False  # pyrefly: ignore [bad-assignment]
 
     # This is used in the train loop to determine whether to pass in the input_ids and labels
     has_first_stage = False

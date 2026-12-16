@@ -188,7 +188,6 @@ class TestDistMuon(DTensorTestBase):
         def make_optimizer(
             redistributed: torch.nn.Parameter,
             local_blocks: torch.nn.Parameter,
-            ns_steps: int = 2,
         ):
             redistributed_fqn = "layers.0.redistributed"
             local_blocks_fqn = "layers.0.local_blocks"
@@ -230,7 +229,7 @@ class TestDistMuon(DTensorTestBase):
                 weight_decay=weight_decay,
                 momentum=0.8,
                 nesterov=True,
-                ns_steps=ns_steps,
+                ns_steps=2,
                 moment_cpu_offload_fqns=tuple(
                     name for name in parameters if name != local_blocks_fqn
                 )
@@ -405,11 +404,7 @@ class TestDistMuon(DTensorTestBase):
         flat_state_dict = get_flat_optim_state_dict(optimizer)
         resumed_redistributed = make_parameter(redistributed.full_tensor().detach())
         resumed_local_blocks = make_parameter(local_blocks.full_tensor().detach())
-        resumed_optimizer = make_optimizer(
-            resumed_redistributed,
-            resumed_local_blocks,
-            ns_steps=3,
-        )
+        resumed_optimizer = make_optimizer(resumed_redistributed, resumed_local_blocks)
         init_optim_state(resumed_optimizer)
         load_flat_optim_state_dict(resumed_optimizer, flat_state_dict)
         lr *= 0.5

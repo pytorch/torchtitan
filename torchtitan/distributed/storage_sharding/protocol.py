@@ -29,6 +29,7 @@ import torch.distributed as dist
 from torch.distributed.device_mesh import DeviceMesh
 
 if TYPE_CHECKING:
+    from spmd_types import SpmdType
     from torch.distributed.fsdp import DataParallelMeshDims
 
     from torchtitan.components.checkpointer import CheckpointManager
@@ -171,13 +172,61 @@ class StorageShardingConfig(ABC):
         norm_type: float = 2.0,
         error_if_nonfinite: bool = False,
         foreach: bool | None,
+        edp_mesh: DeviceMesh | None,
         pp_mesh: DeviceMesh | None,
     ) -> torch.Tensor:
         """Clip the grads of ``parameters`` by their total ``norm_type`` norm
         (L2 by default, ``inf`` for the infinity norm), reduced over every rank
         that holds part of them and over ``pp_mesh``, the PP mesh if there is one,
         and return that norm. With ``error_if_nonfinite``, raise if the norm is
-        ``nan`` or infinite."""
+        ``nan`` or infinite.
+
+        ``edp_mesh`` is the mesh ``apply_to_decoder`` sharded the routed experts
+        over (``resolve_sparse_fsdp_mesh``), ``None`` without expert parallelism,
+        for configs whose grads don't carry the meshes they're split over."""
+
+    @staticmethod
+    def _decoder_prefetch_order(model: Decoder) -> list[torch.nn.Module]:
+        """Return the embedding, each transformer block and the output projection,
+        in forward order, each standing for its sharding unit.
+
+        With explicit prefetching, each unit prefetches the next one in forward and
+        the previous one in backward.
+        """
+        order: list[torch.nn.Module] = list(model.layers.values())
+        if not order:
+            return []
+        if model.tok_embeddings is not None:
+            order.insert(0, model.tok_embeddings)
+        # decoder_storage_sharding_units puts norm and lm_head in one unit, their
+        # own or, with tied weights, the embedding's. So lm_head stands for both.
+        if model.norm is not None and model.lm_head is not None:
+            order.append(model.lm_head)
+        return order
+
+    @staticmethod
+    def _expert_param_layouts(
+        modules: list[torch.nn.Module],
+    ) -> dict[torch.nn.Parameter, SpmdType]:
+        """Return the parameters of ``modules`` whose declared SPMD layout has the EP
+        axis, each with that layout.
+
+        Under expert parallelism these are stored sharded over ``edp_mesh``
+        (``resolve_sparse_fsdp_mesh``), and the other parameters over ``dp_mesh``.
+        """
+        from torchtitan.distributed.parallelism_context import MeshAxisName
+        from torchtitan.models.base.module import Module
+
+        layouts = {}
+        for unit_module in modules:
+            for module in unit_module.modules():
+                if not isinstance(module, Module) or module._sharding_config is None:
+                    continue
+                state_shardings = module._sharding_config.state_shardings
+                for name, param in module.named_parameters(recurse=False):
+                    if MeshAxisName.EP in state_shardings[name].local_type:
+                        layouts[param] = state_shardings[name]
+        return layouts
 
     @staticmethod
     def _clip_grads_with_mesh_norms_(
