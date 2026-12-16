@@ -222,10 +222,6 @@ class DeepSeekV4Model(MTPDecoder):
                     raise ValueError(
                         f"n_groups ({num_groups}) must be divisible by tp ({tp})"
                     )
-        if spmd_mesh_size("cp") > 1:
-            raise NotImplementedError(
-                "Context Parallel is not yet supported for DeepSeek V4 sparse attention."
-            )
         super().__init__(config)
         cfg = config
 

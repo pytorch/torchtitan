@@ -20,7 +20,7 @@ from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
 from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.spmd_types import spmd_mesh_group, spmd_mesh_size
 from torchtitan.models.base.module import Module
-from torchtitan.models.common.attn_gym import lightning_indexer
+from torchtitan.models.common.attn_gym import lightning_indexer, paged_lightning_indexer
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
@@ -237,11 +237,18 @@ class Indexer(Module):
         x,
         qr,
         *,
+        x_full: torch.Tensor,
         positions: torch.Tensor,
+        positions_full: torch.Tensor,
         attention_metadata: "DeepSeekV4CompressedSparseAttentionMetadata",
         return_scores: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Project features and return document-local selections and requested scores."""
+        """Project features and return document-local selections and requested scores.
+
+        ``x``, ``qr`` and ``positions`` describe the queries, ``x_full`` and
+        ``positions_full`` the sequence that the keys compress. They differ only
+        under context parallelism.
+        """
         seqlen = x.size(0)
         rd = self.rope_head_dim
         q = self.wq_b(qr)
@@ -253,7 +260,7 @@ class Indexer(Module):
         q = torch.cat([q_nope, q_rope], dim=-1)
         q = self._rotate_activation(q)
         k = self.compressor(
-            x, positions=positions, attention_metadata=attention_metadata
+            x_full, positions=positions_full, attention_metadata=attention_metadata
         )
         k = self._rotate_activation(k)
         weights = self.weights_proj(x)
@@ -324,19 +331,41 @@ class InnerIndexer(Module):
             and idx_q.dtype in (torch.float16, torch.bfloat16)
             and has_cuda_capability(9, 0)
         )
-        k = min(self.topk, attention_metadata.max_k // self.ratio)
+        impl = "fused" if fused else "reference"
+        max_candidates = attention_metadata.max_k // self.ratio
+        k = min(self.topk, max_candidates)
         with torch.no_grad():
-            topk_indices = lightning_indexer(
-                idx_q.unsqueeze(0),
-                idx_k.unsqueeze(0),
-                idx_w.unsqueeze(0),
-                k,
-                causal=True,
-                compress_ratio=self.ratio,
-                cu_seqlens=attention_metadata.cu_seq_q,
-                cu_seqlens_k=attention_metadata.cu_seq_compressed,
-                impl="fused" if fused else "reference",
-            ).squeeze(0)
+            if attention_metadata.seqused_k is None:
+                topk_indices = lightning_indexer(
+                    idx_q.unsqueeze(0),
+                    idx_k.unsqueeze(0),
+                    idx_w.unsqueeze(0),
+                    k,
+                    causal=True,
+                    compress_ratio=self.ratio,
+                    cu_seqlens=attention_metadata.cu_seq_q,
+                    cu_seqlens_k=attention_metadata.cu_seq_compressed,
+                    impl=impl,
+                ).squeeze(0)
+            else:
+                # lightning_indexer takes a document's first query as its token
+                # 0, but under context parallelism a rank's queries can start
+                # inside a document. With one key per page, a document's pages
+                # are its entries in the packed pool.
+                block_table = attention_metadata.cu_seq_compressed[
+                    :-1, None
+                ] + torch.arange(max_candidates, dtype=torch.int32, device=idx_k.device)
+                topk_indices = paged_lightning_indexer(
+                    idx_q,
+                    idx_k.unsqueeze(1),
+                    idx_w,
+                    block_table,
+                    attention_metadata.cu_seq_q,
+                    attention_metadata.seqused_k,
+                    topk=k,
+                    compress_ratio=self.ratio,
+                    impl=impl,
+                )
 
         if not return_scores:
             return topk_indices, idx_q.new_empty((idx_q.size(0), 0))

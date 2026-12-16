@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 from dataclasses import dataclass, replace
+from typing import NamedTuple
 
 import spmd_types as spmd
 import torch
@@ -36,9 +37,29 @@ class DeepSeekV4CompressedSparseAttentionMetadata(VarlenAttentionMetadata):
     group_start: torch.Tensor
     group_first: torch.Tensor
     compressed_causal_indices: torch.Tensor | None = None
+    # Set only by the context-parallel variants (cp_attention.py): the whole
+    # sequence's positions, and per document the number of tokens up to and
+    # including this rank's last query.
+    positions_full: torch.Tensor | None = None
+    seqused_k: torch.Tensor | None = None
 
 
 register_dataclass(DeepSeekV4CompressedSparseAttentionMetadata)
+
+
+class KeyInputs(NamedTuple):
+    """What an attention layer builds its keys from.
+
+    Without context parallelism all four are the layer's own ``x`` and
+    ``positions``.
+    """
+
+    # The whole sequence, for the compressors.
+    x_full: torch.Tensor
+    positions_full: torch.Tensor
+    # The tokens that the local queries' sliding windows reach.
+    x_window: torch.Tensor
+    positions_window: torch.Tensor
 
 
 def _assert_spmd_attention_type(tensor, *, tp):
@@ -128,6 +149,48 @@ class DSV4InnerAttention(InnerAttention):
         self.softmax_scale = config.softmax_scale
         self.aux_loss = config.aux_loss.build() if config.aux_loss is not None else None
 
+    def gather_key_inputs(
+        self,
+        x: torch.Tensor,
+        positions: torch.Tensor,
+        attention_metadata: DeepSeekV4CompressedSparseAttentionMetadata,
+    ) -> KeyInputs:
+        """Return the hidden states and positions that the keys are built from."""
+        del attention_metadata
+        return KeyInputs(x, positions, x, positions)
+
+    def _run_kernel(
+        self,
+        q_THD: torch.Tensor,
+        swa_k_TD: torch.Tensor,
+        cmp_k_SD: torch.Tensor,
+        cmp_topk_TK: torch.Tensor,
+        attn_sink: torch.Tensor,
+        attention_metadata: DeepSeekV4CompressedSparseAttentionMetadata,
+        *,
+        return_lse: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Return the attention output ``[T, H, D]`` and the requested LSE ``[T, H]``."""
+        # gather_attn takes [B, H, T, D]; the KV latent has one head.
+        out_1HTD, aux = gather_attn(
+            q_THD.transpose(0, 1).unsqueeze(0),
+            swa_k_TD[None, None],
+            cmp_k_SD[None, None],
+            cmp_topk_TK.unsqueeze(0),
+            attention_sink=attn_sink,
+            sliding_window_size=self.window_size,
+            cu_seqlens=attention_metadata.cu_seq_q,
+            cu_seqlens_k=attention_metadata.cu_seq_compressed,
+            scale=self.softmax_scale,
+            impl="fused" if q_THD.device.type == "cuda" else "reference",
+            return_aux=AuxRequest(lse=return_lse),
+        )
+        out_THD = out_1HTD.squeeze(0).transpose(0, 1)
+        if not return_lse:
+            return out_THD, None
+        assert aux.lse is not None
+        return out_THD, aux.lse.squeeze(0).transpose(0, 1)
+
     def _gather_attn(
         self,
         q_THD,
@@ -146,27 +209,19 @@ class DSV4InnerAttention(InnerAttention):
         With packed documents the window stays inside each document and the
         indices are local to the query's document in the packed ``cmp_k_SD``.
         """
-        cu_seqlens = attention_metadata.cu_seq_q
-        cu_seqlens_k = attention_metadata.cu_seq_compressed
         with spmd.no_typecheck():
-            # gather_attn takes [B, H, T, D]; the KV latent has one head.
             aux_loss = self.aux_loss if self.training else None
-            out_1HTD, aux = gather_attn(
-                q_THD.transpose(0, 1).unsqueeze(0),
-                swa_k_TD[None, None],
-                cmp_k_SD[None, None],
-                cmp_topk_TK.unsqueeze(0),
-                attention_sink=attn_sink,
-                sliding_window_size=self.window_size,
-                cu_seqlens=cu_seqlens,
-                cu_seqlens_k=cu_seqlens_k,
-                scale=self.softmax_scale,
-                impl="fused" if q_THD.device.type == "cuda" else "reference",
-                return_aux=AuxRequest(lse=aux_loss is not None),
+            out_THD, lse_TH = self._run_kernel(
+                q_THD,
+                swa_k_TD,
+                cmp_k_SD,
+                cmp_topk_TK,
+                attn_sink,
+                attention_metadata,
+                return_lse=aux_loss is not None,
             )
-            out_THD = out_1HTD.squeeze(0).transpose(0, 1)
             if aux_loss is not None:
-                assert topk_scores_TK is not None and aux.lse is not None
+                assert topk_scores_TK is not None and lse_TH is not None
                 if aux_loss_denominator is None:
                     raise RuntimeError(
                         "SparseIndexerLoss requires aux_loss_denominator."
@@ -176,7 +231,7 @@ class DSV4InnerAttention(InnerAttention):
                     cmp_k_SD.detach(),
                     cmp_topk_TK,
                     topk_scores_TK,
-                    aux.lse.squeeze(0).transpose(0, 1).detach(),
+                    lse_TH.detach(),
                     attention_metadata,
                     carrier=out_THD,
                     denominator=aux_loss_denominator,
@@ -430,6 +485,16 @@ class DeepSeekV4Attention(Attention):
                 backward_options={"op_dtype": x.dtype},
             )
 
+        # Under context parallelism x holds this rank's queries, while keys come
+        # from the whole sequence: compression groups and the sliding window can
+        # span two ranks.
+        (
+            x_full,
+            positions_full,
+            x_window,
+            positions_window,
+        ) = self.inner_attention.gather_key_inputs(x, positions, attention_metadata)
+
         num_tokens = x.size(0)
         rd = self.rope_head_dim
 
@@ -446,13 +511,18 @@ class DeepSeekV4Attention(Attention):
         q = q * torch.rsqrt(q.square().mean(-1, keepdim=True) + self.norm_eps)
         q_nope, q_rope = torch.split(q, [self.head_dim - rd, rd], dim=-1)
 
-        kv = self.wkv(x)
+        kv = self.wkv(x_window)
         # kv_norm reads the wkv projection output with bare ops.
         remat.recompute_needs_tensor(kv)
         kv = self.kv_norm(kv)
         kv_nope, kv_rope = torch.split(kv, [self.head_dim - rd, rd], dim=-1)
 
-        q_rope, kv_rope = self.rope(q_rope, kv_rope.unsqueeze(1), positions)
+        if positions_window is positions:
+            # One call rotates both: one compiled graph and kernel.
+            q_rope, kv_rope = self.rope(q_rope, kv_rope.unsqueeze(1), positions)
+        else:
+            q_rope = self.rope(q_rope, positions=positions)
+            kv_rope = self.rope(kv_rope.unsqueeze(1), positions=positions_window)
         q = torch.cat([q_nope, q_rope], dim=-1)
         kv = torch.cat([kv_nope, kv_rope.squeeze(1)], dim=-1)
 
@@ -466,12 +536,16 @@ class DeepSeekV4Attention(Attention):
                 topk_indices, topk_scores = self.indexer(
                     x.detach(),
                     qr.detach(),
+                    x_full=x_full.detach(),
                     positions=positions,
+                    positions_full=positions_full,
                     attention_metadata=attention_metadata,
                     return_scores=return_scores,
                 )
             cmp_k = self.compressor(
-                x, positions=positions, attention_metadata=attention_metadata
+                x_full,
+                positions=positions_full,
+                attention_metadata=attention_metadata,
             )
             o = self.inner_attention(
                 q,
@@ -486,7 +560,9 @@ class DeepSeekV4Attention(Attention):
             )
         elif self.compress_ratio > 1:
             cmp_k = self.compressor_128(
-                x, positions=positions, attention_metadata=attention_metadata
+                x_full,
+                positions=positions_full,
+                attention_metadata=attention_metadata,
             )
             o = self.inner_attention(
                 q,

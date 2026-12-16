@@ -19,6 +19,7 @@ shipped for them.
 - `attention.py`: DeepSeek V4 sparse attention variants, including sliding
   window attention, heavily compressed attention, and compressed sparse
   attention.
+- `cp_attention.py`: context-parallel variants of the three attentions.
 - `compressor.py`: KV compression and sparse-index selection helpers.
 - `mhc.py`: multi-token/head-coupled branch mixing modules.
 - `moe.py`: DeepSeek V4 MoE router and expert wrapper.
@@ -36,11 +37,31 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 NGPU=4 \
   ./run_train.sh
 ```
 
+## Context Parallelism
+
+Map each sparse attention to its context-parallel variant:
+
+```python
+ContextParallelTransform(
+    inner_attention_map={
+        SlidingWindowAttention: ContextParallelSlidingWindowAttention,
+        HeavilyCompressedAttention: ContextParallelHeavilyCompressedAttention,
+        CompressedSparseAttention: ContextParallelCompressedSparseAttention,
+    }
+)
+```
+
+Queries stay on their rank. Each attention layer all-gathers the hidden states.
+Every rank compresses the whole sequence, so the compressed keys do not shrink with
+the CP degree; uncompressed keys cover only the rank's sliding windows. Shards are contiguous: `context_parallel_load_balancer` is ignored
+with a warning, as for every decoder without a full attention.
+
 ## Status
 
 The AdamW debug model has been smoke-tested with 4 GPUs using FSDP2, TP2, EP2,
 and the `spmd_types` backend. CI trains it on 8 GPUs with FSDP2, TP2, EP2, and
 Interleaved1F1B PP2. Pipeline parallelism requires a real process group and
-does not support MTP layers. The optional MTP path is available through
-`deepseek_v4_mtp_debugmodel`. Checkpoint compatibility and larger-scale
-convergence validation should be completed before adding production recipes.
+does not support MTP layers. Context parallelism is tested on CPU only. The
+optional MTP path is available through `deepseek_v4_mtp_debugmodel`. Checkpoint
+compatibility and larger-scale convergence validation should be completed
+before adding production recipes.
