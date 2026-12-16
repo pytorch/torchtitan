@@ -430,40 +430,44 @@ pub fn simulate_flow_timeline(
                 .find(|u| u.kind == ExecUnitKind::Forward && has_paired_bwd(u.id))
         })
         .map(|u| u.id as usize);
-    // Release a microbatch slot on stage 0 only once ALL terminal backward units bound to
-    // stage 0's devices (`BackwardWeight`, or `BackwardCombined`/`BackwardInput` when no
-    // `BackwardWeight` exists for that forward) complete for that microbatch. This guarantees
-    // peak live activation + AutogradCtx memory stays strictly O(max_active_microbatches)
-    // independent of total microbatch count M, even when early units like Embedding have 0ms Bw.
-    let stage0_devs: Option<&[DeviceId]> =
-        entry_fwd_uid.map(|fuid| plan.unit_bindings[fuid].devices.as_slice());
-    let is_stage0_exit_bwd: Vec<bool> = graph
+    // Track per-device live in-flight microbatch depth across ALL devices symmetrically.
+    // A microbatch becomes live on device `d` when its first Forward unit starts on `d`, and
+    // is released only once ALL terminal backward units (`BackwardWeight`, or `BackwardCombined`
+    // / `BackwardInput` when no `BackwardWeight` exists for that forward) bound to `d` finish.
+    // This enforces a strict O(max_active_microbatches) activation bound on every GPU (including
+    // interior stages under ZB-H2 / ZB-V) for arbitrary M and arbitrary model DAGs.
+    let is_terminal_bwd: Vec<bool> = graph
         .units
         .iter()
-        .enumerate()
-        .map(|(uid, u)| {
-            let Some(s0) = stage0_devs else {
-                return false;
-            };
-            if plan.unit_bindings[uid].devices.as_slice() != s0 {
-                return false;
-            }
-            match u.kind {
-                ExecUnitKind::BackwardWeight => true,
-                ExecUnitKind::BackwardCombined | ExecUnitKind::BackwardInput => {
-                    u.paired_forward.is_some_and(|pf| {
-                        !graph.units.iter().any(|other| {
-                            other.paired_forward == Some(pf)
-                                && other.kind == ExecUnitKind::BackwardWeight
-                        })
+        .map(|u| match u.kind {
+            ExecUnitKind::BackwardWeight => true,
+            ExecUnitKind::BackwardCombined | ExecUnitKind::BackwardInput => {
+                u.paired_forward.is_some_and(|pf| {
+                    !graph.units.iter().any(|other| {
+                        other.paired_forward == Some(pf)
+                            && other.kind == ExecUnitKind::BackwardWeight
                     })
-                }
-                _ => false,
+                })
             }
+            _ => false,
         })
         .collect();
-    let stage0_exit_bwd_count: u32 = is_stage0_exit_bwd.iter().filter(|&&b| b).count() as u32;
-    let mut stage0_bwd_remaining: Vec<u32> = vec![stage0_exit_bwd_count; sim_mbs as usize];
+    let mut dev_terminal_bwd_count = vec![0u32; max_dev];
+    for (uid, &is_tb) in is_terminal_bwd.iter().enumerate() {
+        if is_tb {
+            for &d in &plan.unit_bindings[uid].devices {
+                dev_terminal_bwd_count[d as usize] += 1;
+            }
+        }
+    }
+    let mut dev_active_mbs = vec![0u32; max_dev];
+    let mut dev_mb_started = vec![vec![false; sim_mbs as usize]; max_dev];
+    let mut dev_bwd_remaining: Vec<Vec<u32>> = (0..max_dev)
+        .map(|d| vec![dev_terminal_bwd_count[d]; sim_mbs as usize])
+        .collect();
+    let entry_dev_idx: Option<usize> = entry_fwd_uid
+        .and_then(|fuid| plan.unit_bindings[fuid].devices.first().copied())
+        .map(|d| d as usize);
 
     let mut ready: Vec<usize> = indeg
         .iter()
@@ -507,10 +511,11 @@ pub fn simulate_flow_timeline(
     let mut per_mb_end_us: Vec<f64> = vec![0.0f64; sim_mbs as usize];
 
     while !ready.is_empty() {
+        let stage0_active = entry_dev_idx.map(|d| dev_active_mbs[d]).unwrap_or(active_mbs);
         // Respect `max_active_microbatches` on entry forward unless no other work is eligible.
         let has_non_entry_or_room = ready.iter().any(|&nid| {
             let u_idx = nid % n_units;
-            Some(u_idx) != entry_fwd_uid || active_mbs < max_active_mbs
+            Some(u_idx) != entry_fwd_uid || stage0_active < max_active_mbs
         });
         let eligible_pos: Vec<usize> = ready
             .iter()
@@ -519,7 +524,7 @@ pub fn simulate_flow_timeline(
                 let u_idx = nid % n_units;
                 let ok = !has_non_entry_or_room
                     || Some(u_idx) != entry_fwd_uid
-                    || active_mbs < max_active_mbs;
+                    || stage0_active < max_active_mbs;
                 ok.then_some(pos)
             })
             .collect();
@@ -583,13 +588,21 @@ pub fn simulate_flow_timeline(
         }
 
         // Non-work-conserving slack guard: hold back slack-bearing ops that would delay
-        // an imminent ready or in-flight critical-chain op on the same device.
+        // an imminent ready or in-flight critical-chain op on the same device, UNLESS that
+        // device has reached its `max_active_microbatches` memory cap and must drain `Bw`.
+        let needs_mem_drain = |u_idx: usize| -> bool {
+            is_slack_op[u_idx]
+                && plan.unit_bindings[u_idx]
+                    .devices
+                    .iter()
+                    .any(|&d| dev_active_mbs[d as usize] > max_active_mbs)
+        };
         let mut guarded_cands: Vec<(usize, f64)> = Vec::with_capacity(cand_times.len());
         if slack_policy != SlackInsertionPolicy::WorkConserving {
             for &(pos, t) in &cand_times {
                 let nid = ready[pos];
                 let u_idx = nid % n_units;
-                if is_slack_op[u_idx] {
+                if is_slack_op[u_idx] && !needs_mem_drain(u_idx) {
                     let dur = est_unit_dur_us[u_idx];
                     let delays_critical = plan.unit_bindings[u_idx].devices.iter().any(|&d| {
                         let crit_t = earliest_crit_on_dev[d as usize];
@@ -612,7 +625,8 @@ pub fn simulate_flow_timeline(
             .map(|&(_, t)| t)
             .fold(f64::INFINITY, f64::min);
 
-        // Choose chronologically earliest active node; break ties with DAG slack deferral,
+        // Choose chronologically earliest active node; break ties with DAG slack deferral
+        // (overridden when a device is at its `max_active_microbatches` memory cap),
         // affine wave priority `score(u, mb) = unit_priority[u] - mb_priority_slope * mb`,
         // microbatch order, and unit id.
         let slope = plan.schedule.mb_priority_slope as i64;
@@ -628,8 +642,24 @@ pub fn simulate_flow_timeline(
                 let mbb = nb / n_units;
                 let score_a = (plan.schedule.unit_priority[ua] as i64) - slope * (mba as i64);
                 let score_b = (plan.schedule.unit_priority[ub] as i64) - slope * (mbb as i64);
-                is_slack_op[ua]
-                    .cmp(&is_slack_op[ub])
+                let tier = |u: usize| -> u8 {
+                    if is_slack_op[u] {
+                        if needs_mem_drain(u) {
+                            1
+                        } else {
+                            3
+                        }
+                    } else if matches!(
+                        graph.units[u].kind,
+                        ExecUnitKind::BackwardInput | ExecUnitKind::BackwardCombined
+                    ) {
+                        0
+                    } else {
+                        2
+                    }
+                };
+                tier(ua)
+                    .cmp(&tier(ub))
                     .then_with(|| score_b.cmp(&score_a))
                     .then_with(|| mba.cmp(&mbb))
                     .then_with(|| ua.cmp(&ub))
@@ -642,6 +672,15 @@ pub fn simulate_flow_timeline(
         let u_idx = nid % n_units;
         if Some(u_idx) == entry_fwd_uid {
             active_mbs = active_mbs.saturating_add(1);
+        }
+        if matches!(graph.units[u_idx].kind, ExecUnitKind::Forward) {
+            for &d in &plan.unit_bindings[u_idx].devices {
+                let di = d as usize;
+                if !dev_mb_started[di][mb as usize] {
+                    dev_mb_started[di][mb as usize] = true;
+                    dev_active_mbs[di] = dev_active_mbs[di].saturating_add(1);
+                }
+            }
         }
         {
             let unit = &graph.units[u_idx];
@@ -1512,12 +1551,18 @@ pub fn simulate_flow_timeline(
                 }
             }
 
-            if is_stage0_exit_bwd[u_idx] {
-                let rem = &mut stage0_bwd_remaining[mb as usize];
-                if *rem > 0 {
-                    *rem -= 1;
-                    if *rem == 0 {
-                        active_mbs = active_mbs.saturating_sub(1);
+            if is_terminal_bwd[u_idx] {
+                for &d in &binding.devices {
+                    let di = d as usize;
+                    let rem = &mut dev_bwd_remaining[di][mb as usize];
+                    if *rem > 0 {
+                        *rem -= 1;
+                        if *rem == 0 {
+                            dev_active_mbs[di] = dev_active_mbs[di].saturating_sub(1);
+                            if Some(di) == entry_dev_idx {
+                                active_mbs = active_mbs.saturating_sub(1);
+                            }
+                        }
                     }
                 }
             }
