@@ -101,6 +101,8 @@ class TorchTitanVarlenInnerAttentionBackend(
                 # Off while vLLM's builder runs: it would register a JIT warmup of vLLM's own
                 # FA4 kernel (20-40 s per engine start on Blackwell), and
                 # TorchTitanVarlenInnerAttentionImpl.forward runs PyTorch's kernel.
+                # TODO: drop once vLLM's FlashAttention builder skips the FA4 warmup for a
+                # backend whose impl does not run vLLM's FA4.
                 kernel_config = vllm_config.kernel_config
                 enable_jit_warmup = kernel_config.enable_jit_warmup
                 kernel_config.enable_jit_warmup = False
