@@ -182,6 +182,10 @@ pub struct EdgeLayoutSpec {
     pub comm_alg: CollectiveAlgorithm,
 }
 
+fn default_prefetch_distance() -> u32 {
+    1
+}
+
 /// Cross-step persistent residency and sharding configuration for one `StateSpec` (component `Pi`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateResidency {
@@ -192,6 +196,12 @@ pub struct StateResidency {
     pub shard_group_size: u32,
     pub reshard_after_forward: bool,
     pub cpu_offload: bool,
+    /// Defer FSDP2/HSDP gradient ReduceScatter until the final microbatch (`no_sync` trade-off).
+    #[serde(default)]
+    pub defer_grad_sync: bool,
+    /// Number of layers ahead to asynchronously prefetch weights (AllGather or CPU H2D).
+    #[serde(default = "default_prefetch_distance")]
+    pub prefetch_distance: u32,
 }
 
 impl StateResidency {
@@ -204,6 +214,8 @@ impl StateResidency {
             shard_group_size: 1,
             reshard_after_forward: false,
             cpu_offload: false,
+            defer_grad_sync: false,
+            prefetch_distance: 0,
         }
     }
 
@@ -217,6 +229,8 @@ impl StateResidency {
             shard_group_size: size,
             reshard_after_forward,
             cpu_offload: false,
+            defer_grad_sync: false,
+            prefetch_distance: 1,
         }
     }
 

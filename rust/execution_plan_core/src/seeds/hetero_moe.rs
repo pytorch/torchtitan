@@ -269,6 +269,8 @@ impl SeedGenerator for LoopPPSeed {
                     shard_group_size: dp,
                     reshard_after_forward: dp > 1,
                     cpu_offload: false,
+                    defer_grad_sync: false,
+                    prefetch_distance: if dp > 1 { 1 } else { 0 },
                 }
             })
             .collect();
@@ -389,6 +391,8 @@ impl SeedGenerator for MoeOverlapDualSeed {
                         shard_group_size: if is_moe { dp_for_moe } else { w },
                         reshard_after_forward: true,
                         cpu_offload: false,
+                        defer_grad_sync: false,
+                        prefetch_distance: 1,
                     }
                 })
                 .collect();

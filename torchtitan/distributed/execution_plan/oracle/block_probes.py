@@ -85,9 +85,16 @@ def _time_callable_us(
     device: torch.device,
     num_warmup: int,
     num_samples: int,
+    *,
+    setup_fn: Any | None = None,
+    teardown_fn: Any | None = None,
 ) -> tuple[list[float], int, int]:
     for _ in range(num_warmup):
-        fn()
+        state = setup_fn() if setup_fn is not None else None
+        out = fn(state) if setup_fn is not None else fn()
+        if teardown_fn is not None:
+            teardown_fn(state, out)
+        del state, out
     if device.type == "cuda":
         torch.cuda.synchronize(device)
         torch.cuda.reset_peak_memory_stats(device)
@@ -96,23 +103,29 @@ def _time_callable_us(
         base_mem = 0
 
     samples_us: list[float] = []
-    for _ in range(num_samples):
+    steady_delta = 0
+    for sample_idx in range(num_samples):
+        state = setup_fn() if setup_fn is not None else None
         if device.type == "cuda":
             ev_s = torch.cuda.Event(enable_timing=True)
             ev_e = torch.cuda.Event(enable_timing=True)
             ev_s.record()
-            fn()
+            out = fn(state) if setup_fn is not None else fn()
             ev_e.record()
             torch.cuda.synchronize(device)
             samples_us.append(max(0.01, float(ev_s.elapsed_time(ev_e)) * 1000.0))
+            if sample_idx == num_samples - 1:
+                steady_delta = max(0, int(torch.cuda.memory_allocated(device)) - base_mem)
         else:
             t0 = time.perf_counter()
-            fn()
+            out = fn(state) if setup_fn is not None else fn()
             samples_us.append(max(0.01, (time.perf_counter() - t0) * 1e6))
+        if teardown_fn is not None:
+            teardown_fn(state, out)
+        del state, out
 
     if device.type == "cuda":
         peak_delta = max(0, int(torch.cuda.max_memory_allocated(device)) - base_mem)
-        steady_delta = max(0, int(torch.cuda.memory_allocated(device)) - base_mem)
     else:
         peak_delta = 0
         steady_delta = 0
@@ -135,6 +148,7 @@ class BlockExecProbeExecutor(ProbeExecutor):
         archetype_id = int(payload["archetype_id"])
         kind = str(payload["kind"])
         remat_mode = str(payload.get("remat_mode", "none"))
+        compile_mode = str(payload.get("compile_mode", "ExplicitPythonOp"))
         p_raw = payload.get("parallel", {})
         parallel = BlockParallelSpec(
             dp_shard=int(p_raw.get("dp_shard", 1)),
@@ -168,47 +182,139 @@ class BlockExecProbeExecutor(ProbeExecutor):
             )
         )
 
+        use_compile = (
+            compile_mode in ("AotInductorEager", "AotInductorCudaGraph", "FusedKernelVariant")
+            and ctx.device.type == "cuda"
+            and not step.is_glue
+            and not step.non_exportable
+        )
+        run_mod: Any = mod
+        if use_compile:
+            inductor_mode = (
+                "max-autotune-no-cudagraphs"
+                if compile_mode == "FusedKernelVariant"
+                else "default"
+            )
+            try:
+                run_mod = torch.compile(mod, backend="inductor", mode=inductor_mode)
+            except Exception:
+                if was_meta:
+                    dematerialize_to_meta_(mod)
+                    torch.cuda.empty_cache()
+                elif moved:
+                    mod.to(orig_dev)
+                    torch.cuda.empty_cache()
+                return ProbeRecord(
+                    key=key,
+                    latency=EmpiricalDistribution.from_samples([1.0]),
+                    peak_mem_delta_bytes=0,
+                    steady_mem_delta_bytes=0,
+                    status="Unsupported",
+                )
+
         def _call_mod(*flat_args: torch.Tensor) -> Any:
             if adapter is not None:
-                return adapter.invoke(mod, flat_args)
-            return mod(*flat_args)
+                return adapter.invoke(run_mod, flat_args)
+            return run_mod(*flat_args)
 
         try:
             if kind in ("Forward", "Glue"):
-                def _run_fwd() -> None:
-                    with torch.no_grad():
-                        _ = _call_mod(*inputs)
+                if remat_mode == "full":
+                    def _run_fwd_nograd() -> Any:
+                        with torch.no_grad():
+                            return _call_mod(*inputs)
 
-                samples, peak_b, steady_b = _time_callable_us(
-                    _run_fwd,
-                    ctx.device,
-                    ctx.config.num_warmup_iters,
-                    ctx.config.num_profile_samples,
-                )
+                    samples, peak_b, steady_b = _time_callable_us(
+                        _run_fwd_nograd,
+                        ctx.device,
+                        ctx.config.num_warmup_iters,
+                        ctx.config.num_profile_samples,
+                    )
+                else:
+                    def _setup_fwd_grad() -> tuple[torch.Tensor, ...]:
+                        return tuple(
+                            t.detach().requires_grad_(t.is_floating_point()) for t in inputs
+                        )
+
+                    def _run_fwd_grad(req_in: tuple[torch.Tensor, ...]) -> Any:
+                        return _call_mod(*req_in)
+
+                    samples, peak_b, steady_b = _time_callable_us(
+                        _run_fwd_grad,
+                        ctx.device,
+                        ctx.config.num_warmup_iters,
+                        ctx.config.num_profile_samples,
+                        setup_fn=_setup_fwd_grad,
+                    )
             else:
                 use_ckpt = remat_mode != "none"
-
-                def _run_bwd() -> None:
-                    req_in = [
-                        t.detach().requires_grad_(t.is_floating_point()) for t in inputs
-                    ]
-                    if use_ckpt:
+                if use_ckpt:
+                    def _run_bwd_ckpt() -> None:
+                        req_in = [
+                            t.detach().requires_grad_(t.is_floating_point()) for t in inputs
+                        ]
                         out = _first_tensor(
                             torch_checkpoint(_call_mod, *req_in, use_reentrant=False)
                         )
-                    else:
-                        out = _first_tensor(_call_mod(*req_in))
-                    if out.requires_grad:
-                        grad_out = torch.ones_like(out)
-                        out.backward(grad_out)
-                    mod.zero_grad(set_to_none=True)
+                        if out.requires_grad:
+                            grad_out = torch.ones_like(out)
+                            out.backward(grad_out)
+                        mod.zero_grad(set_to_none=True)
 
-                samples, peak_b, steady_b = _time_callable_us(
-                    _run_bwd,
-                    ctx.device,
-                    ctx.config.num_warmup_iters,
-                    ctx.config.num_profile_samples,
-                )
+                    samples, peak_b, steady_b = _time_callable_us(
+                        _run_bwd_ckpt,
+                        ctx.device,
+                        ctx.config.num_warmup_iters,
+                        ctx.config.num_profile_samples,
+                    )
+                else:
+                    def _setup_bwd() -> tuple[torch.Tensor, torch.Tensor | None]:
+                        req_in = [
+                            t.detach().requires_grad_(t.is_floating_point()) for t in inputs
+                        ]
+                        out = _first_tensor(_call_mod(*req_in))
+                        grad_out = torch.ones_like(out) if out.requires_grad else None
+                        return out, grad_out
+
+                    def _run_bwd_only(state: tuple[torch.Tensor, torch.Tensor | None]) -> None:
+                        out, grad_out = state
+                        if out.requires_grad and grad_out is not None:
+                            out.backward(grad_out)
+
+                    def _teardown_bwd(
+                        _state: tuple[torch.Tensor, torch.Tensor | None],
+                        _out: Any,
+                    ) -> None:
+                        mod.zero_grad(set_to_none=True)
+
+                    samples, peak_b, steady_b = _time_callable_us(
+                        _run_bwd_only,
+                        ctx.device,
+                        ctx.config.num_warmup_iters,
+                        ctx.config.num_profile_samples,
+                        setup_fn=_setup_bwd,
+                        teardown_fn=_teardown_bwd,
+                    )
+        except torch.OutOfMemoryError:
+            if ctx.device.type == "cuda":
+                torch.cuda.empty_cache()
+            return ProbeRecord(
+                key=key,
+                latency=EmpiricalDistribution.from_samples([1.0]),
+                peak_mem_delta_bytes=0,
+                steady_mem_delta_bytes=0,
+                status="Oom",
+            )
+        except Exception:
+            if not use_compile:
+                raise
+            return ProbeRecord(
+                key=key,
+                latency=EmpiricalDistribution.from_samples([1.0]),
+                peak_mem_delta_bytes=0,
+                steady_mem_delta_bytes=0,
+                status="Unsupported",
+            )
         finally:
             if was_meta:
                 dematerialize_to_meta_(mod)

@@ -628,6 +628,8 @@ def materialize_plan(
             shard_group_size=int(res_raw["shard_group_size"]),
             reshard_after_forward=bool(res_raw["reshard_after_forward"]),
             cpu_offload=bool(res_raw["cpu_offload"]),
+            defer_grad_sync=bool(res_raw.get("defer_grad_sync", False)),
+            prefetch_distance=int(res_raw.get("prefetch_distance", 1)),
         )
         fqns = captured.state_id_to_fqns[sid]
         canonical_mod = captured.fqn_to_module[fqns[0]]
@@ -700,7 +702,7 @@ def materialize_plan(
             step.fqn,
             step.module,
             compile_mode,
-            non_exportable=step.non_exportable or step.is_glue or (step.call_adapter is not None),
+            non_exportable=step.non_exportable or step.is_glue,
         )
         diff_mask = (
             tuple(vid in captured.differentiable_value_ids for vid in step.input_value_ids)

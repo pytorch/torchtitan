@@ -176,6 +176,14 @@ class ExecutionRuntime:
         self._fwd_step_by_id = {s.step_idx: s for s in materialized.captured.steps}
         self._terminal_vids = frozenset(materialized.captured.terminal_output_value_ids)
         self._aux_vids = list(materialized.captured.aux_input_value_ids)
+        self._grad_name_to_out_vids: dict[str, list[int]] = {}
+        for step in materialized.captured.steps:
+            for out_vid in step.output_value_ids:
+                gname = f"grad_{self._value_by_id[out_vid].name}"
+                self._grad_name_to_out_vids.setdefault(gname, []).append(out_vid)
+        self._prefetch_before_op: dict[int, list[int]] = self._build_prefetch_schedule(
+            compiled_plan_dict["timeline"]
+        )
         self._p2p_sent_vids: set[int] = set()
         for op in compiled_plan_dict["timeline"]:
             comm = op["kind"].get("Comm") if isinstance(op["kind"], dict) else None
@@ -209,6 +217,11 @@ class ExecutionRuntime:
         self._fused_bw_done: set[tuple[int, int]] = set()
         self._ddp_reduced_states: set[int] = set()
         self._pending_ddp_works: list[tuple[Any, torch.Tensor, list[torch.Tensor]]] = []
+        self._pending_p2p_sends: list[tuple[Any, torch.Tensor]] = []
+        self._pending_p2p_recvs: dict[
+            tuple[int | str, int],
+            tuple[Any, torch.Tensor, torch.dtype, int, bool],
+        ] = {}
         self._num_microbatches: int = max(1, int(graph.wave.num_microbatches))
         self._in_backward_lomo: bool = (
             bool(compiled_plan_dict["plan"]["schedule"].get("staggered_optimizer", False))
@@ -288,13 +301,101 @@ class ExecutionRuntime:
         }
         return mapping.get(dtype_name, torch.bfloat16)
 
-    def _exec_unit(self, unit_id: int, mb: int, is_recompute: bool) -> None:
+    def _build_prefetch_schedule(
+        self,
+        timeline: list[dict[str, Any]],
+    ) -> dict[int, list[int]]:
+        """Precompute lookahead state prefetch triggers honoring each state's `prefetch_distance`."""
+        rank_ops: list[tuple[int, int | None, str]] = []
+        for op in timeline:
+            kind_dict = op.get("kind")
+            if not isinstance(kind_dict, dict) or "ExecUnit" not in kind_dict:
+                continue
+            if self.rank not in [int(d) for d in op.get("devices", ())]:
+                continue
+            uid = int(kind_dict["ExecUnit"]["unit_id"])
+            unit = self._unit_by_id[uid]
+            rank_ops.append((int(op["op_id"]), unit.state_id, unit.kind))
+
+        stateful_indices = [idx for idx, (_, sid, _) in enumerate(rank_ops) if sid is not None]
+        schedule: dict[int, list[int]] = {}
+        last_use_pos: dict[int, int] = {}
+        last_use_kind: dict[int, str] = {}
+
+        for pos_i, op_idx in enumerate(stateful_indices):
+            _, sid, ukind = rank_ops[op_idx]
+            if sid is None:
+                continue
+            handle = self.materialized.state_handles.get(sid)
+            if (
+                handle is not None
+                and handle.is_local_rank_member
+                and handle.residency.prefetch_distance >= 1
+                and (
+                    handle.fsdp_module is not None
+                    or sid in self.materialized.cpu_state_offload.slots
+                )
+            ):
+                prev_pos = last_use_pos.get(sid)
+                prev_kind = last_use_kind.get(sid)
+                already_unsharded = (
+                    handle.fsdp_module is not None
+                    and not handle.residency.reshard_after_forward
+                    and prev_kind in ("Forward", "Glue")
+                    and ukind not in ("Forward", "Glue")
+                )
+                if not already_unsharded:
+                    dist_k = max(1, int(handle.residency.prefetch_distance))
+                    target_pos = max(0, pos_i - dist_k)
+                    if prev_pos is not None:
+                        target_pos = max(target_pos, prev_pos + 1)
+                    if target_pos < pos_i:
+                        trigger_op_id = rank_ops[stateful_indices[target_pos]][0]
+                        bucket = schedule.setdefault(trigger_op_id, [])
+                        if sid not in bucket:
+                            bucket.append(sid)
+            last_use_pos[sid] = pos_i
+            last_use_kind[sid] = ukind
+
+        return schedule
+
+    def _trigger_lookahead_prefetch(self, op_id: int) -> None:
+        for future_sid in self._prefetch_before_op.get(op_id, ()):
+            handle = self.materialized.state_handles.get(future_sid)
+            if handle is None or not handle.is_local_rank_member:
+                continue
+            if handle.fsdp_module is not None and hasattr(handle.fsdp_module, "unshard"):
+                handle.fsdp_module.unshard(async_op=True)
+            elif future_sid in self.materialized.cpu_state_offload.slots:
+                self.materialized.cpu_state_offload.prefetch_to_gpu_async(future_sid)
+
+    def _wait_p2p_key(self, key: tuple[int | str, int]) -> None:
+        entry = self._pending_p2p_recvs.pop(key, None)
+        if entry is None:
+            return
+        work, buf, dtype, value_id, is_grad = entry
+        work.wait()
+        tensor = buf.to(torch.bool) if dtype == torch.bool else buf
+        mb = key[1]
+        self._values[(value_id, mb)] = tensor
+        self._pending_p2p_recvs.pop((value_id, mb), None)
+        if is_grad:
+            v_spec = self._value_by_id[value_id]
+            for out_vid in self._grad_name_to_out_vids.get(v_spec.name, ()):
+                gkey = (f"grad_out_{out_vid}", mb)
+                self._values[gkey] = tensor
+                self._pending_p2p_recvs.pop(gkey, None)
+
+    def _exec_unit(self, op_id: int, unit_id: int, mb: int, is_recompute: bool) -> None:
+        self._trigger_lookahead_prefetch(op_id)
         unit = self._unit_by_id[unit_id]
         kind = unit.kind
         if kind in ("Forward", "Glue"):
             runner = self.materialized.unit_runners[unit_id]
             if unit.state_id is not None and unit.state_id in self.materialized.cpu_state_offload.slots:
                 self.materialized.cpu_state_offload.wait_gpu_ready(unit.state_id)
+            for vid in unit.inputs:
+                self._wait_p2p_key((vid, mb))
             inputs = tuple(self._values[(vid, mb)] for vid in unit.inputs)
             outs, ctx = runner.run_forward(inputs, is_recompute=is_recompute)
             if unit.state_id is not None and unit.state_id in self.materialized.cpu_state_offload.slots:
@@ -331,6 +432,10 @@ class ExecutionRuntime:
             self.materialized.cpu_state_offload.wait_gpu_ready(unit.state_id)
 
         diff_vids = self.materialized.captured.differentiable_value_ids
+        for out_vid in fwd_unit.outputs:
+            self._wait_p2p_key((f"grad_out_{out_vid}", mb))
+        for in_vid in unit.inputs:
+            self._wait_p2p_key((in_vid, mb))
         grad_outputs: list[torch.Tensor | None] = []
         for out_vid in fwd_unit.outputs:
             if diff_vids and out_vid not in diff_vids:
@@ -361,9 +466,16 @@ class ExecutionRuntime:
                 grad_outputs.append(matched)
         go_tuple = tuple(grad_outputs)
 
-        # Keep FSDP2 ReduceScatter enabled on every microbatch so gradient HBM stays O(grad/dp_shard)
-        # matching the Rust verifier's sharded gradient envelope and flow simulator schedule.
         is_last_mb = mb == max(self._num_microbatches - 1, 0)
+        if unit.state_id is not None:
+            st_handle = self.materialized.state_handles.get(unit.state_id)
+            if (
+                st_handle is not None
+                and st_handle.fsdp_module is not None
+                and hasattr(st_handle.fsdp_module, "set_requires_gradient_sync")
+            ):
+                sync_now = is_last_mb or (not st_handle.residency.defer_grad_sync)
+                st_handle.fsdp_module.set_requires_gradient_sync(sync_now)
 
         if kind == "BackwardInput":
             if not self._defer_bw:
@@ -459,21 +571,21 @@ class ExecutionRuntime:
                 continue
             pg = self.materialized.p2p_channels.group_for_direction(src_dev, dst_dev)
             if self.rank == src_dev:
+                self._wait_p2p_key((value_id, mb))
                 tensor = self._values[(value_id, mb)].contiguous()
                 if dtype == torch.bool:
                     tensor = tensor.to(torch.uint8)
-                dist.send(tensor, dst=dst_dev, group=pg)
+                work = dist.isend(tensor, dst=dst_dev, group=pg)
+                self._pending_p2p_sends.append((work, tensor))
             elif self.rank == dst_dev:
                 buf = torch.empty(v_spec.shape, dtype=wire_dtype, device=self.device)
-                dist.recv(buf, src=src_dev, group=pg)
-                if dtype == torch.bool:
-                    buf = buf.to(torch.bool)
-                self._values[(value_id, mb)] = buf
-                if v_spec.kind == "Grad":
-                    for step in self.materialized.captured.steps:
-                        for out_vid in step.output_value_ids:
-                            if v_spec.name == f"grad_{self._value_by_id[out_vid].name}":
-                                self._values[(f"grad_out_{out_vid}", mb)] = buf
+                work = dist.irecv(buf, src=src_dev, group=pg)
+                is_grad = v_spec.kind == "Grad"
+                entry = (work, buf, dtype, value_id, is_grad)
+                self._pending_p2p_recvs[(value_id, mb)] = entry
+                if is_grad:
+                    for out_vid in self._grad_name_to_out_vids.get(v_spec.name, ()):
+                        self._pending_p2p_recvs[(f"grad_out_{out_vid}", mb)] = entry
 
     def _launch_coalesced_ddp_allreduce(self, state_id: int, handle: Any) -> None:
         if state_id in self._ddp_reduced_states or handle.dp_group is None:
@@ -497,7 +609,11 @@ class ExecutionRuntime:
             if not handle.is_local_rank_member:
                 return
             if handle.fsdp_module is not None:
-                if comm_kind_id == _COMM_ALL_GATHER and hasattr(handle.fsdp_module, "unshard"):
+                if (
+                    comm_kind_id == _COMM_ALL_GATHER
+                    and handle.residency.prefetch_distance == 0
+                    and hasattr(handle.fsdp_module, "unshard")
+                ):
                     handle.fsdp_module.unshard(async_op=True)
             elif handle.kind == "ddp" and comm_kind_id == _COMM_ALL_REDUCE:
                 op_dict = self._timeline_by_op_id[op_id]
@@ -508,6 +624,7 @@ class ExecutionRuntime:
             redist_fn = self.materialized.edge_redistributors.get(value_id)
             if redist_fn is not None:
                 for mb in range(self._num_microbatches):
+                    self._wait_p2p_key((value_id, mb))
                     if (value_id, mb) in self._values:
                         self._values[(value_id, mb)] = redist_fn(self._values[(value_id, mb)])
 
@@ -518,6 +635,7 @@ class ExecutionRuntime:
         mb = self._infer_comm_microbatch(op_dict)
         key = (value_id, mb)
         if comm_kind_id == _COMM_HOST_D2H:
+            self._wait_p2p_key(key)
             if key in self._values:
                 tensor = self._values[key]
                 self.materialized.host_offload_pool.offload_async(key, tensor)
@@ -545,6 +663,7 @@ class ExecutionRuntime:
         dtype = self._dtype_from_precision(v_spec.precision.dtype_name)
         if comm_kind_id == _COMM_PEER_SEND:
             if self.rank == src_dev:
+                self._wait_p2p_key(key)
                 w = self.materialized.peer_offload_pool.offload_send(
                     self._values.pop(key),
                     src_rank=src_dev,
@@ -621,7 +740,7 @@ class ExecutionRuntime:
         oom_detail = ""
         try:
             if opcode == _OPCODE_EXEC_UNIT:
-                self._exec_unit(unit_id, microbatch, bool(is_recompute))
+                self._exec_unit(op_id, unit_id, microbatch, bool(is_recompute))
             elif opcode == _OPCODE_COMM_P2P:
                 self._exec_p2p(op_id, value_id)
             elif opcode == _OPCODE_COMM_COLLECTIVE:
@@ -656,6 +775,8 @@ class ExecutionRuntime:
         self._fused_bw_done.clear()
         self._ddp_reduced_states.clear()
         self._pending_ddp_works.clear()
+        self._pending_p2p_sends.clear()
+        self._pending_p2p_recvs.clear()
         self._num_microbatches = len(microbatches)
         for mb_idx, mb_inputs in enumerate(microbatches):
             if len(mb_inputs) != len(self._aux_vids):
@@ -667,6 +788,13 @@ class ExecutionRuntime:
                 self._values[(vid, mb_idx)] = tensor.to(device=self.device, non_blocking=True)
 
     def _finalize_step_gradients(self) -> None:
+        # Drain in-flight non-blocking P2P transfers before clearing activation buffers.
+        for work, _ in self._pending_p2p_sends:
+            work.wait()
+        self._pending_p2p_sends.clear()
+        for pending_key in list(self._pending_p2p_recvs.keys()):
+            self._wait_p2p_key(pending_key)
+
         # Reduce remaining DDP gradients and wait on overlapped async DDP AllReduces.
         for handle in self.materialized.state_handles.values():
             if not handle.is_local_rank_member:

@@ -252,8 +252,15 @@ pub fn verify_and_pack_unified_memory(
                 && graph.wave.num_microbatches <= 1
                 && res.devices.len() == 1
                 && state.opt_bytes == 0;
+            // When FSDP2 defers ReduceScatter (`no_sync`) across multiple microbatches, PyTorch
+            // accumulates full unsharded gradients in HBM until the final microbatch.
             let g_shard = if in_backward_lomo {
                 0
+            } else if res.is_sharded_collective()
+                && res.defer_grad_sync
+                && graph.wave.num_microbatches > 1
+            {
+                align_up(state.grad_bytes)
             } else {
                 align_up(state.grad_bytes.div_ceil(shard_n))
             };
@@ -368,16 +375,19 @@ pub fn verify_and_pack_unified_memory(
                             | crate::ir::ExecUnitKind::BackwardWeight
                             | crate::ir::ExecUnitKind::BackwardCombined
                     );
+                    let prefetch_slots = 1u64.saturating_add(res.prefetch_distance.min(2) as u64);
                     if res.cpu_offload {
-                        ws_bytes = ws_bytes.saturating_add(align_up(st.param_bytes));
+                        ws_bytes =
+                            ws_bytes.saturating_add(align_up(st.param_bytes).saturating_mul(prefetch_slots));
                         if is_bwd {
                             ws_bytes = ws_bytes.saturating_add(align_up(st.grad_bytes));
                         }
                     } else if res.is_sharded_collective() {
                         if res.reshard_after_forward {
-                            ws_bytes = ws_bytes.saturating_add(align_up(st.param_bytes));
+                            ws_bytes = ws_bytes
+                                .saturating_add(align_up(st.param_bytes).saturating_mul(prefetch_slots));
                         }
-                        if is_bwd {
+                        if is_bwd && !(res.defer_grad_sync && graph.wave.num_microbatches > 1) {
                             ws_bytes = ws_bytes.saturating_add(align_up(st.grad_bytes));
                         }
                     } else if is_bwd

@@ -174,7 +174,7 @@ fn query_probe_latency_us(
     hit_oom: &mut bool,
 ) -> f64 {
     if let Some(rec) = oracle.get(key) {
-        if rec.status == ProbeStatus::Oom {
+        if matches!(rec.status, ProbeStatus::Oom | ProbeStatus::Unsupported) {
             *hit_oom = true;
         }
         match rng {
@@ -288,70 +288,177 @@ pub fn simulate_flow_timeline(
         graph.wave.num_microbatches
     };
 
-    // Build topological order of template units biased by `schedule.unit_priority`.
+    // Build unrolled multi-microbatch DAG `{(u_idx, mb)}` for true event-driven list scheduling.
+    // This natively expresses GPipe, 1F1B, Interleaved 1F1B, Zero-Bubble (ZB-H1/H2/V),
+    // DualPipe-V, and arbitrary solver-mutated priority schedules on general DAGs.
     let n_units = graph.units.len();
-    let mut indeg = vec![0usize; n_units];
-    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n_units];
-    for u in &graph.units {
-        for &vid in &u.inputs {
-            if let Some(p) = graph.values[vid as usize].producer {
-                succ[p as usize].push(u.id as usize);
-                indeg[u.id as usize] += 1;
+    let total_nodes = (sim_mbs as usize).saturating_mul(n_units);
+    let mut indeg = vec![0usize; total_nodes];
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); total_nodes];
+    let mut node_data_ready_us = vec![0.0f64; total_nodes];
+    for mb in 0..(sim_mbs as usize) {
+        for u in &graph.units {
+            let cur = mb * n_units + u.id as usize;
+            for &vid in &u.inputs {
+                if let Some(p) = graph.values[vid as usize].producer {
+                    let pred = mb * n_units + p as usize;
+                    succ[pred].push(cur);
+                    indeg[cur] += 1;
+                }
+            }
+            if mb > 0 {
+                let prev_mb = (mb - 1) * n_units + u.id as usize;
+                succ[prev_mb].push(cur);
+                indeg[cur] += 1;
             }
         }
     }
-    let mut topo_units: Vec<usize> = Vec::with_capacity(n_units);
+
+    // Identify stage-0 entry Forward unit and its paired terminal Backward unit to enforce
+    // `schedule.max_active_microbatches` (bounding in-flight activation depth for 1F1B/ZB).
+    let entry_fwd_uid: Option<usize> = graph
+        .units
+        .iter()
+        .find(|u| {
+            u.kind == ExecUnitKind::Forward
+                && u.inputs
+                    .iter()
+                    .all(|&vid| graph.values[vid as usize].producer.is_none())
+        })
+        .or_else(|| {
+            graph
+                .units
+                .iter()
+                .find(|u| u.kind == ExecUnitKind::Forward)
+        })
+        .map(|u| u.id as usize);
+    let exit_bwd_uid: Option<usize> = entry_fwd_uid.and_then(|fuid| {
+        let preferred_kind = if plan.schedule.defer_backward_weight {
+            ExecUnitKind::BackwardInput
+        } else {
+            ExecUnitKind::BackwardWeight
+        };
+        graph
+            .units
+            .iter()
+            .find(|u| u.paired_forward == Some(fuid as u32) && u.kind == preferred_kind)
+            .or_else(|| {
+                graph.units.iter().find(|u| {
+                    u.paired_forward == Some(fuid as u32)
+                        && matches!(
+                            u.kind,
+                            ExecUnitKind::BackwardCombined
+                                | ExecUnitKind::BackwardInput
+                                | ExecUnitKind::BackwardWeight
+                        )
+                })
+            })
+            .map(|u| u.id as usize)
+    });
+
     let mut ready: Vec<usize> = indeg
         .iter()
         .enumerate()
         .filter_map(|(i, &d)| (d == 0).then_some(i))
         .collect();
-    while !ready.is_empty() {
-        ready.sort_by(|&a, &b| {
-            let defer_a = plan.schedule.defer_backward_weight
-                && graph.units[a].kind == ExecUnitKind::BackwardWeight;
-            let defer_b = plan.schedule.defer_backward_weight
-                && graph.units[b].kind == ExecUnitKind::BackwardWeight;
-            defer_a
-                .cmp(&defer_b)
-                .then_with(|| {
-                    plan.schedule.unit_priority[b].cmp(&plan.schedule.unit_priority[a])
-                })
-                .then_with(|| a.cmp(&b))
-        });
-        let u = ready.remove(0);
-        topo_units.push(u);
-        for &v in &succ[u] {
-            indeg[v] -= 1;
-            if indeg[v] == 0 {
-                ready.push(v);
-            }
-        }
-    }
+    let max_active_mbs = plan.schedule.max_active_microbatches.max(1);
+    let mut active_mbs: u32 = 0;
 
     let mut value_ready_op: BTreeMap<(u32, u32), (u32, f64)> = BTreeMap::new();
+    let mut value_delivered_op: BTreeMap<(u32, u32, DeviceId), (u32, f64)> = BTreeMap::new();
     let mut value_present_on: BTreeSet<(u32, u32, DeviceId)> = BTreeSet::new();
-    let mut per_mb_end_us: Vec<f64> = Vec::with_capacity(sim_mbs as usize);
+    let mut dev_compute_starts: BTreeMap<DeviceId, Vec<f64>> = BTreeMap::new();
+    let mut per_mb_end_us: Vec<f64> = vec![0.0f64; sim_mbs as usize];
 
-    for mb in 0..sim_mbs {
-        let mut mb_max_end = 0.0f64;
+    while !ready.is_empty() {
+        // Respect `max_active_microbatches` on entry forward unless no other work is eligible.
+        let has_non_entry_or_room = ready.iter().any(|&nid| {
+            let u_idx = nid % n_units;
+            Some(u_idx) != entry_fwd_uid || active_mbs < max_active_mbs
+        });
+        let eligible_pos: Vec<usize> = ready
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, &nid)| {
+                let u_idx = nid % n_units;
+                let ok = !has_non_entry_or_room
+                    || Some(u_idx) != entry_fwd_uid
+                    || active_mbs < max_active_mbs;
+                ok.then_some(pos)
+            })
+            .collect();
 
-        for &u_idx in &topo_units {
+        // Compute earliest physical start time for each eligible ready `(u_idx, mb)`.
+        let mut min_earliest = f64::INFINITY;
+        let mut cand_times: Vec<(usize, f64)> = Vec::with_capacity(eligible_pos.len());
+        for pos in eligible_pos {
+            let nid = ready[pos];
+            let u_idx = nid % n_units;
+            let mut t = node_data_ready_us[nid];
+            for &d in &plan.unit_bindings[u_idx].devices {
+                t = t.max(*engine_free.get(&(d, 0)).unwrap_or(&0.0));
+            }
+            if t < min_earliest {
+                min_earliest = t;
+            }
+            cand_times.push((pos, t));
+        }
+
+        // Choose chronologically earliest ready node; break ties with Zero-Bubble `defer_bw`,
+        // `unit_priority` (1F1B vs GPipe), microbatch order, and unit id.
+        let chosen_pos = cand_times
+            .into_iter()
+            .filter(|&(_, t)| t <= min_earliest + 1e-6)
+            .min_by(|&(pos_a, _), &(pos_b, _)| {
+                let na = ready[pos_a];
+                let nb = ready[pos_b];
+                let ua = na % n_units;
+                let ub = nb % n_units;
+                let mba = na / n_units;
+                let mbb = nb / n_units;
+                let defer_a = plan.schedule.defer_backward_weight
+                    && graph.units[ua].kind == ExecUnitKind::BackwardWeight;
+                let defer_b = plan.schedule.defer_backward_weight
+                    && graph.units[ub].kind == ExecUnitKind::BackwardWeight;
+                defer_a
+                    .cmp(&defer_b)
+                    .then_with(|| {
+                        plan.schedule.unit_priority[ub].cmp(&plan.schedule.unit_priority[ua])
+                    })
+                    .then_with(|| mba.cmp(&mbb))
+                    .then_with(|| ua.cmp(&ub))
+            })
+            .map(|(pos, _)| pos)
+            .unwrap_or(0);
+
+        let nid = ready.swap_remove(chosen_pos);
+        let mb = (nid / n_units) as u32;
+        let u_idx = nid % n_units;
+        if Some(u_idx) == entry_fwd_uid {
+            active_mbs = active_mbs.saturating_add(1);
+        }
+        {
             let unit = &graph.units[u_idx];
             let binding = &plan.unit_bindings[u_idx];
             let mut deps: Vec<u32> = Vec::new();
             let mut unit_ready_us = 0.0f64;
 
-            // 1. Resolve incoming value transfers (P2P / Redistribute / HostH2d / PeerReload).
+            // 1. Resolve incoming value transfers (HostH2d reload, Redistribute, or already-posted P2P).
             for &vid in &unit.inputs {
                 let val = &graph.values[vid as usize];
                 let Some(prod_uid) = val.producer else {
                     continue;
                 };
-                let (prod_op_id, prod_end_us) = value_ready_op
+                let (mut prod_op_id, mut prod_end_us) = value_ready_op
                     .get(&(vid, mb))
                     .copied()
                     .unwrap_or((0, 0.0));
+                if let Some(&first_dev) = binding.devices.first() {
+                    if let Some(&(del_op, del_end)) = value_delivered_op.get(&(vid, mb, first_dev)) {
+                        prod_op_id = del_op;
+                        prod_end_us = del_end;
+                    }
+                }
                 if prod_end_us > 0.0 || !timeline.is_empty() {
                     deps.push(prod_op_id);
                 }
@@ -576,11 +683,20 @@ pub fn simulate_flow_timeline(
                             missing_probes.insert(key);
                         }
                         let free_t = *engine_free.get(&(dev, 5)).unwrap_or(&0.0);
+                        let prefetch_ready = if res.prefetch_distance == 0 {
+                            unit_ready_us
+                        } else {
+                            let k = res.prefetch_distance as usize;
+                            dev_compute_starts
+                                .get(&dev)
+                                .map(|h| if h.len() >= k { h[h.len() - k] } else { 0.0 })
+                                .unwrap_or(0.0)
+                        };
                         let (s, e) = schedule_on_links(
                             topology,
                             &links,
                             state.param_bytes,
-                            unit_ready_us.max(free_t),
+                            prefetch_ready.max(free_t),
                             emp,
                             &mut rng,
                             &mut link_flows,
@@ -604,7 +720,11 @@ pub fn simulate_flow_timeline(
                             engine: EngineKind::HostH2d,
                             start_us: s,
                             end_us: e,
-                            deps: deps.clone(),
+                            deps: if res.prefetch_distance == 0 {
+                                deps.clone()
+                            } else {
+                                Vec::new()
+                            },
                         });
                         deps.push(op_id);
                         unit_ready_us = unit_ready_us.max(e);
@@ -635,7 +755,20 @@ pub fn simulate_flow_timeline(
                         if emp.is_none() {
                             missing_probes.insert(key);
                         }
-                        let mut start_t = unit_ready_us;
+                        let mut start_t = if res.prefetch_distance == 0 {
+                            unit_ready_us
+                        } else {
+                            let k = res.prefetch_distance as usize;
+                            res.devices
+                                .iter()
+                                .map(|d| {
+                                    dev_compute_starts
+                                        .get(d)
+                                        .map(|h| if h.len() >= k { h[h.len() - k] } else { 0.0 })
+                                        .unwrap_or(0.0)
+                                })
+                                .fold(0.0f64, f64::max)
+                        };
                         for &d in &res.devices {
                             start_t = start_t.max(*engine_free.get(&(d, 3)).unwrap_or(&0.0));
                         }
@@ -669,7 +802,11 @@ pub fn simulate_flow_timeline(
                             engine: EngineKind::Collective,
                             start_us: s,
                             end_us: e,
-                            deps: deps.clone(),
+                            deps: if res.prefetch_distance == 0 {
+                                deps.clone()
+                            } else {
+                                Vec::new()
+                            },
                         });
                         deps.push(op_id);
                         unit_ready_us = unit_ready_us.max(e);
@@ -831,6 +968,7 @@ pub fn simulate_flow_timeline(
                 engine_free.insert((d, 0), compute_end);
                 per_device_compute_us[d as usize] += dur_us;
                 last_compute_interval.insert(d, (compute_start, compute_end, unit.archetype_id));
+                dev_compute_starts.entry(d).or_default().push(compute_start);
             }
             let op_id = timeline.len() as u32;
             timeline.push(ScheduledOp {
@@ -846,7 +984,7 @@ pub fn simulate_flow_timeline(
                 end_us: compute_end,
                 deps,
             });
-            mb_max_end = mb_max_end.max(compute_end);
+            per_mb_end_us[mb as usize] = per_mb_end_us[mb as usize].max(compute_end);
 
             // 3b. Emit post-backward gradient offload (CPU offload D2H) or ReduceScatter/AllReduce.
             if let Some(sid) = unit.state_id {
@@ -908,11 +1046,14 @@ pub fn simulate_flow_timeline(
                                 end_us: e,
                                 deps: vec![op_id],
                             });
-                            mb_max_end = mb_max_end.max(e);
+                            per_mb_end_us[mb as usize] = per_mb_end_us[mb as usize].max(e);
                         }
                     }
                     let mut post_comms: Vec<(CommKind, u32)> = Vec::new();
-                    if !res.cpu_offload && res.is_sharded_collective() {
+                    if !res.cpu_offload
+                        && res.is_sharded_collective()
+                        && (!res.defer_grad_sync || mb + 1 == sim_mbs)
+                    {
                         post_comms.push((CommKind::ReduceScatter, res.shard_group_size));
                     }
                     if res.has_replica_groups() && mb + 1 == sim_mbs {
@@ -973,15 +1114,109 @@ pub fn simulate_flow_timeline(
                             end_us: e,
                             deps: vec![op_id],
                         });
-                        mb_max_end = mb_max_end.max(e);
+                        per_mb_end_us[mb as usize] = per_mb_end_us[mb as usize].max(e);
                     }
                 }
             }
 
+            let mut max_delivery_end = compute_end;
             for &vid in &unit.outputs {
                 value_ready_op.insert((vid, mb), (op_id, compute_end));
                 for &d in &binding.devices {
                     value_present_on.insert((vid, mb, d));
+                }
+
+                // Eagerly post non-blocking directional P2P right after producer completes so
+                // downstream pipeline stages overlap receiving while this stage starts `mb + 1`.
+                let val = &graph.values[vid as usize];
+                let edge_layout = &plan.edge_layouts[vid as usize];
+                if val.nbytes > 0 && edge_layout.src_layout == edge_layout.dst_layout {
+                    let mut emitted_dst_groups: BTreeSet<Vec<DeviceId>> = BTreeSet::new();
+                    for &cons_uid in &val.consumers {
+                        let cons_binding = &plan.unit_bindings[cons_uid as usize];
+                        if cons_binding.devices == binding.devices {
+                            continue;
+                        }
+                        if !emitted_dst_groups.insert(cons_binding.devices.clone()) {
+                            continue;
+                        }
+                        let already_present = cons_binding
+                            .devices
+                            .iter()
+                            .all(|&d| value_present_on.contains(&(vid, mb, d)));
+                        if already_present {
+                            continue;
+                        }
+                        let src = binding.devices[0];
+                        let dst = cons_binding.devices[0];
+                        let eng = if src < dst {
+                            EngineKind::P2pForwardChannel
+                        } else {
+                            EngineKind::P2pBackwardChannel
+                        };
+                        let eng_tag = if src < dst { 1 } else { 2 };
+                        let mut parts: BTreeSet<DeviceId> = BTreeSet::new();
+                        parts.extend(binding.devices.iter().copied());
+                        parts.extend(cons_binding.devices.iter().copied());
+                        let participants: Vec<DeviceId> = parts.into_iter().collect();
+                        let links = topology.route_links(src, dst);
+                        let dom = topology.group_lca_domain(&participants).unwrap_or(0);
+                        let probe_key = ProbeKey::CommTransfer {
+                            comm_kind: CommKind::P2pSendRecv,
+                            alg: edge_layout.comm_alg,
+                            domain_id: dom,
+                            group_size: participants.len() as u32,
+                            nbytes_bucket: OracleTable::size_bucket(val.nbytes),
+                        };
+                        let emp = oracle.get(&probe_key).map(|r| match &mut rng {
+                            None => r.latency.mean_us,
+                            Some(rr) => r.latency.sample_at(rr.next_u64() as usize),
+                        });
+                        if emp.is_none() {
+                            missing_probes.insert(probe_key);
+                        }
+                        let mut start_t = compute_end;
+                        for &d in &participants {
+                            start_t = start_t.max(*engine_free.get(&(d, eng_tag)).unwrap_or(&0.0));
+                        }
+                        let (s, e) = schedule_on_links(
+                            topology,
+                            &links,
+                            val.nbytes,
+                            start_t,
+                            emp,
+                            &mut rng,
+                            &mut link_flows,
+                            &mut congested_links,
+                        );
+                        for &d in &participants {
+                            engine_free.insert((d, eng_tag), e);
+                            per_device_comm_us[d as usize] += e - s;
+                        }
+                        let p2p_id = timeline.len() as u32;
+                        timeline.push(ScheduledOp {
+                            op_id: p2p_id,
+                            kind: OpKind::Comm {
+                                kind: CommKind::P2pSendRecv,
+                                alg: edge_layout.comm_alg,
+                                value_id: Some(vid),
+                                state_id: None,
+                                src_devices: binding.devices.clone(),
+                                dst_devices: cons_binding.devices.clone(),
+                                nbytes: val.nbytes,
+                            },
+                            devices: participants,
+                            engine: eng,
+                            start_us: s,
+                            end_us: e,
+                            deps: vec![op_id],
+                        });
+                        for &d in &cons_binding.devices {
+                            value_present_on.insert((vid, mb, d));
+                            value_delivered_op.insert((vid, mb, d), (p2p_id, e));
+                        }
+                        max_delivery_end = max_delivery_end.max(e);
+                    }
                 }
 
                 // Async HostOffload D2H right after producer completes.
@@ -1038,8 +1273,29 @@ pub fn simulate_flow_timeline(
                     });
                 }
             }
+
+            if Some(u_idx) == exit_bwd_uid {
+                active_mbs = active_mbs.saturating_sub(1);
+            }
+            for &v_nid in &succ[nid] {
+                let v_u = v_nid % n_units;
+                let v_mb = (v_nid / n_units) as u32;
+                let ready_for_v = if v_mb == mb {
+                    if plan.unit_bindings[v_u].devices != binding.devices {
+                        max_delivery_end
+                    } else {
+                        compute_end
+                    }
+                } else {
+                    compute_end
+                };
+                node_data_ready_us[v_nid] = node_data_ready_us[v_nid].max(ready_for_v);
+                indeg[v_nid] -= 1;
+                if indeg[v_nid] == 0 {
+                    ready.push(v_nid);
+                }
+            }
         }
-        per_mb_end_us.push(mb_max_end);
     }
 
     // Step-end global synchronization barrier (unless staggered optimizer is explicitly selected).

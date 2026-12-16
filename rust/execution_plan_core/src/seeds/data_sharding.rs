@@ -96,6 +96,36 @@ impl SeedGenerator for FsdpReplicatedSeed {
             ) {
                 out.push(p);
             }
+            if graph.wave.num_microbatches > 1 {
+                if let Some(mut p) = build_data_parallel_plan(
+                    "fsdp2_zero3_nosync",
+                    graph,
+                    topology,
+                    BlockParallelSpec::new(w, 1, 1, 1, 1, 1),
+                    true,
+                    false,
+                    ValueLifecycle::Keep,
+                ) {
+                    for s in &mut p.state_residencies {
+                        s.defer_grad_sync = true;
+                    }
+                    out.push(p);
+                }
+                if let Some(mut p) = build_data_parallel_plan(
+                    "fsdp2_zero2_nosync",
+                    graph,
+                    topology,
+                    BlockParallelSpec::new(w, 1, 1, 1, 1, 1),
+                    false,
+                    false,
+                    ValueLifecycle::Keep,
+                ) {
+                    for s in &mut p.state_residencies {
+                        s.defer_grad_sync = true;
+                    }
+                    out.push(p);
+                }
+            }
         }
         out
     }

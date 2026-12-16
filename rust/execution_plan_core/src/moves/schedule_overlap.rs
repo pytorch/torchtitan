@@ -150,23 +150,48 @@ impl MoveOperator for PrefetchGranularityMove {
             }
             out.push(c);
         }
-        // Variant 2: Toggle compile mode on non-exportable-free units.
-        let mut c2 = plan.clone();
-        let mut changed = false;
-        for (uid, b) in c2.unit_bindings.iter_mut().enumerate() {
-            if !graph.units[uid].non_exportable {
-                let next_mode = match b.compile_mode {
-                    BlockCompileMode::AotInductorCudaGraph => BlockCompileMode::AotInductorEager,
-                    _ => BlockCompileMode::AotInductorCudaGraph,
-                };
-                if b.compile_mode != next_mode {
-                    b.compile_mode = next_mode;
-                    changed = true;
+        // Variant 1b: Tune async cross-layer weight prefetch distance `{0, 1, 2}` for sharded/offloaded states.
+        if plan
+            .state_residencies
+            .iter()
+            .any(|s| s.is_sharded_collective() || s.cpu_offload)
+        {
+            for dist in [0u32, 1u32, 2u32] {
+                let already = plan
+                    .state_residencies
+                    .iter()
+                    .filter(|s| s.is_sharded_collective() || s.cpu_offload)
+                    .all(|s| s.prefetch_distance == dist);
+                if !already {
+                    let mut c = plan.clone();
+                    for s in &mut c.state_residencies {
+                        if s.is_sharded_collective() || s.cpu_offload {
+                            s.prefetch_distance = dist;
+                        }
+                    }
+                    out.push(c);
                 }
             }
         }
-        if changed {
-            out.push(c2);
+        // Variant 2: Explore compile mode globally (`AotInductorEager`, `AotInductorCudaGraph`, `ExplicitPythonOp`).
+        for target_mode in [
+            BlockCompileMode::AotInductorEager,
+            BlockCompileMode::AotInductorCudaGraph,
+            BlockCompileMode::ExplicitPythonOp,
+        ] {
+            let mut c2 = plan.clone();
+            let mut changed = false;
+            for (uid, b) in c2.unit_bindings.iter_mut().enumerate() {
+                if !graph.units[uid].non_exportable && graph.units[uid].kind != ExecUnitKind::Glue {
+                    if b.compile_mode != target_mode {
+                        b.compile_mode = target_mode;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                out.push(c2);
+            }
         }
         out
     }

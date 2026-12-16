@@ -309,6 +309,8 @@ class StateResidency:
     shard_group_size: int
     reshard_after_forward: bool
     cpu_offload: bool = False
+    defer_grad_sync: bool = False
+    prefetch_distance: int = 1
 
 
 @dataclass(slots=True)

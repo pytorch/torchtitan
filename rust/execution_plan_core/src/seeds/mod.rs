@@ -161,6 +161,8 @@ pub fn build_pipeline_plan(
                 shard_group_size: stage_parallel.dp_shard,
                 reshard_after_forward: reshard_after_forward && stage_parallel.dp_shard > 1,
                 cpu_offload,
+                defer_grad_sync: false,
+                prefetch_distance: if stage_parallel.dp_shard > 1 || cpu_offload { 1 } else { 0 },
             }
         })
         .collect();
@@ -243,9 +245,9 @@ pub fn build_data_parallel_plan(
         cpu_offload,
         &|_, _| lifecycle.clone(),
         false,
-        graph.wave.num_microbatches.max(1),
+        1,
         false,
-        false,
+        true,
     )
 }
 

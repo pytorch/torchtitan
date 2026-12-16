@@ -192,6 +192,14 @@ impl MoveOperator for AcesoResourceTradeMove {
                 }
             }
             out.push(flipped);
+            // Trade 1b: Flip deferred gradient ReduceScatter (`no_sync`) globally on sharded states.
+            let mut flipped_sync = plan.clone();
+            for s in &mut flipped_sync.state_residencies {
+                if s.is_sharded_collective() {
+                    s.defer_grad_sync = !s.defer_grad_sync;
+                }
+            }
+            out.push(flipped_sync);
         }
         // Trade 2: Under memory pressure, offload largest persistent state to CPU and keep activations.
         if bottleneck.kind == BottleneckKind::MemoryExceeded && !plan.state_residencies.is_empty() {

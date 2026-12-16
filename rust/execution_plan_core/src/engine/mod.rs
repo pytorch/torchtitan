@@ -61,8 +61,8 @@
 pub mod calibrate;
 
 use crate::eval::{evaluate_tier1, evaluate_tier2_crn, Tier1Outcome};
-use crate::ir::plan::{CompiledPlan, PlanState};
-use crate::ir::probe::{OracleTable, ProbeKey};
+use crate::ir::plan::{BlockCompileMode, CompiledPlan, PlanState};
+use crate::ir::probe::{OracleTable, ProbeKey, ProbeStatus};
 use crate::ir::topology::ClusterTopology;
 use crate::ir::{PlanError, TaskGraph};
 use crate::moves::register_default_moves;
@@ -141,6 +141,40 @@ fn plan_fingerprint(graph: &TaskGraph, plan: &PlanState) -> String {
     format!("{:016x}", h1.finish())
 }
 
+fn repair_unsupported_compile_modes(
+    graph: &TaskGraph,
+    oracle: &OracleTable,
+    plans: &mut [PlanState],
+) {
+    let mut unsupported: HashSet<(u32, BlockCompileMode)> = HashSet::new();
+    for (key, rec) in &oracle.records {
+        if rec.status == ProbeStatus::Unsupported {
+            if let ProbeKey::BlockExec {
+                archetype_id,
+                compile_mode,
+                ..
+            } = key
+            {
+                if *compile_mode != BlockCompileMode::ExplicitPythonOp {
+                    unsupported.insert((*archetype_id, *compile_mode));
+                }
+            }
+        }
+    }
+    if unsupported.is_empty() {
+        return;
+    }
+    for plan in plans.iter_mut() {
+        for (uid, binding) in plan.unit_bindings.iter_mut().enumerate() {
+            if let Some(unit) = graph.units.get(uid) {
+                if unsupported.contains(&(unit.archetype_id, binding.compile_mode)) {
+                    binding.compile_mode = BlockCompileMode::ExplicitPythonOp;
+                }
+            }
+        }
+    }
+}
+
 fn dedup_plans(plans: Vec<PlanState>, seen: &mut HashSet<u64>) -> Vec<PlanState> {
     let mut unique = Vec::new();
     for p in plans {
@@ -164,11 +198,12 @@ pub fn collect_seed_missing_probes(
     topology.validate()?;
 
     let mut seen = HashSet::new();
-    let raw_seeds: Vec<PlanState> = registry
+    let mut raw_seeds: Vec<PlanState> = registry
         .seeds
         .par_iter()
         .flat_map(|s| s.generate(graph, topology, oracle))
         .collect();
+    repair_unsupported_compile_modes(graph, oracle, &mut raw_seeds);
     let unique = dedup_plans(raw_seeds, &mut seen);
 
     let per_plan_missing: Vec<BTreeSet<ProbeKey>> = unique
@@ -200,11 +235,12 @@ pub fn optimize_plan_batch_lazy(
     let mut total_evals: usize = 0;
 
     // Step 1: Parallel seed generation across all registered SeedGenerators.
-    let raw_seeds: Vec<PlanState> = registry
+    let mut raw_seeds: Vec<PlanState> = registry
         .seeds
         .par_iter()
         .flat_map(|seed| seed.generate(graph, topology, oracle))
         .collect();
+    repair_unsupported_compile_modes(graph, oracle, &mut raw_seeds);
     let seed_plans = dedup_plans(raw_seeds, &mut seen);
 
     let eval_batch = |batch: &[PlanState]| -> Vec<(PlanState, Tier1Outcome)> {

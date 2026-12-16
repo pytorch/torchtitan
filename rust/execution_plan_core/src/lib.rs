@@ -733,4 +733,329 @@ mod tests {
         assert!(!res.top_plans.is_empty());
         assert!(res.top_plans[0].metrics.feasible);
     }
+
+    #[test]
+    fn test_event_driven_1f1b_pipeline_interleaves_microbatches_with_low_bubble() {
+        use crate::ir::probe::{EmpiricalDistribution, ProbeKey, ProbeRecord, ProbeStatus};
+        use crate::seeds::classic_pp::Contiguous1F1BSeed;
+        use crate::traits::SeedGenerator;
+        use crate::verify::deadlock::verify_deadlock_free;
+
+        // Build a 4-layer forward+backward DAG with 8 microbatches on 4 GPUs (1 layer per stage).
+        let mut g = sample_two_layer_graph(8);
+        g.units.clear();
+        g.values.clear();
+        g.states.clear();
+        let num_layers = 4u32;
+        for l in 0..num_layers {
+            let in_vids = if l == 0 { vec![] } else { vec![l - 1] };
+            g.units.push(ExecUnit {
+                id: l,
+                archetype_id: 0,
+                fqn: format!("layers.{l}"),
+                kind: ExecUnitKind::Forward,
+                layer_id: l,
+                loop_iter: 0,
+                state_id: Some(l),
+                paired_forward: None,
+                inputs: in_vids,
+                outputs: vec![l],
+                allow_cpu: false,
+                can_split_bw: false,
+                precision: PrecisionSpec::bf16(),
+                non_exportable: false,
+            });
+            g.values.push(ValueSpec {
+                id: l,
+                name: format!("h{l}"),
+                kind: ValueKind::Transient,
+                producer: Some(l),
+                consumers: if l + 1 < num_layers {
+                    vec![l + 1]
+                } else {
+                    vec![]
+                },
+                shape: vec![2, 512, 1024],
+                dtype_bytes: 2,
+                nbytes: 2_097_152,
+                is_dynamic_shape: false,
+                precision: PrecisionSpec::bf16(),
+            });
+            g.states.push(StateSpec {
+                id: l,
+                name: format!("layers.{l}"),
+                param_bytes: 64_000_000,
+                grad_bytes: 64_000_000,
+                opt_bytes: 256_000_000,
+                optimizer_kind: "AdamW".to_string(),
+                can_shard: true,
+                can_offload_cpu: true,
+                tied_unit_ids: vec![l],
+            });
+        }
+        // Append reverse-order BackwardCombined units chained via gradient values.
+        for rev_idx in 0..num_layers {
+            let l = num_layers - 1 - rev_idx;
+            let bwd_uid = num_layers + rev_idx;
+            let out_grad_vid = num_layers + rev_idx;
+            let mut bwd_inputs = vec![l];
+            if rev_idx > 0 {
+                bwd_inputs.push(num_layers + rev_idx - 1);
+            }
+            g.units.push(ExecUnit {
+                id: bwd_uid,
+                archetype_id: 0,
+                fqn: format!("layers.{l}.bwd"),
+                kind: ExecUnitKind::BackwardCombined,
+                layer_id: l,
+                loop_iter: 0,
+                state_id: Some(l),
+                paired_forward: Some(l),
+                inputs: bwd_inputs,
+                outputs: vec![out_grad_vid],
+                allow_cpu: false,
+                can_split_bw: false,
+                precision: PrecisionSpec::bf16(),
+                non_exportable: false,
+            });
+            g.values[l as usize].consumers.push(bwd_uid);
+            g.values.push(ValueSpec {
+                id: out_grad_vid,
+                name: format!("grad_h{l}"),
+                kind: ValueKind::Grad,
+                producer: Some(bwd_uid),
+                consumers: if rev_idx + 1 < num_layers {
+                    vec![bwd_uid + 1]
+                } else {
+                    vec![]
+                },
+                shape: vec![2, 512, 1024],
+                dtype_bytes: 2,
+                nbytes: 2_097_152,
+                is_dynamic_shape: false,
+                precision: PrecisionSpec::bf16(),
+            });
+            g.states[l as usize].tied_unit_ids.push(bwd_uid);
+        }
+        assert!(g.validate().is_ok());
+
+        let topo = ClusterTopology::single_node_nvswitch(4, 141 * (1u64 << 30));
+        let mut oracle = OracleTable::new();
+        for (kind, dur_us) in [
+            (ExecUnitKind::Forward, 1000.0),
+            (ExecUnitKind::BackwardCombined, 2000.0),
+        ] {
+            let key = ProbeKey::BlockExec {
+                archetype_id: 0,
+                kind,
+                parallel: BlockParallelSpec::local(),
+                remat_mode: "none".to_string(),
+                precision: PrecisionSpec::bf16(),
+                compile_mode: BlockCompileMode::AotInductorCudaGraph,
+            };
+            oracle.insert(ProbeRecord {
+                key,
+                latency: EmpiricalDistribution::from_samples(vec![dur_us]).unwrap(),
+                peak_mem_delta_bytes: 16_000_000,
+                steady_mem_delta_bytes: 8_000_000,
+                status: ProbeStatus::Ok,
+            });
+        }
+
+        let seeds = Contiguous1F1BSeed.generate(&g, &topo, &oracle);
+        let plan = seeds
+            .iter()
+            .find(|p| p.seed_name == "contiguous_1f1b_pp4")
+            .expect("contiguous_1f1b_pp4 seed should be generated");
+        let out = evaluate_tier1(&g, &topo, &oracle, plan, 0.05);
+        assert!(out.metrics.feasible);
+        verify_deadlock_free(&topo, &out.timeline).expect("interleaved 1F1B must be deadlock-free");
+
+        // Total compute work per stage is 8 * (1000 + 2000) = 24,000 us.
+        // Serial execution across 4 stages would take 4 * 24,000 = 96,000 us (75% bubble).
+        // True 1F1B interleaving achieves (8 + 4 - 1) * 3000 = 33,000 us (~27% bubble).
+        let total_compute_us: f64 = out
+            .timeline
+            .iter()
+            .filter(|op| matches!(op.kind, OpKind::ExecUnit { .. }))
+            .map(|op| op.end_us - op.start_us)
+            .sum();
+        let bubble_rate = 1.0 - total_compute_us / (4.0 * out.metrics.deterministic_step_us);
+        assert!(
+            bubble_rate < 0.40,
+            "expected interleaved 1F1B bubble rate < 40%, got {:.1}% (step_us={:.1})",
+            bubble_rate * 100.0,
+            out.metrics.deterministic_step_us
+        );
+    }
+
+    #[test]
+    fn test_defer_grad_sync_and_prefetch_distance_modeling() {
+        use crate::ir::probe::{EmpiricalDistribution, ProbeKey, ProbeRecord, ProbeStatus};
+        use crate::seeds::data_sharding::FsdpReplicatedSeed;
+        use crate::traits::SeedGenerator;
+
+        let mut g = sample_two_layer_graph(4);
+        // Append backward units so ReduceScatter ops are emitted for FSDP2.
+        for rev_idx in 0..2u32 {
+            let l = 1 - rev_idx;
+            let bwd_uid = 2 + rev_idx;
+            let grad_vid = 2 + rev_idx;
+            let mut inputs = vec![l];
+            if rev_idx > 0 {
+                inputs.push(grad_vid - 1);
+            }
+            g.units.push(ExecUnit {
+                id: bwd_uid,
+                archetype_id: 0,
+                fqn: format!("layers.{l}.bwd"),
+                kind: ExecUnitKind::BackwardCombined,
+                layer_id: l,
+                loop_iter: 0,
+                state_id: Some(l),
+                paired_forward: Some(l),
+                inputs,
+                outputs: vec![grad_vid],
+                allow_cpu: false,
+                can_split_bw: false,
+                precision: PrecisionSpec::bf16(),
+                non_exportable: false,
+            });
+            g.values[l as usize].consumers.push(bwd_uid);
+            g.values.push(ValueSpec {
+                id: grad_vid,
+                name: format!("grad_h{l}"),
+                kind: ValueKind::Grad,
+                producer: Some(bwd_uid),
+                consumers: if rev_idx == 0 { vec![bwd_uid + 1] } else { vec![] },
+                shape: vec![2, 1024, 1024],
+                dtype_bytes: 2,
+                nbytes: 4_194_304,
+                is_dynamic_shape: false,
+                precision: PrecisionSpec::bf16(),
+            });
+            g.states[l as usize].tied_unit_ids.push(bwd_uid);
+        }
+        assert!(g.validate().is_ok());
+
+        let topo = ClusterTopology::single_node_nvswitch(4, 141 * (1u64 << 30));
+        let mut oracle = OracleTable::new();
+        for (kind, dur_us) in [
+            (ExecUnitKind::Forward, 2000.0),
+            (ExecUnitKind::BackwardCombined, 4000.0),
+        ] {
+            let key = ProbeKey::BlockExec {
+                archetype_id: 0,
+                kind,
+                parallel: BlockParallelSpec::local(),
+                remat_mode: "none".to_string(),
+                precision: PrecisionSpec::bf16(),
+                compile_mode: BlockCompileMode::AotInductorCudaGraph,
+            };
+            oracle.insert(ProbeRecord {
+                key,
+                latency: EmpiricalDistribution::from_samples(vec![dur_us]).unwrap(),
+                peak_mem_delta_bytes: 8_000_000,
+                steady_mem_delta_bytes: 4_000_000,
+                status: ProbeStatus::Ok,
+            });
+        }
+
+        let seeds = FsdpReplicatedSeed.generate(&g, &topo, &oracle);
+        let sync_plan = seeds
+            .iter()
+            .find(|p| p.seed_name == "fsdp2_zero3")
+            .expect("fsdp2_zero3 seed");
+        let nosync_plan = seeds
+            .iter()
+            .find(|p| p.seed_name == "fsdp2_zero3_nosync")
+            .expect("fsdp2_zero3_nosync seed");
+
+        let sync_out = evaluate_tier1(&g, &topo, &oracle, sync_plan, 0.05);
+        let nosync_out = evaluate_tier1(&g, &topo, &oracle, nosync_plan, 0.05);
+        assert!(sync_out.metrics.feasible);
+        assert!(nosync_out.metrics.feasible);
+
+        let count_rs = |ops: &[crate::ir::plan::ScheduledOp]| {
+            ops.iter()
+                .filter(|op| {
+                    matches!(
+                        op.kind,
+                        OpKind::Comm {
+                            kind: CommKind::ReduceScatter,
+                            ..
+                        }
+                    )
+                })
+                .count()
+        };
+        assert!(
+            count_rs(&nosync_out.timeline) < count_rs(&sync_out.timeline),
+            "defer_grad_sync should emit fewer ReduceScatter ops ({} vs {})",
+            count_rs(&nosync_out.timeline),
+            count_rs(&sync_out.timeline)
+        );
+        assert!(
+            nosync_out.metrics.bottleneck.memory_peak_bytes
+                > sync_out.metrics.bottleneck.memory_peak_bytes,
+            "defer_grad_sync must account for unsharded gradient accumulation HBM"
+        );
+
+        // Comparing prefetch_distance=0 vs prefetch_distance=1: prefetch_distance=1 hides AllGather.
+        let mut no_prefetch = sync_plan.clone();
+        for st in &mut no_prefetch.state_residencies {
+            st.prefetch_distance = 0;
+        }
+        let no_pf_out = evaluate_tier1(&g, &topo, &oracle, &no_prefetch, 0.05);
+        assert!(no_pf_out.metrics.feasible);
+        assert!(
+            sync_out.metrics.deterministic_step_us <= no_pf_out.metrics.deterministic_step_us,
+            "prefetch_distance=1 ({:.1} us) should be <= prefetch_distance=0 ({:.1} us)",
+            sync_out.metrics.deterministic_step_us,
+            no_pf_out.metrics.deterministic_step_us
+        );
+    }
+
+    #[test]
+    fn test_unsupported_compile_mode_probe_demotes_archetype_to_explicit_python_op() {
+        use crate::engine::{build_default_registry, optimize_plan_batch_lazy, SearchOptions};
+        use crate::ir::probe::{EmpiricalDistribution, ProbeKey, ProbeRecord, ProbeStatus};
+
+        let g = sample_two_layer_graph(2);
+        let topo = ClusterTopology::single_node_nvswitch(2, 141 * (1u64 << 30));
+        let reg = build_default_registry();
+        let mut oracle = OracleTable::new();
+        oracle.insert(ProbeRecord {
+            key: ProbeKey::BlockExec {
+                archetype_id: 0,
+                kind: ExecUnitKind::Forward,
+                parallel: BlockParallelSpec::local(),
+                remat_mode: "none".to_string(),
+                precision: PrecisionSpec::bf16(),
+                compile_mode: BlockCompileMode::AotInductorCudaGraph,
+            },
+            latency: EmpiricalDistribution::from_samples(vec![1000.0]).unwrap(),
+            peak_mem_delta_bytes: 0,
+            steady_mem_delta_bytes: 0,
+            status: ProbeStatus::Unsupported,
+        });
+        let opts = SearchOptions {
+            num_iterations: 2,
+            beam_width: 4,
+            tier2_pool_size: 4,
+            tier2_mc_trials: 4,
+            top_k: 2,
+            cvar_weight: 0.15,
+            subproblem_budget_ms: 10,
+            compile_budget_ms: 2_000,
+            random_seed: 3,
+            fragmentation_margin: 0.05,
+        };
+        let res = optimize_plan_batch_lazy(&g, &topo, &oracle, &reg, &opts).unwrap();
+        assert!(!res.top_plans.is_empty());
+        assert!(res.top_plans[0].metrics.feasible);
+        for binding in &res.top_plans[0].plan.unit_bindings {
+            assert_eq!(binding.compile_mode, BlockCompileMode::ExplicitPythonOp);
+        }
+    }
 }
