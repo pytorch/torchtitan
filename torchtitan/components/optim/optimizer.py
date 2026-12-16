@@ -279,9 +279,9 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
         Newton-Schulz there and copies the result back. Momentum, parameters,
         gradients and the exchange between ranks stay where they are, so this only
         changes anything when the parameters live on the host."""
-        moment_cpu_offload_fqns: tuple[str, ...] | None = None
+        moment_cpu_offload_fqns: list[str] | None = None
         """FQN globs selecting which Muon momenta live in pinned CPU memory.
-        ``("*",)`` selects all Muon parameters. ``None`` keeps momentum on the device.
+        ``["*"]`` selects all Muon parameters. ``None`` keeps momentum on the device.
         See ``CPU_OFFLOADED_MOMENTS.md``."""
         max_nccl_ctas_for_comms: int = -1  # Cap NCCL CTAs to save memory; <=0 disables.
         """Limit NCCL CTAs for DistMuon redistribution only; ``<= 0`` disables.
@@ -304,12 +304,12 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
             patterns = self.moment_cpu_offload_fqns
             if patterns is None:
                 return
-            if not isinstance(patterns, tuple):
+            if not isinstance(patterns, list):
                 raise ValueError(
-                    "moment_cpu_offload_fqns must be None or a tuple of FQN patterns"
+                    "moment_cpu_offload_fqns must be None or a list of FQN patterns"
                 )
             for pattern in patterns:
-                if not isinstance(pattern, str) or not any(
+                if not any(
                     fnmatch(fqn, pattern) for fqn in self.compute_sharding_by_fqn
                 ):
                     raise ValueError(f"No Muon parameter matches {pattern!r}")
@@ -366,15 +366,11 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
             transport_meshes = parallelism_context.build_optimizer_meshes(
                 axes_list, backend=backend, pg_options=pg_options
             )
-        groups = cast(Iterable[dict[str, Any]], params)
+        groups = list(cast(Iterable[dict[str, Any]], params))
         patterns = config.moment_cpu_offload_fqns
         offload_fqns = None
         if patterns is not None:
-            # A pattern can match parameters on other pipeline stages.
-            groups = [
-                {**group, "param_names": tuple(group["param_names"])}
-                for group in groups
-            ]
+            # Patterns may match only parameters on other pipeline stages.
             offload_fqns = tuple(
                 fqn
                 for group in groups

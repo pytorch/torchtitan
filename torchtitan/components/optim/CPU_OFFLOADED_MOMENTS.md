@@ -2,9 +2,9 @@
 
 ### DistMuon
 
-Set `DistMuon.Config(..., moment_cpu_offload_fqns=("*",))` to keep every Muon
-parameter's momentum in pinned CPU memory. For partial offload, pass a tuple
-of parameter names or glob patterns, such as `("layers.*.attention.wo.weight",)`.
+Set `DistMuon.Config(..., moment_cpu_offload_fqns=["*"])` to keep every Muon
+parameter's momentum in pinned CPU memory. For partial offload, pass a list
+of parameter names or glob patterns, such as `["layers.*.attention.wo.weight"]`.
 `None` (the default) keeps all momentum on the accelerator.
 Parameters, gradients and computation remain on the accelerator.
 
@@ -12,17 +12,23 @@ Requires contiguous accelerator shards and eager optimizer execution;
 FSDP parameter CPU offload is incompatible. The CUDA allocator check and NUMA
 guidance below also apply.
 
-With zero-copy, Muon's momentum kernels read and write host memory during
-execution. DistMuon prefetches momentum so these kernels access device memory
-and transfers can overlap Newton-Schulz work in another bucket. The overlap
-depends on the selected FQNs and matrix shapes. This costs two temporary
-device buffers, each as large as the largest selected local momentum shard.
+DistMuon stages each selected momentum through two temporary device buffers.
+H2D and D2H copies run on side streams and can overlap other optimizer work,
+such as Newton-Schulz in another bucket. The momentum kernel accesses device
+memory. With zero-copy, the update kernel accesses host memory directly.
+The overlap depends on the selected FQNs and matrix shapes.
+
+| | Staged (DistMuon) | Zero-copy (Adam, AdamW) |
+|---|---|---|
+| Extra device memory | Two buffers, each the largest selected local shard | No staging buffers |
+| Transfers | Copy streams | Inside the update kernel |
 
 On the tested H800 and Ascend 910B3 workloads, zero-copy took about twice as
 long as staging for the Muon step with PyTorch kernels (1.58× on H800 with
-Triton kernels). Adam and AdamW use a fused pointwise update with no separate
-Newton-Schulz phase to overlap transfers. Zero-copy lets that update access
-both moments in place without staging buffers. See the
+Triton kernels). These measurements concern Muon. Adam and AdamW currently
+use zero-copy to access both moments without staging buffers. We have not
+benchmarked Adam staging against zero-copy here; the performance depends on
+the workload and scheduling. See the
 [FlexShard pipeline](../../distributed/flex_shard/README.md#momentum-cpu-offload).
 
 ### Adam and AdamW
