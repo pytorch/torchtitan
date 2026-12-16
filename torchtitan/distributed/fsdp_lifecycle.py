@@ -30,6 +30,43 @@ class _PartialBackwardHooks(NamedTuple):
     after_forward: Callable[[Any], Any]
 
 
+def fsdp_units(
+    root: FSDPModule,
+) -> list[tuple[list[nn.Module], list[nn.Parameter], list[int]]]:
+    """Return the FSDP units under ``root``, in module registration order.
+
+    Each unit is ``(modules, params, prefetches)``: the modules that share one
+    FSDP state (more than one for ``fully_shard([norm, lm_head])``), the sharded
+    parameters it manages, and the indices of the units its pre-forward hook
+    prefetches (``set_modules_to_forward_prefetch``).
+    """
+    # TODO: Use public APIs for a unit's managed parameters and a per-module
+    # post-optimizer event: https://github.com/pytorch/pytorch/issues/209152.
+    # Until then UpdateOverlap reads each unit's forward prefetch targets and
+    # relies on the root's pre-forward making the all-gather copy-in stream
+    # wait for the current stream, also under CUDA graph capture.
+    states: dict[int, Any] = {}
+    modules: dict[int, list[nn.Module]] = {}
+    for module in cast(nn.Module, root).modules():
+        if isinstance(module, FSDPModule):
+            state = module._get_fsdp_state()
+            states.setdefault(id(state), state)
+            modules.setdefault(id(state), []).append(module)
+    index = {key: i for i, key in enumerate(states)}
+    return [
+        (
+            modules[key],
+            [
+                fsdp_param.sharded_param
+                for group in state._fsdp_param_groups
+                for fsdp_param in group.fsdp_params
+            ],
+            [index[id(target)] for target in state._states_to_forward_prefetch],
+        )
+        for key, state in states.items()
+    ]
+
+
 def complete_fsdp_grouped_forward(module: FSDPModule, output: Any) -> Any:
     """Finish a partial FSDP grouped forward, retaining its output hooks."""
     # TODO: Use public partial-group forward completion for repeated standalone
@@ -121,6 +158,10 @@ def fsdp_partial_backwards(
             state_ctx.is_last_backward = False
         # Explicit unshard avoids leaving an eager all-gather event for the
         # next FSDP module when CUDA graph capture follows the warmup.
+        # It skips ``module``'s forward pre-hooks, including the wait for the
+        # overlapped optimizer update (optim.overlap_update_with_forward). That is
+        # safe only because ``module`` (lm_head) shares its FSDP unit with a module
+        # whose forward ran first; UpdateOverlap asserts it.
         with spmd.no_typecheck():
             module.unshard()
         yield _PartialBackwardHooks(before_last_forward, after_forward)

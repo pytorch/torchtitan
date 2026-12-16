@@ -882,7 +882,18 @@ def test_optim_update_clips_before_parameter_update() -> None:
     assert events == ["clip", "step"]
 
 
-def test_initialize_optim_builds_component() -> None:
+@pytest.mark.parametrize(
+    "per_group, graphs_disabled, graphs_supported, persistent",
+    [
+        (True, False, True, True),
+        (True, True, True, False),
+        (True, False, False, False),
+        (False, False, True, False),
+    ],
+)
+def test_initialize_optim_builds_component(
+    per_group: bool, graphs_disabled: bool, graphs_supported: bool, persistent: bool
+) -> None:
     optim = MagicMock()
     optim_config = SimpleNamespace(build=MagicMock(return_value=optim))
     engine = cast(
@@ -891,7 +902,11 @@ def test_initialize_optim_builds_component() -> None:
             config=SimpleNamespace(
                 optim=optim_config,
                 profiler=Profiler.Config(),
-                training=SimpleNamespace(steps=10),
+                training=SimpleNamespace(
+                    steps=10,
+                    accelerator_graph_per_microbatch_group=per_group,
+                    disable_accelerator_graphs=graphs_disabled,
+                ),
             ),
             model_parts=[MagicMock()],
             pp_has_last_stage=True,
@@ -900,13 +915,19 @@ def test_initialize_optim_builds_component() -> None:
         ),
     )
 
-    TrainingEngine._initialize_optim(engine)
+    # Gradients persist exactly when per-group accelerator graphs run.
+    with patch(
+        "torchtitan.training_engine.accelerator_graphs_supported",
+        return_value=graphs_supported,
+    ):
+        TrainingEngine._initialize_optim(engine)
 
     optim_config.build.assert_called_once_with(
         model_parts=engine.model_parts,
         parallelism_context=engine.parallelism_context,
         training_steps=10,
         pp_has_last_stage=True,
+        persistent_gradients=persistent,
         cuda_graph_annotation_config=None,
     )
     engine.model_cls._register_optimizer_hooks.assert_called_once_with(

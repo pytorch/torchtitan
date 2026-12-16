@@ -535,6 +535,11 @@ def _muse_spark_816b_dist_moe_bf16_spmd_64(*, fake_backend: bool) -> Trainer.Con
         replace(cast(AdamW.Config, optimizer), moment_cpu_offload_fraction=1.0)
         for optimizer in config.optim.optimizer.optimizers
     ]
+    # Run the AdamW step, which reads and writes the offloaded moments over the
+    # host link, beside the next step's first forward (CPU_OFFLOADED_MOMENTS.md).
+    # It keeps two device slots of the largest unit's moments: 2 x 1.53 GiB per
+    # rank for one block (measured +3.06 GiB peak on 8 layers with FakePG).
+    config.optim = replace(config.optim, overlap_update_with_forward=True)
     return config
 
 

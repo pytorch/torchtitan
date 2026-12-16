@@ -10,6 +10,7 @@ from unittest import mock
 import pytest
 
 from torchtitan.components.checkpointer.dcp import CheckpointManager
+from torchtitan.components.optim import OptimizersContainer
 from torchtitan.components.validator import Validator
 from torchtitan.config import DebugConfig, PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
@@ -87,6 +88,71 @@ def test_per_group_accelerator_graph_config_restrictions() -> None:
         training=TrainingConfig(accelerator_graph_per_microbatch_group=True),
         parallelism=ParallelismConfig(pipeline_parallel_degree=2),
     )
+
+
+def test_overlap_update_with_forward_config_restrictions() -> None:
+    from torchtitan.components.optim import DistMuon, EMA, Optim
+
+    overlap = Optim.Config(overlap_update_with_forward=True)
+    training = TrainingConfig(disable_accelerator_graphs=True)
+    with pytest.raises(ValueError, match="does not support enable_accelerator_graph"):
+        Optim.Config(overlap_update_with_forward=True, enable_accelerator_graph=True)
+    with pytest.raises(ValueError, match="does not support ema"):
+        Optim.Config(overlap_update_with_forward=True, ema=EMA.Config(decays=[0.9]))
+    with pytest.raises(ValueError, match="supports only Adam and AdamW"):
+        Optim.Config(
+            overlap_update_with_forward=True,
+            optimizer=OptimizersContainer.Config(
+                optimizers=[
+                    DistMuon.Config(
+                        pattern=".*", compute_sharding_by_fqn={}, bucket_configs=[]
+                    )
+                ]
+            ),
+        )
+    with pytest.raises(ValueError, match="does not support pipeline parallelism"):
+        TrainingEngine.Config(
+            optim=overlap,
+            training=training,
+            parallelism=ParallelismConfig(pipeline_parallel_degree=2),
+        )
+    with pytest.raises(ValueError, match="requires FullyShardConfig"):
+        TrainingEngine.Config(
+            optim=overlap,
+            training=training,
+            parallelism=ParallelismConfig(storage_sharding=FlexShardConfig()),
+        )
+    with pytest.raises(ValueError, match="requires FullyShardConfig"):
+        TrainingEngine.Config(
+            optim=overlap,
+            training=training,
+            parallelism=ParallelismConfig(
+                storage_sharding=FullyShardConfig(enable_cpu_offloading=True)
+            ),
+            debug=DebugConfig(distinct_seed_mesh_axes=["dp_shard"]),
+        )
+    with pytest.raises(ValueError, match="not supported with GraphTrainer"):
+        GraphTrainer.Config(
+            model=llama3_debugmodel(attn_backend="flex").model,
+            optim=overlap,
+            training=training,
+        )
+
+    TrainingEngine.Config(optim=overlap, training=training)
+    with pytest.raises(ValueError, match="accelerator_graph_per_microbatch_group"):
+        TrainingEngine.Config(optim=overlap)
+    per_group_graphs = TrainingConfig(accelerator_graph_per_microbatch_group=True)
+    with (
+        mock.patch(
+            "torchtitan.training_engine.accelerator_graphs_supported",
+            return_value=True,
+        ),
+        mock.patch("torchtitan.training_engine.utils.device_type", "xpu"),
+        pytest.raises(ValueError, match="accelerator graphs only on CUDA"),
+    ):
+        TrainingEngine.Config(optim=overlap, training=per_group_graphs)
+    # Per-group graphs capture the waits as event-wait nodes.
+    TrainingEngine.Config(optim=overlap, training=per_group_graphs)
 
 
 def test_lazy_preprocessing_config_restrictions() -> None:
