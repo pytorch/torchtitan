@@ -1296,8 +1296,8 @@ def _scored_group(group_id: int, rewards: list[float | None]) -> RolloutGroup:
     [
         (1, [[1.0], [0.0]], 0.5, None),
         (2, [[1.0, 0.0], [0.0, 0.0]], 0.25, 0.5),
-        # Unscored rollouts (reward None) are skipped; the prompt with none scored is left out.
-        (2, [[None, 1.0], [None, None]], 1.0, 1.0),
+        # Unscored rollouts (reward None) are skipped from _mean; a prompt with none scored counts as 0.0 in best_of_n.
+        (2, [[None, 1.0], [None, None]], 1.0, 0.5),
     ],
 )
 def test_validate_rolls_out_each_prompt_n_times(
@@ -1347,6 +1347,35 @@ def test_validate_rolls_out_each_prompt_n_times(
     assert aggregated["validation_reward/_mean"] == expected_mean
     best_of_key = f"validation_reward/best_of_{num_samples_per_prompt}/mean"
     assert aggregated.get(best_of_key) == expected_best_of
+
+
+def test_validate_best_of_n_counts_failed_groups_as_zero() -> None:
+    """A prompt whose rollout group raises counts as 0.0 so best_of_n keeps a fixed denominator."""
+    controller = object.__new__(Controller)
+    controller.config = SimpleNamespace(
+        async_loop=SimpleNamespace(
+            validation=ValidationConfig(steps=2, num_samples_per_prompt=4)
+        )
+    )
+    controller._sampling = RequestSampling(
+        temperature=0.8, stop_token_ids=[1], num_topk_logprobs=0, seed=7
+    )
+    controller._validation_group_ids = itertools.count(start=-1, step=-1)
+    controller.generator_router = SimpleNamespace(
+        release_groups=SimpleNamespace(call_one=AsyncMock())
+    )
+    controller.rollout_recorder = SimpleNamespace(record=lambda **kwargs: None)
+    controller._rollouter = SimpleNamespace(
+        get_validation_samples=lambda steps: ["a", "b"],
+        run_group_rollouts=AsyncMock(
+            side_effect=[_scored_group(-1, [1.0, 0.0, 0.0, 0.0]), RuntimeError("boom")]
+        ),
+    )
+
+    metrics = asyncio.run(controller.validate(step=0))
+    aggregated = m.MetricsProcessor._aggregate_metrics(metrics)
+    assert aggregated["validation/group_failures/sum"] == 1.0
+    assert aggregated["validation_reward/best_of_4/mean"] == 0.5
 
 
 def test_validation_config_rejects_bad_sampling() -> None:
