@@ -65,20 +65,23 @@ class GptOssAttention(Attention):
         sliding_window_size: int | None = None
         """Per-layer causal sliding-window size"""
         rope: RoPE.Config
-        yarn_factor: float = 1.0
-        """``factor`` of the YaRN scaling on ``rope``; ``1.0`` without YaRN."""
 
         @property
         def softmax_scale(self) -> float:
             scale = 1.0 / math.sqrt(self.head_dim)
-            attention_factor = 0.1 * math.log(self.yarn_factor) + 1.0
-            return scale * attention_factor * attention_factor
+            # RoPE is a pure rotation; apply YaRN's Q/K magnitude here.
+            mscale = self.rope.attention_factor()
+            scale *= mscale * mscale
+            return scale
 
         def __post_init__(self) -> None:
             Attention.Config.__post_init__(self)
-            if self.yarn_factor < 1.0:
+            # softmax_scale applies the attention factor; a scaled cache would apply it twice.
+            if self.rope.apply_attention_factor and self.rope.attention_factor() != 1.0:
                 raise ValueError(
-                    f"GptOssAttention yarn_factor must be >= 1, got {self.yarn_factor}."
+                    "GptOssAttention applies attention_factor in softmax_scale; "
+                    "set apply_attention_factor=False on rope, "
+                    f"got attention_factor={self.rope.attention_factor()}."
                 )
 
         def flops(self, positions: torch.Tensor) -> int:

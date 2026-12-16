@@ -151,7 +151,6 @@ def make_mla_attention_config(
     qk_rope_head_dim: int,
     v_head_dim: int,
     mscale: float = 1.0,
-    yarn_factor: float,
     attn_backend: str,
     linear_init: dict[str, Callable],
     norm_init: dict[str, Callable],
@@ -228,7 +227,6 @@ def make_mla_attention_config(
         qk_rope_head_dim=qk_rope_head_dim,
         v_head_dim=v_head_dim,
         mscale=mscale,
-        yarn_factor=yarn_factor,
         wq=wq,
         wq_a=wq_a,
         wq_b=wq_b,
@@ -271,7 +269,6 @@ def build_mla_moe_layers(
     qk_rope_head_dim: int,
     v_head_dim: int,
     mscale: float,
-    yarn_factor: float,
     dense_hidden_dim: int,
     moe_hidden_dim: int,
     num_experts: int,
@@ -322,7 +319,6 @@ def build_mla_moe_layers(
             qk_rope_head_dim=qk_rope_head_dim,
             v_head_dim=v_head_dim,
             mscale=mscale,
-            yarn_factor=yarn_factor,
             attn_backend=attn_backend,
             linear_init=linear_init,
             norm_init=norm_init,
@@ -474,7 +470,6 @@ def _debugmodel(
     n_dense_layers = 1
 
     enable_sp = parallelism.enable_sequence_parallel
-    yarn = YaRNScalingConfig(factor=40.0, attention_factor_override=1.0)
     layers = _build_dsv3_layers(
         n_layers=n_layers,
         n_dense_layers=n_dense_layers,
@@ -486,7 +481,6 @@ def _debugmodel(
         qk_rope_head_dim=rope_dim,
         v_head_dim=128,
         mscale=0.70,
-        yarn_factor=yarn.factor,
         dense_hidden_dim=dense_hidden_dim,
         moe_hidden_dim=moe_hidden_dim,
         num_experts=num_experts,
@@ -500,7 +494,8 @@ def _debugmodel(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling=yarn,
+            scaling=YaRNScalingConfig(factor=40.0),
+            apply_attention_factor=False,
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
@@ -556,7 +551,6 @@ def _16b(
     n_dense_layers = 1
 
     enable_sp = parallelism.enable_sequence_parallel
-    yarn = YaRNScalingConfig(factor=40.0, attention_factor_override=1.0)
     layers = _build_dsv3_layers(
         n_layers=n_layers,
         n_dense_layers=n_dense_layers,
@@ -568,7 +562,6 @@ def _16b(
         qk_rope_head_dim=rope_dim,
         v_head_dim=128,
         mscale=0.70,
-        yarn_factor=yarn.factor,
         dense_hidden_dim=dense_hidden_dim,
         moe_hidden_dim=moe_hidden_dim,
         num_experts=num_experts,
@@ -582,7 +575,8 @@ def _16b(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling=yarn,
+            scaling=YaRNScalingConfig(factor=40.0),
+            apply_attention_factor=False,
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
@@ -639,7 +633,6 @@ def _236b(
     n_dense_layers = 1
 
     enable_sp = parallelism.enable_sequence_parallel
-    yarn = YaRNScalingConfig(factor=40.0, attention_factor_override=1.0)
     layers = _build_dsv3_layers(
         n_layers=n_layers,
         n_dense_layers=n_dense_layers,
@@ -651,7 +644,6 @@ def _236b(
         qk_rope_head_dim=rope_dim,
         v_head_dim=128,
         mscale=1.0,
-        yarn_factor=yarn.factor,
         dense_hidden_dim=dense_hidden_dim,
         moe_hidden_dim=moe_hidden_dim,
         num_experts=num_experts,
@@ -667,7 +659,8 @@ def _236b(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling=yarn,
+            scaling=YaRNScalingConfig(factor=40.0),
+            apply_attention_factor=False,
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
@@ -724,7 +717,6 @@ def _671b(
     n_dense_layers = 3
 
     enable_sp = parallelism.enable_sequence_parallel
-    yarn = YaRNScalingConfig(factor=40.0, attention_factor_override=1.0)
     layers = _build_dsv3_layers(
         n_layers=n_layers,
         n_dense_layers=n_dense_layers,
@@ -736,7 +728,6 @@ def _671b(
         qk_rope_head_dim=rope_dim,
         v_head_dim=128,
         mscale=1.0,
-        yarn_factor=yarn.factor,
         dense_hidden_dim=dense_hidden_dim,
         moe_hidden_dim=moe_hidden_dim,
         num_experts=num_experts,
@@ -753,7 +744,8 @@ def _671b(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling=yarn,
+            scaling=YaRNScalingConfig(factor=40.0),
+            apply_attention_factor=False,
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,

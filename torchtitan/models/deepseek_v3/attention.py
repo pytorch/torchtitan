@@ -6,7 +6,6 @@
 
 """DeepSeek V3 multi-head latent attention."""
 
-import math
 from dataclasses import dataclass
 
 import spmd_types as spmd
@@ -48,22 +47,22 @@ class DeepSeekMLAAttention(Attention):
         rope: RoPE.Config
         inner_attention: MLAAttention.Config  # pyrefly: ignore[bad-override]
         mscale: float = 1.0
-        """Coefficient of YaRN's ``attention_factor`` in ``softmax_scale``."""
-        yarn_factor: float = 1.0
-        """``factor`` of the YaRN scaling on ``rope``; ``1.0`` without YaRN."""
 
         @property
         def softmax_scale(self) -> float:
             qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
             scale = qk_head_dim**-0.5
-            attention_factor = 0.1 * self.mscale * math.log(self.yarn_factor) + 1.0
-            return scale * attention_factor * attention_factor
+            mscale = self.rope.attention_factor(mscale=self.mscale)
+            return scale * mscale * mscale
 
         def __post_init__(self) -> None:
             Attention.Config.__post_init__(self)
-            if self.yarn_factor < 1.0:
+            # softmax_scale applies the attention factor; a scaled cache would apply it twice.
+            if self.rope.apply_attention_factor and self.rope.attention_factor() != 1.0:
                 raise ValueError(
-                    f"DeepSeekMLAAttention yarn_factor must be >= 1, got {self.yarn_factor}."
+                    "DeepSeekMLAAttention applies attention_factor in softmax_scale; "
+                    "set apply_attention_factor=False on rope, "
+                    f"got attention_factor={self.rope.attention_factor()}."
                 )
             if not isinstance(self.inner_attention, MLAAttention.Config):
                 raise ValueError(

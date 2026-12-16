@@ -304,7 +304,6 @@ def _debugmodel(
     num_experts = 8
     n_dense_layers = 1
     enable_sp = parallelism.enable_sequence_parallel
-    yarn = YaRNScalingConfig(factor=40.0, attention_factor_override=1.0)
 
     layers = _build_kimi_layers(
         n_layers=n_layers,
@@ -317,7 +316,6 @@ def _debugmodel(
         qk_rope_head_dim=rope_dim,
         v_head_dim=128,
         mscale=0.70,
-        yarn_factor=yarn.factor,
         dense_hidden_dim=dense_hidden_dim,
         moe_hidden_dim=moe_hidden_dim,
         num_experts=num_experts,
@@ -329,7 +327,8 @@ def _debugmodel(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling=yarn,
+            scaling=YaRNScalingConfig(factor=40.0),
+            apply_attention_factor=False,
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,
@@ -398,7 +397,6 @@ def _moonlight_16b_a3b_config(
         qk_rope_head_dim=64,
         v_head_dim=128,
         mscale=1.0,
-        yarn_factor=1.0,
         dense_hidden_dim=11264,
         moe_hidden_dim=1408,
         num_experts=64,
@@ -518,7 +516,6 @@ def _kimi_k2_5(
     num_experts = 384
     n_dense_layers = 1
     enable_sp = parallelism.enable_sequence_parallel
-    yarn = YaRNScalingConfig(factor=64.0, attention_factor_override=1.0)
 
     layers = _build_kimi_layers(
         n_layers=n_layers,
@@ -531,7 +528,6 @@ def _kimi_k2_5(
         qk_rope_head_dim=rope_dim,
         v_head_dim=128,
         mscale=1.0,
-        yarn_factor=yarn.factor,
         dense_hidden_dim=dense_hidden_dim,
         moe_hidden_dim=moe_hidden_dim,
         num_experts=num_experts,
@@ -545,7 +541,8 @@ def _kimi_k2_5(
             dim=rope_dim,
             max_context_length=seq_len,
             theta=50000.0,
-            scaling=yarn,
+            scaling=YaRNScalingConfig(factor=64.0),
+            apply_attention_factor=False,
         ),
         enable_sp=enable_sp,
         enable_ep=parallelism.expert_parallel_degree > 1,

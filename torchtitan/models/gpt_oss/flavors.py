@@ -94,7 +94,6 @@ def _make_gptoss_attn_config(
     n_kv_heads: int = 8,
     head_dim: int = 64,
     sliding_window_size: int | None = None,
-    yarn_factor: float,
     rope: RoPE.Config,
     enable_sp: bool,
 ) -> GptOssAttention.Config:
@@ -163,7 +162,6 @@ def _make_gptoss_attn_config(
         sliding_window_size=sliding_window_size,
         inner_attention=inner_attention,
         param_init=sinks_init,
-        yarn_factor=yarn_factor,
         rope=dataclasses.replace(rope, sharding_config=rope_cache_sharding_config()),
         sharding_config=attention_sharding_config(enable_sp=enable_sp),
     )
@@ -219,7 +217,6 @@ def _build_gptoss_layers(
     top_k: int,
     load_balance_coeff: float | None,
     attn_backend: str = "varlen",
-    yarn_factor: float,
     rope: RoPE.Config,
     enable_sp: bool,
     enable_ep: bool,
@@ -237,7 +234,6 @@ def _build_gptoss_layers(
             layer_id=layer_id,
             attn_backend=attn_backend,
             sliding_window_size=128 if layer_id % 2 == 0 else None,
-            yarn_factor=yarn_factor,
             rope=rope,
             enable_sp=enable_sp,
         )
@@ -300,7 +296,6 @@ def _debugmodel(
     dim = 256
     hidden_dim = 2880
     n_layers = 4
-    yarn = YaRNScalingConfig(factor=32, truncate=False, attention_factor_override=1.0)
     return GptOssModel.Config(
         max_context_length=seq_len,
         vocab_size=2048,
@@ -334,12 +329,12 @@ def _debugmodel(
             top_k=4,
             load_balance_coeff=None,
             attn_backend=attn_backend,
-            yarn_factor=yarn.factor,
             rope=CosSinRoPE.Config(
                 dim=64,
                 max_context_length=seq_len,
                 theta=150000.0,
-                scaling=yarn,
+                scaling=YaRNScalingConfig(factor=32, truncate=False),
+                apply_attention_factor=False,
             ),
             enable_sp=parallelism.enable_sequence_parallel,
             enable_ep=parallelism.expert_parallel_degree > 1,
@@ -356,7 +351,6 @@ def _20b(
     dim = 2880
     hidden_dim = 2880
     n_layers = 24
-    yarn = YaRNScalingConfig(factor=32, truncate=False, attention_factor_override=1.0)
     return GptOssModel.Config(
         max_context_length=seq_len,
         dim=dim,
@@ -390,12 +384,12 @@ def _20b(
             top_k=4,
             load_balance_coeff=None,
             attn_backend=attn_backend,
-            yarn_factor=yarn.factor,
             rope=CosSinRoPE.Config(
                 dim=64,
                 max_context_length=seq_len,
                 theta=150000.0,
-                scaling=yarn,
+                scaling=YaRNScalingConfig(factor=32, truncate=False),
+                apply_attention_factor=False,
             ),
             enable_sp=parallelism.enable_sequence_parallel,
             enable_ep=parallelism.expert_parallel_degree > 1,
@@ -412,7 +406,6 @@ def _120b(
     dim = 2880
     hidden_dim = 2880
     n_layers = 36
-    yarn = YaRNScalingConfig(factor=32, truncate=False, attention_factor_override=1.0)
     return GptOssModel.Config(
         max_context_length=seq_len,
         dim=dim,
@@ -446,12 +439,12 @@ def _120b(
             top_k=4,
             load_balance_coeff=None,
             attn_backend=attn_backend,
-            yarn_factor=yarn.factor,
             rope=CosSinRoPE.Config(
                 dim=64,
                 max_context_length=seq_len,
                 theta=150000.0,
-                scaling=yarn,
+                scaling=YaRNScalingConfig(factor=32, truncate=False),
+                apply_attention_factor=False,
             ),
             enable_sp=parallelism.enable_sequence_parallel,
             enable_ep=parallelism.expert_parallel_degree > 1,
