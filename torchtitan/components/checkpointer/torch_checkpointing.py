@@ -128,9 +128,9 @@ def _unwrap_tensor_shards(states: dict[str, Any]) -> dict[str, Any]:
 # TODO: torch_checkpointing wraps checkpoint ids in Path(), which collapses the
 # "//" of a URI, and a backend manager takes a single StorageConfig. So a path
 # reaches it without its scheme, on a storage built from its protocol. Delete
-# _split_uri, _backend_path, _storage_config and the path-segment check in
-# __init__ once torch_checkpointing settles on scheme-preserving paths or
-# per-path storage:
+# _split_uri, _backend_path, the URI branch of _storage_config and the
+# path-segment check in __init__ once torch_checkpointing settles on
+# scheme-preserving paths or per-path storage:
 # https://github.com/meta-pytorch/torch_checkpointing/issues/12#issuecomment-6967273963
 def _split_uri(path: str) -> tuple[str | None, str]:
     """Split a checkpoint path into its protocol and the path the backend uses.
@@ -150,13 +150,16 @@ def _backend_path(path: str) -> str:
     return _split_uri(path)[1]
 
 
-def _storage_config(path: str) -> StorageConfig | None:
-    """Backend storage for ``path``: fsspec storage for a URI's protocol.
+def _storage_config(path: str, *, file_write_direct_io: bool) -> StorageConfig:
+    """Backend storage for ``path``.
 
-    ``None`` for a local path, which keeps the backend's own local default.
+    gs://bucket/run   -> FsspecStorageConfig(protocol="gs")
+    /checkpoint/run   -> LocalFileSystemStorageConfig(use_direct_io=file_write_direct_io)
     """
     protocol, _ = _split_uri(path)
-    return None if protocol is None else FsspecStorageConfig(protocol=protocol)
+    if protocol is None:
+        return LocalFileSystemStorageConfig(use_direct_io=file_write_direct_io)
+    return FsspecStorageConfig(protocol=protocol)
 
 
 def _init_subprocess_logging(
@@ -181,6 +184,10 @@ def _init_subprocess_logging(
         backend_logger.setLevel(logging.INFO)
 
 
+# TODO: torch_checkpointing writes one file per item, so write threads stop at the
+# item count, and OPTIMIZER (2/3 of the bytes with Adam) is one stream. Split it
+# into parts once the library can (a num_parts layout). If it can't, splitting
+# OPTIMIZER by state name here works too, but changes TorchTitan's on-disk format.
 def _item_specs() -> dict[str, ItemSpec]:
     resharder = DefaultResharder()
     return {
@@ -202,9 +209,12 @@ def _item_specs() -> dict[str, ItemSpec]:
     }
 
 
-def _writer_config(*, use_barrier: bool) -> CheckpointWriterConfig:
+def _writer_config(
+    *, use_barrier: bool, file_write_workers: int = 1
+) -> CheckpointWriterConfig:
     return CheckpointWriterConfig(
         checkpoint_write_barrier_timeout_sec=_DEFAULT_BARRIER_TIMEOUT_SEC,
+        file_write_max_threads=file_write_workers,
         barrier_config=(
             # Runs over the store the default process group already serves, so
             # no second store or port is needed.
@@ -217,17 +227,23 @@ def _writer_config(*, use_barrier: bool) -> CheckpointWriterConfig:
     )
 
 
-def _async_save_config() -> AsyncCheckpointSaverConfig:
+def _async_save_config(*, file_write_workers: int = 1) -> AsyncCheckpointSaverConfig:
     return AsyncCheckpointSaverConfig(
-        writer_config=_writer_config(use_barrier=True),
+        writer_config=_writer_config(
+            use_barrier=True, file_write_workers=file_write_workers
+        ),
         staging_config=CheckpointStagerConfig(use_pinned_memory=True),
         wait_timeout_secs=_DEFAULT_BARRIER_TIMEOUT_SEC,
     )
 
 
-def _sync_save_config(*, use_barrier: bool = True) -> SyncCheckpointSaverConfig:
+def _sync_save_config(
+    *, file_write_workers: int = 1, use_barrier: bool = True
+) -> SyncCheckpointSaverConfig:
     return SyncCheckpointSaverConfig(
-        writer_config=_writer_config(use_barrier=use_barrier),
+        writer_config=_writer_config(
+            use_barrier=use_barrier, file_write_workers=file_write_workers
+        ),
         wait_timeout_secs=_DEFAULT_BARRIER_TIMEOUT_SEC,
     )
 
@@ -285,6 +301,18 @@ class TorchCheckpointingManager(BaseCheckpointManager):
 
     @dataclass(kw_only=True, slots=True)
     class Config(BaseCheckpointManager.Config):
+        file_write_direct_io: bool = True
+        """Open local checkpoint files for writing with O_DIRECT, which skips the
+        page cache.
+
+            True:   O_DIRECT where the filesystem accepts it, e.g. NFS.
+                    ext4 and XFS fall back to buffered writes.
+            False:  buffered writes, which are faster on NFS.
+
+        Remote paths (gs://...) ignore it. torch_checkpointing doesn't fsync, so on
+        a local disk a crash right after a save can lose data.
+        """
+
         def __post_init__(self) -> None:
             BaseCheckpointManager.Config.__post_init__(self)
             # Async saves stage into pinned memory and write from a background
@@ -379,16 +407,22 @@ class TorchCheckpointingManager(BaseCheckpointManager):
         self.purge_exempt = (
             config.purge_exempt.build() if config.purge_exempt is not None else None
         )
+        self.file_write_workers = config.file_write_workers
+        self.file_write_direct_io = config.file_write_direct_io
 
         if self.load_only:
-            save_config = _sync_save_config(use_barrier=False)
+            save_config = _sync_save_config(
+                use_barrier=False, file_write_workers=self.file_write_workers
+            )
         elif config.async_mode == "disabled":
-            save_config = _sync_save_config()
+            save_config = _sync_save_config(file_write_workers=self.file_write_workers)
         else:
-            save_config = _async_save_config()
+            save_config = _async_save_config(file_write_workers=self.file_write_workers)
         manager_config = _default_backend_config(
             save_config,
-            storage_config=_storage_config(self.folder),
+            storage_config=_storage_config(
+                self.folder, file_write_direct_io=self.file_write_direct_io
+            ),
         )
         self._manager_config = manager_config
         self._prewarmed = False
@@ -471,8 +505,12 @@ class TorchCheckpointingManager(BaseCheckpointManager):
                 required=model_spec.required,
             )
             hf_manager = _default_backend_config(
-                _sync_save_config(use_barrier=False),
-                storage_config=_storage_config(checkpoint_id),
+                _sync_save_config(
+                    use_barrier=False, file_write_workers=self.file_write_workers
+                ),
+                storage_config=_storage_config(
+                    checkpoint_id, file_write_direct_io=self.file_write_direct_io
+                ),
                 items={item_key: hf_model_spec},
                 default=None,
             ).build()
@@ -495,8 +533,12 @@ class TorchCheckpointingManager(BaseCheckpointManager):
             manager = self._manager
             if _split_uri(checkpoint_id)[0] != _split_uri(self.folder)[0]:
                 manager = _default_backend_config(
-                    _sync_save_config(use_barrier=False),
-                    storage_config=_storage_config(checkpoint_id),
+                    _sync_save_config(
+                        use_barrier=False, file_write_workers=self.file_write_workers
+                    ),
+                    storage_config=_storage_config(
+                        checkpoint_id, file_write_direct_io=self.file_write_direct_io
+                    ),
                 ).build()
             try:
                 loaded = manager.load(
@@ -675,9 +717,7 @@ class TorchCheckpointingManager(BaseCheckpointManager):
                 required=model_spec.required,
             )
             fqn_to_index_mapping = self.sd_adapter.fqn_to_index_mapping
-            hf_storage_config = storage_config or LocalFileSystemStorageConfig(
-                use_direct_io=False
-            )
+            hf_storage_config = _storage_config(self.folder, file_write_direct_io=False)
             output_dir = _backend_path(checkpoint_id)
 
             # The backend invokes the callback after each rank finishes writing
@@ -698,7 +738,7 @@ class TorchCheckpointingManager(BaseCheckpointManager):
                 )
 
         manager_config = _default_backend_config(
-            _sync_save_config(),
+            _sync_save_config(file_write_workers=self.file_write_workers),
             storage_config=storage_config,
             items=item_specs,
             pre_finalize_callback=pre_finalize_callback,
