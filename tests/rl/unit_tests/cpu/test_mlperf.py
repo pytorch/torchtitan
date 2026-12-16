@@ -20,13 +20,17 @@ from unittest.mock import AsyncMock, create_autospec, MagicMock
 
 import pytest
 
-from torchtitan.components.optim.optimizer import AdamW
+from torchtitan.components.optim.lr_scheduler import LRSchedulersContainer
+from torchtitan.components.optim.optim import Optim
+from torchtitan.components.optim.optimizer import AdamW, OptimizersContainer
 from torchtitan.config import DebugConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.rl.controller.controller import (
     AsyncLoopConfig,
     Controller,
     ValidationConfig,
 )
+from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import SamplingConfig
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.observability.metrics.processor import MetricsProcessor
@@ -67,7 +71,7 @@ def _make_fake_controller(
         trainer=SimpleNamespace(
             debug=DebugConfig(seed=seed),
             model=SimpleNamespace(max_context_length=65536),
-            parallelism=SimpleNamespace(
+            parallelism=ParallelismConfig(
                 data_parallel_shard_degree=16,
                 data_parallel_replicate_degree=1,
                 tensor_parallel_degree=2,
@@ -75,12 +79,12 @@ def _make_fake_controller(
                 context_parallel_degree=1,
                 expert_parallel_degree=16,
             ),
-            optim=SimpleNamespace(
+            optim=Optim.Config(
                 max_norm=clip,
-                lr_scheduler=SimpleNamespace(
+                lr_scheduler=LRSchedulersContainer.Config(
                     warmup_steps=0, min_lr_factor=1.0, decay_type="cosine"
                 ),
-                optimizer=SimpleNamespace(
+                optimizer=OptimizersContainer.Config(
                     optimizers=[
                         AdamW.Config(
                             pattern=".*",
@@ -96,9 +100,9 @@ def _make_fake_controller(
         generator=SimpleNamespace(
             debug=DebugConfig(seed=seed),
             sampling=SamplingConfig(temperature=1.0, top_p=1.0),
-            parallelism=SimpleNamespace(
+            parallelism=InferenceParallelismConfig(
+                data_parallel_degree=8,
                 tensor_parallel_degree=1,
-                pipeline_parallel_degree=1,
                 expert_parallel_degree=8,
             ),
         ),

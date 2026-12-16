@@ -183,7 +183,8 @@ def _mlperf_config_keys(
         "context_parallelism": trainer_p.context_parallel_degree,
         "expert_parallelism": trainer_p.expert_parallel_degree,
         "generation_tensor_parallelism": gen_p.tensor_parallel_degree,
-        "generation_pipeline_parallelism": gen_p.pipeline_parallel_degree,
+        # Generators do not support PP (InferenceParallelismConfig has no PP axis).
+        "generation_pipeline_parallelism": 1,
         "generation_expert_parallelism": gen_p.expert_parallel_degree,
         "micro_batch_size": 1,
     }
