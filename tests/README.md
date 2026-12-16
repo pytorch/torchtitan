@@ -75,7 +75,8 @@ into `main`. Scheduled runs also execute the complete suite with Real PG.
     the separate `required subset - features` and `required subset - models`
     jobs triggered by the same tag.
 - 8 GPU Real PG cadence:
-  - Pushes and merges to `main` run both full-suite jobs with Real PG.
+  - Pushes and merges to `main` run both full-suite jobs with Real PG, unless
+    they change only RL files, `torchtitan/experiments/`, `docs/` or Markdown.
   - Six-hour schedules and manual dispatches also run both full-suite jobs with
     Real PG.
   - Opt-in trigger during the PR stage: adding the `ciflow/real-pg` pull request

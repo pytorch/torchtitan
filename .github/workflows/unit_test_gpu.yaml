@@ -5,11 +5,36 @@ on:
     branches: [ main ]
     paths-ignore:
       - 'torchtitan/experiments/**'
+      # RL-only files, docs and Markdown: no test in tests/unit_tests/gpu reads them.
+      # TODO: also ignore `torchtitan/rl/**`. Today test_local_compile_bitwise.py reads every
+      # torchtitan source file for `is_bitwise=True`; that check has to run in the CPU unit tests
+      # first. It would skip 7 more of main's 57 commits of 2026-12-08..14.
+      - 'tests/rl/**'
+      - 'torchtitan_recipes/rl/**'
+      - 'torchtitan_recipes/tests/rl/**'
+      - 'tests/integration_tests/rl.py'
+      - 'scripts/rl/**'
+      - 'scripts/install_rl_env.sh'
+      - 'tests/assets/losses/rl_grpo_cuda.txt'
+      - '.github/workflows/*_rl*.yaml'
+      - 'docs/**'
+      - '**.md'
   pull_request:
     # Drafts skip these jobs (set-matrix.yaml), so also run them when a draft is marked ready.
     types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore:
       - 'torchtitan/experiments/**'
+      # The same list as `push` above.
+      - 'tests/rl/**'
+      - 'torchtitan_recipes/rl/**'
+      - 'torchtitan_recipes/tests/rl/**'
+      - 'tests/integration_tests/rl.py'
+      - 'scripts/rl/**'
+      - 'scripts/install_rl_env.sh'
+      - 'tests/assets/losses/rl_grpo_cuda.txt'
+      - '.github/workflows/*_rl*.yaml'
+      - 'docs/**'
+      - '**.md'
   workflow_dispatch:
 
 concurrency:

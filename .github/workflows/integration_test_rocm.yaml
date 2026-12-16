@@ -10,8 +10,21 @@ on:
     branches: [ main ]
     tags:
       - ciflow/rocm/*
+    # For main pushes only: GitHub does not apply path filters to tag pushes.
     paths-ignore:
       - 'torchtitan/experiments/**'
+      # RL-only files, docs and Markdown: these suites don't read them.
+      - 'torchtitan/rl/**'
+      - 'tests/rl/**'
+      - 'torchtitan_recipes/rl/**'
+      - 'torchtitan_recipes/tests/rl/**'
+      - 'tests/integration_tests/rl.py'
+      - 'scripts/rl/**'
+      - 'scripts/install_rl_env.sh'
+      - 'tests/assets/losses/rl_grpo_cuda.txt'
+      - '.github/workflows/*_rl*.yaml'
+      - 'docs/**'
+      - '**.md'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_number || github.ref }}
