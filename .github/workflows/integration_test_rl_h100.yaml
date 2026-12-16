@@ -5,6 +5,12 @@ on:
     branches: [ main ]
     tags:
       - ciflow/rl/*
+    # For main pushes only: GitHub does not apply path filters to tag pushes.
+    paths-ignore:
+      # Experiments, docs and Markdown: the RL suites don't read them.
+      - 'torchtitan/experiments/**'
+      - 'docs/**'
+      - '**.md'
   schedule:
     - cron: '0 0 * * *'
     - cron: '0 12 * * *'
