@@ -315,6 +315,7 @@ class ShardedGrouped3dExperts(nn.Module):
         act_fn: Any,
         ep_group: dist.ProcessGroup,
         backend: ExpertCommBackend,
+        ep_meta_group: dist.ProcessGroup | None = None,
     ) -> None:
         super().__init__()
         self.num_experts = int(num_experts)
@@ -323,6 +324,7 @@ class ShardedGrouped3dExperts(nn.Module):
         self.down_proj = down_proj
         self.act_fn = act_fn
         self._ep_group = ep_group
+        self._ep_meta_group = ep_meta_group if ep_meta_group is not None else ep_group
         self._ep_backend = backend
         self._ep_sharded_experts = True
         self._ep_size = dist.get_world_size(group=ep_group)
@@ -331,6 +333,7 @@ class ShardedGrouped3dExperts(nn.Module):
                 owner=self,
                 num_experts=self.num_experts,
                 ep_group=ep_group,
+                ep_meta_group=self._ep_meta_group,
                 act_fn=act_fn,
             )
             if getattr(backend, "name", None) == "nccl_all_to_all"
@@ -363,6 +366,7 @@ class ShardedGrouped3dExperts(nn.Module):
         ep_group: dist.ProcessGroup,
         backend: ExpertCommBackend,
         device: torch.device,
+        ep_meta_group: dist.ProcessGroup | None = None,
     ) -> "ShardedGrouped3dExperts":
         """Shard a 3D gated-MLP expert module (live or meta) onto `device` for `ep_group`."""
         gate_up = getattr(src_mod, "gate_up_proj")
@@ -413,6 +417,7 @@ class ShardedGrouped3dExperts(nn.Module):
             act_fn=act_fn,
             ep_group=ep_group,
             backend=backend,
+            ep_meta_group=ep_meta_group,
         )
 
     def _run_local_experts(
@@ -674,11 +679,14 @@ class ExpertParallelAdapter:
             )
         # Partition `devices` into contiguous EP groups of size `ep`.
         local_group: dist.ProcessGroup | None = None
+        local_meta_group: dist.ProcessGroup | None = None
         for start in range(0, len(devices), ep):
             sub_ranks = devices[start : start + ep]
             pg = mesh_cache.get_group(sub_ranks, channel="default")
+            meta_pg = mesh_cache.get_group(sub_ranks, channel="ep_meta")
             if local_rank in sub_ranks:
                 local_group = pg
+                local_meta_group = meta_pg
 
         if local_group is None:
             return
@@ -715,5 +723,6 @@ class ExpertParallelAdapter:
                 ep_group=local_group,
                 backend=self.backend,
                 device=device,
+                ep_meta_group=local_meta_group,
             )
             setattr(parent, child_name, sharded)

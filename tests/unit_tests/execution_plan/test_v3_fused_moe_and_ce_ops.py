@@ -25,12 +25,16 @@ import torch.nn.functional as F
 
 from torchtitan.distributed.execution_plan.compiler.fused_moe_ops import (
     fused_ce_chunk_grad_inplace,
+    fused_ce_chunk_loss_and_grad_inplace,
     fused_ce_chunk_loss_sum,
     fused_combine_bwd_prep,
     fused_gated_act_bwd,
     fused_gated_act_fwd,
     fused_gather_sum_bwd,
     fused_gather_weighted_combine_fwd,
+)
+from torchtitan.distributed.execution_plan.compiler.kernel_registry import (
+    chunked_linear_cross_entropy_fwd_bwd,
 )
 
 
@@ -145,3 +149,57 @@ def test_fused_ce_chunk_loss_and_inplace_grad_parity() -> None:
     grad_got = fused_ce_chunk_grad_inplace(logits.detach().clone(), targets, scale, ignore_index=-100)
     assert logits.grad is not None
     assert torch.allclose(grad_got, logits.grad, atol=atol, rtol=atol)
+
+    loss_single, grad_single = fused_ce_chunk_loss_and_grad_inplace(
+        logits.detach().clone(), targets, scale, ignore_index=-100
+    )
+    assert torch.allclose(
+        loss_single, loss_ref.detach(), atol=1e-2 if dtype == torch.bfloat16 else 1e-4, rtol=1e-3
+    )
+    assert torch.allclose(grad_single, logits.grad, atol=atol, rtol=atol)
+
+
+def test_chunked_linear_cross_entropy_single_pass_fwd_bwd_parity() -> None:
+    """Verify single-pass chunked LM-head + CE matches reference autograd loss and grads."""
+    dev = _test_device()
+    dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
+    atol = 3e-2 if dtype == torch.bfloat16 else 1e-4
+    torch.manual_seed(41)
+
+    B, S, D, V = 2, 13, 64, 1031
+    hidden_ref = torch.randn(B, S, D, device=dev, dtype=dtype, requires_grad=True)
+    weight_ref = torch.randn(V, D, device=dev, dtype=dtype, requires_grad=True)
+    bias_ref = torch.randn(V, device=dev, dtype=dtype, requires_grad=True)
+    targets = torch.randint(0, V, (B, S), device=dev, dtype=torch.long)
+    targets[0, 2] = -100
+    targets[1, 7] = -100
+
+    logits_ref = F.linear(hidden_ref, weight_ref, bias_ref)
+    loss_ref = F.cross_entropy(
+        logits_ref.float().reshape(-1, V),
+        targets.reshape(-1),
+        ignore_index=-100,
+    )
+    (loss_ref * 0.25).backward()
+
+    grad_out = torch.tensor(0.25, dtype=torch.float32, device=dev)
+    loss_got, valid_cnt, grad_h, grad_w, grad_b = chunked_linear_cross_entropy_fwd_bwd(
+        hidden_ref.detach(),
+        weight_ref.detach(),
+        targets,
+        grad_out,
+        bias=bias_ref.detach(),
+        chunk_size=7,
+        ignore_index=-100,
+        need_grad_h=True,
+        need_grad_w=True,
+        need_grad_b=True,
+    )
+    assert valid_cnt == B * S - 2
+    assert torch.allclose(loss_got, loss_ref.detach(), atol=atol, rtol=1e-3)
+    assert grad_h is not None and hidden_ref.grad is not None
+    assert grad_w is not None and weight_ref.grad is not None
+    assert grad_b is not None and bias_ref.grad is not None
+    assert torch.allclose(grad_h, hidden_ref.grad, atol=atol, rtol=atol)
+    assert torch.allclose(grad_w, weight_ref.grad, atol=atol, rtol=atol)
+    assert torch.allclose(grad_b, bias_ref.grad, atol=atol, rtol=atol)

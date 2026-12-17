@@ -60,6 +60,7 @@ from torchtitan.distributed.execution_plan.compiler.kernel_registry import (
     ChunkedCrossEntropyLoss,
     chunked_linear_cross_entropy_backward,
     chunked_linear_cross_entropy_forward_loss,
+    chunked_linear_cross_entropy_fwd_bwd,
 )
 from torchtitan.distributed.execution_plan.compiler.native_build import (
     compile_and_load_plan_module,
@@ -182,6 +183,10 @@ class ExecutionRuntime:
         )
         self._prefetch_before_op: dict[int, list[int]] = self._build_prefetch_schedule(timeline)
         self._last_bwd_op_for_state: dict[int, int] = self._build_last_bwd_op_for_state(timeline)
+        (
+            self._keep_unsharded_after_fwd_op,
+            self._immediate_fused_lm_head_fwd_ops,
+        ) = self._build_fwd_bwd_fusion_maps(timeline)
 
         self.liveness = ValueLivenessTracker()
         self.liveness.build_plan(
@@ -217,6 +222,10 @@ class ExecutionRuntime:
         self._values: dict[tuple[int | str, int], torch.Tensor] = {}
         self._bwd_ctxs: dict[tuple[int, int], SplitBackwardContext] = {}
         self._fused_loss_ctxs: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, int]] = {}
+        self._fused_loss_ready: dict[
+            tuple[int, int],
+            tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, bool],
+        ] = {}
         self._fused_lm_head_loss: tuple[ChunkedCrossEntropyLoss, list[Any]] | None = None
         self._terminal_losses: list[torch.Tensor] = []
         self._loss_fn: Callable[[tuple[torch.Tensor, ...], int], torch.Tensor] | None = None
@@ -402,6 +411,58 @@ class ExecutionRuntime:
             last_op[sid] = int(op["op_id"])
         return last_op
 
+    def _build_fwd_bwd_fusion_maps(
+        self,
+        timeline: list[dict[str, Any]],
+    ) -> tuple[frozenset[int], dict[int, str]]:
+        """Identify consecutive same-state forward ops and immediate LM-head fwd->bwd pairs.
+
+        1. ``keep_unsharded``: every ``Forward`` op whose immediately next stateful op on
+           ``self.rank`` uses the exact same ``state_id``. Keeping that state unsharded
+           across the boundary eliminates a redundant synchronous ``AllGather`` (or PCIe
+           H2D reload) with zero peak-HBM increase.
+        2. ``immediate_lm_head``: every terminal ``Forward`` op immediately followed on
+           ``self.rank`` by its paired ``BackwardCombined`` or ``BackwardInput`` for the
+           same ``(unit_id, microbatch)``, enabling single-pass ``ChunkedCrossEntropyLoss``
+           with zero forward matmul recomputation.
+        """
+        exec_ops: list[tuple[int, Any, int]] = []
+        for op in timeline:
+            if self.rank not in [int(d) for d in op.get("devices", ())]:
+                continue
+            kind_dict = op.get("kind")
+            if not isinstance(kind_dict, dict) or "ExecUnit" not in kind_dict:
+                continue
+            exec_info = kind_dict["ExecUnit"]
+            unit = self._unit_by_id[int(exec_info["unit_id"])]
+            if unit.kind == "BackwardWeight" and not self._defer_bw:
+                continue
+            exec_ops.append((int(op["op_id"]), unit, int(exec_info["microbatch"])))
+
+        keep_unsharded: set[int] = set()
+        stateful_ops = [(oid, u) for oid, u, _ in exec_ops if u.state_id is not None]
+        for idx in range(len(stateful_ops) - 1):
+            cur_oid, cur_u = stateful_ops[idx]
+            _, nxt_u = stateful_ops[idx + 1]
+            if cur_u.kind in ("Forward", "Glue") and cur_u.state_id == nxt_u.state_id:
+                keep_unsharded.add(cur_oid)
+
+        immediate_lm_head: dict[int, str] = {}
+        for idx in range(len(exec_ops) - 1):
+            cur_oid, cur_u, cur_mb = exec_ops[idx]
+            _, nxt_u, nxt_mb = exec_ops[idx + 1]
+            if (
+                cur_u.kind == "Forward"
+                and cur_mb == nxt_mb
+                and nxt_u.kind in ("BackwardCombined", "BackwardInput")
+                and nxt_u.paired_forward == cur_u.id
+                and len(cur_u.outputs) == 1
+                and cur_u.outputs[0] in self._terminal_vids
+            ):
+                immediate_lm_head[cur_oid] = nxt_u.kind
+
+        return frozenset(keep_unsharded), immediate_lm_head
+
     def _trigger_lookahead_prefetch(self, op_id: int) -> None:
         for future_sid in self._prefetch_before_op.get(op_id, ()):
             handle = self.materialized.state_handles.get(future_sid)
@@ -457,27 +518,78 @@ class ExecutionRuntime:
                     hidden_in = inputs[0]
                     lin = runner.module
                     assert isinstance(lin, nn.Linear)
-                    with torch.no_grad():
-                        loss_val, valid_count = chunked_linear_cross_entropy_forward_loss(
-                            hidden_in,
-                            lin.weight,
-                            tgt,
-                            bias=lin.bias,
-                            chunk_size=loss_cfg.chunk_size,
-                            ignore_index=loss_cfg.ignore_index,
+                    imm_bwd_kind = self._immediate_fused_lm_head_fwd_ops.get(op_id)
+                    if imm_bwd_kind is not None:
+                        need_w = imm_bwd_kind == "BackwardCombined" or (
+                            imm_bwd_kind == "BackwardInput" and not self._defer_bw
                         )
-                    if sid is not None:
+                        grad_scale = torch.tensor(
+                            1.0 / float(self._num_microbatches),
+                            dtype=torch.float32,
+                            device=self.device,
+                        )
+                        with torch.no_grad():
+                            loss_val, valid_count, grad_h, grad_w, grad_b = (
+                                chunked_linear_cross_entropy_fwd_bwd(
+                                    hidden_in,
+                                    lin.weight,
+                                    tgt,
+                                    grad_scale,
+                                    bias=lin.bias,
+                                    chunk_size=loss_cfg.chunk_size,
+                                    ignore_index=loss_cfg.ignore_index,
+                                    need_grad_h=True,
+                                    need_grad_w=bool(need_w and lin.weight.requires_grad),
+                                    need_grad_b=bool(
+                                        need_w
+                                        and lin.bias is not None
+                                        and lin.bias.requires_grad
+                                    ),
+                                )
+                            )
+                        self._terminal_losses.append(
+                            (loss_val / float(self._num_microbatches)).detach()
+                        )
+                        self._fused_loss_ready[(unit_id, mb)] = (
+                            grad_h,
+                            grad_w,
+                            grad_b,
+                            need_w,
+                        )
+                        if not need_w:
+                            self._fused_loss_ctxs[(unit_id, mb)] = (
+                                hidden_in.detach(),
+                                tgt,
+                                valid_count,
+                            )
+                    else:
+                        with torch.no_grad():
+                            loss_val, valid_count = chunked_linear_cross_entropy_forward_loss(
+                                hidden_in,
+                                lin.weight,
+                                tgt,
+                                bias=lin.bias,
+                                chunk_size=loss_cfg.chunk_size,
+                                ignore_index=loss_cfg.ignore_index,
+                            )
+                        self._terminal_losses.append(
+                            (loss_val / float(self._num_microbatches)).detach()
+                        )
+                        self._fused_loss_ctxs[(unit_id, mb)] = (
+                            hidden_in.detach(),
+                            tgt,
+                            valid_count,
+                        )
+                    if sid is not None and op_id not in self._keep_unsharded_after_fwd_op:
                         if self.sharding.has_state(sid):
                             self.sharding.after_forward(sid)
                         elif sid in self.materialized.cpu_state_offload.slots:
                             self.materialized.cpu_state_offload.release_gpu_weights(sid)
-                    self._terminal_losses.append((loss_val / float(self._num_microbatches)).detach())
-                    self._fused_loss_ctxs[(unit_id, mb)] = (hidden_in.detach(), tgt, valid_count)
                     return
 
             outs, ctx = runner.run_forward(inputs, is_recompute=is_recompute)
 
-            if sid is not None:
+            if sid is not None and op_id not in self._keep_unsharded_after_fwd_op:
                 if self.sharding.has_state(sid):
                     self.sharding.after_forward(sid)
                 elif sid in self.materialized.cpu_state_offload.slots:
@@ -522,7 +634,18 @@ class ExecutionRuntime:
             else mb == max(self._num_microbatches - 1, 0)
         )
 
-        if (paired_fwd, mb) in self._fused_loss_ctxs:
+        if (paired_fwd, mb) in self._fused_loss_ready:
+            grad_h, grad_w, grad_b, computed_w = self._fused_loss_ready.pop((paired_fwd, mb))
+            lin = runner.module
+            assert isinstance(lin, nn.Linear)
+            if computed_w:
+                self._accumulate_param_grad(lin.weight, grad_w)
+                if lin.bias is not None:
+                    self._accumulate_param_grad(lin.bias, grad_b)
+                if kind == "BackwardInput":
+                    self._fused_bw_done.add((paired_fwd, mb))
+            self._store_grad_inputs(unit, fwd_unit, mb, (grad_h,))
+        elif (paired_fwd, mb) in self._fused_loss_ctxs:
             assert self._fused_lm_head_loss is not None
             loss_cfg, _ = self._fused_lm_head_loss
             hidden_in, tgt, valid_count = self._fused_loss_ctxs[(paired_fwd, mb)]
@@ -935,6 +1058,7 @@ class ExecutionRuntime:
         self.p2p.reset()
         self._bwd_ctxs.clear()
         self._fused_loss_ctxs.clear()
+        self._fused_loss_ready.clear()
         self._terminal_losses.clear()
         self._fused_bw_done.clear()
         self._num_microbatches = len(microbatches)

@@ -68,6 +68,7 @@ from torchtitan.distributed.execution_plan.annotations import (
 )
 from torchtitan.distributed.execution_plan.compiler.fused_moe_ops import (
     fused_ce_chunk_grad_inplace,
+    fused_ce_chunk_loss_and_grad_inplace,
     fused_ce_chunk_loss_sum,
 )
 
@@ -433,6 +434,73 @@ def chunked_linear_cross_entropy_backward(
             grad_b.add_(grad_logits_c.sum(dim=0))
 
     return (
+        grad_h.reshape(hidden.shape) if grad_h is not None else None,
+        grad_w,
+        grad_b,
+    )
+
+
+def chunked_linear_cross_entropy_fwd_bwd(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    grad_out: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    chunk_size: int = 2048,
+    ignore_index: int = -100,
+    need_grad_h: bool = True,
+    need_grad_w: bool = True,
+    need_grad_b: bool = False,
+) -> tuple[
+    torch.Tensor,
+    int,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    """Single-pass chunked LM-head + cross-entropy computing loss and gradients without recompute."""
+    h_2d = hidden.reshape(-1, hidden.shape[-1])
+    t_1d = targets.reshape(-1)
+    n_tok = int(h_2d.shape[0])
+    valid_count = int((t_1d != ignore_index).sum().item())
+
+    grad_h = torch.zeros_like(h_2d) if need_grad_h else None
+    grad_w = torch.zeros_like(weight) if need_grad_w else None
+    grad_b = torch.zeros_like(bias) if (need_grad_b and bias is not None) else None
+    if n_tok == 0 or valid_count == 0:
+        return (
+            hidden.new_zeros((), dtype=torch.float32),
+            0,
+            grad_h.reshape(hidden.shape) if grad_h is not None else None,
+            grad_w,
+            grad_b,
+        )
+
+    total_loss = torch.zeros((), dtype=torch.float32, device=hidden.device)
+    scale = grad_out.to(dtype=torch.float32) / float(valid_count)
+    for start in range(0, n_tok, chunk_size):
+        end = min(start + chunk_size, n_tok)
+        h_c = h_2d[start:end]
+        t_c = t_1d[start:end]
+        logits_c = F.linear(h_c, weight, bias)
+        loss_c, grad_logits_c = fused_ce_chunk_loss_and_grad_inplace(
+            logits_c,
+            t_c,
+            scale,
+            ignore_index=ignore_index,
+        )
+        total_loss = total_loss + loss_c
+        if grad_h is not None:
+            grad_h[start:end] = grad_logits_c @ weight
+        if grad_w is not None:
+            grad_w.addmm_(grad_logits_c.t(), h_c)
+        if grad_b is not None:
+            grad_b.add_(grad_logits_c.sum(dim=0))
+
+    return (
+        total_loss / float(valid_count),
+        valid_count,
         grad_h.reshape(hidden.shape) if grad_h is not None else None,
         grad_w,
         grad_b,

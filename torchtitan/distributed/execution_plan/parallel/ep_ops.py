@@ -106,16 +106,52 @@ def _grouped_linear_op(
     return torch.cat(out_chunks, dim=0)
 
 
-def _grouped_linear_backward_op(
+def _grouped_linear_bwd_input(
+    grad_out: torch.Tensor,
+    weight_3d: torch.Tensor,
+    tokens_per_expert: torch.Tensor,
+    offs: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Exact input gradient ``grad_x`` for ``_grouped_linear_op``."""
+    if grad_out.shape[0] == 0:
+        return grad_out.new_zeros((0, weight_3d.shape[2]))
+    grouped_mm = getattr(torch, "_grouped_mm", None)
+    if (
+        grouped_mm is not None
+        and grad_out.is_cuda
+        and grad_out.dtype in (torch.bfloat16, torch.float16)
+        and weight_3d.dtype == grad_out.dtype
+    ):
+        if offs is None:
+            offs = torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
+        return grouped_mm(grad_out, weight_3d, offs=offs)
+
+    counts = tokens_per_expert.tolist()
+    grad_x = torch.empty(
+        (grad_out.shape[0], weight_3d.shape[2]),
+        dtype=grad_out.dtype,
+        device=grad_out.device,
+    )
+    offset = 0
+    for e_idx, cnt in enumerate(counts):
+        if cnt == 0:
+            continue
+        dy_seg = grad_out[offset : offset + cnt]
+        grad_x[offset : offset + cnt] = dy_seg @ weight_3d[e_idx]
+        offset += cnt
+    return grad_x
+
+
+def _grouped_linear_bwd_weight(
     grad_out: torch.Tensor,
     x: torch.Tensor,
     weight_3d: torch.Tensor,
     tokens_per_expert: torch.Tensor,
     offs: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact backward for ``_grouped_linear_op`` returning ``(grad_x, grad_weight_3d)``."""
+) -> torch.Tensor:
+    """Exact weight gradient ``grad_weight_3d`` for ``_grouped_linear_op``."""
     if x.shape[0] == 0:
-        return torch.zeros_like(x), torch.zeros_like(weight_3d)
+        return torch.zeros_like(weight_3d)
     grouped_mm = getattr(torch, "_grouped_mm", None)
     if (
         grouped_mm is not None
@@ -125,12 +161,9 @@ def _grouped_linear_backward_op(
     ):
         if offs is None:
             offs = torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
-        grad_x = grouped_mm(grad_out, weight_3d, offs=offs)
-        grad_w = grouped_mm(grad_out.transpose(0, 1), x, offs=offs)
-        return grad_x, grad_w
+        return grouped_mm(grad_out.transpose(0, 1), x, offs=offs)
 
     counts = tokens_per_expert.tolist()
-    grad_x = torch.empty_like(x)
     grad_w = torch.zeros_like(weight_3d)
     offset = 0
     for e_idx, cnt in enumerate(counts):
@@ -138,10 +171,9 @@ def _grouped_linear_backward_op(
             continue
         dy_seg = grad_out[offset : offset + cnt]
         x_seg = x[offset : offset + cnt]
-        grad_x[offset : offset + cnt] = dy_seg @ weight_3d[e_idx]
         grad_w[e_idx] = dy_seg.transpose(0, 1) @ x_seg
         offset += cnt
-    return grad_x, grad_w
+    return grad_w
 
 
 def _sort_received_tokens(
@@ -185,6 +217,7 @@ class EpOpContext:
     ctx_id: int
     num_experts: int
     ep_group: dist.ProcessGroup
+    ep_meta_group: dist.ProcessGroup
     act_fn: Callable[[torch.Tensor], torch.Tensor]
 
 
@@ -255,6 +288,7 @@ class EpAsyncContextRegistry:
         owner: Any,
         num_experts: int,
         ep_group: dist.ProcessGroup,
+        ep_meta_group: dist.ProcessGroup | None = None,
         act_fn: Callable[[torch.Tensor], torch.Tensor],
     ) -> int:
         """Register ``owner`` and automatically reclaim its ``ctx_id`` when garbage-collected."""
@@ -265,6 +299,7 @@ class EpAsyncContextRegistry:
                 ctx_id=ctx_id,
                 num_experts=int(num_experts),
                 ep_group=ep_group,
+                ep_meta_group=ep_meta_group if ep_meta_group is not None else ep_group,
                 act_fn=act_fn,
             )
 
@@ -326,6 +361,7 @@ def register_ep_op_context(
     owner: Any,
     num_experts: int,
     ep_group: dist.ProcessGroup,
+    ep_meta_group: dist.ProcessGroup | None = None,
     act_fn: Callable[[torch.Tensor], torch.Tensor],
 ) -> int:
     """Register an EP-sharded expert module with the global custom-op registry."""
@@ -333,6 +369,7 @@ def register_ep_op_context(
         owner=owner,
         num_experts=num_experts,
         ep_group=ep_group,
+        ep_meta_group=ep_meta_group,
         act_fn=act_fn,
     )
 
@@ -383,7 +420,14 @@ def _ep_dispatch_start(
         splits_cpu_buf = _get_pinned_split_buf(dev_idx, 2 * ep_size)
         with torch.cuda.stream(comm_stream):
             comm_stream.wait_event(counts_ready_ev)
-            dist.all_to_all_single(recv_counts_per_rank, send_counts_per_rank, group=ep_group)
+            # Execute the tiny ~1 KiB routing-count exchange on its dedicated `ep_meta`
+            # communicator so `splits_done_ev.synchronize()` is never head-of-line blocked
+            # behind prefetched ZeRO-3 AllGather / ReduceScatter collectives on `default`.
+            dist.all_to_all_single(
+                recv_counts_per_rank,
+                send_counts_per_rank,
+                group=ctx.ep_meta_group,
+            )
             both_splits_gpu = torch.cat(
                 (send_counts_per_rank.sum(dim=1), recv_counts_per_rank.sum(dim=1))
             )
@@ -412,7 +456,9 @@ def _ep_dispatch_start(
     else:
         send_payload = hidden_states.detach().index_select(0, sorted_token_ids).contiguous()
         if ep_size > 1:
-            dist.all_to_all_single(recv_counts_per_rank, send_counts_per_rank, group=ep_group)
+            dist.all_to_all_single(
+                recv_counts_per_rank, send_counts_per_rank, group=ctx.ep_meta_group
+            )
             in_splits = send_counts_per_rank.sum(dim=1).tolist()
             out_splits = recv_counts_per_rank.sum(dim=1).tolist()
             total_recv = sum(out_splits)
@@ -673,9 +719,76 @@ def _ep_experts_bwd_finish(
     else:
         grad_expert_out = pending.grad_unsorted
 
-    if saved.routed_tokens.shape[0] > 0:
+    has_tokens = saved.routed_tokens.shape[0] > 0
+    if has_tokens:
+        grad_act = _grouped_linear_bwd_input(
+            grad_expert_out,
+            down_proj,
+            saved.tokens_per_local,
+            offs=saved.offs,
+        )
+        grad_gate_up = fused_gated_act_bwd(
+            saved.gate_up,
+            grad_act,
+            ctx.act_fn,
+        )
+        del grad_act
+        grad_routed = _grouped_linear_bwd_input(
+            grad_gate_up,
+            gate_up_proj,
+            saved.tokens_per_local,
+            offs=saved.offs,
+        )
+    else:
+        grad_gate_up = None
+        grad_routed = torch.zeros_like(saved.routed_tokens)
+
+    grad_recv = _unsort_tokens(grad_routed, saved.local_sort_order)
+    del grad_routed
+
+    # Launch inverse-dispatch AllToAll asynchronously on the EP comm stream so
+    # it overlaps with both local weight-gradient grouped GEMMs (dW_gate_up and
+    # dW_down) on the compute stream for every MoE architecture, independent of
+    # whether the layer has a shared expert or parallel dense branch.
+    inv_disp_done_ev: torch.cuda.Event | None = None
+    if grad_recv.is_cuda and saved.ep_size > 1:
+        comm_stream = _get_ep_comm_stream(grad_recv.device)
+        grad_send_payload, inv_disp_done_ev = _enqueue_a2a_on_comm_stream(
+            grad_recv,
+            saved.in_splits,
+            saved.out_splits,
+            ctx.ep_group,
+            comm_stream,
+        )
+    elif saved.ep_size > 1:
+        grad_recv_c = grad_recv.contiguous()
+        grad_send_payload = torch.empty(
+            (sum(saved.in_splits), grad_recv_c.shape[-1]),
+            dtype=grad_recv_c.dtype,
+            device=grad_recv_c.device,
+        )
+        dist.all_to_all_single(
+            grad_send_payload,
+            grad_recv_c,
+            output_split_sizes=saved.in_splits,
+            input_split_sizes=saved.out_splits,
+            group=ctx.ep_group,
+        )
+    else:
+        grad_send_payload = grad_recv
+
+    if has_tokens:
+        assert grad_gate_up is not None
+        grad_gu = _grouped_linear_bwd_weight(
+            grad_gate_up,
+            saved.routed_tokens,
+            gate_up_proj,
+            saved.tokens_per_local,
+            offs=saved.offs,
+        )
+        del grad_gate_up
         act = fused_gated_act_fwd(saved.gate_up, ctx.act_fn)
-        grad_act, grad_dn = _grouped_linear_backward_op(
+        grad_dn = _grouped_linear_bwd_weight(
             grad_expert_out,
             act,
             down_proj,
@@ -683,39 +796,12 @@ def _ep_experts_bwd_finish(
             offs=saved.offs,
         )
         del act
-        grad_gate_up = fused_gated_act_bwd(
-            saved.gate_up,
-            grad_act,
-            ctx.act_fn,
-        )
-        grad_routed, grad_gu = _grouped_linear_backward_op(
-            grad_gate_up,
-            saved.routed_tokens,
-            gate_up_proj,
-            saved.tokens_per_local,
-            offs=saved.offs,
-        )
     else:
-        grad_routed = torch.zeros_like(saved.routed_tokens)
         grad_gu = torch.zeros_like(gate_up_proj)
         grad_dn = torch.zeros_like(down_proj)
 
-    grad_recv = _unsort_tokens(grad_routed, saved.local_sort_order).contiguous()
-    if saved.ep_size > 1:
-        grad_send_payload = torch.empty(
-            (sum(saved.in_splits), grad_recv.shape[-1]),
-            dtype=grad_recv.dtype,
-            device=grad_recv.device,
-        )
-        dist.all_to_all_single(
-            grad_send_payload,
-            grad_recv,
-            output_split_sizes=saved.in_splits,
-            input_split_sizes=saved.out_splits,
-            group=ctx.ep_group,
-        )
-    else:
-        grad_send_payload = grad_recv
+    if inv_disp_done_ev is not None:
+        torch.cuda.current_stream(hidden_states.device).wait_event(inv_disp_done_ev)
 
     grad_x = fused_gather_sum_bwd(grad_send_payload, saved.inv_order_2d)
     return grad_x, pending.grad_topk_weights, grad_gu, grad_dn

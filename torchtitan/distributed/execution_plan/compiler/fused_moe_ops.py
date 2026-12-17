@@ -282,6 +282,50 @@ if _HAS_TRITON:
                 p = tl.where(offs == tgt, p - 1.0, p)
                 tl.store(row_ptr + offs, p * scale, mask=mask)
 
+    @triton.jit
+    def _ce_chunk_loss_and_grad_inplace_kernel(
+        logits_ptr,
+        targets_ptr,
+        scale_ptr,
+        losses_ptr,
+        V,
+        stride_m,
+        ignore_index,
+        BLOCK_V: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        tgt = tl.load(targets_ptr + row).to(tl.int64)
+        row_ptr = logits_ptr + row * stride_m
+        if tgt == ignore_index:
+            tl.store(losses_ptr + row, 0.0)
+            z = tl.zeros((BLOCK_V,), dtype=tl.float32)
+            for start in range(0, V, BLOCK_V):
+                offs = start + tl.arange(0, BLOCK_V)
+                mask = offs < V
+                tl.store(row_ptr + offs, z, mask=mask)
+        else:
+            scale = tl.load(scale_ptr).to(tl.float32)
+            m = tl.full((), -1e38, dtype=tl.float32)
+            d = tl.zeros((), dtype=tl.float32)
+            for start in range(0, V, BLOCK_V):
+                offs = start + tl.arange(0, BLOCK_V)
+                mask = offs < V
+                x = tl.load(row_ptr + offs, mask=mask, other=-float("inf")).to(tl.float32)
+                blk_m = tl.max(x, axis=0)
+                new_m = tl.maximum(m, blk_m)
+                d = d * tl.exp(m - new_m) + tl.sum(tl.exp(x - new_m), axis=0)
+                m = new_m
+            lse = m + tl.log(d)
+            tgt_logit = tl.load(row_ptr + tgt).to(tl.float32)
+            tl.store(losses_ptr + row, lse - tgt_logit)
+            for start in range(0, V, BLOCK_V):
+                offs = start + tl.arange(0, BLOCK_V)
+                mask = offs < V
+                x = tl.load(row_ptr + offs, mask=mask, other=-float("inf")).to(tl.float32)
+                p = tl.exp(x - lse)
+                p = tl.where(offs == tgt, p - 1.0, p)
+                tl.store(row_ptr + offs, p * scale, mask=mask)
+
 
 def fused_gated_act_fwd(
     gate_up: torch.Tensor,
@@ -558,3 +602,47 @@ def fused_ce_chunk_grad_inplace(
     else:
         probs_c.zero_()
     return (probs_c * scale.to(dtype=torch.float32)).to(dtype=logits_c.dtype)
+
+
+def fused_ce_chunk_loss_and_grad_inplace(
+    logits_c: torch.Tensor,
+    targets_c: torch.Tensor,
+    scale: torch.Tensor,
+    *,
+    ignore_index: int = -100,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute sum loss and in-place scaled gradient in a single online-softmax Triton pass."""
+    C, V = int(logits_c.shape[0]), int(logits_c.shape[1])
+    if C == 0:
+        return logits_c.new_zeros((), dtype=torch.float32), logits_c
+    if _HAS_TRITON and logits_c.is_cuda:
+        l_c = logits_c.contiguous()
+        t_c = targets_c.contiguous()
+        s_c = scale.to(dtype=torch.float32, device=l_c.device).reshape(1).contiguous()
+        losses = torch.empty((C,), dtype=torch.float32, device=l_c.device)
+        block_v = 4096 if V >= 4096 else 1024
+        _ce_chunk_loss_and_grad_inplace_kernel[(C,)](
+            l_c,
+            t_c,
+            s_c,
+            losses,
+            V,
+            l_c.stride(0),
+            int(ignore_index),
+            BLOCK_V=block_v,
+        )
+        return losses.sum(), l_c
+
+    loss_sum = F.cross_entropy(
+        logits_c.float(),
+        targets_c,
+        ignore_index=ignore_index,
+        reduction="sum",
+    )
+    grad_logits = fused_ce_chunk_grad_inplace(
+        logits_c,
+        targets_c,
+        scale,
+        ignore_index=ignore_index,
+    )
+    return loss_sum, grad_logits

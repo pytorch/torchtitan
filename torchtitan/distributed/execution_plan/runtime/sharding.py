@@ -510,8 +510,14 @@ class ParameterShardGroup:
     ) -> None:
         """Collect parameter gradients, launch async reduction/accumulation, and optionally reshard."""
         with torch.no_grad():
-            if self._grad_buf is not None:
-                flat_grad = self._grad_buf
+            if self.shard_size == 1 and self._sharded_grad is not None:
+                self._drain_pending_ar()
+                target_acc: torch.Tensor | None = self._sharded_grad
+            else:
+                target_acc = self._grad_buf
+
+            if target_acc is not None:
+                flat_grad = target_acc
                 dst_views: list[torch.Tensor] = []
                 src_grads: list[torch.Tensor] = []
                 for s in self.slices:
@@ -564,7 +570,7 @@ class ParameterShardGroup:
             self._grad_buf = None
             if self._sharded_grad is None:
                 self._sharded_grad = flat_grad
-            else:
+            elif self._sharded_grad is not flat_grad:
                 self._sharded_grad.add_(flat_grad)
             if is_last_mb and self.dp_replicate_group is not None:
                 ar_stream = self.stream_ctx.all_reduce_stream
