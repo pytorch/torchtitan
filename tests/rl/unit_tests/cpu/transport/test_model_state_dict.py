@@ -523,8 +523,8 @@ def test_delta_reads_only_changed_pieces(monkeypatch, compression):
         rank=0,
         generator_index=0,
     )
-    # The prefetch buffers and the buffer records are received in.
-    assert len(generator._transport.registered) == len(prefetched) + 1
+    # The prefetch buffers, the header buffer, and the buffer records are received in.
+    assert len(generator._transport.registered) == len(prefetched) + 2
     reads = generator._transport.reads
     asyncio.run(generator.read())
     # The rank's part of the header, then the three pieces whole.
