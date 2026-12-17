@@ -7,6 +7,9 @@
 """Unit tests for the RL Monarch actors."""
 
 import asyncio
+import logging
+import os
+import signal
 from types import SimpleNamespace
 
 import monarch.actor
@@ -24,6 +27,7 @@ from monarch.actor import (
     this_host,
     this_proc,
 )
+from monarch.config import configured
 
 from torchtitan.rl.actors.monarch import generator as monarch_generator
 from torchtitan.rl.actors.monarch.actor import Actor
@@ -293,3 +297,83 @@ def test_a_release_sent_right_after_its_reserve_frees_the_reservation() -> None:
             await asyncio.wait_for(router.stop(), timeout=10)
 
     asyncio.run(run())
+
+
+_PID_FILE_ENV = "TORCHTITAN_TEST_PID_FILE"
+
+
+def _record_pid() -> None:
+    """Bootstrap that writes this proc's pid to the file `_PID_FILE_ENV` names."""
+    with open(os.environ[_PID_FILE_ENV], "w") as file:
+        file.write(str(os.getpid()))
+
+
+async def _wait_until(condition) -> None:
+    while not condition():
+        await asyncio.sleep(0.1)
+
+
+@pytest.mark.parametrize(
+    "rank0_host, logged",
+    [
+        (
+            "rank-0-host",
+            "Generator failed (rank 0 on rank-0-host): proc died",
+        ),
+        (None, "Generator failed: proc died"),
+    ],
+    ids=["after_setup", "before_setup"],
+)
+def test_the_owner_names_rank_0s_host_in_each_failure_it_logs(
+    rank0_host, logged, caplog
+) -> None:
+    """A report comes after the procs it names died, so the owner names the host it kept from torch elastic setup."""
+    owner = object.__new__(GeneratorOwnerActor)
+    owner._rank0_host = rank0_host
+
+    with caplog.at_level(logging.WARNING):
+        assert owner.__supervise__(SimpleNamespace(report=lambda: "proc died"))
+
+    assert caplog.messages == [logged]
+
+
+def test_a_generator_owner_logs_the_report_of_its_dead_proc(
+    caplog, monkeypatch, tmp_path
+) -> None:
+    """Monarch reports a SIGKILLed generator proc to its owner, so the root client's fault hook never fires."""
+    faults = []
+    # Record unhandled faults instead of exiting the test process.
+    monkeypatch.setattr(monarch.actor, "unhandled_fault_hook", faults.append)
+    pid_file = tmp_path / "pid"
+
+    def logged() -> bool:
+        return any("Generator failed" in r.getMessage() for r in caplog.records)
+
+    async def run() -> None:
+        owner = this_proc().spawn(
+            "generator_owner",
+            GeneratorOwnerActor,
+            this_host(),
+            per_host={"procs": 1},
+            env={_PID_FILE_ENV: str(pid_file)},
+            bootstrap=_record_pid,
+        )
+        try:
+            await asyncio.wait_for(
+                _wait_until(lambda: pid_file.exists() and pid_file.read_text()),
+                timeout=30,
+            )
+            os.kill(int(pid_file.read_text()), signal.SIGKILL)
+            await asyncio.wait_for(_wait_until(lambda: logged() or faults), timeout=30)
+        finally:
+            await asyncio.gather(
+                asyncio.wait_for(owner.stop_procs.call_one(), timeout=10),
+                return_exceptions=True,
+            )
+            await asyncio.wait_for(owner.stop(), timeout=10)
+
+    # Monarch reports a dead proc after this long without its keepalives (30s by default).
+    with caplog.at_level(logging.WARNING), configured(data_supervision_timeout="2s"):
+        asyncio.run(run())
+
+    assert faults == []
