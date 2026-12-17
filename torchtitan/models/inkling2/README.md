@@ -6,6 +6,9 @@
 [Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) are text-only MoE
 decoders. Five sliding-window attention layers alternate with one global layer.
 They use learned relative position bias and short convolutions instead of RoPE.
+On NVIDIA GPUs, the fixed-filter short convolutions (after attention and the MLP,
+and on sliding-window keys and values) run Attention Gym's packed `causal_conv1d`,
+which saves a `[T, D]` activation for backward instead of `[T, D, K]` windows.
 Block Attention Residuals mix snapshots from six-layer blocks. Mini visits its
 middle 12 layers three times, sharing their weights across passes. Attention runs
 on FlexAttention: the relative bias is gathered inside the kernel, and the kernel's
@@ -33,7 +36,7 @@ in FP32, the Small and Mini debug decoders match HF to FP32 rounding. In BF16 on
 | Checkpoint | Logit rel-L2 | CE (native / HF) | Worst selected grad rel-L2 | Top-1 |
 | --- | ---: | ---: | ---: | ---: |
 | Small slice (layer 0, all experts) | 0.42% | 17.8601 / 17.8557 | 2.68% | 16/16 |
-| Full Mini | 2.64% | 3.0207 / 3.0012 | 16.78% | 24/24 |
+| Full Mini | 2.38% | 3.0059 / 3.0012 | 20.17% | 24/24 |
 
 Most of the difference comes from Flex's BF16 softmax rounding (unnormalized
 exponentials rounded before the value matmul, sink applied afterwards); the block
@@ -64,8 +67,10 @@ pass the output directory as both `hf_assets_path` and `initial_load_path`:
 python scripts/checkpoint_conversion/convert_inkling2_checkpoint.py /data/Inkling-2-Mini /data/inkling-mini-text
 ```
 
-Use `build_training_config("2-mini", ...)` or `build_training_config("2-small", ...)` from
-[torchtitan_recipes/inkling2.py](../../../torchtitan_recipes/inkling2.py).
+Use `inkling2_mini(...)` from
+[torchtitan_recipes/models/inkling2.py](../../../torchtitan_recipes/models/inkling2.py)
+for Mini, or `build_training_config("2-small", ...)` from
+[torchtitan_recipes/inkling2.py](../../../torchtitan_recipes/inkling2.py) for Small.
 The debug model trains on the bundled C4 fixture:
 `MODULE=torchtitan_recipes.tests.models.inkling2 CONFIG=inkling2_small_debug NGPU=2 ./run_train.sh`.
 
