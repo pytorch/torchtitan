@@ -819,12 +819,13 @@ class Controller(Configurable):
     def _make_generate_fn(self) -> GenerateFn:
         """Build the rollouter's `GenerateFn`: reserve a generator from the generator router, pinning sticky
         routing on `routing_session_id` (a sample's turns reuse one generator's prefix KV), and call it
-        directly."""
+        directly. A turn whose generator is gone is tried once more if another generator is healthy."""
         # TODO: make this a pluggable config (a GenerateFn factory) so non-router generate backends can be swapped in.
         # Bind the router handle to a local so the closure captures it instead of
         # `self`. A GenerateFn may be shipped to another process, where an actor
         # handle serializes cheaply and the whole controller does not.
         generator_router = self.generator_router
+        is_generator_unavailable = self.actor_system.is_generator_unavailable
 
         @sl.log_trace_span("generate")
         async def generate(
@@ -837,20 +838,36 @@ class Controller(Configurable):
         ) -> Completion | None:
             # TODO: abort the call once generators can abort a request, since a cancelled turn releases while its
             #   generator still runs the call. A caller that dies never releases, moot while its death fails the run.
-            try:
-                generator = await generator_router.reserve.call_one(
-                    request_id, routing_session_id=routing_session_id
-                )
-                return await generator.generate.call_one(
-                    prompt,
-                    request_id=request_id,
-                    group_id=group_id,
-                    routing_session_id=routing_session_id,
-                    sampling_config=sampling_config,
-                )
-            finally:
-                # Also for a turn cancelled before the reserve's reply, since the router may hold that reservation.
-                generator_router.release_reservation.broadcast(request_id)
+            # The rerun reserves under its own id, so the router's logs tell the two attempts apart.
+            for reservation_id in (request_id, f"{request_id}/rerun"):
+                generator = None
+                try:
+                    generator = await generator_router.reserve.call_one(
+                        reservation_id, routing_session_id=routing_session_id
+                    )
+                    return await generator.generate.call_one(
+                        prompt,
+                        request_id=request_id,
+                        group_id=group_id,
+                        routing_session_id=routing_session_id,
+                        sampling_config=sampling_config,
+                    )
+                except Exception as error:
+                    # Only a call that reached its generator can find that generator gone. A failed reserve raises.
+                    if generator is None or not is_generator_unavailable(error):
+                        raise
+                    # Before the release below, since the router finds the generator by this reservation.
+                    await generator_router.mark_failed.call_one(
+                        reservation_id, error=error
+                    )
+                    if reservation_id != request_id:
+                        raise
+                    logger.warning(
+                        f"Request {request_id}'s generator failed, rerunning it on another generator"
+                    )
+                finally:
+                    # Also for a turn cancelled before the reserve's reply, since the router may hold that reservation.
+                    generator_router.release_reservation.broadcast(reservation_id)
 
         return generate
 
