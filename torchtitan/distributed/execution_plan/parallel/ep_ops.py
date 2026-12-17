@@ -212,13 +212,14 @@ def _unsort_tokens(
 
 @dataclass(frozen=True, slots=True)
 class EpOpContext:
-    """Immutable metadata describing one EP-sharded expert module for custom-op dispatch."""
+    """Immutable metadata describing one EP-sharded or local expert module for custom-op dispatch."""
 
     ctx_id: int
     num_experts: int
-    ep_group: dist.ProcessGroup
-    ep_meta_group: dist.ProcessGroup
+    ep_group: dist.ProcessGroup | None
+    ep_meta_group: dist.ProcessGroup | None
     act_fn: Callable[[torch.Tensor], torch.Tensor]
+    local_experts: int = 0
 
 
 @dataclass(slots=True)
@@ -287,9 +288,10 @@ class EpAsyncContextRegistry:
         *,
         owner: Any,
         num_experts: int,
-        ep_group: dist.ProcessGroup,
+        ep_group: dist.ProcessGroup | None,
         ep_meta_group: dist.ProcessGroup | None = None,
         act_fn: Callable[[torch.Tensor], torch.Tensor],
+        local_experts: int = 0,
     ) -> int:
         """Register ``owner`` and automatically reclaim its ``ctx_id`` when garbage-collected."""
         with self._lock:
@@ -301,6 +303,7 @@ class EpAsyncContextRegistry:
                 ep_group=ep_group,
                 ep_meta_group=ep_meta_group if ep_meta_group is not None else ep_group,
                 act_fn=act_fn,
+                local_experts=int(local_experts),
             )
 
         def _cleanup(cid: int = ctx_id) -> None:
@@ -360,17 +363,19 @@ def register_ep_op_context(
     *,
     owner: Any,
     num_experts: int,
-    ep_group: dist.ProcessGroup,
+    ep_group: dist.ProcessGroup | None,
     ep_meta_group: dist.ProcessGroup | None = None,
     act_fn: Callable[[torch.Tensor], torch.Tensor],
+    local_experts: int = 0,
 ) -> int:
-    """Register an EP-sharded expert module with the global custom-op registry."""
+    """Register an EP-sharded or local 3D expert module with the global custom-op registry."""
     return _EP_OP_REGISTRY.register_context(
         owner=owner,
         num_experts=num_experts,
         ep_group=ep_group,
         ep_meta_group=ep_meta_group,
         act_fn=act_fn,
+        local_experts=local_experts,
     )
 
 
@@ -385,14 +390,20 @@ def _ep_dispatch_start(
     ctx_id = int(ctx_id_buf[0].item())
     ctx = _EP_OP_REGISTRY.get_context(ctx_id)
     ep_group = ctx.ep_group
-    ep_size = dist.get_world_size(group=ep_group)
+    ep_size = dist.get_world_size(group=ep_group) if ep_group is not None else 1
     num_experts = ctx.num_experts
-    experts_per_rank = num_experts // ep_size
+    experts_per_rank = (
+        ctx.local_experts if ctx.local_experts > 0 else (num_experts // ep_size)
+    )
     num_tokens, hidden_dim = hidden_states.shape
     top_k = int(topk_indices.shape[1])
 
-    flat_experts = topk_indices.reshape(-1)
-    counts_per_expert = torch.bincount(flat_experts, minlength=num_experts)
+    if ep_size == 1 and experts_per_rank < num_experts:
+        flat_experts = torch.remainder(topk_indices, experts_per_rank).reshape(-1)
+        counts_per_expert = torch.bincount(flat_experts, minlength=experts_per_rank)
+    else:
+        flat_experts = topk_indices.reshape(-1)
+        counts_per_expert = torch.bincount(flat_experts, minlength=num_experts)
     send_counts_per_rank = counts_per_expert.view(ep_size, experts_per_rank)
     recv_counts_per_rank = torch.empty_like(send_counts_per_rank)
 
@@ -551,13 +562,18 @@ def _ep_experts_and_combine(
     if fwd.disp_done_ev is not None:
         torch.cuda.current_stream(hidden_states.device).wait_event(fwd.disp_done_ev)
 
-    routed_tokens, tokens_per_local, local_sort_order = _sort_received_tokens(
-        fwd.recv_payload,
-        fwd.recv_counts_per_rank,
-        fwd.total_recv,
-        fwd.ep_size,
-        fwd.experts_per_rank,
-    )
+    if fwd.ep_size == 1:
+        routed_tokens = fwd.recv_payload
+        tokens_per_local = fwd.recv_counts_per_rank.reshape(-1)
+        local_sort_order = torch.empty(0, dtype=torch.long, device=routed_tokens.device)
+    else:
+        routed_tokens, tokens_per_local, local_sort_order = _sort_received_tokens(
+            fwd.recv_payload,
+            fwd.recv_counts_per_rank,
+            fwd.total_recv,
+            fwd.ep_size,
+            fwd.experts_per_rank,
+        )
 
     offs = (
         torch.cumsum(tokens_per_local, dim=0, dtype=torch.int32)

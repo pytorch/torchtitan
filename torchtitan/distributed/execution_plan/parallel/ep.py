@@ -513,6 +513,29 @@ class LocalGrouped3dExpertsShard(nn.Module):
         self.gate_up_proj = gate_up_proj
         self.down_proj = down_proj
         self.act_fn = act_fn
+        ctx_id = register_ep_op_context(
+            owner=self,
+            num_experts=self.num_experts,
+            ep_group=None,
+            ep_meta_group=None,
+            act_fn=act_fn,
+            local_experts=self.local_experts,
+        )
+        self.register_buffer(
+            "_ep_ctx_id_buf",
+            torch.tensor([ctx_id], dtype=torch.int64, device="cpu"),
+            persistent=False,
+        )
+
+    def _apply(self, fn: Any, recurse: bool = True) -> "LocalGrouped3dExpertsShard":
+        """Preserve the CPU-pinned custom-op context token buffer across device transfers."""
+        ctx_buf = self._buffers.pop("_ep_ctx_id_buf", None)
+        try:
+            super()._apply(fn, recurse=recurse)
+        finally:
+            if ctx_buf is not None:
+                self._buffers["_ep_ctx_id_buf"] = ctx_buf
+        return self
 
     @classmethod
     def from_experts_module(
@@ -580,37 +603,14 @@ class LocalGrouped3dExpertsShard(nn.Module):
         top_k_index: torch.Tensor,
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
-        num_tokens, dim = hidden_states.shape
-        top_k = top_k_index.shape[1]
-        if self.local_experts < self.num_experts:
-            local_idx = torch.remainder(top_k_index, self.local_experts).reshape(-1)
-        else:
-            local_idx = top_k_index.reshape(-1)
-        flat_toks = (
-            torch.arange(num_tokens, dtype=torch.long, device=hidden_states.device)
-            .unsqueeze(1)
-            .expand(num_tokens, top_k)
-            .reshape(-1)
+        return invoke_ep_experts_custom_op(
+            hidden_states,
+            top_k_index,
+            top_k_weights,
+            self.gate_up_proj,
+            self.down_proj,
+            self._ep_ctx_id_buf,
         )
-        order = torch.argsort(local_idx.to(dtype=torch.int32), stable=False)
-        sorted_toks = flat_toks.index_select(0, order)
-        sorted_weights = top_k_weights.reshape(-1).index_select(0, order)
-        sorted_x = hidden_states.index_select(0, sorted_toks)
-        counts = torch.bincount(local_idx, minlength=self.local_experts)
-
-        offs = (
-            torch.cumsum(counts, dim=0, dtype=torch.int32)
-            if (sorted_x.is_cuda and sorted_x.dtype in (torch.bfloat16, torch.float16))
-            else None
-        )
-        gate_up = _grouped_linear(sorted_x, self.gate_up_proj, counts, offs=offs)
-        act = _apply_gated_activation(gate_up, self.act_fn)
-        expert_out = _grouped_linear(act, self.down_proj, counts, offs=offs)
-
-        weighted = expert_out * sorted_weights.to(dtype=expert_out.dtype).unsqueeze(-1)
-        out = expert_out.new_zeros((num_tokens, dim))
-        out.index_add_(0, sorted_toks, weighted)
-        return out
 
 
 def vectorize_local_3d_experts(module: nn.Module) -> list[tuple[nn.Module, str, nn.Module]]:
