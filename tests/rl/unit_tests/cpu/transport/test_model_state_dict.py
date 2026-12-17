@@ -176,9 +176,13 @@ def _transfer(
 
     generator_sds = []
     for shards in generator_shards:
-        sd = {}
-        for key, (box, dtype) in shards.items():
-            sd[key] = torch.zeros(box[1], dtype=dtype)
+        sd = m.prefetch_buffers(
+            {
+                key: torch.empty(box[1], dtype=dtype)
+                for key, (box, dtype) in shards.items()
+            }
+        )
+        for key, (box, _) in shards.items():
             boxes[id(sd[key])] = box
         generator_sds.append(sd)
     rank_layouts = [m.shard_layout(sd) for sd in generator_sds]
@@ -210,6 +214,9 @@ def _transfer(
             rank=rank,
             generator_index=generator_index,
         )
+        # All the prefetch buffers are registered at once; delta sync also registers
+        # its receive buffer.
+        assert len(generator._transport.registered) <= (1 if update is None else 2)
         generators.append(generator)
 
     def pull() -> list[dict[str, torch.Tensor]]:
@@ -337,16 +344,18 @@ def test_overlapping_pieces(monkeypatch):
 
 
 def test_mixed_dtypes(monkeypatch):
-    # An odd-sized bf16 key, then a key kept in fp32: the second piece starts at
-    # an aligned offset and keeps its dtype.
+    # An odd-sized bf16 key, then keys kept in fp32, the last 0-d and replicated:
+    # each later piece starts at an aligned offset and keeps its dtype.
     a = torch.arange(2 * 3, dtype=torch.float32).reshape(2, 3)
     b = torch.arange(2 * 4, dtype=torch.float32).reshape(2, 4) / 3
+    s = torch.tensor(7.0)
     (out,) = _transfer(
         monkeypatch,
         [
             {
                 "a": (a[i : i + 1], ((i, 0), (1, 3))),
                 "b": (b[i : i + 1], ((i, 0), (1, 4))),
+                "s": (s, ((), ())),
             }
             for i in range(2)
         ],
@@ -354,13 +363,15 @@ def test_mixed_dtypes(monkeypatch):
             {
                 "a": (((0, 0), (2, 3)), torch.bfloat16),
                 "b": (((0, 0), (2, 4)), torch.float32),
+                "s": (((), ()), torch.float32),
             }
         ],
         transfer_dtype=torch.bfloat16,
-        preserve_dtype_keys=frozenset({"b"}),
+        preserve_dtype_keys=frozenset({"b", "s"}),
     )
     torch.testing.assert_close(out["a"], a.to(torch.bfloat16), rtol=0, atol=0)
     torch.testing.assert_close(out["b"], b, rtol=0, atol=0)
+    torch.testing.assert_close(out["s"], s, rtol=0, atol=0)
 
 
 def test_dtype_mismatch(monkeypatch):
@@ -499,7 +510,7 @@ def test_delta_reads_only_changed_pieces(monkeypatch, compression):
         "changed": torch.zeros(66048, dtype=torch.bfloat16),
         "many_changes": torch.arange(128, dtype=torch.bfloat16) + 400,
     }
-    prefetched = {key: torch.zeros_like(value) for key, value in initial.items()}
+    prefetched = m.prefetch_buffers(initial)
     layouts = [m.shard_layout(prefetched)]
 
     trainer = config.build()
@@ -523,8 +534,8 @@ def test_delta_reads_only_changed_pieces(monkeypatch, compression):
         rank=0,
         generator_index=0,
     )
-    # The prefetch buffers and the buffer records are received in.
-    assert len(generator._transport.registered) == len(prefetched) + 1
+    # The prefetch buffers, registered at once, and the receive buffer.
+    assert len(generator._transport.registered) == 2
     reads = generator._transport.reads
     asyncio.run(generator.read())
     # The rank's part of the header, then the three pieces whole.
@@ -672,7 +683,7 @@ def test_delta_pieces_span_windows(monkeypatch):
         "b": torch.arange(100, dtype=torch.float32),
         "c": torch.arange(24, dtype=torch.bfloat16),
     }
-    prefetched = {key: torch.zeros_like(value) for key, value in initial.items()}
+    prefetched = m.prefetch_buffers(initial)
     trainer = config.build()
     source = trainer.register_trainer_source(
         initial,
@@ -928,9 +939,10 @@ class TestStageDTensors(DTensorTestBase):
                 dist.all_gather_object(sources, source)
 
                 for rank, layout in enumerate(rank_layouts):
-                    generator_sd = {}
+                    generator_sd = m.prefetch_buffers(
+                        {key: torch.empty(shard.shape) for key, shard in layout.items()}
+                    )
                     for key, shard in layout.items():
-                        generator_sd[key] = torch.zeros(shard.shape)
                         boxes[id(generator_sd[key])] = (shard.offset, shard.shape)
                     generator = ModelStateDictTransport(config)
                     generator.connect_generator(
