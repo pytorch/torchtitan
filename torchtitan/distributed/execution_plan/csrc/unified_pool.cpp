@@ -371,9 +371,12 @@ struct DeviceSlab {
     }
 
     // Dual-ended size-segregated allocator:
-    // - Persistent weights/optimizer (`scope_depth == 0`) and small/medium activations
-    //   (`< 64 MiB`) pack upward from the LOW end via O(log N) Best-Fit, confining fine-grained
-    //   microbatch churn strictly below the central wilderness.
+    // - Persistent weights/optimizer (`scope_depth == 0`) pack strictly to the LOWEST offset
+    //   via First-Fit over `free_by_offset` after draining any deferred transient frees, so
+    //   permanent states stay contiguous at `[0 .. P]` and never bisect the central wilderness.
+    // - Small/medium transient activations (`scope_depth > 0 && aligned_size < 64 MiB`) pack
+    //   upward from the LOW end via O(log N) Best-Fit, confining fine-grained microbatch churn
+    //   strictly below the central wilderness.
     // - Large transient buffers (`scope_depth > 0 && aligned_size >= 64 MiB`: FSDP2 AllGather /
     //   ReduceScatter slabs, CPU-offload weight buffers, large-vocab logits) carve downward from
     //   the HIGH end so small interleaved activations never splinter giant contiguous allocations.
@@ -381,12 +384,25 @@ struct DeviceSlab {
         if (free_by_size.empty()) {
             return nullptr;
         }
+        const bool is_persistent = (scope_depth == 0);
         const bool place_high =
-            (scope_depth > 0) && (aligned_size >= kLargeTransientThresholdBytes);
+            (!is_persistent) && (aligned_size >= kLargeTransientThresholdBytes);
         size_t block_off = 0;
         size_t block_len = 0;
 
-        if (place_high && !free_by_offset.empty()) {
+        if (is_persistent) {
+            for (auto it = free_by_offset.begin(); it != free_by_offset.end(); ++it) {
+                if (it->second >= aligned_size) {
+                    block_off = it->first;
+                    block_len = it->second;
+                    remove_free_interval_locked(it);
+                    break;
+                }
+            }
+            if (block_len == 0) {
+                return nullptr;
+            }
+        } else if (place_high && !free_by_offset.empty()) {
             auto top_it = std::prev(free_by_offset.end());
             if (top_it->second >= aligned_size) {
                 block_off = top_it->first;
@@ -549,7 +565,19 @@ void* ep_unified_malloc(ssize_t size, int device, cudaStream_t stream) {
 
     slab->track_stream_locked(stream);
     const size_t aligned = align_up(static_cast<size_t>(size));
-    slab->poll_deferred_locked(/*block_all=*/false);
+    // For persistent allocations (`scope_depth == 0`, e.g. Step-0 AdamW state setup), drain
+    // finished transient activations first so permanent states pack contiguously at offset 0
+    // rather than landing above deferred frees and bisecting the slab for all future steps.
+    if (slab->scope_depth == 0 &&
+        (!slab->staging_frees.empty() || !slab->deferred_batches.empty())) {
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        bool capturing =
+            (stream != nullptr && cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+             cap_status != cudaStreamCaptureStatusNone);
+        slab->poll_deferred_locked(/*block_all=*/!capturing);
+    } else {
+        slab->poll_deferred_locked(/*block_all=*/false);
+    }
 
     void* ptr = slab->dual_ended_alloc_locked(aligned, stream);
     if (ptr != nullptr) {
