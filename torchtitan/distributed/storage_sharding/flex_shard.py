@@ -52,6 +52,7 @@ import torch.distributed as dist
 from torch.distributed.device_mesh import DeviceMesh
 
 from torchtitan.distributed.storage_sharding.protocol import StorageShardingConfig
+from torchtitan.tools.utils import has_cuda_capability
 
 if TYPE_CHECKING:
     # pyrefly: ignore [missing-import]
@@ -99,7 +100,6 @@ class FlexShardConfig(StorageShardingConfig):
             has_nvfp4_quantization,
             missing_mxfp8_cutedsl_packages,
         )
-        from torchtitan.tools.utils import has_cuda_capability
 
         # TODO: Remove each rejection once FlexShard supports the feature.
         unsupported = [
@@ -174,7 +174,7 @@ class FlexShardConfig(StorageShardingConfig):
             unsupported.append("MXFP8 grouped linear weights")
         if mxfp8_linear_enabled:
             assert MXFP8Linear is not None
-            if has_cuda_capability(11, 0):
+            if not has_cuda_capability(10, 0) or has_cuda_capability(11, 0):
                 unsupported.append("MXFP8 on architectures outside SM 10.x")
             if (
                 isinstance(model_config, Decoder.Config)

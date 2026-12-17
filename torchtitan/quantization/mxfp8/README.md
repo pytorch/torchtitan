@@ -336,7 +336,8 @@ Use SM 10.x with CUDA 12.8 or newer, the FlexShard revision pinned in
 `.github/workflows/unit_test_gpu.yaml`, and the CuTeDSL runtime
 (`cuda-python`, `nvidia-cutlass-dsl`, `apache-tvm-ffi`). Use BF16 compute,
 disable accelerator graphs and checkpoint saving, and use a non-chunked
-loss. Leave a tied output projection unquantized. Quantized grouped
+loss. For layers traced by `torch.compile`, set `inplace_wgrad_accum=False`
+on their linears. Leave a tied output projection unquantized. Quantized grouped
 experts and NVFP4 weights are unsupported with FlexShard.
 
 #### Check FlexShard with Llama 3 8B

@@ -1107,6 +1107,15 @@ def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
 
     monkeypatch.setattr("torchtitan.quantization.utils.find_spec", lambda _: object())
     mxfp8_cfg = llama3_debugmodel_mxfp8()
+    # A model can also supply MXFP8Linear.Config without running the transform.
+    capability = (
+        "torchtitan.distributed.storage_sharding.flex_shard.has_cuda_capability"
+    )
+    for major in (9, 11):
+        monkeypatch.setattr(capability, lambda m, n, major=major: (major, 0) >= (m, n))
+        with pytest.raises(ValueError, match="outside SM 10.x"):
+            validate(mxfp8_cfg)
+    monkeypatch.setattr(capability, lambda m, n: (10, 0) >= (m, n))
     validate(mxfp8_cfg)
 
     def missing_runtime(name):
