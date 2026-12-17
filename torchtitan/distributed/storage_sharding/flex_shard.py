@@ -612,6 +612,9 @@ class FlexShardConfig(StorageShardingConfig):
         result is bitwise equal: each grad's local norm, reduced over the mesh, then
         the norm of those norms.
 
+        For finite p-norms, DTensor raises FP16/BF16 norms to the power and
+        reduces them in FP32, then casts back before taking the norm of those norms.
+
         Under expert parallelism, ``mesh`` also spans ep. A parameter that EP split
         over ep has an outer layout. One that EP replicated, typed ``R`` on ep, has
         none, and ``mesh`` holds a copy of its grad's shard on each ep rank.
@@ -642,9 +645,13 @@ class FlexShardConfig(StorageShardingConfig):
         if math.isinf(norm_type):
             dist.all_reduce(norms, op=dist.ReduceOp.MAX, group=mesh.get_group())
         else:
+            norm_dtype = norms.dtype
+            if norm_dtype in (torch.float16, torch.bfloat16):
+                norms = norms.float()
             norms **= norm_type
             dist.all_reduce(norms, group=mesh.get_group())
             norms **= 1.0 / norm_type
+            norms = norms.to(norm_dtype)
         total_norm = torch.linalg.vector_norm(norms, norm_type)
         if error_if_nonfinite and not torch.isfinite(total_norm):
             raise RuntimeError(
