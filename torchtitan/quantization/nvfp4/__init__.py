@@ -18,15 +18,10 @@ try:
     )
 
     _HARDCODED_SIGN_VECTOR = _LINEAR_HARDCODED_SIGN_VECTOR
-    from .experts import (
-        _get_nvfp4_grouped_linear_cls,
-        _nvfp4_grouped_linear_cache,
-        nvfp4_grouped_linear_configs,
-    )
+    from .experts import _get_nvfp4_grouped_linear_cls, nvfp4_grouped_linear_configs
 except ImportError as import_error:
     NVFP4Linear = None
     _get_nvfp4_grouped_linear_cls = None
-    _nvfp4_grouped_linear_cache = {}
     _nvfp4_linear_import_error = import_error
 
     def nvfp4_grouped_linear_configs() -> tuple[type, ...]:

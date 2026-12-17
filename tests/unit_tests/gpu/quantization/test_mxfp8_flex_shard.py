@@ -45,6 +45,7 @@ from torchtitan.distributed.storage_sharding import (  # noqa: E402
     FullyShardConfig,
 )
 from torchtitan.models.common.linear import Linear  # noqa: E402
+from torchtitan.models.common.param_init import skip_param_init  # noqa: E402
 from torchtitan.models.llama3 import (  # noqa: E402
     build_model_config as build_llama3_config,
 )
@@ -84,7 +85,7 @@ def _init_dist(rank: int, world_size: int, port: int) -> None:
     )
 
 
-def _run_unaligned_per_param_bucket_and_wire_bytes(
+def _run_unaligned_per_param_bucket_and_gather_bytes(
     rank: int,
     world_size: int,
     port: int,
@@ -212,7 +213,7 @@ def _run_unaligned_per_param_bucket_and_wire_bytes(
         out_mxfp8, mxfp8_ag_bytes = measure_step_ag_bytes(mxfp8_model, x_mxfp8)
         out_ref, bf16_ag_bytes = measure_step_ag_bytes(bf16_ref_model, x_ref)
 
-        # Forward + backward re-gather: MXFP8 payload is ~54% of BF16 wire bytes.
+        # Count output buffers for both gathers, including scale padding.
         assert 0 < mxfp8_ag_bytes < int(0.6 * bf16_ag_bytes), (
             mxfp8_ag_bytes,
             bf16_ag_bytes,
@@ -245,9 +246,9 @@ def _run_unaligned_per_param_bucket_and_wire_bytes(
         dist.destroy_process_group()
 
 
-def test_mxfp8_flex_shard_unaligned_per_param_bucket_and_wire_bytes() -> None:
+def test_mxfp8_flex_shard_unaligned_per_param_bucket_and_gather_bytes() -> None:
     mp.spawn(
-        _run_unaligned_per_param_bucket_and_wire_bytes,
+        _run_unaligned_per_param_bucket_and_gather_bytes,
         args=(2, get_free_port()),
         nprocs=2,
         join=True,
@@ -307,7 +308,12 @@ def _build_mxfp8_decoder(
                 "bias": nn.init.zeros_,
             }
             layer_cfg.feed_forward.w2.in_features = 96
+        # Cover a shared dense embedding/output bucket alongside MXFP8 blocks.
+        if reshard_after_forward == "never":
+            model_config.enable_weight_tying = True
+            model_config.tok_embeddings.param_init = {"weight": skip_param_init}
         mxfp8_transform = MXFP8LinearTransform(
+            fqns=["layers."] if model_config.enable_weight_tying else [],
             linears_saving_inputs_for_backward_in_mxfp8=["feed_forward.w2"],
         )
 
@@ -421,6 +427,8 @@ def _run_decoder_lifecycle_and_training(
             )
             assert torch.isfinite(loss) and torch.isfinite(grad_norm)
             optim.step()
+            if model_config.enable_weight_tying:
+                assert model.tok_embeddings.weight is model.lm_head.weight
             optim.zero_grad()
         assert ag_bytes > 0
     finally:
