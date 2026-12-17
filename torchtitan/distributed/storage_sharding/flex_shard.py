@@ -8,8 +8,8 @@
 FSDP2's ``fully_shard``.
 
 With ``parallelism.storage_sharding=FlexShardConfig()``, ``apply_to_decoder``
-gives FlexShard one bucket per FSDP2 unit with the same mixed precision
-and reshard policy.
+gives FlexShard one bucket per mesh in each FSDP2 unit, with the same mixed
+precision and reshard policy.
 For unquantized units, the buckets' collectives match FSDP2's byte for byte, so
 training from the same parameters is bitwise identical. Units containing
 ``MXFP8Linear`` weights partition those weights into units of up to 128 rows
@@ -270,8 +270,7 @@ class FlexShardConfig(StorageShardingConfig):
         pp_enabled: bool,
         precision: "PrecisionConfig",
     ) -> None:
-        """Shard ``model`` with FlexShard (meta-pytorch/flex_shard), one
-        ``fsdp2_compatible`` bucket per sharding unit.
+        """Shard ``model`` with FlexShard (meta-pytorch/flex_shard).
 
         Each bucket names the unit's modules, with its placements and reshard
         setting, and a root bucket takes the parameters left over, as

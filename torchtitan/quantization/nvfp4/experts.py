@@ -25,7 +25,7 @@ from .linear import _HARDCODED_SIGN_VECTOR
 _nvfp4_grouped_linear_cache: dict[type, type] = {}
 
 
-def _get_nvfp4_grouped_linear_cls(parent_cls: type) -> type:
+def get_nvfp4_grouped_linear_cls(parent_cls: type) -> type:
     """Get or create an NVFP4-quantized subclass of a GroupedLinear class."""
     if parent_cls in _nvfp4_grouped_linear_cache:
         return _nvfp4_grouped_linear_cache[parent_cls]

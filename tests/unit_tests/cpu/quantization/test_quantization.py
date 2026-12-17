@@ -48,8 +48,8 @@ from torchtitan.models.common.moe import RoutedExperts
 from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher
 from torchtitan.models.gpt_oss.moe import GptOssGroupedLinear
 from torchtitan.quantization import MXFP8Linear, NVFP4Linear
-from torchtitan.quantization.mxfp8.experts import _get_mxfp8_grouped_linear_cls
-from torchtitan.quantization.nvfp4.experts import _get_nvfp4_grouped_linear_cls
+from torchtitan.quantization.mxfp8.experts import get_mxfp8_grouped_linear_cls
+from torchtitan.quantization.nvfp4.experts import get_nvfp4_grouped_linear_cls
 from torchtitan.quantization.utils import get_quantized_linear, has_quantization
 
 
@@ -541,11 +541,11 @@ def test_nvfp4_hf_export_strips_buffers(monkeypatch):
 
 def test_quantized_grouped_linear():
     """Quantized grouped linears preserve base and specialized module types."""
-    MXFP8GroupedLinear = _get_mxfp8_grouped_linear_cls(GroupedLinear)
+    MXFP8GroupedLinear = get_mxfp8_grouped_linear_cls(GroupedLinear)
 
     assert MXFP8GroupedLinear.Config._owner is MXFP8GroupedLinear
 
-    mxfp8_cls = _get_mxfp8_grouped_linear_cls(GptOssGroupedLinear)
+    mxfp8_cls = get_mxfp8_grouped_linear_cls(GptOssGroupedLinear)
 
     assert mxfp8_cls.Config._owner is mxfp8_cls
     assert issubclass(mxfp8_cls, GptOssGroupedLinear)
@@ -554,7 +554,7 @@ def test_quantized_grouped_linear():
 @pytest.mark.parametrize("parent_cls", [GroupedLinear, GptOssGroupedLinear])
 @pytest.mark.parametrize(
     "make_quantized_cls",
-    [_get_mxfp8_grouped_linear_cls, _get_nvfp4_grouped_linear_cls],
+    [get_mxfp8_grouped_linear_cls, get_nvfp4_grouped_linear_cls],
     ids=["mxfp8", "nvfp4"],
 )
 def test_grouped_mm_overrides_keep_the_seam_signature(make_quantized_cls, parent_cls):
@@ -588,7 +588,7 @@ def test_mxfp8_grouped_linear_flattens_structured_w13(monkeypatch):
         "_quantize_then_scaled_grouped_mm",
         grouped_mm,
     )
-    grouped_linear_cls = _get_mxfp8_grouped_linear_cls(GroupedLinear)
+    grouped_linear_cls = get_mxfp8_grouped_linear_cls(GroupedLinear)
     grouped_linear = grouped_linear_cls.Config(
         group_size=4,
         in_features=128,
@@ -925,7 +925,7 @@ def test_nvfp4_grouped_transform_selects_both_projections_and_one_dispatcher_swa
     monkeypatch.setattr(quantization_transform, "swap_token_dispatcher", counted_swap)
     transform = NVFP4GroupedLinearTransform(fqns=["w"], pad_multiple=256)
     converted = transform.transform(config)
-    quantized_cls = _get_nvfp4_grouped_linear_cls(GroupedLinear)
+    quantized_cls = get_nvfp4_grouped_linear_cls(GroupedLinear)
     assert isinstance(converted.w13, quantized_cls.Config)
     assert isinstance(converted.w2, quantized_cls.Config)
     assert has_quantization(converted)
@@ -969,7 +969,7 @@ def test_nvfp4_grouped_linear_forwards_flattened_w13_and_runtime_state(monkeypat
         nvfp4_experts, "_to_nvfp4_rht_rs_then_scaled_grouped_mm", grouped_mm
     )
     module = (
-        _get_nvfp4_grouped_linear_cls(GroupedLinear)
+        get_nvfp4_grouped_linear_cls(GroupedLinear)
         .Config(
             group_size=2,
             in_features=128,
@@ -1020,7 +1020,7 @@ def test_deepseek_nvfp4_recipes_preserve_quantization_and_routing(
     assert config.model.local_compile.regions == ["loss"]
     grouped = list(config.model.traverse(GroupedLinear.Config))
     assert grouped
-    quantized_cls = _get_nvfp4_grouped_linear_cls(GroupedLinear)
+    quantized_cls = get_nvfp4_grouped_linear_cls(GroupedLinear)
     assert all(
         isinstance(projection, quantized_cls.Config)
         == (int(fqn.split(".")[1]) < num_nvfp4_layers)

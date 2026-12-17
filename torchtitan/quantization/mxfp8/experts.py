@@ -11,7 +11,7 @@ from dataclasses import dataclass
 _mxfp8_grouped_linear_cache: dict[type, type] = {}
 
 
-def _get_mxfp8_grouped_linear_cls(parent_cls: type) -> type:
+def get_mxfp8_grouped_linear_cls(parent_cls: type) -> type:
     """Get or create an MXFP8-quantized subclass of *parent_cls*.
 
     Works for any ``GroupedLinear`` subclass. The returned class has a proper
