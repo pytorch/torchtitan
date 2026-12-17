@@ -69,6 +69,7 @@
 //!         id: 0, name: "l0".into(), param_bytes: 1_000_000, grad_bytes: 1_000_000,
 //!         opt_bytes: 4_000_000, optimizer_kind: "AdamW".into(),
 //!         can_shard: true, can_offload_cpu: true, tied_unit_ids: vec![0],
+//!         expert_param_bytes: 0,
 //!     }],
 //!     archetypes: vec![ArchetypeSpec {
 //!         id: 0, name: "B".into(), is_moe: false, num_experts: 0, top_k: 0,
@@ -225,24 +226,27 @@ pub fn verify_and_pack_unified_memory(
     let last_op = timeline.len().saturating_sub(1) as u32;
 
     // 1. Account persistent parameter/grad/optimizer state residency in `LowPersistent`.
-    let state_intra_shard = |sid: u32| -> u64 {
+    let state_parallel = |sid: u32| -> (u64, u64) {
         let st = &graph.states[sid as usize];
         st.tied_unit_ids
             .first()
             .map(|&uid| {
                 let p = plan.unit_bindings[uid as usize].parallel;
-                (p.tp.max(1) as u64).saturating_mul(p.ep.max(1) as u64)
+                (p.tp.max(1) as u64, p.ep.max(1) as u64)
             })
-            .unwrap_or(1)
-            .max(1)
+            .unwrap_or((1, 1))
     };
     for state in &graph.states {
         let res = &plan.state_residencies[state.id as usize];
-        let intra_shard = state_intra_shard(state.id);
+        let (tp_n, ep_n) = state_parallel(state.id);
+        let intra_shard = tp_n.saturating_mul(ep_n).max(1);
         let local_param_bytes = state.param_bytes.div_ceil(intra_shard);
         let local_grad_bytes = state.grad_bytes.div_ceil(intra_shard);
         let local_opt_bytes = state.opt_bytes.div_ceil(intra_shard);
         let shard_n = res.shard_group_size.max(1) as u64;
+        let has_split_moe_dense = ep_n > 1
+            && state.expert_param_bytes > 0
+            && state.expert_param_bytes < state.param_bytes;
         for &dev in &res.devices {
             let d = dev as usize;
             if res.cpu_offload {
@@ -258,9 +262,10 @@ pub fn verify_and_pack_unified_memory(
                     let persistent_host = host_param.saturating_add(host_opt);
                     host_offload_peak_by_dev[h] =
                         host_offload_peak_by_dev[h].saturating_add(persistent_host);
-                    // Single-microbatch exclusive stages apply layer-wise CPU updates in place
-                    // (streaming O(1) active gradient buffer); multi-microbatch stages accumulate.
-                    if graph.wave.num_microbatches <= 1 && res.devices.len() == 1 {
+                    // Single-microbatch layer-wise CPU updates recycle transient O(1) host
+                    // gradient staging buffers immediately after each layer's step; multi-
+                    // microbatch stages accumulate per-layer gradients across microbatches.
+                    if graph.wave.num_microbatches <= 1 {
                         host_streaming_grad_peak_by_dev[h] =
                             host_streaming_grad_peak_by_dev[h].max(host_grad);
                     } else {
@@ -270,32 +275,99 @@ pub fn verify_and_pack_unified_memory(
                 }
                 continue;
             }
-            let p_shard = align_up(local_param_bytes.div_ceil(shard_n));
             let in_backward_lomo = plan.schedule.staggered_optimizer
                 && graph.wave.num_microbatches <= 1
                 && res.devices.len() == 1
                 && state.opt_bytes == 0;
-            // When FSDP2 defers ReduceScatter (`no_sync`) across multiple microbatches, PyTorch
-            // accumulates full unsharded gradients in HBM until the final microbatch.
-            let g_shard = if in_backward_lomo {
-                0
-            } else if res.is_sharded_collective()
-                && res.defer_grad_sync
-                && graph.wave.num_microbatches > 1
-            {
-                align_up(local_grad_bytes)
+            let (state_bytes, g_shard) = if has_split_moe_dense {
+                // Exact 2D EP x FSDP2 residency matching runtime materialization: routed experts
+                // shard over `(ep, dp_for_moe)` while dense weights (attention, norms, router,
+                // shared experts) shard over `(tp, full_stage_dp)` without dividing by `ep`.
+                let exp_p = state.expert_param_bytes.min(state.param_bytes);
+                let dense_p = state.param_bytes.saturating_sub(exp_p);
+                let denom = (state.param_bytes.max(1)) as u128;
+                let exp_g = ((state.grad_bytes as u128) * (exp_p as u128) / denom) as u64;
+                let dense_g = state.grad_bytes.saturating_sub(exp_g);
+                let exp_o = ((state.opt_bytes as u128) * (exp_p as u128) / denom) as u64;
+                let dense_o = state.opt_bytes.saturating_sub(exp_o);
+
+                let e_local_p = exp_p.div_ceil(intra_shard);
+                let e_local_g = exp_g.div_ceil(intra_shard);
+                let e_local_o = exp_o.div_ceil(intra_shard);
+                let e_p_shard = align_up(e_local_p.div_ceil(shard_n));
+                let e_res_p = if res.is_sharded_collective() && !res.reshard_after_forward {
+                    align_up(e_local_p).saturating_add(e_p_shard)
+                } else {
+                    e_p_shard
+                };
+                let e_g = if in_backward_lomo {
+                    0
+                } else if res.is_sharded_collective()
+                    && res.defer_grad_sync
+                    && graph.wave.num_microbatches > 1
+                {
+                    align_up(e_local_g)
+                } else {
+                    align_up(e_local_g.div_ceil(shard_n))
+                };
+                let e_o = align_up(e_local_o.div_ceil(shard_n));
+
+                let d_local_p = dense_p.div_ceil(tp_n);
+                let d_local_g = dense_g.div_ceil(tp_n);
+                let d_local_o = dense_o.div_ceil(tp_n);
+                let full_dp = res.devices.len().max(1) as u64;
+                let d_uses_fsdp =
+                    res.shard_axes.iter().any(|a| a == "dp_shard") && full_dp > 1;
+                let d_shard_n = if d_uses_fsdp { full_dp } else { 1 };
+                let d_p_shard = align_up(d_local_p.div_ceil(d_shard_n));
+                let d_res_p = if d_uses_fsdp && !res.reshard_after_forward {
+                    align_up(d_local_p).saturating_add(d_p_shard)
+                } else {
+                    d_p_shard
+                };
+                let d_g = if in_backward_lomo {
+                    0
+                } else if d_uses_fsdp
+                    && res.defer_grad_sync
+                    && graph.wave.num_microbatches > 1
+                {
+                    align_up(d_local_g)
+                } else {
+                    align_up(d_local_g.div_ceil(d_shard_n))
+                };
+                let d_o = align_up(d_local_o.div_ceil(d_shard_n));
+
+                (
+                    e_res_p
+                        .saturating_add(e_o)
+                        .saturating_add(d_res_p)
+                        .saturating_add(d_o),
+                    e_g.saturating_add(d_g),
+                )
             } else {
-                align_up(local_grad_bytes.div_ceil(shard_n))
+                let p_shard = align_up(local_param_bytes.div_ceil(shard_n));
+                // When FSDP2 defers ReduceScatter (`no_sync`) across multiple microbatches, PyTorch
+                // accumulates full unsharded gradients in HBM until the final microbatch.
+                let g_shard = if in_backward_lomo {
+                    0
+                } else if res.is_sharded_collective()
+                    && res.defer_grad_sync
+                    && graph.wave.num_microbatches > 1
+                {
+                    align_up(local_grad_bytes)
+                } else {
+                    align_up(local_grad_bytes.div_ceil(shard_n))
+                };
+                let o_shard = align_up(local_opt_bytes.div_ceil(shard_n));
+                // ZeRO-2 keeps both persistent sharded DTensor storage and unsharded parameter buffers
+                // materialized across microbatch waves.
+                let resident_param = if res.is_sharded_collective() && !res.reshard_after_forward {
+                    align_up(local_param_bytes).saturating_add(p_shard)
+                } else {
+                    p_shard
+                };
+                (resident_param.saturating_add(o_shard), g_shard)
             };
-            let o_shard = align_up(local_opt_bytes.div_ceil(shard_n));
-            // ZeRO-2 keeps both persistent sharded DTensor storage and unsharded parameter buffers
-            // materialized across microbatch waves.
-            let resident_param = if res.is_sharded_collective() && !res.reshard_after_forward {
-                align_up(local_param_bytes).saturating_add(p_shard)
-            } else {
-                p_shard
-            };
-            let state_bytes = resident_param.saturating_add(o_shard);
             let offset = static_state_by_dev[d].saturating_add(static_grad_by_dev[d]);
             static_state_by_dev[d] = static_state_by_dev[d].saturating_add(state_bytes);
             static_grad_by_dev[d] = static_grad_by_dev[d].saturating_add(g_shard);
@@ -445,7 +517,8 @@ pub fn verify_and_pack_unified_memory(
                 if let Some(sid) = u.state_id {
                     let res = &plan.state_residencies[sid as usize];
                     let st = &graph.states[sid as usize];
-                    let intra_shard = state_intra_shard(sid);
+                    let (tp_n, ep_n) = state_parallel(sid);
+                    let intra_shard = tp_n.saturating_mul(ep_n).max(1);
                     let local_param_bytes = st.param_bytes.div_ceil(intra_shard);
                     let local_grad_bytes = st.grad_bytes.div_ceil(intra_shard);
                     let is_bwd = matches!(
@@ -700,7 +773,7 @@ pub fn verify_and_pack_unified_memory(
         }
     }
 
-    // 4. Verify Host CPU DRAM budget for any offloaded states/activations.
+    // 4. Verify Host CPU DRAM budget (with safety headroom for OS/runtime) for offloaded states.
     for node in &topology.nodes {
         if node.kind != TopologyNodeKind::HostCpu {
             continue;
@@ -711,11 +784,12 @@ pub fn verify_and_pack_unified_memory(
         let used = host_offload_peak_by_dev[dev as usize]
             .saturating_add(host_streaming_grad_peak_by_dev[dev as usize]);
         per_device_peak_bytes[dev as usize] = used;
-        if used > node.mem_capacity_bytes {
+        let host_limit = ((node.mem_capacity_bytes as f64) * (1.0 - margin)) as u64;
+        if used > host_limit {
             return Err(PlanError::MemoryExceeded {
                 device: dev,
                 peak_bytes: used,
-                limit_bytes: node.mem_capacity_bytes,
+                limit_bytes: host_limit,
             });
         }
     }

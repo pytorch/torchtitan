@@ -135,6 +135,7 @@ class StateSpec:
     can_shard: bool = True
     can_offload_cpu: bool = True
     tied_unit_ids: list[int] = field(default_factory=list)
+    expert_param_bytes: int = 0
 
 
 @dataclass(slots=True)

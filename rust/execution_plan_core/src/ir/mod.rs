@@ -97,6 +97,7 @@
 //!         can_shard: true,
 //!         can_offload_cpu: true,
 //!         tied_unit_ids: vec![0],
+//!         expert_param_bytes: 0,
 //!     }],
 //!     archetypes: vec![ArchetypeSpec {
 //!         id: 0,
@@ -317,6 +318,8 @@ pub struct StateSpec {
     pub can_shard: bool,
     pub can_offload_cpu: bool,
     pub tied_unit_ids: Vec<UnitId>,
+    #[serde(default)]
+    pub expert_param_bytes: u64,
 }
 
 impl StateSpec {

@@ -144,6 +144,7 @@ mod tests {
                     can_shard: true,
                     can_offload_cpu: true,
                     tied_unit_ids: vec![0],
+                    expert_param_bytes: 0,
                 },
                 StateSpec {
                     id: 1,
@@ -155,6 +156,7 @@ mod tests {
                     can_shard: true,
                     can_offload_cpu: true,
                     tied_unit_ids: vec![1],
+                    expert_param_bytes: 0,
                 },
             ],
             archetypes: vec![ArchetypeSpec {
@@ -665,6 +667,7 @@ mod tests {
                 can_shard: true,
                 can_offload_cpu: true,
                 tied_unit_ids: vec![l],
+                expert_param_bytes: 0,
             });
         }
         assert!(g.validate().is_ok());
@@ -800,6 +803,7 @@ mod tests {
                 can_shard: true,
                 can_offload_cpu: true,
                 tied_unit_ids: vec![l],
+                expert_param_bytes: 0,
             });
         }
         // Append reverse-order BackwardCombined units chained via gradient values.
@@ -1128,6 +1132,7 @@ mod tests {
                 can_shard: true,
                 can_offload_cpu: true,
                 tied_unit_ids: vec![l],
+                expert_param_bytes: 0,
             });
         }
         // Split BackwardInput (B_x) and BackwardWeight (B_w) in reverse layer order.
@@ -1379,6 +1384,7 @@ mod tests {
                 can_shard: true,
                 can_offload_cpu: true,
                 tied_unit_ids: vec![l],
+                expert_param_bytes: 0,
             });
         }
         let mut prev_grad_vid: Option<u32> = None;
@@ -1899,6 +1905,7 @@ mod tests {
                 can_shard: true,
                 can_offload_cpu: false,
                 tied_unit_ids: vec![0, 1, 2],
+                expert_param_bytes: 0,
             }],
             archetypes: vec![ArchetypeSpec {
                 id: 0,
@@ -2014,6 +2021,7 @@ mod tests {
                 can_shard: true,
                 can_offload_cpu: true,
                 tied_unit_ids: vec![l],
+                expert_param_bytes: 0,
             });
         }
         for rev in 0..n_layers {
@@ -2180,6 +2188,7 @@ mod tests {
                 can_shard: true,
                 can_offload_cpu: true,
                 tied_unit_ids: vec![l],
+                expert_param_bytes: 0,
             });
         }
         for rev in 0..n_layers {
@@ -2359,6 +2368,7 @@ mod tests {
                 can_shard: true,
                 can_offload_cpu: true,
                 tied_unit_ids: vec![l],
+                expert_param_bytes: 0,
             });
         }
         for rev in 0..n_layers {
@@ -2413,5 +2423,110 @@ mod tests {
             max_h2d_bytes, 4_000_000_000,
             "sharded CPU offload must transfer 1/8 param shard over PCIe H2D, got {max_h2d_bytes}"
         );
+    }
+
+    #[test]
+    fn test_moe_dense_vs_expert_memory_accounting_for_ep_zero2() {
+        use crate::seeds::hetero_moe::MoeOverlapDualSeed;
+        use crate::traits::SeedGenerator;
+        let topo = ClusterTopology::single_node_nvswitch(8, 141 * (1u64 << 30));
+        let mut g = TaskGraph {
+            units: vec![
+                ExecUnit {
+                    id: 0,
+                    archetype_id: 0,
+                    fqn: "layers.0".into(),
+                    kind: ExecUnitKind::Forward,
+                    layer_id: 0,
+                    loop_iter: 0,
+                    state_id: Some(0),
+                    paired_forward: None,
+                    inputs: vec![],
+                    outputs: vec![0],
+                    allow_cpu: false,
+                    can_split_bw: false,
+                    precision: PrecisionSpec::bf16(),
+                    non_exportable: false,
+                },
+                ExecUnit {
+                    id: 1,
+                    archetype_id: 0,
+                    fqn: "layers.0.bwd".into(),
+                    kind: ExecUnitKind::BackwardCombined,
+                    layer_id: 0,
+                    loop_iter: 0,
+                    state_id: Some(0),
+                    paired_forward: Some(0),
+                    inputs: vec![0],
+                    outputs: vec![],
+                    allow_cpu: false,
+                    can_split_bw: false,
+                    precision: PrecisionSpec::bf16(),
+                    non_exportable: false,
+                },
+            ],
+            values: vec![ValueSpec {
+                id: 0,
+                name: "act0".into(),
+                kind: ValueKind::Transient,
+                producer: Some(0),
+                consumers: vec![1],
+                shape: vec![2, 1024, 4096],
+                dtype_bytes: 2,
+                nbytes: 16_777_216,
+                is_dynamic_shape: false,
+                precision: PrecisionSpec::bf16(),
+            }],
+            states: vec![StateSpec {
+                id: 0,
+                name: "layers.0".into(),
+                // 8 GB routed experts + 8 GB dense attention/shared_experts = 16 GB params.
+                param_bytes: 16_000_000_000,
+                grad_bytes: 16_000_000_000,
+                opt_bytes: 32_000_000_000,
+                optimizer_kind: "AdamW".into(),
+                can_shard: true,
+                can_offload_cpu: true,
+                tied_unit_ids: vec![0, 1],
+                expert_param_bytes: 8_000_000_000,
+            }],
+            archetypes: vec![ArchetypeSpec {
+                id: 0,
+                name: "MoEBlock".into(),
+                is_moe: true,
+                num_experts: 128,
+                top_k: 4,
+                remat_modes: vec!["none".into(), "full".into()],
+                precision: PrecisionSpec::bf16(),
+            }],
+            wave: WaveTemplate::new(8, 32),
+            shape_bucket_key: "moe_split_mem".into(),
+            numeric_equiv: NumericEquivLevel::StrictLossless,
+        };
+        let oracle = OracleTable::new();
+        let seeds = MoeOverlapDualSeed.generate(&g, &topo, &oracle);
+        let z2 = seeds
+            .iter()
+            .find(|p| p.seed_name == "moe_ep8_zero2_nosync")
+            .expect("moe_ep8_zero2_nosync must exist");
+        let z3 = seeds
+            .iter()
+            .find(|p| p.seed_name == "moe_ep8_fsdp")
+            .expect("moe_ep8_fsdp must exist");
+
+        let ev_z2 = evaluate_tier1(&g, &topo, &oracle, z2, 0.05);
+        let ev_z3 = evaluate_tier1(&g, &topo, &oracle, z3, 0.05);
+        // Under EP=8 ZeRO-2 + no_sync, dense params (8 GB) stay unsharded + unsharded grads (8 GB),
+        // adding ~15 GB over EP=8 FSDP (ZeRO-3 reshard_after_forward=true, defer_grad_sync=false).
+        let delta = ev_z2.metrics.per_device_peak_bytes[0]
+            .saturating_sub(ev_z3.metrics.per_device_peak_bytes[0]);
+        assert!(
+            delta >= 14_000_000_000,
+            "EP=8 ZeRO-2+no_sync must account unsharded dense params/grads (~15 GB delta), got {delta}"
+        );
+        // Verify backward compatibility when expert_param_bytes == 0.
+        g.states[0].expert_param_bytes = 0;
+        let ev_compat = evaluate_tier1(&g, &topo, &oracle, z3, 0.05);
+        assert!(ev_compat.metrics.feasible);
     }
 }

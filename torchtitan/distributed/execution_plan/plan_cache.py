@@ -115,6 +115,7 @@ def compute_topology_hash(task_graph: TaskGraph) -> str:
             s.optimizer_kind,
             s.can_shard,
             s.can_offload_cpu,
+            s.expert_param_bytes,
         )
         for s in task_graph.states
     ]

@@ -569,6 +569,43 @@ def _detect_moe_metadata(mod: nn.Module) -> tuple[bool, int, int]:
     return False, 0, 0
 
 
+def _expert_param_bytes(mod: nn.Module) -> int:
+    """Return total bytes of EP-shardable routed expert parameters inside `mod`."""
+    candidates = [mod]
+    for attr in ("mlp", "feed_forward", "block_sparse_moe"):
+        sub = getattr(mod, attr, None)
+        if isinstance(sub, nn.Module):
+            candidates.append(sub)
+
+    seen_ids: set[int] = set()
+    total = 0
+    for cand in candidates:
+        experts = getattr(cand, "experts", None)
+        if isinstance(experts, nn.ModuleList) and len(experts) > 1:
+            for p in experts.parameters(recurse=True):
+                if id(p) not in seen_ids:
+                    seen_ids.add(id(p))
+                    total += int(p.numel()) * int(p.element_size())
+            return total
+        if isinstance(experts, nn.Module):
+            n_exp = getattr(experts, "num_experts", None)
+            has_3d = any(p.ndim == 3 and p.shape[0] > 1 for p in experts.parameters(recurse=False))
+            if (isinstance(n_exp, int) and n_exp > 1) or has_3d:
+                for p in experts.parameters(recurse=True):
+                    if id(p) not in seen_ids:
+                        seen_ids.add(id(p))
+                        total += int(p.numel()) * int(p.element_size())
+                return total
+        w1 = getattr(cand, "w1_3d", None)
+        if isinstance(w1, torch.Tensor) and w1.ndim == 3 and w1.shape[0] > 1:
+            for p in cand.parameters(recurse=False):
+                if p.ndim == 3 and p.shape[0] == w1.shape[0] and id(p) not in seen_ids:
+                    seen_ids.add(id(p))
+                    total += int(p.numel()) * int(p.element_size())
+            return total
+    return 0
+
+
 def _tensor_meta_to_shape_dtype(meta: Any) -> tuple[list[int], torch.dtype]:
     if hasattr(meta, "shape") and hasattr(meta, "dtype"):
         return [int(d) for d in meta.shape], meta.dtype
@@ -1001,6 +1038,7 @@ def _capture_via_atomic_dispatch(
                         for p in params
                         if p.requires_grad
                     )
+                    exp_bytes = _expert_param_bytes(submod)
                     states.append(
                         StateSpec(
                             id=sid,
@@ -1012,6 +1050,7 @@ def _capture_via_atomic_dispatch(
                             can_shard=p_bytes > 0,
                             can_offload_cpu=True,
                             tied_unit_ids=[],
+                            expert_param_bytes=exp_bytes,
                         )
                     )
                     state_id_to_fqns.append([fqn])
@@ -1385,6 +1424,7 @@ def capture_model_graph(
                         for p in params
                         if p.requires_grad
                     )
+                    exp_bytes = _expert_param_bytes(submod)
                     states.append(
                         StateSpec(
                             id=sid,
@@ -1396,6 +1436,7 @@ def capture_model_graph(
                             can_shard=p_bytes > 0,
                             can_offload_cpu=True,
                             tied_unit_ids=[],
+                            expert_param_bytes=exp_bytes,
                         )
                     )
                     state_id_to_fqns.append([fqn])
@@ -1555,6 +1596,7 @@ def build_task_graph(
             can_shard=s.can_shard,
             can_offload_cpu=s.can_offload_cpu,
             tied_unit_ids=[],
+            expert_param_bytes=s.expert_param_bytes,
         )
         for s in captured.states
     ]

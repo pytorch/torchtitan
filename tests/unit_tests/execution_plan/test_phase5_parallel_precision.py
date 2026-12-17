@@ -44,6 +44,9 @@ from torchtitan.distributed.execution_plan.precision import (
     Fp8Linear,
     apply_selective_low_precision,
 )
+from torchtitan.distributed.execution_plan.runtime.cpu_state_offload import (
+    CpuStateOffloadManager,
+)
 from torchtitan.distributed.execution_plan.topology_discovery import (
     discover_cluster_topology,
 )
@@ -316,3 +319,51 @@ def test_vectorize_local_3d_experts_matches_python_loop_and_preserves_params() -
     assert torch.allclose(x_dut.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
     assert torch.allclose(dut.experts.gate_up_proj.grad, ref.experts.gate_up_proj.grad, atol=1e-5, rtol=1e-5)
     assert torch.allclose(dut.experts.down_proj.grad, ref.experts.down_proj.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_capture_records_exact_moe_expert_param_bytes_and_host_arena_recycles() -> None:
+    """`capture_model_graph` separates expert vs dense bytes and `CpuStateOffloadManager` recycles host buffers."""
+
+    class HybridMoeBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.dense_attn = nn.Linear(16, 16, bias=False)
+            self.mlp = VectorizedGroupedMoE(dim=16, hidden_dim=32, num_experts=4, top_k=2)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.mlp(self.dense_attn(x))
+
+    class MiniModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = nn.ModuleList([HybridMoeBlock(), HybridMoeBlock()])
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            for layer in self.layers:
+                x = layer(x)
+            return x
+
+    model = MiniModel()
+    captured = capture_model_graph(model, (torch.randn(2, 4, 16),))
+    tg = build_task_graph(captured, num_microbatches=4)
+    moe_states = [s for s in tg.states if s.expert_param_bytes > 0]
+    assert len(moe_states) == 2
+    st = moe_states[0]
+    expected_exp = sum(
+        int(p.numel()) * int(p.element_size())
+        for p in model.layers[0].mlp.parameters(recurse=False)
+        if p.ndim == 3
+    )
+    assert expected_exp > 0
+    assert st.expert_param_bytes == expected_exp
+    assert st.expert_param_bytes < st.param_bytes
+
+    mgr = CpuStateOffloadManager(device=torch.device("cpu"))
+    try:
+        buf_a = mgr._acquire_host_buf(torch.float32, 1024)
+        ptr_a = buf_a.data_ptr()
+        mgr._release_host_buf(buf_a)
+        buf_b = mgr._acquire_host_buf(torch.float32, 1024)
+        assert buf_b.data_ptr() == ptr_a, "O(1) host arena must recycle freed buffers"
+    finally:
+        mgr.close()
