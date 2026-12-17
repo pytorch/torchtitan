@@ -157,7 +157,7 @@ def build_optimization_report(
         if not isinstance(block_key, dict):
             continue
         aid_raw = block_key.get("archetype_id")
-        ukind_raw = block_key.get("unit_kind")
+        ukind_raw = block_key.get("kind") or block_key.get("unit_kind")
         if aid_raw is None or ukind_raw is None:
             continue
         mean_us = float(
