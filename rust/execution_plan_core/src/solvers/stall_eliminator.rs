@@ -113,6 +113,28 @@ impl SubproblemSolver for StallEliminatorSolver {
             candidates.push(c);
         }
 
+        // 3b. Joint ZeRO-2 + no-sync + 2-layer prefetch bundle when HBM headroom permits,
+        //     eliminating both backward AllGather and intermediate-microbatch ReduceScatter in one jump.
+        if plan.state_residencies.iter().any(|s| {
+            !s.cpu_offload
+                && s.is_sharded_collective()
+                && (s.reshard_after_forward
+                    || (graph.wave.num_microbatches > 1 && !s.defer_grad_sync)
+                    || s.prefetch_distance < 2)
+        }) {
+            let mut c = plan.clone();
+            for s in &mut c.state_residencies {
+                if !s.cpu_offload && s.is_sharded_collective() {
+                    s.reshard_after_forward = false;
+                    if graph.wave.num_microbatches > 1 {
+                        s.defer_grad_sync = true;
+                    }
+                    s.prefetch_distance = s.prefetch_distance.max(2);
+                }
+            }
+            candidates.push(c);
+        }
+
         // 4. Sweep discrete collective algorithms across all edges to route around Spine congestion.
         for alg in [
             CollectiveAlgorithm::Hierarchical,
