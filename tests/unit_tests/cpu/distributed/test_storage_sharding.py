@@ -85,13 +85,13 @@ def test_clip_grad_norm_combines_gradients_on_different_meshes(
 
 
 @pytest.mark.parametrize("norm_type", [2.0, float("inf")])
-@pytest.mark.parametrize("foreach", [True, False])
+@pytest.mark.parametrize("foreach", [True, False, None])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_flex_shard_grad_norm_handles_empty_local_shards(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
     norm_type: float,
-    foreach: bool,
+    foreach: bool | None,
     dtype: torch.dtype,
 ) -> None:
     flex_shard = pytest.importorskip("flex_shard")
@@ -122,5 +122,16 @@ def test_flex_shard_grad_norm_handles_empty_local_shards(
         assert total_norm.dtype == dtype
         expected = torch.linalg.vector_norm(nonempty.grad, norm_type)
         torch.testing.assert_close(total_norm, expected)
+
+        empty_only_norm = FlexShardConfig().clip_grad_norm_(
+            [empty],
+            max_norm=1e6,
+            norm_type=norm_type,
+            error_if_nonfinite=True,
+            foreach=foreach,
+            edp_mesh=None,
+            pp_mesh=None,
+        )
+        assert torch.equal(empty_only_norm, empty.grad.new_zeros(()))
     finally:
         dist.destroy_process_group()

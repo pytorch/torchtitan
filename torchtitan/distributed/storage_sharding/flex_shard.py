@@ -734,12 +734,12 @@ class FlexShardConfig(StorageShardingConfig):
         # From flex_shard's examples/deepseek_v3/train.py.
         # Keep one entry per parameter on every rank, even when a whole
         # block landed on a peer. The infinity norm is undefined on empty inputs.
-        nonempty = [g for g in grads if g.numel()]
-        if foreach is False or not nonempty:
-            local_norms = (torch.linalg.vector_norm(g, norm_type) for g in nonempty)
-        else:
-            local_norms = iter(torch._foreach_norm(nonempty, norm_type))
-        norm_list = [next(local_norms) if g.numel() else g.new_zeros(()) for g in grads]
+        norm_list = [
+            torch.nn.utils.get_total_norm(g, norm_type, foreach=foreach)
+            if g.numel()
+            else g.new_zeros(())
+            for g in grads
+        ]
         copies = mesh.size() // bucket_mesh.size()
         # The infinity norm takes a max, which copies don't change.
         if copies > 1 and not math.isinf(norm_type):
