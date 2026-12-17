@@ -63,6 +63,9 @@ import torch.nn as nn
 from torchtitan.distributed.execution_plan.runtime.memory_pool import (
     register_unified_pool_stream,
 )
+from torchtitan.distributed.execution_plan.topology_discovery import (
+    detect_host_dram_bytes,
+)
 
 
 @dataclass(slots=True)
@@ -79,7 +82,6 @@ class FlatDtypeBucket:
     padded_total: int
     cpu_shard: nn.Parameter
     cpu_grad_buf: torch.Tensor | None = None
-    d2h_staging_buf: torch.Tensor | None = None
     active_gpu_full: torch.Tensor | None = None
 
 
@@ -96,7 +98,10 @@ class OffloadedStateSlot:
     shard_rank: int = 0
     h2d_event: torch.cuda.Event | None = None
     d2h_event: torch.cuda.Event | None = None
-    pending_d2h_grads: list[tuple[int, torch.Tensor, bool]] = field(default_factory=list)
+    # `(bucket_idx, grad_view, backing_host_buf, direct_into_grad)`
+    pending_d2h_grads: list[tuple[int, torch.Tensor, torch.Tensor, bool]] = field(
+        default_factory=list
+    )
     host_done: threading.Event = field(default_factory=threading.Event)
     resident_on_gpu: bool = False
 
@@ -181,9 +186,11 @@ class CpuStateOffloadManager:
         self.slots: dict[int, OffloadedStateSlot] = {}
         self._pinned_bytes: int = 0
         self._pin_budget_bytes: int = self._compute_pin_budget_bytes()
-        # Reusable double-buffered GPU staging arena per dtype so repeated `O(1 GiB)`
-        # offload prefetches never churn or fragment the unified GPU memory pool.
+        # Reusable double-buffered GPU and Host staging arenas per dtype so repeated
+        # `O(1 GiB)` offload transfers never churn GPU HBM or bloat host DRAM to `O(L)`.
         self._gpu_buf_pool: dict[torch.dtype, list[tuple[torch.Tensor, torch.cuda.Event | None]]] = {}
+        self._host_buf_pool: dict[torch.dtype, list[torch.Tensor]] = {}
+        self._host_buf_lock = threading.Lock()
         self._worker_queue: queue.Queue[tuple[OffloadedStateSlot, bool] | None] = queue.Queue()
         self._worker_error: BaseException | None = None
         self._worker_thread: threading.Thread | None = None
@@ -217,6 +224,7 @@ class CpuStateOffloadManager:
                 ):
                     slot.optimizer.step()
                     slot.optimizer.zero_grad(set_to_none=True)
+                    self._release_slot_grad_bufs(slot)
             except BaseException as exc:  # noqa: BLE001
                 self._worker_error = exc
             finally:
@@ -278,24 +286,61 @@ class CpuStateOffloadManager:
         ev.record(stream)
         pool.append((buf, ev))
 
+    def _acquire_host_buf(self, dtype: torch.dtype, numel: int) -> torch.Tensor:
+        """Acquire a reusable 1D host staging buffer of at least `numel` elements."""
+        with self._host_buf_lock:
+            pool = self._host_buf_pool.get(dtype)
+            if pool:
+                best_idx = -1
+                best_cap = 0
+                max_cap = max(numel * 2, numel + 4096)
+                for i, buf in enumerate(pool):
+                    cap = int(buf.numel())
+                    if numel <= cap <= max_cap and (best_idx < 0 or cap < best_cap):
+                        best_idx = i
+                        best_cap = cap
+                if best_idx >= 0:
+                    return pool.pop(best_idx)
+            elem_bytes = int(torch.empty(0, dtype=dtype).element_size())
+            nbytes = int(numel) * elem_bytes
+            use_pin = self._can_pin(nbytes)
+            if use_pin:
+                self._pinned_bytes += nbytes
+        return torch.empty(numel, dtype=dtype, device="cpu", pin_memory=use_pin)
+
+    def _release_host_buf(self, buf: torch.Tensor) -> None:
+        """Return a transient host D2H staging/gradient buffer to the O(1) host arena."""
+        with self._host_buf_lock:
+            pool = self._host_buf_pool.setdefault(buf.dtype, [])
+            if len(pool) < 4:
+                pool.append(buf)
+                return
+            if buf.is_pinned():
+                self._pinned_bytes = max(0, self._pinned_bytes - int(buf.nbytes))
+
+    def _release_slot_grad_bufs(self, slot: OffloadedStateSlot) -> None:
+        """Recycle per-bucket host gradient buffers back to the O(1) host arena after step."""
+        for bucket in slot.buckets:
+            if bucket.cpu_grad_buf is not None:
+                buf = bucket.cpu_grad_buf
+                bucket.cpu_grad_buf = None
+                self._release_host_buf(buf)
+
     def close(self) -> None:
-        """Cleanly terminate the background CPU optimizer worker thread and free GPU staging."""
+        """Cleanly terminate the background CPU optimizer worker thread and free staging pools."""
         if self._worker_thread is not None:
             self._worker_queue.join()
             self._worker_queue.put(None)
             self._worker_thread.join(timeout=5.0)
             self._worker_thread = None
         self._gpu_buf_pool.clear()
+        with self._host_buf_lock:
+            self._host_buf_pool.clear()
 
     def _compute_pin_budget_bytes(self) -> int:
         if not self.is_cuda:
             return 0
-        try:
-            page_sz = int(os.sysconf("SC_PAGE_SIZE"))
-            phys_pages = int(os.sysconf("SC_PHYS_PAGES"))
-            total_host = page_sz * phys_pages
-        except (AttributeError, ValueError, OSError):
-            total_host = 64 * (1 << 30)
+        total_host = detect_host_dram_bytes()
         local_ws = max(
             1,
             int(os.environ.get("LOCAL_WORLD_SIZE", str(max(1, torch.cuda.device_count())))),
@@ -523,24 +568,27 @@ class CpuStateOffloadManager:
         if self.is_cuda and slot.d2h_event is not None:
             slot.d2h_event.synchronize()
             slot.d2h_event = None
-        for b_idx, g_host, direct_into_grad in slot.pending_d2h_grads:
+        for b_idx, g_host, raw_host, direct_into_grad in slot.pending_d2h_grads:
             bucket = slot.buckets[b_idx]
             cpu_p = bucket.cpu_shard
             if direct_into_grad:
+                bucket.cpu_grad_buf = raw_host
                 cpu_p.grad = g_host
                 continue
             g_typed = g_host if g_host.dtype == cpu_p.dtype else g_host.to(dtype=cpu_p.dtype)
             if cpu_p.grad is None:
                 if (
                     bucket.cpu_grad_buf is None
-                    or bucket.cpu_grad_buf.shape != cpu_p.shape
+                    or bucket.cpu_grad_buf.numel() < bucket.shard_numel
                     or bucket.cpu_grad_buf.dtype != cpu_p.dtype
                 ):
-                    bucket.cpu_grad_buf = torch.empty_like(cpu_p.data)
-                bucket.cpu_grad_buf.copy_(g_typed)
-                cpu_p.grad = bucket.cpu_grad_buf
+                    bucket.cpu_grad_buf = self._acquire_host_buf(cpu_p.dtype, bucket.shard_numel)
+                dst_grad = bucket.cpu_grad_buf[: bucket.shard_numel]
+                dst_grad.copy_(g_typed)
+                cpu_p.grad = dst_grad
             else:
                 cpu_p.grad.add_(g_typed)
+            self._release_host_buf(raw_host)
         slot.pending_d2h_grads.clear()
 
     def _all_gather_flat_bucket(
@@ -765,6 +813,7 @@ class CpuStateOffloadManager:
                 if any(b.cpu_shard.grad is not None for b in slot.buckets):
                     slot.optimizer.step()
                     slot.optimizer.zero_grad(set_to_none=True)
+                    self._release_slot_grad_bufs(slot)
             slot.resident_on_gpu = False
             return
 
@@ -795,26 +844,16 @@ class CpuStateOffloadManager:
                     continue
 
                 direct_into_grad = bucket.cpu_shard.grad is None
-                g_host = bucket.cpu_grad_buf if direct_into_grad else bucket.d2h_staging_buf
                 if (
-                    g_host is None
-                    or g_host.shape != (bucket.shard_numel,)
-                    or g_host.dtype != bucket.dtype
+                    direct_into_grad
+                    and bucket.cpu_grad_buf is not None
+                    and bucket.cpu_grad_buf.numel() >= bucket.shard_numel
+                    and bucket.cpu_grad_buf.dtype == bucket.dtype
                 ):
-                    nbytes = int(bucket.shard_numel) * int(bucket.cpu_shard.element_size())
-                    use_pin = self._can_pin(nbytes)
-                    g_host = torch.empty(
-                        (bucket.shard_numel,),
-                        dtype=bucket.dtype,
-                        device="cpu",
-                        pin_memory=use_pin,
-                    )
-                    if use_pin:
-                        self._pinned_bytes += nbytes
-                    if direct_into_grad:
-                        bucket.cpu_grad_buf = g_host
-                    else:
-                        bucket.d2h_staging_buf = g_host
+                    raw_host = bucket.cpu_grad_buf
+                else:
+                    raw_host = self._acquire_host_buf(bucket.dtype, bucket.shard_numel)
+                g_host = raw_host[: bucket.shard_numel]
 
                 if slot.shard_group is None:
                     if reuse_buf is not None:
@@ -841,7 +880,7 @@ class CpuStateOffloadManager:
                             params[idx].grad = None
                     if bucket.total_numel < bucket.shard_numel:
                         g_host[bucket.total_numel :].zero_()
-                    slot.pending_d2h_grads.append((b_idx, g_host, direct_into_grad))
+                    slot.pending_d2h_grads.append((b_idx, g_host, raw_host, direct_into_grad))
                 else:
                     flat_grad = self._pack_bucket_grads(params, bucket, out_buf=reuse_buf)
                     reused_in_place = reuse_buf is not None and flat_grad is reuse_buf
@@ -859,7 +898,9 @@ class CpuStateOffloadManager:
                             self._release_gpu_buf(flat_grad, self.d2h_stream)
                         else:
                             flat_grad.record_stream(self.d2h_stream)
-                        slot.pending_d2h_grads.append((b_idx, g_host, direct_into_grad))
+                        slot.pending_d2h_grads.append((b_idx, g_host, raw_host, direct_into_grad))
+                    elif not direct_into_grad or raw_host is not bucket.cpu_grad_buf:
+                        self._release_host_buf(raw_host)
             ev = torch.cuda.Event()
             ev.record(self.d2h_stream)
             slot.d2h_event = ev
@@ -873,6 +914,7 @@ class CpuStateOffloadManager:
             if any(b.cpu_shard.grad is not None for b in slot.buckets):
                 slot.optimizer.step()
                 slot.optimizer.zero_grad(set_to_none=True)
+                self._release_slot_grad_bufs(slot)
 
     def configure_optimizers(
         self,
@@ -943,6 +985,7 @@ class CpuStateOffloadManager:
                 if any(b.cpu_shard.grad is not None for b in slot.buckets):
                     slot.optimizer.step()
                     slot.optimizer.zero_grad(set_to_none=True)
+                    self._release_slot_grad_bufs(slot)
         finally:
             if target_threads > prev_threads:
                 torch.set_num_threads(prev_threads)
