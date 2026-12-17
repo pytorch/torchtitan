@@ -110,10 +110,10 @@ unsharded inner tensors
     expose: a derived view belongs in a property, and a property is never one
     of these, since FSDP must not free the same allocation twice. They are
     what ``__tensor_flatten__`` reports. On the default path all of them are
-    returned as ``FSDPParam._unsharded_inner_tensors``; a format that aliases
-    an ``all_gather_outputs`` buffer zero-copy (such as MXFP8 all-gather)
-    omits that aliased field from the returned tuple because FSDP already
-    manages it through ``all_gather_outputs``.
+    returned as ``FSDPParam._unsharded_inner_tensors``;
+    ``materialize_unsharded_tensor`` omits any field that aliases
+    ``all_gather_outputs`` (such as MXFP8 all-gather qdata) because FSDP
+    already manages that storage through ``all_gather_outputs``.
 
 metadata source
     The tensor an unsharded tensor copies its shape, dtype, device, and
@@ -141,6 +141,7 @@ flattening, refill, reshard, the SimpleFSDP bridge -- comes from here.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Sequence
 from dataclasses import fields, is_dataclass
 from typing import Any
 
@@ -354,6 +355,71 @@ class _ShardedFSDPTensor(_FSDPTensorBase):
         """Quantize ``logical_tensor``, into ``out``'s tensors when refilling."""
         raise NotImplementedError
 
+    def materialize_unsharded_tensor(
+        self,
+        metadata_source: torch.Tensor,
+        *,
+        all_gather_outputs: Sequence[torch.Tensor],
+        build_operands: Callable[[Any], Any],
+        logical_dtype: torch.dtype | None = None,
+        out: Any = None,
+    ):
+        """Create or refill the unsharded tensor from ``build_operands(out)``."""
+        all_gather_storages = {
+            tensor.untyped_storage() for tensor in all_gather_outputs
+        }
+        # On the first unshard, FSDP has no unsharded-tensor container or managed
+        # tensors yet. Build both and return them to FSDP. With RAF=False, FSDP
+        # keeps these operands alive through forward and backward. Omit any
+        # operand tensor that aliases all_gather_outputs so FSDP does not
+        # manage the same storage twice.
+        if out is None:
+            with torch.no_grad():
+                operands = build_operands(None)
+            managed_tensors = tuple(
+                tensor
+                for tensor in _unsharded_inner_tensors(operands)
+                if tensor.untyped_storage() not in all_gather_storages
+            )
+            dtype = metadata_source.dtype if logical_dtype is None else logical_dtype
+            return (
+                _UnshardedFSDPTensor(metadata_source, operands, _logical_dtype=dtype),
+                managed_tensors,
+            )
+
+        # After FSDP releases and later unshards the tensor again, ``out`` is
+        # the same unsharded-tensor object returned above. This occurs between
+        # forward and backward with RAF=True, or after a later reshard. Refill
+        # the same unsharded inner tensor objects so existing module and autograd
+        # references remain valid. ``out`` is what this hook returned, so it is
+        # always the bare unsharded tensor -- FSDP2 never re-wraps it.
+        target = out
+        if not isinstance(target, _UnshardedFSDPTensor):
+            raise RuntimeError("FSDP output does not own operands")
+        existing = target.operands
+        unsharded_inner_tensors = _unsharded_inner_tensors(existing)
+        preserved = tuple(
+            tensor
+            for tensor in unsharded_inner_tensors
+            if not tensor.is_inference()
+            and tensor.untyped_storage() not in all_gather_storages
+        )
+        with (
+            torch.no_grad(),
+            # Refilling lifecycle-managed storage is not a user-visible tensor
+            # mutation and must not invalidate saved-tensor version checks.
+            # TODO: Have FSDP2 preserve _unsharded_inner_tensors version
+            # counters around fsdp_post_all_gather(..., out=...) as it does for
+            # all_gather_outputs (https://github.com/pytorch/pytorch/issues/120003).
+            torch.autograd._unsafe_preserve_version_counter(preserved),
+        ):
+            refilled = build_operands(existing)
+        _validate_refilled_tensor_identity(
+            unsharded_inner_tensors, _unsharded_inner_tensors(refilled)
+        )
+        target._operands = refilled
+        return None
+
     def fsdp_should_release_all_gather_outputs_after_post_all_gather(self) -> bool:
         """Release the high-precision all-gather output after state construction."""
         return True
@@ -451,41 +517,14 @@ class _ShardedFSDPTensor(_FSDPTensorBase):
                 shard_dim, 0, logical_size[shard_dim]
             ).contiguous()
 
-        # On the first unshard, FSDP has no unsharded-tensor container or managed
-        # tensors yet. Build both and return them to FSDP. With RAF=False, FSDP
-        # keeps these operands alive through forward and backward.
-        if out is None:
-            with torch.no_grad():
-                operands = self._build_operands(logical_tensor)
-            return (
-                _UnshardedFSDPTensor(logical_tensor, operands),
-                _unsharded_inner_tensors(operands),
-            )
-
-        # After FSDP releases and later unshards the tensor again, ``out`` is
-        # the same unsharded-tensor object returned above. This occurs between
-        # forward and backward with RAF=True, or after a later reshard. Refill
-        # the same unsharded inner tensor objects so existing module and autograd
-        # references remain valid. ``out`` is what this hook returned, so it is
-        # always the bare unsharded tensor -- FSDP2 never re-wraps it.
-        target = out
-        if not isinstance(target, _UnshardedFSDPTensor):
-            raise RuntimeError("FSDP output does not own operands")
-        existing = target.operands
-        unsharded_inner_tensors = _unsharded_inner_tensors(existing)
-        with (
-            torch.no_grad(),
-            # Refilling lifecycle-managed storage is not a user-visible tensor
-            # mutation and must not invalidate saved-tensor version checks.
-            torch.autograd._unsafe_preserve_version_counter(
-                tuple(t for t in unsharded_inner_tensors if not t.is_inference())
+        return self.materialize_unsharded_tensor(
+            logical_tensor,
+            all_gather_outputs=all_gather_outputs,
+            build_operands=lambda existing: self._build_operands(
+                logical_tensor, out=existing
             ),
-        ):
-            refilled = self._build_operands(logical_tensor, out=existing)
-        _validate_refilled_tensor_identity(
-            unsharded_inner_tensors, _unsharded_inner_tensors(refilled)
+            out=out,
         )
-        target._operands = refilled
 
 
 class _UnshardedFSDPTensor(_FSDPTensorBase):

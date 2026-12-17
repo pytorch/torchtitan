@@ -17,12 +17,10 @@ from torchao.prototype.mx_formats.kernels import (
     triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale,
 )
 
-from .._fsdp_tensor import (
-    _ShardedFSDPTensor,
-    _UnshardedFSDPTensor,
-    _validate_refilled_tensor_identity,
-)
+from .._fsdp_tensor import _ShardedFSDPTensor
 
+
+# Everything here is internal to the MXFP8 component; nothing is re-exported.
 __all__: list[str] = []
 
 # One E8M0 scale per 32 elements along the scaled axis, per the OCP
@@ -213,35 +211,33 @@ class _LinearShardedTensorWithMXFP8Compute(_ShardedFSDPTensor):
         qdata_NK = qdata_logical.flatten(0, -2)
         scales_NK = scales_gathered.view(-1, logical_size[-1] // _MXFP8_BLOCK_SIZE)
 
-        if out is None:
-            with torch.no_grad():
-                fprop_scale, dgrad_scale = _expand_32x32_scales_for_gemms(scales_NK)
-            operands = _MXFP8LinearOperands(qdata_NK, fprop_scale, dgrad_scale)
-            unsharded = _UnshardedFSDPTensor(
-                qdata_logical, operands, _logical_dtype=param_dtype
+        def _build_from_gathered(
+            existing: _MXFP8LinearOperands | None,
+        ) -> _MXFP8LinearOperands:
+            if existing is not None and not existing.weight_qdata_dgrad_NK.is_set_to(
+                qdata_NK
+            ):
+                raise RuntimeError(
+                    "FSDP MXFP8 all-gather refill received different qdata storage"
+                )
+            fprop_scale, dgrad_scale = _expand_32x32_scales_for_gemms(
+                scales_NK, out=existing
             )
-            return unsharded, (fprop_scale, dgrad_scale)
+            if existing is None:
+                return _MXFP8LinearOperands(qdata_NK, fprop_scale, dgrad_scale)
+            assert (
+                fprop_scale is existing.weight_scale_fprop_swizzled
+                and dgrad_scale is existing.weight_scale_dgrad_swizzled
+            )
+            return existing
 
-        if not isinstance(out, _UnshardedFSDPTensor):
-            raise RuntimeError("FSDP output does not own operands")
-        existing = out.operands
-        if not existing.weight_qdata_dgrad_NK.is_set_to(qdata_NK):
-            raise RuntimeError(
-                "FSDP MXFP8 all-gather refill received different qdata storage"
-            )
-        scales = (
-            existing.weight_scale_fprop_swizzled,
-            existing.weight_scale_dgrad_swizzled,
+        return self.materialize_unsharded_tensor(
+            qdata_logical,
+            all_gather_outputs=all_gather_outputs,
+            build_operands=_build_from_gathered,
+            logical_dtype=param_dtype,
+            out=out,
         )
-        with (
-            torch.no_grad(),
-            torch.autograd._unsafe_preserve_version_counter(
-                tuple(t for t in scales if not t.is_inference())
-            ),
-        ):
-            refilled = _expand_32x32_scales_for_gemms(scales_NK, out=existing)
-        _validate_refilled_tensor_identity(scales, refilled)
-        return None
 
     def _build_operands(
         self,

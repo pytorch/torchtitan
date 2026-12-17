@@ -51,6 +51,9 @@ pytestmark = [
 
 
 def _get_weight_param(linear):
+    # TODO: Replace private FSDPParam state/_unsharded_inner_tensors inspection
+    # once FSDP2 exposes public per-parameter unsharded buffer introspection
+    # (https://github.com/pytorch/pytorch/issues/120003).
     state = fully_shard.state(linear)
     param_group = state._fsdp_param_group
     assert param_group is not None
@@ -59,6 +62,20 @@ def _get_weight_param(linear):
         for param in param_group.fsdp_params
         if param._module_info.param_name == "weight"
     )
+
+
+class _SaveTensorsForBackward(torch.autograd.Function):
+    @staticmethod
+    # pyrefly: ignore [bad-override]
+    def forward(ctx, x: torch.Tensor, *tensors: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(*tensors)
+        return x.clone()
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
+    def backward(ctx, grad_output: torch.Tensor):
+        _ = ctx.saved_tensors
+        return (grad_output, *(None for _ in ctx.saved_tensors))
 
 
 def _run_reshard_after_forward(
@@ -137,6 +154,15 @@ def _run_reshard_after_forward(
             tensor.untyped_storage().size() == 0
             for tensor in weight_param._unsharded_inner_tensors
         )
+
+        # Saving the managed gather and scale tensors for backward verifies via
+        # public autograd unpacking that FSDP refill preserves version counters.
+        probed_input = _SaveTensorsForBackward.apply(
+            input_MK.detach().requires_grad_(True),
+            *weight_param.all_gather_outputs,
+            *weight_param._unsharded_inner_tensors,
+        )
+        linear(probed_input).sum().backward()
     finally:
         dist.destroy_process_group()
 
@@ -205,13 +231,29 @@ def _run_pp_cache_lifecycle(
         assert num_quantize_calls == 1, num_quantize_calls
         weight_param = _get_weight_param(linear)
         assert isinstance(linear.weight, _UnshardedFSDPTensor)
-        assert linear.weight.operands is not None
-        # 128x128 on 2 ranks has 32-aligned (64, 128) shards, so FSDP2 gathers
-        # FP8 qdata + scales and aliases qdata zero-copy from all_gather_outputs[0].
-        assert len(weight_param._unsharded_inner_tensors) == 2
-        assert len(weight_param.all_gather_outputs) == 2
         operands = linear.weight.operands
         assert operands is not None
+        # 128x128 on 2 ranks has 32-aligned (64, 128) shards, so FSDP2 gathers
+        # FP8 qdata + scales, manages both swizzled scale storages, and aliases
+        # qdata zero-copy from all_gather_outputs[0] without tracking it twice.
+        assert [tensor.dtype for tensor in weight_param.all_gather_outputs] == [
+            torch.float8_e4m3fn,
+            torch.float8_e8m0fnu,
+        ]
+        managed_storages = {
+            tensor.untyped_storage() for tensor in weight_param._unsharded_inner_tensors
+        }
+        assert (
+            operands.weight_scale_fprop_swizzled.untyped_storage() in managed_storages
+        )
+        assert (
+            operands.weight_scale_dgrad_swizzled.untyped_storage() in managed_storages
+        )
+        assert operands.weight_qdata_dgrad_NK.untyped_storage() not in managed_storages
+        assert (
+            operands.weight_qdata_dgrad_NK.untyped_storage()
+            == weight_param.all_gather_outputs[0].untyped_storage()
+        )
         assert (
             operands.weight_qdata_dgrad_NK.data_ptr()
             == operands.weight_qdata_fprop_KN.data_ptr()
@@ -752,26 +794,43 @@ def _run_fsdp_mxfp8_all_gather(rank: int, world: int, port: int, raf: bool) -> N
                     reshard_after_forward=False,
                     shard_placement_fn=shard_fn,
                 )
+                assert (
+                    fb.weight.to_local().fsdp_should_release_all_gather_outputs_after_post_all_gather()
+                    is init_release
+                )
                 x_fb = torch.randn(
                     64, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True
                 )
                 y_fb = fb(x_fb)
                 wp = _get_weight_param(fb)
-                assert (
-                    wp._release_all_gather_outputs_after_post_all_gather is init_release
+                assert isinstance(fb.weight, _UnshardedFSDPTensor)
+                fb_ops = fb.weight.operands
+                assert fb_ops is not None
+                fb_operands = (
+                    fb_ops.weight_qdata_dgrad_NK,
+                    fb_ops.weight_scale_fprop_swizzled,
+                    fb_ops.weight_scale_dgrad_swizzled,
                 )
+                managed_storages = {
+                    t.untyped_storage() for t in wp._unsharded_inner_tensors
+                }
+                assert {t.untyped_storage() for t in fb_operands} <= managed_storages
                 assert [t.dtype for t in wp.all_gather_outputs] == [torch.bfloat16]
-                assert len(wp._unsharded_inner_tensors) == 3
                 assert all(
                     t.untyped_storage().size() == 0 for t in wp.all_gather_outputs
                 )
                 assert all(
-                    t.untyped_storage().size() > 0 for t in wp._unsharded_inner_tensors
+                    t.untyped_storage().size() > 0
+                    for t in (*fb_operands, *wp._unsharded_inner_tensors)
                 )
                 y_fb.sum().backward()
                 assert all(
                     t.untyped_storage().size() == 0
-                    for t in (*wp.all_gather_outputs, *wp._unsharded_inner_tensors)
+                    for t in (
+                        *fb_operands,
+                        *wp.all_gather_outputs,
+                        *wp._unsharded_inner_tensors,
+                    )
                 )
     finally:
         dist.destroy_process_group()

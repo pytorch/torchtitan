@@ -92,15 +92,24 @@ class TestQuantizedFSDPAllGather(DTensorTestBase):
 
         first_unsharded = (module.stacked, module.plain)
         first_operands = tuple(param.operands for param in first_unsharded)
+        probe_inputs = tuple(
+            torch.ones_like(op.value, requires_grad=True) for op in first_operands
+        )
+        probe_loss = sum(
+            (inp * op.value).sum()
+            for inp, op in zip(probe_inputs, first_operands, strict=True)
+        )
         module.reshard()
         with torch.no_grad():
             for param in module.parameters():
                 param.to_local()._tensor.add_(64)
         module.unshard()
-        for unsharded, original, operands, expected in zip(
+        probe_loss.backward()
+        for unsharded, original, operands, probe_in, expected in zip(
             (module.stacked, module.plain),
             first_unsharded,
             first_operands,
+            probe_inputs,
             (stacked_2FD, plain_FD),
             strict=True,
         ):
@@ -110,6 +119,7 @@ class TestQuantizedFSDPAllGather(DTensorTestBase):
             self.assertIs(unsharded.operands, operands)
             updated = (expected + 64).bfloat16()
             torch.testing.assert_close(operands.value, updated, rtol=0, atol=0)
+            torch.testing.assert_close(probe_in.grad, updated, rtol=0, atol=0)
 
 
 def test_async_checkpoint_saves_the_sharded_parameter_values(tmp_path):
