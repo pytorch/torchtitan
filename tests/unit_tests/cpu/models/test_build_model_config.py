@@ -9,8 +9,11 @@
 import importlib
 
 import pytest
+import spmd_types as spmd
 
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.parallelism_context import MeshAxisName
+from torchtitan.models.base.module import Module
 from torchtitan.models.common.attention import (
     Attention,
     InnerAttention,
@@ -128,3 +131,45 @@ def test_first_full_attention_skips_sliding_window(backend):
 
     config.layers = []
     assert config.first_full_attention is None
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        name
+        for name in _MODELS
+        # TODO: DeepSeek V4's hyper-connection weights are still declared R over
+        # TP-I inputs; https://github.com/pytorch/torchtitan/pull/6327 fixes them.
+        if name != "deepseek_v4"
+    ],
+)
+def test_no_tp_replicate_state_over_tp_invariant_inputs(model):
+    """With TP and SP off, a module whose inputs are all TP-I already computes
+    the full gradient of its states on every rank. A TP-R state there gets its
+    gradient summed over TP again, so it must be I (see norm_sharding_config).
+    """
+    module = importlib.import_module(f"torchtitan.models.{model}")
+    parallelism = ParallelismConfig(
+        tensor_parallel_degree=2, enable_sequence_parallel=False
+    )
+    # The MTP layers' eh_proj has its own sharding config.
+    kwargs = {"num_mtp_layers": 1} if model == "deepseek_v3" else {}
+    flavors = [flavor for flavor in module.MODEL_FLAVORS if "debugmodel" in flavor]
+    over_counted = []
+    for flavor in flavors or [next(iter(module.MODEL_FLAVORS))]:
+        config = module.build_model_config(flavor, parallelism=parallelism, **kwargs)
+        for fqn, sub_config, _, _ in config.traverse(Module.Config, recurse=True):
+            sharding = sub_config.sharding_config
+            if sharding is None or not sharding.input_shardings:
+                continue
+            if all(
+                isinstance(layout, spmd.SpmdType)
+                and layout.local_type.get(MeshAxisName.TP) == spmd.I
+                for layout in sharding.input_shardings.values()
+            ):
+                over_counted += [
+                    f"{flavor}: {fqn}.{state}"
+                    for state, layout in sharding.state_shardings.items()
+                    if layout.local_type.get(MeshAxisName.TP) == spmd.R
+                ]
+    assert not over_counted, over_counted
