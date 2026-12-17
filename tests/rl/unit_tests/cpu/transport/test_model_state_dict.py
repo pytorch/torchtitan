@@ -976,6 +976,9 @@ def test_trainer_ucx_net_devices_per_gpu_binds_trainer_only_using_physical_id(
         return object()
 
     all_planes = "mlx5_0:1,mlx5_4:1,mlx5_8:1,mlx5_12:1"
+    monkeypatch.setattr(
+        m, "get_visible_devices_env_var", lambda: "CUDA_VISIBLE_DEVICES"
+    )
     monkeypatch.setenv("UCX_NET_DEVICES", all_planes)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
     monkeypatch.setattr(m, "new_transport", fake_new_transport)
@@ -993,7 +996,7 @@ def test_trainer_ucx_net_devices_per_gpu_binds_trainer_only_using_physical_id(
     cfg.build(is_trainer=True)
     assert os.environ["UCX_NET_DEVICES"] == all_planes
     # Generator keeps all planes untouched.
-    cfg.build()
+    cfg.build(is_trainer=False)
     assert seen == ["mlx5_12:1", all_planes]
 
 
@@ -1004,10 +1007,18 @@ def test_trainer_ucx_net_devices_per_gpu_validates_backend_and_gpu_count(monkeyp
             trainer_ucx_net_devices_per_gpu=("mlx5_0:1",),
         )
 
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 2)
     cfg = ModelStateDictTransport.Config(
         trainer_ucx_net_devices_per_gpu=("mlx5_0:1", "mlx5_4:1")
     )
+    monkeypatch.setattr(
+        m, "get_visible_devices_env_var", lambda: "CUDA_VISIBLE_DEVICES"
+    )
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-uuid-1234")
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    with pytest.raises(ValueError, match="integer GPU ids"):
+        cfg.build(is_trainer=True)
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 2)
     with pytest.raises(ValueError, match="physical GPU 2"):
         cfg.build(is_trainer=True)

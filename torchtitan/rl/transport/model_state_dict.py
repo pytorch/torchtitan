@@ -35,13 +35,13 @@ from torch.distributed.tensor._utils import compute_local_shape_and_global_offse
 from torch.distributed.tensor.placement_types import _StridedShard
 
 from torchtitan.config import Configurable
-
-logger = logging.getLogger(__name__)
 from torchtitan.rl.transport._double_buffered_reader import (
     DoubleBufferedReader,
     RemoteRead,
 )
-from torchtitan.tools.utils import round_up
+from torchtitan.tools.utils import get_visible_devices_env_var, round_up
+
+logger = logging.getLogger(__name__)
 
 # Byte alignment of each staged piece and prefetch buffer, so it can be viewed as
 # any dtype.
@@ -462,20 +462,23 @@ class ModelStateDictTransport(Configurable):
 
     def __init__(self, config: Config, *, is_trainer: bool = False):
         # TODO: remove this env-var override once torch.distributed._transport's
-        # NIXL backend selects the NUMA-local NIC automatically, matching
-        # Mooncake's https://github.com/pytorch/pytorch/pull/204113.
+        # NIXL backend selects the NUMA-local NIC automatically (no upstream
+        # NIXL issue yet; Mooncake's equivalent is pytorch/pytorch#204113).
         devices = config.trainer_ucx_net_devices_per_gpu if is_trainer else ()
         if devices:
             logical_idx = torch.accelerator.current_device_index()
-            visible_raw = os.environ.get("CUDA_VISIBLE_DEVICES")
-            if visible_raw:
-                visible = [v.strip() for v in visible_raw.split(",") if v.strip()]
-                if logical_idx < len(visible) and visible[logical_idx].isdigit():
-                    physical_idx = int(visible[logical_idx])
-                else:
-                    physical_idx = logical_idx
-            else:
+            visible_env = get_visible_devices_env_var()
+            visible_raw = os.environ.get(visible_env)
+            if visible_raw is None:
                 physical_idx = logical_idx
+            else:
+                entry = visible_raw.split(",")[logical_idx].strip()
+                if not entry.isdigit():
+                    raise ValueError(
+                        "trainer_ucx_net_devices_per_gpu needs integer GPU ids in "
+                        f"{visible_env}, got {entry!r}"
+                    )
+                physical_idx = int(entry)
             if physical_idx >= len(devices):
                 raise ValueError(
                     f"trainer_ucx_net_devices_per_gpu has {len(devices)} entries "
