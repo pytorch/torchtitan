@@ -476,6 +476,64 @@ class DeltaRecordCodec(Configurable, ABC):
         """
 
 
+class _SparseXorDecoder(ABC):
+    """How a generator decodes sparse XOR records into one batch per load group,
+    for ``SparseXorRecordCodec.decode``."""
+
+    @abstractmethod
+    def decode(
+        self,
+        records: Iterable[tuple[int, str, int, torch.Tensor]],
+        *,
+        executor: ThreadPoolExecutor,
+        allocate: Callable[..., torch.Tensor],
+        decompress: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> dict[int, DeltaRecordCodec.Batch]:
+        """See ``DeltaRecordCodec.decode``."""
+
+
+class _CpuSparseXorDecoder(_SparseXorDecoder):
+    """Decompresses and splits records on CPU threads, then packs each load group's
+    changes into batches whose positions ``on_device`` rebuilds on the load's
+    device (``_SparseXorBatch``)."""
+
+    def decode(
+        self,
+        records: Iterable[tuple[int, str, int, torch.Tensor]],
+        *,
+        executor: ThreadPoolExecutor,
+        allocate: Callable[..., torch.Tensor],
+        decompress: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> dict[int, DeltaRecordCodec.Batch]:
+        """Decode records into one batch per load group (see
+        ``DeltaRecordCodec.decode``).
+        """
+
+        def decode_piece(
+            record: tuple[int, str, int, torch.Tensor],
+        ) -> tuple[int, str, int, np.ndarray, np.ndarray]:
+            group, key, byte_offset, payload = record
+            if decompress is not None:
+                payload = decompress(payload)
+            gaps, xors = _decode_record(payload.numpy())
+            return group, key, byte_offset // _WORD_NBYTES, gaps, xors
+
+        # Two passes on the thread pool, one after the other; each runs its tasks in
+        # parallel. First decompress and split every record (one task per piece).
+        # Once all are done, pack each load group's pieces into one batch (one task
+        # per group), since a group needs all its pieces. E.g. 3 records in groups
+        # [0, 1, 1] run 3 decode tasks, then 2 pack tasks: group 0's one piece and
+        # group 1's two pieces.
+        groups = defaultdict(list)
+        for group, key, word_offset, gaps, xors in executor.map(decode_piece, records):
+            groups[group].append((key, word_offset, gaps, xors))
+        batches = executor.map(
+            lambda group: _SparseXorBatch.pack(group, allocate=allocate),
+            groups.values(),
+        )
+        return dict(zip(groups, batches, strict=True))
+
+
 class SparseXorRecordCodec(DeltaRecordCodec):
     """Encode and prepare sparse XOR updates for application."""
 
@@ -496,6 +554,7 @@ class SparseXorRecordCodec(DeltaRecordCodec):
 
     def __init__(self, config: Config):
         self._capacity_divisor = config.capacity_divisor
+        self._decoder = _CpuSparseXorDecoder()
         self._window_diff: _WindowDiff | None = None
 
     def register_trainer(
@@ -569,30 +628,9 @@ class SparseXorRecordCodec(DeltaRecordCodec):
         allocate: Callable[..., torch.Tensor],
         decompress: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> dict[int, DeltaRecordCodec.Batch]:
-        """Decode records into one batch per load group (see
-        ``DeltaRecordCodec.decode``).
+        """Decode records into one batch per load group with the codec's decoder
+        (see ``DeltaRecordCodec.decode``).
         """
-
-        def decode_piece(
-            record: tuple[int, str, int, torch.Tensor],
-        ) -> tuple[int, str, int, np.ndarray, np.ndarray]:
-            group, key, byte_offset, payload = record
-            if decompress is not None:
-                payload = decompress(payload)
-            gaps, xors = _decode_record(payload.numpy())
-            return group, key, byte_offset // _WORD_NBYTES, gaps, xors
-
-        # Two passes on the thread pool, one after the other; each runs its tasks in
-        # parallel. First decompress and split every record (one task per piece).
-        # Once all are done, pack each load group's pieces into one batch (one task
-        # per group), since a group needs all its pieces. E.g. 3 records in groups
-        # [0, 1, 1] run 3 decode tasks, then 2 pack tasks: group 0's one piece and
-        # group 1's two pieces.
-        groups = defaultdict(list)
-        for group, key, word_offset, gaps, xors in executor.map(decode_piece, records):
-            groups[group].append((key, word_offset, gaps, xors))
-        batches = executor.map(
-            lambda group: _SparseXorBatch.pack(group, allocate=allocate),
-            groups.values(),
+        return self._decoder.decode(
+            records, executor=executor, allocate=allocate, decompress=decompress
         )
-        return dict(zip(groups, batches, strict=True))
