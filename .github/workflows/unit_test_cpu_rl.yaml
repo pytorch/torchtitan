@@ -75,6 +75,13 @@ jobs:
 
         export PYTHONPATH="$PWD:${PYTHONPATH:-}"
         pytest tests/rl/unit_tests/cpu --strict-markers --durations=20 -vv
+        # The end-to-end generator failure run takes about 2.5min, so only pushes to main and the 12h schedule run it:
+        # a scheduled run's ref is main too, while PR runs come from ciflow/rl tags.
+        # Its exit status waits for the end of the script, so a failure here still lets the Verifiers suite run.
+        integration_status=0
+        if [ "${{ github.ref }}" = "refs/heads/main" ]; then
+          pytest tests/rl/integration_tests --strict-markers --durations=20 -vv || integration_status=$?
+        fi
 
         # Cover the optional Verifiers examples last, without installing them for all
         # RL jobs. Keep torch, torchvision and vLLM as installed above and let Verifiers
@@ -88,3 +95,4 @@ jobs:
           -r torchtitan/rl/examples/verifiers/terminal_bench/requirements.txt \
           --constraint "${RUNNER_TEMP}/rl-constraints.txt"
         pytest tests/rl/unit_tests/cpu --strict-markers --durations=20 -vv
+        exit "$integration_status"
