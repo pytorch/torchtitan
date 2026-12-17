@@ -80,8 +80,7 @@ class ExecutionPlanDcpAdapter:
             if handle.kind == "cpu_offload":
                 slot = self.materialized.cpu_state_offload.slots[sid]
                 pnames = [n for n, _ in handle.module.named_parameters()]
-                for pname, cpu_p in zip(pnames, slot.cpu_params, strict=True):
-                    out[f"{canonical_fqn}.{pname}"] = cpu_p.detach()
+                out.update(slot.export_state_dict(canonical_fqn, pnames))
             else:
                 for pname, param in handle.module.named_parameters():
                     out[f"{canonical_fqn}.{pname}"] = param.detach()
@@ -108,10 +107,7 @@ class ExecutionPlanDcpAdapter:
                 if handle.kind == "cpu_offload":
                     slot = self.materialized.cpu_state_offload.slots[sid]
                     pnames = [n for n, _ in handle.module.named_parameters()]
-                    for pname, cpu_p in zip(pnames, slot.cpu_params, strict=True):
-                        key = f"{canonical_fqn}.{pname}"
-                        if key in state_dict:
-                            cpu_p.copy_(state_dict[key].to(device="cpu", dtype=cpu_p.dtype))
+                    slot.load_state_dict(canonical_fqn, pnames, state_dict)
                 else:
                     for pname, param in handle.module.named_parameters():
                         key = f"{canonical_fqn}.{pname}"

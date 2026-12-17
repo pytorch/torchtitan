@@ -193,11 +193,41 @@ class MeasurementOracle:
         atomic_write_json(path, payload)
 
     def batch_measure(self, missing_keys: list[dict[str, Any]]) -> list[ProbeRecord]:
-        """Lazily measure all uncached `ProbeKey`s in rank lockstep with OOM isolation."""
+        """Lazily measure all uncached `ProbeKey`s in strict rank lockstep.
+
+        Rank 0 is the sole reader and writer of the persistent probe cache on disk.
+        Cache hits are broadcast once at the beginning of the batch so every rank
+        executes the exact same sequence of uncached distributed probes without
+        shared-filesystem visibility races.
+        """
+        if not missing_keys:
+            return []
+
+        digests = [_probe_digest(self.static_hw_id, key) for key in missing_keys]
+        is_dist = dist.is_initialized() and dist.get_world_size() > 1
+        rank = dist.get_rank() if is_dist else 0
+        ctrl_group = self.ctx.gloo_group if self.ctx.gloo_group is not None else self.ctx.group
+
+        cached_hits: dict[int, tuple[ProbeRecord, CoRunSlowdownRecord | None]] = {}
+        if rank == 0:
+            for idx, digest in enumerate(digests):
+                if self._load_cached(digest):
+                    cached_hits[idx] = (self._records[digest], self._slowdowns.get(digest))
+
+        if is_dist:
+            payload_obj: list[Any] = [cached_hits if rank == 0 else None]
+            dist.broadcast_object_list(payload_obj, src=0, group=ctrl_group)
+            cached_hits = payload_obj[0]
+            if rank != 0:
+                for idx, (rec, sd) in cached_hits.items():
+                    digest = digests[idx]
+                    self._records[digest] = rec
+                    if sd is not None:
+                        self._slowdowns[digest] = sd
+
         results: list[ProbeRecord] = []
-        for key in missing_keys:
-            digest = _probe_digest(self.static_hw_id, key)
-            if self._load_cached(digest):
+        for idx, (key, digest) in enumerate(zip(missing_keys, digests, strict=True)):
+            if idx in cached_hits:
                 results.append(self._records[digest])
                 continue
 
@@ -235,7 +265,8 @@ class MeasurementOracle:
             self._records[digest] = rec
             if slowdown is not None:
                 self._slowdowns[digest] = slowdown
-            self._save_cached(digest, rec, slowdown)
+            if rank == 0:
+                self._save_cached(digest, rec, slowdown)
             results.append(rec)
         return results
 

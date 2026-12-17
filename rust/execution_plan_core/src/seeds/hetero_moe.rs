@@ -396,12 +396,44 @@ fn build_moe_plan(
                 reshard_after_forward,
                 cpu_offload: false,
                 defer_grad_sync,
-                prefetch_distance: if stage_size > 1 { 1 } else { 0 },
+                prefetch_distance: if stage_size > 1 { 2 } else { 0 },
             }
         })
         .collect();
 
-    let n = graph.units.len() as i32;
+    let is_pipeline = pp > 1;
+    let defer_bw = is_pipeline;
+    let unit_priority: Vec<i32> = graph
+        .units
+        .iter()
+        .map(|u| {
+            let lid = u.layer_id as i32;
+            match u.kind {
+                ExecUnitKind::BackwardInput | ExecUnitKind::BackwardCombined => 90_000 + lid * 8,
+                ExecUnitKind::Forward | ExecUnitKind::Glue => 40_000 - lid * 8,
+                ExecUnitKind::BackwardWeight => {
+                    if defer_bw {
+                        -20_000 + lid * 8
+                    } else {
+                        85_000 + lid * 8
+                    }
+                }
+                ExecUnitKind::Reduce | ExecUnitKind::OptimizerStep => -40_000 + lid * 8,
+            }
+        })
+        .collect();
+    let mb_priority_slope = if is_pipeline { 256 } else { 100_000 };
+    let effective_max_active = if is_pipeline {
+        max_active_microbatches.max(1)
+    } else {
+        1
+    };
+    let slack_insertion_policy = if defer_bw {
+        SlackInsertionPolicy::InFlightLookaheadGuard
+    } else {
+        SlackInsertionPolicy::WorkConserving
+    };
+
     Some(PlanState {
         seed_name,
         unit_bindings,
@@ -409,11 +441,11 @@ fn build_moe_plan(
         state_residencies,
         value_lifecycles: vec![ValueLifecycle::Keep; graph.values.len()],
         schedule: ScheduleSpec {
-            unit_priority: (0..graph.units.len()).map(|i| n - i as i32).collect(),
-            mb_priority_slope: 256,
-            max_active_microbatches: max_active_microbatches.max(1),
-            defer_backward_weight: true,
-            slack_insertion_policy: SlackInsertionPolicy::InFlightLookaheadGuard,
+            unit_priority,
+            mb_priority_slope,
+            max_active_microbatches: effective_max_active,
+            defer_backward_weight: defer_bw,
+            slack_insertion_policy,
             staggered_optimizer: false,
             cuda_graph_segments: Vec::new(),
         },

@@ -84,8 +84,9 @@ constexpr size_t kDriverHeadroomBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
 constexpr size_t kMaxTrackedStreams = 64;
 constexpr size_t kFenceBatchMaxBlocks = 32;
 constexpr size_t kFenceBatchMaxBytes = 64ULL * 1024ULL * 1024ULL;
+constexpr size_t kLargeTransientThresholdBytes = 64ULL * 1024ULL * 1024ULL;
 
-std::atomic<double> g_default_hbm_fraction{0.85};
+std::atomic<double> g_default_hbm_fraction{0.90};
 
 inline size_t align_up(size_t n) {
     if (n == 0) {
@@ -124,6 +125,7 @@ struct DeviceSlab {
     size_t slab_bytes = 0;
     size_t planned_reserve_bytes = 0;
     int32_t current_scope_op_id = -1;
+    int32_t scope_depth = 0;
 
     // Coalesced free intervals keyed by byte offset (`offset -> length`) for O(log N)
     // neighbor coalescing, paired with a size-ordered index `(length, offset)` for O(log N)
@@ -363,32 +365,46 @@ struct DeviceSlab {
         total_alloc_calls = 0;
         total_free_calls = 0;
         current_scope_op_id = -1;
+        scope_depth = 0;
         initialized = true;
         return true;
     }
 
-    // O(log N) dual-ended wilderness + strict best-fit hole allocator:
-    // 1. Find the smallest fitting interval via `free_by_size.lower_bound({aligned_size, 0})`
-    //    in O(log N): any non-wilderness match is strictly the best-fit recycled hole; if the
-    //    only fitting interval is the largest contiguous free interval ("wilderness"), carve
-    //    from its low end (persistent) or high end (in-scope transient) to preserve one large
-    //    contiguous middle window.
+    // Dual-ended size-segregated allocator:
+    // - Persistent weights/optimizer (`scope_depth == 0`) and small/medium activations
+    //   (`< 64 MiB`) pack upward from the LOW end via O(log N) Best-Fit, confining fine-grained
+    //   microbatch churn strictly below the central wilderness.
+    // - Large transient buffers (`scope_depth > 0 && aligned_size >= 64 MiB`: FSDP2 AllGather /
+    //   ReduceScatter slabs, CPU-offload weight buffers, large-vocab logits) carve downward from
+    //   the HIGH end so small interleaved activations never splinter giant contiguous allocations.
     void* dual_ended_alloc_locked(size_t aligned_size, cudaStream_t stream) {
         if (free_by_size.empty()) {
             return nullptr;
         }
-        const bool place_high = (current_scope_op_id >= 0);
+        const bool place_high =
+            (scope_depth > 0) && (aligned_size >= kLargeTransientThresholdBytes);
+        size_t block_off = 0;
+        size_t block_len = 0;
 
-        auto best_sz_it = free_by_size.lower_bound({aligned_size, 0});
-        if (best_sz_it == free_by_size.end()) {
-            return nullptr;
+        if (place_high && !free_by_offset.empty()) {
+            auto top_it = std::prev(free_by_offset.end());
+            if (top_it->second >= aligned_size) {
+                block_off = top_it->first;
+                block_len = top_it->second;
+                remove_free_interval_locked(top_it);
+            }
         }
-
-        const size_t block_len = best_sz_it->first;
-        const size_t block_off = best_sz_it->second;
-        free_by_size.erase(best_sz_it);
-        free_by_offset.erase(block_off);
-        total_free_bytes -= block_len;
+        if (block_len == 0) {
+            auto best_sz_it = free_by_size.lower_bound({aligned_size, 0});
+            if (best_sz_it == free_by_size.end()) {
+                return nullptr;
+            }
+            block_len = best_sz_it->first;
+            block_off = best_sz_it->second;
+            free_by_size.erase(best_sz_it);
+            free_by_offset.erase(block_off);
+            total_free_bytes -= block_len;
+        }
 
         size_t alloc_off = block_off;
         size_t rem = block_len - aligned_size;
@@ -496,6 +512,7 @@ int ep_pool_init(size_t pool_bytes, size_t planned_reserve_bytes, int device) {
     slab->total_alloc_calls = 0;
     slab->total_free_calls = 0;
     slab->current_scope_op_id = -1;
+    slab->scope_depth = 0;
     slab->initialized = true;
     return 0;
 }
@@ -632,6 +649,7 @@ void ep_pool_enter_scope(int32_t op_id) {
     }
     std::lock_guard<std::mutex> lock(slab->mu);
     if (slab->initialized) {
+        slab->scope_depth += 1;
         slab->current_scope_op_id = op_id;
         slab->poll_deferred_locked(/*block_all=*/false);
     }
@@ -648,7 +666,12 @@ void ep_pool_exit_scope(int32_t /*op_id*/, cudaStream_t /*stream*/) {
     }
     std::lock_guard<std::mutex> lock(slab->mu);
     if (slab->initialized) {
-        slab->current_scope_op_id = -1;
+        if (slab->scope_depth > 0) {
+            slab->scope_depth -= 1;
+        }
+        if (slab->scope_depth == 0) {
+            slab->current_scope_op_id = -1;
+        }
         slab->flush_staging_fence_locked();
         slab->poll_deferred_locked(/*block_all=*/false);
     }

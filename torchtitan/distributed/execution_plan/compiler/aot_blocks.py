@@ -239,6 +239,27 @@ def _reverse_reachable(roots: list[fx.Node]) -> set[fx.Node]:
     return visited
 
 
+def _relax_strict_views(gm: fx.GraphModule) -> fx.GraphModule:
+    """Replace strict `aten.view` / `aten._unsafe_view` ops with stride-safe `aten.reshape`.
+
+    `aten.reshape` is a zero-copy view whenever the runtime tensor stride is view-compatible
+    and safely materializes a contiguous copy only when a dynamic stride (e.g. KV-sharing
+    transposed cache or strided gradient accumulation) spans non-contiguous subspaces.
+    """
+    changed = False
+    for node in gm.graph.nodes:
+        if node.op == "call_function" and node.target in (
+            torch.ops.aten.view.default,
+            torch.ops.aten._unsafe_view.default,
+        ):
+            node.target = torch.ops.aten.reshape.default
+            changed = True
+    if changed:
+        gm.graph.lint()
+        gm.recompile()
+    return gm
+
+
 def _build_sliced_subgm(
     parent_gm: fx.GraphModule,
     used_phs: list[fx.Node],
@@ -373,8 +394,10 @@ class AotJointSplitGraph:
                 state_dict[name] = val
             rec_inputs = _reconstruct_inputs(t_vals)
             if call_adapter is not None:
-                call_args, call_kwargs = call_adapter.build_call(rec_inputs)
-                raw = torch.func.functional_call(module, state_dict, call_args, call_kwargs)
+                raw = call_adapter.invoke(
+                    lambda *a, **kw: torch.func.functional_call(module, state_dict, a, kw),
+                    rec_inputs,
+                )
             else:
                 raw = torch.func.functional_call(module, state_dict, rec_inputs)
             # Materialize non-aliasing outputs for `aot_export_joint_simple` so modules returning
@@ -480,10 +503,12 @@ class AotJointSplitGraph:
         )
         sub_meta_sig = (param_meta_sig, buf_meta_sig, in_meta_sig, remat_mode)
 
-        fwd_fn = _compile_functional_gm(fwd_gm, compile_mode, ("fwd", sub_meta_sig))
+        fwd_fn = _compile_functional_gm(
+            _relax_strict_views(fwd_gm), compile_mode, ("fwd", sub_meta_sig)
+        )
         fwd_nosave_fn = (
             _compile_functional_gm(
-                _build_outputs_only_fwd_gm(fwd_gm, num_outputs),
+                _relax_strict_views(_build_outputs_only_fwd_gm(fwd_gm, num_outputs)),
                 compile_mode,
                 ("fwd_nosave", sub_meta_sig),
             )
@@ -491,28 +516,32 @@ class AotJointSplitGraph:
             else None
         )
         bwd_combined_fn = _compile_functional_gm(
-            bwd_gm, compile_mode, ("bwd_combined", sub_meta_sig)
+            _relax_strict_views(bwd_gm), compile_mode, ("bwd_combined", sub_meta_sig)
         )
 
         bx_fn: Callable[..., tuple[Any, ...]] | None = None
         if has_bx_work:
-            bx_gm = _build_sliced_subgm(
-                bwd_gm,
-                bx_used_phs,
-                [],
-                bx_nodes,
-                bx_out_exprs + cut_nodes,
+            bx_gm = _relax_strict_views(
+                _build_sliced_subgm(
+                    bwd_gm,
+                    bx_used_phs,
+                    [],
+                    bx_nodes,
+                    bx_out_exprs + cut_nodes,
+                )
             )
             bx_fn = _compile_functional_gm(bx_gm, compile_mode, ("bx", sub_meta_sig))
 
         bw_fn: Callable[..., tuple[Any, ...]] | None = None
         if has_bw_work:
-            bw_gm = _build_sliced_subgm(
-                bwd_gm,
-                bw_used_phs,
-                cut_nodes,
-                bw_nodes,
-                bw_out_exprs,
+            bw_gm = _relax_strict_views(
+                _build_sliced_subgm(
+                    bwd_gm,
+                    bw_used_phs,
+                    cut_nodes,
+                    bw_nodes,
+                    bw_out_exprs,
+                )
             )
             bw_fn = _compile_functional_gm(bw_gm, compile_mode, ("bw", sub_meta_sig))
 
@@ -691,11 +720,24 @@ class SplitBlockRunner:
             GuardOnDataDependentSymNode,
             DataDependentOutputException,
             DynamicOutputShapeException,
+            NotImplementedError,
         ):
             # Data-dependent dynamic shapes (e.g. sparse MoE token routing via nonzero/where)
             # cannot be statically joint-exported; switch cleanly to PyTorch autograd reachability.
             self._aot_dynamic_ineligible = True
             return None
+        except RuntimeError as exc:
+            # Opaque custom CUDA/Triton/TileLang autograd.Functions (e.g. FLA Gated DeltaNet /
+            # KDA, mamba_ssm) access raw data pointers and cannot execute under FakeTensorMode.
+            msg = str(exc)
+            if (
+                "Cannot access data pointer" in msg
+                or "FakeTensor" in msg
+                or "FunctionalTensor" in msg
+            ):
+                self._aot_dynamic_ineligible = True
+                return None
+            raise
         self._aot_cache[sig] = aot_graph
         return aot_graph
 

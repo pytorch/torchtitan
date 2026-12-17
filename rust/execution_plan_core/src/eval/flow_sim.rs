@@ -1487,8 +1487,16 @@ pub fn simulate_flow_timeline(
                             ((binding.parallel.ep.saturating_sub(1)) as f64) / (binding.parallel.ep as f64);
                         lat.max(5.0) + (ep_bytes as f64) * remote_frac / eff_bw
                     });
-                // Dispatch + combine AllToAll.
-                dur_us += 2.0 * ep_us;
+                // Match `NcclAllToAllBackend.run_pipelined` roofline gate: bandwidth-bound
+                // large payloads overlap dispatch(c1)/combine(c0) with local expert compute;
+                // latency-bound small payloads run single-chunk dispatch + combine sequentially.
+                const TWO_CHUNK_MIN_EP_BYTES: u64 = 16 * 1024 * 1024;
+                if ep_bytes >= TWO_CHUNK_MIN_EP_BYTES && ep_us >= 200.0 {
+                    let exposed_ep_us = ep_us + (ep_us - 0.5 * dur_us).max(0.0);
+                    dur_us += exposed_ep_us;
+                } else {
+                    dur_us += 2.0 * ep_us;
+                }
             }
 
             // Apply empirical joint MoE skew ratio when replaying a real step snapshot.

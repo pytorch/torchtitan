@@ -225,8 +225,10 @@ class ExecutionRuntime:
         self._loss_fn: Callable[[tuple[torch.Tensor, ...], int], torch.Tensor] | None = None
         self._fused_bw_done: set[tuple[int, int]] = set()
         self._ddp_reduced_states: set[int] = set()
-        self._pending_ddp_works: list[tuple[Any, torch.Tensor, list[torch.Tensor], float]] = []
-        self._pending_fsdp_finalize: list[Any] = []
+        self._pending_ddp_works: list[
+            tuple[Any, torch.Tensor | None, list[torch.Tensor], float]
+        ] = []
+        self._pending_fsdp_finalize: list[tuple[Any, ...]] = []
         self._pending_p2p_sends: list[tuple[Any, torch.Tensor]] = []
         self._pending_p2p_recvs: dict[
             tuple[int | str, int],
@@ -345,13 +347,15 @@ class ExecutionRuntime:
                 and handle.residency.prefetch_distance >= 1
                 and (
                     handle.fsdp_module is not None
+                    or bool(handle.extra_fsdp_modules)
                     or sid in self.materialized.cpu_state_offload.slots
                 )
             ):
                 prev_pos = last_use_pos.get(sid)
                 prev_kind = last_use_kind.get(sid)
+                has_fsdp = handle.fsdp_module is not None or bool(handle.extra_fsdp_modules)
                 already_unsharded = (
-                    handle.fsdp_module is not None
+                    has_fsdp
                     and not handle.residency.reshard_after_forward
                     and prev_pos is not None
                 )
@@ -527,8 +531,9 @@ class ExecutionRuntime:
             handle = self.materialized.state_handles.get(future_sid)
             if handle is None or not handle.is_local_rank_member:
                 continue
-            if handle.fsdp_module is not None and hasattr(handle.fsdp_module, "unshard"):
-                handle.fsdp_module.unshard(async_op=True)
+            if handle.fsdp_module is not None or handle.extra_fsdp_modules:
+                if handle.fsdp_module is not None and hasattr(handle.fsdp_module, "unshard"):
+                    handle.fsdp_module.unshard(async_op=True)
                 for extra_mod in handle.extra_fsdp_modules:
                     if hasattr(extra_mod, "unshard"):
                         extra_mod.unshard(async_op=True)
@@ -726,25 +731,35 @@ class ExecutionRuntime:
             )
         )
         if bwd_done and fsdp_mods_for_bwd and fsdp_needs_finalize:
-            for fmod in fsdp_mods_for_bwd:
-                self._pending_fsdp_finalize.append(fmod)
-            # Sliding window of 2 in-flight async ReduceScatters keeps full-duplex overlap
-            # with backward compute while bounding transient RS buffer memory to O(2 layers).
+            self._pending_fsdp_finalize.append(tuple(fsdp_mods_for_bwd))
+            # Sliding window of 2 in-flight layers keeps full-duplex ReduceScatter overlap
+            # with backward compute (including 2D EP x FSDP2 layers with multiple FSDP
+            # submodules) while bounding transient RS buffer memory to O(2 layers).
             while len(self._pending_fsdp_finalize) > 2:
-                self._finalize_one_fsdp_module(self._pending_fsdp_finalize.pop(0))
+                for fmod in self._pending_fsdp_finalize.pop(0):
+                    self._finalize_one_fsdp_module(fmod)
         if bwd_done and unit.state_id is not None:
             st_handle = self.materialized.state_handles.get(unit.state_id)
             if unit.state_id in self.materialized.cpu_state_offload.slots:
-                stream_step = (
-                    is_last_mb
-                    and self._num_microbatches <= 1
-                    and st_handle is not None
-                    and st_handle.dp_group is None
+                offload_slot = self.materialized.cpu_state_offload.slots[unit.state_id]
+                needs_outer_dp = (
+                    st_handle is not None
+                    and st_handle.dp_group is not None
+                    and st_handle.dp_group is not offload_slot.shard_group
                 )
                 self.materialized.cpu_state_offload.offload_grads_and_release_gpu(
                     unit.state_id,
-                    step_layer_now=stream_step,
+                    step_layer_now=is_last_mb and (not needs_outer_dp),
                 )
+            elif (
+                st_handle is not None
+                and st_handle.kind == "ddp"
+                and st_handle.dp_group is not None
+                and is_last_mb
+            ):
+                # Launch async DDP AllReduce the instant a state's final backward op completes
+                # so gradient reduction overlaps fully with remaining layers' backward compute.
+                self._launch_coalesced_ddp_allreduce(unit.state_id, st_handle)
             elif (
                 self._in_backward_lomo
                 and st_handle is not None
@@ -831,6 +846,18 @@ class ExecutionRuntime:
                     for out_vid in self._grad_name_to_out_vids.get(v_spec.name, ()):
                         self._pending_p2p_recvs[(f"grad_out_{out_vid}", mb)] = entry
 
+    def _drain_one_ddp_work(self) -> None:
+        work, flat, grads, scale = self._pending_ddp_works.pop(0)
+        work.wait()
+        if flat is None:
+            if scale != 1.0:
+                grads[0].mul_(scale)
+        else:
+            if scale != 1.0:
+                flat.mul_(scale)
+            for g, u in zip(grads, _unflatten_dense_tensors(flat, grads), strict=True):
+                g.copy_(u)
+
     def _launch_coalesced_ddp_allreduce(self, state_id: int, handle: Any) -> None:
         if state_id in self._ddp_reduced_states or handle.dp_group is None:
             return
@@ -847,16 +874,25 @@ class ExecutionRuntime:
         if not grads:
             self._ddp_reduced_states.add(state_id)
             return
-        flat = _flatten_dense_tensors(grads)
         divisor = max(1, int(getattr(handle, "grad_sync_divisor", 1)))
         group_world = dist.get_world_size(handle.dp_group)
-        if divisor == group_world:
-            work = dist.all_reduce(flat, op=dist.ReduceOp.AVG, group=handle.dp_group, async_op=True)
-            scale = 1.0
-        else:
-            work = dist.all_reduce(flat, op=dist.ReduceOp.SUM, group=handle.dp_group, async_op=True)
-            scale = 1.0 / float(divisor)
-        self._pending_ddp_works.append((work, flat, grads, scale))
+        op = dist.ReduceOp.AVG if divisor == group_world else dist.ReduceOp.SUM
+        scale = 1.0 if divisor == group_world else (1.0 / float(divisor))
+
+        # Reduce large contiguous gradient tensors (>= 16 MiB) in-place with zero extra
+        # flatten-buffer HBM allocation or copy overhead, and coalesce all smaller tensors
+        # per dtype into a single compact flat AllReduce bucket.
+        small_by_dtype: dict[torch.dtype, list[torch.Tensor]] = {}
+        for g in grads:
+            if g.is_contiguous() and g.nbytes >= 16 * 1024 * 1024:
+                work = dist.all_reduce(g, op=op, group=handle.dp_group, async_op=True)
+                self._pending_ddp_works.append((work, None, [g], scale))
+            else:
+                small_by_dtype.setdefault(g.dtype, []).append(g)
+        for small_grads in small_by_dtype.values():
+            flat = _flatten_dense_tensors(small_grads)
+            work = dist.all_reduce(flat, op=op, group=handle.dp_group, async_op=True)
+            self._pending_ddp_works.append((work, flat, small_grads, scale))
         self._ddp_reduced_states.add(state_id)
 
     def _exec_collective(
@@ -1087,7 +1123,8 @@ class ExecutionRuntime:
 
         # Drain remaining sliding-window async FSDP2 ReduceScatter operations before optimizer.step().
         while self._pending_fsdp_finalize:
-            self._finalize_one_fsdp_module(self._pending_fsdp_finalize.pop(0))
+            for fmod in self._pending_fsdp_finalize.pop(0):
+                self._finalize_one_fsdp_module(fmod)
 
         # Reduce remaining DDP gradients and coalesce minority-dtype replicated params (e.g. FP32
         # SSM/DeltaNet A_log/dt_bias excluded from BF16 FSDP2 param groups) across all layers
@@ -1114,8 +1151,9 @@ class ExecutionRuntime:
             elif handle.kind == "cpu_offload":
                 self.materialized.cpu_state_offload.offload_grads_and_release_gpu(handle.state_id)
                 slot = self.materialized.cpu_state_offload.slots[handle.state_id]
-                self.materialized.cpu_state_offload._flush_pending_d2h(slot)
                 if handle.dp_group is not None and handle.dp_group is not slot.shard_group:
+                    self.materialized.cpu_state_offload.wait_slot_host_done(handle.state_id)
+                    self.materialized.cpu_state_offload._flush_pending_d2h(slot)
                     for cpu_p in slot.cpu_params:
                         if cpu_p.grad is not None:
                             g_dev = cpu_p.grad.to(device=self.device)
@@ -1132,13 +1170,8 @@ class ExecutionRuntime:
             )
             self._pending_ddp_works.append((work, flat, grads, 1.0))
 
-        for work, flat, grads, scale in self._pending_ddp_works:
-            work.wait()
-            if scale != 1.0:
-                flat.mul_(scale)
-            for g, u in zip(grads, _unflatten_dense_tensors(flat, grads), strict=True):
-                g.copy_(u)
-        self._pending_ddp_works.clear()
+        while self._pending_ddp_works:
+            self._drain_one_ddp_work()
 
         # Re-bind tied parameter aliases back to their canonical post-reshard parameters
         # so weight tying (`embed_tokens.weight is lm_head.weight`) holds at rest too.
@@ -1251,8 +1284,9 @@ class ExecutionRuntime:
         )
 
     def close(self) -> None:
-        """Destroy captured CUDA Graphs and release the unified GPU memory pool."""
+        """Destroy captured CUDA Graphs, stop offload workers, and release the unified GPU pool."""
         self.plan_module.reset_cuda_graphs()
+        self.materialized.cpu_state_offload.close()
         self.materialized.host_offload_pool.clear()
         if self.materialized.unified_pool is not None:
             self.materialized.unified_pool.close()

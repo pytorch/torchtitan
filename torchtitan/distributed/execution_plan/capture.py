@@ -74,8 +74,7 @@ References
 
 import hashlib
 import operator
-from collections import UserDict
-from collections.abc import MutableMapping
+from collections.abc import Iterator, MutableMapping
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -102,28 +101,54 @@ from torchtitan.distributed.execution_plan.meta_init import has_meta_tensors
 
 @dataclass(frozen=True, slots=True)
 class OptimizerSpec:
-    """Exact per-parameter optimizer state byte accounting derived from a real optimizer."""
+    """Exact per-parameter optimizer state byte accounting derived from parameter dtypes.
+
+    PyTorch optimizers (`AdamW`, `Adam`, `SGD(momentum>0)`, `Muon`) allocate moment state
+    tensors via `torch.zeros_like(p)`, so each moment occupies `p.element_size()` bytes per
+    element (2 bytes for BF16/FP16, 4 bytes for FP32) rather than a hardcoded FP32 constant.
+    When `bytes_per_param` is explicitly provided (e.g. `0` for stateless SGD or a custom
+    FP32 master-weight optimizer), it overrides the dtype-scaled calculation.
+    """
 
     kind: str
-    bytes_per_param: int
+    bytes_per_param: int | None = None
+    state_tensors_per_param: int = 2
+
+    def opt_bytes_for_param(self, param: torch.Tensor) -> int:
+        """Compute exact optimizer state bytes for `param`."""
+        if self.bytes_per_param is not None:
+            return int(param.numel()) * int(self.bytes_per_param)
+        return int(param.numel()) * int(param.element_size()) * int(self.state_tensors_per_param)
 
     @classmethod
     def from_optimizer(cls, optimizer: torch.optim.Optimizer | None) -> "OptimizerSpec":
         """Inspect a concrete PyTorch optimizer to determine exact state memory per parameter."""
         if optimizer is None:
-            return cls(kind="AdamW", bytes_per_param=8)
+            return cls(kind="AdamW", bytes_per_param=None, state_tensors_per_param=2)
         name = type(optimizer).__name__
+        elem_sizes = {
+            int(p.element_size())
+            for g in optimizer.param_groups
+            for p in g.get("params", ())
+            if isinstance(p, torch.Tensor)
+        }
+        uniform_elem = next(iter(elem_sizes)) if len(elem_sizes) == 1 else None
         if name == "SGD":
             momentum = any(float(g.get("momentum", 0.0)) > 0.0 for g in optimizer.param_groups)
-            return cls(kind="SGD", bytes_per_param=4 if momentum else 0)
+            tensors = 1 if momentum else 0
+            bpp = (tensors * uniform_elem) if uniform_elem is not None else (0 if not momentum else None)
+            return cls(kind="SGD", bytes_per_param=bpp, state_tensors_per_param=tensors)
         if name in ("Adam", "AdamW"):
             amsgrad = any(bool(g.get("amsgrad", False)) for g in optimizer.param_groups)
-            return cls(kind=name, bytes_per_param=12 if amsgrad else 8)
-        if name == "Adafactor":
-            return cls(kind="Adafactor", bytes_per_param=4)
-        if name == "Muon":
-            return cls(kind="Muon", bytes_per_param=4)
-        return cls(kind=name, bytes_per_param=8)
+            tensors = 3 if amsgrad else 2
+            bpp = (tensors * uniform_elem) if uniform_elem is not None else None
+            return cls(kind=name, bytes_per_param=bpp, state_tensors_per_param=tensors)
+        if name in ("Adafactor", "Muon"):
+            tensors = 1
+            bpp = (tensors * uniform_elem) if uniform_elem is not None else None
+            return cls(kind=name, bytes_per_param=bpp, state_tensors_per_param=tensors)
+        bpp = (2 * uniform_elem) if uniform_elem is not None else None
+        return cls(kind=name, bytes_per_param=bpp, state_tensors_per_param=2)
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +156,63 @@ class _ArgSlot:
     """Placeholder pointing to index `idx` inside a step's flat positional input tuple."""
 
     idx: int
+
+
+class _SideChannelMapping:
+    """By-reference mapping container immune to both FSDP2 dict cloning and Dynamo PyDict_Watch.
+
+    PyTorch FSDP2's `_apply_to_tensors` clones any `dict` instance before `forward()` runs,
+    while TorchDynamo's C++ `DictGuardManager` calls `PyDict_Watch` on `UserDict`/`Mapping`
+    instances and aborts on non-exact `PyDict` objects. Wrapping an exact internal `dict` in
+    a plain slotted object satisfies both FSDP2 and `torch.compile` cleanly.
+    """
+
+    __slots__ = ("_data",)
+
+    def __init__(self, initial: MutableMapping[Any, Any] | None = None) -> None:
+        self._data: dict[Any, Any] = dict(initial) if initial is not None else {}
+
+    def __getitem__(self, key: Any) -> Any:
+        return self._data[key]
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        self._data[key] = value
+
+    def __delitem__(self, key: Any) -> None:
+        del self._data[key]
+
+    def __contains__(self, key: Any) -> bool:
+        return key in self._data
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(self._data)
+
+    def __bool__(self) -> bool:
+        return bool(self._data)
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        return self._data.get(key, default)
+
+    def keys(self) -> Any:
+        return self._data.keys()
+
+    def values(self) -> Any:
+        return self._data.values()
+
+    def items(self) -> Any:
+        return self._data.items()
+
+    def pop(self, key: Any, *args: Any) -> Any:
+        return self._data.pop(key, *args)
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        return self._data.setdefault(key, default)
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        self._data.update(*args, **kwargs)
 
 
 @dataclass(slots=True)
@@ -145,10 +227,11 @@ class StepCallAdapter:
     args_template: tuple[Any, ...]
     kwargs_template: dict[str, Any]
     mutated_dict_outputs: tuple[tuple[str, Any], ...] = ()
+    side_channel_kw_names: frozenset[str] = field(default_factory=frozenset)
 
     def build_call(self, flat_inputs: tuple[Any, ...]) -> tuple[tuple[Any, ...], dict[str, Any]]:
         """Substitute `_ArgSlot` markers with tensors from `flat_inputs`, cloning mutable containers."""
-        mutated_kw_names = {kw for kw, _ in self.mutated_dict_outputs}
+        wrap_kw_names = self.side_channel_kw_names or {kw for kw, _ in self.mutated_dict_outputs}
 
         def _resolve(obj: Any) -> Any:
             if isinstance(obj, _ArgSlot):
@@ -163,13 +246,10 @@ class StepCallAdapter:
 
         args = _resolve(self.args_template)
         kwargs = _resolve(self.kwargs_template)
-        for kw_name in mutated_kw_names:
+        for kw_name in wrap_kw_names:
             val = kwargs.get(kw_name)
-            if isinstance(val, MutableMapping):
-                # Use `UserDict` (not a `dict` subclass) so PyTorch FSDP2 `_pre_forward`
-                # (`_apply_to_tensors` / `pytree` traversal) passes the mapping by reference
-                # without cloning it before in-place side-channel mutations occur.
-                kwargs[kw_name] = UserDict(val)
+            if isinstance(val, (MutableMapping, _SideChannelMapping)):
+                kwargs[kw_name] = _SideChannelMapping(val)
         return tuple(args), dict(kwargs)
 
     def invoke(self, fn: Callable[..., Any], flat_inputs: tuple[Any, ...]) -> Any:
@@ -181,7 +261,7 @@ class StepCallAdapter:
         flat_out = [t for t in tree_flatten(out)[0] if isinstance(t, torch.Tensor)]
         for kw_name, dict_key in self.mutated_dict_outputs:
             container = kwargs.get(kw_name)
-            if isinstance(container, MutableMapping) and dict_key in container:
+            if isinstance(container, (MutableMapping, _SideChannelMapping)) and dict_key in container:
                 for t in tree_flatten(container[dict_key])[0]:
                     if isinstance(t, torch.Tensor):
                         flat_out.append(t)
@@ -447,7 +527,13 @@ def _extract_moe_top_k(mod: nn.Module, cand: nn.Module, default: int = 2) -> int
     for obj in holders:
         if obj is None:
             continue
-        for attr in ("top_k", "num_experts_per_tok", "num_experts_per_token", "topk"):
+        for attr in (
+            "top_k",
+            "top_k_experts",
+            "num_experts_per_tok",
+            "num_experts_per_token",
+            "topk",
+        ):
             val = getattr(obj, attr, None)
             if isinstance(val, int) and val > 0:
                 return val
@@ -911,7 +997,7 @@ def _capture_via_atomic_dispatch(
                         if p.requires_grad
                     )
                     o_bytes = sum(
-                        int(p.numel()) * opt_spec.bytes_per_param
+                        opt_spec.opt_bytes_for_param(p)
                         for p in params
                         if p.requires_grad
                     )
@@ -1124,7 +1210,15 @@ def _capture_via_atomic_dispatch(
     if not steps:
         raise ValueError("capture_model_graph found zero executable steps in model.forward().")
 
+    all_side_channel_kws = frozenset(
+        kw
+        for step in steps
+        if step.call_adapter is not None
+        for kw, _ in step.call_adapter.mutated_dict_outputs
+    )
     for step in steps:
+        if step.call_adapter is not None and all_side_channel_kws:
+            step.call_adapter.side_channel_kw_names = all_side_channel_kws
         for vid in step.input_value_ids:
             values[vid].consumers.append(step.step_idx)
 
@@ -1165,7 +1259,7 @@ def capture_model_graph(
 ) -> CapturedModelGraph:
     """Capture `model` with zero GPU memory into a symbolic `CapturedModelGraph`."""
     kwargs = sample_kwargs or {}
-    opt_spec = optimizer_spec or OptimizerSpec(kind="AdamW", bytes_per_param=8)
+    opt_spec = optimizer_spec or OptimizerSpec(kind="AdamW")
     non_export_set = frozenset(non_exportable_fqns)
 
     if _should_use_dispatch_capture(model, capture_mode):
@@ -1287,7 +1381,7 @@ def capture_model_graph(
                         if p.requires_grad
                     )
                     o_bytes = sum(
-                        int(p.numel()) * opt_spec.bytes_per_param
+                        opt_spec.opt_bytes_for_param(p)
                         for p in params
                         if p.requires_grad
                     )
@@ -1395,7 +1489,15 @@ def capture_model_graph(
     if not steps:
         raise ValueError("capture_model_graph found zero executable steps in model.forward().")
 
+    all_side_channel_kws = frozenset(
+        kw
+        for step in steps
+        if step.call_adapter is not None
+        for kw, _ in step.call_adapter.mutated_dict_outputs
+    )
     for step in steps:
+        if step.call_adapter is not None and all_side_channel_kws:
+            step.call_adapter.side_channel_kw_names = all_side_channel_kws
         for vid in step.input_value_ids:
             values[vid].consumers.append(step.step_idx)
 

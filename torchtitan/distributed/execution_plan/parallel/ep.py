@@ -219,6 +219,17 @@ class VectorizedGroupedMoE(nn.Module):
         topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True).clamp_min(1e-9)
 
         if self._ep_group is not None and self._ep_backend is not None:
+            run_pipelined = getattr(self._ep_backend, "run_pipelined", None)
+            if run_pipelined is not None:
+                combined = run_pipelined(
+                    x_2d,
+                    topk_indices,
+                    topk_weights,
+                    num_experts=self.num_experts,
+                    ep_group=self._ep_group,
+                    expert_fn=self._run_local_experts,
+                )
+                return combined.reshape(orig_shape)
             routed_x, tokens_per_local, state = self._ep_backend.dispatch(
                 x_2d,
                 topk_indices,
@@ -340,12 +351,32 @@ class ShardedGrouped3dExperts(nn.Module):
             backend=backend,
         )
 
+    def _run_local_experts(
+        self,
+        routed_x: torch.Tensor,
+        tokens_per_local: torch.Tensor,
+    ) -> torch.Tensor:
+        gate_up = _grouped_linear(routed_x, self.gate_up_proj, tokens_per_local)
+        gate, up = gate_up.chunk(2, dim=-1)
+        act = self.act_fn(gate) * up
+        return _grouped_linear(act, self.down_proj, tokens_per_local)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         top_k_index: torch.Tensor,
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
+        run_pipelined = getattr(self._ep_backend, "run_pipelined", None)
+        if run_pipelined is not None:
+            return run_pipelined(
+                hidden_states,
+                top_k_index,
+                top_k_weights,
+                num_experts=self.num_experts,
+                ep_group=self._ep_group,
+                expert_fn=self._run_local_experts,
+            )
         routed_x, tokens_per_local, state = self._ep_backend.dispatch(
             hidden_states,
             top_k_index,
@@ -353,10 +384,7 @@ class ShardedGrouped3dExperts(nn.Module):
             num_experts=self.num_experts,
             ep_group=self._ep_group,
         )
-        gate_up = _grouped_linear(routed_x, self.gate_up_proj, tokens_per_local)
-        gate, up = gate_up.chunk(2, dim=-1)
-        act = self.act_fn(gate) * up
-        expert_out = _grouped_linear(act, self.down_proj, tokens_per_local)
+        expert_out = self._run_local_experts(routed_x, tokens_per_local)
         return self._ep_backend.combine(expert_out, state)
 
 

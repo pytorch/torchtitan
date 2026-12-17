@@ -423,6 +423,23 @@ pub fn verify_and_pack_unified_memory(
                 } else {
                     raw_ws
                 };
+                // Account for terminal loss workspace executed immediately after terminal Forward
+                // units (e.g. FP32 logits upcast + cross-entropy buffer + grad_logits outside
+                // `model.forward()`).
+                if is_fwd_like {
+                    for &vid in &u.outputs {
+                        let v = &graph.values[vid as usize];
+                        if v.consumers.is_empty()
+                            && v.kind == crate::ir::ValueKind::Transient
+                            && v.dtype_bytes > 0
+                        {
+                            let fp32_bytes =
+                                (v.nbytes / (v.dtype_bytes as u64)).saturating_mul(4);
+                            ws_bytes =
+                                ws_bytes.saturating_add(align_up(fp32_bytes.saturating_mul(3)));
+                        }
+                    }
+                }
                 // Account for O(1) active-layer GPU parameter (+ gradient) staging during CPU offload
                 // or FSDP2 ZeRO-3 unshard/reduce-scatter.
                 if let Some(sid) = u.state_id {

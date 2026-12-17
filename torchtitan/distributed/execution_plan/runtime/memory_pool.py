@@ -180,7 +180,7 @@ def peak_memory_bytes(device: int | torch.device) -> int:
 
 def install_global_unified_pool(
     *,
-    hbm_fraction: float = 0.85,
+    hbm_fraction: float = 0.90,
     cache_dir: str | Path = ".execution_plan_artifacts",
     cxx_compiler: str = "g++",
 ) -> Path:
@@ -225,7 +225,7 @@ class UnifiedMemoryPool:
         device: int | torch.device,
         slab_bytes: int | None = None,
         planned_reserve_bytes: int = 0,
-        hbm_fraction: float = 0.85,
+        hbm_fraction: float = 0.90,
         cache_dir: str | Path = ".execution_plan_artifacts",
         cxx_compiler: str = "g++",
     ) -> None:
@@ -265,7 +265,7 @@ class UnifiedMemoryPool:
         *,
         device: torch.device,
         planned_reserve_bytes: int = 0,
-        hbm_fraction: float = 0.85,
+        hbm_fraction: float = 0.90,
         cache_dir: str | Path = ".execution_plan_artifacts",
         cxx_compiler: str = "g++",
     ) -> "UnifiedMemoryPool | None":
@@ -296,7 +296,7 @@ class UnifiedMemoryPool:
 
     @contextmanager
     def scoped_autograd_hooks(self) -> Iterator[None]:
-        """Mark tensors saved across scopes by autograd as escaped inside the unified pool."""
+        """Keep all in-step transient tensors on the high end and mark autograd-saved escapes."""
 
         def _pack(tensor: torch.Tensor) -> torch.Tensor:
             if tensor.is_cuda and tensor.device.index == self.device_index:
@@ -308,8 +308,12 @@ class UnifiedMemoryPool:
         def _unpack(tensor: torch.Tensor) -> torch.Tensor:
             return tensor
 
-        with torch.autograd.graph.saved_tensors_hooks(_pack, _unpack):
-            yield
+        self.enter_scope(0)
+        try:
+            with torch.autograd.graph.saved_tensors_hooks(_pack, _unpack):
+                yield
+        finally:
+            self.exit_scope(0)
 
     def enter_scope(self, op_id: int) -> None:
         """Notify the allocator that execution unit `op_id` has entered its transient scope."""

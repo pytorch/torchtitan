@@ -29,11 +29,13 @@ from torchtitan.distributed.execution_plan.capture import (
     build_task_graph,
     capture_model_graph,
 )
+from torchtitan.distributed.execution_plan.compiler.aot_blocks import SplitBlockRunner
 from torchtitan.distributed.execution_plan.ir import load_rust_core
 from torchtitan.distributed.execution_plan.parallel import (
     VectorizedGroupedMoE,
     build_full_parallel_registry,
 )
+from torchtitan.distributed.execution_plan.parallel.ep_nccl import NcclAllToAllBackend
 from torchtitan.distributed.execution_plan.precision import (
     Fp8Linear,
     apply_selective_low_precision,
@@ -154,3 +156,89 @@ def test_parallel_registry_exposes_tp_cp_ep() -> None:
         "context_parallel",
         "expert_parallel",
     ]
+
+
+def test_aot_split_runner_handles_non_contiguous_strided_inputs() -> None:
+    """Stride-safe `aten.reshape` relaxation allows non-contiguous runtime inputs (e.g. shared KV)."""
+
+    class StridedViewBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(16, 16)
+
+        def forward(self, x: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
+            # Transposed `kv` triggers a non-contiguous view in backward unless relaxed to reshape.
+            kv_flat = kv.transpose(1, 2).reshape(x.shape[0], -1, 16)
+            return self.proj(x + kv_flat)
+
+    torch.manual_seed(7)
+    mod_ref = StridedViewBlock()
+    mod_dut = copy.deepcopy(mod_ref)
+    runner = SplitBlockRunner(mod_dut, compile_mode="ExplicitPythonOp", split_bw=True)
+
+    # First call traces with contiguous inputs; second call passes non-contiguous transposed `kv`.
+    x0 = torch.randn(2, 4, 16, requires_grad=True)
+    kv0 = torch.randn(2, 4, 16, requires_grad=True)
+    runner.run_forward((x0, kv0))
+
+    x_ref = torch.randn(2, 4, 16, requires_grad=True)
+    kv_base = torch.randn(2, 16, 4, requires_grad=True)
+    kv_ref = kv_base.transpose(1, 2)
+    assert not kv_ref.is_contiguous()
+    y_ref = mod_ref(x_ref, kv_ref)
+    go = torch.randn_like(y_ref)
+    y_ref.backward(go)
+
+    x_dut = x_ref.detach().clone().requires_grad_(True)
+    kv_dut = kv_base.detach().clone().transpose(1, 2).requires_grad_(True)
+    outs, ctx = runner.run_forward((x_dut, kv_dut))
+    assert torch.allclose(outs[0], y_ref, atol=1e-5, rtol=1e-5)
+    gx, gkv = runner.run_backward_input(ctx, (go,))
+    runner.run_backward_weight(ctx, (go,))
+    assert gx is not None and gkv is not None
+    assert torch.allclose(gx, x_ref.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(gkv, kv_base.grad.transpose(1, 2), atol=1e-5, rtol=1e-5)
+    assert torch.allclose(mod_dut.proj.weight.grad, mod_ref.proj.weight.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_nccl_ep_index_copy_and_index_add_gradient_exactness() -> None:
+    """Fast `index_copy_` + `index_add_` EP combine helpers match gather/sum forward and backward."""
+
+    torch.manual_seed(11)
+    n_tok, top_k, dim = 16, 4, 8
+    total = n_tok * top_k
+    perm = torch.randperm(total)
+    tok_ids = torch.arange(n_tok).unsqueeze(1).expand(n_tok, top_k).reshape(-1)
+    sorted_tok_ids = tok_ids.index_select(0, perm)
+    weights = torch.softmax(torch.randn(n_tok, top_k), dim=-1)
+    sorted_w = weights.reshape(-1).index_select(0, perm)
+
+    x_ref = torch.randn(total, dim, requires_grad=True)
+    x_dut = x_ref.detach().clone().requires_grad_(True)
+
+    # Reference inverse scatter + reshape + weighted sum
+    inv = torch.empty_like(perm)
+    inv.scatter_(0, perm, torch.arange(total))
+    y_ref = (x_ref.index_select(0, inv).view(n_tok, top_k, dim) * weights.unsqueeze(-1)).sum(dim=1)
+
+    y_dut = NcclAllToAllBackend._finalize_chunk_combine(x_dut, sorted_tok_ids, sorted_w, n_tok)
+    assert torch.allclose(y_dut, y_ref, atol=1e-6, rtol=1e-6)
+
+    go = torch.randn_like(y_ref)
+    y_ref.backward(go)
+    y_dut.backward(go)
+    assert torch.allclose(x_dut.grad, x_ref.grad, atol=1e-6, rtol=1e-6)
+
+    # Verify `_unsort_local_experts` exactness in forward and backward.
+    local_order = torch.randperm(total)
+    e_ref = torch.randn(total, dim, requires_grad=True)
+    e_dut = e_ref.detach().clone().requires_grad_(True)
+    inv_loc = torch.empty_like(local_order)
+    inv_loc.scatter_(0, local_order, torch.arange(total))
+    u_ref = e_ref.index_select(0, inv_loc)
+    u_dut = NcclAllToAllBackend._unsort_local_experts(e_dut, local_order)
+    assert torch.allclose(u_dut, u_ref, atol=1e-6, rtol=1e-6)
+    g_u = torch.randn_like(u_ref)
+    u_ref.backward(g_u)
+    u_dut.backward(g_u)
+    assert torch.allclose(e_dut.grad, e_ref.grad, atol=1e-6, rtol=1e-6)

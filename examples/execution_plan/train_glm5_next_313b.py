@@ -15,17 +15,17 @@ Run on 16xH200 (automatic EP + partial CPU offload via WaterfillMemorySolver):
 
 import os
 
+import torchtitan.distributed.execution_plan.unified_pool_bootstrap  # noqa: F401
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
 from hf_models.configuration_glm5_next import Glm5NextTextConfig
 from hf_models.modeling_glm5_next import Glm5NextTextModel
-from torchtitan.distributed.execution_plan import auto_plan_and_compile, install_global_unified_pool
+from torchtitan.distributed.execution_plan import auto_plan_and_compile
 
 
 def main() -> None:
-    install_global_unified_pool()
     dist.init_process_group(backend="nccl")
     rank = dist.get_rank()
     local_rank = int(os.environ.get("LOCAL_RANK", str(rank % torch.cuda.device_count())))

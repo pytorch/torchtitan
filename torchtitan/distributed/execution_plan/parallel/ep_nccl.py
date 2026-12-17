@@ -49,10 +49,207 @@ References
 """
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 import torch
 import torch.distributed as dist
+
+_EP_COMM_STREAMS: dict[int, torch.cuda.Stream] = {}
+_LOCAL_ID_GRID_CACHE: dict[tuple[int, int, str, int | None], torch.Tensor] = {}
+_FLAT_TOK_ID_CACHE: dict[tuple[int, int, str, int | None], torch.Tensor] = {}
+
+
+def _get_local_id_grid(
+    experts_per_rank: int, ep_size: int, device: torch.device
+) -> torch.Tensor:
+    key = (experts_per_rank, ep_size, device.type, device.index)
+    cached = _LOCAL_ID_GRID_CACHE.get(key)
+    if cached is None:
+        cached = torch.arange(
+            experts_per_rank, dtype=torch.int32, device=device
+        ).repeat(ep_size)
+        _LOCAL_ID_GRID_CACHE[key] = cached
+    return cached
+
+
+def _get_flat_token_ids(num_tokens: int, top_k: int, device: torch.device) -> torch.Tensor:
+    key = (num_tokens, top_k, device.type, device.index)
+    cached = _FLAT_TOK_ID_CACHE.get(key)
+    if cached is None:
+        cached = (
+            torch.arange(num_tokens, dtype=torch.long, device=device)
+            .unsqueeze(1)
+            .expand(num_tokens, top_k)
+            .reshape(-1)
+            .contiguous()
+        )
+        _FLAT_TOK_ID_CACHE[key] = cached
+    return cached
+
+
+def _get_ep_comm_stream(device: torch.device) -> torch.cuda.Stream:
+    """Return a persistent per-device CUDA stream dedicated to EP AllToAll overlap."""
+    idx = int(device.index if device.index is not None else torch.cuda.current_device())
+    stream = _EP_COMM_STREAMS.get(idx)
+    if stream is None:
+        stream = torch.cuda.Stream(device=device)
+        _EP_COMM_STREAMS[idx] = stream
+    return stream
+
+
+@dataclass(slots=True)
+class _AsyncAllToAllBox:
+    """Shared async stream synchronization handle linking an AllToAll launch/wait pair."""
+
+    out_splits: list[int]
+    in_splits: list[int]
+    group: dist.ProcessGroup
+    comm_stream: torch.cuda.Stream
+    fwd_done: torch.cuda.Event | None = None
+    bwd_done: torch.cuda.Event | None = None
+    bwd_grad_in: torch.Tensor | None = None
+
+
+def _enqueue_a2a_on_comm_stream(
+    inp: torch.Tensor,
+    out_splits: list[int],
+    in_splits: list[int],
+    group: dist.ProcessGroup,
+    comm_stream: torch.cuda.Stream,
+) -> tuple[torch.Tensor, torch.cuda.Event]:
+    """Enqueue variable-split `all_to_all_single` on `comm_stream` after current-stream work."""
+    inp_c = inp.contiguous()
+    total_out = sum(out_splits)
+    out = torch.empty((total_out, inp_c.shape[-1]), dtype=inp_c.dtype, device=inp_c.device)
+    cur_stream = torch.cuda.current_stream(inp_c.device)
+    ready_ev = cur_stream.record_event()
+    with torch.cuda.stream(comm_stream):
+        comm_stream.wait_event(ready_ev)
+        dist.all_to_all_single(
+            out,
+            inp_c,
+            output_split_sizes=out_splits,
+            input_split_sizes=in_splits,
+            group=group,
+        )
+        done_ev = comm_stream.record_event()
+    inp_c.record_stream(comm_stream)
+    out.record_stream(comm_stream)
+    return out, done_ev
+
+
+class _AsyncAllToAllLaunch(torch.autograd.Function):
+    """Forward: enqueue AllToAll on `comm_stream`. Backward: wait on inverse AllToAll."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        inp: torch.Tensor,
+        box: _AsyncAllToAllBox,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        out, done_ev = _enqueue_a2a_on_comm_stream(
+            inp, box.out_splits, box.in_splits, box.group, box.comm_stream
+        )
+        box.fwd_done = done_ev
+        ctx.box = box
+        # Emit a 0-byte control token so downstream wait nodes can impose deterministic
+        # backward collective ordering without copying any tensor data.
+        return out, inp.new_empty(0)
+
+    @staticmethod
+    def backward(
+        ctx: Any,
+        grad_out: torch.Tensor,
+        _grad_ctrl: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, None]:
+        box: _AsyncAllToAllBox = ctx.box
+        if box.bwd_done is not None:
+            torch.cuda.current_stream(grad_out.device).wait_event(box.bwd_done)
+            box.bwd_done = None
+        grad_in = box.bwd_grad_in
+        box.bwd_grad_in = None
+        assert grad_in is not None
+        return grad_in, None
+
+
+class _AsyncAllToAllWait(torch.autograd.Function):
+    """Forward: wait for launched AllToAll. Backward: enqueue inverse AllToAll on `comm_stream`."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        inp: torch.Tensor,
+        box: _AsyncAllToAllBox,
+        ctrl_in: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if box.fwd_done is not None:
+            torch.cuda.current_stream(inp.device).wait_event(box.fwd_done)
+            box.fwd_done = None
+        ctx.box = box
+        ctx.has_ctrl = ctrl_in is not None
+        return inp.view_as(inp)
+
+    @staticmethod
+    def backward(
+        ctx: Any,
+        grad_out: torch.Tensor,
+    ) -> tuple[torch.Tensor, None, torch.Tensor | None]:
+        box: _AsyncAllToAllBox = ctx.box
+        grad_in, done_ev = _enqueue_a2a_on_comm_stream(
+            grad_out, box.in_splits, box.out_splits, box.group, box.comm_stream
+        )
+        box.bwd_done = done_ev
+        box.bwd_grad_in = grad_in
+        grad_ctrl = grad_out.new_empty(0) if ctx.has_ctrl else None
+        # Pass `grad_out` (same shape as `inp`) through the wait->launch edge; `_AsyncAllToAllLaunch`
+        # awaits `box.bwd_done` and returns `box.bwd_grad_in` with the exact pre-AllToAll shape.
+        return grad_out, None, grad_ctrl
+
+
+class _AsyncAllToAllWaitPair(torch.autograd.Function):
+    """Atomic 2-chunk combine wait ensuring lockstep backward enqueue order (`c1` then `c0`)."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        inp0: torch.Tensor,
+        inp1: torch.Tensor,
+        box0: _AsyncAllToAllBox,
+        box1: _AsyncAllToAllBox,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        cur = torch.cuda.current_stream(inp0.device)
+        if box0.fwd_done is not None:
+            cur.wait_event(box0.fwd_done)
+            box0.fwd_done = None
+        if box1.fwd_done is not None:
+            cur.wait_event(box1.fwd_done)
+            box1.fwd_done = None
+        ctx.box0 = box0
+        ctx.box1 = box1
+        return inp0.view_as(inp0), inp1.view_as(inp1)
+
+    @staticmethod
+    def backward(
+        ctx: Any,
+        grad0: torch.Tensor,
+        grad1: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, None, None]:
+        box0: _AsyncAllToAllBox = ctx.box0
+        box1: _AsyncAllToAllBox = ctx.box1
+        # Enqueue chunk-1 backward combine FIRST, then chunk-0 immediately behind it on
+        # `comm_stream` so all EP ranks enter NCCL in identical order while chunk-1 expert
+        # backward overlaps with chunk-0 combine backward.
+        grad_in1, done1 = _enqueue_a2a_on_comm_stream(
+            grad1, box1.in_splits, box1.out_splits, box1.group, box1.comm_stream
+        )
+        box1.bwd_done = done1
+        box1.bwd_grad_in = grad_in1
+        grad_in0, done0 = _enqueue_a2a_on_comm_stream(
+            grad0, box0.in_splits, box0.out_splits, box0.group, box0.comm_stream
+        )
+        box0.bwd_done = done0
+        box0.bwd_grad_in = grad_in0
+        return grad0, grad1, None, None
 
 
 class _DifferentiableAllToAll(torch.autograd.Function):
@@ -109,11 +306,11 @@ class NcclDispatchState:
     ep_group: dist.ProcessGroup
     num_tokens: int
     top_k: int
-    send_order: torch.Tensor
+    sorted_token_ids: torch.Tensor
+    sorted_weights: torch.Tensor
     local_sort_order: torch.Tensor
     in_splits: list[int]
     out_splits: list[int]
-    topk_weights: torch.Tensor
 
 
 class NcclAllToAllBackend:
@@ -148,27 +345,36 @@ class NcclAllToAllBackend:
         num_tokens, _ = hidden_states.shape
         top_k = topk_indices.shape[1]
 
-        # Flatten [N, top_k] routing assignments into [N * top_k] and sort by global expert ID.
+        # Flatten [N, top_k] routing assignments into [N * top_k].
+        # Compute per-expert counts and launch the metadata AllToAll asynchronously FIRST
+        # so the heavy token `argsort` + `index_select` permutation overlaps completely with
+        # the inter-rank count exchange before the single batched split-size D2H readback.
         flat_experts = topk_indices.reshape(-1)
-        flat_token_ids = (
-            torch.arange(num_tokens, device=hidden_states.device)
-            .unsqueeze(1)
-            .expand(num_tokens, top_k)
-            .reshape(-1)
-        )
-        send_order = torch.argsort(flat_experts, stable=True)
-        sorted_experts = flat_experts.index_select(0, send_order)
-        sorted_token_ids = flat_token_ids.index_select(0, send_order)
-        send_payload = hidden_states.index_select(0, sorted_token_ids)
-
-        # Count tokens per global expert -> per destination rank.
-        counts_per_expert = torch.bincount(sorted_experts, minlength=num_experts)
+        counts_per_expert = torch.bincount(flat_experts, minlength=num_experts)
         send_counts_per_rank = counts_per_expert.view(ep_size, experts_per_rank)
         recv_counts_per_rank = torch.empty_like(send_counts_per_rank)
-        dist.all_to_all_single(recv_counts_per_rank, send_counts_per_rank, group=ep_group)
+        counts_work = dist.all_to_all_single(
+            recv_counts_per_rank,
+            send_counts_per_rank,
+            group=ep_group,
+            async_op=True,
+        )
 
-        in_splits = send_counts_per_rank.sum(dim=1).tolist()
-        out_splits = recv_counts_per_rank.sum(dim=1).tolist()
+        flat_token_ids = _get_flat_token_ids(num_tokens, top_k, hidden_states.device)
+        # Unstable 32-bit radix sort is ~3-4x faster on CUDA than 64-bit stable sort; exact
+        # token positions are restored by `sorted_token_ids` + `index_add_` in `combine`.
+        send_order = torch.argsort(flat_experts.to(dtype=torch.int32), stable=False)
+        sorted_token_ids = flat_token_ids.index_select(0, send_order)
+        sorted_weights = topk_weights.reshape(-1).index_select(0, send_order)
+        send_payload = hidden_states.index_select(0, sorted_token_ids)
+
+        counts_work.wait()
+        both_splits = torch.cat(
+            (send_counts_per_rank.sum(dim=1), recv_counts_per_rank.sum(dim=1))
+        ).tolist()
+        in_splits = both_splits[:ep_size]
+        out_splits = both_splits[ep_size:]
+        total_recv = sum(out_splits)
 
         # Exchange token payloads via differentiable variable-split All-to-All.
         recv_payload = _DifferentiableAllToAll.apply(
@@ -178,32 +384,27 @@ class NcclAllToAllBackend:
             ep_group,
         )
 
-        # Re-order received tokens from (src_rank, local_expert) into local-expert-major order.
-        recv_local_expert_ids_parts: list[torch.Tensor] = []
-        local_id_grid = torch.arange(experts_per_rank, device=hidden_states.device)
-        for src_r in range(ep_size):
-            r_counts = recv_counts_per_rank[src_r]
-            recv_local_expert_ids_parts.append(
-                torch.repeat_interleave(local_id_grid, r_counts)
+        # Re-order received tokens from (src_rank, local_expert) into local-expert-major order
+        # in one sync-free kernel using cached int32 expert IDs and known `total_recv`.
+        routed_tokens, tokens_per_local_expert, local_sort_order = (
+            self._sort_received_for_experts(
+                recv_payload,
+                recv_counts_per_rank,
+                total_recv,
+                ep_size,
+                experts_per_rank,
             )
-        recv_local_experts = (
-            torch.cat(recv_local_expert_ids_parts, dim=0)
-            if recv_local_expert_ids_parts
-            else torch.empty(0, dtype=torch.long, device=hidden_states.device)
         )
-        local_sort_order = torch.argsort(recv_local_experts, stable=True)
-        routed_tokens = recv_payload.index_select(0, local_sort_order)
-        tokens_per_local_expert = recv_counts_per_rank.sum(dim=0).to(dtype=torch.int64)
 
         state = NcclDispatchState(
             ep_group=ep_group,
             num_tokens=num_tokens,
             top_k=top_k,
-            send_order=send_order,
+            sorted_token_ids=sorted_token_ids,
+            sorted_weights=sorted_weights,
             local_sort_order=local_sort_order,
             in_splits=in_splits,
             out_splits=out_splits,
-            topk_weights=topk_weights,
         )
         return routed_tokens, tokens_per_local_expert, state
 
@@ -214,14 +415,8 @@ class NcclAllToAllBackend:
         state: NcclDispatchState,
     ) -> torch.Tensor:
         """Scatter-combine expert outputs back to original token positions weighted by `topk_weights`."""
-        # Invert local expert sort -> rank-major order.
-        inv_local = torch.empty_like(state.local_sort_order)
-        inv_local.scatter_(
-            0,
-            state.local_sort_order,
-            torch.arange(state.local_sort_order.numel(), device=expert_outputs.device),
-        )
-        unsorted_recv = expert_outputs.index_select(0, inv_local)
+        # Invert local expert sort -> rank-major order with one coalesced `index_copy_`.
+        unsorted_recv = self._unsort_local_experts(expert_outputs, state.local_sort_order)
 
         # Inverse All-to-All back to originating ranks.
         returned = _DifferentiableAllToAll.apply(
@@ -231,17 +426,185 @@ class NcclAllToAllBackend:
             state.ep_group,
         )
 
-        # Invert send sort back to [N, top_k, D] and apply router gating weights.
-        inv_send = torch.empty_like(state.send_order)
-        inv_send.scatter_(
-            0,
-            state.send_order,
-            torch.arange(state.send_order.numel(), device=returned.device),
-        )
-        restored = returned.index_select(0, inv_send).view(
+        # Weighted scatter-add directly into `[num_tokens, D]` without materializing `[N, K, D]`.
+        return self._finalize_chunk_combine(
+            returned,
+            state.sorted_token_ids,
+            state.sorted_weights,
             state.num_tokens,
-            state.top_k,
-            returned.shape[-1],
         )
-        weights = state.topk_weights.to(dtype=restored.dtype).unsqueeze(-1)
-        return (restored * weights).sum(dim=1)
+
+    @staticmethod
+    def _sort_received_for_experts(
+        recv_payload: torch.Tensor,
+        recv_counts_per_rank: torch.Tensor,
+        total_recv: int,
+        ep_size: int,
+        experts_per_rank: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if total_recv > 0:
+            local_id_grid = _get_local_id_grid(
+                experts_per_rank, ep_size, recv_payload.device
+            )
+            recv_local_experts = torch.repeat_interleave(
+                local_id_grid,
+                recv_counts_per_rank.reshape(-1),
+                output_size=total_recv,
+            )
+            local_sort_order = torch.argsort(recv_local_experts, stable=False)
+            routed_tokens = recv_payload.index_select(0, local_sort_order)
+        else:
+            local_sort_order = torch.empty(0, dtype=torch.long, device=recv_payload.device)
+            routed_tokens = recv_payload
+        tokens_per_local = recv_counts_per_rank.sum(dim=0).to(dtype=torch.int64)
+        return routed_tokens, tokens_per_local, local_sort_order
+
+    @staticmethod
+    def _unsort_local_experts(
+        expert_outputs: torch.Tensor,
+        local_sort_order: torch.Tensor,
+    ) -> torch.Tensor:
+        if local_sort_order.numel() == 0:
+            return expert_outputs
+        unsorted = torch.empty_like(expert_outputs)
+        unsorted.index_copy_(0, local_sort_order, expert_outputs)
+        return unsorted
+
+    @staticmethod
+    def _finalize_chunk_combine(
+        returned: torch.Tensor,
+        sorted_token_ids: torch.Tensor,
+        sorted_weights: torch.Tensor,
+        num_tokens: int,
+    ) -> torch.Tensor:
+        weighted = returned * sorted_weights.to(dtype=returned.dtype).unsqueeze(-1)
+        out = returned.new_zeros((num_tokens, returned.shape[-1]))
+        out.index_add_(0, sorted_token_ids, weighted)
+        return out
+
+    @torch.compiler.disable
+    def run_pipelined(
+        self,
+        hidden_states: torch.Tensor,
+        topk_indices: torch.Tensor,
+        topk_weights: torch.Tensor,
+        *,
+        num_experts: int,
+        ep_group: dist.ProcessGroup,
+        expert_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    ) -> torch.Tensor:
+        """Execute 2-chunk dual-stream token micro-pipelined EP dispatch/compute/combine.
+
+        Splits tokens into two halves and overlaps `dispatch(c1)` with `expert_fn(c0)` and
+        `combine(c0)` with `expert_fn(c1)` on a dedicated per-device CUDA comm stream in
+        forward, and symmetrically overlaps `bwd_combine(c0)` with `bwd_expert(c1)` and
+        `bwd_dispatch(c1)` with `bwd_expert(c0)` in backward while preserving strict
+        lockstep collective order across all EP ranks (`disp0 -> disp1 -> comb0 -> comb1`
+        in forward; `comb1 -> comb0 -> disp1 -> disp0` in backward).
+        """
+        ep_size = dist.get_world_size(group=ep_group)
+        num_tokens = int(hidden_states.shape[0])
+        top_k = int(topk_indices.shape[1])
+        # Roofline gate: 2-chunk micro-pipelining only outperforms single-chunk dispatch when
+        # each half-chunk saturates grouped-GEMM Tensor Cores (`>= 64` routed tokens per expert
+        # per chunk) and AllToAll payloads are bandwidth-bound rather than launch-latency-bound.
+        tokens_per_expert_half = (num_tokens * top_k) // max(1, 2 * num_experts)
+        if (
+            not hidden_states.is_cuda
+            or ep_size <= 1
+            or num_tokens < 4096
+            or tokens_per_expert_half < 64
+            or num_experts % ep_size != 0
+        ):
+            routed_x, tokens_per_local, state = self.dispatch(
+                hidden_states,
+                topk_indices,
+                topk_weights,
+                num_experts=num_experts,
+                ep_group=ep_group,
+            )
+            expert_out = expert_fn(routed_x, tokens_per_local)
+            return self.combine(expert_out, state)
+
+        experts_per_rank = num_experts // ep_size
+        t0 = num_tokens // 2
+        t1 = num_tokens - t0
+
+        h0, h1 = hidden_states[:t0], hidden_states[t0:]
+        idx0, idx1 = topk_indices[:t0], topk_indices[t0:]
+        w0, w1 = topk_weights[:t0], topk_weights[t0:]
+
+        # Single batched metadata AllToAll for both chunks (1 tiny D2H sync total per layer),
+        # overlapped with token sorting and gathering for both chunks on the compute stream.
+        flat_e0 = idx0.reshape(-1)
+        flat_e1 = idx1.reshape(-1)
+        sc0 = torch.bincount(flat_e0, minlength=num_experts).view(ep_size, experts_per_rank)
+        sc1 = torch.bincount(flat_e1, minlength=num_experts).view(ep_size, experts_per_rank)
+        send_counts_both = torch.cat((sc0, sc1), dim=1).contiguous()
+        recv_counts_both = torch.empty_like(send_counts_both)
+        counts_work = dist.all_to_all_single(
+            recv_counts_both,
+            send_counts_both,
+            group=ep_group,
+            async_op=True,
+        )
+
+        tok_ids0 = _get_flat_token_ids(t0, top_k, hidden_states.device)
+        send_order0 = torch.argsort(flat_e0.to(dtype=torch.int32), stable=False)
+        sorted_tok0 = tok_ids0.index_select(0, send_order0)
+        sorted_w0 = w0.reshape(-1).index_select(0, send_order0)
+        send_payload0 = h0.index_select(0, sorted_tok0)
+
+        tok_ids1 = _get_flat_token_ids(t1, top_k, hidden_states.device)
+        send_order1 = torch.argsort(flat_e1.to(dtype=torch.int32), stable=False)
+        sorted_tok1 = tok_ids1.index_select(0, send_order1)
+        sorted_w1 = w1.reshape(-1).index_select(0, send_order1)
+        send_payload1 = h1.index_select(0, sorted_tok1)
+
+        counts_work.wait()
+        rc0 = recv_counts_both[:, :experts_per_rank].contiguous()
+        rc1 = recv_counts_both[:, experts_per_rank:].contiguous()
+        all_splits = torch.cat(
+            (sc0.sum(dim=1), rc0.sum(dim=1), sc1.sum(dim=1), rc1.sum(dim=1))
+        ).tolist()
+        in0 = all_splits[0:ep_size]
+        out0 = all_splits[ep_size : 2 * ep_size]
+        in1 = all_splits[2 * ep_size : 3 * ep_size]
+        out1 = all_splits[3 * ep_size : 4 * ep_size]
+        tot_recv0 = sum(out0)
+        tot_recv1 = sum(out1)
+
+        comm_stream = _get_ep_comm_stream(hidden_states.device)
+
+        # 1. Enqueue dispatch(c0) and dispatch(c1) back-to-back on `comm_stream`.
+        box_d0 = _AsyncAllToAllBox(out0, in0, ep_group, comm_stream)
+        box_d1 = _AsyncAllToAllBox(out1, in1, ep_group, comm_stream)
+        recv0_raw, _ = _AsyncAllToAllLaunch.apply(send_payload0, box_d0)
+        recv1_raw, ctrl_d1 = _AsyncAllToAllLaunch.apply(send_payload1, box_d1)
+
+        # 2. Wait dispatch(c0), run expert(c0) while dispatch(c1) transfers on `comm_stream`.
+        recv0 = _AsyncAllToAllWait.apply(recv0_raw, box_d0, ctrl_d1)
+        routed0, tpe0, local_order0 = self._sort_received_for_experts(
+            recv0, rc0, tot_recv0, ep_size, experts_per_rank
+        )
+        exp_out0 = expert_fn(routed0, tpe0)
+        unsorted0 = self._unsort_local_experts(exp_out0, local_order0)
+
+        # 3. Enqueue combine(c0) on `comm_stream`, then run expert(c1) overlapped with combine(c0).
+        box_c0 = _AsyncAllToAllBox(in0, out0, ep_group, comm_stream)
+        comb0_raw, ctrl_c0 = _AsyncAllToAllLaunch.apply(unsorted0, box_c0)
+        recv1 = _AsyncAllToAllWait.apply(recv1_raw, box_d1, ctrl_c0)
+        routed1, tpe1, local_order1 = self._sort_received_for_experts(
+            recv1, rc1, tot_recv1, ep_size, experts_per_rank
+        )
+        exp_out1 = expert_fn(routed1, tpe1)
+        unsorted1 = self._unsort_local_experts(exp_out1, local_order1)
+
+        # 4. Enqueue combine(c1) and atomically await both combines.
+        box_c1 = _AsyncAllToAllBox(in1, out1, ep_group, comm_stream)
+        comb1_raw, _ = _AsyncAllToAllLaunch.apply(unsorted1, box_c1)
+        ret0, ret1 = _AsyncAllToAllWaitPair.apply(comb0_raw, comb1_raw, box_c0, box_c1)
+
+        out_y0 = self._finalize_chunk_combine(ret0, sorted_tok0, sorted_w0, t0)
+        out_y1 = self._finalize_chunk_combine(ret1, sorted_tok1, sorted_w1, t1)
+        return torch.cat((out_y0, out_y1), dim=0)

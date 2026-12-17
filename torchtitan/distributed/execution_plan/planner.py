@@ -131,6 +131,13 @@ class ExecutionPlanner:
         assert isinstance(obj[0], str)
         return obj[0]
 
+    def _broadcast_bool(self, value: bool) -> bool:
+        if not dist.is_initialized() or dist.get_world_size() == 1:
+            return value
+        obj = [bool(value)]
+        dist.broadcast_object_list(obj, src=0)
+        return bool(obj[0])
+
     def _run_batch_lazy_rust_search(
         self,
         *,
@@ -177,15 +184,18 @@ class ExecutionPlanner:
         graph_json = graph.to_json()
         topo_json = eff_topo.to_json()
 
-        # Batch-Lazy probe discovery for initial 26-seed cohort.
+        # Batch-Lazy probe discovery for initial seed cohort (Rank-0 authoritative).
         if enable_gpu_probing:
-            missing_json = core.collect_seed_missing_probes(
-                graph_json,
-                topo_json,
-                oracle.to_oracle_table().to_json(),
-                self.config.memory_pool.initial_fragmentation_margin,
-            )
-            missing_dicts = json.loads(missing_json)
+            if rank == 0:
+                missing_json: str | None = core.collect_seed_missing_probes(
+                    graph_json,
+                    topo_json,
+                    oracle.to_oracle_table().to_json(),
+                    self.config.memory_pool.initial_fragmentation_margin,
+                )
+            else:
+                missing_json = None
+            missing_dicts = json.loads(self._broadcast_json(missing_json))
             if missing_dicts:
                 oracle.batch_measure(missing_dicts)
 
@@ -220,11 +230,12 @@ class ExecutionPlanner:
         # Up to 2 additional Batch-Lazy rounds when ALNS discovers new ProbeKeys within budget.
         for _ in range(2):
             next_missing = opt_result.get("missing_probes", [])
-            if (
-                not enable_gpu_probing
-                or not next_missing
-                or (time.perf_counter() - wall_t0) >= budget_s * 0.85
-            ):
+            should_probe = self._broadcast_bool(
+                enable_gpu_probing
+                and bool(next_missing)
+                and (time.perf_counter() - wall_t0) < budget_s * 0.85
+            )
+            if not should_probe:
                 break
             oracle.batch_measure(next_missing)
             rem_next = max(500, int((budget_s - (time.perf_counter() - wall_t0)) * 1000.0))
@@ -257,7 +268,7 @@ class ExecutionPlanner:
         """Execute Steps 1-6 (Cache -> Capture -> Topology -> Search -> Native Runtime)."""
         world_size = dist.get_world_size() if dist.is_initialized() else 1
         rank = dist.get_rank() if dist.is_initialized() else 0
-        opt_spec = optimizer_spec or OptimizerSpec(kind="AdamW", bytes_per_param=8)
+        opt_spec = optimizer_spec or OptimizerSpec(kind="AdamW")
 
         # Steps 1-2: Zero-GPU FX capture + StaticPlanCacheKey.
         captured = capture_model_graph(
@@ -290,9 +301,13 @@ class ExecutionPlanner:
             optimizer_kind=opt_spec.kind,
         )
 
-        # Early Static Cache Hit (skips GPU probing & Rust search completely).
+        # Early Static Cache Hit (Rank-0 authoritative so all ranks agree cleanly).
         if self.cache_store is not None and self.config.mode in ("auto", "load_only"):
-            cached = self.cache_store.load(static_key)
+            cached_json: str | None = None
+            if rank == 0:
+                loaded = self.cache_store.load(static_key)
+                cached_json = json.dumps(loaded) if loaded is not None else "null"
+            cached = json.loads(self._broadcast_json(cached_json))
             if cached is not None:
                 compiled_plan = cached["compiled_plan"]
                 runtime = ExecutionRuntime.from_compiled_plan(

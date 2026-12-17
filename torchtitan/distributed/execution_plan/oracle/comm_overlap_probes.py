@@ -53,6 +53,9 @@ from torchtitan.distributed.execution_plan.meta_init import (
     materialize_meta_module_,
 )
 from torchtitan.distributed.execution_plan.oracle.probes import ProbeContext, ProbeExecutor
+from torchtitan.distributed.execution_plan.runtime.memory_pool import (
+    register_unified_pool_stream,
+)
 
 _PHASE_FRACTION: dict[str, float] = {
     "Phase0": 0.0,
@@ -337,8 +340,25 @@ class BoundaryRedistProbeExecutor(ProbeExecutor):
             chunk = max(1, nelems // ws)
             src = torch.empty(chunk * ws, dtype=torch.bfloat16, device=ctx.device)
             dst = torch.empty(chunk * ws, dtype=torch.bfloat16, device=ctx.device)
+            # Measure realistic variable-split `all_to_all_single` (matching MoE EP dispatch/combine
+            # NCCL SendRecv path + int64 split-count metadata exchange) rather than equal-split fast-path.
+            splits = [chunk] * ws
+            meta_s = torch.full((ws, 8), chunk, dtype=torch.int64, device=ctx.device)
+            meta_r = torch.empty_like(meta_s)
+
+            def _run_var_a2a() -> None:
+                dist.all_to_all_single(meta_r, meta_s, group=group)
+                _ = meta_r.sum(dim=1).tolist()
+                dist.all_to_all_single(
+                    dst,
+                    src,
+                    output_split_sizes=splits,
+                    input_split_sizes=splits,
+                    group=group,
+                )
+
             samples = _time_op_us(
-                lambda: dist.all_to_all_single(dst, src, group=group),
+                _run_var_a2a,
                 ctx.device,
                 ctx.config.num_warmup_iters,
                 ctx.config.num_profile_samples,
@@ -411,6 +431,21 @@ class CoRunInterferenceProbeExecutor(ProbeExecutor):
     def __init__(self) -> None:
         self._cycles_per_us: float | None = None
         self.last_slowdown_pair: tuple[float, float] = (1.0, 1.0)
+        self._streams_by_dev: dict[int, tuple[torch.cuda.Stream, torch.cuda.Stream]] = {}
+
+    def _get_corun_streams(
+        self, device: torch.device
+    ) -> tuple[torch.cuda.Stream, torch.cuda.Stream]:
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        pair = self._streams_by_dev.get(dev_idx)
+        if pair is None:
+            s_comp = torch.cuda.Stream(device=device)
+            s_comm = torch.cuda.Stream(device=device)
+            register_unified_pool_stream(device, s_comp)
+            register_unified_pool_stream(device, s_comm)
+            pair = (s_comp, s_comm)
+            self._streams_by_dev[dev_idx] = pair
+        return pair
 
     @property
     def probe_variant(self) -> str:
@@ -504,10 +539,15 @@ class CoRunInterferenceProbeExecutor(ProbeExecutor):
             )
             solo_comp_mean = sum(solo_comp) / len(solo_comp)
             solo_comm_mean = sum(solo_comm) / len(solo_comm)
-            offset_cycles = int(max(0.0, frac * solo_comp_mean * self._cycles_per_us))
+            # Cap GPU sleep cycles to 25 ms (< INT32_MAX even at 5 GHz) so long uncompiled
+            # blocks can never overflow `torch.cuda._sleep` or stall NCCL co-run streams.
+            max_sleep_cycles = int(25_000.0 * self._cycles_per_us)
+            offset_cycles = min(
+                int(max(0.0, frac * solo_comp_mean * self._cycles_per_us)),
+                max_sleep_cycles,
+            )
 
-            s_comp = torch.cuda.Stream(device=ctx.device)
-            s_comm = torch.cuda.Stream(device=ctx.device)
+            s_comp, s_comm = self._get_corun_streams(ctx.device)
             co_comp_samples: list[float] = []
             co_comm_samples: list[float] = []
 

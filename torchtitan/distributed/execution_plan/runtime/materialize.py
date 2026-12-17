@@ -390,12 +390,11 @@ class _CpuOffloadStateHandler:
                 else:
                     dp_group = full_pg
         if is_member:
-            if has_meta_tensors(module):
-                materialize_meta_module_(module, torch.device("cpu"), seed=42 + state_id)
             cpu_offload_mgr.register_state(
                 state_id,
                 module,
                 shard_group=shard_group,
+                seed=42 + state_id,
             )
         return MaterializedStateHandle(
             state_id=state_id,
