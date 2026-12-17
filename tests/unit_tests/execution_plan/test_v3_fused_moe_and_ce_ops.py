@@ -116,7 +116,15 @@ def test_fused_gather_combine_and_bwd_prep_parity() -> None:
 
     assert returned.grad is not None and topk_weights.grad is not None
     assert torch.allclose(grad_ret_got, returned.grad, atol=atol, rtol=atol)
-    assert torch.allclose(grad_tw_got, topk_weights.grad, atol=atol, rtol=atol)
+    # `fused_combine_bwd_prep` accumulates the D-dim dot product in FP32 (more accurate
+    # than BF16 autograd), so compare against the exact FP32 dot product.
+    grad_sw_fp32_ref = (
+        grad_out.float().index_select(0, sorted_token_ids) * returned.detach().float()
+    ).sum(dim=-1)
+    grad_tw_fp32_ref = torch.empty_like(grad_sw_fp32_ref)
+    grad_tw_fp32_ref.index_copy_(0, send_order, grad_sw_fp32_ref)
+    grad_tw_fp32_ref = grad_tw_fp32_ref.view_as(topk_weights)
+    assert torch.allclose(grad_tw_got, grad_tw_fp32_ref, atol=1e-4, rtol=1e-4)
 
     # Gather-sum backward parity vs index_add_
     grad_x_ref = grad_ret_got.new_zeros((num_tokens, dim))
