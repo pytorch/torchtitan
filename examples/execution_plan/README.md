@@ -18,6 +18,7 @@ selected residency (GPU sharded, pipeline-stage resident, or CPU-offloaded).
 | Script | Upstream HF Model File | Published Scale | Architecture Highlights |
 | --- | --- | --- | --- |
 | `train_olmo_hybrid_7b.py` | `hf_models/modeling_olmo_hybrid.py` | 7.4B (32L) | Hybrid 24 Gated DeltaNet + 8 Full Attention |
+| `train_gemma4_26b_a4b.py` | `hf_models/modeling_gemma4.py` | 25.2B (30L, 128E, top-8) | Dual-Branch Dense MLP + Sparse MoE, Cross-Layer KV-Sharing, Tied Embeddings |
 | `train_qwen4_35b_a3b.py` | `hf_models/modeling_qwen4_exp.py` | 35.1B (40L, 256E, top-8) | Hybrid 30 Gated DeltaNet + 10 QSA Indexed Sparse + 4-Stream mHC + MoE |
 | `train_kimi_linear_49b_a3b.py` | `hf_models/modeling_kimi_linear.py` | 49.1B (27L, 256E, top-8) | Hybrid 21 Kimi Delta Attention (KDA) + 6 MLA + Sparse MoE |
 | `train_mistral4_119b.py` | `hf_models/modeling_mistral4.py` | 119.0B (36L, 128E, top-4) | MLA + YaRN + Fine-Grained Sparse MoE |
