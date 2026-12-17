@@ -233,9 +233,39 @@ class MeasurementOracle:
 
             variant, payload = probe_key_variant(key)
             executor = self.registry.get(variant)
+            is_local_only = isinstance(
+                executor, (BlockExecProbeExecutor, MemoryTransferProbeExecutor)
+            )
+
+            if is_dist and is_local_only:
+                # Single-GPU local probes (BlockExec / MemoryTransfer) execute solely on rank 0
+                # to eliminate N-rank Inductor compilation contention on shared host CPUs and
+                # broadcast the resulting ProbeRecord over the lightweight CPU control group.
+                rec: ProbeRecord | None = None
+                if rank == 0:
+                    try:
+                        rec = executor.execute(key, payload, self.ctx)
+                    except torch.cuda.OutOfMemoryError:
+                        if self.ctx.device.type == "cuda":
+                            torch.cuda.empty_cache()
+                        rec = ProbeRecord(
+                            key=key,
+                            latency=EmpiricalDistribution.from_samples([1e9]),
+                            peak_mem_delta_bytes=0,
+                            steady_mem_delta_bytes=0,
+                            status="Oom",
+                        )
+                    self._save_cached(digest, rec, None)
+                rec_obj: list[Any] = [rec if rank == 0 else None]
+                dist.broadcast_object_list(rec_obj, src=0, group=ctrl_group)
+                rec = rec_obj[0]
+                assert rec is not None
+                self._records[digest] = rec
+                results.append(rec)
+                continue
 
             local_oom = False
-            rec: ProbeRecord | None = None
+            rec = None
             slowdown: CoRunSlowdownRecord | None = None
             try:
                 rec = executor.execute(key, payload, self.ctx)

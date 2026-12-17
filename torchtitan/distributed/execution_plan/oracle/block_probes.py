@@ -248,6 +248,7 @@ class BlockExecProbeExecutor(ProbeExecutor):
                 run_mod = torch.compile(
                     mod,
                     backend=_make_ep_overlap_inductor_backend(compile_mode),
+                    dynamic=False,
                 )
             except Exception:
                 for parent, child_name, orig_child in saved_ep_children:

@@ -235,6 +235,7 @@ def _compile_functional_gm(
         backend="inductor",
         mode=_inductor_mode_for(compile_mode),
         fullgraph=True,
+        dynamic=False,
     )
     _INDUCTOR_SUBGRAPH_CACHE[cache_key] = compiled
     return compiled
@@ -1206,6 +1207,7 @@ class AotBlockCompiler:
         compiled = torch.compile(
             module,
             backend=_make_ep_overlap_inductor_backend(compile_mode),
+            dynamic=False,
         )
         self._compiled_cache[cache_key] = compiled
         return compiled
