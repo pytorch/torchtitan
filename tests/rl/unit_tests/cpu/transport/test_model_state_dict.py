@@ -806,6 +806,143 @@ def test_gpu_fetch_unpacks_staged_pieces_across_chunks(monkeypatch):
     assert all(memory.data.numel() <= 64 for memory in generator._transport.registered)
 
 
+def _gpu_delta_setup(monkeypatch, trainer_shards, layout, *, gpu_staging_nbytes):
+    """Register each trainer rank's ``{key: (local, box)}`` and connect one
+    generator rank of ``layout`` with gpu_fetch delta sync, one load group per
+    key, with staging buffers on CPU."""
+    config = ModelStateDictDeltaTransport.Config(
+        backend="nixl",
+        gpu_staging_nbytes=gpu_staging_nbytes,
+        record_codec=SparseXorRecordCodec.Config(capacity_divisor=1),
+    )
+    monkeypatch.setattr(m, "new_transport", lambda backend: _FakeTransport())
+    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: None)
+    boxes = {}
+    monkeypatch.setattr(
+        m, "_global_offset_and_local_shape", lambda tensor: boxes[id(tensor)]
+    )
+    trainers, sources = [], []
+    for shards in trainer_shards:
+        for local, box in shards.values():
+            boxes[id(local)] = box
+        trainer = config.build()
+        sources.append(
+            trainer.register_trainer_source(
+                {key: local for key, (local, _) in shards.items()},
+                generator_rank_layouts=[layout],
+                transfer_dtype=None,
+                preserve_dtype_keys=frozenset(),
+            )
+        )
+        trainers.append(trainer)
+    generator = config.build()
+    generator.connect_generator_gpu(
+        [{key: shard} for key, shard in layout.items()],
+        sources=sources,
+        rank=0,
+        generator_index=0,
+    )
+    return trainers, generator
+
+
+def _gpu_delta_push_and_load(trainers, trainer_shards, generator, weights):
+    """Push every trainer rank's locals, then load each key of ``weights`` in
+    place. Returns the bytes the load read, and its batched reads."""
+    for trainer, shards in zip(trainers, trainer_shards):
+        asyncio.run(
+            trainer.prepare_transfer({key: local for key, (local, _) in shards.items()})
+        )
+    batches = generator._transport.read_batches
+    first = len(batches)
+    for key, tensor in weights.items():
+        assert generator.read_into({key: tensor}) == {key}
+    nbytes = sum(local.numel() for batch in batches[first:] for local, _ in batch)
+    return nbytes, len(batches) - first
+
+
+def test_gpu_delta_updates_changed_pieces_in_place(monkeypatch):
+    """With gpu_fetch delta sync, the first load and the load after a missed push
+    read every piece whole; the others read only this rank's headers and the
+    records of the changed pieces, through staging buffers smaller than them, and
+    update the load's tensors in place. A load that fails partway refuses later
+    loads."""
+    trainer_locals = {
+        key: torch.arange(64, dtype=torch.bfloat16) + 100 * i
+        for i, key in enumerate("abc")
+    }
+    shards = [{key: (local, ((0,), (64,))) for key, local in trainer_locals.items()}]
+    layout = {key: m.TensorShard((0,), (64,), torch.bfloat16) for key in "abc"}
+    trainers, generator = _gpu_delta_setup(
+        monkeypatch, shards, layout, gpu_staging_nbytes=8
+    )
+    header_nbytes = m_delta._DeltaHeader.nbytes(3)
+    weights = {key: torch.zeros(64, dtype=torch.bfloat16) for key in "abc"}
+
+    def check():
+        for key, tensor in weights.items():
+            torch.testing.assert_close(tensor, trainer_locals[key], rtol=0, atol=0)
+
+    whole = header_nbytes + 3 * 128
+    # The first push is read whole.
+    assert _gpu_delta_push_and_load(trainers, shards, generator, weights)[0] == whole
+    check()
+    # a and c change. Their records (9 and 5 bytes: a gap width, then 2-byte gaps
+    # and XORs) are read after the headers in chunks [a[:8]] [a[8:]] [c], so a's
+    # record spans two chunks and the chunk after it spans two load groups.
+    trainer_locals["a"][[1, 40]] += 1
+    trainer_locals["c"][7] -= 1
+    read = _gpu_delta_push_and_load(trainers, shards, generator, weights)
+    assert read == (header_nbytes + 9 + 5, 4)
+    check()
+    # No change: only the headers.
+    read = _gpu_delta_push_and_load(trainers, shards, generator, weights)
+    assert read == (header_nbytes, 1)
+    check()
+    # A push the generator misses: the next load reads every piece whole.
+    trainer_locals["b"][0] += 1
+    _gpu_delta_push_and_load(trainers, shards, generator, {})
+    trainer_locals["b"][1] += 1
+    assert _gpu_delta_push_and_load(trainers, shards, generator, weights)[0] == whole
+    check()
+    # A load that fails in its first group leaves the weights holding part of the
+    # push: every later load raises.
+    trainer_locals["a"][2] += 1
+
+    def fail(records):
+        raise RuntimeError("decode failed")
+
+    monkeypatch.setattr(generator._gpu_generator_delta, "decode", fail)
+    with pytest.raises(RuntimeError, match="decode failed"):
+        _gpu_delta_push_and_load(trainers, shards, generator, weights)
+    with pytest.raises(RuntimeError, match="restart weight sync"):
+        _gpu_delta_push_and_load(trainers, shards, generator, weights)
+
+
+def test_gpu_delta_updates_a_packed_key_from_two_trainer_ranks(monkeypatch):
+    """Two [8, 3] column pieces from two trainer ranks pack an [8, 6] shard: its
+    changes from both trainer ranks apply in place."""
+    full = torch.arange(8 * 6, dtype=torch.float32).reshape(8, 6)
+    shards = []
+    for box in _boxes(full.shape, 2, 1):
+        shards.append({"w": (full[_index(*box)].clone(), box)})
+    layout = {"w": m.TensorShard((0, 0), (8, 6), torch.float32)}
+    trainers, generator = _gpu_delta_setup(
+        monkeypatch, shards, layout, gpu_staging_nbytes=64
+    )
+    weights = {"w": torch.zeros_like(full)}
+
+    def expected():
+        return torch.cat([shard["w"][0] for shard in shards], dim=1)
+
+    _gpu_delta_push_and_load(trainers, shards, generator, weights)
+    torch.testing.assert_close(weights["w"], expected(), rtol=0, atol=0)
+    shards[0]["w"][0][2, 1] += 1
+    shards[1]["w"][0][[5, 7], [0, 2]] -= 3
+    nbytes, _ = _gpu_delta_push_and_load(trainers, shards, generator, weights)
+    assert nbytes < full.nbytes
+    torch.testing.assert_close(weights["w"], expected(), rtol=0, atol=0)
+
+
 def test_shared_rank_layouts():
     a = m.TensorShard((0,), (2,), torch.float32)
     b = m.TensorShard((2,), (2,), torch.float32)

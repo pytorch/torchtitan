@@ -482,14 +482,25 @@ class Controller(Configurable):
                     f"rollouter.rollouts_per_worker ({rollouts_per_worker}). Please raise "
                     "rollouter.rollouts_per_worker or lower async_loop.num_samples_per_prompt."
                 )
-            if (
-                isinstance(
-                    self.model_state_dict_transport, ModelStateDictDeltaTransport.Config
-                )
-                and self.generator.model_state_dict_load_mode != "cpu_prefetch"
-            ):
+            # TODO: make the load mode one config, an ABC whose instance (CPU
+            # prefetch, GPU fetch, or GPU fetch with delta sync) also picks the
+            # transport, so they cannot disagree. Until then, check that the
+            # transport matches the load mode.
+            transport = self.model_state_dict_transport
+            load_mode = self.generator.model_state_dict_load_mode
+            if isinstance(transport, ModelStateDictDeltaTransport.Config):
+                if load_mode == "gpu_fetch" or (
+                    load_mode == "gpu_fetch_delta" and transport.compression is not None
+                ):
+                    raise ValueError(
+                        'Delta weight sync requires model_state_dict_load_mode="cpu_prefetch", '
+                        'or "gpu_fetch_delta" with compression=None (records are decoded '
+                        "on the GPU)."
+                    )
+            elif load_mode == "gpu_fetch_delta":
                 raise ValueError(
-                    'Delta weight sync requires model_state_dict_load_mode="cpu_prefetch".'
+                    'model_state_dict_load_mode="gpu_fetch_delta" requires '
+                    "ModelStateDictDeltaTransport."
                 )
             if (
                 self.trainer.dist_moe_runtime is not None

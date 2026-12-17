@@ -442,7 +442,8 @@ class ModelStateDictLoader:
             arrives by model state dict loads. Required when the model config freezes
             parameters (e.g. a LoRA base): weight syncs never carry them.
         model_state_dict_load_mode: ``"cpu_prefetch"`` allocates the pinned CPU buffers
-            of ``prefetched_model_state_dict``; ``"gpu_fetch"`` does not.
+            of ``prefetched_model_state_dict``; ``"gpu_fetch"`` and ``"gpu_fetch_delta"``
+            do not.
         frozen_param_keys: Canonical FQNs of the parameters the model config freezes,
             from ``build_inference_model``. Loads leave them out. Passed in because the
             model cannot tell: ``build_inference_model`` freezes every parameter, and a
@@ -483,15 +484,16 @@ class ModelStateDictLoader:
             self._persistent_param_keys,
             self._buffer_keys,
         ) = _fsdp_load_groups(model, frozen_param_keys=frozen_param_keys)
-        if model_state_dict_load_mode == "gpu_fetch":
+        self._gpu_fetch_delta = model_state_dict_load_mode == "gpu_fetch_delta"
+        if model_state_dict_load_mode != "cpu_prefetch":
             # gpu_fetch writes into the sharded parameter itself, not a quantized
             # parameter's high-precision _tensor.
             for _, trainable_params, _ in self._fsdp_load_groups:
                 for key, fsdp_param in trainable_params:
                     if isinstance(fsdp_param._sharded_param_data, _ShardedFSDPTensor):
                         raise ValueError(
-                            "model_state_dict_load_mode='gpu_fetch' does not support "
-                            f"quantized parameters ({key})"
+                            f"model_state_dict_load_mode={model_state_dict_load_mode!r} "
+                            f"does not support quantized parameters ({key})"
                         )
         self.model_state_dict_load_groups: list[dict[str, TensorShard]] = [
             shard_layout({key: fsdp_param.sharded_param for key, fsdp_param in params})
@@ -516,7 +518,7 @@ class ModelStateDictLoader:
 
         self.prefetched_model_state_dict: dict[str, torch.Tensor] | None = None
         """The pinned CPU buffers a model state dict is prefetched into, and loaded from
-        by ``load``. None with ``model_state_dict_load_mode="gpu_fetch"``."""
+        by ``load``. None unless ``model_state_dict_load_mode="cpu_prefetch"``."""
         if model_state_dict_load_mode == "cpu_prefetch":
             # Built while the model is still sharded. The sharded state dict has the
             # dtypes the trainer sends (see `Trainer._put_model_state_dict`);
@@ -559,7 +561,9 @@ class ModelStateDictLoader:
         Every load fills every parameter except the frozen ones (e.g. a LoRA base):
         `fetch` never sees them, and `_restore_sharded_params` refills their shards from
         the unsharded storage, so they keep their weight. A group of only frozen
-        parameters is skipped: its unsharded storage already holds its weights.
+        parameters is skipped: its unsharded storage already holds its weights. With
+        ``gpu_fetch_delta``, the trainable shards are refilled too, so `fetch` can update
+        the current weights in place (delta sync).
 
         Args:
             fetch: Fills each tensor of the given subset of the model's state dict
@@ -577,7 +581,14 @@ class ModelStateDictLoader:
             # unshard() is a no-op while the group is unsharded. Resharding registers
             # the sharded parameters and keeps the unsharded storage CUDA graphs read.
             _reshard(module)
-            _restore_sharded_params(module, frozen_params=frozen_params)
+            _restore_sharded_params(
+                module,
+                refill_params=(
+                    [*frozen_params, *(param for _, param in trainable_params)]
+                    if self._gpu_fetch_delta
+                    else frozen_params
+                ),
+            )
             # After a failed fetch, keep unsharding the remaining groups: unshard()
             # all-gathers across the FSDP group and the other ranks are still loading.
             if error is None:
@@ -646,17 +657,18 @@ def _reshard(module: FSDPModule) -> None:
 
 
 def _restore_sharded_params(
-    module: FSDPModule, *, frozen_params: Iterable[Any] = ()
+    module: FSDPModule, *, refill_params: Iterable[Any] = ()
 ) -> None:
     """Re-allocate the sharded storage of `module`'s FSDP group before a load fills it.
 
     Between loads the generator keeps only the unsharded storage, which CUDA graphs
     read; keeping the sharded storage too would hold a second copy of the weights. A
     load re-allocates the sharded storage, fills it, then all-gathers every parameter
-    of the group into the unsharded storage. ``frozen_params`` lists the group's frozen
-    FSDP parameters (e.g. a LoRA base), which the load leaves out: each gets this
-    rank's chunk of its unsharded weight back, else the all-gather would write
-    uninitialized memory over the weight:
+    of the group into the unsharded storage. ``refill_params`` lists the group's FSDP
+    parameters whose shard gets this rank's chunk of its unsharded weight back: the
+    frozen ones (e.g. a LoRA base), which the load leaves out, else the all-gather
+    would write uninitialized memory over the weight; and, for a load that updates
+    the current weights in place (``gpu_fetch_delta``), the trainable ones:
 
                         sharded                          unsharded
         before          freed                            current weight
@@ -678,7 +690,7 @@ def _restore_sharded_params(
     # TODO: each load still refills and all-gathers the frozen parameters of a group
     # that also has trainable ones (e.g. a decoder layer under LoRA). This rewrites
     # their unsharded weights with the same values. Find a way to skip this work.
-    for fsdp_param in frozen_params:
+    for fsdp_param in refill_params:
         unsharded = fsdp_param._unsharded_param
         if isinstance(unsharded, DTensor):
             unsharded = unsharded.to_local()

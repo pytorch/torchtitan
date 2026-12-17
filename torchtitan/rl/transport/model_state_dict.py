@@ -146,7 +146,7 @@ def local_tensor(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.to_local() if isinstance(tensor, DTensor) else tensor
 
 
-def _packed_views(
+def packed_views(
     reads: list[Read], packed: set[str], flat: dict[str, torch.Tensor]
 ) -> dict[str, list[tuple[tuple[slice, ...], torch.Tensor]]]:
     """The pieces of each ``packed`` key in ``flat`` as (index in the shard, view
@@ -178,7 +178,7 @@ def _copy_staged_(
     """Copy ``state_dict`` in place from ``staged``, unpacking ``packed`` keys from
     their pieces. Returns whether any key was unpacked, with non-blocking copies.
 
-    E.g. for the shard in ``_packed_views``: ``shard[:, 0:2] = flat[0:4]`` and
+    E.g. for the shard in ``packed_views``: ``shard[:, 0:2] = flat[0:4]`` and
     ``shard[:, 2:4] = flat[4:8]``. A key that is not packed is copied whole.
     """
     unpacked = False
@@ -425,6 +425,9 @@ class ModelStateDictTransport(Configurable):
         # Generator, GPU fetch: the load group the next ``read_into`` reads.
         self._gpu_next_group = 0
         self._gpu_reader: DoubleBufferedReader | None = None
+        # The reads of each packed key of a gpu_fetch read (see _plan_reads), for
+        # ModelStateDictDeltaTransport.read_into, which updates packed keys.
+        self._gpu_packed: dict[str, list[Read]] = {}
 
     def register_trainer_source(
         self,
@@ -561,7 +564,7 @@ class ModelStateDictTransport(Configurable):
         ]
         self._read_plan = reads
         self._prefetched = prefetched_model_state_dict
-        self._packed = _packed_views(reads, packed, locals_)
+        self._packed = packed_views(reads, packed, locals_)
 
     def connect_generator_gpu(
         self,
@@ -586,11 +589,13 @@ class ModelStateDictTransport(Configurable):
         reads, packed = _plan_reads(
             sources, layout, rank=rank, generator_index=generator_index
         )
+        self._read_plan = reads
         for source in sources:
             self._transport.connect(source.url)
         reads_by_key: dict[str, list[Read]] = {}
         for r in reads:
             reads_by_key.setdefault(r.key, []).append(r)
+        self._gpu_packed = {key: reads_by_key[key] for key in packed}
 
         def row_nbytes(r: Read) -> int:
             # A piece of an unpacked key is a contiguous run of its shard, so it
@@ -619,8 +624,7 @@ class ModelStateDictTransport(Configurable):
                 for r in reads_by_key.get(key, ())
             ],
             buffer_nbytes=self._gpu_staging_nbytes,
-            timeout_s=lambda nbytes: _READ_TIMEOUT_BASE_S
-            + nbytes / self._min_read_bytes_per_s,
+            timeout_s=self._read_timeout_s,
         )
 
     def read_into(self, state_dict: dict[str, torch.Tensor]) -> Iterable[str]:
@@ -659,8 +663,13 @@ class ModelStateDictTransport(Configurable):
 
     async def _read_buffers(self, reads: list[tuple[Any, Any]], *, nbytes: int) -> None:
         if reads:
-            timeout = _READ_TIMEOUT_BASE_S + nbytes / self._min_read_bytes_per_s
-            await self._transport.read_batch_async(reads, timeout=timeout)
+            await self._transport.read_batch_async(
+                reads, timeout=self._read_timeout_s(nbytes)
+            )
+
+    def _read_timeout_s(self, nbytes: int) -> float:
+        """Seconds to allow for reading ``nbytes`` (``Config.min_read_bytes_per_s``)."""
+        return _READ_TIMEOUT_BASE_S + nbytes / self._min_read_bytes_per_s
 
     async def close(self) -> None:
         """Drain outstanding reads before releasing registered memory."""

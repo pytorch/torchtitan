@@ -415,6 +415,42 @@ class TestLoadModelStateDictTwoRanks(DTensorTestBase):
             self.assertEqual(param, expected[name].full_tensor(), msg=name)
 
     @with_comms
+    def test_gpu_fetch_delta_updates_the_current_weights_in_place(self) -> None:
+        """With gpu_fetch_delta, each fetch finds its group's current weights in the
+        (uneven) shards, refilled from the unsharded weights, so it can update them in
+        place."""
+        model = nn.Module()
+        model.layers = nn.ModuleList(nn.Linear(16, 15) for _ in range(2))
+        mesh = init_device_mesh("cpu", (self.world_size,))
+        for block in model.layers:
+            fully_shard(block, mesh=mesh, reshard_after_forward=False)
+        fully_shard(model, mesh=mesh, reshard_after_forward=False)
+        model.set_keep_unsharded_storage(True)
+        initial_state_dict = {
+            k: v.detach().clone() for k, v in model.state_dict().items()
+        }
+        loader = ModelStateDictLoader(
+            model,
+            checkpointer_config=None,
+            model_state_dict_load_mode="gpu_fetch_delta",
+            frozen_param_keys=frozenset(),
+            hf_assets_path="/hf",
+        )
+
+        def add_one(state_dict: dict[str, torch.Tensor]) -> list[str]:
+            with torch.no_grad():
+                for tensor in state_dict.values():
+                    tensor.to_local().add_(1)
+            return list(state_dict)
+
+        loader.load(add_one)
+        loader.load(add_one)
+        for name, param in model.named_parameters():
+            self.assertEqual(
+                param, initial_state_dict[name].full_tensor() + 2, msg=name
+            )
+
+    @with_comms
     def test_unshards_every_group_after_fetch_error(self) -> None:
         """Unshard every group after a failed fetch on one rank, then raise.
 
