@@ -487,7 +487,8 @@ class ExecutionRuntime:
         if grad is None:
             return
         if param.grad is None:
-            param.grad = grad.detach().clone()
+            g_det = grad.detach()
+            param.grad = g_det if g_det.is_contiguous() else g_det.contiguous()
         else:
             param.grad.add_(grad)
 

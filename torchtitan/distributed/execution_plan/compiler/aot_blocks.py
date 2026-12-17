@@ -835,7 +835,8 @@ class SplitBlockRunner:
                 if gp.dtype != param.dtype:
                     gp = gp.to(param.dtype)
                 if param.grad is None:
-                    param.grad = gp.detach().clone()
+                    g_det = gp.detach()
+                    param.grad = g_det if g_det.is_contiguous() else g_det.contiguous()
                 else:
                     param.grad.add_(gp)
 
@@ -1100,7 +1101,8 @@ class SplitBlockRunner:
                 if gp is None:
                     continue
                 if param.grad is None:
-                    param.grad = gp.detach().clone()
+                    g_det = gp.detach()
+                    param.grad = g_det if g_det.is_contiguous() else g_det.contiguous()
                 else:
                     param.grad.add_(gp)
 
