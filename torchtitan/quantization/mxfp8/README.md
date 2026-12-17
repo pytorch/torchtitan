@@ -41,12 +41,10 @@ MXFP8 differs from standard Float8 training in its scaling approach:
   can either retain the high-precision input and quantize it columnwise in
   backward, or retain a columnwise MXFP8 operands produced in forward.
   Neither choice affects causal forward outputs.
-- **FSDP-managed dense weights**: After FSDP all-gathers a dense Linear weight
-  in BF16, TorchTitan's post-all-gather hook quantizes it with square 32x32
-  scale tiles to create FPROP and DGRAD operands. FSDP owns those
-  buffers, so their lifetime follows the normal reshard-after-forward and
-  reshard-after-backward policies. The temporary BF16 all-gather output is
-  released after the independent MXFP8 operands is constructed.
+- **FSDP-managed dense weights**: FSDP2 gathers quantized weights and
+  scales when each shard contains whole 32x32 tiles. Otherwise it gathers
+  the BF16 weight and quantizes it on each rank. FSDP owns the buffers in
+  both cases.
 
 Dense MXFP8 linear layers combine 32x32 square scale tiles for weights with
 1x32 tiles for activations. Square weight tiles still introduce quantization
@@ -57,16 +55,22 @@ orientations.
 
 #### FSDP-Managed Dense Weights
 
-For evenly sharded, 32-aligned dense weights (including stacked `Shard(1)`
-weights such as `w13`), the FSDP pre-all-gather hook quantizes each rank's
-local shard into `float8_e4m3fn` qdata and compact 32x32 `float8_e8m0fnu`
-scales (-49.95% wire bytes vs BF16, bit-exact with post-all-gather
-quantization). The post-all-gather hook aliases the gathered qdata zero-copy
-and expands the gathered scales into swizzled FPROP/DGRAD layouts. Ineligible
-shards (e.g. non-32-aligned local shards or uneven sharding) fall back to BF16
-all-gather and post-all-gather quantization, releasing the temporary BF16
-buffer immediately. There is no separate module-level or autograd-level weight
-cache. The unsharded tensor therefore follows the normal FSDP lifecycle:
+With a BF16 compute policy and more than one rank in the shard group,
+FSDP2 uses MXFP8 when the split is even, the last dimension is intact,
+and both local matrix dimensions are nonzero multiples of 32. This includes
+a stacked `w13` weight split along its rows with `Shard(1)`.
+
+For example, two ranks split a `[2, 128, 128]` weight into two
+`[2, 64, 128]` shards. Each rank contributes 16,384 E4M3 values and 16
+E8M0 scales, or 16,400 bytes instead of 32,768 bytes in BF16. This reduces
+the weight payload by 49.95%. The gathered values back both matrix
+multiplications directly. The hook expands each scale into the layouts
+needed for the forward pass and input gradient.
+
+A single rank, a column split, uneven shards, or a split through a tile
+(such as 96 rows split into two sets of 48) uses the BF16 path. It releases
+the temporary gather buffer as soon as the quantized operands are ready.
+The unsharded tensor therefore follows the normal FSDP lifecycle:
 
 | `reshard_after_forward` | Behavior |
 | --- | --- |
@@ -326,10 +330,6 @@ For distributed training, MXFP8 is compatible with:
 - `torch.compile`
 - FSDP2/TP/EP/PP
 - Full activation checkpointing
-
-FSDP2 dense weight all-gather automatically communicates in MXFP8 for evenly
-sharded, 32-aligned weights (both `Shard(0)` and stacked `Shard(1)`) and falls
-back to BF16 otherwise.
 
 ### Known Limitations
 - Currently in prototype stage - no BC guarantees.

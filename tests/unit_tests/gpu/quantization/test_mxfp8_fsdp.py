@@ -217,8 +217,8 @@ def _run_pp_cache_lifecycle(
             == operands.weight_qdata_fprop_KN.data_ptr()
         )
         assert (
-            operands.weight_qdata_dgrad_NK.untyped_storage()._cdata
-            == weight_param.all_gather_outputs[0].untyped_storage()._cdata
+            operands.weight_qdata_dgrad_NK.data_ptr()
+            == weight_param.all_gather_outputs[0].data_ptr()
         )
         inner_tensor_ids = tuple(map(id, weight_param._unsharded_inner_tensors))
         assert all(
@@ -349,11 +349,15 @@ def _run_accelerator_graph_cache_lifecycle(
         torch.cuda.synchronize()
         assert num_quantize_calls == 1
         weight_param = _get_weight_param(linear)
-        managed_operands = (
-            weight_param.all_gather_outputs[0],
-            *weight_param._unsharded_inner_tensors,
-        )
-        cache_addresses = tuple(tensor.data_ptr() for tensor in managed_operands)
+
+        def _operand_addresses():
+            current = _get_weight_param(linear)
+            return (
+                current.all_gather_outputs[0].data_ptr(),
+                *(tensor.data_ptr() for tensor in current._unsharded_inner_tensors),
+            )
+
+        cache_addresses = _operand_addresses()
         assert all(
             tensor.untyped_storage().size() > 0
             for tensor in weight_param.all_gather_outputs
@@ -384,9 +388,7 @@ def _run_accelerator_graph_cache_lifecycle(
 
         assert graphed_step._graph is not None
         assert num_quantize_calls == 1
-        assert (
-            tuple(tensor.data_ptr() for tensor in managed_operands) == cache_addresses
-        )
+        assert _operand_addresses() == cache_addresses
         assert all(
             tensor.untyped_storage().size() > 0
             for tensor in weight_param.all_gather_outputs
@@ -736,7 +738,7 @@ def _run_fsdp_mxfp8_all_gather(rank: int, world: int, port: int, raf: bool) -> N
             # (96x128 -> two 48x128 shards) and runtime Shard(-1) fallbacks.
             for out_f, shard_fn, init_release in (
                 (96, None, True),
-                (128, lambda _: Shard(1), False),
+                (128, lambda _: Shard(-1), False),
             ):
                 fb = (
                     MXFP8Linear.Config(in_features=128, out_features=out_f, bias=False)

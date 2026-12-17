@@ -806,7 +806,7 @@ def test_mxfp8_32x32_block_scale_extract_and_swizzle_roundtrip(rows, cols):
                 got = int(u8[r // 128, c // 4, r % 32, ((r % 128) // 32) * 4 + c % 4])
                 assert got == exp
 
-    ext = mxfp8_t._extract_32x32_block_scales(fprop_s, rb, cb)
+    ext = mxfp8_t._extract_32x32_block_scales(fprop_s, rb=rb, cb=cb)
     assert torch.equal(ext.view(torch.uint8), scales_u8)
     out = mxfp8_t._MXFP8LinearOperands(
         torch.empty(rows, cols, dtype=torch.float8_e4m3fn),
@@ -826,7 +826,8 @@ def test_mxfp8_32x32_block_scale_extract_and_swizzle_roundtrip(rows, cols):
         ((128, 128), (128, 128), 1, False),  # world_size == 1
         ((48, 128), (96, 128), 2, True),  # non-32-aligned local shard
         ((2, 48, 128), (2, 96, 128), 2, True),  # non-32-aligned Shard(1)
-        ((64, 128), (190, 128), 3, False),  # uneven sharding
+        ((2, 64, 128), (3, 64, 128), 2, False),  # uneven stack, first rank
+        ((1, 64, 128), (3, 64, 128), 2, False),  # uneven stack, last rank
         ((128, 64), (128, 128), 2, False),  # Shard(-1) column sharding
     ],
 )
@@ -845,28 +846,6 @@ def test_mxfp8_fsdp_all_gather_bf16_fallbacks(
     mesh, out_sz = SimpleNamespace(size=lambda: world_size), torch.Size(outer_shape)
     inputs, _ = shard.fsdp_pre_all_gather(mesh, out_sz, (), torch.nn.Module(), mp)
     assert len(inputs) == 1 and inputs[0].dtype == torch.bfloat16
-
-
-@pytest.mark.parametrize(
-    ("local_shape", "outer_shape", "world_size", "expected_dim"),
-    [
-        ((64, 128), (128, 128), 2, 0),
-        ((2, 64, 128), (2, 128, 128), 2, 1),
-        ((4, 64, 128), (8, 64, 128), 2, 0),
-    ],
-)
-def test_mxfp8_fsdp_all_gather_eligible_shard_dims(
-    local_shape, outer_shape, world_size, expected_dim
-):
-    cls = _require_mxfp8_tensor()._LinearShardedTensorWithMXFP8Compute
-    shard = cls(torch.randn(local_shape, dtype=torch.float32))
-    assert not shard.fsdp_should_release_all_gather_outputs_after_post_all_gather()
-    assert (
-        shard._mxfp8_all_gather_shard_dim(
-            torch.Size(outer_shape), world_size, torch.bfloat16
-        )
-        == expected_dim
-    )
 
 
 @pytest.mark.parametrize(

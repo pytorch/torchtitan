@@ -31,7 +31,6 @@ __all__: list[str] = []
 # group along both axes at once, which is what makes it transpose-
 # invariant and lets FPROP and DGRAD share one qdata allocation.
 _MXFP8_BLOCK_SIZE = 32
-_MXFP8_ALL_GATHER_TAG = "mxfp8_32x32"
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,7 +55,7 @@ class _MXFP8LinearOperands:
 
 
 def _extract_32x32_block_scales(
-    swizzled: torch.Tensor, rb: int, cb: int
+    swizzled: torch.Tensor, *, rb: int, cb: int
 ) -> torch.Tensor:
     """Extract compact ``(RB, CB)`` 32x32 E8M0 scales from tcgen05 swizzled scales."""
     s = swizzled.view(torch.uint8)
@@ -127,22 +126,6 @@ def _quantize_mxfp8_weight(weight_NK: torch.Tensor) -> _MXFP8LinearOperands:
     )
 
 
-def _quantize_mxfp8_shard(shard: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize a local BF16 shard into wire-compact FP8 qdata and 32x32 scales."""
-    flat = shard.flatten(0, -2).contiguous()
-    operands = _quantize_mxfp8_weight(flat)
-    scales_2d = _extract_32x32_block_scales(
-        operands.weight_scale_fprop_swizzled,
-        flat.shape[0] // _MXFP8_BLOCK_SIZE,
-        flat.shape[1] // _MXFP8_BLOCK_SIZE,
-    )
-    return operands.weight_qdata_dgrad_NK.view(shard.shape), scales_2d.view(
-        *shard.shape[:-2],
-        shard.shape[-2] // _MXFP8_BLOCK_SIZE,
-        shard.shape[-1] // _MXFP8_BLOCK_SIZE,
-    )
-
-
 class _LinearShardedTensorWithMXFP8Compute(_ShardedFSDPTensor):
     """The persistent linear parameter; quantizes to MXFP8 on unshard.
 
@@ -163,41 +146,6 @@ class _LinearShardedTensorWithMXFP8Compute(_ShardedFSDPTensor):
             and all(d % _MXFP8_BLOCK_SIZE == 0 for d in t.shape[-2:])
         )
 
-    def _mxfp8_all_gather_shard_dim(
-        self,
-        outer_size: torch.Size,
-        world_size: int,
-        comm_dtype: torch.dtype,
-    ) -> int | None:
-        """Return the FSDP shard dim for MXFP8 all-gather, or None to fall back."""
-        t = self._tensor
-        if (
-            world_size <= 1
-            or comm_dtype != torch.bfloat16
-            or not self._is_local_shard_mxfp8_aligned()
-        ):
-            return None
-        sharded_dims = [
-            dim
-            for dim, (local, logical) in enumerate(
-                zip(t.shape, outer_size, strict=True)
-            )
-            if local != logical
-        ]
-        if len(sharded_dims) != 1:
-            return None
-        shard_dim = sharded_dims[0]
-        # Require even sharding so every rank reaches the same decision without
-        # communication. For shard_dim < ndim - 1, scales.shape[:shard_dim]
-        # matches qdata.shape[:shard_dim] (only the trailing matrix dims divide
-        # by 32), so FSDP2's copy-out reassembles both along shard_dim.
-        if (
-            shard_dim >= t.ndim - 1
-            or t.size(shard_dim) * world_size != outer_size[shard_dim]
-        ):
-            return None
-        return shard_dim
-
     def fsdp_should_release_all_gather_outputs_after_post_all_gather(self) -> bool:
         """Keep gathered FP8 qdata for 32-aligned shards; release BF16 fallbacks."""
         # FSDP2 reads this once in FSDPParam._init_extensions() after slicing
@@ -206,25 +154,44 @@ class _LinearShardedTensorWithMXFP8Compute(_ShardedFSDPTensor):
 
     # pyrefly: ignore [bad-override]
     def fsdp_pre_all_gather(self, mesh, outer_size, outer_stride, module, mp_policy):
-        comm_dtype = mp_policy.param_dtype or self._tensor.dtype
-        shard_dim = self._mxfp8_all_gather_shard_dim(
-            outer_size, mesh.size(), comm_dtype
+        # Reuse the default path's shard validation, cast and padding. Check
+        # the unpadded size: for an uneven split no rank can have exactly
+        # 1/world_size of the elements. Column splits would require FSDP to
+        # concatenate scales with a different row stride from the weight.
+        inputs, metadata = super().fsdp_pre_all_gather(
+            mesh, outer_size, outer_stride, module, mp_policy
         )
-        if shard_dim is None:
-            return super().fsdp_pre_all_gather(
-                mesh, outer_size, outer_stride, module, mp_policy
-            )
-        del outer_stride, module
+        (shard,) = inputs
+        world_size = mesh.size()
+        if (
+            world_size <= 1
+            or shard.dtype != torch.bfloat16
+            or not self._is_local_shard_mxfp8_aligned()
+            or self._tensor.size(-1) != outer_size[-1]
+            or self._tensor.numel() * world_size != outer_size.numel()
+        ):
+            return inputs, metadata
+
         with torch.no_grad():
-            qdata, scales = _quantize_mxfp8_shard(
-                self._tensor.to(comm_dtype).contiguous()
+            flat = shard.flatten(0, -2)
+            operands = _quantize_mxfp8_weight(flat)
+            scales = _extract_32x32_block_scales(
+                operands.weight_scale_fprop_swizzled,
+                rb=flat.shape[0] // _MXFP8_BLOCK_SIZE,
+                cb=flat.shape[1] // _MXFP8_BLOCK_SIZE,
             )
-        return (qdata, scales), (_MXFP8_ALL_GATHER_TAG, tuple(outer_size), comm_dtype)
+            qdata = operands.weight_qdata_dgrad_NK.view(shard.shape)
+            scales = scales.view(
+                *shard.shape[:-2],
+                shard.shape[-2] // _MXFP8_BLOCK_SIZE,
+                shard.shape[-1] // _MXFP8_BLOCK_SIZE,
+            )
+        return (qdata, scales), outer_size
 
     def fsdp_post_all_gather(
         self, all_gather_outputs, metadata, param_dtype, *, out=None
     ):
-        if not isinstance(metadata, tuple) or metadata[:1] != (_MXFP8_ALL_GATHER_TAG,):
+        if len(all_gather_outputs) == 1:
             result = super().fsdp_post_all_gather(
                 all_gather_outputs, metadata, param_dtype, out=out
             )
@@ -238,7 +205,7 @@ class _LinearShardedTensorWithMXFP8Compute(_ShardedFSDPTensor):
                     if (storage := tensor.untyped_storage()).size() != 0:
                         storage.resize_(0)
             return result
-        _, logical_size, comm_dtype = metadata
+        logical_size = metadata
         qdata_gathered, scales_gathered = all_gather_outputs
         # FSDP2 hands Shard(i>0) outputs viewed as (-1, *input.shape[1:]) while
         # their storage holds the reassembled parameter layout.
@@ -251,17 +218,14 @@ class _LinearShardedTensorWithMXFP8Compute(_ShardedFSDPTensor):
                 fprop_scale, dgrad_scale = _expand_32x32_scales_for_gemms(scales_NK)
             operands = _MXFP8LinearOperands(qdata_NK, fprop_scale, dgrad_scale)
             unsharded = _UnshardedFSDPTensor(
-                qdata_logical, operands, _logical_dtype=comm_dtype
+                qdata_logical, operands, _logical_dtype=param_dtype
             )
             return unsharded, (fprop_scale, dgrad_scale)
 
         if not isinstance(out, _UnshardedFSDPTensor):
             raise RuntimeError("FSDP output does not own operands")
         existing = out.operands
-        if (
-            existing.weight_qdata_dgrad_NK.untyped_storage()._cdata
-            != qdata_NK.untyped_storage()._cdata
-        ):
+        if not existing.weight_qdata_dgrad_NK.is_set_to(qdata_NK):
             raise RuntimeError(
                 "FSDP MXFP8 all-gather refill received different qdata storage"
             )
