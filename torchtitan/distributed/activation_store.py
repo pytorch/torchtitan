@@ -53,6 +53,8 @@ from torchtitan.distributed.activation_quantization import (
     ActivationQuantizer,
     QuantizedStorage,
 )
+
+from torchtitan.distributed.offloading import local_numa_memory_policy
 from torchtitan.models.base.module import Module
 
 if TYPE_CHECKING:
@@ -316,7 +318,10 @@ class _PinnedBufferPool:
         capacity = 1 << max(nbytes - 1, 0).bit_length()
         free = self._free.get(capacity)
         if not free:
-            return torch.empty(capacity, dtype=torch.uint8, pin_memory=True)[:nbytes]
+            with local_numa_memory_policy(nbytes=capacity):
+                return torch.empty(capacity, dtype=torch.uint8, pin_memory=True)[
+                    :nbytes
+                ]
         # Any free buffer is correct (the copy waits on its last read); the
         # oldest release is the least likely to stall the copy stream.
         buffer, last_read, recorded_during_capture = free.popleft()
