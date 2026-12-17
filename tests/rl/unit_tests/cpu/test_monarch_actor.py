@@ -314,18 +314,18 @@ async def _wait_until(condition) -> None:
 
 
 @pytest.mark.parametrize(
-    "rank0_host, absorbed",
+    "rank0_host, logged",
     [
         (
             "rank-0-host",
-            "Generator failure absorbed by its owner (rank 0 on rank-0-host): proc died",
+            "Generator failed (rank 0 on rank-0-host): proc died",
         ),
-        (None, "Generator failure absorbed by its owner: proc died"),
+        (None, "Generator failed: proc died"),
     ],
     ids=["after_setup", "before_setup"],
 )
-def test_the_owner_names_rank_0s_host_in_each_failure_it_absorbs(
-    rank0_host, absorbed, caplog
+def test_the_owner_names_rank_0s_host_in_each_failure_it_logs(
+    rank0_host, logged, caplog
 ) -> None:
     """A report comes after the procs it names died, so the owner names the host it kept from torch elastic setup."""
     owner = object.__new__(GeneratorOwnerActor)
@@ -334,10 +334,10 @@ def test_the_owner_names_rank_0s_host_in_each_failure_it_absorbs(
     with caplog.at_level(logging.WARNING):
         assert owner.__supervise__(SimpleNamespace(report=lambda: "proc died"))
 
-    assert caplog.messages == [absorbed]
+    assert caplog.messages == [logged]
 
 
-def test_a_generator_owner_absorbs_the_report_of_its_dead_proc(
+def test_a_generator_owner_logs_the_report_of_its_dead_proc(
     caplog, monkeypatch, tmp_path
 ) -> None:
     """Monarch reports a SIGKILLed generator proc to its owner, so the root client's fault hook never fires."""
@@ -346,8 +346,8 @@ def test_a_generator_owner_absorbs_the_report_of_its_dead_proc(
     monkeypatch.setattr(monarch.actor, "unhandled_fault_hook", faults.append)
     pid_file = tmp_path / "pid"
 
-    def absorbed() -> bool:
-        return any("absorbed by its owner" in r.getMessage() for r in caplog.records)
+    def logged() -> bool:
+        return any("Generator failed" in r.getMessage() for r in caplog.records)
 
     async def run() -> None:
         owner = this_proc().spawn(
@@ -364,9 +364,7 @@ def test_a_generator_owner_absorbs_the_report_of_its_dead_proc(
                 timeout=30,
             )
             os.kill(int(pid_file.read_text()), signal.SIGKILL)
-            await asyncio.wait_for(
-                _wait_until(lambda: absorbed() or faults), timeout=30
-            )
+            await asyncio.wait_for(_wait_until(lambda: logged() or faults), timeout=30)
         finally:
             await asyncio.gather(
                 asyncio.wait_for(owner.stop_procs.call_one(), timeout=10),

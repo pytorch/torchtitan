@@ -286,7 +286,7 @@ def rl_grpo_generator_failures_cpu() -> FailureInjectionController.Config:
     config.async_loop.validation = ValidationConfig(steps=0)
     # The fake trainer never reads microbatches, so the builder needs no RDMA owner.
     config.async_loop.training_batch_builder.rdma_min_tensor_bytes = None
-    # Long enough for the owners to absorb Monarch's reports of the dead and frozen processes while the run trains:
+    # Long enough for the owners to log Monarch's reports of the dead and frozen processes while the run trains:
     # in our runs those came 25s to 32s after each failure and at least 50s before the last step.
     config.async_loop.num_training_steps = 100
     return config
