@@ -136,6 +136,7 @@ from torchtitan.rl.rollout.recorder import RolloutSampleRecorder
 from torchtitan.rl.rollout.rollouter import Rollouter
 from torchtitan.rl.rollout.types import Completion, GenerateFn, Prompt, ReleaseSessionFn
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
+from torchtitan.rl.scheduling.generator_scheduler import GeneratorScheduler
 from torchtitan.rl.trainer.losses import PolicyGradientLoss, ScoreCentering
 from torchtitan.rl.trainer.trainer import Trainer
 from torchtitan.rl.trainer.training_batch_builder import (
@@ -743,19 +744,7 @@ class Controller(Configurable):
         # Close generators before the rollouter, so in-flight rollout groups fail fast; see `Rollouter.close`.
         if self.generator_router is not None:
             try:
-                close_results = await self.generator_router.close_generators.call_one()
-                for idx, result in enumerate(close_results):
-                    if isinstance(result, BaseException):
-                        actor_name = (
-                            "generator"
-                            if len(close_results) == 1
-                            else f"generator[{idx}]"
-                        )
-                        logger.error(
-                            "%s.close failed",
-                            actor_name,
-                            exc_info=(type(result), result, result.__traceback__),
-                        )
+                await self.generator_router.close_generators.call_one()
             except Exception:
                 logger.exception("generator_router.close_generators failed")
 
@@ -1125,16 +1114,17 @@ class Controller(Configurable):
         """Start every async loop and run until training completes or a stage crashes.
 
         Producers (_data_input_loop, _rollout_loop[N], _training_batch_builder_loop) loop forever,
-        and _generator_loop waits for the generators' engine loops, which run until close;
+        and so does the generator loop, which raises at the first generator failure.
         _trainer_loop is the only finite loop -- it runs num_training_steps, then returns, which
-        drives shutdown. _generator_loop watches the training loop only: an engine loop that dies
-        during the validation after training shows up as failed validation rollouts.
+        drives shutdown. A second generator loop races the validation after training, and a
+        check after _trainer_loop returns and another after that validation catch a generator
+        lost in their last second.
 
         Shutdown (healthy):  _trainer_loop finishes N steps -> run() finally ->
           group_buffer.close()  (wakes _data_input_loop / _rollout_loop / _training_batch_builder_loop blocked on the buffer)
           -> task.cancel()      (wakes anything blocked on training_batch_queue.put/get; close does NOT wake these)
           -> gather(..., return_exceptions=True)
-          -> _maybe_validate_after_training()  (logs ended validations; runs the one after training)
+          -> _maybe_validate_after_training() raced against a second generator loop, then one more check
         Shutdown (crash):    any loop raises -> appears in `done` -> run() re-raises -> same finally.
         """
         # Setup objects (modules, configs, dataset, actor handles) live until exit. Freeze them
@@ -1214,10 +1204,10 @@ class Controller(Configurable):
             name="trainer",
         )
 
-        # Engine loops run until the generators close, so this ends only if one stops mid-run.
-        # Otherwise a crashed generator would only show up as failed rollouts.
+        generator_scheduler = GeneratorScheduler(generator_router=self.generator_router)
+        # Loops forever like the producers, so the finally below cancels it with them.
         generator_task = asyncio.create_task(
-            self._generator_loop(), name="generator_wait_engine_loop"
+            generator_scheduler.run(), name="generator_loop"
         )
 
         # run everything until trainer finishes its number of steps
@@ -1246,6 +1236,8 @@ class Controller(Configurable):
                 raise RuntimeError(f"{task.get_name()} exited unexpectedly")
             if trainer_task in done:
                 await trainer_task
+                # The poll may not have seen a failure since its last scan, such as one in the last pull.
+                await generator_scheduler.check()
         finally:
             # Graceful first: buffer.close() (awaited) wakes loops blocked on the buffer so they return.
             # Then cancel covers anything blocked on the queue (which close does not wake); gather awaits all.
@@ -1274,11 +1266,27 @@ class Controller(Configurable):
             )
             self._event_loop_lag.close()
 
-        await self._maybe_validate_after_training(step=num_training_steps)
-
-    async def _generator_loop(self) -> None:
-        """Wait until every generator's engine loop exits; raise as soon as one crashes."""
-        await self.generator_router.wait_engine_loop.call_one()
+        # A turn behind a frozen TP peer can hang the validation after training, so a second generator loop races it.
+        validation = asyncio.create_task(
+            self._maybe_validate_after_training(step=num_training_steps)
+        )
+        generator_task = asyncio.create_task(
+            generator_scheduler.run(), name="generator_loop"
+        )
+        try:
+            # The generator loop never returns, so it ends first only by raising.
+            done, _ = await asyncio.wait(
+                [validation, generator_task], return_when=asyncio.FIRST_COMPLETED
+            )
+            if generator_task in done:
+                await generator_task
+            await validation
+            # The poll may not have seen a failure since its last scan in that validation.
+            await generator_scheduler.check()
+        finally:
+            for task in (validation, generator_task):
+                task.cancel()
+            await asyncio.gather(validation, generator_task, return_exceptions=True)
 
     def _should_validate(self, step: int) -> bool:
         """Whether a validation comes due at `step`: step 0 if `validate_at_step_0`, else each multiple
@@ -1685,8 +1693,8 @@ class Controller(Configurable):
         *,
         training_batch_queue: "asyncio.Queue[TrainingBatch | Exception | None]",
     ) -> float:
-        """Load policy ``version`` into every generator, then admit the next rollout groups; returns
-        the pull's wall time in seconds."""
+        """Load policy ``version`` into the generators in routing, then admit the next rollout groups.
+        Returns the pull's wall time in seconds."""
         try:
             with sl.log_trace_span("generator_pull_model_state_dict"):
                 start = time.perf_counter()
@@ -1698,12 +1706,12 @@ class Controller(Configurable):
             if not training_batch_queue.full():
                 training_batch_queue.put_nowait(error)
             raise
-        # TODO(perf): pull_model_state_dict awaits ALL generators before we release any buffer slots,
+        # TODO(perf): pull_model_state_dict awaits every generator in routing before we release any buffer slots,
         #   so a generator that finishes its pull early idles until the slowest one. Investigate
         #   per-generator release (router surfaces each pull's completion -> release that generator's
         #   share / resume it early); needs the born-fresh invariant to hold per-generator, not globally.
 
-        # Born-fresh: admit the next groups only now that the generators are on `version`, so a new
+        # Born-fresh: admit the next groups only now that every healthy generator is on `version`, so a new
         # rollout starts at the current version (keeps policy_age within the derived freshness bound).
         await self._group_buffer.release_active_groups(
             self.config.async_loop.num_prompts_per_train_step, reason="trained"
