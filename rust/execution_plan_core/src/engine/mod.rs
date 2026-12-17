@@ -38,7 +38,7 @@
 //!   CVaR weight, compile budget, fragmentation margin).
 //! - [`OptimizationResult`]: Top-K verified [`CompiledPlan`]s, deduplicated missing
 //!   [`ProbeKey`]s for Batch-Lazy probing, and search telemetry.
-//! - [`build_default_registry`]: Assemble the default 26-seed / 12-move / 9-solver registry.
+//! - [`build_default_registry`]: Assemble the default 26-seed / 12-move / 9-solver / 4-rewrite registry.
 //! - [`collect_seed_missing_probes`]: Fast pass returning all `ProbeKey`s required by initial seeds.
 //! - [`optimize_plan_batch_lazy`]: Run the full multi-fidelity Rust optimization funnel.
 //!
@@ -50,6 +50,7 @@
 //! assert_eq!(reg.seeds.len(), 26);
 //! assert_eq!(reg.moves.len(), 12);
 //! assert_eq!(reg.solvers.len(), 9);
+//! assert_eq!(reg.rewrites.len(), 4);
 //! ```
 //!
 //! # References
@@ -68,6 +69,7 @@ use crate::ir::probe::{OracleTable, ProbeKey, ProbeStatus};
 use crate::ir::topology::ClusterTopology;
 use crate::ir::{ExecUnitKind, PlanError, TaskGraph};
 use crate::moves::register_default_moves;
+use crate::rewrites::{register_default_rewrites, trivial_replicated_plan};
 use crate::seeds::register_default_seeds;
 use crate::solvers::register_default_solvers;
 use crate::traits::StrategyRegistry;
@@ -77,8 +79,12 @@ use std::collections::{BTreeSet, HashSet};
 use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
+fn default_use_seeds() -> bool {
+    true
+}
+
 /// Parameters controlling the Rust multi-fidelity optimization funnel.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchOptions {
     pub num_iterations: usize,
     pub beam_width: usize,
@@ -90,6 +96,10 @@ pub struct SearchOptions {
     pub compile_budget_ms: u64,
     pub random_seed: u64,
     pub fragmentation_margin: f64,
+    /// When `true`, initialize the search pool with registered `SeedGenerator`s; when `false`,
+    /// initialize from a single trivial replicated plan and rely purely on `GraphRewriteRule`s.
+    #[serde(default = "default_use_seeds")]
+    pub use_seeds: bool,
 }
 
 impl Default for SearchOptions {
@@ -105,12 +115,13 @@ impl Default for SearchOptions {
             compile_budget_ms: 30_000,
             random_seed: 42,
             fragmentation_margin: 0.05,
+            use_seeds: true,
         }
     }
 }
 
 /// Output of one Batch-Lazy Rust optimization pass.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OptimizationResult {
     pub top_plans: Vec<CompiledPlan>,
     pub missing_probes: Vec<ProbeKey>,
@@ -119,12 +130,13 @@ pub struct OptimizationResult {
     pub elapsed_ms: u64,
 }
 
-/// Assemble the default Open-Closed registry containing all 26 seeds, 12 moves, and 9 solvers.
+/// Assemble the default Open-Closed registry containing all 26 seeds, 12 moves, 9 solvers, and 4 rewrites.
 pub fn build_default_registry() -> StrategyRegistry {
     let mut reg = StrategyRegistry::new();
     register_default_seeds(&mut reg);
     register_default_moves(&mut reg);
     register_default_solvers(&mut reg);
+    register_default_rewrites(&mut reg);
     reg
 }
 
@@ -290,12 +302,17 @@ pub fn optimize_plan_batch_lazy(
     let mut all_missing: BTreeSet<ProbeKey> = BTreeSet::new();
     let mut total_evals: usize = 0;
 
-    // Step 1: Parallel seed generation across all registered SeedGenerators.
-    let mut raw_seeds: Vec<PlanState> = registry
-        .seeds
-        .par_iter()
-        .flat_map(|seed| seed.generate(graph, topology, oracle))
-        .collect();
+    // Step 1: Parallel seed generation across registered SeedGenerators (or a single trivial
+    // replicated starting plan when `opts.use_seeds == false` for pure-rewrite search).
+    let mut raw_seeds: Vec<PlanState> = if opts.use_seeds && !registry.seeds.is_empty() {
+        registry
+            .seeds
+            .par_iter()
+            .flat_map(|seed| seed.generate(graph, topology, oracle))
+            .collect()
+    } else {
+        trivial_replicated_plan(graph, topology).into_iter().collect()
+    };
     repair_unsupported_compile_modes(graph, oracle, &mut raw_seeds);
     let seed_plans = dedup_plans(raw_seeds, &mut seen);
 
@@ -475,12 +492,20 @@ pub fn optimize_plan_batch_lazy(
                 .feasible
                 .cmp(&a.1.metrics.feasible)
                 .then_with(|| {
-                    cmp_obj_then_mem(
-                        a.1.metrics.objective_us,
-                        &a.1.metrics.per_device_peak_bytes,
-                        b.1.metrics.objective_us,
-                        &b.1.metrics.per_device_peak_bytes,
-                    )
+                    if a.1.metrics.feasible {
+                        cmp_obj_then_mem(
+                            a.1.metrics.objective_us,
+                            &a.1.metrics.per_device_peak_bytes,
+                            b.1.metrics.objective_us,
+                            &b.1.metrics.per_device_peak_bytes,
+                        )
+                    } else {
+                        gpu_peak(&a.1).cmp(&gpu_peak(&b.1)).then_with(|| {
+                            a.1.metrics
+                                .objective_us
+                                .total_cmp(&b.1.metrics.objective_us)
+                        })
+                    }
                 })
         });
     };
@@ -488,7 +513,7 @@ pub fn optimize_plan_batch_lazy(
     sort_pool(&mut pool);
     let mut move_weights = vec![1.0f64; registry.moves.len()];
 
-    // Step 2: Iterative ALNS bottleneck-guided beam search + exact subproblem refinement.
+    // Step 2: Iterative graph-rewrite expansion + ALNS bottleneck-guided beam search + exact solvers.
     for iter in 0..opts.num_iterations {
         if wall_start.elapsed().as_millis() as u64 >= opts.compile_budget_ms {
             break;
@@ -500,7 +525,31 @@ pub fn optimize_plan_batch_lazy(
         }
         let best_before = beam[0].1.metrics.objective_us;
 
-        // Propose neighborhood moves across beam.
+        // 2a. Apply structural GraphRewriteRules across the beam (in descending priority order).
+        if !registry.rewrites.is_empty() {
+            let mut rewrite_raw: Vec<PlanState> = Vec::new();
+            for (plan, outcome) in &beam {
+                for rule in &registry.rewrites {
+                    for cand in
+                        rule.rewrite(graph, topology, oracle, plan, &outcome.metrics.bottleneck)
+                    {
+                        rewrite_raw.push(cand);
+                    }
+                }
+            }
+            repair_unsupported_compile_modes(graph, oracle, &mut rewrite_raw);
+            let uniq_rewrites = dedup_plans(rewrite_raw, &mut seen);
+            if !uniq_rewrites.is_empty() {
+                let rw_eval = eval_batch(&uniq_rewrites);
+                total_evals += rw_eval.len();
+                for (_, out) in &rw_eval {
+                    all_missing.extend(out.missing_probes.iter().cloned());
+                }
+                pool.extend(rw_eval);
+            }
+        }
+
+        // 2b. Propose ALNS neighborhood moves across beam.
         let mut proposed: Vec<(usize, PlanState)> = Vec::new();
         for (plan, outcome) in &beam {
             for (m_idx, mv) in registry.moves.iter().enumerate() {

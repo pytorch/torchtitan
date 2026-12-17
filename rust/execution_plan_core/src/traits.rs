@@ -5,14 +5,15 @@
 // LICENSE file in the root directory of this source tree.
 
 //! Open-Closed extension contracts (`SeedGenerator`, `MoveOperator`, `SubproblemSolver`,
-//! `CodegenBackend`) and the immutable [`StrategyRegistry`].
+//! `GraphRewriteRule`, `CodegenBackend`) and the immutable [`StrategyRegistry`].
 //!
 //! # Purpose and Design Rationale
-//! Every search paradigm, neighborhood transformation, exact subproblem solver, and native
-//! code generator plugs into the compiler strictly through the four traits defined here.
-//! Core IR validation, formal verification, flow simulation, and the optimization funnel
-//! depend only on these traits and never branch on concrete plugin names. Adding a new
-//! distributed training paradigm or native backend requires zero modifications to core files.
+//! Every search paradigm, neighborhood transformation, structural graph rewrite rule, exact
+//! subproblem solver, and native code generator plugs into the compiler strictly through the
+//! five traits defined here. Core IR validation, formal verification, flow simulation, and the
+//! optimization funnel depend only on these traits and never branch on concrete plugin names.
+//! Adding a new distributed training paradigm, algebraic rewrite rule, or native backend
+//! requires zero modifications to core files.
 //!
 //! # Public API Overview
 //! - [`GeneratedArtifact`]: Output container returned by a [`CodegenBackend`] (source text,
@@ -24,6 +25,9 @@
 //! - [`SubproblemSolver`]: Performs exact or dynamic-programming block-coordinate descent
 //!   over a structured subspace (e.g., `O(N * K^2)` heterogeneous layout DP, memory waterfill,
 //!   Zero-Bubble slot packing) within an explicit wall-clock budget.
+//! - [`GraphRewriteRule`]: Priority-ordered algebraic/structural rewrite rule evolving any
+//!   [`PlanState`] across per-archetype parallelism, dynamic stage cuts, comm-compute overlap,
+//!   and nano-batch chunk splitting without requiring domain seeds.
 //! - [`CodegenBackend`]: Lowers a verified [`CompiledPlan`] into native executable source
 //!   (default: specialized C++20/libtorch `plan_<hash>.so`).
 //! - [`StrategyRegistry`]: Thread-safe immutable plugin registry shared across Rayon workers.
@@ -36,6 +40,7 @@
 //! assert!(registry.seeds.is_empty());
 //! assert!(registry.moves.is_empty());
 //! assert!(registry.solvers.is_empty());
+//! assert!(registry.rewrites.is_empty());
 //! ```
 
 use crate::ir::plan::{BottleneckReport, CompiledPlan, PlanState};
@@ -94,6 +99,21 @@ pub trait SubproblemSolver: Send + Sync {
     ) -> Option<PlanState>;
 }
 
+/// Algebraic/structural graph rewrite rule evolving any `PlanState` without domain seeds.
+pub trait GraphRewriteRule: Send + Sync {
+    fn name(&self) -> &'static str;
+    /// Higher priority rules are applied earlier during rewrite expansion.
+    fn priority(&self) -> u32;
+    fn rewrite(
+        &self,
+        graph: &TaskGraph,
+        topology: &ClusterTopology,
+        oracle: &OracleTable,
+        plan: &PlanState,
+        bottleneck: &BottleneckReport,
+    ) -> Vec<PlanState>;
+}
+
 /// Lowers a verified `CompiledPlan` into native executable code.
 pub trait CodegenBackend: Send + Sync {
     fn name(&self) -> &'static str;
@@ -110,6 +130,7 @@ pub struct StrategyRegistry {
     pub seeds: Vec<Box<dyn SeedGenerator>>,
     pub moves: Vec<Box<dyn MoveOperator>>,
     pub solvers: Vec<Box<dyn SubproblemSolver>>,
+    pub rewrites: Vec<Box<dyn GraphRewriteRule>>,
 }
 
 impl StrategyRegistry {
@@ -119,6 +140,7 @@ impl StrategyRegistry {
             seeds: Vec::new(),
             moves: Vec::new(),
             solvers: Vec::new(),
+            rewrites: Vec::new(),
         }
     }
 
@@ -135,6 +157,13 @@ impl StrategyRegistry {
     /// Register a `SubproblemSolver` plugin.
     pub fn register_solver<R: SubproblemSolver + 'static>(&mut self, solver: R) {
         self.solvers.push(Box::new(solver));
+    }
+
+    /// Register a `GraphRewriteRule` plugin, keeping rules sorted by descending priority.
+    pub fn register_rewrite<W: GraphRewriteRule + 'static>(&mut self, rule: W) {
+        self.rewrites.push(Box::new(rule));
+        self.rewrites
+            .sort_by(|a, b| b.priority().cmp(&a.priority()).then_with(|| a.name().cmp(b.name())));
     }
 }
 

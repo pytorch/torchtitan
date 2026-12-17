@@ -36,7 +36,6 @@ Example
 (2, torch.Size([2, 8]))
 """
 
-import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -56,6 +55,10 @@ from torchtitan.distributed.execution_plan.planner import (
     PlannedExecution,
 )
 from torchtitan.distributed.execution_plan.runtime.engine import StepResult
+from torchtitan.distributed.execution_plan.runtime.memory_pool import (
+    auto_install_unified_pool_if_ready,
+)
+from torchtitan.distributed.execution_plan.schema.codec import load_proto_codec
 
 
 class BatchAdapter:
@@ -171,8 +174,6 @@ class ExecutionPlanEngineBridge:
     ) -> torch.optim.Optimizer:
         """Build an optimizer for GPU-resident params and sync hyperparams to CPU offload slots."""
         params = self.local_trainable_parameters()
-        dt_params = [p for p in params if hasattr(p, "to_local")]
-        plain_params = [p for p in params if not hasattr(p, "to_local")]
         if self.planned.runtime is not None and self.planned.runtime.materialized.cpu_state_offload.slots:
             # Offloaded CPU parameters are owned and stepped with multi-threaded fused
             # CPU optimizers inside `CpuStateOffloadManager.step_cpu_optimizers()` to avoid
@@ -182,12 +183,7 @@ class ExecutionPlanEngineBridge:
                 lr=kwargs.get("lr"),
                 weight_decay=kwargs.get("weight_decay"),
             )
-        groups = []
-        if dt_params:
-            groups.append({"params": dt_params})
-        if plain_params:
-            groups.append({"params": plain_params})
-        if not groups:
+        if not params:
             return optimizer_cls([torch.zeros(1, requires_grad=True)], **kwargs)
         opt_kwargs = dict(kwargs)
         if (
@@ -196,7 +192,7 @@ class ExecutionPlanEngineBridge:
             and all(p.is_cuda for p in params)
         ):
             opt_kwargs["fused"] = True
-        return optimizer_cls(groups, **opt_kwargs)
+        return optimizer_cls(params, **opt_kwargs)
 
     def calibrate_and_check_replan(
         self,
@@ -216,11 +212,15 @@ class ExecutionPlanEngineBridge:
         predicted_us = float(
             self.planned.compiled_plan.get("metrics", {}).get("expected_step_us", 0.0)
         )
-        oracle_json = self.planned.oracle_table_json or OracleTable().to_json()
         core = load_rust_core()
+        codec = load_proto_codec()
+        if self.planned.oracle_table_pb is not None:
+            oracle_pb = self.planned.oracle_table_pb
+        else:
+            oracle_pb = codec.encode_oracle(OracleTable())
         cal_summary: dict[str, Any] = {}
         if recent and predicted_us > 0.0:
-            payload = json.dumps(
+            samples_pb = codec.encode_calibration_samples(
                 [
                     {
                         "predicted_us": predicted_us,
@@ -230,17 +230,20 @@ class ExecutionPlanEngineBridge:
                     for t_us in recent
                 ]
             )
-            cal_resp = json.loads(core.calibrate_oracle_residuals(oracle_json, payload))
-            cal_summary = dict(cal_resp.get("summary", {}))
-            if "oracle" in cal_resp:
-                oracle_json = json.dumps(cal_resp["oracle"])
-                self.planned.oracle_table_json = oracle_json
+            cal_resp = codec.decode_calibration_response(
+                core.calibrate_oracle_residuals_pb(oracle_pb, samples_pb)
+            )
+            cal_summary = dict(cal_resp["summary"])
+            cal_oracle = cal_resp["oracle"]
+            oracle_pb = codec.encode_oracle(cal_oracle)
+            self.planned.oracle_table_pb = oracle_pb
+            self.planned.oracle_table_json = cal_oracle.to_json()
 
         cur_obj = float(
             self.planned.compiled_plan.get("metrics", {}).get("objective_us", float("inf"))
         )
         cur_fp = str(self.planned.compiled_plan.get("fingerprint", ""))
-        search_opts = json.dumps(
+        search_opts_pb = codec.encode_search_options(
             {
                 "num_iterations": 4,
                 "beam_width": 6,
@@ -252,14 +255,15 @@ class ExecutionPlanEngineBridge:
                 "compile_budget_ms": int(max(200, search_budget_ms)),
                 "random_seed": 42,
                 "fragmentation_margin": 0.05,
+                "use_seeds": True,
             }
         )
-        opt_resp = json.loads(
-            core.optimize_execution_plan(
-                self.planned.graph.to_json(),
-                self.planned.topology.to_json(),
-                oracle_json,
-                search_opts,
+        opt_resp = codec.decode_optimization_result(
+            core.optimize_execution_plan_pb(
+                codec.encode_task_graph(self.planned.graph),
+                codec.encode_topology(self.planned.topology),
+                oracle_pb,
+                search_opts_pb,
             )
         )
         top_plans = opt_resp.get("top_plans", [])
@@ -308,6 +312,15 @@ def auto_plan_and_compile(
 ) -> ExecutionPlanEngineBridge:
     """One-call planner + compiler + materializer entry point for any PyTorch/TorchTitan model."""
     cfg = config or ExecutionPlannerConfig()
+    if torch.cuda.is_available():
+        auto_install_unified_pool_if_ready(
+            hbm_fraction=min(
+                0.88,
+                max(0.10, 1.0 - float(cfg.memory_pool.initial_fragmentation_margin)),
+            ),
+            cache_dir=cfg.compile_policy.artifact_cache_dir,
+            cxx_compiler=cfg.compile_policy.cxx_compiler,
+        )
     dev = device or (
         torch.device("cuda", torch.cuda.current_device())
         if torch.cuda.is_available()

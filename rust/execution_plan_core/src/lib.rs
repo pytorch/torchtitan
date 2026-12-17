@@ -18,15 +18,17 @@
 //!   [`ir::topology::ClusterTopology`], unified five-tuple [`ir::plan::PlanState`], and
 //!   Batch-Lazy [`ir::probe::OracleTable`].
 //! - [`traits`]: Open-closed plugin traits ([`traits::SeedGenerator`], [`traits::MoveOperator`],
-//!   [`traits::SubproblemSolver`], [`traits::CodegenBackend`]) and [`traits::StrategyRegistry`].
+//!   [`traits::SubproblemSolver`], [`traits::GraphRewriteRule`], [`traits::CodegenBackend`]) and
+//!   [`traits::StrategyRegistry`].
+//! - [`proto_codec`]: Single-source-of-truth Protobuf binary wire codec and embedded descriptor bytes.
 //! - [`verify`]: Formal verification gate (static semantics, two-level deadlock checker, and
 //!   unified lifetime-scoped sweep-line memory + 2D strip-packing offset allocator).
 //! - [`eval`]: Shared-link discrete-event flow simulator, structured bottleneck extractor,
 //!   Tier-1 deterministic evaluator, and Tier-2 empirical joint-bootstrap CRN evaluator.
 //! - [`codegen`]: Native executable code generation backends (`CppAotCodegenBackend`).
 //! - [`engine`]: Multi-fidelity Batch-Lazy optimization funnel and online residual calibrator.
-//! - [`seeds`], [`moves`], [`solvers`]: Open-closed strategy plugin ecosystem (26 seeds,
-//!   12 bottleneck-guided moves, and 9 exact/DP subproblem solvers).
+//! - [`seeds`], [`moves`], [`solvers`], [`rewrites`]: Open-closed strategy plugin ecosystem
+//!   (26 seeds, 12 bottleneck-guided moves, 9 exact/DP subproblem solvers, and 4 graph rewrites).
 //!
 //! # Example
 //! ```rust
@@ -42,8 +44,10 @@ pub mod engine;
 pub mod eval;
 pub mod ir;
 pub mod moves;
+pub mod proto_codec;
 #[cfg(feature = "python")]
 mod pybindings;
+pub mod rewrites;
 pub mod seeds;
 pub mod solvers;
 pub mod traits;
@@ -688,6 +692,7 @@ mod tests {
             compile_budget_ms: 5_000,
             random_seed: 7,
             fragmentation_margin: 0.05,
+            use_seeds: true,
         };
         let res = optimize_plan_batch_lazy(&g, &topo, &oracle, &reg, &opts).unwrap();
         assert!(!res.top_plans.is_empty());
@@ -740,6 +745,7 @@ mod tests {
             compile_budget_ms: 4_000,
             random_seed: 11,
             fragmentation_margin: 0.05,
+            use_seeds: true,
         };
         let res = optimize_plan_batch_lazy(&g, &topo, &OracleTable::new(), &reg, &opts).unwrap();
         assert!(!res.top_plans.is_empty());
@@ -1063,6 +1069,7 @@ mod tests {
             compile_budget_ms: 2_000,
             random_seed: 3,
             fragmentation_margin: 0.05,
+            use_seeds: true,
         };
         let res = optimize_plan_batch_lazy(&g, &topo, &oracle, &reg, &opts).unwrap();
         assert!(!res.top_plans.is_empty());
@@ -2753,5 +2760,479 @@ mod tests {
             n_z2 > 0 || n_nosync > 0,
             "partial ZeRO-2/no_sync must convert layers into spare HBM headroom (z2={n_z2}, nosync={n_nosync})"
         );
+    }
+
+    #[test]
+    fn test_protobuf_roundtrip_all_core_messages() {
+        use crate::engine::{build_default_registry, optimize_plan_batch_lazy, SearchOptions};
+        use crate::ir::probe::TransferDirection;
+        use crate::proto_codec::{
+            decode_compiled_plan_pb, decode_optimization_result_pb, decode_oracle_pb,
+            decode_plan_pb, decode_search_options_pb, decode_task_graph_pb, decode_topology_pb,
+            encode_compiled_plan_pb, encode_optimization_result_pb, encode_oracle_pb,
+            encode_plan_pb, encode_search_options_pb, encode_task_graph_pb, encode_topology_pb,
+            proto_descriptor_bytes,
+        };
+
+        // 1. Descriptor bytes embedded from protox build must be non-empty.
+        assert!(proto_descriptor_bytes().len() > 256);
+
+        // 2. TaskGraph round-trip (with dense + MoE archetypes and full metadata).
+        let mut graph = sample_two_layer_graph(8);
+        graph.archetypes.push(ArchetypeSpec {
+            id: 1,
+            name: "MoEBlock".to_string(),
+            is_moe: true,
+            num_experts: 8,
+            top_k: 2,
+            remat_modes: vec!["none".to_string(), "selective".to_string(), "full".to_string()],
+            precision: PrecisionSpec::bf16(),
+        });
+        graph.units[1].archetype_id = 1;
+        graph.states[1].expert_param_bytes = 320_000_000;
+        let graph_pb = encode_task_graph_pb(&graph);
+        let graph_rt = decode_task_graph_pb(&graph_pb).unwrap();
+        assert_eq!(graph, graph_rt);
+
+        // 3. ClusterTopology round-trip (multi-node rail-optimized Fat-Tree with rebuilt routes).
+        let topo = ClusterTopology::rail_optimized_fat_tree(2, 4, 80 * (1u64 << 30), 2.0);
+        let topo_pb = encode_topology_pb(&topo);
+        let topo_rt = decode_topology_pb(&topo_pb).unwrap();
+        assert_eq!(topo, topo_rt);
+
+        // 4. OracleTable round-trip covering all ProbeKey variants, snapshots, and slowdowns.
+        let mut oracle = OracleTable::new();
+        let dist = EmpiricalDistribution::from_samples(vec![120.0, 130.0, 145.0, 190.0]).unwrap();
+        oracle.insert(ProbeRecord {
+            key: ProbeKey::BlockExec {
+                archetype_id: 0,
+                kind: ExecUnitKind::Forward,
+                parallel: BlockParallelSpec::new(2, 1, 2, 2, 1, 1),
+                remat_mode: "none".to_string(),
+                compile_mode: BlockCompileMode::AotInductorCudaGraph,
+                precision: PrecisionSpec::bf16(),
+            },
+            latency: dist.clone(),
+            peak_mem_delta_bytes: 64 * (1u64 << 20),
+            steady_mem_delta_bytes: 32 * (1u64 << 20),
+            status: ProbeStatus::Ok,
+        });
+        oracle.insert(ProbeRecord {
+            key: ProbeKey::CommTransfer {
+                comm_kind: CommKind::AllToAll,
+                alg: CollectiveAlgorithm::TwoDimHierAllToAll,
+                domain_id: 1,
+                group_size: 4,
+                nbytes_bucket: 1 << 22,
+            },
+            latency: dist.clone(),
+            peak_mem_delta_bytes: 0,
+            steady_mem_delta_bytes: 0,
+            status: ProbeStatus::Ok,
+        });
+        oracle.insert(ProbeRecord {
+            key: ProbeKey::BoundaryRedist {
+                src_layout: DataLayout::ShardSeq,
+                dst_layout: DataLayout::EpRouted,
+                domain_id: 0,
+                group_size: 4,
+                nbytes_bucket: 1 << 20,
+            },
+            latency: dist.clone(),
+            peak_mem_delta_bytes: 0,
+            steady_mem_delta_bytes: 0,
+            status: ProbeStatus::Ok,
+        });
+        oracle.insert(ProbeRecord {
+            key: ProbeKey::MemoryTransfer {
+                direction: TransferDirection::HostD2h,
+                domain_id: 1,
+                nbytes_bucket: 1 << 24,
+                concurrent_compute: true,
+            },
+            latency: dist.clone(),
+            peak_mem_delta_bytes: 0,
+            steady_mem_delta_bytes: 0,
+            status: ProbeStatus::Oom,
+        });
+        oracle.insert(ProbeRecord {
+            key: ProbeKey::FullPlan {
+                plan_fingerprint: "deadbeef01234567".to_string(),
+            },
+            latency: dist,
+            peak_mem_delta_bytes: 1 << 30,
+            steady_mem_delta_bytes: 1 << 29,
+            status: ProbeStatus::Unsupported,
+        });
+        let mut skew = BTreeMap::new();
+        skew.insert(1u32, 1.35);
+        oracle.joint_snapshots.push(JointStepSnapshot {
+            step_index: 7,
+            step_residual_ratio: 1.08,
+            moe_layer_skew_ratios: skew,
+        });
+        oracle.overlap_slowdowns.insert(
+            ProbeKey::CoRunInterference {
+                archetype_id: 1,
+                comm_kind: CommKind::AllGather,
+                domain_id: 1,
+                offset_bucket: OffsetBucket::Phase50,
+            },
+            (1.07, 1.12),
+        );
+        let oracle_pb = encode_oracle_pb(&oracle);
+        let oracle_rt = decode_oracle_pb(&oracle_pb).unwrap();
+        assert_eq!(oracle, oracle_rt);
+
+        // 5. PlanState round-trip covering all ValueLifecycle variants and CUDA Graph segments.
+        let plan = PlanState {
+            seed_name: "roundtrip_plan".to_string(),
+            unit_bindings: vec![
+                UnitBinding {
+                    devices: vec![0, 1, 2, 3],
+                    parallel: BlockParallelSpec::new(2, 1, 2, 2, 1, 1),
+                    compile_mode: BlockCompileMode::AotInductorCudaGraph,
+                },
+                UnitBinding {
+                    devices: vec![4, 5, 6, 7],
+                    parallel: BlockParallelSpec::new(1, 1, 1, 1, 1, 4),
+                    compile_mode: BlockCompileMode::AotInductorEager,
+                },
+            ],
+            edge_layouts: vec![
+                EdgeLayoutSpec {
+                    src_layout: DataLayout::ShardSeq,
+                    dst_layout: DataLayout::EpRouted,
+                    comm_alg: CollectiveAlgorithm::TwoDimHierAllToAll,
+                },
+                EdgeLayoutSpec {
+                    src_layout: DataLayout::EpRouted,
+                    dst_layout: DataLayout::Replicated,
+                    comm_alg: CollectiveAlgorithm::Hierarchical,
+                },
+            ],
+            state_residencies: vec![
+                StateResidency {
+                    state_id: 0,
+                    devices: vec![0, 1, 2, 3],
+                    shard_axes: vec!["dp_shard".to_string(), "tp".to_string()],
+                    shard_group_size: 2,
+                    reshard_after_forward: true,
+                    cpu_offload: false,
+                    defer_grad_sync: true,
+                    prefetch_distance: 2,
+                },
+                StateResidency {
+                    state_id: 1,
+                    devices: vec![4, 5, 6, 7],
+                    shard_axes: vec!["ep".to_string(), "dp_shard".to_string()],
+                    shard_group_size: 1,
+                    reshard_after_forward: false,
+                    cpu_offload: false,
+                    defer_grad_sync: false,
+                    prefetch_distance: 1,
+                },
+            ],
+            value_lifecycles: vec![
+                ValueLifecycle::SelectiveRemat {
+                    mode: "selective".to_string(),
+                },
+                ValueLifecycle::HostOffload { host_device: 8 },
+            ],
+            schedule: ScheduleSpec {
+                unit_priority: vec![40_000, 39_992],
+                mb_priority_slope: 256,
+                max_active_microbatches: 4,
+                defer_backward_weight: true,
+                slack_insertion_policy: SlackInsertionPolicy::ReadyCriticalGuard,
+                staggered_optimizer: true,
+                cuda_graph_segments: vec![CudaGraphSegment {
+                    segment_id: 0,
+                    device: 0,
+                    start_op_idx: 0,
+                    end_op_idx: 3,
+                }],
+            },
+        };
+        let plan_pb = encode_plan_pb(&plan);
+        let plan_rt = decode_plan_pb(&plan_pb).unwrap();
+        assert_eq!(plan, plan_rt);
+
+        // 6. SearchOptions round-trip.
+        let opts = SearchOptions {
+            num_iterations: 2,
+            beam_width: 4,
+            tier2_pool_size: 6,
+            tier2_mc_trials: 8,
+            top_k: 2,
+            cvar_weight: 0.2,
+            subproblem_budget_ms: 15,
+            compile_budget_ms: 4_000,
+            random_seed: 99,
+            fragmentation_margin: 0.05,
+            use_seeds: true,
+        };
+        let opts_pb = encode_search_options_pb(&opts);
+        let opts_rt = decode_search_options_pb(&opts_pb).unwrap();
+        assert_eq!(opts, opts_rt);
+
+        // 7. CompiledPlan & OptimizationResult lossless round-trip.
+        let reg = build_default_registry();
+        let opt_res = optimize_plan_batch_lazy(&graph, &topo, &oracle, &reg, &opts).unwrap();
+        assert!(!opt_res.top_plans.is_empty());
+
+        let cp_pb = encode_compiled_plan_pb(&opt_res.top_plans[0]);
+        let cp_rt = decode_compiled_plan_pb(&cp_pb).unwrap();
+        assert_eq!(opt_res.top_plans[0], cp_rt);
+
+        let opt_pb = encode_optimization_result_pb(&opt_res);
+        let opt_rt = decode_optimization_result_pb(&opt_pb).unwrap();
+        assert_eq!(opt_res, opt_rt);
+    }
+
+    #[test]
+    fn test_pure_graph_rewrite_evolves_moe_hybrid_from_trivial_replicated_seed() {
+        use crate::engine::{optimize_plan_batch_lazy, SearchOptions};
+        use crate::rewrites::{register_default_rewrites, trivial_replicated_plan, RewriteEngine};
+        use crate::traits::StrategyRegistry;
+
+        // Build an 8-GPU NVSwitch cluster with 80 GiB HBM per GPU and an 8-layer heterogeneous
+        // Dense + MoE model (4 dense layers + 4 heavy 8-expert MoE layers) with 4 microbatches.
+        // Under trivial Replicated DDP, every GPU holds all dense + expert params/grads/optimizer
+        // states (~86 GiB > 76 GiB usable HBM -> OOM!), whereas EP=8 on MoE + FSDP=8 on Dense
+        // reduces per-GPU state memory by ~8x and cuts communication dramatically.
+        let topo = ClusterTopology::single_node_nvswitch(8, 80 * (1u64 << 30));
+        let mut graph = sample_two_layer_graph(4);
+        graph.archetypes = vec![
+            ArchetypeSpec {
+                id: 0,
+                name: "DenseBlock".to_string(),
+                is_moe: false,
+                num_experts: 0,
+                top_k: 0,
+                remat_modes: vec!["none".to_string(), "full".to_string()],
+                precision: PrecisionSpec::bf16(),
+            },
+            ArchetypeSpec {
+                id: 1,
+                name: "MoEBlock".to_string(),
+                is_moe: true,
+                num_experts: 8,
+                top_k: 2,
+                remat_modes: vec!["none".to_string(), "selective".to_string(), "full".to_string()],
+                precision: PrecisionSpec::bf16(),
+            },
+        ];
+        graph.units.clear();
+        graph.values.clear();
+        graph.states.clear();
+
+        let n_layers = 8u32;
+        for l in 0..n_layers {
+            let is_moe = l % 2 == 1;
+            let in_vids = if l == 0 { vec![] } else { vec![l - 1] };
+            graph.units.push(ExecUnit {
+                id: l,
+                archetype_id: if is_moe { 1 } else { 0 },
+                fqn: format!("layers.{l}"),
+                kind: ExecUnitKind::Forward,
+                layer_id: l,
+                loop_iter: 0,
+                state_id: Some(l),
+                paired_forward: None,
+                inputs: in_vids,
+                outputs: vec![l],
+                allow_cpu: false,
+                can_split_bw: true,
+                precision: PrecisionSpec::bf16(),
+                non_exportable: false,
+            });
+            graph.values.push(ValueSpec {
+                id: l,
+                name: format!("h{l}"),
+                kind: ValueKind::Transient,
+                producer: Some(l),
+                consumers: if l + 1 < n_layers { vec![l + 1] } else { vec![] },
+                shape: vec![2, 2048, 2048],
+                dtype_bytes: 2,
+                nbytes: 16 * (1u64 << 20),
+                is_dynamic_shape: false,
+                precision: PrecisionSpec::bf16(),
+            });
+            let (param_b, exp_b) = if is_moe {
+                (6_000_000_000u64, 5_400_000_000u64)
+            } else {
+                (3_000_000_000u64, 0u64)
+            };
+            graph.states.push(StateSpec {
+                id: l,
+                name: format!("layers.{l}"),
+                param_bytes: param_b,
+                grad_bytes: param_b,
+                opt_bytes: param_b * 4,
+                optimizer_kind: "AdamW".to_string(),
+                can_shard: true,
+                can_offload_cpu: true,
+                tied_unit_ids: vec![l],
+                expert_param_bytes: exp_b,
+            });
+        }
+        // Append reverse-order BackwardCombined units so DDP AllReduce vs FSDP2 + EP collectives
+        // and gradient sync deferral are fully exercised during rewrite evolution.
+        for rev_idx in 0..n_layers {
+            let l = n_layers - 1 - rev_idx;
+            let is_moe = l % 2 == 1;
+            let bwd_uid = n_layers + rev_idx;
+            let out_grad_vid = n_layers + rev_idx;
+            let mut bwd_inputs = vec![l];
+            if rev_idx > 0 {
+                bwd_inputs.push(n_layers + rev_idx - 1);
+            }
+            graph.units.push(ExecUnit {
+                id: bwd_uid,
+                archetype_id: if is_moe { 1 } else { 0 },
+                fqn: format!("layers.{l}.bwd"),
+                kind: ExecUnitKind::BackwardCombined,
+                layer_id: l,
+                loop_iter: 0,
+                state_id: Some(l),
+                paired_forward: Some(l),
+                inputs: bwd_inputs,
+                outputs: vec![out_grad_vid],
+                allow_cpu: false,
+                can_split_bw: true,
+                precision: PrecisionSpec::bf16(),
+                non_exportable: false,
+            });
+            graph.values[l as usize].consumers.push(bwd_uid);
+            graph.values.push(ValueSpec {
+                id: out_grad_vid,
+                name: format!("grad_h{l}"),
+                kind: ValueKind::Grad,
+                producer: Some(bwd_uid),
+                consumers: if rev_idx + 1 < n_layers {
+                    vec![bwd_uid + 1]
+                } else {
+                    vec![]
+                },
+                shape: vec![2, 2048, 2048],
+                dtype_bytes: 2,
+                nbytes: 16 * (1u64 << 20),
+                is_dynamic_shape: false,
+                precision: PrecisionSpec::bf16(),
+            });
+            graph.states[l as usize].tied_unit_ids.push(bwd_uid);
+        }
+        assert!(graph.validate().is_ok());
+
+        // Populate empirical probes showing EP=8 accelerates MoE blocks over replicated EP=1.
+        let mut oracle = OracleTable::new();
+        let dense_fwd = EmpiricalDistribution::from_samples(vec![800.0, 810.0, 820.0]).unwrap();
+        let dense_bwd = EmpiricalDistribution::from_samples(vec![1_600.0, 1_620.0, 1_640.0]).unwrap();
+        let moe_ep1_fwd = EmpiricalDistribution::from_samples(vec![4_000.0, 4_100.0, 4_200.0]).unwrap();
+        let moe_ep1_bwd = EmpiricalDistribution::from_samples(vec![8_000.0, 8_200.0, 8_400.0]).unwrap();
+        let moe_ep4_fwd = EmpiricalDistribution::from_samples(vec![1_400.0, 1_450.0, 1_500.0]).unwrap();
+        let moe_ep4_bwd = EmpiricalDistribution::from_samples(vec![2_800.0, 2_900.0, 3_000.0]).unwrap();
+        let moe_ep8_fwd = EmpiricalDistribution::from_samples(vec![900.0, 920.0, 940.0]).unwrap();
+        let moe_ep8_bwd = EmpiricalDistribution::from_samples(vec![1_800.0, 1_840.0, 1_880.0]).unwrap();
+        for (kind, dist) in [
+            (ExecUnitKind::Forward, dense_fwd),
+            (ExecUnitKind::BackwardCombined, dense_bwd),
+        ] {
+            oracle.insert(ProbeRecord {
+                key: ProbeKey::BlockExec {
+                    archetype_id: 0,
+                    kind,
+                    parallel: BlockParallelSpec::local(),
+                    remat_mode: "none".to_string(),
+                    compile_mode: BlockCompileMode::AotInductorCudaGraph,
+                    precision: PrecisionSpec::bf16(),
+                },
+                latency: dist,
+                peak_mem_delta_bytes: 64 * (1u64 << 20),
+                steady_mem_delta_bytes: 32 * (1u64 << 20),
+                status: ProbeStatus::Ok,
+            });
+        }
+        for (ep, fwd_d, bwd_d) in [
+            (1u32, moe_ep1_fwd, moe_ep1_bwd),
+            (4u32, moe_ep4_fwd, moe_ep4_bwd),
+            (8u32, moe_ep8_fwd, moe_ep8_bwd),
+        ] {
+            for (kind, dist) in [
+                (ExecUnitKind::Forward, fwd_d),
+                (ExecUnitKind::BackwardCombined, bwd_d),
+            ] {
+                oracle.insert(ProbeRecord {
+                    key: ProbeKey::BlockExec {
+                        archetype_id: 1,
+                        kind,
+                        parallel: BlockParallelSpec::new(1, 1, 1, 1, 1, ep),
+                        remat_mode: "none".to_string(),
+                        compile_mode: BlockCompileMode::AotInductorCudaGraph,
+                        precision: PrecisionSpec::bf16(),
+                    },
+                    latency: dist,
+                    peak_mem_delta_bytes: 96 * (1u64 << 20),
+                    steady_mem_delta_bytes: 48 * (1u64 << 20),
+                    status: ProbeStatus::Ok,
+                });
+            }
+        }
+
+        // Start from ONLY a single trivial Replicated DDP seed (zero domain seeds!).
+        let initial = trivial_replicated_plan(&graph, &topo).unwrap();
+        let engine = RewriteEngine::with_default_rules();
+        assert_eq!(engine.rules().len(), 4);
+
+        let evo = engine
+            .evolve(&graph, &topo, &oracle, initial, 4, 8, 0.05)
+            .unwrap();
+
+        // Trivial Replicated starting plan OOMs (> 76 GiB HBM), whereas pure GraphRewriteRules
+        // evolve a feasible hybrid EP + FSDP plan with dramatically lower latency and peak memory.
+        assert!(!evo.initial_outcome.metrics.feasible);
+        assert!(evo.best_outcome.metrics.feasible);
+        assert!(
+            evo.best_outcome.metrics.objective_us
+                < evo.initial_outcome.metrics.objective_us * 0.5,
+            "evolved plan ({:.1} us) must beat trivial replicated ({:.1} us) by > 2x",
+            evo.best_outcome.metrics.objective_us,
+            evo.initial_outcome.metrics.objective_us,
+        );
+
+        let moe_uses_ep = graph.units.iter().enumerate().any(|(uid, u)| {
+            graph.archetypes[u.archetype_id as usize].is_moe
+                && evo.best_plan.unit_bindings[uid].parallel.ep > 1
+        });
+        let dense_uses_fsdp = graph.units.iter().enumerate().any(|(uid, u)| {
+            !graph.archetypes[u.archetype_id as usize].is_moe
+                && evo.best_plan.unit_bindings[uid].parallel.dp_shard > 1
+                && evo.best_plan.unit_bindings[uid].parallel.ep == 1
+        });
+        assert!(moe_uses_ep, "pure graph rewrite must evolve EP > 1 on MoE archetypes");
+        assert!(
+            dense_uses_fsdp,
+            "pure graph rewrite must evolve FSDP (dp_shard > 1, ep == 1) on dense archetypes"
+        );
+
+        // Verify `optimize_plan_batch_lazy` in pure-rewrite mode (`use_seeds: false`, empty seeds)
+        // also evolves a feasible hybrid plan cleanly.
+        let mut rewrite_only_reg = StrategyRegistry::new();
+        register_default_rewrites(&mut rewrite_only_reg);
+        let pure_opts = SearchOptions {
+            num_iterations: 3,
+            beam_width: 6,
+            tier2_pool_size: 6,
+            tier2_mc_trials: 8,
+            top_k: 2,
+            use_seeds: false,
+            ..SearchOptions::default()
+        };
+        let opt_res =
+            optimize_plan_batch_lazy(&graph, &topo, &oracle, &rewrite_only_reg, &pure_opts)
+                .unwrap();
+        assert!(!opt_res.top_plans.is_empty());
+        assert!(opt_res.top_plans[0].metrics.feasible);
     }
 }

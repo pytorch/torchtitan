@@ -49,13 +49,17 @@
  * -------------------
  * Exports all C ABI symbols declared in `runtime_abi.h`:
  * - `ep_unified_malloc` / `ep_unified_free`: process-global PyTorch allocator hooks.
- * - `ep_pool_configure_default_fraction`: set lazy single-slab HBM fraction (default 0.85).
+ * - `ep_pool_configure_default_fraction`: set lazy single-slab HBM fraction (default 0.90).
  * - `ep_pool_init` / `ep_pool_destroy`: explicitly reserve / release per-device slab.
+ * - `ep_pool_bind_static_plan` / `ep_pool_clear_static_plan` / `ep_pool_static_offset_hits`:
+ *   bind and query compile-time 2D strip-packed static byte offsets inside the slab.
  * - `ep_pool_enter_scope` / `ep_pool_exit_scope`: delimit execution unit scopes.
  * - `ep_pool_mark_escaped`: tag an autograd-saved pointer as escaping its producing scope.
  * - `ep_pool_reclaim_ready`: poll completed deferred CUDA events and coalesce.
  * - `ep_pool_reset_peak_stats`: reset peak active bytes to current active bytes.
  * - `ep_pool_get_stats`: read exact live slab and fragmentation telemetry.
+ * - Optional `LD_PRELOAD` constructor (`EP_UNIFIED_POOL_PRELOAD=1`): pre-configures
+ *   slab fraction and exports `EP_UNIFIED_POOL_PRELOADED_SO` before Python imports load.
  *
  * References
  * ----------
@@ -70,6 +74,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <dlfcn.h>
@@ -172,6 +177,7 @@ constexpr size_t kFenceBatchMaxBytes = 16ULL * 1024ULL * 1024ULL;
 constexpr size_t kLargeTransientThresholdBytes = 64ULL * 1024ULL * 1024ULL;
 
 std::atomic<double> g_default_hbm_fraction{0.90};
+std::atomic<bool> g_preload_active{false};
 
 inline size_t align_up(size_t n) {
     if (n == 0) {
@@ -190,6 +196,17 @@ struct LiveBlock {
     int32_t scope_op_id = -1;
     bool escaped = false;
     cudaStream_t alloc_stream = nullptr;
+    int32_t static_slot_idx = -1;
+    uint64_t static_plan_gen = 0;
+};
+
+struct BoundStaticSlot {
+    size_t offset_bytes = 0;
+    size_t size_bytes = 0;
+    int32_t birth_op = -1;
+    int32_t death_op = -1;
+    uint8_t region = 0;
+    bool in_use = false;
 };
 
 struct FreedExtent {
@@ -233,6 +250,13 @@ struct DeviceSlab {
     size_t planned_reserve_bytes = 0;
     int32_t current_scope_op_id = -1;
     int32_t scope_depth = 0;
+    std::vector<int32_t> scope_op_stack;
+
+    // Compile-time static offset slots indexed by `birth_op` for deterministic placement.
+    std::vector<BoundStaticSlot> static_slots;
+    std::unordered_map<int32_t, std::vector<size_t>> static_slots_by_birth_op;
+    uint64_t static_plan_generation = 0;
+    uint64_t static_offset_hits = 0;
 
     // Optional CUDA Driver VMM backing for zero-copy hardware-MMU defragmentation of free chunks.
     bool vmm_enabled = false;
@@ -1054,10 +1078,148 @@ struct DeviceSlab {
         escaped_bytes = 0;
         total_alloc_calls = 0;
         total_free_calls = 0;
-        current_scope_op_id = -1;
-        scope_depth = 0;
         initialized = true;
         return true;
+    }
+
+    void clear_static_plan_locked() {
+        static_slots.clear();
+        static_slots_by_birth_op.clear();
+        static_plan_generation += 1;
+        static_offset_hits = 0;
+    }
+
+    void bind_static_plan_locked(const EpStaticOffsetEntry* entries, size_t count) {
+        clear_static_plan_locked();
+        if (entries == nullptr || count == 0) {
+            return;
+        }
+        static_slots.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            const EpStaticOffsetEntry& e = entries[i];
+            if (e.size_bytes == 0) {
+                continue;
+            }
+            BoundStaticSlot slot;
+            slot.offset_bytes = static_cast<size_t>(e.offset_bytes);
+            slot.size_bytes = static_cast<size_t>(e.size_bytes);
+            slot.birth_op = e.birth_op;
+            slot.death_op = e.death_op;
+            slot.region = e.region;
+            slot.in_use = false;
+            const size_t idx = static_slots.size();
+            static_slots.push_back(slot);
+            static_slots_by_birth_op[slot.birth_op].push_back(idx);
+        }
+    }
+
+    // Attempt deterministic static-offset placement for planned allocations born during
+    // `current_scope_op_id`. Carves the exact `[offset, offset + aligned_size)` span from
+    // `free_by_offset` / `free_by_size` when free and stream-clean, otherwise returns nullptr
+    // so the caller seamlessly falls through to dual-ended dynamic placement.
+    void* try_static_offset_alloc_locked(size_t aligned_size, cudaStream_t stream) {
+        if (scope_depth <= 0 || current_scope_op_id < 0 || static_slots_by_birth_op.empty()) {
+            return nullptr;
+        }
+        auto map_it = static_slots_by_birth_op.find(current_scope_op_id);
+        if (map_it == static_slots_by_birth_op.end()) {
+            return nullptr;
+        }
+
+        size_t best_slot_idx = std::numeric_limits<size_t>::max();
+        auto best_free_it = free_by_offset.end();
+        bool best_is_exact = false;
+
+        for (size_t slot_idx : map_it->second) {
+            const BoundStaticSlot& slot = static_slots[slot_idx];
+            if (slot.in_use) {
+                continue;
+            }
+            if ((slot.offset_bytes & (kAlignmentBytes - 1)) != 0) {
+                continue;
+            }
+            const size_t slot_aligned = align_up(slot.size_bytes);
+            const bool is_exact = (slot.size_bytes == aligned_size || slot_aligned == aligned_size);
+            const bool is_within_align =
+                (slot.size_bytes >= aligned_size &&
+                 (slot.size_bytes - aligned_size) <= kAlignmentBytes);
+            if (!is_exact && !is_within_align) {
+                continue;
+            }
+            if (best_is_exact && !is_exact) {
+                continue;
+            }
+            const size_t req_off = slot.offset_bytes;
+            const size_t req_end = req_off + aligned_size;
+            if (req_end < req_off) {
+                continue;
+            }
+            auto ub = free_by_offset.upper_bound(req_off);
+            if (ub == free_by_offset.begin()) {
+                continue;
+            }
+            auto it = std::prev(ub);
+            const size_t int_off = it->first;
+            const size_t int_end = int_off + it->second.size;
+            if (req_off < int_off || req_end > int_end) {
+                continue;
+            }
+            if (!is_interval_clean_for_stream_locked(it->second, stream)) {
+                continue;
+            }
+            best_slot_idx = slot_idx;
+            best_free_it = it;
+            best_is_exact = is_exact;
+            if (is_exact) {
+                break;
+            }
+        }
+
+        if (best_free_it == free_by_offset.end()) {
+            return nullptr;
+        }
+
+        BoundStaticSlot& slot = static_slots[best_slot_idx];
+        const size_t req_off = slot.offset_bytes;
+        const size_t req_end = req_off + aligned_size;
+        const size_t int_off = best_free_it->first;
+        const size_t int_end = int_off + best_free_it->second.size;
+        const bool blk_has_owner = best_free_it->second.has_owner;
+        const cudaStream_t blk_owner = best_free_it->second.owner_stream;
+        const uint64_t blk_epoch = best_free_it->second.ready_epoch;
+
+        remove_free_interval_locked(best_free_it);
+        if (req_off > int_off) {
+            add_free_interval_locked(
+                int_off, req_off - int_off, blk_has_owner, blk_owner, blk_epoch
+            );
+        }
+        if (int_end > req_end) {
+            add_free_interval_locked(
+                req_end, int_end - req_end, blk_has_owner, blk_owner, blk_epoch
+            );
+        }
+
+        slot.in_use = true;
+
+        void* ptr = static_cast<void*>(base + req_off);
+        LiveBlock lb;
+        lb.offset = req_off;
+        lb.size = aligned_size;
+        lb.scope_op_id = current_scope_op_id;
+        lb.escaped = false;
+        lb.alloc_stream = stream;
+        lb.static_slot_idx = static_cast<int32_t>(best_slot_idx);
+        lb.static_plan_gen = static_plan_generation;
+        live_blocks[ptr] = lb;
+
+        active_bytes += aligned_size;
+        if (active_bytes > peak_active_bytes) {
+            peak_active_bytes = active_bytes;
+        }
+        total_alloc_calls += 1;
+        static_offset_hits += 1;
+        return ptr;
     }
 
     // Dual-ended size-segregated allocator with stream-aware zero-stall reuse:
@@ -1272,8 +1434,40 @@ int ep_pool_init(size_t pool_bytes, size_t planned_reserve_bytes, int device) {
     slab->total_free_calls = 0;
     slab->current_scope_op_id = -1;
     slab->scope_depth = 0;
+    slab->scope_op_stack.clear();
     slab->initialized = true;
     return 0;
+}
+
+int ep_pool_bind_static_plan(int device, const EpStaticOffsetEntry* entries, size_t count) {
+    if (count > 0 && entries == nullptr) {
+        return -1;
+    }
+    DeviceSlab* slab = slab_for_device(device);
+    if (slab == nullptr) {
+        return -2;
+    }
+    std::lock_guard<std::mutex> lock(slab->mu);
+    slab->bind_static_plan_locked(entries, count);
+    return 0;
+}
+
+void ep_pool_clear_static_plan(int device) {
+    DeviceSlab* slab = slab_for_device(device);
+    if (slab == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(slab->mu);
+    slab->clear_static_plan_locked();
+}
+
+uint64_t ep_pool_static_offset_hits(int device) {
+    DeviceSlab* slab = slab_for_device(device);
+    if (slab == nullptr) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(slab->mu);
+    return slab->static_offset_hits;
 }
 
 void ep_pool_register_stream(int device, cudaStream_t stream) {
@@ -1316,8 +1510,15 @@ void* ep_unified_malloc(ssize_t size, int device, cudaStream_t stream) {
         slab->poll_deferred_locked(/*block_all=*/false);
     }
 
+    // Static-offset fast path: place planned allocations at their compile-time 2D strip-packed
+    // byte offsets when the exact target span is free and stream-clean.
+    void* ptr = slab->try_static_offset_alloc_locked(aligned, stream);
+    if (ptr != nullptr) {
+        return ptr;
+    }
+
     // Fast path: zero-wait allocation from globally clean or same-stream FIFO-safe extents.
-    void* ptr = slab->dual_ended_alloc_locked(aligned, stream, /*allow_cross_stream_wait=*/false);
+    ptr = slab->dual_ended_alloc_locked(aligned, stream, /*allow_cross_stream_wait=*/false);
     if (ptr != nullptr) {
         return ptr;
     }
@@ -1328,10 +1529,14 @@ void* ep_unified_malloc(ssize_t size, int device, cudaStream_t stream) {
     }
 
     // Non-blocking reclaim: flush staged frees, advance completed stream epochs, and coalesce
-    // any adjacent intervals before attempting GPU-side cross-stream ordering.
+    // any adjacent intervals before attempting static placement or dynamic fallback.
     slab->flush_staging_fence_locked();
     slab->poll_deferred_locked(/*block_all=*/false);
     slab->coalesce_adjacent_clean_locked();
+    ptr = slab->try_static_offset_alloc_locked(aligned, stream);
+    if (ptr != nullptr) {
+        return ptr;
+    }
     ptr = slab->dual_ended_alloc_locked(aligned, stream, /*allow_cross_stream_wait=*/false);
     if (ptr != nullptr) {
         return ptr;
@@ -1395,6 +1600,13 @@ void ep_unified_free(void* ptr, ssize_t /*size*/, int device, cudaStream_t strea
     LiveBlock lb = it->second;
     slab->live_blocks.erase(it);
 
+    if (lb.static_slot_idx >= 0 && lb.static_plan_gen == slab->static_plan_generation) {
+        const size_t sidx = static_cast<size_t>(lb.static_slot_idx);
+        if (sidx < slab->static_slots.size()) {
+            slab->static_slots[sidx].in_use = false;
+        }
+    }
+
     slab->active_bytes -= lb.size;
     if (lb.escaped) {
         slab->escaped_bytes -= lb.size;
@@ -1431,9 +1643,10 @@ void ep_pool_enter_scope(int32_t op_id) {
         return;
     }
     std::lock_guard<std::mutex> lock(slab->mu);
+    slab->scope_depth += 1;
+    slab->scope_op_stack.push_back(op_id);
+    slab->current_scope_op_id = op_id;
     if (slab->initialized) {
-        slab->scope_depth += 1;
-        slab->current_scope_op_id = op_id;
         slab->poll_deferred_locked(/*block_all=*/false);
     }
 }
@@ -1448,13 +1661,15 @@ void ep_pool_exit_scope(int32_t /*op_id*/, cudaStream_t /*stream*/) {
         return;
     }
     std::lock_guard<std::mutex> lock(slab->mu);
+    if (slab->scope_depth > 0) {
+        slab->scope_depth -= 1;
+    }
+    if (!slab->scope_op_stack.empty()) {
+        slab->scope_op_stack.pop_back();
+    }
+    slab->current_scope_op_id =
+        slab->scope_op_stack.empty() ? -1 : slab->scope_op_stack.back();
     if (slab->initialized) {
-        if (slab->scope_depth > 0) {
-            slab->scope_depth -= 1;
-        }
-        if (slab->scope_depth == 0) {
-            slab->current_scope_op_id = -1;
-        }
         slab->flush_staging_fence_locked();
         slab->poll_deferred_locked(/*block_all=*/false);
     }
@@ -1581,8 +1796,41 @@ void ep_pool_destroy(int device) {
     slab->observed_streams.clear();
     slab->release_slab_memory_locked();
     slab->clear_free_lists_locked();
+    slab->clear_static_plan_locked();
+    slab->scope_op_stack.clear();
+    slab->scope_depth = 0;
+    slab->current_scope_op_id = -1;
     slab->live_blocks.clear();
     slab->initialized = false;
 }
 
 }  // extern "C"
+
+namespace {
+
+// Optional zero-boilerplate LD_PRELOAD auto-hijack constructor guarded by
+// `EP_UNIFIED_POOL_PRELOAD=1`. Runs before any Python module loads to pre-configure
+// the unified pool HBM fraction and export `EP_UNIFIED_POOL_PRELOADED_SO` so Python
+// binds directly to the preloaded library image without spawning a second slab.
+__attribute__((constructor)) void ep_unified_pool_preload_ctor() {
+    const char* env_preload = std::getenv("EP_UNIFIED_POOL_PRELOAD");
+    if (env_preload == nullptr || std::strcmp(env_preload, "1") != 0) {
+        return;
+    }
+    const char* env_frac = std::getenv("EP_UNIFIED_POOL_HBM_FRACTION");
+    if (env_frac != nullptr && env_frac[0] != '\0') {
+        char* endptr = nullptr;
+        const double frac = std::strtod(env_frac, &endptr);
+        if (endptr != env_frac && frac >= 0.10 && frac <= 0.95) {
+            g_default_hbm_fraction.store(frac, std::memory_order_relaxed);
+        }
+    }
+    Dl_info dl_info{};
+    if (dladdr(reinterpret_cast<const void*>(&ep_unified_pool_preload_ctor), &dl_info) != 0 &&
+        dl_info.dli_fname != nullptr && dl_info.dli_fname[0] != '\0') {
+        setenv("EP_UNIFIED_POOL_PRELOADED_SO", dl_info.dli_fname, 0);
+    }
+    g_preload_active.store(true, std::memory_order_release);
+}
+
+}  // namespace

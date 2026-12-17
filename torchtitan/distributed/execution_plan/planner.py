@@ -87,8 +87,10 @@ from torchtitan.distributed.execution_plan.runtime.materialize import (
     StateLayoutRegistry,
 )
 from torchtitan.distributed.execution_plan.runtime.memory_pool import (
+    auto_install_unified_pool_if_ready,
     unified_pool_slab_bytes,
 )
+from torchtitan.distributed.execution_plan.schema.codec import load_proto_codec
 from torchtitan.distributed.execution_plan.topology_discovery import (
     discover_cluster_topology,
     static_hardware_identity,
@@ -107,6 +109,7 @@ class PlannedExecution:
     cache_hit: bool
     search_summary: dict[str, Any]
     oracle_table_json: str | None = None
+    oracle_table_pb: bytes | None = None
 
 
 class ExecutionPlanner:
@@ -135,6 +138,15 @@ class ExecutionPlanner:
         assert isinstance(obj[0], str)
         return obj[0]
 
+    def _broadcast_bytes(self, payload: bytes | None) -> bytes:
+        if not dist.is_initialized() or dist.get_world_size() == 1:
+            assert payload is not None
+            return payload
+        obj = [payload]
+        dist.broadcast_object_list(obj, src=0)
+        assert isinstance(obj[0], (bytes, bytearray))
+        return bytes(obj[0])
+
     def _broadcast_bool(self, value: bool) -> bool:
         if not dist.is_initialized() or dist.get_world_size() == 1:
             return value
@@ -155,6 +167,7 @@ class ExecutionPlanner:
         enable_gpu_probing: bool = True,
     ) -> tuple[dict[str, Any], MeasurementOracle]:
         core = load_rust_core()
+        codec = load_proto_codec()
         rank = dist.get_rank() if dist.is_initialized() else 0
         wall_t0 = time.perf_counter()
         budget_s = float(self.config.oracle.compile_budget_s)
@@ -203,21 +216,21 @@ class ExecutionPlanner:
         )
         oracle = MeasurementOracle(probe_ctx, static_hw_id=static_hw_id)
 
-        graph_json = graph.to_json()
-        topo_json = eff_topo.to_json()
+        graph_pb = codec.encode_task_graph(graph)
+        topo_pb = codec.encode_topology(eff_topo)
 
-        # Batch-Lazy probe discovery for initial seed cohort (Rank-0 authoritative).
+        # Batch-Lazy probe discovery for initial seed cohort (Rank-0 authoritative, Protobuf wire).
         if enable_gpu_probing:
             if rank == 0:
-                missing_json: str | None = core.collect_seed_missing_probes(
-                    graph_json,
-                    topo_json,
-                    oracle.to_oracle_table().to_json(),
+                missing_pb: bytes | None = core.collect_seed_missing_probes_pb(
+                    graph_pb,
+                    topo_pb,
+                    codec.encode_oracle(oracle.to_oracle_table()),
                     self.config.memory_pool.initial_fragmentation_margin,
                 )
             else:
-                missing_json = None
-            missing_dicts = json.loads(self._broadcast_json(missing_json))
+                missing_pb = None
+            missing_dicts = codec.decode_missing_probes(self._broadcast_bytes(missing_pb))
             if missing_dicts:
                 oracle.batch_measure(missing_dicts)
 
@@ -225,31 +238,25 @@ class ExecutionPlanner:
             500,
             int((budget_s - (time.perf_counter() - wall_t0)) * 1000.0),
         )
-        opts_payload = {
-            "num_iterations": self.config.search.num_iterations,
-            "beam_width": self.config.search.beam_width,
-            "tier2_pool_size": self.config.search.tier2_pool_size,
-            "tier2_mc_trials": self.config.search.tier2_mc_trials,
-            "top_k": self.config.search.top_k,
-            "cvar_weight": self.config.search.cvar_weight,
-            "subproblem_budget_ms": self.config.search.subproblem_budget_ms,
-            "compile_budget_ms": remaining_ms,
-            "random_seed": self.config.search.random_seed,
-            "fragmentation_margin": self.config.memory_pool.initial_fragmentation_margin,
-        }
+        opts_pb = codec.encode_search_options(
+            self.config.search,
+            compile_budget_ms=remaining_ms,
+            fragmentation_margin=self.config.memory_pool.initial_fragmentation_margin,
+            use_seeds=self.config.search.use_seeds,
+        )
 
         if rank == 0:
-            opt_json = core.optimize_execution_plan(
-                graph_json,
-                topo_json,
-                oracle.to_oracle_table().to_json(),
-                json.dumps(opts_payload, separators=(",", ":")),
+            opt_pb: bytes | None = core.optimize_execution_plan_pb(
+                graph_pb,
+                topo_pb,
+                codec.encode_oracle(oracle.to_oracle_table()),
+                opts_pb,
             )
         else:
-            opt_json = None
-        opt_result = json.loads(self._broadcast_json(opt_json))
+            opt_pb = None
+        opt_result = codec.decode_optimization_result(self._broadcast_bytes(opt_pb))
 
-        # Up to 2 additional Batch-Lazy rounds when ALNS discovers new ProbeKeys within budget.
+        # Up to 2 additional Batch-Lazy rounds when ALNS/rewrites discover new ProbeKeys.
         for _ in range(2):
             next_missing = opt_result.get("missing_probes", [])
             should_probe = self._broadcast_bool(
@@ -261,17 +268,22 @@ class ExecutionPlanner:
                 break
             oracle.batch_measure(next_missing)
             rem_next = max(500, int((budget_s - (time.perf_counter() - wall_t0)) * 1000.0))
-            opts_payload["compile_budget_ms"] = rem_next
+            opts_pb_next = codec.encode_search_options(
+                self.config.search,
+                compile_budget_ms=rem_next,
+                fragmentation_margin=self.config.memory_pool.initial_fragmentation_margin,
+                use_seeds=self.config.search.use_seeds,
+            )
             if rank == 0:
-                opt_json_next = core.optimize_execution_plan(
-                    graph_json,
-                    topo_json,
-                    oracle.to_oracle_table().to_json(),
-                    json.dumps(opts_payload, separators=(",", ":")),
+                opt_pb_next: bytes | None = core.optimize_execution_plan_pb(
+                    graph_pb,
+                    topo_pb,
+                    codec.encode_oracle(oracle.to_oracle_table()),
+                    opts_pb_next,
                 )
             else:
-                opt_json_next = None
-            opt_result = json.loads(self._broadcast_json(opt_json_next))
+                opt_pb_next = None
+            opt_result = codec.decode_optimization_result(self._broadcast_bytes(opt_pb_next))
 
         return opt_result, oracle
 
@@ -288,6 +300,15 @@ class ExecutionPlanner:
         enable_gpu_probing: bool = True,
     ) -> PlannedExecution:
         """Execute Steps 1-6 (Cache -> Capture -> Topology -> Search -> Native Runtime)."""
+        if device.type == "cuda":
+            auto_install_unified_pool_if_ready(
+                hbm_fraction=min(
+                    0.88,
+                    max(0.10, 1.0 - float(self.config.memory_pool.initial_fragmentation_margin)),
+                ),
+                cache_dir=self.config.compile_policy.artifact_cache_dir,
+                cxx_compiler=self.config.compile_policy.cxx_compiler,
+            )
         world_size = dist.get_world_size() if dist.is_initialized() else 1
         rank = dist.get_rank() if dist.is_initialized() else 0
         opt_spec = optimizer_spec or OptimizerSpec(kind="AdamW")
@@ -419,11 +440,14 @@ class ExecutionPlanner:
                     state_registry=self.state_registry,
                     parallel_registry=self.parallel_registry,
                 )
-                calibrated_oracle_json = oracle.to_oracle_table().to_json()
+                codec = load_proto_codec()
+                oracle_table = oracle.to_oracle_table()
+                calibrated_oracle_pb = codec.encode_oracle(oracle_table)
+                calibrated_oracle_json = oracle_table.to_json()
                 if loss_fn is not None:
                     probe_mbs = [sample_args for _ in range(num_microbatches)]
                     step_res = runtime.probe_step_with_oom_gate(probe_mbs, loss_fn)
-                    cal_payload = json.dumps(
+                    cal_samples_pb = codec.encode_calibration_samples(
                         [
                             {
                                 "predicted_us": float(winner["metrics"]["expected_step_us"]),
@@ -432,15 +456,15 @@ class ExecutionPlanner:
                             }
                         ]
                     )
-                    cal_resp = json.loads(
-                        load_rust_core().calibrate_oracle_residuals(
-                            calibrated_oracle_json,
-                            cal_payload,
-                        )
+                    cal_resp_pb = load_rust_core().calibrate_oracle_residuals_pb(
+                        calibrated_oracle_pb,
+                        cal_samples_pb,
                     )
+                    cal_resp = codec.decode_calibration_response(cal_resp_pb)
                     summary["tier3_calibration"] = cal_resp["summary"]
-                    if "oracle" in cal_resp:
-                        calibrated_oracle_json = json.dumps(cal_resp["oracle"])
+                    cal_oracle = cal_resp["oracle"]
+                    calibrated_oracle_pb = codec.encode_oracle(cal_oracle)
+                    calibrated_oracle_json = cal_oracle.to_json()
 
                 if self.cache_store is not None and rank == 0:
                     self.cache_store.save(
@@ -458,6 +482,7 @@ class ExecutionPlanner:
                     cache_hit=False,
                     search_summary=summary,
                     oracle_table_json=calibrated_oracle_json,
+                    oracle_table_pb=calibrated_oracle_pb,
                 )
             except ClusterOomError:
                 if attempt >= max_retries:

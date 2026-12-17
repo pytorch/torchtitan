@@ -22,6 +22,8 @@
  * -------------------
  * - `EpPoolStats`: Snapshot of slab capacity, allocated bytes, peak usage,
  *   escaped autograd bytes, deferred stream frees, and fragmentation ratio.
+ * - `EpStaticOffsetEntry`: POD descriptor for one compile-time planned byte
+ *   offset span bound into the unified pool for zero-fragmentation static placement.
  * - `EpPoolOpCode`: Compact opcode tag emitted by Rust `CppAotCodegenBackend`
  *   into static schedule tables inside `plan_<hash>.cpp`.
  * - `EpScheduledOpDesc`: POD descriptor for one lowered timeline operation.
@@ -32,6 +34,9 @@
  *   - `ep_unified_free(void* ptr, ssize_t size, int device, cudaStream_t stream)`
  *   - `ep_pool_configure_default_fraction(double fraction)`
  *   - `ep_pool_init(size_t pool_bytes, size_t planned_reserve_bytes, int device)`
+ *   - `ep_pool_bind_static_plan(int device, const EpStaticOffsetEntry* entries, size_t count)`
+ *   - `ep_pool_clear_static_plan(int device)`
+ *   - `ep_pool_static_offset_hits(int device)`
  *   - `ep_pool_enter_scope(int32_t op_id)`
  *   - `ep_pool_exit_scope(int32_t op_id, cudaStream_t stream)`
  *   - `ep_pool_mark_escaped(void* ptr)`
@@ -65,6 +70,14 @@ typedef struct EpPoolStats {
     uint64_t total_free_calls;
     double fragmentation_ratio;
 } EpPoolStats;
+
+typedef struct EpStaticOffsetEntry {
+    uint64_t offset_bytes;
+    uint64_t size_bytes;
+    int32_t birth_op;
+    int32_t death_op;
+    uint8_t region;  // 0 = LowPersistent, 1 = HighLongLivedActivation, 2 = ScopedDynamic
+} EpStaticOffsetEntry;
 
 typedef enum EpPoolOpCode {
     EP_OP_EXEC_UNIT = 0,
@@ -101,6 +114,9 @@ void ep_unified_free(void* ptr, ssize_t size, int device, cudaStream_t stream);
 
 void ep_pool_configure_default_fraction(double fraction);
 int ep_pool_init(size_t pool_bytes, size_t planned_reserve_bytes, int device);
+int ep_pool_bind_static_plan(int device, const EpStaticOffsetEntry* entries, size_t count);
+void ep_pool_clear_static_plan(int device);
+uint64_t ep_pool_static_offset_hits(int device);
 void ep_pool_register_stream(int device, cudaStream_t stream);
 void ep_pool_enter_scope(int32_t op_id);
 void ep_pool_exit_scope(int32_t op_id, cudaStream_t stream);

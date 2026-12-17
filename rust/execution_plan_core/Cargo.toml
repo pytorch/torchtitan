@@ -14,10 +14,16 @@ default = []
 python = ["dep:pyo3"]
 
 [dependencies]
+prost = "0.13"
 rayon = "1.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310"], optional = true }
+
+[build-dependencies]
+prost = "0.13"
+prost-build = "0.13"
+protox = "0.8"
 
 [profile.release]
 opt-level = 3

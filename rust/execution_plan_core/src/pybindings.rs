@@ -4,32 +4,38 @@
 // This source code is licensed under the BSD-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! Thin PyO3 FFI boundary exposing Rust verification, evaluation, and Batch-Lazy probing to Python.
+//! Thin PyO3 FFI boundary exposing Rust verification, evaluation, optimization, and Protobuf
+//! binary transport to Python.
 //!
 //! # Purpose and Design Rationale
-//! Keeps cross-language data exchange stateless and zero-lock: Python passes canonical JSON
-//! strings for `TaskGraph`, `ClusterTopology`, `OracleTable`, and `PlanState`, and Rust
-//! releases the GIL (`py.allow_threads`) during multi-threaded verification and CRN
-//! Monte Carlo evaluation, returning structured JSON payloads.
+//! Keeps cross-language data exchange stateless and zero-lock. Exposes both binary Protobuf
+//! wire entrypoints (`*_pb`, compiled from the single-source-of-truth `execution_plan.proto`
+//! schema alongside `proto_descriptor_bytes()`) and JSON entrypoints, releasing the GIL
+//! (`py.allow_threads`) during multi-threaded verification, graph-rewrite search, and CRN
+//! Monte Carlo evaluation.
 //!
 //! # Public API Overview
+//! - `proto_descriptor_bytes()`: return compiled `FileDescriptorSet` bytes for `execution_plan.proto`.
 //! - `validate_ir(graph_json, topology_json)`: validate graph and topology invariants.
-//! - `evaluate_plan_tier1(graph_json, topology_json, oracle_json, plan_json, frag_margin)`:
-//!   run Tier-1 flow simulation, formal verification, 2D strip packing, and return metrics,
-//!   timeline, unified memory offsets, and missing `ProbeKey`s.
+//! - `evaluate_plan_tier1(...)` / `evaluate_plan_tier1_pb(...)`: run Tier-1 flow simulation,
+//!   formal verification, 2D strip packing, and return metrics, timeline, offsets, and missing keys.
 //! - `evaluate_plan_tier2_crn(...)`: run parallel CRN Monte Carlo (`E + lambda * CVaR_95`).
-//! - `generate_native_plan_code(graph_json, topology_json, compiled_plan_json)`: lower a
-//!   verified `CompiledPlan` into a specialized C++20/CUDA Runtime `GeneratedArtifact` JSON.
-//! - `list_registered_strategies()`: return counts and names of registered seeds/moves/solvers.
-//! - `collect_seed_missing_probes(...)`: return deduplicated unmeasured `ProbeKey`s for seeds.
-//! - `optimize_execution_plan(...)`: run the full multi-fidelity Batch-Lazy optimization funnel.
-//! - `calibrate_oracle_residuals(...)`: apply online residual calibration to an `OracleTable`.
+//! - `generate_native_plan_code(...)` / `generate_cpp_plan_source_pb(...)`: lower a verified
+//!   `CompiledPlan` into a specialized C++20/CUDA Runtime artifact or source string.
+//! - `list_registered_strategies()`: return names of registered seeds, moves, solvers, and rewrites.
+//! - `collect_seed_missing_probes(...)` / `collect_seed_missing_probes_pb(...)`: return
+//!   deduplicated unmeasured `ProbeKey`s for seeds.
+//! - `optimize_execution_plan(...)` / `optimize_execution_plan_pb(...)`: run the full
+//!   multi-fidelity Batch-Lazy optimization funnel with graph rewrites and ALNS.
+//! - `calibrate_oracle_residuals(...)` / `calibrate_oracle_residuals_pb(...)`: apply online
+//!   residual calibration to an `OracleTable`.
 //!
 //! # Example
 //! ```python
 //! from torchtitan.distributed.execution_plan.ir import load_rust_core
 //! core = load_rust_core()
-//! core.validate_ir(graph.to_json(), topology.to_json())
+//! desc = core.proto_descriptor_bytes()
+//! assert len(desc) > 0
 //! ```
 
 use crate::codegen::CppAotCodegenBackend;
@@ -43,9 +49,16 @@ use crate::ir::plan::{CompiledPlan, PlanState};
 use crate::ir::probe::OracleTable;
 use crate::ir::topology::ClusterTopology;
 use crate::ir::TaskGraph;
+use crate::proto_codec::{
+    decode_calibration_samples_pb, decode_compiled_plan_pb, decode_oracle_pb, decode_plan_pb,
+    decode_search_options_pb, decode_task_graph_pb, decode_topology_pb,
+    encode_calibrate_response_pb, encode_missing_probes_pb, encode_optimization_result_pb,
+    encode_tier1_outcome_pb, proto_descriptor_bytes as raw_proto_descriptor_bytes,
+};
 use crate::traits::CodegenBackend;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -161,11 +174,13 @@ fn list_registered_strategies() -> PyResult<String> {
         seeds: Vec<&'a str>,
         moves: Vec<&'a str>,
         solvers: Vec<&'a str>,
+        rewrites: Vec<&'a str>,
     }
     let cat = StrategyCatalog {
         seeds: reg.seeds.iter().map(|s| s.name()).collect(),
         moves: reg.moves.iter().map(|m| m.name()).collect(),
         solvers: reg.solvers.iter().map(|r| r.name()).collect(),
+        rewrites: reg.rewrites.iter().map(|w| w.name()).collect(),
     };
     serde_json::to_string(&cat).map_err(to_py_err)
 }
@@ -221,6 +236,98 @@ fn calibrate_oracle_residuals(oracle_json: &str, samples_json: &str) -> PyResult
     serde_json::to_string(&resp).map_err(to_py_err)
 }
 
+#[pyfunction]
+fn proto_descriptor_bytes<'py>(py: Python<'py>) -> Bound<'py, PyBytes> {
+    PyBytes::new(py, raw_proto_descriptor_bytes())
+}
+
+#[pyfunction]
+fn evaluate_plan_tier1_pb<'py>(
+    py: Python<'py>,
+    graph_pb: &[u8],
+    topo_pb: &[u8],
+    oracle_pb: &[u8],
+    plan_pb: &[u8],
+    fragmentation_margin: f64,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let g = decode_task_graph_pb(graph_pb).map_err(to_py_err)?;
+    let t = decode_topology_pb(topo_pb).map_err(to_py_err)?;
+    let o = decode_oracle_pb(oracle_pb).map_err(to_py_err)?;
+    let p = decode_plan_pb(plan_pb).map_err(to_py_err)?;
+
+    let out = py.allow_threads(|| evaluate_tier1(&g, &t, &o, &p, fragmentation_margin));
+    let encoded = encode_tier1_outcome_pb(&out);
+    Ok(PyBytes::new(py, &encoded))
+}
+
+#[pyfunction]
+fn collect_seed_missing_probes_pb<'py>(
+    py: Python<'py>,
+    graph_pb: &[u8],
+    topo_pb: &[u8],
+    oracle_pb: &[u8],
+    fragmentation_margin: f64,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let g = decode_task_graph_pb(graph_pb).map_err(to_py_err)?;
+    let t = decode_topology_pb(topo_pb).map_err(to_py_err)?;
+    let o = decode_oracle_pb(oracle_pb).map_err(to_py_err)?;
+    let reg = build_default_registry();
+    let missing = py
+        .allow_threads(|| engine_collect_seed_probes(&g, &t, &o, &reg, fragmentation_margin))
+        .map_err(to_py_err)?;
+    let encoded = encode_missing_probes_pb(&missing);
+    Ok(PyBytes::new(py, &encoded))
+}
+
+#[pyfunction]
+fn optimize_execution_plan_pb<'py>(
+    py: Python<'py>,
+    graph_pb: &[u8],
+    topo_pb: &[u8],
+    oracle_pb: &[u8],
+    options_pb: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let g = decode_task_graph_pb(graph_pb).map_err(to_py_err)?;
+    let t = decode_topology_pb(topo_pb).map_err(to_py_err)?;
+    let o = decode_oracle_pb(oracle_pb).map_err(to_py_err)?;
+    let opts = decode_search_options_pb(options_pb).map_err(to_py_err)?;
+    let reg = build_default_registry();
+    let result = py
+        .allow_threads(|| optimize_plan_batch_lazy(&g, &t, &o, &reg, &opts))
+        .map_err(to_py_err)?;
+    let encoded = encode_optimization_result_pb(&result);
+    Ok(PyBytes::new(py, &encoded))
+}
+
+#[pyfunction]
+fn calibrate_oracle_residuals_pb<'py>(
+    py: Python<'py>,
+    oracle_pb: &[u8],
+    samples_pb: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let mut o = decode_oracle_pb(oracle_pb).map_err(to_py_err)?;
+    let samples = decode_calibration_samples_pb(samples_pb).map_err(to_py_err)?;
+    let summary = calibrate_oracle_from_samples(&mut o, &samples);
+    let encoded = encode_calibrate_response_pb(&o, &summary);
+    Ok(PyBytes::new(py, &encoded))
+}
+
+#[pyfunction]
+fn generate_cpp_plan_source_pb(
+    graph_pb: &[u8],
+    topo_pb: &[u8],
+    compiled_plan_pb: &[u8],
+) -> PyResult<String> {
+    let g = decode_task_graph_pb(graph_pb).map_err(to_py_err)?;
+    let t = decode_topology_pb(topo_pb).map_err(to_py_err)?;
+    let compiled = decode_compiled_plan_pb(compiled_plan_pb).map_err(to_py_err)?;
+    let backend = CppAotCodegenBackend::new();
+    let artifact = backend
+        .generate_plan_code(&g, &t, &compiled)
+        .map_err(to_py_err)?;
+    Ok(artifact.source_code)
+}
+
 #[pymodule]
 fn _execution_plan_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(validate_ir, m)?)?;
@@ -231,5 +338,11 @@ fn _execution_plan_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(collect_seed_missing_probes, m)?)?;
     m.add_function(wrap_pyfunction!(optimize_execution_plan, m)?)?;
     m.add_function(wrap_pyfunction!(calibrate_oracle_residuals, m)?)?;
+    m.add_function(wrap_pyfunction!(proto_descriptor_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(evaluate_plan_tier1_pb, m)?)?;
+    m.add_function(wrap_pyfunction!(collect_seed_missing_probes_pb, m)?)?;
+    m.add_function(wrap_pyfunction!(optimize_execution_plan_pb, m)?)?;
+    m.add_function(wrap_pyfunction!(calibrate_oracle_residuals_pb, m)?)?;
+    m.add_function(wrap_pyfunction!(generate_cpp_plan_source_pb, m)?)?;
     Ok(())
 }

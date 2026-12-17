@@ -45,6 +45,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -60,6 +61,7 @@ from torchtitan.distributed.execution_plan.ir import (
     TaskGraph,
     load_rust_core,
 )
+from torchtitan.distributed.execution_plan.schema.codec import load_proto_codec
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,24 +276,54 @@ def load_native_extension(module_name: str, so_path: str | Path) -> ModuleType:
 def compile_and_load_plan_module(
     graph: TaskGraph,
     topology: ClusterTopology,
-    compiled_plan_json: str,
-    compile_policy: CompilePolicyConfig,
+    compiled_plan_json: str | None = None,
+    compile_policy: CompilePolicyConfig | None = None,
+    *,
+    compiled_plan: dict[str, Any] | None = None,
 ) -> tuple[ModuleType, Path, dict[str, Any]]:
-    """Generate C++20 source via Rust `CppAotCodegenBackend`, compile `.so`, and load it."""
+    """Generate C++20 source via Rust ``CppAotCodegenBackend``, compile ``.so``, and load it.
+
+    Uses strongly-typed binary Protobuf transport (``generate_cpp_plan_source_pb``) when
+    ``compiled_plan`` is provided (the primary V3 path), while still supporting legacy
+    JSON callers passing ``compiled_plan_json``.
+    """
+    if compile_policy is None:
+        raise ValueError("compile_policy must be provided.")
     core = load_rust_core()
-    artifact_json = core.generate_native_plan_code(
-        graph.to_json(),
-        topology.to_json(),
-        compiled_plan_json,
-    )
-    artifact = json.loads(artifact_json)
-    entry_symbol = str(artifact["entry_symbol"])
-    if not entry_symbol.startswith("PyInit_"):
-        raise RuntimeError(f"Invalid native extension entry symbol: {entry_symbol!r}.")
-    module_name = entry_symbol[len("PyInit_") :]
+    if compiled_plan is not None:
+        codec = load_proto_codec()
+        source_code = str(
+            core.generate_cpp_plan_source_pb(
+                codec.encode_task_graph(graph),
+                codec.encode_topology(topology),
+                codec.encode_compiled_plan(compiled_plan),
+            )
+        )
+        m = re.search(r"PyInit_([A-Za-z0-9_]+)\s*\(", source_code)
+        if m is None:
+            raise RuntimeError("Generated C++ plan source missing PyInit_<module> symbol.")
+        module_name = m.group(1)
+        artifact: dict[str, Any] = {
+            "entry_symbol": f"PyInit_{module_name}",
+            "source_code": source_code,
+        }
+    else:
+        if compiled_plan_json is None:
+            raise ValueError("Either compiled_plan or compiled_plan_json must be provided.")
+        artifact_json = core.generate_native_plan_code(
+            graph.to_json(),
+            topology.to_json(),
+            compiled_plan_json,
+        )
+        artifact = json.loads(artifact_json)
+        entry_symbol = str(artifact["entry_symbol"])
+        if not entry_symbol.startswith("PyInit_"):
+            raise RuntimeError(f"Invalid native extension entry symbol: {entry_symbol!r}.")
+        module_name = entry_symbol[len("PyInit_") :]
+        source_code = str(artifact["source_code"])
 
     so_path = build_native_plan_so(
-        source_code=str(artifact["source_code"]),
+        source_code=source_code,
         module_name=module_name,
         cache_dir=compile_policy.artifact_cache_dir,
         cxx_compiler=compile_policy.cxx_compiler,

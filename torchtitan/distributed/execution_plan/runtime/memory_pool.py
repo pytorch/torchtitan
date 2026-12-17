@@ -23,18 +23,23 @@ tagged via ``ep_pool_mark_escaped``.
 
 Public API Overview
 -------------------
-- ``UnifiedPoolStats``: Typed Python snapshot of live pool occupancy and fragmentation.
+- ``UnifiedPoolStats``: Typed Python snapshot of live pool occupancy, static-offset
+  hits, and fragmentation.
 - ``install_global_unified_pool(...)``: Install the process-global single static GPU
   slab allocator before the first CUDA allocation (idempotent).
+- ``auto_install_unified_pool_if_ready(...)``: Transparently install the global static
+  pool when CUDA is available, not yet initialized, and ``EP_DISABLE_AUTO_POOL != "1"``.
 - ``is_global_unified_pool_installed()``: Query whether the global static pool is active.
 - ``UnifiedMemoryPool``: Per-device controller handle bound to the active static slab.
   - ``for_device(...)``: Return the active handle for `device` (auto-installing when
     CUDA has not yet initialized its default allocator).
+  - ``bind_static_offsets(offsets)`` / ``clear_static_offsets()``: Bind or clear Rust's
+    compile-time 2D strip-packed byte offsets inside the static slab.
   - ``scoped_autograd_hooks()``: Context manager tagging autograd-saved tensors.
   - ``enter_scope(op_id)`` / ``exit_scope(op_id, stream)``: Notify allocator of unit scope.
   - ``stats()``: Query exact ``UnifiedPoolStats`` from C++.
   - ``reclaim_ready()``: Reclaim completed deferred CUDA stream frees.
-  - ``close()``: Flush deferred frees and release unused slab memory cleanly.
+  - ``close()``: Flush deferred frees, clear bound static plan, and release unused slab memory.
 
 Example
 -------
@@ -46,14 +51,33 @@ Example
 
 import ctypes
 import gc
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import torch
 
 from torchtitan.distributed.execution_plan.compiler.native_build import build_unified_pool_so
+
+_POOL_REGION_TO_ID: dict[str, int] = {
+    "LowPersistent": 0,
+    "HighLongLivedActivation": 1,
+    "ScopedDynamicHole": 2,
+    "ScopedDynamic": 2,
+}
+
+
+class _CEpStaticOffsetEntry(ctypes.Structure):
+    _fields_ = [
+        ("offset_bytes", ctypes.c_uint64),
+        ("size_bytes", ctypes.c_uint64),
+        ("birth_op", ctypes.c_int32),
+        ("death_op", ctypes.c_int32),
+        ("region", ctypes.c_uint8),
+    ]
 
 
 class _CEpPoolStats(ctypes.Structure):
@@ -87,6 +111,7 @@ class UnifiedPoolStats:
     total_alloc_calls: int
     total_free_calls: int
     fragmentation_ratio: float
+    static_offset_hits: int = 0
 
 
 def _configure_pool_lib(lib: ctypes.CDLL) -> None:
@@ -94,6 +119,16 @@ def _configure_pool_lib(lib: ctypes.CDLL) -> None:
     lib.ep_pool_configure_default_fraction.restype = None
     lib.ep_pool_init.argtypes = [ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int]
     lib.ep_pool_init.restype = ctypes.c_int
+    lib.ep_pool_bind_static_plan.argtypes = [
+        ctypes.c_int,
+        ctypes.POINTER(_CEpStaticOffsetEntry),
+        ctypes.c_size_t,
+    ]
+    lib.ep_pool_bind_static_plan.restype = ctypes.c_int
+    lib.ep_pool_clear_static_plan.argtypes = [ctypes.c_int]
+    lib.ep_pool_clear_static_plan.restype = None
+    lib.ep_pool_static_offset_hits.argtypes = [ctypes.c_int]
+    lib.ep_pool_static_offset_hits.restype = ctypes.c_uint64
     lib.ep_pool_register_stream.argtypes = [ctypes.c_int, ctypes.c_void_p]
     lib.ep_pool_register_stream.restype = None
     lib.ep_pool_enter_scope.argtypes = [ctypes.c_int32]
@@ -202,14 +237,21 @@ def install_global_unified_pool(
     CUDA caching allocator was already initialized by earlier CUDA allocations.
     """
     global _GLOBAL_POOL_INSTALLED, _GLOBAL_POOL_SO_PATH, _GLOBAL_POOL_LIB, _GLOBAL_PLUGGABLE_ALLOCATOR
-    if _GLOBAL_POOL_INSTALLED:
-        assert _GLOBAL_POOL_SO_PATH is not None
-        return _GLOBAL_POOL_SO_PATH
-
     if not (0.10 <= float(hbm_fraction) <= 0.95):
         raise ValueError(f"hbm_fraction must be in [0.10, 0.95], got {hbm_fraction}.")
 
-    so_path = build_unified_pool_so(cache_dir=cache_dir, cxx_compiler=cxx_compiler)
+    if _GLOBAL_POOL_INSTALLED:
+        assert _GLOBAL_POOL_SO_PATH is not None and _GLOBAL_POOL_LIB is not None
+        _GLOBAL_POOL_LIB.ep_pool_configure_default_fraction(
+            ctypes.c_double(float(hbm_fraction))
+        )
+        return _GLOBAL_POOL_SO_PATH
+
+    preloaded_raw = os.environ.get("EP_UNIFIED_POOL_PRELOADED_SO")
+    if preloaded_raw and Path(preloaded_raw).is_file():
+        so_path = Path(preloaded_raw)
+    else:
+        so_path = build_unified_pool_so(cache_dir=cache_dir, cxx_compiler=cxx_compiler)
     lib = ctypes.CDLL(str(so_path), mode=ctypes.RTLD_GLOBAL)
     _configure_pool_lib(lib)
     lib.ep_pool_configure_default_fraction(ctypes.c_double(float(hbm_fraction)))
@@ -226,6 +268,32 @@ def install_global_unified_pool(
     _GLOBAL_PLUGGABLE_ALLOCATOR = pluggable
     _GLOBAL_POOL_INSTALLED = True
     return so_path
+
+
+def auto_install_unified_pool_if_ready(
+    *,
+    hbm_fraction: float = 0.90,
+    cache_dir: str | Path = ".execution_plan_artifacts",
+    cxx_compiler: str = "g++",
+) -> bool:
+    """Install the global static pool transparently when CUDA is ready and uninitialized.
+
+    Returns ``True`` when the global unified pool is active after this call, or ``False``
+    when disabled via ``EP_DISABLE_AUTO_POOL=1``, CUDA is unavailable, or PyTorch's
+    default CUDA allocator was already initialized.
+    """
+    if _GLOBAL_POOL_INSTALLED:
+        return True
+    if os.environ.get("EP_DISABLE_AUTO_POOL") == "1":
+        return False
+    if not torch.cuda.is_available() or torch.cuda.is_initialized():
+        return False
+    install_global_unified_pool(
+        hbm_fraction=hbm_fraction,
+        cache_dir=cache_dir,
+        cxx_compiler=cxx_compiler,
+    )
+    return True
 
 
 class UnifiedMemoryPool:
@@ -327,6 +395,55 @@ class UnifiedMemoryPool:
         finally:
             self.exit_scope(0)
 
+    def bind_static_offsets(self, offsets: list[dict[str, Any]]) -> int:
+        """Bind Rust's compile-time ``memory_offsets`` table into this device's static slab.
+
+        Entries whose ``device`` field does not match ``self.device_index`` are ignored.
+        Returns the number of bound static offset entries.
+        """
+        entries: list[_CEpStaticOffsetEntry] = []
+        for item in offsets:
+            dev_raw = item.get("device")
+            if dev_raw is not None and int(dev_raw) != self.device_index:
+                continue
+            size_bytes = int(item.get("size_bytes", 0))
+            if size_bytes <= 0:
+                continue
+            region_raw = item.get("region", 0)
+            if isinstance(region_raw, str):
+                region_id = _POOL_REGION_TO_ID.get(region_raw, 2)
+            else:
+                region_id = int(region_raw)
+            entries.append(
+                _CEpStaticOffsetEntry(
+                    offset_bytes=int(item["offset_bytes"]),
+                    size_bytes=size_bytes,
+                    birth_op=int(item.get("birth_op", -1)),
+                    death_op=int(item.get("death_op", -1)),
+                    region=region_id,
+                )
+            )
+        count = len(entries)
+        if count == 0:
+            self._lib.ep_pool_clear_static_plan(ctypes.c_int(self.device_index))
+            return 0
+        c_arr = (_CEpStaticOffsetEntry * count)(*entries)
+        rc = self._lib.ep_pool_bind_static_plan(
+            ctypes.c_int(self.device_index),
+            c_arr,
+            ctypes.c_size_t(count),
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"ep_pool_bind_static_plan(device={self.device_index}, count={count}) "
+                f"failed with rc={rc}."
+            )
+        return count
+
+    def clear_static_offsets(self) -> None:
+        """Clear any compile-time static offset table bound on this device."""
+        self._lib.ep_pool_clear_static_plan(ctypes.c_int(self.device_index))
+
     def enter_scope(self, op_id: int) -> None:
         """Notify the allocator that execution unit `op_id` has entered its transient scope."""
         self._lib.ep_pool_enter_scope(ctypes.c_int32(int(op_id)))
@@ -341,12 +458,15 @@ class UnifiedMemoryPool:
         self._lib.ep_pool_reclaim_ready()
 
     def stats(self) -> UnifiedPoolStats:
-        """Read exact live slab occupancy and fragmentation telemetry from C++."""
+        """Read exact live slab occupancy, static-offset hits, and fragmentation telemetry."""
         raw = _CEpPoolStats()
         rc = self._lib.ep_pool_get_stats(ctypes.c_int(self.device_index), ctypes.byref(raw))
+        hits = int(self._lib.ep_pool_static_offset_hits(ctypes.c_int(self.device_index)))
         if rc == -3:
             # Slab has not yet served its first allocation on this device.
-            return UnifiedPoolStats(0, self.planned_reserve_bytes, 0, 0, 0, 0, 0, 0, 0, 0, 0.0)
+            return UnifiedPoolStats(
+                0, self.planned_reserve_bytes, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, hits
+            )
         if rc != 0:
             raise RuntimeError(
                 f"ep_pool_get_stats(device={self.device_index}) failed with rc={rc}."
@@ -363,12 +483,14 @@ class UnifiedMemoryPool:
             total_alloc_calls=int(raw.total_alloc_calls),
             total_free_calls=int(raw.total_free_calls),
             fragmentation_ratio=float(raw.fragmentation_ratio),
+            static_offset_hits=hits,
         )
 
     def close(self) -> None:
-        """Synchronize deferred frees and release unused slab memory if no tensors remain live."""
+        """Synchronize deferred frees, clear bound static offsets, and release unused slab."""
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.synchronize(self.device_index)
+        self._lib.ep_pool_clear_static_plan(ctypes.c_int(self.device_index))
         self._lib.ep_pool_reclaim_ready()
         self._lib.ep_pool_destroy(ctypes.c_int(self.device_index))

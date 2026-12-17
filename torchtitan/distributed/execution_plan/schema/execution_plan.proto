@@ -1,0 +1,604 @@
+// Copyright (c) Meta Platforms, Inc. and affiliates.
+// All rights reserved.
+//
+// This source code is licensed under the BSD-style license found in the
+// LICENSE file in the root directory of this source tree.
+
+// Single-source-of-truth Protobuf wire schema for the ExecutionPlan compiler
+// shared across Rust (`execution_plan_core`) and Python (`torchtitan.distributed.execution_plan`).
+//
+// Compiled at build time via `protox` + `prost-build` into Rust structs and an
+// embedded `FileDescriptorSet` binary blob loaded dynamically by Python's
+// `google.protobuf.descriptor_pool.DescriptorPool`.
+
+syntax = "proto3";
+
+package execution_plan.v3;
+
+// ============================================================================
+// Level-0 Symbolic Computation Graph IR (`TaskGraph`)
+// ============================================================================
+
+enum ExecUnitKind {
+  EXEC_UNIT_KIND_FORWARD = 0;
+  EXEC_UNIT_KIND_BACKWARD_INPUT = 1;
+  EXEC_UNIT_KIND_BACKWARD_WEIGHT = 2;
+  EXEC_UNIT_KIND_BACKWARD_COMBINED = 3;
+  EXEC_UNIT_KIND_GLUE = 4;
+  EXEC_UNIT_KIND_REDUCE = 5;
+  EXEC_UNIT_KIND_OPTIMIZER_STEP = 6;
+}
+
+enum ValueKind {
+  VALUE_KIND_TRANSIENT = 0;
+  VALUE_KIND_AUTOGRAD_CTX = 1;
+  VALUE_KIND_AUX_INPUT = 2;
+  VALUE_KIND_GRAD = 3;
+  VALUE_KIND_PERSISTENT_STATE = 4;
+}
+
+enum NumericEquivLevel {
+  NUMERIC_EQUIV_LEVEL_STRICT_LOSSLESS = 0;
+  NUMERIC_EQUIV_LEVEL_REASSOC_EQUIV = 1;
+  NUMERIC_EQUIV_LEVEL_EXPLICIT_LOW_PRECISION = 2;
+}
+
+message PrecisionSpec {
+  string dtype_name = 1;
+  uint32 element_bytes = 2;
+  bool is_user_opt_in_low_precision = 3;
+}
+
+message WaveTemplate {
+  uint32 num_microbatches = 1;
+  uint32 explicit_per_mb_limit = 2;
+  uint32 warmup_microbatches = 3;
+  uint32 steady_period = 4;
+  uint32 cooldown_microbatches = 5;
+}
+
+message ExecUnit {
+  uint32 id = 1;
+  uint32 archetype_id = 2;
+  string fqn = 3;
+  ExecUnitKind kind = 4;
+  uint32 layer_id = 5;
+  uint32 loop_iter = 6;
+  optional uint32 state_id = 7;
+  optional uint32 paired_forward = 8;
+  repeated uint32 inputs = 9;
+  repeated uint32 outputs = 10;
+  bool allow_cpu = 11;
+  bool can_split_bw = 12;
+  PrecisionSpec precision = 13;
+  bool non_exportable = 14;
+}
+
+message ValueSpec {
+  uint32 id = 1;
+  string name = 2;
+  ValueKind kind = 3;
+  optional uint32 producer = 4;
+  repeated uint32 consumers = 5;
+  repeated uint64 shape = 6;
+  uint32 dtype_bytes = 7;
+  uint64 nbytes = 8;
+  bool is_dynamic_shape = 9;
+  PrecisionSpec precision = 10;
+}
+
+message StateSpec {
+  uint32 id = 1;
+  string name = 2;
+  uint64 param_bytes = 3;
+  uint64 grad_bytes = 4;
+  uint64 opt_bytes = 5;
+  string optimizer_kind = 6;
+  bool can_shard = 7;
+  bool can_offload_cpu = 8;
+  repeated uint32 tied_unit_ids = 9;
+  uint64 expert_param_bytes = 10;
+}
+
+message ArchetypeSpec {
+  uint32 id = 1;
+  string name = 2;
+  bool is_moe = 3;
+  uint32 num_experts = 4;
+  uint32 top_k = 5;
+  repeated string remat_modes = 6;
+  PrecisionSpec precision = 7;
+}
+
+message TaskGraph {
+  repeated ExecUnit units = 1;
+  repeated ValueSpec values = 2;
+  repeated StateSpec states = 3;
+  repeated ArchetypeSpec archetypes = 4;
+  WaveTemplate wave = 5;
+  string shape_bucket_key = 6;
+  NumericEquivLevel numeric_equiv = 7;
+}
+
+// ============================================================================
+// Level-1 Physical Cluster Topology IR (`ClusterTopology`)
+// ============================================================================
+
+enum TopologyNodeKind {
+  TOPOLOGY_NODE_KIND_GPU = 0;
+  TOPOLOGY_NODE_KIND_HOST_CPU = 1;
+  TOPOLOGY_NODE_KIND_NV_SWITCH = 2;
+  TOPOLOGY_NODE_KIND_PCIE_SWITCH = 3;
+  TOPOLOGY_NODE_KIND_PCIE_ROOT_COMPLEX = 4;
+  TOPOLOGY_NODE_KIND_CPU_INTERCONNECT = 5;
+  TOPOLOGY_NODE_KIND_NIC = 6;
+  TOPOLOGY_NODE_KIND_LEAF_SWITCH = 7;
+  TOPOLOGY_NODE_KIND_SPINE_SWITCH = 8;
+  TOPOLOGY_NODE_KIND_TORUS_ROUTER = 9;
+}
+
+enum CollectiveAlgorithm {
+  COLLECTIVE_ALGORITHM_AUTO = 0;
+  COLLECTIVE_ALGORITHM_RING = 1;
+  COLLECTIVE_ALGORITHM_TREE = 2;
+  COLLECTIVE_ALGORITHM_HIERARCHICAL = 3;
+  COLLECTIVE_ALGORITHM_NVLS = 4;
+  COLLECTIVE_ALGORITHM_TWO_DIM_HIER_ALL_TO_ALL = 5;
+  COLLECTIVE_ALGORITHM_DIRECT_P2P = 6;
+}
+
+message TopologyNode {
+  uint32 id = 1;
+  TopologyNodeKind kind = 2;
+  string name = 3;
+  optional uint32 device_id = 4;
+  uint64 mem_capacity_bytes = 5;
+  repeated uint32 domain_path = 6;
+  optional uint32 rail_id = 7;
+  optional uint32 numa_id = 8;
+  uint32 max_concurrent_collectives = 9;
+  double cpu_compute_gflops = 10;
+}
+
+message FabricLink {
+  uint32 id = 1;
+  uint32 src = 2;
+  uint32 dst = 3;
+  uint32 domain_id = 4;
+  double bandwidth_bytes_per_us = 5;
+  double base_latency_us = 6;
+  double jitter_cv = 7;
+  double bidirectional_factor = 8;
+}
+
+message TopologyDomain {
+  uint32 id = 1;
+  string name = 2;
+  uint32 level = 3;
+  optional uint32 parent = 4;
+  repeated uint32 member_devices = 5;
+  double uplink_capacity_bytes_per_us = 6;
+}
+
+message ClusterTopology {
+  repeated TopologyNode nodes = 1;
+  repeated FabricLink links = 2;
+  repeated TopologyDomain domains = 3;
+  map<uint32, uint32> device_to_node = 4;
+}
+
+// ============================================================================
+// Level-2 Unified Execution Plan Decision State (`PlanState`)
+// ============================================================================
+
+enum BlockCompileMode {
+  BLOCK_COMPILE_MODE_AOT_INDUCTOR_CUDA_GRAPH = 0;
+  BLOCK_COMPILE_MODE_AOT_INDUCTOR_EAGER = 1;
+  BLOCK_COMPILE_MODE_FUSED_KERNEL_VARIANT = 2;
+  BLOCK_COMPILE_MODE_EXPLICIT_PYTHON_OP = 3;
+}
+
+enum DataLayout {
+  DATA_LAYOUT_REPLICATED = 0;
+  DATA_LAYOUT_SHARD_SEQ = 1;
+  DATA_LAYOUT_SHARD_HIDDEN = 2;
+  DATA_LAYOUT_EP_ROUTED = 3;
+  DATA_LAYOUT_SHARD_BATCH = 4;
+}
+
+enum SlackInsertionPolicy {
+  SLACK_INSERTION_POLICY_IN_FLIGHT_LOOKAHEAD_GUARD = 0;
+  SLACK_INSERTION_POLICY_WORK_CONSERVING = 1;
+  SLACK_INSERTION_POLICY_READY_CRITICAL_GUARD = 2;
+}
+
+enum PoolRegion {
+  POOL_REGION_LOW_PERSISTENT = 0;
+  POOL_REGION_HIGH_LONG_LIVED_ACTIVATION = 1;
+  POOL_REGION_SCOPED_DYNAMIC_HOLE = 2;
+}
+
+enum EngineKind {
+  ENGINE_KIND_COMPUTE = 0;
+  ENGINE_KIND_P2P_FORWARD_CHANNEL = 1;
+  ENGINE_KIND_P2P_BACKWARD_CHANNEL = 2;
+  ENGINE_KIND_COLLECTIVE = 3;
+  ENGINE_KIND_HOST_D2H = 4;
+  ENGINE_KIND_HOST_H2D = 5;
+  ENGINE_KIND_CPU_COMPUTE = 6;
+}
+
+enum CommKind {
+  COMM_KIND_P2P_SEND_RECV = 0;
+  COMM_KIND_ALL_GATHER = 1;
+  COMM_KIND_REDUCE_SCATTER = 2;
+  COMM_KIND_ALL_REDUCE = 3;
+  COMM_KIND_ALL_TO_ALL = 4;
+  COMM_KIND_REDISTRIBUTE = 5;
+  COMM_KIND_HOST_D2H = 6;
+  COMM_KIND_HOST_H2D = 7;
+  COMM_KIND_PEER_OFFLOAD_SEND = 8;
+  COMM_KIND_PEER_OFFLOAD_RELOAD = 9;
+}
+
+enum BottleneckKind {
+  BOTTLENECK_KIND_COMPUTE_IMBALANCE = 0;
+  BOTTLENECK_KIND_LINK_CONGESTION = 1;
+  BOTTLENECK_KIND_COMMUNICATION_EXPOSED = 2;
+  BOTTLENECK_KIND_MEMORY_EXCEEDED = 3;
+  BOTTLENECK_KIND_BUBBLE_STRAGGLER = 4;
+}
+
+message BlockParallelSpec {
+  uint32 dp_shard = 1;
+  uint32 dp_replicate = 2;
+  uint32 tp = 3;
+  uint32 sp = 4;
+  uint32 cp = 5;
+  uint32 ep = 6;
+}
+
+message EdgeLayoutSpec {
+  DataLayout src_layout = 1;
+  DataLayout dst_layout = 2;
+  CollectiveAlgorithm comm_alg = 3;
+}
+
+message UnitBinding {
+  repeated uint32 devices = 1;
+  BlockParallelSpec parallel = 2;
+  BlockCompileMode compile_mode = 3;
+}
+
+message StateResidency {
+  uint32 state_id = 1;
+  repeated uint32 devices = 2;
+  repeated string shard_axes = 3;
+  uint32 shard_group_size = 4;
+  bool reshard_after_forward = 5;
+  bool cpu_offload = 6;
+  bool defer_grad_sync = 7;
+  uint32 prefetch_distance = 8;
+}
+
+message KeepLifecycle {}
+
+message RecomputeLifecycle {}
+
+message SelectiveRematLifecycle {
+  string mode = 1;
+}
+
+message BubbleRematLifecycle {
+  string mode = 1;
+}
+
+message HostOffloadLifecycle {
+  uint32 host_device = 1;
+}
+
+message PeerOffloadLifecycle {
+  uint32 peer_device = 1;
+}
+
+message ValueLifecycle {
+  oneof variant {
+    KeepLifecycle keep = 1;
+    RecomputeLifecycle recompute = 2;
+    SelectiveRematLifecycle selective_remat = 3;
+    BubbleRematLifecycle bubble_remat = 4;
+    HostOffloadLifecycle host_offload = 5;
+    PeerOffloadLifecycle peer_offload = 6;
+  }
+}
+
+message CudaGraphSegment {
+  uint32 segment_id = 1;
+  uint32 device = 2;
+  uint32 start_op_idx = 3;
+  uint32 end_op_idx = 4;
+}
+
+message ScheduleSpec {
+  repeated int32 unit_priority = 1;
+  int32 mb_priority_slope = 2;
+  uint32 max_active_microbatches = 3;
+  bool defer_backward_weight = 4;
+  SlackInsertionPolicy slack_insertion_policy = 5;
+  bool staggered_optimizer = 6;
+  repeated CudaGraphSegment cuda_graph_segments = 7;
+}
+
+message PlanState {
+  string seed_name = 1;
+  repeated UnitBinding unit_bindings = 2;
+  repeated EdgeLayoutSpec edge_layouts = 3;
+  repeated StateResidency state_residencies = 4;
+  repeated ValueLifecycle value_lifecycles = 5;
+  ScheduleSpec schedule = 6;
+}
+
+// ============================================================================
+// Batch-Lazy Empirical Measurement Oracle (`OracleTable`)
+// ============================================================================
+
+enum OffsetBucket {
+  OFFSET_BUCKET_PHASE_0 = 0;
+  OFFSET_BUCKET_PHASE_25 = 1;
+  OFFSET_BUCKET_PHASE_50 = 2;
+  OFFSET_BUCKET_PHASE_75 = 3;
+}
+
+enum TransferDirection {
+  TRANSFER_DIRECTION_HOST_D2H = 0;
+  TRANSFER_DIRECTION_HOST_H2D = 1;
+  TRANSFER_DIRECTION_PEER_P2P = 2;
+}
+
+enum ProbeStatus {
+  PROBE_STATUS_OK = 0;
+  PROBE_STATUS_OOM = 1;
+  PROBE_STATUS_UNSUPPORTED = 2;
+}
+
+message EmpiricalDistribution {
+  repeated double samples_us = 1;
+  double mean_us = 2;
+  double std_us = 3;
+  double p50_us = 4;
+  double p95_us = 5;
+  double cvar95_us = 6;
+}
+
+message BlockExecProbe {
+  uint32 archetype_id = 1;
+  ExecUnitKind kind = 2;
+  BlockParallelSpec parallel = 3;
+  string remat_mode = 4;
+  BlockCompileMode compile_mode = 5;
+  PrecisionSpec precision = 6;
+}
+
+message CommTransferProbe {
+  CommKind comm_kind = 1;
+  CollectiveAlgorithm alg = 2;
+  uint32 domain_id = 3;
+  uint32 group_size = 4;
+  uint64 nbytes_bucket = 5;
+}
+
+message BoundaryRedistProbe {
+  DataLayout src_layout = 1;
+  DataLayout dst_layout = 2;
+  uint32 domain_id = 3;
+  uint32 group_size = 4;
+  uint64 nbytes_bucket = 5;
+}
+
+message MemoryTransferProbe {
+  TransferDirection direction = 1;
+  uint32 domain_id = 2;
+  uint64 nbytes_bucket = 3;
+  bool concurrent_compute = 4;
+}
+
+message CoRunInterferenceProbe {
+  uint32 archetype_id = 1;
+  CommKind comm_kind = 2;
+  uint32 domain_id = 3;
+  OffsetBucket offset_bucket = 4;
+}
+
+message FullPlanProbe {
+  string plan_fingerprint = 1;
+}
+
+message ProbeKey {
+  oneof variant {
+    BlockExecProbe block_exec = 1;
+    CommTransferProbe comm_transfer = 2;
+    BoundaryRedistProbe boundary_redist = 3;
+    MemoryTransferProbe memory_transfer = 4;
+    CoRunInterferenceProbe co_run_interference = 5;
+    FullPlanProbe full_plan = 6;
+  }
+}
+
+message ProbeRecord {
+  ProbeKey key = 1;
+  EmpiricalDistribution latency = 2;
+  uint64 peak_mem_delta_bytes = 3;
+  uint64 steady_mem_delta_bytes = 4;
+  ProbeStatus status = 5;
+}
+
+message JointStepSnapshot {
+  uint64 step_index = 1;
+  double step_residual_ratio = 2;
+  map<uint32, double> moe_layer_skew_ratios = 3;
+}
+
+message OverlapSlowdown {
+  ProbeKey key = 1;
+  double compute_slowdown = 2;
+  double comm_slowdown = 3;
+}
+
+message OracleTable {
+  repeated ProbeRecord records = 1;
+  repeated JointStepSnapshot joint_snapshots = 2;
+  repeated OverlapSlowdown overlap_slowdowns = 3;
+}
+
+// ============================================================================
+// Evaluation, Compilation, Optimization, and Calibration Contracts
+// ============================================================================
+
+message SearchOptions {
+  uint32 num_iterations = 1;
+  uint32 beam_width = 2;
+  uint32 tier2_pool_size = 3;
+  uint32 tier2_mc_trials = 4;
+  uint32 top_k = 5;
+  double cvar_weight = 6;
+  uint64 subproblem_budget_ms = 7;
+  uint64 compile_budget_ms = 8;
+  uint64 random_seed = 9;
+  double fragmentation_margin = 10;
+  optional bool use_seeds = 11;
+}
+
+message CalibrationSample {
+  double predicted_us = 1;
+  double actual_us = 2;
+  map<uint32, double> moe_layer_skew_ratios = 3;
+}
+
+message CalibrationSampleList {
+  repeated CalibrationSample samples = 1;
+}
+
+message CalibrationSummary {
+  uint64 num_samples = 1;
+  double mean_ratio = 2;
+  double std_ratio = 3;
+  double raw_mape = 4;
+  double calibrated_mape = 5;
+  uint64 total_joint_snapshots = 6;
+}
+
+message MemoryBreakdown {
+  uint64 static_state_bytes = 1;
+  uint64 activation_bytes = 2;
+  uint64 grad_bytes = 3;
+  uint64 comm_buffer_bytes = 4;
+  uint64 scoped_dynamic_workspace_bytes = 5;
+}
+
+message MemoryOffset {
+  string label = 1;
+  uint32 device = 2;
+  uint64 offset_bytes = 3;
+  uint64 size_bytes = 4;
+  uint32 birth_op = 5;
+  uint32 death_op = 6;
+  PoolRegion region = 7;
+}
+
+message BottleneckReport {
+  BottleneckKind kind = 1;
+  uint32 critical_device = 2;
+  uint32 lightest_device = 3;
+  repeated uint32 critical_unit_ids = 4;
+  repeated uint32 congested_link_ids = 5;
+  uint32 memory_peak_device = 6;
+  uint64 memory_peak_bytes = 7;
+  uint64 memory_limit_bytes = 8;
+  double exposed_comm_us = 9;
+  double compute_imbalance_ratio = 10;
+  double bubble_fraction = 11;
+}
+
+message ExecUnitOp {
+  uint32 unit_id = 1;
+  uint32 microbatch = 2;
+  bool is_recompute = 3;
+}
+
+message CommOp {
+  CommKind kind = 1;
+  CollectiveAlgorithm alg = 2;
+  optional uint32 value_id = 3;
+  optional uint32 state_id = 4;
+  repeated uint32 src_devices = 5;
+  repeated uint32 dst_devices = 6;
+  uint64 nbytes = 7;
+}
+
+message GlobalSyncBarrierOp {
+  string label = 1;
+}
+
+message ScheduledOp {
+  uint32 op_id = 1;
+  oneof kind {
+    ExecUnitOp exec_unit = 2;
+    CommOp comm = 3;
+    GlobalSyncBarrierOp global_sync_barrier = 4;
+  }
+  repeated uint32 devices = 5;
+  EngineKind engine = 6;
+  double start_us = 7;
+  double end_us = 8;
+  repeated uint32 deps = 9;
+}
+
+message EvalMetrics {
+  bool feasible = 1;
+  double deterministic_step_us = 2;
+  double expected_step_us = 3;
+  double std_step_us = 4;
+  double p95_step_us = 5;
+  double cvar95_step_us = 6;
+  double objective_us = 7;
+  repeated uint64 per_device_peak_bytes = 8;
+  repeated MemoryBreakdown per_device_peak_breakdown = 9;
+  repeated double per_device_compute_us = 10;
+  repeated double per_device_comm_us = 11;
+  BottleneckReport bottleneck = 12;
+}
+
+message CompiledPlan {
+  string fingerprint = 1;
+  PlanState plan = 2;
+  EvalMetrics metrics = 3;
+  repeated ScheduledOp timeline = 4;
+  repeated MemoryOffset memory_offsets = 5;
+  repeated uint64 unified_pool_bytes_per_device = 6;
+}
+
+message OptimizationResult {
+  repeated CompiledPlan top_plans = 1;
+  repeated ProbeKey missing_probes = 2;
+  uint64 total_candidates_evaluated = 3;
+  uint64 feasible_candidates_found = 4;
+  uint64 elapsed_ms = 5;
+}
+
+message Tier1Outcome {
+  EvalMetrics metrics = 1;
+  repeated ScheduledOp timeline = 2;
+  repeated MemoryOffset memory_offsets = 3;
+  repeated uint64 unified_pool_bytes_per_device = 4;
+  repeated ProbeKey missing_probes = 5;
+  optional string verification_error = 6;
+}
+
+message CollectMissingProbesResponse {
+  repeated ProbeKey missing_probes = 1;
+}
+
+message CalibrateResponse {
+  OracleTable oracle = 1;
+  CalibrationSummary summary = 2;
+}
