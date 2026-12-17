@@ -373,7 +373,7 @@ def _worker_2h2026_models(rank: int, world_size: int, port: int, cache_dir: str)
                     f"got {len(sharded_blocks)}"
                 )
                 for sb in sharded_blocks:
-                    assert sb.gate_up_proj.shape[0] == expected_local_experts
+                    assert sb.local_experts == expected_local_experts
 
                 params = rt.materialized.local_trainable_parameters()
                 opt = torch.optim.AdamW(params, lr=5e-3)

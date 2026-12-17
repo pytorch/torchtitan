@@ -9,16 +9,16 @@
 Purpose and Design Rationale
 ----------------------------
 Ensures checkpoints saved under ANY compiled execution plan (e.g. 8-stage Zero-Bubble
-pipeline with `CpuOffload` or 2D `HSDP` + `EP`) are 100% portable and reloadable under
-ANY OTHER topology or parallelism plan (e.g. 16-GPU `FSDP2` + `TP=4`) by mapping every
-materialized state back to its canonical unparallelized logical module FQN:
-- For `FSDP2` / `HSDP` / `TP` `DTensor` parameters, exposes the `DTensor` directly under
-  its canonical logical FQN (`torch.distributed.checkpoint.state_dict` resharding handles
-  arbitrary mesh topology changes natively!).
-- For `CpuStateOffloadManager` slots, exports and restores the pinned CPU master
+pipeline with ``CpuOffload`` or 2D ``HSDP`` + ``EP``) are 100% portable and reloadable under
+ANY OTHER topology or parallelism plan by mapping every materialized state back to its
+canonical unparallelized logical module FQN:
+- For states managed by ``ShardedParameterEngine``, gathers and restores exact logical
+  unsharded parameter tensors via ``ParameterShardGroup.gather_full_state_dict()`` and
+  ``load_full_state_dict()``.
+- For ``CpuStateOffloadManager`` slots, exports and restores the pinned CPU master
   parameters directly under the exact same logical FQNs without requiring GPU HBM.
-- For tied / looped weights sharing one `StateId`, deduplicates canonical parameter keys
-  using the primary FQN (`state_id_to_fqns[sid][0]`) while keeping tied references intact.
+- For tied / looped weights sharing one ``StateId``, deduplicates canonical parameter keys
+  using the primary FQN (``state_id_to_fqns[sid][0]``) while keeping tied references intact.
 
 Public API Overview
 -------------------
@@ -65,8 +65,7 @@ class ExecutionPlanDcpAdapter:
         """Collect all local-rank parameter tensors keyed strictly by canonical logical FQN."""
         out: dict[str, Any] = {}
         if self.materialized is None:
-            for sid, fqns in enumerate(self.captured.state_id_to_fqns):
-                _ = sid
+            for fqns in self.captured.state_id_to_fqns:
                 canonical_fqn = fqns[0]
                 mod = self.captured.fqn_to_module[canonical_fqn]
                 for pname, param in mod.named_parameters():
@@ -81,13 +80,16 @@ class ExecutionPlanDcpAdapter:
                 slot = self.materialized.cpu_state_offload.slots[sid]
                 pnames = [n for n, _ in handle.module.named_parameters()]
                 out.update(slot.export_state_dict(canonical_fqn, pnames))
+            elif handle.uses_sharding_engine:
+                for group in self.materialized.sharding_engine.groups_by_state.get(sid, ()):
+                    out.update(group.gather_full_state_dict())
             else:
                 for pname, param in handle.module.named_parameters():
                     out[f"{canonical_fqn}.{pname}"] = param.detach()
         return out
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        """Restore logical-FQN tensors into materialized GPU DTensors or pinned CPU slots."""
+        """Restore logical-FQN tensors into native sharded groups, GPU modules, or CPU slots."""
         if self.materialized is None:
             for fqns in self.captured.state_id_to_fqns:
                 canonical_fqn = fqns[0]
@@ -108,18 +110,18 @@ class ExecutionPlanDcpAdapter:
                     slot = self.materialized.cpu_state_offload.slots[sid]
                     pnames = [n for n, _ in handle.module.named_parameters()]
                     slot.load_state_dict(canonical_fqn, pnames, state_dict)
+                elif handle.uses_sharding_engine:
+                    for group in self.materialized.sharding_engine.groups_by_state.get(sid, ()):
+                        group.load_full_state_dict(state_dict, strict=False)
                 else:
                     for pname, param in handle.module.named_parameters():
                         key = f"{canonical_fqn}.{pname}"
                         if key in state_dict:
                             src = state_dict[key]
-                            if hasattr(param, "to_local") and hasattr(src, "to_local"):
-                                param.to_local().copy_(src.to_local())
-                            else:
-                                param.copy_(src.to(device=param.device, dtype=param.dtype))
+                            param.copy_(src.to(device=param.device, dtype=param.dtype))
 
     def save_checkpoint(self, checkpoint_dir: str | Path) -> Path:
-        """Persist distributed logical-FQN checkpoint to `checkpoint_dir` via PyTorch DCP."""
+        """Persist distributed logical-FQN checkpoint to ``checkpoint_dir`` via PyTorch DCP."""
         out_dir = Path(checkpoint_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         dcp.save(
@@ -129,7 +131,7 @@ class ExecutionPlanDcpAdapter:
         return out_dir
 
     def load_checkpoint(self, checkpoint_dir: str | Path) -> None:
-        """Restore distributed logical-FQN checkpoint from `checkpoint_dir` via PyTorch DCP."""
+        """Restore distributed logical-FQN checkpoint from ``checkpoint_dir`` via PyTorch DCP."""
         dcp.load(
             state_dict={"model": self},
             checkpoint_id=str(Path(checkpoint_dir)),

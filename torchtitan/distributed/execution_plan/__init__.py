@@ -34,6 +34,17 @@ Example
 'StrictLossless'
 """
 
+from torchtitan.distributed.execution_plan.annotations import (
+    ComponentMatcher,
+    ComponentMatcherRegistry,
+    ComponentRole,
+    ComponentSpec,
+    annotate_model,
+    build_default_component_registry,
+    component,
+    get_component_spec,
+    mark_component,
+)
 from torchtitan.distributed.execution_plan.capture import OptimizerSpec
 from torchtitan.distributed.execution_plan.config import (
     CompilePolicyConfig,
@@ -61,17 +72,33 @@ from torchtitan.distributed.execution_plan.precision import (
 from torchtitan.distributed.execution_plan.runtime.memory_pool import (
     UnifiedMemoryPool,
     UnifiedPoolStats,
+    auto_install_unified_pool_if_ready,
     install_global_unified_pool,
     is_global_unified_pool_installed,
+)
+from torchtitan.distributed.execution_plan.runtime.sharding import (
+    ParameterShardGroup,
+    ShardedParameterEngine,
+)
+from torchtitan.distributed.execution_plan.schema.codec import (
+    ProtoCodec,
+    load_proto_codec,
 )
 from torchtitan.distributed.execution_plan.visualize import (
     export_chrome_trace,
     render_plan_report_html,
 )
 
+# Zero-boilerplate single static GPU slab activation when imported before CUDA initialization.
+auto_install_unified_pool_if_ready()
+
 __all__ = [
     "BatchAdapter",
     "CompilePolicyConfig",
+    "ComponentMatcher",
+    "ComponentMatcherRegistry",
+    "ComponentRole",
+    "ComponentSpec",
     "ExecutionPlanDcpAdapter",
     "ExecutionPlanEngineBridge",
     "ExecutionPlanner",
@@ -81,15 +108,25 @@ __all__ = [
     "MemoryPoolConfig",
     "OptimizerSpec",
     "OracleConfig",
+    "ParameterShardGroup",
     "PlannedExecution",
+    "ProtoCodec",
     "SearchConfig",
+    "ShardedParameterEngine",
     "UnifiedMemoryPool",
     "UnifiedPoolStats",
+    "annotate_model",
     "apply_selective_low_precision",
+    "auto_install_unified_pool_if_ready",
     "auto_plan_and_compile",
+    "build_default_component_registry",
+    "component",
     "export_chrome_trace",
+    "get_component_spec",
     "install_global_unified_pool",
     "is_global_unified_pool_installed",
+    "load_proto_codec",
     "load_rust_core",
+    "mark_component",
     "render_plan_report_html",
 ]

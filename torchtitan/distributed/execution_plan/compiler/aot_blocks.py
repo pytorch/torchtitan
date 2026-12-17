@@ -35,8 +35,8 @@ with full ``torch.compile(..., backend="inductor")`` kernel fusion:
    ``torch.compile(..., backend="inductor")`` and deduplicated across structurally identical
    layers by FX code signature.
 
-2. **Native Autograd Path for Non-Exportable / FSDP2 Modules**:
-   Blocks wrapped by ``FSDPModule``, explicitly declared ``non_exportable``, or containing
+2. **Native Autograd Path for Non-Exportable / Dynamic Modules**:
+   Blocks explicitly declared ``non_exportable`` or containing
    data-dependent dynamic shapes (e.g. token-count-dependent sparse MoE routing) execute via
    PyTorch's native autograd reachability engine with optional ``torch.compile`` and selective
    activation checkpointing.
@@ -108,7 +108,6 @@ from torch._subclasses.fake_tensor import (
     DataDependentOutputException,
     DynamicOutputShapeException,
 )
-from torch.distributed.fsdp import FSDPModule
 from torch.fx.experimental.symbolic_shapes import GuardOnDataDependentSymNode
 from torch.utils._pytree import PyTreeSpec, tree_flatten, tree_unflatten
 from torch.utils.checkpoint import (
@@ -135,6 +134,10 @@ def _configure_inductor_runtime() -> None:
         )
     if hasattr(torch, "_functorch") and hasattr(torch._functorch, "config"):
         torch._functorch.config.donated_buffer = False
+    if hasattr(torch, "_inductor") and hasattr(torch._inductor, "config"):
+        # Avoid PyTorch's cross-process FxGraphCache SymPy guard collision on dynamic MoE graphs;
+        # identical layer archetypes are already deduplicated in-process via `_INDUCTOR_SUBGRAPH_CACHE`.
+        torch._inductor.config.fx_graph_cache = False
 
 
 def _inductor_mode_for(compile_mode: str) -> str:
@@ -627,11 +630,7 @@ class SplitBlockRunner:
         self._diff_input_mask = diff_input_mask
         self._split_bw = bool(split_bw)
         self._non_exportable = bool(non_exportable)
-        self._use_aot_split: bool = (
-            self._split_bw
-            and not self._non_exportable
-            and not isinstance(module, FSDPModule)
-        )
+        self._use_aot_split: bool = self._split_bw and not self._non_exportable
         self._aot_cache: dict[tuple[Any, ...], AotJointSplitGraph] = {}
         self._aot_dynamic_ineligible: bool = False
         self._cached_params: tuple[nn.Parameter, ...] = tuple(module.parameters())
@@ -654,9 +653,6 @@ class SplitBlockRunner:
 
     def _invoke_autograd_module(self, args: tuple[Any, ...]) -> tuple[torch.Tensor, ...]:
         if self.remat_mode in ("attn_only", "ffn_only"):
-            if isinstance(self.module, FSDPModule):
-                # Keep FSDP2 AllGather outside the SAC region so recomputed tensor shapes match.
-                self.module.unshard()
             policy_fn = _selective_checkpoint_policy(self.remat_mode)
             raw = activation_checkpoint(
                 self._call_adapted,
@@ -1025,28 +1021,20 @@ class SplitBlockRunner:
         if diff_pairs:
             out_tensors = tuple(p[0] for p in diff_pairs)
             go_tensors = tuple(p[1] for p in diff_pairs)
-            if isinstance(self.module, FSDPModule):
-                torch.autograd.backward(
-                    out_tensors,
-                    grad_tensors=go_tensors,
-                    inputs=params,
-                    retain_graph=False,
-                )
-            else:
-                grad_params = torch.autograd.grad(
-                    outputs=out_tensors,
-                    inputs=params,
-                    grad_outputs=go_tensors,
-                    retain_graph=False,
-                    allow_unused=True,
-                )
-                for param, gp in zip(params, grad_params, strict=True):
-                    if gp is None:
-                        continue
-                    if param.grad is None:
-                        param.grad = gp.detach().clone()
-                    else:
-                        param.grad.add_(gp)
+            grad_params = torch.autograd.grad(
+                outputs=out_tensors,
+                inputs=params,
+                grad_outputs=go_tensors,
+                retain_graph=False,
+                allow_unused=True,
+            )
+            for param, gp in zip(params, grad_params, strict=True):
+                if gp is None:
+                    continue
+                if param.grad is None:
+                    param.grad = gp.detach().clone()
+                else:
+                    param.grad.add_(gp)
 
         ctx.outputs = ()
         ctx.bw_done = True
@@ -1095,8 +1083,6 @@ class SplitBlockRunner:
         if diff_pairs and (req_input_indices or params):
             out_tensors = tuple(p[0] for p in diff_pairs)
             go_tensors = tuple(p[1] for p in diff_pairs)
-            if isinstance(self.module, FSDPModule) and ctx.remat_mode in ("attn_only", "ffn_only"):
-                self.module.unshard()
             for idx in req_input_indices:
                 ctx.leaf_inputs[idx].grad = None
             torch.autograd.backward(

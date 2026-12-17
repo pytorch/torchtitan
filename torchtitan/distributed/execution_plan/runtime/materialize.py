@@ -4,40 +4,42 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Open-Closed plan materializer, DeviceMesh cache, and directional dual-channel P2P.
+"""Open-Closed plan materializer, DeviceMesh cache, and native sharding wiring.
 
 Purpose and Design Rationale
 ----------------------------
 Translates a verified ``CompiledPlan`` and ``CapturedModelGraph`` into live PyTorch
-distributed primitives on each rank through two open-closed registries:
+distributed primitives on each rank through two open-closed registries with zero
+dependency on PyTorch FSDP2 or DTensor monkey-patching:
 - ``StateLayoutRegistry``: materializes orthogonal cross-step persistent state residency
-  (`Pi`: `SingleResident`, `DDP`, `FSDP2` ZeRO-3, `ZeRO-2`, `2D/3D HSDP`, `CpuOffload`).
-- ``ParallelAdapterRegistry``: applies intra-block multi-dimensional parallelism (`P`:
+  (``Pi``: ``CpuOffload``, native timeline-driven ``ZeRO-3 / ZeRO-2 / 2D HSDP / 2D TP /
+  2D EP``, native coalesced ``DDP``, and ``SingleResident``) backed by
+  ``ShardedParameterEngine``.
+- ``ParallelAdapterRegistry``: applies intra-block multi-dimensional parallelism (``P``:
   local, and extensible without modifying this file for TP/SP/Async-TP, CP, and MoE EP).
 
 All distributed process groups and ``DeviceMesh`` instances are created in canonical
 global order across ranks via ``DeviceMeshCache`` so disjoint pipeline subsets never
-deadlock during communicator initialization. Point-to-point communication uses strictly
-separated directional process groups (`src < dst` forward channel vs. `src > dst`
-backward channel) matching Rust's formal two-level deadlock verifier.
+deadlock during communicator initialization. Compile-time 2D strip-packing
+``memory_offsets`` are bound directly into the process-global ``UnifiedMemoryPool``.
 
 Public API Overview
 -------------------
 - ``MaterializedStateHandle``: Live handle wrapping a materialized state's module,
-  residency metadata, FSDP2/DDP hooks, and CPU offload flag.
+  residency metadata, sharding flag, and tied-parameter links.
 - ``StateLayoutHandler`` / ``StateLayoutRegistry``: Open-closed state layout extension API.
 - ``ParallelAdapter`` / ``ParallelAdapterRegistry``: Open-closed intra-block parallel API.
-- ``DeviceMeshCache``: Deduplicated global-order `DeviceMesh` and `ProcessGroup` builder.
-- ``DirectionalP2pChannels``: Dedicated `src < dst` and `src > dst` P2P communicators + streams.
+- ``DeviceMeshCache``: Deduplicated global-order ``DeviceMesh`` and ``ProcessGroup`` builder.
+- ``DirectionalP2pChannels``: Re-exported directed pairwise and directional P2P channels.
 - ``MaterializedPlan``: Complete materialized runtime bundle bound to one rank.
-- ``materialize_plan(...)``: Materialize a `CompiledPlan` onto the local rank.
+- ``materialize_plan(...)``: Materialize a ``CompiledPlan`` onto the local rank.
 
 Example
 -------
 >>> from torchtitan.distributed.execution_plan.runtime.materialize import (
 ...     build_default_state_registry, build_default_parallel_registry,
 ... )
->>> len(build_default_state_registry().handlers) >= 4
+>>> len(build_default_state_registry().handlers) == 4
 True
 """
 
@@ -52,7 +54,6 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     checkpoint_wrapper,
 )
 from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.fsdp import FSDPModule, fully_shard
 from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
 
 from torchtitan.distributed.execution_plan.capture import CapturedModelGraph
@@ -69,25 +70,27 @@ from torchtitan.distributed.execution_plan.meta_init import (
     has_meta_tensors,
     materialize_meta_module_,
 )
-from torchtitan.distributed.execution_plan.runtime.redistribute import (
-    build_edge_redistributor,
-)
 from torchtitan.distributed.execution_plan.runtime.cpu_state_offload import (
     CpuStateOffloadManager,
 )
-from torchtitan.distributed.execution_plan.runtime.memory_pool import (
-    UnifiedMemoryPool,
-    register_unified_pool_stream,
-)
+from torchtitan.distributed.execution_plan.runtime.memory_pool import UnifiedMemoryPool
 from torchtitan.distributed.execution_plan.runtime.offload import (
     PeerOffloadPool,
     PinnedHostOffloadPool,
+)
+from torchtitan.distributed.execution_plan.runtime.p2p import DirectionalP2pChannels
+from torchtitan.distributed.execution_plan.runtime.redistribute import (
+    build_edge_redistributor,
+)
+from torchtitan.distributed.execution_plan.runtime.sharding import (
+    ParameterShardGroup,
+    ShardedParameterEngine,
 )
 
 
 @dataclass(slots=True)
 class MaterializedStateHandle:
-    """Live runtime handle for one materialized persistent state (`StateId`)."""
+    """Live runtime handle for one materialized persistent state (``StateId``)."""
 
     state_id: int
     fqns: list[str]
@@ -96,21 +99,30 @@ class MaterializedStateHandle:
     kind: str
     is_local_rank_member: bool
     dp_group: dist.ProcessGroup | None = None
-    fsdp_module: nn.Module | None = None
-    extra_fsdp_modules: tuple[nn.Module, ...] = ()
-    extra_replicated_params: tuple[nn.Parameter, ...] = ()
-    extra_replicated_group: dist.ProcessGroup | None = None
+    uses_sharding_engine: bool = False
     tied_param_links: tuple[tuple[nn.Module, str, nn.Module, str], ...] = ()
     grad_sync_divisor: int = 1
 
 
 def _resolve_param_owner(root: nn.Module, rel_param_name: str) -> tuple[nn.Module, str]:
-    """Return `(owner_submodule, attr_name)` for a dotted `named_parameters()` key."""
+    """Return ``(owner_submodule, attr_name)`` for a dotted ``named_parameters()`` key."""
     cur = getattr(root, "_checkpoint_wrapped_module", root)
     if "." not in rel_param_name:
         return cur, rel_param_name
     sub_path, attr = rel_param_name.rsplit(".", 1)
     return cur.get_submodule(sub_path), attr
+
+
+def _materialize_module_to_device(
+    module: nn.Module,
+    device: torch.device,
+    *,
+    seed: int,
+) -> None:
+    if has_meta_tensors(module):
+        materialize_meta_module_(module, device, seed=seed)
+    else:
+        module.to(device=device)
 
 
 class DeviceMeshCache:
@@ -123,7 +135,7 @@ class DeviceMeshCache:
         self._meshes_2d: dict[tuple[tuple[int, ...], int, int, tuple[str, str]], DeviceMesh] = {}
 
     def get_group(self, ranks: list[int]) -> dist.ProcessGroup | None:
-        """Create or retrieve a ProcessGroup for `ranks` (must be called collectively by all ranks)."""
+        """Create or retrieve a ProcessGroup for ``ranks`` (called collectively by all ranks)."""
         if not dist.is_initialized():
             return None
         key = tuple(ranks)
@@ -135,7 +147,7 @@ class DeviceMeshCache:
         return self._groups[key]
 
     def get_mesh_1d(self, ranks: list[int], dim_name: str = "dp_shard") -> DeviceMesh:
-        """Create or retrieve a 1D `DeviceMesh` over `ranks`."""
+        """Create or retrieve a 1D ``DeviceMesh`` over ``ranks``."""
         key = tuple(ranks)
         if key not in self._meshes_1d:
             self._meshes_1d[key] = DeviceMesh(
@@ -152,7 +164,7 @@ class DeviceMeshCache:
         dp_shard: int,
         dim_names: tuple[str, str] = ("dp_replicate", "dp_shard"),
     ) -> DeviceMesh:
-        """Create or retrieve a 2D `DeviceMesh` shaped `(dp_replicate, dp_shard)` over `ranks`."""
+        """Create or retrieve a 2D ``DeviceMesh`` shaped ``(dp_replicate, dp_shard)`` over ``ranks``."""
         key = (tuple(ranks), dp_replicate, dp_shard, dim_names)
         if key not in self._meshes_2d:
             grid = [
@@ -167,133 +179,13 @@ class DeviceMeshCache:
         return self._meshes_2d[key]
 
 
-class DirectionalP2pChannels:
-    """Directed pairwise and parity-indexed (`src < dst` / `src > dst`) P2P channels.
-
-    When a compiled timeline specifies active directed P2P pairs `{(src, dst)}`, creates
-    dedicated 2-rank NCCL communicators per directed edge (up to `max_pair_groups_per_rank`)
-    in deterministic global order across all ranks. Separating `(k -> k+1)`, `(k-1 -> k)`,
-    `(k -> k-1)`, and `(k+1 -> k)` onto independent 2-rank communicators eliminates NCCL
-    stream head-of-line serialization between left/right neighbors and forward/backward waves
-    on 1F1B, ZB-H2, ZB-V, DualPipe-V, and multi-node pipelines. Any overflow pair or dynamic
-    peer-offload op uses the parity-indexed directional world channels.
-    """
-
-    def __init__(
-        self,
-        *,
-        device: torch.device,
-        num_channels: int = 2,
-        directed_p2p_pairs: set[tuple[int, int]] | None = None,
-        max_pair_groups_per_rank: int = 6,
-    ) -> None:
-        self.device = device
-        self.is_cuda = device.type == "cuda"
-        self.num_channels = max(1, int(num_channels))
-        self.forward_pgs: list[dist.ProcessGroup] = []
-        self.backward_pgs: list[dist.ProcessGroup] = []
-        self.pair_pgs: dict[tuple[int, int], dist.ProcessGroup] = {}
-        self.forward_streams: list[torch.cuda.Stream] = (
-            [torch.cuda.Stream(device=device) for _ in range(self.num_channels)]
-            if self.is_cuda
-            else []
-        )
-        self.backward_streams: list[torch.cuda.Stream] = (
-            [torch.cuda.Stream(device=device) for _ in range(self.num_channels)]
-            if self.is_cuda
-            else []
-        )
-        if self.is_cuda:
-            for s in self.forward_streams:
-                register_unified_pool_stream(device, s)
-            for s in self.backward_streams:
-                register_unified_pool_stream(device, s)
-
-        if dist.is_initialized() and dist.get_world_size() > 1:
-            rank = dist.get_rank()
-            world_size = dist.get_world_size()
-            world_ranks = list(range(world_size))
-            warm = torch.zeros(1, dtype=torch.int32, device=device) if self.is_cuda else None
-            for _ in range(self.num_channels):
-                fpg = dist.new_group(ranks=world_ranks)
-                bpg = dist.new_group(ranks=world_ranks)
-                self.forward_pgs.append(fpg)
-                self.backward_pgs.append(bpg)
-                if warm is not None:
-                    # Eagerly initialize each directional NCCL communicator so batched P2P ops
-                    # never trigger lazy 2-rank communicator creation deadlocks on step 0.
-                    dist.all_reduce(warm, group=fpg)
-                    dist.all_reduce(warm, group=bpg)
-
-            if directed_p2p_pairs:
-                per_rank_count: dict[int, int] = {}
-                for src, dst in sorted(directed_p2p_pairs):
-                    if src == dst or not (0 <= src < world_size and 0 <= dst < world_size):
-                        continue
-                    if (
-                        per_rank_count.get(src, 0) >= max_pair_groups_per_rank
-                        or per_rank_count.get(dst, 0) >= max_pair_groups_per_rank
-                    ):
-                        continue
-                    pair_ranks = sorted((src, dst))
-                    pg = dist.new_group(ranks=pair_ranks)
-                    per_rank_count[src] = per_rank_count.get(src, 0) + 1
-                    per_rank_count[dst] = per_rank_count.get(dst, 0) + 1
-                    if rank in pair_ranks:
-                        if warm is not None:
-                            dist.all_reduce(warm, group=pg)
-                        self.pair_pgs[(src, dst)] = pg
-
-        self.forward_pg: dist.ProcessGroup | None = self.forward_pgs[0] if self.forward_pgs else None
-        self.backward_pg: dist.ProcessGroup | None = (
-            self.backward_pgs[0] if self.backward_pgs else None
-        )
-        self.forward_stream: torch.cuda.Stream | None = (
-            self.forward_streams[0] if self.forward_streams else None
-        )
-        self.backward_stream: torch.cuda.Stream | None = (
-            self.backward_streams[0] if self.backward_streams else None
-        )
-
-    def group_for_direction(
-        self,
-        src_rank: int,
-        dst_rank: int,
-        *,
-        channel_idx: int = 0,
-    ) -> dist.ProcessGroup:
-        """Return the dedicated directed pairwise group if provisioned, else directional world group."""
-        if src_rank == dst_rank:
-            raise ValueError(f"P2P transfer requires src_rank != dst_rank, got {src_rank}.")
-        pair_pg = self.pair_pgs.get((src_rank, dst_rank))
-        if pair_pg is not None:
-            return pair_pg
-        if not self.forward_pgs or not self.backward_pgs:
-            raise RuntimeError("DirectionalP2pChannels requires an initialized multi-rank process group.")
-        slot = int(channel_idx) % self.num_channels
-        return self.forward_pgs[slot] if src_rank < dst_rank else self.backward_pgs[slot]
-
-    def stream_for_direction(
-        self,
-        src_rank: int,
-        dst_rank: int,
-        *,
-        channel_idx: int = 0,
-    ) -> torch.cuda.Stream | None:
-        """Return the direction- and parity-matched P2P CUDA stream (`forward` iff `src < dst`)."""
-        if not self.is_cuda:
-            return None
-        slot = int(channel_idx) % self.num_channels
-        return self.forward_streams[slot] if src_rank < dst_rank else self.backward_streams[slot]
-
-
 class StateLayoutHandler(Protocol):
     """Open-Closed protocol for materializing one persistent state residency policy."""
 
     name: str
 
     def can_handle(self, residency: StateResidency) -> bool:
-        """Return True if this handler owns materialization for `residency`."""
+        """Return True if this handler owns materialization for ``residency``."""
         ...
 
     def materialize(
@@ -307,23 +199,25 @@ class StateLayoutHandler(Protocol):
         device: torch.device,
         mesh_cache: DeviceMeshCache,
         cpu_offload_mgr: CpuStateOffloadManager,
+        sharding_engine: ShardedParameterEngine,
+        grad_sync_divisor: int,
     ) -> MaterializedStateHandle:
-        """Materialize `module` according to `residency` on `local_rank`."""
+        """Materialize ``module`` according to ``residency`` on ``local_rank``."""
         ...
 
 
 class StateLayoutRegistry:
-    """Ordered registry of `StateLayoutHandler` plugins."""
+    """Ordered registry of ``StateLayoutHandler`` plugins."""
 
     def __init__(self) -> None:
         self.handlers: list[StateLayoutHandler] = []
 
     def register(self, handler: StateLayoutHandler) -> None:
-        """Register a `StateLayoutHandler` plugin."""
+        """Register a ``StateLayoutHandler`` plugin."""
         self.handlers.append(handler)
 
     def resolve(self, residency: StateResidency) -> StateLayoutHandler:
-        """Return the first handler matching `residency`, raising if none matches."""
+        """Return the first handler matching ``residency``, raising if none matches."""
         for handler in self.handlers:
             if handler.can_handle(residency):
                 return handler
@@ -347,7 +241,10 @@ class _CpuOffloadStateHandler:
         device: torch.device,
         mesh_cache: DeviceMeshCache,
         cpu_offload_mgr: CpuStateOffloadManager,
+        sharding_engine: ShardedParameterEngine,
+        grad_sync_divisor: int,
     ) -> MaterializedStateHandle:
+        del sharding_engine
         is_member = local_rank in residency.devices
         dp_group: dist.ProcessGroup | None = None
         shard_group: dist.ProcessGroup | None = None
@@ -370,8 +267,6 @@ class _CpuOffloadStateHandler:
                             if is_sharded_dp:
                                 shard_group = pg
             elif is_sharded_dp and shard_sz < len(residency.devices):
-                # HSDP (`dp_replicate x dp_shard`) or 2D TP (`dp_shard x tp`): shard across inner
-                # `dp_shard` subgroups, and only AllReduce outer replicas when `dp_replicate` is set.
                 for base in range(0, len(residency.devices), shard_sz):
                     sub = residency.devices[base : base + shard_sz]
                     pg = mesh_cache.get_group(sub)
@@ -404,30 +299,26 @@ class _CpuOffloadStateHandler:
             kind="cpu_offload",
             is_local_rank_member=is_member,
             dp_group=dp_group,
+            grad_sync_divisor=grad_sync_divisor,
         )
 
 
-def _split_mixed_dtype_params(
-    params: list[nn.Parameter],
-) -> set[nn.Parameter]:
-    """Return minority-dtype params when a module mixes dtypes (e.g., FP32 SSM A_log + BF16 GEMMs).
-
-    PyTorch FSDP2 requires uniform original parameter dtype per FSDPParamGroup. Keeping tiny
-    minority-dtype parameters (such as FP32 Gated DeltaNet / Mamba `A_log` / `dt_bias`) in
-    `ignored_params` and reducing them via coalesced DP AllReduce preserves exact FP32 numerical
-    stability while sharding all primary-dtype weights cleanly with FSDP2.
-    """
-    bytes_by_dtype: dict[torch.dtype, int] = {}
-    for p in params:
-        bytes_by_dtype[p.dtype] = bytes_by_dtype.get(p.dtype, 0) + p.numel() * p.element_size()
-    if len(bytes_by_dtype) <= 1:
-        return set()
-    primary_dtype = max(bytes_by_dtype.items(), key=lambda kv: kv[1])[0]
-    return {p for p in params if p.dtype != primary_dtype}
+def _collect_ep_params(module: nn.Module) -> set[nn.Parameter]:
+    """Return all expert-parallel parameters inside ``module``."""
+    ep_params: set[nn.Parameter] = set()
+    for sub in module.modules():
+        if sub is not module and getattr(sub, "_ep_sharded_experts", False):
+            for p in sub.parameters():
+                ep_params.add(p)
+    for p in getattr(module, "_ep_sharded_expert_params", ()):
+        ep_params.add(p)
+    return ep_params
 
 
-class _Fsdp2AndHsdpStateHandler:
-    name = "fsdp2_hsdp"
+class _NativeShardedStateHandler:
+    """Materializes 1D ZeRO-2/3, 2D HSDP, 2D TP+DP, and 2D/pure EP via ``ShardedParameterEngine``."""
+
+    name = "native_sharded"
 
     def can_handle(self, residency: StateResidency) -> bool:
         return (
@@ -448,6 +339,8 @@ class _Fsdp2AndHsdpStateHandler:
         device: torch.device,
         mesh_cache: DeviceMeshCache,
         cpu_offload_mgr: CpuStateOffloadManager,
+        sharding_engine: ShardedParameterEngine,
+        grad_sync_divisor: int,
     ) -> MaterializedStateHandle:
         del cpu_offload_mgr
         is_member = local_rank in residency.devices
@@ -466,106 +359,60 @@ class _Fsdp2AndHsdpStateHandler:
             and total_devs > shard_size
             and total_devs % shard_size == 0
         )
+        eff_reshard = False if len(fqns) > 1 else bool(residency.reshard_after_forward)
+        defer_sync = bool(residency.defer_grad_sync)
+        fqn_prefix = fqns[0] if fqns else f"state_{state_id}"
 
-        fsdp_mod: nn.Module | None = None
-        extra_fsdp: list[nn.Module] = []
-        extra_rep_params: list[nn.Parameter] = []
-        extra_rep_group: dist.ProcessGroup | None = None
         if is_ep:
             ep_size = total_devs // shard_size
-            full_mesh = mesh_cache.get_mesh_1d(residency.devices, "dp_shard")
-            dp_ep_mesh = (
-                mesh_cache.get_mesh_2d(
-                    residency.devices,
-                    shard_size,
-                    ep_size,
-                    dim_names=("dp_shard", "ep"),
-                )
-                if shard_size > 1
-                else None
-            )
             full_dp_group = mesh_cache.get_group(residency.devices)
-            kind = "fsdp2_ep_2d" if shard_size > 1 else "ep_fsdp2_dense"
+            local_ep_dp_group: dist.ProcessGroup | None = None
+            if shard_size > 1:
+                for ep_r in range(ep_size):
+                    sub = residency.devices[ep_r::ep_size]
+                    pg = mesh_cache.get_group(sub)
+                    if local_rank in sub:
+                        local_ep_dp_group = pg
+            kind = "native_ep_2d" if shard_size > 1 else "native_ep_dense"
+            registered = False
             if is_member:
-                if has_meta_tensors(module):
-                    materialize_meta_module_(module, device, seed=42 + state_id)
-                else:
-                    module.to(device=device)
-                ep_submods = [
-                    sub
-                    for sub in module.modules()
-                    if sub is not module and getattr(sub, "_ep_sharded_experts", False)
-                ]
-                ep_params: set[nn.Parameter] = {
-                    p for sub in ep_submods for p in sub.parameters()
-                }
-                for p in getattr(module, "_ep_sharded_expert_params", ()):
-                    ep_params.add(p)
-                reshard = bool(residency.reshard_after_forward)
-                if shard_size > 1 and dp_ep_mesh is not None:
-                    dp_submesh = dp_ep_mesh["dp_shard"]
-                    for sub in ep_submods:
-                        if any(True for _ in sub.parameters()):
-                            fully_shard(
-                                sub,
-                                mesh=dp_submesh,
-                                reshard_after_forward=reshard,
-                            )
-                            extra_fsdp.append(sub)
-                    if getattr(module, "_ep_sharded_experts", False) and not ep_submods:
-                        # Standalone MoE module owning both router and 3D expert weights directly.
-                        router_mod = getattr(module, "router", None)
-                        if isinstance(router_mod, nn.Module) and any(
-                            True for _ in router_mod.parameters()
-                        ):
-                            fully_shard(
-                                router_mod,
-                                mesh=full_mesh,
-                                reshard_after_forward=reshard,
-                            )
-                            extra_fsdp.append(router_mod)
-                        fully_shard(
-                            module,
-                            mesh=dp_submesh,
-                            reshard_after_forward=reshard,
-                        )
-                        fsdp_mod = module
-                    else:
-                        dense_params = [p for p in module.parameters() if p not in ep_params]
-                        minor = _split_mixed_dtype_params(dense_params)
-                        if minor:
-                            extra_rep_params.extend(minor)
-                            extra_rep_group = full_dp_group
-                        if dense_params:
-                            fully_shard(
-                                module,
-                                mesh=full_mesh,
-                                reshard_after_forward=reshard,
-                                ignored_params=minor if minor else None,
-                            )
-                            fsdp_mod = module
-                        elif extra_fsdp:
-                            fsdp_mod = extra_fsdp.pop(0)
-                else:
-                    # Pure EP (`dp_for_moe == 1`): never reduce unique expert shards across EP;
-                    # shard/reduce any remaining dense weights (attention, norms, router, shared
-                    # experts) across all `residency.devices` via `ignored_params=ep_params`.
-                    dense_params = [p for p in module.parameters() if p not in ep_params]
-                    minor = _split_mixed_dtype_params(dense_params)
-                    if minor:
-                        extra_rep_params.extend(minor)
-                        extra_rep_group = full_dp_group
-                    if dense_params:
-                        all_ignored = ep_params | minor
-                        fully_shard(
-                            module,
-                            mesh=full_mesh,
-                            reshard_after_forward=reshard,
-                            ignored_params=all_ignored if all_ignored else None,
-                        )
-                        fsdp_mod = module
-                    else:
-                        kind = "ep_sharded"
+                _materialize_module_to_device(module, device, seed=42 + state_id)
+                ep_params = _collect_ep_params(module)
+                dense_scale = float(total_devs) / float(max(1, grad_sync_divisor))
+                dense_groups = ParameterShardGroup.from_module(
+                    state_id=state_id,
+                    module=module,
+                    device=device,
+                    stream_ctx=sharding_engine.stream_ctx,
+                    fqn_prefix=fqn_prefix,
+                    exclude_params=ep_params,
+                    shard_group=full_dp_group,
+                    reshard_after_forward=eff_reshard,
+                    defer_grad_sync=defer_sync,
+                    grad_scale=dense_scale,
+                )
+                expert_groups = (
+                    ParameterShardGroup.from_module(
+                        state_id=state_id,
+                        module=module,
+                        device=device,
+                        stream_ctx=sharding_engine.stream_ctx,
+                        fqn_prefix=fqn_prefix,
+                        include_params=ep_params,
+                        shard_group=local_ep_dp_group if shard_size > 1 else None,
+                        reshard_after_forward=eff_reshard if shard_size > 1 else False,
+                        defer_grad_sync=defer_sync if shard_size > 1 else False,
+                        grad_scale=1.0,
+                    )
+                    if ep_params
+                    else []
+                )
+                all_groups = [*dense_groups, *expert_groups]
+                if all_groups:
+                    sharding_engine.register_state_groups(state_id, all_groups)
+                    registered = True
+                if not dense_groups:
+                    kind = "ep_sharded"
             return MaterializedStateHandle(
                 state_id=state_id,
                 fqns=fqns,
@@ -573,52 +420,58 @@ class _Fsdp2AndHsdpStateHandler:
                 residency=residency,
                 kind=kind,
                 is_local_rank_member=is_member,
-                fsdp_module=fsdp_mod,
-                extra_fsdp_modules=tuple(extra_fsdp),
-                extra_replicated_params=tuple(extra_rep_params),
-                extra_replicated_group=extra_rep_group,
+                dp_group=full_dp_group,
+                uses_sharding_engine=registered,
+                grad_sync_divisor=grad_sync_divisor,
             )
 
+        shard_group: dist.ProcessGroup | None = None
+        dp_replicate_group: dist.ProcessGroup | None = None
         if is_tp_2d:
             tp_size = total_devs // shard_size
-            parent_mesh = mesh_cache.get_mesh_2d(
-                residency.devices,
-                shard_size,
-                tp_size,
-                dim_names=("dp_shard", "tp"),
-            )
-            mesh = parent_mesh["dp_shard"]
-            kind = "fsdp2_tp_2d"
+            for tp_r in range(tp_size):
+                sub = residency.devices[tp_r::tp_size]
+                pg = mesh_cache.get_group(sub)
+                if local_rank in sub:
+                    shard_group = pg
+            kind = "native_tp_2d"
+            grad_scale = 1.0
         elif is_hsdp:
-            dp_rep = total_devs // shard_size
-            mesh = mesh_cache.get_mesh_2d(residency.devices, dp_rep, shard_size)
-            kind = "hsdp_2d"
+            for base in range(0, total_devs, shard_size):
+                sub = residency.devices[base : base + shard_size]
+                pg = mesh_cache.get_group(sub)
+                if local_rank in sub:
+                    shard_group = pg
+            for off in range(shard_size):
+                rep_sub = residency.devices[off::shard_size]
+                pg = mesh_cache.get_group(rep_sub)
+                if local_rank in rep_sub:
+                    dp_replicate_group = pg
+            kind = "native_hsdp_2d"
+            grad_scale = float(total_devs) / float(max(1, grad_sync_divisor))
         else:
-            mesh = mesh_cache.get_mesh_1d(residency.devices, "dp_shard")
-            kind = "fsdp2_zero3" if residency.reshard_after_forward else "fsdp2_zero2"
+            shard_group = mesh_cache.get_group(residency.devices)
+            kind = "native_zero3" if eff_reshard else "native_zero2"
+            grad_scale = float(total_devs) / float(max(1, grad_sync_divisor))
 
-        dp_all_group = mesh_cache.get_group(residency.devices)
+        registered = False
         if is_member:
-            if has_meta_tensors(module):
-                materialize_meta_module_(module, device, seed=42 + state_id)
-            else:
-                module.to(device=device)
-            all_params = list(module.parameters())
-            minor = _split_mixed_dtype_params(all_params)
-            if minor:
-                extra_rep_params.extend(minor)
-                extra_rep_group = dp_all_group
-            # Weight-tied states (`len(fqns) > 1`, e.g. `embed_tokens` + `lm_head`) keep
-            # unsharded storage live across forward so tied aliases share the live parameter
-            # and accumulate gradients into the canonical module's single post-backward hook.
-            eff_reshard = False if len(fqns) > 1 else bool(residency.reshard_after_forward)
-            fully_shard(
-                module,
-                mesh=mesh,
+            _materialize_module_to_device(module, device, seed=42 + state_id)
+            groups = ParameterShardGroup.from_module(
+                state_id=state_id,
+                module=module,
+                device=device,
+                stream_ctx=sharding_engine.stream_ctx,
+                fqn_prefix=fqn_prefix,
+                shard_group=shard_group,
+                dp_replicate_group=dp_replicate_group,
                 reshard_after_forward=eff_reshard,
-                ignored_params=minor if minor else None,
+                defer_grad_sync=defer_sync,
+                grad_scale=grad_scale,
             )
-            fsdp_mod = module
+            if groups:
+                sharding_engine.register_state_groups(state_id, groups)
+                registered = True
 
         return MaterializedStateHandle(
             state_id=state_id,
@@ -627,13 +480,15 @@ class _Fsdp2AndHsdpStateHandler:
             residency=residency,
             kind=kind,
             is_local_rank_member=is_member,
-            fsdp_module=fsdp_mod,
-            extra_replicated_params=tuple(extra_rep_params),
-            extra_replicated_group=extra_rep_group,
+            dp_group=dp_replicate_group or shard_group,
+            uses_sharding_engine=registered,
+            grad_sync_divisor=grad_sync_divisor,
         )
 
 
 class _DdpStateHandler:
+    """Materializes replicated DDP states via flat coalesced ``ParameterShardGroup`` buckets."""
+
     name = "ddp"
 
     def can_handle(self, residency: StateResidency) -> bool:
@@ -654,15 +509,33 @@ class _DdpStateHandler:
         device: torch.device,
         mesh_cache: DeviceMeshCache,
         cpu_offload_mgr: CpuStateOffloadManager,
+        sharding_engine: ShardedParameterEngine,
+        grad_sync_divisor: int,
     ) -> MaterializedStateHandle:
         del cpu_offload_mgr
         is_member = local_rank in residency.devices
         dp_group = mesh_cache.get_group(residency.devices)
+        fqn_prefix = fqns[0] if fqns else f"state_{state_id}"
+        registered = False
         if is_member:
-            if has_meta_tensors(module):
-                materialize_meta_module_(module, device, seed=42 + state_id)
-            else:
-                module.to(device=device)
+            _materialize_module_to_device(module, device, seed=42 + state_id)
+            total_devs = len(residency.devices)
+            grad_scale = float(total_devs) / float(max(1, grad_sync_divisor))
+            groups = ParameterShardGroup.from_module(
+                state_id=state_id,
+                module=module,
+                device=device,
+                stream_ctx=sharding_engine.stream_ctx,
+                fqn_prefix=fqn_prefix,
+                shard_group=None,
+                dp_replicate_group=dp_group,
+                reshard_after_forward=False,
+                defer_grad_sync=True,
+                grad_scale=grad_scale,
+            )
+            if groups:
+                sharding_engine.register_state_groups(state_id, groups)
+                registered = True
         return MaterializedStateHandle(
             state_id=state_id,
             fqns=fqns,
@@ -671,6 +544,8 @@ class _DdpStateHandler:
             kind="ddp",
             is_local_rank_member=is_member,
             dp_group=dp_group,
+            uses_sharding_engine=registered,
+            grad_sync_divisor=grad_sync_divisor,
         )
 
 
@@ -691,14 +566,13 @@ class _SingleResidentStateHandler:
         device: torch.device,
         mesh_cache: DeviceMeshCache,
         cpu_offload_mgr: CpuStateOffloadManager,
+        sharding_engine: ShardedParameterEngine,
+        grad_sync_divisor: int,
     ) -> MaterializedStateHandle:
-        del mesh_cache, cpu_offload_mgr
+        del mesh_cache, cpu_offload_mgr, sharding_engine
         is_member = local_rank in residency.devices
         if is_member:
-            if has_meta_tensors(module):
-                materialize_meta_module_(module, device, seed=42 + state_id)
-            else:
-                module.to(device=device)
+            _materialize_module_to_device(module, device, seed=42 + state_id)
         return MaterializedStateHandle(
             state_id=state_id,
             fqns=fqns,
@@ -706,6 +580,7 @@ class _SingleResidentStateHandler:
             residency=residency,
             kind="single_resident",
             is_local_rank_member=is_member,
+            grad_sync_divisor=grad_sync_divisor,
         )
 
 
@@ -715,7 +590,7 @@ class ParallelAdapter(Protocol):
     name: str
 
     def can_handle(self, parallel: BlockParallelSpec) -> bool:
-        """Return True if this adapter should run for `parallel`."""
+        """Return True if this adapter should run for ``parallel``."""
         ...
 
     def apply(
@@ -729,18 +604,18 @@ class ParallelAdapter(Protocol):
         device: torch.device,
         mesh_cache: DeviceMeshCache,
     ) -> None:
-        """Transform `module` in-place to execute under `parallel`."""
+        """Transform ``module`` in-place to execute under ``parallel``."""
         ...
 
 
 class ParallelAdapterRegistry:
-    """Registry of intra-block `ParallelAdapter` plugins (TP/SP/Async-TP, CP, MoE EP)."""
+    """Registry of intra-block ``ParallelAdapter`` plugins (TP/SP/Async-TP, CP, MoE EP)."""
 
     def __init__(self) -> None:
         self.adapters: list[ParallelAdapter] = []
 
     def register(self, adapter: ParallelAdapter) -> None:
-        """Register an intra-block `ParallelAdapter` plugin."""
+        """Register an intra-block ``ParallelAdapter`` plugin."""
         self.adapters.append(adapter)
 
     def apply_all(
@@ -754,7 +629,7 @@ class ParallelAdapterRegistry:
         device: torch.device,
         mesh_cache: DeviceMeshCache,
     ) -> None:
-        """Apply every registered adapter matching `parallel`, rejecting unhandled degrees."""
+        """Apply every registered adapter matching ``parallel``, rejecting unhandled degrees."""
         needs_intra = parallel.tp > 1 or parallel.sp > 1 or parallel.cp > 1 or parallel.ep > 1
         applied = 0
         for adapter in self.adapters:
@@ -777,23 +652,23 @@ class ParallelAdapterRegistry:
 
 
 def build_default_state_registry() -> StateLayoutRegistry:
-    """Return a `StateLayoutRegistry` pre-populated with CpuOffload, FSDP2/HSDP, DDP, and SingleResident."""
+    """Return a ``StateLayoutRegistry`` with CpuOffload, NativeSharded, DDP, and SingleResident."""
     reg = StateLayoutRegistry()
     reg.register(_CpuOffloadStateHandler())
-    reg.register(_Fsdp2AndHsdpStateHandler())
+    reg.register(_NativeShardedStateHandler())
     reg.register(_DdpStateHandler())
     reg.register(_SingleResidentStateHandler())
     return reg
 
 
 def build_default_parallel_registry() -> ParallelAdapterRegistry:
-    """Return an empty `ParallelAdapterRegistry` ready for TP/CP/EP plugin registration."""
+    """Return an empty ``ParallelAdapterRegistry`` ready for TP/CP/EP plugin registration."""
     return ParallelAdapterRegistry()
 
 
 @dataclass(slots=True)
 class MaterializedPlan:
-    """Live per-rank materialized modules, runners, communicators, and unified pool."""
+    """Live per-rank materialized modules, runners, sharding engine, communicators, and pool."""
 
     rank: int
     world_size: int
@@ -802,6 +677,7 @@ class MaterializedPlan:
     plan_dict: dict[str, Any]
     unit_runners: dict[int, SplitBlockRunner]
     state_handles: dict[int, MaterializedStateHandle]
+    sharding_engine: ShardedParameterEngine
     p2p_channels: DirectionalP2pChannels
     host_offload_pool: PinnedHostOffloadPool
     peer_offload_pool: PeerOffloadPool
@@ -813,21 +689,27 @@ class MaterializedPlan:
     )
 
     def local_trainable_parameters(self) -> list[nn.Parameter]:
-        """Return deduplicated trainable parameters resident on this rank (excluding CPU-offloaded)."""
+        """Return deduplicated GPU trainable parameters owned by this rank."""
         seen: set[int] = set()
         params: list[nn.Parameter] = []
-        for handle in self.state_handles.values():
+        for sid, handle in sorted(self.state_handles.items()):
             if not handle.is_local_rank_member or handle.kind == "cpu_offload":
                 continue
-            for p in handle.module.parameters():
-                if p.requires_grad and id(p) not in seen:
-                    seen.add(id(p))
-                    params.append(p)
+            if handle.uses_sharding_engine:
+                for group in self.sharding_engine.groups_by_state.get(sid, ()):
+                    p = group.local_shard
+                    if p.requires_grad and id(p) not in seen:
+                        seen.add(id(p))
+                        params.append(p)
+            else:
+                for p in handle.module.parameters():
+                    if p.requires_grad and id(p) not in seen:
+                        seen.add(id(p))
+                        params.append(p)
         return params
 
 
 def _remat_mode_for_unit(
-    unit_idx: int,
     step_outputs: list[int],
     value_lifecycles: list[Any],
 ) -> str:
@@ -863,78 +745,6 @@ def _sac_policy_fn(mode: str) -> Callable[[Any, Any, Any, Any], CheckpointPolicy
     return _policy
 
 
-def _unify_fsdp_comm_contexts(
-    state_handles: dict[int, MaterializedStateHandle],
-    device: torch.device,
-) -> None:
-    """Bind all local FSDP2 modules onto a single shared `FSDPCommContext`.
-
-    Wrapping each block independently with `fully_shard` gives each block its own
-    `_state_ctx` (required for per-op backward scheduling) while otherwise creating
-    four distinct CUDA streams per block (`4 * L` streams). Sharing one `FSDPCommContext`
-    across all local FSDP2 states keeps total comm streams O(1) (4 high-priority streams
-    total), enables true cross-layer `all_gather_stream` / `reduce_scatter_stream`
-    pipelining, and registers every FSDP2 comm stream once with the unified memory pool.
-    """
-    if device.type != "cuda":
-        return
-    fsdp_states: list[Any] = []
-    seen_state_ids: set[int] = set()
-    for handle in state_handles.values():
-        if not handle.is_local_rank_member:
-            continue
-        mods: list[Any] = []
-        if handle.fsdp_module is not None:
-            mods.append(handle.fsdp_module)
-        mods.extend(handle.extra_fsdp_modules)
-        for mod in mods:
-            get_state = getattr(mod, "_get_fsdp_state", None)
-            if get_state is None:
-                continue
-            st = get_state()
-            if st is None or id(st) in seen_state_ids:
-                continue
-            seen_state_ids.add(id(st))
-            fsdp_states.append(st)
-    if not fsdp_states:
-        return
-
-    first = fsdp_states[0]
-    if hasattr(first, "_lazy_init"):
-        first._lazy_init()
-    shared_comm_ctx = getattr(first, "_comm_ctx", None)
-    if shared_comm_ctx is None:
-        return
-
-    for attr in (
-        "all_gather_copy_in_stream",
-        "all_gather_stream",
-        "reduce_scatter_stream",
-        "all_reduce_stream",
-    ):
-        stream = getattr(shared_comm_ctx, attr, None)
-        if isinstance(stream, torch.cuda.Stream):
-            register_unified_pool_stream(device, stream)
-
-    if len(fsdp_states) <= 1:
-        return
-
-    # Neutralize `lazy_init` on the already-initialized shared comm context while running
-    # `_lazy_init()` on remaining states so zero duplicate CUDA streams are allocated.
-    orig_lazy_init = shared_comm_ctx.lazy_init
-    try:
-        shared_comm_ctx.lazy_init = lambda _dev: None  # type: ignore[method-assign]
-        for st in fsdp_states[1:]:
-            st._comm_ctx = shared_comm_ctx
-            if hasattr(st, "_lazy_init"):
-                st._lazy_init()
-            st._comm_ctx = shared_comm_ctx
-            for pg in getattr(st, "_fsdp_param_groups", ()):
-                pg.comm_ctx = shared_comm_ctx
-    finally:
-        shared_comm_ctx.lazy_init = orig_lazy_init
-
-
 def materialize_plan(
     *,
     captured: CapturedModelGraph,
@@ -945,28 +755,18 @@ def materialize_plan(
     state_registry: StateLayoutRegistry | None = None,
     parallel_registry: ParallelAdapterRegistry | None = None,
 ) -> MaterializedPlan:
-    """Materialize a verified `CompiledPlan` onto the local rank using open-closed registries."""
+    """Materialize a verified ``CompiledPlan`` onto the local rank using open-closed registries."""
     rank = dist.get_rank() if dist.is_initialized() else 0
     world_size = dist.get_world_size() if dist.is_initialized() else 1
 
-    directed_p2p_pairs: set[tuple[int, int]] = set()
-    for op in compiled_plan_dict.get("timeline", ()):
-        kind = op.get("kind")
-        if isinstance(kind, dict) and "Comm" in kind:
-            comm = kind["Comm"]
-            if comm.get("kind") == "P2pSendRecv":
-                src_devs = [int(d) for d in comm.get("src_devices", ())]
-                dst_devs = [int(d) for d in comm.get("dst_devices", ())]
-                n_lanes = max(len(src_devs), len(dst_devs))
-                for lane in range(n_lanes):
-                    s = src_devs[lane % len(src_devs)]
-                    d = dst_devs[lane % len(dst_devs)]
-                    if s != d:
-                        directed_p2p_pairs.add((s, d))
+    directed_p2p_pairs = DirectionalP2pChannels.collect_directed_pairs(
+        compiled_plan_dict.get("timeline", ())
+    )
 
     s_reg = state_registry or build_default_state_registry()
     p_reg = parallel_registry or build_default_parallel_registry()
     mesh_cache = DeviceMeshCache(device_type=device.type)
+    sharding_engine = ShardedParameterEngine(device=device)
     p2p_channels = DirectionalP2pChannels(
         device=device,
         directed_p2p_pairs=directed_p2p_pairs,
@@ -983,7 +783,7 @@ def materialize_plan(
     state_residencies = plan_state["state_residencies"]
     value_lifecycles = plan_state["value_lifecycles"]
 
-    # 1. Apply intra-block ParallelAdapters before state sharding (canonical TP/EP -> FSDP2 order).
+    # 1. Apply intra-block ParallelAdapters before state sharding (canonical TP/EP -> sharding order).
     applied_fqns: set[str] = set()
     for step in captured.steps:
         if step.fqn in applied_fqns:
@@ -1010,9 +810,6 @@ def materialize_plan(
         applied_fqns.add(step.fqn)
 
     # 2. Materialize cross-step persistent StateResidencies in canonical StateId order.
-    # For FSDP2/HSDP + Selective Activation Checkpointing (SAC), wrap SAC *inside*
-    # fully_shard so FSDP2's AllGather stays outside the checkpointed region.
-    sac_wrapped_states: set[int] = set()
     state_handles: dict[int, MaterializedStateHandle] = {}
     for sid, res_raw in enumerate(state_residencies):
         residency = StateResidency(
@@ -1034,31 +831,11 @@ def materialize_plan(
                 residency.shard_axes = [*residency.shard_axes, "tp"]
             if int(b_par.get("ep", 1)) > 1 and "ep" not in residency.shard_axes:
                 residency.shard_axes = [*residency.shard_axes, "ep"]
-        is_fsdp_sharded = (
-            not residency.cpu_offload
-            and len(residency.devices) > 1
-            and "dp_shard" in residency.shard_axes
+        grad_sync_divisor = (
+            max(1, len(unit_bindings[step_match.step_idx]["devices"]))
+            if step_match is not None
+            else max(1, len(residency.devices))
         )
-        if is_fsdp_sharded and step_match is not None:
-            # Check whether this state's forward step requests selective remat.
-            rm = _remat_mode_for_unit(
-                step_match.step_idx,
-                step_match.output_value_ids,
-                value_lifecycles,
-            )
-            if rm in ("attn_only", "ffn_only"):
-                policy_fn = _sac_policy_fn(rm)
-                canonical_mod = checkpoint_wrapper(
-                    canonical_mod,
-                    preserve_rng_state=False,
-                    context_fn=lambda p=policy_fn: create_selective_checkpoint_contexts(
-                        p,
-                        allow_cache_entry_mutation=True,
-                    ),
-                )
-                captured.fqn_to_module[fqns[0]] = canonical_mod
-                step_match.module = canonical_mod
-                sac_wrapped_states.add(sid)
 
         handler = s_reg.resolve(residency)
         handle = handler.materialize(
@@ -1070,11 +847,8 @@ def materialize_plan(
             device=device,
             mesh_cache=mesh_cache,
             cpu_offload_mgr=cpu_offload_mgr,
-        )
-        handle.grad_sync_divisor = (
-            max(1, len(unit_bindings[step_match.step_idx]["devices"]))
-            if step_match is not None
-            else max(1, len(residency.devices))
+            sharding_engine=sharding_engine,
+            grad_sync_divisor=grad_sync_divisor,
         )
         raw_tied_links = captured.state_tied_param_links.get(sid, ())
         if raw_tied_links and handle.is_local_rank_member:
@@ -1108,35 +882,14 @@ def materialize_plan(
         if rank not in devices:
             continue
         compile_mode = str(binding.get("compile_mode", "ExplicitPythonOp"))
-        remat_mode = (
-            "none"
-            if (step.state_id is not None and step.state_id in sac_wrapped_states)
-            else _remat_mode_for_unit(
-                step.step_idx,
-                step.output_value_ids,
-                value_lifecycles,
-            )
-        )
-        # Keep non-state modules (e.g. rotary_emb, glue) materialized on local device.
+        remat_mode = _remat_mode_for_unit(step.output_value_ids, value_lifecycles)
         if step.state_id is None:
-            if has_meta_tensors(step.module):
-                materialize_meta_module_(step.module, device, seed=42 + step.step_idx)
-            else:
-                step.module.to(device=device)
+            _materialize_module_to_device(step.module, device, seed=42 + step.step_idx)
         is_non_exportable = block_compiler.is_non_exportable(
             step.fqn,
             non_exportable=step.non_exportable or step.is_glue,
         )
-        # When split F/Bx/Bw is active on an exportable local block, `SplitBlockRunner` compiles
-        # `(G_F, G_{B_x}, G_{B_w})` directly via `AotJointSplitGraph` using `compile_mode`.
-        use_aot_split_compile = (
-            defer_bw_plan
-            and not is_non_exportable
-            and not isinstance(step.module, FSDPModule)
-        )
-        # Always apply Selective Activation Checkpointing (`checkpoint_wrapper`) *inside*
-        # `torch.compile` rather than wrapping `activation_checkpoint` around an already-compiled
-        # block (whose graph breaks otherwise collide with AOTAutograd view-meta recomputation).
+        use_aot_split_compile = defer_bw_plan and not is_non_exportable
         runner_module = step.module
         if (not use_aot_split_compile) and remat_mode in ("attn_only", "ffn_only"):
             policy_fn = _sac_policy_fn(remat_mode)
@@ -1206,12 +959,8 @@ def materialize_plan(
             if rank in devs and pg is not None:
                 edge_redistributors[vid] = build_edge_redistributor(src_l, dst_l, pg)
 
-    # 3c. Unify all local FSDP2 modules onto a single shared high-priority `FSDPCommContext`
-    # (4 shared CUDA streams total instead of `4 * L`) and register them with the unified pool.
-    _unify_fsdp_comm_contexts(state_handles, device)
-
-    # 4. Attach to the process-global single static GPU memory pool (auto-installing when
-    # CUDA has not yet initialized its default allocator, and never creating a second side-pool).
+    # 4. Attach to the process-global single static GPU memory pool and bind Rust's
+    # compile-time 2D strip-packing `memory_offsets` table directly into the slab.
     pool_per_dev = compiled_plan_dict.get("unified_pool_bytes_per_device", [])
     planned_bytes = int(pool_per_dev[rank]) if rank < len(pool_per_dev) else 0
     hbm_fraction = min(0.88, max(0.10, 1.0 - float(memory_pool_cfg.initial_fragmentation_margin)))
@@ -1222,6 +971,8 @@ def materialize_plan(
         cache_dir=compile_policy.artifact_cache_dir,
         cxx_compiler=compile_policy.cxx_compiler,
     )
+    if unified_pool is not None and compiled_plan_dict.get("memory_offsets"):
+        unified_pool.bind_static_offsets(compiled_plan_dict["memory_offsets"])
 
     return MaterializedPlan(
         rank=rank,
@@ -1231,6 +982,7 @@ def materialize_plan(
         plan_dict=compiled_plan_dict,
         unit_runners=unit_runners,
         state_handles=state_handles,
+        sharding_engine=sharding_engine,
         p2p_channels=p2p_channels,
         host_offload_pool=host_offload_pool,
         peer_offload_pool=peer_offload_pool,

@@ -19,10 +19,9 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-import torchtitan.distributed.execution_plan.unified_pool_bootstrap  # noqa: F401
+from torchtitan.distributed.execution_plan import auto_plan_and_compile
 from hf_models.configuration_mistral4 import Mistral4Config
 from hf_models.modeling_mistral4 import Mistral4ForCausalLM
-from torchtitan.distributed.execution_plan import auto_plan_and_compile
 
 
 def main() -> None:

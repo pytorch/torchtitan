@@ -19,10 +19,9 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-import torchtitan.distributed.execution_plan.unified_pool_bootstrap  # noqa: F401
+from torchtitan.distributed.execution_plan import auto_plan_and_compile
 from hf_models.configuration_olmo_hybrid import OlmoHybridConfig
 from hf_models.modeling_olmo_hybrid import OlmoHybridForCausalLM
-from torchtitan.distributed.execution_plan import auto_plan_and_compile
 
 
 def main() -> None:
