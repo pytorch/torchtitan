@@ -268,11 +268,11 @@ def test_fused_causal_conv1d_fwd_bwd_parity(
         assert torch.allclose(b_got.grad, b_ref.grad, atol=dw_atol, rtol=atol)
 
 
-@pytest.mark.parametrize("idiom", ["crop_silu", "left_pad_nosilu"])
+@pytest.mark.parametrize("idiom", ["crop_silu", "left_pad_nosilu", "hf_kwarg_conv1d_silu"])
 def test_fx_fused_causal_conv1d_pass_and_compile_parity(idiom: str) -> None:
-    """Verify FusedCausalConv1dPass rewrites both causal conv1d idioms with exact grad parity."""
+    """Verify FusedCausalConv1dPass rewrites all causal conv1d idioms with exact grad parity."""
     device = _test_device()
-    torch.manual_seed(91 if idiom == "crop_silu" else 92)
+    torch.manual_seed(91 if idiom == "crop_silu" else (92 if idiom == "left_pad_nosilu" else 93))
     B, D, S, K = 2, 16, 64, 4
 
     class _CausalConvBlock(nn.Module):
@@ -282,15 +282,26 @@ def test_fx_fused_causal_conv1d_pass_and_compile_parity(idiom: str) -> None:
                 D,
                 D,
                 kernel_size=K,
-                padding=K - 1 if idiom == "crop_silu" else 0,
+                padding=K - 1 if idiom != "left_pad_nosilu" else 0,
                 groups=D,
-                bias=(idiom == "crop_silu"),
+                bias=(idiom != "left_pad_nosilu"),
             )
+            self.act = nn.SiLU()
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             if idiom == "crop_silu":
                 y = self.conv(x)[:, :, : x.shape[-1]]
                 return F.silu(y)
+            if idiom == "hf_kwarg_conv1d_silu":
+                w_2d = self.conv.weight.squeeze(1)
+                y = F.conv1d(
+                    x.to(w_2d.dtype),
+                    weight=w_2d.unsqueeze(1),
+                    bias=self.conv.bias,
+                    padding=K - 1,
+                    groups=D,
+                )[:, :, : x.shape[-1]]
+                return self.act(y).to(x.dtype)
             x_pad = F.pad(x, (K - 1, 0))
             return self.conv(x_pad)
 

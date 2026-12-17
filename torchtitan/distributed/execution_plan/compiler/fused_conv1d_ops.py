@@ -677,10 +677,10 @@ class FusedCausalConv1dPass:
 
             args = node.args
             kwargs = node.kwargs
-            if len(args) < 2:
+            x_node = args[0] if len(args) >= 1 else kwargs.get("input")
+            w_node = args[1] if len(args) >= 2 else kwargs.get("weight")
+            if x_node is None or w_node is None:
                 continue
-            x_node = args[0]
-            w_node = args[1]
             bias_node = args[2] if len(args) >= 3 else kwargs.get("bias", None)
             stride_raw = args[3] if len(args) >= 4 else kwargs.get("stride", 1)
             pad_raw = args[4] if len(args) >= 5 else kwargs.get("padding", 0)
