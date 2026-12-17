@@ -97,16 +97,23 @@ def _fsdp_async_prefetch(fsdp_mod: Any, pass_type: str) -> None:
     caller's current compute stream in PyTorch FSDP2 (`get_all_gather_streams` only returns
     `all_gather_stream` when `async_op=False` under `TrainingState.FORWARD`/`PRE_BACKWARD`).
     Dispatching through `FSDPParamGroup._prefetch_unshard` uses FSDP2's native dedicated
-    high-priority prefetch streams for true 3-way AG/RS/compute overlap.
+    high-priority prefetch streams on accelerators for true 3-way AG/RS/compute overlap,
+    and cleanly invokes `unshard(async_op=True)` on streamless backends (e.g. CPU Gloo).
     """
     get_state = getattr(fsdp_mod, "_get_fsdp_state", None)
     if get_state is not None:
         st = get_state()
-        groups = getattr(st, "_fsdp_param_groups", None) if st is not None else None
-        if groups:
-            for pg in groups:
-                FSDPParamGroup._prefetch_unshard(pg, pass_type)
-            return
+        if st is not None:
+            if hasattr(st, "_lazy_init"):
+                st._lazy_init()
+            groups = getattr(st, "_fsdp_param_groups", None)
+            if groups:
+                for pg in groups:
+                    if hasattr(pg.comm_ctx, "all_gather_copy_in_stream"):
+                        FSDPParamGroup._prefetch_unshard(pg, pass_type)
+                    else:
+                        pg.unshard(async_op=True)
+                return
     if hasattr(fsdp_mod, "unshard"):
         fsdp_mod.unshard(async_op=True)
 
