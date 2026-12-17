@@ -1,0 +1,147 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Parity unit tests for fused MoE Triton kernels and in-place online-softmax CE kernels.
+
+Purpose and Design Rationale
+----------------------------
+Verifies bit-tight numerical parity between ``compiler/fused_moe_ops.py`` kernels (Triton
+on CUDA, exact PyTorch fallback on CPU) and reference PyTorch autograd implementations:
+1. ``fused_gated_act_fwd`` and ``fused_gated_act_bwd`` across SiLU, GELU (tanh), GELU (erf),
+   and ReLU activations.
+2. ``fused_gather_weighted_combine_fwd``, ``fused_gather_sum_bwd``, and
+   ``fused_combine_bwd_prep`` against reference scatter-add autograd.
+3. ``fused_ce_chunk_loss_sum`` and ``fused_ce_chunk_grad_inplace`` against FP32
+   ``F.cross_entropy`` including ``ignore_index=-100`` rows.
+"""
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from torchtitan.distributed.execution_plan.compiler.fused_moe_ops import (
+    fused_ce_chunk_grad_inplace,
+    fused_ce_chunk_loss_sum,
+    fused_combine_bwd_prep,
+    fused_gated_act_bwd,
+    fused_gated_act_fwd,
+    fused_gather_sum_bwd,
+    fused_gather_weighted_combine_fwd,
+)
+
+
+def _test_device() -> torch.device:
+    return torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+
+
+@pytest.mark.parametrize(
+    "act_fn",
+    [
+        F.silu,
+        nn.GELU(approximate="tanh"),
+        nn.GELU(approximate="none"),
+        F.relu,
+    ],
+)
+def test_fused_gated_act_fwd_and_bwd_parity(act_fn) -> None:
+    """Verify fused gated-activation forward and backward match PyTorch autograd."""
+    dev = _test_device()
+    dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
+    atol = 2e-2 if dtype == torch.bfloat16 else 1e-5
+    torch.manual_seed(11)
+
+    gate_up_ref = torch.randn(37, 2 * 130, device=dev, dtype=dtype, requires_grad=True)
+    grad_act = torch.randn(37, 130, device=dev, dtype=dtype)
+
+    g, u = gate_up_ref.chunk(2, dim=-1)
+    act_ref = act_fn(g) * u
+    act_ref.backward(grad_act)
+
+    act_got = fused_gated_act_fwd(gate_up_ref.detach(), act_fn)
+    grad_gu_got = fused_gated_act_bwd(gate_up_ref.detach(), grad_act, act_fn)
+
+    assert torch.allclose(act_got, act_ref.detach(), atol=atol, rtol=atol)
+    assert gate_up_ref.grad is not None
+    assert torch.allclose(grad_gu_got, gate_up_ref.grad, atol=atol, rtol=atol)
+
+
+def test_fused_gather_combine_and_bwd_prep_parity() -> None:
+    """Verify atomic-free gather-combine fwd/bwd and combine-bwd prep match scatter autograd."""
+    dev = _test_device()
+    dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
+    atol = 2e-2 if dtype == torch.bfloat16 else 1e-5
+    torch.manual_seed(23)
+
+    num_tokens, top_k, dim = 29, 8, 96
+    returned = torch.randn(num_tokens * top_k, dim, device=dev, dtype=dtype, requires_grad=True)
+    topk_weights = F.softmax(torch.randn(num_tokens, top_k, device=dev, dtype=torch.float32), dim=-1).requires_grad_(True)
+    send_order = torch.randperm(num_tokens * top_k, device=dev, dtype=torch.long)
+    inv_order = torch.empty_like(send_order)
+    inv_order.scatter_(0, send_order, torch.arange(send_order.numel(), device=dev, dtype=torch.long))
+    inv_order_2d = inv_order.view(num_tokens, top_k)
+
+    flat_tok_ids = torch.arange(num_tokens, device=dev, dtype=torch.long).unsqueeze(1).expand(num_tokens, top_k).reshape(-1)
+    sorted_token_ids = flat_tok_ids.index_select(0, send_order)
+    sorted_weights = topk_weights.reshape(-1).index_select(0, send_order)
+
+    # Reference scatter-add forward + backward
+    weighted_ref = returned * sorted_weights.to(dtype=dtype).unsqueeze(-1)
+    out_ref = returned.new_zeros((num_tokens, dim))
+    out_ref.index_add_(0, sorted_token_ids, weighted_ref)
+    grad_out = torch.randn_like(out_ref)
+    out_ref.backward(grad_out)
+
+    # Fused kernels
+    out_got = fused_gather_weighted_combine_fwd(returned.detach(), inv_order_2d, topk_weights.detach())
+    assert torch.allclose(out_got, out_ref.detach(), atol=atol, rtol=atol)
+
+    grad_ret_got, grad_sw_got = fused_combine_bwd_prep(
+        grad_out,
+        sorted_token_ids,
+        sorted_weights.detach(),
+        returned.detach(),
+        topk_weights.dtype,
+    )
+    grad_fw = torch.empty_like(grad_sw_got)
+    grad_fw.index_copy_(0, send_order, grad_sw_got)
+    grad_tw_got = grad_fw.view_as(topk_weights)
+
+    assert returned.grad is not None and topk_weights.grad is not None
+    assert torch.allclose(grad_ret_got, returned.grad, atol=atol, rtol=atol)
+    assert torch.allclose(grad_tw_got, topk_weights.grad, atol=atol, rtol=atol)
+
+    # Gather-sum backward parity vs index_add_
+    grad_x_ref = grad_ret_got.new_zeros((num_tokens, dim))
+    grad_x_ref.index_add_(0, sorted_token_ids, grad_ret_got)
+    grad_x_got = fused_gather_sum_bwd(grad_ret_got, inv_order_2d)
+    assert torch.allclose(grad_x_got, grad_x_ref, atol=atol, rtol=atol)
+
+
+def test_fused_ce_chunk_loss_and_inplace_grad_parity() -> None:
+    """Verify in-place online-softmax CE chunk loss and gradient match FP32 F.cross_entropy."""
+    dev = _test_device()
+    dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
+    atol = 2e-2 if dtype == torch.bfloat16 else 1e-5
+    torch.manual_seed(31)
+
+    C, V = 17, 5003
+    logits = torch.randn(C, V, device=dev, dtype=dtype, requires_grad=True)
+    targets = torch.randint(0, V, (C,), device=dev, dtype=torch.long)
+    targets[3] = -100
+    targets[11] = -100
+    valid = int((targets != -100).sum().item())
+
+    loss_ref = F.cross_entropy(logits.float(), targets, ignore_index=-100, reduction="sum")
+    (loss_ref / float(valid)).backward()
+
+    loss_got = fused_ce_chunk_loss_sum(logits.detach(), targets, ignore_index=-100)
+    assert torch.allclose(loss_got, loss_ref.detach(), atol=1e-2 if dtype == torch.bfloat16 else 1e-4, rtol=1e-3)
+
+    scale = torch.tensor(1.0 / float(valid), dtype=torch.float32, device=dev)
+    grad_got = fused_ce_chunk_grad_inplace(logits.detach().clone(), targets, scale, ignore_index=-100)
+    assert logits.grad is not None
+    assert torch.allclose(grad_got, logits.grad, atol=atol, rtol=atol)

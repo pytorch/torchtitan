@@ -62,6 +62,8 @@ from torchtitan.distributed.execution_plan.compiler.fused_moe_ops import (
     fused_combine_bwd_prep,
     fused_gated_act_bwd,
     fused_gated_act_fwd,
+    fused_gather_sum_bwd,
+    fused_gather_weighted_combine_fwd,
 )
 from torchtitan.distributed.execution_plan.parallel.ep_nccl import (
     _enqueue_a2a_on_comm_stream,
@@ -69,7 +71,6 @@ from torchtitan.distributed.execution_plan.parallel.ep_nccl import (
     _get_flat_token_ids,
     _get_local_id_grid,
     _get_pinned_split_buf,
-    _weighted_scatter_combine_eager,
 )
 
 
@@ -195,6 +196,7 @@ class _FwdDispatchSlot:
     ep_size: int
     experts_per_rank: int
     send_order: torch.Tensor
+    inv_order_2d: torch.Tensor
     sorted_token_ids: torch.Tensor
     sorted_weights: torch.Tensor
     in_splits: list[int]
@@ -212,6 +214,7 @@ class _BwdSavedSlot:
     num_tokens: int
     ep_size: int
     send_order: torch.Tensor
+    inv_order_2d: torch.Tensor
     sorted_token_ids: torch.Tensor
     sorted_weights: torch.Tensor
     in_splits: list[int]
@@ -339,9 +342,10 @@ def _ep_dispatch_start(
     hidden_states: torch.Tensor,
     topk_indices: torch.Tensor,
     topk_weights: torch.Tensor,
-    ctx_id: int,
+    ctx_id_buf: torch.Tensor,
 ) -> torch.Tensor:
     """Launch async EP token dispatch on the dedicated comm stream and return a CPU slot token."""
+    ctx_id = int(ctx_id_buf[0].item())
     ctx = _EP_OP_REGISTRY.get_context(ctx_id)
     ep_group = ctx.ep_group
     ep_size = dist.get_world_size(group=ep_group)
@@ -357,6 +361,13 @@ def _ep_dispatch_start(
 
     flat_token_ids = _get_flat_token_ids(num_tokens, top_k, hidden_states.device)
     send_order = torch.argsort(flat_experts.to(dtype=torch.int32), stable=False)
+    inv_order = torch.empty_like(send_order)
+    inv_order.scatter_(
+        0,
+        send_order,
+        torch.arange(send_order.numel(), device=send_order.device, dtype=send_order.dtype),
+    )
+    inv_order_2d = inv_order.view(num_tokens, top_k)
     sorted_token_ids = flat_token_ids.index_select(0, send_order)
     sorted_weights = topk_weights.reshape(-1).index_select(0, send_order)
 
@@ -433,6 +444,7 @@ def _ep_dispatch_start(
             ep_size=ep_size,
             experts_per_rank=experts_per_rank,
             send_order=send_order,
+            inv_order_2d=inv_order_2d,
             sorted_token_ids=sorted_token_ids,
             sorted_weights=sorted_weights,
             in_splits=in_splits,
@@ -453,9 +465,9 @@ def _ep_dispatch_start_fake(
     hidden_states: torch.Tensor,
     topk_indices: torch.Tensor,
     topk_weights: torch.Tensor,
-    ctx_id: int,
+    ctx_id_buf: torch.Tensor,
 ) -> torch.Tensor:
-    del hidden_states, topk_indices, topk_weights, ctx_id
+    del hidden_states, topk_indices, topk_weights, ctx_id_buf
     return torch.empty((1,), dtype=torch.int64, device="cpu")
 
 
@@ -467,11 +479,12 @@ def _ep_experts_and_combine(
     topk_weights: torch.Tensor,
     gate_up_proj: torch.Tensor,
     down_proj: torch.Tensor,
-    ctx_id: int,
+    ctx_id_buf: torch.Tensor,
     save_for_backward: bool,
 ) -> torch.Tensor:
     """Await async dispatch, execute local 3D grouped-GEMM experts, and run EP combine."""
-    del topk_indices, topk_weights
+    del topk_indices
+    ctx_id = int(ctx_id_buf[0].item())
     ctx = _EP_OP_REGISTRY.get_context(ctx_id)
     slot_id = int(slot_token[0].item())
     fwd = _EP_OP_REGISTRY.pop_fwd(slot_id)
@@ -513,11 +526,10 @@ def _ep_experts_and_combine(
     else:
         returned = unsorted
 
-    combined = _weighted_scatter_combine_eager(
+    combined = fused_gather_weighted_combine_fwd(
         returned,
-        fwd.sorted_token_ids,
-        fwd.sorted_weights,
-        fwd.num_tokens,
+        fwd.inv_order_2d,
+        topk_weights,
     )
 
     if save_for_backward:
@@ -527,6 +539,7 @@ def _ep_experts_and_combine(
                 num_tokens=fwd.num_tokens,
                 ep_size=fwd.ep_size,
                 send_order=fwd.send_order,
+                inv_order_2d=fwd.inv_order_2d,
                 sorted_token_ids=fwd.sorted_token_ids,
                 sorted_weights=fwd.sorted_weights.detach(),
                 in_splits=fwd.in_splits,
@@ -550,10 +563,10 @@ def _ep_experts_and_combine_fake(
     topk_weights: torch.Tensor,
     gate_up_proj: torch.Tensor,
     down_proj: torch.Tensor,
-    ctx_id: int,
+    ctx_id_buf: torch.Tensor,
     save_for_backward: bool,
 ) -> torch.Tensor:
-    del slot_token, topk_indices, topk_weights, gate_up_proj, down_proj, ctx_id, save_for_backward
+    del slot_token, topk_indices, topk_weights, gate_up_proj, down_proj, ctx_id_buf, save_for_backward
     return torch.empty_like(hidden_states)
 
 
@@ -562,9 +575,10 @@ def _ep_combine_bwd_start(
     grad_out: torch.Tensor,
     slot_token: torch.Tensor,
     topk_weights: torch.Tensor,
-    ctx_id: int,
+    ctx_id_buf: torch.Tensor,
 ) -> torch.Tensor:
     """Compute ``grad_topk_weights`` and launch async inverse-combine ``AllToAll``."""
+    ctx_id = int(ctx_id_buf[0].item())
     ctx = _EP_OP_REGISTRY.get_context(ctx_id)
     slot_id = int(slot_token[0].item())
     saved = _EP_OP_REGISTRY.pop_bwd_saved(slot_id)
@@ -626,9 +640,9 @@ def _ep_combine_bwd_start_fake(
     grad_out: torch.Tensor,
     slot_token: torch.Tensor,
     topk_weights: torch.Tensor,
-    ctx_id: int,
+    ctx_id_buf: torch.Tensor,
 ) -> torch.Tensor:
-    del grad_out, slot_token, topk_weights, ctx_id
+    del grad_out, slot_token, topk_weights, ctx_id_buf
     return torch.empty((1,), dtype=torch.int64, device="cpu")
 
 
@@ -641,10 +655,11 @@ def _ep_experts_bwd_finish(
     topk_weights: torch.Tensor,
     gate_up_proj: torch.Tensor,
     down_proj: torch.Tensor,
-    ctx_id: int,
+    ctx_id_buf: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Await inverse-combine, run local grouped-GEMM backward, and execute inverse-dispatch."""
     del grad_out, topk_indices, topk_weights
+    ctx_id = int(ctx_id_buf[0].item())
     ctx = _EP_OP_REGISTRY.get_context(ctx_id)
     bwd_slot_id = int(bwd_token[0].item())
     pending = _EP_OP_REGISTRY.pop_bwd_pending(bwd_slot_id)
@@ -702,8 +717,7 @@ def _ep_experts_bwd_finish(
     else:
         grad_send_payload = grad_recv
 
-    grad_x = grad_send_payload.new_zeros((saved.num_tokens, grad_send_payload.shape[-1]))
-    grad_x.index_add_(0, saved.sorted_token_ids, grad_send_payload)
+    grad_x = fused_gather_sum_bwd(grad_send_payload, saved.inv_order_2d)
     return grad_x, pending.grad_topk_weights, grad_gu, grad_dn
 
 
@@ -716,9 +730,9 @@ def _ep_experts_bwd_finish_fake(
     topk_weights: torch.Tensor,
     gate_up_proj: torch.Tensor,
     down_proj: torch.Tensor,
-    ctx_id: int,
+    ctx_id_buf: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    del bwd_token, grad_out, topk_indices, ctx_id
+    del bwd_token, grad_out, topk_indices, ctx_id_buf
     return (
         torch.empty_like(hidden_states),
         torch.empty_like(topk_weights),
@@ -736,7 +750,7 @@ def _setup_ep_experts_context(ctx: Any, inputs: tuple[Any, ...], output: torch.T
         topk_weights,
         gate_up_proj,
         down_proj,
-        ctx_id,
+        ctx_id_buf,
         _save_for_backward,
     ) = inputs
     ctx.save_for_backward(
@@ -746,20 +760,28 @@ def _setup_ep_experts_context(ctx: Any, inputs: tuple[Any, ...], output: torch.T
         topk_weights,
         gate_up_proj,
         down_proj,
+        ctx_id_buf,
     )
-    ctx.ctx_id = int(ctx_id)
 
 
 def _ep_experts_autograd_backward(
     ctx: Any,
     grad_out: torch.Tensor,
 ) -> tuple[torch.Tensor | None, ...]:
-    slot_token, hidden_states, topk_indices, topk_weights, gate_up_proj, down_proj = ctx.saved_tensors
+    (
+        slot_token,
+        hidden_states,
+        topk_indices,
+        topk_weights,
+        gate_up_proj,
+        down_proj,
+        ctx_id_buf,
+    ) = ctx.saved_tensors
     bwd_token = torch.ops.torchtitan_ep.combine_bwd_start(
         grad_out,
         slot_token,
         topk_weights,
-        ctx.ctx_id,
+        ctx_id_buf,
     )
     grad_x, grad_tw, grad_gu, grad_dn = torch.ops.torchtitan_ep.experts_bwd_finish(
         bwd_token,
@@ -769,7 +791,7 @@ def _ep_experts_autograd_backward(
         topk_weights,
         gate_up_proj,
         down_proj,
-        ctx.ctx_id,
+        ctx_id_buf,
     )
     return (
         None,
@@ -795,7 +817,7 @@ def invoke_ep_experts_custom_op(
     topk_weights: torch.Tensor,
     gate_up_proj: torch.Tensor,
     down_proj: torch.Tensor,
-    ctx_id: int,
+    ctx_id_buf: torch.Tensor,
 ) -> torch.Tensor:
     """Invoke the static-shape ``dispatch_start`` -> ``experts_and_combine`` EP pair."""
     orig_shape = hidden_states.shape
@@ -813,7 +835,7 @@ def invoke_ep_experts_custom_op(
         h_2d,
         topk_indices,
         topk_weights,
-        ctx_id,
+        ctx_id_buf,
     )
     out_2d = torch.ops.torchtitan_ep.experts_and_combine(
         slot_token,
@@ -822,7 +844,7 @@ def invoke_ep_experts_custom_op(
         topk_weights,
         gate_up_proj,
         down_proj,
-        ctx_id,
+        ctx_id_buf,
         save_for_backward,
     )
     return out_2d if hidden_states.ndim == 2 else out_2d.reshape(orig_shape)

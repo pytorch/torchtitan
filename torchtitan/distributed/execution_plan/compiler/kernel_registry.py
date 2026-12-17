@@ -66,6 +66,10 @@ from torchtitan.distributed.execution_plan.annotations import (
     ComponentRole,
     get_component_spec,
 )
+from torchtitan.distributed.execution_plan.compiler.fused_moe_ops import (
+    fused_ce_chunk_grad_inplace,
+    fused_ce_chunk_loss_sum,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -370,11 +374,10 @@ def chunked_linear_cross_entropy_forward_loss(
     for start in range(0, n_tok, chunk_size):
         end = min(start + chunk_size, n_tok)
         logits_c = F.linear(h_2d[start:end], weight, bias)
-        total_loss = total_loss + F.cross_entropy(
-            logits_c.float(),
+        total_loss = total_loss + fused_ce_chunk_loss_sum(
+            logits_c,
             t_1d[start:end],
             ignore_index=ignore_index,
-            reduction="sum",
         )
     return total_loss / float(valid_count), valid_count
 
@@ -415,16 +418,13 @@ def chunked_linear_cross_entropy_backward(
         end = min(start + chunk_size, n_tok)
         h_c = h_2d[start:end]
         t_c = t_1d[start:end]
-        logits_c = F.linear(h_c, weight, bias).float()
-        probs_c = torch.softmax(logits_c, dim=-1)
-        valid_c = t_c != ignore_index
-        if valid_c.any():
-            rows = torch.arange(end - start, device=h_c.device)[valid_c]
-            probs_c[rows, t_c[valid_c]] -= 1.0
-            probs_c = probs_c * valid_c.to(dtype=probs_c.dtype).unsqueeze(-1)
-        else:
-            probs_c.zero_()
-        grad_logits_c = (probs_c * scale).to(dtype=h_c.dtype)
+        logits_c = F.linear(h_c, weight, bias)
+        grad_logits_c = fused_ce_chunk_grad_inplace(
+            logits_c,
+            t_c,
+            scale,
+            ignore_index=ignore_index,
+        )
         if grad_h is not None:
             grad_h[start:end] = grad_logits_c @ weight
         if grad_w is not None:

@@ -336,6 +336,24 @@ class ShardedGrouped3dExperts(nn.Module):
             if getattr(backend, "name", None) == "nccl_all_to_all"
             else None
         )
+        # Register ctx_id as a non-persistent CPU buffer (kept pinned on CPU across `.to()`
+        # via `_apply`) so all identical MoE layers produce bit-identical FX graphs for
+        # in-process Inductor deduplication and AOTAutograd tracing.
+        if self._ep_ctx_id is not None:
+            self.register_buffer(
+                "_ep_ctx_id_buf",
+                torch.tensor([self._ep_ctx_id], dtype=torch.int64, device="cpu"),
+                persistent=False,
+            )
+        else:
+            self._ep_ctx_id_buf = None
+
+    def _apply(self, fn: Any, recurse: bool = True) -> "ShardedGrouped3dExperts":
+        buf = self._buffers.get("_ep_ctx_id_buf")
+        super()._apply(fn, recurse=recurse)
+        if buf is not None:
+            self._buffers["_ep_ctx_id_buf"] = buf
+        return self
 
     @classmethod
     def from_experts_module(
@@ -417,14 +435,14 @@ class ShardedGrouped3dExperts(nn.Module):
         top_k_index: torch.Tensor,
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
-        if self._ep_ctx_id is not None:
+        if self._ep_ctx_id_buf is not None:
             return invoke_ep_experts_custom_op(
                 hidden_states,
                 top_k_index,
                 top_k_weights,
                 self.gate_up_proj,
                 self.down_proj,
-                self._ep_ctx_id,
+                self._ep_ctx_id_buf,
             )
         run_pipelined = getattr(self._ep_backend, "run_pipelined", None)
         if run_pipelined is not None:

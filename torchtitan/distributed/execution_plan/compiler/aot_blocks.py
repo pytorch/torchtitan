@@ -128,6 +128,7 @@ _COMPILED_MODES = frozenset({"AotInductorCudaGraph", "AotInductorEager", "FusedK
 # Structural FX-code cache: layers of the same archetype whose lowered functional FX graph
 # and input metadata match share a single Inductor-compiled artifact across the whole model.
 _INDUCTOR_SUBGRAPH_CACHE: dict[tuple[Any, ...], Callable[..., Any]] = {}
+_INDUCTOR_COMPILE_FX_CACHE: dict[tuple[Any, ...], Any] = {}
 
 
 def _configure_inductor_runtime() -> None:
@@ -164,11 +165,43 @@ def _inductor_patches_for(compile_mode: str) -> dict[str, Any] | None:
 
 
 def _make_ep_overlap_inductor_backend(compile_mode: str) -> Callable[..., Any]:
-    """Build an Inductor backend that applies ``AsyncEpOverlapPass`` to both fwd and bwd graphs."""
+    """Build an Inductor backend with ``AsyncEpOverlapPass`` and in-process layer deduplication."""
     patches = _inductor_patches_for(compile_mode)
 
     def _inner(sub_gm: fx.GraphModule, sub_inputs: Any, **kwargs: Any) -> Any:
         reorder_async_ep_overlap(sub_gm)
+        can_cache = not any(
+            isinstance(v, torch.SymInt)
+            or (
+                isinstance(v, torch.Tensor)
+                and (
+                    v.is_meta
+                    or any(isinstance(s, torch.SymInt) for s in v.shape)
+                    or any(isinstance(s, torch.SymInt) for s in v.stride())
+                )
+            )
+            for v in sub_inputs
+        )
+        if can_cache:
+            meta = tuple(
+                (tuple(int(s) for s in v.shape), tuple(int(s) for s in v.stride()), str(v.dtype), str(v.device))
+                if isinstance(v, torch.Tensor)
+                else (type(v).__name__, repr(v))
+                for v in sub_inputs
+            )
+            cache_key = (
+                hashlib.sha256(sub_gm.code.encode("utf-8")).hexdigest(),
+                compile_mode,
+                meta,
+                bool(kwargs.get("is_backward", False)),
+                int(kwargs.get("num_fixed", 0)),
+            )
+            cached = _INDUCTOR_COMPILE_FX_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+            compiled = compile_fx_inner(sub_gm, sub_inputs, **kwargs)
+            _INDUCTOR_COMPILE_FX_CACHE[cache_key] = compiled
+            return compiled
         return compile_fx_inner(sub_gm, sub_inputs, **kwargs)
 
     def _backend(gm: fx.GraphModule, example_inputs: list[Any]) -> Any:

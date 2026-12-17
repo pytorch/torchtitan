@@ -76,7 +76,7 @@ if _HAS_TRITON:
         ACT_KIND: tl.constexpr,
         BLOCK_H: tl.constexpr,
     ):
-        row = tl.program_id(0)
+        row = tl.program_id(0).to(tl.int64)
         col_blk = tl.program_id(1)
         offs = col_blk * BLOCK_H + tl.arange(0, BLOCK_H)
         mask = offs < H
@@ -86,21 +86,16 @@ if _HAS_TRITON:
         u = tl.load(row_in + H + offs, mask=mask, other=0.0).to(tl.float32)
 
         if ACT_KIND == 0:
-            # SiLU: g * sigmoid(g)
             a = g * tl.sigmoid(g)
         elif ACT_KIND == 1:
-            # GELU (tanh approximation): 0.5 * g * (1 + tanh(sqrt(2/pi) * (g + 0.044715 * g^3)))
             k = 0.7978845608028654
             inner = k * (g + 0.044715 * g * g * g)
-            # tanh(x) = 2*sigmoid(2*x) - 1
             t = 2.0 * tl.sigmoid(2.0 * inner) - 1.0
             a = 0.5 * g * (1.0 + t)
         elif ACT_KIND == 2:
-            # Exact erf GELU
             cdf = 0.5 * (1.0 + tl.math.erf(g * 0.7071067811865475))
             a = g * cdf
         else:
-            # ReLU
             a = tl.where(g > 0.0, g, 0.0)
 
         res = a * u
@@ -119,7 +114,7 @@ if _HAS_TRITON:
         ACT_KIND: tl.constexpr,
         BLOCK_H: tl.constexpr,
     ):
-        row = tl.program_id(0)
+        row = tl.program_id(0).to(tl.int64)
         col_blk = tl.program_id(1)
         offs = col_blk * BLOCK_H + tl.arange(0, BLOCK_H)
         mask = offs < H
@@ -172,19 +167,120 @@ if _HAS_TRITON:
         stride_gret_m,
         BLOCK_D: tl.constexpr,
     ):
-        row = tl.program_id(0)
-        tok_id = tl.load(tok_ids_ptr + row)
+        row = tl.program_id(0).to(tl.int64)
+        tok_id = tl.load(tok_ids_ptr + row).to(tl.int64)
         w = tl.load(weights_ptr + row).to(tl.float32)
 
-        acc = 0.0
+        acc = tl.zeros((), dtype=tl.float32)
         for start in range(0, D, BLOCK_D):
             offs = start + tl.arange(0, BLOCK_D)
             mask = offs < D
             go = tl.load(grad_out_ptr + tok_id * stride_go_m + offs, mask=mask, other=0.0).to(tl.float32)
             ret = tl.load(returned_ptr + row * stride_ret_m + offs, mask=mask, other=0.0).to(tl.float32)
             tl.store(grad_ret_ptr + row * stride_gret_m + offs, go * w, mask=mask)
-            acc += tl.sum(go * ret, axis=0)
+            acc = acc + tl.sum(go * ret, axis=0)
         tl.store(grad_w_ptr + row, acc)
+
+    @triton.jit
+    def _gather_weighted_combine_kernel(
+        returned_ptr,
+        inv_order_ptr,
+        topk_weights_ptr,
+        out_ptr,
+        D,
+        TOP_K: tl.constexpr,
+        stride_ret_m,
+        stride_inv_n,
+        stride_w_n,
+        stride_out_n,
+        WEIGHTED: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        tok = tl.program_id(0).to(tl.int64)
+        col_blk = tl.program_id(1)
+        offs = col_blk * BLOCK_D + tl.arange(0, BLOCK_D)
+        mask = offs < D
+
+        acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        for k in tl.static_range(0, TOP_K):
+            slot = tl.load(inv_order_ptr + tok * stride_inv_n + k).to(tl.int64)
+            val = tl.load(returned_ptr + slot * stride_ret_m + offs, mask=mask, other=0.0).to(tl.float32)
+            if WEIGHTED:
+                w = tl.load(topk_weights_ptr + tok * stride_w_n + k).to(tl.float32)
+                acc = acc + val * w
+            else:
+                acc = acc + val
+        tl.store(out_ptr + tok * stride_out_n + offs, acc, mask=mask)
+
+    @triton.jit
+    def _ce_chunk_loss_kernel(
+        logits_ptr,
+        targets_ptr,
+        losses_ptr,
+        V,
+        stride_m,
+        ignore_index,
+        BLOCK_V: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        tgt = tl.load(targets_ptr + row).to(tl.int64)
+        if tgt == ignore_index:
+            tl.store(losses_ptr + row, 0.0)
+        else:
+            row_ptr = logits_ptr + row * stride_m
+            m = tl.full((), -1e38, dtype=tl.float32)
+            d = tl.zeros((), dtype=tl.float32)
+            for start in range(0, V, BLOCK_V):
+                offs = start + tl.arange(0, BLOCK_V)
+                mask = offs < V
+                x = tl.load(row_ptr + offs, mask=mask, other=-float("inf")).to(tl.float32)
+                blk_m = tl.max(x, axis=0)
+                new_m = tl.maximum(m, blk_m)
+                d = d * tl.exp(m - new_m) + tl.sum(tl.exp(x - new_m), axis=0)
+                m = new_m
+            lse = m + tl.log(d)
+            tgt_logit = tl.load(row_ptr + tgt).to(tl.float32)
+            tl.store(losses_ptr + row, lse - tgt_logit)
+
+    @triton.jit
+    def _ce_chunk_grad_inplace_kernel(
+        logits_ptr,
+        targets_ptr,
+        scale_ptr,
+        V,
+        stride_m,
+        ignore_index,
+        BLOCK_V: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        tgt = tl.load(targets_ptr + row).to(tl.int64)
+        row_ptr = logits_ptr + row * stride_m
+        if tgt == ignore_index:
+            z = tl.zeros((BLOCK_V,), dtype=tl.float32)
+            for start in range(0, V, BLOCK_V):
+                offs = start + tl.arange(0, BLOCK_V)
+                mask = offs < V
+                tl.store(row_ptr + offs, z, mask=mask)
+        else:
+            scale = tl.load(scale_ptr).to(tl.float32)
+            m = tl.full((), -1e38, dtype=tl.float32)
+            d = tl.zeros((), dtype=tl.float32)
+            for start in range(0, V, BLOCK_V):
+                offs = start + tl.arange(0, BLOCK_V)
+                mask = offs < V
+                x = tl.load(row_ptr + offs, mask=mask, other=-float("inf")).to(tl.float32)
+                blk_m = tl.max(x, axis=0)
+                new_m = tl.maximum(m, blk_m)
+                d = d * tl.exp(m - new_m) + tl.sum(tl.exp(x - new_m), axis=0)
+                m = new_m
+            lse = m + tl.log(d)
+            for start in range(0, V, BLOCK_V):
+                offs = start + tl.arange(0, BLOCK_V)
+                mask = offs < V
+                x = tl.load(row_ptr + offs, mask=mask, other=-float("inf")).to(tl.float32)
+                p = tl.exp(x - lse)
+                p = tl.where(offs == tgt, p - 1.0, p)
+                tl.store(row_ptr + offs, p * scale, mask=mask)
 
 
 def fused_gated_act_fwd(
@@ -322,3 +418,143 @@ def fused_combine_bwd_prep(
     grad_ret = grad_weighted * sorted_weights.to(dtype=grad_weighted.dtype).unsqueeze(-1)
     grad_sorted_w = (grad_weighted * returned_unweighted).sum(dim=-1).to(dtype=weight_dtype)
     return grad_ret, grad_sorted_w
+
+
+def fused_gather_weighted_combine_fwd(
+    returned: torch.Tensor,
+    inv_order_2d: torch.Tensor,
+    topk_weights: torch.Tensor,
+) -> torch.Tensor:
+    """Atomic-free deterministic Triton gather-weighted-sum replacing ``mul + index_add_``."""
+    num_tokens, top_k = int(inv_order_2d.shape[0]), int(inv_order_2d.shape[1])
+    D = int(returned.shape[-1])
+    if num_tokens == 0:
+        return returned.new_empty((0, D))
+    if _HAS_TRITON and returned.is_cuda and top_k <= 16:
+        ret_c = returned.contiguous()
+        inv_c = inv_order_2d.contiguous()
+        w_c = topk_weights.contiguous()
+        out = torch.empty((num_tokens, D), dtype=ret_c.dtype, device=ret_c.device)
+        block_d = 512 if D <= 512 else 1024
+        grid = (num_tokens, triton.cdiv(D, block_d))
+        _gather_weighted_combine_kernel[grid](
+            ret_c,
+            inv_c,
+            w_c,
+            out,
+            D,
+            TOP_K=top_k,
+            stride_ret_m=ret_c.stride(0),
+            stride_inv_n=inv_c.stride(0),
+            stride_w_n=w_c.stride(0),
+            stride_out_n=out.stride(0),
+            WEIGHTED=True,
+            BLOCK_D=block_d,
+        )
+        return out
+    gathered = returned.index_select(0, inv_order_2d.reshape(-1)).view(num_tokens, top_k, D)
+    return (gathered * topk_weights.to(dtype=gathered.dtype).unsqueeze(-1)).sum(dim=1)
+
+
+def fused_gather_sum_bwd(
+    grad_send_payload: torch.Tensor,
+    inv_order_2d: torch.Tensor,
+) -> torch.Tensor:
+    """Atomic-free deterministic Triton gather-sum replacing ``new_zeros + index_add_``."""
+    num_tokens, top_k = int(inv_order_2d.shape[0]), int(inv_order_2d.shape[1])
+    D = int(grad_send_payload.shape[-1])
+    if num_tokens == 0:
+        return grad_send_payload.new_empty((0, D))
+    if _HAS_TRITON and grad_send_payload.is_cuda and top_k <= 16:
+        g_c = grad_send_payload.contiguous()
+        inv_c = inv_order_2d.contiguous()
+        out = torch.empty((num_tokens, D), dtype=g_c.dtype, device=g_c.device)
+        block_d = 512 if D <= 512 else 1024
+        grid = (num_tokens, triton.cdiv(D, block_d))
+        _gather_weighted_combine_kernel[grid](
+            g_c,
+            inv_c,
+            g_c,  # unused when WEIGHTED=False
+            out,
+            D,
+            TOP_K=top_k,
+            stride_ret_m=g_c.stride(0),
+            stride_inv_n=inv_c.stride(0),
+            stride_w_n=0,
+            stride_out_n=out.stride(0),
+            WEIGHTED=False,
+            BLOCK_D=block_d,
+        )
+        return out
+    return grad_send_payload.index_select(0, inv_order_2d.reshape(-1)).view(num_tokens, top_k, D).sum(dim=1)
+
+
+def fused_ce_chunk_loss_sum(
+    logits_c: torch.Tensor,
+    targets_c: torch.Tensor,
+    *,
+    ignore_index: int = -100,
+) -> torch.Tensor:
+    """Compute sum cross-entropy loss over a chunk without allocating an FP32 ``[C, V]`` copy."""
+    C, V = int(logits_c.shape[0]), int(logits_c.shape[1])
+    if C == 0:
+        return logits_c.new_zeros((), dtype=torch.float32)
+    if _HAS_TRITON and logits_c.is_cuda:
+        l_c = logits_c.contiguous()
+        t_c = targets_c.contiguous()
+        losses = torch.empty((C,), dtype=torch.float32, device=l_c.device)
+        block_v = 4096 if V >= 4096 else 1024
+        _ce_chunk_loss_kernel[(C,)](
+            l_c,
+            t_c,
+            losses,
+            V,
+            l_c.stride(0),
+            int(ignore_index),
+            BLOCK_V=block_v,
+        )
+        return losses.sum()
+    return F.cross_entropy(
+        logits_c.float(),
+        targets_c,
+        ignore_index=ignore_index,
+        reduction="sum",
+    )
+
+
+def fused_ce_chunk_grad_inplace(
+    logits_c: torch.Tensor,
+    targets_c: torch.Tensor,
+    scale: torch.Tensor,
+    *,
+    ignore_index: int = -100,
+) -> torch.Tensor:
+    """Compute scaled cross-entropy gradient in-place on ``logits_c`` with zero FP32 ``[C, V]`` copy."""
+    C, V = int(logits_c.shape[0]), int(logits_c.shape[1])
+    if C == 0:
+        return logits_c
+    if _HAS_TRITON and logits_c.is_cuda:
+        l_c = logits_c.contiguous()
+        t_c = targets_c.contiguous()
+        s_c = scale.to(dtype=torch.float32, device=l_c.device).reshape(1).contiguous()
+        block_v = 4096 if V >= 4096 else 1024
+        _ce_chunk_grad_inplace_kernel[(C,)](
+            l_c,
+            t_c,
+            s_c,
+            V,
+            l_c.stride(0),
+            int(ignore_index),
+            BLOCK_V=block_v,
+        )
+        return l_c
+
+    probs_c = torch.softmax(logits_c.float(), dim=-1)
+    valid_c = targets_c != ignore_index
+    if valid_c.any():
+        rows = torch.arange(C, device=logits_c.device)[valid_c]
+        probs_c[rows, targets_c[valid_c]] -= 1.0
+        probs_c = probs_c * valid_c.to(dtype=probs_c.dtype).unsqueeze(-1)
+    else:
+        probs_c.zero_()
+    return (probs_c * scale.to(dtype=torch.float32)).to(dtype=logits_c.dtype)

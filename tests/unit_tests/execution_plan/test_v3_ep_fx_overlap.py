@@ -145,8 +145,8 @@ def _worker_fx_pass_and_parity(rank: int, world_size: int, port: int) -> None:
                 torch.manual_seed(77)
                 blk = block_cls(dim, inter, sharded, num_experts)
                 x = torch.randn(6, dim, requires_grad=True)
-                pnames = [n for n, _ in blk.named_parameters()]
-                params = [p for _, p in blk.named_parameters()]
+                pnames = [n for n, _ in blk.named_parameters()] + [n for n, _ in blk.named_buffers()]
+                params = [p for _, p in blk.named_parameters()] + [b for _, b in blk.named_buffers()]
 
                 def _fn(x_in: torch.Tensor, *ps: torch.Tensor) -> tuple[torch.Tensor]:
                     return (functional_call(blk, dict(zip(pnames, ps)), (x_in,)),)
