@@ -74,20 +74,10 @@ def _load_residual_tile(
     return values
 
 
-@triton.autotune(
-    configs=[
-        triton.Config(
-            {"BLOCK_N": block_n},
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
-        for block_n in [1, 2, 4, 8]
-        for num_warps in [4, 8, 16]
-        for num_stages in [2, 3]
-    ],
-    key=["SOURCE_BUCKET", "DIM", "HAS_PARTIAL"],
-    cache_results=True,
-)
+# The launchers pass fixed block sizes and warp counts instead of autotuning:
+# they set the reduction order, so a timing-based pick would make two runs differ
+# bitwise. They never depend on the token count, which keeps the forward and
+# the input gradients batch invariant. Chosen on GB300 at D = 7168.
 @triton.jit(do_not_specialize=["NUM_SOURCES"])
 def _attention_residual_forward_kernel(
     partial_block,
@@ -100,7 +90,6 @@ def _attention_residual_forward_kernel(
     lse,
     NUM_TOKENS,
     NUM_SOURCES,
-    SOURCE_BUCKET: tl.constexpr,
     DIM: tl.constexpr,
     EPS: tl.constexpr,
     block_stride_t,
@@ -166,20 +155,6 @@ def _attention_residual_forward_kernel(
     tl.store(output + token * DIM + dim, mixed / score_sum, mask=dim_mask)
 
 
-@triton.autotune(
-    configs=[
-        triton.Config(
-            {"BLOCK_N": block_n},
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
-        for block_n in [1, 2, 4, 8]
-        for num_warps in [4, 8, 16]
-        for num_stages in [2, 3]
-    ],
-    key=["SOURCE_BUCKET", "DIM", "HAS_PARTIAL"],
-    cache_results=True,
-)
 @triton.jit(do_not_specialize=["NUM_SOURCES"])
 def _attention_residual_backward_values_kernel(
     grad_output,
@@ -195,7 +170,6 @@ def _attention_residual_backward_values_kernel(
     grad_score_weight,
     NUM_TOKENS,
     NUM_SOURCES,
-    SOURCE_BUCKET: tl.constexpr,
     DIM: tl.constexpr,
     block_stride_t,
     block_stride_n,
@@ -336,25 +310,6 @@ def _attention_residual_backward_values_kernel(
     tl.store(grad_score_weight + token * DIM + dim, score_weight_grad, mask=dim_mask)
 
 
-@triton.autotune(
-    configs=[
-        triton.Config(
-            {"BLOCK_T": block_t, "BLOCK_D": block_d},
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
-        for block_t, block_d, num_warps in [
-            (1024, 16, 4),
-            (2048, 32, 4),
-            (2048, 32, 8),
-            (4096, 32, 8),
-            (4096, 64, 8),
-        ]
-        for num_stages in [3, 4]
-    ],
-    key=["NUM_TOKENS", "DIM"],
-    cache_results=True,
-)
 @triton.jit
 def _attention_residual_backward_weights_kernel(
     projection_weight,
@@ -425,9 +380,6 @@ def attention_residual_forward_kernel(
         device=block_residual_TND.device,
         dtype=torch.float32,
     )
-    # Bucket source counts like FLA's padded pointer tuple so nearby counts
-    # reuse one autotune result while NUM_SOURCES remains a runtime value.
-    source_bucket = max(8, triton.next_power_of_2(total_sources))
     _attention_residual_forward_kernel[(num_tokens,)](
         partial_block_TD,
         block_residual_TND,
@@ -439,7 +391,6 @@ def attention_residual_forward_kernel(
         lse_T,
         NUM_TOKENS=num_tokens,
         NUM_SOURCES=num_sources,
-        SOURCE_BUCKET=source_bucket,
         DIM=dim,
         EPS=eps,
         block_stride_t=block_residual_TND.stride(0),
@@ -448,7 +399,10 @@ def attention_residual_forward_kernel(
         partial_stride_t=partial_block_TD.stride(0),
         partial_stride_d=partial_block_TD.stride(1),
         HAS_PARTIAL=has_partial,
+        BLOCK_N=1 if total_sources <= 8 else 2,
         BLOCK_D=triton.next_power_of_2(dim),
+        num_warps=4,
+        num_stages=3,
     )
     return output_TD, rstd_NT, logits_NT, lse_T
 
@@ -475,7 +429,6 @@ def attention_residual_backward_kernel(
     )
     grad_projection_weight_1D = torch.empty_like(projection_weight_1D)
     grad_norm_weight_D = torch.empty_like(norm_weight_D)
-    source_bucket = max(8, triton.next_power_of_2(total_sources))
     _attention_residual_backward_values_kernel[(num_tokens,)](
         grad_output_TD,
         partial_block_TD,
@@ -490,7 +443,6 @@ def attention_residual_backward_kernel(
         grad_score_weight_TD,
         NUM_TOKENS=num_tokens,
         NUM_SOURCES=num_sources,
-        SOURCE_BUCKET=source_bucket,
         DIM=dim,
         block_stride_t=block_residual_TND.stride(0),
         block_stride_n=block_residual_TND.stride(1),
@@ -505,13 +457,13 @@ def attention_residual_backward_kernel(
         grad_partial_stride_t=grad_partial_TD.stride(0),
         grad_partial_stride_d=grad_partial_TD.stride(1),
         HAS_PARTIAL=has_partial,
+        BLOCK_N=1,
         BLOCK_D=triton.next_power_of_2(dim),
+        num_warps=4,
+        num_stages=3,
     )
-
-    def grid(meta):
-        return (triton.cdiv(dim, meta["BLOCK_D"]),)
-
-    _attention_residual_backward_weights_kernel[grid](
+    weights_block_d = 16
+    _attention_residual_backward_weights_kernel[(triton.cdiv(dim, weights_block_d),)](
         projection_weight_1D,
         norm_weight_D,
         grad_score_weight_TD,
@@ -519,6 +471,10 @@ def attention_residual_backward_kernel(
         grad_norm_weight_D,
         NUM_TOKENS=num_tokens,
         DIM=dim,
+        BLOCK_T=1024,
+        BLOCK_D=weights_block_d,
+        num_warps=4,
+        num_stages=4,
     )
     return (
         grad_partial_TD,

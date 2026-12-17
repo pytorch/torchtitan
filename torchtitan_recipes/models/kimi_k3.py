@@ -24,7 +24,13 @@ from torchtitan.components.optim import (
     OptimizersContainer,
 )
 from torchtitan.components.tokenizer import MultiModalTokenizer
-from torchtitan.config import CommConfig, derive, PrecisionConfig, TrainingConfig
+from torchtitan.config import (
+    CommConfig,
+    derive,
+    OverrideConfig,
+    PrecisionConfig,
+    TrainingConfig,
+)
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import transform_model_config_
 from torchtitan.distributed.activation_remat import ActivationRematConfig
@@ -361,6 +367,11 @@ def kimi_k3_dist_moe_mxfp8_gb200_512() -> Trainer.Config:
         checkpointer=None,
         comm=CommConfig(init_timeout_seconds=1800, train_timeout_seconds=600),
         metrics=MetricsProcessor.Config(log_freq=1),
+        override=OverrideConfig(
+            imports=[
+                "torchtitan_recipes.overrides.kimi_attention_residual.triton_attention_residual"
+            ]
+        ),
         # Trace one rank per PP stage: PP is the outermost mesh axis, so each
         # stage starts at a multiple of the dp_shard degree.
         profiler=Profiler.Config(
