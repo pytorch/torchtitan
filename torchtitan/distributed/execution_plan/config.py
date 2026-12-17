@@ -156,6 +156,8 @@ class SearchConfig:
     random_seed: int = 42
     explicit_per_mb_limit: int = 128
     use_seeds: bool = True
+    empirical_top_k_eval: int = 1
+    probe_corun_interference: bool = True
 
     def __post_init__(self) -> None:
         if self.num_iterations < 0:
@@ -172,6 +174,8 @@ class SearchConfig:
             raise ValueError("subproblem_budget_ms must be > 0.")
         if self.explicit_per_mb_limit <= 0:
             raise ValueError("explicit_per_mb_limit must be > 0.")
+        if self.empirical_top_k_eval <= 0:
+            raise ValueError("empirical_top_k_eval must be > 0.")
 
 
 @dataclass(kw_only=True, slots=True)

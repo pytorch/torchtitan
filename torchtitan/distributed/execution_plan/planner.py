@@ -73,6 +73,10 @@ from torchtitan.distributed.execution_plan.ir import (
     load_rust_core,
 )
 from torchtitan.distributed.execution_plan.oracle.core import MeasurementOracle
+from torchtitan.distributed.execution_plan.oracle.empirical_selector import (
+    CoRunProbePlanner,
+    EmpiricalPlanSelector,
+)
 from torchtitan.distributed.execution_plan.oracle.probes import ProbeContext
 from torchtitan.distributed.execution_plan.plan_cache import (
     PlanCacheStore,
@@ -231,6 +235,9 @@ class ExecutionPlanner:
             else:
                 missing_pb = None
             missing_dicts = codec.decode_missing_probes(self._broadcast_bytes(missing_pb))
+            if self.config.search.probe_corun_interference:
+                corun_keys = CoRunProbePlanner().build_probe_keys(graph, eff_topo)
+                missing_dicts = [*missing_dicts, *corun_keys]
             if missing_dicts:
                 oracle.batch_measure(missing_dicts)
 
@@ -298,6 +305,7 @@ class ExecutionPlanner:
         loss_fn: Callable[[tuple[torch.Tensor, ...], int], torch.Tensor] | None = None,
         topology: ClusterTopology | None = None,
         enable_gpu_probing: bool = True,
+        model_factory: Callable[[], nn.Module] | None = None,
     ) -> PlannedExecution:
         """Execute Steps 1-6 (Cache -> Capture -> Topology -> Search -> Native Runtime)."""
         if device.type == "cuda":
@@ -429,42 +437,98 @@ class ExecutionPlanner:
                 )
 
             try:
-                runtime = ExecutionRuntime.from_compiled_plan(
-                    captured=captured,
-                    graph=graph,
-                    topology=topo,
-                    compiled_plan_dict=winner,
-                    device=device,
-                    compile_policy=self.config.compile_policy,
-                    memory_pool_cfg=self.config.memory_pool,
-                    state_registry=self.state_registry,
-                    parallel_registry=self.parallel_registry,
-                )
                 codec = load_proto_codec()
                 oracle_table = oracle.to_oracle_table()
                 calibrated_oracle_pb = codec.encode_oracle(oracle_table)
                 calibrated_oracle_json = oracle_table.to_json()
-                if loss_fn is not None:
-                    probe_mbs = [sample_args for _ in range(num_microbatches)]
-                    step_res = runtime.probe_step_with_oom_gate(probe_mbs, loss_fn)
-                    cal_samples_pb = codec.encode_calibration_samples(
-                        [
-                            {
-                                "predicted_us": float(winner["metrics"]["expected_step_us"]),
-                                "actual_us": float(step_res.step_time_us),
-                                "moe_layer_skew_ratios": {},
-                            }
-                        ]
+
+                if (
+                    model_factory is not None
+                    and loss_fn is not None
+                    and self.config.search.empirical_top_k_eval > 1
+                    and len(top_plans) > 1
+                ):
+                    selector = EmpiricalPlanSelector(
+                        warmup_steps=min(1, self.config.oracle.tier3_warmup_steps),
+                        timed_steps=min(3, self.config.oracle.tier3_timed_steps),
                     )
-                    cal_resp_pb = load_rust_core().calibrate_oracle_residuals_pb(
-                        calibrated_oracle_pb,
-                        cal_samples_pb,
+                    winner, runtime, captured, trials = selector.select_best_plan(
+                        candidates=top_plans,
+                        max_candidates=self.config.search.empirical_top_k_eval,
+                        model_factory=model_factory,
+                        sample_args=sample_args,
+                        num_microbatches=num_microbatches,
+                        graph=graph,
+                        topology=topo,
+                        device=device,
+                        config=self.config,
+                        optimizer_spec=opt_spec,
+                        loss_fn=loss_fn,
+                        state_registry=self.state_registry,
+                        parallel_registry=self.parallel_registry,
                     )
-                    cal_resp = codec.decode_calibration_response(cal_resp_pb)
-                    summary["tier3_calibration"] = cal_resp["summary"]
-                    cal_oracle = cal_resp["oracle"]
-                    calibrated_oracle_pb = codec.encode_oracle(cal_oracle)
-                    calibrated_oracle_json = cal_oracle.to_json()
+                    summary["seed_name"] = winner["plan"]["seed_name"]
+                    summary["empirical_tournament"] = [
+                        {
+                            "seed_name": t.seed_name,
+                            "predicted_us": t.predicted_us,
+                            "measured_step_us": t.measured_step_us,
+                            "feasible": t.feasible,
+                        }
+                        for t in trials
+                    ]
+                    cal_samples = [
+                        {
+                            "predicted_us": float(t.predicted_us),
+                            "actual_us": float(t.measured_step_us),
+                            "moe_layer_skew_ratios": {},
+                        }
+                        for t in trials
+                        if t.feasible and t.predicted_us > 0.0
+                    ]
+                    if cal_samples:
+                        cal_resp_pb = load_rust_core().calibrate_oracle_residuals_pb(
+                            calibrated_oracle_pb,
+                            codec.encode_calibration_samples(cal_samples),
+                        )
+                        cal_resp = codec.decode_calibration_response(cal_resp_pb)
+                        summary["tier3_calibration"] = cal_resp["summary"]
+                        cal_oracle = cal_resp["oracle"]
+                        calibrated_oracle_pb = codec.encode_oracle(cal_oracle)
+                        calibrated_oracle_json = cal_oracle.to_json()
+                else:
+                    runtime = ExecutionRuntime.from_compiled_plan(
+                        captured=captured,
+                        graph=graph,
+                        topology=topo,
+                        compiled_plan_dict=winner,
+                        device=device,
+                        compile_policy=self.config.compile_policy,
+                        memory_pool_cfg=self.config.memory_pool,
+                        state_registry=self.state_registry,
+                        parallel_registry=self.parallel_registry,
+                    )
+                    if loss_fn is not None:
+                        probe_mbs = [sample_args for _ in range(num_microbatches)]
+                        step_res = runtime.probe_step_with_oom_gate(probe_mbs, loss_fn)
+                        cal_samples_pb = codec.encode_calibration_samples(
+                            [
+                                {
+                                    "predicted_us": float(winner["metrics"]["expected_step_us"]),
+                                    "actual_us": float(step_res.step_time_us),
+                                    "moe_layer_skew_ratios": {},
+                                }
+                            ]
+                        )
+                        cal_resp_pb = load_rust_core().calibrate_oracle_residuals_pb(
+                            calibrated_oracle_pb,
+                            cal_samples_pb,
+                        )
+                        cal_resp = codec.decode_calibration_response(cal_resp_pb)
+                        summary["tier3_calibration"] = cal_resp["summary"]
+                        cal_oracle = cal_resp["oracle"]
+                        calibrated_oracle_pb = codec.encode_oracle(cal_oracle)
+                        calibrated_oracle_json = cal_oracle.to_json()
 
                 if self.cache_store is not None and rank == 0:
                     self.cache_store.save(

@@ -309,6 +309,7 @@ def auto_plan_and_compile(
     batch_adapter: BatchAdapter | None = None,
     enable_gpu_probing: bool = True,
     cp_mode: str = "ulysses",
+    model_factory: Callable[[], nn.Module] | None = None,
 ) -> ExecutionPlanEngineBridge:
     """One-call planner + compiler + materializer entry point for any PyTorch/TorchTitan model."""
     cfg = config or ExecutionPlannerConfig()
@@ -342,6 +343,7 @@ def auto_plan_and_compile(
         loss_fn=loss_fn,
         topology=topology,
         enable_gpu_probing=enable_gpu_probing,
+        model_factory=model_factory,
     )
     dcp_adapter = ExecutionPlanDcpAdapter(
         captured=planned.captured,

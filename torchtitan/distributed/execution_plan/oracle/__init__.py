@@ -35,6 +35,11 @@ from torchtitan.distributed.execution_plan.oracle.comm_overlap_probes import (
     MemoryTransferProbeExecutor,
 )
 from torchtitan.distributed.execution_plan.oracle.core import MeasurementOracle
+from torchtitan.distributed.execution_plan.oracle.empirical_selector import (
+    CandidateBenchmarkResult,
+    CoRunProbePlanner,
+    EmpiricalPlanSelector,
+)
 from torchtitan.distributed.execution_plan.oracle.probes import (
     ProbeContext,
     ProbeExecutor,
@@ -45,8 +50,11 @@ from torchtitan.distributed.execution_plan.oracle.probes import (
 __all__ = [
     "BlockExecProbeExecutor",
     "BoundaryRedistProbeExecutor",
+    "CandidateBenchmarkResult",
     "CoRunInterferenceProbeExecutor",
+    "CoRunProbePlanner",
     "CommTransferProbeExecutor",
+    "EmpiricalPlanSelector",
     "MeasurementOracle",
     "MemoryTransferProbeExecutor",
     "ProbeContext",
