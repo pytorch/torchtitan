@@ -318,7 +318,7 @@ class _PinnedBufferPool:
         capacity = 1 << max(nbytes - 1, 0).bit_length()
         free = self._free.get(capacity)
         if not free:
-            with local_numa_memory_policy(nbytes=capacity):
+            with local_numa_memory_policy(capacity):
                 return torch.empty(capacity, dtype=torch.uint8, pin_memory=True)[
                     :nbytes
                 ]

@@ -11,12 +11,12 @@ import platform
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import cache
 
 import torch
 
 logger = logging.getLogger(__name__)
 
-_MPOL_DEFAULT = 0
 _MPOL_BIND = 2
 # Linux ABI syscall numbers for (get_mempolicy, set_mempolicy).
 _MEMPOLICY_SYSCALLS: dict[str, tuple[int, int]] = {
@@ -26,23 +26,23 @@ _MEMPOLICY_SYSCALLS: dict[str, tuple[int, int]] = {
 # Keep 1 GiB of headroom on the local node before forcing MPOL_BIND so
 # genuinely oversized allocations spill instead of invoking the OOM killer.
 _MIN_LOCAL_HEADROOM_BYTES = 1 << 30
-_LIBC: ctypes.CDLL | None = None
 
 
+@cache
 def _get_libc() -> ctypes.CDLL:
-    global _LIBC
-    if _LIBC is None:
-        _LIBC = ctypes.CDLL("libc.so.6", use_errno=True)
-    return _LIBC
+    return ctypes.CDLL("libc.so.6", use_errno=True)
 
 
-def _local_reclaimable_bytes(numa_node: int) -> int | None:
+def _local_reclaimable_bytes(
+    numa_node: int, meminfo_path: str | None = None
+) -> int | None:
     """Return free plus clean reclaimable page-cache bytes on ``numa_node``."""
-    path = f"/sys/devices/system/node/node{numa_node}/meminfo"
+    path = meminfo_path or f"/sys/devices/system/node/node{numa_node}/meminfo"
     try:
         with open(path) as f:
             lines = f.readlines()
-    except OSError:
+    except OSError as exc:
+        logger.warning("Cannot read NUMA meminfo %s: %s", path, exc)
         return None
     fields_kb: dict[str, int] = {}
     for line in lines:
@@ -51,6 +51,7 @@ def _local_reclaimable_bytes(numa_node: int) -> int | None:
         if len(parts) >= 4 and parts[3].isdigit():
             fields_kb[parts[2].rstrip(":")] = int(parts[3])
     if "MemFree" not in fields_kb:
+        logger.warning("NUMA meminfo %s missing MemFree field", path)
         return None
     clean_file_kb = max(
         fields_kb.get("FilePages", 0)
@@ -63,58 +64,46 @@ def _local_reclaimable_bytes(numa_node: int) -> int | None:
     return (fields_kb["MemFree"] + clean_file_kb) * 1024
 
 
-def _set_mempolicy(
-    libc: ctypes.CDLL,
-    syscall_nr: int,
-    mode: int,
-    mask: ctypes.Array[ctypes.c_ulong] | None,
-    maxnode: int,
-) -> int:
-    if mask is None:
-        return int(
-            libc.syscall(
-                ctypes.c_long(syscall_nr),
-                ctypes.c_int(mode),
-                ctypes.c_void_p(0),
-                ctypes.c_ulong(0),
-            )
-        )
-    return int(
-        libc.syscall(
-            ctypes.c_long(syscall_nr),
-            ctypes.c_int(mode),
-            ctypes.byref(mask),
-            ctypes.c_ulong(maxnode),
-        )
-    )
-
-
 @contextmanager
 def local_numa_memory_policy(
+    nbytes: int,
     device_index: int | None = None,
-    *,
-    nbytes: int = 0,
 ) -> Iterator[None]:
-    """Bind page allocation to the CUDA device's local NUMA node via ``MPOL_BIND``.
+    """Bind page allocation to the accelerator's local NUMA node via ``MPOL_BIND``.
 
     CPU affinity alone (``maybe_apply_numa_binding``) is not enough under
     Linux's default ``vm.zone_reclaim_mode = 0``: after checkpoint reads fill
     the local node with file page cache, ``MPOL_DEFAULT`` and ``MPOL_PREFERRED``
     spill new pinned buffers onto a remote NUMA node instead of reclaiming
-    clean local page cache. ``MPOL_BIND`` forces local page-cache reclaim when
-    free + clean file-cache memory covers ``nbytes`` plus 1 GiB headroom.
+    clean local page cache. ``MPOL_BIND`` forces local page-cache reclaim.
 
-    No-op outside Linux, on non-CUDA/single-node hosts, or when the local node
-    lacks reclaimable capacity for ``nbytes``.
+    Multi-rank OOM guard: ``nbytes`` is multiplied by the number of devices on
+    the local NUMA node (plus 1 GiB headroom) before checking free plus clean
+    file cache, assuming homogeneous per-rank allocations on that node. If
+    local reclaimable capacity is smaller, ``MPOL_BIND`` is skipped with a
+    warning so oversized allocations spill instead of invoking the OOM killer.
+
+    Every multi-GiB pinned host allocator should wrap its allocation in this
+    context manager so pages stay local even after large checkpoint reads.
+    No-op outside Linux, on non-CUDA/single-node hosts, or when the OOM guard
+    trips.
     """
     syscalls = (
         _MEMPOLICY_SYSCALLS.get(platform.machine()) if sys.platform == "linux" else None
     )
-    if syscalls is None or not torch.cuda.is_available():
+    if syscalls is None or not torch.accelerator.is_available():
+        yield
+        return
+    acc = torch.accelerator.current_accelerator()
+    if acc is None or acc.type != "cuda":
         yield
         return
 
+    # TODO: replace private torch.numa.binding helpers and raw Linux mempolicy
+    # syscalls once PyTorch exposes a public NUMA memory-binding API in
+    # torch.numa (no upstream issue yet).
     from torch.numa.binding import (
+        _get_device_indices_for_numa_node,
         _get_numa_node_index_for_device_index,
         _get_systemwide_numa_node_indices,
     )
@@ -124,24 +113,32 @@ def local_numa_memory_policy(
         if len(all_nodes) <= 1:
             yield
             return
-        idx = torch.cuda.current_device() if device_index is None else device_index
+        idx = (
+            torch.accelerator.current_device_index()
+            if device_index is None
+            else device_index
+        )
         numa_node = _get_numa_node_index_for_device_index(device_index=idx)
-    except (OSError, RuntimeError):
+        devices_on_node = max(
+            1, len(_get_device_indices_for_numa_node(numa_node_index=numa_node))
+        )
+    except (OSError, RuntimeError) as exc:
+        logger.warning(
+            "Skipping MPOL_BIND: failed to resolve local NUMA node (%s).", exc
+        )
         yield
         return
 
     reclaimable = _local_reclaimable_bytes(numa_node)
-    if (
-        nbytes > 0
-        and reclaimable is not None
-        and reclaimable < nbytes + _MIN_LOCAL_HEADROOM_BYTES
-    ):
+    required = nbytes * devices_on_node + _MIN_LOCAL_HEADROOM_BYTES
+    if reclaimable is None or reclaimable < required:
         logger.warning(
-            "Skipping MPOL_BIND on NUMA node %d for %.2f GiB allocation "
-            "(only %.2f GiB free + reclaimable file cache).",
+            "Skipping MPOL_BIND on NUMA node %d for %.2f GiB x %d local devices "
+            "(available free + reclaimable file cache: %s).",
             numa_node,
             nbytes / (1 << 30),
-            reclaimable / (1 << 30),
+            devices_on_node,
+            "unknown" if reclaimable is None else f"{reclaimable / (1 << 30):.2f} GiB",
         )
         yield
         return
@@ -164,29 +161,63 @@ def local_numa_memory_policy(
         )
         != 0
     ):
+        err = ctypes.get_errno()
+        logger.warning(
+            "Skipping MPOL_BIND: get_mempolicy failed (errno=%d: %s).",
+            err,
+            os.strerror(err),
+        )
         yield
         return
 
     bind_mask = (ctypes.c_ulong * nwords)()
     bind_mask[numa_node // 64] = 1 << (numa_node % 64)
-    if _set_mempolicy(libc, set_nr, _MPOL_BIND, bind_mask, maxnode) != 0:
+    if (
+        libc.syscall(
+            ctypes.c_long(set_nr),
+            ctypes.c_int(_MPOL_BIND),
+            ctypes.byref(bind_mask),
+            ctypes.c_ulong(maxnode),
+        )
+        != 0
+    ):
+        err = ctypes.get_errno()
+        logger.warning(
+            "Skipping MPOL_BIND on NUMA node %d: set_mempolicy failed (errno=%d: %s).",
+            numa_node,
+            err,
+            os.strerror(err),
+        )
         yield
         return
 
     try:
         yield
     finally:
-        if prev_mode.value == _MPOL_DEFAULT:
-            _set_mempolicy(libc, set_nr, _MPOL_DEFAULT, None, 0)
-        else:
-            _set_mempolicy(libc, set_nr, prev_mode.value, prev_mask, maxnode)
+        if (
+            libc.syscall(
+                ctypes.c_long(set_nr),
+                ctypes.c_int(prev_mode.value),
+                ctypes.byref(prev_mask),
+                ctypes.c_ulong(maxnode),
+            )
+            != 0
+        ):
+            err = ctypes.get_errno()
+            raise OSError(
+                err,
+                f"Failed to restore NUMA memory policy (mode={prev_mode.value}): "
+                f"{os.strerror(err)}",
+            )
 
 
 def maybe_apply_numa_binding(device_index: int, device_type: str) -> None:
-    """Bind this process to the NUMA node local to its CUDA device.
+    """Bind this process's CPU affinity to the NUMA node local to its CUDA device.
 
-    Call this before allocating pinned CPU memory so first-touch places the
-    allocation on the device-local NUMA node. Non-CUDA devices are a no-op.
+    Call this before spawning host threads or allocating pinned CPU memory; for
+    multi-GiB pinned allocations, also wrap the allocation in
+    ``local_numa_memory_policy`` so clean local page cache does not force remote
+    NUMA placement under ``vm.zone_reclaim_mode = 0``. Non-CUDA devices are a no-op.
     """
     if device_type != "cuda":
         return

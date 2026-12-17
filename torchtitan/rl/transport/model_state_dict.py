@@ -143,7 +143,7 @@ def pinned_buffer(numel: int, *, dtype: torch.dtype = torch.uint8) -> torch.Tens
     # Bind page faults during pin_memory to the GPU's local NUMA node so
     # prior checkpoint page cache does not force remote-socket placement.
     nbytes = numel * dtype.itemsize
-    with local_numa_memory_policy(nbytes=nbytes):
+    with local_numa_memory_policy(nbytes):
         buffer = torch.empty(numel, dtype=dtype, device="cpu")
         pin_memory_utils.pin_memory(buffer.data_ptr(), buffer.nbytes)
     # On the storage, not the tensor: views of the buffer can outlive it.
