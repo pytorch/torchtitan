@@ -52,6 +52,7 @@ Example
 import ctypes
 import gc
 import os
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -273,7 +274,7 @@ def install_global_unified_pool(
 def auto_install_unified_pool_if_ready(
     *,
     hbm_fraction: float = 0.90,
-    cache_dir: str | Path = ".execution_plan_artifacts",
+    cache_dir: str | Path | None = None,
     cxx_compiler: str = "g++",
 ) -> bool:
     """Install the global static pool transparently when CUDA is ready and uninitialized.
@@ -288,9 +289,19 @@ def auto_install_unified_pool_if_ready(
         return False
     if not torch.cuda.is_available() or torch.cuda.is_initialized():
         return False
+    resolved_cache = (
+        cache_dir
+        if cache_dir is not None
+        else Path(
+            os.environ.get(
+                "EP_ARTIFACT_CACHE_DIR",
+                str(Path(tempfile.gettempdir()) / "torchtitan_ep_artifacts"),
+            )
+        )
+    )
     install_global_unified_pool(
         hbm_fraction=hbm_fraction,
-        cache_dir=cache_dir,
+        cache_dir=resolved_cache,
         cxx_compiler=cxx_compiler,
     )
     return True
