@@ -36,15 +36,21 @@ def test_sparse_xor_round_trip_across_windows_and_pieces(monkeypatch):
         torch.testing.assert_close(words, training, rtol=0, atol=0)
         assert encoded is not None
         records = [record for record in encoded if record is not None]
-        assert [offset for offset, _ in records] == [0, 8]
+        assert [(offset, num_changes) for offset, _, num_changes in records] == [
+            (0, 1),
+            (8, 2),
+        ]
         batches = generator.decode(
-            [(0, "w", offset, payload) for offset, payload in records],
+            [
+                (0, "w", offset, payload, num_changes)
+                for offset, payload, num_changes in records
+            ],
             executor=executor,
             allocate=torch.empty,
         )
 
     # The decoded batch must still work after the receive buffers are reused.
-    for _, payload in records:
+    for _, payload, _ in records:
         payload.zero_()
     apply_ = batches[0].on_device(previous.device)
     apply_("w", previous)

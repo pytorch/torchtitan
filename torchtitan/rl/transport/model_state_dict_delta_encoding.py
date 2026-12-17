@@ -426,12 +426,13 @@ class DeltaRecordCodec(Configurable, ABC):
         executor: ThreadPoolExecutor,
         compress: Callable[[torch.Tensor], torch.Tensor] | None = None,
         stream: torch.Stream | None = None,
-    ) -> Iterator[tuple[int, torch.Tensor] | None] | None:
+    ) -> Iterator[tuple[int, torch.Tensor, int] | None] | None:
         """Stage new values and return their delta records.
 
         Pass the staging stream for accelerator tensors, or None for CPU tensors.
         Items are (staging byte offset, record passed through ``compress``, or as
-        is if None), or None for unchanged pieces. Return None instead of an iterator if the push needs a full read.
+        is if None, number of changes in the record), or None for unchanged
+        pieces. Return None instead of an iterator if the push needs a full read.
         Consume the iterator before encoding another push.
         """
 
@@ -444,7 +445,7 @@ class DeltaRecordCodec(Configurable, ABC):
     @abstractmethod
     def decode(
         self,
-        records: Iterable[tuple[int, str, int, torch.Tensor]],
+        records: Iterable[tuple[int, str, int, torch.Tensor, int]],
         *,
         executor: ThreadPoolExecutor,
         allocate: Callable[..., torch.Tensor],
@@ -460,14 +461,15 @@ class DeltaRecordCodec(Configurable, ABC):
         - byte offset within key: where the piece starts in this generator
           rank's shard of the key;
         - payload: the record's bytes as received, still compressed if the
-          trainer compressed them.
+          trainer compressed them;
+        - number of changes: in the record, from its header entry.
 
         E.g. ``wq`` in load group 0, and ``wk`` in load group 1 split across two
         trainer ranks, so it has two pieces::
 
-            records:  [(0, "wq", 0, wq_record),
-                       (1, "wk", 0, wk_record_from_trainer_1),
-                       (1, "wk", 64, wk_record_from_trainer_0)]
+            records:  [(0, "wq", 0, wq_record, 12),
+                       (1, "wk", 0, wk_record_from_trainer_1, 3),
+                       (1, "wk", 64, wk_record_from_trainer_0, 5)]
             returns:  {0: Batch(keys={"wq"}), 1: Batch(keys={"wk"})}
 
         ``decompress`` undoes the trainer's compression (None if records are
@@ -483,7 +485,7 @@ class _SparseXorDecoder(ABC):
     @abstractmethod
     def decode(
         self,
-        records: Iterable[tuple[int, str, int, torch.Tensor]],
+        records: Iterable[tuple[int, str, int, torch.Tensor, int]],
         *,
         executor: ThreadPoolExecutor,
         allocate: Callable[..., torch.Tensor],
@@ -499,7 +501,7 @@ class _CpuSparseXorDecoder(_SparseXorDecoder):
 
     def decode(
         self,
-        records: Iterable[tuple[int, str, int, torch.Tensor]],
+        records: Iterable[tuple[int, str, int, torch.Tensor, int]],
         *,
         executor: ThreadPoolExecutor,
         allocate: Callable[..., torch.Tensor],
@@ -510,9 +512,9 @@ class _CpuSparseXorDecoder(_SparseXorDecoder):
         """
 
         def decode_piece(
-            record: tuple[int, str, int, torch.Tensor],
+            record: tuple[int, str, int, torch.Tensor, int],
         ) -> tuple[int, str, int, np.ndarray, np.ndarray]:
-            group, key, byte_offset, payload = record
+            group, key, byte_offset, payload, _ = record
             if decompress is not None:
                 payload = decompress(payload)
             gaps, xors = _decode_record(payload.numpy())
@@ -588,7 +590,7 @@ class SparseXorRecordCodec(DeltaRecordCodec):
         executor: ThreadPoolExecutor,
         compress: Callable[[torch.Tensor], torch.Tensor] | None = None,
         stream: torch.Stream | None = None,
-    ) -> Iterator[tuple[int, torch.Tensor] | None] | None:
+    ) -> Iterator[tuple[int, torch.Tensor, int] | None] | None:
         """Stage and encode changes, or return None if a window exceeds capacity."""
         window_diff = self._window_diff
         assert window_diff is not None
@@ -601,7 +603,7 @@ class SparseXorRecordCodec(DeltaRecordCodec):
         executor: ThreadPoolExecutor,
         compress: Callable[[torch.Tensor], torch.Tensor] | None,
         stream: torch.Stream | None,
-    ) -> Iterator[tuple[int, torch.Tensor] | None] | None:
+    ) -> Iterator[tuple[int, torch.Tensor, int] | None] | None:
         window_diff = self._window_diff
         assert window_diff is not None
         # The counts and sparse outputs must reach CPU before workers read them.
@@ -611,18 +613,22 @@ class SparseXorRecordCodec(DeltaRecordCodec):
         if counts is None:
             return None
 
-        def encode_piece(piece: StagingCopy) -> tuple[int, torch.Tensor] | None:
+        def encode_piece(piece: StagingCopy) -> tuple[int, torch.Tensor, int] | None:
             changes = window_diff.changes_for_piece(piece, counts)
             if changes is None:
                 return None
             record = torch.from_numpy(_encode_record(*changes))
-            return piece.byte_offset, record if compress is None else compress(record)
+            return (
+                piece.byte_offset,
+                record if compress is None else compress(record),
+                sum(positions.size for positions in changes[0]),
+            )
 
         return executor.map(encode_piece, window_diff.pieces)
 
     def decode(
         self,
-        records: Iterable[tuple[int, str, int, torch.Tensor]],
+        records: Iterable[tuple[int, str, int, torch.Tensor, int]],
         *,
         executor: ThreadPoolExecutor,
         allocate: Callable[..., torch.Tensor],
