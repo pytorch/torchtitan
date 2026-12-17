@@ -396,18 +396,6 @@ def _ep_dispatch_start(
     send_counts_per_rank = counts_per_expert.view(ep_size, experts_per_rank)
     recv_counts_per_rank = torch.empty_like(send_counts_per_rank)
 
-    flat_token_ids = _get_flat_token_ids(num_tokens, top_k, hidden_states.device)
-    send_order = torch.argsort(flat_experts.to(dtype=torch.int32), stable=False)
-    inv_order = torch.empty_like(send_order)
-    inv_order.scatter_(
-        0,
-        send_order,
-        torch.arange(send_order.numel(), device=send_order.device, dtype=send_order.dtype),
-    )
-    inv_order_2d = inv_order.view(num_tokens, top_k)
-    sorted_token_ids = flat_token_ids.index_select(0, send_order)
-    sorted_weights = topk_weights.reshape(-1).index_select(0, send_order)
-
     if hidden_states.is_cuda and ep_size > 1:
         comm_stream = _get_ep_comm_stream(hidden_states.device)
         cur_stream = torch.cuda.current_stream(hidden_states.device)
@@ -421,8 +409,9 @@ def _ep_dispatch_start(
         with torch.cuda.stream(comm_stream):
             comm_stream.wait_event(counts_ready_ev)
             # Execute the tiny ~1 KiB routing-count exchange on its dedicated `ep_meta`
-            # communicator so `splits_done_ev.synchronize()` is never head-of-line blocked
-            # behind prefetched ZeRO-3 AllGather / ReduceScatter collectives on `default`.
+            # communicator immediately after `bincount` so it overlaps with `argsort`,
+            # inverse-permutation construction, and token/weight gathering on `cur_stream`,
+            # and is never head-of-line blocked behind ZeRO-3 collectives on `default`.
             dist.all_to_all_single(
                 recv_counts_per_rank,
                 send_counts_per_rank,
@@ -437,8 +426,21 @@ def _ep_dispatch_start(
         recv_counts_per_rank.record_stream(comm_stream)
         both_splits_gpu.record_stream(comm_stream)
 
-        # Overlap token gather on compute stream with metadata AllToAll on comm stream.
+        # Overlap radix sort, inverse-order scatter, and token/weight gather on compute
+        # stream with the in-flight metadata AllToAll + pinned D2H split transfer.
+        flat_token_ids = _get_flat_token_ids(num_tokens, top_k, hidden_states.device)
+        send_order = torch.argsort(flat_experts.to(dtype=torch.int32), stable=False)
+        inv_order = torch.empty_like(send_order)
+        inv_order.scatter_(
+            0,
+            send_order,
+            torch.arange(send_order.numel(), device=send_order.device, dtype=send_order.dtype),
+        )
+        inv_order_2d = inv_order.view(num_tokens, top_k)
+        sorted_token_ids = flat_token_ids.index_select(0, send_order)
+        sorted_weights = topk_weights.reshape(-1).index_select(0, send_order)
         send_payload = hidden_states.detach().index_select(0, sorted_token_ids)
+
         splits_done_ev.synchronize()
         both_splits = splits_cpu_buf.tolist()
         cur_stream.wait_event(splits_done_ev)
@@ -454,6 +456,17 @@ def _ep_dispatch_start(
             comm_stream,
         )
     else:
+        flat_token_ids = _get_flat_token_ids(num_tokens, top_k, hidden_states.device)
+        send_order = torch.argsort(flat_experts.to(dtype=torch.int32), stable=False)
+        inv_order = torch.empty_like(send_order)
+        inv_order.scatter_(
+            0,
+            send_order,
+            torch.arange(send_order.numel(), device=send_order.device, dtype=send_order.dtype),
+        )
+        inv_order_2d = inv_order.view(num_tokens, top_k)
+        sorted_token_ids = flat_token_ids.index_select(0, send_order)
+        sorted_weights = topk_weights.reshape(-1).index_select(0, send_order)
         send_payload = hidden_states.detach().index_select(0, sorted_token_ids).contiguous()
         if ep_size > 1:
             dist.all_to_all_single(
