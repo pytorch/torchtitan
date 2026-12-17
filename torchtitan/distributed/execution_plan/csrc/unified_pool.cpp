@@ -1308,12 +1308,13 @@ void* ep_unified_malloc(ssize_t size, int device, cudaStream_t stream) {
 
     slab->track_stream_locked(stream);
     const size_t aligned = align_up(static_cast<size_t>(size));
-    const bool capturing = DeviceSlab::is_stream_capturing(stream);
-    // Always poll non-blockingly on the allocation hot path: calling `cudaEventSynchronize`
-    // here (even when `scope_depth == 0`, which occurs between every layer op and during
-    // background autograd execution) would drain the GPU pipeline and serialize async
-    // FSDP2 AllGather/ReduceScatter overlap. Blocking reclaim is strictly last-resort OOM recovery.
-    slab->poll_deferred_locked(/*block_all=*/false);
+    // Periodically drain completed deferred events on the hot path without issuing
+    // `cudaEventQuery` / `cudaStreamIsCapturing` on every single allocation (`enter_scope`
+    // and `exit_scope` already poll once per op, and misses always poll immediately below).
+    if (((slab->total_alloc_calls & 127ULL) == 0ULL) &&
+        (!slab->deferred_batches.empty() || !slab->stream_epochs.empty())) {
+        slab->poll_deferred_locked(/*block_all=*/false);
+    }
 
     // Fast path: zero-wait allocation from globally clean or same-stream FIFO-safe extents.
     void* ptr = slab->dual_ended_alloc_locked(aligned, stream, /*allow_cross_stream_wait=*/false);
@@ -1322,7 +1323,7 @@ void* ep_unified_malloc(ssize_t size, int device, cudaStream_t stream) {
     }
 
     // Never record or synchronize CUDA events while capturing a CUDA Graph.
-    if (capturing) {
+    if (DeviceSlab::is_stream_capturing(stream)) {
         return nullptr;
     }
 
@@ -1401,14 +1402,10 @@ void ep_unified_free(void* ptr, ssize_t /*size*/, int device, cudaStream_t strea
     slab->total_free_calls += 1;
     slab->track_stream_locked(stream);
 
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    bool capturing = (stream != nullptr &&
-                      cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-                      cap_status != cudaStreamCaptureStatusNone);
-
     // Single-stream FIFO fast path: when only one CUDA stream has ever touched this device
     // (or during CUDA Graph capture), stream ordering guarantees immediate hazard-free reuse.
-    if (capturing || (slab->observed_streams.size() <= 1 && lb.alloc_stream == stream)) {
+    if ((slab->observed_streams.size() <= 1 && lb.alloc_stream == stream) ||
+        DeviceSlab::is_stream_capturing(stream)) {
         slab->insert_and_coalesce_locked(lb.offset, lb.size);
         return;
     }
