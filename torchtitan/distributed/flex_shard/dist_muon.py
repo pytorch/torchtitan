@@ -1955,6 +1955,14 @@ def _zeropower_via_newtonschulz(
     transposed = result.shape[-2] > result.shape[-1]
     if transposed:
         result = result.transpose(-2, -1)
+    # The symmetric loop scales by b / c; a step with c == 0 needs no G^2.
+    use_symmetric_mm = all(
+        c != 0 for _, _, c in coefficients_by_step
+    ) and _use_quack_symmetric_mm(result)
+    if use_symmetric_mm:
+        # The kernel reads a contiguous wide matrix; tall updates arrive as a
+        # transposed view.
+        result = result.contiguous()
     norm = result.norm(dim=(-2, -1), keepdim=True)
     if normalizer is None:
         result.div_(norm.clamp_min(eps))
@@ -1962,7 +1970,26 @@ def _zeropower_via_newtonschulz(
         normalizer(result, norm, eps)
     del norm
 
-    if result.ndim == 2:
+    if use_symmetric_mm:
+        # TODO: quack_symmetric_mm is private; switch to a public API once
+        # PyTorch exposes one (https://github.com/pytorch/pytorch/pull/201396).
+        from torch._inductor.kernel.symmetric_mm import quack_symmetric_mm
+
+        wide_shape = result.shape
+        matrices = result.reshape(-1, *wide_shape[-2:])
+        del result
+        # X X^T and its square are symmetric, so the kernel computes one
+        # triangle and mirrors it. Unlike addmm, the square is rounded to BF16
+        # before it is combined; folding c into the last baddbmm saves one
+        # more rounding.
+        for a, b, c in coefficients_by_step:
+            gram = quack_symmetric_mm(matrices)
+            gram_update = quack_symmetric_mm(gram).add_(gram, alpha=b / c)
+            del gram
+            matrices = torch.baddbmm(matrices, gram_update, matrices, beta=a, alpha=c)
+            del gram_update
+        result = matrices.reshape(wide_shape)
+    elif result.ndim == 2:
         for a, b, c in coefficients_by_step:
             gram = result @ result.T
             gram_update = torch.addmm(gram, gram, gram, beta=b, alpha=c)
@@ -1985,6 +2012,42 @@ def _zeropower_via_newtonschulz(
         result = matrices.reshape(original_shape)
 
     return result.transpose(-2, -1) if transposed else result
+
+
+# BF16 Newton-Schulz on GB300: the symmetric kernel is 1.3x faster from 4096
+# rows at any batch size, and 1.2x from 3072 rows once a call holds 8 or more
+# matrices. Smaller calls are slower than the general matmul path.
+_SYMMETRIC_MM_MIN_ROWS = 4096
+_SYMMETRIC_MM_MIN_BATCHED_ROWS = 3072
+_SYMMETRIC_MM_MIN_BATCH = 8
+
+
+def _use_quack_symmetric_mm(matrices: Tensor) -> bool:
+    """Whether Newton-Schulz on these wide matrices should use QuACK's kernel.
+
+    The kernel needs SM10x, CuTe DSL, and row and column counts divisible by 8.
+    Elsewhere the PyTorch op falls back to a matmul, which would change the
+    arithmetic, so those cases stay on the general path.
+    """
+    rows, cols = matrices.shape[-2:]
+    if (
+        matrices.device.type != "cuda"
+        or torch.version.hip is not None
+        or rows % 8
+        or cols % 8
+        or rows < _SYMMETRIC_MM_MIN_BATCHED_ROWS
+        or (
+            rows < _SYMMETRIC_MM_MIN_ROWS
+            and math.prod(matrices.shape[:-2]) < _SYMMETRIC_MM_MIN_BATCH
+        )
+        or torch.cuda.get_device_capability(matrices.device)[0] != 10
+    ):
+        return False
+    # TODO: ensure_cute_available is private; use PyTorch's public feasibility
+    # check once it exists (https://github.com/pytorch/pytorch/pull/201396).
+    from torch._inductor.utils import ensure_cute_available
+
+    return ensure_cute_available()
 
 
 def _after_load_state_dict(optimizer: Optimizer) -> None:

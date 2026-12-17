@@ -200,6 +200,18 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                     "TP and CP ranks would initialize identical parameter shards."
                 )
 
+            if (
+                self.comm.process_group_options
+                and self.parallelism.storage_sharding.enable_cpu_offloading
+            ):
+                # The world group is then "<device>:<backend>,cpu:gloo"; an axis
+                # override names one backend and would drop gloo for that axis's
+                # CPU collectives.
+                raise ValueError(
+                    "comm.process_group_options is not supported with "
+                    "parallelism.storage_sharding.enable_cpu_offloading"
+                )
+
             if self.parallelism.num_pp_microbatches <= 0:
                 raise ValueError(
                     "parallelism.num_pp_microbatches must be greater than 0."
@@ -368,7 +380,10 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
                 pipeline_parallel_degree=config.parallelism.pipeline_parallel_degree,
             )
         self.parallelism_context = ParallelismContext.from_config(
-            config.parallelism, topology, dump_folder=self.output_dir
+            config.parallelism,
+            topology,
+            dump_folder=self.output_dir,
+            process_group_options=config.comm.process_group_options,
         )
         # DeviceMesh subgroups do not inherit the world group's timeout.
         dist_utils.set_pg_timeouts(
