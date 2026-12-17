@@ -91,10 +91,31 @@ class ExpertCommBackend(Protocol):
         ...
 
 
+_GATED_ACT_CACHE: dict[Any, Any] = {}
+
+
+def _apply_gated_activation(gate_up: torch.Tensor, act_fn: Any) -> torch.Tensor:
+    """Compute `act_fn(gate) * up` from fused `[T, 2H]` projection, Inductor-fused on CUDA."""
+    if not gate_up.is_cuda or torch.compiler.is_compiling():
+        gate, up = gate_up.chunk(2, dim=-1)
+        return act_fn(gate) * up
+    compiled = _GATED_ACT_CACHE.get(act_fn)
+    if compiled is None:
+        def _gated_act(t: torch.Tensor) -> torch.Tensor:
+            g, u = t.chunk(2, dim=-1)
+            return act_fn(g) * u
+
+        compiled = torch.compile(_gated_act, backend="inductor", dynamic=True)
+        _GATED_ACT_CACHE[act_fn] = compiled
+    return compiled(gate_up)
+
+
 def _grouped_linear(
     x: torch.Tensor,
     weight_3d: torch.Tensor,
     tokens_per_expert: torch.Tensor,
+    *,
+    offs: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute grouped linear `x @ weight_3d[e].T` for expert-major sorted tokens `x`.
 
@@ -107,7 +128,8 @@ def _grouped_linear(
         zero_anchor = (x.sum() + weight_3d.sum()) * 0.0
         return x.new_zeros((0, weight_3d.shape[1])) + zero_anchor
     if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
-        offs = torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
+        if offs is None:
+            offs = torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
         # torch._grouped_mm expects [T, K] x [E, K, N] -> transpose last two dims of [E, N, K].
         return torch._grouped_mm(x, weight_3d.transpose(1, 2), offs=offs)
 
@@ -205,10 +227,15 @@ class VectorizedGroupedMoE(nn.Module):
         routed_x: torch.Tensor,
         tokens_per_expert: torch.Tensor,
     ) -> torch.Tensor:
-        gate = _grouped_linear(routed_x, self.w1_3d, tokens_per_expert)
-        up = _grouped_linear(routed_x, self.w3_3d, tokens_per_expert)
+        offs = (
+            torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
+            if (routed_x.is_cuda and routed_x.dtype in (torch.bfloat16, torch.float16))
+            else None
+        )
+        gate = _grouped_linear(routed_x, self.w1_3d, tokens_per_expert, offs=offs)
+        up = _grouped_linear(routed_x, self.w3_3d, tokens_per_expert, offs=offs)
         act = F.silu(gate) * up
-        return _grouped_linear(act, self.w2_3d, tokens_per_expert)
+        return _grouped_linear(act, self.w2_3d, tokens_per_expert, offs=offs)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_shape = x.shape
@@ -241,25 +268,25 @@ class VectorizedGroupedMoE(nn.Module):
             combined = self._ep_backend.combine(expert_out, state)
             return combined.reshape(orig_shape)
 
-        # Single-device vectorized grouped GEMM path (exact bit-for-bit match with EP).
+        # Single-device vectorized grouped GEMM path (exact match with EP).
         num_tokens = x_2d.shape[0]
         flat_experts = topk_indices.reshape(-1)
         flat_toks = (
-            torch.arange(num_tokens, device=x.device)
+            torch.arange(num_tokens, dtype=torch.long, device=x.device)
             .unsqueeze(1)
             .expand(num_tokens, self.top_k)
             .reshape(-1)
         )
-        order = torch.argsort(flat_experts, stable=True)
-        sorted_experts = flat_experts.index_select(0, order)
-        sorted_x = x_2d.index_select(0, flat_toks.index_select(0, order))
-        counts = torch.bincount(sorted_experts, minlength=self.num_experts)
+        order = torch.argsort(flat_experts.to(dtype=torch.int32), stable=False)
+        sorted_toks = flat_toks.index_select(0, order)
+        sorted_weights = topk_weights.reshape(-1).index_select(0, order)
+        sorted_x = x_2d.index_select(0, sorted_toks)
+        counts = torch.bincount(flat_experts, minlength=self.num_experts)
 
         expert_out = self._run_local_experts(sorted_x, counts)
-        inv = torch.empty_like(order)
-        inv.scatter_(0, order, torch.arange(order.numel(), device=x.device))
-        restored = expert_out.index_select(0, inv).view(num_tokens, self.top_k, self.dim)
-        out = (restored * topk_weights.to(dtype=restored.dtype).unsqueeze(-1)).sum(dim=1)
+        weighted = expert_out * sorted_weights.to(dtype=expert_out.dtype).unsqueeze(-1)
+        out = expert_out.new_zeros((num_tokens, self.dim))
+        out.index_add_(0, sorted_toks, weighted)
         return out.reshape(orig_shape)
 
 
@@ -356,10 +383,14 @@ class ShardedGrouped3dExperts(nn.Module):
         routed_x: torch.Tensor,
         tokens_per_local: torch.Tensor,
     ) -> torch.Tensor:
-        gate_up = _grouped_linear(routed_x, self.gate_up_proj, tokens_per_local)
-        gate, up = gate_up.chunk(2, dim=-1)
-        act = self.act_fn(gate) * up
-        return _grouped_linear(act, self.down_proj, tokens_per_local)
+        offs = (
+            torch.cumsum(tokens_per_local, dim=0, dtype=torch.int32)
+            if (routed_x.is_cuda and routed_x.dtype in (torch.bfloat16, torch.float16))
+            else None
+        )
+        gate_up = _grouped_linear(routed_x, self.gate_up_proj, tokens_per_local, offs=offs)
+        act = _apply_gated_activation(gate_up, self.act_fn)
+        return _grouped_linear(act, self.down_proj, tokens_per_local, offs=offs)
 
     def forward(
         self,
@@ -514,10 +545,14 @@ class LocalGrouped3dExpertsShard(nn.Module):
         sorted_x = hidden_states.index_select(0, sorted_toks)
         counts = torch.bincount(local_idx, minlength=self.local_experts)
 
-        gate_up = _grouped_linear(sorted_x, self.gate_up_proj, counts)
-        gate, up = gate_up.chunk(2, dim=-1)
-        act = self.act_fn(gate) * up
-        expert_out = _grouped_linear(act, self.down_proj, counts)
+        offs = (
+            torch.cumsum(counts, dim=0, dtype=torch.int32)
+            if (sorted_x.is_cuda and sorted_x.dtype in (torch.bfloat16, torch.float16))
+            else None
+        )
+        gate_up = _grouped_linear(sorted_x, self.gate_up_proj, counts, offs=offs)
+        act = _apply_gated_activation(gate_up, self.act_fn)
+        expert_out = _grouped_linear(act, self.down_proj, counts, offs=offs)
 
         weighted = expert_out * sorted_weights.to(dtype=expert_out.dtype).unsqueeze(-1)
         out = expert_out.new_zeros((num_tokens, dim))
