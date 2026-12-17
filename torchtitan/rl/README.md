@@ -289,7 +289,7 @@ For background, see [train/inference mismatch in asynchronous RL](https://yichua
 
 ## Generator fault tolerance
 
-By default the first generator failure ends the run. With `generator_scheduler.min_healthy_generators` set below `num_generators`, the run keeps training while at least that many generators are healthy, meaning in routing:
+By default the first generator failure ends the run. With `generator_scheduler.min_healthy_generators` set below `num_generators`, the run keeps training while at least that many generators are healthy, meaning taking turns:
 
 ```python
 from torchtitan.rl.scheduling.generator_scheduler import GeneratorScheduler
