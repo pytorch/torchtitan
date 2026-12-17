@@ -7,11 +7,14 @@
 """Generator scheduling."""
 
 import asyncio
+import logging
 from dataclasses import dataclass
 from typing import Any
 
 from torchtitan.config import Configurable
 from torchtitan.rl.actors.system import ActorSystem, GeneratorIncarnation
+
+logger = logging.getLogger(__name__)
 
 # A scan of the router's record is one cheap call. Each periodic scan starts 1s after the last one returns, and the
 # controller also scans when training ends and when the validation after training ends.
@@ -24,13 +27,33 @@ _TURN_GRACE_S = 30.0
 
 class GeneratorScheduler(Configurable):
     """Ends the run at the first generator failure, or with a minimum set stops each failed generator off the training
-    path and ends the run once fewer than the minimum are healthy."""
+    path, restarts it in place while restarts are left, and ends the run once fewer than the minimum are healthy."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
         min_healthy_generators: int | None = None
         """Fewest healthy generators (taking turns) the run trains with,
         below ``num_generators``. Unset (the default), no generator may fail, so the first failure ends the run."""
+
+        max_restarts_per_generator: int = 0
+        """How many times each generator restarts in place over the run, each costing one engine startup on its
+        GPUs. Set it to the failures per generator the run should outlast, or 0 to keep failed generators out."""
+
+        def __post_init__(self) -> None:
+            if self.max_restarts_per_generator < 0:
+                raise ValueError(
+                    "generator_scheduler.max_restarts_per_generator must be at least 0, "
+                    f"got {self.max_restarts_per_generator}"
+                )
+            if (
+                self.max_restarts_per_generator > 0
+                and self.min_healthy_generators is None
+            ):
+                raise ValueError(
+                    "generator_scheduler.max_restarts_per_generator requires "
+                    "generator_scheduler.min_healthy_generators, since without a minimum "
+                    "the first generator failure ends the run."
+                )
 
     def __init__(
         self,
@@ -42,24 +65,29 @@ class GeneratorScheduler(Configurable):
         self._config = config
         self._generator_router = generator_router
         self._actor_system = actor_system
-        # The scan lists a failure on every poll, so this keeps the one stop each failed generator gets.
-        self._stops: dict[int, asyncio.Task[None]] = {}
+        # Per generator slot, the failed incarnation its latest recovery started from and that recovery, until the
+        # slot's next failure replaces both, so a failure the scan lists on every poll is recovered once.
+        self._recoveries: dict[
+            int, tuple[GeneratorIncarnation, asyncio.Task[None]]
+        ] = {}
 
     async def run(self) -> None:
-        """Run ``check`` with 1s between scans of the router's record. The stops it starts outlive it, for ``close``."""
+        """Run ``check`` with 1s between scans of the router's record. The recoveries it starts outlive it, for
+        ``close``."""
         while True:
             await self.check()
             await asyncio.sleep(_GENERATOR_POLL_INTERVAL_S)
 
     async def close(self) -> None:
-        """Cancel the stops still running and wait for them, once the run and the validation after it are over."""
-        for stop in self._stops.values():
-            stop.cancel()
-        await asyncio.gather(*self._stops.values(), return_exceptions=True)
+        """Cancel the recoveries still running and wait for them, once the run and the validation after it are over."""
+        recoveries = [recovery for _, recovery in self._recoveries.values()]
+        for recovery in recoveries:
+            recovery.cancel()
+        await asyncio.gather(*recoveries, return_exceptions=True)
 
     async def check(self) -> None:
-        """Scan the router's record and raise if a failure there or a finished stop's error ends the run, else stop
-        each newly failed generator in a task of its own."""
+        """Scan the router's record and raise if a failure there or a finished recovery's error ends the run, else
+        recover each newly failed generator unless a recovery of its slot still runs."""
         health = await self._generator_router.generator_health.call_one()
         failures = [g for g in health if g.failure is not None]
         minimum = (
@@ -74,18 +102,49 @@ class GeneratorScheduler(Configurable):
                 f"Generators [{', '.join(str(g.generator) for g in failures)}] failed, "
                 f"leaving {num_healthy} of {len(health)} healthy where {minimum} are required"
             ) from failures[0].failure
-        for stop in self._stops.values():
-            if stop.done() and not stop.cancelled():
-                if (error := stop.exception()) is not None:
+        for _, recovery in self._recoveries.values():
+            if recovery.done() and not recovery.cancelled():
+                if (error := recovery.exception()) is not None:
                     raise error
         for g in health:
-            if g.failure is not None and g.generator.index not in self._stops:
-                self._stops[g.generator.index] = asyncio.create_task(
-                    self._stop_generator(g.generator)
-                )
+            started, recovery = self._recoveries.get(g.generator.index, (None, None))
+            running = recovery is not None and not recovery.done()
+            if g.failure is not None and g.generator != started and not running:
+                recovery = asyncio.create_task(self._recover(g.generator))
+                self._recoveries[g.generator.index] = g.generator, recovery
 
-    async def _stop_generator(self, generator: GeneratorIncarnation) -> None:
-        """Stop ``generator``, which left routing. A stop that fails or times out raises, which ends the run,
+    async def _recover(self, generator: GeneratorIncarnation) -> None:
+        """Stop ``generator``, which failed, then restart it in place until a restart joins routing or none
+        are left. A generator whose stop failed stays out, since its procs may still hold its GPUs."""
+        while True:
+            if not await self._stop(generator):
+                logger.info(
+                    f"{generator} stays out for the rest of the run, since its stop failed"
+                )
+                return
+            # Each restart is the next incarnation, so an incarnation counts its generator's restarts.
+            if generator.incarnation >= self._config.max_restarts_per_generator:
+                logger.info(
+                    f"{generator} has no restarts left and stays out for the rest of the run"
+                )
+                return
+            generator = GeneratorIncarnation(
+                index=generator.index, incarnation=generator.incarnation + 1
+            )
+            try:
+                handle = await self._actor_system.restart_generator(generator)
+            except Exception:
+                # The actor system logged the failure, and the next pass stops what the restart may have spawned.
+                continue
+            # A join that raises ends the recovery with its error, so the next scan ends the run. The router refuses
+            # this one only once close began, and the actor system's stop at close stops the refused restart.
+            await self._generator_router.join_generator.call_one(
+                generator, handle=handle
+            )
+            return
+
+    async def _stop(self, generator: GeneratorIncarnation) -> bool:
+        """Stop ``generator`` and return whether that worked. A stop that fails or times out raises, ending the run,
         if a reservation on it is still recorded ``_TURN_GRACE_S`` later, as that could be an unfinished turn."""
         try:
             await self._actor_system.stop_generator(generator.index)
@@ -96,3 +155,5 @@ class GeneratorScheduler(Configurable):
                 raise RuntimeError(
                     f"Stopping {generator} failed while a reservation on it is still recorded"
                 ) from error
+            return False
+        return True

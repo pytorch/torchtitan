@@ -716,7 +716,7 @@ class Controller(Configurable):
         config.resolve_overrides()
         config.maybe_log()
         self.actor_system: ActorSystem | None = None
-        # Built by run(). Its stops outlive run()'s loops, so close() ends them first.
+        # Built by run(). Its stops and restarts outlive run()'s loops, so close() ends them first.
         self._generator_scheduler: GeneratorScheduler | None = None
         self.trainer: TrainerHandle | None = None
         self.generator_router: InterGeneratorRouter | None = None

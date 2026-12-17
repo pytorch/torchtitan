@@ -18,9 +18,18 @@ from torchtitan.rl.scheduling.generator_scheduler import GeneratorScheduler
 _ERRORS = {index: RuntimeError(f"generator {index} failed") for index in range(3)}
 
 
-def _failures(*indices: int) -> list[GeneratorHealth]:
-    """The router's scan of three generators, of which those at `indices` failed."""
-    return [
+def _restart(
+    generator: GeneratorIncarnation, failure: BaseException | None = None
+) -> GeneratorHealth:
+    """The scan entry of `generator`, a restart waiting for its first pull, failed with `failure` unless it is None."""
+    return GeneratorHealth(generator=generator, failure=failure, joining=True)
+
+
+def _failures(
+    *indices: int, restart: GeneratorHealth | None = None
+) -> list[GeneratorHealth]:
+    """The router's scan of three generators, of which those at `indices` failed, with `restart` in its slot."""
+    health = [
         GeneratorHealth(
             generator=GeneratorIncarnation(index=index, incarnation=0),
             failure=_ERRORS[index] if index in indices else None,
@@ -28,6 +37,14 @@ def _failures(*indices: int) -> list[GeneratorHealth]:
         )
         for index in range(3)
     ]
+    if restart is not None:
+        health[restart.generator.index] = restart
+    return health
+
+
+_FIRST, _FIRST_RESTART, _SECOND_RESTART = (
+    GeneratorIncarnation(index=1, incarnation=incarnation) for incarnation in range(3)
+)
 
 
 async def _stop_at_once(index: int) -> None:
@@ -93,10 +110,7 @@ def test_a_failed_stop_asks_once_about_its_generator_when_the_grace_ends(
     )
     # The scheduler's sleeps advance the test's clock instead of waiting.
     monkeypatch.setattr(generator_scheduler, "asyncio", SimpleNamespace(sleep=sleep))
-    stop = asyncio.wait_for(
-        scheduler._stop_generator(GeneratorIncarnation(index=1, incarnation=0)),
-        timeout=5,
-    )
+    stop = asyncio.wait_for(scheduler._stop(_FIRST_RESTART), timeout=5)
 
     if ends_the_run:
         with pytest.raises(
@@ -105,8 +119,8 @@ def test_a_failed_stop_asks_once_about_its_generator_when_the_grace_ends(
             asyncio.run(stop)
         assert excinfo.value.__cause__ is stop_error
     else:
-        asyncio.run(stop)
-    assert queries == [(GeneratorIncarnation(index=1, incarnation=0), 30.0)]
+        assert asyncio.run(stop) is False
+    assert queries == [(_FIRST_RESTART, 30.0)]
     # The actor system logs the stop and its failure with the traceback, so the scheduler logs nothing.
     assert caplog.messages == []
 
@@ -231,3 +245,226 @@ def test_close_cancels_the_stops_the_loop_leaves_running(monkeypatch) -> None:
         assert stop_cancelled
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "scans, recovery_runs, recovered",
+    [
+        ([_failures(1)], False, [_FIRST]),
+        ([_failures(1), _failures(1)], True, [_FIRST]),
+        ([_failures(1), _failures(1)], False, [_FIRST]),
+        ([_failures(1), _failures(restart=_restart(_FIRST_RESTART))], False, [_FIRST]),
+        (
+            [_failures(1), _failures(restart=_restart(_FIRST_RESTART, _ERRORS[1]))],
+            False,
+            [_FIRST, _FIRST_RESTART],
+        ),
+        (
+            [_failures(1), _failures(restart=_restart(_FIRST_RESTART, _ERRORS[1]))],
+            True,
+            [_FIRST],
+        ),
+        (
+            [_failures(1), _failures(2, restart=_restart(_FIRST_RESTART, _ERRORS[1]))],
+            True,
+            [_FIRST, GeneratorIncarnation(index=2, incarnation=0)],
+        ),
+    ],
+    ids=[
+        "new_failure",
+        "its_recovery_runs",
+        "its_recovery_ended",
+        "joining_restart",
+        "failed_restart",
+        "failed_restart_while_its_slot_recovers",
+        "other_slot_while_one_recovers",
+    ],
+)
+def test_each_failed_incarnation_gets_one_recovery_once_none_runs_on_its_slot(
+    scans, recovery_runs, recovered, monkeypatch
+) -> None:
+    """A failed incarnation gets one recovery once its slot's last one ends, and a joining restart gets none."""
+    monkeypatch.setattr(generator_scheduler, "_GENERATOR_POLL_INTERVAL_S", 0)
+    started: list[GeneratorIncarnation] = []
+
+    async def recover(generator: GeneratorIncarnation) -> None:
+        started.append(generator)
+        if recovery_runs:
+            await asyncio.Event().wait()
+
+    # After `scans`, every generator fails, which ends the run.
+    scheduler = _scheduler(*scans, _failures(0, 1, 2), min_healthy_generators=1)
+    scheduler._recover = recover
+
+    with pytest.raises(
+        RuntimeError,
+        match=r"Generators \[generator_0, generator_1, generator_2\] failed",
+    ):
+        asyncio.run(asyncio.wait_for(scheduler.run(), timeout=5))
+    assert started == recovered
+
+
+def test_a_restart_waiting_for_its_first_pull_counts_as_unhealthy() -> None:
+    """Generator 0's restart has no failure of its own yet, so with generator 2 failed one of three is healthy."""
+    scan = _failures(2, restart=_restart(GeneratorIncarnation(index=0, incarnation=1)))
+    scheduler = _scheduler(scan, min_healthy_generators=2)
+
+    with pytest.raises(
+        RuntimeError,
+        match=r"Generators \[generator_2\] failed, leaving 1 of 3 healthy",
+    ) as excinfo:
+        asyncio.run(scheduler.check())
+    assert excinfo.value.__cause__ is _ERRORS[2]
+
+
+def test_the_error_names_a_failed_restart_as_the_router_does() -> None:
+    """Generator 1's first restart and generator 2 failed, so one of three is healthy where two are required."""
+    scan = _failures(2, restart=_restart(_FIRST_RESTART, _ERRORS[1]))
+    scheduler = _scheduler(scan, min_healthy_generators=2)
+
+    with pytest.raises(
+        RuntimeError,
+        match=r"Generators \[generator_1_r1, generator_2\] failed, leaving 1 of 3 healthy where 2 are required",
+    ):
+        asyncio.run(scheduler.check())
+
+
+@pytest.mark.parametrize(
+    "failed, max_restarts, failing, events, logged",
+    [
+        (
+            _FIRST,
+            1,
+            set(),
+            [
+                ("stop", 1),
+                ("restart", _FIRST_RESTART),
+                ("join", _FIRST_RESTART, ("handle", _FIRST_RESTART)),
+            ],
+            None,
+        ),
+        (
+            _FIRST_RESTART,
+            1,
+            set(),
+            [("stop", 1)],
+            "has no restarts left and stays out for the rest of the run",
+        ),
+        (
+            _FIRST,
+            2,
+            {("restart", _FIRST_RESTART)},
+            [
+                ("stop", 1),
+                ("restart", _FIRST_RESTART),
+                ("stop", 1),
+                ("restart", _SECOND_RESTART),
+                ("join", _SECOND_RESTART, ("handle", _SECOND_RESTART)),
+            ],
+            None,
+        ),
+        (
+            _FIRST,
+            1,
+            {("stop", 1)},
+            [("stop", 1)],
+            "stays out for the rest of the run, since its stop failed",
+        ),
+    ],
+    ids=["restart_joins", "no_restart_left", "failed_restart_counts", "failed_stop"],
+)
+def test_recovery_restarts_a_stopped_generator_while_it_has_restarts_left(
+    failed, max_restarts, failing, events, logged, monkeypatch, caplog
+) -> None:
+    """A failed generator restarts while restarts are left, failed restarts count, and a failed stop keeps it out."""
+    monkeypatch.setattr(generator_scheduler, "_TURN_GRACE_S", 0)
+    recorded: list[tuple] = []
+
+    async def record(*event) -> None:
+        recorded.append(event)
+        # Yield, so the timeout below can end a recovery that never stops.
+        await asyncio.sleep(0)
+        if event in failing:
+            raise RuntimeError(f"{event} failed")
+
+    async def restart_generator(generator: GeneratorIncarnation) -> tuple:
+        await record("restart", generator)
+        return "handle", generator
+
+    async def has_reservations(generator: GeneratorIncarnation) -> bool:
+        return False
+
+    scheduler = GeneratorScheduler.Config(
+        min_healthy_generators=1, max_restarts_per_generator=max_restarts
+    ).build(
+        generator_router=SimpleNamespace(
+            join_generator=SimpleNamespace(
+                call_one=lambda generator, *, handle: record("join", generator, handle)
+            ),
+            has_reservations=SimpleNamespace(call_one=has_reservations),
+        ),
+        actor_system=SimpleNamespace(
+            stop_generator=lambda index: record("stop", index),
+            restart_generator=restart_generator,
+        ),
+    )
+
+    with caplog.at_level(logging.INFO, logger=generator_scheduler.__name__):
+        asyncio.run(asyncio.wait_for(scheduler._recover(failed), timeout=5))
+
+    assert recorded == events
+    # The actor system logs each stop and restart and their failures, so the scheduler logs only giving up.
+    assert caplog.messages == ([] if logged is None else [f"{failed} {logged}"])
+
+
+def test_recovery_ends_with_the_error_of_a_join_that_raises() -> None:
+    """A join call that raises ends the recovery with its error and stops nothing."""
+    events: list[tuple] = []
+
+    async def stop_generator(index: int) -> None:
+        events.append(("stop", index))
+
+    async def restart_generator(generator: GeneratorIncarnation) -> str:
+        events.append(("restart", generator))
+        return "handle"
+
+    async def join_generator(generator: GeneratorIncarnation, *, handle: str) -> None:
+        events.append(("join", generator, handle))
+        raise RuntimeError("join reply lost")
+
+    scheduler = GeneratorScheduler.Config(
+        min_healthy_generators=1, max_restarts_per_generator=1
+    ).build(
+        generator_router=SimpleNamespace(
+            join_generator=SimpleNamespace(call_one=join_generator)
+        ),
+        actor_system=SimpleNamespace(
+            stop_generator=stop_generator, restart_generator=restart_generator
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="join reply lost"):
+        asyncio.run(asyncio.wait_for(scheduler._recover(_FIRST), timeout=5))
+
+    assert events == [
+        ("stop", 1),
+        ("restart", _FIRST_RESTART),
+        ("join", _FIRST_RESTART, "handle"),
+    ]
+
+
+def test_negative_max_restarts_per_generator_raises() -> None:
+    with pytest.raises(
+        ValueError, match="max_restarts_per_generator must be at least 0"
+    ):
+        GeneratorScheduler.Config(
+            min_healthy_generators=1, max_restarts_per_generator=-1
+        )
+
+
+def test_max_restarts_per_generator_without_a_minimum_raises() -> None:
+    with pytest.raises(
+        ValueError,
+        match="max_restarts_per_generator requires generator_scheduler.min_healthy_generators",
+    ):
+        GeneratorScheduler.Config(max_restarts_per_generator=1)

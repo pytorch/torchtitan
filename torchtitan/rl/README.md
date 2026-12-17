@@ -300,6 +300,7 @@ config.generator_scheduler = GeneratorScheduler.Config(min_healthy_generators=2)
 
 - A crashed engine loop, one busy for 60s without progress (checked only with fault tolerance on), a generator process that dies or freezes, or a failed pull, load, or other router call takes that generator out of routing, and `GeneratorScheduler` stops it off the training path.
 - A turn whose generator is gone gets one more attempt with the same inputs, as a new sample, if another generator is healthy. A request's own error fails its turn without taking the generator out.
+- With `generator_scheduler.max_restarts_per_generator` above 0, a stopped generator restarts on its own GPUs and takes turns again once its first pull succeeds, a pull the trainer's next push and new groups wait for.
 - The run ends once fewer than `min_healthy_generators` generators are healthy or, while it trains or validates, when a generator's stop fails or times out and a reservation on it is still recorded 30s later.
 - Fault tolerance requires `model_state_dict_transport` and `cpu_prefetch` loads.
 

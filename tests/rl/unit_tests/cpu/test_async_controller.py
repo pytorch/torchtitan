@@ -1662,7 +1662,7 @@ def test_a_stop_that_fails_as_training_ends_ends_the_run_at_its_grace_check(
 
 
 def test_close_ends_the_generator_schedulers_stops_before_it_closes_the_generators() -> None:
-    """close() cancels the stops the generator scheduler still runs before anything else closes."""
+    """close() cancels the stops and restarts the generator scheduler still runs before anything else closes."""
     closed: list[str] = []
     controller = object.__new__(Controller)
     controller._generator_scheduler = SimpleNamespace(
@@ -1682,6 +1682,56 @@ def test_close_ends_the_generator_schedulers_stops_before_it_closes_the_generato
     asyncio.run(controller.close())
 
     assert closed == ["scheduler", "generators"]
+
+
+def test_a_restart_in_flight_as_training_ends_joins_during_the_validation_after_training(
+    monkeypatch,
+) -> None:
+    """Generator 0's restart still runs when training ends, and it joins during the validation after training."""
+    monkeypatch.setattr(generator_scheduler_module, "_GENERATOR_POLL_INTERVAL_S", 0.01)
+    restart_started, restart_may_finish = asyncio.Event(), asyncio.Event()
+    restart_joined = asyncio.Event()
+    lost = False
+    joined: list[GeneratorIncarnation] = []
+
+    async def scan():
+        return _scan(RuntimeError("generator 0 lost") if lost else None, None)
+
+    async def restart_generator(generator: GeneratorIncarnation) -> str:
+        restart_started.set()
+        await restart_may_finish.wait()
+        return "handle"
+
+    async def join_generator(generator: GeneratorIncarnation, *, handle: str) -> None:
+        joined.append(generator)
+        restart_joined.set()
+
+    async def trainer_loop(self, *args, **kwargs):
+        nonlocal lost
+        lost = True
+        await restart_started.wait()
+
+    async def validate(self, *, step):
+        if step == 1:
+            restart_may_finish.set()
+            await asyncio.wait_for(restart_joined.wait(), timeout=5)
+        return []
+
+    _run_with_generator_scan(
+        scan,
+        trainer_loop=trainer_loop,
+        validate=validate,
+        validation=ValidationConfig(validate_after_training=True),
+        generator_scheduler=GeneratorScheduler.Config(
+            min_healthy_generators=1, max_restarts_per_generator=1
+        ),
+        actor_system=SimpleNamespace(
+            stop_generator=AsyncMock(), restart_generator=restart_generator
+        ),
+        router_calls={"join_generator": SimpleNamespace(call_one=join_generator)},
+    )
+
+    assert joined == [GeneratorIncarnation(index=0, incarnation=1)]
 
 
 def test_run_with_fault_tolerance_stops_a_failed_generator_and_keeps_training(
