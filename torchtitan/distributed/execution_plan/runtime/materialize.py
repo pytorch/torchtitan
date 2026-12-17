@@ -972,7 +972,7 @@ def materialize_plan(
         cxx_compiler=compile_policy.cxx_compiler,
     )
     if unified_pool is not None and compiled_plan_dict.get("memory_offsets"):
-        unified_pool.bind_static_offsets(compiled_plan_dict["memory_offsets"])
+        unified_pool.bind_static_offsets(compiled_plan_dict["memory_offsets"], rank=rank)
 
     return MaterializedPlan(
         rank=rank,

@@ -406,16 +406,23 @@ class UnifiedMemoryPool:
         finally:
             self.exit_scope(0)
 
-    def bind_static_offsets(self, offsets: list[dict[str, Any]]) -> int:
+    def bind_static_offsets(
+        self,
+        offsets: list[dict[str, Any]],
+        *,
+        rank: int | None = None,
+    ) -> int:
         """Bind Rust's compile-time ``memory_offsets`` table into this device's static slab.
 
-        Entries whose ``device`` field does not match ``self.device_index`` are ignored.
-        Returns the number of bound static offset entries.
+        Entries are filtered by ``rank`` (defaulting to ``self.device_index``) so multi-node
+        ranks (e.g. rank 8 on local GPU 0) bind their exact compiled offset table onto their
+        local CUDA device. Returns the number of bound static offset entries.
         """
+        target_rank = self.device_index if rank is None else int(rank)
         entries: list[_CEpStaticOffsetEntry] = []
         for item in offsets:
             dev_raw = item.get("device")
-            if dev_raw is not None and int(dev_raw) != self.device_index:
+            if dev_raw is not None and int(dev_raw) != target_rank:
                 continue
             size_bytes = int(item.get("size_bytes", 0))
             if size_bytes <= 0:

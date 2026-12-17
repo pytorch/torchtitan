@@ -145,7 +145,11 @@ class ExecutionRuntime:
         self.p2p = P2pTransferManager(materialized.p2p_channels, device=self.device)
 
         if materialized.unified_pool is not None:
-            self.plan_module.bind_unified_pool(str(materialized.unified_pool.so_path))
+            self.plan_module.bind_unified_pool(
+                str(materialized.unified_pool.so_path),
+                int(self.rank),
+                int(materialized.unified_pool.device_index),
+            )
         self._register_aot_streams()
 
         # Pre-index immutable timeline ops and TaskGraph metadata for O(1) lookup in dispatch.

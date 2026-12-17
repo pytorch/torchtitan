@@ -897,7 +897,7 @@ static bool dispatch_single_op(
     return true;
 }
 
-static void bind_baked_static_offsets_to_pool(int32_t device_filter) {
+static void bind_baked_static_offsets_to_pool(int32_t rank_filter, int32_t local_device) {
     if (g_pool_bind_static == nullptr || kNumStaticOffsets == 0u) {
         return;
     }
@@ -907,7 +907,7 @@ static void bind_baked_static_offsets_to_pool(int32_t device_filter) {
         if (s.device < 0) {
             continue;
         }
-        if (device_filter >= 0 && s.device != device_filter) {
+        if (rank_filter >= 0 && s.device != rank_filter) {
             continue;
         }
         EpStaticOffsetEntryAbi entry{};
@@ -916,7 +916,8 @@ static void bind_baked_static_offsets_to_pool(int32_t device_filter) {
         entry.birth_op = s.birth_op;
         entry.death_op = s.death_op;
         entry.region = s.region;
-        by_dev[s.device].push_back(entry);
+        const int32_t target_dev = (rank_filter >= 0 && local_device >= 0) ? local_device : s.device;
+        by_dev[target_dev].push_back(entry);
     }
     for (const auto& kv : by_dev) {
         if (!kv.second.empty()) {
@@ -927,8 +928,9 @@ static void bind_baked_static_offsets_to_pool(int32_t device_filter) {
 
 static PyObject* py_bind_unified_pool(PyObject* /*self*/, PyObject* args) {
     const char* so_path = nullptr;
-    int32_t device_filter = -1;
-    if (!PyArg_ParseTuple(args, "s|i", &so_path, &device_filter)) {
+    int32_t rank_filter = -1;
+    int32_t local_device = -1;
+    if (!PyArg_ParseTuple(args, "s|ii", &so_path, &rank_filter, &local_device)) {
         return nullptr;
     }
     if (g_pool_dl_handle != nullptr) {
@@ -952,7 +954,7 @@ static PyObject* py_bind_unified_pool(PyObject* /*self*/, PyObject* args) {
         PyErr_SetString(PyExc_RuntimeError, "Unified pool symbols missing from shared library.");
         return nullptr;
     }
-    bind_baked_static_offsets_to_pool(device_filter);
+    bind_baked_static_offsets_to_pool(rank_filter, local_device);
     Py_RETURN_NONE;
 }
 
