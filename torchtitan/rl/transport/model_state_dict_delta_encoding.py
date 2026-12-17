@@ -306,7 +306,8 @@ class _SparseXorBatch:
     keys: dict[str, tuple[int, int]]
     """The half-open slice of gaps and XORs for each state dict key."""
     has_unsigned_gaps: bool
-    """Whether any gap exceeds the signed int32 range."""
+    """Whether to read gaps as unsigned 32-bit (needed when any gap exceeds the
+    signed int32 range)."""
 
     @classmethod
     def pack(
@@ -355,6 +356,133 @@ class _SparseXorBatch:
             keys,
             has_unsigned_gaps,
         )
+
+    @classmethod
+    def pack_on_device(
+        cls, changes: list[tuple[str, int, torch.Tensor, int]]
+    ) -> _SparseXorBatch:
+        """Pack one load group's changes from their records, on the records' device
+        (e.g. a GPU), without synchronizing the host.
+
+        Args:
+            changes: One entry per changed piece: its key, its word offset within
+                that key, its record (uint8, as ``_encode_record`` packs it), and
+                its number of changes (from its header entry).
+
+        A record's size and number of changes give its gap width, so the host
+        knows where each gap and XOR is without reading the records, and the
+        device reads them there. E.g. a 19-byte record with 3 changes has 4-byte
+        gaps at bytes 1-12 and XORs at bytes 13-18.
+        """
+        changes = sorted(changes, key=lambda change: change[0])
+        device = changes[0][2].device
+        data = torch.cat([record for _, _, record, _ in changes])
+        # Per record, below. E.g. two records, in key order. ``data`` holds only the
+        # records, which encode the changed words, not the weights:
+        #   A: ``wk``'s one piece, which starts at word 0 of ``wk``. Words 2, 3 and
+        #      7 changed, with XORs 1, 4 and 8: gaps 2, 0, 3, 2 bytes each.
+        #   B: ``wq``'s second piece (``wq`` is split between two trainer ranks
+        #      at word 100000), which starts at word 100000 of ``wq``. Its words 5
+        #      and 70006 changed, with XORs 5 and 6: gaps 5, 70000, which need 4
+        #      bytes each.
+        #
+        #   data:       byte  0      A's gap width (2)
+        #               bytes 1-6    A's 3 gaps
+        #               bytes 7-12   A's 3 XORs
+        #               byte  13     B's gap width (4)
+        #               bytes 14-21  B's 2 gaps
+        #               bytes 22-25  B's 2 XORs
+        #   changes:    [A0, A1, A2] [B0, B1]  (one [] per record; decoded as one
+        #                                       flat list of 5 changes)
+        #   positions:  [2, 3, 7] [100005, 170006]  (changed words)
+        #
+        # The number of changes in the records before it, i.e. where its changes
+        # begin in ``changes`` (``starts``). E.g. [0, 3].
+        cumsum_changes: list[int] = []
+        # The word in its key where its piece starts; E.g. [0, 100000].
+        offsets: list[int] = []
+        # Its number of changes. E.g. [3, 2].
+        counts: list[int] = []
+        # Where its gaps begin in ``data``. E.g. [1, 14].
+        gap_bytes: list[int] = []
+        # Where its XORs begin in ``data``. E.g. [7, 22].
+        xor_bytes: list[int] = []
+        # Bytes per gap, 2 or 4. E.g. [2, 4].
+        gap_itemsizes: list[int] = []
+        keys: dict[str, tuple[int, int]] = {}
+        byte = num_changes = 0
+        for key, offset, record, count in changes:
+            # [gap width (1 byte) | gaps | XORs (2 bytes each)]: the gap bytes must
+            # split evenly into ``count`` gaps of 2 or 4 bytes.
+            gap_itemsize, remainder = divmod(
+                record.numel() - 1 - count * _WORD_NBYTES, max(count, 1)
+            )
+            if count < 1 or remainder or gap_itemsize not in (2, 4):
+                raise ValueError("invalid sparse XOR record")
+            cumsum_changes.append(num_changes)
+            offsets.append(offset)
+            counts.append(count)
+            gap_bytes.append(byte + 1)
+            xor_bytes.append(byte + 1 + count * gap_itemsize)
+            gap_itemsizes.append(gap_itemsize)
+            end = num_changes + count
+            first, _ = keys.get(key, (num_changes, end))
+            keys[key] = (first, end)
+            byte += record.numel()
+            num_changes = end
+        meta = torch.tensor(
+            [cumsum_changes, offsets, counts, gap_bytes, xor_bytes, gap_itemsizes],
+            dtype=torch.int64,
+        )
+        if device.type != "cpu":
+            # Pinned, so the host does not block on the copy.
+            meta = meta.pin_memory().to(device, non_blocking=True)
+        (
+            cumsum_changes,
+            offsets,
+            counts,
+            gap_bytes,
+            xor_bytes,
+            gap_itemsizes,
+        ) = meta.unbind(0)
+        # Per change: which record it is in, and its place in that record (0, 1,
+        # ...). E.g. counts [3, 2] give change_record [0, 0, 0, 1, 1] and
+        # change_in_record [0, 1, 2, 0, 1].
+        change_record = torch.repeat_interleave(
+            torch.arange(len(changes), device=device),
+            counts,
+            output_size=num_changes,
+        )
+        change_in_record = (
+            torch.arange(num_changes, device=device) - cumsum_changes[change_record]
+        )
+        gap_itemsize = gap_itemsizes[change_record]
+        # Gaps and XORs are little-endian integers, but a record can start at an
+        # odd byte, where bytes can't be viewed as int16/int32: gather each value's
+        # bytes into a new (aligned) tensor and view that. In the example, B1's gap
+        # is at byte 14 + 1 * 4 = 18: bytes 18-21 viewed as int32 give 70000. A
+        # 2-byte gap also gathers the 2 bytes after it (the next gap, or the XORs,
+        # still in the record), then keeps its low 16 bits.
+        gap_at = gap_bytes[change_record] + change_in_record * gap_itemsize
+        gaps = data[gap_at[:, None] + torch.arange(4, device=device)]
+        gaps = gaps.view(torch.int32).squeeze(-1)
+        gaps = torch.where(gap_itemsize == 4, gaps, gaps & 0xFFFF)
+        # XORs the same way, 2 bytes each: A's at bytes 7, 9, 11, B's at 22, 24.
+        xor_at = xor_bytes[change_record] + change_in_record * _WORD_NBYTES
+        xors = data[xor_at[:, None] + torch.arange(2, device=device)]
+        xors = xors.view(torch.int16).squeeze(-1)
+        # As in ``pack``: shift each record's first change so that the running sum
+        # of (gap + 1) in ``on_device`` restarts at its piece's offset. A record's
+        # running sum ends at its offset plus its (gap + 1)s: e.g. A ends at
+        # 0 + 3 + 1 + 4 = 8, so B's shift is 100000 - 8.
+        steps = ((gaps.long() & 0xFFFFFFFF) + 1).cumsum(0)
+        before = torch.where(
+            cumsum_changes > 0, steps[(cumsum_changes - 1).clamp_min(0)], 0
+        )
+        ends = offsets + steps[cumsum_changes + counts - 1] - before
+        shifts = offsets - torch.cat([ends.new_zeros(1), ends[:-1]])
+        # The host can't see the gaps: always read them as unsigned.
+        return cls(gaps, xors, cumsum_changes, shifts, keys, True)
 
     def on_device(self, device: torch.device) -> Callable[[str, torch.Tensor], None]:
         """Reconstruct positions once and return an in-place updater for this device."""
@@ -447,7 +575,7 @@ class DeltaRecordCodec(Configurable, ABC):
         self,
         records: Iterable[tuple[int, str, int, torch.Tensor, int]],
         *,
-        executor: ThreadPoolExecutor,
+        executor: ThreadPoolExecutor | None,
         allocate: Callable[..., torch.Tensor],
         decompress: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> dict[int, Batch]:
@@ -473,8 +601,10 @@ class DeltaRecordCodec(Configurable, ABC):
             returns:  {0: Batch(keys={"wq"}), 1: Batch(keys={"wk"})}
 
         ``decompress`` undoes the trainer's compression (None if records are
-        uncompressed), and ``allocate`` makes the batches' buffers. Batches own their data, so the received bytes can be
-        reused once this returns.
+        uncompressed), ``allocate`` makes the batches' buffers, and ``executor``
+        runs CPU work (None for a decoder that has none). Batches own their data, so the
+        received bytes can be reused once this returns, or, for records on a device,
+        by work ordered after this on the current stream.
         """
 
 
@@ -487,7 +617,7 @@ class _SparseXorDecoder(ABC):
         self,
         records: Iterable[tuple[int, str, int, torch.Tensor, int]],
         *,
-        executor: ThreadPoolExecutor,
+        executor: ThreadPoolExecutor | None,
         allocate: Callable[..., torch.Tensor],
         decompress: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> dict[int, DeltaRecordCodec.Batch]:
@@ -503,13 +633,14 @@ class _CpuSparseXorDecoder(_SparseXorDecoder):
         self,
         records: Iterable[tuple[int, str, int, torch.Tensor, int]],
         *,
-        executor: ThreadPoolExecutor,
+        executor: ThreadPoolExecutor | None,
         allocate: Callable[..., torch.Tensor],
         decompress: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> dict[int, DeltaRecordCodec.Batch]:
         """Decode records into one batch per load group (see
         ``DeltaRecordCodec.decode``).
         """
+        assert executor is not None, "the CPU decoder decodes on a thread pool"
 
         def decode_piece(
             record: tuple[int, str, int, torch.Tensor, int],
@@ -554,9 +685,14 @@ class SparseXorRecordCodec(DeltaRecordCodec):
                     f"capacity_divisor must be at least 1, got {self.capacity_divisor}"
                 )
 
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, *, decode_on_device: bool = False):
+        """``decode_on_device`` decodes records where they are, e.g. GPU staging
+        (``_DeviceSparseXorDecoder``), instead of on CPU threads
+        (``_CpuSparseXorDecoder``)."""
         self._capacity_divisor = config.capacity_divisor
-        self._decoder = _CpuSparseXorDecoder()
+        self._decoder = (
+            _DeviceSparseXorDecoder() if decode_on_device else _CpuSparseXorDecoder()
+        )
         self._window_diff: _WindowDiff | None = None
 
     def register_trainer(
@@ -630,7 +766,7 @@ class SparseXorRecordCodec(DeltaRecordCodec):
         self,
         records: Iterable[tuple[int, str, int, torch.Tensor, int]],
         *,
-        executor: ThreadPoolExecutor,
+        executor: ThreadPoolExecutor | None,
         allocate: Callable[..., torch.Tensor],
         decompress: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> dict[int, DeltaRecordCodec.Batch]:
@@ -640,3 +776,37 @@ class SparseXorRecordCodec(DeltaRecordCodec):
         return self._decoder.decode(
             records, executor=executor, allocate=allocate, decompress=decompress
         )
+
+
+class _DeviceSparseXorDecoder(_SparseXorDecoder):
+    """Decodes uncompressed records on the device that holds them, e.g. GPU
+    staging, without a host sync or CPU threads (``_SparseXorBatch.pack_on_device``):
+    each record's number of changes, from its header entry, gives its layout."""
+
+    def decode(
+        self,
+        records: Iterable[tuple[int, str, int, torch.Tensor, int]],
+        *,
+        executor: ThreadPoolExecutor | None,
+        allocate: Callable[..., torch.Tensor],
+        decompress: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> dict[int, DeltaRecordCodec.Batch]:
+        """Decode records into one batch per load group (see
+        ``DeltaRecordCodec.decode``) on the records' device. ``executor`` and
+        ``allocate`` are unused. The decode is queued on the current stream, so
+        only work ordered after it on that stream may reuse the received bytes.
+
+        Raises:
+            ValueError: if ``decompress`` is set: records must be uncompressed.
+        """
+        if decompress is not None:
+            raise ValueError("the device decoder decodes uncompressed records")
+        groups = defaultdict(list)
+        for group, key, byte_offset, payload, num_changes in records:
+            groups[group].append(
+                (key, byte_offset // _WORD_NBYTES, payload, num_changes)
+            )
+        return {
+            group: _SparseXorBatch.pack_on_device(changes)
+            for group, changes in groups.items()
+        }
