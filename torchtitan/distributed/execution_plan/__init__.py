@@ -46,11 +46,17 @@ from torchtitan.distributed.execution_plan.annotations import (
     mark_component,
 )
 from torchtitan.distributed.execution_plan.capture import OptimizerSpec
+from torchtitan.distributed.execution_plan.compiler.ep_overlap_pass import (
+    AsyncEpOverlapPass,
+    OverlapPassStats,
+    reorder_async_ep_overlap,
+)
 from torchtitan.distributed.execution_plan.compiler.hotspot_report import (
     HotspotEntry,
     OptimizationReport,
 )
 from torchtitan.distributed.execution_plan.compiler.kernel_registry import (
+    ChunkedCrossEntropyLoss,
     KernelBenchmarkResult,
     KernelOverride,
     KernelRegistry,
@@ -107,7 +113,9 @@ from torchtitan.distributed.execution_plan.visualize import (
 auto_install_unified_pool_if_ready()
 
 __all__ = [
+    "AsyncEpOverlapPass",
     "BatchAdapter",
+    "ChunkedCrossEntropyLoss",
     "CompilePolicyConfig",
     "ComponentMatcher",
     "ComponentMatcherRegistry",
@@ -128,6 +136,7 @@ __all__ = [
     "OptimizationReport",
     "OptimizerSpec",
     "OracleConfig",
+    "OverlapPassStats",
     "ParameterShardGroup",
     "PlanConstraints",
     "PlannedExecution",
@@ -153,4 +162,5 @@ __all__ = [
     "mark_component",
     "register_kernel",
     "render_plan_report_html",
+    "reorder_async_ep_overlap",
 ]

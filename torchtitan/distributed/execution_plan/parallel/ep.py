@@ -68,6 +68,10 @@ from torchtitan.distributed.execution_plan.meta_init import (
     has_meta_tensors,
     materialize_meta_module_,
 )
+from torchtitan.distributed.execution_plan.parallel.ep_ops import (
+    invoke_ep_experts_custom_op,
+    register_ep_op_context,
+)
 
 if TYPE_CHECKING:
     from torchtitan.distributed.execution_plan.runtime.materialize import DeviceMeshCache
@@ -322,6 +326,16 @@ class ShardedGrouped3dExperts(nn.Module):
         self._ep_backend = backend
         self._ep_sharded_experts = True
         self._ep_size = dist.get_world_size(group=ep_group)
+        self._ep_ctx_id: int | None = (
+            register_ep_op_context(
+                owner=self,
+                num_experts=self.num_experts,
+                ep_group=ep_group,
+                act_fn=act_fn,
+            )
+            if getattr(backend, "name", None) == "nccl_all_to_all"
+            else None
+        )
 
     @classmethod
     def from_experts_module(
@@ -402,21 +416,28 @@ class ShardedGrouped3dExperts(nn.Module):
         hidden_states: torch.Tensor,
         top_k_index: torch.Tensor,
         top_k_weights: torch.Tensor,
-        *,
-        parallel_branch_fn: Any | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
+        if self._ep_ctx_id is not None:
+            return invoke_ep_experts_custom_op(
+                hidden_states,
+                top_k_index,
+                top_k_weights,
+                self.gate_up_proj,
+                self.down_proj,
+                self._ep_ctx_id,
+            )
         run_pipelined = getattr(self._ep_backend, "run_pipelined", None)
         if run_pipelined is not None:
-            return run_pipelined(
+            out = run_pipelined(
                 hidden_states,
                 top_k_index,
                 top_k_weights,
                 num_experts=self.num_experts,
                 ep_group=self._ep_group,
                 expert_fn=self._run_local_experts,
-                parallel_branch_fn=parallel_branch_fn,
             )
-        branch_out = parallel_branch_fn() if parallel_branch_fn is not None else None
+            assert isinstance(out, torch.Tensor)
+            return out
         routed_x, tokens_per_local, state = self._ep_backend.dispatch(
             hidden_states,
             top_k_index,
@@ -425,10 +446,7 @@ class ShardedGrouped3dExperts(nn.Module):
             ep_group=self._ep_group,
         )
         expert_out = self._run_local_experts(routed_x, tokens_per_local)
-        combined = self._ep_backend.combine(expert_out, state)
-        if branch_out is not None:
-            return combined, branch_out
-        return combined
+        return self._ep_backend.combine(expert_out, state)
 
 
 def is_3d_gated_experts_module(mod: nn.Module) -> bool:
@@ -602,82 +620,6 @@ def vectorize_local_3d_experts(module: nn.Module) -> list[tuple[nn.Module, str, 
 _is_3d_gated_experts_module = is_3d_gated_experts_module
 
 
-def _install_shared_branch_ep_overlap(parent: nn.Module) -> bool:
-    """Overlap a sibling dense shared-expert branch with async EP AllToAll dispatch.
-
-    Applies generally to any MoE container with ``(gate, experts=ShardedGrouped3dExperts,
-    shared_experts | shared_expert)`` (e.g. DeepSeek-V3/V4, Kimi-Linear, Mistral-4, Qwen4,
-    GLM-5.3) without modifying parameter names, state_dict keys, or math semantics.
-    """
-    if getattr(parent, "_ep_shared_overlap_installed", False):
-        return False
-    experts = getattr(parent, "experts", None)
-    gate = getattr(parent, "gate", None)
-    if not isinstance(experts, ShardedGrouped3dExperts) or not isinstance(gate, nn.Module):
-        return False
-    shared_attr: str | None = None
-    if isinstance(getattr(parent, "shared_experts", None), nn.Module):
-        shared_attr = "shared_experts"
-    elif isinstance(getattr(parent, "shared_expert", None), nn.Module):
-        shared_attr = "shared_expert"
-    if shared_attr is None:
-        return False
-    shared_gate = getattr(parent, "shared_expert_gate", None)
-    if shared_gate is not None and not isinstance(shared_gate, nn.Module):
-        return False
-
-    orig_forward = parent.forward
-    shared_mod: nn.Module = getattr(parent, shared_attr)
-    # Compile the router and shared-expert branch with Inductor so entering the
-    # `@torch.compiler.disable` async-EP boundary preserves full SwiGLU / router fusion
-    # (zero extra unfused eager kernels).
-    compiled_gate: Any | None = None
-    compiled_shared: Any | None = None
-
-    @torch.compiler.disable
-    def _overlapped_moe_forward(hidden_states: torch.Tensor) -> torch.Tensor:
-        nonlocal compiled_gate, compiled_shared
-        if not hidden_states.is_cuda:
-            return orig_forward(hidden_states)
-        if compiled_gate is None:
-            compiled_gate = torch.compile(gate, backend="inductor", dynamic=False)
-        if compiled_shared is None:
-            if shared_attr == "shared_expert" and shared_gate is not None:
-                def _gated_shared(x_2d: torch.Tensor) -> torch.Tensor:
-                    return F.sigmoid(shared_gate(x_2d)) * shared_mod(x_2d)
-
-                compiled_shared = torch.compile(_gated_shared, backend="inductor", dynamic=False)
-            else:
-                compiled_shared = torch.compile(shared_mod, backend="inductor", dynamic=False)
-
-        orig_shape = hidden_states.shape
-        h_2d = hidden_states.reshape(-1, orig_shape[-1])
-        gate_out = compiled_gate(h_2d if shared_attr == "shared_expert" else hidden_states)
-        if not isinstance(gate_out, tuple) or len(gate_out) < 3:
-            return orig_forward(hidden_states)
-        topk_weights, topk_indices = gate_out[1], gate_out[2]
-
-        def _run_shared() -> torch.Tensor:
-            if shared_attr == "shared_expert":
-                return compiled_shared(h_2d).view(*orig_shape)
-            return compiled_shared(hidden_states)
-
-        res = experts(
-            h_2d,
-            topk_indices,
-            topk_weights,
-            parallel_branch_fn=_run_shared,
-        )
-        if isinstance(res, tuple):
-            routed_out, shared_out = res
-            return routed_out.view(*orig_shape) + shared_out
-        return res.view(*orig_shape) + _run_shared()
-
-    setattr(parent, "forward", _overlapped_moe_forward)
-    setattr(parent, "_ep_shared_overlap_installed", True)
-    return True
-
-
 class ExpertParallelAdapter:
     """Open-Closed `ParallelAdapter` vectorizing local 3D MoE experts and sharding when `ep > 1`."""
 
@@ -757,4 +699,3 @@ class ExpertParallelAdapter:
                 device=device,
             )
             setattr(parent, child_name, sharded)
-            _install_shared_branch_ep_overlap(parent)

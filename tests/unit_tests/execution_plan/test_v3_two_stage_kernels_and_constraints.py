@@ -28,6 +28,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from torchtitan.distributed.execution_plan import (
+    ChunkedCrossEntropyLoss,
     ComponentRole,
     ExecutionPlannerConfig,
     KernelRegistry,
@@ -37,6 +38,11 @@ from torchtitan.distributed.execution_plan import (
     fused_chunked_cross_entropy,
     get_component_spec,
     mark_component,
+)
+from torchtitan.distributed.execution_plan.ir import (
+    EmpiricalDistribution,
+    OracleTable,
+    ProbeRecord,
 )
 
 
@@ -185,9 +191,93 @@ def test_two_stage_planner_constraints_kernel_override_and_report() -> None:
     assert len(bridge.planned.kernel_benchmarks) == 2
     assert all(b.selected == "stage2_mlp_v1" for b in bridge.planned.kernel_benchmarks)
 
+    # Populate realistic Block + Comm ProbeRecords (dict-keyed) and verify hotspot ranking.
+    bridge.planned.oracle_table = OracleTable(
+        records=[
+            ProbeRecord(
+                key={"Block": {"archetype_id": 0, "unit_kind": "Forward"}},
+                latency=EmpiricalDistribution.from_samples([1200.0, 1250.0]),
+                peak_mem_delta_bytes=1024,
+                steady_mem_delta_bytes=512,
+            ),
+            ProbeRecord(
+                key={"Comm": {"kind": "AllReduce", "size_bucket": 65536}},
+                latency=EmpiricalDistribution.from_samples([50.0, 55.0]),
+                peak_mem_delta_bytes=0,
+                steady_mem_delta_bytes=0,
+            ),
+        ]
+    )
     report = bridge.optimization_report()
     text = report.format_text()
     assert "ExecutionPlan Optimization Report" in text
     assert "stage2_mlp_v1" in text
     assert "@register_kernel(" in text
     assert len(report.hotspots) >= 1
+    assert any(h.estimated_compute_us > 0.0 for h in report.hotspots)
+
+
+def test_chunked_cross_entropy_loss_engine_bridge_exact_parity() -> None:
+    """Verify ChunkedCrossEntropyLoss fuses terminal nn.Linear in ExecutionRuntime with exact grads."""
+    torch.manual_seed(99)
+    vocab = 37
+    dim = 16
+
+    class _TinyCausalLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blk = nn.Sequential(nn.Linear(dim, dim), nn.SiLU(), nn.Linear(dim, dim))
+            self.lm_head = nn.Linear(dim, vocab, bias=True)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.lm_head(self.blk(x))
+
+    m_ref = _TinyCausalLM()
+    m_chk = _TinyCausalLM()
+    m_chk.load_state_dict(m_ref.state_dict())
+
+    x = torch.randn(4, 6, dim)
+    targets = torch.randint(0, vocab, (4, 6))
+    targets[0, 1] = -100
+
+    # Match microbatch-averaged loss semantics of `train_step(..., num_microbatches=2)`.
+    loss_ref = torch.zeros(())
+    for x_mb, t_mb in zip(torch.chunk(x, 2, dim=0), torch.chunk(targets, 2, dim=0), strict=True):
+        logits_mb = m_ref(x_mb)
+        loss_mb = (
+            F.cross_entropy(
+                logits_mb.float().reshape(-1, vocab),
+                t_mb.reshape(-1),
+                ignore_index=-100,
+            )
+            / 2.0
+        )
+        loss_mb.backward()
+        loss_ref = loss_ref + loss_mb.detach()
+
+    bridge = auto_plan_and_compile(
+        m_chk,
+        x[:2],
+        num_microbatches=2,
+        config=ExecutionPlannerConfig(
+            plan_cache_dir="/tmp/ep_test_chunked_ce_bridge_cache",
+        ),
+        device=torch.device("cpu"),
+        enable_gpu_probing=False,
+    )
+    try:
+        res = bridge.train_step(
+            (x, targets),
+            num_microbatches=2,
+            loss_fn=ChunkedCrossEntropyLoss(chunk_size=5, ignore_index=-100),
+            optimizer=None,
+            enable_cuda_graphs=False,
+        )
+        assert torch.allclose(res.loss.float(), loss_ref.detach().float(), atol=1e-4, rtol=1e-4)
+        ref_params = dict(m_ref.named_parameters())
+        for name, p_chk in m_chk.named_parameters():
+            p_ref = ref_params[name]
+            assert p_chk.grad is not None and p_ref.grad is not None, f"missing grad for {name}"
+            assert torch.allclose(p_chk.grad, p_ref.grad, atol=1e-4, rtol=1e-4), f"grad mismatch on {name}"
+    finally:
+        bridge.close()

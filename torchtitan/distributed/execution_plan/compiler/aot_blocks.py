@@ -104,6 +104,7 @@ import torch.fx as fx
 import torch.nn as nn
 from torch._functorch.aot_autograd import aot_export_joint_simple
 from torch._functorch.partitioners import min_cut_rematerialization_partition
+from torch._inductor.compile_fx import compile_fx, compile_fx_inner
 from torch._subclasses.fake_tensor import (
     DataDependentOutputException,
     DynamicOutputShapeException,
@@ -116,6 +117,9 @@ from torch.utils.checkpoint import (
     create_selective_checkpoint_contexts,
 )
 
+from torchtitan.distributed.execution_plan.compiler.ep_overlap_pass import (
+    reorder_async_ep_overlap,
+)
 from torchtitan.distributed.execution_plan.config import CompilePolicyConfig
 
 _VALID_REMAT_MODES = frozenset({"none", "full", "attn_only", "ffn_only"})
@@ -151,12 +155,40 @@ def _inductor_mode_for(compile_mode: str) -> str:
     raise ValueError(f"Unsupported compiled BlockCompileMode {compile_mode!r}.")
 
 
+def _inductor_patches_for(compile_mode: str) -> dict[str, Any] | None:
+    if compile_mode == "FusedKernelVariant":
+        return {"max_autotune": True, "triton.cudagraphs": False}
+    if compile_mode in ("AotInductorCudaGraph", "AotInductorEager"):
+        return None
+    raise ValueError(f"Unsupported compiled BlockCompileMode {compile_mode!r}.")
+
+
+def _make_ep_overlap_inductor_backend(compile_mode: str) -> Callable[..., Any]:
+    """Build an Inductor backend that applies ``AsyncEpOverlapPass`` to both fwd and bwd graphs."""
+    patches = _inductor_patches_for(compile_mode)
+
+    def _inner(sub_gm: fx.GraphModule, sub_inputs: Any, **kwargs: Any) -> Any:
+        reorder_async_ep_overlap(sub_gm)
+        return compile_fx_inner(sub_gm, sub_inputs, **kwargs)
+
+    def _backend(gm: fx.GraphModule, example_inputs: list[Any]) -> Any:
+        return compile_fx(
+            gm,
+            example_inputs,
+            inner_compile=_inner,
+            config_patches=patches,
+        )
+
+    return _backend
+
+
 def _compile_functional_gm(
     gm: fx.GraphModule,
     compile_mode: str,
     input_meta_sig: tuple[Any, ...],
 ) -> Callable[..., Any]:
     """Compile a pure functional FX `GraphModule` with Inductor, sharing across identical graphs."""
+    reorder_async_ep_overlap(gm)
     if compile_mode == "ExplicitPythonOp":
         return gm
     _configure_inductor_runtime()
@@ -1134,11 +1166,11 @@ class AotBlockCompiler:
 
         _configure_inductor_runtime()
         # CUDA Graph capture is handled natively by `ep_plan_<hash>.so` at segment granularity;
-        # Inductor fuses kernels inside each block without conflicting internal CUDA Graphs.
+        # Inductor fuses kernels inside each block and applies `AsyncEpOverlapPass` to both
+        # forward and backward FX graphs without conflicting internal CUDA Graphs.
         compiled = torch.compile(
             module,
-            backend="inductor",
-            mode=_inductor_mode_for(compile_mode),
+            backend=_make_ep_overlap_inductor_backend(compile_mode),
         )
         self._compiled_cache[cache_key] = compiled
         return compiled

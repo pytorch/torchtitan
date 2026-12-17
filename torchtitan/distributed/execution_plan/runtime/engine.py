@@ -52,9 +52,15 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
+import torch.nn as nn
 
 from torchtitan.distributed.execution_plan.capture import CapturedModelGraph
 from torchtitan.distributed.execution_plan.compiler.aot_blocks import SplitBackwardContext
+from torchtitan.distributed.execution_plan.compiler.kernel_registry import (
+    ChunkedCrossEntropyLoss,
+    chunked_linear_cross_entropy_backward,
+    chunked_linear_cross_entropy_forward_loss,
+)
 from torchtitan.distributed.execution_plan.compiler.native_build import (
     compile_and_load_plan_module,
 )
@@ -210,6 +216,8 @@ class ExecutionRuntime:
         # Per-step transient activation / gradient / SplitBackwardContext maps.
         self._values: dict[tuple[int | str, int], torch.Tensor] = {}
         self._bwd_ctxs: dict[tuple[int, int], SplitBackwardContext] = {}
+        self._fused_loss_ctxs: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, int]] = {}
+        self._fused_lm_head_loss: tuple[ChunkedCrossEntropyLoss, list[Any]] | None = None
         self._terminal_losses: list[torch.Tensor] = []
         self._loss_fn: Callable[[tuple[torch.Tensor, ...], int], torch.Tensor] | None = None
         self._fused_bw_done: set[tuple[int, int]] = set()
@@ -404,6 +412,24 @@ class ExecutionRuntime:
             elif future_sid in self.materialized.cpu_state_offload.slots:
                 self.materialized.cpu_state_offload.prefetch_to_gpu_async(future_sid)
 
+    def _is_fused_lm_head_unit(self, unit: Any, runner: Any) -> bool:
+        return (
+            self._fused_lm_head_loss is not None
+            and isinstance(runner.module, nn.Linear)
+            and len(unit.inputs) == 1
+            and len(unit.outputs) == 1
+            and unit.outputs[0] in self._terminal_vids
+        )
+
+    @staticmethod
+    def _accumulate_param_grad(param: nn.Parameter, grad: torch.Tensor | None) -> None:
+        if grad is None:
+            return
+        if param.grad is None:
+            param.grad = grad.detach().clone()
+        else:
+            param.grad.add_(grad)
+
     def _exec_unit(self, op_id: int, unit_id: int, mb: int, is_recompute: bool) -> None:
         self._trigger_lookahead_prefetch(op_id)
         unit = self._unit_by_id[unit_id]
@@ -421,6 +447,34 @@ class ExecutionRuntime:
             for vid in unit.inputs:
                 self.p2p.wait_key((vid, mb), self._values)
             inputs = tuple(self._values[(vid, mb)] for vid in unit.inputs)
+
+            if self._is_fused_lm_head_unit(unit, runner):
+                assert self._fused_lm_head_loss is not None
+                loss_cfg, targets_list = self._fused_lm_head_loss
+                tgt_raw = targets_list[mb]
+                if isinstance(tgt_raw, torch.Tensor):
+                    tgt = tgt_raw.to(device=self.device, non_blocking=True)
+                    hidden_in = inputs[0]
+                    lin = runner.module
+                    assert isinstance(lin, nn.Linear)
+                    with torch.no_grad():
+                        loss_val, valid_count = chunked_linear_cross_entropy_forward_loss(
+                            hidden_in,
+                            lin.weight,
+                            tgt,
+                            bias=lin.bias,
+                            chunk_size=loss_cfg.chunk_size,
+                            ignore_index=loss_cfg.ignore_index,
+                        )
+                    if sid is not None:
+                        if self.sharding.has_state(sid):
+                            self.sharding.after_forward(sid)
+                        elif sid in self.materialized.cpu_state_offload.slots:
+                            self.materialized.cpu_state_offload.release_gpu_weights(sid)
+                    self._terminal_losses.append((loss_val / float(self._num_microbatches)).detach())
+                    self._fused_loss_ctxs[(unit_id, mb)] = (hidden_in.detach(), tgt, valid_count)
+                    return
+
             outs, ctx = runner.run_forward(inputs, is_recompute=is_recompute)
 
             if sid is not None:
@@ -455,7 +509,6 @@ class ExecutionRuntime:
             return
 
         runner = self.materialized.unit_runners[paired_fwd]
-        ctx = self._bwd_ctxs[(paired_fwd, mb)]
         fwd_unit = self._unit_by_id[paired_fwd]
         if sid is not None:
             if self.sharding.has_state(sid):
@@ -463,38 +516,103 @@ class ExecutionRuntime:
             elif sid in self.materialized.cpu_state_offload.slots:
                 self.materialized.cpu_state_offload.wait_gpu_ready(sid)
 
-        go_tuple = self._collect_grad_outputs(unit_id, unit, fwd_unit, mb)
         is_last_mb = (
             op_id == self._last_bwd_op_for_state[sid]
             if (sid is not None and sid in self._last_bwd_op_for_state)
             else mb == max(self._num_microbatches - 1, 0)
         )
 
-        if kind == "BackwardInput":
-            if not self._defer_bw:
+        if (paired_fwd, mb) in self._fused_loss_ctxs:
+            assert self._fused_lm_head_loss is not None
+            loss_cfg, _ = self._fused_lm_head_loss
+            hidden_in, tgt, valid_count = self._fused_loss_ctxs[(paired_fwd, mb)]
+            lin = runner.module
+            assert isinstance(lin, nn.Linear)
+            grad_scale = torch.tensor(
+                1.0 / float(self._num_microbatches), dtype=torch.float32, device=self.device
+            )
+            if kind == "BackwardInput" and self._defer_bw:
+                grad_h, _, _ = chunked_linear_cross_entropy_backward(
+                    hidden_in,
+                    lin.weight,
+                    tgt,
+                    grad_scale,
+                    bias=lin.bias,
+                    chunk_size=loss_cfg.chunk_size,
+                    ignore_index=loss_cfg.ignore_index,
+                    valid_count=valid_count,
+                    need_grad_h=True,
+                    need_grad_w=False,
+                    need_grad_b=False,
+                )
+                self._store_grad_inputs(unit, fwd_unit, mb, (grad_h,))
+            elif kind == "BackwardWeight":
+                _, grad_w, grad_b = chunked_linear_cross_entropy_backward(
+                    hidden_in,
+                    lin.weight,
+                    tgt,
+                    grad_scale,
+                    bias=lin.bias,
+                    chunk_size=loss_cfg.chunk_size,
+                    ignore_index=loss_cfg.ignore_index,
+                    valid_count=valid_count,
+                    need_grad_h=False,
+                    need_grad_w=bool(lin.weight.requires_grad),
+                    need_grad_b=bool(lin.bias is not None and lin.bias.requires_grad),
+                )
+                self._accumulate_param_grad(lin.weight, grad_w)
+                if lin.bias is not None:
+                    self._accumulate_param_grad(lin.bias, grad_b)
+                self._fused_loss_ctxs.pop((paired_fwd, mb), None)
+            else:
+                grad_h, grad_w, grad_b = chunked_linear_cross_entropy_backward(
+                    hidden_in,
+                    lin.weight,
+                    tgt,
+                    grad_scale,
+                    bias=lin.bias,
+                    chunk_size=loss_cfg.chunk_size,
+                    ignore_index=loss_cfg.ignore_index,
+                    valid_count=valid_count,
+                    need_grad_h=True,
+                    need_grad_w=bool(lin.weight.requires_grad),
+                    need_grad_b=bool(lin.bias is not None and lin.bias.requires_grad),
+                )
+                self._accumulate_param_grad(lin.weight, grad_w)
+                if lin.bias is not None:
+                    self._accumulate_param_grad(lin.bias, grad_b)
+                self._store_grad_inputs(unit, fwd_unit, mb, (grad_h,))
+                self._fused_loss_ctxs.pop((paired_fwd, mb), None)
+                if kind == "BackwardInput":
+                    self._fused_bw_done.add((paired_fwd, mb))
+        else:
+            ctx = self._bwd_ctxs[(paired_fwd, mb)]
+            go_tuple = self._collect_grad_outputs(unit_id, unit, fwd_unit, mb)
+            if kind == "BackwardInput":
+                if not self._defer_bw:
+                    grad_inputs = runner.run_backward_combined(ctx, go_tuple)
+                    self._store_grad_inputs(unit, fwd_unit, mb, grad_inputs)
+                    self._bwd_ctxs.pop((paired_fwd, mb), None)
+                    self._fused_bw_done.add((paired_fwd, mb))
+                else:
+                    grad_inputs = runner.run_backward_input(ctx, go_tuple)
+                    self._store_grad_inputs(unit, fwd_unit, mb, grad_inputs)
+                    for out_vid, g in zip(fwd_unit.outputs, go_tuple, strict=True):
+                        if g is not None:
+                            self._values[(f"saved_go_{paired_fwd}_{out_vid}", mb)] = g
+            elif kind == "BackwardWeight":
+                saved_go = tuple(
+                    self._values.pop((f"saved_go_{paired_fwd}_{out_vid}", mb), go_tuple[idx])
+                    for idx, out_vid in enumerate(fwd_unit.outputs)
+                )
+                runner.run_backward_weight(ctx, saved_go)
+                self._bwd_ctxs.pop((paired_fwd, mb), None)
+            elif kind == "BackwardCombined":
                 grad_inputs = runner.run_backward_combined(ctx, go_tuple)
                 self._store_grad_inputs(unit, fwd_unit, mb, grad_inputs)
                 self._bwd_ctxs.pop((paired_fwd, mb), None)
-                self._fused_bw_done.add((paired_fwd, mb))
             else:
-                grad_inputs = runner.run_backward_input(ctx, go_tuple)
-                self._store_grad_inputs(unit, fwd_unit, mb, grad_inputs)
-                for out_vid, g in zip(fwd_unit.outputs, go_tuple, strict=True):
-                    if g is not None:
-                        self._values[(f"saved_go_{paired_fwd}_{out_vid}", mb)] = g
-        elif kind == "BackwardWeight":
-            saved_go = tuple(
-                self._values.pop((f"saved_go_{paired_fwd}_{out_vid}", mb), go_tuple[idx])
-                for idx, out_vid in enumerate(fwd_unit.outputs)
-            )
-            runner.run_backward_weight(ctx, saved_go)
-            self._bwd_ctxs.pop((paired_fwd, mb), None)
-        elif kind == "BackwardCombined":
-            grad_inputs = runner.run_backward_combined(ctx, go_tuple)
-            self._store_grad_inputs(unit, fwd_unit, mb, grad_inputs)
-            self._bwd_ctxs.pop((paired_fwd, mb), None)
-        else:
-            raise ValueError(f"Unsupported ExecUnitKind {kind!r} for unit {unit_id}.")
+                raise ValueError(f"Unsupported ExecUnitKind {kind!r} for unit {unit_id}.")
 
         bwd_done = kind in ("BackwardCombined", "BackwardWeight") or (
             kind == "BackwardInput" and not self._defer_bw
@@ -816,6 +934,7 @@ class ExecutionRuntime:
         self.liveness.reset()
         self.p2p.reset()
         self._bwd_ctxs.clear()
+        self._fused_loss_ctxs.clear()
         self._terminal_losses.clear()
         self._fused_bw_done.clear()
         self._num_microbatches = len(microbatches)
@@ -881,6 +1000,7 @@ class ExecutionRuntime:
         enable_cuda_graphs: bool = True,
         in_backward_lr: float = 1e-4,
         sync_step_boundary: bool = True,
+        fused_lm_head_loss: tuple[ChunkedCrossEntropyLoss, list[Any]] | None = None,
     ) -> StepResult:
         """Execute one compiled training step through the native ``ep_plan_<hash>.so`` binary."""
         self._active_p2p_channel = self._step_counter & 1
@@ -888,6 +1008,7 @@ class ExecutionRuntime:
         self._in_backward_lr = float(in_backward_lr)
         self._seed_microbatches(microbatches)
         self._loss_fn = loss_fn
+        self._fused_lm_head_loss = fused_lm_head_loss
 
         pool = self.materialized.unified_pool
         stream_ptr = (

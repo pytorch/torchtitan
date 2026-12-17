@@ -148,9 +148,24 @@ def build_optimization_report(
     # Index representative oracle compute times per (archetype_id, unit_kind).
     time_by_arch_kind: dict[tuple[int, str], float] = {}
     for rec in oracle_records:
-        key = (int(rec.key.archetype_id), str(rec.key.unit_kind))
-        if key not in time_by_arch_kind or rec.mean_us < time_by_arch_kind[key]:
-            time_by_arch_kind[key] = float(rec.mean_us)
+        raw_key = rec.key
+        block_key = raw_key.get("Block") if isinstance(raw_key, dict) else None
+        if not isinstance(block_key, dict):
+            continue
+        aid_raw = block_key.get("archetype_id")
+        ukind_raw = block_key.get("unit_kind")
+        if aid_raw is None or ukind_raw is None:
+            continue
+        mean_us = float(
+            rec.latency.mean_us
+            if hasattr(rec, "latency") and hasattr(rec.latency, "mean_us")
+            else 0.0
+        )
+        if mean_us <= 0.0:
+            continue
+        key = (int(aid_raw), str(ukind_raw))
+        if key not in time_by_arch_kind or mean_us < time_by_arch_kind[key]:
+            time_by_arch_kind[key] = mean_us
 
     unit_bindings = plan.get("unit_bindings", [])
     value_lifecycles = plan.get("value_lifecycles", [])

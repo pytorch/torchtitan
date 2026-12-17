@@ -48,6 +48,9 @@ from torchtitan.distributed.execution_plan.compiler.hotspot_report import (
     OptimizationReport,
     build_optimization_report,
 )
+from torchtitan.distributed.execution_plan.compiler.kernel_registry import (
+    ChunkedCrossEntropyLoss,
+)
 from torchtitan.distributed.execution_plan.config import ExecutionPlannerConfig
 from torchtitan.distributed.execution_plan.dcp_adapter import ExecutionPlanDcpAdapter
 from torchtitan.distributed.execution_plan.ir import ClusterTopology, OracleTable, load_rust_core
@@ -163,6 +166,9 @@ class ExecutionPlanEngineBridge:
             enable_cuda_graphs=enable_cuda_graphs,
             in_backward_lr=lr,
             sync_step_boundary=sync_step_boundary,
+            fused_lm_head_loss=(loss_fn, targets)
+            if isinstance(loss_fn, ChunkedCrossEntropyLoss)
+            else None,
         )
 
     def local_trainable_parameters(self) -> list[nn.Parameter]:

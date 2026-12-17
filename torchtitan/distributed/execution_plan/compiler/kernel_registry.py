@@ -349,6 +349,96 @@ def register_kernel(
     )
 
 
+def chunked_linear_cross_entropy_forward_loss(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    chunk_size: int = 2048,
+    ignore_index: int = -100,
+) -> tuple[torch.Tensor, int]:
+    """Compute exact chunked LM-head + mean cross-entropy loss without materializing ``[N, V]``."""
+    h_2d = hidden.reshape(-1, hidden.shape[-1])
+    t_1d = targets.reshape(-1)
+    n_tok = int(h_2d.shape[0])
+    valid_count = int((t_1d != ignore_index).sum().item())
+    if n_tok == 0 or valid_count == 0:
+        return hidden.new_zeros((), dtype=torch.float32), 0
+
+    total_loss = torch.zeros((), dtype=torch.float32, device=hidden.device)
+    for start in range(0, n_tok, chunk_size):
+        end = min(start + chunk_size, n_tok)
+        logits_c = F.linear(h_2d[start:end], weight, bias)
+        total_loss = total_loss + F.cross_entropy(
+            logits_c.float(),
+            t_1d[start:end],
+            ignore_index=ignore_index,
+            reduction="sum",
+        )
+    return total_loss / float(valid_count), valid_count
+
+
+def chunked_linear_cross_entropy_backward(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    grad_out: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    chunk_size: int = 2048,
+    ignore_index: int = -100,
+    valid_count: int | None = None,
+    need_grad_h: bool = True,
+    need_grad_w: bool = True,
+    need_grad_b: bool = False,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Compute exact chunked gradients ``(grad_hidden, grad_weight, grad_bias)``."""
+    h_2d = hidden.reshape(-1, hidden.shape[-1])
+    t_1d = targets.reshape(-1)
+    n_tok = int(h_2d.shape[0])
+    if valid_count is None:
+        valid_count = int((t_1d != ignore_index).sum().item())
+
+    grad_h = torch.zeros_like(h_2d) if need_grad_h else None
+    grad_w = torch.zeros_like(weight) if need_grad_w else None
+    grad_b = torch.zeros_like(bias) if (need_grad_b and bias is not None) else None
+    if n_tok == 0 or valid_count == 0:
+        return (
+            grad_h.reshape(hidden.shape) if grad_h is not None else None,
+            grad_w,
+            grad_b,
+        )
+
+    scale = grad_out.to(dtype=torch.float32) / float(valid_count)
+    for start in range(0, n_tok, chunk_size):
+        end = min(start + chunk_size, n_tok)
+        h_c = h_2d[start:end]
+        t_c = t_1d[start:end]
+        logits_c = F.linear(h_c, weight, bias).float()
+        probs_c = torch.softmax(logits_c, dim=-1)
+        valid_c = t_c != ignore_index
+        if valid_c.any():
+            rows = torch.arange(end - start, device=h_c.device)[valid_c]
+            probs_c[rows, t_c[valid_c]] -= 1.0
+            probs_c = probs_c * valid_c.to(dtype=probs_c.dtype).unsqueeze(-1)
+        else:
+            probs_c.zero_()
+        grad_logits_c = (probs_c * scale).to(dtype=h_c.dtype)
+        if grad_h is not None:
+            grad_h[start:end] = grad_logits_c @ weight
+        if grad_w is not None:
+            grad_w.addmm_(grad_logits_c.t(), h_c)
+        if grad_b is not None:
+            grad_b.add_(grad_logits_c.sum(dim=0))
+
+    return (
+        grad_h.reshape(hidden.shape) if grad_h is not None else None,
+        grad_w,
+        grad_b,
+    )
+
+
 class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
     """Exact chunked LM-head projection + cross-entropy avoiding ``[N, V]`` FP32 peaks."""
 
@@ -357,90 +447,52 @@ class _ChunkedLinearCrossEntropyFn(torch.autograd.Function):
         ctx: Any,
         hidden: torch.Tensor,
         weight: torch.Tensor,
+        bias: torch.Tensor | None,
         targets: torch.Tensor,
         chunk_size: int,
         ignore_index: int,
     ) -> torch.Tensor:
-        h_2d = hidden.reshape(-1, hidden.shape[-1])
-        t_1d = targets.reshape(-1)
-        n_tok = int(h_2d.shape[0])
-        valid_mask = t_1d != ignore_index
-        valid_count = int(valid_mask.sum().item())
-        if n_tok == 0 or valid_count == 0:
-            ctx.save_for_backward(h_2d, weight, t_1d)
-            ctx.chunk_size = int(chunk_size)
-            ctx.ignore_index = int(ignore_index)
-            ctx.valid_count = 0
-            ctx.orig_shape = hidden.shape
-            return hidden.new_zeros((), dtype=torch.float32)
-
-        total_loss = torch.zeros((), dtype=torch.float32, device=hidden.device)
-        for start in range(0, n_tok, chunk_size):
-            end = min(start + chunk_size, n_tok)
-            logits_c = F.linear(h_2d[start:end], weight)
-            total_loss = total_loss + F.cross_entropy(
-                logits_c.float(),
-                t_1d[start:end],
-                ignore_index=ignore_index,
-                reduction="sum",
-            )
-        ctx.save_for_backward(h_2d, weight, t_1d)
+        loss, valid_count = chunked_linear_cross_entropy_forward_loss(
+            hidden,
+            weight,
+            targets,
+            bias=bias,
+            chunk_size=chunk_size,
+            ignore_index=ignore_index,
+        )
+        ctx.save_for_backward(
+            hidden,
+            weight,
+            targets,
+            bias if bias is not None else hidden.new_empty(0),
+        )
+        ctx.has_bias = bias is not None
         ctx.chunk_size = int(chunk_size)
         ctx.ignore_index = int(ignore_index)
         ctx.valid_count = valid_count
-        ctx.orig_shape = hidden.shape
-        return total_loss / float(valid_count)
+        return loss
 
     @staticmethod
     def backward(
         ctx: Any,
         grad_out: torch.Tensor,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None, None]:
-        h_2d, weight, t_1d = ctx.saved_tensors
-        chunk_size = ctx.chunk_size
-        ignore_index = ctx.ignore_index
-        valid_count = ctx.valid_count
-        orig_shape = ctx.orig_shape
-
-        grad_h = torch.zeros_like(h_2d) if ctx.needs_input_grad[0] else None
-        grad_w = torch.zeros_like(weight) if ctx.needs_input_grad[1] else None
-        if valid_count == 0:
-            return (
-                grad_h.reshape(orig_shape) if grad_h is not None else None,
-                grad_w,
-                None,
-                None,
-                None,
-            )
-
-        scale = grad_out.to(dtype=torch.float32) / float(valid_count)
-        n_tok = int(h_2d.shape[0])
-        for start in range(0, n_tok, chunk_size):
-            end = min(start + chunk_size, n_tok)
-            h_c = h_2d[start:end]
-            t_c = t_1d[start:end]
-            logits_c = F.linear(h_c, weight).float()
-            probs_c = torch.softmax(logits_c, dim=-1)
-            valid_c = t_c != ignore_index
-            if valid_c.any():
-                rows = torch.arange(end - start, device=h_c.device)[valid_c]
-                probs_c[rows, t_c[valid_c]] -= 1.0
-                probs_c = probs_c * valid_c.to(dtype=probs_c.dtype).unsqueeze(-1)
-            else:
-                probs_c.zero_()
-            grad_logits_c = (probs_c * scale).to(dtype=h_c.dtype)
-            if grad_h is not None:
-                grad_h[start:end] = grad_logits_c @ weight
-            if grad_w is not None:
-                grad_w.addmm_(grad_logits_c.t(), h_c)
-
-        return (
-            grad_h.reshape(orig_shape) if grad_h is not None else None,
-            grad_w,
-            None,
-            None,
-            None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, None, None, None]:
+        hidden, weight, targets, bias_tok = ctx.saved_tensors
+        bias = bias_tok if ctx.has_bias else None
+        grad_h, grad_w, grad_b = chunked_linear_cross_entropy_backward(
+            hidden,
+            weight,
+            targets,
+            grad_out,
+            bias=bias,
+            chunk_size=ctx.chunk_size,
+            ignore_index=ctx.ignore_index,
+            valid_count=ctx.valid_count,
+            need_grad_h=bool(ctx.needs_input_grad[0]),
+            need_grad_w=bool(ctx.needs_input_grad[1]),
+            need_grad_b=bool(ctx.has_bias and ctx.needs_input_grad[2]),
         )
+        return grad_h, grad_w, grad_b, None, None, None
 
 
 def fused_chunked_cross_entropy(
@@ -448,6 +500,7 @@ def fused_chunked_cross_entropy(
     lm_head_weight: torch.Tensor,
     targets: torch.Tensor,
     *,
+    bias: torch.Tensor | None = None,
     chunk_size: int = 2048,
     ignore_index: int = -100,
 ) -> torch.Tensor:
@@ -457,7 +510,31 @@ def fused_chunked_cross_entropy(
     return _ChunkedLinearCrossEntropyFn.apply(
         hidden_states,
         lm_head_weight,
+        bias,
         targets,
         int(chunk_size),
         int(ignore_index),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class ChunkedCrossEntropyLoss:
+    """Declarative fused LM-head + chunked cross-entropy loss descriptor.
+
+    Pass an instance as ``loss_fn`` to ``ExecutionPlanEngineBridge.train_step(...)`` to
+    fuse the terminal ``nn.Linear`` LM head directly with chunked cross-entropy --
+    eliminating giant ``[B*S, V]`` FP32 logits and grad-logits HBM spikes while keeping
+    exact gradients and full compatibility with ZeRO-3, CPU offload, and Zero-Bubble
+    schedules. When called directly on materialized logits, falls back to standard
+    ``F.cross_entropy``.
+    """
+
+    chunk_size: int = 1024
+    ignore_index: int = -100
+
+    def __call__(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        return F.cross_entropy(
+            logits.float().reshape(-1, logits.shape[-1]),
+            targets.reshape(-1),
+            ignore_index=self.ignore_index,
+        )
