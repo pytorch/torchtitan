@@ -89,3 +89,49 @@ def test_sparse_xor_rejects_mixed_devices():
                     executor=executor,
                 )
             )
+
+
+def _random_records(generator, tensors, pieces):
+    """Encode random changes of ``tensors[key]`` within each (key, word offset,
+    words, changes) piece; returns the records and the changed tensors."""
+    changed = {key: tensor.clone() for key, tensor in tensors.items()}
+    records = []
+    for key, word_offset, num_words, num_changes in pieces:
+        positions = torch.randperm(num_words, generator=generator)[:num_changes]
+        positions = positions.sort().values
+        xors = torch.randint(1, 1 << 15, (num_changes,), generator=generator)
+        xors = xors.to(torch.int16)
+        changed[key][word_offset + positions] ^= xors
+        record = encoding._encode_record([positions.numpy()], [xors.numpy()])
+        records.append((0, key, 2 * word_offset, torch.from_numpy(record), num_changes))
+    return records, changed
+
+
+def test_device_sparse_xor_decodes_like_sparse_xor():
+    """Decoding on the records' device, with each record's number of changes from
+    its header, gives the same updates, with 2- and 4-byte gaps and several
+    records per key."""
+    generator = torch.Generator().manual_seed(0)
+    tensors = {
+        "a": torch.randint(-(1 << 15), 1 << 15, (4000,), dtype=torch.int16),
+        "b": torch.randint(-(1 << 15), 1 << 15, (300000,), dtype=torch.int16),
+    }
+    # b's 7 changes in 300000 words leave gaps of 65536 words or more: 4-byte gaps.
+    records, changed = _random_records(
+        generator,
+        tensors,
+        [("a", 2000, 1000, 1), ("b", 0, 300000, 7), ("a", 0, 1000, 9)],
+    )
+    assert [record[3][0].item() for record in records] == [2, 4, 2]
+
+    codec = SparseXorRecordCodec.Config().build(decode_on_device=True)
+    batch = codec.decode(records, executor=None, allocate=torch.empty)[0]
+    assert set(batch.keys) == {"a", "b"}
+    apply_ = batch.on_device(torch.device("cpu"))
+    for key in batch.keys:
+        apply_(key, tensors[key])
+    for key, tensor in tensors.items():
+        torch.testing.assert_close(tensor, changed[key], rtol=0, atol=0)
+
+    with pytest.raises(ValueError, match="uncompressed"):
+        codec.decode(records, executor=None, allocate=torch.empty, decompress=bytes)
