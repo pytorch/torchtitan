@@ -19,7 +19,7 @@ import numpy as np
 import pytest
 import torch
 from torchtitan.observability import structured_logger as sl
-from torchtitan.rl.actors.system import ServiceHandle
+from torchtitan.rl.actors.system import GeneratorIncarnation, ServiceHandle
 from torchtitan.rl.controller.controller import Controller, ValidationConfig
 from torchtitan.rl.controller.metrics import (
     compute_perf_ratio_metrics,
@@ -978,7 +978,11 @@ async def _train_one_step(*args, **kwargs) -> None:
 def _scan(*failures: BaseException | None) -> list[GeneratorHealth]:
     """The router's scan of one generator per entry of `failures`, failed with it unless it is None."""
     return [
-        GeneratorHealth(index=index, failure=failure)
+        GeneratorHealth(
+            generator=GeneratorIncarnation(index=index, incarnation=0),
+            failure=failure,
+            joining=False,
+        )
         for index, failure in enumerate(failures)
     ]
 
@@ -1055,7 +1059,9 @@ def test_run_fails_when_an_engine_loop_crashes() -> None:
     async def crashed() -> list[GeneratorHealth]:
         return _scan(error)
 
-    with pytest.raises(RuntimeError, match=r"Generators \[0\] failed") as excinfo:
+    with pytest.raises(
+        RuntimeError, match=r"Generators \[generator_0\] failed"
+    ) as excinfo:
         _run_with_generator_scan(crashed)
 
     assert excinfo.value.__cause__ is error
@@ -1517,7 +1523,7 @@ def test_a_generator_lost_after_training_fails_the_run(lost_in, monkeypatch) -> 
                     raise
         return []
 
-    with pytest.raises(RuntimeError, match=r"Generators \[0\] failed"):
+    with pytest.raises(RuntimeError, match=r"Generators \[generator_0\] failed"):
         _run_with_generator_scan(
             scan,
             trainer_loop=trainer_loop,
