@@ -855,8 +855,11 @@ class ExecutionRuntime:
         else:
             if scale != 1.0:
                 flat.mul_(scale)
-            for g, u in zip(grads, _unflatten_dense_tensors(flat, grads), strict=True):
-                g.copy_(u)
+            unflat = list(_unflatten_dense_tensors(flat, grads))
+            if len(grads) > 1:
+                torch._foreach_copy_(grads, unflat)
+            else:
+                grads[0].copy_(unflat[0])
 
     def _launch_coalesced_ddp_allreduce(self, state_id: int, handle: Any) -> None:
         if state_id in self._ddp_reduced_states or handle.dp_group is None:
@@ -878,6 +881,11 @@ class ExecutionRuntime:
         group_world = dist.get_world_size(handle.dp_group)
         op = dist.ReduceOp.AVG if divisor == group_world else dist.ReduceOp.SUM
         scale = 1.0 if divisor == group_world else (1.0 / float(divisor))
+
+        # Reclaim already-completed DDP AllReduce flat buffers non-blockingly during backward
+        # so unflatten copies overlap with compute and transient buffer HBM stays minimal.
+        while self._pending_ddp_works and self._pending_ddp_works[0][0].is_completed():
+            self._drain_one_ddp_work()
 
         # Reduce large contiguous gradient tensors (>= 16 MiB) in-place with zero extra
         # flatten-buffer HBM allocation or copy overhead, and coalesce all smaller tensors
