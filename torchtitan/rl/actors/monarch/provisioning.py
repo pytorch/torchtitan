@@ -26,6 +26,7 @@ from monarch.actor import (
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.rl._env import apply_env_defaults
 from torchtitan.rl.actors.monarch.generator import GeneratorOwnerActor
+from torchtitan.rl.actors.system import generator_actor_name
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.tools.utils import get_visible_devices_env_var
 
@@ -122,7 +123,7 @@ def generator_role_names(num_generators: int) -> list[str]:
     """Generator mesh and actor names: ``generator``, or ``generator_<i>`` for several."""
     if num_generators == 1:
         return ["generator"]
-    return [f"generator_{i}" for i in range(num_generators)]
+    return [generator_actor_name(i) for i in range(num_generators)]
 
 
 def compute_trainer_world_size(p: ParallelismConfig) -> int:

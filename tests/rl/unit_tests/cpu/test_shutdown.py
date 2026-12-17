@@ -25,7 +25,11 @@ from torchtitan.rl.actors.monarch import (
     system as monarch_system,
 )
 from torchtitan.rl.actors.monarch.system import MonarchActorSystem
-from torchtitan.rl.actors.system import ServiceHandle, TrainerHandle
+from torchtitan.rl.actors.system import (
+    GeneratorIncarnation,
+    ServiceHandle,
+    TrainerHandle,
+)
 from torchtitan.rl.controller.controller import AsyncLoopConfig
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
@@ -745,8 +749,8 @@ def test_monarch_actor_system_rejects_a_trainer_not_laid_out_as_dp_cp_tp():
 
 
 def _without_times(messages) -> list[str]:
-    """``messages`` with each one's trailing time, such as ``in 0.0s``, as ``<t>``."""
-    return [re.sub(r"\d+\.\ds$", "<t>", message) for message in messages]
+    """``messages`` with each one's first time, such as ``in 0.0s``, as ``<t>``."""
+    return [re.sub(r"\d+\.\ds", "<t>", message, count=1) for message in messages]
 
 
 def test_stop_logs_name_each_gpu_mesh_by_the_rank_0_host_its_setup_returned(
@@ -871,7 +875,7 @@ def test_stop_stops_everything_at_once_and_logs_each_failure_as_it_happens(caplo
 
 
 def test_stop_generator_times_out_a_stop_that_never_returns(monkeypatch, caplog):
-    """The stop fails at its bound, 0.01s here, and logs that failure with its time once."""
+    """The stop fails at its bound, 0.01s here, and logs that failure with its time and that bound once."""
     monkeypatch.setattr(monarch_system, "_STOP_TIMEOUT_S", 0.01)
     actor_system = MonarchActorSystem(MonarchActorSystem.Config())
 
@@ -890,4 +894,130 @@ def test_stop_generator_times_out_a_stop_that_never_returns(monkeypatch, caplog)
 
     with caplog.at_level(logging.INFO, logger="torchtitan.rl.actors.monarch.system"):
         asyncio.run(run())
-    assert _without_times(caplog.messages) == ["Stopping generator failed after <t>"]
+    assert _without_times(caplog.messages) == [
+        "Stopping generator failed after <t> (limit 0.0s)"
+    ]
+
+
+class _StubGenerator:
+    """One generator's actors: report a layout and record each transport connect."""
+
+    def __init__(self, name, events):
+        self._name = name
+        self._events = events
+        self.model_state_dict_layout = SimpleNamespace(call=self._layout)
+        self.connect_model_state_dict_transport = SimpleNamespace(call=self._connect)
+
+    async def _layout(self):
+        return {0: "layout"}
+
+    async def _connect(self, config, *, trainer_sources, generator_index):
+        self._events.append(
+            ("connect", self._name, config, trainer_sources, generator_index)
+        )
+
+
+class _StubSpawningOwner:
+    """Stands in for owner `index`, whose `spawn_generator` records the index and what it spawns."""
+
+    def __init__(self, events, index):
+        self._events = events
+        self._index = index
+        self.spawn_generator = SimpleNamespace(call_one=self._spawn_generator)
+
+    async def _spawn_generator(self, name, *, config, **kwargs):
+        self._events.append(("spawn", self._index, name, config, kwargs))
+        return _service(_StubGenerator(name, self._events)), f"host-{self._index}"
+
+
+def test_restart_generator_replays_the_generator_config_and_sources_of_setup(
+    monkeypatch, caplog
+):
+    """A restart spawns on its owner with setup's config, connects to setup's sources, and logs its time."""
+    events: list[tuple] = []
+    actor_system = MonarchActorSystem(MonarchActorSystem.Config())
+    actor_system._generator_owners = [
+        _StubSpawningOwner(events, index) for index in range(2)
+    ]
+    actor_system._generator_names = ["generator_0", "generator_1"]
+    actor_system._generator_hosts = [None, None]
+    actor_system._router_mesh = SimpleNamespace(spawn=lambda *args, **kwargs: None)
+
+    async def register_model_state_dict_source(config, *, generator_rank_layouts):
+        return {0: "trainer source"}
+
+    actor_system._trainer = SimpleNamespace(
+        register_model_state_dict_source=SimpleNamespace(
+            call=register_model_state_dict_source
+        )
+    )
+    monkeypatch.setattr(monarch_system, "shared_rank_layouts", lambda layouts: None)
+
+    async def run():
+        await actor_system.spawn_generator_router(
+            InterGeneratorRouter.Config(),
+            generator_config="generator config",
+            max_num_seqs=4,
+        )
+        await actor_system.initialize_model_state_dict_transport("transport config")
+        events.clear()
+        return await actor_system.restart_generator(
+            GeneratorIncarnation(index=1, incarnation=2)
+        )
+
+    with caplog.at_level(logging.INFO, logger="torchtitan.rl.actors.monarch.system"):
+        handle = asyncio.run(run())
+
+    restarts = [m for m in caplog.messages if m.startswith("Restart")]
+    assert _without_times(restarts) == [
+        "Restarted generator_1_r2 (rank 0 on host-1) in <t>"
+    ]
+    # Setup logs once how long it took, which sizes each restart's limit.
+    setups = [m for m in caplog.messages if m.startswith("Generator setup took")]
+    assert _without_times(setups) == ["Generator setup took <t>"]
+    assert events == [
+        ("spawn", 1, "generator_1_r2", "generator config", {"max_num_seqs": 4}),
+        ("connect", "generator_1_r2", "transport config", ["trainer source"], 1),
+    ]
+    assert handle.all_ranks._name == "generator_1_r2"
+
+
+@pytest.mark.parametrize("stuck_step", ["spawn", "connect"])
+def test_restart_generator_times_out_a_restart_that_never_returns(
+    stuck_step, monkeypatch, caplog
+):
+    """A restart whose spawn or transport connect never returns fails at its bound, 0.01s here, and logs it with
+    that bound."""
+    monkeypatch.setattr(monarch_system, "_MIN_RESTART_TIMEOUT_S", 0.01)
+    actor_system = MonarchActorSystem(MonarchActorSystem.Config())
+    actor_system._model_state_dict_transport = "transport config"
+
+    async def never_returns(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    async def spawn_generator(name, **kwargs):
+        if stuck_step == "spawn":
+            await never_returns()
+        generator = SimpleNamespace(
+            connect_model_state_dict_transport=SimpleNamespace(call=never_returns)
+        )
+        return _service(generator), "host-0"
+
+    actor_system._generator_owners = [
+        SimpleNamespace(spawn_generator=SimpleNamespace(call_one=spawn_generator))
+    ]
+    actor_system._generator_names, actor_system._generator_hosts = ["generator"], [None]
+
+    async def run():
+        restart = asyncio.create_task(
+            actor_system.restart_generator(GeneratorIncarnation(index=0, incarnation=1))
+        )
+        await asyncio.wait({restart}, timeout=5)
+        assert restart.done()
+        assert isinstance(restart.exception(), TimeoutError)
+
+    with caplog.at_level(logging.INFO, logger="torchtitan.rl.actors.monarch.system"):
+        asyncio.run(run())
+    assert _without_times(caplog.messages) == [
+        "Restarting generator_0_r1 failed after <t> (limit 0.0s)"
+    ]
