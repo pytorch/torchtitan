@@ -101,6 +101,9 @@ def materialize_meta_module_(
     if not has_meta_tensors(module):
         return False
 
+    meta_buf_names = {
+        name for name, buf in module.named_buffers(recurse=True) if buf.is_meta
+    }
     module.to_empty(device=device)
     gen = torch.Generator(device=device)
     gen.manual_seed(int(seed))
@@ -119,7 +122,7 @@ def materialize_meta_module_(
                 param.normal_(0.0, std, generator=gen)
 
         for name, buf in module.named_buffers(recurse=True):
-            if "inv_freq" in name:
+            if name not in meta_buf_names or "inv_freq" in name:
                 continue
             if buf.is_floating_point():
                 lname = name.lower()
