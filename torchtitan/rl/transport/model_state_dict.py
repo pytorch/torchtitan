@@ -35,6 +35,8 @@ from torch.distributed.tensor._utils import compute_local_shape_and_global_offse
 from torch.distributed.tensor.placement_types import _StridedShard
 
 from torchtitan.config import Configurable
+
+logger = logging.getLogger(__name__)
 from torchtitan.rl.transport._double_buffered_reader import (
     DoubleBufferedReader,
     RemoteRead,
@@ -404,32 +406,6 @@ def _plan_reads(
     return reads, packed
 
 
-_logger = logging.getLogger(__name__)
-
-
-def _new_transport_for_config(config: "ModelStateDictTransport.Config") -> Any:
-    """Instantiate the transport, applying per-local-rank ``UCX_NET_DEVICES`` if configured."""
-    devices = config.ucx_net_devices_per_local_rank
-    if not devices or not torch.accelerator.is_available():
-        return new_transport(config.backend)
-    device_index = torch.accelerator.current_device_index()
-    selected = devices[device_index % len(devices)]
-    previous = os.environ.get("UCX_NET_DEVICES")
-    os.environ["UCX_NET_DEVICES"] = selected
-    _logger.info(
-        "ModelStateDictTransport device %d -> UCX_NET_DEVICES=%s",
-        device_index,
-        selected,
-    )
-    try:
-        return new_transport(config.backend)
-    finally:
-        if previous is None:
-            os.environ.pop("UCX_NET_DEVICES", None)
-        else:
-            os.environ["UCX_NET_DEVICES"] = previous
-
-
 class ModelStateDictTransport(Configurable):
     """Moves the model state dict from the trainer into the generators' prefetched
     model state dicts.
@@ -463,23 +439,67 @@ class ModelStateDictTransport(Configurable):
         """Slowest per-rank read speed that counts as progress: a rank's reads raise after 60s plus
         the time its bytes take at this speed. 100MB/s lets hundreds of ranks share one RDMA NIC."""
 
-        ucx_net_devices_per_local_rank: tuple[str, ...] = ()
-        """Optional per-local-rank ``UCX_NET_DEVICES`` values, indexed by
-        ``current_device_index() % len(...)``. Spreads multi-GPU hosts across
-        dedicated RDMA NIC planes so ranks do not bottleneck on one shared NIC."""
+        trainer_ucx_net_devices_per_gpu: tuple[str, ...] = ()
+        """Optional per-physical-GPU ``UCX_NET_DEVICES`` overrides applied on
+        trainer ranks only (generators keep all planes in ``UCX_NET_DEVICES``).
+        List one entry per physical GPU on the host so each trainer rank binds
+        a dedicated NUMA-local RDMA NIC plane."""
 
         def __post_init__(self) -> None:
             if self.gpu_staging_nbytes <= 0:
                 raise ValueError(
                     f"gpu_staging_nbytes must be positive, got {self.gpu_staging_nbytes}"
                 )
-            if any(not dev.strip() for dev in self.ucx_net_devices_per_local_rank):
+            if self.trainer_ucx_net_devices_per_gpu and self.backend != "nixl":
                 raise ValueError(
-                    "ucx_net_devices_per_local_rank entries must be non-empty"
+                    "trainer_ucx_net_devices_per_gpu only applies to backend='nixl', "
+                    f"got backend={self.backend!r}"
+                )
+            if any(not dev.strip() for dev in self.trainer_ucx_net_devices_per_gpu):
+                raise ValueError(
+                    "trainer_ucx_net_devices_per_gpu entries must be non-empty"
                 )
 
-    def __init__(self, config: Config):
-        self._transport = _new_transport_for_config(config)
+    def __init__(self, config: Config, *, is_trainer: bool = False):
+        # TODO: remove this env-var override once torch.distributed._transport's
+        # NIXL backend selects the NUMA-local NIC automatically, matching
+        # Mooncake's https://github.com/pytorch/pytorch/pull/204113.
+        devices = config.trainer_ucx_net_devices_per_gpu if is_trainer else ()
+        if devices:
+            logical_idx = torch.accelerator.current_device_index()
+            visible_raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+            if visible_raw:
+                visible = [v.strip() for v in visible_raw.split(",") if v.strip()]
+                if logical_idx < len(visible) and visible[logical_idx].isdigit():
+                    physical_idx = int(visible[logical_idx])
+                else:
+                    physical_idx = logical_idx
+            else:
+                physical_idx = logical_idx
+            if physical_idx >= len(devices):
+                raise ValueError(
+                    f"trainer_ucx_net_devices_per_gpu has {len(devices)} entries "
+                    f"but this rank uses physical GPU {physical_idx}; list one entry "
+                    "per physical GPU on the host"
+                )
+            selected = devices[physical_idx]
+            previous = os.environ.get("UCX_NET_DEVICES")
+            os.environ["UCX_NET_DEVICES"] = selected
+            logger.info(
+                "ModelStateDictTransport trainer GPU %d (logical %d) -> UCX_NET_DEVICES=%s",
+                physical_idx,
+                logical_idx,
+                selected,
+            )
+            try:
+                self._transport = new_transport(config.backend)
+            finally:
+                if previous is None:
+                    os.environ.pop("UCX_NET_DEVICES", None)
+                else:
+                    os.environ["UCX_NET_DEVICES"] = previous
+        else:
+            self._transport = new_transport(config.backend)
         self._min_read_bytes_per_s = config.min_read_bytes_per_s
         self._gpu_staging_nbytes = config.gpu_staging_nbytes
         # Group staging copies by key so full sync casts each local tensor once.

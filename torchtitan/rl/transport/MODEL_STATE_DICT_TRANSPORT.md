@@ -37,7 +37,12 @@ transport, which cannot read pinned CPU memory, and reads fail with
 NIXL needs `nixl==1.5.0` and `nixl-cu13==1.5.0` (installed by
 `scripts/install_rl_env.sh`) and uses its UCX plugin; select NICs and
 transports with the usual UCX variables, e.g. `UCX_NET_DEVICES`, `UCX_TLS` and
-`UCX_MAX_RMA_RAILS`.
+`UCX_MAX_RMA_RAILS`. On multi-NIC RoCEv2 hosts where sharing one default NIC
+across all local trainer GPUs bottlenecks reads, set
+`trainer_ucx_net_devices_per_gpu` (one NUMA-local NIC plane per physical GPU on
+trainer ranks, e.g. `("mlx5_0:1", "mlx5_4:1", "mlx5_8:1", "mlx5_12:1")`) while
+listing all corresponding planes in `UCX_NET_DEVICES` on generator hosts so
+every generator rank pulls from all trainer planes concurrently.
 
 ## Layout
 
