@@ -61,9 +61,12 @@ def test_sparse_xor_round_trip_on_cuda_side_stream(monkeypatch):
             )
             assert encoded is not None
             records = [record for record in encoded if record is not None]
-            assert [offset for offset, _ in records] == [0, 2 * half]
+            assert [offset for offset, _, _ in records] == [0, 2 * half]
             batches = generator.decode(
-                [(0, "w", offset, payload) for offset, payload in records],
+                [
+                    (0, "w", offset, payload, num_changes)
+                    for offset, payload, num_changes in records
+                ],
                 executor=executor,
                 allocate=pinned_buffer,
             )

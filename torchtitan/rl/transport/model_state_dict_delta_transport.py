@@ -41,14 +41,17 @@ class DeltaRecord(NamedTuple):
 
     offset: int
     nbytes: int
+    num_changes: int
+    """The number of changed words in the record."""
 
 
 # A delta buffer's header (``_DeltaHeader``), in words of this dtype.
 _HEADER_DTYPE = torch.int64
 # Words before the entries: push index, record count.
 _HEADER_PREFIX_WORDS = 2
-# Words per entry: ``StagedPiece.byte_offset``, record offset, record size.
-_HEADER_ENTRY_WORDS = 3
+# Words per entry: ``StagedPiece.byte_offset``, record offset, record size,
+# record's number of changes.
+_HEADER_ENTRY_WORDS = 4
 
 
 class _DeltaHeader(NamedTuple):
@@ -56,13 +59,14 @@ class _DeltaHeader(NamedTuple):
     which that generator rank reads before the records.
 
     Encoded as push index, record count (-1 if ``records`` is None), then (piece
-    byte offset, record offset, record size) per record. E.g. 3 pieces, push 5
-    changes the pieces at 16 and 48::
+    byte offset, record offset, record size, number of changes) per record. E.g.
+    3 pieces, push 5 changes the pieces at 16 and 48::
 
-        [5, 2,  16, 88, 40,  48, 128, 24,  (unused) x 3]
+        [5, 2,  16, 112, 41, 10,  48, 153, 25, 6,  (unused) x 4]
 
-    Read as: push 5, 2 records; piece 16's record is at 88 (right after the
-    88-byte header) with size 40, piece 48's at 128 with size 24.
+    Read as: push 5, 2 records; piece 16's record is at 112 (right after the
+    112-byte header) with size 41 and 10 changes, piece 48's at 153 with size 25
+    and 6 changes.
     """
 
     push: int
@@ -82,7 +86,7 @@ class _DeltaHeader(NamedTuple):
         """Write the header to the front of byte tensor ``buffer``."""
         words = [self.push, -1 if self.records is None else len(self.records)]
         for start, record in (self.records or {}).items():
-            words += [start, record.offset, record.nbytes]
+            words += [start, record.offset, record.nbytes, record.num_changes]
         buffer[: _HEADER_DTYPE.itemsize * len(words)].view(_HEADER_DTYPE).copy_(
             torch.tensor(words, dtype=_HEADER_DTYPE)
         )
@@ -100,8 +104,8 @@ class _DeltaHeader(NamedTuple):
         return _DeltaHeader(
             push,
             {
-                start: DeltaRecord(offset, nbytes)
-                for start, offset, nbytes in entries.view(
+                start: DeltaRecord(offset, nbytes, num_changes)
+                for start, offset, nbytes, num_changes in entries.view(
                     -1, _HEADER_ENTRY_WORDS
                 ).tolist()
             },
@@ -192,24 +196,24 @@ class _TrainerDelta:
             start += nbytes
 
     def _pack_records(
-        self, encoded: Iterator[tuple[int, torch.Tensor] | None]
+        self, encoded: Iterator[tuple[int, torch.Tensor, int] | None]
     ) -> dict[int, DeltaRecord] | None:
         """Copy the encoded records into the delta buffer, back to back after the
         headers, and return where each one landed. Return None if they don't all
         fit: the push is then read whole.
 
         ``encoded`` yields (the piece's byte offset in the staging buffer, its
-        record), or None for an unchanged piece. A record is the piece's changes,
-        ``[gap width | gaps | XORs]``, passed through the configured compression
-        (as is without one). The result is keyed by that staging
-        offset, which is how generators look up a piece's record. E.g.
+        record, its number of changes), or None for an unchanged piece. A record
+        is the piece's changes, ``[gap width | gaps | XORs]``, passed through the
+        configured compression (as is without one). The result is keyed by that
+        staging offset, which is how generators look up a piece's record. E.g.
         pieces A, B and C staged at bytes 0, 16 and 48, where B and C changed
-        (records of 40 and 24 bytes), and 100 bytes of headers::
+        (records of 37 and 21 bytes), and 100 bytes of headers::
 
             staging buffer: [ A @0 | B @16 | C @48 ]
-            delta buffer:   [ headers: 0-99 | B's record: 100-139 | C's record: 140-163 ]
-            returns:        {16: DeltaRecord(offset=100, nbytes=40),
-                             48: DeltaRecord(offset=140, nbytes=24)}
+            delta buffer:   [ headers: 0-99 | B's record: 100-136 | C's record: 137-157 ]
+            returns:        {16: DeltaRecord(offset=100, nbytes=37, num_changes=9),
+                             48: DeltaRecord(offset=137, nbytes=21, num_changes=5)}
 
         On overflow, e.g. a 1 GiB buffer and 1.2 GiB of records, the records that
         fit are still copied, but None is returned. The headers then tell
@@ -226,11 +230,11 @@ class _TrainerDelta:
         for record in encoded:
             if record is None:
                 continue
-            start, data = record
+            start, data, num_changes = record
             end = offset + data.nbytes
             if end <= buffer.nbytes:
                 buffer[offset:end].copy_(data)
-                records[start] = DeltaRecord(offset, data.nbytes)
+                records[start] = DeltaRecord(offset, data.nbytes, num_changes)
             offset = end
         if offset > buffer.nbytes:
             return None
@@ -241,8 +245,9 @@ class _TrainerDelta:
         self._executor.shutdown()
 
 
-# A piece's Read and its compressed record in the receive buffer.
-_RecordRead = tuple[Read, torch.Tensor]
+# A piece's Read, its compressed record in the receive buffer, and its number of
+# changes.
+_RecordRead = tuple[Read, torch.Tensor, int]
 
 
 class _DeltaPlan(NamedTuple):
@@ -268,8 +273,8 @@ class _DeltaPlan(NamedTuple):
     header_nbytes: int
     header_source: Any
     """This rank's header in the trainer's delta buffer, after the headers of
-    lower generator ranks: e.g. bytes 88-175 for generator rank 1 of 2 with
-    88-byte headers."""
+    lower generator ranks: e.g. bytes 112-223 for generator rank 1 of 2 with
+    112-byte headers."""
 
 
 class _DeltaHeaderReader:
@@ -474,12 +479,12 @@ class _GeneratorDelta:
         (``plan.records``), and its records go at byte 0 of the receive buffer.
         Trainer rank 0's header says both changed::
 
-            header.records:  {0: DeltaRecord(offset=300, nbytes=18),
-                              16: DeltaRecord(offset=318, nbytes=33)}
-            reads:           [(receive[0 : 51], delta buffer[300 : 351])]
+            header.records:  {0: DeltaRecord(offset=300, nbytes=17, num_changes=4),
+                              16: DeltaRecord(offset=317, nbytes=33, num_changes=8)}
+            reads:           [(receive[0 : 50], delta buffer[300 : 350])]
                              # adjacent in the delta buffer: one read
-            records:         [(Read for byte 0, receive[0 : 18]),
-                              (Read for byte 16, receive[18 : 51])]
+            records:         [(Read for byte 0, receive[0 : 17], 4),
+                              (Read for byte 16, receive[17 : 50], 8)]
 
         One record is one piece's changes, and a piece is part of one key: e.g.
         ``wk`` split across trainer ranks 0 and 1 has a piece, and so a record, on
@@ -528,7 +533,7 @@ class _GeneratorDelta:
                 compressed = receive_buffer[
                     receive_offset : receive_offset + delta_record.nbytes
                 ]
-                records.append((read, compressed))
+                records.append((read, compressed, delta_record.num_changes))
                 receive_offset += delta_record.nbytes
             reads += [
                 (
@@ -550,8 +555,14 @@ class _GeneratorDelta:
         """Prepare the read records by load group."""
         return self._record_codec.decode(
             (
-                (self._key_groups[read.key], read.key, read.local_byte_offset, payload)
-                for read, payload in records
+                (
+                    self._key_groups[read.key],
+                    read.key,
+                    read.local_byte_offset,
+                    payload,
+                    num_changes,
+                )
+                for read, payload, num_changes in records
             ),
             executor=self._executor,
             allocate=self._allocate_batch_buffer,
@@ -793,7 +804,7 @@ class ModelStateDictDeltaTransport(ModelStateDictTransport):
             try:
                 if reads:
                     await self._read_buffers(
-                        reads, nbytes=sum(payload.nbytes for _, payload in records)
+                        reads, nbytes=sum(payload.nbytes for _, payload, _ in records)
                     )
                     batches = await asyncio.to_thread(delta.decode, records)
             finally:
