@@ -10,12 +10,9 @@ Declarations only: ``flavors.py`` sets these on each sub-config as it builds
 it, and ``model.parallelize()`` applies them through the Module protocol.
 """
 
-import spmd_types as spmd
-
 from torchtitan.models.base.sharding import ShardingConfig
 
 from torchtitan.models.common.decoder_sharding import (
-    dense_param_placement,
     residual_activation_placement,
     token_id_placement,
 )
@@ -42,16 +39,4 @@ def mtp_block_sharding_config(*, enable_sp: bool) -> ShardingConfig | None:
         input_shardings={
             "mtp_input_valid_mask": token_id_placement(),
         },
-    )
-
-
-def mtp_projection_sharding_config(*, enable_sp: bool) -> ShardingConfig:
-    """MTP ``eh_proj``: replicated weight over residual-layout activations."""
-    activation = residual_activation_placement(enable_sp=enable_sp)
-    return ShardingConfig(
-        state_shardings={
-            "weight": dense_param_placement(tp=spmd.R),
-        },
-        input_shardings={"input": activation},
-        output_shardings=activation,
     )

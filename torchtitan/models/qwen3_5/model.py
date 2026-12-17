@@ -23,7 +23,7 @@ from torchtitan.distributed.spmd_types import (
     invariant_to_replicate,
     spmd_local_context,
 )
-from torchtitan.models.base.module import Module
+from torchtitan.models.base.module import Module, ModuleList
 from torchtitan.models.common import Linear
 from torchtitan.models.common.attention import (
     Attention,
@@ -34,7 +34,7 @@ from torchtitan.models.common.attention import (
     VarlenAttentionMetadata,
 )
 from torchtitan.models.common.attention.gdn import GDN
-from torchtitan.models.common.decoder import Decoder, TransformerBlock
+from torchtitan.models.common.decoder import TransformerBlock
 from torchtitan.models.common.decoder_sharding import (
     decoder_input_sharding,
     loss_kwarg_sharding,
@@ -42,6 +42,7 @@ from torchtitan.models.common.decoder_sharding import (
 )
 from torchtitan.models.common.linear import maybe_gather_tp_input
 from torchtitan.models.common.moe import MoE
+from torchtitan.models.common.mtp import MTPDecoder
 from torchtitan.models.common.multimodal import (
     add_zero_vision_dependency,
     build_dummy_vision_inputs,
@@ -288,7 +289,50 @@ class Qwen35TransformerBlock(TransformerBlock):
         )(x_TD, h_TD)
 
 
-class Qwen35Model(Decoder):
+class Qwen35MTPBlock(Qwen35TransformerBlock):
+    """Qwen3.5's multi-token prediction (MTP) block: a full-attention block over the
+    next token's embedding fused with the decoder's hidden state.
+
+        h   = fc(cat(pre_fc_norm_embedding(embed(token[t + 1])), pre_fc_norm_hidden(hidden[t])))
+        out = norm(block(h))    # lm_head(out) predicts token[t + 2]; out is the next depth's hidden
+
+    ``hidden`` is the decoder's output after its final norm, as in vLLM's ``Qwen3_5MTP``.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Qwen35TransformerBlock.Config):
+        pre_fc_norm_embedding: OffsetRMSNorm.Config
+        pre_fc_norm_hidden: OffsetRMSNorm.Config
+        fc: Linear.Config
+        norm: OffsetRMSNorm.Config
+
+    def __init__(self, config: Config):
+        super().__init__(config)
+        self.pre_fc_norm_embedding = config.pre_fc_norm_embedding.build()
+        self.pre_fc_norm_hidden = config.pre_fc_norm_hidden.build()
+        self.fc = config.fc.build()
+        self.norm = config.norm.build()
+
+    def forward(  # pyrefly: ignore [bad-param-name-override]
+        self,
+        embed_TD: torch.Tensor,
+        hidden_TD: torch.Tensor,
+        attention_metadata: AttentionMetadata | None,
+        positions: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        h_TD = self.fc(
+            torch.cat(
+                [
+                    self.pre_fc_norm_embedding(embed_TD),
+                    self.pre_fc_norm_hidden(hidden_TD),
+                ],
+                dim=-1,
+            )
+        )
+        return self.norm(super().forward(h_TD, attention_metadata, positions))
+
+
+class Qwen35Model(MTPDecoder):
     """Qwen3.5 language model with hybrid attention.
 
     Key architectural features:
@@ -299,9 +343,14 @@ class Qwen35Model(Decoder):
     - MoE variant: routed experts + shared expert with sigmoid gate
 
     ``Qwen35MultimodalModel`` adds the vision encoder.
+
+    ``mtp_layers`` (``build_model_config(..., num_mtp_layers=1)``) hold the checkpoint's
+    MTP block, for speculative decoding to draft with. The forward does not run them,
+    and they are frozen at the checkpoint's weights.
     """
 
     state_dict_adapter_cls = Qwen35StateDictAdapter
+    mtp_layers: ModuleList[Qwen35MTPBlock]  # pyrefly: ignore [bad-override]
 
     @classmethod
     def _register_optimizer_hooks(
@@ -314,9 +363,11 @@ class Qwen35Model(Decoder):
         register_aux_loss_zero_hook(optimizers, model_parts, parallelism_context)
 
     @dataclass(kw_only=True, slots=True)
-    class Config(Decoder.Config):
+    class Config(MTPDecoder.Config):
         # pyrefly: ignore [bad-override]
         layers: list[Qwen35TransformerBlock.Config]
+        # pyrefly: ignore [bad-override]
+        mtp_layers: list[Qwen35MTPBlock.Config] = field(default_factory=list)
         local_compile: LocalCompileConfig = field(
             default_factory=lambda: LocalCompileConfig(
                 regions=[
@@ -359,6 +410,42 @@ class Qwen35Model(Decoder):
                         f"num_value_heads ({num_value_heads})."
                     )
         super().__init__(config)
+        # TODO: train the MTP layers once Qwen3.5 has an MTP forward and loss (see
+        # torchtitan/models/common/mtp.py); until then weight syncs leave them out.
+        self.mtp_layers.requires_grad_(False)
+
+    def _reject_mtp_training(self) -> None:
+        """Training runs ``preprocess_inputs``; the RL generator doesn't."""
+        if self.mtp_layers:
+            raise ValueError(
+                "Qwen3.5 MTP layers are for drafting only: the training forward "
+                "doesn't run them and there is no MTP loss yet"
+            )
+
+    def preprocess_inputs(
+        self,
+        input_dict: dict[str, Any],
+        *,
+        parallelism_context: ParallelismContext,
+        parallelism: ParallelismConfig,
+        max_num_documents: int | None = None,
+        global_routing_token_counts: torch.Tensor | None = None,
+        **kwargs: Any,
+    ) -> tuple[
+        torch.Tensor | tuple[torch.Tensor, ...],
+        torch.Tensor | tuple[torch.Tensor, ...],
+        dict[str, Any],
+        dict[str, Any],
+    ]:
+        self._reject_mtp_training()
+        return super().preprocess_inputs(
+            input_dict,
+            parallelism_context=parallelism_context,
+            parallelism=parallelism,
+            max_num_documents=max_num_documents,
+            global_routing_token_counts=global_routing_token_counts,
+            **kwargs,
+        )
 
 
 class Qwen35MultimodalModel(Qwen35Model, MultimodalModel):
@@ -418,6 +505,7 @@ class Qwen35MultimodalModel(Qwen35Model, MultimodalModel):
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any], dict[str, Any]]:
         """Build masks, CP-shard, SPMD-wrap (+ deltanet annotation), and return."""
         del kwargs
+        self._reject_mtp_training()
         loss_kwargs = input_dict.pop("loss_kwargs", {})
         padding_mask = input_dict.get("padding_mask", None)
 
