@@ -5,27 +5,35 @@
 # LICENSE file in the root directory of this source tree.
 
 from contextlib import nullcontext
+from datetime import timedelta
+from functools import partial
 from importlib import import_module
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import call, MagicMock, Mock, patch, PropertyMock
 
 import pytest
 import torch
 
 import torchtitan.experiments.torchft.trainer as ft
 from torchtitan.components.loss import CrossEntropyLoss
+from torchtitan.components.optim import AdamW, LRSchedulersContainer
 from torchtitan.components.validator import Validator
 from torchtitan.config import override
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import LoRATransform
 from torchtitan.distributed import DistributedTopology, ParallelismContext
+from torchtitan.experiments.torchft.optimizer import (
+    TorchFTOptim,
+    TorchFTOptimizersContainer,
+)
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.feed_forward import DenseFeedForward
 from torchtitan.models.llama3 import build_model_config
 from torchtitan.models.muse_glimmer import (
     build_model_config as build_muse_glimmer_config,
 )
+from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.training_engine import ForwardBackwardResult, TrainingEngine
 
 
@@ -238,11 +246,18 @@ def test_ft_training_engine_rejects_optimizer_accelerator_graph() -> None:
 
 
 @pytest.mark.parametrize(
-    ("dp_degree", "cp_degree", "use_ft_pg"),
-    [(1, 1, True), (1, 2, True), (2, 2, True), (1, 2, False), (2, 2, False)],
+    ("dp_degree", "cp_degree", "use_ft_pg", "committed"),
+    [
+        (1, 1, True, True),
+        (1, 2, True, True),
+        (2, 2, True, True),
+        (1, 2, False, True),
+        (2, 2, False, True),
+        (2, 2, True, False),
+    ],
 )
 def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
-    monkeypatch, dp_degree, cp_degree, use_ft_pg
+    monkeypatch, dp_degree, cp_degree, use_ft_pg, committed
 ):
     dp_cp_enabled = dp_degree * cp_degree > 1
     loss_mesh = SimpleNamespace(size=lambda: dp_degree * cp_degree)
@@ -250,6 +265,7 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
     ft_pg = Mock(size=lambda: 2) if use_ft_pg else None
     cp_mesh = SimpleNamespace()
     meshes = {"dp": dp_mesh, "cp": cp_mesh, "loss": loss_mesh}
+    optimizers, lr_schedulers = _optimizer_and_lr_schedulers()
     engine = Mock(
         spec=ft.FaultTolerantTrainingEngine,
         config=Mock(training=Mock(disable_accelerator_graphs=True)),
@@ -266,15 +282,21 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
             get_optional_mesh=Mock(side_effect=meshes.__getitem__),
         ),
         ft_manager=Mock(loss_sync_pg=ft_pg, group_size=4),
-        optim=Mock(lr_schedulers=Mock(schedulers=[Mock(get_last_lr=lambda: [0.1])])),
+        optim=Mock(optimizers=optimizers, lr_schedulers=lr_schedulers),
         num_completed_steps=1,
         ntokens_seen=4,
         model_config=SimpleNamespace(mtp_layers=None),
         forward_backward=Mock(
             return_value=ForwardBackwardResult(torch.tensor(2.0), [], 400)
         ),
-        optim_step=Mock(return_value=torch.tensor(0.0)),
     )
+
+    def optim_step():
+        engine.num_completed_steps += committed
+        engine.step_committed = committed
+        return torch.tensor(0.0)
+
+    engine.optim_step = Mock(side_effect=optim_step)
     trainer = Mock(
         spec=ft.FaultTolerantTrainer,
         engine=engine,
@@ -338,8 +360,17 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
         forward_backward_args["global_routing_token_counts"],
         torch.tensor([4 * dp_degree]),
     )
+    if not committed:
+        # A voted-out step runs again as the same step: no log, no reduction.
+        trainer.metrics_processor.log_async.assert_not_called()
+        assert [c.args[1] for c in ft.dist_utils.dist_sum_tensor.call_args_list] == [
+            dp_mesh
+        ]
+        ft.dist_utils.dist_max_tensor.assert_not_called()
+        return
     trainer.metrics_processor.log_async.assert_called_once()
-    _, logged_loss, *_ = trainer.metrics_processor.log_async.call_args.args
+    step, logged_loss, *_ = trainer.metrics_processor.log_async.call_args.args
+    assert step == 2
     assert logged_loss == (4.0 if dp_cp_enabled and not use_ft_pg else 2.0)
     assert trainer.metrics_processor.log_async.call_args.kwargs["num_flops"] == 400
     reduces_flops = dp_cp_enabled and (dp_degree > 1 or use_ft_pg)
@@ -353,6 +384,524 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
         _, reduced_mesh, reduced_ft_pg = logged_sum_calls[-1]
         assert reduced_mesh is dp_mesh
         assert reduced_ft_pg is ft_pg
+
+
+class _CommittedStepManager:
+    """TorchFT's Manager as the engine sees it: votes, and the committed step."""
+
+    def __init__(self, votes, use_async_quorum=True):
+        self.votes = iter(votes)
+        self.use_async_quorum = use_async_quorum
+        self.step = 0
+        # A recovery to the healthy replica's TorchFT step, whose TorchTitan
+        # step is that plus source_step_offset.
+        self.recover_to = None
+        self.source_step_offset = 0
+        self.load_train_state = None
+
+    def _recover(self):
+        if self.recover_to is not None:
+            self.step, self.recover_to = self.recover_to, None
+            self.load_train_state(
+                {"step": self.step + self.source_step_offset, "ntokens_seen": 4}
+            )
+
+    def start_quorum(self):
+        # The synchronous quorum applies the healthy replica's step and state
+        # in start_quorum, before the forward pass.
+        if not self.use_async_quorum:
+            self._recover()
+
+    def should_commit(self):
+        # The async quorum applies them in should_commit, before the vote.
+        self._recover()
+        vote = next(self.votes)
+        self.step += vote
+        return vote
+
+    def current_step(self):
+        return self.step
+
+
+def _optimizer_and_lr_schedulers():
+    model = torch.nn.Linear(1, 1, bias=False)
+    model.weight.grad = torch.ones_like(model.weight)
+    optimizers = TorchFTOptimizersContainer(
+        TorchFTOptimizersContainer.Config(
+            optimizers=[AdamW.Config(pattern=r".*", lr=0.1, fused=False)],
+        ),
+        model_parts=[model],
+    )
+    lr_schedulers = LRSchedulersContainer.Config(warmup_steps=30).build(
+        optimizers=optimizers, training_steps=30
+    )
+    return optimizers, lr_schedulers
+
+
+def _train_state_loader(engine, lr_schedulers):
+    """Load a train state as a checkpoint load or a recovery does: the step
+    (TRAIN_STATE), the LR epoch (LR_SCHEDULER) and the learning rate in the
+    optimizer's param groups (OPTIMIZER)."""
+
+    def load(state_dict):
+        ft.FaultTolerantTrainingEngine.load_state_dict(engine, state_dict)
+        lr_schedulers.load_state_dict({"last_epoch": state_dict["step"]})
+        for scheduler in lr_schedulers.schedulers:
+            for group, lr in zip(
+                scheduler.optimizer.param_groups, scheduler.get_last_lr(), strict=True
+            ):
+                group["lr"] = lr
+
+    return load
+
+
+# A param-group LR from a checkpoint's optimizer state, unlike any scheduled LR.
+_CHECKPOINT_LR = 0.0777
+
+
+def _replica_group_logs(
+    monkeypatch,
+    votes,
+    recover_to=None,
+    source_step_offset=0,
+    loaded_step=None,
+    recover_attempt=-1,
+    load_lr_schedule=True,
+):
+    """Run train_step on one replica group for each vote, with the engine's
+    real optim_step, and return whether each attempt ran the log-step
+    reduction over loss_sync_pg. The attempt at index ``recover_attempt`` (by
+    default the last) recovers to ``recover_to``; ``loaded_step`` is the step
+    of a checkpoint loaded first, with its LR schedule if ``load_lr_schedule``,
+    or else with only the param groups' LR the checkpoint's optimizer state
+    holds (``_CHECKPOINT_LR``)."""
+    manager = _CommittedStepManager(votes=votes)
+    manager.source_step_offset = source_step_offset
+    optimizers, lr_schedulers = _optimizer_and_lr_schedulers()
+    optimizers.configure_fault_tolerance(
+        SimpleNamespace(manager=manager, use_async_quorum=True)
+    )
+    ft_pg = Mock(size=lambda: 3)
+    loss_mesh = SimpleNamespace(size=lambda: 2)
+    meshes = {"dp": None, "cp": None, "loss": loss_mesh}
+    engine = Mock(
+        spec=ft.FaultTolerantTrainingEngine,
+        config=Mock(training=Mock(disable_accelerator_graphs=True)),
+        device=torch.device("cpu"),
+        parallelism_context=Mock(
+            dp_enabled=False,
+            dp_cp_enabled=True,
+            pp_enabled=False,
+            ep_enabled=False,
+            dp_replicate=1,
+            dp_shard=1,
+            cp=2,
+            get_mesh=Mock(side_effect=meshes.__getitem__),
+            get_optional_mesh=Mock(side_effect=meshes.__getitem__),
+        ),
+        ft_manager=SimpleNamespace(
+            enabled=True,
+            use_async_quorum=True,
+            manager=manager,
+            loss_sync_pg=ft_pg,
+            group_size=4,
+        ),
+        optim=SimpleNamespace(
+            optimizers=optimizers,
+            lr_schedulers=lr_schedulers,
+            ema=None,
+            _quorum_manager=manager,
+            _is_first_step_call=False,
+        ),
+        num_completed_steps=0,
+        ntokens_seen=4,
+        loss=torch.tensor(2.0),
+        model_config=SimpleNamespace(mtp_layers=None),
+        forward_backward=Mock(
+            return_value=ForwardBackwardResult(torch.tensor(2.0), [], 400)
+        ),
+    )
+
+    # The real TorchFTOptim.step, with an update that only steps the
+    # optimizers (the vote is in the container's step).
+    def run_update(loss):
+        optimizers.step()
+        return torch.tensor(0.0)
+
+    engine.optim._run_update = run_update
+    engine.optim.step = partial(TorchFTOptim.step, engine.optim)
+    engine.optim_step = lambda: ft.FaultTolerantTrainingEngine.optim_step(engine)
+    type(engine).step_committed = PropertyMock(
+        side_effect=lambda: optimizers.step_committed
+    )
+    engine.sdc_replayer = None
+    manager.load_train_state = _train_state_loader(engine, lr_schedulers)
+    if loaded_step is not None:
+        if load_lr_schedule:
+            manager.load_train_state({"step": loaded_step, "ntokens_seen": 4})
+        else:
+            # lr_scheduler excluded from loading: the LR epoch stays 0, and
+            # the OPTIMIZER load restores the param groups' LR.
+            ft.FaultTolerantTrainingEngine.load_state_dict(
+                engine, {"step": loaded_step, "ntokens_seen": 4}
+            )
+            for group in optimizers.optimizers[0].param_groups:
+                group["lr"] = _CHECKPOINT_LR
+    log_freq = 10
+    metrics_processor = SimpleNamespace(
+        step_last_log=None, config=SimpleNamespace(log_freq=log_freq), flush=Mock()
+    )
+    metrics_processor.should_log = lambda step: MetricsProcessor.should_log(
+        metrics_processor, step
+    )
+    reduced = []
+    # The attempts that start a new metrics window.
+    resets = []
+    metrics_processor.reset = Mock(side_effect=lambda: resets.append(len(reduced)))
+    # MetricsProcessor.log_async divides the time since the last log by this.
+    end_to_end_divisors = []
+
+    def log(step, *args, **kwargs):
+        end_to_end_divisors.append(step - metrics_processor.step_last_log)
+        metrics_processor.step_last_log = step
+
+    metrics_processor.log_async = Mock(side_effect=log)
+    trainer = Mock(
+        spec=ft.FaultTolerantTrainer,
+        engine=engine,
+        metrics_processor=metrics_processor,
+        config=Mock(
+            dataloader=Mock(num_mtp_layers=0),
+            model=Mock(traverse=lambda _: iter((("aux_loss", Mock(), None, None),))),
+        ),
+        _local_num_flops_since_last_log=0,
+        gradient_accumulation_steps=1,
+        num_pp_microbatches=1,
+    )
+    # A new tensor per call: the trainer divides the results in place.
+    dist_sum = Mock(side_effect=lambda *args: torch.tensor(6.0))
+    monkeypatch.setattr(ft.dist_utils, "dist_sum_tensor", dist_sum)
+    monkeypatch.setattr(
+        ft.dist_utils, "dist_max_tensor", Mock(return_value=torch.tensor(2.0))
+    )
+    monkeypatch.setattr(ft, "collect_aux_loss_metrics", Mock(return_value={}))
+    microbatch = SimpleNamespace(
+        labels=torch.arange(4),
+        loss_token_counts=torch.tensor(4),
+        routing_token_counts=torch.tensor([4]),
+        as_input_dict=lambda: {
+            "positions": torch.arange(4),
+            "padding_mask": torch.zeros(4, dtype=torch.bool),
+        },
+    )
+    recover_attempt %= len(votes)
+    for attempt in range(len(votes)):
+        if attempt == recover_attempt:
+            manager.recover_to = recover_to
+        dist_sum.reset_mock()
+        ft.FaultTolerantTrainer.train_step(trainer, iter([microbatch]))
+        reduced.append(any(c.args[2:] == (ft_pg,) for c in dist_sum.call_args_list))
+    log_async = metrics_processor.log_async
+    log_async.end_to_end_divisors = end_to_end_divisors
+    log_async.resets = resets
+    return reduced, engine.num_completed_steps, log_async, lr_schedulers
+
+
+def test_ft_replica_groups_agree_on_the_log_step(monkeypatch) -> None:
+    """Replica groups whose attempt counts differ agree on should_log.
+
+    In the last quorum, all three groups commit step 20, a log step (every 10
+    steps): A after 20 committed attempts, B after 21 attempts of which one
+    was not committed, and C, which committed two steps of its own, then
+    healed to step 19. All of them must run the reduction over loss_sync_pg
+    there, or one of them waits in it while the others are in the next step's
+    quorum.
+    """
+    a, a_step, a_log, _ = _replica_group_logs(monkeypatch, [True] * 20)
+    b, b_step, _, _ = _replica_group_logs(
+        monkeypatch, [True] * 18 + [False, True, True]
+    )
+    # C commits two steps of its own before it heals, so its step before the vote
+    # (3) is not a log step: deciding should_log before should_commit would skip.
+    c, c_step, c_log, c_lr_schedulers = _replica_group_logs(
+        monkeypatch, [True] * 3, recover_to=19
+    )
+    # The schedulers are at the committed step, so a checkpoint saved next
+    # records step 20.
+    assert c_lr_schedulers.state_dict() == {"last_epoch": 20}
+
+    assert [a[-1], b[-1], c[-1]] == [True, True, True]
+    assert a_step == b_step == c_step == 20
+    # So do steps 1 and 10, the other log steps.
+    assert [i for i, r in enumerate(a) if r] == [0, 9, 19]
+    assert [i for i, r in enumerate(b) if r] == [0, 9, 20]
+    # The logged loss is the sum over the replicas divided by their count.
+    assert a_log.call_args.args[:2] == (20, 2.0)
+    assert c_log.call_args.args[:2] == (20, 2.0)
+    # C stepped with step 20's learning rate, loaded in the recovery, and its
+    # time since its last log (step 1) covers the two attempts it ran since.
+    assert c_log.call_args.kwargs["extra_metrics"]["lr"] == pytest.approx(
+        a_log.call_args.kwargs["extra_metrics"]["lr"]
+    )
+    assert a_log.end_to_end_divisors[-1] == 10
+    assert c_log.end_to_end_divisors[-1] == 2
+
+
+@pytest.mark.parametrize(
+    "votes", [[True], [False, True]], ids=["vote-yes", "vote-no-then-yes"]
+)
+def test_ft_logs_the_learning_rate_the_optimizer_stepped_with(
+    monkeypatch, votes
+) -> None:
+    """The logged LR is the one the optimizer stepped with, also when the LR
+    schedule's epoch is not the step, as after a resume with lr_scheduler in
+    checkpointer.exclude_from_loading while the optimizer state, with its
+    param groups' LR, is loaded. A voted-out attempt undoes exactly one step
+    of the LR schedule and restores the LR it was about to step with, so the
+    retry steps with the same LR."""
+    _, step, log, lr_schedulers = _replica_group_logs(
+        monkeypatch, votes, loaded_step=19, load_lr_schedule=False
+    )
+    assert step == 20
+    assert lr_schedulers.state_dict() == {"last_epoch": 1}
+    assert log.call_args.kwargs["extra_metrics"]["lr"] == _CHECKPOINT_LR
+
+
+def _learning_rates(num_steps):
+    """The learning rate of each step of a replica group that never healed."""
+    optimizers, lr_schedulers = _optimizer_and_lr_schedulers()
+    learning_rates = []
+    for _ in range(num_steps):
+        learning_rates.append(optimizers.optimizers[0].param_groups[0]["lr"])
+        lr_schedulers.step()
+    return learning_rates
+
+
+@pytest.mark.parametrize(
+    "votes, recover_attempt, recover_to, source_step_offset, loaded_step, "
+    "logged_step, end_to_end_divisors, resets",
+    [
+        # Forward: steps 1 to 3 are committed (step 1 logged), the fourth
+        # attempt heals to step 10, a log step, and the vote fails: it is not
+        # logged. Steps 11 to 20 (a log step) are committed. The window since
+        # step 1 covers the 12 committed attempts, not the 7 steps the
+        # recovery moved it by.
+        ([True] * 3 + [False] + [True] * 10, 3, 10, 0, None, 20, [1, 12], [0, 1]),
+        # Backward: a group relaunched from the checkpoint of step 25 heals
+        # to the live step 19 (TorchFT step 9 of a run resumed from step 10)
+        # and the vote fails, then it commits step 20, a log step.
+        ([False, True], 0, 9, 10, 25, 20, [1], [0]),
+        # Backward by one, from the checkpoint of step 30, a log step, to the
+        # live step 29: without the shift, the time since the last log would be
+        # divided by zero steps at step 30.
+        ([False, True], 0, 19, 10, 30, 30, [1], [0]),
+        # No recovery: the first attempt after log step 10 is voted out and
+        # retried. The retry continues the window that the failed attempt
+        # started (no new window at attempt 11), so step 20's log covers both
+        # attempts' time and tokens, divided by its 10 committed attempts.
+        (
+            [True] * 10 + [False] + [True] * 10,
+            10,
+            None,
+            0,
+            None,
+            20,
+            [1, 9, 10],
+            [0, 1, 10],
+        ),
+    ],
+    ids=["heal-forward", "heal-backward", "heal-backward-to-log-step", "retry"],
+)
+def test_ft_voted_out_attempt_keeps_the_metrics_window(
+    monkeypatch,
+    votes,
+    recover_attempt,
+    recover_to,
+    source_step_offset,
+    loaded_step,
+    logged_step,
+    end_to_end_divisors,
+    resets,
+) -> None:
+    """A voted-out attempt is not logged, and the next logged step's time since
+    the last log is divided by the committed attempts the group ran since. A
+    recovery moves the step whether the vote then passes or not, and a retry
+    continues the window. The logged step has the LR epoch and the learning
+    rate of a replica group that never healed."""
+    reduced, step, log, lr_schedulers = _replica_group_logs(
+        monkeypatch,
+        votes,
+        recover_to=recover_to,
+        source_step_offset=source_step_offset,
+        loaded_step=loaded_step,
+        recover_attempt=recover_attempt,
+    )
+    assert reduced[recover_attempt] is False
+    assert reduced[-1] is True
+    assert step == logged_step
+    assert lr_schedulers.state_dict() == {"last_epoch": logged_step}
+    assert log.call_args.args[0] == logged_step
+    assert log.call_args.kwargs["extra_metrics"]["lr"] == pytest.approx(
+        _learning_rates(logged_step)[-1]
+    )
+    assert log.end_to_end_divisors == end_to_end_divisors
+    assert log.resets == resets
+
+
+@pytest.mark.parametrize(
+    "use_async_quorum, loaded_step, source_step_offset, attempts",
+    [
+        # A run resumed from step 3: committed, not committed, committed, then
+        # a recovery to the TorchFT step 22 of a replica group whose TorchTitan
+        # step is also 22: the recovered train state replaces the
+        # checkpoint's.
+        (
+            True,
+            3,
+            0,
+            [(None, True, 4), (None, False, 4), (None, True, 5), (22, True, 23)],
+        ),
+        # A recovery to TorchFT step 9 of a group whose TorchTitan step is 19,
+        # and the vote fails: the step stays at the healed step, and the next
+        # quorum commits step 20.
+        (
+            True,
+            None,
+            10,
+            [(None, True, 1), (None, True, 2), (9, False, 19), (None, True, 20)],
+        ),
+        # With use_async_quorum=False, the recovery is applied in start_quorum,
+        # before the forward pass, not in should_commit. The step follows the
+        # healed step whether the vote then passes or not.
+        (False, None, 10, [(None, True, 1), (9, True, 20)]),
+        (False, None, 10, [(None, True, 1), (9, False, 19)]),
+    ],
+    ids=["resume", "heal-vote-no", "sync-heal-vote-yes", "sync-heal-vote-no"],
+)
+def test_ft_engine_advances_the_step_and_learning_rate_only_on_commit(
+    use_async_quorum, loaded_step, source_step_offset, attempts
+) -> None:
+    """After each optim_step, the step, the train state's step, the LR epoch
+    and the learning rate advance only if TorchFT committed the step, from
+    the train state that a recovery loaded, if any."""
+    learning_rates = _learning_rates(25)
+    manager = _CommittedStepManager(
+        votes=[vote for _, vote, _ in attempts], use_async_quorum=use_async_quorum
+    )
+    manager.source_step_offset = source_step_offset
+    optimizers, lr_schedulers = _optimizer_and_lr_schedulers()
+    # TorchFTManager.use_async_quorum is True for every per-step quorum.
+    optimizers.configure_fault_tolerance(
+        SimpleNamespace(manager=manager, use_async_quorum=True)
+    )
+
+    engine = object.__new__(ft.FaultTolerantTrainingEngine)
+    engine.ft_manager = SimpleNamespace(
+        enabled=True, use_async_quorum=True, manager=manager
+    )
+    engine.optim = SimpleNamespace(
+        optimizers=optimizers,
+        lr_schedulers=lr_schedulers,
+        ema=None,
+        _quorum_manager=manager,
+        _is_first_step_call=False,
+        _run_update=lambda loss: optimizers.step(),
+    )
+    engine.optim.step = partial(TorchFTOptim.step, engine.optim)
+    engine.loss = torch.tensor(1.0)
+    engine.sdc_replayer = None
+    engine.num_completed_steps = 0
+    engine.ntokens_seen = 0
+    manager.load_train_state = _train_state_loader(engine, lr_schedulers)
+    if loaded_step is not None:
+        manager.load_train_state({"step": loaded_step, "ntokens_seen": 0})
+
+    for recover_to, vote, committed_step in attempts:
+        manager.recover_to = recover_to
+        optimizers.zero_grad()
+        engine.optim_step()
+        assert engine.num_completed_steps == committed_step
+        assert engine.state_dict()["step"] == committed_step
+        assert lr_schedulers.state_dict() == {"last_epoch": committed_step}
+        assert optimizers.optimizers[0].param_groups[0]["lr"] == pytest.approx(
+            learning_rates[committed_step]
+        )
+    assert engine.step_committed is vote
+
+
+@pytest.mark.parametrize(
+    "start_step, attempts, num_steps",
+    [
+        # A first step that is not committed would otherwise save step 0, the
+        # seed checkpoint's step.
+        (0, [(False, 0), (True, 1), (True, 1)], 2),
+        # The first attempt recovers to step 5 and its vote fails: the step
+        # moved, nothing was committed. Steps 6 and 7 are committed.
+        (0, [(False, 5), (True, 1), (True, 1)], 7),
+        # A run resumed from step 3 commits steps 4 and 5.
+        (3, [(True, 1), (True, 1)], 5),
+    ],
+    ids=["vote-no", "recovery-vote-no", "resume"],
+)
+def test_ft_trainer_checkpoints_only_committed_steps(
+    monkeypatch, start_step, attempts, num_steps
+) -> None:
+    """Only committed attempts are checkpointed (by the vote, not by whether
+    the step moved), and the process group timeouts drop to the training
+    value once, after the first committed attempt of the process, which is
+    not step 1 after a recovery or a resume."""
+    engine = SimpleNamespace(
+        num_completed_steps=start_step,
+        load_checkpoint=Mock(),
+        save_checkpoint=Mock(),
+        ft_manager=SimpleNamespace(enabled=True, replica_id=0),
+        model_parts=[torch.nn.Linear(1, 1)],
+        model_config=SimpleNamespace(),
+        model_cls=None,
+        optim=SimpleNamespace(optimizers=None),
+        parallelism_context=None,
+    )
+    attempts_iter = iter(attempts)
+
+    def train_step(data_iterator):
+        engine.step_committed, moved = next(attempts_iter)
+        engine.num_completed_steps += moved
+
+    trainer = Mock(
+        spec=ft.FaultTolerantTrainer,
+        engine=engine,
+        config=SimpleNamespace(
+            profiler=SimpleNamespace(build=lambda **kwargs: MagicMock()),
+            dump_folder="",
+            fault_tolerance=None,
+            validator=None,
+            training=SimpleNamespace(steps=num_steps),
+            comm=SimpleNamespace(train_timeout_seconds=1),
+        ),
+        dataloader=[],
+        metrics_processor=Mock(),
+        train_step=Mock(side_effect=train_step),
+    )
+    trainer.should_continue_training = (
+        lambda: ft.FaultTolerantTrainer.should_continue_training(trainer)
+    )
+    monkeypatch.setattr(
+        ft, "maybe_semi_sync_training", lambda *args, **kwargs: nullcontext()
+    )
+    set_pg_timeouts = Mock()
+    monkeypatch.setattr(ft.dist_utils, "set_pg_timeouts", set_pg_timeouts)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 1)
+
+    ft.FaultTolerantTrainer.train(trainer)
+
+    assert trainer.train_step.call_count == len(attempts)
+    assert engine.save_checkpoint.call_args_list == [
+        call(last_step=False),
+        call(last_step=True),
+    ]
+    set_pg_timeouts.assert_called_once_with(
+        timeout=timedelta(seconds=1), parallelism_context=None
+    )
 
 
 def test_ft_engine_installs_all_reduce_hook_after_model_initialization() -> None:
@@ -370,3 +919,21 @@ def test_ft_engine_installs_all_reduce_hook_after_model_initialization() -> None
     engine.ft_manager.maybe_set_all_reduce_hook.assert_called_once_with(
         engine.model_parts
     )
+
+
+@pytest.mark.parametrize("committed", [True, False])
+def test_ft_optim_steps_the_lr_schedule_and_ema_only_on_commit(committed) -> None:
+    """A step TorchFT votes out runs again, so TorchFTOptim.step leaves the LR
+    schedule and the EMA for its retry."""
+    optim = SimpleNamespace(
+        optimizers=SimpleNamespace(step_committed=committed),
+        lr_schedulers=Mock(),
+        ema=Mock(),
+        _quorum_manager=Mock(),
+        _is_first_step_call=False,
+        _run_update=Mock(return_value=torch.tensor(1.5)),
+    )
+    grad_norm = TorchFTOptim.step(optim, torch.tensor(2.0), current_step=7)
+    assert grad_norm == 1.5
+    assert optim.lr_schedulers.step.call_count == int(committed)
+    assert optim.ema.step.call_args_list == ([call(7)] if committed else [])
