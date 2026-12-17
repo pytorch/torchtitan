@@ -75,10 +75,10 @@ class Generator(Configurable):
     `prefetch_model_state_dict` runs on the caller's event loop and writes the staging buffers the
     engine loop reads on a load: the router awaits it before `load_model_state_dict`, and the
     controller awaits that load before the trainer's next push, so the two never overlap.
-    With ``model_state_dict_load_mode="gpu_fetch"``, the prefetch is a no-op and the load reads
-    the trainer's staging buffers (with a ``ModelStateDictTransport``) or the StorageVolume
-    snapshot directly into the engine's weights; it resolves only after every
-    rank finishes reading, so the trainer's next push cannot overwrite it mid-read.
+    With ``model_state_dict_load_mode="gpu_fetch"`` (or ``"gpu_fetch_delta"``), the prefetch is
+    a no-op and the load reads the trainer's staging buffers (with a
+    ``ModelStateDictTransport``) or the StorageVolume snapshot directly into the engine's
+    weights; it resolves only after every rank finishes reading, so the trainer's next push cannot overwrite it mid-read.
 
     Args:
         config: Generator-specific configuration, including its model.
@@ -198,6 +198,9 @@ class Generator(Configurable):
           transfer happens while the engine is paused: with hot_swap, in-flight requests stall
           for it; without it, the generator stays drained for it. Quantized parameters are not
           supported.
+        - ``"gpu_fetch_delta"``: ``"gpu_fetch"`` with delta sync
+          (``ModelStateDictDeltaTransport``): each load also refills the trainable shards from
+          the current weights, which the transport updates in place.
 
         A failed load leaves the weights partially loaded, so it stops the engine loop on every
         generator rank."""
@@ -544,7 +547,7 @@ class Generator(Configurable):
             generator_index: Index of this generator.
         """
         self._model_state_dict_transport = config.build()
-        if self.config.model_state_dict_load_mode == "gpu_fetch":
+        if self.config.model_state_dict_load_mode != "cpu_prefetch":
             self._model_state_dict_transport.connect_generator_gpu(
                 self._model_state_dict_load_groups,
                 sources=trainer_sources,
@@ -582,9 +585,9 @@ class Generator(Configurable):
     async def prefetch_model_state_dict(self) -> None:
         """Fetch weights into pinned CPU memory without interrupting generation.
 
-        A no-op with ``model_state_dict_load_mode="gpu_fetch"``: the load reads the weights.
+        A no-op unless ``model_state_dict_load_mode="cpu_prefetch"``: the load reads the weights.
         """
-        if self.config.model_state_dict_load_mode == "gpu_fetch":
+        if self.config.model_state_dict_load_mode != "cpu_prefetch":
             return
         if self._model_state_dict_transport is not None:
             await self._model_state_dict_transport.read()

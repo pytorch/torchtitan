@@ -69,7 +69,7 @@ scripts/install_rl_env.sh --sglang
 | CUDA graphs (decode and prefill), overlap scheduling, chunked prefill | Supported |
 | Priority scheduling by rollout group | Supported |
 | Prompt KV reuse within a rollout group | Supported; linear attention (GDN, KDA) reuses the state at the prompt's last 64-token boundary; see below |
-| Model state dict loads (`cpu_prefetch`, `gpu_fetch`) | Supported |
+| Model state dict loads (`cpu_prefetch`, `gpu_fetch`, `gpu_fetch_delta`) | Supported |
 | Policy-version prefix cache isolation | Supported (`cache_salt`) |
 | `reset_kv_cache_on_model_state_dict_load` | Supported: running requests are retracted and recompute their KV |
 | Multi-turn session KV | Supported, always on; see below |

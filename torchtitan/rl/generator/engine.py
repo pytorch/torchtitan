@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from torchtitan.rl.transport.model_state_dict import TensorShard
 
 
-ModelStateDictLoadMode = Literal["cpu_prefetch", "gpu_fetch"]
+ModelStateDictLoadMode = Literal["cpu_prefetch", "gpu_fetch", "gpu_fetch_delta"]
 
 
 class GenerationEngine(Configurable, abc.ABC):
@@ -57,7 +57,8 @@ class GenerationEngine(Configurable, abc.ABC):
             all KV (and vLLM's encoder cache for image prompts). When False, a request may
             reuse only KV and image embeddings salted with its ``min_policy_version``.
         model_state_dict_load_mode: ``"cpu_prefetch"`` allocates the pinned CPU buffers of
-            ``prefetched_model_state_dict``; ``"gpu_fetch"`` does not.
+            ``prefetched_model_state_dict``; ``"gpu_fetch"`` and ``"gpu_fetch_delta"`` do
+            not.
         vision_processor: Preprocesses image prompts' files (`PromptImage.data`). None:
             text only; requests with images are rejected.
         mooncake_master_address: ``host:port`` of the Mooncake Store master the
@@ -90,8 +91,8 @@ class GenerationEngine(Configurable, abc.ABC):
     @abc.abstractmethod
     def prefetched_model_state_dict(self) -> dict[str, torch.Tensor] | None:
         """The pinned CPU buffers a model state dict is prefetched into, and loaded from by
-        a model state dict load. Safe to fill from any thread while no load runs. None with
-        ``model_state_dict_load_mode="gpu_fetch"``."""
+        a model state dict load. Safe to fill from any thread while no load runs. None
+        unless ``model_state_dict_load_mode="cpu_prefetch"``."""
 
     @property
     @abc.abstractmethod
