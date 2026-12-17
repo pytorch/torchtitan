@@ -68,6 +68,29 @@ def _resolve_param_owner(root: nn.Module, rel_param_name: str) -> tuple[nn.Modul
     return root.get_submodule(sub_path), attr
 
 
+def _all_gather_flat(
+    out_buf: torch.Tensor,
+    in_shard: torch.Tensor,
+    *,
+    group: dist.ProcessGroup,
+    async_op: bool = False,
+) -> Any:
+    fn = getattr(dist, "all_gather_single", dist.all_gather_into_tensor)
+    return fn(out_buf, in_shard, group=group, async_op=async_op)
+
+
+def _reduce_scatter_flat(
+    out_shard: torch.Tensor,
+    in_buf: torch.Tensor,
+    *,
+    op: Any,
+    group: dist.ProcessGroup,
+    async_op: bool = False,
+) -> Any:
+    fn = getattr(dist, "reduce_scatter_single", dist.reduce_scatter_tensor)
+    return fn(out_shard, in_buf, op=op, group=group, async_op=async_op)
+
+
 class ShardingStreamContext:
     """Shared per-device high-priority CUDA stream bundle for sharding collectives."""
 
@@ -229,6 +252,17 @@ class ParameterShardGroup:
         self._pending_rs_in: torch.Tensor | None = None
         self._ar_done_event: torch.cuda.Event | None = None
         self._ar_work: Any | None = None
+        # Pre-allocate reusable non-timing CUDA events to avoid per-layer event alloc/GC overhead.
+        if self.stream_ctx.is_cuda:
+            self._ev_ready: torch.cuda.Event | None = torch.cuda.Event(enable_timing=False)
+            self._ev_ag: torch.cuda.Event | None = torch.cuda.Event(enable_timing=False)
+            self._ev_rs: torch.cuda.Event | None = torch.cuda.Event(enable_timing=False)
+            self._ev_ar: torch.cuda.Event | None = torch.cuda.Event(enable_timing=False)
+        else:
+            self._ev_ready = None
+            self._ev_ag = None
+            self._ev_rs = None
+            self._ev_ar = None
         if self.shard_size == 1:
             buf = self.local_shard.detach()
             self._unsharded_buf = buf
@@ -349,20 +383,22 @@ class ParameterShardGroup:
         )
         ag_stream = self.stream_ctx.all_gather_stream
         if ag_stream is not None:
+            assert self._ev_ready is not None and self._ev_ag is not None
             cur_stream = torch.cuda.current_stream(self.device)
-            ready_ev = cur_stream.record_event()
+            self._ev_ready.record(cur_stream)
             with torch.cuda.stream(ag_stream):
-                ag_stream.wait_event(ready_ev)
-                dist.all_gather_into_tensor(
+                ag_stream.wait_event(self._ev_ready)
+                _all_gather_flat(
                     self._unsharded_buf,
                     self.local_shard.detach(),
                     group=self.shard_group,
                 )
-                self._ag_done_event = ag_stream.record_event()
+                self._ev_ag.record(ag_stream)
+                self._ag_done_event = self._ev_ag
             self.local_shard.record_stream(ag_stream)
             self._unsharded_buf.record_stream(ag_stream)
         else:
-            self._ag_work = dist.all_gather_into_tensor(
+            self._ag_work = _all_gather_flat(
                 self._unsharded_buf,
                 self.local_shard.detach(),
                 group=self.shard_group,
@@ -417,28 +453,53 @@ class ParameterShardGroup:
         with torch.no_grad():
             if self._grad_buf is not None:
                 flat_grad = self._grad_buf
+                dst_views: list[torch.Tensor] = []
+                src_grads: list[torch.Tensor] = []
                 for s in self.slices:
                     g = s.param.grad
                     if g is not None:
                         if g.dtype != self.dtype or g.device != self.device:
                             g = g.to(device=self.device, dtype=self.dtype)
                         if s.numel > 0:
-                            flat_grad[s.offset : s.offset + s.numel].add_(g.reshape(-1))
+                            dst_views.append(flat_grad[s.offset : s.offset + s.numel])
+                            src_grads.append(g.reshape(-1))
                         s.param.grad = None
+                if len(dst_views) > 1:
+                    torch._foreach_add_(dst_views, src_grads)
+                elif len(dst_views) == 1:
+                    dst_views[0].add_(src_grads[0])
             else:
-                flat_grad = torch.zeros(
+                flat_grad = torch.empty(
                     self.padded_numel,
                     dtype=self.dtype,
                     device=self.device,
                 )
+                dst_views = []
+                src_grads = []
+                zero_views: list[torch.Tensor] = []
                 for s in self.slices:
                     g = s.param.grad
+                    if s.numel > 0:
+                        view = flat_grad[s.offset : s.offset + s.numel]
+                        if g is not None:
+                            if g.dtype != self.dtype or g.device != self.device:
+                                g = g.to(device=self.device, dtype=self.dtype)
+                            dst_views.append(view)
+                            src_grads.append(g.reshape(-1))
+                        else:
+                            zero_views.append(view)
                     if g is not None:
-                        if g.dtype != self.dtype or g.device != self.device:
-                            g = g.to(device=self.device, dtype=self.dtype)
-                        if s.numel > 0:
-                            flat_grad[s.offset : s.offset + s.numel].copy_(g.reshape(-1))
                         s.param.grad = None
+                if self.padded_numel > self.total_numel:
+                    zero_views.append(flat_grad[self.total_numel : self.padded_numel])
+                if len(dst_views) > 1:
+                    torch._foreach_copy_(dst_views, src_grads)
+                elif len(dst_views) == 1:
+                    dst_views[0].copy_(src_grads[0])
+                if len(zero_views) > 1:
+                    torch._foreach_zero_(zero_views)
+                elif len(zero_views) == 1:
+                    zero_views[0].zero_()
 
         if self.shard_size == 1:
             self._grad_buf = None
@@ -449,16 +510,18 @@ class ParameterShardGroup:
             if is_last_mb and self.dp_replicate_group is not None:
                 ar_stream = self.stream_ctx.all_reduce_stream
                 if ar_stream is not None:
+                    assert self._ev_ready is not None and self._ev_ar is not None
                     cur_stream = torch.cuda.current_stream(self.device)
-                    ready_ev = cur_stream.record_event()
+                    self._ev_ready.record(cur_stream)
                     with torch.cuda.stream(ar_stream):
-                        ar_stream.wait_event(ready_ev)
+                        ar_stream.wait_event(self._ev_ready)
                         dist.all_reduce(
                             self._sharded_grad,
                             op=dist.ReduceOp.AVG,
                             group=self.dp_replicate_group,
                         )
-                        self._ar_done_event = ar_stream.record_event()
+                        self._ev_ar.record(ar_stream)
+                        self._ar_done_event = self._ev_ar
                     self._sharded_grad.record_stream(ar_stream)
                 else:
                     self._ar_work = dist.all_reduce(
@@ -481,11 +544,12 @@ class ParameterShardGroup:
                 )
                 rs_stream = self.stream_ctx.reduce_scatter_stream
                 if rs_stream is not None:
+                    assert self._ev_ready is not None and self._ev_rs is not None
                     cur_stream = torch.cuda.current_stream(self.device)
-                    ready_ev = cur_stream.record_event()
+                    self._ev_ready.record(cur_stream)
                     with torch.cuda.stream(rs_stream):
-                        rs_stream.wait_event(ready_ev)
-                        dist.reduce_scatter_tensor(
+                        rs_stream.wait_event(self._ev_ready)
+                        _reduce_scatter_flat(
                             rs_out,
                             rs_in,
                             op=dist.ReduceOp.AVG,
@@ -495,7 +559,8 @@ class ParameterShardGroup:
                             self._sharded_grad = rs_out
                         else:
                             self._sharded_grad.add_(rs_out)
-                        self._rs_done_event = rs_stream.record_event()
+                        self._ev_rs.record(rs_stream)
+                        self._rs_done_event = self._ev_rs
                     rs_in.record_stream(rs_stream)
                     rs_out.record_stream(rs_stream)
                     self._sharded_grad.record_stream(rs_stream)
@@ -503,7 +568,7 @@ class ParameterShardGroup:
                     self._drain_pending_rs()
                     self._pending_rs_in = rs_in
                     self._pending_rs_out = rs_out
-                    self._rs_work = dist.reduce_scatter_tensor(
+                    self._rs_work = _reduce_scatter_flat(
                         rs_out,
                         rs_in,
                         op=dist.ReduceOp.AVG,
@@ -530,18 +595,19 @@ class ParameterShardGroup:
             if self.dp_replicate_group is not None and self.shard_size > 1:
                 ar_stream = self.stream_ctx.all_reduce_stream
                 if ar_stream is not None:
+                    assert self._ev_ready is not None and self._ev_ar is not None
                     cur_stream = torch.cuda.current_stream(self.device)
-                    ready_ev = cur_stream.record_event()
+                    self._ev_ready.record(cur_stream)
                     with torch.cuda.stream(ar_stream):
-                        ar_stream.wait_event(ready_ev)
+                        ar_stream.wait_event(self._ev_ready)
                         dist.all_reduce(
                             self._sharded_grad,
                             op=dist.ReduceOp.AVG,
                             group=self.dp_replicate_group,
                         )
-                        done_ev = ar_stream.record_event()
+                        self._ev_ar.record(ar_stream)
                     self._sharded_grad.record_stream(ar_stream)
-                    cur_stream.wait_event(done_ev)
+                    cur_stream.wait_event(self._ev_ar)
                 else:
                     dist.all_reduce(
                         self._sharded_grad,
@@ -581,7 +647,7 @@ class ParameterShardGroup:
                 dtype=self.dtype,
                 device=self.device,
             )
-            dist.all_gather_into_tensor(
+            _all_gather_flat(
                 full_flat,
                 self.local_shard.detach().contiguous(),
                 group=self.shard_group,
