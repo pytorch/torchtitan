@@ -1105,21 +1105,19 @@ def test_flex_shard_validates_mxfp8_and_rejects_unsupported_quantization(
             max_num_documents=config.dataloader.max_num_documents,
         )
 
-    # Dense MXFP8Linear models pass validation under FlexShardConfig.
+    monkeypatch.setattr("torchtitan.quantization.utils.find_spec", lambda _: object())
     mxfp8_cfg = llama3_debugmodel_mxfp8()
     validate(mxfp8_cfg)
 
-    # Missing CuTeDSL runtime packages fail at config validation time.
-    monkeypatch.setattr(
-        "torchtitan.quantization.utils.find_spec",
-        lambda _name: None,
-    )
-    with pytest.raises(ImportError, match="nvidia-cutlass-dsl"):
-        validate(llama3_debugmodel_mxfp8())
-    monkeypatch.setattr(
-        "torchtitan.quantization.utils.find_spec",
-        lambda _name: object(),
-    )
+    def missing_runtime(name):
+        if name == "cutlass.cute":
+            raise ModuleNotFoundError("No module named 'cutlass'")
+        return None if name == "tvm_ffi" else object()
+
+    monkeypatch.setattr("torchtitan.quantization.utils.find_spec", missing_runtime)
+    with pytest.raises(ImportError, match="nvidia-cutlass-dsl, apache-tvm-ffi"):
+        validate(mxfp8_cfg)
+    monkeypatch.setattr("torchtitan.quantization.utils.find_spec", lambda _: object())
 
     # Unwrapping replaces FSDP sharded parameter subclasses with plain parameters.
     with torch.device("meta"):

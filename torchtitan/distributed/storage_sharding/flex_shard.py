@@ -8,11 +8,11 @@
 FSDP2's ``fully_shard``.
 
 With ``parallelism.storage_sharding=FlexShardConfig()``, ``apply_to_decoder``
-gives FlexShard one ``fsdp2_compatible`` bucket for each unit FSDP2 would pass to
-``fully_shard``, with the same placements, mixed precision and reshard policy.
+gives FlexShard one bucket per FSDP2 unit with the same mixed precision
+and reshard policy.
 For unquantized units, the buckets' collectives match FSDP2's byte for byte, so
 training from the same parameters is bitwise identical. Units containing
-``MXFP8Linear`` weights partition those weights into 128-row-aligned block chunks
+``MXFP8Linear`` weights partition those weights into units of up to 128 rows
 and all-gather them in 32x32 MXFP8 (using ``MixedBucketPlacement`` when a unit
 mixes dense and MXFP8 parameters in one collective).
 
@@ -75,8 +75,8 @@ __all__ = ["FlexShardConfig"]
 
 @dataclass(kw_only=True, slots=True)
 class FlexShardConfig(StorageShardingConfig):
-    """FlexShard, bitwise identical to FSDP2's ``fully_shard`` for what it
-    supports. ``validate_model`` and ``validate_trainer`` reject the rest. Each
+    """FlexShard matches FSDP2's collectives for unquantized buckets.
+    ``validate_model`` and ``validate_trainer`` reject unsupported features. Each
     rejection is temporary: it goes once FlexShard supports the feature."""
 
     def validate_model(
@@ -99,6 +99,7 @@ class FlexShardConfig(StorageShardingConfig):
             has_nvfp4_quantization,
             missing_mxfp8_cutedsl_packages,
         )
+        from torchtitan.tools.utils import has_cuda_capability
 
         # TODO: Remove each rejection once FlexShard supports the feature.
         unsupported = [
@@ -173,6 +174,8 @@ class FlexShardConfig(StorageShardingConfig):
             unsupported.append("MXFP8 grouped linear weights")
         if mxfp8_linear_enabled:
             assert MXFP8Linear is not None
+            if has_cuda_capability(11, 0):
+                unsupported.append("MXFP8 on architectures outside SM 10.x")
             if (
                 isinstance(model_config, Decoder.Config)
                 and model_config.enable_weight_tying
@@ -277,7 +280,7 @@ class FlexShardConfig(StorageShardingConfig):
         buckets match FSDP2's collectives byte for byte; buckets holding
         ``MXFP8Linear`` weights use ``Mxfp8BucketedBlockShard`` (inside
         ``MixedBucketPlacement`` when paired with dense parameters) so each rank
-        quantizes 128-row-aligned chunks to 32x32 MXFP8 before all-gather. Each
+        quantizes block-aligned chunks to 32x32 MXFP8 before all-gather. Each
         sharded parameter's ``param_init`` function is wrapped with flex_shard's
         ``init_from_full``, so the shards start as one device's initialization.
 
@@ -299,13 +302,20 @@ class FlexShardConfig(StorageShardingConfig):
 
         from torchtitan.config import TORCH_DTYPE_MAP
         from torchtitan.distributed.fsdp import decoder_storage_sharding_units
+        from torchtitan.quantization.mxfp8 import MXFP8Linear
 
         # FlexShard's buckets are 1D: validate_model allows only dp_shard and ep.
         del dp_mesh_dims, edp_mesh_dims
         dense_mesh, expert_mesh = self._resolve_meshes(
             dp_mesh=dp_mesh, edp_mesh=edp_mesh
         )
-        mxfp8_weights = self._unwrap_mxfp8_weights(model)
+        # FlexShard shards plain parameters and builds the quantized wrapper
+        # only for the lifetime of the gathered weight.
+        mxfp8_weights = {
+            module.unwrap_fsdp_weight_()
+            for module in model.modules()
+            if MXFP8Linear is not None and isinstance(module, MXFP8Linear)
+        }
         mp_policy = MixedPrecisionPolicy(
             param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
             reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
@@ -350,8 +360,6 @@ class FlexShardConfig(StorageShardingConfig):
             named_params: list[tuple[str, torch.nn.Parameter]],
             mesh: DeviceMesh,
         ) -> "dict[str, tuple[Placement, ...]]":
-            from torchtitan.quantization.mxfp8 import MXFP8Linear
-
             assert MXFP8Linear is not None
             world_size = mesh.size()
             mxfp8_placement = custom_placements.Mxfp8BucketedBlockShard(
@@ -372,8 +380,19 @@ class FlexShardConfig(StorageShardingConfig):
                 if dim == 0:
                     placements[fqn] = (mixed.shard0,)
                 else:
+                    # Match Shard(dim) for stacked dense projections and biases.
+                    size = param.shape[dim]
+                    chunk = math.ceil(size / world_size)
+                    blocks = (
+                        (1,) * world_size
+                        if size % world_size == 0
+                        else tuple(
+                            max(0, min(chunk, size - rank * chunk))
+                            for rank in range(world_size)
+                        )
+                    )
                     placements[fqn] = (
-                        self._mixed_non_dim0_shard(mixed, param.shape, dim, world_size),
+                        mixed.block_shard(blocks_per_rank=blocks, dim=dim),
                     )
             return placements
 
@@ -382,7 +401,7 @@ class FlexShardConfig(StorageShardingConfig):
             reshard_after_forward: bool,
             mesh: DeviceMesh = dense_mesh,
             *,
-            has_mxfp8: bool = False,
+            has_mxfp8: bool,
         ) -> BucketSpec:
             return BucketSpec(
                 patterns,
@@ -540,38 +559,6 @@ class FlexShardConfig(StorageShardingConfig):
                 "parallelism.storage_sharding=FlexShardConfig() does not support "
                 f"{', '.join(unsupported)} yet."
             )
-
-    @staticmethod
-    def _unwrap_mxfp8_weights(model: torch.nn.Module) -> set[torch.Tensor]:
-        """Replace FSDP2 MXFP8 sharded wrappers with plain parameters before
-        ``flex_shard()`` and return the ``MXFP8Linear`` weight parameters."""
-        from torchtitan.quantization.mxfp8 import MXFP8Linear
-
-        if MXFP8Linear is None:
-            return set()
-        return {
-            module.unwrap_fsdp_weight_()
-            for module in model.modules()
-            if isinstance(module, MXFP8Linear)
-        }
-
-    @staticmethod
-    def _mixed_non_dim0_shard(
-        mixed: Any,
-        shape: torch.Size,
-        dim: int,
-        world_size: int,
-    ) -> "Placement":
-        """Shard a dense mixed-bucket parameter along ``dim`` as ``Shard(dim)``."""
-        dim_size = shape[dim]
-        if dim_size % world_size == 0:
-            return mixed.block_shard(blocks_per_rank=(1,) * world_size, dim=dim)
-        chunk_size = math.ceil(dim_size / world_size)
-        blocks_per_rank = tuple(
-            max(0, min(dim_size, (rank + 1) * chunk_size) - rank * chunk_size)
-            for rank in range(world_size)
-        )
-        return mixed.block_shard(blocks_per_rank=blocks_per_rank, dim=dim)
 
     @staticmethod
     def _resolve_meshes(
@@ -745,18 +732,14 @@ class FlexShardConfig(StorageShardingConfig):
         grads = [p.grad for p in params if p.grad is not None]
         replicated = [get_outer_layout(p) is None for p in params if p.grad is not None]
         # From flex_shard's examples/deepseek_v3/train.py.
-        nonempty_indices = [i for i, g in enumerate(grads) if g.numel() > 0]
-        norm_list = [g.new_zeros(()) for g in grads]
-        if nonempty_indices:
-            nonempty_grads = [grads[i] for i in nonempty_indices]
-            if foreach is False:
-                nonempty_norms = [
-                    torch.linalg.vector_norm(g, norm_type) for g in nonempty_grads
-                ]
-            else:
-                nonempty_norms = list(torch._foreach_norm(nonempty_grads, norm_type))
-            for idx, norm in zip(nonempty_indices, nonempty_norms, strict=True):
-                norm_list[idx] = norm
+        # Keep one entry per parameter on every rank, even when a whole
+        # block landed on a peer. The infinity norm is undefined on empty inputs.
+        nonempty = [g for g in grads if g.numel()]
+        if foreach is False or not nonempty:
+            local_norms = (torch.linalg.vector_norm(g, norm_type) for g in nonempty)
+        else:
+            local_norms = iter(torch._foreach_norm(nonempty, norm_type))
+        norm_list = [next(local_norms) if g.numel() else g.new_zeros(()) for g in grads]
         copies = mesh.size() // bucket_mesh.size()
         # The infinity norm takes a max, which copies don't change.
         if copies > 1 and not math.isinf(norm_type):
@@ -769,9 +752,15 @@ class FlexShardConfig(StorageShardingConfig):
         if math.isinf(norm_type):
             dist.all_reduce(norms, op=dist.ReduceOp.MAX, group=mesh.get_group())
         else:
+            # Match DTensor's partial norm: power, sum and root in FP32
+            # prevent overflow before the result is cast back.
+            dtype = norms.dtype
+            if dtype in (torch.float16, torch.bfloat16):
+                norms = norms.float()
             norms **= norm_type
             dist.all_reduce(norms, group=mesh.get_group())
             norms **= 1.0 / norm_type
+            norms = norms.to(dtype)
         total_norm = torch.linalg.vector_norm(norms, norm_type)
         if error_if_nonfinite and not torch.isfinite(total_norm):
             raise RuntimeError(

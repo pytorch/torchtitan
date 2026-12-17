@@ -128,16 +128,19 @@ def has_quantization(model_config) -> bool:
     )
 
 
-# TODO: Replace with a public torchao CuTeDSL runtime-availability check once
-# torchao exports one (no upstream pytorch/ao issue filed yet).
 def missing_mxfp8_cutedsl_packages() -> tuple[str, ...]:
-    """Return missing runtime packages required by 3D CuTeDSL MXFP8 kernels."""
-    return tuple(
-        package
-        for module_name, package in (
-            ("cuda.bindings.driver", "cuda-python"),
-            ("cutlass.cute", "nvidia-cutlass-dsl"),
-            ("tvm_ffi", "apache-tvm-ffi"),
-        )
-        if find_spec(module_name) is None
-    )
+    """Report missing dependencies of the 3D MXFP8 weight quantizer."""
+    missing = []
+    for module, package in (
+        ("cuda.bindings.driver", "cuda-python"),
+        ("cutlass.cute", "nvidia-cutlass-dsl"),
+        ("tvm_ffi", "apache-tvm-ffi"),
+    ):
+        try:
+            spec = find_spec(module)
+        except ModuleNotFoundError:
+            # A dotted lookup raises if its parent package is absent.
+            spec = None
+        if spec is None:
+            missing.append(package)
+    return tuple(missing)

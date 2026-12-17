@@ -27,7 +27,7 @@ from flex_shard.custom_placements import (  # noqa: E402
     Shard as FlexShardPlacement,
 )
 from torchtitan.components.optim import GradientClipper  # noqa: E402
-from torchtitan.config import PrecisionConfig  # noqa: E402
+from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP  # noqa: E402
 from torchtitan.config.configs import DebugConfig  # noqa: E402
 from torchtitan.config.parallelism import ParallelismConfig  # noqa: E402
 from torchtitan.config.transform import (  # noqa: E402
@@ -43,7 +43,6 @@ from torchtitan.distributed.parallelism_context import ParallelismContext  # noq
 from torchtitan.distributed.storage_sharding import (  # noqa: E402
     FlexShardConfig,
     FullyShardConfig,
-    StorageShardingConfig,
 )
 from torchtitan.models.common.linear import Linear  # noqa: E402
 from torchtitan.models.llama3 import (  # noqa: E402
@@ -55,12 +54,14 @@ from torchtitan.models.qwen3 import (  # noqa: E402
 from torchtitan.quantization.mxfp8 import MXFP8Linear  # noqa: E402
 from torchtitan.quantization.utils import missing_mxfp8_cutedsl_packages  # noqa: E402
 
+from torchtitan.tools.utils import set_default_dtype  # noqa: E402
+
 pytestmark = [
     pytest.mark.multi_gpu,
     pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two GPUs"),
     pytest.mark.skipif(
-        torch.cuda.is_available() and torch.cuda.get_device_capability() < (10, 0),
-        reason="MXFP8 requires SM100 or later",
+        torch.cuda.is_available() and torch.cuda.get_device_capability()[0] != 10,
+        reason="MXFP8 requires SM 10.x",
     ),
     pytest.mark.skipif(
         bool(missing_mxfp8_cutedsl_packages()),
@@ -91,9 +92,9 @@ def _run_unaligned_per_param_bucket_and_wire_bytes(
     """Verify 96x128 weights across 2 ranks stay 32-aligned and bit-exact.
 
     Per-parameter Shard(0) splits a 96x128 weight across 2 ranks into 48x128
-    shards, which are not divisible by 32 and must fall back to BF16 in FSDP2.
+    shards, which cannot be quantized independently in 32-row tiles.
     FlexShard's 128-row bucketed block sharding keeps each rank's chunk 32-row
-    aligned, halves wire bytes, and matches BF16 all-gather + 32x32 MXFP8 cast
+    aligned, reduces gathered bytes, and matches BF16 all-gather + 32x32 MXFP8 cast
     bit for bit.
     """
     _init_dist(rank, world_size, port)
@@ -212,12 +213,34 @@ def _run_unaligned_per_param_bucket_and_wire_bytes(
         out_ref, bf16_ag_bytes = measure_step_ag_bytes(bf16_ref_model, x_ref)
 
         # Forward + backward re-gather: MXFP8 payload is ~54% of BF16 wire bytes.
-        assert mxfp8_ag_bytes < int(0.6 * bf16_ag_bytes), (
+        assert 0 < mxfp8_ag_bytes < int(0.6 * bf16_ag_bytes), (
             mxfp8_ag_bytes,
             bf16_ag_bytes,
         )
         assert torch.equal(out_mxfp8, out_ref)
         assert torch.equal(x_mxfp8.grad, x_ref.grad)
+
+        # Each rank owns one weight and an empty shard of the other. Check
+        # the global norm and a real optimizer update on both kinds of shard.
+        params = list(mxfp8_model.parameters())
+        assert any(p.numel() == 0 and p.grad is not None for p in params)
+        expected = torch.stack(
+            [p.grad.abs().amax() for p in params if p.numel()]
+        ).amax()
+        dist.all_reduce(expected, op=dist.ReduceOp.MAX)
+        norm = FlexShardConfig().clip_grad_norm_(
+            params,
+            1.0,
+            norm_type=float("inf"),
+            foreach=True,
+            edp_mesh=None,
+            pp_mesh=None,
+        )
+        assert torch.equal(norm, expected)
+        optim = torch.optim.AdamW(params, lr=1e-3, foreach=True)
+        optim.step()
+        for param in params:
+            assert optim.state[param]["exp_avg_sq"].shape == param.shape
     finally:
         dist.destroy_process_group()
 
@@ -236,16 +259,10 @@ def _build_mxfp8_decoder(
     world_size: int,
     reshard_after_forward: str,
     with_remat_and_compile: bool,
-    storage_sharding: StorageShardingConfig | None = None,
-    precision: PrecisionConfig | None = None,
     ep: int = 1,
     moe: bool = False,
 ):
-    sharding = (
-        storage_sharding
-        if storage_sharding is not None
-        else FlexShardConfig(reshard_after_forward=reshard_after_forward)
-    )
+    sharding = FlexShardConfig(reshard_after_forward=reshard_after_forward)
     parallelism = ParallelismConfig(
         data_parallel_shard_degree=world_size,
         expert_parallel_degree=ep,
@@ -298,12 +315,19 @@ def _build_mxfp8_decoder(
         for _, linear_cfg, _, _ in model_config.traverse(Linear.Config):
             linear_cfg.inplace_wgrad_accum = False
     model_config = transform_model_config_(model_config, [mxfp8_transform])
-    resolved_precision = precision if precision is not None else PrecisionConfig()
+    # Configure determinism before model.parallelize(), as TrainingEngine does,
+    # so LocalCompileConfig.apply() binds FlexInnerAttention without max_autotune.
+    dist_utils.set_determinism(
+        parallelism_context,
+        torch.device("cuda"),
+        DebugConfig(seed=42, deterministic=True),
+        distinct_seed_mesh_axes=[],
+    )
     with parallelism_context.activate_spmd(), torch.device("meta"):
         model = model_config.build()
     model = model.parallelize(
         parallelism_context=parallelism_context,
-        precision=resolved_precision,
+        precision=PrecisionConfig(),
         parallelism=parallelism,
         local_compile=LocalCompileConfig(),
         activation_remat=(
@@ -314,12 +338,6 @@ def _build_mxfp8_decoder(
     if with_remat_and_compile:
         for layer in model.layers.values():
             layer.compile()
-    dist_utils.set_determinism(
-        parallelism_context,
-        torch.device("cuda"),
-        DebugConfig(seed=42, deterministic=True),
-        distinct_seed_mesh_axes=[],
-    )
     with parallelism_context.activate_spmd():
         model.to_empty(device="cuda")
         with torch.no_grad():
@@ -356,7 +374,6 @@ def _run_decoder_lifecycle_and_training(
             ag_bytes += output_tensor.numel() * output_tensor.element_size()
             return orig_ag(output_tensor, input_tensor, group=group, async_op=async_op)
 
-        losses = []
         for step in range(3):
             gen = torch.Generator().manual_seed(500 * step + rank)
             tokens = torch.randint(
@@ -405,9 +422,7 @@ def _run_decoder_lifecycle_and_training(
             assert torch.isfinite(loss) and torch.isfinite(grad_norm)
             optim.step()
             optim.zero_grad()
-            losses.append(loss.item())
         assert ag_bytes > 0
-        assert len(losses) == 3
     finally:
         dist.destroy_process_group()
 
@@ -491,17 +506,15 @@ def _run_flex_shard_vs_fully_shard_numerics(
 ) -> None:
     """Compare FlexShardConfig against in-repo FullyShardConfig across steps.
 
-    With BF16 master weights (``dtype="bfloat16"``), both paths quantize
-    identical BF16 weights to 32x32 MXFP8 and match bit for bit across steps.
-    With default FP32 master weights (``dtype="float32"``), step 1 matches bit
-    for bit, while subsequent steps quantize ``FP32 -> MXFP8`` in FlexShard vs
-    ``FP32 -> BF16 -> MXFP8`` in FSDP2 BF16 all-gather.
+    Both backends cast to BF16 before quantization. Compare the initial
+    update and track loss and gradient norm after two optimizer steps.
     """
     _init_dist(rank, world_size, port)
     try:
         from torch.distributed.tensor import DTensor
 
         precision = PrecisionConfig(dtype=master_dtype, param_dtype="bfloat16")
+        dtype = TORCH_DTYPE_MAP[precision.dtype]
         positions = torch.arange(_SEQ_LEN, device="cuda")
         ref_cfg = build_llama3_config(
             "debugmodel_mxfp8",
@@ -570,8 +583,21 @@ def _run_flex_shard_vs_fully_shard_numerics(
                     )
                 ],
             )
-            with parallelism_context.activate_spmd(), torch.device("meta"):
+            with (
+                parallelism_context.activate_spmd(),
+                torch.device("meta"),
+                set_default_dtype(dtype),
+            ):
                 model = model_config.build()
+            # Configure determinism before model.parallelize(), as TrainingEngine
+            # does, so LocalCompileConfig.apply() binds FlexInnerAttention with
+            # identical non-autotuned options for both backends.
+            dist_utils.set_determinism(
+                parallelism_context,
+                torch.device("cuda"),
+                DebugConfig(seed=42, deterministic=True),
+                distinct_seed_mesh_axes=[],
+            )
             model = model.parallelize(
                 parallelism_context=parallelism_context,
                 precision=precision,
@@ -579,12 +605,6 @@ def _run_flex_shard_vs_fully_shard_numerics(
                 local_compile=LocalCompileConfig(),
                 activation_remat=None,
                 dump_folder="",
-            )
-            dist_utils.set_determinism(
-                parallelism_context,
-                torch.device("cuda"),
-                DebugConfig(seed=42, deterministic=True),
-                distinct_seed_mesh_axes=[],
             )
             with parallelism_context.activate_spmd():
                 model.to_empty(device="cuda")
@@ -596,6 +616,7 @@ def _run_flex_shard_vs_fully_shard_numerics(
                         else {}
                     )
                     for fqn, param in model.named_parameters():
+                        assert param.dtype == dtype, (fqn, param.dtype, dtype)
                         full = full_weights[fqn]
                         if isinstance(param, DTensor):
                             shard_dim = param.placements[0].dim  # type: ignore[attr-defined]
@@ -647,13 +668,15 @@ def _run_flex_shard_vs_fully_shard_numerics(
                 )
                 run_steps.append((loss.detach().clone(), grad_norm.detach().clone()))
                 optim.step()
+                for state in optim.state.values():
+                    assert state["exp_avg_sq"].dtype == dtype
                 optim.zero_grad()
             traces[name] = run_steps
 
         for step_idx, ((fsdp_loss, fsdp_gn), (flex_loss, flex_gn)) in enumerate(
             zip(traces["fully_shard"], traces["flex_shard"], strict=True)
         ):
-            if step_idx == 0:
+            if step_idx == 0 or master_dtype == "bfloat16":
                 assert torch.equal(flex_loss, fsdp_loss), (
                     master_dtype,
                     step_idx,
@@ -668,6 +691,7 @@ def _run_flex_shard_vs_fully_shard_numerics(
                 )
             else:
                 torch.testing.assert_close(flex_loss, fsdp_loss, atol=5e-3, rtol=5e-3)
+                torch.testing.assert_close(flex_gn, fsdp_gn, atol=5e-3, rtol=5e-3)
     finally:
         dist.destroy_process_group()
 

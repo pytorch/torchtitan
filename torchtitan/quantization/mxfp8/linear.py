@@ -38,8 +38,8 @@ from .._fsdp_tensor import _UnshardedFSDPTensor
 from .tensor import (
     _LinearShardedTensorWithMXFP8Compute,
     _MXFP8_BLOCK_SIZE,
-    _MXFP8LinearOperands,
     _quantize_mxfp8_weight,
+    MXFP8LinearOperands,
 )
 
 
@@ -450,7 +450,7 @@ class MXFP8Linear(Linear):
         requires_grad: bool,
     ) -> torch.Tensor:
         """Build an unsharded MXFP8 weight tensor from gathered 32x32 operands."""
-        operands = _MXFP8LinearOperands(
+        operands = MXFP8LinearOperands(
             weight_qdata_dgrad_NK=fp8_data.flatten(0, -2),
             weight_scale_fprop_swizzled=fwd_scale,
             weight_scale_dgrad_swizzled=dgrad_scale,
