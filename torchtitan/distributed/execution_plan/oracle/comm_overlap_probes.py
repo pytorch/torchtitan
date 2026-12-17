@@ -204,12 +204,51 @@ def _resolve_domain_group(
     return ctx.domain_groups[cache_key], peer
 
 
+def _build_variable_all_to_all_callable(
+    probe_bytes: int,
+    ctx: ProbeContext,
+    group: dist.ProcessGroup,
+    *,
+    include_metadata_sync: bool = True,
+) -> Any:
+    """Build a realistic variable-split AllToAll callable matching MoE EP / hetero redist.
+
+    Measures the exact NCCL variable-split SendRecv path (`output_split_sizes` /
+    `input_split_sizes`) plus the `int64` split-count metadata exchange and device-to-host
+    sync used by `NcclAllToAllBackend`, rather than the equal-split fast path.
+    """
+    nelems = max(1, probe_bytes // 2)
+    ws = dist.get_world_size(group)
+    chunk = max(1, nelems // ws)
+    src = torch.empty(chunk * ws, dtype=torch.bfloat16, device=ctx.device)
+    dst = torch.empty(chunk * ws, dtype=torch.bfloat16, device=ctx.device)
+    splits = [chunk] * ws
+    meta_s = torch.full((ws, 8), chunk, dtype=torch.int64, device=ctx.device)
+    meta_r = torch.empty_like(meta_s)
+
+    def _run_var_a2a() -> None:
+        if include_metadata_sync:
+            dist.all_to_all_single(meta_r, meta_s, group=group)
+            _ = meta_r.sum(dim=1).tolist()
+        dist.all_to_all_single(
+            dst,
+            src,
+            output_split_sizes=splits,
+            input_split_sizes=splits,
+            group=group,
+        )
+
+    return _run_var_a2a
+
+
 def _build_comm_callable(
     comm_kind: str,
     probe_bytes: int,
     ctx: ProbeContext,
     group: dist.ProcessGroup | None,
     peer_rank: int | None,
+    *,
+    include_a2a_metadata_sync: bool = True,
 ) -> Any:
     nelems = max(1, probe_bytes // 2)
     buf = torch.empty(nelems, dtype=torch.bfloat16, device=ctx.device)
@@ -245,20 +284,24 @@ def _build_comm_callable(
 
         return _run_p2p
 
+    if comm_kind == "AllToAll":
+        return _build_variable_all_to_all_callable(
+            probe_bytes,
+            ctx,
+            group,
+            include_metadata_sync=include_a2a_metadata_sync,
+        )
+
     ws = dist.get_world_size(group)
     shard_elems = max(1, nelems // ws)
     shard = torch.empty(shard_elems, dtype=torch.bfloat16, device=ctx.device)
     full = torch.empty(shard_elems * ws, dtype=torch.bfloat16, device=ctx.device)
-    a2a_in = torch.empty(shard_elems * ws, dtype=torch.bfloat16, device=ctx.device) if comm_kind == "AllToAll" else None
 
     def _run_comm() -> None:
         if comm_kind == "AllGather":
             dist.all_gather_into_tensor(full, shard, group=group)
         elif comm_kind == "ReduceScatter":
             dist.reduce_scatter_tensor(shard, full, group=group)
-        elif comm_kind == "AllToAll":
-            assert a2a_in is not None
-            dist.all_to_all_single(full, a2a_in, group=group)
         else:
             dist.all_reduce(buf, group=group)
 
@@ -336,27 +379,12 @@ class BoundaryRedistProbeExecutor(ProbeExecutor):
                 ctx.config.num_profile_samples,
             )
         else:
-            ws = dist.get_world_size(group)
-            chunk = max(1, nelems // ws)
-            src = torch.empty(chunk * ws, dtype=torch.bfloat16, device=ctx.device)
-            dst = torch.empty(chunk * ws, dtype=torch.bfloat16, device=ctx.device)
-            # Measure realistic variable-split `all_to_all_single` (matching MoE EP dispatch/combine
-            # NCCL SendRecv path + int64 split-count metadata exchange) rather than equal-split fast-path.
-            splits = [chunk] * ws
-            meta_s = torch.full((ws, 8), chunk, dtype=torch.int64, device=ctx.device)
-            meta_r = torch.empty_like(meta_s)
-
-            def _run_var_a2a() -> None:
-                dist.all_to_all_single(meta_r, meta_s, group=group)
-                _ = meta_r.sum(dim=1).tolist()
-                dist.all_to_all_single(
-                    dst,
-                    src,
-                    output_split_sizes=splits,
-                    input_split_sizes=splits,
-                    group=group,
-                )
-
+            _run_var_a2a = _build_variable_all_to_all_callable(
+                probe_bytes,
+                ctx,
+                group,
+                include_metadata_sync=True,
+            )
             samples = _time_op_us(
                 _run_var_a2a,
                 ctx.device,
@@ -489,7 +517,14 @@ class CoRunInterferenceProbeExecutor(ProbeExecutor):
                     return adapter.invoke(mod, inputs)
                 return mod(*inputs)
 
-        _comm_op = _build_comm_callable(comm_kind, min(nbytes, 64 * 1024 * 1024), ctx, group, peer_rank)
+        _comm_op = _build_comm_callable(
+            comm_kind,
+            min(nbytes, 64 * 1024 * 1024),
+            ctx,
+            group,
+            peer_rank,
+            include_a2a_metadata_sync=False,
+        )
 
         if ctx.device.type != "cuda":
             was_meta_cpu = has_meta_tensors(mod)
