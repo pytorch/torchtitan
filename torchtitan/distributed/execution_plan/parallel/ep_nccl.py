@@ -63,7 +63,6 @@ _LOCAL_ID_GRID_CACHE: dict[tuple[int, int, str, int | None], torch.Tensor] = {}
 _FLAT_TOK_ID_CACHE: dict[tuple[int, int, str, int | None], torch.Tensor] = {}
 _PINNED_SPLIT_BUF_CACHE: dict[tuple[int, int], torch.Tensor] = {}
 _EP_PIPE_DECISION_CACHE: dict[tuple[int, int, int, int, int, int, str], bool] = {}
-_EP_SHARED_OVERLAP_CACHE: dict[tuple[int, int, int, int, int, int, str], bool] = {}
 
 
 def _weighted_scatter_combine_eager(
@@ -558,106 +557,16 @@ class NcclAllToAllBackend:
         num_experts: int,
         ep_group: dist.ProcessGroup,
         expert_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
-        parallel_branch_fn: Callable[[], torch.Tensor] | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        if not hidden_states.is_cuda or parallel_branch_fn is None:
-            branch_out = parallel_branch_fn() if parallel_branch_fn is not None else None
-            routed_x, tokens_per_local, state = self.dispatch(
-                hidden_states,
-                topk_indices,
-                topk_weights,
-                num_experts=num_experts,
-                ep_group=ep_group,
-            )
-            expert_out = expert_fn(routed_x, tokens_per_local)
-            combined = self.combine(expert_out, state)
-            if branch_out is not None:
-                return combined, branch_out
-            return combined
-
-        ep_size = dist.get_world_size(group=ep_group)
-        experts_per_rank = num_experts // ep_size
-        num_tokens, _ = hidden_states.shape
-        top_k = topk_indices.shape[1]
-
-        flat_experts = topk_indices.reshape(-1)
-        counts_per_expert = torch.bincount(flat_experts, minlength=num_experts)
-        send_counts_per_rank = counts_per_expert.view(ep_size, experts_per_rank)
-        recv_counts_per_rank = torch.empty_like(send_counts_per_rank)
-
-        comm_stream = _get_ep_comm_stream(hidden_states.device)
-        cur_stream = torch.cuda.current_stream(hidden_states.device)
-        counts_ready_ev = cur_stream.record_event()
-        dev_idx = int(
-            hidden_states.device.index
-            if hidden_states.device.index is not None
-            else torch.cuda.current_device()
+    ) -> torch.Tensor:
+        routed_x, tokens_per_local, state = self.dispatch(
+            hidden_states,
+            topk_indices,
+            topk_weights,
+            num_experts=num_experts,
+            ep_group=ep_group,
         )
-        splits_cpu_buf = _get_pinned_split_buf(dev_idx, 2 * ep_size)
-        with torch.cuda.stream(comm_stream):
-            comm_stream.wait_event(counts_ready_ev)
-            dist.all_to_all_single(
-                recv_counts_per_rank,
-                send_counts_per_rank,
-                group=ep_group,
-            )
-            both_splits_gpu = torch.cat(
-                (send_counts_per_rank.sum(dim=1), recv_counts_per_rank.sum(dim=1))
-            )
-            splits_cpu_buf.copy_(both_splits_gpu, non_blocking=True)
-            splits_done_ev = comm_stream.record_event()
-        send_counts_per_rank.record_stream(comm_stream)
-        recv_counts_per_rank.record_stream(comm_stream)
-        both_splits_gpu.record_stream(comm_stream)
-
-        # Overlap token sort/gather on `compute_stream` with the async metadata AllToAll.
-        flat_token_ids = _get_flat_token_ids(num_tokens, top_k, hidden_states.device)
-        send_order = torch.argsort(flat_experts.to(dtype=torch.int32), stable=False)
-        sorted_token_ids = flat_token_ids.index_select(0, send_order)
-        sorted_weights = topk_weights.reshape(-1).index_select(0, send_order)
-        send_payload = hidden_states.index_select(0, sorted_token_ids)
-
-        splits_done_ev.synchronize()
-        both_splits = splits_cpu_buf.tolist()
-        cur_stream.wait_event(splits_done_ev)
-        in_splits = both_splits[:ep_size]
-        out_splits = both_splits[ep_size:]
-        total_recv = sum(out_splits)
-
-        # Launch payload dispatch on dedicated `comm_stream`, then immediately execute any
-        # data-independent parallel branch (e.g. shared experts) on `compute_stream` so the
-        # entire NVLink dispatch transfer overlaps with dense compute in both fwd and bwd.
-        box_disp = _AsyncAllToAllBox(out_splits, in_splits, ep_group, comm_stream)
-        recv_raw, _ = _AsyncAllToAllLaunch.apply(send_payload, box_disp)
-        branch_out = parallel_branch_fn() if parallel_branch_fn is not None else None
-        recv_payload = _AsyncAllToAllWait.apply(recv_raw, box_disp, None)
-
-        routed_tokens, tokens_per_local, local_sort_order = (
-            self._sort_received_for_experts(
-                recv_payload,
-                recv_counts_per_rank,
-                total_recv,
-                ep_size,
-                experts_per_rank,
-            )
-        )
-        expert_out = expert_fn(routed_tokens, tokens_per_local)
-        unsorted = self._unsort_local_experts(expert_out, local_sort_order)
-
-        # In 1-chunk mode nothing overlaps with combine, so invoke `_DifferentiableAllToAll`
-        # directly on the current stream without an unnecessary cross-stream event hop.
-        returned = _DifferentiableAllToAll.apply(
-            unsorted,
-            in_splits,
-            out_splits,
-            ep_group,
-        )
-        combined = self._finalize_chunk_combine(
-            returned, sorted_token_ids, sorted_weights, num_tokens
-        )
-        if branch_out is not None:
-            return combined, branch_out
-        return combined
+        expert_out = expert_fn(routed_x, tokens_per_local)
+        return self.combine(expert_out, state)
 
     def _run_two_chunk(
         self,
@@ -669,8 +578,7 @@ class NcclAllToAllBackend:
         ep_size: int,
         ep_group: dist.ProcessGroup,
         expert_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
-        parallel_branch_fn: Callable[[], torch.Tensor] | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         num_tokens = int(hidden_states.shape[0])
         top_k = int(topk_indices.shape[1])
         experts_per_rank = num_experts // ep_size
@@ -743,14 +651,11 @@ class NcclAllToAllBackend:
         tot_recv0 = sum(out0)
         tot_recv1 = sum(out1)
 
-        # 1. Enqueue dispatch(c0) and dispatch(c1) back-to-back on `comm_stream`, then run
-        #    any data-independent parallel branch (shared experts) on `compute_stream` while
-        #    both dispatches transfer concurrently over NVLink.
+        # 1. Enqueue dispatch(c0) and dispatch(c1) back-to-back on `comm_stream`.
         box_d0 = _AsyncAllToAllBox(out0, in0, ep_group, comm_stream)
         box_d1 = _AsyncAllToAllBox(out1, in1, ep_group, comm_stream)
         recv0_raw, _ = _AsyncAllToAllLaunch.apply(send_payload0, box_d0)
         recv1_raw, ctrl_d1 = _AsyncAllToAllLaunch.apply(send_payload1, box_d1)
-        branch_out = parallel_branch_fn() if parallel_branch_fn is not None else None
 
         # 2. Wait dispatch(c0), run expert(c0) while dispatch(c1) transfers on `comm_stream`.
         recv0 = _AsyncAllToAllWait.apply(recv0_raw, box_d0, ctrl_d1)
@@ -777,10 +682,7 @@ class NcclAllToAllBackend:
 
         out_y0 = self._finalize_chunk_combine(ret0, sorted_tok0, sorted_w0, t0)
         out_y1 = self._finalize_chunk_combine(ret1, sorted_tok1, sorted_w1, t1)
-        combined = torch.cat((out_y0, out_y1), dim=0)
-        if branch_out is not None:
-            return combined, branch_out
-        return combined
+        return torch.cat((out_y0, out_y1), dim=0)
 
     def _should_use_two_chunk(
         self,
@@ -882,8 +784,7 @@ class NcclAllToAllBackend:
         num_experts: int,
         ep_group: dist.ProcessGroup,
         expert_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
-        parallel_branch_fn: Callable[[], torch.Tensor] | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         """Execute empirically calibrated 1-chunk or 2-chunk dual-stream EP dispatch/compute/combine.
 
         When 2-chunk pipelining empirically outperforms 1-chunk on the live hardware and token
@@ -892,8 +793,7 @@ class NcclAllToAllBackend:
         and symmetrically overlaps `bwd_combine(c0)` with `bwd_expert(c1)` and `bwd_dispatch(c1)`
         with `bwd_expert(c0)` in backward while preserving strict lockstep collective order across
         all EP ranks (`disp0 -> disp1 -> comb0 -> comb1` in forward; `comb1 -> comb0 -> disp1 ->
-        disp0` in backward). When ``parallel_branch_fn`` is provided (e.g. a sibling shared-expert
-        MLP), executes it on the compute stream overlapped with the async metadata exchange.
+        disp0` in backward).
         """
         ep_size = dist.get_world_size(group=ep_group)
         num_tokens = int(hidden_states.shape[0])
@@ -910,93 +810,7 @@ class NcclAllToAllBackend:
                 num_experts=num_experts,
                 ep_group=ep_group,
                 expert_fn=expert_fn,
-                parallel_branch_fn=parallel_branch_fn,
             )
-
-        # When a sibling parallel compute branch (e.g. shared experts) is available,
-        # empirically compare async dispatch||shared overlap against sequential execution
-        # in lockstep across all EP ranks (avoiding regressions when dense ZeRO-3 AllGather
-        # already saturates the shared NVLink communicator).
-        if parallel_branch_fn is not None:
-            key = (
-                num_tokens,
-                int(hidden_states.shape[-1]),
-                int(topk_indices.shape[1]),
-                num_experts,
-                ep_size,
-                1,
-                str(hidden_states.dtype),
-            )
-            use_overlap = _EP_SHARED_OVERLAP_CACHE.get(key)
-            if use_overlap is None and not torch.cuda.is_current_stream_capturing():
-                h_det = hidden_states.detach()
-                idx_det = topk_indices.detach()
-                w_det = topk_weights.detach()
-                dev = hidden_states.device
-                with torch.no_grad():
-                    def _time_mode(overlap: bool) -> float:
-                        if overlap:
-                            fn = lambda: self._run_single_chunk(
-                                h_det,
-                                idx_det,
-                                w_det,
-                                num_experts=num_experts,
-                                ep_group=ep_group,
-                                expert_fn=expert_fn,
-                                parallel_branch_fn=parallel_branch_fn,
-                            )
-                        else:
-                            def fn() -> Any:
-                                b_out = parallel_branch_fn()
-                                r_out = self._run_single_chunk(
-                                    h_det,
-                                    idx_det,
-                                    w_det,
-                                    num_experts=num_experts,
-                                    ep_group=ep_group,
-                                    expert_fn=expert_fn,
-                                    parallel_branch_fn=None,
-                                )
-                                return r_out, b_out
-
-                        _ = fn()
-                        torch.cuda.synchronize(dev)
-                        ev0 = torch.cuda.Event(enable_timing=True)
-                        ev1 = torch.cuda.Event(enable_timing=True)
-                        ev0.record()
-                        for _ in range(3):
-                            _ = fn()
-                        ev1.record()
-                        torch.cuda.synchronize(dev)
-                        return float(ev0.elapsed_time(ev1))
-
-                    t_seq = _time_mode(False)
-                    t_ovl = _time_mode(True)
-                    vote = torch.tensor([t_seq, t_ovl], dtype=torch.float64, device=dev)
-                    dist.all_reduce(vote, op=dist.ReduceOp.SUM, group=ep_group)
-                    use_overlap = bool(float(vote[1].item()) < float(vote[0].item()) * 0.99)
-                _EP_SHARED_OVERLAP_CACHE[key] = use_overlap
-            if use_overlap:
-                return self._run_single_chunk(
-                    hidden_states,
-                    topk_indices,
-                    topk_weights,
-                    num_experts=num_experts,
-                    ep_group=ep_group,
-                    expert_fn=expert_fn,
-                    parallel_branch_fn=parallel_branch_fn,
-                )
-            branch_out = parallel_branch_fn()
-            routed_out = self._run_single_chunk(
-                hidden_states,
-                topk_indices,
-                topk_weights,
-                num_experts=num_experts,
-                ep_group=ep_group,
-                expert_fn=expert_fn,
-                parallel_branch_fn=None,
-            )
-            return routed_out, branch_out
 
         if not self._should_use_two_chunk(
             hidden_states,
@@ -1014,7 +828,6 @@ class NcclAllToAllBackend:
                 num_experts=num_experts,
                 ep_group=ep_group,
                 expert_fn=expert_fn,
-                parallel_branch_fn=parallel_branch_fn,
             )
 
         return self._run_two_chunk(
@@ -1025,5 +838,4 @@ class NcclAllToAllBackend:
             ep_size=ep_size,
             ep_group=ep_group,
             expert_fn=expert_fn,
-            parallel_branch_fn=parallel_branch_fn,
         )
