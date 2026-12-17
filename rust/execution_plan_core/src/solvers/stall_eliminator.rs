@@ -174,38 +174,6 @@ impl SubproblemSolver for StallEliminatorSolver {
             }
         }
 
-        // 3e. Greedy per-layer HBM-budgeted `defer_grad_sync = true`: when global no-sync exceeds
-        //     HBM without recompute, defer ReduceScatter on as many FSDP states as headroom permits.
-        if graph.wave.num_microbatches > 1
-            && plan
-                .state_residencies
-                .iter()
-                .any(|s| !s.cpu_offload && s.has_fsdp_collective() && !s.defer_grad_sync)
-        {
-            let mut partial = plan.clone();
-            let mut changed = false;
-            for sid in 0..partial.state_residencies.len() {
-                if start.elapsed().as_millis() as u64 >= time_budget_ms {
-                    break;
-                }
-                let s = &partial.state_residencies[sid];
-                if s.cpu_offload || !s.has_fsdp_collective() || s.defer_grad_sync {
-                    continue;
-                }
-                partial.state_residencies[sid].defer_grad_sync = true;
-                let ev =
-                    evaluate_tier1(graph, topology, oracle, &partial, fragmentation_margin);
-                if ev.metrics.feasible {
-                    changed = true;
-                } else {
-                    partial.state_residencies[sid].defer_grad_sync = false;
-                }
-            }
-            if changed {
-                candidates.push(partial);
-            }
-        }
-
         // 4. Sweep discrete collective algorithms across all edges to route around Spine congestion.
         for alg in [
             CollectiveAlgorithm::Hierarchical,
@@ -235,6 +203,94 @@ impl SubproblemSolver for StallEliminatorSolver {
                 best_plan = Some(cand);
             }
         }
+
+        // 6. Continuous O(log N) HBM-budgeted partial ZeRO-2 (`reshard_after_forward = false`) and
+        //    partial `no_sync` (`defer_grad_sync = true`): when global conversion exceeds HBM,
+        //    bisect the exact largest feasible prefix of FSDP states (smallest footprint first)
+        //    so every GiB of spare HBM directly eliminates AllGather / ReduceScatter traffic.
+        let bisect_max_feasible_prefix = |base: &PlanState,
+                                          sids: &[usize],
+                                          apply: &dyn Fn(&mut PlanState, &[usize])|
+         -> Option<(PlanState, f64)> {
+            if sids.is_empty() || start.elapsed().as_millis() as u64 >= time_budget_ms {
+                return None;
+            }
+            // Fast check: try the full list first.
+            let mut full = base.clone();
+            apply(&mut full, sids);
+            let full_ev = evaluate_tier1(graph, topology, oracle, &full, fragmentation_margin);
+            if full_ev.metrics.feasible {
+                return Some((full, full_ev.metrics.deterministic_step_us));
+            }
+            // Binary search largest feasible prefix `k* in [0, sids.len() - 1]`.
+            let mut lo: usize = 0;
+            let mut hi: usize = sids.len();
+            let mut best_local: Option<(PlanState, f64)> = None;
+            while lo + 1 < hi && (start.elapsed().as_millis() as u64) < time_budget_ms {
+                let mid = lo + (hi - lo) / 2;
+                let mut probe = base.clone();
+                apply(&mut probe, &sids[..mid]);
+                let ev = evaluate_tier1(graph, topology, oracle, &probe, fragmentation_margin);
+                if ev.metrics.feasible {
+                    best_local = Some((probe, ev.metrics.deterministic_step_us));
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            best_local
+        };
+
+        // 6a. Partial ZeRO-2 (`reshard_after_forward = false`) on maximal feasible FSDP subset.
+        if (start.elapsed().as_millis() as u64) < time_budget_ms {
+            let base = best_plan.as_ref().unwrap_or(plan).clone();
+            let mut z3_sids: Vec<usize> = (0..base.state_residencies.len())
+                .filter(|&sid| {
+                    let s = &base.state_residencies[sid];
+                    !s.cpu_offload && s.has_fsdp_collective() && s.reshard_after_forward
+                })
+                .collect();
+            z3_sids.sort_by_key(|&sid| {
+                let st = &graph.states[sid];
+                st.param_bytes.saturating_sub(st.expert_param_bytes)
+            });
+            if let Some((cand, step_us)) = bisect_max_feasible_prefix(&base, &z3_sids, &|p, sl| {
+                for &sid in sl {
+                    p.state_residencies[sid].reshard_after_forward = false;
+                }
+            }) {
+                if step_us + 1e-3 < best_us {
+                    best_us = step_us;
+                    best_plan = Some(cand);
+                }
+            }
+        }
+
+        // 6b. Partial `no_sync` (`defer_grad_sync = true`) on maximal feasible FSDP subset.
+        if graph.wave.num_microbatches > 1
+            && (start.elapsed().as_millis() as u64) < time_budget_ms
+        {
+            let base = best_plan.as_ref().unwrap_or(plan).clone();
+            let mut sync_sids: Vec<usize> = (0..base.state_residencies.len())
+                .filter(|&sid| {
+                    let s = &base.state_residencies[sid];
+                    !s.cpu_offload && s.has_fsdp_collective() && !s.defer_grad_sync
+                })
+                .collect();
+            sync_sids.sort_by_key(|&sid| graph.states[sid].grad_bytes);
+            if let Some((cand, step_us)) =
+                bisect_max_feasible_prefix(&base, &sync_sids, &|p, sl| {
+                    for &sid in sl {
+                        p.state_residencies[sid].defer_grad_sync = true;
+                    }
+                })
+            {
+                if step_us + 1e-3 < best_us {
+                    best_plan = Some(cand);
+                }
+            }
+        }
+
         best_plan
     }
 }

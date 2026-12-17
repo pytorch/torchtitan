@@ -2551,4 +2551,207 @@ mod tests {
             ev_before.metrics.deterministic_step_us
         );
     }
+
+    #[test]
+    fn test_bisection_waterfill_and_partial_zero2_nosync_scaling() {
+        use crate::ir::plan::{
+            BlockCompileMode, BlockParallelSpec, EdgeLayoutSpec, PlanState, ScheduleSpec,
+            SlackInsertionPolicy, StateResidency, UnitBinding, ValueLifecycle,
+        };
+        use crate::solvers::stall_eliminator::StallEliminatorSolver;
+        use crate::solvers::waterfill_memory::WaterfillMemorySolver;
+        use crate::traits::SubproblemSolver;
+
+        // 32-layer FSDP2 model on 8x80GB GPUs: global ZeRO-2 exceeds HBM, while partial ZeRO-2
+        // fits a strict subset of layers into spare HBM headroom and cuts AllGather in O(log N).
+        let n_layers = 32u32;
+        let topo = ClusterTopology::single_node_nvswitch(8, 80 * (1u64 << 30));
+        let mut g = TaskGraph {
+            units: vec![],
+            values: vec![],
+            states: vec![],
+            archetypes: vec![ArchetypeSpec {
+                id: 0,
+                name: "DeepLayer".into(),
+                is_moe: false,
+                num_experts: 0,
+                top_k: 0,
+                remat_modes: vec!["none".into(), "full".into()],
+                precision: PrecisionSpec::bf16(),
+            }],
+            wave: WaveTemplate::new(4, 16),
+            shape_bucket_key: "deep_bisect".into(),
+            numeric_equiv: NumericEquivLevel::StrictLossless,
+        };
+        for l in 0..n_layers {
+            g.units.push(ExecUnit {
+                id: l,
+                archetype_id: 0,
+                fqn: format!("layers.{l}"),
+                kind: ExecUnitKind::Forward,
+                layer_id: l,
+                loop_iter: 0,
+                state_id: Some(l),
+                paired_forward: None,
+                inputs: if l == 0 { vec![] } else { vec![l - 1] },
+                outputs: vec![l],
+                allow_cpu: false,
+                can_split_bw: false,
+                precision: PrecisionSpec::bf16(),
+                non_exportable: false,
+            });
+            g.values.push(ValueSpec {
+                id: l,
+                name: format!("h{l}"),
+                kind: ValueKind::Transient,
+                producer: Some(l),
+                consumers: if l + 1 < n_layers { vec![l + 1] } else { vec![] },
+                shape: vec![2, 1024, 4096],
+                dtype_bytes: 2,
+                nbytes: 64 * 1024 * 1024,
+                is_dynamic_shape: false,
+                precision: PrecisionSpec::bf16(),
+            });
+            g.states.push(StateSpec {
+                id: l,
+                name: format!("layers.{l}"),
+                param_bytes: 1_500_000_000,
+                grad_bytes: 1_500_000_000,
+                opt_bytes: 3_000_000_000,
+                optimizer_kind: "AdamW".into(),
+                can_shard: true,
+                can_offload_cpu: true,
+                tied_unit_ids: vec![l],
+                expert_param_bytes: 0,
+            });
+        }
+        for rev in 0..n_layers {
+            let l = n_layers - 1 - rev;
+            let b_uid = g.units.len() as u32;
+            g.units.push(ExecUnit {
+                id: b_uid,
+                archetype_id: 0,
+                fqn: format!("layers.{l}.bwd"),
+                kind: ExecUnitKind::BackwardCombined,
+                layer_id: l,
+                loop_iter: 0,
+                state_id: Some(l),
+                paired_forward: Some(l),
+                inputs: vec![l],
+                outputs: vec![],
+                allow_cpu: false,
+                can_split_bw: false,
+                precision: PrecisionSpec::bf16(),
+                non_exportable: false,
+            });
+            g.values[l as usize].consumers.push(b_uid);
+            g.states[l as usize].tied_unit_ids.push(b_uid);
+        }
+        let devs: Vec<u32> = (0..8).collect();
+        let mut plan = PlanState {
+            seed_name: "deep_z3".into(),
+            unit_bindings: (0..g.units.len())
+                .map(|_| UnitBinding {
+                    devices: devs.clone(),
+                    parallel: BlockParallelSpec {
+                        dp_shard: 8,
+                        ..BlockParallelSpec::local()
+                    },
+                    compile_mode: BlockCompileMode::AotInductorEager,
+                })
+                .collect(),
+            edge_layouts: vec![EdgeLayoutSpec::default(); g.values.len()],
+            state_residencies: (0..n_layers)
+                .map(|sid| StateResidency {
+                    state_id: sid,
+                    devices: devs.clone(),
+                    shard_axes: vec!["dp_shard".into()],
+                    shard_group_size: 8,
+                    reshard_after_forward: true,
+                    cpu_offload: false,
+                    defer_grad_sync: false,
+                    prefetch_distance: 1,
+                })
+                .collect(),
+            value_lifecycles: vec![ValueLifecycle::Keep; g.values.len()],
+            schedule: ScheduleSpec {
+                unit_priority: (0..g.units.len()).map(|i| (g.units.len() - i) as i32).collect(),
+                mb_priority_slope: 64,
+                max_active_microbatches: 4,
+                defer_backward_weight: false,
+                slack_insertion_policy: SlackInsertionPolicy::WorkConserving,
+                staggered_optimizer: false,
+                cuda_graph_segments: vec![],
+            },
+        };
+        let mut oracle = OracleTable::new();
+        for (kind, rm, us, steady) in [
+            (ExecUnitKind::Forward, "none", 400.0, 2_500_000_000u64),
+            (ExecUnitKind::Forward, "full", 400.0, 0u64),
+            (ExecUnitKind::BackwardCombined, "none", 800.0, 0u64),
+            (ExecUnitKind::BackwardCombined, "full", 1200.0, 0u64),
+        ] {
+            oracle.insert(ProbeRecord {
+                key: ProbeKey::BlockExec {
+                    archetype_id: 0,
+                    kind,
+                    parallel: BlockParallelSpec::local(),
+                    remat_mode: rm.into(),
+                    precision: PrecisionSpec::bf16(),
+                    compile_mode: BlockCompileMode::AotInductorEager,
+                },
+                status: ProbeStatus::Ok,
+                latency: EmpiricalDistribution::from_samples(vec![us]).unwrap(),
+                peak_mem_delta_bytes: steady + 128 * 1024 * 1024,
+                steady_mem_delta_bytes: steady,
+            });
+        }
+
+        // 1. Over-budget plan (32 * 2.5 GB activations = 80 GB + 24 GB state > 76 GB):
+        //    O(log N) bisection WaterfillMemorySolver repairs minimal Recompute prefix cleanly.
+        let ev_infeas = evaluate_tier1(&g, &topo, &oracle, &plan, 0.05);
+        assert!(!ev_infeas.metrics.feasible);
+        let repaired = WaterfillMemorySolver
+            .refine(&g, &topo, &oracle, &plan, &ev_infeas.metrics.bottleneck, 0.05, 5_000)
+            .expect("O(log N) bisection WaterfillMemorySolver must repair 32-layer plan");
+        let ev_rep = evaluate_tier1(&g, &topo, &oracle, &repaired, 0.05);
+        assert!(ev_rep.metrics.feasible);
+        let n_remat = repaired
+            .value_lifecycles
+            .iter()
+            .filter(|lc| matches!(lc, ValueLifecycle::Recompute))
+            .count();
+        assert!(
+            n_remat > 0 && n_remat < n_layers as usize,
+            "bisection must recompute only the minimal prefix, got {n_remat}/{n_layers}"
+        );
+
+        // 2. Starting from full Recompute + ZeRO-3 (24 GB used / 76 GB budget -> 52 GB spare,
+        //    while global ZeRO-2 + no_sync needs > 76 GB):
+        //    StallEliminatorSolver's O(log N) partial ZeRO-2 / no_sync must upgrade layers
+        //    into spare HBM headroom and strictly reduce step latency.
+        plan.value_lifecycles = vec![ValueLifecycle::Recompute; g.values.len()];
+        let ev_base = evaluate_tier1(&g, &topo, &oracle, &plan, 0.05);
+        assert!(ev_base.metrics.feasible);
+        let upgraded = StallEliminatorSolver
+            .refine(&g, &topo, &oracle, &plan, &ev_base.metrics.bottleneck, 0.05, 5_000)
+            .expect("StallEliminatorSolver must upgrade partial ZeRO-2 / no_sync");
+        let ev_up = evaluate_tier1(&g, &topo, &oracle, &upgraded, 0.05);
+        assert!(ev_up.metrics.feasible);
+        assert!(ev_up.metrics.deterministic_step_us < ev_base.metrics.deterministic_step_us);
+        let n_z2 = upgraded
+            .state_residencies
+            .iter()
+            .filter(|s| !s.reshard_after_forward)
+            .count();
+        let n_nosync = upgraded
+            .state_residencies
+            .iter()
+            .filter(|s| s.defer_grad_sync)
+            .count();
+        assert!(
+            n_z2 > 0 || n_nosync > 0,
+            "partial ZeRO-2/no_sync must convert layers into spare HBM headroom (z2={n_z2}, nosync={n_nosync})"
+        );
+    }
 }

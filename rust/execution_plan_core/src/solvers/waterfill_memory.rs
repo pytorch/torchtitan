@@ -308,49 +308,91 @@ impl SubproblemSolver for WaterfillMemorySolver {
             return None;
         }
 
-        // Feasible plan: water-fill unused HBM headroom by pulling CPU-offloaded states back onto
-        // GPU (smallest first) and relaxing Recompute/Offload activations back to Keep.
+        // Feasible plan: water-fill unused HBM headroom via O(log N) prefix bisection by pulling
+        // CPU-offloaded states back onto GPU (smallest first) and relaxing Recompute/Offload
+        // activations back to Keep without linear-scan timeouts on deep 60-100 layer models.
         let mut best_us = cur_eval.metrics.deterministic_step_us;
         let mut improved = false;
 
-        for &sid in state_ids_desc.iter().rev() {
-            if start.elapsed().as_millis() as u64 >= time_budget_ms {
-                break;
+        let bisect_reclaim = |working: &mut PlanState,
+                              best_us: &mut f64,
+                              improved: &mut bool,
+                              cands: &[usize],
+                              apply: &dyn Fn(&mut PlanState, &[usize])| {
+            if cands.is_empty() || start.elapsed().as_millis() as u64 >= time_budget_ms {
+                return;
             }
-            if !working.state_residencies[sid].cpu_offload {
-                continue;
+            let mut full = working.clone();
+            apply(&mut full, cands);
+            let full_ev = evaluate_tier1(graph, topology, oracle, &full, fragmentation_margin);
+            if full_ev.metrics.feasible && full_ev.metrics.deterministic_step_us + 1e-3 < *best_us {
+                *working = full;
+                *best_us = full_ev.metrics.deterministic_step_us;
+                *improved = true;
+                return;
             }
-            let prev = working.state_residencies[sid].clone();
-            working.state_residencies[sid].cpu_offload = false;
-            if working.state_residencies[sid].has_fsdp_collective() {
-                working.state_residencies[sid].reshard_after_forward = true;
+            let mut lo: usize = 0;
+            let mut hi: usize = cands.len();
+            let mut best_local: Option<(PlanState, f64)> = None;
+            while lo + 1 < hi && (start.elapsed().as_millis() as u64) < time_budget_ms {
+                let mid = lo + (hi - lo) / 2;
+                let mut probe = working.clone();
+                apply(&mut probe, &cands[..mid]);
+                let ev = evaluate_tier1(graph, topology, oracle, &probe, fragmentation_margin);
+                if ev.metrics.feasible {
+                    if ev.metrics.deterministic_step_us + 1e-3 < *best_us {
+                        best_local = Some((probe, ev.metrics.deterministic_step_us));
+                    }
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
             }
-            let ev = evaluate_tier1(graph, topology, oracle, &working, fragmentation_margin);
-            if ev.metrics.feasible && ev.metrics.deterministic_step_us + 1e-3 < best_us {
-                best_us = ev.metrics.deterministic_step_us;
-                improved = true;
-            } else {
-                working.state_residencies[sid] = prev;
+            if let Some((best_p, step_us)) = best_local {
+                *working = best_p;
+                *best_us = step_us;
+                *improved = true;
             }
-        }
+        };
 
-        for &vid in transient_vids.iter().rev() {
-            if start.elapsed().as_millis() as u64 >= time_budget_ms {
-                break;
-            }
-            if matches!(working.value_lifecycles[vid], ValueLifecycle::Keep) {
-                continue;
-            }
-            let prev = working.value_lifecycles[vid].clone();
-            working.value_lifecycles[vid] = ValueLifecycle::Keep;
-            let ev = evaluate_tier1(graph, topology, oracle, &working, fragmentation_margin);
-            if ev.metrics.feasible && ev.metrics.deterministic_step_us + 1e-3 < best_us {
-                best_us = ev.metrics.deterministic_step_us;
-                improved = true;
-            } else {
-                working.value_lifecycles[vid] = prev;
-            }
-        }
+        let offload_sids_asc: Vec<usize> = state_ids_desc
+            .iter()
+            .rev()
+            .copied()
+            .filter(|&sid| working.state_residencies[sid].cpu_offload)
+            .collect();
+        bisect_reclaim(
+            &mut working,
+            &mut best_us,
+            &mut improved,
+            &offload_sids_asc,
+            &|p, slice| {
+                for &sid in slice {
+                    p.state_residencies[sid].cpu_offload = false;
+                    if p.state_residencies[sid].has_fsdp_collective() {
+                        p.state_residencies[sid].reshard_after_forward = true;
+                    }
+                }
+            },
+        );
+
+        let remat_vids_asc: Vec<usize> = transient_vids
+            .iter()
+            .rev()
+            .copied()
+            .filter(|&vid| !matches!(working.value_lifecycles[vid], ValueLifecycle::Keep))
+            .collect();
+        bisect_reclaim(
+            &mut working,
+            &mut best_us,
+            &mut improved,
+            &remat_vids_asc,
+            &|p, slice| {
+                for &vid in slice {
+                    p.value_lifecycles[vid] = ValueLifecycle::Keep;
+                }
+            },
+        );
         improved.then_some(working)
     }
 }
