@@ -23,7 +23,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from torchtitan.distributed.execution_plan.compiler.aot_blocks import (
+    _make_ep_overlap_inductor_backend,
+)
 from torchtitan.distributed.execution_plan.compiler.fused_conv1d_ops import (
+    fuse_causal_conv1d_graph,
     fused_causal_conv1d,
 )
 from torchtitan.distributed.execution_plan.compiler.fused_moe_ops import (
@@ -262,3 +266,63 @@ def test_fused_causal_conv1d_fwd_bwd_parity(
     if b_ref is not None:
         assert b_got is not None and b_got.grad is not None and b_ref.grad is not None
         assert torch.allclose(b_got.grad, b_ref.grad, atol=dw_atol, rtol=atol)
+
+
+@pytest.mark.parametrize("idiom", ["crop_silu", "left_pad_nosilu"])
+def test_fx_fused_causal_conv1d_pass_and_compile_parity(idiom: str) -> None:
+    """Verify FusedCausalConv1dPass rewrites both causal conv1d idioms with exact grad parity."""
+    device = _test_device()
+    torch.manual_seed(91 if idiom == "crop_silu" else 92)
+    B, D, S, K = 2, 16, 64, 4
+
+    class _CausalConvBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv1d(
+                D,
+                D,
+                kernel_size=K,
+                padding=K - 1 if idiom == "crop_silu" else 0,
+                groups=D,
+                bias=(idiom == "crop_silu"),
+            )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if idiom == "crop_silu":
+                y = self.conv(x)[:, :, : x.shape[-1]]
+                return F.silu(y)
+            x_pad = F.pad(x, (K - 1, 0))
+            return self.conv(x_pad)
+
+    mod_ref = _CausalConvBlock().to(device=device, dtype=torch.float32)
+    mod_got = _CausalConvBlock().to(device=device, dtype=torch.float32)
+    mod_got.load_state_dict(mod_ref.state_dict())
+
+    fusion_counts: list[int] = []
+    inner_backend = _make_ep_overlap_inductor_backend("AotInductorEager")
+
+    def _recording_backend(gm: torch.fx.GraphModule, example_inputs: list[object]) -> object:
+        fusion_counts.append(fuse_causal_conv1d_graph(gm))
+        return inner_backend(gm, example_inputs)
+
+    x_ref = torch.randn(B, D, S, device=device, dtype=torch.float32, requires_grad=True)
+    x_got = x_ref.detach().clone().requires_grad_(True)
+    dy = torch.randn(B, D, S, device=device, dtype=torch.float32)
+
+    out_ref = mod_ref(x_ref)
+    out_ref.backward(dy)
+
+    compiled = torch.compile(mod_got, backend=_recording_backend, fullgraph=True, dynamic=False)
+    out_got = compiled(x_got)
+    out_got.backward(dy)
+
+    assert fusion_counts and fusion_counts[0] == 1, f"Expected 1 causal conv1d fusion, got {fusion_counts}"
+    assert torch.allclose(out_got, out_ref, atol=1e-4, rtol=1e-4)
+    assert x_got.grad is not None and x_ref.grad is not None
+    assert torch.allclose(x_got.grad, x_ref.grad, atol=1e-4, rtol=1e-4)
+    assert mod_got.conv.weight.grad is not None and mod_ref.conv.weight.grad is not None
+    assert torch.allclose(mod_got.conv.weight.grad, mod_ref.conv.weight.grad, atol=1e-4, rtol=1e-4)
+    if mod_ref.conv.bias is not None:
+        assert mod_got.conv.bias is not None
+        assert mod_got.conv.bias.grad is not None and mod_ref.conv.bias.grad is not None
+        assert torch.allclose(mod_got.conv.bias.grad, mod_ref.conv.bias.grad, atol=1e-4, rtol=1e-4)

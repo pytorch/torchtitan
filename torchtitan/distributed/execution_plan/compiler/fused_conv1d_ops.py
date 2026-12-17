@@ -23,9 +23,16 @@ Public API Overview
 - ``fused_causal_conv1d``: Differentiable causal depthwise conv1d (+ optional bias & SiLU)
   matching the exact ``(x, weight, bias=None, activation=None)`` convention of
   ``causal_conv1d_fn`` (input ``[B, D, S]``, weight ``[D, K]``).
+- ``FusedCausalConv1dPass`` / ``fuse_causal_conv1d_graph``: General pre-AOT FX graph pass
+  that automatically fuses unfused PyTorch depthwise causal conv1d (+ optional SiLU)
+  subgraphs into ``fused_causal_conv1d`` across any model without model source edits.
 """
 
+import operator
+from typing import Any
+
 import torch
+import torch.fx as fx
 import torch.nn.functional as F
 
 try:
@@ -292,7 +299,7 @@ def _causal_conv1d_eager(
     )[:, :, :seq_len]
     if use_silu:
         out = F.silu(out)
-    return out.to(x.dtype)
+    return out.to(x.dtype).contiguous()
 
 
 @torch.library.custom_op("torchtitan_ep::causal_conv1d_fwd", mutates_args=())
@@ -305,7 +312,7 @@ def _causal_conv1d_fwd_op(
     B, D, S = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
     K = int(weight.shape[1])
     if B == 0 or D == 0 or S == 0:
-        return torch.empty_like(x)
+        return torch.empty((B, D, S), dtype=x.dtype, device=x.device)
     if _HAS_TRITON and x.is_cuda and 1 <= K <= 8:
         x_c = x.contiguous()
         w_c = weight.contiguous()
@@ -342,7 +349,7 @@ def _causal_conv1d_fwd_fake(
     use_silu: bool,
 ) -> torch.Tensor:
     del weight, bias, use_silu
-    return torch.empty_like(x)
+    return torch.empty(x.shape, dtype=x.dtype, device=x.device)
 
 
 @torch.library.custom_op("torchtitan_ep::causal_conv1d_bwd", mutates_args=())
@@ -480,9 +487,11 @@ def _causal_conv1d_bwd_fake(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     del dy, use_silu, need_dx, need_dw, need_db
     return (
-        torch.empty_like(x),
-        torch.empty_like(weight),
-        torch.empty_like(bias) if bias is not None else x.new_empty(0),
+        torch.empty(x.shape, dtype=x.dtype, device=x.device),
+        torch.empty(weight.shape, dtype=weight.dtype, device=weight.device),
+        torch.empty(bias.shape, dtype=bias.dtype, device=bias.device)
+        if bias is not None
+        else x.new_empty(0),
     )
 
 
@@ -558,3 +567,232 @@ def fused_causal_conv1d(
     else:
         raise ValueError(f"Unsupported fused_causal_conv1d activation: {activation!r}")
     return torch.ops.torchtitan_ep.causal_conv1d_fwd(x, w_2d, bias, use_silu)
+
+
+def _node_shape(node: Any) -> tuple[int, ...] | None:
+    """Extract static concrete integer tensor shape from an FX node's metadata, if known."""
+    if not isinstance(node, fx.Node):
+        return None
+    val = node.meta.get("example_value")
+    if isinstance(val, torch.Tensor):
+        shape: list[int] = []
+        for s in val.shape:
+            if isinstance(s, int):
+                shape.append(s)
+            else:
+                return None
+        return tuple(shape)
+    tmeta = node.meta.get("tensor_meta")
+    if tmeta is not None and hasattr(tmeta, "shape"):
+        raw_shape = tmeta.shape
+        if all(isinstance(s, int) for s in raw_shape):
+            return tuple(int(s) for s in raw_shape)
+    return None
+
+
+def _as_int_1d(val: Any, default: int) -> int | None:
+    if val is None:
+        return default
+    if isinstance(val, int) and not isinstance(val, bool):
+        return int(val)
+    if isinstance(val, (tuple, list)) and len(val) == 1 and isinstance(val[0], int):
+        return int(val[0])
+    return None
+
+
+def _is_full_slice(obj: Any) -> bool:
+    return isinstance(obj, slice) and obj.start is None and obj.stop is None and obj.step is None
+
+
+def _matches_causal_crop_slice(idx: Any, seq_len: int, pad: int) -> bool:
+    """Return True if ``idx`` selects ``[:, :, :seq_len]`` (or ``[..., :seq_len]``)."""
+    if not isinstance(idx, tuple):
+        return False
+    if len(idx) == 3 and _is_full_slice(idx[0]) and _is_full_slice(idx[1]):
+        last = idx[2]
+    elif len(idx) == 2 and idx[0] is Ellipsis:
+        last = idx[1]
+    else:
+        return False
+    if not isinstance(last, slice) or last.step not in (None, 1):
+        return False
+    if last.start not in (None, 0):
+        return False
+    if last.stop == seq_len:
+        return True
+    if pad > 0 and last.stop == -pad:
+        return True
+    return False
+
+
+def _match_optional_silu(node: fx.Node) -> fx.Node | None:
+    """If ``node`` has a single user applying non-inplace SiLU, return that user node."""
+    if len(node.users) != 1:
+        return None
+    user = next(iter(node.users))
+    silu_targets = tuple(
+        fn
+        for fn in (F.silu, getattr(torch._C._nn, "silu", None), getattr(torch, "silu", None))
+        if fn is not None
+    )
+    if user.op == "call_function" and user.target in silu_targets:
+        if len(user.args) >= 1 and user.args[0] is node and not user.kwargs.get("inplace", False):
+            return user
+    if user.op == "call_method" and user.target == "silu":
+        if len(user.args) == 1 and user.args[0] is node and not user.kwargs:
+            return user
+    return None
+
+
+class FusedCausalConv1dPass:
+    """General pre-AOT FX rewrite pass fusing causal depthwise ``conv1d`` (+ SiLU) subgraphs.
+
+    Recognizes both standard PyTorch causal depthwise convolution idioms:
+    1. Right-padded convolution followed by causal crop:
+       ``F.conv1d(x, w, b, stride=1, padding=K-1, dilation=1, groups=D)[:, :, :S]``
+       (plus optional trailing ``F.silu``).
+    2. Explicit left zero-padding followed by unpadded convolution:
+       ``F.conv1d(F.pad(x, (K-1, 0)), w, b, stride=1, padding=0, dilation=1, groups=D)``
+       (plus optional trailing ``F.silu``).
+
+    Rewrites every matched subgraph into ``fused_causal_conv1d(x, w, b, activation=...)``
+    backed by ``torchtitan_ep::causal_conv1d_fwd`` / ``causal_conv1d_bwd`` so AOTAutograd
+    automatically lowers both forward and backward to fused Triton kernels.
+    """
+
+    max_kernel_width: int = 8
+
+    def run(self, gm: fx.GraphModule) -> int:
+        """Apply causal depthwise conv1d fusion in-place and return the number of fusions."""
+        graph = gm.graph
+        fused_count = 0
+        conv_targets = (torch.conv1d, F.conv1d)
+        nodes_snapshot = list(graph.nodes)
+
+        for node in nodes_snapshot:
+            if node.op != "call_function" or node.target not in conv_targets:
+                continue
+            if node not in graph.nodes:
+                continue
+
+            args = node.args
+            kwargs = node.kwargs
+            if len(args) < 2:
+                continue
+            x_node = args[0]
+            w_node = args[1]
+            bias_node = args[2] if len(args) >= 3 else kwargs.get("bias", None)
+            stride_raw = args[3] if len(args) >= 4 else kwargs.get("stride", 1)
+            pad_raw = args[4] if len(args) >= 5 else kwargs.get("padding", 0)
+            dilation_raw = args[5] if len(args) >= 6 else kwargs.get("dilation", 1)
+            groups_raw = args[6] if len(args) >= 7 else kwargs.get("groups", 1)
+
+            if _as_int_1d(stride_raw, 1) != 1 or _as_int_1d(dilation_raw, 1) != 1:
+                continue
+            pad = _as_int_1d(pad_raw, 0)
+            if pad is None or not isinstance(groups_raw, int):
+                continue
+
+            w_shape = _node_shape(w_node)
+            x_shape = _node_shape(x_node)
+            if w_shape is None or x_shape is None or len(w_shape) != 3 or len(x_shape) != 3:
+                continue
+            out_ch, in_ch_per_group, kernel_w = w_shape
+            if in_ch_per_group != 1 or not (1 <= kernel_w <= self.max_kernel_width):
+                continue
+            if groups_raw != out_ch or x_shape[1] != out_ch:
+                continue
+
+            conv_x_node: fx.Node | None = None
+            post_conv_node: fx.Node | None = None
+            nodes_to_erase: list[fx.Node] = []
+
+            # Idiom A: padding == K - 1 followed by single-user causal crop [:, :, :S].
+            if pad == kernel_w - 1:
+                if kernel_w == 1:
+                    conv_x_node = x_node
+                    post_conv_node = node
+                    nodes_to_erase = [node]
+                elif len(node.users) == 1:
+                    crop_node = next(iter(node.users))
+                    if (
+                        crop_node.op == "call_function"
+                        and crop_node.target is operator.getitem
+                        and len(crop_node.args) == 2
+                        and crop_node.args[0] is node
+                        and _matches_causal_crop_slice(crop_node.args[1], x_shape[2], pad)
+                    ):
+                        conv_x_node = x_node
+                        post_conv_node = crop_node
+                        nodes_to_erase = [crop_node, node]
+
+            # Idiom B: F.pad(orig_x, (K - 1, 0)) followed by padding == 0 conv1d.
+            if conv_x_node is None and pad == 0 and kernel_w > 1:
+                pad_targets = tuple(
+                    fn for fn in (F.pad, getattr(torch._C._nn, "pad", None)) if fn is not None
+                )
+                if (
+                    isinstance(x_node, fx.Node)
+                    and x_node.op == "call_function"
+                    and x_node.target in pad_targets
+                    and len(x_node.users) == 1
+                    and len(x_node.args) >= 2
+                ):
+                    pad_spec = x_node.args[1]
+                    pad_mode = (
+                        x_node.args[2] if len(x_node.args) >= 3 else x_node.kwargs.get("mode", "constant")
+                    )
+                    pad_val = (
+                        x_node.args[3] if len(x_node.args) >= 4 else x_node.kwargs.get("value", None)
+                    )
+                    if (
+                        isinstance(pad_spec, (tuple, list))
+                        and tuple(pad_spec) == (kernel_w - 1, 0)
+                        and pad_mode == "constant"
+                        and pad_val in (None, 0, 0.0)
+                    ):
+                        orig_x = x_node.args[0]
+                        orig_shape = _node_shape(orig_x)
+                        if orig_shape is not None and len(orig_shape) == 3 and orig_shape[1] == out_ch:
+                            conv_x_node = orig_x
+                            post_conv_node = node
+                            nodes_to_erase = [node, x_node]
+
+            if conv_x_node is None or post_conv_node is None:
+                continue
+
+            silu_node = _match_optional_silu(post_conv_node)
+            if silu_node is not None:
+                tail_node = silu_node
+                activation: str | None = "silu"
+                nodes_to_erase = [silu_node, *nodes_to_erase]
+            else:
+                tail_node = post_conv_node
+                activation = None
+
+            with graph.inserting_before(tail_node):
+                fused_node = graph.call_function(
+                    fused_causal_conv1d,
+                    args=(conv_x_node, w_node, bias_node),
+                    kwargs={"activation": activation},
+                )
+                if "example_value" in tail_node.meta:
+                    fused_node.meta["example_value"] = tail_node.meta["example_value"]
+                if "tensor_meta" in tail_node.meta:
+                    fused_node.meta["tensor_meta"] = tail_node.meta["tensor_meta"]
+
+            tail_node.replace_all_uses_with(fused_node)
+            for dead in nodes_to_erase:
+                if dead in graph.nodes and not dead.users:
+                    graph.erase_node(dead)
+            fused_count += 1
+
+        if fused_count > 0:
+            graph.lint()
+            gm.recompile()
+        return fused_count
+
+
+def fuse_causal_conv1d_graph(gm: fx.GraphModule) -> int:
+    """Apply ``FusedCausalConv1dPass`` to a pre-AOT FX ``GraphModule`` in-place."""
+    return FusedCausalConv1dPass().run(gm)

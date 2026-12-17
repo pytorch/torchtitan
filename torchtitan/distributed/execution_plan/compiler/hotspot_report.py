@@ -145,32 +145,6 @@ def build_optimization_report(
         (exposed_comm_us / expected_step_us) * 100.0 if expected_step_us > 0.0 else 0.0
     )
 
-    # Index representative oracle compute times per (archetype_id, unit_kind).
-    time_by_arch_kind: dict[tuple[int, str], float] = {}
-    for rec in oracle_records:
-        raw_key = rec.key
-        block_key = (
-            (raw_key.get("BlockExec") or raw_key.get("Block"))
-            if isinstance(raw_key, dict)
-            else None
-        )
-        if not isinstance(block_key, dict):
-            continue
-        aid_raw = block_key.get("archetype_id")
-        ukind_raw = block_key.get("kind") or block_key.get("unit_kind")
-        if aid_raw is None or ukind_raw is None:
-            continue
-        mean_us = float(
-            rec.latency.mean_us
-            if hasattr(rec, "latency") and hasattr(rec.latency, "mean_us")
-            else 0.0
-        )
-        if mean_us <= 0.0:
-            continue
-        key = (int(aid_raw), str(ukind_raw))
-        if key not in time_by_arch_kind or mean_us < time_by_arch_kind[key]:
-            time_by_arch_kind[key] = mean_us
-
     unit_bindings = plan.get("unit_bindings", [])
     value_lifecycles = plan.get("value_lifecycles", [])
     num_mbs = max(1, int(graph.wave.num_microbatches))
@@ -178,13 +152,73 @@ def build_optimization_report(
     arch_time_us: dict[int, float] = {}
     arch_instances: dict[int, int] = {}
     arch_sample_uid: dict[int, int] = {}
+    unit_to_arch: dict[int, int] = {}
     for u in graph.units:
         aid = int(u.archetype_id)
+        unit_to_arch[int(u.id)] = aid
         if u.kind == "Forward":
             arch_instances[aid] = arch_instances.get(aid, 0) + 1
             arch_sample_uid.setdefault(aid, int(u.id))
-        est_us = time_by_arch_kind.get((aid, str(u.kind)), 0.0) * float(num_mbs)
-        arch_time_us[aid] = arch_time_us.get(aid, 0.0) + est_us
+            arch_time_us.setdefault(aid, 0.0)
+
+    # Prefer exact simulated compute spans from the winning plan's compiled timeline so
+    # hotspot shares reflect the winning parallel/remat/recompute configuration directly.
+    timeline = compiled.get("timeline", ())
+    timeline_matched = False
+    if timeline:
+        all_devs: set[int] = set()
+        for op in timeline:
+            for d in op.get("devices", ()):
+                all_devs.add(int(d))
+        num_devices = max(1, len(all_devs))
+        for op in timeline:
+            kind = op.get("kind")
+            if not isinstance(kind, dict) or "ExecUnit" not in kind:
+                continue
+            exec_info = kind["ExecUnit"]
+            uid = int(exec_info.get("unit_id", -1))
+            aid = unit_to_arch.get(uid)
+            if aid is None:
+                continue
+            dur_us = max(0.0, float(op.get("end_us", 0.0)) - float(op.get("start_us", 0.0)))
+            dev_weight = float(max(1, len(op.get("devices", ())))) / float(num_devices)
+            arch_time_us[aid] = arch_time_us.get(aid, 0.0) + dur_us * dev_weight
+            timeline_matched = True
+
+    if not timeline_matched:
+        # Fallback when a synthetic/unit-test plan omits timeline ops: index oracle records
+        # using representative non-zero latencies per (archetype_id, unit_kind).
+        time_by_arch_kind: dict[tuple[int, str], float] = {}
+        for rec in oracle_records:
+            raw_key = rec.key
+            block_key = (
+                (raw_key.get("BlockExec") or raw_key.get("Block"))
+                if isinstance(raw_key, dict)
+                else None
+            )
+            if not isinstance(block_key, dict):
+                continue
+            aid_raw = block_key.get("archetype_id")
+            ukind_raw = block_key.get("kind") or block_key.get("unit_kind")
+            if aid_raw is None or ukind_raw is None:
+                continue
+            mean_us = float(
+                rec.latency.mean_us
+                if hasattr(rec, "latency") and hasattr(rec.latency, "mean_us")
+                else 0.0
+            )
+            if mean_us <= 0.0:
+                continue
+            key = (int(aid_raw), str(ukind_raw))
+            if key not in time_by_arch_kind or mean_us > time_by_arch_kind[key]:
+                time_by_arch_kind[key] = mean_us
+        for u in graph.units:
+            aid = int(u.archetype_id)
+            kind_str = str(u.kind)
+            est_single = time_by_arch_kind.get((aid, kind_str), 0.0)
+            if est_single <= 0.0 and kind_str == "BackwardInput":
+                est_single = time_by_arch_kind.get((aid, "BackwardCombined"), 0.0)
+            arch_time_us[aid] = arch_time_us.get(aid, 0.0) + est_single * float(num_mbs)
 
     total_est_us = sum(arch_time_us.values())
     denom_us = max(total_est_us, expected_step_us, 1.0)

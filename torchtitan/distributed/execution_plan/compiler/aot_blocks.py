@@ -120,6 +120,9 @@ from torch.utils.checkpoint import (
 from torchtitan.distributed.execution_plan.compiler.ep_overlap_pass import (
     reorder_async_ep_overlap,
 )
+from torchtitan.distributed.execution_plan.compiler.fused_conv1d_ops import (
+    fuse_causal_conv1d_graph,
+)
 from torchtitan.distributed.execution_plan.config import CompilePolicyConfig
 
 _VALID_REMAT_MODES = frozenset({"none", "full", "attn_only", "ffn_only"})
@@ -205,6 +208,7 @@ def _make_ep_overlap_inductor_backend(compile_mode: str) -> Callable[..., Any]:
         return compile_fx_inner(sub_gm, sub_inputs, **kwargs)
 
     def _backend(gm: fx.GraphModule, example_inputs: list[Any]) -> Any:
+        fuse_causal_conv1d_graph(gm)
         return compile_fx(
             gm,
             example_inputs,
