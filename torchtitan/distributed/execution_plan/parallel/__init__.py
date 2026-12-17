@@ -38,7 +38,7 @@ from torchtitan.distributed.execution_plan.parallel.ep_nccl import (
     NcclAllToAllBackend,
     NcclDispatchState,
 )
-from torchtitan.distributed.execution_plan.parallel.redistribute import (
+from torchtitan.distributed.execution_plan.runtime.redistribute import (
     all_gather_along_dim,
     build_edge_redistributor,
     slice_along_dim,
