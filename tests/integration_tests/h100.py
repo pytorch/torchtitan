@@ -87,6 +87,54 @@ def qwen35_debugmodel_moe_lora_shared_outer() -> Trainer.Config:
     return _qwen35_debugmodel_moe_lora_shared_outer(seq_len=512)
 
 
+def _deepseek_v4_debugmodel_cp2(recipe, *, ep: int) -> Trainer.Config:
+    from torchtitan.components.optim import AdamW, OptimizersContainer
+    from torchtitan.config.transform import apply_transforms, ContextParallelTransform
+    from torchtitan.models.deepseek_v4.attention import (
+        CompressedSparseAttention,
+        HeavilyCompressedAttention,
+        SlidingWindowAttention,
+    )
+    from torchtitan.models.deepseek_v4.cp_attention import (
+        ContextParallelCompressedSparseAttention,
+        ContextParallelHeavilyCompressedAttention,
+        ContextParallelSlidingWindowAttention,
+    )
+
+    config = recipe(
+        seq_len=2048, parallelism=ParallelismConfig(expert_parallel_degree=ep)
+    )
+    config.optim.optimizer = OptimizersContainer.Config(
+        optimizers=[AdamW.Config(pattern=r".*", lr=8e-4, fused=False)]
+    )
+    config.parallelism.data_parallel_shard_degree = 1
+    config.parallelism.context_parallel_degree = 2
+    return apply_transforms(
+        config,
+        [
+            ContextParallelTransform(
+                inner_attention_map={
+                    SlidingWindowAttention: ContextParallelSlidingWindowAttention,
+                    HeavilyCompressedAttention: ContextParallelHeavilyCompressedAttention,
+                    CompressedSparseAttention: ContextParallelCompressedSparseAttention,
+                }
+            ),
+        ],
+    )
+
+
+def deepseek_v4_debugmodel_cp2() -> Trainer.Config:
+    from torchtitan_recipes.tests.models.deepseek_v4 import deepseek_v4_debugmodel
+
+    return _deepseek_v4_debugmodel_cp2(deepseek_v4_debugmodel, ep=1)
+
+
+def deepseek_v4_mtp_debugmodel_cp2_ep2() -> Trainer.Config:
+    from torchtitan_recipes.tests.models.deepseek_v4 import deepseek_v4_mtp_debugmodel
+
+    return _deepseek_v4_debugmodel_cp2(deepseek_v4_mtp_debugmodel, ep=2)
+
+
 def kimi_k3_debugmodel_mm_allgather_kv_cp2() -> Trainer.Config:
     from torchtitan.config.transform import apply_transforms, ContextParallelTransform
     from torchtitan.distributed.context_parallel import HeadTailCPLoadBalancer
@@ -255,6 +303,12 @@ def build_h100_tests_list() -> list[IntegrationTestDefinition]:
             test_name="qwen3_5_moe_lora_shared_outer",
             ngpu=8,
             use_real_pg=True,
+        ),
+        IntegrationTestDefinition(
+            configs=[deepseek_v4_debugmodel_cp2, deepseek_v4_mtp_debugmodel_cp2_ep2],
+            test_descr="DeepSeek V4 context parallelism, with MTP and EP",
+            test_name="deepseek_v4_cp",
+            ngpu=2,
         ),
         IntegrationTestDefinition(
             configs=[kimi_k3_debugmodel_mm_allgather_kv_cp2],
